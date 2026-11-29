@@ -102,15 +102,6 @@ EVENT_SPAWN = "spawn"
 #: Default event written when a process ends.
 EVENT_EXIT = "exit"
 
-#: Event written when a round refreshes the lease it holds on a service.
-#:
-#: It is an annotation, not a lifecycle event: it says nothing about a
-#: process (the service is already in the ledger from its spawn), it
-#: only says the round is still here. It is never terminal, and it can
-#: never bring a service **into** the ledger — it only stamps the
-#: lease of a service the ledger already holds.
-EVENT_LEASE = "lease"
-
 #: Event names that end a process' life, used when an event does not
 #: carry an explicit ``terminal`` flag.
 #:
