@@ -5261,6 +5261,73 @@ def test_lease_heartbeat_is_refreshed_while_the_round_runs(
     assert lease.owner.startswith("plan-r1@"), lease
 
 
+def _record_vp_service_spawn(
+    plan_dir: Path, *, pid: int, port: int, lease: dict,
+) -> None:
+    """Record a VP service the way ``record_runtimes`` records one."""
+    sm.process_ledger.record_event(
+        plan_dir,
+        sm.process_ledger.EVENT_SPAWN,
+        terminal=False,
+        pid=pid,
+        role="vp_service",
+        plan_id=plan_dir.name,
+        project_dir=str(plan_dir),
+        round=1,
+        record={
+            "pid": pid, "role": "vp_service", "pgid": pid,
+            "state": "alive", "cmdline": ["fixture_service.py"],
+        },
+        services=[_entry(pid=pid, port=port, lease=lease)],
+    )
+
+
+def test_lease_refresh_keeps_the_event_ledger_readable(tmp_path: Path):
+    """A refresh must not rewrite the event log into another shape.
+
+    The unified ledger is an append-only event log. A refresh that
+    rewrote it as the retired whole-file dict destroyed that history:
+    the next append glued itself onto the rewritten file, the file was
+    neither shape any more, and the ledger read as **empty** — so the
+    round that had just started the service concluded it had lost the
+    lease on it (and a foreign sweep would have read it as an unleased
+    service it was free to stop).
+    """
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    lease = sm.make_lease(
+        round_id="plan-r1", backend_pid=os.getpid(), port=3000,
+        listener_pid=4242,
+    ).to_dict()
+    _record_vp_service_spawn(
+        plan_dir, pid=4242, port=3000, lease=lease,
+    )
+
+    refreshed = sm.refresh_round_leases(plan_dir, round_id="plan-r1")
+
+    assert refreshed == 1, refreshed
+    view, source = sm._read_ledger_view(plan_dir)
+    assert source == "events", source
+    services = view.get("services") or []
+    assert len(services) == 1, services
+    stamped = sm.ServiceLease.from_dict(services[0].get("lease"))
+    assert stamped is not None, services
+    assert stamped.owner.startswith("plan-r1@"), stamped
+    assert sm.lease_state(stamped) == "live", stamped
+
+    # A later append — a relaunch, another service — must not corrupt
+    # the file, and the ledger must still hold both services.
+    _record_vp_service_spawn(
+        plan_dir, pid=4243, port=3001, lease=lease,
+    )
+    view, source = sm._read_ledger_view(plan_dir)
+    assert source == "events", source
+    assert len(view.get("services") or []) == 2, view
+    for line in sm.ledger_path(plan_dir).read_text().splitlines():
+        if line.strip():
+            json.loads(line)
+
+
 # ---------------------------------------------------------------------------
 # Cross-round reapers — one backend's shutdown sweep must not take the
 # services of another backend's running round

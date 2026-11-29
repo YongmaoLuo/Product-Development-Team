@@ -9705,11 +9705,42 @@ def _event_services(event: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [dict(entry) for entry in entries if isinstance(entry, dict)]
 
 
+def _apply_lease_event(
+    services: Dict[int, Dict[str, Any]], event: Dict[str, Any],
+) -> None:
+    """Stamp a lease refresh onto the services the ledger already holds.
+
+    A lease refresh is not a spawn: it says nothing about a process, it
+    only says "the round is still here". So it updates the lease of a
+    service the ledger already knows and adds nothing — a refresh can
+    never bring a service **into** the ledger, and it can never
+    resurrect one whose process is gone.
+    """
+    entries = event.get("services")
+    if not isinstance(entries, (list, tuple)):
+        return
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        lease = entry.get(LEASE_KEY)
+        if not isinstance(lease, dict) or not lease:
+            continue
+        try:
+            pid = int(entry.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        known = services.get(pid)
+        if known is None:
+            continue
+        known[LEASE_KEY] = dict(lease)
+
+
 def _services_from_ledger(plan_dir: Path) -> List[Dict[str, Any]]:
     """The service view rebuilt from the unified process ledger.
 
     A fold over the ledger's events: a ``vp_service`` spawn puts the
-    service in, a later spawn of the same pid replaces it, and the
+    service in, a later spawn of the same pid replaces it, a lease
+    refresh stamps the lease of a service that is already in, and the
     event that ends the process' life takes it out. The fold is the
     ledger's own — a service whose process is gone is a service nobody
     has to reap.
@@ -9717,6 +9748,9 @@ def _services_from_ledger(plan_dir: Path) -> List[Dict[str, Any]]:
     live = process_ledger.live_records(plan_dir)
     services: Dict[int, Dict[str, Any]] = {}
     for event in process_ledger.read_events(plan_dir):
+        if str(event.get("event") or "") == process_ledger.EVENT_LEASE:
+            _apply_lease_event(services, event)
+            continue
         for entry in _event_services(event):
             try:
                 pid = int(entry.get("pid") or 0)
@@ -9839,6 +9873,31 @@ def read_service_lease(
     return best
 
 
+def _int_or_zero(value: Any) -> int:
+    """``value`` as an int, or ``0`` when it is not one."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _whole_file_ledger_path(plan_dir: Path) -> Optional[Path]:
+    """The file that holds the retired whole-file ledger, if any.
+
+    The two shapes live in two files, and the reader prefers the one
+    next to the plan (``process_ledger.jsonl``) over the retired one
+    (``managed_services.json``) — so the writer has to look in the same
+    order, or it writes the refresh into a file nobody reads.
+    """
+    for candidate in (
+        ledger_path(plan_dir),
+        process_ledger.legacy_ledger_path(plan_dir),
+    ):
+        if _read_whole_file_ledger(candidate) is not None:
+            return candidate
+    return None
+
+
 def refresh_round_leases(plan_dir: Path, *, round_id: str = "") -> int:
     """Refresh the heartbeat of the leases a round holds.
 
@@ -9850,15 +9909,26 @@ def refresh_round_leases(plan_dir: Path, *, round_id: str = "") -> int:
     Only the leases of ``round_id`` are refreshed; an empty
     ``round_id`` refreshes every lease in the ledger.
 
+    The refresh is written back **in the shape the ledger already
+    has**. The unified process ledger is an append-only event log, and
+    rewriting it as the retired whole-file dict destroys the history:
+    the next append then glues itself onto the rewritten file, the
+    file is neither shape any more, and the ledger reads as **empty** —
+    which is what made a live round believe it had lost the lease on
+    its own service (and would have let a foreign sweep reap it). So
+    the event log gets one more event, and the retired whole-file
+    ledger is rewritten in place, in the file it was read from.
+
     Returns the number of leases refreshed. Never raises.
     """
     plan_dir = Path(plan_dir)
-    ledger = read_ledger(plan_dir)
+    ledger, source = _read_ledger_view(plan_dir)
     services = ledger.get("services")
     if not isinstance(services, list) or not services:
         return 0
     now = time.time()
     refreshed = 0
+    stamped: List[Dict[str, Any]] = []
     for entry in services:
         if not isinstance(entry, dict):
             continue
@@ -9871,11 +9941,39 @@ def refresh_round_leases(plan_dir: Path, *, round_id: str = "") -> int:
         lease.heartbeat_at = now
         entry[LEASE_KEY] = lease.to_dict()
         refreshed += 1
+        stamped.append(entry)
     if not refreshed:
         return 0
+
+    if source == "events":
+        # The ledger is the event log: append the refresh, never
+        # rewrite the file.
+        try:
+            process_ledger.record_event(
+                plan_dir,
+                process_ledger.EVENT_LEASE,
+                terminal=False,
+                services=[
+                    {
+                        "name": str(entry.get("name") or ""),
+                        "port": _int_or_zero(entry.get("port")),
+                        "pid": _int_or_zero(entry.get("pid")),
+                        LEASE_KEY: entry.get(LEASE_KEY),
+                    }
+                    for entry in stamped
+                ],
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "[service_manager] could not refresh the leases in %s: %s",
+                ledger_path(plan_dir), exc,
+            )
+            return 0
+        return refreshed
+
     payload = dict(ledger)
     payload["updated_at"] = datetime.now().isoformat()
-    path = ledger_path(plan_dir)
+    path = _whole_file_ledger_path(plan_dir) or ledger_path(plan_dir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
