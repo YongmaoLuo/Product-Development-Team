@@ -171,23 +171,33 @@ def test_the_plain_running_header_is_unchanged():
 
 
 def test_the_two_new_phases_have_labels():
-    """两个相位在标签表里各有话说 —— 没有标签的相位卡片上只能显示裸英文。"""
-    from notifications.cards import _PHASE_LABEL
+    """两个相位在标签表里各有话说 —— 没有标签的相位卡片上只能显示裸英文。
 
-    assert _PHASE_LABEL["post_processing"] == "🧹 收尾中"
-    assert _PHASE_LABEL["postprocess_failed"] == "⚠️ 收尾失败"
+    标签表是**唯一真源**（``plan_state.PHASE_LABELS``）：卡片不再自带第二张
+    表，读的是同一张表 —— 同一个相位不会在卡片和接口里长成两张脸。
+    """
+    from plan_state import PHASE_LABELS
+
+    assert PHASE_LABELS["post_processing"] == "收尾中"
+    assert PHASE_LABELS["postprocess_failed"] == "收尾失败"
 
 
 @pytest.mark.parametrize(
     "phase,expect",
     [
-        ("post_processing", "🧹 收尾中"),
-        ("postprocess_failed", "⚠️ 收尾失败"),
+        ("post_processing", "收尾中（post_processing）"),
+        ("postprocess_failed", "收尾失败（postprocess_failed）"),
     ],
 )
 def test_the_unified_line_names_the_finishing_phase(phase, expect):
-    """「📍 当前状态」那一行也要说得出收尾相位。"""
-    from notifications.cards import _unified_phase_section
+    """「📍 当前状态」那一行也要说得出收尾相位。
+
+    展示形态是「标签（原始相位）」：标签来自唯一真源，原始值仍然跟在后面
+    —— 操作者读得到中文名，也还引得到机器值。
+    """
+    from notifications.cards import _phase_text, _unified_phase_section
+
+    assert _phase_text(phase) == expect
 
     out = _unified_phase_section(phase, verification_status="running")
     assert out, phase

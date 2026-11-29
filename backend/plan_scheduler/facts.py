@@ -75,6 +75,16 @@ has no phase, and the row says ``None`` — the reader has no opinion
 about a plan it cannot date, and raising over a row that is allowed to
 be absent would take the scheduler down.
 
+The panel's facts
+-----------------
+``plan_facts()``
+    Every plan, one row each, read by one aggregate query: the phase,
+    the task count, whether the plan is executing, whether it is
+    verifying, when it started and which directory it works in.  The
+    panel's cards are projected from these rows, so the projection never
+    reads the database itself — the facts are read once, at one moment,
+    and every card is described by that same moment.
+
 The two sides of "is this plan working?"
 ----------------------------------------
 
@@ -290,6 +300,18 @@ _EXECUTION_COLUMNS = (
 
 #: The columns of ``plan_verification`` this module reads.
 _VERIFICATION_COLUMNS = ("plan_id", "verification_status", "updated_at")
+
+#: The columns of one plan's fact row, in the order the aggregate query
+#: selects them.
+_PLAN_FACTS_COLUMNS = (
+    "plan_id",
+    "phase",
+    "has_execution",
+    "has_verification",
+    "task_count",
+    "started_at",
+    "project_dir",
+)
 
 #: The columns of ``plan_execution`` this module reads to find the
 #: parked plans.  The status and the reason are both read: the status
@@ -851,6 +873,126 @@ class PlanFactsReader:
         return (self._now_epoch() - stamp) > VERIFICATION_STALE_SECONDS
 
     # ------------------------------------------------------------------
+    # Every plan, one row each
+    # ------------------------------------------------------------------
+
+    def plan_facts(self) -> List[Dict[str, Any]]:
+        """Return one fact row per plan, out of one aggregate query.
+
+        The panel shows a card per plan, and a card is made of facts:
+        the phase the plan is in, how many tasks it has, whether it is
+        executing, whether it is verifying, when it started, and the
+        directory it works in.  All of them are read here, at one moment,
+        so that every card on the panel is described by the same moment.
+
+        The base is ``plan_routing``: a plan is known to the scheduler by
+        its routing row, and the other tables only *add* facts to it.
+        The joins are left joins, so a plan with no tasks still comes
+        back — with a task count of zero.  A plan that were dropped for
+        having no tasks would be a plan the panel can no longer show, and
+        a plan that has tasks but has not started yet is exactly the one
+        it must not lose.
+
+        The query aggregates, because the joins fan out: a plan with
+        three tasks produces three joined rows, and a plan is still one
+        plan.  Grouping by plan id is what makes the answer one row per
+        plan, whatever number of facts hang off it.
+
+        One query reads all of it.  The panel is read on every tick, so a
+        reader that asked the database once per plan would make the
+        page's cost grow with the number of plans.
+
+        The task count is how many tasks the plan *carries*, not how many
+        of them are still waiting: a task that is ``completed``,
+        ``failed`` or ``voided`` was still work the plan had.  A count
+        that left the finished ones out would make a finished plan look
+        like a plan that never started.
+
+        Returns:
+            One dict per plan, each a dict of ``plan_id``, ``phase``,
+            ``task_count``, ``has_execution``, ``has_verification``,
+            ``started_at`` and ``workspace``, ordered by plan id.
+        """
+        # The one query every plan's facts are read with.
+        #
+        # The base is ``plan_routing`` — a plan is known to the scheduler
+        # by its routing row — and the other three tables are joined in on
+        # the left, so they add facts without filtering any plan out.  A
+        # plan with no tasks is still a plan, and a plan whose tasks have
+        # not run yet is exactly the one the panel must not lose.
+        #
+        # The tasks are counted in a subquery because a plan has many of
+        # them: counting them after the join would multiply the count by
+        # the number of execution and verification rows the plan also has.
+        #
+        # The whole query groups by plan id, which is what makes the answer
+        # one row per plan.  A plan with an execution row, a verification
+        # row and a dozen tasks is one plan, and it comes back as one row.
+        #
+        # The statement is written out here, as a literal, instead of being
+        # named by a module constant: the security gate requires every
+        # statement the scheduler runs to be a literal string, so that the
+        # shape of the statement cannot depend on an input.
+        rows = self._conn.execute(
+            """
+            SELECT r.plan_id AS plan_id,
+                   r.current_phase AS phase,
+                   MAX(CASE WHEN e.plan_id IS NOT NULL THEN 1 ELSE 0 END)
+                       AS has_execution,
+                   MAX(CASE WHEN v.plan_id IS NOT NULL THEN 1 ELSE 0 END)
+                       AS has_verification,
+                   COALESCE(MAX(t.task_count), 0) AS task_count,
+                   MAX(e.started_at) AS started_at,
+                   MAX(e.project_dir) AS project_dir
+              FROM plan_routing r
+              LEFT JOIN plan_execution e ON e.plan_id = r.plan_id
+              LEFT JOIN plan_verification v ON v.plan_id = r.plan_id
+              LEFT JOIN (SELECT plan_id, COUNT(*) AS task_count
+                           FROM plan_tasks
+                          GROUP BY plan_id) t ON t.plan_id = r.plan_id
+             GROUP BY r.plan_id
+             ORDER BY r.plan_id
+            """
+        ).fetchall()
+
+        facts: List[Dict[str, Any]] = []
+        for raw in rows:
+            row = _as_dict(_PLAN_FACTS_COLUMNS, raw)
+            facts.append(
+                {
+                    "plan_id": row["plan_id"],
+                    "phase": row["phase"],
+                    "task_count": int(row["task_count"] or 0),
+                    "has_execution": bool(row["has_execution"]),
+                    "has_verification": bool(row["has_verification"]),
+                    "started_at": _started_at_text(row),
+                    "workspace": self._workspace_of(
+                        row["project_dir"], row["plan_id"]
+                    ),
+                }
+            )
+        return facts
+
+    def _workspace_of(
+        self, project_dir: Any, plan_id: str
+    ) -> Optional[str]:
+        """Return the workspace key of the directory a plan works in.
+
+        The key is the one :meth:`workspace_key` returns — the *real*
+        path — so the panel and the scheduler cannot disagree about which
+        directory a plan works in.  The execution row's ``project_dir``
+        is the directory when it names one, and the plan's own files are
+        asked when it does not, exactly as :meth:`_declared_workspace`
+        would.
+        """
+        declared = str(project_dir or "").strip()
+        if not declared:
+            declared = str(
+                self._declared_workspace_from_files(plan_id) or ""
+            ).strip()
+        if not declared:
+            return None
+        return os.path.normpath(os.path.realpath(declared))
     # The parked plans
     # ------------------------------------------------------------------
 
@@ -992,6 +1134,18 @@ class PlanFactsReader:
             if value:
                 return value
 
+        return self._declared_workspace_from_files(plan_id)
+
+    def _declared_workspace_from_files(self, plan_id: str) -> Optional[str]:
+        """Return the directory the plan's own files declare.
+
+        This is the half of :meth:`_declared_workspace` that does not
+        read the database: the ``project_dir`` the task list declares and
+        the workspace the PRD declares as a constraint.  It is a method of
+        its own so that a reader that already *has* the execution row's
+        ``project_dir`` — the aggregate query reads it — does not have to
+        ask the database for it a second time.
+        """
         plan_dir = self._plan_dir(plan_id)
         if plan_dir is None:
             return None

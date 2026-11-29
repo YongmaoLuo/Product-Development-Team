@@ -208,10 +208,14 @@ def test_card_text_never_mentions_a_superseded_row():
 
 def test_card_counts_the_plan_not_the_ledger():
     text = _all_text(_orphan_laden_card())
-    assert "(44/46)" in text, (
+    # 2026-11-27 (VP-027): the bar spells its counts 「44/46 完成」 — the
+    # two numbers and the word 完成, no brackets around them.
+    assert "44/46 完成" in text, (
         "the progress bar must count the plan's 46 tasks, not the 56 ledger rows"
     )
-    assert "/56)" not in text
+    assert "44/56" not in text, (
+        f"the ledger's 56 rows must not reach the bar's denominator: {text!r}"
+    )
 
 
 def test_card_still_shows_live_tasks():

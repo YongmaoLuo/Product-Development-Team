@@ -418,28 +418,40 @@ def run():
             )
             page.click("#btn-refresh-scheduler")
 
-            # The list is filled by the refresh's own read, so the row is
+            # The list is filled by the refresh's own read, so the card is
             # waited for rather than slept on: a panel that never shows
             # the plan must fail, not wait out the clock.
             page.wait_for_function(
                 """(planId) => {
-                    const body = document.querySelector('#scheduler-terminal-list');
-                    return !!body && body.textContent.indexOf(planId) >= 0;
+                    const card = document.querySelector(
+                        '#scheduler-plan-list .scheduler-plan-card'
+                        + '[data-plan-id="' + planId + '"]'
+                    );
+                    return !!card;
                 }""",
                 arg=plan_id,
                 timeout=BROWSER_TIMEOUT_MS,
             )
 
-            text = page.inner_text("#scheduler-terminal-list")
-            rows = page.eval_on_selector_all(
-                "#scheduler-terminal-list tr",
-                "els => els.map(el => Array.from(el.querySelectorAll('td'))"
-                ".map(td => td.textContent.trim()))",
+            text = page.inner_text("#scheduler-plan-list")
+            cards = page.eval_on_selector_all(
+                "#scheduler-plan-list .scheduler-plan-card",
+                """els => els.map(el => {
+                    const header = el.querySelector('.scheduler-plan-header');
+                    const phase = header
+                        ? header.querySelector('span:not([data-fact])')
+                        : null;
+                    return [
+                        (el.dataset.planId || '').trim(),
+                        (el.dataset.span || '').trim(),
+                        phase ? (phase.innerText || '').trim() : '',
+                    ];
+                })""",
             )
             page.screenshot(path=shot, full_page=True)
             return {
-                "terminal_text": text,
-                "rows": rows,
+                "plan_list_text": text,
+                "cards": cards,
                 "executable": executable,
             }
         finally:
@@ -564,9 +576,9 @@ def test_operator_sees_parked_plan_in_browser(parked_server, tmp_path):
     """The operator sees the parked plan on the real page.
 
     The page is opened, the panel is opened and refreshed the way the
-    operator does it, and the terminal list is read.  The plan's id has
-    to be on the screen and its row has to carry the parked phase in
-    its own column.
+    operator does it, and the plan list is read.  The plan's id has to
+    be on the screen and its card has to carry the parked phase — the
+    label, and the raw phase in brackets.
 
     A missing browser driver is a **failure**, not a skip: this case is
     the acceptance for the page, and a page that was never opened has
@@ -606,19 +618,21 @@ def test_operator_sees_parked_plan_in_browser(parked_server, tmp_path):
     )
 
     payload = json.loads(result.stdout.strip().splitlines()[-1])
-    text = str(payload.get("terminal_text") or "")
-    rows = payload.get("rows") or []
+    text = str(payload.get("plan_list_text") or "")
+    cards = payload.get("cards") or []
 
     assert plan_id in text, (
-        f"the terminal list does not carry the plan id {plan_id!r}: {text!r}"
+        f"the plan list does not carry the plan id {plan_id!r}: {text!r}"
     )
-    matching = [row for row in rows if row and str(row[0]) == plan_id]
+    matching = [card for card in cards if card and str(card[0]) == plan_id]
     assert matching, (
-        f"the terminal list has no row for the plan {plan_id!r}: {rows!r}"
+        f"the plan list has no card for the plan {plan_id!r}: {cards!r}"
     )
-    assert matching[0][1] == PARKED_PHASE, (
-        f"the row's phase column is {matching[0][1]!r}, not "
-        f"{PARKED_PHASE!r}: {matching[0]!r}"
+    # The card writes the phase the way the panel writes every phase:
+    # the label the server gave, and the raw phase in brackets.
+    assert matching[0][2].endswith("（{0}）".format(PARKED_PHASE)), (
+        f"the card's phase is {matching[0][2]!r}, not the parked phase "
+        f"（{PARKED_PHASE}）: {matching[0]!r}"
     )
 
     assert shot.exists() and shot.stat().st_size > 0, (

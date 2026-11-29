@@ -12,7 +12,8 @@
    不是一个可以悄悄按「all」回答的问题。
 3. **每个分区条目都带 ``display_state``** —— 走同一个投影
    （:func:`framework_fix.read_model.project_display_state`），所以面板、通知与
-   API 不会对同一个计划说出三个状态。
+   API 不会对同一个计划说出三个状态；条目还带着这个状态的**词**
+   （``display_label``），面板的徽章写的是词，不是相位码。
 4. **没有修复计划的调度器答一个空分区**，普通分区一个字都不变。
 5. **挂接数是挂接表的实时计数**，不是生成器写进路由块的那份快照。快照是
    生成当时的数：挂接被耗尽（``exhausted``）之后表里已经没有活着的挂接，
@@ -23,9 +24,13 @@
 行是框架修复 lane 自己的表：``plan_routing``（``plan_kind`` 与
 ``framework_fix`` 块）、``framework_fix_registry``、``framework_fix_attach``、
 ``framework_fix_hit``、``framework_fix_merge_lease``，都在读模型读的那份已迁移
-SQLite 文件里（``state_db`` fixture）。读模型由生产构建器
+SQLite 文件里（``state_db`` fixture）。读模型仍由生产构建器
 （``plan_scheduler.snapshot.build``）装配、请求走挂载的应用，所以这里断言的是
 面板真正拿到的那份答案。
+
+这些行是由**引擎**读出来、再交给读模型的
+（``plan_scheduler.framework_fix_facts``）：读模型只消费 state 上的事实，
+自己不碰数据库 —— 生产引擎与这里的假引擎做的是同一件事。
 
 守卫请求头
 ----------
@@ -386,15 +391,24 @@ class _FakeEngine:
     function.  This one does the same thing with a state the test
     chooses, so the endpoint is exercised against the very read model
     the scheduler itself uses.
+
+    It also does what the production engine does about the lane's own
+    facts: they are **read here**, by the layer that owns the
+    connection, and handed over on the state.  The read model consumes
+    them and opens nothing — which is why this fake reads them itself
+    instead of letting the read model do it.
     """
 
     def __init__(self, state: Optional[Dict[str, Any]] = None) -> None:
         self._state = state if state is not None else {}
 
     def snapshot(self) -> Dict[str, Any]:
+        from plan_scheduler.framework_fix_facts import framework_fix_facts
         from plan_scheduler.snapshot import build
 
-        return build(self._state)
+        state = dict(self._state)
+        state["framework_fix_facts"] = framework_fix_facts()
+        return build(state)
 
 
 @pytest.fixture
@@ -545,6 +559,39 @@ def test_display_state_present(install_engine, repair_plans) -> None:
         assert row["plan_id"], row
 
 
+def test_display_label_is_the_servers_word(install_engine, repair_plans) -> None:
+    """每个分区条目都带 ``display_label`` —— 服务端唯一词表给的**词**。
+
+    ``display_state`` 有时不是车道五种状态里的一个：没有特殊状态的修复计划
+    回退到它自己的相位（``executing``）。面板的徽章要写的是一个词，不是相位码
+    —— 词由服务端随行下发（相位词来自 ``plan_state.PHASE_LABELS``，车道自己的
+    四个状态词来自 ``framework_fix.read_model.DISPLAY_STATE_LABELS``），前端
+    不再自己抄一张表。
+    """
+    install_engine(_state())
+
+    response = client.get(f"{STATE_PATH}?kind=framework_fix")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    entries = {row["plan_id"]: row for row in body["framework_fixes"]}
+
+    # 车道自己的状态：词来自车道那张表。
+    queued = entries[QUEUED_REPAIR_PLAN_ID]
+    assert queued["display_state"] == "waiting_on_user_merge", queued
+    assert queued["display_label"] == "等待合并", queued
+
+    # 闭集外的相位：词来自相位表那一张 —— 徽章上写的是「执行中」，不是
+    # ``executing``。
+    running = entries[RUNNING_REPAIR_PLAN_ID]
+    assert running["display_state"] == "executing", running
+    assert running["display_label"] == "执行中", running
+
+    for row in body["framework_fixes"]:
+        assert row["display_label"], row
+        assert row["display_label"] != row["display_state"], row
+
+
 def test_partition_entry_carries_the_defect_facts(
     install_engine, repair_plans
 ) -> None:
@@ -559,7 +606,9 @@ def test_partition_entry_carries_the_defect_facts(
         row["plan_id"]: row for row in body["framework_fixes"]
     }[QUEUED_REPAIR_PLAN_ID]
 
-    # 契约里的那十个字段 —— 架构决策点 6 列的就是它们，一个不多一个不少。
+    # 契约里的那十个字段 —— 架构决策点 6 列的就是它们，一个不多一个不少；
+    # 第六个是 ``display_state``，它旁边还有它的**词**
+    # （``display_label``）：徽章上写的是一个词，不是相位码。
     assert set(entry) == {
         "plan_id",
         "title",
@@ -567,6 +616,7 @@ def test_partition_entry_carries_the_defect_facts(
         "source",
         "signature_summary",
         "display_state",
+        "display_label",
         "attach_blocked_count",
         "attach_registered_count",
         "pr_url",

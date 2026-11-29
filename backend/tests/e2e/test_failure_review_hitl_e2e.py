@@ -13,7 +13,9 @@ find it, read it and answer it, so this case drives the whole chain:
   answer — and nothing else (a failure review has no deadline to push
   out and no wait to terminate, so 延长 / 终止 are not offered);
 * the answer settles the decision, and the row is gone;
-* the plan's own card shows the same paragraph, and the read-only
+* the plan's own card is drawn in the panel's one list, with the group
+  and the phase the server named;
+* the plan's own detail carries the same paragraph, and the read-only
   endpoint answers with the four recorded fields.
 
 The seams this file drives
@@ -35,19 +37,23 @@ Two places where the tree's own naming differs from the plan's wording
 Both are noted here because a reader of the plan's wording would look
 for something the tree does not have:
 
-1. The plan's wording asks for ``details.scheduler-failure-review``.
-   The tree draws the block as ``<details data-section="failure_review">``
-   (``frontend/app.js`` → ``schedulerSectionHtml``), so the case asks
-   for **either** spelling and asserts on what it finds.
+1. The plan's wording asks for the failure review's block **on the
+   card**.  The delivered card draws the plan's progress view, and the
+   failure review reaches the panel through the plan's **own detail**
+   (``GET /api/scheduler/plan/{id}/detail``) — whose **first** section
+   is the failure review's own block: ``kind`` ``"failure_review"``,
+   the problem and the suggestion in the announcement's own words
+   (``backend/routes/scheduler.py`` → ``_failure_review_section``).  So
+   the case asks the detail for that section and asserts on what it
+   finds.
 2. The plan's wording asks for a ``.scheduler-plan-card`` of a plan
-   that is in the **failed** phase.  A failed plan is drawn in the
-   terminal list — a *row*, not a card: the cards belong to the queue
-   and to the running list (``renderSchedulerTerminalPlans`` says so in
-   its own comment).  So the case brings the failed plan back the way
-   an operator does — the terminal list's 「重新排队执行」 button, which
-   is the legal ``failed → queued`` edge — and opens the card that
-   appears.  The scheduler's capacity is zero, so the plan waits in the
-   queue and is never run.
+   that is in the **failed** phase.  The panel has **one** list now:
+   every plan it knows about is one card in ``#scheduler-plan-list``,
+   and the card says which group the plan is drawn in through its own
+   ``data-span`` — a plan that is over is drawn in the group of the
+   plans that are over.  So the case does not have to bring the plan
+   back to find it: it opens the plan's own card, the way an operator
+   does.  The scheduler's capacity is zero, so nothing is ever run.
 
 Reading the data
 ----------------
@@ -65,6 +71,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -146,6 +153,12 @@ SUGGESTION = "建议修复：修复登录接口"
 
 #: What the operator types into the waiting row.
 ANSWER = "已确认：修复登录接口"
+
+#: How the panel words a phase on a card: the server's label, then the
+#: raw phase in parentheses.  The panel never shows a raw phase on its
+#: own — the label is what the operator reads, the raw phase is what
+#: makes the wording checkable.
+PHASE_TEXT_PATTERN: "re.Pattern[str]" = re.compile(r"^[^A-Za-z（）]+（[a-z_]+）$")
 
 #: The backend subprocess has to run on the interpreter this suite was
 #: installed into.  A checkout with no ``backend/.venv`` (fresh
@@ -587,11 +600,11 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
     waiting_row = "tr[data-plan-id='{0}']".format(plan_id)
     answer_input = ".scheduler-waiting-answer[data-plan='{0}']".format(plan_id)
     answer_button = "button[data-action='answer'][data-plan='{0}']".format(plan_id)
-    card = ".scheduler-plan-card[data-plan-id='{0}']".format(plan_id)
+    card = ("#scheduler-plan-list "
+            ".scheduler-plan-card[data-plan-id='{0}']".format(plan_id))
     card_header = card + " .scheduler-plan-header"
-    detail = "details.scheduler-failure-review, details[data-section='failure_review']"
-    start_button = ("#scheduler-terminal-list "
-                    "button[data-action='start'][data-plan='{0}']".format(plan_id))
+    card_phase = card + " .scheduler-plan-header span:not([data-fact])"
+    card_detail = card + " .scheduler-plan-detail"
 
     payload = {"executable": browser_executable()}
 
@@ -668,37 +681,69 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                         plan_id,
                     )
 
-                    # 4. A failed plan is drawn in the terminal list, not
-                    #    in a card: bring it back the way the operator
-                    #    does, so that the plan's own card is there to
-                    #    be opened.
-                    page.wait_for_selector(start_button, timeout=BROWSER_TIMEOUT_MS)
-                    page.click(start_button)
+                    # 4. The plan's own card.
+                    #    The panel draws every plan it knows about as one
+                    #    card in its one list, and the card says which
+                    #    group the plan belongs to through its own
+                    #    ``data-span`` — a plan that is over is drawn in
+                    #    the group of the plans that are over — and what
+                    #    phase it is in through the phase on its header,
+                    #    worded as the panel words a phase everywhere
+                    #    else: 「the label（the raw phase）」.  The card is
+                    #    opened the way an operator opens it.
                     page.wait_for_selector(card, timeout=BROWSER_TIMEOUT_MS)
+                    payload["span_order"] = page.eval_on_selector(
+                        "#scheduler-plan-list",
+                        "el => el.getAttribute('data-span-order') || ''",
+                    )
+                    payload["card_span"] = page.eval_on_selector(
+                        card, "el => el.getAttribute('data-span') || ''"
+                    )
+                    payload["card_phase"] = page.eval_on_selector(
+                        card_phase,
+                        "el => (el.innerText || el.textContent || '').trim()",
+                    )
                     page.click(card_header)
-                    page.wait_for_selector(detail, timeout=BROWSER_TIMEOUT_MS)
-                    payload["detail_text"] = page.eval_on_selector(
-                        detail, "el => el.textContent"
+                    page.wait_for_selector(
+                        card + "[data-expanded='true']",
+                        timeout=BROWSER_TIMEOUT_MS,
                     )
-                    payload["detail_visible"] = page.is_visible(detail)
-                    payload["detail_paragraphs"] = page.eval_on_selector_all(
-                        detail + " .scheduler-detail-text",
-                        "els => els.map(el => el.textContent.trim())",
+                    payload["card_expanded"] = page.eval_on_selector(
+                        card, "el => el.getAttribute('data-expanded') === 'true'"
                     )
-                    payload["detail_marker"] = page.eval_on_selector(
-                        detail,
-                        """el => JSON.stringify({
-                            tag: el.tagName,
-                            section: el.getAttribute("data-section"),
-                            cls: el.className || "",
-                        })""",
+                    payload["card_detail_text"] = page.eval_on_selector(
+                        card_detail, "el => el.textContent"
                     )
                     payload["card_text"] = page.eval_on_selector(
                         card, "el => el.textContent"
                     )
                     page.screenshot(path=detail_shot, full_page=True)
 
-                    # 5. The read-only endpoint, asked the way the page
+                    # 5. The plan's own detail: the paragraph the
+                    #    announcement wrote, in a block of its own.  The
+                    #    panel asks this question when the operator opens
+                    #    a plan, and the failure review is one of the
+                    #    sections of that answer — the **first** one,
+                    #    because it is the thing the operator has to act
+                    #    on.  Asked the way the page asks, with the
+                    #    guard header the backend demands.
+                    payload["plan_detail"] = page.evaluate(
+                        """async (planId) => {
+                            const headers = (typeof REQUEST_GUARD_HEADERS !== "undefined")
+                                ? REQUEST_GUARD_HEADERS
+                                : {"X-PDT-Request": "1"};
+                            const res = await fetch(
+                                `/api/scheduler/plan/${encodeURIComponent(planId)}/detail`,
+                                {headers: {...headers, "Content-Type": "application/json"}},
+                            );
+                            let body = null;
+                            try { body = await res.json(); } catch (err) { body = null; }
+                            return {status: res.status, body: body};
+                        }""",
+                        plan_id,
+                    )
+
+                    # 6. The read-only endpoint, asked the way the page
                     #    asks: with the guard header the backend demands.
                     payload["review"] = page.evaluate(
                         """async (planId) => {
@@ -950,47 +995,82 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
             f"announcement made: {reviews[0]!r} vs {record!r}{context}"
         )
 
-        # 3. The plan's own card carries the same paragraph.
-        detail_text = str(payload.get("detail_text") or "")
-        assert PROBLEM in detail_text, (
-            f"the plan's card does not carry the problem {PROBLEM!r}: "
-            f"{detail_text!r}{context}"
-        )
-        assert SUGGESTION in detail_text, (
-            f"the plan's card does not carry the suggestion {SUGGESTION!r}: "
-            f"{detail_text!r}{context}"
-        )
-        # The block that carries the paragraph has to be the failure
-        # review's own block, not some other collapsible section of the
-        # card that happens to say the same words.
-        marker = json.loads(str(payload.get("detail_marker") or "{}"))
-        assert marker.get("section") == "failure_review" or (
-            "scheduler-failure-review" in str(marker.get("cls") or "")
-        ), (
-            "the card's block is not the failure review's block: "
-            f"{marker!r}{context}"
-        )
-        # And it has to be **on the card**: a block that is in the
-        # document but hidden is not a block the operator ever sees.
-        assert payload.get("detail_visible") is True, (
-            "the failure review's block is not visible on the card: "
-            f"{marker!r}{context}"
-        )
-        # The block says what went wrong and what to do about it, in
-        # two paragraphs of its own.
-        paragraphs = [
-            str(text) for text in (payload.get("detail_paragraphs") or [])
+        # 3. The plan's own card.
+        #    The card is the panel's own: one list, one card per plan.
+        #    It says which group the plan is drawn in and what phase it
+        #    is in, and both are checked against the panel's own
+        #    vocabulary — the group the list itself declares, and the
+        #    「the label（the raw phase）」 the panel writes a phase in.
+        span_order = [
+            part for part in str(payload.get("span_order") or "").split() if part
         ]
-        assert any(PROBLEM in text for text in paragraphs), (
-            f"no paragraph of the block carries the problem {PROBLEM!r}: "
-            f"{paragraphs!r}{context}"
+        assert span_order, (
+            "the plan list declares no groups of its own: "
+            f"{payload.get('span_order')!r}{context}"
         )
-        assert any(SUGGESTION in text for text in paragraphs), (
-            f"no paragraph of the block carries the suggestion "
-            f"{SUGGESTION!r}: {paragraphs!r}{context}"
+        card_span = str(payload.get("card_span") or "")
+        assert card_span in span_order, (
+            f"the plan's card is drawn in the group {card_span!r}, which is "
+            f"not one of the list's own groups {span_order!r}{context}"
+        )
+        card_phase = str(payload.get("card_phase") or "")
+        assert PHASE_TEXT_PATTERN.match(card_phase), (
+            f"the plan's card reads the phase {card_phase!r}, which is not "
+            f"「the label（the raw phase）」{context}"
+        )
+        # The card the operator opened is the plan's own card, and it is
+        # open: the panel says so on the card itself.
+        assert payload.get("card_expanded") is True, (
+            "the plan's card did not open when the operator opened it: "
+            f"{payload.get('card_expanded')!r}{context}"
         )
 
-        # 4. The read-only endpoint answers with the four fields.
+        # 4. The plan's own detail carries the same paragraph.
+        #    The detail view is what the panel asks for when the
+        #    operator opens a plan, and the failure review is one of the
+        #    sections of that answer — the first one, because it is the
+        #    thing the operator has to act on.  It has to be the failure
+        #    review's **own** section, not some other section that
+        #    happens to say the same words, and it has to carry the
+        #    announcement's own two sentences.
+        detail = payload.get("plan_detail") or {}
+        assert int(detail.get("status") or 0) == 200, (
+            "the plan's own detail answered "
+            f"{detail.get('status')!r}, not 200: {detail!r}{context}"
+        )
+        detail_body = detail.get("body") or {}
+        sections = detail_body.get("sections") or []
+        assert sections, (
+            "the plan's own detail carries no sections at all: "
+            f"{detail_body!r}{context}"
+        )
+        section = sections[0] if isinstance(sections[0], dict) else {}
+        assert section.get("kind") == "failure_review", (
+            "the first section of the plan's own detail is not the failure "
+            f"review's own section: {section!r}{context}"
+        )
+        assert PROBLEM in str(section.get("problem") or ""), (
+            f"the plan's own detail does not carry the problem {PROBLEM!r}: "
+            f"{section!r}{context}"
+        )
+        assert SUGGESTION in str(section.get("suggestion") or ""), (
+            "the plan's own detail does not carry the suggestion "
+            f"{SUGGESTION!r}: {section!r}{context}"
+        )
+        # And the record itself is on the answer under its own key, so
+        # a reader of the answer does not have to dig the paragraph out
+        # of the sections to find it.
+        review_record = detail_body.get("failure_review") or {}
+        assert review_record.get("problem") == PROBLEM, (
+            "the plan's own detail carries another problem: "
+            f"{review_record!r}{context}"
+        )
+        assert review_record.get("suggestion") == SUGGESTION, (
+            "the plan's own detail carries another suggestion: "
+            f"{review_record!r}{context}"
+        )
+
+        # 5. The read-only endpoint answers with the four fields.
         review = payload.get("review") or {}
         assert int(review.get("status") or 0) == 200, (
             f"the failure-review endpoint answered "
@@ -1011,7 +1091,7 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
             f"{SUGGESTION!r}: {body!r}{context}"
         )
 
-        # 5. The two screenshots are on disk, and they are not empty.
+        # 6. The two screenshots are on disk, and they are not empty.
         for shot in (waiting_shot, detail_shot):
             assert shot.exists(), (
                 f"the screenshot was not written: {shot}{context}"

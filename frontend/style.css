@@ -1768,6 +1768,95 @@ main#app > .loading {
 .scheduler-plan-card[data-expanded="false"] .scheduler-plan-detail { display: none; }
 .scheduler-plan-card[data-expanded="true"] .scheduler-plan-detail { display: block; }
 
+/* The scheduler panel's ONE list.  Every plan the scheduler knows about
+   is one card in it, and the group a card belongs to — running, queued
+   or terminal — is the card's own attribute (data-span), not a second
+   list.  The list is where the panel's plans are drawn, and it is the
+   only place they are drawn. */
+.scheduler-plan-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 8px 0 12px;
+    padding: 0;
+    list-style: none;
+}
+
+/* The three groups are told apart by that attribute.  A running plan
+   wears the info colour, a waiting one the warning colour, and a
+   finished one stays neutral: a finished plan is not a failure. */
+.scheduler-plan-list > .scheduler-plan-card[data-span="running"] {
+    border-left: 3px solid var(--info);
+}
+
+.scheduler-plan-list > .scheduler-plan-card[data-span="queued"] {
+    border-left: 3px solid var(--warning);
+}
+
+.scheduler-plan-list > .scheduler-plan-card[data-span="terminal"] {
+    border-left: 3px solid var(--text-dim);
+}
+
+/* The panel's three states.  They are three elements, each with a class
+   of its own, so the script can show one of them without the other two
+   saying anything. */
+.scheduler-error {
+    text-align: center;
+    padding: 60px 20px;
+    color: var(--danger);
+}
+
+/* The reason the read failed.  It is written out because 「读取失败」
+   on its own leaves the operator guessing. */
+.scheduler-error-title {
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+
+.scheduler-error-reason {
+    font-size: 13px;
+    margin-bottom: 16px;
+    word-break: break-word;
+}
+
+/* The empty state: the read succeeded and it carried no plan.  The
+   button is the way out of it. */
+.scheduler-empty {
+    text-align: center;
+    padding: 60px 20px;
+    color: var(--text-dim);
+}
+
+.scheduler-empty .btn {
+    margin-top: 16px;
+}
+
+.scheduler-stale-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    margin-bottom: 16px;
+    background: var(--danger-bg);
+    border: 1px solid var(--danger);
+    border-radius: var(--radius);
+    font-size: 13px;
+    color: var(--danger);
+}
+
+/* The reason the refresh failed, next to the moment of the last good
+   read. */
+.scheduler-stale-reason {
+    margin-left: 10px;
+    opacity: 0.85;
+}
+
+/* A duration that has stopped walking.  The read that measured it
+   failed, so the number on screen is the one the last good read
+   carried — and it says so rather than looking live. */
+.scheduler-plan-list [data-fact="runtime"][data-stale="true"] {
+    opacity: 0.72;
+}
 /* The card's detail, drawn as sections.  A detail is a stack of
    sections — a status header, a phase banner, a progress bar, the
    running tasks — and each section is a row of its own: what the

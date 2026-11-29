@@ -206,6 +206,9 @@ from .config import (
     SchedulerConfig,
 )
 from .facts import QUEUED_PHASE
+from .framework_fix_facts import framework_fix_facts
+from .fleet import build_fleet_metrics, collect_agent_load
+from .live_plans import live_plan_ids
 from .policy import (
     FRAMEWORK_FIX_KIND,
     FRAMEWORK_FIX_PRIORITY,
@@ -1482,6 +1485,8 @@ class PlanSchedulerEngine:
         thread_name: str = THREAD_NAME,
         plans_dir: Optional[Any] = None,
         binder: Optional[Callable[[], EngineParts]] = None,
+        process_plan_ids: Optional[Callable[[], Iterable[str]]] = None,
+        load_reader: Optional[Callable[[str], int]] = None,
     ) -> None:
         """Bind the engine to its collaborators.
 
@@ -1523,6 +1528,24 @@ class PlanSchedulerEngine:
                 thread exist while the scheduler is switched off: the
                 thread is there, it ticks, and it does nothing at all —
                 and it does not even open the database.
+            process_plan_ids: the plans that are working **in this
+                process** — the executions and the verification rounds
+                the server itself started, whether or not they went
+                through the scheduler's admission.  It is a callable
+                because the answer changes while the engine runs, and
+                it is a parameter because the scheduler must not reach
+                into the server's own state: the dependency would run
+                the wrong way round.  Without it the engine sees only
+                the plans the facts know about.
+            load_reader: reads one plan's **load** — how many tasks
+                and verification points it has in progress.  It is a
+                parameter for the same reason: the task counts live in
+                the task tables and the verification counts in the
+                server's own registries, and the scheduler must not
+                reach into either.  A reader that raises for a plan
+                degrades that plan's contribution to zero and names
+                it, so the fleet says "this part is missing" rather
+                than "the fleet carries nothing".
         """
         self._config_loader = config_loader
         self._store = store
@@ -1533,6 +1556,12 @@ class PlanSchedulerEngine:
         self._clock = clock if clock is not None else time.time
         self._thread_name = thread_name
         self._plans_dir = Path(plans_dir) if plans_dir is not None else None
+        #: Where the plans that work in **this** process are asked for.
+        #: It is a callable, so the answer is read fresh on every tick.
+        self._process_plan_ids = process_plan_ids
+        #: Where a plan's load is asked for.  It is a callable, so the
+        #: answer is read fresh on every reading of the fleet.
+        self._load_reader = load_reader
 
         self._conn = conn if conn is not None else _connection_of(
             commands, ledger, facts
@@ -2483,6 +2512,24 @@ class PlanSchedulerEngine:
         comparator the tick uses, so the panel cannot show one order
         while the scheduler runs another.
 
+        Two things are read **here** and not in the tick's state: the
+        **card facts** — one row per plan, out of one aggregate query
+        — and the **fleet reading**.  Both are consumed by the panel's
+        request alone, and the tick's state is read on every tick
+        whether or not anybody is looking: a scheduler nobody watches
+        would otherwise aggregate the whole plan table once a tick for
+        a page that was never opened.
+
+        The two travel on the state the read model is built from, so
+        the cards and the fleet are described by the same moment, and
+        the read model is free to project them — the document's own
+        shape is the read model's business, not the engine's.
+
+        A failure to read the facts is **not** swallowed: the snapshot
+        raises, and the caller answers with the idle document.  Half a
+        set of facts would hide the plans it did not read, and a hidden
+        plan is the one failure the cards must not have.
+
         The read model reads through the **read connection** when the
         engine has one: the panel's document must not wait for the
         worker's transaction.  The tick keeps the write connection —
@@ -2493,20 +2540,104 @@ class PlanSchedulerEngine:
         it answers with the idle document, which is what the panel
         shows for a scheduler that is not running.
         """
+        # The framework-fix lane's own facts are read **here**, once per
+        # panel request: the read model consumes them from the state and
+        # opens no connection of its own.  They are deliberately **not**
+        # read in ``_read_state()`` — that runs on every tick, and a
+        # scheduler nobody watches would otherwise aggregate the lane's
+        # tables once a tick for a page that was never opened.
+        fix_facts = framework_fix_facts()
         if not self._bound:
-            return build({})
+            return build({"framework_fix_facts": fix_facts})
         # The read side's routing facts belong to one document: the
         # panel's document is a moment, and the routing table is read
         # again for the next one.  The tick keeps its own copy, which
         # lives as long as the tick does.
         self._read_routing = {}
-        return build(
-            self._read_state(
-                conn=self._read_conn,
-                facts=self._read_facts,
-                ledger=self._read_ledger,
-            )
+        state = self._read_state(
+            conn=self._read_conn,
+            facts=self._read_facts,
+            ledger=self._read_ledger,
         )
+        # The card facts are an aggregate over the plan table, and the
+        # aggregate belongs to the **read** side: the panel's request
+        # must not wait for the worker's transaction, and the worker
+        # holds the write lock while it works.  So they are read
+        # through the read connection when the engine has one, and
+        # through the write connection when it does not.
+        read_facts = self._read_facts
+        if read_facts is None:
+            read_facts = self._facts
+        # The card facts are an **aggregate** the facts reader may not
+        # carry: a reader that answers the three plan lists has no
+        # aggregate to give, and the document then carries no cards.
+        # A reader that *has* the aggregate and cannot read it still
+        # raises — half a set of facts would hide the plans it did not
+        # read, and a hidden plan is the one failure the cards must not
+        # have.
+        plan_facts = getattr(read_facts, "plan_facts", None)
+        state["plan_facts"] = plan_facts() if plan_facts is not None else []
+        # The lane's own facts travel on the state as well, so the
+        # partition and the ordinary lists are described by the same
+        # reading.  The read model projects them; it does not fetch
+        # them.
+        state["framework_fix_facts"] = fix_facts
+        state["fleet"] = self._fleet_reading(state)
+        return build(state)
+
+    def _fleet_reading(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Build the fleet's reading out of the state of this moment.
+
+        The reading is built **once**, out of the state the snapshot
+        read: the live plan set the tick counted, the ledger's own
+        count, the capacity and the queue.  Building it twice — once
+        for the panel and once for somebody else — would let the two
+        answers drift apart, which is the one thing the fleet
+        projection exists to prevent.
+
+        The load is summed over the live plans through the reader the
+        caller injected.  A plan whose load cannot be read counts zero
+        and is named: the reading says which part is missing instead of
+        saying the fleet carries nothing.
+
+        Returns:
+            The reading, as the dictionary the responses carry.
+        """
+        live_ids = [str(plan_id) for plan_id in state.get("live_plan_ids", [])]
+        agent_load, stale = collect_agent_load(
+            live_ids, load_reader=self._load_of
+        )
+        metrics = build_fleet_metrics(
+            live_ids=live_ids,
+            ledger_used=int(state.get("ledger_used", 0)),
+            capacity=int(state.get("capacity", 0)),
+            queue=len(state.get("queued", [])),
+            agent_load=agent_load,
+            now=datetime.fromtimestamp(
+                float(state.get("now", 0.0)), tz=timezone.utc
+            ),
+            stale_plans=stale,
+        )
+        return metrics.to_dict()
+
+    def _load_of(self, plan_id: str) -> int:
+        """Return one plan's load — the work it carries right now.
+
+        The number comes from the reader the caller injected: the task
+        counts live in the task tables and the verification counts in
+        the server's own registries, and the scheduler must not reach
+        into either.
+
+        With no reader injected there is nothing to read the load from,
+        and a plan whose load cannot be read is **named** rather than
+        quietly counted as zero: the fleet then says the load is
+        missing instead of saying the fleet carries nothing.
+        """
+        if self._load_reader is None:
+            raise RuntimeError(
+                "no load reader is wired into the scheduler engine"
+            )
+        return int(self._load_reader(plan_id))
 
     # ------------------------------------------------------------------
     # The worker
@@ -2869,6 +3000,13 @@ class PlanSchedulerEngine:
         back, so the release is a decision the tick takes and not a
         side effect of the reconciliation.
 
+        The count the tick decides on is read again afterwards: the
+        reconciliation may have given a slot back, and a plan that gave
+        its slot back is a plan that is not working any more.  The count
+        is the number of **plans that are working** — the facts and the
+        process unioned — and the ledger's own count is kept beside it
+        for diagnosis.
+
         The reconciliation writes to the state database, and the state
         database is shared with every other writer in the process.  A
         write that arrives while somebody else holds the write lock
@@ -2901,7 +3039,10 @@ class PlanSchedulerEngine:
         """
         self._release_hitl_slots()
         self._ledger.reconcile()
-        state["used"] = self._ledger.used()
+        live_ids = self._live_plan_ids()
+        state["used"] = len(live_ids)
+        state["live_plan_ids"] = sorted(live_ids)
+        state["ledger_used"] = self._ledger.used()
         state["running"] = self._running_view(
             self._store.list_slots(self._conn), self._now()
         )
@@ -4415,6 +4556,49 @@ class PlanSchedulerEngine:
     # The state
     # ------------------------------------------------------------------
 
+    def _live_plan_ids(self, facts: Any = None) -> frozenset[str]:
+        """Return the ids of the plans that are working, each of them once.
+
+        Two sides answer "who is working", and the scheduler needs both
+        of them.  The **facts** say which plans hold compute — a plan
+        with a live execution subprocess or a live verification round.
+        The **process** says which plans this very process is running —
+        the ones that were started outside the scheduler's admission
+        (``start_all``, a verification round started directly, a plan
+        adopted after a restart) and are therefore invisible to the
+        ledger.
+
+        The two sides are **unioned by plan id**, never added up: a plan
+        that verifies while it executes is one plan holding one slot, and
+        a plan both sides know about is one plan, not two.  The union is
+        computed by :func:`plan_scheduler.live_plans.live_plan_ids`, the
+        one place that knows how a plan is counted, so the number the
+        tick decides on and the number the panel draws cannot drift
+        apart.
+
+        The facts are the ones the caller reads on: the tick reads the
+        facts of the write connection, and the read model reads the
+        facts of the read connection.  A mixture of two databases would
+        not be an answer anybody can act on.
+
+        Args:
+            facts: the facts to read the active plans from.  ``None``
+                means the facts the engine reads by default.
+
+        Returns:
+            The ids of the working plans.  Empty when nothing is
+            working.
+        """
+        facts = self._facts if facts is None else facts
+        facts_ids = [
+            str(row.get("plan_id") or "")
+            for row in facts.active_plans()
+        ]
+        process_ids: Iterable[str] = ()
+        if self._process_plan_ids is not None:
+            process_ids = self._process_plan_ids()
+        return live_plan_ids(facts_ids, process_ids)
+
     def _read_state(
         self,
         conn: Optional[sqlite3.Connection] = None,
@@ -4438,6 +4622,12 @@ class PlanSchedulerEngine:
         so the read model may show the operator that the number in
         force is an override and not the configured capacity.
 
+        ``used`` is the number of plans that are **working** — the facts
+        and the process unioned, one plan counted once — and not the
+        ledger's own count: the ledger knows only the plans that went
+        through the admission, so a count taken from it alone says the
+        machine is idle while it is not.  The ledger's count is kept
+        beside it as ``ledger_used``, for diagnosis only.
         The parked plans are in the state too: a plan parked for quota
         holds no slot and is in no line, so the read model would not
         see it at all without them.
@@ -4470,11 +4660,31 @@ class PlanSchedulerEngine:
 
         capacity, capacity_source = self._capacity_and_source(conn=conn)
 
+        # The live plans are read **once**: the count the admission
+        # check reads, the number the panel draws and the fleet's plan
+        # count are three names for one set, and three readings of it
+        # could disagree with each other.  They are read on the facts
+        # the caller reads on, so the document and the tick do not mix
+        # two databases.
+        live_ids = self._live_plan_ids(facts=facts)
+
         state: Dict[str, Any] = {
             "now": now,
             "capacity": capacity,
             "capacity_source": capacity_source,
-            "used": ledger.used(),
+            # How many plans are working — the number the admission
+            # check reads, and the number the panel draws.
+            "used": len(live_ids),
+            # The same set, by name: the fleet's plan count is this
+            # set's size, and it has to be *this* set — the one read
+            # at this moment — or the two numbers could drift apart.
+            "live_plan_ids": sorted(live_ids),
+            # The ledger's own count, kept for diagnosis: it says how
+            # many of the working plans went through the admission, and
+            # the difference between the two is what the old count
+            # could not see.  It is read on the ledger the caller reads
+            # on, so the read model and the tick count the same rows.
+            "ledger_used": ledger.used(),
             "min_runtime_seconds": self._min_runtime(),
             # The tick never interrupts anybody to make room: the
             # convergence above is the only thing that does, and the

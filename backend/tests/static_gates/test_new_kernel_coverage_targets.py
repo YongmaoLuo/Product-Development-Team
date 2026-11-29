@@ -5,7 +5,7 @@ Why this gate exists
 
 The repository's coverage floor is **one number for the whole tree**, and a
 whole-tree number is diluted by the directories that were already there.
-The modules this feature added are about 1400 statements against a
+The seven modules this feature added are about 1400 statements against a
 repository of tens of thousands, so one of them can sit far below the
 floor while the union still reads above it — and the union says nothing
 about *which* module is the weak one. ``verification/scan.py`` is the
@@ -23,7 +23,7 @@ This file is the half of that gate that lives in the repository rather
 than on the runner:
 
 1. :func:`test_targets_match_ci` — the modules CI judges per module and
-   the list pinned here are the same six. The list is written down in
+   the list pinned here are the same seven. The list is written down in
    both places on purpose: CI has to *name* the modules, and a list that
    only CI knows about cannot be reviewed. Changing one without the other
    is the drift this test exists to catch.
@@ -119,7 +119,7 @@ COVERAGE_GATE_JOB: str = "coverage-gate"
 #: The step that judges the new kernel one module at a time.
 MODULE_GATE_STEP: str = "Enforce the new-kernel module coverage gate"
 
-#: The modules the new kernel added, relative to ``backend/`` (the
+#: The seven modules the new kernel added, relative to ``backend/`` (the
 #: directory the coverage-gate job runs in).
 #:
 #: Three of them are the verification kernel proper — the pure decision
@@ -127,7 +127,9 @@ MODULE_GATE_STEP: str = "Enforce the new-kernel module coverage gate"
 #: ``verification/failure_fingerprint.py``) and the deterministic scan
 #: (``verification/scan.py``). The other three are the modules that grew
 #: around them: the context pack, the effect report and the
-#: archive/removal audit.
+#: archive/removal audit. The seventh is the scheduler's fleet projection
+#: (``plan_scheduler/fleet.py``) — the module that decides what the
+#: scheduler panel shows.
 #:
 #: 2026-11-06: the root-cause task builder (``root_cause_task.py``) was
 #: one of them. The root-cause chain is deleted, the module with it, so
@@ -140,6 +142,7 @@ MODULE_GATE_STEP: str = "Enforce the new-kernel module coverage gate"
 NEW_KERNEL_COVERAGE_TARGETS: Tuple[str, ...] = (
     "context_pack.py",
     "effect_report.py",
+    "plan_scheduler/fleet.py",
     "verification/failure_fingerprint.py",
     "verification/scan.py",
     "verification/topic_relevance.py",
@@ -171,14 +174,30 @@ DECLARED_COVERAGE_PACKAGES: frozenset[str] = frozenset(
 #: margin, and the runner reports LINE coverage (the shards collect no
 #: branch data), so these floors sit 6 to 14 points below the numbers
 #: the runner will read. The ratchet tightens as the tests catch up.
+#:
+#: The fleet projection is the exception: its floor is not a margin over
+#: a measured level but the number the module is held to outright, so a
+#: drop in it is a drop in the floor the scheduler panel is judged by.
 NEW_KERNEL_COVERAGE_FLOORS: Mapping[str, int] = {
     "context_pack.py": 80,
     "effect_report.py": 72,
+    "plan_scheduler/fleet.py": 95,
     "verification/failure_fingerprint.py": 87,
     "verification/scan.py": 80,
     "verification/topic_relevance.py": 64,
     "verification/vp_removal_audit.py": 69,
 }
+
+#: The module the scheduler panel's numbers come from, and the floor it
+#: carries. Named separately because it is the one floor whose two
+#: copies have to agree in BOTH directions — CI has to judge the module
+#: and this file has to know the number — and because a reader asking
+#: "what does the fleet projection have to reach?" should not have to
+#: read the whole mapping to find out.
+FLEET_MODULE: str = "plan_scheduler/fleet.py"
+
+#: The floor the fleet projection carries, on both sides.
+FLEET_COVERAGE_FLOOR: int = 95
 
 #: ``--include=<path>`` — the module path a coverage report is sliced
 #: down to. The value may be quoted, because a shell line that names a
@@ -512,6 +531,69 @@ def test_fail_under_is_module_level() -> None:
         f"these module floors are vacuous: {vacuous}. A floor of 0 "
         "never fires and a floor of 100 can never be met; both are the "
         "gate turned off rather than tightened."
+    )
+
+
+def test_fleet_coverage_floor_synced() -> None:
+    """CI's floor for the fleet projection and the pinned one are one number.
+
+    The fleet projection is the module the scheduler panel's numbers come
+    from, so its floor is the number the panel is judged by. That number
+    lives in two places on purpose — once in ``ci.yml``, once in
+    :data:`NEW_KERNEL_COVERAGE_FLOORS` — and this check asks for the two
+    to agree in BOTH directions:
+
+    * CI judges the module at some floor, and this file pins the same
+      floor. A floor in ``ci.yml`` that this file does not know about is
+      a number nobody reviews; a floor here that CI does not apply is a
+      promise the runner never keeps.
+    * the module is one of the targets CI judges on its own, so the two
+      copies cannot drift apart by one of them quietly dropping the
+      module.
+
+    The drift check above covers the seven modules this gate grew up
+    with; this one is about the module that carries the highest floor in
+    the mapping, where a mismatch is the difference between a panel that
+    is measured and a panel that is not.
+    """
+    workflow = _workflow()
+    thresholds = ci_cov_fail_under(workflow)
+
+    ci_floor = thresholds.get(FLEET_MODULE)
+    assert ci_floor is not None, (
+        f"ci.yml judges no coverage floor for {FLEET_MODULE!r}. The "
+        "scheduler panel's numbers come from that module; without a floor "
+        "of its own it is judged by the repository-wide number, which is "
+        "the diluted measurement this gate exists to replace."
+    )
+
+    pinned = NEW_KERNEL_COVERAGE_FLOORS.get(FLEET_MODULE)
+    assert pinned is not None, (
+        f"{FLEET_MODULE!r} carries no floor in NEW_KERNEL_COVERAGE_FLOORS. "
+        "The floors live in two places on purpose — once in ci.yml, once "
+        "here — so that moving one has to be a change to both. If the "
+        "floor really should change, change it in ci.yml and in "
+        "NEW_KERNEL_COVERAGE_FLOORS in this file, in the same commit."
+    )
+
+    assert ci_floor == float(pinned), (
+        f"{FLEET_MODULE!r} is judged at {ci_floor} in ci.yml and pinned at "
+        f"{pinned} in NEW_KERNEL_COVERAGE_FLOORS. A floor is a ratchet: "
+        "every step of one is a decision somebody has to look at, so the "
+        "two copies cannot disagree."
+    )
+
+    assert FLEET_MODULE in NEW_KERNEL_COVERAGE_TARGETS, (
+        f"{FLEET_MODULE!r} is not one of the modules CI judges on its own. "
+        "A module that carries a floor but is not a target is judged by "
+        "the repository-wide number, and the number pinned for it here "
+        "is then a promise the runner never keeps."
+    )
+
+    assert pinned == FLEET_COVERAGE_FLOOR, (
+        f"{FLEET_MODULE!r} is pinned at {pinned}, and the floor this file "
+        f"names for it is {FLEET_COVERAGE_FLOOR}. The two are the same "
+        "fact written twice, and they have to be the same number."
     )
 
 

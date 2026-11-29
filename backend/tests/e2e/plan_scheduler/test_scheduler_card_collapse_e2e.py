@@ -89,6 +89,10 @@ from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (
     _playwright_interpreter,
     _wait_for_settle,
 )
+from tests.e2e.plan_scheduler._playwright_gate import (
+    browser_failure_or_skip,
+    interpreter_or_skip,
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -176,8 +180,11 @@ GUARD_VALUE = "1"
 #: The read model the panel polls.
 STATE_PATH = "/api/scheduler/state"
 
-#: The running plans, as the panel draws them: one card per plan.
-RUNNING_CARD_SELECTOR = "#scheduler-running-cards .scheduler-plan-card"
+#: The running plans, as the panel draws them: one card per plan, in
+#: the panel's one list, in the group the card says it belongs to.
+RUNNING_CARD_SELECTOR = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
+)
 
 #: The card's own two parts.
 HEADER_SELECTOR = ".scheduler-plan-header"
@@ -239,15 +246,17 @@ def browser_executable():
 def detail_requests(log):
     """The detail requests the page made, in the order it made them.
 
-    A request is a detail request when its path is the detail
-    endpoint's own — ``/api/scheduler/plan/<id>/detail``.  The query
-    string is dropped first, so a request that carried one is still
-    counted as what it is.
+    A request is a detail request when its path is the plan's own
+    status endpoint — ``/api/plan/<id>/status``.  That is the one
+    endpoint the card's detail is read from: the server formats the
+    plan's progress into a ``progress_view`` there, and the page lays
+    that one answer out.  The query string is dropped first, so a
+    request that carried one is still counted as what it is.
     """
     found = []
     for entry in log:
         path = entry["url"].split("?")[0]
-        if "/api/scheduler/plan/" in path and path.endswith("/detail"):
+        if "/api/plan/" in path and path.endswith("/status"):
             found.append(entry)
     return found
 
@@ -533,12 +542,7 @@ def card_world(tmp_path):
     a server booted for a case that is about to skip is a server that
     was started for nothing.
     """
-    if _playwright_interpreter() is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter_or_skip(_playwright_interpreter())
 
     the_world = _World(tmp_path)
     try:
@@ -556,13 +560,7 @@ def _drive(world: _World, mode: str) -> Dict[str, Any]:
     read off the page and off the wire by a separate process — one
     line of JSON, printed by the driver and read back here.
     """
-    interpreter = _playwright_interpreter()
-    if interpreter is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter = interpreter_or_skip(_playwright_interpreter())
 
     script = world.root / "drive_card_collapse.py"
     script.write_text(_COLLAPSE_DRIVER_SOURCE, encoding="utf-8")
@@ -584,19 +582,7 @@ def _drive(world: _World, mode: str) -> Dict[str, Any]:
     )
     if result.returncode != 0:
         combined = f"{result.stdout}\n{result.stderr}"
-        if (
-            "Executable doesn't exist" in combined
-            or "playwright install" in combined
-            or "BrowserType.launch" in combined
-        ):
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not; the panel cannot be driven"
-            )
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        browser_failure_or_skip(combined, result.returncode)
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
@@ -666,7 +652,7 @@ def test_card_collapse_flow(card_world):
         f"{_detail_urls(at_expand)!r}"
     )
     assert _detail_urls(at_expand)[0].endswith(
-        f"/api/scheduler/plan/{opened}/detail"
+        f"/api/plan/{opened}/status"
     ), (
         "the detail that was asked for is not the one of the card that "
         f"was opened: {_detail_urls(at_expand)[0]!r} for "

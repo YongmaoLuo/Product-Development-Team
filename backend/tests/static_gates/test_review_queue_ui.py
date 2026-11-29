@@ -282,28 +282,63 @@ def test_review_queue_does_not_cut_the_panel_scan_short() -> None:
     count the headings whose class attribute is exactly
     ``scheduler-subtitle``.  A review queue written as a nested
     ``<section>`` cuts that scan short, and a heading wearing the bare
-    subtitle class adds a third block to it — and the panel's contract
-    goes red over a block that is not even part of it.
+    subtitle class is counted as a block of the panel's own — and the
+    panel's contract goes red over a block that is not even part of it.
 
-    The review queue is a third block of the panel, and it is written
-    so that the panel's own scan does not see it as one of its two.
+    Three things are protected here, and they are the three ways the
+    scan can be cut short:
+
+    * the scan has to reach **past** the review queue — the three
+      landmarks that come after it have to be inside the scanned markup,
+      or the scan stopped early and the panel's own contract is being
+      checked against half a panel;
+    * the review queue must not be a nested ``<section>``, which would
+      end the scan at the review queue instead of at the end of the
+      view;
+    * no heading may wear the **bare** ``scheduler-subtitle`` class.
+      Every block heading of the panel wears a class of its own, so a
+      bare one is a block the panel's scan counts and the panel does
+      not have — and the review queue is not one of them.
     """
     html = _source(_INDEX_HTML)
 
     view = _scheduler_view(html)
 
-    subtitles = [
-        match.group(1).strip() for match in _SUBTITLE_RE.finditer(view)
-    ]
-    assert subtitles == ["在跑", "队列"], (
-        "the scheduler view's block headings are "
-        f"{subtitles}; the panel's layout contract says exactly 在跑 and "
-        "队列, so the review queue must not be counted as one of them"
+    queue_at = view.find('id="scheduler-review-queue"')
+    assert queue_at != -1, (
+        "the scheduler view has no #scheduler-review-queue, so there is "
+        "no block to cut the scan short"
     )
+
+    for landmark in (
+        "scheduler-plan-list",
+        "scheduler-finishing-cards",
+        "scheduler-waiting-table",
+    ):
+        at = view.find(f'id="{landmark}"')
+        assert at != -1, (
+            f"the scheduler view has no #{landmark}, so the panel's own "
+            "layout scan cannot reach the end of the view"
+        )
+        assert at > queue_at, (
+            f"#{landmark} is drawn above the review queue, so the panel's "
+            "layout scan cannot tell the review queue from the blocks "
+            "that come after it"
+        )
 
     tag = _tag_of(html, "scheduler-review-queue")
     assert not tag.startswith("<section"), (
         "the review queue is written as a nested <section>, so the "
         "panel's scan of the scheduler view stops at the review queue "
         "instead of at the end of the view"
+    )
+
+    subtitles = [
+        match.group(1).strip() for match in _SUBTITLE_RE.finditer(view)
+    ]
+    assert not subtitles, (
+        "the scheduler view carries headings whose class is exactly "
+        f"scheduler-subtitle: {subtitles}. Every block heading wears a "
+        "class of its own, so a bare one is counted as a block the "
+        "panel does not have."
     )

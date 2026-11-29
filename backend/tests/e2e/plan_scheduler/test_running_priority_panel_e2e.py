@@ -47,7 +47,7 @@ the server's memory:
    entry whose priority **is** ``-10``;
 3. the other plans of the batch read **0** — the ordinary weight;
 4. the panel **drew** the running plans (as cards, in
-   ``#scheduler-running-cards``);
+   ``#scheduler-plan-list``);
 5. the screenshot the panel left behind **exists and is not empty**.
 
 What is real here
@@ -109,6 +109,10 @@ from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (  # noqa: E402
     _driver_env,
     _playwright_interpreter,
     _World,
+)
+from tests.e2e.plan_scheduler._playwright_gate import (  # noqa: E402
+    browser_failure_or_skip,
+    interpreter_or_skip,
 )
 
 pytestmark = [pytest.mark.e2e]
@@ -217,6 +221,14 @@ def browser_executable():
     return None
 
 
+#: The panel's one list, and the running cards in it.  The panel draws
+#: every plan it knows about as one card in one list, and the card says
+#: which group it belongs to through its own ``data-span``.
+RUNNING_CARD_SELECTOR = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
+)
+
+
 def read_rows(page, selector):
     """The plan id and the header of every card, read in one go.
 
@@ -273,12 +285,12 @@ with sync_playwright() as driver:
     while True:
         page.click("#btn-refresh-scheduler", timeout=30000)
         page.wait_for_timeout(500)
-        running = read_rows(page, "#scheduler-running-cards .scheduler-plan-card")
+        running = read_rows(page, RUNNING_CARD_SELECTOR)
         if running or time.time() > deadline:
             break
 
     # 4. the running plans, as the panel draws them.
-    running = read_rows(page, "#scheduler-running-cards .scheduler-plan-card")
+    running = read_rows(page, RUNNING_CARD_SELECTOR)
 
     # The read model, read through the same session at the same moment:
     # the panel and this answer are two readings of one server.
@@ -374,13 +386,7 @@ def interpreter():
     plan is run, and the case says out loud that the panel was not
     driven.
     """
-    found = _playwright_interpreter()
-    if found is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    found = interpreter_or_skip(_playwright_interpreter())
     return found
 
 
@@ -474,19 +480,7 @@ def _drive_panel(world: "_World", interpreter: str) -> Dict[str, Any]:
     )
     if result.returncode != 0:
         combined = f"{result.stdout}\n{result.stderr}"
-        if (
-            "Executable doesn't exist" in combined
-            or "playwright install" in combined
-            or "BrowserType.launch" in combined
-        ):
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not; the panel cannot be driven"
-            )
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        browser_failure_or_skip(combined, result.returncode)
     return _last_document(result.stdout)
 
 

@@ -1,16 +1,18 @@
 """The end-to-end cases read the scheduler panel's plans as cards, and
-do not go back to the table rows the panel used to draw.
+they read them out of the panel's **one** list.
 
 Why this gate exists
 --------------------
-The scheduler panel draws two blocks: 队列 (the queue) and 在跑 (the
-running plans).  Both of them used to be tables, and the end-to-end
-cases read the plans out of those tables::
+The scheduler panel used to draw three blocks: 队列 (the queue), 在跑
+(the running plans) and 终态 (the terminal plans), each of them a
+table, and the end-to-end cases read the plans out of those tables::
 
     page.query_selector_all("#scheduler-queue-list tr")
 
-The panel draws cards now — one card per plan, folded, opening on
-demand — and the tables are still in the markup but carry no rows any
+The panel draws one list now — a single ``<ul id="scheduler-plan-list">``
+— and every plan in it is one card.  The card says which group it is
+in through its own ``data-span`` attribute (``running``, ``queued`` or
+``terminal``), and the three old containers are not in the markup any
 more.  A driver that asks for ``#scheduler-queue-list tr`` therefore
 reads an **empty set**: not an error, not a failure, just nothing.
 The case that waits for such a selector waits until it times out, and
@@ -26,16 +28,18 @@ panel are read as source, and the selectors they name are checked.
 
 The rule
 --------
-* None of the four cases names ``#scheduler-queue-list tr`` or
-  ``#scheduler-running-list tr`` any more.
-* Each of the four names the cards the panel draws:
-  ``#scheduler-queue-cards .scheduler-plan-card`` for the queue, and
-  ``#scheduler-running-cards .scheduler-plan-card`` for the running
-  plans.
+* None of the four cases names one of the five containers the panel
+  retired any more — not even in prose, so that the sentence a reader
+  reads is the sentence the page can answer.
+* Each of the four names the list the panel draws and the card it
+  draws in it: ``#scheduler-plan-list`` and ``.scheduler-plan-card``.
+* None of the four names ``#scheduler-queue-list tr`` or
+  ``#scheduler-running-list tr``: a table row is not a plan any more.
 
 A card is read by asking for the card, and the plan a card is about is
-read from the card's own ``data-plan-id`` — the table's second column
-is not a column any more.
+read from the card's own ``data-plan-id``; the group it belongs to is
+read from the card's own ``data-span``.  The table's second column is
+not a column any more.
 
 Scan target
 -----------
@@ -67,19 +71,30 @@ _E2E_FILES: Tuple[Path, ...] = (
     _E2E_DIR / "test_shutdown_checkpoint_e2e.py",
 )
 
-#: The selectors the panel used to draw its plan rows with.  The tables
-#: are still in the markup, and their containers still carry their ids,
-#: but no plan row is drawn into them any more.
+#: The containers the panel retired.  The three tables and the two card
+#: blocks are gone: the panel draws one list now, and every plan in it
+#: is one card that says which group it belongs to.
+#:
+#: They are listed with the ``#`` they were written with, so that a
+#: sentence in a docstring cannot smuggle one back in.
+_RETIRED_CONTAINERS: Tuple[str, ...] = (
+    "#scheduler-queue-list",
+    "#scheduler-running-list",
+    "#scheduler-terminal-list",
+    "#scheduler-queue-cards",
+    "#scheduler-running-cards",
+)
+
+#: The list the panel draws, and the card it draws in it.
+_PLAN_LIST_SELECTOR: str = "#scheduler-plan-list"
+_CARD_SELECTOR: str = ".scheduler-plan-card"
+
+#: The selectors that would read a plan out of a table row.  The tables
+#: carry no rows any more, so a driver that asks them for one reads an
+#: empty set.
 _TABLE_ROW_SELECTORS: Tuple[str, ...] = (
     "#scheduler-queue-list tr",
     "#scheduler-running-list tr",
-)
-
-#: The selectors the panel draws its plans with.  One per block: the
-#: queue's cards and the running plans' cards.
-_CARD_SELECTORS: Tuple[str, ...] = (
-    "#scheduler-queue-cards .scheduler-plan-card",
-    "#scheduler-running-cards .scheduler-plan-card",
 )
 
 
@@ -126,6 +141,48 @@ def _findings(needle: str, sources: List[Tuple[Path, str]]) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
+def test_no_retired_container_selectors() -> None:
+    """No case may name a container the panel retired.
+
+    The containers are not in the markup any more, so a driver that
+    asks one of them for a plan reads an empty set: a wait that times
+    out, and a comparison between two empty lists that agrees with
+    itself.  Neither is a fact about the panel.
+    """
+    sources = [(path, _source(path)) for path in _E2E_FILES]
+
+    for selector in _RETIRED_CONTAINERS:
+        findings = _findings(selector, sources)
+        assert not findings, (
+            "the panel draws one list of cards now, and {0!r} names a "
+            "container it retired:\n  {1}\n"
+            "The selector resolves to nothing, so the case reads an empty "
+            "set rather than the panel.".format(
+                selector, "\n  ".join(findings)
+            )
+        )
+
+
+def test_card_selectors_present() -> None:
+    """Every case must name the list the panel draws and the card in it.
+
+    A case that drives the panel and reads nothing of it proves
+    nothing about it.  Each of the four names the list the panel draws
+    and the card it draws there.
+    """
+    for path in _E2E_FILES:
+        source = _source(path)
+        for selector in (_PLAN_LIST_SELECTOR, _CARD_SELECTOR):
+            assert selector in source, (
+                "{0} names none of {1!r}. The panel draws a plan as a card "
+                "in its one list, so this is the selector the case has to "
+                "read.".format(
+                    path.relative_to(_REPO_ROOT).as_posix(),
+                    selector,
+                )
+            )
+
+
 def test_no_table_row_selectors() -> None:
     """No case may read the panel's plan rows out of the tables.
 
@@ -144,27 +201,5 @@ def test_no_table_row_selectors() -> None:
             "The selector resolves to nothing, so the case reads an empty "
             "set rather than the panel.".format(
                 selector, "\n  ".join(findings)
-            )
-        )
-
-
-def test_card_selectors_present() -> None:
-    """Every case must name the cards the panel draws.
-
-    A case that drives the panel and reads nothing of it proves
-    nothing about it.  Each of the four names the cards of the block it
-    reads — the queue's, or the running plans'.
-    """
-    for path in _E2E_FILES:
-        source = _source(path)
-        named = [
-            selector for selector in _CARD_SELECTORS if selector in source
-        ]
-        assert named, (
-            "{0} names none of the cards the panel draws ({1}). The panel "
-            "draws a plan as a card, so this is the selector the case has "
-            "to read.".format(
-                path.relative_to(_REPO_ROOT).as_posix(),
-                ", ".join(repr(selector) for selector in _CARD_SELECTORS),
             )
         )

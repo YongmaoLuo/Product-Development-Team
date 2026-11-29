@@ -144,6 +144,7 @@ def test_capacity_source_override() -> None:
         "total": 4,
         "used": 2,
         "source": "override",
+        "queue": 0,
     }
 
 
@@ -157,6 +158,7 @@ def test_capacity_source_config_is_carried_as_it_is() -> None:
         "total": 6,
         "used": 1,
         "source": "config",
+        "queue": 0,
     }
 
 

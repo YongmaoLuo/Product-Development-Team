@@ -80,6 +80,7 @@ _STATE_DB_CONSUMERS = (
     Path("backend/state_machine/db/connection.py"),
     Path("backend/verification/orchestrator.py"),
     Path("backend/notifications/plan_dir_resolver.py"),
+    Path("backend/plan_scheduler/framework_fix_facts.py"),
 )
 
 

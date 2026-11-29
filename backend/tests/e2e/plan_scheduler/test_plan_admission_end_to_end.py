@@ -104,6 +104,9 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from request_guard import REQUEST_HEADER, REQUEST_HEADER_VALUE  # noqa: E402
+from tests.e2e.plan_scheduler._playwright_gate import (  # noqa: E402
+    browser_failure_or_skip,
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -976,10 +979,7 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
         try:
             browser = driver.chromium.launch(**launch_kwargs)
         except Exception as exc:  # noqa: BLE001 — the browser may be absent
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not ({0}); the panel cannot be driven".format(exc)
-            )
+            browser_failure_or_skip(str(exc), 1)
 
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 900})
@@ -990,10 +990,14 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
             page.click("#btn-open-scheduler", timeout=30000)
             page.wait_for_selector("#scheduler-view:not(.hidden)", timeout=30000)
 
-            # The failed plan is drawn in the terminal block, with the
-            # button that says what it does.
+            # The failed plan is drawn in the panel's one list, in the
+            # terminal group, with the button that says what it does.
+            # The card says which group it is in through its own
+            # ``data-span``, and the button lives in the card's own
+            # actions row.
             button = page.locator(
-                '#scheduler-terminal-list button.scheduler-action'
+                '#scheduler-plan-list .scheduler-plan-card[data-span="terminal"] '
+                '.scheduler-row-actions button.scheduler-action'
                 '[data-action="start"][data-plan="{0}"]'.format(plan_id)
             )
             button.wait_for(state="visible", timeout=30000)
@@ -1005,20 +1009,56 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
             # The operator presses it.
             button.click()
 
-            # The plan is in the line, and the line says so.
+            # The plan is in the line, and the card says so.
             #
-            # The panel draws the queue as **cards** — one card per
-            # waiting plan — and the card carries the plan it is about in
-            # its own ``data-plan-id``.  The table the panel used to
-            # draw the rows into (``#scheduler-queue-list``) is still in
-            # the markup and carries no rows any more, so waiting on it
-            # waits for a node that can never carry the plan.
+            # The panel draws every plan it knows about as one card in
+            # its one list, and the card carries the plan it is about in
+            # its own ``data-plan-id``.  What says the plan is waiting
+            # again is the **phase** on the card: the plan is back in
+            # the line, and the phase reads 「排队中（queued）」.  The
+            # group the card is drawn in is the panel's own rule — a
+            # plan that still holds the execution row of its last run is
+            # drawn in the working group (``snapshot._card_span``) — so
+            # the wait is anchored on the phase, and the group is read
+            # and checked against the list's own declaration below.
             page.wait_for_function(
                 "planId => Array.from(document.querySelectorAll("
-                "'#scheduler-queue-cards .scheduler-plan-card'))"
-                ".some(card => (card.dataset.planId || '') === planId)",
+                "'#scheduler-plan-list .scheduler-plan-card[data-plan-id]'))"
+                ".some(card => {"
+                "const phase = card.querySelector("
+                "'.scheduler-plan-header span:not([data-fact])');"
+                "return (card.dataset.planId || '') === planId && !!phase && "
+                "(phase.textContent || '').trim() === '排队中（queued）';"
+                "})",
                 arg=plan_id,
-                timeout=10000,
+                timeout=20000,
+            )
+
+            # The card of the plan that came back: the plan it is about,
+            # the group the panel drew it in, and the phase it reads.
+            card = page.locator(
+                '#scheduler-plan-list .scheduler-plan-card'
+                '[data-plan-id="{0}"]'.format(plan_id)
+            )
+            assert card.count() == 1, (
+                "the plan is drawn {0} times; the list is the panel's own "
+                "one-card-per-plan".format(card.count())
+            )
+            span_order = page.eval_on_selector(
+                "#scheduler-plan-list",
+                "el => (el.getAttribute('data-span-order') || '').split(' ')",
+            )
+            card_span = card.get_attribute("data-span")
+            assert card_span in span_order, (
+                "the plan's card is drawn in the group {0!r}, which is not one "
+                "of the list's own groups {1!r}".format(card_span, span_order)
+            )
+            card_phase = card.locator(
+                ".scheduler-plan-header span:not([data-fact])"
+            ).inner_text()
+            assert card_phase.strip() == "排队中（queued）", (
+                "the plan's card reads the phase {0!r}, not the phase of a "
+                "plan that is back in the line".format(card_phase)
             )
 
             SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)

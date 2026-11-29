@@ -75,7 +75,11 @@ _FAILURE_REVIEW = "failure_review"
 #: 改了（条目多画了「第 N 轮」与 PR 链接），`frontend/index.html` 随之把缓存版本号
 #: 前移到 ``?v=22``。按该 gate 的既定流程把这个版本号再前移一次——不是抄来的：
 #: ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=22``。
-_APP_JS_VERSION = 22
+#: 2026-11-29（框架修复栏徽章标签改由服务端下发）：`frontend/app.js` 改了，浏览器
+#: 必须拿到新文件，`frontend/index.html` 随之把缓存版本号前移到 ``?v=23``。按该 gate
+#: 的既定流程把这个版本号再前移一次——不是抄来的：
+#: ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=23``。
+_APP_JS_VERSION = 23
 
 
 # ---------------------------------------------------------------------------

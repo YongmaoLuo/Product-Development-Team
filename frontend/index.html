@@ -42,18 +42,33 @@
                     <h2>项目计划</h2>
                 </div>
 
-                <!-- Scheduler capacity: the same read model the scheduler
-                     view renders, so the home page answers "how full is
-                     it" before the operator opens anything. -->
+                <!-- The fleet strip: the scheduler's own reading of the
+                     fleet — the plans that are working, the load they
+                     carry, and the entries the backend is tracking. The
+                     home page and the scheduler view draw the same
+                     strip out of the same response, so the two cannot
+                     disagree. The three numbers are three dimensions
+                     and each wears its own unit. -->
                 <div id="scheduler-capacity" class="scheduler-capacity">
+                    <span class="scheduler-capacity-label">计划数</span>
                     <span class="scheduler-capacity-label">已用</span>
                     <span id="scheduler-capacity-used" class="scheduler-capacity-value">0</span>
+                    <span class="scheduler-capacity-divider">/</span>
                     <span class="scheduler-capacity-label">共</span>
                     <span id="scheduler-capacity-total" class="scheduler-capacity-value">0</span>
+                    <span id="scheduler-capacity-over" class="scheduler-capacity-flag hidden">（超出）</span>
                     <span class="scheduler-capacity-divider">·</span>
                     <span class="scheduler-capacity-label">队列</span>
                     <span id="scheduler-capacity-queue" class="scheduler-capacity-value">0</span>
-                    <span id="scheduler-capacity-over" class="scheduler-capacity-flag hidden">over-capacity</span>
+                    <span class="scheduler-capacity-divider">|</span>
+                    <span class="scheduler-capacity-label">并行 Agent</span>
+                    <span id="scheduler-capacity-agent-count" class="scheduler-capacity-value">—</span>
+                    <span id="scheduler-capacity-agent-unit" class="scheduler-capacity-label">—</span>
+                    <span id="scheduler-capacity-high" class="exec-badge running hidden">高负载</span>
+                    <span class="scheduler-capacity-divider">|</span>
+                    <span class="scheduler-capacity-label">活动条目数</span>
+                    <span id="scheduler-capacity-active-entries" class="scheduler-capacity-value">—</span>
+                    <span id="scheduler-capacity-entries-unit" class="scheduler-capacity-label">—</span>
                 </div>
 
                 <div id="plans-list" class="plans-list"></div>
@@ -73,18 +88,28 @@
                     </div>
                 </div>
 
+                <!-- The same strip the home page carries, drawn out of
+                     the same reading — see renderFleetStrip(). -->
                 <div id="scheduler-view-capacity" class="scheduler-capacity">
+                    <span class="scheduler-capacity-label">计划数</span>
                     <span class="scheduler-capacity-label">已用</span>
                     <span id="scheduler-view-capacity-used" class="scheduler-capacity-value">0</span>
+                    <span class="scheduler-capacity-divider">/</span>
                     <span class="scheduler-capacity-label">共</span>
                     <span id="scheduler-view-capacity-total" class="scheduler-capacity-value">0</span>
+                    <span id="scheduler-view-capacity-over" class="scheduler-capacity-flag hidden">（超出）</span>
                     <span class="scheduler-capacity-divider">·</span>
                     <span class="scheduler-capacity-label">队列</span>
                     <span id="scheduler-view-capacity-queue" class="scheduler-capacity-value">0</span>
-                    <span class="scheduler-capacity-divider">·</span>
+                    <span class="scheduler-capacity-divider">|</span>
                     <span class="scheduler-capacity-label">并行 Agent</span>
                     <span id="scheduler-view-agent-count" class="scheduler-capacity-value">—</span>
-                    <span id="scheduler-view-capacity-over" class="scheduler-capacity-flag hidden">over-capacity</span>
+                    <span id="scheduler-view-agent-unit" class="scheduler-capacity-label">—</span>
+                    <span id="scheduler-view-capacity-high" class="exec-badge running hidden">高负载</span>
+                    <span class="scheduler-capacity-divider">|</span>
+                    <span class="scheduler-capacity-label">活动条目数</span>
+                    <span id="scheduler-view-active-entries" class="scheduler-capacity-value">—</span>
+                    <span id="scheduler-view-entries-unit" class="scheduler-capacity-label">—</span>
                     <!-- The capacity knob: the number the operator picks
                          is written to the server, and the server's number
                          is what the select shows afterwards. -->
@@ -120,7 +145,31 @@
                     <span id="scheduler-action-detail" class="scheduler-action-detail"></span>
                 </div>
 
-<!-- The framework-fix lane's own column.  The repair
+                <!-- The panel's three states.  They are three different
+                     elements, not one element with three texts: 「没读到
+                     计划」 and 「没有计划」 are different facts, and an
+                     operator who reads the first one when the second one
+                     happened believes every plan has finished.
+
+                     All three start hidden.  Before the first read has
+                     landed the panel knows nothing, and a panel that
+                     says 「当前没有计划」 before it has read anything is
+                     not reporting a fact — it is making one up. -->
+                <div id="scheduler-stale-banner" class="scheduler-stale-banner hidden">
+                    <p>数据更新失败，最后成功时间 <span id="scheduler-stale-time">—</span><span id="scheduler-stale-reason" class="scheduler-stale-reason"></span></p>
+                    <button type="button" id="scheduler-stale-retry" class="btn btn-outline">重试</button>
+                </div>
+                <div id="scheduler-error" class="scheduler-error hidden">
+                    <p class="scheduler-error-title">调度数据读取失败</p>
+                    <p class="scheduler-error-reason" id="scheduler-error-reason">—</p>
+                    <button type="button" id="scheduler-error-retry" class="btn btn-outline">重试</button>
+                </div>
+                <div id="scheduler-empty" class="scheduler-empty empty-state hidden">
+                    <p>当前没有计划</p>
+                    <button type="button" id="scheduler-empty-new-plan" class="btn btn-primary">新建计划</button>
+                </div>
+
+                <!-- The framework-fix lane's own column.  The repair
                      plans live here and in no other list: a plan is in
                      the framework-fix column or in the ordinary one,
                      never in both.  The block is hidden while the
@@ -151,9 +200,15 @@
                      section tag, so a nested one would cut the scan
                      short.  The heading wears an extra class for the
                      same reason the waiting and terminal blocks wear
-                     theirs: the panel's two-block scan counts the
-                     headings whose class is exactly "scheduler-subtitle",
-                     and this block is not one of those two. -->
+                     theirs: the panel's scan counts the headings whose
+                     class is exactly "scheduler-subtitle", and this
+                     block is not one of them.
+
+                     It sits below the three states and above the plan
+                     list: the states say whether the reading can be
+                     trusted, the review queue says what is waiting for
+                     the operator, and the list says what the scheduler
+                     is doing. -->
                 <div id="scheduler-review-queue" class="scheduler-review-queue">
                     <h3 class="scheduler-subtitle scheduler-review-heading">待你审核</h3>
                     <div id="review-queue-pr-merge" class="scheduler-review-group" style="display: none;">
@@ -167,43 +222,14 @@
                     </div>
                 </div>
 
-                <h3 class="scheduler-subtitle">在跑</h3>
-                <div id="scheduler-running-empty" class="empty-state">
-                    <p>没有在跑的计划</p>
-                </div>
-                <div class="scheduler-plan-cards" id="scheduler-running-cards"></div>
-                <table id="scheduler-running-table" class="scheduler-table hidden">
-                    <thead>
-                        <tr>
-                            <th>计划</th>
-                            <th>已运行</th>
-                            <th>可驱逐</th>
-                            <th>工作区</th>
-                            <th>操作</th>
-                        </tr>
-                    </thead>
-                    <tbody id="scheduler-running-list"></tbody>
-                </table>
-
-                <h3 class="scheduler-subtitle">队列</h3>
-                <div id="scheduler-queue-empty" class="empty-state">
-                    <p>队列为空</p>
-                </div>
-                <div class="scheduler-plan-cards" id="scheduler-queue-cards"></div>
-                <table id="scheduler-queue-table" class="scheduler-table hidden">
-                    <thead>
-                        <tr>
-                            <th>位置</th>
-                            <th>计划</th>
-                            <th>序号</th>
-                            <th>优先级</th>
-                            <th>提升</th>
-                            <th>原因</th>
-                            <th>操作</th>
-                        </tr>
-                    </thead>
-                    <tbody id="scheduler-queue-list"></tbody>
-                </table>
+<!-- The panel's one list.  Every plan the scheduler knows
+                     about is one card in it, and the card says which group
+                     it belongs to — running, queued or terminal — through
+                     its own data-span attribute.  The groups are drawn in
+                     the order the operator reads them: what runs, what
+                     waits, what is over. -->
+                <ul id="scheduler-plan-list" class="scheduler-plan-list"
+                    data-span-order="running queued terminal"></ul>
 
                 <!-- The finishing stage: the plans that are being
                      finished.  They hold no slot and wait for no
@@ -246,20 +272,6 @@
                     <tbody id="scheduler-waiting-body"></tbody>
                 </table>
 
-                <h3 class="scheduler-subtitle scheduler-terminal-subtitle">终态计划</h3>
-                <div id="scheduler-terminal-empty" class="empty-state">
-                    <p>没有终态计划</p>
-                </div>
-                <table id="scheduler-terminal-table" class="scheduler-table hidden">
-                    <thead>
-                        <tr>
-                            <th>计划</th>
-                            <th>相位</th>
-                            <th>操作</th>
-                        </tr>
-                    </thead>
-                    <tbody id="scheduler-terminal-list"></tbody>
-                </table>
             </section>
 
             <!-- Interview view -->
@@ -522,6 +534,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=22"></script>
+    <script src="app.js?v=23"></script>
 </body>
 </html>

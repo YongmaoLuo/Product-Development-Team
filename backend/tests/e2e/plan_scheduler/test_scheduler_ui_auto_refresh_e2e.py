@@ -54,6 +54,10 @@ is a SQLite file; the plans are directories; the executor is the
 stand-in the sibling suite installs through the production seam
 (``PDT_EXECUTOR_CMD``); the page is a real browser.
 
+When that browser cannot be driven, this file does not decide what the
+fact is worth: the judgment belongs to ``_playwright_gate``, which
+fails the run on CI and skips it anywhere else — 面板未被驱动，不能作为证据.
+
 The case writes nothing of its own.  The plan it parks is named by the
 read model the scheduler serves and by the scheduler's own facts — not
 by a constant in this file — so the case cannot pass by pausing
@@ -93,6 +97,10 @@ from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (
     _driver_env,
     _playwright_interpreter,
     _wait_for_settle,
+)
+from tests.e2e.plan_scheduler._playwright_gate import (
+    browser_failure_or_skip,
+    interpreter_or_skip,
 )
 
 pytestmark = [pytest.mark.e2e]
@@ -157,7 +165,9 @@ QUEUE_SELECTOR = "#scheduler-view-capacity-queue"
 #: The panel's line, as the panel draws it: one card per waiting plan.
 #: The driver waits for a card before it reads the panel, so that what
 #: is read is a panel that has drawn its line.
-QUEUE_CARD_SELECTOR = "#scheduler-queue-cards .scheduler-plan-card"
+QUEUE_CARD_SELECTOR = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="queued"]'
+)
 
 #: The moment the snapshot on the panel was made.
 STAMP_SELECTOR = "#scheduler-view-generated-at"
@@ -334,13 +344,13 @@ def panel_world(tmp_path):
     machine without a Playwright driver cannot be shown the panel, and
     a server booted for a case that is about to skip is a server that
     was started for nothing.
+
+    *What the missing browser is worth* is the gate's to decide, not
+    this file's: on CI it fails the run, and anywhere else it skips it
+    with a reason that says the case is not evidence —
+    面板未被驱动，不能作为证据.
     """
-    if _playwright_interpreter() is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter_or_skip(_playwright_interpreter())
 
     the_world = _World(tmp_path)
     try:
@@ -451,13 +461,7 @@ def _drive_auto_refresh(world: _World, plan_id: str) -> Dict[str, Any]:
     the panel was watched — one line of JSON, printed by the driver and
     read back here.
     """
-    interpreter = _playwright_interpreter()
-    if interpreter is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter = interpreter_or_skip(_playwright_interpreter())
 
     script = world.root / "drive_auto_refresh.py"
     script.write_text(_AUTO_REFRESH_DRIVER_SOURCE, encoding="utf-8")
@@ -481,19 +485,7 @@ def _drive_auto_refresh(world: _World, plan_id: str) -> Dict[str, Any]:
     )
     if result.returncode != 0:
         combined = f"{result.stdout}\n{result.stderr}"
-        if (
-            "Executable doesn't exist" in combined
-            or "playwright install" in combined
-            or "BrowserType.launch" in combined
-        ):
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not; the panel cannot be driven"
-            )
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        browser_failure_or_skip(combined, result.returncode)
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 

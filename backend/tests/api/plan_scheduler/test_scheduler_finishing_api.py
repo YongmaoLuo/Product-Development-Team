@@ -1,4 +1,4 @@
-"""``GET /api/scheduler/finishing`` — the plans that are being finished.
+"""``GET /api/scheduler/state`` — the plans that are being finished.
 
 What is pinned here
 -------------------
@@ -6,12 +6,13 @@ A plan that has a requirement book enters the finishing stage
 (``post_processing``) and leaves it as ``completed`` — or stays in
 ``postprocess_failed`` when a required item did not pass.  Neither
 phase holds a slot and neither is a run, so those plans are in no
-queue and in no running line: the read model of ``/api/scheduler/state``
-cannot name them, and an operator cannot see that a plan has reached
-the finishing stage at all.
+queue and in no running line: the engine's read model cannot name
+them, and an operator cannot see that a plan has reached the
+finishing stage at all.
 
-This endpoint is where they are named, and it is pinned here for four
-things:
+They ride on the **state document** — the one read the panel polls —
+under the ``finishing_plans`` key, and this file is pinned here for
+four things:
 
 1. **A finishing plan is listed, and its phase is labelled.**  The
    label is what an operator reads (收尾中 / 收尾失败), and it is said
@@ -24,9 +25,16 @@ things:
    and the waiting block cannot tell two different stories about what
    a plan is waiting for.
 4. **No finishing plan is an empty list, not an error.**  The panel
-   polls this endpoint every five seconds; a 500 would leave the
+   polls the state endpoint every five seconds; a 500 would leave the
    operator with a broken panel and no way to tell an idle stage from
    a broken one.
+
+Why the rows ride on the state document
+---------------------------------------
+There is **one** read model.  A second aggregate endpoint would be a
+second answer to the same question, and the two would drift the way
+two counters drift — so the finishing rows are a key of the document
+the panel already reads, and the panel asks for nothing else.
 
 The requests are real HTTP requests
 -----------------------------------
@@ -39,8 +47,8 @@ The facts come from the production writers
 The phase is written through the routing repository — the same table
 the plans listing reads — and the wait is created by the production
 registry, and the report is written by the production report writer.
-So what the endpoint reads is a record the production code wrote, not
-a hand-made row that happens to look like one.
+So what the state document reads is a record the production code
+wrote, not a hand-made row that happens to look like one.
 """
 
 from __future__ import annotations
@@ -48,7 +56,7 @@ from __future__ import annotations
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Iterator, List
+from typing import Any, Dict, Iterator, List
 
 import pytest
 from fastapi.testclient import TestClient
@@ -69,8 +77,11 @@ from state_machine.repositories.routing_repository import (  # noqa: E402
 
 client = TestClient(server.app)
 
-#: The endpoint under test.
-URL = "/api/scheduler/finishing"
+#: The endpoint under test — the one read model the panel polls.
+URL = "/api/scheduler/state"
+
+#: The key the finishing rows ride on, inside that document.
+FINISHING_KEY = "finishing_plans"
 
 #: The question the wait carries — the panel must show it.
 QUESTION = "要求书第 3 条可以合入吗？"
@@ -146,6 +157,22 @@ def finishing_plan() -> Iterator[str]:
         shutil.rmtree(plan_dir, ignore_errors=True)
 
 
+def _finishing_rows(response: Any) -> List[Dict[str, Any]]:
+    """The finishing rows out of the state document.
+
+    The rows are read **by name** out of the one document the panel
+    polls: a panel that had to ask a second endpoint for them would be
+    reading two documents, and the two could tell two different
+    stories.
+    """
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert FINISHING_KEY in body, f"the answer has no '{FINISHING_KEY}' key: {body}"
+    rows = body[FINISHING_KEY]
+    assert isinstance(rows, list), rows
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # 1 — a finishing plan is listed
 # ---------------------------------------------------------------------------
@@ -164,12 +191,11 @@ def test_finishing_plan_is_listed_with_its_label(
     response = client.get(URL)
 
     assert response.status_code == 200, response.text
-    body = response.json()
-    assert "plans" in body, f"the answer has no 'plans' key: {body}"
-
-    plans = [p for p in body["plans"] if p["plan_id"] == finishing_plan]
+    plans = [
+        p for p in _finishing_rows(response) if p["plan_id"] == finishing_plan
+    ]
     assert len(plans) == 1, (
-        f"the finishing plan is not in the answer: {body['plans']}"
+        f"the finishing plan is not in the answer: {_finishing_rows(response)}"
     )
     plan = plans[0]
     assert plan["phase"] == "post_processing"
@@ -189,10 +215,10 @@ def test_failed_plan_is_labelled_as_failed(routing_row: Any) -> None:
     response = client.get(URL)
 
     assert response.status_code == 200, response.text
-    plans = [p for p in response.json()["plans"] if p["plan_id"] == plan_id]
+    plans = [p for p in _finishing_rows(response) if p["plan_id"] == plan_id]
     assert len(plans) == 1, (
         f"the failed finishing plan is not in the answer: "
-        f"{response.json()['plans']}"
+        f"{_finishing_rows(response)}"
     )
     assert plans[0]["phase_label"] == "收尾失败"
 
@@ -216,7 +242,9 @@ def test_failed_plan_carries_the_terminal_status(
     response = client.get(URL)
 
     assert response.status_code == 200, response.text
-    plans = [p for p in response.json()["plans"] if p["plan_id"] == finishing_plan]
+    plans = [
+        p for p in _finishing_rows(response) if p["plan_id"] == finishing_plan
+    ]
     assert len(plans) == 1
     summary = plans[0]["postprocess"]
     assert summary, "the failed plan carries no terminal summary"
@@ -245,7 +273,9 @@ def test_finishing_plan_carries_its_pending_waits(
     response = client.get(URL)
 
     assert response.status_code == 200, response.text
-    plans = [p for p in response.json()["plans"] if p["plan_id"] == finishing_plan]
+    plans = [
+        p for p in _finishing_rows(response) if p["plan_id"] == finishing_plan
+    ]
     assert len(plans) == 1
     waits = plans[0]["waits"]
     assert waits, "the finishing plan carries no wait"
@@ -272,8 +302,8 @@ def test_no_finishing_plan_answers_an_empty_list() -> None:
     assert response.status_code == 200, response.text
     body = response.json()
     assert isinstance(body, dict)
-    assert isinstance(body.get("plans"), list)
+    assert isinstance(body.get(FINISHING_KEY), list)
     assert all(
         p["phase"] in ("post_processing", "postprocess_failed")
-        for p in body["plans"]
+        for p in body[FINISHING_KEY]
     ), "the answer names a phase that is not a finishing phase"

@@ -199,9 +199,15 @@ def test_header_and_body_read_one_task_snapshot():
         str(el.get("text", {}).get("content", "")) for el in card["elements"]
     )
 
-    assert "(19/22)" in body, f"body lost the per-task total: {body[:240]!r}"
+    # 2026-11-27 (VP-027): the bar spells its counts 「19/22 完成」 — the
+    # two numbers and the word 完成, no brackets around them.
+    assert "19/22 完成" in body, f"body lost the per-task total: {body[:240]!r}"
+    assert "19/20" not in body, (
+        f"the body must read the summary's 22 tasks, not the status's 20: "
+        f"{body[:240]!r}"
+    )
     assert "已完成" not in title, (
-        f"the header claims completion while the body reports (19/22) and "
+        f"the header claims completion while the body reports 19/22 and "
         f"two tasks were never scheduled — the two are reading different "
         f"totals again: {title!r}"
     )

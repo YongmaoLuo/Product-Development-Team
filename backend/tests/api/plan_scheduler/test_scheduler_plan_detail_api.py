@@ -48,6 +48,7 @@ if str(_BACKEND_DIR) not in sys.path:
 # two modules import each other, and the application's own import order
 # is the one that resolves the cycle.
 import server  # noqa: E402
+import plan_state  # noqa: E402
 from notifications import cards  # noqa: E402
 from routes import plans as routes_plans  # noqa: E402
 
@@ -187,7 +188,14 @@ def test_detail_returns_progress_lines(seed_plan):
     # The label is the one the shared helper produces for that phase —
     # the same one the scheduler's read model puts on its rows.
     assert body["phase_label"] == routes_plans._phase_label("verification"), body
-    assert body["phase_label"] == "verification", body
+    # 2026-11-27 (VP-027): the single-source fallback is the canonical
+    # label, not the raw English phase.  The old second assertion
+    # (``== "verification"``) contradicted the first one — the same
+    # value cannot be both 「初次验证」 and 「verification」 — and it
+    # pinned the raw phase as a label, which is exactly what the one
+    # table exists to prevent.
+    assert body["phase_label"] == plan_state.phase_label("verification"), body
+    assert body["phase_label"] != "verification", body
 
     assert body["lines"], body
     for line in body["lines"]:

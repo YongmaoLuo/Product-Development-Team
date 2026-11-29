@@ -10,17 +10,23 @@ Semantics:
   ``phase_vocabulary.normalize_waiting_phase`` folds it into ``queued``
   on read and the write path no longer produces it. It stays in
   ``plan_state``'s transition table (the manual path is unchanged), but
-  the card vocabularies and the execution-start whitelist must not
-  carry it: one state, one spelling.
+  the execution-start whitelist must not carry it, and the label table
+  must not spell it differently from ``queued``: one state, one
+  spelling.
 * ``ready → executing`` stays legal: the manual path is unchanged.
 
 2026-10-26 (R10): ``ready`` and ``queued`` were two names for one
 state ("tasks are generated, waiting for a human to decide"). The write
 path now produces ``queued`` only, and everything that *renders* or
 *starts* a plan speaks that one spelling. The assertions below were
-re-aligned to that design — not deleted, not weakened: both card
-vocabularies must spell the waiting phase 「排队中」, and ``ready`` must
-be absent from the card vocabulary and from the start whitelist.
+re-aligned to that design — not deleted, not weakened.
+
+2026-11-27 (VP-027): the card has no label map of its own any more.
+There is ONE table — ``plan_state.phase_label`` — and the card renders
+it through ``cards._phase_text``, which composes the label with the raw
+phase value: 「排队中（queued）」.  ``ready`` is still a *key* in that
+table (historical data rows carry it, so it needs a name to say), but
+it has to say the SAME thing ``queued`` says: one state, one spelling.
 
 These tests pin the backend half (vocabulary, transitions, schedulable
 set, execution-start CAS, card labels). Whatever consumes this API from
@@ -193,20 +199,28 @@ def test_execution_start_cas_accepts_the_queued_phase_end_to_end(tmp_path):
 
 
 def test_card_labels_render_the_queued_gate():
-    """The waiting phase renders as 「排队中」 in both card vocabularies.
+    """The waiting phase renders as 「排队中（queued）」.
 
     2026-10-26 (R10): the wording was 「已排队」; it is now 「排队中」 —
     the same spelling in the header table and in the execution sub-line,
     so an operator never sees two names for the state the plan is in.
+
+    2026-11-27 (VP-027): the card's two private label maps
+    (``cards._PHASE_LABEL`` / ``cards._EXECUTION_PHASE_LABEL``) are
+    gone.  There is ONE table — ``plan_state.phase_label`` — and the
+    card renders it through ``cards._phase_text``, which composes the
+    label with the raw phase value: the operator reads the Chinese name
+    and can still quote the machine value.
     """
     from notifications import cards
+    from plan_state import phase_label
 
-    assert "排队中" in cards._PHASE_LABEL.get("queued", ""), (
-        f"card header label missing for queued: {cards._PHASE_LABEL.get('queued')!r}"
+    assert "排队中" in phase_label("queued"), (
+        f"the canonical label for queued is missing: {phase_label('queued')!r}"
     )
-    assert "排队中" in cards._EXECUTION_PHASE_LABEL.get("queued", ""), (
-        f"card execution label missing for queued: "
-        f"{cards._EXECUTION_PHASE_LABEL.get('queued')!r}"
+    assert cards._phase_text("queued") == "排队中（queued）", (
+        f"the card must render the label and the raw value: "
+        f"{cards._phase_text('queued')!r}"
     )
 
 
@@ -218,18 +232,29 @@ def test_card_phase_label_map_is_exhaustive_for_phases_we_show():
     mode ``test_card_compact_phase_map_knows_queued`` used to pin with a
     source-text grep.
 
-    2026-10-26 (R10): the waiting phase is spelled ``queued`` in every
-    card vocabulary, so ``ready`` is not a phase the card renders — it
-    is only an input alias. The map must not carry it: two spellings of
-    one state is exactly the history this file exists to prevent.
+    2026-11-27 (VP-027): the table is ``plan_state.phase_label`` — the
+    ONE table the card, the page and the read model all read.  The card
+    keeps no second map of its own, so "the card's label" and "the
+    canonical label" are the same answer by construction.
+
+    ``ready`` is still a *key* in that table: it is the legacy input
+    alias of ``queued`` and historical data rows still carry it, so it
+    needs a name to say.  But it must say the SAME thing ``queued``
+    says.  That invariant replaces the old "``ready`` must not be in the
+    table" — which no longer holds, and never should have, because the
+    table has to be able to name a phase that still exists on disk.
     """
-    from notifications import cards
+    from plan_state import phase_label
 
     for phase in ("queued", "executing"):
-        assert cards._PHASE_LABEL.get(phase, ""), (
-            f"no card label for the schedulable phase {phase!r}"
+        label = phase_label(phase)
+        assert label, f"no label for the schedulable phase {phase!r}"
+        assert label != phase, (
+            f"the label for {phase!r} must not be the raw phase value: "
+            f"got {label!r}"
         )
-    assert "ready" not in cards._PHASE_LABEL, (
-        "the card vocabulary must not carry the legacy waiting phase: "
-        "the waiting phase is rendered as 'queued' only"
+    assert phase_label("ready") == phase_label("queued"), (
+        "one state, one spelling: the legacy 'ready' alias must say the "
+        f"same thing as 'queued'; got {phase_label('ready')!r} vs "
+        f"{phase_label('queued')!r}"
     )

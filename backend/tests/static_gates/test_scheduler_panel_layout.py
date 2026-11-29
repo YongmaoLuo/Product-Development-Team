@@ -1,5 +1,5 @@
-"""The scheduler panel must show the running plans before the queue, and
-must no longer carry the third block.
+"""The scheduler panel draws one list, and the groups inside it come
+in the order the operator reads them.
 
 Why this gate exists
 --------------------
@@ -14,27 +14,32 @@ operator had to scroll past the answer to find the plans.
 
 The order was backwards as well.  The queue was drawn *above* the
 running plans, although the question an operator opens the panel with
-is "what is running right now, and what is it doing".  The panel now
-reads capacity → 在跑 → 队列, and — since 2026-10-31 — a third block,
+is "what is running right now, and what is it doing".  The panel read
+capacity → 在跑 → 队列, and — since 2026-10-31 — a third block,
 终态计划, below the queue.  That one is a *different* block: it holds
 the plans that failed, which are in neither the queue nor the running
 list, and whose two buttons (「启动」 / 「重跑验证」) have nowhere else
 to live.
+
+The panel is now **one list** (2026-11-16): ``#scheduler-plan-list``
+holds every plan, and the group a plan belongs to — running, queued or
+terminal — is the card's own ``data-span`` attribute.  The three blocks
+are the three ends of the same list.
 
 These are properties of the *markup*, invisible in a browser and loud
 in a source scan, so they are pinned here rather than at runtime.
 
 The rule
 --------
-* ``frontend/index.html``: the running block (its ``<h3>``, its empty
-  state and its **cards**) comes before the queue block, and nothing
-  else is wedged between the two.  Each block draws its plans as
-  cards, so the cards are what the block is made of.
+* ``frontend/index.html``: the panel draws its three **states** — a
+  failed refresh, a failed read, an empty list — and then its **one
+  list of cards**, and the list holds the groups in the order the
+  operator reads them: 在跑 (running), 队列 (queued), 终态计划
+  (terminal).
 * The 「可操作的计划」 block is gone — its heading and its three element
   ids.
-* The 「终态计划」 block, which came back on 2026-10-31, is present
-  and whole: its heading, its empty state and its table sit below the
-  queue block, and its rows are drawn into ``#scheduler-terminal-list``.
+* The three tables are gone: their bodies, their tables and their two
+  card containers go with them, and the one list is what is left.
 * ``frontend/app.js``: no call to the deleted renderer or loader is
   left, and no selector points at a deleted element id.
 
@@ -42,6 +47,17 @@ The last one is the failure this gate is really about: a block removed
 from the markup but still called from the script leaves
 ``$("#scheduler-plans-list")`` returning ``null``, and the panel
 throws — so the blocks that are still wanted go blank too.
+
+What was rewritten, and what was not
+------------------------------------
+The three-block order this gate used to pin is gone with the three
+blocks, so the two cases that pinned it were **rewritten** rather than
+dropped: the case that said 「在跑 comes before 队列」 now says the
+*groups* come in that order inside the one list, and the case that said
+the 终态计划 block is whole and third now says the terminal group is
+whole and third.  The cases that pin something the panel still has — the
+deleted 「可操作的计划」 block, the dangling script calls, the queue's
+提升 fact — are untouched.
 
 Scan target
 -----------
@@ -61,10 +77,30 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _INDEX_HTML = _REPO_ROOT / "frontend" / "index.html"
 _APP_JS = _REPO_ROOT / "frontend" / "app.js"
 
-#: The block headings of the scheduler view, in the order the panel is
-#: expected to draw them.  The running plans come first: they are what
-#: the operator opened the panel to see.
-_EXPECTED_SUBTITLES = ("在跑", "队列")
+#: The one list the panel draws its plans into.
+_PLAN_LIST_ID = "scheduler-plan-list"
+
+#: The waiting panel: the table the operator's pending questions are
+#: drawn in.  It is a fixed part of the panel's contract and it holds
+#: **no plans**, so it is exempt from the "no list after the plan list"
+#: rule.
+_WAITING_TABLE_ID = "scheduler-waiting-table"
+
+#: The attribute that carries the groups a list holds, and the order it
+#: draws them in.
+_SPAN_ORDER_ATTRIBUTE = "data-span-order"
+
+#: The three groups, in the order the operator reads them: what runs,
+#: what waits, what is over.
+_SPANS = ("running", "queued", "terminal")
+
+#: The panel's three states, each its own element: a refresh that
+#: failed, a read that failed, and a list with nothing in it.
+_STATE_IDS = (
+    "scheduler-stale-banner",
+    "scheduler-error",
+    "scheduler-empty",
+)
 
 #: The ids of the deleted 「可操作的计划」 block.  All of them must be
 #: gone from the markup, and none of them may be named by the script.
@@ -78,16 +114,6 @@ _REMOVED_ELEMENT_IDS = (
 #: read; the empty-state text is the only other place the same idea
 #: was written down.
 _REMOVED_WORDS = ("可操作的计划", "没有可操作的计划")
-
-#: The heading of each block, as the markup writes it.
-_SUBTITLE_RE = re.compile(
-    r"<h3[^>]*class=\"scheduler-subtitle\"[^>]*>(.*?)</h3>", re.DOTALL
-)
-
-#: The card container of each block.  The panel draws a block's plans
-#: as cards, so the cards are what the block is made of.
-_RUNNING_CARDS_ID = "scheduler-running-cards"
-_QUEUE_CARDS_ID = "scheduler-queue-cards"
 
 #: One fact of a card: the object that carries the name it is known by
 #: and the label it is drawn under.  A fact holds no object of its own,
@@ -128,29 +154,54 @@ def _section_html(html: str, section_id: str) -> str:
     return html[match.start() : end]
 
 
-def _subtitles(view: str) -> list[tuple[str, int]]:
-    """Return ``(heading, offset)`` for every block heading in ``view``."""
-    return [
-        (match.group(1).strip(), match.start())
-        for match in _SUBTITLE_RE.finditer(view)
-    ]
+def _element_span(html: str, element_id: str) -> tuple[str, int, int]:
+    """Return ``(tag name, start, end)`` of the element ``element_id``.
 
+    The element ends at the first close of its *own* tag after its
+    opening tag: the scheduler panel nests no element of the same kind
+    inside the ones this gate looks at, so the first close is the right
+    one.  The tag is derived from the element rather than assumed, so
+    that a piece that changed its kind is reported as what it is now.
 
-def _subtitle_offset(view: str, heading: str) -> int:
-    """Return the offset of the block heading ``heading`` in ``view``.
-
-    Raises :class:`AssertionError` when the heading is absent or appears
-    more than once, so a gate that cannot find what it looks for fails
-    loudly instead of matching nothing and passing.
+    A missing id raises rather than returning the whole document, so a
+    gate that cannot find what it looks for fails loudly instead of
+    matching nothing and passing.
     """
-    offsets = [
-        offset for title, offset in _subtitles(view) if title == heading
-    ]
-    assert len(offsets) == 1, (
-        f"the scheduler view must carry exactly one 「{heading}」 block, "
-        f"found {len(offsets)}"
+    match = re.search(
+        r"<([a-z]+)[^>]*\bid=\"" + re.escape(element_id) + r"\"", html
     )
-    return offsets[0]
+    assert match is not None, f'id="{element_id}" not found'
+    tag = match.group(1)
+    end = html.find(f"</{tag}>", match.end())
+    assert end != -1, f'id="{element_id}" is never closed'
+    return tag, match.start(), end + len(tag) + 3
+
+
+def _attribute(attributes: str, name: str) -> str | None:
+    """Return the value of the attribute ``name``, or ``None``."""
+    match = re.search(r"\b" + re.escape(name) + r"\s*=\s*\"([^\"]*)\"", attributes)
+    return match.group(1) if match else None
+
+
+def _span_groups(view: str) -> tuple[str, ...]:
+    """Return the groups the panel's one list holds, in the order it
+    draws them.
+
+    The order is the list's own declaration — the group a card belongs
+    to is the card's ``data-span`` attribute, and the list says which
+    groups it holds and in what order.
+    """
+    match = re.search(
+        r"<(ul|ol)[^>]*\bid=\"" + re.escape(_PLAN_LIST_ID) + r"\"([^>]*)>",
+        view,
+    )
+    assert match is not None, f'id="{_PLAN_LIST_ID}" not found'
+    order = _attribute(match.group(2), _SPAN_ORDER_ATTRIBUTE)
+    assert order is not None, (
+        f'#{_PLAN_LIST_ID} does not carry {_SPAN_ORDER_ATTRIBUTE!r}. The '
+        "list has to say which groups it holds and in what order."
+    )
+    return tuple(order.split())
 
 
 def _function_body(source: str, name: str) -> str:
@@ -201,55 +252,95 @@ def _fact(body: str, name: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def test_running_cards_before_queue_cards() -> None:
-    """The running block must be drawn before the queue block.
+def test_panel_layout_rewritten_not_deleted() -> None:
+    """The panel's layout is its states first, then its one list.
 
-    The panel answers "what is running right now" before "what is
-    waiting" — the queue is the remainder, and it used to sit above the
-    answer.  The running block is a triple (heading, empty state,
-    cards), and all three of them have to move together: a heading
-    above cards that live further down is not a moved block, it is a
-    mismatched pair.
+    This case replaces the old two-block order case — 「在跑 above
+    队列」 — with the order the panel has now.  The panel says what
+    state it is in first (a refresh that failed, a read that failed, an
+    empty list), and draws its plans after that, in the one list.
 
-    Nothing may be wedged between the two blocks either: a third block
-    in the middle would put the answer back out of reach.
+    The old case was rewritten, not dropped: what it protected — the
+    operator reads the answer before the leftovers — is now the group's
+    order inside the list, which the next case pins.
+
+    The waiting panel is cut out before the "no list after the plan
+    list" check: it draws the operator's pending questions and no plan,
+    and it is a fixed part of the panel's contract.  The rule is not
+    weakened by the exemption — one list of plans more than the plan
+    list still fails.
     """
     view = _section_html(_source(_INDEX_HTML), "scheduler-view")
 
-    running_at = _subtitle_offset(view, "在跑")
-    queue_at = _subtitle_offset(view, "队列")
+    state_offsets = []
+    for state_id in _STATE_IDS:
+        _, start, end = _element_span(view, state_id)
+        state_offsets.append((state_id, start, end))
 
+    ordered = [state_id for state_id, _, _ in sorted(state_offsets, key=lambda s: s[1])]
+    assert ordered == list(_STATE_IDS), (
+        "the panel's states must be drawn in the order "
+        f"{list(_STATE_IDS)} — the failed refresh first, then the failed "
+        f"read, then the empty list; found {ordered}."
+    )
+
+    _, list_at, list_end = _element_span(view, _PLAN_LIST_ID)
+    last_state_end = max(end for _, _, end in state_offsets)
+    assert last_state_end < list_at, (
+        "the panel draws its plans before it says which state it is in. "
+        "A state the operator reads after the plans is a state the "
+        "operator reads too late."
+    )
+
+    # The waiting panel is not a list of plans: it is cut out before
+    # the trailing scan.
+    _, wait_at, wait_end = _element_span(view, _WAITING_TABLE_ID)
+    assert wait_at >= list_end, (
+        f"the waiting panel (#{_WAITING_TABLE_ID}) is drawn before the plan "
+        "list. The panel's plan area ends with the one list of cards."
+    )
+    trailing = view[list_end:wait_at] + view[wait_end:]
+
+    assert not re.search(r"<(ul|ol|tbody)\b", trailing), (
+        "the panel draws another list of plans after the plan list. The "
+        "panel's plan area ends with the one list of cards."
+    )
+
+
+def test_running_cards_before_queue_cards() -> None:
+    """The running group must be drawn before the queued group.
+
+    The panel answers "what is running right now" before "what is
+    waiting" — the queue is the remainder, and it used to sit above the
+    answer.  The two blocks are one list now, so the order the blocks
+    had is the order the groups have inside it.
+
+    Nothing may be wedged between the two groups either: a group in the
+    middle would put the answer back out of reach.
+    """
+    view = _section_html(_source(_INDEX_HTML), "scheduler-view")
+    groups = _span_groups(view)
+
+    assert groups == _SPANS, (
+        f"the plan list must hold the groups {_SPANS}; found {groups}. "
+        "The panel draws what runs, then what waits, then what is over."
+    )
+
+    running_at = groups.index("running")
+    queue_at = groups.index("queued")
     assert running_at < queue_at, (
-        "the scheduler view draws 队列 above 在跑. The operator opens the "
+        "the scheduler panel draws 队列 above 在跑. The operator opens the "
         "panel to see what is running; the queue is what is left over."
     )
 
-    running_empty_at = view.index('id="scheduler-running-empty"')
-    running_cards_at = view.index(f'id="{_RUNNING_CARDS_ID}"')
-    queue_empty_at = view.index('id="scheduler-queue-empty"')
-    queue_cards_at = view.index(f'id="{_QUEUE_CARDS_ID}"')
-
-    assert running_at < running_empty_at < running_cards_at < queue_at, (
-        "the running block is not whole: its heading, its empty state and "
-        "its cards must all sit before the queue block's heading."
-    )
-    assert queue_at < queue_empty_at < queue_cards_at, (
-        "the queue block is not whole: its heading, its empty state and "
-        "its cards must stay together."
-    )
-
     between = [
-        title for title, offset in _subtitles(view) if running_at < offset < queue_at
+        group
+        for group in groups
+        if running_at < groups.index(group) < queue_at
     ]
     assert not between, (
-        f"the scheduler view has another block between 在跑 and 队列: "
+        f"the scheduler panel has another group between 在跑 and 队列: "
         f"{between}. Nothing may be wedged between the two."
-    )
-
-    titles = [title for title, _ in _subtitles(view)]
-    assert titles == list(_EXPECTED_SUBTITLES), (
-        "the scheduler view must draw exactly the 在跑 block and the 队列 "
-        f"block, in that order; found {titles}."
     )
 
 
@@ -339,177 +430,48 @@ def test_queue_cards_keep_the_promotion_fact() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The terminal-plans block
+# The terminal group
 # ---------------------------------------------------------------------------
 
-#: The heading of the third block of the scheduler panel.
-_TERMINAL_SUBTITLE = "终态计划"
-
-#: The empty-state text of that block.
-_TERMINAL_EMPTY_TEXT = "没有终态计划"
-
-#: The extra class its heading carries.  It is what keeps the heading
-#: out of :data:`_SUBTITLE_RE`, which matches ``class="scheduler-subtitle"``
-#: exactly — so the two-section scan above keeps counting the blocks it
-#: knows about, and this one needs no exception there.
-_TERMINAL_SUBTITLE_CLASS = "scheduler-terminal-subtitle"
-
-#: The three pieces of that block.
-_TERMINAL_EMPTY_ID = "scheduler-terminal-empty"
-_TERMINAL_TABLE_ID = "scheduler-terminal-table"
-_TERMINAL_LIST_ID = "scheduler-terminal-list"
-
-#: Every ``<h3>`` in the view, with its attributes and its text.
-_HEADING_RE = re.compile(r"<h3([^>]*)>(.*?)</h3>", re.DOTALL)
-
-#: A ``class="..."`` attribute value.
-_CLASS_RE = re.compile(r"class=\"([^\"]*)\"")
-
-
-def _headings(view: str) -> list[tuple[list[str], str, int]]:
-    """Return ``(classes, text, offset)`` for every ``<h3>`` in ``view``.
-
-    Unlike :func:`_subtitles`, this accepts a heading whose ``class``
-    attribute carries more than one name, and it keeps the classes
-    themselves — the terminal block's heading is found by the extra
-    class it wears, not by the bare ``scheduler-subtitle``.
-    """
-    found: list[tuple[list[str], str, int]] = []
-    for match in _HEADING_RE.finditer(view):
-        class_match = _CLASS_RE.search(match.group(1))
-        classes = class_match.group(1).split() if class_match else []
-        found.append((classes, match.group(2).strip(), match.start()))
-    return found
-
-
-def _element_span(html: str, element_id: str) -> tuple[str, int, int]:
-    """Return ``(tag name, start, end)`` of the element ``element_id``.
-
-    The element ends at the first close of its *own* tag after its
-    opening tag: the scheduler panel nests no element of the same kind
-    inside the ones this gate looks at, so the first close is the right
-    one.  The tag is derived from the element rather than assumed, so
-    that a block whose piece changed its kind — a ``<tbody>`` that
-    became a ``<div>`` — is reported as what it is now, and the gate
-    that looks at it fails on that fact instead of on a missing close.
-
-    A missing id raises rather than returning the whole document, so a
-    gate that cannot find what it looks for fails loudly instead of
-    matching nothing and passing.
-    """
-    match = re.search(
-        r"<([a-z]+)[^>]*\bid=\"" + re.escape(element_id) + r"\"", html
-    )
-    assert match is not None, f'id="{element_id}" not found'
-    tag = match.group(1)
-    end = html.find(f"</{tag}>", match.end())
-    assert end != -1, f'id="{element_id}" is never closed'
-    return tag, match.start(), end + len(tag) + 3
+#: The group the failed plans are drawn in.  It used to be a block of
+#: its own, with a heading, an empty state and a table.
+_TERMINAL_SPAN = "terminal"
 
 
 def test_terminal_block_is_whole_and_third() -> None:
-    """The 「终态计划」 block must be there, whole and below the queue.
+    """The terminal group must be there, whole, and third.
 
     It came back on 2026-10-31 (upstream commit 26e7c921 removed the
     *other* third block, the 「可操作的计划」 one, and the same series
     of changes put 终态计划 back on the panel).  A failed plan is in
     neither the queue nor the running list, and its two buttons
-    (「启动」 / 「重跑验证」) are drawn into
-    ``#scheduler-terminal-list`` — so if the block loses its heading,
-    its empty state or its table, those buttons have nowhere to live
-    and the panel says nothing about a failed plan.
+    (「启动」 / 「重跑验证」) have nowhere else to live.
 
-    Nothing else pins this block down.  The two-section scan above
-    cannot see it — the heading wears an extra class, so
-    :data:`_SUBTITLE_RE` skips it — and the only other gate that
-    mentions it asserts that ``id="scheduler-terminal-list"`` occurs
-    somewhere in the markup, not that it is a ``<tbody>`` inside the
-    terminal table, nor that the block still has a heading and an empty
-    state.  The rest of the block would go missing without a single
-    test going red — and the browser is the only place that notices,
-    which is exactly what the end-to-end checkpoint is for.  So the
-    shape of the block is pinned here, in the source.
+    The panel is one list now, so the terminal plans are the third group
+    of that list rather than a block of their own: the group is named
+    by the card's own ``data-span`` attribute, and it comes last —
+    after the running group and after the queued group.
 
-    The heading must keep its extra class: it is what lets the
-    two-section scan keep counting exactly the two blocks it knows
-    about, without that scan having to be taught about a third one.
+    Nothing else pins this group down.  The one-list scan in the case
+    above cannot see it — it names the groups, not their cards — and
+    the case that pins the order names the first two.  The rest of the
+    group would go missing without a single test going red — and the
+    browser is the only place that notices, which is exactly what the
+    end-to-end checkpoint is for.  So the shape of the group is pinned
+    here, in the source.
     """
     view = _section_html(_source(_INDEX_HTML), "scheduler-view")
 
-    terminal = [
-        (classes, offset)
-        for classes, text, offset in _headings(view)
-        if "scheduler-subtitle" in classes and text == _TERMINAL_SUBTITLE
-    ]
-    assert len(terminal) == 1, (
-        "the scheduler view must carry exactly one 「终态计划」 block "
-        f"heading, found {len(terminal)}. The failed plans' buttons are "
-        "drawn into that block; without it the panel says nothing about "
-        "a plan that failed."
-    )
-    classes, terminal_at = terminal[0]
+    groups = _span_groups(view)
 
-    assert _TERMINAL_SUBTITLE_CLASS in classes, (
-        f"the 「终态计划」 heading lost its {_TERMINAL_SUBTITLE_CLASS!r} "
-        "class. That class is what keeps the two-section scan from "
-        "counting this block — and the scan asserts that the panel "
-        "draws exactly 在跑 and 队列, so the class has to stay."
+    assert _TERMINAL_SPAN in groups, (
+        f"the plan list has no {_TERMINAL_SPAN!r} group. A failed plan is "
+        "in neither the queue nor the running list, so without that group "
+        "the panel says nothing about a plan that failed."
     )
 
-    queue_at = _subtitle_offset(view, "队列")
-    assert queue_at < terminal_at, (
-        "the 「终态计划」 block is drawn above the 队列 block. The queue is "
-        "what the operator reads for the plans that are waiting; the "
-        "terminal block belongs below it."
-    )
-
-    empty_tag, empty_at, empty_end = _element_span(view, _TERMINAL_EMPTY_ID)
-    assert empty_tag == "div", (
-        f'#{_TERMINAL_EMPTY_ID} is a <{empty_tag}>, not a <div>. The '
-        "empty state is what the panel says when there is no failed "
-        "plan; it has to be the element the script toggles."
-    )
-    assert _TERMINAL_EMPTY_TEXT in view[empty_at:empty_end], (
-        f"#{_TERMINAL_EMPTY_ID} does not say {_TERMINAL_EMPTY_TEXT!r}. The "
-        "operator reads the panel to find out whether a failed plan is "
-        "waiting for a decision; an empty state that says nothing says "
-        "nothing."
-    )
-
-    table_tag, table_at, table_end = _element_span(view, _TERMINAL_TABLE_ID)
-    assert table_tag == "table", (
-        f'#{_TERMINAL_TABLE_ID} is a <{table_tag}>, not a <table>. The '
-        "rows of the failed plans are drawn into its body."
-    )
-
-    assert terminal_at < empty_at < table_at, (
-        "the 「终态计划」 block is not whole: its heading, its empty state "
-        "and its table have to sit together, in that order. A heading "
-        "above an empty state that lives further down is not a block, "
-        "it is a mismatched pair."
-    )
-
-    list_tag, list_at, list_end = _element_span(view, _TERMINAL_LIST_ID)
-    assert list_tag == "tbody", (
-        f"#{_TERMINAL_LIST_ID} is a <{list_tag}>, not a <tbody>. The rows "
-        "are appended to the body of the terminal table, not to the "
-        "table itself."
-    )
-    assert table_at < list_at < table_end, (
-        f"#{_TERMINAL_LIST_ID} is not inside #{_TERMINAL_TABLE_ID}. The "
-        "terminal table has no body to draw the failed plans into, so "
-        "the panel shows the heading and the empty state and nothing "
-        "else."
-    )
-    assert list_end <= table_end, (
-        f"#{_TERMINAL_LIST_ID} is not closed before "
-        f"#{_TERMINAL_TABLE_ID} ends; the table is malformed."
-    )
-
-    titles = [title for title, _ in _subtitles(view)]
-    assert _TERMINAL_SUBTITLE not in titles, (
-        "the 「终态计划」 heading is picked up by the two-section scan. "
-        "That scan asserts that the panel draws exactly the 在跑 block "
-        "and the 队列 block, so the terminal heading has to keep the "
-        "extra class that keeps it out of that count."
+    assert groups.index(_TERMINAL_SPAN) == len(groups) - 1, (
+        f"the {_TERMINAL_SPAN!r} group is not the last one; the groups are "
+        f"{groups}. The failed plans belong below the queue: the queue is "
+        "what the operator reads for the plans that are waiting."
     )

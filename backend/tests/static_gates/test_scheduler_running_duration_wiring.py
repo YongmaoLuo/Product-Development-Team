@@ -1,16 +1,16 @@
-"""The running column must show how long a plan has really been running.
+"""The collapsed card's duration must be the plan's own clock.
 
 Why this gate exists
 --------------------
-The running card has two clocks to choose from, and they answer
+The scheduler panel has two clocks to choose from, and they answer
 different questions:
 
-* ``elapsed_sec`` is the **slot** clock — the time since the slot was
-  acquired.  It is measured against the tick, so it restarts at zero
+* the **slot** clock — the time since the scheduler took the plan's
+  slot.  It is measured against the tick, so it restarts at zero
   whenever the scheduler restarts, and it is the number the eviction
   rule is applied to.
-* ``running_sec`` is the **plan** clock — the time since the plan
-  itself started.  It is what an operator means by 「已运行」.
+* the **plan** clock — the time since the plan itself started.  It is
+  what an operator means by 「已运行」.
 
 The panel used to show the slot clock under a header that said
 「已运行(秒)」 — a heading that promised a duration and delivered a
@@ -19,22 +19,29 @@ scheduler restart a plan that had been running for an hour showed
 ``0``, and the header still said 「已运行」.  The page was not broken;
 it was wrong about the thing it named.
 
-The rule
---------
-* ``frontend/app.js``: the running card's duration fact reads
-  ``running_sec`` and falls back to ``elapsed_sec`` when it is
-  missing.  The fallback must be a nullish coalescing (``??``), not
-  ``||`` — a plan that started a moment ago has ``running_sec`` of
-  ``0``, and ``||`` would throw that number away and show the slot
-  clock instead.
-* The duration is written by a **named** function
-  (``schedulerDurationText``) so the format lives in one place and can
-  be pinned here.  It must carry the three units — hours, minutes and
-  seconds — and the two thresholds that separate them, and it must
-  draw a dash for a missing number.
-* ``frontend/app.js``: the duration fact is labelled 「已运行」.  The old
-  「已运行(秒)」 wording is gone from the script and from the markup:
-  the fact no longer shows seconds, it shows a duration.
+The rule now
+------------
+The panel draws **one** card per plan, and a card is written folded.
+What the folded card shows about the duration is the server's own
+measurement of the plan's clock, written as a label
+(``runtime.label``) while the server was reading the very same row
+the card is drawn from.
+
+So:
+
+* the card's duration fact reads ``runtime.label`` and shows it as it
+  is — the server already measured it, and a second measurement is a
+  second answer to the same question.  The card never reads
+  ``elapsed_sec``: that is the slot clock, and a card that showed it
+  would say 「0 秒」 for a plan that has been working for half an hour;
+* the fact is labelled 「已运行」.  The old 「已运行(秒)」 wording is
+  gone from the script and from the markup: the fact no longer shows
+  seconds, it shows a duration.
+
+The three table renderers the card replaced still read the slot clock
+for the rows they draw — that is their own contract, and it is pinned
+by ``test_scheduler_card_expand_wiring.py``.  This gate is about the
+**card**: the surface the operator reads.
 
 Scan target
 -----------
@@ -54,21 +61,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _APP_JS = _REPO_ROOT / "frontend" / "app.js"
 _INDEX_HTML = _REPO_ROOT / "frontend" / "index.html"
 
-#: The units the duration is written in, from the coarsest to the
-#: finest.  All three must appear in the formatter: a duration that
-#: never names its unit is a number wearing a duration's label.
-_UNITS = ("h", "m", "s")
+#: The function that draws the panel's one list of cards.
+_RENDERER = "renderSchedulerCards"
 
-#: The seconds in an hour and in a minute — the two thresholds that
-#: decide which pair of units the formatter writes.
-_HOUR_SECONDS = "3600"
-_MINUTE_SECONDS = "60"
-
-#: The dash a missing duration is drawn as.
-_MISSING = "—"
+#: The function that draws one card.
+_CARD = "schedulerCard"
 
 #: The old header wording, in either parenthesis style.
 _OLD_HEADER_RE = re.compile(r"已运行\s*[（(]\s*秒\s*[）)]")
+
+#: The label the duration fact carries.
+_DURATION_LABEL = "已运行"
 
 
 # ---------------------------------------------------------------------------
@@ -113,120 +116,95 @@ def _function_body(source: str, name: str) -> str:
     raise AssertionError(f"unterminated function {name}()")
 
 
+def _card_path(source: str) -> str:
+    """Return the source of the collapsed card's own drawing path.
+
+    The path is the renderer that draws the list and the card template
+    it draws each card with.  Both are part of one contract: the
+    renderer reads the row's measurement, the template draws it.
+    """
+    return _function_body(source, _RENDERER) + "\n" + _function_body(
+        source, _CARD
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 
 
-def test_running_uses_running_sec() -> None:
-    """The running card must show the plan clock, and fall back to the slot clock.
+def test_duration_reads_plan_clock() -> None:
+    """The card's duration must be the plan clock, read off the row.
 
-    ``running_sec`` is the time since the plan started — the number the
-    「已运行」 fact promises.  ``elapsed_sec`` is the time since the
-    slot was acquired, which restarts at zero with the scheduler; it is
-    the right answer only when the plan clock is missing.
+    ``runtime.label`` is the server's own measurement of the plan's
+    clock — the time since the plan started — taken while the server
+    was reading the very row the card is drawn from.  The card shows
+    that label as it is.
 
-    The fallback must be ``??`` and not ``||``: ``running_sec`` of ``0``
-    is a real answer (the plan started a moment ago), and ``||`` would
-    discard it in favour of the slot clock.
-    """
-    body = _function_body(_source(_APP_JS), "renderSchedulerRunning")
+    The card must not read ``elapsed_sec``.  That is the **slot**
+    clock: it restarts at zero whenever the scheduler restarts, so a
+    card that showed it would say 「0 秒」 for a plan that has been
+    working for half an hour, and it would be wrong in a way nobody
+    could see.
 
-    assert "running_sec" in body, (
-        "the running card never reads `running_sec`, so the 「已运行」 "
-        "fact shows the slot clock — a number that restarts at zero "
-        "when the scheduler restarts."
-    )
-
-    assert "elapsed_sec" in body, (
-        "the running card never reads `elapsed_sec`, so a listing that "
-        "carries no `running_sec` has nothing to fall back to and the "
-        "fact goes blank."
-    )
-
-    match = re.search(r"running_sec\s*\?\?\s*(?P<fallback>[^;\n]+)", body)
-    assert match is not None, (
-        "the running card does not fall back from `running_sec` to "
-        "`elapsed_sec` with `??`. Without the coalescing operator the "
-        "fact cannot show the plan clock and still survive a listing "
-        "that carries only the slot clock."
-    )
-
-    assert "elapsed_sec" in match.group("fallback"), (
-        "the fallback of `running_sec` does not name `elapsed_sec`; the "
-        "card would read the plan clock and then fall back to nothing."
-    )
-
-
-def test_duration_formatter_is_named() -> None:
-    """The duration must be written by a named ``schedulerDurationText``.
-
-    The format has to live in one place: an operator reading 「1h 23m」
-    and an operator reading 「1h 23m 0s」 are two different panels.  A
-    named function is what lets the rest of the system point at the
-    format instead of copying it, so the name is part of the contract.
-
-    The function must carry all three units and the two thresholds that
-    separate them, and it must draw a dash for a number it was not
-    given — a plan whose start time is unknown has not run for zero
-    seconds, it has run for an unknown length.
+    And the card must not measure a duration of its own: the server
+    already measured it, and a second measurement is a second answer
+    to the same question.
     """
     source = _source(_APP_JS)
+    renderer = _function_body(source, _RENDERER)
+    path = _card_path(source)
 
-    assert re.search(r"function\s+schedulerDurationText\s*\(", source), (
-        "frontend/app.js has no `schedulerDurationText()` function. The "
-        "duration format must live in a named function, not be spelled "
-        "out at the call site."
+    assert "runtime.label" in renderer, (
+        f"{_RENDERER}() does not read the row's `runtime.label`. The "
+        "duration the operator reads is the server's measurement of the "
+        "plan's own clock, taken on the same read that drew the card."
     )
 
-    body = _function_body(source, "schedulerDurationText")
-
-    for unit in _UNITS:
-        assert re.search(r"[\"'`}]\s*" + unit + r"\b", body), (
-            f"schedulerDurationText() never writes the {unit!r} unit. A "
-            "duration is written in hours, minutes and seconds, and the "
-            "format that decides between them must name all three."
-        )
-
-    assert _HOUR_SECONDS in body, (
-        "schedulerDurationText() does not mention 3600, so it cannot "
-        "tell an hour from a minute."
+    assert "elapsed_sec" not in path, (
+        "the collapsed card reads `elapsed_sec`. That is the slot "
+        "clock: it restarts at zero when the scheduler restarts, so a "
+        "card that showed it would say 「0 秒」 for a plan that has been "
+        "working for half an hour."
     )
 
-    assert re.search(r"\b" + _MINUTE_SECONDS + r"\b", body), (
-        "schedulerDurationText() does not mention 60, so it cannot tell "
-        "a minute from a second."
+    assert "running_sec" not in path, (
+        "the collapsed card reads `running_sec`. The card's duration is "
+        "the label the server measured for this very row — `runtime."
+        "label` — and not a number the card digs out of the row "
+        "itself."
     )
 
-    assert _MISSING in body, (
-        f"schedulerDurationText() never draws {_MISSING!r}, so a missing "
-        "duration has nowhere to go but a zero — and a plan that has not "
-        "started is not a plan that has run for zero seconds."
+    assert "schedulerDurationText(" not in path, (
+        "the collapsed card formats a duration of its own. The server "
+        "measured the plan's clock and wrote it as a label; a second "
+        "format is a second answer to the same question."
     )
 
 
 def test_the_duration_fact_is_not_headed_in_seconds() -> None:
     """The duration fact must be labelled 「已运行」, not 「已运行(秒)」.
 
-    The fact shows a duration now — 「1h 23m」 — so a label that
+    The fact shows a duration now — 「30 分 30 秒」 — so a label that
     promises seconds is wrong twice over: it names a unit the fact
     does not use, and it promises the operator a number they cannot
     read at a glance.
 
-    The label lives in the script now: the card's duration fact carries
-    it, so the old wording is looked for in the script as well as in
-    the markup.
+    The label lives in the script now: the card's duration fact
+    carries it, so the old wording is looked for in the script as well
+    as in the markup.
     """
-    body = _function_body(_source(_APP_JS), "renderSchedulerRunning")
+    source = _source(_APP_JS)
+    renderer = _function_body(source, _RENDERER)
 
-    assert re.search(r'name:\s*"running_sec"', body), (
-        "the running card has no `running_sec` fact; the duration the "
+    assert re.search(r'name:\s*"runtime"', renderer), (
+        f"{_RENDERER}() writes no `runtime` fact; the duration the "
         "operator reads is not written with the field it comes from."
     )
 
-    assert re.search(r'label:\s*"已运行"', body), (
-        "the running card's duration fact is not labelled 「已运行」; the "
-        "operator is left with a number nobody can read."
+    assert re.search(r'label:\s*"' + _DURATION_LABEL + r'"', renderer), (
+        f"{_RENDERER}()'s duration fact is not labelled 「{_DURATION_LABEL}」; "
+        "the operator is left with a number nobody can read."
     )
 
     for path in (_APP_JS, _INDEX_HTML):
@@ -234,23 +212,3 @@ def test_the_duration_fact_is_not_headed_in_seconds() -> None:
             f"{path.name} still says 「已运行(秒)」. The duration fact "
             "shows a duration now, not a number of seconds."
         )
-
-
-def test_the_evictable_fact_still_reads_evictable() -> None:
-    """The 「可驱逐」 fact must keep reading ``item.evictable``.
-
-    The eviction rule is applied to the **slot** clock, not to the plan
-    clock: a plan is protected for a minimum runtime measured from the
-    moment its slot was acquired.  Showing the plan clock next to it
-    does not change that — so the flag beside it must still be the
-    flag the backend decided, and must not be recomputed from the
-    duration the panel happens to draw.
-    """
-    body = _function_body(_source(_APP_JS), "renderSchedulerRunning")
-
-    assert re.search(r"item\.evictable", body), (
-        "the 「可驱逐」 fact no longer reads `item.evictable`. The "
-        "eviction rule is the backend's — measured against the slot "
-        "clock — and the panel must not recompute it from the duration "
-        "it draws."
-    )

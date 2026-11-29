@@ -36,6 +36,10 @@ The rules
 ---------
 * ``SCHEDULER_POLL_MS`` is a named constant and the timer is created
   with it.
+* The panel has **one** timer.  An opened card adds a second *read* to
+  a tick, not a second timer: a timer of its own would put the card's
+  moment and the read model's moment out of step, and the panel's
+  request count would depend on how many timers were running.
 * ``startSchedulerPolling()`` stops the previous timer before it sets
   a new one.
 * ``refreshScheduler()`` re-reads the read model through the loader
@@ -59,6 +63,7 @@ executing the page.
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -163,6 +168,81 @@ def test_one_timer_replaces_the_previous_one() -> None:
     )
 
 
+def test_single_scheduler_timer() -> None:
+    """The panel must have exactly one timer, and it must be this one.
+
+    The panel reads the read model every five seconds, and an opened
+    card adds a second read to that tick.  A second timer would make
+    the two independent: the card would be read on its own schedule, the
+    read model on another, and the two moments would stop belonging
+    together — and the panel's request count would depend on how many
+    timers happened to be running.
+
+    So there is one timer, it is made from the named constant, and
+    neither the opened card's reader nor the refresh carries a timer of
+    its own.  The other timers in the file belong to other views (the
+    interview, the execution badge, the verification panel) and are not
+    the panel's.
+    """
+    source = _source(_APP_JS)
+
+    assert source.count("const SCHEDULER_POLL_MS = 5000;") == 1, (
+        "frontend/app.js does not declare `const SCHEDULER_POLL_MS = "
+        "5000;` exactly once. The cadence is a property of the panel, and "
+        "a second declaration would be a second cadence."
+    )
+
+    intervals = [
+        match
+        for match in re.finditer(r"setInterval\(([^)]*)\)", source)
+        if "SCHEDULER_POLL_MS" in match.group(1)
+    ]
+    assert len(intervals) == 1, (
+        f"frontend/app.js creates {len(intervals)} timers from "
+        "SCHEDULER_POLL_MS. The panel has one cadence; a second timer "
+        "would read the panel on a schedule of its own."
+    )
+
+    # The constant is used in one place only: the declaration and the
+    # timer it makes.
+    for match in re.finditer(r"\bSCHEDULER_POLL_MS\b", source):
+        line_start = source.rfind("\n", 0, match.start()) + 1
+        line_end = source.find("\n", match.start())
+        line = source[line_start : line_end if line_end != -1 else len(source)]
+        assert "const SCHEDULER_POLL_MS" in line or "setInterval(" in line, (
+            f"SCHEDULER_POLL_MS is used outside the declaration and the "
+            f"timer it makes: {line.strip()!r}. The cadence is one number, "
+            "read in one place."
+        )
+
+    body = _function_body(source, "startSchedulerPolling")
+    assert "setInterval(refreshScheduler, SCHEDULER_POLL_MS)" in body, (
+        "the panel's timer is not `setInterval(refreshScheduler, "
+        "SCHEDULER_POLL_MS)`. Either the timer polls something other than "
+        "the refresh, or the interval is a literal instead of the named "
+        "constant."
+    )
+
+    # The opened card's read rides on the tick the panel already has; it
+    # is not given a timer of its own.  ``startSchedulerPolling()`` is
+    # the one place a timer is made, and it is the panel's single timer
+    # — so it is not on this list.
+    for name in (
+        "refreshScheduler",
+        "togglePlanCard",
+        "refreshExpandedPlan",
+    ):
+        function = _function_body(source, name)
+        assert "setInterval(" not in function, (
+            f"{name}() creates a timer. The panel has one cadence, and the "
+            "opened card's read rides on it."
+        )
+        assert "setTimeout(" not in function, (
+            f"{name}() creates a timer. The panel has one cadence, and the "
+            "opened card's read rides on it."
+        )
+
+
 def test_refresh_redraws_without_reloading_and_reuses_the_endpoints() -> None:
     """The refresh must redraw through the existing loaders, and the
     file must not reload the page.
@@ -216,6 +296,12 @@ def test_the_deleted_plans_block_is_not_read_again() -> None:
     blocks that are still wanted go blank with it.  The refresh is the
     place where this would bite hardest: it runs every five seconds, so
     the panel would go blank and come back every five seconds.
+
+    2026-11-16（任务 21 之后）：三张表已经收敛成一个有序列表
+    （`#scheduler-plan-list`），每一张卡片都从读模型自己的 `plans[]` 行画
+    出来——在跑、排队、终态的计划都在那一个列表里。所以这里钉住的是
+    **同一个读模型**：面板不再为卡片去读第二个来源，也不再有第二个
+    目标不存在的 loader。
     """
     source = _source(_APP_JS)
 
@@ -226,27 +312,25 @@ def test_the_deleted_plans_block_is_not_read_again() -> None:
             "and the panel goes blank around it."
         )
 
-    # 2026-10-31（合入 #71）：终态计划区块回到面板上 —— failed 计划既不在队列里、
-    # 也不在「在跑」里，它们的两个按钮（「启动」/「重跑验证」）画在
-    # `#scheduler-terminal-list` 里，数据来自 `/plans?include_terminal=true`。
-    # **被删掉的是另一个区块**（「可操作的计划」，`#scheduler-plans-list`），它的
-    # 两个 loader 仍然不许回来（上面已经断言）。所以这里不再整体禁掉那个 URL，
-    # 而是钉住这条用例真正防的事：**读它的人只有一个，且它渲染的目标在 markup 里
-    # 真实存在** —— 一个读者找不到自己的目标，才是「面板每五秒空一次」的来源。
-    assert "loadSchedulerTerminalPlans" in source, (
-        "frontend/app.js has no terminal plans loader: the failed plans' two "
-        "buttons (「启动」 / 「重跑验证」) would never be drawn."
+    # The one list is where every plan's card is drawn, and the rows it
+    # draws them from are the read model's own — running, queued and
+    # terminal alike.  A card that had to be fetched from somewhere
+    # else would cost a request per card per tick.
+    assert "#scheduler-plan-list" in source, (
+        "frontend/app.js does not draw into #scheduler-plan-list. The "
+        "panel's one list is where every plan's card is drawn."
     )
-    assert source.count("/plans?include_terminal=true") == 1, (
-        "frontend/app.js reads /plans?include_terminal=true "
-        f"{source.count('/plans?include_terminal=true')} times. The "
-        "terminal plans block is the only reader left; a second read is the "
-        "「可操作的计划」 block coming back with it."
+    assert 'id="scheduler-plan-list"' in _source(_INDEX_HTML), (
+        "frontend/index.html has no #scheduler-plan-list: the panel would "
+        "have nowhere to draw its cards, and every plan would be a table "
+        "row that cannot be folded."
     )
-    assert 'id="scheduler-terminal-list"' in _source(_INDEX_HTML), (
-        "the terminal plans loader renders into #scheduler-terminal-list, "
-        "which is not in frontend/index.html: the loader would find nothing "
-        "and the panel would go blank around it every tick."
+
+    renderer = _function_body(source, "renderSchedulerCards")
+    assert "data.plans" in renderer, (
+        "renderSchedulerCards() does not draw from the read model's own "
+        "`plans` rows. The cards must come out of the one read the tick "
+        "already makes."
     )
 
 

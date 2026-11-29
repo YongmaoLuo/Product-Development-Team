@@ -240,7 +240,13 @@ def test_terminal_orphans_do_not_count_toward_the_bar():
 
     text = _card_text(build_progress_card("test-plan", summary, progress=progress))
 
-    assert "(0/1)" in text, f"only the DAG task should be counted. Got:\n{text}"
+    # 2026-11-27 (VP-027): the bar spells its counts 「0/1 完成」 — the
+    # two numbers and the word 完成, no brackets around them.
+    assert "0/1 完成" in text, f"only the DAG task should be counted. Got:\n{text}"
+    assert "/3 完成" not in text, (
+        f"the ledger's three rows must not reach the bar's denominator — "
+        f"only the DAG task counts. Got:\n{text}"
+    )
     assert "❌1" in text, f"the bar's failed badge must be 1, not 3. Got:\n{text}"
 
 

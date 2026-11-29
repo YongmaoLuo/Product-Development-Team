@@ -17,20 +17,29 @@ follow from that, and each of them is pinned here:
 
 * a card is written **folded** (``data-expanded="false"``), so the
   only way a detail is shown is to open the card;
-* the **detail request** happens in the toggle — the function that
-  opens a card — and in no renderer, so a folded card costs nothing;
+* the **detail request** happens in one place — the function that asks
+  the open plan how it is doing — and in no renderer, so a folded card
+  costs nothing;
 * opening and folding is **not a write**: neither of the two fold
   functions may call a POST endpoint.  Folding a card is the
   operator's business, not the plan's;
 * the cards are drawn into the **card containers**
   (``#scheduler-running-cards`` / ``#scheduler-queue-cards``), not
   into the tables' list containers: a card that is drawn as a table
-  row cannot be folded at all.
+  row cannot be folded at all.  The panel's own list of plans is
+  ``#scheduler-plan-list``; the two renderers that name the card
+  containers are held to that rule here, and the panel's list is held
+  to it by the layout gates.
 
-Two more promises the fold makes are pinned as well: a card that was
-opened before is **not asked for again** (the detail is cached by the
-plan's id), and a plan whose detail cannot be read says so **in its
-own card** rather than leaving the list blank.
+The panel is an **accordion**: at most one card is open at any moment,
+so the read budget does not grow with the number of cards the operator
+opened.  That is what the read budget promises come down to, and they
+are pinned as well: clicking an open card again folds it and spends
+**no** request, clicking another card folds the first and spends
+**one**, and the open card's detail is read **once per tick** — the
+tick reads it, then the read model, then writes the answer into the
+card that is on the page.  A plan whose detail cannot be read says so
+**in its own card** rather than leaving the list blank.
 
 Scan target
 -----------
@@ -54,17 +63,18 @@ _STYLE_CSS = _REPO_ROOT / "frontend" / "style.css"
 _CARD_FUNCTION = "schedulerCard"
 
 #: The function that opens a card, or folds it again.
-_TOGGLE_FUNCTION = "toggleSchedulerCard"
+_TOGGLE_FUNCTION = "togglePlanCard"
 
-#: The function that puts the cards the operator has opened back the
-#: way they left them.
-_RESTORE_FUNCTION = "schedulerRestoreOpenCards"
+#: The function that puts the card the operator opened back the way
+#: they left it.
+_RESTORE_FUNCTION = "schedulerRestoreExpandedCard"
 
-#: The function that refreshes one card's detail in the background.
-_REFRESH_FUNCTION = "schedulerRefreshCardDetail"
+#: The function that asks the open plan how it is doing.  It is the
+#: **only** reader of the plan's detail.
+_REFRESH_FUNCTION = "refreshExpandedPlan"
 
-#: The function that decides whether a card's detail has gone stale.
-_STALE_FUNCTION = "schedulerCardDetailStale"
+#: The function that puts the answer into the card that is on the page.
+_WRITE_FUNCTION = "schedulerWriteCardDetail"
 
 #: The function that finds the card of one plan on the page.
 _CARD_ELEMENT_FUNCTION = "schedulerCardElement"
@@ -73,6 +83,33 @@ _CARD_ELEMENT_FUNCTION = "schedulerCardElement"
 #: is showing, and the word a failed request leaves behind.
 _DETAIL_HTML_FUNCTION = "schedulerCardDetailHtml"
 _ERROR_HTML_FUNCTION = "schedulerCardErrorHtml"
+
+#: The variable that names the one plan whose card is open.
+_EXPANDED_STATE = "_expandedPlanId"
+
+#: The functions that make up the scheduler panel's read path.  Each of
+#: them is asked the same question: may this one spend a request on the
+#: open plan's detail?
+_PANEL_READ_PATH = (
+    "schedulerCard",
+    "renderSchedulerCards",
+    "renderScheduler",
+    "loadSchedulerState",
+    "refreshScheduler",
+    "refreshExpandedPlan",
+)
+
+#: The function that draws the panel's one list of cards.
+_PLAN_RENDERER = "renderSchedulerCards"
+
+#: The function that paints the whole panel.
+_SCHEDULER_RENDERER = "renderScheduler"
+
+#: The function that reads the panel's read model.
+_STATE_LOADER = "loadSchedulerState"
+
+#: The function that runs one tick of the panel's poll.
+_TICK_FUNCTION = "refreshScheduler"
 
 #: The fields the running side owns.  They are the plan's own clock,
 #: the slot clock it falls back to, and the backend's eviction flag.
@@ -106,21 +143,10 @@ _COLLAPSED = 'data-expanded="false"'
 
 #: The detail endpoint the card opens.  The path is matched loosely
 #: because the plan id is interpolated into it.
-_DETAIL_PATH = re.compile(r"/scheduler/plan/[^\s`'\"]*?/detail")
+_DETAIL_PATH = re.compile(r"/plan/\$\{[^}]*\}/status")
 
 #: A write: the way this codebase asks for a POST.
 _POST = re.compile(r"""method\s*:\s*["']POST["']""")
-
-#: The cache the opened cards' details are kept in.
-_DETAIL_CACHE = "_schedulerCardDetails"
-
-#: The lifetime of one cached detail.  The panel polls its read model
-#: every five seconds, and an open card that never catches up with the
-#: plan it is about is a card that answers a question nobody asked.
-_TTL_CONSTANT = "SCHEDULER_CARD_DETAIL_TTL_MS"
-
-#: The field the cache keeps the time a detail was fetched under.
-_FETCHED_AT = "at"
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +189,17 @@ def _function_body(source: str, name: str) -> str:
             return "\n".join(collected)
         collected.append(line)
     raise AssertionError(f"unterminated function {name}()")
+
+
+def _catch_branch(body: str) -> str:
+    """Return the part of a function body that runs when it fails.
+
+    The branch starts at the first ``catch`` and runs to the end of the
+    body — which is where the ``finally`` that follows it begins.
+    """
+    index = body.find("catch")
+    assert index != -1, "the function has no catch branch"
+    return body[index:]
 
 
 # ---------------------------------------------------------------------------
@@ -208,42 +245,52 @@ def test_detail_request_only_on_expand() -> None:
     five seconds, for a detail the operator may never look at — and a
     folded card would no longer be free.
 
-    So the request lives in the two functions that serve an **open**
-    card: the toggle (the operator's own click) and the refresh (the
-    background refresh that keeps an open card current).  The refresh
-    asks only for a card that is open — a folded card is fetched when
-    the operator opens it, not behind their back — and no renderer may
-    ask for it.
+    So the request lives in exactly one place: the function that asks
+    the open plan how it is doing.  Every other function of the panel's
+    read path — the card, the renderer, the panel, the read model and
+    the tick — may not ask for it.  And that one function returns
+    **before** it asks, when no card is open: a folded card is worth
+    exactly what the panel already knows, and the panel already has
+    that.
     """
     source = _source(_APP_JS)
-    toggle = _function_body(source, _TOGGLE_FUNCTION)
-    refresh = _function_body(source, _REFRESH_FUNCTION)
 
-    assert _DETAIL_PATH.search(toggle), (
-        f"{_TOGGLE_FUNCTION}() never asks for the plan's detail, so "
-        "opening a card opens an empty one."
+    readers = [
+        name
+        for name in _PANEL_READ_PATH
+        if _DETAIL_PATH.search(_function_body(source, name))
+    ]
+    assert readers == [_REFRESH_FUNCTION], (
+        f"the plan's detail is read in {readers}; it is read in "
+        f"{_REFRESH_FUNCTION}() and nowhere else. A renderer that asked "
+        "for it would spend one request per plan on every poll, for a "
+        "detail the operator may never look at."
     )
 
-    assert _DETAIL_PATH.search(refresh), (
+    refresh = _function_body(source, _REFRESH_FUNCTION)
+
+    request = _DETAIL_PATH.search(refresh)
+    assert request is not None, (
         f"{_REFRESH_FUNCTION}() never asks for the plan's detail, so a "
         "card whose answer has grown old never catches up with the plan "
         "it is about."
     )
 
-    assert re.search(r"""dataset\.expanded\s*!==\s*["']true["']""", refresh), (
-        f"{_REFRESH_FUNCTION}() does not ask whether the card is open. A "
-        "folded card must not be fetched behind the operator's back — the "
-        "fold is what keeps a folded card free."
+    early = re.search(
+        r"if\s*\(\s*!\s*[A-Za-z_$][\w$]*\s*\)\s*return\s+null", refresh
+    )
+    assert early is not None, (
+        f"{_REFRESH_FUNCTION}() does not return early when no card is "
+        "open. A folded card is worth exactly what the panel already "
+        "knows, and the panel already has that — so the read is spent on "
+        "nothing."
     )
 
-    for renderer in (_CARD_FUNCTION, _RUNNING_RENDERER, _QUEUE_RENDERER):
-        body = _function_body(source, renderer)
-        assert _DETAIL_PATH.search(body) is None, (
-            f"{renderer}() asks for the plan's detail. The detail is "
-            "asked for when the operator opens the card — asking for it "
-            "while the card is folded spends a request per plan on every "
-            "poll."
-        )
+    assert early.start() < request.start(), (
+        f"{_REFRESH_FUNCTION}() asks for the detail before it checks "
+        "whether a card is open. The check has to come first, or the "
+        "check is a comment."
+    )
 
 
 def test_toggle_does_not_post() -> None:
@@ -257,7 +304,7 @@ def test_toggle_does_not_post() -> None:
     """
     source = _source(_APP_JS)
 
-    for name in (_CARD_FUNCTION, _TOGGLE_FUNCTION):
+    for name in (_CARD_FUNCTION, _TOGGLE_FUNCTION, _REFRESH_FUNCTION):
         body = _function_body(source, name)
         assert _POST.search(body) is None, (
             f"{name}() calls a POST endpoint. Folding and opening a card "
@@ -328,40 +375,58 @@ def test_renders_into_cards_container() -> None:
 
 
 def test_expand_reuses_the_cached_detail() -> None:
-    """A card that was opened before must not be asked for again.
+    """The read budget must not grow with what the operator clicks.
 
-    The panel repaints every five seconds, and a card that was opened
-    is re-opened by the repaint.  Without a cache the operator's card
-    would ask for its detail on every repaint — one request per five
-    seconds for a plan whose answer has not changed.
+    The panel is an **accordion**: at most one card is open at any
+    moment.  That is what keeps the read budget flat, and two promises
+    follow from it:
 
-    The cache is keyed by the plan's id, and it is consulted **before**
-    the request: a card whose detail is already known must never reach
-    the request at all.
+    * clicking the **open** card again folds it and spends **no**
+      request — a click that was only meant to fold must not cost
+      anything;
+    * clicking **another** card folds the first one and spends
+      **exactly one** request — the new card's.
+
+    So the toggle reads the detail once and only once, and the fold
+    branch returns before that read.
     """
     source = _source(_APP_JS)
     toggle = _function_body(source, _TOGGLE_FUNCTION)
 
-    request = _DETAIL_PATH.search(toggle)
-    assert request is not None, (
-        f"{_TOGGLE_FUNCTION}() never asks for the plan's detail."
+    reads = re.findall(re.escape(_REFRESH_FUNCTION) + r"\(", toggle)
+    assert len(reads) == 1, (
+        f"{_TOGGLE_FUNCTION}() reads the plan's detail {len(reads)} times. "
+        "Opening a card is one request and folding it is none — the read "
+        "budget must not grow with what the operator clicks."
     )
 
-    assert _DETAIL_CACHE in toggle, (
-        f"{_TOGGLE_FUNCTION}() keeps no cache of the details it has "
-        "already fetched. Opening a card twice is two requests for one "
-        "answer."
+    fold_at = toggle.index(f"{_EXPANDED_STATE} === id")
+    read_at = toggle.index(f"{_REFRESH_FUNCTION}(")
+    assert fold_at < read_at, (
+        f"{_TOGGLE_FUNCTION}() reads the plan's detail before it has "
+        "decided whether the card is being folded or opened."
     )
 
-    consulted = [
-        match.start()
-        for match in re.finditer(re.escape(_DETAIL_CACHE), toggle)
-        if match.start() < request.start()
-    ]
-    assert consulted, (
-        f"{_TOGGLE_FUNCTION}() asks for the detail before it looks at the "
-        "cache. The cache has to be consulted first, or it is a cache "
-        "nobody reads."
+    fold_branch = toggle[fold_at:read_at]
+    assert "return" in fold_branch, (
+        f"{_TOGGLE_FUNCTION}() does not return after folding the open "
+        "card, so clicking an open card again goes on to read the plan's "
+        "detail. A click that was only meant to fold spent a request."
+    )
+    assert f"{_EXPANDED_STATE} = null" in fold_branch, (
+        f"{_TOGGLE_FUNCTION}() folds the open card without letting go of "
+        "it, so the panel still believes a card is open."
+    )
+
+    other_branch = toggle[:fold_at]
+    assert f"{_EXPANDED_STATE} !== id" in other_branch, (
+        f"{_TOGGLE_FUNCTION}() does not fold the card that is open when "
+        "another one is opened. The panel is an accordion: at most one "
+        "card is open at any moment."
+    )
+    assert 'dataset.expanded = "false"' in other_branch, (
+        f"{_TOGGLE_FUNCTION}() folds the card that was open without "
+        "saying so, so the operator is left with two cards that look open."
     )
 
 
@@ -373,37 +438,43 @@ def test_detail_failure_stays_in_the_card() -> None:
     read is a worse answer than a card that says what went wrong — and
     a card whose detail was cleared is a card that says nothing at all.
 
-    The card is never emptied to say it, and a card that still holds
-    an answer keeps it: a failed refresh learned nothing, so what the
-    card shows is still the best answer there is.
+    So the failed read hands back the word that says what went wrong,
+    and the write puts it into the card that is on the page — and only
+    into the card that is still the open one.
     """
     source = _source(_APP_JS)
 
-    for name in (_TOGGLE_FUNCTION, _REFRESH_FUNCTION):
-        body = _function_body(source, name)
+    refresh = _function_body(source, _REFRESH_FUNCTION)
 
-        assert "catch" in body, (
-            f"{name}() does not catch a failed detail request. An "
-            "uncaught failure empties the card and leaves the operator "
-            "with a card that says nothing."
-        )
+    assert "catch" in refresh, (
+        f"{_REFRESH_FUNCTION}() does not catch a failed detail request. An "
+        "uncaught failure escapes the poll and the card keeps showing an "
+        "answer that is no longer being kept fresh."
+    )
 
-        assert "innerHTML" in body, (
-            f"{name}() never writes into the card. A failed request has "
-            "to leave a word in the card it failed for."
-        )
+    branch = _catch_branch(refresh)
+    assert f"{_ERROR_HTML_FUNCTION}(" in branch, (
+        f"{_REFRESH_FUNCTION}() does not say what went wrong when the read "
+        "fails. A card that cannot say what went wrong is a card that "
+        "says nothing."
+    )
+    assert "innerHTML" not in branch, (
+        f"{_REFRESH_FUNCTION}() writes into the card itself. The write "
+        f"belongs to {_WRITE_FUNCTION}(), which is what decides which "
+        "card the answer goes to."
+    )
 
-        assert 'innerHTML = ""' not in body, (
-            f"{name}() empties the card when the detail cannot be read. "
-            "The other plans in the list are fine, and they must stay "
-            "on screen."
-        )
+    write = _function_body(source, _WRITE_FUNCTION)
 
-        assert "schedulerCardErrorHtml" in body, (
-            f"{name}() does not say what went wrong in the card it failed "
-            "for. A failed detail has to leave a word where the operator "
-            "is looking."
-        )
+    assert _EXPANDED_STATE in write, (
+        f"{_WRITE_FUNCTION}() does not check which card is open, so an "
+        "answer that arrives after the operator folded the card is "
+        "written into a card nobody is looking at."
+    )
+    assert f"{_CARD_ELEMENT_FUNCTION}(" in write, (
+        f"{_WRITE_FUNCTION}() never looks the card up, so it has nowhere "
+        "to put the answer."
+    )
 
 
 def test_detail_request_goes_through_the_api_wrapper() -> None:
@@ -411,25 +482,24 @@ def test_detail_request_goes_through_the_api_wrapper() -> None:
 
     Every request the page makes carries the guard header
     ``X-PDT-Request: 1``, and exactly two functions attach it.  A bare
-    ``fetch(`` in the toggle — or in the refresh that keeps an open
-    card current — would answer 403 at runtime: the request would go
-    out and come back refused, which reads on screen as a plan whose
-    detail cannot be read.
+    ``fetch(`` in the function that asks the open plan how it is doing
+    would answer 403 at runtime: the request would go out and come back
+    refused, which reads on screen as a plan whose detail cannot be
+    read.
     """
     source = _source(_APP_JS)
 
-    for name in (_TOGGLE_FUNCTION, _REFRESH_FUNCTION):
-        body = _function_body(source, name)
+    refresh = _function_body(source, _REFRESH_FUNCTION)
 
-        assert "api(" in body, (
-            f"{name}() does not ask through the api() wrapper, so the "
-            "request carries no guard header and is refused."
-        )
+    assert "api(" in refresh, (
+        f"{_REFRESH_FUNCTION}() does not ask through the api() wrapper, so "
+        "the request carries no guard header and is refused."
+    )
 
-        assert "fetch(" not in body, (
-            f"{name}() calls fetch() directly. Every request must go "
-            "through api(), which attaches the guard header."
-        )
+    assert "fetch(" not in refresh, (
+        f"{_REFRESH_FUNCTION}() calls fetch() directly. Every request must "
+        "go through api(), which attaches the guard header."
+    )
 
 
 def test_the_card_takes_the_row_and_nothing_else() -> None:
@@ -491,61 +561,53 @@ def test_the_actions_travel_on_the_row() -> None:
 
 
 def test_the_detail_cache_expires() -> None:
-    """A card's detail must not be kept for ever.
+    """The open card's detail must be read once per tick, and no more.
 
     The panel polls its read model every five seconds, and the point of
-    an open card is to show what the plan is doing **now**.  A cache
-    that never expires shows the operator the answer they saw when they
-    opened the card, for as long as the page is open — which is the
-    opposite of what an open card is for.
+    an open card is to show what the plan is doing **now**.  An answer
+    that was fetched when the card was opened and never again shows the
+    operator what they saw then, for as long as the page is open —
+    which is the opposite of what an open card is for.
 
-    So the cache records when the detail was fetched, and the panel
-    asks again once the answer is older than the poll interval.  What
-    it must **not** do is throw the answer away to ask again: the
-    answer stays on the screen until the new one replaces it, and the
-    card is not folded and opened again on the way.
+    So the tick reads the open plan's status, then the read model, and
+    then writes the answer into the card.  The order matters: the answer
+    has to be in hand when the list is redrawn, or the open card blinks
+    empty once every tick.
+
+    And the detail is read by **that** tick and by no timer of its own
+    — a second timer would double the read rate for a card nobody asked
+    to be watched.
     """
     source = _source(_APP_JS)
 
-    assert _TTL_CONSTANT in source, (
-        f"the card's detail cache has no lifetime ({_TTL_CONSTANT} is "
-        "nowhere in the source). A cache that never expires shows the "
-        "operator the answer they saw when they opened the card, for as "
-        "long as the page is open."
+    tick = _function_body(source, _TICK_FUNCTION)
+
+    read_at = tick.index(f"{_REFRESH_FUNCTION}(")
+    state_at = tick.index(f"{_STATE_LOADER}(")
+    write_at = tick.index(f"{_WRITE_FUNCTION}(")
+
+    assert read_at < state_at < write_at, (
+        f"{_TICK_FUNCTION}() must read the open plan's status, then the "
+        "read model, then write the answer into the card — in that order. "
+        "An answer that arrives after the redraw leaves the open card "
+        "empty long enough for the operator to see it blink, once every "
+        "tick."
     )
 
-    toggle = _function_body(source, _TOGGLE_FUNCTION)
-    assert re.search(r"\b" + _FETCHED_AT + r"\s*:", toggle), (
-        f"{_TOGGLE_FUNCTION}() does not record when the detail was "
-        "fetched, so nothing can tell a fresh answer from a stale one."
+    timers = re.findall(r"setInterval\(\s*([A-Za-z_$][\w$]*)", source)
+    assert timers.count(_TICK_FUNCTION) == 1, (
+        "the scheduler's poll timer is registered "
+        f"{timers.count(_TICK_FUNCTION)} times. The open card's detail is "
+        f"read by {_TICK_FUNCTION}() and by no timer of its own."
     )
 
-    stale = _function_body(source, _STALE_FUNCTION)
-    assert _TTL_CONSTANT in stale, (
-        f"{_STALE_FUNCTION}() does not compare the age of the cached "
-        "detail against the lifetime it is given."
-    )
-    assert "Date.now()" in stale, (
-        f"{_STALE_FUNCTION}() never reads the clock, so it cannot tell "
-        "an old answer from a fresh one."
-    )
-
-    restore = _function_body(source, _RESTORE_FUNCTION)
-    assert _STALE_FUNCTION in restore, (
-        f"{_RESTORE_FUNCTION}() puts the open cards back without asking "
-        "whether what they show has gone stale, so an open card never "
-        "catches up with the plan it is about."
-    )
-    assert _REFRESH_FUNCTION in restore, (
-        f"{_RESTORE_FUNCTION}() never asks again. A card that was opened "
-        "shows what it showed when it was opened, for ever."
-    )
-    assert _TOGGLE_FUNCTION not in restore, (
-        f"{_RESTORE_FUNCTION}() goes through {_TOGGLE_FUNCTION}() to ask "
-        "again. The toggle folds the card and opens it again — the "
-        "operator watches their card twitch every five seconds, and the "
-        "card goes blank while the new answer is on its way."
-    )
+    for name in (_REFRESH_FUNCTION, _WRITE_FUNCTION, _TOGGLE_FUNCTION):
+        body = _function_body(source, name)
+        assert "setInterval" not in body, (
+            f"{name}() registers a timer of its own. The open card's "
+            "detail is read once per tick; a second timer reads it twice "
+            "as often, for a card nobody asked to be watched."
+        )
 
 
 def test_the_answer_goes_to_the_card_that_is_on_the_page() -> None:
@@ -557,37 +619,31 @@ def test_the_answer_goes_to_the_card_that_is_on_the_page() -> None:
     node that is no longer on the page: the card the operator is
     looking at stays empty, and nothing says why.
 
-    So the card is looked up **again** after the request, and the answer
-    is written into the card that is there now.  That goes for the
-    background refresh too: its answer belongs to the card that is on
-    the page when the answer arrives.
+    So the card is looked up **again** after the request, by the plan's
+    id, and the answer is written into the card that is there now — and
+    only if that card is still the open one.
     """
     source = _source(_APP_JS)
 
-    for name in (_TOGGLE_FUNCTION, _REFRESH_FUNCTION):
-        body = _function_body(source, name)
+    write = _function_body(source, _WRITE_FUNCTION)
 
-        request = _DETAIL_PATH.search(body)
-        assert request is not None, (
-            f"{name}() never asks for the plan's detail."
-        )
+    guard_at = write.index(_EXPANDED_STATE)
+    lookup_at = write.index(f"{_CARD_ELEMENT_FUNCTION}(")
+    write_at = write.index("innerHTML")
 
-        lookups = [
-            match.start()
-            for match in re.finditer(re.escape(_CARD_ELEMENT_FUNCTION) + r"\(", body)
-        ]
-        assert lookups, (
-            f"{name}() never looks the card up, so it has nowhere to put "
-            "the answer."
-        )
+    assert guard_at < lookup_at < write_at, (
+        f"{_WRITE_FUNCTION}() writes the answer without looking the card "
+        "up again. The panel redraws its cards every five seconds, and "
+        "the card the request was made from may be gone by the time the "
+        "answer arrives — the answer has to go to the card that is on "
+        "the page now, and only while that card is the open one."
+    )
 
-        assert any(position > request.start() for position in lookups), (
-            f"{name}() looks the card up only before the request. The "
-            "panel redraws its cards every five seconds, and the card the "
-            "request was made from may be gone by the time the answer "
-            "arrives — the answer has to go to the card that is on the "
-            "page now."
-        )
+    element = _function_body(source, _CARD_ELEMENT_FUNCTION)
+    assert "dataset.planId" in element, (
+        f"{_CARD_ELEMENT_FUNCTION}() does not find the card by the plan's "
+        "id, so an answer cannot be traced back to the plan it is about."
+    )
 
 
 def test_every_class_the_card_uses_has_a_rule() -> None:

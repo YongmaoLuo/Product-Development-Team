@@ -100,6 +100,10 @@ from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (  # noqa: E402
     _World,
     SCREEN_DIR,
 )
+from tests.e2e.plan_scheduler._playwright_gate import (  # noqa: E402
+    browser_failure_or_skip,
+    interpreter_or_skip,
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -253,19 +257,7 @@ def _walkthrough(
     )
     if result.returncode != 0:
         combined = f"{result.stdout}\n{result.stderr}"
-        if (
-            "Executable doesn't exist" in combined
-            or "playwright install" in combined
-            or "BrowserType.launch" in combined
-        ):
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not; the panel cannot be driven"
-            )
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        browser_failure_or_skip(combined, result.returncode)
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
@@ -283,13 +275,7 @@ def interpreter():
     plan is run, and the case says out loud that the panel was not
     driven.  A panel that was not driven proves nothing about the panel.
     """
-    found = _playwright_interpreter()
-    if found is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    found = interpreter_or_skip(_playwright_interpreter())
     return found
 
 

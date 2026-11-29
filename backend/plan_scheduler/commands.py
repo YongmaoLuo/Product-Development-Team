@@ -36,9 +36,13 @@ owner rather than working the answer out a second time:
   is a plan fact, and the reader derives it from the plan tables.  The
   executor never keeps a copy of it, and never guesses it from the
   phase: a plan in ``executing`` whose process is gone is not running.
-* **"how many plans hold compute, and who may be interrupted?"** — the
-  capacity ledger.  The candidate set is the ledger's: a plan that is
-  working *and* has been running for at least ``M`` seconds.
+* **"how many plans hold compute?"** — the live-plan set: the facts'
+  union of the execution side and the verification side, one plan once.
+  It is the number the panel draws as "used" and the number the
+  admission decides on, so the two cannot disagree about it.
+* **"who may be interrupted?"** — the capacity ledger.  The candidate
+  set is the ledger's: a plan that is working *and* has been running
+  for at least ``M`` seconds.
 * **"which of them do I interrupt?"** — the policy.  Among the
   candidates it is the one that stands **last in the line**: the plan
   with the largest priority number, and among the plans of that
@@ -173,11 +177,12 @@ import logging
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
-from .capacity import CapacityLedger
+from .capacity import CapacityLedger, admit_plan
 from .config import DEFAULT_CAPACITY, DEFAULT_MIN_RUNTIME_SECONDS
 from .facts import IMPORT_FAILED_PHASE, QUEUED_PHASE
+from .live_plans import live_plan_ids
 from .policy import select_victim
 from .retry import is_db_locked, retry_on_busy
 from .store import SqliteSchedulerStore
@@ -972,7 +977,23 @@ A resume takes the pause **away**: the plan is not parked any
         # interrupt somebody have to pick their victim out of the same
         # candidate set at the same moment.
         capacity, min_runtime = self._current_settings()
-        if self._ledger.used() < capacity:
+        #
+        # The capacity is compared against ``live_ids`` — the plans that
+        # are working right now, which is the set the tick admits against
+        # and the panel draws as "used" — and never against the ledger's
+        # own count.  The ledger records the plans that went through the
+        # scheduler's admission, so a plan that was started any other way
+        # is working and is not in it: a ledger count says "there is
+        # room" while the machine is full, and one more plan walks in
+        # silently.  The ledger still names the candidates that may be
+        # interrupted (``_select_victim``); it does not say how many
+        # plans are working, and it must not decide that again.
+        live_ids = self._live_plan_ids()
+        admitted = admit_plan(
+            plan_count=len(live_ids), capacity_total=capacity,
+            requesting_plan_id=plan_id, live_ids=live_ids,
+        )
+        if admitted:
             return STARTED, "slot_free"
 
         victim = self._select_victim(min_runtime)
@@ -1220,6 +1241,32 @@ A resume takes the pause **away**: the plan is not parked any
         spec = self._facts.start_spec(plan_id)
         phase = spec.get("phase") if isinstance(spec, dict) else None
         return None if phase is None else str(phase)
+
+    def _live_plan_ids(self) -> List[str]:
+        """Return the ids of the plans that are working, each of them once.
+
+        The live-plan set is the union of the execution side and the
+        verification side, and a plan on both sides is **one** plan: it
+        holds one slot, not two.  It is the set the tick admits against
+        and the set the panel draws as "used", and it is put together by
+        :func:`plan_scheduler.live_plans.live_plan_ids` — the one place
+        that knows how a plan is counted — so the admission and the
+        panel cannot disagree about how many plans are working.
+
+        The ids come from the plan facts, and the facts reader carries
+        the plans that are alive right now: a plan that was started
+        outside the scheduler holds compute and is in this set even
+        though the scheduler never gave it a slot.
+
+        Returns:
+            The ids of the working plans, sorted.  Empty when nothing is
+            working.
+        """
+        facts_ids = [
+            str(row.get("plan_id") or "")
+            for row in self._facts.active_plans()
+        ]
+        return sorted(live_plan_ids(facts_ids, ()))
 
     def _refuse_unknown_plan(self, plan_id: str) -> Tuple[str, Optional[str]]:
         """Refuse a plan the scheduler does not know.

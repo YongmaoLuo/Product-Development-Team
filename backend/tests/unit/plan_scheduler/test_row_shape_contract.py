@@ -136,6 +136,8 @@ TOP_LEVEL_KEYS = {
     "over_capacity",
     "queue",
     "running",
+    "plans",
+    "fleet",
     "waiting",
     "parked",
     "stopping",
@@ -239,18 +241,22 @@ def test_top_level_keys_unchanged() -> None:
     """The document still carries exactly its ten keys.
 
     The phase was added to the **rows**, and the document is not a row:
-    a reader that finds a ninth key at the top level is reading a
+    a reader that finds a key the top level does not name is reading a
     document whose shape has moved, and every reader that was written
     against these keys is now reading a document it was not written
     for.
 
-    The seventh key is ``waiting`` — the finishing stage's waits.  It
+    The sixth and the seventh keys are ``plans`` and ``fleet`` — the
+    cards the panel draws and the fleet's reading, handed on value by
+    value.
+
+    The eighth key is ``waiting`` — the finishing stage's waits.  It
     is there on purpose: the panel's waiting block and its terminal
     block read **one** read model, and a document that dropped the
     waiting list would leave the waiting block without anything to
     read.
 
-    The eighth key, ``parked``, was written down here too, so that the
+    The ninth key, ``parked``, was written down here too, so that the
     next person to touch the whitelist knows it is deliberate.
 
     The tenth key, ``framework_fixes``, is the framework-fix lane's own

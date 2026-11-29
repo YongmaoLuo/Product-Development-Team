@@ -13,11 +13,11 @@ The wording is the Feishu card's own — the panel and the card cannot
 disagree about what a plan is doing — and asking for it is a **read**:
 it writes nothing.
 
-``GET /api/scheduler/finishing`` — the plans that are being **finished**:
-the ones in the finishing stage, with the phase they are in and the
-questions they are waiting on.  They are in no queue and in no running
-line, so the read model below cannot name them — a plan being finished
-holds no slot and waits for no capacity.
+The plans that are being **finished** — the ones in the finishing stage,
+with the phase they are in and the questions they are waiting on — ride
+on that same document, under ``finishing_plans``.  They are in no queue
+and in no running line, so the read model below cannot name them — a
+plan being finished holds no slot and waits for no capacity.
 
 ``POST /api/scheduler/capacity`` — the operator's capacity knob: how
 many plans may run at the same time, written while the scheduler runs.
@@ -47,11 +47,13 @@ answer on.  A second reader would be a second answer to the same
 question, and the only way of telling the two apart would be to watch a
 plan start in the wrong order.
 
-The finishing endpoint is the one place that reads a row of its own:
-the plans that are being finished are not in the read model at all,
-and their phase lives in the routing table — the same table the plans
-listing reads, so the phase here and the phase in the sidebar are the
-same fact.
+The finishing plans are the one place that reads a row of its own:
+they are not in the engine's read model at all, and their phase lives
+in the routing table — the same table the plans listing reads, so the
+phase here and the phase in the sidebar are the same fact.  They ride
+on the state document rather than on a route of their own: a second
+aggregate read would be a second answer to the same question, and the
+panel would be looking at two documents that could drift apart.
 
 The same goes for the actions.  The **policy** — what a promotion is,
 who may be interrupted, what a start does when the capacity is full —
@@ -62,15 +64,21 @@ command's own vocabulary of outcomes becomes an HTTP status code and a
 document, and the rules of that translation are the same for all four
 actions.
 
-The ten keys
+The twelve keys
 --------------
 ``capacity``, ``queue_length``, ``over_capacity``, ``queue``,
-``running``, ``waiting``, ``parked``, ``framework_fixes``, ``stopping``
-and ``generated_at`` — the document
-the panel renders andthe LUI reports.  The list lives in
+``running``, ``plans``, ``fleet``, ``waiting``, ``parked``,
+``framework_fixes``, ``stopping`` and ``generated_at`` — the document
+the panel renders and the LUI reports.  The list lives in
 :func:`plan_scheduler.snapshot.build`, which is the only place it is
 written down; this module does not repeat it, because a second copy of
 the key set is a second thing to keep in step with the first.
+
+The ``plans`` are the cards — one row per plan the scheduler's scope
+keeps — and the ``fleet`` is the fleet's own reading, handed on value
+by value.  The count the panel draws beside them, ``capacity.used``,
+is that same ``plan_count``: it is one number written twice, not two
+numbers that happen to agree.
 
 The ``parked`` list is the plans that stopped for want of provider
 capacity.  It holds no slot and is in no line, so the panel would not
@@ -106,8 +114,8 @@ the endpoint's OpenAPI description, and that description is frozen by
 the approved baseline (``tests/api/openapi_snapshot.json``).  It is
 refreshed when that baseline is re-taken, not here.
 
-The one key the route adds
---------------------------
+The keys the route adds
+----------------------
 ``review_queue`` is the route's own: the snapshot does not carry it,
 because the snapshot knows about plans and not about the questions a
 person is being waited on.  It is the 「待你审核」 block — the open
@@ -119,12 +127,20 @@ is waiting whether the scheduler has anything to run or not, and a
 panel that only shows it while the scheduler is busy hides it exactly
 when it is the only thing there is.
 
+``finishing_plans`` is the other one: the plans that are being
+finished, which the engine's snapshot cannot name because they are in
+no queue and in no running line.  It is a list of the read model's own
+rows, so the panel reads them the way it reads every other row — out
+of the one document it already polls.
+
 What an idle scheduler answers
 ------------------------------
-An empty document: an empty queue, nothing running, ``used = 0``.  Nota 404 (this route is registered ahead of the frontend catch-all, so a
-GET on it is never answered with a file) and not a 500 — the panel
-polls this endpoint, and a panel that breaks when there is nothing to
-show cannot tell "nothing is running" from "the scheduler is broken".
+An empty document: an empty queue, nothing running, no cards,
+``used = 0`` and an empty fleet block.  Not a 404 (this route is
+registered ahead of the frontend catch-all, so a GET on it is never
+answered with a file) and not a 500 — the panel polls this endpoint,
+and a panel that breaks when there is nothing to show cannot tell
+"nothing is running" from "the scheduler is broken".
 
 The same document is the answer to every way of not having one: no
 engine on the app, an engine that raises while reading its state, and
@@ -385,9 +401,12 @@ def _empty_snapshot() -> Dict[str, Any]:
     """The idle scheduler's read model.
 
     Assembled by the production builder out of an empty state, so the
-    idle document has the very same nine keys as a busy one — a caller
-    does not have to branch on "is there anything to show" before it
-    can read the answer.
+    idle document has the very same twelve keys as a busy one — a
+    caller does not have to branch on "is there anything to show"
+    before it can read the answer.  The ``plans`` are an empty list and
+    the ``fleet`` an empty block: there is no reading to hand on, and
+    the shape of the document does not depend on whether the scheduler
+    was running.
     """
     return build({})
 
@@ -540,6 +559,10 @@ def _apply_kind(document: Dict[str, Any], kind: str) -> Dict[str, Any]:
     answer: a repair plan holds a slot like any other plan, and the
     operator looking at the repair column still has to know how much of
     the scheduler is in use.
+
+    The ordinary partition is the queue, the running line, the parked
+    plans, the cards and the waits: a repair plan is in the lane's
+    column or in the ordinary one, never in both.
     """
     answer = dict(document)
 
@@ -548,7 +571,7 @@ def _apply_kind(document: Dict[str, Any], kind: str) -> Dict[str, Any]:
         return answer
 
     if kind == KIND_FRAMEWORK_FIX:
-        for name in _ROW_LISTS + ("waiting",):
+        for name in _ROW_LISTS + ("waiting", "plans"):
             answer[name] = []
         answer["queue_length"] = 0
         return answer
@@ -556,6 +579,11 @@ def _apply_kind(document: Dict[str, Any], kind: str) -> Dict[str, Any]:
     return answer
 
 
+# The description below is the **published** HTTP contract: FastAPI puts
+# the handler's docstring into the OpenAPI document, and
+# ``tests/api/test_openapi_unchanged.py`` compares that document against a
+# committed snapshot and fingerprint.  Rewording it is a change to the
+# contract, and it has to be done together with that baseline — not here.
 @router.get("/api/scheduler/state")
 def get_scheduler_state(
     request: Request,
@@ -563,7 +591,7 @@ def get_scheduler_state(
 ) -> Dict[str, Any]:
     """Answer with the scheduler's read model.
 
-    The engine's own snapshot: the nine keys, the queue in the
+    The engine's own snapshot: the twelve keys, the queue in the
     production order, the numbers the panel shows beside the flags
     that describe them.
 
@@ -582,6 +610,11 @@ def get_scheduler_state(
     """
     document = _scheduler_read_model(request, kind)
     document["review_queue"] = _review_queue()
+    # The finishing plans ride on this document rather than on a route
+    # of their own: a second aggregate read would be a second answer
+    # to the same question, and the panel would have two documents
+    # that could drift apart.
+    document["finishing_plans"] = _finishing_plans(request)
     return document
 
 
@@ -618,7 +651,7 @@ def _scheduler_read_model(
 
     if not isinstance(snapshot, Mapping):
         # An answer that is not a document is not the read model: the
-        # panel reads the nine keys by name, and a document without them
+        # panel reads the twelve keys by name, and a document without them
         # leaves it reading keys that are not there.  The idle document
         # is the one answer this route is allowed to give on its own,
         # so the panel keeps polling and keeps getting the read model.
@@ -657,13 +690,13 @@ def _scheduler_read_model(
 #: The phases that mean "this plan is being finished".
 FINISHING_PHASES = ("post_processing", "postprocess_failed")
 
-#: The label each of those phases is drawn with.  The words are the
-#: panel's, and they are said once here: the same phase must not be
-#: labelled two ways in two places.
-FINISHING_PHASE_LABELS = {
-    "post_processing": "收尾中",
-    "postprocess_failed": "收尾失败",
-}
+# The **label** of those phases is not said here.  It is read from the
+# one table — ``plan_state.PHASE_LABELS``, through
+# :func:`_phase_label_for` — like every other label this route
+# publishes: the phase code says which stage the plan is in, and the
+# table says what that stage is called.  A second table here would be a
+# second wording of the same two phases, and it would be the one that
+# nobody notices drifting when the server's word changes.
 
 
 def _finishing_rows(request: Request) -> List[Dict[str, Any]]:
@@ -674,10 +707,10 @@ def _finishing_rows(request: Request) -> List[Dict[str, Any]]:
     are the same fact and cannot tell two different stories.
 
     A routing table that cannot be opened is not a failure of the
-    panel: the endpoint answers with no finishing plans and the panel
-    shows its empty state.  The panel polls this endpoint every five
-    seconds, so a refusal here would be a refusal five times a minute
-    for as long as the operator sat there watching.
+    panel: the state document answers with no finishing plans and the
+    panel shows its empty state.  The panel polls the state endpoint
+    every five seconds, so a refusal here would be a refusal five
+    times a minute for as long as the operator sat there watching.
     """
     try:
         sm = _server._open_state_machine(request)
@@ -743,29 +776,35 @@ def _finishing_summary(plan_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-@router.get("/api/scheduler/finishing")
-def get_scheduler_finishing(request: Request) -> Dict[str, Any]:
-    """Answer with the plans that are being finished.
+def _finishing_plans(request: Request) -> List[Dict[str, Any]]:
+    """The plans that are being finished, as the read model's rows.
 
     The finishing stage is a phase of a plan's life, and it is a phase
-    the read model above does not carry: a plan being finished holds
+    the engine's read model does not carry: a plan being finished holds
     no slot and waits for no capacity, so it is in neither the queue
-    nor the running list.  This endpoint is where those plans are
-    named, and it names them with the two things an operator needs
-    about each of them:
+    nor the running list.  These rows are where those plans are named,
+    and each of them carries the two things an operator needs about
+    it:
 
-    * the **phase** — 收尾中 or 收尾失败 — so a plan whose finishing
-      stage failed is not mistaken for a plan that is still working;
+    * the **phase** — its code beside the label the server's one table
+      gives it (收尾中 or 收尾失败) — so a plan whose finishing stage
+      failed is not mistaken for a plan that is still working;
     * the **waiting rows** — the questions the stage is waiting on,
       with the three operations the waiting table offers.
 
-    The answer is a **read**: it starts no subprocess, opens no
-    database of its own beyond the routing table it is asked about,
-    and writes nothing.  A plan that is not being finished is not in
-    it, and no finishing plan at all is an empty list rather than an
-    error — the panel polls this endpoint, and an endpoint that fails
-    when there is nothing to report leaves the operator with a broken
-    panel and no way to tell an idle stage from a broken one.
+    They are part of the **state document** rather than a route of
+    their own: the panel's numbers all come from one read model, and a
+    second aggregate read would be a second answer to the same
+    question.
+
+    The rows are a **read**: no subprocess is started, no database is
+    opened beyond the routing table they are asked about, and nothing
+    is written.  A plan that is not being finished is not in them, and
+    no finishing plan at all is an empty list rather than an error —
+    the panel polls the state endpoint every few seconds, and an
+    answer that fails when there is nothing to report leaves the
+    operator with a broken panel and no way to tell an idle stage from
+    a broken one.
     """
     plans: List[Dict[str, Any]] = []
 
@@ -778,14 +817,14 @@ def get_scheduler_finishing(request: Request) -> Dict[str, Any]:
             {
                 "plan_id": plan_id,
                 "phase": phase,
-                "phase_label": FINISHING_PHASE_LABELS.get(phase, phase),
+                "phase_label": _phase_label_for(phase),
                 "postprocess": _finishing_summary(plan_id),
                 "waits": _finishing_waits(plan_id),
                 "updated_at": str(row.get("updated_at") or ""),
             }
         )
 
-    return {"plans": plans}
+    return plans
 
 
 # ---------------------------------------------------------------------------

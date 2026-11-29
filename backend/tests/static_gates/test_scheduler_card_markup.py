@@ -3,16 +3,22 @@ way to say that a card is collapsed.
 
 Why this gate exists
 --------------------
-The scheduler view draws two tables: ``#scheduler-running-table`` and
-``#scheduler-queue-table``.  A table cannot be collapsed — it is either
-there or it is not — so the panel could not show a plan as a card that
-starts folded and opens on demand: a plan's details are fetched only
-once they are wanted, not before.
+The scheduler view used to draw two tables — one for the running plans
+and one for the queue.  A table cannot be collapsed — it is either there
+or it is not — so the panel could not show a plan as a card that starts
+folded and opens on demand: a plan's details are fetched only once they
+are wanted, not before.
+
+The panel has **one list** now: ``#scheduler-plan-list``.  Every plan
+the scheduler knows about is a card in it, and the card says which
+group it belongs to — running, queued or terminal — through its own
+``data-span`` attribute.  The finishing block has a container of its
+own, ``#scheduler-finishing-cards``, because a plan that is being
+finished is in no queue and in no running line.
 
 Two things have to exist before any script can draw such a card:
 
-* a **container** for the cards, one per block, that the renderer
-  writes into;
+* a **container** for the cards that the renderer writes into;
 * a **rule** that says a collapsed card shows no detail.
 
 The collapse is a *front-end state* and nothing else: it is expressed
@@ -22,10 +28,9 @@ attribute is what the stylesheet keys on, so a card that says
 ``data-expanded="false"`` — the default the renderer writes — must have
 its detail hidden, and only a card that says ``"true"`` opens.
 
-The two tables' own list containers (``#scheduler-running-list`` and
-``#scheduler-queue-list``) stay: the end-to-end cases and the other
-gates read the panel through them, and removing an id is not what this
-change is about.
+The old containers are gone, and their absence is pinned here: an id
+that is still in the markup is an id a reader waits for a card that is
+never drawn.
 
 The card's detail is drawn as **sections** — a status header, a phase
 banner, a progress bar, the running tasks — and each section is a
@@ -55,22 +60,42 @@ _INDEX_HTML = _REPO_ROOT / "frontend" / "index.html"
 _STYLE_CSS = _REPO_ROOT / "frontend" / "style.css"
 _APP_JS = _REPO_ROOT / "frontend" / "app.js"
 
-#: The card containers of the two blocks of the scheduler panel.  Each
-#: one is the element a renderer writes the cards into.
-_CARD_CONTAINER_IDS = (
-    "scheduler-running-cards",
-    "scheduler-queue-cards",
-)
+#: The panel's one list: every plan the scheduler knows about is a card
+#: in it, and the card says which group it belongs to.
+_PLAN_LIST_ID = "scheduler-plan-list"
+
+#: The finishing block's own card container.  A plan that is being
+#: finished holds no slot and waits for no capacity, so it is in
+#: neither the queue nor the running list — the block is the only place
+#: the operator sees that a plan reached the finishing stage at all.
+_FINISHING_CARDS_ID = "scheduler-finishing-cards"
 
 #: The class the card containers carry.
 _CARDS_CLASS = "scheduler-plan-cards"
 
-#: The two list containers the panel's tables are drawn into.  They
-#: stay: the end-to-end cases and the other gates read the panel
-#: through them.
-_LIST_CONTAINER_IDS = (
+#: The ids the old two-table panel used.  They are **gone**: the panel
+#: has one list now, and a card that is drawn as a table row cannot be
+#: folded.  Their absence is pinned, because an id that is still in the
+#: markup is an id a reader waits for a card that is never drawn.
+_REMOVED_CONTAINER_IDS = (
     "scheduler-running-list",
     "scheduler-queue-list",
+    "scheduler-terminal-list",
+    "scheduler-running-table",
+    "scheduler-queue-table",
+    "scheduler-terminal-table",
+    "scheduler-running-cards",
+    "scheduler-queue-cards",
+)
+
+#: The ids the panel is read through now: its one list, and the three
+#: the waiting panel is made of.  They are what the end-to-end cases
+#: and the other gates select on.
+_PRESENT_CONTAINER_IDS = (
+    "scheduler-plan-list",
+    "scheduler-waiting-empty",
+    "scheduler-waiting-table",
+    "scheduler-waiting-body",
 )
 
 #: The three parts of a card, and the class each one carries.
@@ -105,6 +130,20 @@ def _source(path: Path) -> str:
     written to protect.
     """
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _tag_of(html: str, element_id: str) -> str:
+    """Return the opening tag of the element ``element_id``.
+
+    Raises :class:`AssertionError` when no element carries the id, so a
+    container that was renamed or dropped fails loudly instead of
+    matching nothing and passing.
+    """
+    match = re.search(
+        r"<[a-zA-Z][^>]*\bid=\"" + re.escape(element_id) + r"\"[^>]*>", html
+    )
+    assert match is not None, f'no element carries the id "{element_id}"'
+    return match.group(0)
 
 
 def _css_rule_bodies(css: str, selector_fragment: str) -> list[str]:
@@ -205,25 +244,29 @@ def test_card_container_present() -> None:
     """The panel must have a container for its cards — one per block.
 
     Without one the renderer has nowhere to draw a plan: it would fall
-    back to writing rows into the table, and the panel could never show
-    a plan as a card that opens on demand.
+    back to writing rows into a table, and the panel could never show a
+    plan as a card that opens on demand.
 
-    The two containers are named after the blocks they belong to, so a
-    card can be traced back to the list it came from.
+    The panel's one list is a **<ul>**: the cards are its items, so
+    the list says what it holds and the browser draws it as a list
+    rather than as a run of blocks.  The finishing block's container
+    carries the card class, because the stylesheet hangs the card layout
+    on that class.
     """
     html = _source(_INDEX_HTML)
 
-    for container_id in _CARD_CONTAINER_IDS:
-        assert f'id="{container_id}"' in html, (
-            f"index.html has no #{container_id}. The panel has no place to "
-            "draw its plan cards, so a plan can only ever be drawn as a "
-            "table row — and a table row cannot be folded."
-        )
-        assert _CARDS_CLASS in html, (
-            f"the card containers must carry the .{_CARDS_CLASS} class; "
-            "without it the stylesheet has nothing to hang the card "
-            "layout on."
-        )
+    plan_list = _tag_of(html, _PLAN_LIST_ID)
+    assert plan_list.startswith("<ul"), (
+        f"#{_PLAN_LIST_ID} is not a <ul>: {plan_list!r}. The panel's one "
+        "list holds the cards as its items, so it has to be a list."
+    )
+
+    finishing = _tag_of(html, _FINISHING_CARDS_ID)
+    assert _CARDS_CLASS in finishing, (
+        f"the {_FINISHING_CARDS_ID!r} container does not carry the "
+        f".{_CARDS_CLASS} class; without it the stylesheet has nothing "
+        "to hang the card layout on."
+    )
 
 
 def test_detail_hidden_when_collapsed() -> None:
@@ -268,21 +311,37 @@ def test_detail_hidden_when_collapsed() -> None:
 
 
 def test_legacy_list_containers_are_kept() -> None:
-    """The two tables' list containers must stay.
+    """The old containers must be gone, and the new ones must be there.
 
-    The cards are a *new* rendering surface, not a replacement for the
-    ids: the end-to-end cases and the other gates read the panel
-    through ``#scheduler-running-list`` and ``#scheduler-queue-list``,
-    and a selector that resolves to nothing waits forever instead of
+    The panel has one list now.  The old tables and their card
+    containers went with it: a card that is drawn as a table row cannot
+    be folded, and a second container for the same plans is a second
+    place the operator looks for them.
+
+    Their absence is pinned, because an id that is still in the markup
+    is an id a reader waits for a card that is never drawn — and a
+    reader that waits forever does not fail.
+
+    The ids the panel is read through now — its one list and the three
+    the waiting panel is made of — are pinned in the other direction:
+    the end-to-end cases and the other gates select on them, and a
+    selector that resolves to nothing waits for ever instead of
     failing.
     """
     html = _source(_INDEX_HTML)
 
-    for list_id in _LIST_CONTAINER_IDS:
-        assert f'id="{list_id}"' in html, (
-            f"index.html no longer carries #{list_id}. The panel's tables "
-            "are drawn into it, and the cases that read the panel read "
-            "it through that id."
+    for removed_id in _REMOVED_CONTAINER_IDS:
+        assert f'id="{removed_id}"' not in html, (
+            f"index.html still carries #{removed_id}. The panel has one "
+            "list now, and a card that is drawn as a table row cannot be "
+            "folded — the old containers go with the tables."
+        )
+
+    for present_id in _PRESENT_CONTAINER_IDS:
+        assert f'id="{present_id}"' in html, (
+            f"index.html has no #{present_id}. The panel is read through "
+            "it, and a selector that resolves to nothing waits for ever "
+            "instead of failing."
         )
 
 

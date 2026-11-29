@@ -1842,7 +1842,7 @@ jobs:
       # enforces that direction mechanically; a floor that walks
       # downwards shows up as a diff on this file.
       #
-      # WHERE THE FLOORS ARE PINNED. The numbers below are
+      # WHERE THE FLOORS ARE PINNED. The seven numbers below are
       # mirrored in
       # `backend/tests/static_gates/test_new_kernel_coverage_targets.py`
       # as `NEW_KERNEL_COVERAGE_FLOORS`, and that file's
@@ -1850,6 +1850,11 @@ jobs:
       # copies disagree. A floor is a ratchet, and every step of one is
       # a decision somebody has to look at — so moving a floor here
       # without moving it there is a red build, not a quiet change.
+      #
+      # `plan_scheduler/fleet.py` is the scheduler panel's projection —
+      # the module that decides what the panel shows — so its floor is
+      # not a margin over a measured level but the number the panel is
+      # held to outright.
       - name: Enforce the new-kernel module coverage gate
         working-directory: backend
         run: |
@@ -1859,6 +1864,7 @@ jobs:
           ./.venv/bin/python3 -m coverage report --include="verification/vp_removal_audit.py" --fail-under=69
           ./.venv/bin/python3 -m coverage report --include="context_pack.py" --fail-under=80
           ./.venv/bin/python3 -m coverage report --include="effect_report.py" --fail-under=72
+          ./.venv/bin/python3 -m coverage report --include="plan_scheduler/fleet.py" --fail-under=95
 
       - name: Upload combined coverage report
         if: always()
@@ -2097,9 +2103,29 @@ jobs:
       # else in it also had to wait for, and a flaky one among them
       # failed a job named after a hundred unrelated cases. A case runs
       # in exactly one lane or the feedback time is paid twice.
+      #
+      # ``PDT_REQUIRE_PLAYWRIGHT`` asks the shared browser gate
+      # (``backend/tests/e2e/plan_scheduler/_playwright_gate.py``) to
+      # FAIL a case whose browser cannot be driven instead of skipping
+      # it. The default is a skip, and a lane that collects skips and
+      # calls them evidence is a lane that reports green over a panel
+      # nobody opened.
+      #
+      # ``PDT_E2E_ARTIFACTS_DIR`` says where the browser cases write
+      # their screenshots. It is relative to this step's working
+      # directory (``backend/``), which is the directory the pytest
+      # process runs in; the upload step below names the same tree from
+      # the repository root.
+      #
+      # ``--junitxml`` leaves the run's per-case report on disk next to
+      # the logs, so a red run carries the evidence of WHICH case failed
+      # rather than only the tail of a console log.
       - name: Run E2E tests
         working-directory: backend
-        run: ./.venv/bin/python3 -m pytest tests/ --ignore=tests/e2e/verification -m "e2e and not time_sensitive" --tb=short --timeout=600 -v
+        env:
+          PDT_REQUIRE_PLAYWRIGHT: "1"
+          PDT_E2E_ARTIFACTS_DIR: tests/e2e/artifacts/plan_scheduler
+        run: mkdir -p logs && ./.venv/bin/python3 -m pytest tests/ --ignore=tests/e2e/verification -m "e2e and not time_sensitive" --tb=short --timeout=600 --junitxml=logs/e2e-junit.xml -v
 
       - name: Upload E2E logs
         if: always()
@@ -2109,6 +2135,7 @@ jobs:
           path: |
             backend/logs/
             backend/.pytest_cache/
+            backend/tests/e2e/artifacts/
           # upload-artifact v4.4+ skips dot-prefixed path components
           # unless told otherwise, and reports 'No files were found' —
           # which reads as "the run produced nothing".
@@ -2525,10 +2552,29 @@ jobs:
   # The pin is what CI uses; the scripts also find a pre-fix baseline
   # for themselves when the variable is unset, so a clone that fetched
   # only this branch can still run the controls.
+  #
+  # The job runs six controls, not two. The two scheduler ones —
+  # ``scripts/negctl_scheduler_plan_count.sh`` (the admission caliber:
+  # a slot is granted on the number of plans that are *working*, not on
+  # the ledger's own row count) and
+  # ``scripts/negctl_scheduler_scope.sh`` (the scope criterion: a plan
+  # is in scope when it carries a task, an execution or a verification,
+  # and the ``task_count`` clause is one of the three) — cover claims
+  # that rot silently, because reading the wrong field does not raise,
+  # does not slow anything down, and leaves the ordinary unit tests
+  # green. Their behavioural suites show that the behaviour holds today;
+  # only the controls show that the shape the behaviour depends on was
+  # ever there, so a suite that passes on both the broken and the fixed
+  # code measures nothing about the fix.
+  #
+  # Their baselines are pinned the same way, and to the same kind of
+  # commit: an ancestor of ``main`` that holds the pre-fix shape. A full
+  # clone therefore always has it, and it keeps holding the pre-fix
+  # source long after the fix has merged.
   # ---------------------------------------------------------------------------
 
   negctl:
-    name: Negative controls (P0-1, P0-3)
+    name: Negative controls (P0-1, P0-3, plan source, scheduler caliber and scope)
     runs-on: ubuntu-latest
     # Pull requests only, like the other PR gates: the controls exist to
     # close a merge, and the merge gate this job feeds is itself
@@ -2547,10 +2593,15 @@ jobs:
     # waits out the whole of it. The cap turns a wedge into a red job
     # that says so.
     #
-    # 20 minutes is the install plus all four suites with room to spare:
-    # the suites are 4, 7, 1 and 9 tests, and the expensive part of the
-    # job is `uv sync`, which the uv cache above keeps at a couple of
-    # seconds once it is warm.
+    # 20 minutes is the install plus all the controls with room to
+    # spare. The suites are small (4, 7, 1 and 9 tests for the P0
+    # families), and the expensive part of the job is `uv sync`, which
+    # the uv cache above keeps at a couple of seconds once it is warm.
+    # Measured on the tree the scheduler controls were written against:
+    # P0-1 7.5 s, P0-3 8.2 s, scheduler plan-count 4.7 s, scheduler
+    # scope 2.1 s — about 23 s of control time in total. Re-measure and
+    # raise the cap if that stops being true; the cap only helps while
+    # it is above the real duration.
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -2596,9 +2647,10 @@ jobs:
           pip install uv==0.11.6
           uv sync --project backend --locked
 
-      # Two steps, one control each. They are independent claims about
-      # independent fixes, and a single step running both would report
-      # only the first failure — a red run would then name no control.
+      # Six steps, one control each. They are independent claims about
+      # independent fixes, and a single step running more than one would
+      # report only the first failure — a red run would then name no
+      # control.
       - name: Negative control P0-1 (verdict parse retry)
         env:
           P0_1_PREFIX_REV: "1daa2ddd757a3ecaa50c3989942e760409a49143"
@@ -2608,6 +2660,32 @@ jobs:
         env:
           P0_3_PREFIX_REV: "1daa2ddd757a3ecaa50c3989942e760409a49143"
         run: bash scripts/negctl_p0_3.sh
+
+      # The admission caliber: a slot is granted on the number of plans
+      # that are *working* (`plan_count`), not on the ledger's own row
+      # count. Reading the ledger instead does not raise and does not
+      # slow anything down — it only mis-grants slots — so the control
+      # is the only thing that notices.
+      #
+      # The baseline is pinned to a commit that holds the pre-fix shape
+      # (the engine deciding the used count on the ledger) and that is
+      # an ancestor of `main`, so a full clone always has it and it
+      # keeps holding the pre-fix source after the fix merges.
+      - name: Negative control scheduler plan-count (admission caliber)
+        env:
+          SCHED_PLAN_COUNT_PREFIX_REV: "866dea1a2193e47306b168496831a7cc541e7cf7"
+        run: bash scripts/negctl_scheduler_plan_count.sh
+
+      # The scope criterion: a plan is in the scheduler's scope when it
+      # carries a task, an execution or a verification, and the
+      # `task_count` clause is one of the three. Dropping that clause
+      # hides exactly the plans the scheduler is about to pick up —
+      # plans whose tasks were generated but which have not started
+      # yet — and it hides them silently.
+      - name: Negative control scheduler scope (scope criterion)
+        env:
+          SCHED_SCOPE_PREFIX_REV: "866dea1a2193e47306b168496831a7cc541e7cf7"
+        run: bash scripts/negctl_scheduler_scope.sh
 
       # The third control, for the plan source: it pins the plan source to
       # NONE (the reviewed document can no longer be translated) and

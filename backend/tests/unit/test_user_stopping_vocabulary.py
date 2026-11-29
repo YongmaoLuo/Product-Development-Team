@@ -7,7 +7,7 @@
 
 * ``plan_state.PHASE_LABELS`` —— 没有这一行，展示面就回退成相位名本身，
   于是卡片与页面显示裸英文 ``user_stopping``；
-* ``cards._PHASE_LABEL`` —— 卡片没有这一行，卡片标题退回裸英文；
+* 卡片的展示路径 —— 卡片没有可读的名字时，卡片标题退回裸英文；
 * ``plan_scheduler.facts.VERIFICATION_PHASES`` —— 调度器不认这个相位，一个
   **正在停止**的计划就被当成空闲，槽位当场释放 —— 这正是事故里
   「显示已停、后台仍在派发」的那一半。
@@ -15,15 +15,16 @@
 钉死的行为
 ----------
 * ``PHASE_LABELS['user_stopping']`` 是中文标签「正在停止」；
-* 卡片的 ``_PHASE_LABEL['user_stopping']`` 解析成「🛑 正在停止」，渲染出来
-  的一行里不出现裸英文相位名；
+* 卡片渲染的是**同一张表**（``plan_state.phase_label``），组合成
+  「标签（原始相位）」—— 「正在停止（user_stopping）」。原始相位名留在行里
+  是**故意的**：操作者读中文名，也还能引用机器值；
 * 调度器把 ``user_stopping`` 当作**忙碌**相位：处于该相位、验证行在跑的
   计划出现在活跃集合里（而不是被当成空闲）。
 
 边界
 ----
 * 三处映射缺一处，对应用例就红；
-* 卡片文案必须是中文，不得出现裸英文相位名；
+* 标签本身必须是中文，不得出现裸英文相位名；
 * 只新增映射，不改其它相位文案。
 """
 
@@ -139,25 +140,30 @@ def test_plan_state_label_is_chinese() -> None:
 
 
 def test_card_label_resolves() -> None:
-    """卡片的 ``_PHASE_LABEL`` 解析出中文文案，不回退成裸英文。
+    """卡片的相位文案解析出中文标签，不回退成裸英文。
 
-    The card's header line is built from this table, so a missing entry
-    is not an exception but a raw phase name in the operator's face.
+    The card's header line is built from the ONE table
+    (``plan_state.phase_label``), so a missing entry is not an exception
+    but a raw phase name in the operator's face.
+
+    2026-11-27 (VP-027): the card keeps no label map of its own any
+    more — ``cards._PHASE_LABEL`` / ``cards._EXECUTION_PHASE_LABEL`` are
+    gone.  The rendered line composes the canonical label with the raw
+    phase value: 「正在停止（user_stopping）」.  The operator reads the
+    Chinese name and can still quote the machine value, so the old
+    "the raw phase name must not appear in the line" is **inverted**:
+    the raw value is part of the line on purpose.
     """
     from notifications import cards
+    from plan_state import phase_label
 
-    assert "user_stopping" in cards._PHASE_LABEL, (
-        "cards._PHASE_LABEL 里必须有 user_stopping；"
-        f"实际有 {sorted(cards._PHASE_LABEL)!r}"
-    )
+    label = phase_label("user_stopping")
 
-    label = cards._PHASE_LABEL["user_stopping"]
-
-    assert label == "🛑 正在停止", (
-        f"卡片的 user_stopping 文案必须是「🛑 正在停止」；实际 {label!r}"
+    assert label == "正在停止", (
+        f"user_stopping 的标签必须是「正在停止」；实际 {label!r}"
     )
     assert "user_stopping" not in label, (
-        f"卡片文案里不能出现裸英文相位名；实际 {label!r}"
+        f"标签里不能出现裸英文相位名；实际 {label!r}"
     )
 
     # The label has to survive the renderer, not just the table: the
@@ -165,11 +171,10 @@ def test_card_label_resolves() -> None:
     section = cards._unified_phase_section("user_stopping", None)
     line = section[0]["text"]["content"]
 
-    assert "🛑 正在停止" in line, (
-        f"渲染出来的一行里必须有中文文案；实际 {line!r}"
-    )
-    assert "user_stopping" not in line, (
-        f"渲染出来的一行里不能出现裸英文相位名；实际 {line!r}"
+    assert line.startswith(
+        "**📍 当前状态：**正在停止（user_stopping）"
+    ), (
+        f"渲染出来的一行必须以「标签（原始相位）」开头；实际 {line!r}"
     )
 
 

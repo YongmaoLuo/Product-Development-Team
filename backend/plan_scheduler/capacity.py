@@ -84,6 +84,18 @@ creation time as well, so that the policy can tell one plan from
 another; a plan the facts cannot date carries ``None``, and the policy
 falls back to the slot timestamp for it.
 
+The admission decision
+----------------------
+Whether a plan may take a slot is decided by the number of plans that
+are **working** — the number the panel draws as "used" — and not by the
+ledger's own row count.  The ledger records the plans that went through
+admission, so the plans that were started without the scheduler's help
+— ``start_all``, a verification round started directly, a plan adopted
+after a restart — are working and are not in it, and a ledger-only count
+says "there is room" while the machine is full.  The decision itself is
+:func:`admit_plan`, a pure function of that count, so the panel and the
+admission cannot disagree about how many plans are working.
+
 The workspace
 -------------
 Two plans may not work in the same directory at the same time.  The
@@ -172,6 +184,7 @@ __all__ = [
     "FRAMEWORK_FIX_OVERSUBSCRIBE_LEASE_KEY",
     "NORMAL_KIND",
     "CapacityLedger",
+    "admit_plan",
 ]
 
 
@@ -195,6 +208,64 @@ CAPACITY_OVERRIDE_KEY = "capacity_override"
 
 
 # ---------------------------------------------------------------------------
+# The admission decision
+# ---------------------------------------------------------------------------
+
+
+def admit_plan(
+    *,
+    plan_count: int,
+    capacity_total: int,
+    requesting_plan_id: str,
+    live_ids: Iterable[str],
+) -> bool:
+    """Return whether the requesting plan may take a slot.
+
+    The count that decides is the count of the **plans that are
+    working** — the same number the panel draws as "used" and the same
+    number the scheduler state hands out.  The ledger's own slot count
+    does not take part: the ledger records the plans that went through
+    *admission*, so the plans that were started without the scheduler's
+    help — ``start_all``, a verification round started directly, a plan
+    adopted after a restart — are working and are not in it.  A
+    ledger-only count says "there is room" while the machine is full,
+    and the next plan walks in silently.
+
+    The threshold is ``>=``: ``N`` plans working with ``N`` slots means
+    there is no room for one more.
+
+    The requester is counted **once**.  It is inside ``plan_count``
+    when it is already working — that is what ``live_ids`` says — so it
+    is taken out of the count for this decision: a plan that is already
+    running holds a slot already, and it must not push itself out by
+    asking for one.  A plan that is not working yet is judged by the
+    count as it is.
+
+    The function is a pure function of its arguments: no ledger, no
+    clock, no database.  The panel and the admission therefore cannot
+    disagree about how many plans are working, because there is only
+    one number to disagree about.
+
+    Args:
+        plan_count: how many plans are working.
+        capacity_total: how many plans may work at the same time.
+        requesting_plan_id: the plan that asks for a slot.
+        live_ids: the ids of the plans that are working.
+
+    Returns:
+        ``True`` when the plan may take a slot, ``False`` when it may
+        not.
+    """
+    if capacity_total <= 0:
+        return False
+    live = frozenset(live_ids)
+    working_plans = plan_count
+    if requesting_plan_id in live:
+        # The requester holds a slot already, so it is inside the count
+        # and is taken out of it for this decision — a plan never
+        # crowds itself out of the machine it is already running on.
+        working_plans -= 1
+    return working_plans < capacity_total
 # The framework-fix lane's ceilings
 # ---------------------------------------------------------------------------
 

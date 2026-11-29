@@ -107,6 +107,10 @@ from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (  # noqa: E402
     _wait_for_settle,
     _World,
 )
+from tests.e2e.plan_scheduler._playwright_gate import (  # noqa: E402
+    browser_failure_or_skip,
+    interpreter_or_skip,
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -509,19 +513,7 @@ def _drive(world: "_World", interpreter: str) -> Dict[str, Any]:
     )
     if result.returncode != 0:
         combined = f"{result.stdout}\n{result.stderr}"
-        if (
-            "Executable doesn't exist" in combined
-            or "playwright install" in combined
-            or "BrowserType.launch" in combined
-        ):
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not; the panel cannot be driven"
-            )
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        browser_failure_or_skip(combined, result.returncode)
     return _last_document(result.stdout)
 
 
@@ -577,13 +569,7 @@ def driven_control(tmp_path_factory):
     plan is run, and the case says out loud that the control was not
     driven.
     """
-    interpreter = _playwright_interpreter()
-    if interpreter is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "capacity control cannot be driven, and a control that was "
-            "not driven proves nothing about the control"
-        )
+    interpreter = interpreter_or_skip(_playwright_interpreter())
 
     the_world = _World(tmp_path_factory.mktemp("capacity-control"))
     try:

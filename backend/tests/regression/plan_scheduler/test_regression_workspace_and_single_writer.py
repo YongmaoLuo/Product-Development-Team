@@ -1088,7 +1088,12 @@ def test_regression_workspace_block_is_reported(tmp_path, monkeypatch):
     # capacity or a runtime override), so the comparison takes that
     # field into account -- the shape is still compared for exact
     # equality, so one key too many or too few turns the gate red.
-    assert snapshot["capacity"] == {"total": 2, "used": 1, "source": "config"}, snapshot
+    assert snapshot["capacity"] == {
+        "total": 2,
+        "used": 1,
+        "source": "config",
+        "queue": 1,
+    }, snapshot
 
     # The blocked plan is the one that is waiting — it was never
     # started, and it is still waiting.
@@ -1114,12 +1119,18 @@ def test_regression_workspace_block_is_reported(tmp_path, monkeypatch):
         "over_capacity",
         "queue",
         "running",
+        "plans",
+        "fleet",
         "parked",
         "waiting",
         "stopping",
         "framework_fixes",
         "generated_at",
         "review_queue",
+        # 2026-11-27 (VP-027): the finishing plans ride on this same
+        # document (the panel reads one read model), so the key is part
+        # of the contract.  It is a list like ``queue`` and ``running``.
+        "finishing_plans",
     }, body
     # 2026-11-15: 读模型多了 parked 列表（停放等配额的计划，R4 要求面板能看
     # 出来）。按本 gate 的既定流程把它纳入断言集合；形状仍按全等比较，多一个
@@ -1142,6 +1153,10 @@ def test_regression_workspace_block_is_reported(tmp_path, monkeypatch):
     assert set(body["review_queue"]) == {"pr_merge", "hitl", "approval"}, body
     for _group, _rows in body["review_queue"].items():
         assert isinstance(_rows, list), body
+    # 2026-11-27 (VP-027): 收尾中的计划也骑在这同一份文档上（面板只读一份读
+    # 模型），所以键必须在；它和 queue / running 一样是一个列表。
+    assert isinstance(body["finishing_plans"], list), body
+    assert body["finishing_plans"] == [], body
     # 本场景的两条计划都没有审批 / HITL 在等，所以队列里没有它们的行。
     _queued_plan_ids = {
         str(row.get("plan_id"))
