@@ -90,6 +90,8 @@ from .plan_dir_resolver import (
     list_active_plan_ids,
     list_plan_ids_with_pending_card_state,
     list_stranded_card_plan_ids,
+    plan_routing_snapshot,
+    stranded_card_max_age_hours,
 )
 from .state_events import (
     KIND_PLAN_CLOSED,
@@ -166,6 +168,29 @@ TERMINAL_PHASES = frozenset({
     "verification_failed",
     "postprocess_failed",
     "archived",
+})
+
+
+#: The terminal phases that mean a RUN has truly ENDED — as opposed to a
+#: STAGE of the same run having ended.
+#:
+#: 2026-11-30（修复轮重新拉起执行器，聊天里多弹了两张卡）:
+#: ``POST /api/execution/{plan_id}/start`` 每次调用都会写一个新的
+#: ``started_at`` —— 包括修复轮（``verification_failed`` → repair →
+#: ``executing``）对执行器的**内部**重新拉起。那不是一次新的运行，是同一
+#: 轮工作继续，但重启旋转只看 ``started_at`` 变化，于是每过一个修复轮就
+#: 把整张卡片退休、重发一张。
+#:
+#: 用户规则：**只有计划（重新）启动时才允许发新卡片**；修复轮这类内部
+#: 重启不算。所以 ``_maybe_rotate_card_for_restart`` 用
+#: ``last_terminal_phase`` 是否属于本集合来判断"上一轮运行是否真的结束"。
+#:
+#: ``verification_failed`` / ``verification_passed`` 刻意不在本集合：
+#: 前者后面跟着修复轮，后者后面跟着收尾阶段，都是同一轮工作的继续。
+#: 本集合只服务于重启旋转；``TERMINAL_PHASES`` 仍驱动终态旋转，保持与
+#: ``routes.plans.TERMINAL_PHASES`` 相等的那份语义（见上）。
+RUN_ENDED_PHASES = frozenset({
+    "completed", "failed", "stopped", "postprocess_failed", "archived",
 })
 
 
@@ -365,6 +390,44 @@ def _save_card_state(state: PlanCardState) -> None:
         logger.exception(
             "failed to persist feishu_card.json for plan %s", state.plan_id,
         )
+
+
+def _is_historical_stale_card(state: PlanCardState) -> bool:
+    """True when this card belongs to a plan that ended long ago.
+
+    2026-11-30（历史计划在重启后弹出一张「❌ 验证失败」新卡）:
+    ``update_message`` 对一张已经不存在的卡片返回 ``UPDATE_GONE``
+    （Feishu 400 "card is gone"），self-heal 分支于是发一张**新**卡片。
+    对一个 10-29 就已 completed、今天被启动 sweep 当 stranded 捞起来的
+    计划，这就是往聊天里凭空弹一张历史卡 —— 用户规则是**只有计划
+    （重新）启动时才发新卡片**，历史计划的重启 sweep / self-heal 都不算。
+
+    年龄从 ``last_push_ts`` 量起 —— 那是**上一次**推送的时刻：本次推送的
+    时间戳要等 ``_handle_plan`` 在 ``_push_to_feishu`` 返回之后才写。最近
+    推过卡的计划是"仍在被维护"的活跃计划，self-heal 照常发新卡；超过
+    ``PDT_STRANDED_CARD_MAX_AGE_HOURS``（与搁浅 sweep 共用同一阈值和
+    ``0=关闭`` 语义）没推过的，是历史。
+
+    没有 ``last_push_ts`` 的老状态文件（字段引入前写入的，或发送与落盘之间
+    崩溃）回退到计划的 ``plan_routing`` 行：只有**终态**且 ``updated_at``
+    同样超过阈值的才算历史。读不到路由行时保持原行为（self-heal），不猜。
+    """
+    max_age_hours = stranded_card_max_age_hours()
+    if max_age_hours <= 0:
+        # 0 = 关闭搁浅 sweep；同一条年龄闸也一并关闭。
+        return False
+    threshold = max_age_hours * 3600.0
+    now = time.time()
+    last_push = state.last_push_ts
+    if isinstance(last_push, (int, float)):
+        return (now - float(last_push)) > threshold
+    snapshot = plan_routing_snapshot(state.plan_id)
+    if snapshot is None:
+        return False
+    phase, updated_at = snapshot
+    if phase not in TERMINAL_PHASES:
+        return False
+    return (now - updated_at) > threshold
 
 
 # ---------------------------------------------------------------------------
@@ -1109,6 +1172,26 @@ class FeishuNotifier:
         cleared, which makes the next push take the "no message id
         yet" branch and send a FRESH card for the new run.
 
+        Only a previous run that truly ENDED earns a new card
+        -----------------------------------------------------
+        2026-11-30（修复轮重新拉起执行器，聊天里多弹了两张卡）: a
+        changed ``started_at`` does NOT always mean a new run.  The
+        repair round after ``verification_failed`` re-dispatches the
+        executor through the same start path, so ``started_at`` moves
+        while the SAME work continues.  The operator's rule for a new
+        card is "the plan was (re)started" — a repair round is not one.
+
+        So the rotation also requires the previous run to have ENDED:
+        ``state.last_terminal_phase`` must be in ``RUN_ENDED_PHASES``
+        (``completed`` / ``failed`` / ``stopped`` /
+        ``postprocess_failed`` / ``archived``).  ``verification_failed``
+        is a STAGE ending — the repair round follows it — and ``None``
+        means no ending was ever observed; both keep the live card and
+        only advance the ``started_at`` baseline.  The terminal-card
+        rotation still uses the wider ``TERMINAL_PHASES`` set: a
+        failure card for the stage is still wanted, just not a SECOND
+        card when the repair round resumes the same run.
+
         The rotation is what makes the card correct; the fresh card
         itself comes from the existing push path (see
         ``_push_to_feishu`` / ``_push_to_telegram``) — no special
@@ -1151,6 +1234,28 @@ class FeishuNotifier:
                     return False
                 if prev == started_at:
                     # Same execution — the card is still the right one.
+                    return False
+
+                if state.last_terminal_phase not in RUN_ENDED_PHASES:
+                    # 2026-11-30（修复轮不该旋转卡片）: a changed
+                    # ``started_at`` with no ENDED run behind it is an
+                    # internal re-dispatch — typically the repair round
+                    # after ``verification_failed`` — so the same work
+                    # continues and the live card is still the right
+                    # card. Only the baseline moves; nothing is
+                    # rotated and no ``plan_restarted`` event is sent.
+                    # (``None`` lands here too: no ending observed means
+                    # no proof that this is a NEW run.)
+                    state.last_execution_started_at = started_at
+                    _save_card_state(state)
+                    logger.info(
+                        "[feishu_notifier] exec watch: plan=%s was started "
+                        "again (started_at %s -> %s) while the previous run "
+                        "had not ended (last_terminal_phase=%s) — keeping "
+                        "the card",
+                        plan_id, prev, started_at,
+                        state.last_terminal_phase,
+                    )
                     return False
 
                 # A new execution: the live card belongs to the old run.
@@ -1981,6 +2086,16 @@ class FeishuNotifier:
         so the existing card is kept and the next event retries the
         patch. Replacing the card on a transient failure is what
         left two same-named cards in the chat on 2026-10-25.
+
+        2026-11-30（历史计划重弹卡片）: the self-heal send is gated by
+        the plan's age (``_is_historical_stale_card``).  A card whose
+        last push is older than ``PDT_STRANDED_CARD_MAX_AGE_HOURS``
+        belongs to a plan that ended long ago — the startup sweep /
+        a status migration can still push such a plan once, the edit
+        then answers "card is gone", and a self-heal send would pop a
+        stale history card into the chat.  That case clears the dead
+        message id (so the same id is never retried) and stays silent.
+        A plan that is still being kept current self-heals as before.
         """
         if self._client is None:
             # Disabled at startup; never reach here normally.
@@ -2034,6 +2149,24 @@ class FeishuNotifier:
 
         # Self-heal: try a fresh card.
         old_id = state.message_id
+        if _is_historical_stale_card(state):
+            # The card is gone AND the plan is history: sending a new
+            # one would put a stale result card at the bottom of the
+            # chat weeks after the plan ended (the 2026-11-30 case).
+            # Drop the dead id so the same message is never patched
+            # again, and stay silent.  See ``_is_historical_stale_card``
+            # for the age source and the ``0 = disabled`` semantics.
+            with self._states_lock:
+                state.message_id = None
+            _save_card_state(state)
+            logger.warning(
+                "[feishu_notifier] update_message failed for %s (plan=%s, "
+                "card is gone) and the plan's last push is older than "
+                "PDT_STRANDED_CARD_MAX_AGE_HOURS=%.1f — not sending a new "
+                "card for a historical plan; cleared the dead message id",
+                old_id, state.plan_id, stranded_card_max_age_hours(),
+            )
+            return False
         logger.warning(
             "[feishu_notifier] update_message failed for %s (plan=%s); "
             "sending a fresh card",

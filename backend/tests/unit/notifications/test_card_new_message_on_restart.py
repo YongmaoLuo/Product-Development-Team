@@ -19,15 +19,27 @@ and the next push takes the "no message id yet" branch and sends a
 FRESH card. No special case is added to the push path — the rotation
 is what makes the existing path send a new card.
 
+2026-11-30（修复轮重新拉起执行器，聊天里多弹了两张卡）: the same
+start path is ALSO used internally by the repair round after
+``verification_failed``.  That re-dispatch moves ``started_at`` while
+the same work continues, so the rotation additionally requires the
+previous run to have truly ended — ``last_terminal_phase`` in
+``RUN_ENDED_PHASES``.  See ``_maybe_rotate_card_for_restart``.
+
 What is pinned here
 -------------------
   * first sighting (``last_execution_started_at`` is None) records the
     baseline and does NOT rotate — the startup sweep already pushed a
     card, and rotating would throw it away;
   * an unchanged ``started_at`` does not rotate;
-  * a changed ``started_at`` rotates: message ids + fingerprint are
-    cleared, the new value is persisted, and exactly one
-    ``plan_restarted`` event is queued;
+  * a changed ``started_at`` rotates ONLY when the previous run truly
+    ended — ``last_terminal_phase`` in ``RUN_ENDED_PHASES``.  The
+    repair round after ``verification_failed`` re-dispatches the
+    executor (a new ``started_at``) while the same work continues, so
+    it must NOT rotate; ``None`` (no ending observed) does not either;
+  * a changed ``started_at`` with an ended run rotates: message ids +
+    fingerprint are cleared, the new value is persisted, and exactly
+    one ``plan_restarted`` event is queued;
   * the rotation is idempotent — a second watch tick with the same
     ``started_at`` rotates nothing;
   * a restarted backend (the state is re-read from disk) with an
@@ -200,10 +212,11 @@ def test_an_unchanged_started_at_does_not_rotate(
 def test_a_changed_started_at_rotates_the_card(
     notifier, tmp_path, monkeypatch,
 ):
-    """The plan was started again → the old card is retired."""
+    """The operator restarted a COMPLETED plan → the old card is retired."""
     _write_state(tmp_path, message_id="om_old", telegram_message_id="1402",
                  last_fingerprint="sha256:old", chat_id="oc_test",
-                 last_execution_started_at="2026-11-14T00:00:00Z")
+                 last_execution_started_at="2026-11-14T00:00:00Z",
+                 last_terminal_phase="completed")
     _setup(monkeypatch, _progress("2026-11-14T01:00:00Z"))
 
     notifier._watch_execution_progress()
@@ -227,10 +240,68 @@ def test_a_changed_started_at_rotates_the_card(
     assert events[0].payload.get("sub_kind") == "execution_restarted"
 
 
+def test_a_repair_round_restart_does_not_rotate_the_card(
+    notifier, tmp_path, monkeypatch,
+):
+    """``verification_failed`` → repair → executing rewrites started_at.
+
+    The repair round re-dispatches the executor through the same start
+    path, so the watch sees a new ``started_at`` — but it is the SAME
+    work continuing, not a new run.  The live card must be kept: no
+    rotation, no ``plan_restarted`` event, and only the baseline moves
+    (so a later ending is still compared against the current run).
+    """
+    _write_state(tmp_path, message_id="om_old", telegram_message_id="1402",
+                 last_fingerprint="sha256:old", chat_id="oc_test",
+                 last_execution_started_at="2026-11-14T00:00:00Z",
+                 last_terminal_phase="verification_failed")
+    _setup(monkeypatch, _progress("2026-11-14T01:00:00Z"))
+
+    notifier._watch_execution_progress()
+
+    assert _kinds(_drain(notifier)) == []
+    state = notifier._states[PLAN_ID]
+    assert state.message_id == "om_old"
+    assert state.telegram_message_id == "1402"
+    assert state.last_fingerprint == "sha256:old"
+    assert state.last_terminal_phase == "verification_failed"
+    # The baseline DOES advance — otherwise the next tick would compare
+    # against the pre-repair execution and never converge.
+    assert state.last_execution_started_at == "2026-11-14T01:00:00Z"
+    assert _read_state(tmp_path)["last_execution_started_at"] == (
+        "2026-11-14T01:00:00Z"
+    )
+
+
+def test_a_changed_started_at_without_an_ended_run_keeps_the_card(
+    notifier, tmp_path, monkeypatch,
+):
+    """``last_terminal_phase is None`` — no ending was ever observed.
+
+    A new ``started_at`` alone is not proof that a new run began: the
+    plan may still be in the same run (or the ending was never seen).
+    The baseline moves, the card stays.
+    """
+    _write_state(tmp_path, message_id="om_old", telegram_message_id="1402",
+                 last_fingerprint="sha256:old", chat_id="oc_test",
+                 last_execution_started_at="2026-11-14T00:00:00Z")
+    _setup(monkeypatch, _progress("2026-11-14T01:00:00Z"))
+
+    notifier._watch_execution_progress()
+
+    assert _kinds(_drain(notifier)) == []
+    state = notifier._states[PLAN_ID]
+    assert state.message_id == "om_old"
+    assert state.telegram_message_id == "1402"
+    assert state.last_fingerprint == "sha256:old"
+    assert state.last_execution_started_at == "2026-11-14T01:00:00Z"
+
+
 def test_the_rotation_is_idempotent(notifier, tmp_path, monkeypatch):
     """A second tick with the same ``started_at`` rotates nothing."""
     _write_state(tmp_path, message_id="om_old", chat_id="oc_test",
-                 last_execution_started_at="2026-11-14T00:00:00Z")
+                 last_execution_started_at="2026-11-14T00:00:00Z",
+                 last_terminal_phase="completed")
     _setup(monkeypatch, _progress("2026-11-14T01:00:00Z"))
 
     notifier._watch_execution_progress()
@@ -295,10 +366,11 @@ class _FakeClient:
 
 
 def _rotation_setup(notifier, tmp_path, monkeypatch, started_at: str) -> None:
-    """A plan with a live card for the PREVIOUS run, then re-started."""
+    """A plan with a live card for the PREVIOUS (ENDED) run, then re-started."""
     _write_state(tmp_path, message_id="om_old", telegram_message_id="1402",
                  last_fingerprint="sha256:old", chat_id="oc_test",
                  last_execution_started_at="2026-11-14T00:00:00Z",
+                 last_terminal_phase="completed",
                  last_push_ts=time.time())
     _setup(monkeypatch, _progress(started_at))
     notifier._client = _FakeClient()
