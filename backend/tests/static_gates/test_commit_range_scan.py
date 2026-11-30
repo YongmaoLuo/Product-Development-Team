@@ -215,28 +215,38 @@ def test_the_tree_scan_does_not_depend_on_the_working_directory(
 
 
 def test_commit_scan_and_tree_scan_agree_on_scope() -> None:
-    """For HEAD, the commit scan sees exactly the disk walker's HEAD files.
+    """For the pending tree, the commit scan sees exactly the disk walker's files.
 
     Neither side depends on the working directory: ``git ls-tree`` hands
     back repository-root-relative paths, and ``iter_first_party_sources``
     resolves its ``SCAN_ROOTS`` against ``source_scan.REPO_ROOT`` and
     yields absolute paths. ``repo_relative`` puts both in the same form.
 
-    Both sides are restricted to what **HEAD's tree** contains, rather than
-    to ``git ls-files``. The index is not the commit: a file that is staged
-    or untracked exists on disk and in ``ls-files`` but not in HEAD, and
-    comparing against the index would make this test fail for the ordinary
-    reason of "you have uncommitted work" instead of for scope drift.
+    Both sides are restricted to what **the tree this commit writes**
+    contains, computed with ``git write-tree`` from the index. That is the
+    commit the stage is judging: ``HEAD`` is the previous commit, and a
+    staged deletion makes ``HEAD`` and the disk walker disagree by
+    construction -- which made every deletion commit fail here, including
+    the one that retired this ledger. Untracked files stay out because the
+    index does not carry them, so the ordinary "uncommitted work" state
+    still does not fail this test.
 
-    Restricting to HEAD's tree also drops the disk walker's untracked
+    Restricting to the pending tree also drops the disk walker's untracked
     runtime noise -- ``.pytest_cache/`` ships a ``README.md`` that no commit
     contains -- while keeping the invariant sharp: any first-party file in
-    HEAD must be scanned here, and the commit scan must not reach anything
-    the tree gates never check.
+    the pending tree must be scanned here, and the commit scan must not
+    reach anything the tree gates never check.
     """
+    pending_tree = subprocess.run(
+        ["git", "-C", str(_REPO_ROOT), "write-tree"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     head_names = set(
         subprocess.run(
-            ["git", "-C", str(_REPO_ROOT), "ls-tree", "-r", "--name-only", "HEAD"],
+            ["git", "-C", str(_REPO_ROOT), "ls-tree", "-r", "--name-only",
+             pending_tree],
             check=True,
             capture_output=True,
             text=True,
@@ -248,7 +258,7 @@ def test_commit_scan_and_tree_scan_agree_on_scope() -> None:
         for p in source_scan.iter_first_party_sources()
     }
     in_head = {rel for rel, _ in commit_range_scan.iter_commit_sources(
-        _REPO_ROOT, "HEAD"
+        _REPO_ROOT, pending_tree
     )}
 
     expected = on_disk & head_names
