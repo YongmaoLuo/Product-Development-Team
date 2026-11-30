@@ -75,6 +75,18 @@ from sub_agent_registry import sub_agent_registry  # noqa: E402
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+#: The endpoint these dispatches are pinned to.
+#:
+#: 2026-11-30 — the provider layer fails closed: a call with no
+#: selected provider and no endpoint of its own is REFUSED rather than
+#: dispatched against the child's own ``~/.claude/settings.json``.  The
+#: tests in this file are about the sub-agent ledger, not about
+#: provider selection, so the endpoint is a fixed dummy: the fake
+#: ``claude`` on ``PATH`` is what answers.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
+
+
 PLAN = "plan-subagent-ledger"
 
 #: The fake CLI holds its answer behind a gate file so the test can
@@ -221,7 +233,11 @@ def test_subagent_spawn_writes_record_with_pgid(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("PDT_PLAN_ID", PLAN)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+    )
     answer = {}
     thread = threading.Thread(
         target=_dispatch, args=(tool, answer), daemon=True,
@@ -349,7 +365,11 @@ def test_dispatch_that_finishes_writes_the_exit_event(tmp_path, monkeypatch):
     _install_fake_claude(tmp_path, monkeypatch, _FINISHING_CLAUDE)
     monkeypatch.setenv("PDT_PLAN_ID", PLAN)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+    )
     tool._run_claude_interactive("hello", idle_timeout=30, total_timeout=30)
 
     spawns = _spawn_events(plan_dir)
@@ -387,7 +407,11 @@ def test_timeout_kill_writes_the_exit_event(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("PDT_PLAN_ID", PLAN)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+    )
     with pytest.raises(TimeoutError):
         tool._run_claude_interactive("hello", idle_timeout=2, total_timeout=10)
 
@@ -417,7 +441,11 @@ def test_watchdog_kill_writes_the_exit_event(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("PDT_PLAN_ID", PLAN)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+    )
     failures = []
 
     def _run() -> None:
@@ -468,7 +496,11 @@ def test_popen_failure_writes_no_record(tmp_path, monkeypatch):
 
     monkeypatch.setattr(coding_tool.subprocess, "Popen", _boom)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+    )
     with pytest.raises(OSError):
         tool._run_claude_interactive("hello", idle_timeout=30, total_timeout=30)
 

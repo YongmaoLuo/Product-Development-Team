@@ -72,6 +72,29 @@ from verification_cancel import VerificationCancelled  # noqa: E402
 #: in the backend server's directory instead.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
+#: The endpoint these dispatches are pinned to.
+#:
+#: 2026-11-30 — the provider layer fails closed: a call with no
+#: selected provider and no endpoint of its own is REFUSED rather than
+#: dispatched against the child's own ``~/.claude/settings.json``.  A
+#: tool built here therefore has to name the endpoint it dispatches
+#: against, or the call never reaches the CLI at all.  These tests are
+#: about the registry's fail-closed registration, not about provider
+#: selection, so the endpoint is a fixed dummy: the fake ``claude`` on
+#: ``PATH`` is what answers.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
+
+
+def _tool(**kwargs) -> ClaudeCodingTool:
+    """A coding tool pinned to a fixed dummy endpoint."""
+    return ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+        **kwargs,
+    )
+
 PLAN = "plan-register-dispatch-fail-closed"
 
 #: A fake CLI that stays alive until it is killed. It ignores the EOF on
@@ -294,7 +317,7 @@ def test_the_call_site_reaps_the_child_and_reraises_untouched(
 
     monkeypatch.setattr(sub_agent_registry, "register_sub_agent", boom)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     with pytest.raises(VerificationCancelled) as excinfo:
         tool.query_json(prompt="hello", system_instruction="sys")
 

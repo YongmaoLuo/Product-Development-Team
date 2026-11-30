@@ -1993,6 +1993,7 @@ class RepairTaskGenerator:
                     self.coding_tool, session,
                     prompt=prompt,
                     system_instruction=TEST_COMMAND_FILL_SYSTEM_PROMPT,
+                    scene="verification_command_audit",
                 )
             except VerificationCancelled:
                 # 2026-10-22 — the operator stopped this plan. The
@@ -4248,6 +4249,7 @@ class _RepairContentGeneratorMixin:
                 session,
                 prompt=prompt,
                 system_instruction=REPAIR_CONTENT_SYSTEM_PROMPT,
+                scene="repair_generation",
             )
         except VerificationCancelled:
             # 2026-10-22 — the operator stopped this plan. This is not a

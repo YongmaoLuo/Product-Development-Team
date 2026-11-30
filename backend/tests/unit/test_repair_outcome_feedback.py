@@ -161,7 +161,7 @@ def test_generate_repair_contents_forwards_outcomes(tmp_path, monkeypatch):
     seen = {}
 
     class _Tool:
-        def query_json(self, prompt, system_instruction, timeout=None):
+        def query_json(self, prompt, system_instruction, timeout=None, **kwargs):
             # The generator asks more than once when a verification point
             # has no command to reuse: once for the content, then for the
             # bounded fill loop. Record every prompt so this asserts on

@@ -11,10 +11,14 @@ This module pins the contract that:
      usable — an entry that cannot serve the call is skipped and the
      search continues, rather than ending it.
 
-  3. When every entry in the chain is unusable the dispatch does NOT
-     raise: it falls back to the parent process configuration and logs
-     ``provider_parent_fallback`` naming the provider that should have
-     served the call.
+  3. When every entry in the chain is unusable the dispatch refuses
+     the call — unless the caller pinned an endpoint of its own, in
+     which case that endpoint serves the call and the degradation is
+     logged as ``provider_parent_fallback``, naming the provider that
+     should have served the call.  (2026-11-30: the parent process
+     configuration is no longer an answer — it carries a model but no
+     endpoint, so the child would resolve the endpoint from its own
+     ``~/.claude/settings.json``.)
 
 The ``-k 'load or fallback_chain or exhausted'`` filter on the
 verification command selects the three tests below plus the re-exported
@@ -246,18 +250,17 @@ def test_fallback_chain_skips_unusable_primary_and_takes_the_next(
     assert calls[0]["env"]["ANTHROPIC_BASE_URL"] == "https://vendor-b.test/v1"
 
 
-def test_exhausted_chain_falls_back_to_parent_config(
+def test_exhausted_chain_is_refused_when_no_endpoint_is_pinned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A fully unusable chain degrades to the parent env, and says so.
+    """A fully unusable chain and no pinned endpoint: the call is REFUSED.
 
-    There is no chain-exhausted exception: the parent process
-    configuration (without CC Switch, the user's own Claude Code
-    settings) is a valid answer, and the run must not die because a
-    provider list went stale. What must NOT be silent is the
-    degradation — the warning names the provider that should have
-    served the call, which is what makes missing parent quota
-    attributable.
+    2026-11-30 — there is no longer a chain-exhausted fallback to the
+    parent process configuration.  That answer is not a provider: the
+    parent carries a model but no endpoint, so the child would resolve
+    the endpoint from its own ``~/.claude/settings.json`` — the CC
+    Switch proxy on this fleet — and run a model that belongs to one
+    provider against the endpoint of another.  The call fails instead.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
     logger = MagicMock()
@@ -265,10 +268,39 @@ def test_exhausted_chain_falls_back_to_parent_config(
         logger=logger,
         provider_priority=["Vendor A Pro", "Vendor B Pro"], cwd=_REPO_ROOT)
 
+    with pytest.raises(RuntimeError) as excinfo:
+        _run_dispatch(tool, {})  # nothing available
+
+    assert "Vendor A Pro" in str(excinfo.value), (
+        "the failure must name the chain it could not use: "
+        f"{excinfo.value!r}"
+    )
+
+
+def test_exhausted_chain_falls_back_to_the_pinned_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fully unusable chain degrades to the endpoint the caller pinned.
+
+    The caller's own ``base_url`` / ``auth_token`` pair IS a provider
+    for that call, so the dispatch still happens — and the degradation
+    is not silent: the warning names the provider that should have
+    served the call, which is what makes missing parent quota
+    attributable.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    logger = MagicMock()
+    tool = ClaudeCodingTool(
+        logger=logger,
+        base_url="https://pinned.example/anthropic",
+        auth_token="sk-pinned",
+        provider_priority=["Vendor A Pro", "Vendor B Pro"], cwd=_REPO_ROOT)
+
     calls = _run_dispatch(tool, {})  # nothing available
 
     assert tool.current_call_provider == "parent"
     assert calls, "the dispatch must still spawn a subprocess"
+    assert calls[0]["env"]["ANTHROPIC_BASE_URL"] == "https://pinned.example/anthropic"
 
     warnings = [
         c for c in logger.warning.call_args_list

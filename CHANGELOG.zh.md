@@ -19,6 +19,18 @@
   改判 FAILED —— 一次由框架自己的记账产生的假红。这条豁免随一个不相干的 PR
   合入，此前没有留下任何记录；这一条就是那次补记。
 
+- **provider 选择失败即拒绝（`backend/coding_tool.py`、
+  `backend/verification_agent.py`）。** 一次既没有选中 provider、也没有钉住
+  端点的派发，过去会被交给子进程，由子进程从自己的
+  `~/.claude/settings.json` 里解析端点 —— 本机跑的是 CC Switch 代理。父进程
+  带来的模型属于一家 provider，子进程真正应答的端点却属于另一家，于是一轮验证
+  可能由一个谁也没要求的模型来裁决。现在改为拒绝：既没有 provider 也没有
+  `base_url` 是错误，不是回落。持有 scene 的调用方 ——
+  `backend/verification_agent.py`、`backend/pipeline.py`、
+  `backend/verification/orchestrator.py` —— 把 scene 报上来，由该 scene 的
+  provider 链决定端点；只持有 settings 模板、没有 provider 链的调用方，则拿到
+  合成出来的 `--settings` 文件，而不是子进程自己的那一份配置。
+
 - **收尾续跑的两个缺陷修复（`backend/verification_loop.py`、
   `backend/postprocess/orchestrator.py`）。** ①续跑时，上一次失败终态报告里
   记为 `WAITING` 的条目（它只表示「上一轮没走到这一条」）曾被当成「人在等回答

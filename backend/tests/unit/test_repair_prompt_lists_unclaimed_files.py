@@ -78,7 +78,7 @@ class _RecordingTool:
     def __init__(self) -> None:
         self.prompts: list[str] = []
 
-    def query_json(self, prompt, system_instruction, timeout=None):
+    def query_json(self, prompt, system_instruction, timeout=None, **kwargs):
         self.prompts.append(prompt)
         return {
             "tasks": [{

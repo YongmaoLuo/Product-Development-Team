@@ -5286,7 +5286,7 @@ class Orchestrator:
         # tool built without a working root runs its child in the
         # backend server's working directory, which is a different
         # checkout.
-        self.coding_tool = coding_tool or ClaudeCodingTool(cwd=self.project_dir)
+        self.coding_tool = coding_tool or ClaudeCodingTool(cwd=self.project_dir, scene="verification")
         self.vp_capacity_resolver = (
             vp_capacity_resolver or _verification_vp_capacity
         )

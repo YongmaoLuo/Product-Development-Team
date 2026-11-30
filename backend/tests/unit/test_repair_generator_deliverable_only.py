@@ -63,7 +63,7 @@ class _StubTool:
         self.tasks = tasks
         self.prompts = []
 
-    def query_json(self, prompt, system_instruction, timeout=None):
+    def query_json(self, prompt, system_instruction, timeout=None, **kwargs):
         self.prompts.append(prompt)
         return {"tasks": self.tasks}
 

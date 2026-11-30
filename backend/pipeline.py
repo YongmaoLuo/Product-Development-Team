@@ -45,7 +45,15 @@ class Pipeline:
         # 2026-10-29 — the tool names the tree it works in.  A tool
         # built without a working root runs its child in the backend
         # server's working directory, which is a different checkout.
-        self.coding_tool = ClaudeCodingTool(cwd=self.project_dir)
+        #
+        # 2026-11-30 — the tool also names its SCENE.  The provider
+        # layer now fails closed: a call with no provider and no
+        # endpoint of its own is refused rather than dispatched against
+        # the child's own settings file.  This is the standalone CLI's
+        # only entry point, so it must route through a scene (whose tier
+        # table names the providers allowed to serve it) instead of
+        # relying on the process environment.
+        self.coding_tool = ClaudeCodingTool(cwd=self.project_dir, scene="planning")
 
         # Determine plan ID from project dir name or generate one
         plan_id = self.project_dir.name

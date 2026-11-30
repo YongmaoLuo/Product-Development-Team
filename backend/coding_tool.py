@@ -1373,6 +1373,63 @@ def _scene_chain_unavailable(
     return exc
 
 
+def _no_provider_unavailable(
+    diag: dict,
+    event_logger: Optional[object] = None,
+) -> RuntimeError:
+    """Build (and log) the fail-closed error for a call with no provider.
+
+    The scene-less sibling of :func:`_scene_chain_unavailable`.
+
+    Why this exists
+    ---------------
+    The dispatch used to answer "no provider was selected" with the
+    parent process configuration. That answer is not a provider: the
+    parent process carries a MODEL (``ANTHROPIC_MODEL``) but no
+    ``ANTHROPIC_BASE_URL``, so the child process resolves the ENDPOINT
+    from its own ``~/.claude/settings.json`` — which on this fleet points
+    at the CC Switch proxy. The child therefore ran against one provider
+    while the model named another.
+
+    Claude Code's own precedence makes this certain: ``--settings`` >
+    ``~/.claude/settings.json`` > the process environment. A model in the
+    process environment and an endpoint in the user's settings file is
+    exactly the pair that cannot be reconciled, so the dispatch must not
+    create it. There is no safe "degraded" answer here — the call either
+    has an endpoint that owns the model, or it must not run.
+
+    Returns the exception rather than raising it, so the ``raise`` stays
+    visible at the call site — same contract as
+    :func:`_scene_chain_unavailable`.
+    """
+    scene = diag.get("scene")
+    provider_priority = list(diag.get("provider_priority") or [])
+    excluded = list(diag.get("excluded") or [])
+    message = (
+        f"No provider is available for this call and no endpoint was "
+        f"pinned: scene={scene!r}, "
+        f"provider_priority={provider_priority!r}, "
+        f"excluded={excluded!r}, "
+        f"scene_diag={diag!r}. Not dispatching: a model without an "
+        f"endpoint of its own lets the child process resolve the "
+        f"endpoint from its own settings (~/.claude/settings.json), "
+        f"which is a DIFFERENT provider than the model that was asked "
+        f"for. Select a provider, or pass an explicit base_url."
+    )
+    if event_logger is not None:
+        event_logger.error(
+            "provider_unavailable",
+            message,
+            data={
+                "scene": scene,
+                "provider_priority": provider_priority,
+                "excluded": excluded,
+                "scene_diag": diag,
+            },
+        )
+    return RuntimeError(message)
+
+
 class ProviderSlotWaitExpired(RuntimeError):
     """A saturated pool was queued for longer than the slot wait, and the wait ran out.
 
@@ -5127,6 +5184,32 @@ class ClaudeCodingTool(CodingTool):
                     path=str(original_settings),
                 )
 
+        # 2026-11-30 — SYNTHESIZE the ``--settings`` payload when there
+        # is no template.
+        #
+        # Claude Code's precedence is ``--settings`` >
+        # ``~/.claude/settings.json`` > the process environment. A
+        # dispatch that passes NO ``--settings`` therefore lets the
+        # USER's own settings file decide the endpoint, whatever the
+        # routing layer resolved — on this fleet that file points at the
+        # CC Switch proxy, so a routed provider was silently bypassed.
+        #
+        # The payload is synthesized HERE, before the shared stamping
+        # below, because that stamping is what puts the guard hook, the
+        # lock broker and the ``PDT_*`` keys into the payload: a
+        # settings file written without it would run the sub-agent with
+        # its guardrails off. Whether the file is actually WRITTEN is
+        # decided at the write site below, which knows whether a provider
+        # was selected (and refuses to pin anything for inherit mode).
+        #
+        # Inherit mode synthesizes nothing and copies nothing: "inherit"
+        # means the user's own Claude Code configuration is the answer,
+        # and a synthesized file would override it.
+        settings_synthesized = False
+        if settings_data is None and not self.inherit_providers:
+            settings_data = {"env": {}}
+            settings_synthesized = True
+
         if settings_data is not None:
             settings_data.setdefault("env", {})
             # Must ride in the ``--settings`` payload (flagSettings), NOT in the
@@ -6457,19 +6540,39 @@ class ClaudeCodingTool(CodingTool):
             # the answer to "no tier table applies to this call", not a
             # degradation of one.
             #
-            # NOTE: an exhausted chain is NOT an exception. There used to
-            # be a ``raise NoProviderAvailable("vendor-b-pro is currently
-            # degraded due to peak-hour load …")`` branch here; it was
-            # unreachable (its predicate was gated on a
-            # ``.vendor-b_reset_tracker`` file nothing ever wrote) and the
-            # class was deleted 2026-09-24. The parent process config is a
-            # valid answer — without CC Switch it is the user's own Claude
-            # Code settings — so the run must not die because a provider
-            # list went stale. What must not be silent is the degradation:
-            # the warning below names the provider that should have served
-            # the call. The peak-hour policy itself lives in the
-            # optimizer's rule engine, and a rule-avoided provider is
-            # simply skipped during the walk above.
+            # 2026-11-30 — FAIL CLOSED, unconditionally.
+            #
+            # The operator's contract is: no provider, no dispatch. The
+            # parent process configuration is NOT an answer here. It
+            # carries a MODEL (``ANTHROPIC_MODEL``) but no
+            # ``ANTHROPIC_BASE_URL``, so the child resolves the ENDPOINT
+            # from its own ``~/.claude/settings.json`` — which on this
+            # fleet points at the CC Switch proxy. The child would then
+            # run a model that belongs to one provider against the
+            # endpoint of another. There is no degraded form of that.
+            #
+            # The gate is UNCONDITIONAL, not "a model without an
+            # endpoint": a call that names no model would still leave the
+            # endpoint to the child's own settings file, which is the
+            # same silent bypass one level up (the routed provider would
+            # simply be skipped). A call either has an endpoint of its
+            # own, or it does not run.
+            #
+            # The caller can always answer this call: an explicit
+            # ``base_url`` (SubagentConfig) IS an endpoint, and it is
+            # allowed through — see the ``self.base_url`` branch below.
+            #
+            # NOTE: an exhausted chain is not a distinct exception
+            # either. There used to be a ``raise NoProviderAvailable
+            # ("vendor-b-pro is currently degraded due to peak-hour load
+            # …")`` branch here; it was unreachable (its predicate was
+            # gated on a ``.vendor-b_reset_tracker`` file nothing ever
+            # wrote) and the class was deleted 2026-09-24. An exhausted
+            # chain now lands in exactly this gate: no provider was
+            # selected, so the call is refused. The peak-hour policy
+            # itself lives in the optimizer's rule engine, and a
+            # rule-avoided provider is simply skipped during the walk
+            # above.
             #
             # What this branch must never do is answer for a scene. The
             # scene-active equivalent is the fail-closed raise above,
@@ -6477,6 +6580,20 @@ class ClaudeCodingTool(CodingTool):
             # served the call would say "parent" — a description of where
             # the configuration came from, not of who answered — while the
             # process env behind it is whatever the shell exported.
+            #
+            # 2026-11-30 — the fail-closed gate for the scene-less
+            # shape. No provider and no endpoint of its own is the leak
+            # this whole change is about. Refuse the call instead.
+            if not self.base_url:
+                raise _no_provider_unavailable(
+                    {
+                        **_scene_diag,
+                        "scene": effective_scene,
+                        "provider_priority": list(self.provider_priority),
+                        "excluded": sorted(excluded),
+                    },
+                    self.logger,
+                )
             self.current_call_provider = "parent"
             if self.logger:
                 # 2026-09-13: include the intended provider and the full
@@ -6532,6 +6649,33 @@ class ClaudeCodingTool(CodingTool):
         # run-level provider is exactly the answer the caller configured.
         if not provider_selected:
             if self.model:
+                # 2026-11-30 — NO MODEL WITHOUT AN ENDPOINT.
+                #
+                # This is the branch the leak came from: the model was
+                # written into the child's environment while no
+                # ``ANTHROPIC_BASE_URL`` was written next to it, so the
+                # child resolved the endpoint from its own
+                # ``~/.claude/settings.json`` — the CC Switch proxy on
+                # this fleet — and ran a model that belonged to a
+                # different provider against it.
+                #
+                # The gate above already refuses this call; this is the
+                # second line of the same gate, on the line that
+                # actually writes the model. It is unreachable while
+                # that gate stands, and it is kept because the two
+                # answers must not drift apart: if the gate above is
+                # ever relaxed, THIS line must still refuse to write a
+                # model without an endpoint.
+                if not self.base_url:
+                    raise _no_provider_unavailable(
+                        {
+                            **_scene_diag,
+                            "scene": effective_scene,
+                            "provider_priority": list(self.provider_priority),
+                            "excluded": sorted(excluded),
+                        },
+                        self.logger,
+                    )
                 cmd += ["--model", self.model]
                 env["ANTHROPIC_MODEL"] = self.model
             if self.base_url:
@@ -6581,7 +6725,18 @@ class ClaudeCodingTool(CodingTool):
         _dispatch_registry = None
         _dispatch_handle = None
         try:
-            if settings_data is not None:
+            # 2026-11-30 — the synthesized payload is written ONLY when
+            # the call has an endpoint of its own to pin: a selected
+            # provider, or the ``base_url`` the caller passed in. A call
+            # that selected no provider and pinned no endpoint keeps the
+            # historical shape: no ``--settings`` file at all, so the CLI
+            # resolves its own configuration. That is the shape inherit
+            # mode relies on, and it is the only shape in which "no
+            # provider" is an answer rather than a hole. A payload that
+            # came from a template is written exactly as before.
+            if settings_data is not None and not (
+                settings_synthesized and not (provider_selected or self.base_url)
+            ):
                 # Copy every ANTHROPIC_* key the routing layer / ``self.*``
                 # overrides put into ``env``. The list is deliberately an
                 # explicit allowlist rather than an ``ANTHROPIC_*`` prefix
@@ -6649,10 +6804,16 @@ class ClaudeCodingTool(CodingTool):
             # file. That arm is now unreachable: ``settings_data`` is
             # non-None whenever ``self.settings`` is set (enforced at the
             # template read, and a template that yields no object at all is
-            # rejected there too), the write block above runs whenever
-            # ``settings_data`` is non-None, and ``effective_settings_path``
-            # is assigned unconditionally inside it — so reaching the ``elif``
-            # would require ``self.settings is None``, a contradiction.
+            # rejected there too), and ``effective_settings_path`` is
+            # assigned inside the write block above — so reaching the
+            # ``elif`` would require ``self.settings is None``, a
+            # contradiction.
+            #
+            # 2026-11-30 — the write block above is now CONDITIONAL for
+            # one case: a payload this module synthesized (no template)
+            # is written only when a provider was selected. Everything
+            # else about the arm is unchanged: a payload that came from
+            # a template is still written unconditionally.
             #
             # The invariant is asserted at the read site rather than here
             # because a raise from inside the ``try`` above would be masked:

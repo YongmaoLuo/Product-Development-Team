@@ -50,6 +50,28 @@ from coding_tool import ClaudeCodingTool, EmptyResponseError  # noqa: E402
 #: in the backend server's directory instead.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
+#: The endpoint these dispatches are pinned to.
+#:
+#: 2026-11-30 — the provider layer fails closed: a call with no
+#: selected provider and no endpoint of its own is REFUSED rather than
+#: dispatched against the child's own ``~/.claude/settings.json``.  A
+#: tool built here therefore has to name the endpoint it dispatches
+#: against, or the call never reaches the CLI at all.  These tests are
+#: about the empty reply, not about provider selection, so the endpoint
+#: is a fixed dummy: the fake ``claude`` on ``PATH`` is what answers.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
+
+
+def _tool(**kwargs) -> ClaudeCodingTool:
+    """A coding tool pinned to a fixed dummy endpoint."""
+    return ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+        **kwargs,
+    )
+
 
 def _install_fake_claude(tmp_path, monkeypatch, script: str) -> None:
     """Put an executable ``claude`` first on ``PATH``."""
@@ -70,7 +92,7 @@ def test_clean_exit_with_no_output_raises_empty_response(tmp_path, monkeypatch):
     """``exit 0`` with no stdout is a failure, not an empty success."""
     _install_fake_claude(tmp_path, monkeypatch, "#!/bin/sh\nexit 0\n")
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     with pytest.raises(EmptyResponseError) as excinfo:
         tool._run_claude_interactive("hello", idle_timeout=30, total_timeout=30)
 
@@ -95,7 +117,7 @@ def test_stderr_from_the_empty_run_is_captured(tmp_path, monkeypatch):
         "#!/bin/sh\necho 'API Error: 529 overloaded_error' >&2\nexit 0\n",
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     with pytest.raises(EmptyResponseError) as excinfo:
         tool._run_claude_interactive("hello", idle_timeout=30, total_timeout=30)
 
@@ -106,7 +128,7 @@ def test_stderr_from_the_empty_run_is_captured(tmp_path, monkeypatch):
 def test_nonzero_exit_with_no_output_is_still_an_empty_response(tmp_path, monkeypatch):
     _install_fake_claude(tmp_path, monkeypatch, "#!/bin/sh\nexit 3\n")
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     with pytest.raises(EmptyResponseError) as excinfo:
         tool._run_claude_interactive("hello", idle_timeout=30, total_timeout=30)
 
@@ -116,7 +138,7 @@ def test_nonzero_exit_with_no_output_is_still_an_empty_response(tmp_path, monkey
 def test_the_error_serialises_for_log_payloads(tmp_path, monkeypatch):
     _install_fake_claude(tmp_path, monkeypatch, "#!/bin/sh\nexit 0\n")
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     with pytest.raises(EmptyResponseError) as excinfo:
         tool._run_claude_interactive("hello", idle_timeout=30, total_timeout=30)
 
@@ -137,7 +159,7 @@ def _resp_tool(monkeypatch, side_effect):
     Retry backoff is zeroed on the instance so the test does not wait
     the real 2 s / 4 s.
     """
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     tool.EMPTY_RESPONSE_RETRY_BACKOFF_SEC = 0.0
     calls = []
 

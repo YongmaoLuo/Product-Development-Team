@@ -72,6 +72,28 @@ from verification_cancel import VerificationCancelled  # noqa: E402
 #: in the backend server's directory instead.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
+#: The endpoint these dispatches are pinned to.
+#:
+#: 2026-11-30 — the provider layer fails closed: a call with no
+#: selected provider and no endpoint of its own is REFUSED rather than
+#: dispatched against the child's own ``~/.claude/settings.json``.  A
+#: tool built here therefore has to name the endpoint it dispatches
+#: against, or the call never reaches the CLI at all.  These tests are
+#: about the spawn gate, not about provider selection, so the endpoint
+#: is a fixed dummy: the fake ``claude`` on ``PATH`` is what answers.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
+
+
+def _tool(**kwargs) -> ClaudeCodingTool:
+    """A coding tool pinned to a fixed dummy endpoint."""
+    return ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+        **kwargs,
+    )
+
 PLAN = "plan-stop-spawn-gate"
 OTHER_PLAN = "plan-stop-spawn-gate-other"
 
@@ -239,7 +261,7 @@ def test_spawn_rejected_while_stopping(tmp_path, monkeypatch, spawn_gate_log):
         coding_tool, "subprocess", _SubprocessProxy(subprocess, spy),
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     with pytest.raises(VerificationCancelled) as excinfo:
         tool.query_json(prompt="hello", system_instruction="sys")
 
@@ -276,7 +298,7 @@ def test_spawn_allowed_without_stop(tmp_path, monkeypatch, spawn_gate_log):
     assert stop_state.is_stopping(PLAN) is False
     launches = _install_fake_claude(tmp_path, monkeypatch)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     result = tool.query_json(prompt="hello", system_instruction="sys")
 
     assert result == {"ok": True}, (

@@ -638,45 +638,45 @@ class TestSceneFailsClosed:
             "must be unchanged"
         )
 
-    def test_no_scene_and_no_fallback_leaves_env_to_claude_code(
+    def test_no_scene_and_no_fallback_is_refused_rather_than_dispatched(
         self, fake_db, monkeypatch
     ):
         """The other scene-less shape: nothing configured at all.
 
-        ``--settings`` is omitted entirely and nothing ``ANTHROPIC_*`` is
-        stamped, so the CLI resolves its own configuration. Unchanged by
-        the fail-closed gate, and pinned because it is the shape inherit
-        mode relies on.
+        This shape used to dispatch with ``--settings`` omitted and no
+        ``ANTHROPIC_*`` stamped, leaving the CLI to resolve its own
+        configuration.  That is the leak: the parent process carries a
+        MODEL, the child resolves the ENDPOINT from its own
+        ``~/.claude/settings.json``, and the two belong to different
+        providers.  The call is now refused instead — nothing spawns, and
+        the message says how to make it answerable.
         """
         monkeypatch.setattr(
             ClaudeCodingTool, "_get_live_provider_priority", lambda *a, **k: [],
         )
         tool = ClaudeCodingTool( cwd=_REPO_ROOT)
 
-        built_env = _capture_dispatch_env(monkeypatch)
+        _capture_dispatch_env(monkeypatch)
         ppatch, calls = _capture_popen_env_and_args()
         with ppatch:
-            tool._run_claude_interactive("hi")
+            with pytest.raises(RuntimeError) as excinfo:
+                tool._run_claude_interactive("hi")
 
-        assert calls, "the call must still dispatch"
-        env = built_env["env"]
-        # "Unchanged", not "absent": ``env`` starts as a copy of the parent
-        # environment, and a shell that exports ANTHROPIC_* keys is a
-        # supported deployment. What must not happen is the dispatch
-        # *writing* to them — so each value must still be exactly what the
-        # parent carried.
-        for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
-                    "ANTHROPIC_API_KEY"):
-            assert env.get(key) == os.environ.get(key), (
-                f"{key} was stamped onto a call with no provider and no "
-                f"scene: {env.get(key)!r} (parent had "
-                f"{os.environ.get(key)!r})"
-            )
-        assert "--settings" not in calls[0]["cmd"], (
-            "with no template settings file the dispatch must not pass "
-            f"--settings at all: {calls[0]['cmd']!r}"
+        assert calls == [], (
+            "a refused call must not have dispatched anything: "
+            f"{calls!r}"
         )
-        assert tool.current_call_provider == "parent"
+        text = str(excinfo.value)
+        assert "No provider is available" in text, (
+            f"the refusal must say what is missing: {text!r}"
+        )
+        assert "base_url" in text, (
+            f"the refusal must name the way out: {text!r}"
+        )
+        assert tool.current_call_provider != "parent", (
+            "a refused call served by nobody must not be labelled as "
+            "served by the parent"
+        )
 
     def test_the_failure_is_not_recorded_as_parent_in_the_ledger(
         self, fake_db, scene_chain, monkeypatch, tmp_path

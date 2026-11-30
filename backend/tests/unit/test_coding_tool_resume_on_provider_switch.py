@@ -100,6 +100,18 @@ from coding_tool import (  # noqa: E402
 #: in the backend server's directory instead.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
+#: The endpoint the launcher test dispatches against.
+#:
+#: 2026-11-30 — the provider layer fails closed: a call with no
+#: selected provider and no endpoint of its own is REFUSED rather than
+#: dispatched against the child's own ``~/.claude/settings.json``.  A
+#: tool built here therefore has to name the endpoint it dispatches
+#: against, or the call never reaches the CLI at all.  These tests are
+#: about the session resume, not about provider selection, so the
+#: endpoint is a fixed dummy: the fake ``claude`` on ``PATH`` answers.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
+
 
 @pytest.fixture(autouse=True)
 def _no_rate_limit_waits(monkeypatch):
@@ -438,7 +450,11 @@ def test_the_launcher_builds_resume_with_the_first_session_id(
         )),
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+    )
     tool.EMPTY_RESPONSE_RETRY_BACKOFF_SEC = 0.0
 
     # The first attempt is failed here rather than by the fake CLI so

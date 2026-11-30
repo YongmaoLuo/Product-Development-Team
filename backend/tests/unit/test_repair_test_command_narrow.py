@@ -163,7 +163,7 @@ class _ScriptedTool:
         self._content_response = content_response
         self._fill_responses = list(fill_responses)
 
-    def query_json(self, prompt: str, system_instruction: str = "") -> Any:
+    def query_json(self, prompt: str, system_instruction: str = "", **kwargs) -> Any:
         self.prompts.append(prompt)
         if "补验收命令" in prompt:
             return self._fill_responses.pop(0) if self._fill_responses \
