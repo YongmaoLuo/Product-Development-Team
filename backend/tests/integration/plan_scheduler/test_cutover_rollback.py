@@ -213,7 +213,7 @@ SETTING_WRITE = re.compile(
 #: A string literal in a JavaScript file — single quoted, double quoted
 #: or a template.
 LITERAL = re.compile(
-    r"""(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`)"""
+    r"""(?:"([^"\\\n]*(?:\\.[^"\\\n]*)*)"|'([^'\\\n]*(?:\\.[^'\\\n]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`)"""
 )
 
 #: What a statement has to name to be about the configuration file.
@@ -515,13 +515,30 @@ def _strip_comments(text: str) -> str:
             continue
         if char in "\"'`":
             end = index + 1
+            closed = False
             while end < length:
                 if text[end] == "\\":
                     end += 2
                     continue
                 if text[end] == char:
+                    closed = True
+                    break
+                if char != "`" and text[end] == "\n":
+                    # A single- or double-quoted string cannot span lines in
+                    # JavaScript.  A quote that runs to the end of its line
+                    # without closing is therefore not an opening quote — it
+                    # is a quote inside a regex literal (``/'/g``) or a stray
+                    # apostrophe.  Treat it as ordinary text so the comment
+                    # stripper stays in step instead of swallowing the next
+                    # few lines as a "literal" (2026-11-30: ``/'/g`` in
+                    # ``frontend/app.js`` made the scan read prose in comments
+                    # as a control for the scheduler's global switch).
                     break
                 end += 1
+            if not closed:
+                out.append(char)
+                index += 1
+                continue
             out.append(text[index : end + 1])
             index = end + 1
             continue
