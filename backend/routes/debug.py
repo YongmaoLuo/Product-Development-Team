@@ -23,7 +23,7 @@ router = APIRouter()
 
 @router.post("/api/_debug/inject_verification_state/{plan_id}")
 def debug_inject_verification_state(plan_id: str, payload: dict):
-    """DEBUG ONLY: inject in-memory _verification_state for testing."""
+    """DEBUG ONLY: inject the in-memory verification facts for testing."""
     _server._validated_plan_id(plan_id)   # uniform contract — see that function
     state = {
         "plan_id": plan_id,
@@ -40,7 +40,13 @@ def debug_inject_verification_state(plan_id: str, payload: dict):
         "orchestrator": None,
         "stop_reason": payload.get("stop_reason"),
     }
-    _server._verification_state[plan_id] = state
+    # 2026-11-26 (VP-013): the record above is a whole readable fact
+    # record, so it goes into the FACT container.  ``_verification_state``
+    # is the handle table — it holds a process, a role, a generation, a
+    # token and a plan directory, and nothing else.  Writing facts there
+    # made the table stop being the answer to "which process runs this
+    # plan's round", and the two homes for the facts then disagreed.
+    _server._verification_legacy_state[plan_id] = state
     return {"injected": True, "state_keys": list(state.keys())}
 
 

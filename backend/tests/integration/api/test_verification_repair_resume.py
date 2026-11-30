@@ -108,6 +108,41 @@ def _clean_stop_state(monkeypatch):
     verification_cancel._reset_for_tests()
 
 
+def _clear_legacy_verification_state():
+    """Drop the legacy in-process verification records, closing theirs first.
+
+    ``_verification_legacy_state`` is where the legacy round's facts
+    live — its status, its round, its thread and the
+    ``_state_db_conn`` it opened.  The old contract kept every fact in
+    ``_verification_state``; the handle registry now holds handles only,
+    so the facts moved here, and a fixture that still clears only
+    ``_verification_state`` leaves them behind.
+
+    A leftover record is not a cosmetic problem: the ``/stop`` route
+    reuses the record's own connection when it has one, so the next
+    case reads the **previous** case's database — and therefore the
+    previous case's ``current_phase``.  The repair stop then sees a
+    phase that is not ``executing`` and takes the ordinary branch, so
+    the stop answers ``user_stopped`` instead of
+    ``user_stopped_at_repair_execution``.
+
+    The connections are closed on a best-effort basis: the record's
+    connection belongs to the case that opened it, and a connection
+    that is already gone must not stop the next case from starting.
+    """
+    for record in list(server._verification_legacy_state.values()):
+        if not isinstance(record, dict):
+            continue
+        conn = record.get("_state_db_conn")
+        if conn is None:
+            continue
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — a dead connection is not a failure
+            pass
+    server._verification_legacy_state.clear()
+
+
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     """Per-test plans directory + state.db isolation."""
@@ -123,11 +158,13 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
     server._execution_state.clear()
     server._verification_state.clear()
+    _clear_legacy_verification_state()
 
     yield plans_dir, db_path
 
     server._execution_state.clear()
     server._verification_state.clear()
+    _clear_legacy_verification_state()
     conn.close()
 
 

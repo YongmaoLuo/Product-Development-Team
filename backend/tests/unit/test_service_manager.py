@@ -47,6 +47,7 @@ from service_declaration import ServiceDeclaration  # noqa: E402
 from service_freshness import PortProbe  # noqa: E402
 from tests import _host_load  # noqa: E402
 from tests import _readiness  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 #: The readiness budget for the tests that really start a service.
@@ -4850,9 +4851,9 @@ def _routing_db(path: Path, rows: int) -> Path:
     try:
         conn.execute("CREATE TABLE plan_routing (plan_id TEXT PRIMARY KEY)")
         for index in range(rows):
-            conn.execute(
-                "INSERT INTO plan_routing (plan_id) VALUES (?)",
-                (f"plan-{index}",),
+            insert_plan_routing_row(
+                conn,
+                f"plan-{index}",
             )
         conn.commit()
     finally:

@@ -64,6 +64,7 @@ from plan_scheduler.engine import SCHEDULER_INTENT_FILE, PlanSchedulerEngine
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = pytest.mark.unit
 
@@ -155,10 +156,11 @@ class World:
 
     def _routing(self, plan_id: str, stamp: str) -> None:
         """Write the plan's routing row: the phase it is in."""
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, QUEUED, stamp),
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase=QUEUED,
+            updated_at=stamp,
         )
 
     def _queue_row(self, plan_id: str, seq: int) -> None:

@@ -25,6 +25,15 @@ These cases pin the contract for the whole tick:
   - the verification sweep's per-plan isolation is unchanged,
   - the idle-server early exit is unchanged: with all three registries
     empty, none of the three sweeps runs.
+
+The verification side has **two** tables and the sweep reads both, so
+both are cleared here.  The old contract kept every verification fact
+in ``_verification_state``; the new contract keeps the facts in
+``_verification_legacy_state`` and leaves ``_verification_state`` as
+the handle table — a table of Popen handles and nothing else.  A case
+that seeds a fact must therefore seed it where the production writers
+do, and a case that leaves a fact behind must not leave it where the
+next case's sweep will find it.
 """
 
 import logging
@@ -47,7 +56,7 @@ def _execution_record(plan_id: str) -> dict:
 
 
 def _verification_record(plan_id: str) -> dict:
-    """A minimal ``_verification_state`` entry — the shape the sweep reads."""
+    """A minimal ``_verification_legacy_state`` entry — the shape the sweep reads."""
     return {
         "plan_id": plan_id,
         "verification_status": "running",
@@ -59,14 +68,25 @@ def _verification_record(plan_id: str) -> dict:
 
 @pytest.fixture(autouse=True)
 def _isolated_registries(monkeypatch):
-    """Empty the three registries the sweep reads, and stub the sweeps.
+    """Empty the registries the sweep reads, and stub the sweeps.
 
     The registry stubbing keeps the cases hermetic: the real
     ``_lazy_check_sub_agents`` would read the process-wide sub-agent
     registry, whose contents depend on what other cases left behind.
+
+    The verification facts are cleared too, and so are the two tables
+    that live beside the handle table.  The sweep reads
+    ``_verification_legacy_state`` *first* — that is where the
+    production writers put the facts — and then the handle table; a
+    record left behind by an earlier module in the same pytest process
+    would otherwise be swept by this module's heartbeat and show up as
+    an extra ``_lazy_check_verification`` call.
     """
     monkeypatch.setattr(server, "_execution_state", {})
     monkeypatch.setattr(server, "_verification_state", {})
+    monkeypatch.setattr(server, "_verification_legacy_state", {})
+    monkeypatch.setattr(server, "_verification_handles", {})
+    monkeypatch.setattr(server, "_verification_connections", {})
 
     for plan_id in list(server.sub_agent_registry._by_plan.keys()):
         server.sub_agent_registry.cleanup_for_plan(plan_id)
@@ -128,7 +148,7 @@ def test_execution_failure_does_not_skip_verification_pass(monkeypatch):
     )
     monkeypatch.setattr(
         server,
-        "_verification_state",
+        "_verification_legacy_state",
         {"v1": _verification_record("v1")},
     )
     execution_check = Mock(side_effect=[RuntimeError("boom"), None])
@@ -164,7 +184,7 @@ def test_sub_agent_failure_does_not_escape_the_tick(monkeypatch, caplog):
     )
     monkeypatch.setattr(
         server,
-        "_verification_state",
+        "_verification_legacy_state",
         {"v1": _verification_record("v1")},
     )
     execution_check = Mock()
@@ -210,7 +230,7 @@ def test_existing_verification_isolation_unchanged(monkeypatch):
     """
     monkeypatch.setattr(
         server,
-        "_verification_state",
+        "_verification_legacy_state",
         {"v1": _verification_record("v1"), "v2": _verification_record("v2")},
     )
     verification_check = Mock(side_effect=[RuntimeError("boom"), None])
@@ -225,11 +245,16 @@ def test_existing_verification_isolation_unchanged(monkeypatch):
 
 
 def test_idle_server_early_exit_unchanged(monkeypatch):
-    """With all three registries empty, none of the three sweeps runs.
+    """With every registry empty, none of the three sweeps runs.
 
     The early exit is a deliberate cost optimisation (an idle server
     must not take three registry locks every 30s).  The per-pass
     isolation must not weaken it.
+
+    "Empty" covers the verification **facts** table as well as the
+    handle table: the sweep reads the facts table first, so a fact
+    left behind by an earlier module in the same pytest process would
+    keep the early exit from firing — and the sweep would run.
     """
     execution_check = Mock()
     verification_check = Mock()
@@ -240,6 +265,7 @@ def test_idle_server_early_exit_unchanged(monkeypatch):
 
     assert server._execution_state == {}
     assert server._verification_state == {}
+    assert server._verification_legacy_state == {}
     assert server.sub_agent_registry._by_plan == {}
 
     HeartbeatMonitor(interval=30)._check_once()

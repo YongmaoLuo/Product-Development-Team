@@ -24,6 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import server  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 def _client():
@@ -43,9 +44,11 @@ class TestHealthDataProbe:
         conn = open_db(db)
         try:
             migrate(conn)
-            conn.execute(
-                "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-                "VALUES ('p1', 'interview', '2026-09-23T00:00:00Z')"
+            insert_plan_routing_row(
+                conn,
+                "p1",
+                current_phase="interview",
+                updated_at="2026-09-23T00:00:00Z",
             )
             conn.commit()
         finally:
@@ -125,10 +128,11 @@ def test_vp_002_health_data_reports_fixture_routing_rows(tmp_path):
     try:
         migrate(conn)
         for index in range(4):
-            conn.execute(
-                "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-                "VALUES (?, 'interview', '2026-10-24T00:00:00Z')",
-                (f"fixture-plan-{index}",),
+            insert_plan_routing_row(
+                conn,
+                f"fixture-plan-{index}",
+                current_phase="interview",
+                updated_at="2026-10-24T00:00:00Z",
             )
         conn.commit()
     finally:
@@ -258,10 +262,11 @@ class TestHealthDataInstanceBlock:
         try:
             migrate(conn)
             for index in range(4):
-                conn.execute(
-                    "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-                    "VALUES (?, 'interview', '2026-10-25T00:00:00Z')",
-                    (f"fixture-plan-{index}",),
+                insert_plan_routing_row(
+                    conn,
+                    f"fixture-plan-{index}",
+                    current_phase="interview",
+                    updated_at="2026-10-25T00:00:00Z",
                 )
             conn.commit()
         finally:

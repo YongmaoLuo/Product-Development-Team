@@ -66,6 +66,10 @@ from state_machine.db.schema import (
     _DDL_PLAN_ROUTING,
     migrate,
 )
+from tests.fixtures.authority_harness import (
+    insert_plan_routing_row,
+    seed_legacy_plan_routing,
+)
 
 #: The pre-v5 column list, spelled out rather than imported — the whole
 #: point of the migration is that the old shape no longer exists in the
@@ -154,25 +158,23 @@ def _build_v4_db(path: Path) -> sqlite3.Connection:
     conn.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
     conn.execute("INSERT INTO schema_version (version) VALUES (4)")
     for row in _V4_ROWS:
-        conn.execute(
-            "INSERT INTO plan_routing ("
-            " plan_id, stage, substage, version, current_phase,"
-            " completed_phases, review_rounds, flags, verification,"
-            " last_updated, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                row["plan_id"],
-                row["stage"],
-                f"sub-{row['plan_id']}",
-                7,
-                row["current_phase"],
-                '["interview"]',
-                '{"prd": 2}',
-                '{"arch_enabled": true}',
-                '{"status": "pending"}',
-                "2026-09-17T00:00:00Z",
-                "2026-09-17T00:00:00Z",
-            ),
+        seed_legacy_plan_routing(
+            conn,
+            [
+                {
+                    "plan_id": row["plan_id"],
+                    "stage": row["stage"],
+                    "substage": f"sub-{row['plan_id']}",
+                    "version": 7,
+                    "current_phase": row["current_phase"],
+                    "completed_phases": '["interview"]',
+                    "review_rounds": '{"prd": 2}',
+                    "flags": '{"arch_enabled": true}',
+                    "verification": '{"status": "pending"}',
+                    "last_updated": "2026-09-17T00:00:00Z",
+                    "updated_at": "2026-09-17T00:00:00Z",
+                }
+            ],
         )
     return conn
 
@@ -367,9 +369,16 @@ def test_collapse_does_not_depend_on_the_version_logbook(tmp_path: Path) -> None
     """
     conn = sqlite3.connect(tmp_path / "state.db", isolation_level=None)
     conn.execute(_V4_ROUTING_DDL)
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, stage, current_phase, updated_at) "
-        "VALUES ('no-logbook', 'tasks_ready', NULL, '2026-09-17T00:00:00Z')"
+    seed_legacy_plan_routing(
+        conn,
+        [
+            {
+                "plan_id": "no-logbook",
+                "stage": "tasks_ready",
+                "current_phase": None,
+                "updated_at": "2026-09-17T00:00:00Z",
+            }
+        ],
     )
     try:
         migrate(conn)
@@ -394,9 +403,11 @@ def test_current_phase_rejects_null_after_the_collapse(tmp_path: Path) -> None:
     migrate(conn)
     try:
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-                "VALUES ('bad', NULL, '2026-09-17T00:00:00Z')"
+            insert_plan_routing_row(
+                conn,
+                "bad",
+                current_phase=None,
+                updated_at="2026-09-17T00:00:00Z",
             )
     finally:
         conn.close()
@@ -427,9 +438,17 @@ def test_collapse_works_on_a_non_autocommit_connection(tmp_path: Path) -> None:
     try:
         # Pre-open an implicit transaction the way _v4_backfill does, so
         # the migration meets a connection that is already in one.
-        conn.execute("INSERT INTO plan_routing (plan_id, stage, current_phase, "
-                     "updated_at) VALUES ('txn-open', 'tasks_ready', NULL, "
-                     "'2026-09-17T00:00:00Z')")
+        seed_legacy_plan_routing(
+            conn,
+            [
+                {
+                    "plan_id": "txn-open",
+                    "stage": "tasks_ready",
+                    "current_phase": None,
+                    "updated_at": "2026-09-17T00:00:00Z",
+                }
+            ],
+        )
         migrate(conn)
         conn.commit()
 

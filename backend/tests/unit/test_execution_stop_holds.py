@@ -249,6 +249,16 @@ def _read_phase(db_path: Path, plan_id: str = PLAN_ID) -> str:
     return (row or {}).get("current_phase")
 
 
+def _read_version(db_path: Path, plan_id: str = PLAN_ID) -> int:
+    """The routing row's version — the state a refusal was made against."""
+    conn = open_db(db_path)
+    try:
+        row = RoutingRepository(conn).current(plan_id)
+    finally:
+        conn.close()
+    return int((row or {}).get("version") or 0)
+
+
 def _wait_for_phase(
     db_path: Path, phase: str, *, plan_id: str = PLAN_ID, timeout: float = 30.0,
 ) -> bool:
@@ -752,13 +762,19 @@ def test_idle_stop_parks_a_non_terminal_phase(env, client):
 
 
 def test_idle_stop_reports_a_phase_it_cannot_park(env, client, caplog):
-    """A phase with no edge to ``stopped`` is REPORTED, not swallowed.
+    """A phase with no edge to ``stopped`` is REFUSED, not swallowed.
 
-    The idle path now touches the phase, so a plan parked in a phase
-    the table does not connect to ``stopped`` (the early workflow
-    phases) cannot be parked. The refusal is reported the same way
-    the running path reports it — in the body and in the log — so
-    "the stop did not hold" is never a silent 200.
+    The idle path touches the phase, so a plan parked in a phase the
+    table does not connect to ``stopped`` (the early workflow phases)
+    cannot be parked.
+
+    2026-11-28 (VP-015): nothing was stopped — the idle path kills
+    no work — so the answer is a REFUSAL, and it speaks the one
+    envelope every refusal travels in: ``{"error": {"code",
+    "current_phase", "version"}}`` with the code ``STATE_NOT_ALLOWED``.
+    The running path keeps its own shape (200 + a prose
+    ``phase_transition_error``), because there the work WAS killed and
+    only the parking failed: that is a partial result, not a refusal.
     """
     plans_dir, db_path = env
     plan_dir, _project_dir = _seed_plan(
@@ -768,10 +784,13 @@ def test_idle_stop_reports_a_phase_it_cannot_park(env, client, caplog):
     with caplog.at_level("ERROR"):
         resp = client.post(f"/api/execution/{PLAN_ID}/stop")
 
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 409, resp.text
     body = resp.json()
-    assert "phase_transition_error" in body, body
-    assert "interview" in body["phase_transition_error"], body
+    assert set(body) == {"error"}, body
+    assert set(body["error"]) == {"code", "current_phase", "version"}, body
+    assert body["error"]["code"] == "STATE_NOT_ALLOWED", body
+    assert body["error"]["current_phase"] == "interview", body
+    assert body["error"]["version"] == _read_version(db_path), body
     assert any(
         r.levelname == "ERROR" and PLAN_ID in r.getMessage()
         for r in caplog.records

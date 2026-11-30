@@ -565,6 +565,15 @@ VERIFICATION_WATCHDOG_STOP_REASONS = frozenset(
         "verification_thread_died_unexpectedly",
         "verification_log_stale",
         "verification_results_stale",
+        # 2026-11-13 (process facts first): the round's OWN exit code,
+        # and the signal that killed it.  These two are facts — the
+        # child's own status, read with waitpid — where the two above
+        # are inferences drawn from a thread that stopped talking.  The
+        # facts belong here for the same reason the inferences do: they
+        # mean the chain is over, so the terminal write has to CAS the
+        # stage out of the ``verification_*`` family.
+        "verification_worker_failed",
+        "verification_worker_killed",
     }
 )
 
@@ -1126,6 +1135,8 @@ class HeartbeatMonitor:
         _WATCHDOG_STATS["last_sweep_count"] = (
             sum(1 for st in _execution_state.values() if _is_execution_in_flight(st))
             + sum(1 for st in _verification_state.values() if _is_verification_in_flight(st))
+            + sum(1 for st in _verification_legacy_state.values()
+                  if _is_legacy_verification_in_flight(st))
             + len(sub_agent_registry._by_plan)
         )
 
@@ -1145,6 +1156,7 @@ class HeartbeatMonitor:
         if (
             not _execution_state
             and not _verification_state
+            and not _verification_legacy_state
             and not sub_agent_registry._by_plan
         ):
             return
@@ -1165,13 +1177,16 @@ class HeartbeatMonitor:
                 logger.exception(
                     "[heartbeat] execution check failed plan_id=%s", plan_id
                 )
-        for plan_id in list(_verification_state.keys()):
-            try:
-                _lazy_check_verification(plan_id)
-            except Exception:
-                logger.exception(
-                    "[heartbeat] verification check failed plan_id=%s", plan_id
-                )
+        # 2026-11-14 (process facts first): the verification pass is the
+        # parent-side watcher.  It asks every registered worker for its
+        # exit status and lets the answer decide; the legacy in-process
+        # round has no process to ask, so it goes to the legacy ladder
+        # instead.  One plan's failure must not abort the tick, so the
+        # tick itself is guarded.
+        try:
+            _watcher_tick()
+        except Exception:
+            logger.exception("[heartbeat] the verification watcher tick failed")
         # 2026-08-25: third pass — sub-agent watchdog. Inspects the
         # registry of live ``VerificationSubAgent``s and kills any
         # whose ``last_progress_ts`` is older than
@@ -3011,8 +3026,16 @@ async def _lifespan(app):
         "verifying_plans=%s",
         _boot_id, _os.getpid(), _os.getcwd(),
         len(_verification_state), len(_execution_state),
-        [k for k, v in _verification_state.items()
-         if v.get("verification_status") == "running"],
+        # 2026-11-20 (process facts first): the plans whose round is
+        # still running are asked, not read off a status string.  A
+        # delegated round is answered by its process; the legacy
+        # in-process round by its thread.
+        sorted(
+            {k for k, v in _verification_state.items()
+             if _is_verification_in_flight(v)}
+            | {k for k, v in _verification_legacy_state.items()
+               if _is_legacy_verification_in_flight(v)}
+        ),
     )
 
     # 2026-09-23: state-database startup guard.  On 2026-09-23 the server
@@ -3118,8 +3141,12 @@ async def _lifespan(app):
             # key dump, which reported every plan the record cache had
             # ever held — terminal ones included — under a label that
             # says "in flight".
-            [k for k, v in _verification_state.items()
-             if _is_verification_in_flight(v)],
+            sorted(
+                {k for k, v in _verification_state.items()
+                 if _is_verification_in_flight(v)}
+                | {k for k, v in _verification_legacy_state.items()
+                   if _is_legacy_verification_in_flight(v)}
+            ),
             [k for k, v in _execution_state.items()
              if _is_execution_in_flight(v)],
         )
@@ -4311,6 +4338,26 @@ class ExecutionStatusResponse(BaseModel):
     paused: bool = False
     paused_at: Optional[str] = None
     interrupted_task_count: int = 0
+    # The unified snapshot envelope (2026-11-13).  The status answer is
+    # a PROJECTION of ``plan_status.build_plan_status``, so it carries
+    # the snapshot's identity: which record it describes (``version``),
+    # which generation of ownership (``epoch``), who owns it
+    # (``executor``) and when the answer was assembled
+    # (``generated_at``).  A reader that cannot compare the execution
+    # answer with the plan's own answer cannot notice that they differ.
+    #
+    # Defaults, not required fields: every other construction site of
+    # this model (notably ``POST /start``, which returns a four-key
+    # dict) must keep working without an envelope to report.
+    phase: Optional[str] = None
+    current_phase: Optional[str] = None
+    current_phase_label: Optional[str] = None
+    phase_source: Optional[str] = None
+    version: int = 0
+    epoch: int = 0
+    executor: Optional[Dict[str, Any]] = None
+    generated_at: Optional[str] = None
+    divergences: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ExecutionProgressResponse(BaseModel):
@@ -4349,8 +4396,41 @@ _execution_locks: dict[str, threading.Lock] = {}
 # inconsistent view (e.g. ``status='running'`` but ``pid=None``).
 _execution_state_lock = threading.Lock()
 
-# In-memory verification state keyed by plan_id
+# In-memory verification state keyed by plan_id.
+#
+# 2026-11-14 (process facts first): this dict is the verification
+# rounds' **handle table**.  A delegated round's record is the handle
+# record — the process, the role, the generation, the token and the
+# plan directory — and nothing else.  It carries no status string and
+# no round fact, because those are the *second* answer to "is the
+# round running?", and the second answer is the one that goes stale:
+# a round whose process has exited leaves its status string behind,
+# and whoever reads that string believes the round is still going.
+#
+# The legacy in-process round has no process to ask, so its record
+# keeps the status fields it always had.  That record is not a handle
+# record, and the watcher does not poll it: it lives in
+# ``_verification_legacy_state`` below, where a reader of the handle
+# table can never mistake it for a handle.
 _verification_state: dict = {}
+
+# In-memory state of the **legacy in-process** verification round, keyed
+# by plan_id.
+#
+# This is the other half of the split the handle table introduced, and
+# it exists so that the handle table can be what it says it is: a table
+# of Popen handles and nothing else.  A delegated round's record is a
+# handle record; the legacy round — the one that runs on a thread, in
+# the pytest sessions and wherever an operator asked for the inline
+# executor — has no process to ask, so its facts (its status, its
+# round, its thread, its orchestrator) live here.
+#
+# The two tables never share a key on purpose.  When they did, a legacy
+# record could overwrite a handle record — and the handle is what the
+# stop path needs to kill the round's executor: a stop that cannot find
+# the handle leaves the worker running, and a round that keeps running
+# after the operator stopped it is a lie.
+_verification_legacy_state: dict = {}
 
 # Per-plan locks for atomic verification state writes
 _verification_locks: dict[str, threading.Lock] = {}
@@ -4449,13 +4529,355 @@ _TERMINAL_TASK_STATUSES = frozenset(
 
 
 
-#: ``_verification_state`` ``verification_status`` values that mean the
-#: verification workflow is still driving the plan: an ordinary round, a
-#: repair execution spawned by the auto-loop, or a re-run after repair.
-#: Anything else (``passed`` / ``failed`` / ``loop_stopped`` /
-#: ``not_started``) is a resting state, even though the record stays in
-#: the dict.
+#: ``verification_status`` values that mean the verification workflow is
+#: still driving the plan: an ordinary round, a repair execution spawned
+#: by the auto-loop, or a re-run after repair.  Anything else (``passed``
+#: / ``failed`` / ``loop_stopped`` / ``not_started``) is a resting state,
+#: even though the record stays in the dict.
+#:
+#: 2026-11-14: these are the **legacy** vocabulary — the one the in-process
+#: round (a thread, with no exit status to read) still has to give.  A
+#: delegated round is never asked this question: its answer comes from
+#: ``poll()``.
+#:
+#: 2026-11-20: the liveness question is no longer answered by these
+#: words at all — the legacy round is answered by its thread
+#: (:func:`_is_legacy_verification_in_flight`).  The words stay because
+#: the shutdown checkpoint writes one for every round it finds in one of
+#: them (``backend/shutdown_checkpoint.py`` keeps its own copy of the
+#: list).
 _VERIFICATION_IN_FLIGHT_STATUSES = ("running", "repairing", "rerunning")
+
+
+# ---------------------------------------------------------------------------
+# The verification workers' handles
+# ---------------------------------------------------------------------------
+#
+# 2026-11-13 (process facts first): a verification round runs in a
+# **child process** — see ``verification_worker.py`` — so "is this round
+# still running?" has a real answer: the child's own exit status, read
+# with ``waitpid`` / ``Popen.poll()``.  A thread had no such answer, so
+# the question had to be *inferred* from a heartbeat that stopped or a
+# log that went quiet, and an inference is not a fact.
+#
+# This table holds one record per plan, and a record holds **handle
+# fields only**: the process, the role, the generation, the token and
+# the plan directory.  It holds no status string and no round fact,
+# and that is the whole point.  A status string here would be a second
+# answer to "is the round running?" — and the second answer is the one
+# that goes stale: a round whose process has exited leaves its status
+# string behind, and whoever reads that string believes the round is
+# still going.
+#
+# The in-memory ``_verification_state`` record of a delegated round IS
+# the handle record — the same five fields and nothing else.  The
+# legacy in-process round has no process to ask, so its record keeps
+# the status fields it always had.
+_verification_handles: dict = {}
+
+#: The long-lived state.db connections, one per plan.
+#:
+#: A connection is machinery, not a fact: it is a handle on a file, and
+#: it says nothing about whether the round is alive.  It therefore
+#: lives beside the handle table rather than inside it — a record that
+#: carried a connection would not be "handle fields only" any more.
+_verification_connections: dict = {}
+
+
+def _bind_verification_connection(plan_id: str, conn: Any) -> None:
+    """Remember the plan's long-lived state.db connection.
+
+    The connection outlives the request that opened it (the round
+    writes through it for minutes), so it is kept here and released
+    explicitly.  It is deliberately NOT part of the handle record: see
+    :data:`_verification_connections`.
+    """
+    _verification_connections[str(plan_id)] = conn
+
+
+def _release_verification_connection(plan_id: str) -> Any:
+    """Pop the plan's state.db connection and return it (not closed)."""
+    return _verification_connections.pop(str(plan_id), None)
+
+
+#: The plans whose round the parent is **waiting** for.
+#:
+#: The chain waits for the child's exit code and judges the round
+#: itself.  The watchdog must not conclude such a round: the ending it
+#: would write comes from a report nobody judged, and a round that was
+#: measured but not judged has no verdict to write down.
+#:
+#: This is machinery, not a fact — like the handle table and the
+#: connection table, it lives beside them and says nothing about the
+#: round itself.  It holds no status string and no verdict: it says
+#: only "the parent is on the hook for this round".
+_verification_waiters: set = set()
+
+
+def _claim_verification_round(plan_id: str) -> None:
+    """Say that the parent is waiting for this plan's round."""
+    _verification_waiters.add(str(plan_id))
+
+
+def _release_verification_round(plan_id: str) -> None:
+    """Say that the parent is no longer waiting for this round."""
+    _verification_waiters.discard(str(plan_id))
+
+
+def _verification_round_is_waited_for(plan_id: str) -> bool:
+    """Whether the parent is waiting for this plan's round."""
+    return str(plan_id) in _verification_waiters
+
+
+def _handle_fields(handle: Any, *, role: str = "") -> dict:
+    """The handle's own fields — and nothing else.
+
+    The process, the role, the generation, the token and the plan
+    directory.  No status string and no round fact: those are the
+    second answer to "is the round running?", and the second answer is
+    the one that goes stale.
+
+    The **process group** is deliberately not here.  It is the kernel's
+    own answer (``getpgid``), read when the child was spawned, and it
+    belongs to the handle — :func:`_verification_worker_handle` is what
+    a caller asks when it needs the group to signal.  The record stays
+    the five fields the table has always held, so a reader of the
+    record reads a handle and not a summary.
+
+    ``role`` is the *stage* role the round owns the plan with — the
+    authority's word for it (``"verification"``).  It is not the
+    process-ledger role: the ledger's vocabulary is a closed set of
+    process kinds, and the verification worker is an ``executor`` there.
+    The stage role is what says *what this turn of the plan is*.
+    """
+    spec = getattr(handle, "spec", None)
+    return {
+        "process": getattr(handle, "process", None),
+        "role": str(role or getattr(spec, "role", "") or ""),
+        "epoch": int(getattr(spec, "epoch", 0) or 0),
+        "token": str(getattr(spec, "token", "") or ""),
+        "plan_dir": getattr(spec, "plan_dir", None),
+    }
+
+
+def _legacy_round_record(plan_id: str) -> Optional[dict]:
+    """The legacy in-process round's record for ``plan_id``, or ``None``.
+
+    Two places can hold it, and only one of them is a table:
+
+    * ``_verification_legacy_state`` — where the production writers
+      put it.  The legacy round runs on a thread, so its facts (its
+      status, its round, its repair tasks) have no process to answer
+      for them and they live in their own table.
+    * ``_verification_state`` — only as a **stray**.  A handle record
+      always has a process; a record without one is not a handle record
+      and never was, so it belongs to the legacy ladder.  Writers that
+      predate the split filed their record there, and the ladder still
+      has to hear about those rounds — a legacy round nobody can find
+      is a round nobody can judge dead.
+
+    A stray is read **first**: a record that was filed in the handle
+    table was filed there on purpose, and a purpose-made copy is the
+    newer one.  The canonical copy in the legacy table is what is left
+    when nobody filed a stray.
+
+    The handle table itself is never *written* with a fact.  This is a
+    reader's ladder over a stray, not a second home for the facts.
+    """
+    plan_key = str(plan_id)
+    stray = _verification_state.get(plan_key)
+    if isinstance(stray, dict) and _process_of(stray) is None:
+        return stray
+    record = _verification_legacy_state.get(plan_key)
+    if isinstance(record, dict):
+        return record
+    return None
+
+
+def _verification_process_is_alive(plan_id: str) -> bool:
+    """Is this plan's verification round actually running? — by handles only.
+
+    2026-11-28 (VP-047).  The answer is a **process fact**, and it comes
+    from the handle the round owns:
+
+    * a **delegated** round is a child process.  The handle registry
+      (``_verification_state``) records it, and ``Popen.poll() is None``
+      is the kernel's own answer: a child that has exited is not
+      running, whatever a record may still say about it;
+    * the **legacy** in-process round is a thread.  Its handle lives in
+      the round's own record, and ``is_alive()`` is the thread's answer.
+
+    There is no third answer.  A record with **no handle at all** — not
+    even a status string — is a round nobody can find, and a round
+    nobody can find is not running.
+
+    The status string is deliberately NOT consulted.  It is a copy of an
+    older moment, and the handle is the moment; a round whose process
+    died keeps saying ``"running"`` forever, and a reader that trusts
+    the string refuses every later start with ``EXECUTOR_RUNNING`` for a
+    round nobody is running.  That is why this helper does not go
+    through :func:`_is_legacy_verification_in_flight` — that function
+    falls back to the status string when there is no thread, and a
+    fallback that reads a string is exactly the answer this helper must
+    not give.
+
+    The two handle kinds keep the failure behaviour their own siblings
+    have: a ``poll()`` that fails says nothing about the child, and
+    "nothing is known" must not be read as "the round is over" (so it
+    answers ``True``), while a thread that cannot be asked is not alive
+    (so it answers ``False``).
+    """
+    plan_key = str(plan_id)
+    process = _process_of(_verification_state.get(plan_key))
+    if process is not None:
+        try:
+            return process.poll() is None
+        except Exception:  # noqa: BLE001 — a poll that fails says nothing
+            return True
+    record = _legacy_round_record(plan_key)
+    if isinstance(record, dict):
+        thread = record.get("thread")
+        if thread is not None:
+            try:
+                return bool(thread.is_alive())
+            except Exception:  # noqa: BLE001 — a thread that cannot be asked is not alive
+                return False
+    return False
+
+
+# 2026-11-28 (VP-047): the plans whose ``/start`` this process is
+# serving RIGHT NOW, and the moment each claim lapses.
+#
+# The claim is neither a status nor a handle.  It is the fact that
+# THIS process has a start request in flight for the plan, and it
+# exists because a start's own steps are not atomic with respect to
+# each other: the phase is committed (the CAS) long before the round's
+# handle is published, and a second start that reads the phase in
+# between would see ``verification_running`` with no handle — the very
+# shape of a plan left parked by a crash — and would start a SECOND
+# round over it.
+#
+# The claim closes that window: the start claims the plan BEFORE it
+# moves the phase, and gives the claim back once the handle is
+# published (the handle is the fact from then on).  A claim nobody gave
+# back — a request that died between the two — lapses, so a claim can
+# never hold a plan hostage.
+_verification_start_claims: dict = {}
+_VERIFICATION_START_CLAIM_TTL = 60.0
+# The claim is read and written from several request threads at once, so
+# the read-modify-write of the count has to be atomic — otherwise two
+# releases could both read the same count and one claim would outlive
+# the request that took it.
+_verification_start_claims_lock = threading.Lock()
+
+
+def _claim_verification_start(plan_id: str) -> None:
+    """Record that a start for ``plan_id`` is in flight in THIS process."""
+    key = str(plan_id)
+    with _verification_start_claims_lock:
+        count, _deadline = _verification_start_claims.get(key, (0, 0.0))
+        _verification_start_claims[key] = (
+            count + 1,
+            time.monotonic() + _VERIFICATION_START_CLAIM_TTL,
+        )
+
+
+def _release_verification_start_claim(plan_id: str) -> None:
+    """Give back the claim taken by :func:`_claim_verification_start`."""
+    key = str(plan_id)
+    with _verification_start_claims_lock:
+        entry = _verification_start_claims.get(key)
+        if not entry:
+            return
+        count, deadline = entry
+        count -= 1
+        if count <= 0:
+            _verification_start_claims.pop(key, None)
+        else:
+            _verification_start_claims[key] = (count, deadline)
+
+
+def _verification_start_in_progress(plan_id: str) -> bool:
+    """Is a start for ``plan_id`` being served by this process right now?"""
+    key = str(plan_id)
+    with _verification_start_claims_lock:
+        entry = _verification_start_claims.get(key)
+        if not entry:
+            return False
+        count, deadline = entry
+        if count <= 0:
+            return False
+        if time.monotonic() > deadline:
+            # A claim nobody gave back must not hold the plan forever.
+            _verification_start_claims.pop(key, None)
+            return False
+        return True
+
+
+def _register_verification_handle(
+    plan_id: str, handle: Any, *, role: str = ""
+) -> dict:
+    """Remember the worker process that runs this plan's round.
+
+    Two things are remembered, and they are two different kinds of
+    thing:
+
+    * the **handle** — the runtime object the parent polls, signals and
+      waits for.  It is machinery, so it lives beside the table rather
+      than inside it, exactly like the plan's long-lived database
+      connection does.
+    * the **record** — the handle's own fields, and nothing else.  It
+      goes into ``_verification_state``: the in-memory state record of
+      a delegated round IS the handle record, because a delegated
+      round has no status string to keep — its truth is the process
+      and the database.
+    """
+    plan_key = str(plan_id)
+    _verification_handles[plan_key] = handle
+    record = _handle_fields(handle, role=role)
+    _verification_state[plan_key] = record
+    return record
+
+
+def _verification_handle(plan_id: str) -> Optional[dict]:
+    """The handle record of this plan's worker, or ``None``.
+
+    ``None`` means "this plan has no worker process" — the legacy
+    in-process round, or no round at all.  It is not an answer about
+    liveness; the liveness answer is
+    :func:`_plan_verification_in_flight`.
+    """
+    record = _verification_state.get(str(plan_id))
+    if not isinstance(record, dict):
+        return None
+    if _process_of(record) is None:
+        # Not a handle record: the legacy in-process round's readable
+        # record.  It has no process to ask.
+        return None
+    return record
+
+
+def _verification_worker_handle(plan_id: str) -> Optional[Any]:
+    """The worker **handle** itself — the object the parent polls.
+
+    The record (:func:`_verification_handle`) is what everybody reads;
+    this is what the parent acts on: it is the thing ``waitpid`` /
+    ``Popen.poll()`` is asked about, and the thing a signal is sent to.
+    """
+    return _verification_handles.get(str(plan_id))
+
+
+def _clear_verification_handle(plan_id: str) -> None:
+    """Forget this plan's worker process.
+
+    The handle table holds handle records and nothing else, so the
+    record goes away together with the handle it describes.  The legacy
+    in-process round's own record lives in another table and stays
+    where it is — the card reads it.
+    """
+    plan_key = str(plan_id)
+    _verification_handles.pop(plan_key, None)
+    _verification_state.pop(plan_key, None)
 
 
 def _is_verification_in_flight(state: Optional[dict]) -> bool:
@@ -4463,10 +4885,224 @@ def _is_verification_in_flight(state: Optional[dict]) -> bool:
 
     Sibling of :func:`_is_execution_in_flight` — same record-vs-set
     distinction, same single-source-of-truth role.
+
+    2026-11-14 (process facts first): a record that carries a
+    **process** is answered by the process and by nothing else.
+    ``poll()`` is the kernel's own answer: a child that has exited is
+    not running, whatever else the record may say — anything else is a
+    copy of an older moment, and the process is the moment.
+
+    A record with **no** process is not a handle record: it is the
+    legacy in-process round, which has no process to ask.  For it the
+    thread is the only answer there is, and it is asked by
+    :func:`_is_legacy_verification_in_flight`.
     """
     if not state:
         return False
-    return state.get("verification_status") in _VERIFICATION_IN_FLIGHT_STATUSES
+    process = _process_of(state)
+    if process is None:
+        return _is_legacy_verification_in_flight(state)
+    try:
+        return process.poll() is None
+    except Exception:  # noqa: BLE001 — a poll that fails says nothing
+        # Nothing is known about the process, and "nothing is
+        # known" must not be read as "the round is over": the
+        # watchdog is the thing that decides that.
+        return True
+
+
+def _is_legacy_verification_in_flight(state: Optional[dict]) -> bool:
+    """The in-process round's answer — the one without a process.
+
+    A thread cannot be killed and has no exit status, so the only thing
+    that can be asked about it is the thread itself: is it still
+    running?  The status string the round wrote is a copy of an older
+    moment, and the thread is the moment — so the status string is not
+    consulted, exactly as the process is not consulted for a delegated
+    round.
+
+    A record with **no thread at all** is the one case where there is
+    nothing to ask: the round has not been bound to a thread yet (it
+    was just initialised, or it was restored from disk).  Then the
+    status string is all there is — a fallback, and only a fallback,
+    the same way the log's silence is a fallback for a child that has
+    not spoken yet.
+    """
+    if not state:
+        return False
+    thread = state.get("thread")
+    if thread is None:
+        return state.get("verification_status") == "running"
+    try:
+        return bool(thread.is_alive())
+    except Exception:  # noqa: BLE001 — a thread that cannot be asked is not alive
+        return False
+
+
+def _process_of(candidate: Any) -> Any:
+    """The process behind a handle — whichever shape it arrives in.
+
+    A record is a dict with a ``process`` field; a handle is the
+    runtime object with a ``process`` attribute.  Both are asked the
+    same question, so both are read the same way.
+    """
+    if candidate is None:
+        return None
+    if isinstance(candidate, dict):
+        return candidate.get("process")
+    return getattr(candidate, "process", None)
+
+
+def _plan_verification_in_flight(plan_id: str) -> bool:
+    """Whether this plan's verification round is still running.
+
+    Two rounds can be outstanding for one plan, and each is answered by
+    the thing it actually is: a delegated round by its process (the
+    handle table), the legacy in-process round by its thread (the
+    legacy table).
+
+    This is the one answer "is a verification round outstanding for
+    this plan?" has in the process: the status endpoint, the card
+    renderer and the watchdog all ask it here rather than each reading
+    a status string of their own.
+    """
+    plan_key = str(plan_id)
+    if _is_verification_in_flight(_verification_state.get(plan_key)):
+        return True
+    return _is_legacy_verification_in_flight(
+        _legacy_round_record(plan_key)
+    )
+
+
+def _watcher_tick(stale_reason: Optional[str] = None) -> list:
+    """One tick of the parent-side watcher over the verification rounds.
+
+    The tick asks every registered worker the one question the kernel
+    can answer — ``poll()`` — and lets the answer decide:
+
+    * the child has not exited (``poll()`` is ``None``): it has said
+      nothing yet, so **nothing** may be concluded about the round.  The
+      heartbeat / log-silence inference the caller carries is reported
+      as a **fallback** and as nothing more — it is only ever reached
+      while ``waitpid`` has not returned.
+    * the child has exited: its exit status is the fact, and the fact
+      wins.  The round is handed to the reap, which writes the ending
+      from that fact, and the fallback is dropped — a quiet log never
+      overrules an exit code.
+
+    The legacy in-process round has no process to ask, so the tick hands
+    it to the legacy ladder — the only thing that can say anything
+    about a thread.
+
+    The round's **human deadlines** are swept on the way past, for
+    every round and regardless of what the process said: a question
+    whose deadline passed is a fact the database already holds, and a
+    person being slow is not a question about the child's exit status.
+
+    Returns one event per round the tick looked at.  An event says
+    what was **heard**: ``exit_code`` / ``signal`` / ``reason`` are the
+    fact (and are absent while the child lives), ``fallback`` is the
+    inference that was available in its place.
+    """
+    import executor_runtime
+    import verification_loop as _verification_loop
+
+    events = []
+    # The legacy in-process round comes first: it has no process to ask,
+    # so the legacy ladder is the only thing that can say anything about
+    # it.  It lives in its own table — the handle table holds handle
+    # records, and a record without a handle is not one of them.
+    for plan_id in list(_verification_legacy_state.keys()):
+        state = _verification_legacy_state.get(plan_id)
+        if not isinstance(state, dict):
+            continue
+        try:
+            _lazy_check_verification(plan_id)
+        except Exception:  # noqa: BLE001 — one plan must not stop the tick
+            logger.exception(
+                "[watcher] verification check failed plan_id=%s", plan_id
+            )
+    for plan_id in list(_verification_state.keys()):
+        state = _verification_state.get(plan_id)
+        if not isinstance(state, dict):
+            continue
+        process = _process_of(state)
+        if process is None:
+            # Not a handle record after all — the handle table holds
+            # nothing else, so this is a legacy record that landed in
+            # the wrong table.  There is no exit status to read, so the
+            # legacy ladder is the only thing that can say anything
+            # about it.
+            try:
+                _lazy_check_verification(plan_id)
+            except Exception:  # noqa: BLE001 — one plan must not stop the tick
+                logger.exception(
+                    "[watcher] verification check failed plan_id=%s", plan_id
+                )
+            continue
+        # The round's human deadlines are swept first, and they are
+        # swept for a delegated round too: a deadline is a fact the
+        # database already holds, and a person being slow is not a
+        # question about the child's exit status.
+        try:
+            _verification_loop._sweep_round_deadlines(plan_id)
+        except Exception:  # noqa: BLE001 — a failed sweep must not stop the tick
+            logger.exception(
+                "[watcher] the round's human deadlines could not be swept "
+                "plan_id=%s", plan_id,
+            )
+        try:
+            raw = process.poll()
+        except Exception:  # noqa: BLE001 — a poll that fails says nothing
+            raw = None
+        if raw is None:
+            # The child has said nothing yet.  Nothing may be concluded;
+            # the inference is the fallback and the fallback is all.
+            events.append({
+                "plan_id": plan_id,
+                "alive": True,
+                "exit_code": None,
+                "signal": None,
+                "reason": None,
+                "fallback": stale_reason,
+            })
+            continue
+        fact = _verification_loop._worker_exit_fact(int(raw))
+        events.append({
+            "plan_id": plan_id,
+            "alive": False,
+            "exit_code": fact.exit_code,
+            "signal": fact.signal,
+            "reason": fact.stop_reason,
+            # The inference is dropped: the fact has overruled it.
+            "fallback": None,
+        })
+        # The parent writes the exit fact back — the ledger line first.
+        handle = _verification_worker_handle(plan_id)
+        if handle is not None:
+            try:
+                executor_runtime.wait_and_record(handle)
+            except Exception:  # noqa: BLE001 — a missing fact is not a crash
+                logger.exception(
+                    "[watcher] the worker's exit could not be recorded "
+                    "plan_id=%s", plan_id,
+                )
+        if _verification_round_is_waited_for(plan_id):
+            # 2026-11-20 (VP-013): the parent is waiting for this round
+            # and judges it itself.  The watchdog must not conclude it:
+            # the ending it would write comes from a report nobody
+            # judged, and a measured-but-unjudged round has no verdict.
+            # The exit fact above is already written — that part is the
+            # kernel's, and it is written once.
+            continue
+        try:
+            _verification_loop._reap_delegated_round(plan_id, state)
+        except Exception:  # noqa: BLE001 — a failed reap must not kill the tick
+            logger.exception(
+                "[watcher] the delegated round could not be concluded "
+                "plan_id=%s", plan_id,
+            )
+    return events
 
 
 def _live_plan_ids() -> set[str]:
@@ -4474,47 +5110,207 @@ def _live_plan_ids() -> set[str]:
 
     Two readers wanted this answer and each computed it for itself: the
     scheduler's facts reader, which asks the database's rows, and the
-    active endpoint, which asks the two in-memory tables.  The rules
+    active endpoint, which asked the two in-memory tables.  The rules
     drifted apart — the rows go quiet when a verification round stops
     refreshing them while the round is very much still running, and the
     tables keep resting records forever — so the capacity panel could
     say a slot was free while the workflow was working on it.  "used"
     and "active" did not agree, and neither was wrong on its own terms.
 
-    This helper is the single answer, and it is what the scheduler's
-    facts reader is now handed (see ``_build_scheduler_engine``).  It is
-    the union of the two sides, each read through the predicate that
-    already knows what "working" means: an execution whose subprocess is
-    alive (:func:`_is_execution_in_flight`) and a verification whose
-    round is cycling (:func:`_is_verification_in_flight`).  A resting
-    record — a finished execution keeps its entry forever, a failed
-    verification keeps its verdict — is not alive, and a terminal status
-    is not a running one.
+    This helper is the single answer, and **both readers ask it**: the
+    scheduler's facts reader is handed it (see ``_build_scheduler_engine``)
+    and the active endpoint calls it (``backend/routes/plans.py``).  One
+    roster, one rule, two readers that cannot disagree.
 
-    The active endpoint (:func:`routes.plans.get_active_tasks`) derives
-    its set from those same two predicates, so the two answers are the
-    same answer and cannot disagree; it does not call this function yet,
-    because that endpoint lives in ``backend/routes/plans.py`` rather
-    than in this module.
+    The roster is the authority's: the plans whose routing row declares
+    an executor identity (:func:`plan_status.declared_executor_plans`).
+    Nothing else can put a plan on it — not the two in-memory
+    registries, not the scheduler's own worker, not the nightly job.
+
+    Whether a plan on the roster is *running* is answered by
+    :func:`_executor_is_running` and by nothing else.  A status string
+    is not a witness: ``_verification_state`` is a handle registry and
+    ``_execution_state`` a record cache, and a record that says
+    "running" is a copy of an older moment.
 
     The answer is a **set**: a plan that is executing *and* verifying at
     the same time holds one slot, not two, so it is named once.
-
-    The two tables are written by the background threads while this is
-    read, so they are snapshotted before they are walked: a dict that
-    changes size mid-iteration raises, and a tick-stale snapshot cannot
-    raise.
     """
-    if not _execution_state and not _verification_state:
-        return set()
+    import plan_status
+
     live: set[str] = set()
-    for plan_id, state in list(_execution_state.items()):
-        if _is_execution_in_flight(state):
-            live.add(plan_id)
-    for plan_id, state in list(_verification_state.items()):
-        if _is_verification_in_flight(state):
+    for plan_id in plan_status.declared_executor_plans():
+        if _executor_is_running(plan_id):
             live.add(plan_id)
     return live
+
+
+def _executor_is_running(plan_id: str) -> bool:
+    """Whether this plan's executor is running right now.
+
+    Process facts first: the answer is a process fact whenever a process
+    can be asked, and the witnesses are asked in a fixed order — the
+    first one that can answer does:
+
+    1. the **handle registry** — the process handle this process holds
+       for the plan.  ``Popen.poll()`` is the kernel's own answer: a
+       child that has exited is not running, whatever else the record
+       says.  A handle whose process is gone is a stale entry rather
+       than an answer, so the chain goes on to the next witness.
+    2. the plan's own **process ledger** — the records it wrote about
+       the processes it started.  A live record with an executor role
+       means the plan's executor is running, and the ledger outlives a
+       restart of this process.
+    3. the **routing row's executor identity** — the pid the authority
+       recorded, probed against the kernel.  A row that names a pid
+       which is gone says the ownership has ended: that is an answer,
+       not a silence.
+
+    Only when none of the three could answer does the **authoritative
+    dispatch phase** answer instead: a plan that is being dispatched and
+    has no process to ask — an executor that has not spawned its child
+    yet, or one that runs inside this process — is running by the
+    phase's own word.  The phase that answers here is the one a reader
+    sees: a row that says ``executing`` with no execution record behind
+    it has nothing running behind it either, and the reader's refutation
+    of that phase is what says so.
+
+    One witness is held back on purpose.  A routing row may name an
+    executor only while its plan is being dispatched: the authority
+    mints an executor identity in the dispatch phases and refuses one
+    anywhere else (:func:`state_authority.apply`).  A row that names an
+    executor in any other phase — a generation phase, a phase whose
+    round has ended — is a **leftover row**, and the pid it names is
+    not this plan's executor.  The row is not asked about; the phase
+    answers instead, and a phase that is not a dispatch phase says the
+    plan is not being worked on.
+
+    That decision reads the row's **own** phase, not the phase a reader
+    sees.  A reader refutes ``executing`` when no execution record
+    stands behind it — ``executing`` describes a process, not the plan's
+    artefacts — and that refutation says what the artefacts are; it does
+    not say that nobody is holding the plan.  A row that says
+    ``executing`` with a live executor is a plan somebody is working on,
+    and a reader's refutation must not drop it.
+    """
+    import plan_status
+    import state_authority
+
+    try:
+        status = plan_status.build_plan_status(plan_id)
+    except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
+        logger.exception(
+            "[live_plan_ids] the status of plan=%s could not be read", plan_id,
+        )
+        return False
+
+    executor = status.executor
+    if executor is None:
+        # The row names no owner: nobody was handed the plan.
+        return False
+
+    # 1 — the handle registry.  A handle that cannot be asked is not a
+    # witness, and a handle whose process has exited is a stale entry.
+    if _live_handle(plan_id):
+        return True
+
+    # 2 — the plan's own process ledger.
+    import process_ledger
+
+    try:
+        live = process_ledger.live_records(_plan_dir(plan_id))
+    except Exception:  # noqa: BLE001 — a ledger read degrades, it does not fail
+        logger.exception(
+            "[live_plan_ids] the process ledger of plan=%s could not be read",
+            plan_id,
+        )
+        live = {}
+    if plan_status.executor_ledger_processes(live):
+        return True
+
+    # 3 — the routing row's executor identity.
+    if executor.pid is not None and _row_dispatches_executor(plan_id):
+        # The row names a process, so the kernel can answer whether it
+        # is still there.  A pid that is gone is the answer: the
+        # ownership has ended.  A row that names an executor outside a
+        # dispatch phase is a leftover, so its pid is not asked about.
+        return bool(executor.alive)
+
+    # 4 — the fallback: the authoritative dispatch phase.
+    return state_authority.is_dispatch_phase(status.phase)
+
+
+def _live_handle(plan_id: str) -> bool:
+    """Whether a process handle this process holds is still running.
+
+    The handle registry holds handles and nothing else, so the answer
+    comes from the process and from nowhere else: ``Popen.poll()`` is
+    the kernel's answer, and a child that has exited is not running.
+    """
+    plan_key = str(plan_id)
+    for candidate in (
+        _verification_state.get(plan_key),
+        _execution_state.get(plan_key),
+    ):
+        process = _process_of(candidate)
+        if process is None:
+            continue
+        try:
+            if process.poll() is None:
+                return True
+        except Exception:  # noqa: BLE001 — a handle that cannot be asked is not alive
+            logger.exception(
+                "[live_plan_ids] the handle of plan=%s could not be asked", plan_id,
+            )
+    return False
+
+
+def _row_dispatches_executor(plan_id: str) -> bool:
+    """Whether the authority's routing row says this plan is being dispatched.
+
+    The row's **own** phase answers it — not the phase a reader sees.
+    The two differ in exactly one case: a reader refutes ``executing``
+    when no execution record stands behind it, because ``executing``
+    describes a process rather than the plan's artefacts.  That
+    refutation answers "what do the plan's artefacts say"; it does not
+    answer "is anybody holding the plan", and this is the second
+    question.
+
+    A row that names an executor while its plan is not in a dispatch
+    phase is a leftover row: the authority refuses to mint an executor
+    identity outside the dispatch phases, so the pid it names is not
+    this plan's executor.
+    """
+    import state_authority
+
+    return state_authority.is_dispatch_phase(_routing_phase(plan_id))
+
+
+def _routing_phase(plan_id: str) -> str:
+    """The phase the authority's routing row records for ``plan_id``.
+
+    Read through the repository, the way every other reader of that row
+    reads it.  An unreadable row answers with the empty phase: a status
+    read degrades, it does not fail, and a plan whose row cannot be
+    read is a plan this process cannot judge.
+    """
+    try:
+        conn, routing, _verification = _open_verification_state()
+    except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
+        logger.exception(
+            "[live_plan_ids] the routing row of plan=%s could not be read", plan_id,
+        )
+        return ""
+    try:
+        row = routing.current(plan_id)
+    except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
+        logger.exception(
+            "[live_plan_ids] the routing row of plan=%s could not be read", plan_id,
+        )
+        return ""
+    finally:
+        conn.close()
+    return str((row or {}).get("current_phase") or "").strip()
 
 
 # 2026-09-06:
@@ -5270,7 +6066,7 @@ def _shutdown_all_executions() -> None:
         from shutdown_checkpoint import write_shutdown_checkpoints
 
         report = write_shutdown_checkpoints(
-            _execution_state, _verification_state, plan_dir_for=_plan_dir
+            _execution_state, _verification_legacy_state, plan_dir_for=_plan_dir
         )
         if report["failed"]:
             logger.warning(
@@ -5303,7 +6099,7 @@ def _shutdown_all_executions() -> None:
     # Clear background manager references held by any in-memory agents
     # (agents are ephemeral per-thread, but the BackgroundManager's
     # cleanup_all is a safety net for any leaked handles).
-    for plan_id, state in list(_verification_state.items()):
+    for plan_id, state in list(_verification_legacy_state.items()):
         orch = state.get("orchestrator")
         if orch and hasattr(orch, "cleanup"):
             try:
@@ -5403,8 +6199,12 @@ def _signal_handler(signum, frame):
         sig_name, _os.getpid(),
         # 2026-09-18: filtered by the in-flight predicates, same as the
         # lifespan shutdown line — see the comment there.
-        [k for k, v in _verification_state.items()
-         if _is_verification_in_flight(v)],
+        sorted(
+            {k for k, v in _verification_state.items()
+             if _is_verification_in_flight(v)}
+            | {k for k, v in _verification_legacy_state.items()
+               if _is_legacy_verification_in_flight(v)}
+        ),
         [k for k, v in _execution_state.items()
          if _is_execution_in_flight(v)],
     )
@@ -6139,6 +6939,11 @@ from verification_loop import (  # noqa: E402,F401
     # ONE implementation of the post-repair chain.
     _make_repair_on_complete,
     _persist_verification_terminal,
+    # 2026-11-20 (VP-013): the routes layer writes a delegated round's
+    # ending, and an ending written for a round that was declared dead
+    # is not the plan's to accept — so the check has to be reachable
+    # from there.
+    _round_is_invalidated,
     _count_unfinished_execution_tasks,
     _rollback_dead_end_to_queued,
     _round_is_pure_split,

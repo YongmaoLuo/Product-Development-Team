@@ -57,6 +57,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
@@ -133,16 +134,12 @@ def test_seed_is_idempotent_on_existing_row(tmp_path) -> None:
         conn = _open_db(db_path)
         try:
             # Pre-seed a row that has advanced past interview.
-            conn.execute(
-                "INSERT INTO plan_routing "
-                "(plan_id, current_phase, version, updated_at) "
-                "VALUES (?, ?, ?, ?)",
-                (
-                    "plan-advanced",
-                    "prd_review",
-                    7,
-                    "2026-08-01T00:00:00",
-                ),
+            insert_plan_routing_row(
+                conn,
+                "plan-advanced",
+                current_phase="prd_review",
+                version=7,
+                updated_at="2026-08-01T00:00:00",
             )
             conn.commit()
         finally:

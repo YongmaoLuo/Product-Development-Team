@@ -263,6 +263,13 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger(__name__)
 
+#: How many times the scheduler reads the routing row again before it
+#: gives up on writing the terminal phase.  The same number the routing
+#: repository uses: the conflict the loop is there for is "somebody
+#: wrote the row between the read and the write", and reading it again
+#: is what settles it.
+_STOP_CAS_ATTEMPTS = 5
+
 __all__ = [
     "ACTIONS",
     "DEADLOCK_SUSPECTED_REASON",
@@ -4266,6 +4273,16 @@ class PlanSchedulerEngine:
             )
             return
 
+        # 2026-11-13: the generation the plan belongs to RIGHT NOW.
+        #
+        # It is read before the pruning writes, not after: the point of
+        # the number is to say "the plan I saw is still the plan", and a
+        # number read after the pruning would answer the question the
+        # pruning already changed.  A plan that was handed to the next
+        # turn between this read and the phase write is NOT the plan
+        # this decision was about, and the phase write says so.
+        generation = self._observed_generation(plan_id)
+
         try:
             self._store.remove(self._conn, plan_id)
         except Exception as exc:  # noqa: BLE001 — the prune must not raise
@@ -4289,7 +4306,7 @@ class PlanSchedulerEngine:
                     exc,
                 )
 
-        self._mark_plan_stopped(plan_id)
+        self._mark_plan_stopped(plan_id, epoch=generation)
 
         log.warning(
             "the scheduler pruned plan %s after %s failed permanently "
@@ -4300,7 +4317,31 @@ class PlanSchedulerEngine:
             error,
         )
 
-    def _mark_plan_stopped(self, plan_id: str) -> None:
+    def _observed_generation(self, plan_id: str) -> Optional[int]:
+        """The generation the plan belongs to right now — if the row says.
+
+        ``None`` when the row cannot answer: the plan has no routing
+        row, the row carries no generation (no executor ever owned the
+        plan), or the database cannot be read.  A write with no
+        generation is an unguarded write, which is what every writer
+        did before the generation existed — a plan nobody ever handed
+        to an executor has no executor fact to be late.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT executor_epoch FROM plan_routing WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+        except Exception:  # noqa: BLE001 — an unreadable row is no answer
+            return None
+        if row is None or row[0] is None:
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return None
+
+    def _mark_plan_stopped(self, plan_id: str, *, epoch: Optional[int] = None) -> None:
         """Put the plan's phase where it will never move again.
 
         The phase is the **state machine's** word, so it is written
@@ -4316,16 +4357,121 @@ class PlanSchedulerEngine:
         that is not running must not stay in the queue because a word
         could not be written about it.
 
+        2026-11-13: the write carries the **generation** the scheduler
+        saw when it decided to stop the plan.  Two questions, asked
+        together and answered together, inside the transaction that
+        performs the write:
+
+        * the phase predicate — "the plan is still in the queue";
+        * the generation — "the plan still belongs to the turn this
+          decision was about".
+
+        The predicate alone is not enough.  A plan that was handed to
+        the next turn between the decision and this write can be back
+        in the queue — waiting for capacity, waiting for a slot — and
+        the predicate then holds while the plan belongs to somebody
+        else.  Stopping it would take a running plan out of the world
+        on the strength of a fact that has since been overtaken.  A
+        stale generation is refused: the phase neither advances nor
+        retreats, the version does not move, and the attempt is
+        audited with the two generations it met.
+
         Args:
             plan_id: the plan to stop.
+            epoch: the generation the decision was made against.
         """
-        from state_machine.repositories.routing_repository import (
-            RoutingRepository,
-        )
+        import state_authority
+        from notifications.state_events import KIND_PLAN_PHASE_CHANGED
 
         try:
-            RoutingRepository(self._conn).try_mark_phase(
-                plan_id, (QUEUED_PHASE,), "stopped"
+            db_path = state_authority.db_path_of(self._conn)
+        except Exception:  # noqa: BLE001 — the default database is fine
+            db_path = None
+
+        try:
+            for _attempt in range(_STOP_CAS_ATTEMPTS):
+                row = self._conn.execute(
+                    "SELECT current_phase, version FROM plan_routing "
+                    "WHERE plan_id = ?",
+                    (plan_id,),
+                ).fetchone()
+                if row is None:
+                    log.warning(
+                        "the scheduler could not mark plan %s as stopped: "
+                        "the plan has no routing row",
+                        plan_id,
+                    )
+                    return
+                current_phase = row[0]
+                current_version = int(row[1])
+                if current_phase != QUEUED_PHASE:
+                    log.warning(
+                        "the scheduler could not mark plan %s as stopped: "
+                        "the phase is %r and not the queue",
+                        plan_id,
+                        current_phase,
+                    )
+                    return
+
+                result = state_authority.apply(
+                    plan_id,
+                    state_authority.Expectation(
+                        phase=current_phase,
+                        version=current_version,
+                        epoch=epoch,
+                    ),
+                    state_authority.Transition(
+                        target_phase="stopped",
+                        table_writes={"plan_routing": {"substage": None}},
+                        # The routing row is a MIRROR of a decision the
+                        # workflow made elsewhere: the edge tables are
+                        # not consulted, because this write is not the
+                        # workflow taking a step.
+                        enforce_transition=False,
+                        event={
+                            "kind": KIND_PLAN_PHASE_CHANGED,
+                            "phase": "stopped",
+                            "previous_phase": current_phase,
+                            "substage": None,
+                        },
+                        reason="plan_scheduler._mark_plan_stopped",
+                    ),
+                    state_authority.Actor(role="plan_scheduler"),
+                    db_path=db_path,
+                )
+
+                if result.ok:
+                    return
+
+                if result.code == state_authority.ReasonCode.VERSION_CONFLICT:
+                    # Somebody wrote the row between the read and the
+                    # write.  Read it again and write against what is
+                    # there now.
+                    continue
+
+                if result.code == state_authority.ReasonCode.STALE_EPOCH:
+                    log.warning(
+                        "the scheduler did not mark plan %s as stopped: the "
+                        "plan belongs to a newer generation (%s is no "
+                        "longer the current one)",
+                        plan_id,
+                        epoch,
+                    )
+                    return
+
+                log.warning(
+                    "the scheduler could not mark plan %s as stopped "
+                    "(%s)",
+                    plan_id,
+                    result.code.value if result.code else "unknown",
+                )
+                return
+
+            log.warning(
+                "the scheduler could not mark plan %s as stopped: the row "
+                "kept moving (%s attempts)",
+                plan_id,
+                _STOP_CAS_ATTEMPTS,
             )
         except Exception as exc:  # noqa: BLE001 — the phase is not the queue
             log.warning(

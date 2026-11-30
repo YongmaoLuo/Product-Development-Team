@@ -46,6 +46,7 @@ from plan_scheduler.config import SchedulerConfig
 from plan_scheduler.engine import PlanSchedulerEngine
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 #: The moment every case starts at.
@@ -370,10 +371,12 @@ def _world(
     plan_factory(plan_id="p1")
 
     conn = _open_db(database.path)
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-        ("p1", "queued", _iso(BASE_EPOCH)),
+    insert_plan_routing_row(
+        conn,
+        "p1",
+        replace=True,
+        current_phase="queued",
+        updated_at=_iso(BASE_EPOCH),
     )
 
     clock = FakeClock()

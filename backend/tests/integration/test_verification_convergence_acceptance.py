@@ -526,24 +526,119 @@ def _plan_tasks(db_path: Path) -> Dict[str, Dict[str, Any]]:
         conn.close()
 
 
-def _join_verification_thread(plan_id: str, timeout: float = 60.0) -> None:
-    """Wait for the verification loop thread to finish, then join it.
+#: The statuses a verification round ends on.  A round that is still
+#: running says something else — ``pending``, ``running``,
+#: ``verifying`` or ``waiting_for_quota`` — and a plan whose round has
+#: not started says ``not_started``.
+_TERMINAL_VERIFICATION_STATUSES = frozenset({"passed", "failed", "loop_stopped"})
 
-    The round runs on its own thread, so an assertion about "what the
-    round did" has to wait for that thread — otherwise it races it.
+
+def _authoritative_status(verification: Any, plan_id: str) -> Optional[str]:
+    """The plan's verification status, read from the authoritative row.
+
+    The row is the authority: a round that reached a terminal status
+    has ended, and no in-memory copy of that round can say otherwise.
+    """
+    row = verification.current(plan_id)
+    if not row:
+        return None
+    return row.get("verification_status")
+
+
+def _legacy_round_thread(plan_id: str) -> Optional[threading.Thread]:
+    """The legacy in-process round's thread, or ``None``.
+
+    A round that runs inside this process has no child to ask, so its
+    thread is the only answer there is — and the production writers
+    file it in the legacy round record, the ladder that holds the
+    facts of such a round.  The handle registry is a different table
+    with a different job: it holds a worker's process.
+    """
+    record = _server._legacy_round_record(plan_id)
+    if not record:
+        return None
+    thread = record.get("thread")
+    return thread if hasattr(thread, "is_alive") else None
+
+
+def _worker_process_exited(plan_id: str) -> bool:
+    """Whether the delegated round's worker process has exited.
+
+    The handle record is the registry of a delegated round, and the
+    process in it is the kernel's own answer: a child that has exited
+    is not running, whatever the record beside it says.
+    """
+    record = _server._verification_handle(plan_id)
+    if not record:
+        return False
+    process = record.get("process")
+    if process is None:
+        return False
+    try:
+        return process.poll() is not None
+    except Exception:  # noqa: BLE001 — a poll that fails says nothing
+        return False
+
+
+def _join_verification_thread(plan_id: str, timeout: float = 60.0) -> None:
+    """Wait for the plan's verification round to end, then join it.
+
+    A round runs on its own thread — or in its own process — so an
+    assertion about "what the round did" has to wait for that round to
+    end, or it races it.
+
+    The wait is on the round's own end, never on a copy of it:
+
+    * a legacy in-process round's **thread** is read from the ladder
+      the production writers file their facts in, and the round is over
+      when that thread stops running;
+    * a delegated round's worker **process** is asked directly
+      (``Popen.poll()``) — a child that has exited is not running,
+      whatever the record beside it says;
+    * the authoritative ``plan_verification`` row is the third answer:
+      a round that reached a terminal status has ended.  It counts only
+      when there is no thread to wait for, because the terminal write
+      can come before the round's last writes — a released round says
+      ``loop_stopped`` and then hands its number back, and the row it
+      leaves behind says ``pending``.
+
+    The wait has a deadline, and the deadline is a failure: a round
+    that has not ended when the time is up has not ended, and reading
+    its row anyway would read a row the round is still writing.
     """
     deadline = time.time() + timeout
-    thread = None
-    while time.time() < deadline:
-        state = _server._verification_state.get(plan_id) or {}
-        candidate = state.get("thread")
-        if candidate is not None and hasattr(candidate, "is_alive"):
-            thread = candidate
-            break
-        time.sleep(0.02)
-    assert thread is not None, f"the verification loop thread for {plan_id} never started"
-    thread.join(timeout=timeout)
-    assert not thread.is_alive(), "the verification loop thread did not finish in time"
+    conn = open_db(_server._state_db_path())
+    verification = VerificationRepository(conn)
+    try:
+        while True:
+            thread = _legacy_round_thread(plan_id)
+            if thread is not None and not thread.is_alive():
+                break
+            if _worker_process_exited(plan_id):
+                break
+            if thread is None and _authoritative_status(
+                verification, plan_id
+            ) in _TERMINAL_VERIFICATION_STATUSES:
+                break
+            if time.time() >= deadline:
+                raise AssertionError(
+                    f"the verification round for {plan_id} did not end within "
+                    f"{timeout}s (status="
+                    f"{_authoritative_status(verification, plan_id)!r})"
+                )
+            time.sleep(0.02)
+    finally:
+        conn.close()
+
+    # The round that ran inside this process has a thread of its own:
+    # join it, so the case reads the round's effects and not a row the
+    # round is still writing.
+    thread = _legacy_round_thread(plan_id)
+    if thread is not None:
+        thread.join(timeout=max(0.0, deadline - time.time()))
+        assert not thread.is_alive(), (
+            f"the verification round thread for {plan_id} did not finish in time"
+        )
 
 
 def _publish_acceptance(plan_dir: Path, **fields: Any) -> Dict[str, Any]:

@@ -44,6 +44,7 @@ What is pinned here:
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -59,6 +60,7 @@ from routes import verification as routes_verification
 from server import app
 from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: The batch record's file name — the same one the backend writes.
 BATCH_FILENAME = "stop_all_batch.json"
@@ -116,13 +118,30 @@ def env(monkeypatch, tmp_path):
 
     monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
+    # 2026-11-25 (the state-authority migration): the authority
+    # (``state_authority``) is the writer of the routing row, and it
+    # resolves the database through ``config_paths.resolve_state_db_path()``
+    # — i.e. through ``PDT_STATE_DB_PATH`` — NOT through
+    # ``server._state_db_path``.  Patching the latter alone leaves the
+    # authority writing to a DIFFERENT file than the one this fixture
+    # seeds.  Both seams have to point at the same file — the same
+    # pairing ``backend/tests/conftest.py``'s ``isolated_plans_dir``
+    # installs.
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     server._execution_state.clear()
     server._verification_state.clear()
+    # 2026-11-28 (VP-013): the legacy registry is where the ROUND's own
+    # facts live (status, round, thread, the recovered marker) — the
+    # handle table above carries handles only.  It is cleared here for
+    # the same reason: one case's seeded round must not answer another
+    # case's question.
+    server._verification_legacy_state.clear()
 
-    yield plans_dir, tmp_path
+    yield plans_dir, tmp_path, conn
 
     server._execution_state.clear()
     server._verification_state.clear()
+    server._verification_legacy_state.clear()
     conn.close()
 
 
@@ -155,8 +174,65 @@ def _write_batch(root: Path, plan_ids: List[str], version: int = 1) -> Path:
     return path
 
 
-def _mark_execution_running(plans_dir: Path, plan_id: str) -> Path:
-    """A plan the executor is working on right now."""
+def _declare_executor(
+    conn,
+    plan_id: str,
+    *,
+    phase: str,
+    role: str,
+    token: str,
+) -> None:
+    """Write the executor identity into the plan's authority row.
+
+    2026-11-25 (the state-authority migration): the roster the
+    system-wide stop enumerates comes from the authority's record —
+    ``plan_routing``'s executor columns — and NOT from the two
+    in-memory registries the endpoint used to read.  A test that wants
+    a plan on that roster therefore has to declare the executor in the
+    record, the way a dispatch does.
+
+    The row is written through the authority harness
+    (``insert_plan_routing_row``): it is the one writer of an
+    authority row in the test tree, and the static gate
+    ``test_no_handwritten_authority_inserts`` says so.
+
+    ``executor_pid`` is this process's pid on purpose: the roster only
+    counts a plan whose executor is ALIVE, so a pid nobody owns would
+    answer "nothing is running" and the plan would never reach the
+    stop.
+    """
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=phase,
+        version=1,
+        executor_role=role,
+        executor_pid=os.getpid(),
+        executor_epoch=1,
+        executor_token=token,
+        executor_started_at="2026-10-23T11:00:00+00:00",
+    )
+    conn.commit()
+
+
+def _mark_execution_running(plans_dir: Path, conn, plan_id: str) -> Path:
+    """A plan the executor is working on right now.
+
+    Two facts, and they live in two places since the migration:
+
+    * the **live execution record** (``server._execution_state``) — the
+      subprocess handle the backend process holds.  It is also what
+      tells a reader that the ``executing`` phase is not a stale row
+      (``plan_status`` refutes ``executing`` when nothing is running
+      behind it);
+    * the **executor identity** in the authority's row — who owns the
+      plan.  This is what the system-wide stop enumerates.
+
+    Old contract: the two in-memory registries were the only places a
+    plan could be, so seeding one of them was enough.
+    New contract: the ownership lives in the authority's record, so it
+    has to be declared there.
+    """
     plan_dir = plans_dir / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
     server._execution_state[plan_id] = {
@@ -168,20 +244,41 @@ def _mark_execution_running(plans_dir: Path, plan_id: str) -> Path:
         "started_at": "2026-10-23T11:00:00",
         "pid": None,
     }
+    _declare_executor(
+        conn, plan_id,
+        phase="executing", role="execution", token=f"exec-token-{plan_id}",
+    )
     return plan_dir
 
 
-def _mark_verification_running(plans_dir: Path, plan_id: str) -> Path:
-    """A plan whose verification round is cycling right now."""
+def _mark_verification_running(plans_dir: Path, conn, plan_id: str) -> Path:
+    """A plan whose verification round is cycling right now.
+
+    The **handle registry** (``server._verification_state``) carries the
+    handle — the process, the role, the generation, the token and the
+    plan directory — and nothing else.  The round's own facts (status,
+    round number, timestamps) are not here any more: they live in the
+    database, and the handle is only "who is running it".
+
+    Old contract: this dictionary carried the round's facts
+    (``verification_status`` / ``verification_round`` / ``thread``).
+    New contract: it carries handle fields only, and the ownership
+    that the system-wide stop reads is declared in the authority's row.
+    """
     plan_dir = plans_dir / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
     server._verification_state[plan_id] = {
-        "verification_status": "running",
-        "verification_round": 1,
-        "started_at": "2026-10-23T11:00:00",
-        "updated_at": "2026-10-23T11:00:00",
-        "thread": None,
+        "role": "verification",
+        "epoch": 1,
+        "token": f"verif-token-{plan_id}",
+        "plan_dir": str(plan_dir),
+        "process": None,
     }
+    _declare_executor(
+        conn, plan_id,
+        phase="verification_running", role="verification",
+        token=f"verif-token-{plan_id}",
+    )
     return plan_dir
 
 
@@ -229,10 +326,10 @@ def test_stop_all_writes_the_batch_of_the_plans_it_stopped(
     env, client, monkeypatch
 ):
     """The batch holds exactly the plans that were really stopped."""
-    plans_dir, root = env
-    _mark_execution_running(plans_dir, EXEC_OK)
-    _mark_execution_running(plans_dir, EXEC_FAIL)
-    _mark_verification_running(plans_dir, VERIF_OK)
+    plans_dir, root, conn = env
+    _mark_execution_running(plans_dir, conn, EXEC_OK)
+    _mark_execution_running(plans_dir, conn, EXEC_FAIL)
+    _mark_verification_running(plans_dir, conn, VERIF_OK)
 
     # One plan refuses to stop — it is a failed row, and a plan that
     # did not stop has nothing to resume.
@@ -277,8 +374,8 @@ def test_stop_all_counts_a_stopping_answer_as_handled(env, client, monkeypatch):
     and dropping it from the batch would throw away the resume point of
     a plan that is being paused.
     """
-    plans_dir, root = env
-    _mark_execution_running(plans_dir, EXEC_OK)
+    plans_dir, root, conn = env
+    _mark_execution_running(plans_dir, conn, EXEC_OK)
 
     def _stopping(plan_id, *args, **kwargs):
         return {
@@ -311,7 +408,7 @@ def test_stop_all_with_nothing_running_writes_an_empty_batch(
     running" from "nothing was ever stopped", and the second reading
     is the one that must not resume a stale checkpoint.
     """
-    _plans_dir, root = env
+    _plans_dir, root, conn = env
     monkeypatch.setattr(routes_execution, "stop_execution", Recorder())
     monkeypatch.setattr(routes_verification, "stop_verification", Recorder())
 
@@ -328,8 +425,8 @@ def test_stop_all_writes_the_batch_next_to_the_state_db(
     env, client, monkeypatch
 ):
     """The record lands beside the state database, not in a fixed place."""
-    plans_dir, root = env
-    _mark_execution_running(plans_dir, EXEC_OK)
+    plans_dir, root, conn = env
+    _mark_execution_running(plans_dir, conn, EXEC_OK)
     monkeypatch.setattr(routes_execution, "stop_execution", Recorder())
 
     resp = client.post("/api/system/stop_all")
@@ -349,7 +446,7 @@ def test_start_all_resumes_only_the_plans_in_the_batch(
     env, client, monkeypatch
 ):
     """Three checkpoints on disk, one plan in the batch: one plan starts."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, STALE_A)
     _write_checkpoint(plans_dir, STALE_B)
     _write_checkpoint(plans_dir, EXEC_OK)
@@ -378,7 +475,7 @@ def test_start_all_dispatches_a_batch_plan_by_its_checkpoint_kind(
     env, client, monkeypatch
 ):
     """A batch plan is started by the route that owns its kind."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, EXEC_OK, kind="execution")
     _write_checkpoint(plans_dir, VERIF_OK, kind="verification")
     # A checkpoint of the same kind that the batch does not name: it
@@ -400,7 +497,7 @@ def test_start_all_dispatches_a_batch_plan_by_its_checkpoint_kind(
 
 def test_start_all_without_a_batch_resumes_nothing(env, client, monkeypatch):
     """No batch on record: no plan is started, and the answer says so."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, STALE_A)
     _write_checkpoint(plans_dir, STALE_B)
 
@@ -423,7 +520,7 @@ def test_start_all_without_a_batch_resumes_nothing(env, client, monkeypatch):
 
 def test_start_all_consumes_the_batch(env, client, monkeypatch):
     """The batch is spent by the start that used it: a second is a no-op."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, EXEC_OK)
     _write_batch(root, [EXEC_OK])
 
@@ -451,7 +548,7 @@ def test_start_all_consumes_the_batch_even_when_a_row_failed(
     env, client, monkeypatch
 ):
     """A failed row does not leave the batch behind for a second run."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, EXEC_OK)
     _write_batch(root, [EXEC_OK])
 
@@ -474,7 +571,7 @@ def test_start_all_consumes_the_batch_even_when_a_row_failed(
 
 def test_start_all_ignores_a_corrupt_batch(env, client, monkeypatch):
     """A batch that is not JSON costs a resume, never an exception."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, EXEC_OK)
     _batch_path(root).write_text("{not json at all", encoding="utf-8")
 
@@ -495,7 +592,7 @@ def test_start_all_ignores_a_batch_of_an_unknown_version(
     env, client, monkeypatch
 ):
     """A batch written by a newer backend is not half-read."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, EXEC_OK)
     _write_batch(root, [EXEC_OK], version=99)
 
@@ -524,7 +621,7 @@ def test_start_all_reports_a_batch_member_without_a_checkpoint(
     The rest of the batch is still started — a plan that cannot be
     resumed must not cost the other plans their resume.
     """
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, EXEC_OK)
     _write_batch(root, [EXEC_OK, STALE_A])
 
@@ -556,10 +653,15 @@ def test_start_all_restores_a_recovered_verification_of_the_batch(
     env, client, monkeypatch
 ):
     """A hard-killed verification is restarted only if it was in the batch."""
-    plans_dir, root = env
+    plans_dir, root, conn = env
     for plan_id in (ORPHAN_IN_BATCH, ORPHAN_NOT_IN_BATCH):
         (plans_dir / plan_id).mkdir(parents=True, exist_ok=True)
-        server._verification_state[plan_id] = {
+        # 2026-11-28 (VP-013): the recovered round's facts live in the
+        # LEGACY registry — that is where the production recovery path
+        # writes them (``_recover_verification_states``).  The handle
+        # table carries handles and nothing else, so seeding it here
+        # would test a shape production never produces.
+        server._verification_legacy_state[plan_id] = {
             "verification_status": "running",
             "verification_round": 2,
             "recovered": True,
@@ -599,9 +701,9 @@ def test_stop_then_start_restores_exactly_what_was_stopped(
     touches one plan; the start that follows resumes that plan and not
     the stale one.
     """
-    plans_dir, root = env
+    plans_dir, root, conn = env
     _write_checkpoint(plans_dir, STALE_A)
-    _mark_execution_running(plans_dir, EXEC_OK)
+    _mark_execution_running(plans_dir, conn, EXEC_OK)
 
     monkeypatch.setattr(routes_execution, "stop_execution", Recorder())
     monkeypatch.setattr(routes_verification, "stop_verification", Recorder())

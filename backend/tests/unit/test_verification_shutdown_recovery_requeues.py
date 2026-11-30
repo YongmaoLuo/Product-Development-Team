@@ -119,16 +119,46 @@ def _runtime_state(status: str, started_at: str, *, round_no: int = 3) -> dict:
     }
 
 
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25: a handle record is the process, the role, the
+#: generation, the token and the plan directory.  It carries no status
+#: string and no round fact, because those are the second answer to
+#: "is the round running?" and the second answer is the one that goes
+#: stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
 @pytest.fixture()
 def recover(monkeypatch):
     """Run the startup scan over a plans directory, in isolation.
 
-    The in-memory registry is swapped for a fresh dict so a recovered
-    entry cannot leak into another test, and the runtime-state loader is
-    answered from the test rather than from the state database.
+    2026-11-25 (the state-authority migration) — the recovered entry no
+    longer lands in ``_verification_state``.  That dictionary is the
+    HANDLE registry now: a record there carries the process, the role,
+    the generation, the token and the plan directory, and nothing else.
+    The round's own facts (its status, its round number, the
+    ``recovered`` / ``resumed_from_shutdown`` markers) live in
+    ``_verification_legacy_state``, which is where the production
+    writers put them.
+
+    Old contract: the recovered entry was read back from
+    ``server._verification_state``.
+    New contract: it is read back from ``server._verification_legacy_state``,
+    and the handle registry is additionally proven to hold handle fields
+    ONLY — which the old test said nothing about.
+
+    Both registries are swapped for fresh dicts, so a recovered entry
+    cannot leak into another test and the handle table starts empty.
+    The runtime-state loader is answered from the test rather than from
+    the state database.
     """
-    registry: dict = {}
-    monkeypatch.setattr(_server_mod, "_verification_state", registry)
+    legacy: dict = {}
+    handles: dict = {}
+    monkeypatch.setattr(_server_mod, "_verification_legacy_state", legacy)
+    monkeypatch.setattr(_server_mod, "_verification_state", handles)
 
     def _run(plans_dir, plan_id=None, runtime=None, runtimes=None) -> dict:
         table = dict(runtimes or {})
@@ -140,7 +170,13 @@ def recover(monkeypatch):
             lambda asked: table.get(asked),
         )
         _server_mod._recover_verification_states(plans_dir)
-        return registry
+        for plan_key, record in handles.items():
+            extra = set(record) - _HANDLE_FIELDS
+            assert not extra, (
+                f"the handle registry must hold handle fields only; "
+                f"plan {plan_key!r} carries {sorted(extra)!r}"
+            )
+        return legacy
 
     return _run
 

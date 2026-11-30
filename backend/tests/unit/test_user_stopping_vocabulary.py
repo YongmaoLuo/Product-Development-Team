@@ -42,6 +42,8 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -87,10 +89,11 @@ def _reader(conn: sqlite3.Connection, project_root: Path, **kwargs: Any) -> Any:
 
 def _routing(conn: sqlite3.Connection, plan_id: str, phase: str) -> None:
     """Write the plan's routing row: the phase it is in."""
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        (plan_id, phase, _now()),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=phase,
+        updated_at=_now(),
     )
 
 

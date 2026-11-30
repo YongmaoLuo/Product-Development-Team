@@ -82,6 +82,7 @@ from state_machine.repositories.execution_repository import (
     ExecutionRepository,
     PlanNotFoundError,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -228,11 +229,13 @@ def test_execution_write_never_touches_verification_row(
     try:
         migrate_inner(setup)
         # Seed every sibling table so the assertion is concrete.
-        setup.execute(
-            "INSERT INTO plan_routing "
-            "(plan_id, current_phase, substage, version, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("p1", "executing", "task_1", 3, "2026-08-05T12:00:00Z"),
+        insert_plan_routing_row(
+            setup,
+            "p1",
+            current_phase="executing",
+            substage="task_1",
+            version=3,
+            updated_at="2026-08-05T12:00:00Z",
         )
         setup.execute(
             "INSERT INTO plan_execution "
@@ -332,11 +335,13 @@ def test_execution_write_never_touches_routing_stage(
     setup = open_db_inner(db_path)
     try:
         migrate_inner(setup)
-        setup.execute(
-            "INSERT INTO plan_routing "
-            "(plan_id, current_phase, substage, version, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("p1", "executing", "task_1", 3, "2026-08-05T12:00:00Z"),
+        insert_plan_routing_row(
+            setup,
+            "p1",
+            current_phase="executing",
+            substage="task_1",
+            version=3,
+            updated_at="2026-08-05T12:00:00Z",
         )
         setup.execute(
             "INSERT INTO plan_execution "

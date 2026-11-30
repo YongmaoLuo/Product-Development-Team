@@ -9,7 +9,7 @@ The test drives the canonical stage walk:
     interview → prd_generation → prd_review → prd_approved →
     arch_generation → arch_review → arch_approved →
     test_generation → test_review → test_approved →
-    tasks_generation → ready → executing →
+    tasks_generation → queued → executing →
     verification_running → verification_passed
 
 and then re-reads each stage from the SQLite hot row, asserting:
@@ -21,6 +21,12 @@ and then re-reads each stage from the SQLite hot row, asserting:
      ``execution.json``, ``verification_*_state.json``) is leaked
      onto the plan directory.
   4. Cold-start replay reads back the terminal stage.
+
+``queued`` is the only spelling of the waiting phase.  ``ready`` is
+its historical alias: it is read as ``queued`` and it is never
+produced by a write, so the walk names the phase the row can actually
+carry (see ``backend/phase_vocabulary.py`` and
+``backend/tests/unit/test_execution_start_phases.py``).
 
 No real LLM is called: the SQL writes are issued directly through
 ``RoutingRepository.try_mark_phase`` (the same CAS the production
@@ -58,6 +64,7 @@ from state_machine.repositories.routing_repository import (
 from state_machine.repositories.verification_repository import (
     VerificationRepository,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # Module-level markers — drive the test into the correct pytest
@@ -84,7 +91,7 @@ EXPECTED_STAGE_TRANSITIONS = [
     "test_review",
     "test_approved",
     "tasks_generation",
-    "ready",
+    "queued",
     "executing",
     "verification_running",
     "verification_passed",
@@ -144,11 +151,13 @@ def _seed_initial_state(db_path: Path, plan_id: str) -> None:
             "SELECT 1 FROM plan_routing WHERE plan_id = ?", (plan_id,)
         )
         if cur.fetchone() is None:
-            conn.execute(
-                "INSERT INTO plan_routing "
-                "(plan_id, current_phase, substage, version, updated_at) "
-                "VALUES (?, ?, NULL, 0, ?)",
-                (plan_id, "interview", _now_iso()),
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                current_phase="interview",
+                substage=None,
+                version=0,
+                updated_at=_now_iso(),
             )
         cur = conn.execute(
             "SELECT 1 FROM plan_verification WHERE plan_id = ?",
@@ -192,11 +201,13 @@ def _drive_stage(
             # No plan exists yet — INSERT directly (test pre-flight
             # may have skipped seeding).  Idempotent because the
             # routing row PK is plan_id.
-            conn.execute(
-                "INSERT INTO plan_routing "
-                "(plan_id, current_phase, substage, version, updated_at) "
-                "VALUES (?, ?, NULL, 0, ?)",
-                (plan_id, target, _now_iso()),
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                current_phase=target,
+                substage=None,
+                version=0,
+                updated_at=_now_iso(),
             )
         else:
             current_stage = current["current_phase"]

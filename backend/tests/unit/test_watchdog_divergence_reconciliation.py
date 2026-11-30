@@ -6,7 +6,7 @@ A verification round can reach its verdict and still leave the plan's own
 row saying ``running``:
 
   * the auto-loop stamps the round's verdict into the in-memory
-    ``_verification_state`` (``verification_status = "verification_failed"``)
+    ``_verification_legacy_state`` (``verification_status = "verification_failed"``)
     while the plan's ``plan_verification`` row keeps the ``running``
     value stamped at round start;
   * the watchdog's death mark writes its side-channel snapshot
@@ -71,6 +71,27 @@ STOP_REASON = "same_failure_repeated_after_max_attempts"
 
 #: The reason a round that recorded none gets.
 FALLBACK_REASON = "verification_round_verdict_unrecorded"
+
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25: a handle record is the process, the role, the
+#: generation, the token and the plan directory.  It carries no status
+#: string and no round fact, because those are the second answer to
+#: "is the round running?" and the second answer is the one that goes
+#: stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
+def _assert_handle_registry_holds_handles_only() -> None:
+    """The handle registry carries handle fields — and nothing else."""
+    for plan_id, record in server_mod._verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; "
+            f"plan {plan_id!r} carries {sorted(extra)!r}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +231,7 @@ def divergent_env(tmp_path, monkeypatch):
     # leftover entry from another test would make this plan look like a
     # repair in flight.
     server_mod._execution_state.pop(PLAN_ID, None)
-    server_mod._verification_state.pop(PLAN_ID, None)
+    server_mod._verification_legacy_state.pop(PLAN_ID, None)
 
     yield {
         "plan_dir": plan_dir,
@@ -218,9 +239,10 @@ def divergent_env(tmp_path, monkeypatch):
         "plans_root": plans_root,
     }
 
-    server_mod._verification_state.pop(PLAN_ID, None)
+    server_mod._verification_legacy_state.pop(PLAN_ID, None)
     server_mod._execution_state.pop(PLAN_ID, None)
     server_mod._WATCHDOG_STATS["per_plan_last_action_ts"].pop(PLAN_ID, None)
+    _assert_handle_registry_holds_handles_only()
 
 
 # ---------------------------------------------------------------------------
@@ -236,7 +258,7 @@ def test_divergent_failed_memory_is_persisted(divergent_env):
     ``failed`` so the next tick sees a terminal plan rather than a
     divergent one.
     """
-    server_mod._verification_state[PLAN_ID] = _divergent_state()
+    server_mod._verification_legacy_state[PLAN_ID] = _divergent_state()
 
     with patch.object(server_mod, "_persist_verification_terminal") as persist:
         server_mod._lazy_check_verification(PLAN_ID)
@@ -244,7 +266,7 @@ def test_divergent_failed_memory_is_persisted(divergent_env):
     persist.assert_called_once_with(
         PLAN_ID, "failed", STOP_REASON, chain_ending=True,
     )
-    assert server_mod._verification_state[PLAN_ID]["verification_status"] == (
+    assert server_mod._verification_legacy_state[PLAN_ID]["verification_status"] == (
         "failed"
     ), (
         "the plan's own memory must settle on the terminal verdict — a "
@@ -261,7 +283,7 @@ def test_divergent_memory_without_a_reason_gets_a_named_one(divergent_env):
     go on.  The placeholder says what the write was: the round's verdict
     was never recorded.
     """
-    server_mod._verification_state[PLAN_ID] = _divergent_state(
+    server_mod._verification_legacy_state[PLAN_ID] = _divergent_state(
         stop_reason="",
     )
 
@@ -288,7 +310,7 @@ def test_non_divergent_states_are_not_reconciled(divergent_env):
     rewritten by the reconciliation.
     """
     for status in ("running", "paused", "passed", "loop_stopped"):
-        server_mod._verification_state[PLAN_ID] = _divergent_state(
+        server_mod._verification_legacy_state[PLAN_ID] = _divergent_state(
             verification_status=status,
             # A live thread: a dead one would be the ladder's business,
             # not the reconciliation's.
@@ -312,7 +334,7 @@ def test_live_thread_is_not_reconciled(divergent_env):
     owns the plan until it says otherwise.  Converging it would close
     the plan under a round that is still working.
     """
-    server_mod._verification_state[PLAN_ID] = _divergent_state(
+    server_mod._verification_legacy_state[PLAN_ID] = _divergent_state(
         thread=threading.current_thread(),
     )
 
@@ -338,7 +360,7 @@ def test_in_flight_repair_is_not_converged(divergent_env):
         "status": "running",
         "ended_at": None,
     }
-    server_mod._verification_state[PLAN_ID] = _divergent_state()
+    server_mod._verification_legacy_state[PLAN_ID] = _divergent_state()
 
     with patch.object(server_mod, "_persist_verification_terminal") as persist:
         server_mod._lazy_check_verification(PLAN_ID)
@@ -355,7 +377,7 @@ def test_db_already_terminal_is_not_rewritten(divergent_env):
     already closed, and push a second card for it.
     """
     _set_db_status(divergent_env["db_path"], PLAN_ID, "failed")
-    server_mod._verification_state[PLAN_ID] = _divergent_state()
+    server_mod._verification_legacy_state[PLAN_ID] = _divergent_state()
 
     with patch.object(server_mod, "_persist_verification_terminal") as persist:
         server_mod._lazy_check_verification(PLAN_ID)
@@ -378,7 +400,7 @@ def test_divergence_writes_no_death_sequence(divergent_env):
     reached a verdict needs none of them: it owns its processes, its
     lease and its round, and the reconciliation is a bookkeeping write.
     """
-    server_mod._verification_state[PLAN_ID] = _divergent_state()
+    server_mod._verification_legacy_state[PLAN_ID] = _divergent_state()
 
     with patch.object(
         server_mod, "_persist_verification_terminal",
@@ -414,7 +436,7 @@ def test_startup_reconcile_converges_divergent_runtime(divergent_env):
     chain has ended.
     """
     _write_runtime_snapshot(divergent_env["plan_dir"], "verification_failed")
-    server_mod._verification_state[PLAN_ID] = {
+    server_mod._verification_legacy_state[PLAN_ID] = {
         "verification_status": "running",
         "orchestrator": None,
         "thread": None,
@@ -426,7 +448,7 @@ def test_startup_reconcile_converges_divergent_runtime(divergent_env):
     persist.assert_called_once_with(
         PLAN_ID, "failed", STOP_REASON, chain_ending=True,
     )
-    assert PLAN_ID not in server_mod._verification_state, (
+    assert PLAN_ID not in server_mod._verification_legacy_state, (
         "the reconciled plan must be evicted from the in-memory "
         "verification state so /status cannot report 'running'"
     )
@@ -442,7 +464,7 @@ def test_startup_reconcile_leaves_genuinely_running_alone(divergent_env):
     """
     # (a) the snapshot says the round is still running.
     _write_runtime_snapshot(divergent_env["plan_dir"], "running")
-    server_mod._verification_state[PLAN_ID] = {
+    server_mod._verification_legacy_state[PLAN_ID] = {
         "verification_status": "running",
         "orchestrator": None,
         "thread": None,
@@ -454,7 +476,7 @@ def test_startup_reconcile_leaves_genuinely_running_alone(divergent_env):
     persist.assert_not_called(), (
         "a round that is really running must be left to the watchdog"
     )
-    assert PLAN_ID in server_mod._verification_state
+    assert PLAN_ID in server_mod._verification_legacy_state
 
     # (b) the snapshot carries a verdict, but a repair is in flight.
     _write_runtime_snapshot(divergent_env["plan_dir"], "verification_failed")
@@ -469,12 +491,12 @@ def test_startup_reconcile_leaves_genuinely_running_alone(divergent_env):
     persist.assert_not_called(), (
         "a plan with a repair in flight must not be converged at startup"
     )
-    assert PLAN_ID in server_mod._verification_state
+    assert PLAN_ID in server_mod._verification_legacy_state
 
 
 def test_startup_reconcile_without_a_snapshot_is_a_noop(divergent_env):
     """No snapshot at all → nothing to converge, nothing is written."""
-    server_mod._verification_state[PLAN_ID] = {
+    server_mod._verification_legacy_state[PLAN_ID] = {
         "verification_status": "running",
         "orchestrator": None,
         "thread": None,
@@ -484,7 +506,7 @@ def test_startup_reconcile_without_a_snapshot_is_a_noop(divergent_env):
         server_mod._reconcile_orphaned_verification_stages()
 
     persist.assert_not_called()
-    assert PLAN_ID in server_mod._verification_state
+    assert PLAN_ID in server_mod._verification_legacy_state
 
 
 def test_startup_reconcile_ignores_an_unparseable_snapshot(divergent_env):
@@ -498,7 +520,7 @@ def test_startup_reconcile_ignores_an_unparseable_snapshot(divergent_env):
     (divergent_env["plan_dir"] / ".verification_runtime.json").write_text(
         '{"verification_status": "verification_fai', encoding="utf-8",
     )
-    server_mod._verification_state[PLAN_ID] = {
+    server_mod._verification_legacy_state[PLAN_ID] = {
         "verification_status": "running",
         "orchestrator": None,
         "thread": None,
@@ -510,7 +532,7 @@ def test_startup_reconcile_ignores_an_unparseable_snapshot(divergent_env):
     persist.assert_not_called(), (
         "a snapshot that cannot be parsed must not close the plan"
     )
-    assert PLAN_ID in server_mod._verification_state
+    assert PLAN_ID in server_mod._verification_legacy_state
 
 
 def test_startup_reconcile_ignores_an_earlier_round_snapshot(divergent_env):
@@ -525,7 +547,7 @@ def test_startup_reconcile_ignores_an_earlier_round_snapshot(divergent_env):
         divergent_env["plan_dir"], "verification_failed", round_n=1,
     )
     _set_db_round(divergent_env["db_path"], PLAN_ID, 2)
-    server_mod._verification_state[PLAN_ID] = {
+    server_mod._verification_legacy_state[PLAN_ID] = {
         "verification_status": "running",
         "orchestrator": None,
         "thread": None,
@@ -538,7 +560,7 @@ def test_startup_reconcile_ignores_an_earlier_round_snapshot(divergent_env):
         "a snapshot from a round the plan has already left must not close "
         "the plan"
     )
-    assert PLAN_ID in server_mod._verification_state
+    assert PLAN_ID in server_mod._verification_legacy_state
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +581,7 @@ def test_removing_the_divergent_branch_stops_the_write(
     monkeypatch.setattr(
         vl, "_VERIFICATION_DIVERGENT_MEMORY_STATUSES", frozenset(),
     )
-    server_mod._verification_state[PLAN_ID] = _divergent_state()
+    server_mod._verification_legacy_state[PLAN_ID] = _divergent_state()
 
     with patch.object(server_mod, "_persist_verification_terminal") as persist:
         server_mod._lazy_check_verification(PLAN_ID)

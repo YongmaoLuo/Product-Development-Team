@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 # Backend root is two levels up from this file's directory.
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -94,10 +95,13 @@ def seeded_db(db_path: Path) -> Path:
         "task_progress, next_run_at, updated_at) "
         "VALUES ('p1', 0, NULL, NULL, NULL, '2026-08-05T00:00:00Z')"
     )
-    conn.execute(
-        "INSERT INTO plan_routing "
-        "(plan_id, current_phase, substage, version, updated_at) "
-        "VALUES ('p1', 'executing', NULL, 0, '2026-08-05T00:00:00Z')"
+    insert_plan_routing_row(
+        conn,
+        "p1",
+        current_phase="executing",
+        substage=None,
+        version=0,
+        updated_at="2026-08-05T00:00:00Z",
     )
     conn.close()
     return db_path

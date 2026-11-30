@@ -36,6 +36,16 @@ When both hold the row is updated to ``(new_phase, substage)`` and
 untouched and :class:`ConflictError` is raised (a 409 to the API
 caller).
 
+``try_mark_phase(plan_id, new_phase, expected_version=N)``
+
+The version shape of the same contract: the caller says which
+version it read, and the move happens only while the row is still at
+that version.  A snapshot that has fallen behind is an **answer, not
+an error** — the method returns ``False`` and the row is left exactly
+as it was.  The version the caller named travels with the write as
+the authority's expectation, so the decision is made inside the
+transaction that performs the write.
+
 The single writer
 -----------------
 ``current_phase`` has exactly one writer, and it is this class.  Three
@@ -80,11 +90,30 @@ from typing import Any, Iterator, Optional, Union
 
 from state_machine.db.archive_scan import scan_archived_plans
 
+import state_authority
+from state_authority import (
+    Actor,
+    Expectation,
+    ReasonCode,
+    Transition,
+)
+
 __all__ = [
     "RoutingRepository",
     "ConflictError",
     "PlanNotFoundError",
 ]
+
+
+#: How many times a compare-and-swap is re-read and re-applied before
+#: the repository gives up.  The CAS used to be a single transaction —
+#: read the row, check the predicate, write it — and it is now two
+#: steps: the repository reads the row, and the authority re-checks
+#: that reading inside the transaction that writes.  A writer that
+#: commits in between makes the reading stale, and the repository
+#: re-reads and tries again: the same guarantee, arrived at by a
+#: different road.  The attempts bound the road.
+_CAS_ATTEMPTS = 5
 
 
 # Sentinel for "row missing" in a SELECT.  We use this rather than
@@ -99,6 +128,15 @@ _MISSING = object()
 #
 # 2026-11-09: ``archived`` is terminal too — an archived plan is shelved
 # for good and never runs again.
+#
+# 2026-11-13: the phase *history* rule that used to live next to this
+# set is gone: the ledger belongs to the state authority now (it is one
+# of the columns the authority owns), and the authority applies the
+# very same rule — the phase we are leaving is completed, leaving
+# ``executing`` for a verification phase completes ``execution``, and a
+# terminal phase completes ``execution`` too, except ``archived``,
+# which is precisely the plan that never ran.  One place decides, so
+# the routing row and the plan-state layer cannot drift apart.
 _TERMINAL_PHASES = {"completed", "failed", "stopped", "archived"}
 
 
@@ -364,6 +402,17 @@ class RoutingRepository:
         """
         return {key: row[key] for key in row.keys()}
 
+    def _db_path(self) -> Optional[str]:
+        """The file this repository's connection is attached to.
+
+        The repository's contract is "the database I was constructed
+        with", so the writes it delegates to the state authority have
+        to land in *that* database.  The authority opens its own
+        connection (it has to: it owns the transaction and the lock),
+        so it has to be told which file that is.
+        """
+        return state_authority.db_path_of(self._conn)
+
     # ------------------------------------------------------------------
     # Read API
     # ------------------------------------------------------------------
@@ -416,6 +465,26 @@ class RoutingRepository:
         if row is None:
             return None
         return int(row[0])
+
+    def list_by_phase(self, phase: str) -> list[dict[str, Any]]:
+        """Return every routing row whose ``current_phase`` is ``phase``.
+
+        The sweep that moves the legacy waiting phase onto the current
+        one needs exactly this: the rows that still hold the old word.
+        Asking the repository for them keeps the *rows* behind the
+        authority — a module that fetches them itself keeps a second
+        copy of the truth about them.
+
+        The rows come back in ``plan_id`` order, so a sweep over them
+        visits the plans in a stable order and two runs over the same
+        data do the same work in the same sequence.
+        """
+        cur = self._conn.execute(
+            "SELECT plan_id, current_phase, version FROM plan_routing "
+            "WHERE current_phase = ? ORDER BY plan_id ASC",
+            (phase,),
+        )
+        return [self._row_to_dict(row) for row in cur.fetchall()]
 
     def list_all(
         self,
@@ -523,13 +592,34 @@ class RoutingRepository:
         state-machine goes through ``insert`` first, then
         :meth:`try_mark_phase` to advance).  ``version`` starts at
         0; ``updated_at`` is the current UTC time.
+
+        The row is created through the state authority — the one door
+        every state change goes through — so "the plan exists" and
+        "the plan exists in the audit trail" are committed together
+        and cannot disagree.  The phase is stored verbatim: ``ready``
+        is a historical *input* alias, and a plan that is born with
+        it keeps it.
         """
-        with self._txn():
-            self._conn.execute(
-                "INSERT INTO plan_routing "
-                "(plan_id, current_phase, substage, version, updated_at) "
-                "VALUES (?, ?, ?, 0, ?)",
-                (plan_id, phase, substage, self._now_iso()),
+        writes: dict[str, dict[str, Any]] = {}
+        if substage is not None:
+            writes["plan_routing"] = {"substage": substage}
+        result = state_authority.bootstrap_plan(
+            plan_id,
+            phase,
+            Actor(role="routing_repository"),
+            table_writes=writes or None,
+            db_path=self._db_path(),
+            reason="routing_repository.insert",
+        )
+        if not result.ok:
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"the routing row could not be created: "
+                    f"{result.code.value if result.code else 'unknown'}"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
             )
 
     def insert_if_missing(self, plan_id: str, phase: str) -> bool:
@@ -564,15 +654,31 @@ class RoutingRepository:
             ``True`` when this call created the row; ``False`` when the
             row was already there (nothing was written).
         """
-        with self._txn():
-            cur = self._conn.execute(
-                "INSERT INTO plan_routing "
-                "(plan_id, current_phase, version, updated_at) "
-                "VALUES (?, ?, 0, ?) "
-                "ON CONFLICT(plan_id) DO NOTHING",
-                (plan_id, phase, self._now_iso()),
-            )
-        return cur.rowcount > 0
+        # The row is created through the state authority — the one door
+        # that owns ``plan_routing`` — so the row and the audit row
+        # describing its creation land in one transaction.
+        created = state_authority.bootstrap_plan(
+            plan_id,
+            phase,
+            Actor(role="routing_repository"),
+            db_path=self._db_path(),
+            reason="routing_repository.insert_if_missing",
+        )
+        if created.ok:
+            return True
+        if created.code == ReasonCode.STATE_NOT_ALLOWED:
+            # The row is already there.  That is the answer the caller
+            # asked for, not a failure of the call.
+            return False
+        raise ConflictError(
+            plan_id=plan_id,
+            reason=(
+                f"the routing row could not be created: "
+                f"{created.code.value if created.code else 'unknown'}"
+            ),
+            current_phase=created.phase,
+            current_version=created.version,
+        )
 
     def write_plan_state(
         self,
@@ -676,59 +782,100 @@ class RoutingRepository:
                 "completed_phases_mode must be 'merge' or 'replace'; "
                 f"got {completed_phases_mode!r}"
             )
-        with self._txn():
-            merged = self._merge_completed_phases(
-                plan_id,
-                completed_phases,
-                completed_phases_mode,
-            )
-            params = (
-                plan_id,
-                json.dumps(merged),
-                json.dumps(review_rounds),
-                json.dumps(flags),
-                last_updated,
-                self._now_iso(),
-            )
-            _updates = (
-                " completed_phases = excluded.completed_phases,"
-                " review_rounds = excluded.review_rounds,"
-                " flags = excluded.flags,"
-                " last_updated = excluded.last_updated,"
-                " updated_at = excluded.updated_at"
-            )
-            if phase is None:
-                # Metadata-only write: ``current_phase`` is absent from
-                # both the INSERT column list (the NOT NULL DEFAULT
-                # covers the bootstrap case) and the conflict arm.
-                sql = (
-                    "INSERT INTO plan_routing ("
-                    " plan_id, completed_phases, review_rounds, flags,"
-                    " last_updated, version, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, 0, ?) "
-                    "ON CONFLICT(plan_id) DO UPDATE SET" + _updates
-                )
-            else:
-                sql = (
-                    "INSERT INTO plan_routing ("
-                    " plan_id, completed_phases, review_rounds, flags,"
-                    " last_updated, version, current_phase,"
-                    " updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, 0, ?, ?) "
-                    "ON CONFLICT(plan_id) DO UPDATE SET"
-                    " current_phase = excluded.current_phase,"
-                    + _updates
-                )
-                params = (
+
+        metadata: dict[str, Any] = {
+            "review_rounds": json.dumps(review_rounds),
+            "flags": json.dumps(flags),
+            "last_updated": last_updated,
+        }
+        writes = {"plan_routing": metadata}
+
+        for _attempt in range(_CAS_ATTEMPTS):
+            row = self._conn.execute(
+                "SELECT current_phase, version FROM plan_routing "
+                "WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+
+            if row is None:
+                # The plan has no routing row yet: this write creates
+                # it.  The creation goes through the authority too, so
+                # the row and the audit row describing it land in one
+                # transaction.
+                created = state_authority.bootstrap_plan(
                     plan_id,
-                    json.dumps(merged),
-                    json.dumps(review_rounds),
-                    json.dumps(flags),
-                    last_updated,
                     phase,
-                    self._now_iso(),
+                    Actor(role="routing_repository"),
+                    table_writes=writes,
+                    completed_phases=list(completed_phases or []),
+                    db_path=self._db_path(),
+                    reason="routing_repository.write_plan_state",
                 )
-            self._conn.execute(sql, params)
+                if created.ok:
+                    return
+                if created.code == ReasonCode.STATE_NOT_ALLOWED:
+                    # Somebody created the row between the read and the
+                    # write.  Read it again and take the ordinary path.
+                    continue
+                raise ConflictError(
+                    plan_id=plan_id,
+                    reason=(
+                        f"the routing row could not be created: "
+                        f"{created.code.value if created.code else 'unknown'}"
+                    ),
+                    current_phase=created.phase,
+                    current_version=created.version,
+                )
+
+            current_phase, current_version = row[0], int(row[1])
+            result = state_authority.apply(
+                plan_id,
+                Expectation(phase=current_phase, version=current_version),
+                Transition(
+                    target_phase=phase,
+                    table_writes=writes,
+                    completed_phases=list(completed_phases or []),
+                    completed_phases_mode=completed_phases_mode,
+                    # The plan-state layer owns the workflow's edges —
+                    # ``transition_to`` applies them, ``force_set_phase``
+                    # deliberately does not.  This write records the
+                    # decision that layer made; it does not make one.
+                    enforce_transition=False,
+                    reason="routing_repository.write_plan_state",
+                ),
+                Actor(role="routing_repository"),
+                db_path=self._db_path(),
+            )
+            if result.ok:
+                return
+            if result.code in (
+                ReasonCode.VERSION_CONFLICT,
+                ReasonCode.STATE_NOT_ALLOWED,
+            ):
+                # Somebody wrote the row between the read and the
+                # write.  Read it again and write against what is
+                # there now.
+                continue
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"the routing row could not be written: "
+                    f"{result.code.value if result.code else 'unknown'}"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
+            )
+
+        raise ConflictError(
+            plan_id=plan_id,
+            reason=(
+                f"the routing row kept moving: the write was attempted "
+                f"{_CAS_ATTEMPTS} times and every attempt found a newer "
+                f"row than the one it read"
+            ),
+            current_phase=current_phase,
+            current_version=current_version,
+        )
 
     def write_verification_baseline(
         self,
@@ -751,10 +898,10 @@ class RoutingRepository:
         columns.  This method is therefore the column's only writer, and
         it is a narrow read-modify-write:
 
-        * the read and the write happen in the SAME ``_txn()``
-          transaction, so the merge is computed against the committed
-          state, not against a value another writer could change in
-          between;
+        * the read and the write are the same decision: the read
+          produces the payload, and the write is retried against a
+          newer row when another writer moved in between, so the merge
+          is never computed against a value that has already changed;
         * only ``baseline`` / ``baseline_doc_sha256`` are overwritten —
           every other key already in the column is kept verbatim;
         * a corrupted blob is treated as "no keys" and rewritten, never
@@ -762,42 +909,96 @@ class RoutingRepository:
         * a missing row is created (the baseline must not be silently
           dropped) with the schema's default phase (``interview``) and
           ``insert``'s defaults for everything else.
+
+        The write itself goes through the state authority — the one door
+        that owns the routing row — so the column and the audit row
+        describing the write land in one transaction, and a write that
+        lost a race is retried against the row that is actually there.
         """
-        with self._txn():
-            cur = self._conn.execute(
-                "SELECT verification FROM plan_routing WHERE plan_id = ?",
+        for _attempt in range(_CAS_ATTEMPTS):
+            row = self._conn.execute(
+                "SELECT current_phase, version, verification "
+                "FROM plan_routing WHERE plan_id = ?",
                 (plan_id,),
-            )
-            row = cur.fetchone()
-            payload = _decode_verification_mirror(row[0]) if row else {}
+            ).fetchone()
+            payload = _decode_verification_mirror(row[2]) if row else {}
             payload["baseline"] = dict(baseline)
             payload["baseline_doc_sha256"] = str(doc_sha256 or "")
-            blob = json.dumps(payload)
+            writes = {"plan_routing": {"verification": json.dumps(payload)}}
+
             if row is None:
-                # The phase column is deliberately NOT named here.  The
-                # schema's ``current_phase TEXT NOT NULL DEFAULT
-                # 'interview'`` covers it, so the row lands on exactly
-                # the phase the old statement spelled out — but the
-                # statement itself no longer carries a phase.
-                #
-                # Why that matters: this repository is the phase's only
-                # writer.  A bootstrap write that names the phase is a
-                # write of the phase, and the fewer of those there are,
-                # the more the single-writer contract means.  A write
-                # that does not need to move the phase must not pretend
-                # it did.
-                self._conn.execute(
-                    "INSERT INTO plan_routing ("
-                    " plan_id, verification, version, updated_at"
-                    ") VALUES (?, ?, 0, ?)",
-                    (plan_id, blob, self._now_iso()),
+                # The plan has no routing row yet: create it with the
+                # schema's default phase and the baseline already in it.
+                created = state_authority.bootstrap_plan(
+                    plan_id,
+                    "interview",
+                    Actor(role="routing_repository"),
+                    table_writes=writes,
+                    db_path=self._db_path(),
+                    reason="routing_repository.write_verification_baseline",
                 )
-            else:
-                self._conn.execute(
-                    "UPDATE plan_routing SET verification = ?, updated_at = ?"
-                    " WHERE plan_id = ?",
-                    (blob, self._now_iso(), plan_id),
+                if created.ok:
+                    return
+                if created.code == ReasonCode.STATE_NOT_ALLOWED:
+                    # Somebody created the row between the read and the
+                    # write.  Read it again and take the ordinary path.
+                    continue
+                raise ConflictError(
+                    plan_id=plan_id,
+                    reason=(
+                        f"the routing row could not be created: "
+                        f"{created.code.value if created.code else 'unknown'}"
+                    ),
+                    current_phase=created.phase,
+                    current_version=created.version,
                 )
+
+            current_phase, current_version = row[0], int(row[1])
+            result = state_authority.apply(
+                plan_id,
+                Expectation(phase=current_phase, version=current_version),
+                Transition(
+                    # The column is written, the phase is not: this is a
+                    # metadata write about the baseline, not a phase
+                    # move.
+                    target_phase=None,
+                    table_writes=writes,
+                    enforce_transition=False,
+                    reason="routing_repository.write_verification_baseline",
+                ),
+                Actor(role="routing_repository"),
+                db_path=self._db_path(),
+            )
+            if result.ok:
+                return
+            if result.code in (
+                ReasonCode.VERSION_CONFLICT,
+                ReasonCode.STATE_NOT_ALLOWED,
+            ):
+                # Somebody wrote the row between the read and the
+                # write.  Read it again and write against what is
+                # there now.
+                continue
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"the verification baseline could not be written: "
+                    f"{result.code.value if result.code else 'unknown'}"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
+            )
+
+        raise ConflictError(
+            plan_id=plan_id,
+            reason=(
+                f"the routing row kept moving: the baseline write was "
+                f"attempted {_CAS_ATTEMPTS} times and every attempt found "
+                f"a newer row than the one it read"
+            ),
+            current_phase=current_phase,
+            current_version=current_version,
+        )
 
     def _merge_completed_phases(
         self,
@@ -831,252 +1032,411 @@ class RoutingRepository:
     def try_mark_phase(
         self,
         plan_id: str,
-        expected_phases: tuple[str, ...],
-        new_phase: str,
+        expected_phases: Union[tuple[str, ...], str, None] = None,
+        new_phase: Optional[str] = None,
         substage: Optional[str] = None,
+        *,
+        expected_version: Optional[int] = None,
     ) -> bool:
         """CAS the row's phase; return True on success, raise on failure.
 
-        Predicate: the current ``current_phase`` must be in
-        ``expected_phases`` AND the row's ``version`` must equal the
-        version we observed in this same transaction.  On success
-        the row is updated to ``(new_phase, substage)`` and
-        ``version`` is incremented by 1.  On any failure mode
-        (missing plan, predicate mismatch, version mismatch) the
-        row is left untouched and an exception is raised.
+        Two call shapes
+        ---------------
+        ``try_mark_phase(plan_id, expected_phases, new_phase, substage=None)``
+            The phase CAS.  The current ``current_phase`` must be in
+            ``expected_phases``.  On success the row is updated to
+            ``(new_phase, substage)`` and ``version`` is incremented by
+            1.  On any failure mode (missing plan, predicate mismatch,
+            version mismatch) the row is left untouched and an exception
+            is raised.
 
-        The same statement also maintains ``completed_phases`` — the
-        phase history is derived from ``(current_phase, new_phase)``
-        with ``PlanState.transition_to``'s rules (plan_state.py:602
-        -613), so the routing row and the state layer cannot drift
-        apart.  A failed CAS writes nothing at all: ``completed_phases``
-        is left byte-for-byte identical.
+        ``try_mark_phase(plan_id, new_phase, expected_version=N)``
+            The version CAS.  The caller says which version it read,
+            and the move happens only while the row is still at that
+            version.  A snapshot that has fallen behind is an **answer,
+            not an error**: the method returns ``False`` and the row is
+            left exactly as it was.  The phase predicate is optional
+            here — the version is the precondition the caller stated,
+            and it is the one the authority checks.
+
+        Both shapes write through the state authority, which owns the
+        phase column, the version and the phase history — so "the
+        phase moved" and "the history was recorded" land in one
+        transaction, and a failed CAS writes nothing at all.
+
+        The CAS is a read followed by a write, and the write carries
+        the reading it was made against: the authority re-checks the
+        phase and the version inside the transaction that performs the
+        write, so a row that changed in between is a conflict rather
+        than a lost update.  A row that changed in a way that does not
+        touch the predicate — a metadata write, which moves the version
+        and nothing else — is read again and the CAS is attempted once
+        more, because the predicate is what this method promises to
+        enforce.
 
         Returns
         -------
         bool
             ``True`` on success (caller can proceed knowing the
-            update is durable).
+            update is durable).  In the version shape ``False`` means
+            "the row is no longer at the version you read" — nothing
+            was written.
 
         Raises
         ------
         ValueError
-            If ``expected_phases`` is empty (a programmer error —
-            an empty tuple would mean "match any phase", which is
-            the silent-failure mode the API contract rejects).
+            If ``expected_phases`` is empty and no ``expected_version``
+            was given (a programmer error — an empty tuple would mean
+            "match any phase", which is the silent-failure mode the
+            API contract rejects).
         PlanNotFoundError
             If no row exists for ``plan_id``.
         ConflictError
             If the predicate or version check fails.
         """
-        if not expected_phases:
+        # The two shapes are told apart by what the caller put in the
+        # second position: a tuple of phases is the predicate, a plain
+        # string is the phase to move to.  A string can never be a
+        # predicate — ``"queued" in "queued"`` is a substring test, not
+        # a membership test — so the two can never be confused.
+        if isinstance(expected_phases, str) and new_phase is None:
+            new_phase = expected_phases
+            expected_phases = None
+        if new_phase is None:
+            raise ValueError(
+                "try_mark_phase needs the phase to move to: call it as "
+                "try_mark_phase(plan_id, expected_phases, new_phase) or "
+                "try_mark_phase(plan_id, new_phase, expected_version=...)"
+            )
+        if isinstance(expected_phases, str):
+            raise ValueError(
+                "expected_phases must be a tuple of phases, not a "
+                f"string; got {expected_phases!r}"
+            )
+        if not expected_phases and expected_version is None:
             raise ValueError(
                 "expected_phases must be a non-empty tuple; an empty "
                 "tuple would silently match any current phase and is "
                 "the bug 2 regression mode."
             )
 
-        try:
-            with self._txn() as c:
-                # Step 1: read the row INSIDE the same transaction.  This
-                # pins the version we're going to CAS against.  With
-                # ``BEGIN IMMEDIATE`` no other writer can sneak in
-                # between this SELECT and the UPDATE below.
-                cur = c.execute(
-                    "SELECT current_phase, version, completed_phases "
-                    "FROM plan_routing WHERE plan_id = ?",
-                    (plan_id,),
-                )
-                row = cur.fetchone()
-                if row is None:
-                    raise PlanNotFoundError(plan_id)
-                current_phase, current_version = row[0], int(row[1])
-                completed_phases = _decode_completed_phases(row[2])
+        if expected_version is not None:
+            return self._try_mark_phase_at_version(
+                plan_id,
+                expected_phases,
+                new_phase,
+                substage,
+                expected_version,
+            )
 
-                # Step 2: predicate check.
-                if current_phase not in expected_phases:
-                    # No UPDATE; txn COMMITs the (empty) work, which is
-                    # fine — no business row was touched.
+        from notifications.state_events import KIND_PLAN_PHASE_CHANGED
+
+        current_phase: Optional[str] = None
+        current_version: int = 0
+
+        for _attempt in range(_CAS_ATTEMPTS):
+            row = self._conn.execute(
+                "SELECT current_phase, version FROM plan_routing "
+                "WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                raise PlanNotFoundError(plan_id)
+            current_phase, current_version = row[0], int(row[1])
+
+            # The predicate check.  A phase that is not one of the
+            # expected ones is a conflict, and no write is attempted.
+            if current_phase not in expected_phases:
+                raise ConflictError(
+                    plan_id=plan_id,
+                    reason=(
+                        f"predicate mismatch: current phase "
+                        f"{current_phase!r} is not in expected_phases="
+                        f"{tuple(expected_phases)!r}"
+                    ),
+                    current_phase=current_phase,
+                    current_version=current_version,
+                )
+
+            result = state_authority.apply(
+                plan_id,
+                Expectation(phase=current_phase, version=current_version),
+                Transition(
+                    target_phase=new_phase,
+                    table_writes={"plan_routing": {"substage": substage}},
+                    # The routing row is a MIRROW of a decision the
+                    # workflow made elsewhere: the edge tables are not
+                    # consulted, because this write is not the
+                    # workflow taking a step.
+                    enforce_transition=False,
+                    event={
+                        "kind": KIND_PLAN_PHASE_CHANGED,
+                        "phase": new_phase,
+                        "previous_phase": current_phase,
+                        "substage": substage,
+                    },
+                    reason="routing_repository.try_mark_phase",
+                ),
+                Actor(role="routing_repository"),
+                db_path=self._db_path(),
+            )
+
+            if result.ok:
+                return True
+
+            if result.code == ReasonCode.VERSION_CONFLICT:
+                # Somebody wrote the row between the read and the write.
+                # The predicate is what decides this CAS, so read the
+                # row again and check the predicate against it: the
+                # phase may still be ours (a metadata write moved only
+                # the version), or it may have moved too.
+                continue
+
+            if result.code == ReasonCode.STATE_NOT_ALLOWED:
+                # The authority refused the move.  Either the phase
+                # moved under the read — the predicate no longer holds
+                # — or the target is not a phase at all.  The row tells
+                # us which of the two it is.
+                fresh = self._conn.execute(
+                    "SELECT current_phase, version FROM plan_routing "
+                    "WHERE plan_id = ?",
+                    (plan_id,),
+                ).fetchone()
+                if fresh is None:
+                    raise PlanNotFoundError(plan_id)
+                if fresh[0] not in expected_phases:
                     raise ConflictError(
                         plan_id=plan_id,
                         reason=(
                             f"predicate mismatch: current phase "
-                            f"{current_phase!r} is not in expected_phases="
+                            f"{fresh[0]!r} is not in expected_phases="
                             f"{tuple(expected_phases)!r}"
                         ),
-                        current_phase=current_phase,
-                        current_version=current_version,
+                        current_phase=fresh[0],
+                        current_version=int(fresh[1]),
                     )
-
-                # Step 3: optimistic-lock check.  The version we just
-                # read IS the current version because we're inside
-                # ``BEGIN IMMEDIATE``, so the only way this can fail is
-                # if the caller pre-snapshotted a version that is now
-                # out-of-date.  We expose that as a separate guard so
-                # the failure message is clear, but in practice the
-                # CAS happens against current_version which is what
-                # the DB holds right now.
-                #
-                # We still do ``WHERE version = ?`` on the UPDATE so
-                # the predicate is enforced at the SQL layer too — if
-                # a future refactor drops ``BEGIN IMMEDIATE`` the row
-                # is still safe.
-                new_version = current_version + 1
-                # The phase history is maintained in the SAME
-                # transaction and the SAME statement as the phase CAS,
-                # so "the phase moved" and "the history was recorded"
-                # can no longer diverge.  The rules are
-                # ``PlanState.transition_to``'s (plan_state.py:602-613),
-                # copied verbatim so the two layers cannot disagree.
-                new_completed_phases = _next_completed_phases(
-                    current_phase,
-                    new_phase,
-                    completed_phases,
-                )
-                cur = c.execute(
-                    "UPDATE plan_routing "
-                    "SET current_phase = ?, substage = ?, version = ?, "
-                    "updated_at = ?, completed_phases = ? "
-                    "WHERE plan_id = ? AND version = ?",
-                    (
-                        new_phase,
-                        substage,
-                        new_version,
-                        self._now_iso(),
-                        json.dumps(new_completed_phases),
-                        plan_id,
-                        current_version,
-                    ),
-                )
-
-                # ``rowcount`` is 0 if the WHERE clause matched no row.
-                # With our BEGIN IMMEDIATE that means a concurrent
-                # writer managed to bump version between our SELECT
-                # and our UPDATE — extremely rare but not impossible
-                # if the BEGIN IMMEDIATE was downgraded to BEGIN
-                # DEFERRED in a future refactor.
-                if cur.rowcount == 0:
-                    # Re-read to surface the new current version.
-                    post = c.execute(
-                        "SELECT current_phase, version FROM plan_routing "
-                        "WHERE plan_id = ?",
-                        (plan_id,),
-                    ).fetchone()
-                    post_phase = post[0] if post is not None else None
-                    post_version = int(post[1]) if post is not None else None
-                    raise ConflictError(
-                        plan_id=plan_id,
-                        reason=(
-                            f"version mismatch: row was bumped between "
-                            f"read and update (expected version "
-                            f"{current_version})"
-                        ),
-                        current_phase=post_phase,
-                        current_version=post_version,
-                    )
-
-        except ConflictError as exc:
-            # The ConflictError may have come from inside ``_txn``
-            # (where it was synthesised from an OperationalError on
-            # busy_timeout expiry); enrich the error context with the
-            # plan_id if _txn did not have it.
-            if exc.plan_id == "<unknown>":
                 raise ConflictError(
                     plan_id=plan_id,
                     reason=(
-                        f"SQLITE_BUSY contention while CASing plan_id="
-                        f"{plan_id!r}: {exc.reason}"
+                        f"the phase could not be moved to {new_phase!r}: "
+                        f"the authority refused the move"
                     ),
-                ) from exc
-            raise
+                    current_phase=fresh[0],
+                    current_version=int(fresh[1]),
+                )
 
-        # State-change hook ( fires the event AFTER the SQLite _txn
-        # commits, so subscribers see the new phase value when they
-        # re-read the row). Failure of the publish path never rolls
-        # back the CAS — ``publish_safe`` swallows its own errors.
-        from notifications.state_events import (
-            KIND_PLAN_PHASE_CHANGED,
-            publish_safe,
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"the routing row could not be written: "
+                    f"{result.code.value if result.code else 'unknown'}"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
+            )
+
+        raise ConflictError(
+            plan_id=plan_id,
+            reason=(
+                f"version mismatch: row was bumped between read and update "
+                f"(the CAS was attempted {_CAS_ATTEMPTS} times and every "
+                f"attempt found a newer row than the one it read)"
+            ),
+            current_phase=current_phase,
+            current_version=current_version,
         )
-        publish_safe(
-            KIND_PLAN_PHASE_CHANGED,
+
+    def _try_mark_phase_at_version(
+        self,
+        plan_id: str,
+        expected_phases: Optional[tuple[str, ...]],
+        new_phase: str,
+        substage: Optional[str],
+        expected_version: int,
+    ) -> bool:
+        """Move the phase if the row is still at the version the caller read.
+
+        This is the version shape of :meth:`try_mark_phase`: the caller
+        states the version it read, and the move happens only while the
+        row is still at it.  A snapshot that has fallen behind is an
+        answer — ``False`` — and not an error, so a caller that lost
+        the race finds out without having to catch anything.
+
+        The decision belongs to the authority: the version the caller
+        named travels with the write as the expectation, and the
+        authority compares it with the row INSIDE the transaction that
+        performs the write.  A row that moved in between is refused
+        with ``VERSION_CONFLICT`` and nothing is written to the plan's
+        row — the refusal is audited, because a disagreement between
+        two writers is worth seeing.
+
+        ``expected_phases`` is optional here.  When the caller names
+        one, it is checked against the row before the write, exactly as
+        the phase CAS does; when it does not, the version is the
+        precondition the caller stated, and that is the one the
+        authority checks.
+        """
+        from notifications.state_events import KIND_PLAN_PHASE_CHANGED
+
+        row = self._conn.execute(
+            "SELECT current_phase, version FROM plan_routing "
+            "WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if row is None:
+            raise PlanNotFoundError(plan_id)
+        current_phase, current_version = row[0], int(row[1])
+
+        if expected_phases is not None and current_phase not in expected_phases:
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"predicate mismatch: current phase "
+                    f"{current_phase!r} is not in expected_phases="
+                    f"{tuple(expected_phases)!r}"
+                ),
+                current_phase=current_phase,
+                current_version=current_version,
+            )
+
+        result = state_authority.apply(
             plan_id,
-            phase=new_phase,
-            previous_phase=current_phase,
-            substage=substage,
+            Expectation(version=int(expected_version)),
+            Transition(
+                target_phase=new_phase,
+                table_writes={"plan_routing": {"substage": substage}},
+                # The routing row is a MIRROW of a decision the
+                # workflow made elsewhere: the edge tables are not
+                # consulted, because this write is not the workflow
+                # taking a step.
+                enforce_transition=False,
+                event={
+                    "kind": KIND_PLAN_PHASE_CHANGED,
+                    "phase": new_phase,
+                    "previous_phase": current_phase,
+                    "substage": substage,
+                },
+                reason="routing_repository.try_mark_phase",
+            ),
+            Actor(role="routing_repository"),
+            db_path=self._db_path(),
         )
 
-        return True
+        if result.ok:
+            return True
+
+        if result.code == ReasonCode.VERSION_CONFLICT:
+            # The caller's snapshot has fallen behind.  The answer is
+            # "no", and the row is left exactly as it was.
+            return False
+
+        if result.code == ReasonCode.STATE_NOT_ALLOWED:
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"the phase could not be moved to {new_phase!r}: "
+                    f"the authority refused the move"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
+            )
+
+        raise ConflictError(
+            plan_id=plan_id,
+            reason=(
+                f"the routing row could not be written: "
+                f"{result.code.value if result.code else 'unknown'}"
+            ),
+            current_phase=result.phase,
+            current_version=result.version,
+        )
 
     def reset_phase(self, plan_id: str, new_phase: str) -> bool:
         """Move the row to ``new_phase`` **without** touching the history.
 
         This is the phase write the verification reset needs.  The plan
         goes back to the ``verification`` phase so it is immediately
-        restartable, but the phase **history**
-        (``completed_phases``) is left exactly as it was: a reset
-        discards the verdicts, not the record of which phases the plan
-        has been through.  That is why this is a method of its own and
-        not :meth:`try_mark_phase` — the CAS maintains the history with
-        the same rules ``PlanState.transition_to`` applies, and the
-        reset must not apply them.
+        restartable, but the phase **history** (``completed_phases``) is
+        left exactly as it was: a reset discards the verdicts, not the
+        record of which phases the plan has been through.  That is why
+        this is a method of its own and not :meth:`try_mark_phase` — the
+        CAS maintains the history with the same rules
+        ``PlanState.transition_to`` applies, and the reset must not
+        apply them.
 
-        It is a CAS all the same.  The row is read and written inside
-        ONE ``BEGIN IMMEDIATE`` transaction, and the write is
-        predicated on the version that read observed, so a row that
-        moved underneath the write raises :class:`ConflictError` instead
-        of being overwritten.  The caller answers 409 for it.
-
-        The write is a whole-row write in the sense that matters: it
-        names ``current_phase``.  That is why it lives HERE and not in
-        the caller — the routing row's phase has exactly one writer,
-        and this repository is it.
+        The write still goes through the state authority, which owns the
+        phase column and the version.  The row is read, and the write is
+        predicated on the version that read observed; a row that moved
+        in between is read again and the write is retried, so a metadata
+        write (one that moves only the version) does not turn the reset
+        into a conflict.
 
         Returns:
             ``True`` when the row was moved; ``False`` when the plan has
             no routing row (nothing was written — the same answer the
-            bare ``UPDATE ... WHERE plan_id = ?`` gave the caller
-            before this method existed).
+            bare ``UPDATE ... WHERE plan_id = ?`` gave the caller before
+            this method existed).
 
         Raises:
             ConflictError: the row could not be written (the version
-                moved between the read and the write, or the database
-                was busy).
+                kept moving between the read and the write, or the
+                authority refused the move).
         """
-        with self._txn() as c:
-            cur = c.execute(
-                "SELECT current_phase, version FROM plan_routing "
-                "WHERE plan_id = ?",
-                (plan_id,),
-            )
-            row = cur.fetchone()
+        current_phase: Optional[str] = None
+        current_version: int = 0
+
+        for _attempt in range(_CAS_ATTEMPTS):
+            row = self.current(plan_id)
             if row is None:
                 return False
-            current_phase, current_version = row[0], int(row[1])
-            cur = c.execute(
-                "UPDATE plan_routing "
-                "SET current_phase = ?, substage = NULL, version = ?, "
-                "updated_at = ? "
-                "WHERE plan_id = ? AND version = ?",
-                (
-                    new_phase,
-                    current_version + 1,
-                    self._now_iso(),
-                    plan_id,
-                    current_version,
+            current_phase = str(row.get("current_phase") or "")
+            current_version = int(row.get("version") or 0)
+
+            result = state_authority.apply(
+                plan_id,
+                Expectation(phase=current_phase, version=current_version),
+                Transition(
+                    target_phase=new_phase,
+                    table_writes={"plan_routing": {"substage": None}},
+                    # A reset discards the verdicts, not the record of
+                    # which phases the plan has been through.
+                    completed_phases=[],
+                    enforce_transition=False,
+                    reason="routing_repository.reset_phase",
                 ),
+                Actor(role="routing_repository"),
+                db_path=self._db_path(),
             )
-            if cur.rowcount == 0:
-                raise ConflictError(
-                    plan_id=plan_id,
-                    reason=(
-                        f"version mismatch: row was bumped between read "
-                        f"and update (expected version {current_version})"
-                    ),
-                    current_phase=current_phase,
-                    current_version=current_version,
-                )
-        return True
+
+            if result.ok:
+                return True
+
+            if result.code == ReasonCode.VERSION_CONFLICT:
+                # Somebody wrote the row between the read and the write.
+                # A metadata write moved only the version; read the row
+                # again and retry against the version actually there.
+                continue
+
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"the phase could not be moved to {new_phase!r}: "
+                    f"{result.code.value if result.code else 'unknown'}"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
+            )
+
+        raise ConflictError(
+            plan_id=plan_id,
+            reason=(
+                "version mismatch: row was bumped between read and update "
+                f"(the reset was attempted {_CAS_ATTEMPTS} times and every "
+                "attempt found a newer row than the one it read)"
+            ),
+            current_phase=current_phase,
+            current_version=current_version,
+        )
 
     def delete(self, plan_id: str) -> bool:
         """Delete the plan's routing row.

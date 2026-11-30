@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
@@ -66,16 +67,18 @@ def _set_routing_stage(db_path: Path, plan_id: str, stage: str) -> None:
         migrate(conn)
         # Use the standard INSERT OR REPLACE so we don't have to
         # worry about whether the plan already exists.
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, version, completed_phases, "
-            " review_rounds, flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, stage, 0, "[]",
-                "{}", "{}", "null",
-                "2026-09-11T00:00:00", "2026-09-11T00:00:00Z",
-            ),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase=stage,
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification="null",
+            last_updated="2026-09-11T00:00:00",
+            updated_at="2026-09-11T00:00:00Z",
         )
         conn.commit()
     finally:

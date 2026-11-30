@@ -478,6 +478,12 @@ def test_stop_on_non_verification_phase_still_409(env, client, published):
     这次一个字都没动。
 
     409 之后行里的原因也不能变：那一次 stop 压根没发生过。
+
+    2026-11-26（状态权威迁移）：拒绝信封换了形状。**旧契约**是
+    ``{"error": "conflict"}``；**新契约**是唯一信封
+    ``{"error": {"code", "current_phase", "version"}}``——``code`` 是可判定的
+    原因（``STATE_NOT_ALLOWED``），相位与版本说明拒绝来自哪份状态。旧断言只钉了
+    「这是一个冲突」，新断言多钉了原因、相位与版本。
     """
     plans_dir, db_path = env
     _seed(plans_dir, db_path, phase="executing")
@@ -488,7 +494,13 @@ def test_stop_on_non_verification_phase_still_409(env, client, published):
         f"the stop's source set changed: {resp.status_code} {resp.text}"
     )
     body = resp.json()
-    assert body["error"] == "conflict", body
+    assert body == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": "executing",
+            "version": 0,
+        },
+    }, body
 
     row = _read_row(db_path)
     assert row["verification_stop_reason"] == TERMINAL_REASON, (

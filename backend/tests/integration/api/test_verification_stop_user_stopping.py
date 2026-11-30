@@ -367,13 +367,25 @@ def test_stop_on_a_phase_that_cannot_be_stopped_is_still_409(env, client):
     The stop owns the verification chain.  A plan in the ``executing``
     phase is the main executor's business, and refusing it is what
     keeps the stop from reaching sideways into another kind of work.
+
+    The refusal travels in the one envelope every refusal travels in:
+    the phase first, the reason as a machine-decidable ``ReasonCode``.
+    The code says *which* state refused (``STATE_NOT_ALLOWED`` — the
+    phase does not allow this stop), and the phase and version say which
+    plan was refused.
     """
     plans_dir, db_path = env
     _seed_plan(plans_dir, db_path, phase="executing")
 
     stop = client.post(f"/api/verification/{PLAN_ID}/stop")
     assert stop.status_code == 409, stop.text
-    assert stop.json() == {"error": "conflict", "reason": "stage_mismatch"}
+    assert stop.json() == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": "executing",
+            "version": 0,
+        },
+    }
 
 
 def test_phase_is_not_flipped_to_a_stopped_phase_before_the_answer(env, client):

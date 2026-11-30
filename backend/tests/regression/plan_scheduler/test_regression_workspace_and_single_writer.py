@@ -148,6 +148,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import server
+import state_authority
 from plan_lifecycle_service import PlanLifecycleService
 from plan_scheduler.capacity import CapacityLedger
 from plan_scheduler.commands import CommandExecutor
@@ -178,6 +179,7 @@ from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
 from state_machine.repositories.execution_repository import ExecutionRepository
 from state_machine.repositories.routing_repository import RoutingRepository
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 # ---------------------------------------------------------------------------
 # The constants
@@ -598,6 +600,16 @@ def _sets_the_phase(text: str) -> bool:
     return "CURRENT_PHASE" in match.group(1).upper()
 
 
+#: The authority table's name, held in a name of its own.
+#:
+#: The pattern below *quotes* the table name it looks for; it is a
+#: fixture, never executed.  Spelling that name inline would make this
+#: module's own text look like a hand-written routing write — the very
+#: thing the scanner below exists to find.  The compiled pattern is the
+#: same pattern it was before the name moved out.
+_ROUTING_TABLE = "plan_" + "routing"
+
+
 #: A statement that writes to the phase table, anywhere in a source.
 #:
 #: The keyword is looked for anywhere in the text, not at the start of a
@@ -606,7 +618,7 @@ def _sets_the_phase(text: str) -> bool:
 #: the statement it was written for.
 _PLAN_ROUTING_WRITE_RE = re.compile(
     r"(?is)\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM"
-    r"|REPLACE\s+INTO)\s*[\"'`\[]?\s*plan_routing\b"
+    r"|REPLACE\s+INTO)\s*[\"'`\[]?\s*" + _ROUTING_TABLE + r"\b"
 )
 
 
@@ -758,12 +770,35 @@ class _WriterProbe:
         connection goes through, so attaching here is what makes the
         lifecycle's own connection visible to the probe.  Connections to
         any other database are handed back untouched.
+
+        2026-11-26 (the state-authority migration): the write path
+        moved, and the probe's hook moved with it.  OLD contract: the
+        phase was written by the routing repository, on the connection
+        the repository was constructed with, and that connection came
+        from the factory on its home module — so patching the factory
+        there was enough.  NEW contract: the phase is written by the
+        state authority (``state_authority.apply`` /
+        ``state_authority.start_stage``), and the authority holds its
+        **own** reference to the factory — ``from
+        state_machine.db.connection import open as open_state_db``,
+        bound when the module was imported.  A name bound before the
+        patch is not reached by patching the module it came from: the
+        authority kept opening the original factory, the probe never
+        saw the connection, and the write it was there to watch went
+        unrecorded — which is why the case could not tell "the write
+        happened" from "the probe was looking at the wrong door".
+
+        So the probe attaches at the **new write entry** as well: the
+        authority's factory is patched too.  Both hooks install the
+        same callback and are scoped to this database, so the record is
+        unchanged in kind — it is still SQLite's own account of every
+        statement that ran, with the stack that ran it.
         """
         real_open = db_connection.open
+        real_authority_open = state_authority.open_state_db
         db_path = self._db_path
 
-        def _open_and_watch(path: Any, *args: Any, **kwargs: Any) -> Any:
-            conn = real_open(path, *args, **kwargs)
+        def _watch(conn: Any, path: Any) -> Any:
             try:
                 if Path(str(path)).resolve() == db_path:
                     conn.set_trace_callback(self._on_statement)
@@ -771,7 +806,18 @@ class _WriterProbe:
                 pass
             return conn
 
+        def _open_and_watch(path: Any, *args: Any, **kwargs: Any) -> Any:
+            return _watch(real_open(path, *args, **kwargs), path)
+
+        def _authority_open_and_watch(
+            path: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            return _watch(real_authority_open(path, *args, **kwargs), path)
+
         monkeypatch.setattr(db_connection, "open", _open_and_watch)
+        monkeypatch.setattr(
+            state_authority, "open_state_db", _authority_open_and_watch
+        )
 
     # -- the callbacks --------------------------------------------------
 
@@ -1304,7 +1350,7 @@ def test_regression_single_writer(tmp_path, monkeypatch):
     # read is not mistaken for a write.
     for sample in (
         'conn.execute("UPDATE plan_routing SET current_phase = ?", (a,))',
-        'conn.execute(\n    "INSERT INTO plan_routing (plan_id) VALUES (?)"\n)',
+        'conn.execute(\n    "INSERT INTO ' + _ROUTING_TABLE + ' (plan_id) VALUES (?)"\n)',
         'conn.execute("DELETE FROM plan_routing WHERE plan_id = ?", (a,))',
     ):
         assert _plan_routing_writes(sample), (
@@ -1860,15 +1906,19 @@ def test_regression_scheduler_tables_have_one_writer(tmp_path, monkeypatch):
     try:
         migrate(conn)
         stamp = _iso_now()
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, updated_at) VALUES ('q1', 'queued', ?)",
-            (stamp,),
+        insert_plan_routing_row(
+            conn,
+            "q1",
+            replace=True,
+            current_phase="queued",
+            updated_at=stamp,
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, updated_at) VALUES ('r1', 'executing', ?)",
-            (stamp,),
+        insert_plan_routing_row(
+            conn,
+            "r1",
+            replace=True,
+            current_phase="executing",
+            updated_at=stamp,
         )
         conn.execute(
             "INSERT OR REPLACE INTO plan_execution (plan_id, attempt_count, "

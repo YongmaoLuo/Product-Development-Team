@@ -42,6 +42,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Fixtures — the same ones ``test_plan_status.py`` uses, copied verbatim so
@@ -72,13 +74,18 @@ def _seed_routing(db: Path, plan_id: str, phase: str) -> None:
     conn = open_db(db)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, version, completed_phases, review_rounds, "
-            " flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (plan_id, phase, 0, "[]", "{}", "{}", "null",
-             "2026-09-23T00:00:00", "2026-09-23T00:00:00Z"),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase=phase,
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification="null",
+            last_updated="2026-09-23T00:00:00",
+            updated_at="2026-09-23T00:00:00Z",
         )
         conn.commit()
     finally:

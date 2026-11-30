@@ -64,10 +64,11 @@ none — the sibling files say the whole of it.
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 import pytest
 from fastapi.testclient import TestClient
@@ -87,34 +88,56 @@ STATE_PATH = "/api/scheduler/state"
 #: The active endpoint — ``total_active`` lives here.
 ACTIVE_PATH = "/api/system/active"
 
-#: The plan the cases make live.  A plan id that no directory and no
-#: database row knows: everything the two endpoints say about it comes
-#: from the process's own tables.
-LIVE_PLAN_ID = "p-a"
-
 
 # ---------------------------------------------------------------------------
 # The helpers
 # ---------------------------------------------------------------------------
 
 
+def _declare_executor(
+    state_db: Path,
+    plan_id: str,
+    *,
+    role: str,
+    pid: Optional[int],
+    token: str = "executor-token",
+) -> None:
+    """Write an executor identity into ``plan_routing`` the way a dispatch does."""
+    conn = sqlite3.connect(str(state_db))
+    try:
+        conn.execute(
+            "UPDATE plan_routing "
+            "SET executor_role = ?, executor_pid = ?, executor_token = ? "
+            "WHERE plan_id = ?",
+            (role, pid, token, plan_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 @contextmanager
-def _live_verification(plan_id: str = LIVE_PLAN_ID) -> Iterator[None]:
+def _live_verification(isolated_data_root, make_plan) -> Iterator[str]:
     """Make one plan live for the duration of the block.
 
-    The record is the shape the auto-loop writes: a status and the
-    thread that drives the round.  A round with no thread is still a
-    round — the thread is bookkeeping, the status is the claim.
+    The world is the authoritative one: the routing row declares the
+    executor identity — that is what puts a plan on the roster at all —
+    and the pid it names is a process that is still running.  That pid
+    is the witness: a round that is running has a worker, and the
+    worker is a pid.
 
-    Both tables are cleaned up afterwards.  They are process globals,
-    and a record left behind would decide the next case's answer.
+    Both endpoints read the roster through the same helper, so both of
+    them see this plan and neither of them sees anything else.
     """
-    server._verification_state[plan_id] = {
-        "verification_status": "running",
-        "thread": None,
-    }
+    plan_id = make_plan(phase="verification_running", version=3, epoch=1)
+    child = isolated_data_root.spawn(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    _declare_executor(
+        isolated_data_root.state_db, plan_id, role="verification", pid=child.pid,
+    )
     try:
-        yield
+        yield plan_id
     finally:
         server._verification_state.pop(plan_id, None)
         server._execution_state.pop(plan_id, None)
@@ -175,7 +198,9 @@ def _active() -> int:
 # ---------------------------------------------------------------------------
 
 
-def test_used_matches_active_under_live_verification(scheduler: Any) -> None:
+def test_used_matches_active_under_live_verification(
+    scheduler: Any, isolated_data_root, make_plan
+) -> None:
     """One live verification → the two endpoints say **1** and **1**.
 
     The panel's "used" and the API's "total active" are the same
@@ -184,7 +209,7 @@ def test_used_matches_active_under_live_verification(scheduler: Any) -> None:
     machine is in use and the number that says how many plans are
     running have to be one number, not two that happen to agree today.
     """
-    with _live_verification():
+    with _live_verification(isolated_data_root, make_plan):
         used = _used()
         active = _active()
 

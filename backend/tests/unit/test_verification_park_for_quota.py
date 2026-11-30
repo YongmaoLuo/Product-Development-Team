@@ -175,11 +175,16 @@ def plan_env(tmp_path, monkeypatch):
     )
     _seed_plan(db_path, PLAN_ID)
     server_mod._verification_state.pop(PLAN_ID, None)
+    # 2026-11-26 (VP-013): the parked round's readable facts live in the
+    # FACT container, so the fixture clears that one too — a record left
+    # behind by an earlier case would be the record this case reads.
+    server_mod._verification_legacy_state.pop(PLAN_ID, None)
     server_mod._verification_locks.pop(PLAN_ID, None)
 
     yield {"plan_dir": plan_dir, "db_path": db_path}
 
     server_mod._verification_state.pop(PLAN_ID, None)
+    server_mod._verification_legacy_state.pop(PLAN_ID, None)
     server_mod._verification_locks.pop(PLAN_ID, None)
 
 

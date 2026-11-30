@@ -26,6 +26,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: The schema version this module migrates *from*.
 V6 = 6
@@ -93,10 +94,11 @@ def _plan_routing_rows(conn: sqlite3.Connection) -> list[tuple]:
 
 def _insert_plan(conn: sqlite3.Connection, plan_id: str) -> None:
     """Insert one ``plan_routing`` row (the plan's routing fact)."""
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        (plan_id, "queued", "2026-10-27T00:00:00Z"),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase="queued",
+        updated_at="2026-10-27T00:00:00Z",
     )
 
 

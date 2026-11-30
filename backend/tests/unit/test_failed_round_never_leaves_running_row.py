@@ -366,7 +366,7 @@ def plan_env(tmp_path: Path, monkeypatch: Any):
 
     # The in-memory maps are process-global. The plan under test is
     # removed from them afterwards so it cannot leak into another test.
-    srv._verification_state.pop(PLAN_ID, None)
+    srv._verification_legacy_state.pop(PLAN_ID, None)
     srv._execution_state.pop(PLAN_ID, None)
     srv._WATCHDOG_STATS["per_plan_last_action_ts"].pop(PLAN_ID, None)
     _forget_plan_actions(PLAN_ID)
@@ -379,7 +379,7 @@ def plan_env(tmp_path: Path, monkeypatch: Any):
         "db_path": db_path,
     }
 
-    srv._verification_state.pop(PLAN_ID, None)
+    srv._verification_legacy_state.pop(PLAN_ID, None)
     srv._execution_state.pop(PLAN_ID, None)
     srv._WATCHDOG_STATS["per_plan_last_action_ts"].pop(PLAN_ID, None)
     _forget_plan_actions(PLAN_ID)
@@ -554,7 +554,7 @@ def test_handoff_round_is_not_written_as_thread_death(plan_env, monkeypatch):
     # The verification thread ends at the hand-off -- and the next round
     # puts the plan back into the shape the detection ladder judges:
     # "running", with a thread handle that is not alive.
-    state = srv._verification_state[PLAN_ID]
+    state = srv._verification_legacy_state[PLAN_ID]
     state["verification_status"] = "running"
     state["thread"] = _dead_thread()
 

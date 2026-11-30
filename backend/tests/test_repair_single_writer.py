@@ -35,6 +35,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 # Make backend module importable when pytest runs from repo root or
 # from backend/ directly.
@@ -106,25 +107,22 @@ def plan_dir(tmp_path, tmp_state_db, project_dir) -> Path:
     conn = open_db(tmp_state_db)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT INTO plan_routing ("
-            "  plan_id, current_phase, completed_phases,"
-            "  review_rounds, flags, verification, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan.name,
-                "verification_running",
-                json.dumps(["execution"]),
-                json.dumps({"prd": 0, "arch": 0, "test": 0}),
-                json.dumps({}),
-                json.dumps({
-                    "status": "pending",
-                    "round": 0,
-                    "max_rounds": 3,
-                    "stop_reason": None,
-                }),
-                "2026-01-01T00:00:00Z",
+        insert_plan_routing_row(
+            conn,
+            plan.name,
+            current_phase="verification_running",
+            completed_phases=json.dumps(["execution"]),
+            review_rounds=json.dumps(
+                {"prd": 0, "arch": 0, "test": 0}
             ),
+            flags=json.dumps({}),
+            verification=json.dumps({
+                "status": "pending",
+                "round": 0,
+                "max_rounds": 3,
+                "stop_reason": None,
+            }),
+            updated_at="2026-01-01T00:00:00Z",
         )
         # Also seed plan_execution so PlanTaskRepository.add_task has
         # a row to write into. The orchestrator's ``check_cycle_conditions``

@@ -54,18 +54,48 @@ Purity
 ------
 
 :func:`find_divergences` is pure — it takes a :class:`PlanStatus` and
-returns findings. ``build_plan_status`` (in ``server.py``, which owns the
-in-memory execution / verification records) does the I/O and calls it.
+returns findings. :func:`build_plan_status` does the I/O and calls it.
 That split is what makes the invariants testable without a database.
+
+Where the assembly lives
+------------------------
+
+:func:`build_plan_status` lives HERE, and not in a route module, because
+it is the answer every reader renders from: the card header, the
+operator API, the CLI, and — once the execution and verification
+endpoints project the same snapshot — every other state outlet too.
+
+A reader that assembles its own answer is a second answer, and two
+answers about one plan is the defect this module exists to remove.  The
+assembly used to be a private helper in ``routes/plans.py``: reachable
+only from the one route that happened to own it, which is why the
+execution and verification endpoints each read their own tables and the
+card was rendered from a third answer.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import time
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
+
+import process_identity
+
+# ``plan_artifacts`` is a leaf module (pathlib / typing only), so it can
+# be imported here without dragging anything in: it owns the one pure
+# function that decides which branch a plan's directory belongs to, and
+# the assembly needs that answer before it can answer anything else.
+from plan_artifacts import (
+    BRANCH_CONFLICT,
+    PLAN_DOC_FILENAME,
+    TASKS_FILENAME,
+    ArtifactSet,
+    detect,
+)
 
 #: The one phase-label table.  Every phase that is shown to a human is
 #: translated here and nowhere else, so a card and a page cannot end up
@@ -329,6 +359,44 @@ class Divergence:
 
 
 @dataclass(frozen=True)
+class ExecutorView:
+    """Who owns this plan, and whether that owner is still there.
+
+    The routing row carries the ownership: which executor took the plan,
+    which OS process that is, when it took it, and which generation the
+    ownership belongs to.  The row outlives the process that wrote it —
+    a plan whose executor was killed keeps saying who owned it — so
+    *who owned it* and *is it still running* are two different questions,
+    and this object answers both.
+
+    ``alive`` is a probe, not a record: it asks the kernel whether the
+    pid still names a running process.  A pid that has been recycled
+    answers "yes" to the wrong question, which is why the probe is
+    :func:`process_identity.alive` and not a bare ``kill(pid, 0)``.
+
+    ``role`` is kept even when the executor is gone.  "The executor that
+    owned this plan has exited" and "no executor ever owned this plan"
+    are different statements, and only the first of them is what
+    ``alive=False`` means.
+    """
+
+    role: str = ""
+    pid: Optional[int] = None
+    started_at: Optional[str] = None
+    epoch: Optional[int] = None
+    alive: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "role": self.role,
+            "pid": self.pid,
+            "started_at": self.started_at,
+            "epoch": self.epoch,
+            "alive": self.alive,
+        }
+
+
+@dataclass(frozen=True)
 class PlanStatus:
     """The rendered-from-this view of one plan.
 
@@ -367,6 +435,29 @@ class PlanStatus:
     #: ``"default"`` (the phase was not read from a record — it is the
     #: resting fallback).  See :func:`derive_phase`.
     phase_source: str = ""
+
+    #: The routing row's own ``version`` — the counter every state write
+    #: moves.  It is the one number that says "this snapshot was
+    #: assembled from the record as it stands now", and it is what a
+    #: reader compares against to know whether a cached answer is still
+    #: the current one.
+    version: int = 0
+
+    #: The generation the plan's current ownership belongs to.  Every
+    #: takeover bumps it, so a fact written by an older generation is
+    #: recognisable as stale.
+    epoch: int = 0
+
+    #: Who owns this plan, as the routing row records it.  ``None`` when
+    #: the row names no owner — which is different from an owner whose
+    #: process has exited (that one keeps its role and says
+    #: ``alive=False``).
+    executor: Optional[ExecutorView] = None
+
+    #: When this snapshot was assembled.  Two readers that assembled
+    #: their own snapshots could not otherwise say which answer is the
+    #: newer one.
+    generated_at: str = ""
 
     #: ``plan_verification`` row.
     verification_status: str = ""
@@ -438,6 +529,10 @@ class PlanStatus:
             "plan_id": self.plan_id,
             "phase": self.phase,
             "phase_source": self.phase_source,
+            "version": self.version,
+            "epoch": self.epoch,
+            "executor": self.executor.to_dict() if self.executor else None,
+            "generated_at": self.generated_at,
             "verification_status": self.verification_status,
             "verification_round": self.verification_round,
             "verification_max_rounds": self.verification_max_rounds,
@@ -482,10 +577,33 @@ def from_payload(payload: Mapping[str, Any]) -> PlanStatus:
     current = payload.get("current_task")
     nxt = payload.get("next_task")
     activity = payload.get("current_activity")
+    executor = payload.get("executor")
     return PlanStatus(
         plan_id=str(payload.get("plan_id") or ""),
         phase=str(payload.get("phase") or ""),
         phase_source=str(payload.get("phase_source") or ""),
+        version=_int(payload.get("version")),
+        epoch=_int(payload.get("epoch")),
+        executor=(
+            ExecutorView(
+                role=str(executor.get("role") or ""),
+                pid=(
+                    None if executor.get("pid") is None
+                    else _int(executor.get("pid"))
+                ),
+                started_at=(
+                    str(executor.get("started_at"))
+                    if executor.get("started_at") else None
+                ),
+                epoch=(
+                    None if executor.get("epoch") is None
+                    else _int(executor.get("epoch"))
+                ),
+                alive=bool(executor.get("alive")),
+            )
+            if isinstance(executor, Mapping) else None
+        ),
+        generated_at=str(payload.get("generated_at") or ""),
         verification_status=str(payload.get("verification_status") or ""),
         verification_round=_int(payload.get("verification_round")),
         verification_max_rounds=_int(payload.get("verification_max_rounds")),
@@ -876,6 +994,1472 @@ def find_divergences(status: PlanStatus) -> Tuple[Divergence, ...]:
 
 
 # ---------------------------------------------------------------------------
+# The refusal
+# ---------------------------------------------------------------------------
+#
+# A reader asking "where is this plan" has to be able to tell three
+# answers apart: the phase the plan is in, the phase it WOULD be in if
+# nobody had recorded one, and "I cannot say — the store that holds the
+# answer is not here".  The third one is what this refusal carries, and
+# it names the store that could not answer so that two answers can be
+# compared field by field.
+
+#: The store the plan rows come from.  The plans listing names the same
+#: store in its provenance, so a listing that says ``state_db`` and a
+#: refusal that says ``state_db`` are talking about the same store.
+LIST_DATA_SOURCE_STATE_DB = "state_db"
+
+#: The plan-doc review phase — the verification branch's human review
+#: gate.  A plan waiting there has not started a verification round, so
+#: its verdict is "pending" rather than an empty string a display
+#: surface has to guess at.
+_PLAN_DOC_REVIEW_PHASE = "verification_plan_review"
+
+
+class PlanDataMissing(RuntimeError):
+    """The plan's durable state could not be read.
+
+    Raised when the rows that decide a plan's phase are not there — no
+    routing row, no execution row, or a state database that could not
+    be read at all.  It is a REFUSAL, not a verdict: the instance says
+    "I cannot answer this", and names the store that could not.
+
+    The alternative — answering a phase nobody recorded — is how a
+    default becomes global.  Every plan the instance cannot see would
+    then read as the same phase, and the operator would be sent after a
+    capacity wall that exactly one plan ever hit.
+    """
+
+    def __init__(
+        self,
+        data_source: str = LIST_DATA_SOURCE_STATE_DB,
+        detail: str = "plan data missing",
+    ) -> None:
+        super().__init__(detail)
+        self.data_source = data_source
+        self.detail = detail
+
+
+# ---------------------------------------------------------------------------
+# The phase rule the read path uses
+# ---------------------------------------------------------------------------
+#
+# Two shapes of the same priority live in this module, and the difference
+# is the shape of the INPUT:
+#
+# * :func:`derive_phase` takes the routing row's phase as a string and
+#   states the tier priority as a pure function — the specification.
+# * :func:`derive_phase_from_rows` takes the rows the read path actually
+#   has and answers from them, REFUSING when they are not there.
+#
+# The read path calls the second one: a reader that cannot see the rows
+# has to say so rather than answer from a default.
+
+
+def _routing_phase_of(routing_rows: Any) -> str:
+    """The routing row's own ``current_phase`` — ``""`` when there is none.
+
+    ``routing_rows`` is the row (or the rows) read from the state
+    database.  The plural is the honest shape of the question: this
+    function is handed what was read, and it does not go looking for
+    more.
+    """
+    if isinstance(routing_rows, Mapping):
+        rows: List[Any] = [routing_rows]
+    elif isinstance(routing_rows, (list, tuple)):
+        rows = list(routing_rows)
+    else:
+        rows = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        phase = str(row.get("current_phase") or "").strip()
+        if phase:
+            return phase
+    return ""
+
+
+def derive_phase_from_rows(
+    routing_rows: Any,
+    execution_row: Optional[Mapping[str, Any]] = None,
+    marker: Any = None,
+) -> DerivedPhase:
+    """The plan's phase, read from the rows the read path has.
+
+    Pure: the three arguments are the only facts it reads.  No clock,
+    no environment, no module-level registry — a rule that could see
+    the process would answer a question about the PROCESS, and the
+    process changes (it restarts, it serves other plans) while the plan
+    does not.
+
+    The priority is fixed here rather than in whichever route happened
+    to read the rows first::
+
+        routing row  >  durable execution row  >  resting default
+
+    * **The routing row** (``plan_routing.current_phase``) is the
+      workflow-phase authority: it is what ``/execution/start`` CASes
+      and what every card renders.  When it is there, it is the answer.
+
+    * **The durable execution row** is consulted only when the routing
+      row could not be read, and it may answer ``waiting_for_quota``
+      when **both** halves hold: the row's ``stop_reason`` says the run
+      stopped for capacity, *and* the plan's ``tasks.json`` carries a
+      capacity marker that parses.  Either half alone is not enough —
+      the row says the run stopped, the marker says it stopped for
+      capacity.
+
+    * **The resting default** (``ready`` — the manual gate) is where
+      every other shape lands.  Never on the parked phase.
+
+    ``marker`` is the plan's capacity marker *as it was found*: the
+    ``tasks.json`` payload that carries it, or the marker itself.  It is
+    read through :func:`capacity_wait.parse_capacity_marker`, the single
+    entry point for marker parsing — one reader, so that "is this a
+    capacity fact?" has one answer.
+
+    Raises:
+        PlanDataMissing: when the rows carry no phase at all — no
+            routing row and no execution row.  The rule refuses rather
+            than inventing one; the caller decides what to answer.
+    """
+    import capacity_wait
+
+    routing_phase = _routing_phase_of(routing_rows)
+    row = execution_row if isinstance(execution_row, Mapping) else None
+
+    if not routing_phase and row is None:
+        raise PlanDataMissing(
+            LIST_DATA_SOURCE_STATE_DB,
+            "the plan's routing row and its execution row could not be read",
+        )
+
+    if routing_phase:
+        return DerivedPhase(routing_phase, PHASE_SOURCE_ROUTING)
+
+    if (
+        row is not None
+        and str(row.get("stop_reason") or "").strip() == QUOTA_WAIT_PHASE
+        and capacity_wait.parse_capacity_marker(marker)
+    ):
+        return DerivedPhase(QUOTA_WAIT_PHASE, PHASE_SOURCE_EXECUTION)
+
+    return DerivedPhase(DEFAULT_PHASE, PHASE_SOURCE_DEFAULT)
+
+
+# ---------------------------------------------------------------------------
+# The artifact conflict
+# ---------------------------------------------------------------------------
+#
+# A plan directory can hold the products of two mutually exclusive
+# branches at once: ``tasks.json`` (the development branch) and
+# ``verification-plan.md`` (the verification branch).  What the plan is
+# FOR is a question only a human can answer, so the framework refuses
+# rather than choosing — and it refuses with the same body everywhere it
+# is asked, so every call point speaks the same language.
+#
+# The response body names the two products by RELATIVE name: the caller
+# looks them up in its own plan directory, and no absolute path (this
+# machine's layout) leaves the process.
+
+#: The machine-readable error code the conflict answers with.
+ARTIFACT_CONFLICT_ERROR = "artifact_conflict"
+
+#: The two mutually exclusive products, by relative name.
+CONFLICT_ARTIFACTS: Tuple[str, ...] = (TASKS_FILENAME, PLAN_DOC_FILENAME)
+
+
+def _holds_both_artifacts(artifacts: "ArtifactSet") -> bool:
+    """Do both branches' artefacts sit in this plan directory?
+
+    The conflict, as the fact it is: the development branch's task list
+    and the verification branch's plan document are both on disk.  The
+    facts come from the one :func:`plan_artifacts.detect` reading — this
+    does not look at the disk again, so the two artefacts cannot have
+    changed between the judgement and the payload that carries it.
+    """
+    return (
+        artifacts.tasks_path is not None
+        and artifacts.plan_doc_path is not None
+    )
+
+
+def artifact_conflict_payload(
+    plan_id: str,
+    artifacts: "ArtifactSet",
+) -> Dict[str, Any]:
+    """从判定结果拼出 409 响应体（五个调用点逐字相同）。
+
+    Args:
+        plan_id: plan id。
+        artifacts: :func:`plan_artifacts.detect` 的判定结果。
+
+    Returns:
+        响应体字典。``artifacts`` 是**两个**候选产物的相对名（冲突时两个都在），
+        ``existing_artifacts`` 是盘上**实际存在**的那几个，``branch`` 是判定出的
+        分支。三个字段都不含绝对路径。
+    """
+    existing = [
+        name
+        for name, path in (
+            (TASKS_FILENAME, artifacts.tasks_path),
+            (PLAN_DOC_FILENAME, artifacts.plan_doc_path),
+        )
+        if path is not None
+    ]
+    if artifacts.branch == BRANCH_CONFLICT:
+        detail = (
+            "这个 plan 目录里同时存在开发任务清单（tasks.json）与验证计划书"
+            "（verification-plan.md）：两条分支互斥，而「这条 plan 到底想干什么」"
+            "只有人能回答。框架不替你择一，也不删除任何文件 —— 由操作者裁决"
+            "保留哪一个。"
+        )
+    else:
+        detail = (
+            "这个 plan 已经有 %s，它属于%s；另一条分支的产物与它互斥。"
+            "框架不替你择一，也不删除任何文件 —— 由操作者裁决保留哪一个。"
+            % (
+                "、".join(existing),
+                "开发分支" if TASKS_FILENAME in existing else "验证分支",
+            )
+        )
+    return {
+        "error": ARTIFACT_CONFLICT_ERROR,
+        "detail": detail,
+        "plan_id": plan_id,
+        "artifacts": list(CONFLICT_ARTIFACTS),
+        "existing_artifacts": existing,
+        "branch": artifacts.branch,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The reads the assembly makes
+# ---------------------------------------------------------------------------
+#
+# Each of these answers ONE question about ONE store, and each says
+# "I could not read it" rather than guessing.  They are the reason the
+# assembly can be trusted to be the answer: a reader that guesses is a
+# reader that answers differently the second time it is asked.
+
+
+def _read_tasks_payload(plan_id: str) -> Any:
+    """The plan's parsed ``tasks.json``; ``None`` when it cannot be read.
+
+    Only the *top level* of that file matters to the phase rule: the
+    quota marker lives there (``stop_reason`` / ``reason_detail``),
+    written by the executor when a run parks because every provider had
+    no capacity left.
+
+    ``None`` means "no readable file" — not "an empty plan".  The
+    difference is the whole point: a plan with no ``tasks.json`` is a
+    plan this rule knows nothing about, and a rule that cannot tell
+    that apart from an empty plan is a rule that guesses.
+    """
+    import server as _server
+
+    try:
+        raw = (_server._plan_dir(plan_id) / "tasks.json").read_text()
+        return json.loads(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def _read_task_rows(
+    plan_id: str, conn: Any = None,
+) -> Dict[str, Dict[str, Any]]:
+    """``task_id -> row`` from ``plan_tasks``; ``{}`` when unreadable.
+
+    ``conn`` is the caller's own handle.  A caller that already opened
+    the state database for this request passes it here, so the snapshot
+    is read from the handle the request already has: one open, one view
+    of the file, and no second connection that could see a different
+    moment.  A caller with no handle gets one of its own, and it is
+    closed again.
+    """
+    import server as _server
+
+    own_conn = conn is None
+    try:
+        from state_machine.repositories.plan_task_repository import (
+            PlanTaskRepository,
+        )
+    except Exception:  # pragma: no cover - import guard
+        return {}
+    if own_conn:
+        try:
+            from state_machine.db.connection import open as open_db
+        except Exception:  # pragma: no cover - import guard
+            return {}
+        try:
+            conn = open_db(_server._state_db_path())
+        except Exception:
+            return {}
+    try:
+        rows = PlanTaskRepository(conn).load_all(plan_id)
+    except Exception:
+        return {}
+    finally:
+        if own_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return {
+        str(tid): row for tid, row in (rows or {}).items()
+        if isinstance(row, dict)
+    }
+
+
+def _read_disk_task_ids(plan_id: str) -> Optional[set]:
+    """Task ids in ``plans/<id>/tasks.json``; ``None`` when unreadable.
+
+    ``None`` and ``set()`` mean different things: ``None`` is "no static
+    DAG to compare against, so do not judge orphans", ``set()`` is "the
+    static DAG is empty, so every DB row is an orphan".
+    """
+    data = _read_tasks_payload(plan_id)
+    tasks = data.get("tasks") if isinstance(data, dict) else data
+    if not isinstance(tasks, list):
+        return None
+    return {
+        str(t.get("id")) for t in tasks
+        if isinstance(t, dict) and t.get("id")
+    }
+
+
+def _task_counts(
+    rows: Dict[str, Dict[str, Any]], disk_ids: Optional[set] = None,
+) -> Dict[str, int]:
+    """Counted the way the card counts, or the two will disagree.
+
+    Three things are not work and must not reach ``total``:
+
+    * ``superseded`` rows — the dispatcher refuses to schedule them, and
+      their work now belongs to the children that took it over.
+    * ``voided`` rows — the premise was revoked, so they will never run.
+      Same reason as ``superseded``, and deliberately counted the same
+      way rather than given a bucket: a voided task is a decision, not
+      a phase, and the status buckets (the five phases a plan passes
+      through) are the wrong home for it.
+    * **terminal** rows that exist only in ``plan_tasks`` — "DB-only
+      orphans". The card already drops these (``drop_terminal_db_orphans``);
+      counting them here would put the status object's ``total`` out of
+      step with the progress bar rendered right below the same header.
+    """
+    import server as _server
+
+    counts = {key: 0 for key in _server._STATUS_TASK_KEYS}
+    counts["total"] = 0
+    for task_id, row in rows.items():
+        status = str(row.get("status") or "").strip().lower() or "pending"
+        if status in ("superseded", "voided"):
+            continue
+        if (
+            disk_ids is not None
+            and task_id not in disk_ids
+            and status in _server._TERMINAL_TASK_STATUSES
+        ):
+            continue
+        if status in counts:
+            counts[status] += 1
+        counts["total"] += 1
+    return counts
+
+
+def _artifact_status(
+    *,
+    has_tasks: bool,
+    has_review: bool,
+    has_prd: bool,
+    has_interview: bool,
+) -> str:
+    """The status this plan's ARTEFACTS put it in.
+
+    The answer for a plan that is NOT running — the phase it is in once
+    the execution store has refuted the routing row's claim that it is.
+
+    Shared by the listing and the single-plan snapshot so the two
+    readers cannot answer differently about the same plan: they used to
+    (the listing fell back to this, the status endpoint repeated the
+    routing row instead), and one plan with two answers is the whole
+    problem this module exists to kill.
+
+    Note the vocabulary is the listing's ``status`` vocabulary, not the
+    phase vocabulary — ``reviewed`` / ``prd`` / ``interviewed`` / ``new``
+    are not valid phases.  Only ``queued`` is in both: it is the single
+    waiting phase, so the bucket for "tasks exist, nobody started them"
+    is spelled the same way the phase is (``ready`` is only its legacy
+    input alias and must not be emitted).
+    """
+    if has_tasks:
+        return "queued"
+    if has_review:
+        return "reviewed"
+    if has_prd:
+        return "prd"
+    if has_interview:
+        return "interviewed"
+    return "new"
+
+
+def _artifact_status_for_plan(plan_id: str) -> str:
+    """:func:`_artifact_status` for the plan's directory on disk."""
+    import server as _server
+
+    plan_dir = _server._plan_dir(plan_id)
+    if not plan_dir.exists():
+        return "new"
+    return _artifact_status(
+        has_tasks=(plan_dir / "tasks.json").exists(),
+        has_review=(plan_dir / "review.json").exists(),
+        has_prd=(
+            (plan_dir / "prd.json").exists()
+            or (plan_dir / "prd.md").exists()
+        ),
+        has_interview=(plan_dir / "interview.json").exists(),
+    )
+
+
+def _log_divergences(status: Any) -> None:
+    """Say it out loud — once, per read, with everything needed to triage.
+
+    Every state write in this backend is best-effort by design (a failed
+    write must never break the workflow), so a divergence is otherwise
+    silent: a plan that lied on the operator's card for a whole repair
+    round left nothing in the log at all; this is the line that would
+    have caught it in the first second.
+    """
+    import server as _server
+
+    _server.logger.warning(
+        "[plan_status] divergence plan=%s phase=%s verification=%s "
+        "exec_in_flight=%s verif_in_flight=%s :: %s",
+        status.plan_id, status.phase, status.verification_status,
+        status.execution_in_flight, status.verification_in_flight,
+        " | ".join(str(d) for d in status.divergences),
+    )
+
+
+def _execution_row_from_conn(conn: Any, plan_id: str) -> Optional[Dict[str, Any]]:
+    """The durable ``plan_execution`` row, read on an open connection.
+
+    The row is the plan's own record of how its last run ended, and it
+    outlives the process that wrote it — which is why the phase rule
+    reads it rather than the in-memory execution map.
+
+    It is read on a connection the caller already holds: the status
+    endpoint is polled several times a minute per plan, and a second
+    connection to the same SQLite file buys nothing.
+
+    ``None`` means "no row to read" — no row, or a row that could not
+    be read.  It is not a failure of the plan, and it is not a failure
+    of the read: the caller answers "the phase was not read from here".
+    """
+    import server as _server
+
+    try:
+        from state_machine.repositories.execution_repository import (
+            ExecutionRepository,
+        )
+
+        row = ExecutionRepository(conn).summary(plan_id)
+    except Exception:
+        _server.logger.exception(
+            "[plan_status] execution row read failed plan=%s", plan_id,
+        )
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _executor_ownership_from_conn(
+    conn: Any, plan_id: str,
+) -> Optional[Dict[str, Any]]:
+    """The routing row's ownership columns, read on an open connection.
+
+    The routing repository's own projection is the plan-state shape, and
+    it does not carry the executor columns — so the assembly asks for
+    them by name, on the connection it already holds.  A second
+    connection to the same SQLite file would buy nothing.
+
+    ``None`` means "no row to read" — no routing row at all, or a row
+    that could not be read.
+    """
+    columns = (
+        "version",
+        "executor_role",
+        "executor_pid",
+        "executor_started_at",
+        "executor_epoch",
+    )
+    try:
+        cur = conn.execute(
+            "SELECT version, executor_role, executor_pid, executor_started_at, "
+            "executor_epoch FROM plan_routing WHERE plan_id = ?",
+            (plan_id,),
+        )
+        row = cur.fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    if isinstance(row, sqlite3.Row):
+        return {key: row[key] for key in columns}
+    try:
+        return dict(zip(columns, row))
+    except TypeError:
+        return None
+
+
+def _executor_view(ownership: Optional[Mapping[str, Any]]) -> Optional[ExecutorView]:
+    """The executor view the routing row describes, or ``None``.
+
+    ``None`` means the row names no owner at all.  An owner whose
+    process has exited is NOT ``None``: the row still says who took the
+    plan, and only its liveness changed — the difference between "the
+    executor that owned this plan has exited" and "no executor ever
+    owned this plan".
+    """
+    if not isinstance(ownership, Mapping):
+        return None
+    role = str(ownership.get("executor_role") or "").strip()
+    pid = ownership.get("executor_pid")
+    epoch = ownership.get("executor_epoch")
+    started_at = ownership.get("executor_started_at")
+    if not role and pid is None and epoch is None:
+        return None
+    try:
+        pid_value = None if pid is None else int(pid)
+    except (TypeError, ValueError):
+        pid_value = None
+    try:
+        epoch_value = None if epoch is None else int(epoch)
+    except (TypeError, ValueError):
+        epoch_value = None
+    alive = False
+    if pid_value is not None:
+        try:
+            alive = process_identity.alive(pid_value)
+        except Exception:
+            alive = False
+    return ExecutorView(
+        role=role,
+        pid=pid_value,
+        started_at=str(started_at) if started_at else None,
+        epoch=epoch_value,
+        alive=alive,
+    )
+
+
+def _now_iso() -> str:
+    """The current UTC time, in the format the routing row carries.
+
+    Second resolution, UTC, ``Z`` suffix — the same shape
+    ``RoutingRepository._now_iso`` writes, so a timestamp this module
+    produces is indistinguishable from one the repository wrote.
+    """
+    return (
+        datetime.now(tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """``value`` as an int, or ``default`` when it is not one."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _snapshot_version(
+    route: Optional[Mapping[str, Any]],
+    ownership: Optional[Mapping[str, Any]],
+) -> int:
+    """The record's ``version`` — ``0`` when there is no record.
+
+    The routing row's own projection carries the version, and the
+    ownership read carries it too; either is the same number, and the
+    first one that could be read is the answer.  A plan with no
+    routing row has no version, and ``0`` is what a reader can compare
+    against.
+    """
+    for source in (route, ownership):
+        if isinstance(source, Mapping) and source.get("version") is not None:
+            return _as_int(source.get("version"))
+    return 0
+
+
+def _snapshot_epoch(ownership: Optional[Mapping[str, Any]]) -> int:
+    """The generation the plan's current ownership belongs to.
+
+    ``0`` when the row names no generation — the same "no owner, no
+    generation" answer the executor view gives.
+    """
+    if not isinstance(ownership, Mapping):
+        return 0
+    epoch = ownership.get("executor_epoch")
+    if epoch is None:
+        return 0
+    return _as_int(epoch)
+
+
+# ---------------------------------------------------------------------------
+# The executor roster
+# ---------------------------------------------------------------------------
+#
+# "What is running right now" has exactly one source: the authority's
+# own record.  The routing row's executor columns (``executor_role`` /
+# ``executor_pid`` / ``executor_token``) are what a plan's dispatch
+# leaves behind, and they are the ONLY thing that puts a plan on the
+# roster.
+#
+# Why not "ask the machine": a process table walk finds every process
+# on the box — the scheduler's own worker, the nightly job, a
+# developer's shell, the test runner.  None of those is an executor of
+# a plan, and a report that counted them would answer "how busy is this
+# machine" with a question about "what is this workflow doing".  The
+# roster is therefore assembled from the record and from nowhere else,
+# and the process liveness that goes with it is read from the plan's
+# OWN ledger (``process_ledger``), which is plan-scoped by
+# construction.
+#
+# The other half of the rule: a process the workflow did not dispatch
+# must not make a plan look busy.  The ledger of a plan may also carry
+# a service it started (``vp_service``), and that record's liveness is
+# not the plan's executor running — so only the executor roles count.
+
+#: The ledger roles that are an executor of the plan.  A record with
+#: any other role is a service, a subagent or a tool the executor
+#: used; its liveness says something about that process, not about
+#: whether the plan is being executed.
+EXECUTOR_LEDGER_ROLES = frozenset({"executor", "repair_executor"})
+
+def declared_executor_plans() -> List[str]:
+    """The plans whose routing row declares an executor identity.
+
+    The roster of "who is working on what", read from the authority's
+    record and from nowhere else.  A plan that names no executor is
+    not on the roster — not because it is idle, but because nothing in
+    the record says anybody was handed it.
+
+    An unreadable database answers with an empty roster rather than an
+    exception: this is a status read, and a status read that raises is
+    a 500 on a page the operator is looking at.
+    """
+    import server as _server
+
+    try:
+        conn, _routing, _verification = _server._open_verification_state()
+    except Exception:  # noqa: BLE001 — a status read degrades
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT plan_id FROM plan_routing "
+            "WHERE executor_role IS NOT NULL "
+            "   OR executor_pid IS NOT NULL "
+            "   OR executor_token IS NOT NULL "
+            "ORDER BY plan_id"
+        ).fetchall()
+    except Exception:  # noqa: BLE001 — a status read degrades
+        _server.logger.exception(
+            "[plan_status] the executor roster could not be read"
+        )
+        return []
+    finally:
+        conn.close()
+    return [str(row[0]) for row in rows if row and row[0]]
+
+
+def executor_ledger_processes(live: Mapping[int, Any]) -> List[Dict[str, Any]]:
+    """The live records of ``live`` that are an executor of the plan.
+
+    ``live`` is what :func:`process_ledger.live_records` returns — the
+    processes the plan's own ledger says are still running.  The
+    filter is the one that keeps the answer honest: a service the plan
+    started is a process, but it is not the plan's executor, and
+    counting it would say the plan is being executed when what is
+    actually alive is a service it happens to use.
+    """
+    processes: List[Dict[str, Any]] = []
+    for record in live.values():
+        role = str(getattr(record, "role", "") or "")
+        if role not in EXECUTOR_LEDGER_ROLES:
+            continue
+        processes.append({
+            "pid": getattr(record, "pid", None),
+            "role": role,
+            "epoch": getattr(record, "epoch", None),
+        })
+    processes.sort(key=lambda entry: (entry["pid"] is None, entry["pid"]))
+    return processes
+
+
+# ---------------------------------------------------------------------------
+# The assembly
+# ---------------------------------------------------------------------------
+
+
+def build_plan_status(
+    plan_id: str,
+    conn: Any = None,
+    *,
+    resolve_artifact_conflict: bool = False,
+) -> PlanStatus:
+    """Assemble the one plan-status snapshot every reader renders from.
+
+    One read, one answer.  The stores that used to answer separately —
+    ``plan_routing.current_phase``, ``plan_verification``,
+    ``plan_tasks``, the routing row's executor columns and the two
+    in-memory liveness records — are read here, together.  See
+    :mod:`plan_status` for why that matters.
+
+    The four verification fields come from the ``plan_verification`` row
+    and from nowhere else; the mirror column ``plan_routing.verification``
+    is not read here at all.  Its one remaining writer freezes the
+    reviewed baseline into it, so what it holds is a record of what was
+    frozen — not a verdict to reconcile against.
+
+    The phase is not decided here: it comes from
+    :func:`derive_phase_from_rows`, which owns the priority between the
+    three things a reader can know (the routing row, the durable
+    execution row, the plan's own ``tasks.json``) and says which tier
+    answered.  A phase that is decided *here* is a phase with a default
+    nobody can point at — and the one default that must never exist is
+    the parked one, because it is global.
+
+    The snapshot also says who owns the plan: the routing row's
+    ``version`` and ``executor_epoch`` and the executor view built from
+    the row's ownership columns.  A reader that has to ask the process
+    table "who is working on this plan?" is asking a question the
+    record already answers.
+
+    ``conn`` is the caller's own handle on the state database.  A
+    caller that already opened the file for this request passes it
+    here, and the whole snapshot — the record, the task rows, the cache
+    probe — is read from that one handle: one open, one view of the
+    file, one moment.  A caller with no handle gets one of its own,
+    and it is closed again when the snapshot is assembled.
+
+    ``resolve_artifact_conflict`` is for the caller that **has** the
+    adjudication rule and says so: the plan-status route resolves a
+    coexisting directory by the task-first rule (the primary branch is
+    ``dev``; the plan document is an extra artefact), and it says so
+    when it asks for the snapshot.  Every other caller gets the strict
+    answer — the refusal — because the assembly does not adjudicate.
+
+    Raises:
+        HTTPException: 409 ``artifact_conflict`` —— 目录里两类产物同时存在。
+            「这条 plan 到底想干什么」还没人裁决时，状态快照是不能给的：给出
+            一个阶段就是替人择一。判定来自 :func:`plan_artifacts.detect`，
+            五个调用点共用同一套错误语义。
+        PlanDataMissing: the plan's rows are not there, and the phase
+            rule refuses to invent one.  The caller decides what to
+            answer.
+    """
+    import server as _server
+    from fastapi import HTTPException
+
+    artifacts = detect(_server._plan_dir(plan_id))
+    # The conflict is judged **before** the rows are read.  A snapshot
+    # that reads the rows first would answer ``PlanDataMissing`` for a
+    # plan whose directory holds two branches' artefacts — and the
+    # question that plan raises ("which branch is this?") is the one
+    # the caller has to answer, not the one the phase rule answers.
+    #
+    # The judgement is on the **artefacts on disk**, not on the branch
+    # value: ``detect``'s output domain is ``dev`` / ``verification`` /
+    # ``empty`` (coexistence is a legal state, task-first), so the
+    # branch value cannot carry the conflict any more.  The facts are
+    # the same ones ``detect`` read — one reading, one disk state.
+    if not resolve_artifact_conflict and _holds_both_artifacts(artifacts):
+        raise HTTPException(
+            409,
+            artifact_conflict_payload(plan_id, artifacts),
+        )
+
+    # The cache answers "has anything about this plan moved since the
+    # last read?" BEFORE the read happens.  A plan that has not moved
+    # is answered from the entry the last read left behind, and the
+    # answer is the SAME snapshot -- so two outlets that read it in the
+    # same breath carry the same ``generated_at`` and describe one
+    # moment, not two.
+    #
+    # The probe is taken before the read on purpose: if the plan moves
+    # while the snapshot is being assembled, the entry describes a state
+    # that no longer exists and the next read builds a fresh one.  The
+    # other order would serve a snapshot older than the identity it was
+    # filed under, which is the one way a cache can lie.
+    _align_cache_with_database(_state_db_path())
+    # The caller's handle, when it has one: the snapshot is read from the
+    # connection the request already opened, and that connection is not
+    # ours to close.  ``caller_conn`` keeps it — the local ``conn`` is
+    # rebound to a connection of our own below, and that one is closed
+    # when the read is done.
+    caller_conn = conn
+    own_conn = caller_conn is None
+    probe = _cache_probe(plan_id, str(artifacts.branch or ""), conn=caller_conn)
+    entry = _SNAPSHOT_CACHE.get(plan_id)
+    if entry is not None and entry.probe == probe:
+        return entry.snapshot
+
+    v_status = ""
+    v_round = 0
+    v_max = 0
+    v_stop: Optional[str] = None
+    # Bound before the try: the read below uses ``route``, and the except
+    # path leaves it unassigned. A status read must degrade, not raise
+    # NameError on top of the failure it is already handling.
+    route: Optional[Dict[str, Any]] = None
+    execution_row: Optional[Dict[str, Any]] = None
+    ownership: Optional[Dict[str, Any]] = None
+    try:
+        if own_conn:
+            conn, routing, verification = _server._open_verification_state()
+        else:
+            from state_machine.repositories.routing_repository import (
+                RoutingRepository,
+            )
+            from state_machine.repositories.verification_repository import (
+                VerificationRepository,
+            )
+
+            routing = RoutingRepository(conn)
+            verification = VerificationRepository(conn)
+        try:
+            route = routing.current(plan_id)
+            record = verification.current(plan_id)
+            # The execution row is read on this same connection — the
+            # phase rule needs it, and a second connection to the same
+            # SQLite file buys nothing.
+            execution_row = _execution_row_from_conn(conn, plan_id)
+            # The ownership columns are read on the same connection for
+            # the same reason: the routing repository's projection does
+            # not carry them.
+            ownership = _executor_ownership_from_conn(conn, plan_id)
+        finally:
+            if own_conn:
+                conn.close()
+        if record:
+            v_status = str(record.get("verification_status") or "")
+            try:
+                v_round = int(record.get("round") or 0)
+            except (TypeError, ValueError):
+                v_round = 0
+            try:
+                v_max = int(record.get("max_rounds") or 0)
+            except (TypeError, ValueError):
+                v_max = 0
+            v_stop = record.get("verification_stop_reason") or None
+    except Exception:
+        # A status read must never raise — an operator asking "where is
+        # this plan" is exactly the wrong moment to hand them a 500.
+        _server.logger.exception("[plan_status] state.db read failed plan=%s", plan_id)
+
+    # The phase, from the one rule that owns it.  The rule reads the
+    # rows and nothing else, and it REFUSES when the rows are not
+    # there: an unreadable row and an unreadable ``tasks.json`` are
+    # missing information, and the answer to missing information is
+    # "I cannot say" — never a phase nobody recorded, and never the
+    # parked phase.
+    tasks_payload = _read_tasks_payload(plan_id)
+    try:
+        derived = derive_phase_from_rows(
+            [route] if route else [],
+            execution_row,
+            tasks_payload,
+        )
+    except PlanDataMissing:
+        if tasks_payload is not None:
+            # The plan's files are here and its rows are not: this
+            # instance cannot see the plan's state.  The refusal travels
+            # up to the route, which answers 503 with the data source
+            # named.
+            raise
+        # Nothing at all: no rows and no plan file.  There is no plan
+        # here to sit at the manual gate, so the answer is the empty
+        # phase — which is what the snapshot has always said for that
+        # case.  It is not the parked phase either: a plan that does
+        # not exist cannot be waiting for capacity.
+        derived = DerivedPhase("", PHASE_SOURCE_DEFAULT)
+    phase = derived.phase
+    phase_source = derived.source
+
+    # The runtime-phase refutation comes AFTER the phase rule.
+    #
+    # ``executing`` is the one phase in the vocabulary that describes a
+    # PROCESS rather than the plan's artefacts — "the executor is
+    # running this plan right now".  So it is the only phase the
+    # execution record can refute: a routing row can hold it with
+    # nothing running behind it (a plan imported from a legacy state
+    # file, an executor that was killed before anyone reconciled the
+    # row), and a reader that repeats it without checking hands out one
+    # plan with two answers.
+    #
+    # The judgement itself is in :func:`plan_status.resolve_phase`; this
+    # is only its I/O half, and the listing calls the same function with
+    # the same fallback, so the two readers cannot disagree.
+    #
+    # "There is an execution record" = a ``plan_execution`` row OR an
+    # in-memory ``_execution_state`` entry: the executor writes the
+    # in-memory record before it stamps the phase and persists the row
+    # before it spawns the subprocess, so a plan that IS running always
+    # has one of the two.
+    exec_recorded = (
+        execution_row is not None
+        or _server._execution_state.get(plan_id) is not None
+    )
+    if is_runtime_phase(phase) and not exec_recorded:
+        # The fallback is the status the plan's ARTEFACTS put it in —
+        # the same answer the listing falls back to.  Computed only in
+        # this rare case: a resting plan must not pay for it on a route
+        # that is polled several times a minute per plan.
+        phase = resolve_phase(
+            phase,
+            execution_recorded=exec_recorded,
+            fallback=_artifact_status_for_plan(plan_id),
+        )
+
+    # The plan-doc review gate sits BEFORE the verification sub-machine:
+    # a plan waiting for a human to accept / skip its plan-doc items has
+    # not started a verification round, so its verdict is "pending" — not
+    # an empty string the display surface has to guess at. A recorded
+    # verdict always wins over this default.
+    if phase == _PLAN_DOC_REVIEW_PHASE and not v_status:
+        v_status = "pending"
+
+    # ------------------------------------------------------------------
+    # 验证字段的来源：唯一一处
+    # ------------------------------------------------------------------
+    #
+    # 四个验证字段（``verification_status`` / ``verification_round`` /
+    # ``verification_max_rounds`` / ``verification_stop_reason``）只有一个
+    # 来源：``plan_verification`` 那一行。上面读出来的 ``record`` 就是它，
+    # 除此之外没有第二个来源，也不再有和解层。
+    #
+    # ``plan_routing.verification`` 曾经是第二个来源 —— 一面由状态机在每
+    # 个轮次边界 CAS 推进的镜像列；``_build_plan_status`` 过去会把两者
+    # 和解：一个「终态」的镜像判决压过一个陈旧的 ``plan_verification``
+    # 值，并为此发一条限流告警。
+    #
+    # 和解层没了，因为镜像列不再承载判决：轮次收尾的写都去
+    # ``plan_verification``（权威表），而这一列剩下的唯一写者是
+    # ``RoutingRepository.write_verification_baseline`` —— 它冻结的是被
+    # 审过的基线，以及基线所冻结自的那份文档的哈希。一个只装冻结基线的
+    # 列回答不了「这条计划的判决是什么」，所以读路径没有可和解的对象；
+    # 让它压过权威行，恰恰是发布了一个没有任何写路径支持的判决（卡片头
+    # 写着「failed」，正文却读着「正在跑 [repair-r1-01]」）。那个和解层
+    # 本身也是一处读侧补丁，去补一个写侧的漏写 —— 它自己的注释就写着
+    # 「the fix belongs in the round-close write, not in the read path」。
+    #
+    # 这一列**没有被删**，这句话也不能这么写：基线就住在那里，而且只住在
+    # 那里。「再也没人写它了」是停读它的错误理由 —— 正确的理由是它装的
+    # 东西不是验证状态。
+    #
+    # 和解层的限流表也跟着它一起没了：那张表存在的唯一目的就是给和解层
+    # 产生的告警限流。
+    #
+    # 行内理由（上游 ``backend/routes/plans.py`` 的对应注释）：
+    # ``verification_running`` 这个相位**不在这里**强制 ``running``，而
+    # 这是刻意的 —— 快照报的是行，相位规则住在两个各自拥有判决的读点
+    # 上：``routes.verification._verification_status_from_db``（验证状态
+    # 端点）与 ``routes.plans._authoritative_verification_block``（摘要正
+    # 文）；而 ``plan_status.find_divergences`` 的 Rule 2 把「相位与判决
+    # 不一致」当作检测器来用。在快照里把 ``running`` 压过终态判决，会让
+    # 那个检测器失灵，也会以另一种形状把刚被删掉的和解层装回来 —— 一个
+    # 没有任何存储持有的值。
+    #
+    # delta 与核对依据（本次合并）：本分支的读侧和解覆盖
+    # （``routing_verif`` / ``routing_v_status`` / ``v_status =
+    # routing_v_status``，并连带覆盖 ``v_round`` / ``v_max`` /
+    # ``v_stop``）已整段删除；上游的段注与行内理由以中文记录带回本处。
+    # 核对依据：上游随合并带进来的
+    # ``backend/tests/unit/test_plan_status_routing_override_removed.py``
+    # 逐条钉住「镜像列不是来源」，本分支的
+    # ``backend/tests/unit/test_plan_status_reconciliation.py`` 里要求覆盖
+    # 层存在的断言已同步改写成存活契约（见该文件的模块说明）。
+
+    rows = _read_task_rows(plan_id, conn=caller_conn)
+    current_task: Optional[Dict[str, Any]] = None
+    next_task: Optional[Dict[str, Any]] = None
+    for task_id, row in rows.items():
+        status = str(row.get("status") or "").strip().lower()
+        entry = {"id": task_id, "title": str(row.get("title") or "")}
+        if status == "in_progress" and current_task is None:
+            current_task = entry
+        elif status in ("", "pending") and next_task is None:
+            next_task = entry
+
+    # What the executor is doing when no task row is in_progress. Read
+    # here, not from the ``execution`` sub-payload assembled below, so
+    # the header and the body are answered by the SAME read — the body
+    # sections are permitted to fail independently (each degrades to
+    # None), and a header that read them would inherit that flakiness.
+    try:
+        from execution_logger import ExecutionLogger
+
+        current_activity: Optional[Dict[str, Any]] = (
+            ExecutionLogger.current_activity(plan_id)
+        )
+    except Exception:
+        _server.logger.exception(
+            "[plan_status] current_activity read failed plan=%s", plan_id,
+        )
+        current_activity = None
+
+    status_snapshot = PlanStatus(
+        plan_id=plan_id,
+        phase=phase,
+        phase_source=phase_source,
+        version=_snapshot_version(route, ownership),
+        epoch=_snapshot_epoch(ownership),
+        executor=_executor_view(ownership),
+        generated_at=_now_iso(),
+        verification_status=v_status,
+        verification_round=v_round,
+        verification_max_rounds=v_max,
+        verification_stop_reason=v_stop,
+        execution_in_flight=_server._plan_execution_in_flight(plan_id),
+        # 2026-11-13 (process facts first): the verification round runs
+        # in a child process, so "is a round outstanding?" is answered by
+        # the process — the handle's ``poll()`` — and not by a status
+        # string that was copied out of an earlier moment.  A plan whose
+        # worker has exited is not in flight, whatever the string says.
+        verification_in_flight=_server._plan_verification_in_flight(plan_id),
+        tasks=_task_counts(rows, _read_disk_task_ids(plan_id)),
+        current_task=current_task,
+        next_task=next_task,
+        current_activity=current_activity,
+    )
+
+    divergences = find_divergences(status_snapshot)
+    if divergences:
+        status_snapshot = replace(status_snapshot, divergences=divergences)
+        _log_divergences(status_snapshot)
+    _SNAPSHOT_CACHE[plan_id] = _CacheEntry(
+        triple=probe[0],
+        branch=probe[1],
+        signature=probe[2],
+        snapshot=status_snapshot,
+    )
+    return status_snapshot
+
+
+# ---------------------------------------------------------------------------
+# The per-plan snapshot cache
+# ---------------------------------------------------------------------------
+#
+# One entry per plan: the record's own identity, the signature of
+# everything else the snapshot was read from, and the snapshot itself.
+#
+# The entry may only be served while the state it describes still
+# exists.  A cached answer that outlives its state is a reader being
+# told about a plan that no longer looks like that, so every read
+# compares the entry against the record AS IT STANDS NOW:
+#
+# * the **triple** the snapshot was assembled from: ``(version, phase,
+#   executor_epoch)``.  The version is the counter every state write
+#   moves; the phase catches a write that moved the phase without
+#   moving the version; the generation catches a takeover, which
+#   changes neither of the other two.
+# * the **signature** of the facts the snapshot read OUTSIDE the
+#   routing row: the task rows, the plan's own task list, the
+#   execution log and the two liveness records.  Those move without
+#   moving the version, and a cache that ignored them would freeze the
+#   card's counters and its activity line.  The version is what makes the entry safe to
+# reuse — a snapshot assembled from version 7 describes the plan as it
+# was at version 7, and the moment a write moves the version to 8 the
+# entry describes a state that no longer exists.
+#
+# Two rules, and they are the same rule seen from two sides:
+#
+# * a reader only ever gets an entry whose identity is the identity it
+#   is asking about (``cached_snapshot_if_current`` compares them);
+# * a write drops the entry of the plan it wrote, AFTER the commit
+#   (``invalidate_plan_snapshot``, called by the state authority).
+#
+# The second rule is what the first one cannot do alone: a comparison
+# only rejects an entry the reader *knows* is stale, and
+# the reader that does not know — the one that never read the row, or
+# the one that read it before the write — would still be served the
+# old answer.  Dropping the entry makes the stale answer unreachable
+# rather than merely unmatched.
+
+#: The identity of a snapshot: the record's version, the raw phase its
+#: routing row holds, and the generation its ownership belongs to.
+Freshness = Tuple[int, str, int]
+
+#: The identity of a plan that has no record at all.
+EMPTY_FRESHNESS: Freshness = (0, "", 0)
+
+
+@dataclass(frozen=True)
+class _CacheEntry:
+    """One plan's cached snapshot, and everything needed to check it.
+
+    ``triple`` is the record's identity; ``signature`` is everything
+    else the snapshot was read from.  The two together are the
+    ``probe`` — the value a reader compares against the state as it
+    stands now.
+    """
+
+    triple: Freshness
+    branch: str
+    signature: Tuple[Any, ...]
+    snapshot: "PlanStatus"
+
+    @property
+    def probe(self) -> Tuple[Any, ...]:
+        """The comparable form of the entry's identity."""
+        return (self.triple, self.branch, self.signature)
+
+
+#: The cache itself: ``plan_id -> entry``.
+_SNAPSHOT_CACHE: Dict[str, _CacheEntry] = {}
+
+#: The database the entries describe.  A process that starts pointing at
+#: another file — a test sandbox, a second data root — is looking at a
+#: different set of plans, and an entry left over from the previous file
+#: would be served for a plan whose row this instance has never read.
+_SNAPSHOT_CACHE_DB: Optional[str] = None
+
+
+def _state_db_path() -> Any:
+    """The state database's path, from the one resolver."""
+    import server as _server
+
+    return _server._state_db_path()
+
+
+def _align_cache_with_database(db_path: Any) -> None:
+    """Drop the entries when the process starts pointing at another file.
+
+    The entries describe rows in ONE file, and a plan of the same name
+    in another file is a different plan.  So the cache remembers which
+    file it describes, and a change of file empties it.
+    """
+    global _SNAPSHOT_CACHE_DB
+
+    key = str(db_path)
+    if _SNAPSHOT_CACHE_DB is None:
+        _SNAPSHOT_CACHE_DB = key
+        return
+    if _SNAPSHOT_CACHE_DB == key:
+        return
+    _SNAPSHOT_CACHE.clear()
+    _SNAPSHOT_CACHE_DB = key
+
+
+def _record_identity(
+    plan_id: str, conn: Any = None,
+) -> Tuple[Freshness, Tuple[Any, ...], Tuple[Any, ...]]:
+    """The record's identity and the task rows' signature, in one read.
+
+    Three queries on one connection: the routing row's own triple, the
+    aggregate the task rows add up to, and the verification row's own
+    verdict.  The task rows are read as an aggregate rather than row by
+    row because the snapshot only needs to know whether they CHANGED,
+    and an aggregate answers that in one number.  The verification row
+    is in the list because the snapshot reads the verdict out of it, and
+    a verdict that moved without the routing row moving would leave a
+    cached snapshot claiming the old one.
+
+    ``conn`` is the caller's handle when it has one; the identity is
+    then read out of the same view of the file the rest of the answer
+    was read from.
+    """
+    triple: Freshness = EMPTY_FRESHNESS
+    tasks: Tuple[Any, ...] = ()
+    verification: Tuple[Any, ...] = ()
+
+    own_conn = conn is None
+    if own_conn:
+        try:
+            from state_machine.db.connection import open as open_db
+
+            conn = open_db(_state_db_path())
+        except Exception:
+            return triple, tasks, verification
+    try:
+        row = conn.execute(
+            "SELECT version, current_phase, executor_epoch "
+            "FROM plan_routing WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if row is not None:
+            triple = (
+                _as_int(row[0]),
+                str(row[1] or ""),
+                _as_int(row[2]),
+            )
+        aggregate = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(_repo_version), 0), "
+            "COALESCE(MAX(updated_at), '') FROM plan_tasks WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if aggregate is not None:
+            tasks = tuple(aggregate)
+        verdict = conn.execute(
+            "SELECT verification_status, round, max_rounds, "
+            "COALESCE(updated_at, '') FROM plan_verification WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if verdict is not None:
+            verification = tuple(verdict)
+    except Exception:
+        pass
+    finally:
+        if own_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return triple, tasks, verification
+
+
+def snapshot_freshness_triple(plan_id: str) -> Freshness:
+    """The record's identity, read out of the record.
+
+    ``(version, phase, executor_epoch)`` — the three facts that say
+    "this snapshot was assembled from the record as it stands now".  A
+    plan with no routing row has none of them, and ``(0, "", 0)`` is
+    what a reader can compare against.
+    """
+    return _record_identity(plan_id)[0]
+
+
+def _file_stamp(path: Any) -> Optional[Tuple[int, int]]:
+    """``(mtime, size)`` of ``path``; ``None`` when it cannot be read."""
+    try:
+        stat = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _plan_file_stamp(plan_id: str, name: str) -> Optional[Tuple[int, int]]:
+    """The stamp of one file in the plan's own directory."""
+    import server as _server
+
+    try:
+        return _file_stamp(_server._plan_dir(plan_id) / name)
+    except Exception:
+        return None
+
+
+def _execution_in_flight(plan_id: str) -> bool:
+    """Whether an execution is outstanding for ``plan_id`` right now."""
+    import server as _server
+
+    try:
+        return bool(_server._plan_execution_in_flight(plan_id))
+    except Exception:
+        return False
+
+
+def _verification_in_flight(plan_id: str) -> bool:
+    """Whether a verification round is outstanding for ``plan_id``."""
+    import server as _server
+
+    try:
+        return bool(_server._plan_verification_in_flight(plan_id))
+    except Exception:
+        return False
+
+
+def _cache_probe(
+    plan_id: str, branch: str = "", conn: Any = None,
+) -> Tuple[Any, ...]:
+    """Everything the cache compares before it serves an entry.
+
+    The triple says whether the RECORD moved; the signature says
+    whether anything ELSE the snapshot was read from moved.  A change
+    in either of them means the entry describes a state that no longer
+    exists, and the snapshot has to be built again.
+
+    ``conn`` is the caller's handle when it has one, so the comparison
+    is made against the same view of the record the answer is read
+    from.
+    """
+    triple, tasks, verification = _record_identity(plan_id, conn=conn)
+    signature = (
+        tasks,
+        verification,
+        _plan_file_stamp(plan_id, TASKS_FILENAME),
+        _plan_file_stamp(plan_id, "execution.log"),
+        _execution_in_flight(plan_id),
+        _verification_in_flight(plan_id),
+    )
+    return (triple, str(branch or ""), signature)
+
+
+def cache_plan_snapshot(plan_id: str, snapshot: "PlanStatus") -> None:
+    """Remember the snapshot of ``plan_id``, with the identity it carries."""
+    triple, branch, signature = _cache_probe(plan_id)
+    _SNAPSHOT_CACHE[plan_id] = _CacheEntry(
+        triple=triple,
+        branch=branch,
+        signature=signature,
+        snapshot=snapshot,
+    )
+
+
+def cached_plan_snapshot(plan_id: str, version: int) -> Optional["PlanStatus"]:
+    """The cached snapshot of ``plan_id`` — but only at ``version``.
+
+    ``None`` when there is no entry, or when the entry was assembled
+    from a different version of the plan.  A caller that gets ``None``
+    assembles its own snapshot; a caller that gets a snapshot knows it
+    describes the version it asked about.
+    """
+    entry = _SNAPSHOT_CACHE.get(plan_id)
+    if entry is None:
+        return None
+    if int(entry.snapshot.version) != int(version):
+        return None
+    return entry.snapshot
+
+
+def cached_snapshot_if_current(
+    plan_id: str, triple: Freshness,
+) -> Optional["PlanStatus"]:
+    """The cached snapshot of ``plan_id`` — but only if it is still current.
+
+    The entry is served only when it describes the record as it stands
+    NOW: the triple it was assembled from has to be the triple the
+    record holds, and everything else the snapshot was read from has to
+    be unchanged.  ``None`` means "build it again".
+    """
+    _align_cache_with_database(_state_db_path())
+    entry = _SNAPSHOT_CACHE.get(plan_id)
+    if entry is None:
+        return None
+    if tuple(triple) != entry.triple:
+        return None
+    if _cache_probe(plan_id, entry.branch) != entry.probe:
+        return None
+    return entry.snapshot
+
+
+def invalidate_plan_snapshot(plan_id: str) -> None:
+    """Drop the cached snapshot of ``plan_id``.
+
+    Called by the state authority after a write has been committed: the
+    entry describes the plan as it was before the write, and the plan
+    is not that any more.
+    """
+    _SNAPSHOT_CACHE.pop(plan_id, None)
+
+
+# ---------------------------------------------------------------------------
+# The rendering point
+# ---------------------------------------------------------------------------
+#
+# One function renders the snapshot for every outlet.  The facts that
+# describe a plan -- the phase, the version, the generation, the owner,
+# the instant -- come from the snapshot and from nowhere else, so two
+# outlets cannot disagree about them.
+#
+# The VIEW says which surface the rendering is for.  The envelope is in
+# every view; the facts beyond it belong to the surface that has
+# something to do with them.
+
+#: The fields every outlet publishes.  The same set, in every answer.
+ENVELOPE_FIELDS = (
+    "plan_id",
+    "phase",
+    "current_phase",
+    "phase_source",
+    "version",
+    "epoch",
+    "executor",
+    "generated_at",
+    "divergences",
+)
+
+#: The views a rendering can be for.
+RENDER_VIEWS = ("plan", "execution", "verification", "state")
+
+#: The facts each view publishes beyond the envelope.
+_VIEW_FACTS: Dict[str, Tuple[str, ...]] = {
+    "plan": (
+        "verification_status",
+        "verification_round",
+        "verification_max_rounds",
+        "verification_stop_reason",
+        "execution_in_flight",
+        "verification_in_flight",
+        "tasks",
+        "current_task",
+        "next_task",
+        "current_activity",
+    ),
+    "execution": (),
+    "verification": (),
+    "state": (),
+}
+
+
+def _phase_label(phase: Optional[str]) -> str:
+    """The label to display for ``phase``.
+
+    The stable label when the phase has one, the phase name otherwise:
+    a label is a **supplement** to the phase name, never a replacement
+    for it.  The labels live in ``plan_state.PHASE_LABELS`` -- one
+    table, so the same phase cannot be labelled two ways.
+    """
+    from plan_state import PHASE_LABELS
+
+    key = str(phase or "")
+    if not key:
+        return ""
+    return PHASE_LABELS.get(key) or key
+
+
+def render_status(status: "PlanStatus", view: str = "plan") -> Dict[str, Any]:
+    """Render the snapshot for one outlet.
+
+    THE rendering point.  Every outlet that publishes a plan's state
+    renders through this function, so the facts that describe the plan
+    come from one place and cannot differ between two outlets.
+
+    The ``view`` says which surface the rendering is for.  The envelope
+    -- the identity of the plan -- is in every view; the facts beyond
+    it are the ones that surface has something to do with.
+    """
+    if view not in _VIEW_FACTS:
+        raise ValueError(f"unknown render view: {view!r}")
+
+    payload = status.to_dict()
+    phase = str(payload.get("phase") or "")
+    payload["current_phase"] = phase
+    payload["current_phase_label"] = _phase_label(phase)
+
+    keep = frozenset(ENVELOPE_FIELDS) | frozenset(_VIEW_FACTS[view])
+    keep = keep | {"current_phase_label"}
+    return {key: value for key, value in payload.items() if key in keep}
+
+
+def degraded_status(plan_id: str) -> "PlanStatus":
+    """The empty snapshot: the answer for a plan that could not be read.
+
+    "I cannot say" is an answer, not a failure: the facts that describe
+    the plan are empty, and the instant says when the empty answer was
+    assembled.
+    """
+    return PlanStatus(
+        plan_id=plan_id,
+        phase="",
+        phase_source=PHASE_SOURCE_DEFAULT,
+        version=0,
+        epoch=0,
+        executor=None,
+        generated_at=_now_iso(),
+        tasks={},
+    )
+
 # ProgressView
 # ---------------------------------------------------------------------------
 #
@@ -1114,12 +2698,11 @@ class ProgressView:
 # ---------------------------------------------------------------------------
 
 
-def _as_int(value: Any) -> int:
-    """``value`` as an int, or ``0`` when it does not read as one."""
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
+# The branch's own ``_as_int(value, default=0)`` (defined above) is the
+# one this section reads: it answers the same thing — a value that does
+# not read as an int is ``0`` — and it is the function the branch's own
+# callers already use.  A second, one-argument ``_as_int`` here would
+# shadow it for the whole module.
 
 
 def _as_number(value: Any) -> Optional[float]:
@@ -1318,7 +2901,7 @@ def _summary_label(total: int, completed: int, running: int) -> str:
     return label
 
 
-def _task_counts(status: Any, progress: Any) -> Dict[str, int]:
+def _progress_task_counts(status: Any, progress: Any) -> Dict[str, int]:
     """The five counts the task strip renders.
 
     Read from the progress payload when it carries them, and from the
@@ -1565,7 +3148,7 @@ def build_progress_view(
     now_epoch = _now_epoch(now)
     phase_code = str(_lookup(status, "phase") or "")
     verification_round = _as_int(_lookup(status, "verification_round"))
-    counts = _task_counts(status, progress)
+    counts = _progress_task_counts(status, progress)
 
     return ProgressView(
         phase=PhaseView(

@@ -496,6 +496,14 @@ def test_start_from_running_phase_without_checkpoint_is_still_409(
     ``_recover_verification_states`` when the owning process died. There
     is no such marker here and no checkpoint, so the start must be
     refused exactly as before.
+
+    2026-11-26 (the state-authority migration) — the refusal travels in
+    ONE envelope.  Old contract: ``{"error": "conflict", "reason":
+    "stage_mismatch" | "version_mismatch"}``.  New contract:
+    ``{"error": {"code", "current_phase", "version"}}`` — the code is
+    the machine-decidable reason and the phase + version say which
+    state refused, so the same facts are asserted with one more
+    (the version) and without prose.
     """
     plans_dir, db_path = env
     plan_dir, _project_dir = _seed_plan(
@@ -516,8 +524,13 @@ def test_start_from_running_phase_without_checkpoint_is_still_409(
         f"{start.text}"
     )
     body = start.json()
-    assert body["error"] == "conflict", body
-    assert body["reason"] in ("stage_mismatch", "version_mismatch"), body
+    assert body == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": "verification_running",
+            "version": 0,
+        },
+    }, body
 
     # And it must not have started anything.
     assert stub_auto_loop.reached.wait(timeout=0.5) is False, (

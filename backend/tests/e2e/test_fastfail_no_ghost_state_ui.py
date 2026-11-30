@@ -77,6 +77,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = [pytest.mark.e2e]
 
@@ -304,11 +305,14 @@ def _seed_routing_row(
     conn = open_db(state_db)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, substage, version, updated_at) "
-            "VALUES (?, ?, NULL, 0, ?)",
-            (plan_id, phase, _utcnow_iso()),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase=phase,
+            substage=None,
+            version=0,
+            updated_at=_utcnow_iso(),
         )
         conn.commit()
     finally:

@@ -120,6 +120,7 @@ from plan_scheduler.store import SqliteSchedulerStore  # noqa: E402
 from state_machine.db.connection import open as open_db  # noqa: E402
 from state_machine.db.schema import migrate  # noqa: E402
 from tests import _host_load  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 
 #: The marker this file carries.  ``perf`` is what puts it in the lane
 #: CI runs alone; see the module docstring for why it is not
@@ -359,11 +360,13 @@ def _write_plans(conn: Any, plans_root: Path) -> None:
                 (plan_id, str(project_dir), pid, "running", stamp)
             )
 
-    conn.executemany(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        routing,
-    )
+    for plan_id, phase, updated_at in routing:
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            current_phase=phase,
+            updated_at=updated_at,
+        )
     conn.executemany(
         "INSERT INTO plan_execution (plan_id, project_dir, exec_pid, "
         "exec_status, updated_at) VALUES (?, ?, ?, ?, ?)",

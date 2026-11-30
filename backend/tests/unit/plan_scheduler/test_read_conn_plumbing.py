@@ -52,6 +52,8 @@ from typing import Any, Iterator, Optional
 
 import pytest
 
+from tests.fixtures.authority_harness import insert_plan_routing_row
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -128,10 +130,11 @@ def _queue_plan(conn: sqlite3.Connection, plan_id: str) -> None:
     """
     from plan_scheduler.store import SqliteSchedulerStore
 
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        (plan_id, "queued", _now()),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase="queued",
+        updated_at=_now(),
     )
     SqliteSchedulerStore().enqueue(conn, plan_id, priority=0, now=_now())
 

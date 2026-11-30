@@ -53,6 +53,7 @@ from typing import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -141,11 +142,11 @@ def _create_state_db(db_path, rows=None):
             conn.executescript(PLAN_ROUTING_SCHEMA_SQL)
             if rows:
                 for plan_id, current_phase, completed_phases in rows:
-                    conn.execute(
-                        "INSERT INTO plan_routing "
-                        "(plan_id, current_phase, completed_phases) "
-                        "VALUES (?, ?, ?)",
-                        (plan_id, current_phase, completed_phases),
+                    insert_plan_routing_row(
+                        conn,
+                        plan_id,
+                        current_phase=current_phase,
+                        completed_phases=completed_phases,
                     )
             conn.commit()
         finally:

@@ -19,6 +19,23 @@ callback returns via ``_release_verification_state_conn``. Both helpers
 are module-level and therefore directly testable — the callback itself
 is an unreachable closure, and the existing "chain" tests exercise a
 re-implementation shim rather than the real body.
+
+2026-11-25 (the state-authority migration): the connection moved out
+of ``server._verification_state``.  That dictionary is now the HANDLE
+registry — a record there carries the process, the role, the
+generation, the token and the plan directory, and nothing else — so a
+connection in it would make it a second copy of a fact (and a fact
+that goes stale).  The in-process round's own record — the one that
+owns the slot the connection is bound into — lives in
+``server._verification_legacy_state``.
+
+Old contract: the connection was read back from
+``server._verification_state[plan]["_state_db_conn"]``.
+New contract: it is read back from
+``server._verification_legacy_state[plan]["_state_db_conn"]``, and the
+handle registry is proven to hold handle fields ONLY — which is
+stronger than the old assertion, because the old one said nothing
+about what else was in that dictionary.
 """
 
 from __future__ import annotations
@@ -29,6 +46,17 @@ import pytest
 
 import server
 
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25: a handle record is the process, the role, the
+#: generation, the token and the plan directory.  It carries no status
+#: string and no round fact, because those are the second answer to
+#: "is the round running?" and the second answer is the one that goes
+#: stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
 
 @pytest.fixture(autouse=True)
 def _clean_state():
@@ -36,6 +64,22 @@ def _clean_state():
     yield
     for pid in ("p-reentry", "p-reentry-2"):
         server._verification_state.pop(pid, None)
+        server._verification_legacy_state.pop(pid, None)
+
+
+def _assert_handle_registry_holds_handles_only() -> None:
+    """The handle registry carries handle fields — and nothing else.
+
+    This is the invariant the migration exists for: a fact smuggled
+    into the handle table is a second copy of a truth, and the second
+    copy is the one that goes stale.
+    """
+    for plan_id, record in server._verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; "
+            f"plan {plan_id!r} carries {sorted(extra)!r}"
+        )
 
 
 def test_bind_keeps_the_new_connection_open():
@@ -47,8 +91,9 @@ def test_bind_keeps_the_new_connection_open():
 
     conn.close.assert_not_called()
     assert (
-        server._verification_state["p-reentry"]["_state_db_conn"] is conn
+        server._verification_legacy_state["p-reentry"]["_state_db_conn"] is conn
     ), "the fresh connection must be the plan's bound handle"
+    _assert_handle_registry_holds_handles_only()
 
 
 def test_bind_closes_the_previous_connection():
@@ -60,7 +105,8 @@ def test_bind_closes_the_previous_connection():
 
     first.close.assert_called_once()
     second.close.assert_not_called()
-    assert server._verification_state["p-reentry"]["_state_db_conn"] is second
+    assert server._verification_legacy_state["p-reentry"]["_state_db_conn"] is second
+    _assert_handle_registry_holds_handles_only()
 
 
 def test_bind_is_idempotent_for_the_same_connection():
@@ -72,7 +118,8 @@ def test_bind_is_idempotent_for_the_same_connection():
     server._bind_verification_state_conn("p-reentry", conn)
 
     conn.close.assert_not_called()
-    assert server._verification_state["p-reentry"]["_state_db_conn"] is conn
+    assert server._verification_legacy_state["p-reentry"]["_state_db_conn"] is conn
+    _assert_handle_registry_holds_handles_only()
 
 
 def test_release_pops_and_closes():
@@ -82,7 +129,8 @@ def test_release_pops_and_closes():
     server._release_verification_state_conn("p-reentry")
 
     conn.close.assert_called_once()
-    assert "_state_db_conn" not in server._verification_state["p-reentry"]
+    assert "_state_db_conn" not in server._verification_legacy_state["p-reentry"]
+    _assert_handle_registry_holds_handles_only()
 
 
 def test_release_is_idempotent_and_tolerates_unknown_plans():
@@ -108,5 +156,6 @@ def test_bind_survives_a_close_that_raises():
     server._bind_verification_state_conn("p-reentry", broken)
     server._bind_verification_state_conn("p-reentry", fresh)
 
-    assert server._verification_state["p-reentry"]["_state_db_conn"] is fresh
+    assert server._verification_legacy_state["p-reentry"]["_state_db_conn"] is fresh
     fresh.close.assert_not_called()
+    _assert_handle_registry_holds_handles_only()

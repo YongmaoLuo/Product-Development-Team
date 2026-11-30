@@ -24,6 +24,7 @@ framework-fix display states are projected by
 ``backend/framework_fix/read_model.py``.
 """
 
+import copy
 import hashlib
 import importlib
 import json
@@ -95,6 +96,54 @@ def _state_db_path() -> Path:
     return resolve_state_db_path()
 
 
+#: The authority's reason code for "this writer's generation is over".
+#:
+#: Spelled out here instead of imported, because ``state_authority``
+#: imports this module — a module-level import would close a cycle.
+#: The word itself belongs to the authority; this is the one word of
+#: its vocabulary that a caller outside the authority has to recognise.
+_STALE_EPOCH_CODE = "STALE_EPOCH"
+
+#: How many times a guarded write reads the row again before it gives
+#: up.  The same number the routing repository uses: the conflict the
+#: loop is there for is "somebody wrote the row between the read and
+#: the write", and reading it again is what settles it.
+_PLAN_STATE_CAS_ATTEMPTS = 5
+
+
+def _stale_generation_error(
+    plan_id: str,
+    *,
+    expected_epoch: Optional[int],
+    current_epoch: Optional[int],
+    current_phase: Optional[str],
+    current_version: int,
+    reason: str,
+):
+    """The refusal of a write that arrived too late.
+
+    It is a :class:`ConflictError` — that is what a refused write is
+    — with the two epochs attached.  The attachment is what makes the
+    refusal usable: a caller can tell a late fact from any other
+    conflict, and it can say which generation wrote and which
+    generation is in charge.
+
+    The exception class is imported lazily, inside the function: the
+    repository imports the authority, the authority imports this
+    module, and a module-level import here would close the cycle.
+    """
+    from state_machine.repositories.routing_repository import ConflictError
+
+    exc = ConflictError(
+        plan_id=plan_id,
+        reason=reason,
+        current_phase=current_phase,
+        current_version=current_version,
+    )
+    exc.reason_code = _STALE_EPOCH_CODE
+    exc.expected_epoch = expected_epoch
+    exc.current_epoch = current_epoch
+    return exc
 def _read_verification_row(plan_id: Optional[str]) -> Optional[dict]:
     """Read the authoritative ``plan_verification`` row for ``plan_id``.
 
@@ -1002,20 +1051,29 @@ PHASE_TRANSITIONS = {
     # 重来一次。出边不写成「归档之后还能继续跑」的样子（``executing`` 之类），
     # 因为那就等于归档没有归档住。
     "archived": ["queued"],
-    # 2026-11-14: 可选收尾阶段的三条边。
+    # 2026-11-14: 可选收尾阶段的两条边。
     #
-    # 相位模型（架构决策 1）：``verification_passed → post_processing →
-    # completed``，失败分支 ``post_processing → postprocess_failed``。
+    # 相位模型（架构决策 1，**流程**而不是边表里的一行）：
+    # ``verification_passed → post_processing → completed``，失败分支
+    # ``post_processing → postprocess_failed``。
     #
-    # 为什么这一行在**主表**而不是验证子表：验证子表的 ``verification_passed``
-    # 那一行是冻结的安全边界（通过判定不得被顺手洗成终态），而收尾阶段是
-    # **工作流层**的相位 —— 它由编排器的终态出口进入，不是验证子机器的一步。
-    # ``transition_to`` 取两张表的并集，所以放哪张表不影响可走性；这里选主表
-    # 是为了让那张冻结的子表一个字节都不动。
+    # 2026-11-27: 收尾阶段由**显式覆盖**进入，不是主表里的一条边。主表
+    # **不得**给 ``verification_passed`` 任何出边（C3）：``verification_passed``
+    # 是「验证通过」这个判定的落点，它一旦有出边，冻结的安全边界（通过判定
+    # 不得被顺手洗成终态）就再也测不出来了 —— 那条边会让通过判定可以合法地
+    # 再往前走一步。
+    #
+    # 生产上进入收尾的两个入口（``verification_loop`` 的收尾门控与
+    # ``routes/verification`` 的续跑入口）走的都是「先试合法转移、试不通
+    # 就 ``force_set_phase`` 覆盖」这一对，所以删掉这条边不会让收尾进不去；
+    # 真正被走的那条路本来就是覆盖。
+    #
+    # 验证子表 ``verification_passed: []`` 一个字节都不动 —— 它仍是那张
+    # 冻结的安全边界本身。
     #
     # 注意：``verification_passed → completed`` 这条**直连**边仍然不存在 ——
     # 收尾阶段是可选的，进 ``post_processing`` 由收尾要求书的存在性判定把关。
-    "verification_passed": ["post_processing"],
+    #
     # 收尾跑完 → 真的做完了；收尾有条目没通过 → 停在失败相位等人决定是否续跑。
     #
     # 2026-11-17: 加上 ``queued`` —— 收尾阶段**后来新增**的相位，而边表是在
@@ -1205,6 +1263,27 @@ class PlanState:
         #: legacy/default branches: nothing is on disk yet, so the
         #: first save really does own the column.
         self._persisted_phase: Optional[str] = None
+        #: The generation this instance speaks for.
+        #:
+        #: Every write this instance makes belongs to that generation,
+        #: and the authority compares the generation with the row's
+        #: INSIDE the transaction that performs the write.  A write from
+        #: a generation that has been superseded is refused: the phase
+        #: neither advances nor retreats, the version does not move, and
+        #: the attempt is audited with both generations.
+        #:
+        #: ``None`` (the default) means the writes are unguarded — the
+        #: behaviour every metadata setter has always had.  Only a
+        #: writer that owns a generation says so.
+        #:
+        #: The generation rides on the INSTANCE rather than on each
+        #: call, because a write and the generation it belongs to are
+        #: two facts about the SAME writer: the writer says who it is
+        #: once, and the write carries it.  A caller that owns no
+        #: generation never mentions it, and a stand-in for this class
+        #: (a test double) that knows nothing about generations is
+        #: simply not guarded — which is the truth about it.
+        self.executor_epoch: Optional[int] = None
         self._state = self._load_state()
         # The SQLite branch has already put the on-disk value in
         # ``_state``; the legacy/default branches just read it.  In
@@ -1698,7 +1777,12 @@ class PlanState:
         required_indices = {dp.get("index") for dp in decision_points}
         return required_indices.issubset(accepted_indices)
 
-    def _save_state(self, completed_phases_mode: str = "merge"):
+    def _save_state(
+        self,
+        completed_phases_mode: str = "merge",
+        *,
+        epoch: Optional[int] = None,
+    ):
         # task #3.7: persist to ``plan_routing`` instead of writing
         # the legacy ``plan_state.json`` file. Falls back to no-op
         # when SQLite is unavailable (the legacy file is preserved
@@ -1710,15 +1794,28 @@ class PlanState:
         # the phase history append-only; only :meth:`reset_to` asks
         # for ``"replace"``, because rewinding a plan is exactly the
         # one case where history must be dropped.
+        #
+        # ``epoch`` names the generation the write belongs to.  When it
+        # is given, the write is guarded: the authority compares it
+        # with the row's generation INSIDE the transaction that performs
+        # the write, and a write from a generation that has been
+        # superseded is refused — the phase neither advances nor
+        # retreats, the version does not move, and the attempt is
+        # audited.  ``None`` (the default) is the unguarded write every
+        # metadata setter has always made.
         self._state["last_updated"] = datetime.utcnow().isoformat() + "Z"
         self._save_state_to_sqlite(
-            self._state, completed_phases_mode=completed_phases_mode,
+            self._state,
+            completed_phases_mode=completed_phases_mode,
+            epoch=epoch,
         )
 
     def _save_state_to_sqlite(
         self,
         state: dict,
         completed_phases_mode: str = "merge",
+        *,
+        epoch: Optional[int] = None,
     ) -> None:
         """Write the plan-state fields into ``plan_routing``.
 
@@ -1776,11 +1873,25 @@ class PlanState:
         not exist yet, and only falls back to the "did I move it?"
         rule when the row is already there.  See the inline comment
         below.
+
+        **What a generation phase writes.**  A phase that produces the
+        plan's documents — the PRD, the architecture, the test plan,
+        the task list — dispatches nothing: the work happens in this
+        process and the only thing that lands is the authority's own
+        record.  Such a write is a plain authority write: the phase
+        moves, the version moves with it (the authority owns the
+        version, so the two land in ONE transaction), the executor
+        columns stay NULL, and no process is spawned and no fact is
+        written.  The authority refuses an executor identity for a
+        phase that dispatches no executor, and that refusal is a
+        ``ValueError`` — a programmer error — which travels to the
+        caller instead of being swallowed here.
         """
         try:
             from state_machine.db.connection import open as _open_db
             from state_machine.db.schema import migrate as _migrate
             from state_machine.repositories.routing_repository import (
+                ConflictError,
                 RoutingRepository,
             )
         except ImportError:
@@ -1824,20 +1935,189 @@ class PlanState:
                 )
             else:
                 phase_arg = current_phase
-            repo.write_plan_state(
-                self.plan_dir.name,
-                phase=phase_arg,
-                completed_phases=state.get("completed_phases", []),
-                review_rounds=state.get("review_rounds", {}),
-                flags=state.get("flags", {}),
-                last_updated=state.get("last_updated"),
-                completed_phases_mode=completed_phases_mode,
-            )
+            if epoch is None:
+                repo.write_plan_state(
+                    self.plan_dir.name,
+                    phase=phase_arg,
+                    completed_phases=state.get("completed_phases", []),
+                    review_rounds=state.get("review_rounds", {}),
+                    flags=state.get("flags", {}),
+                    last_updated=state.get("last_updated"),
+                    completed_phases_mode=completed_phases_mode,
+                )
+            else:
+                # The guarded write: the generation is compared with the
+                # row's INSIDE the transaction that performs the write.
+                self._write_guarded_by_epoch(
+                    conn,
+                    state,
+                    phase_arg,
+                    completed_phases_mode,
+                    epoch,
+                )
             self._persisted_phase = current_phase
+        except ConflictError as exc:
+            # A write that was refused for being LATE is not swallowed.
+            # Every other failure of this write is swallowed — that is
+            # the historical contract, and it is what keeps a plan
+            # usable when the database is briefly unavailable.  But a
+            # late fact is not a failure of the database: it is a
+            # decision about the fact, and the caller has to hear it,
+            # or the caller will go on believing it wrote the plan's
+            # terminal state.
+            if getattr(exc, "reason_code", None) == _STALE_EPOCH_CODE:
+                raise
+        except ValueError:
+            # A ValueError from the authority is a PROGRAMMER error:
+            # the write asked for something that cannot be true (an
+            # executor identity for a phase that dispatches no
+            # executor, an unknown table, a malformed expectation).
+            # Swallowing it would leave the caller believing the phase
+            # moved while the row says otherwise — and the in-memory
+            # state, which the caller keeps reading, would carry the
+            # phase the row never took.  So it travels to the caller,
+            # and ``_transition_to`` rolls the in-memory phase back.
+            raise
         except Exception:  # noqa: BLE001
             pass
         finally:
             conn.close()
+
+    def _write_guarded_by_epoch(
+        self,
+        conn,
+        state: dict,
+        phase: Optional[str],
+        completed_phases_mode: str,
+        epoch: int,
+    ) -> None:
+        """Write the plan-state columns, guarded by the caller's generation.
+
+        The write goes through the state authority with the caller's
+        generation as part of the expectation, so the comparison
+        between "the generation I belong to" and "the generation the
+        row names" happens inside the transaction that performs the
+        write.  A write from a generation that has been superseded is
+        refused: the phase neither advances nor retreats, the version
+        does not move, and the attempt is audited with both epochs.
+
+        The columns are the ones this class owns — the same ones
+        :meth:`RoutingRepository.write_plan_state` writes — and the
+        phase is written only when this instance moved it, for the same
+        reason the repository writes it only when it is given one.
+        """
+        import state_authority
+        from state_machine.repositories.routing_repository import ConflictError
+
+        plan_id = self.plan_dir.name
+        db_path = state_authority.db_path_of(conn)
+        metadata = {
+            "review_rounds": json.dumps(state.get("review_rounds", {})),
+            "flags": json.dumps(state.get("flags", {})),
+            "last_updated": state.get("last_updated"),
+        }
+        writes = {"plan_routing": metadata}
+        completed = list(state.get("completed_phases", []))
+
+        for _attempt in range(_PLAN_STATE_CAS_ATTEMPTS):
+            row = conn.execute(
+                "SELECT current_phase, version FROM plan_routing "
+                "WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                # The plan has no routing row.  A guarded write cannot
+                # create one: there is no generation to be current
+                # against, and a row created here would have no
+                # generation in it at all.
+                raise _stale_generation_error(
+                    plan_id,
+                    expected_epoch=epoch,
+                    current_epoch=None,
+                    current_phase=None,
+                    current_version=0,
+                    reason=(
+                        "the plan has no routing row, so there is no "
+                        "generation the write could belong to"
+                    ),
+                )
+
+            current_phase, current_version = row[0], int(row[1])
+            result = state_authority.apply(
+                plan_id,
+                state_authority.Expectation(
+                    phase=current_phase,
+                    version=current_version,
+                    epoch=epoch,
+                ),
+                state_authority.Transition(
+                    target_phase=phase,
+                    table_writes=writes,
+                    completed_phases=completed,
+                    completed_phases_mode=completed_phases_mode,
+                    # The plan-state layer owns the workflow's edges —
+                    # ``transition_to`` applies them, ``force_set_phase``
+                    # deliberately does not.  This write records the
+                    # decision that layer made; it does not make one.
+                    enforce_transition=False,
+                    reason="plan_state._save_state_to_sqlite",
+                ),
+                state_authority.Actor(role="plan_state"),
+                db_path=db_path,
+            )
+            if result.ok:
+                return
+            if result.code == state_authority.ReasonCode.STALE_EPOCH:
+                # The refusal does not carry the epoch that is current;
+                # the row does, and the row is what the caller has to
+                # be told about.
+                fresh = conn.execute(
+                    "SELECT executor_epoch FROM plan_routing "
+                    "WHERE plan_id = ?",
+                    (plan_id,),
+                ).fetchone()
+                raise _stale_generation_error(
+                    plan_id,
+                    expected_epoch=epoch,
+                    current_epoch=(
+                        None
+                        if fresh is None or fresh[0] is None
+                        else int(fresh[0])
+                    ),
+                    current_phase=result.phase,
+                    current_version=result.version,
+                    reason=(
+                        "the caller's generation is no longer the current one"
+                    ),
+                )
+            if result.code in (
+                state_authority.ReasonCode.VERSION_CONFLICT,
+                state_authority.ReasonCode.STATE_NOT_ALLOWED,
+            ):
+                # Somebody wrote the row between the read and the
+                # write.  Read it again and write against what is
+                # there now.
+                continue
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    f"the routing row could not be written: "
+                    f"{result.code.value if result.code else 'unknown'}"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
+            )
+
+        raise ConflictError(
+            plan_id=plan_id,
+            reason=(
+                f"the routing row kept moving: the write was attempted "
+                f"{_PLAN_STATE_CAS_ATTEMPTS} times and every attempt "
+                f"found a newer row than the one it read"
+            ),
+            current_phase=current_phase,
+            current_version=current_version,
+        )
 
     # --- Getters ---
 
@@ -2059,14 +2339,25 @@ class PlanState:
           the chain has not converged.  Neither terminal phase has a
           forward edge, so the repair dispatch has no legal road out of
           them — the force is what makes the road exist, and it is logged.
+
+        The write belongs to :attr:`executor_epoch` when the caller set
+        one; see :meth:`transition_to`.
         """
         if phase not in VALID_PHASES:
             raise ValueError(f"Invalid phase: {phase}. Must be one of {VALID_PHASES}")
         current = self._state.get("current_phase", "")
-        if current and current not in self._state["completed_phases"]:
-            self._state["completed_phases"].append(current)
-        self._state["current_phase"] = phase
-        self._save_state()
+        snapshot = self._snapshot_state()
+        try:
+            if current and current not in self._state["completed_phases"]:
+                self._state["completed_phases"].append(current)
+            self._state["current_phase"] = phase
+            self._save_state(epoch=self.executor_epoch)
+        except Exception:
+            # The write was refused: the in-memory state has to go back
+            # to what it was, or the plan would read as if the move had
+            # happened.
+            self._restore_state(snapshot)
+            raise
 
     def transition_to(self, phase: str):
         """Move the plan to ``phase``.
@@ -2077,6 +2368,21 @@ class PlanState:
         are deliberately NOT part of this entry: the generic
         ``POST /api/plan/{id}/phase`` route goes through here, and the PRD
         skip path must not be reachable from it.
+
+        The write belongs to :attr:`executor_epoch` when the caller set
+        one.  Then the write is guarded: the authority compares the
+        generation with the row's generation inside the transaction that
+        performs the write, and a write from a generation that has been
+        superseded is refused — the phase neither advances nor retreats,
+        the version does not move, the in-memory state is rolled back,
+        and the attempt is audited with both generations.  A fact that
+        arrives after its generation is over is not the plan's business
+        any more, and the phase it wanted is not a phase the plan ever
+        reaches through it.
+
+        A caller that owns no generation leaves :attr:`executor_epoch`
+        at ``None`` and the write is unguarded — which is what every
+        write was before generations existed.
 
         2026-10-25 (R10): 入口先做**等待相位归一化**。``ready`` 是
         ``queued`` 的历史别名 —— 既有数据库行里存着它，调用方也还在传它，
@@ -2098,13 +2404,23 @@ class PlanState:
                 self._state.get("plan_id") or self.plan_dir.name,
                 "plan_state",
             )
-        self._transition_to(normalized)
+        self._transition_to(normalized, epoch=self.executor_epoch)
+
+    def _snapshot_state(self) -> dict:
+        """A copy of the in-memory state, for a write that may be refused."""
+        return copy.deepcopy(self._state)
+
+    def _restore_state(self, snapshot: dict) -> None:
+        """Put the in-memory state back the way it was."""
+        self._state.clear()
+        self._state.update(snapshot)
 
     def _transition_to(
         self,
         phase: str,
         *,
         extra_allowed: Optional[List[str]] = None,
+        epoch: Optional[int] = None,
     ):
         """The transition machinery, with an optional extra set of targets.
 
@@ -2185,44 +2501,53 @@ class PlanState:
                 f"Current completed_phases: {self._state.get('completed_phases', [])}"
             )
 
-        if current and current not in self._state["completed_phases"]:
-            self._state["completed_phases"].append(current)
+        snapshot = self._snapshot_state()
+        try:
+            if current and current not in self._state["completed_phases"]:
+                self._state["completed_phases"].append(current)
 
-        self._state["current_phase"] = phase
+            self._state["current_phase"] = phase
 
-        # Auto-append 'execution' to completed_phases when leaving 'executing' for verification (idempotent)
-        if current == "executing" and _is_gated_verification_phase(phase) and "execution" not in self._state["completed_phases"]:
-            self._state["completed_phases"].append("execution")
+            # Auto-append 'execution' to completed_phases when leaving 'executing' for verification (idempotent)
+            if current == "executing" and _is_gated_verification_phase(phase) and "execution" not in self._state["completed_phases"]:
+                self._state["completed_phases"].append("execution")
 
-        # Auto-append 'execution' to completed_phases for terminal states (idempotent)
-        #
-        # 2026-11-09: ``archived`` 被排除在外。归档的对象恰恰是**从没跑过**的
-        # 计划 —— 给它补一条 ``execution`` 等于在相位历史里记下一件它没做过
-        # 的事。``completed`` / ``failed`` / ``stopped`` 的行为一个字没动。
-        # （routing_repository 里同一条规则必须一模一样 —— 两层的相位历史要
-        # 对得上，见那里的注释。）
-        if (
-            phase in TERMINAL_PHASES
-            and phase != "archived"
-            and "execution" not in self._state["completed_phases"]
-        ):
-            self._state["completed_phases"].append("execution")
+            # Auto-append 'execution' to completed_phases for terminal states (idempotent)
+            #
+            # 2026-11-09: ``archived`` 被排除在外。归档的对象恰恰是**从没跑过**的
+            # 计划 —— 给它补一条 ``execution`` 等于在相位历史里记下一件它没做过
+            # 的事。``completed`` / ``failed`` / ``stopped`` 的行为一个字没动。
+            # （routing_repository 里同一条规则必须一模一样 —— 两层的相位历史要
+            # 对得上，见那里的注释。）
+            if (
+                phase in TERMINAL_PHASES
+                and phase != "archived"
+                and "execution" not in self._state["completed_phases"]
+            ):
+                self._state["completed_phases"].append("execution")
 
-        # Update verification status when transitioning to verification phases
-        verification_status = _verification_status_for_phase(phase)
+            # Update verification status when transitioning to verification phases
+            verification_status = _verification_status_for_phase(phase)
 
-        if verification_status is not None:
-            self._state["verification"]["status"] = verification_status
-            # 2026-11-04: the status belongs to the authoritative
-            # ``plan_verification`` row (arch decision point 1) — the
-            # read path answers from that row (arch decision point 2),
-            # so a phase transition that only touched the in-memory copy
-            # would leave the getter reporting a status nobody
-            # recorded.  The write is best-effort: an unreachable state
-            # store must not break the phase machine.
-            self._write_verification_state(status=verification_status)
+            if verification_status is not None:
+                self._state["verification"]["status"] = verification_status
+                # 2026-11-04: the status belongs to the authoritative
+                # ``plan_verification`` row (arch decision point 1) — the
+                # read path answers from that row (arch decision point 2),
+                # so a phase transition that only touched the in-memory copy
+                # would leave the getter reporting a status nobody
+                # recorded.  The write is best-effort: an unreachable state
+                # store must not break the phase machine.
+                self._write_verification_state(status=verification_status)
 
-        self._save_state()
+            self._save_state(epoch=epoch)
+        except Exception:
+            # The write was refused.  The in-memory state has to go back
+            # to what it was: a refused write must not leave the plan
+            # reading as if it had happened, or the next reader of this
+            # instance would carry on from a phase the row never took.
+            self._restore_state(snapshot)
+            raise
 
     def mark_phase_complete(self, phase: str):
         if phase not in self._state["completed_phases"]:

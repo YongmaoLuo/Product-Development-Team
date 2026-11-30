@@ -90,6 +90,7 @@ from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
 from state_machine.db.connection import open as open_state_db
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = pytest.mark.unit
 
@@ -199,10 +200,11 @@ class _World:
         the place in the line lives in ``scheduler_queue``, and the
         document is the two of them together.
         """
-        self.write_conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, "queued", _utc_iso()),
+        insert_plan_routing_row(
+            self.write_conn,
+            plan_id,
+            current_phase="queued",
+            updated_at=_utc_iso(),
         )
         SqliteSchedulerStore().enqueue(
             self.write_conn, plan_id, priority=0, now=_utc_iso()

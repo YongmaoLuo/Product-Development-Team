@@ -83,6 +83,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = [
     pytest.mark.e2e,
@@ -242,10 +243,13 @@ def _seed_plan_and_tasks(
     inline here so the fault-injection file is self-contained.
     """
     now = _utcnow_iso()
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, current_phase, substage, version, "
-        "updated_at) VALUES (?, ?, ?, ?, ?)",
-        (plan_id, "execution", None, 0, now),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase="execution",
+        substage=None,
+        version=0,
+        updated_at=now,
     )
     conn.execute(
         "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, updated_at) VALUES (?, 0, ?, ?)",

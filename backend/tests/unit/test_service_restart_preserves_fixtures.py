@@ -113,6 +113,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from tests.fixtures.authority_harness import insert_plan_routing_row
+
 root = Path.cwd()
 base = root / ".pdt" / "vp_quota"
 plans = base / "plans"
@@ -178,10 +180,12 @@ try:
         "CREATE TABLE IF NOT EXISTS plan_routing "
         "(plan_id TEXT PRIMARY KEY, current_phase TEXT, updated_at TEXT)"
     )
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-        ("20261024-vp-quota-topup", "waiting_for_quota", STAMP),
+    insert_plan_routing_row(
+        conn,
+        "20261024-vp-quota-topup",
+        replace=True,
+        current_phase="waiting_for_quota",
+        updated_at=STAMP,
     )
     conn.commit()
 finally:
@@ -307,9 +311,14 @@ def _start_cmd(script: Path, port: int) -> str:
     start command did.
     """
     python = shlex_quote(sys.executable)
+    # The seed writes its routing row through the authority harness, so
+    # the interpreter has to be able to import the backend package.  The
+    # seed runs in the fixture's own directory, where a relative path
+    # would point at nothing -- the path has to be this file's.
+    backend_path = shlex_quote(str(_BACKEND_DIR))
     return (
         "mkdir -p .pdt/vp_quota/plans || exit 1\n"
-        f"PYTHONPATH=backend {python} - <<'PY' || exit 1\n"
+        f"PYTHONPATH={backend_path} {python} - <<'PY' || exit 1\n"
         f"{_SEED_SOURCE}"
         "PY\n"
         'export PDT_PLANS_DIR="$(pwd)/.pdt/vp_quota/plans"\n'

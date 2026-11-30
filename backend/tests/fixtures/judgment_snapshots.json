@@ -790,5 +790,196 @@
         "out": {}
       }
     ]
+  },
+  "verification_worker": {
+    "cases": [
+      {
+        "id": "a-round-blocked-by-an-unnamed-instance-carries-one-kind",
+        "out": "instance_epoch_unresolved"
+      },
+      {
+        "id": "an-agent-that-knows-no-epoch-has-no-epoch",
+        "out": null
+      },
+      {
+        "id": "an-agent-that-cannot-read-its-epoch-has-no-epoch",
+        "out": {}
+      },
+      {
+        "id": "the-epoch-the-agent-names-is-the-round's-own",
+        "out": {
+          "boot_id": "boot-1",
+          "pid": 7
+        }
+      },
+      {
+        "id": "an-epoch-that-is-not-a-mapping-is-no-epoch",
+        "out": {}
+      },
+      {
+        "id": "an-agent-without-a-declaration-has-no-service",
+        "out": {
+          "detail": "the round has no declaration for service 'web'",
+          "error_kind": "no_declaration",
+          "ready": false,
+          "start_attempted": false
+        }
+      },
+      {
+        "id": "a-declaration-the-agent-cannot-answer-for-is-no-declaration",
+        "out": {
+          "detail": "the round has no declaration for service 'web'",
+          "error_kind": "no_declaration",
+          "ready": false,
+          "start_attempted": false
+        }
+      },
+      {
+        "id": "a-precondition-that-raises-is-a-preflight-error",
+        "out": {
+          "detail": "the round's service precondition raised: RuntimeError: the round's service precondition raised",
+          "error_kind": "preflight_error",
+          "ready": false,
+          "start_attempted": false
+        }
+      },
+      {
+        "id": "a-precondition-that-answers-nothing-is-a-preflight-error",
+        "out": {
+          "detail": "the round's service precondition returned no result",
+          "error_kind": "preflight_error",
+          "ready": false,
+          "start_attempted": false
+        }
+      },
+      {
+        "id": "the-answers-of-the-precondition-are-the-round's-own",
+        "out": {
+          "detail": "the service is serving",
+          "ready": true
+        }
+      },
+      {
+        "id": "a-service-without-an-address-cannot-be-reached",
+        "out": {
+          "detail": "the round has no address for the service 'web'",
+          "error_kind": "tcp_connect_failed",
+          "pid": null,
+          "port": 0,
+          "service": "web",
+          "start_attempted": false
+        }
+      },
+      {
+        "id": "a-service-that-is-not-ready-is-not-usable",
+        "out": {
+          "detail": "the port is dead",
+          "error_kind": "tcp_connect_failed",
+          "pid": 4242,
+          "port": 8080,
+          "service": "web",
+          "start_attempted": false
+        }
+      },
+      {
+        "id": "a-service-that-answers-the-round's-own-instance-is-usable",
+        "out": null
+      },
+      {
+        "id": "a-service-that-answers-another-instance-is-not-usable",
+        "out": {
+          "detail": "the instance answering is not the round's own: pid",
+          "error_kind": "identity_mismatch",
+          "mismatched_fields": [
+            "pid"
+          ],
+          "pid": 4242,
+          "port": 8080,
+          "service": "web",
+          "start_attempted": false
+        }
+      },
+      {
+        "id": "a-re-ensure-that-raises-does-not-restore",
+        "out": {
+          "detail": "the re-ensure of 'web' raised: RuntimeError: the re-ensure of the service raised",
+          "pid": null,
+          "port": 8080,
+          "restored": false
+        }
+      },
+      {
+        "id": "a-re-ensure-that-answers-nothing-does-not-restore",
+        "out": {
+          "detail": "the re-ensure of 'web' returned no result",
+          "pid": null,
+          "port": 8080,
+          "restored": false
+        }
+      },
+      {
+        "id": "the-answer-of-the-re-ensure-is-the-round's-own",
+        "out": {
+          "pid": 4242,
+          "port": 8080,
+          "restored": true
+        }
+      },
+      {
+        "id": "a-round-without-an-agent-installs-no-preflight",
+        "out": false
+      },
+      {
+        "id": "an-agent-that-cannot-take-a-preflight-installs-none",
+        "out": false
+      },
+      {
+        "id": "an-agent-that-refuses-the-preflight-installs-none",
+        "out": false
+      },
+      {
+        "id": "an-agent-that-takes-the-preflight-installs-it",
+        "out": true
+      },
+      {
+        "id": "a-round-that-cannot-read-its-own-services-dispatches-nothing",
+        "out": {
+          "detail": "the round could not read its own services: RuntimeError: the round could not read its own services",
+          "error_kind": "preflight_error",
+          "pid": null,
+          "port": 0,
+          "service": ""
+        }
+      },
+      {
+        "id": "a-round-with-no-service-has-nothing-to-preflight",
+        "out": null
+      },
+      {
+        "id": "a-service-that-stays-down-blocks-the-round",
+        "out": {
+          "detail": "the port is dead; the re-ensure did not bring the service back (the service did not come back)",
+          "error_kind": "tcp_connect_failed",
+          "pid": 4242,
+          "port": 8080,
+          "service": "web"
+        }
+      },
+      {
+        "id": "a-service-that-comes-back-is-usable",
+        "out": null
+      },
+      {
+        "id": "a-round-that-cannot-name-its-instance-dispatches-nothing",
+        "out": {
+          "detail": "the round could not name the instance serving its address, so it cannot say whose answers it would be reading; the round dispatched nothing",
+          "error_kind": "instance_epoch_unresolved",
+          "pid": null,
+          "port": 0,
+          "service": "",
+          "start_attempted": false
+        }
+      }
+    ]
   }
 }

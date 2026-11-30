@@ -61,6 +61,11 @@ QUIET_SECONDS = "0.2"
 #: The published shape of the status answer.  The stopping half of the
 #: answer is added at runtime and only while a stop is in progress, so
 #: an idle plan's answer is exactly these keys — nothing more.
+#:
+#: The status **envelope** is part of that shape: one record, one
+#: version, three answers — the plan's, the execution's and the
+#: verification's all carry the same snapshot identity (see
+#: ``backend/tests/contract/test_status_envelope_contract.py``).
 _IDLE_STATUS_KEYS = {
     "plan_id",
     "status",
@@ -76,6 +81,16 @@ _IDLE_STATUS_KEYS = {
     "paused",
     "paused_at",
     "interrupted_task_count",
+    # the status envelope
+    "phase",
+    "phase_source",
+    "version",
+    "epoch",
+    "generated_at",
+    "current_phase",
+    "current_phase_label",
+    "executor",
+    "divergences",
 }
 
 

@@ -124,7 +124,14 @@ def legacy_ready_plan(tmp_path, monkeypatch):
 
 
 def test_start_from_legacy_ready_row_is_409(legacy_ready_plan):
-    """停在 ``ready`` 的存量行：启动得到 409，不是 500。"""
+    """停在 ``ready`` 的存量行：启动得到 409，不是 500。
+
+    2026-11-26（状态权威迁移）：拒绝信封换了形状。**旧契约**是
+    ``{"error": "conflict", "reason": "stage_mismatch"}``；**新契约**是唯一信封
+    ``{"error": {"code", "current_phase", "version"}}``——``code`` 是可判定的
+    原因（``STATE_NOT_ALLOWED``），相位与版本说明拒绝来自哪份状态。旧断言钉了
+    「这是一个冲突」和「原因是阶段不匹配」，新断言钉了原因、相位与版本。
+    """
     plan_id, project_dir = legacy_ready_plan
 
     client = TestClient(server.app)
@@ -139,7 +146,12 @@ def test_start_from_legacy_ready_row_is_409(legacy_ready_plan):
             f"got {response.status_code}: {response.text}"
         )
         body = response.json()
-        assert body.get("error") == "conflict", body
-        assert body.get("reason") == "stage_mismatch", body
+        assert body == {
+            "error": {
+                "code": "STATE_NOT_ALLOWED",
+                "current_phase": "ready",
+                "version": 0,
+            },
+        }, body
     finally:
         server._execution_state.pop(plan_id, None)

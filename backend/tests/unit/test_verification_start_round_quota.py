@@ -44,7 +44,10 @@ What it pins
 from __future__ import annotations
 
 import ast
+import copy
 import inspect
+import itertools
+from typing import NamedTuple
 
 import pytest
 
@@ -349,3 +352,508 @@ def test_resuming_a_parked_row_keeps_the_round_verdicts(tmp_path):
         assert after["verdicts"] == [{"vp_id": "VP-001", "verdict": "fail"}]
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# The admission set and the CAS set are the SAME set
+# ---------------------------------------------------------------------------
+#
+# The start endpoint has TWO gates, and they have to agree:
+#
+#   * the ADMISSION — ``state_authority.admit_stage(...,
+#     allowed_source_phases=_source_phases)`` — decides whether the
+#     start may happen at all;
+#   * the CAS — ``routing.try_mark_phase(plan_id, <the same set>,
+#     "verification_running")`` — is the version-checked write that
+#     actually moves the row.
+#
+# Handed different sets, the plan is admitted for a phase the CAS then
+# refuses (a 409 that reads like a race), or refused for a phase the
+# CAS would have moved.  The endpoint keeps the two in step by hand,
+# and the guard below is what says so.
+#
+# Both sides are read out of the endpoint's OWN source.  A copy in this
+# file would be a second list to drift — which is precisely the failure
+# this guard exists to catch.  So this file holds NO list of phases:
+# every phase it ever names, it reads from the endpoint.
+#
+# The order of the two sets is part of the contract as well.  The CAS's
+# set is spelled out as one expression, so a reordering there is a
+# drift even though both sets would still hold the same phases.
+
+_START_SOURCE = inspect.getsource(start_verification)
+
+# How many conditionals the endpoint's two source-phase sets consult.
+# The NAMES are read out of the source; only the COUNT is stated here,
+# because the count is the contract ("every combination of them has to
+# be equal on both sides").
+_EXPECTED_CONDITIONAL_COUNT = 4
+
+# A phase name that exists nowhere in the endpoint.  It is only ever
+# used to build the negative control below — a synthetic marker, not a
+# copy of anything the endpoint holds.
+_SYNTHETIC_PHASE = "synthetic_phase_that_is_in_no_source_set"
+
+
+class _Sides(NamedTuple):
+    """The two source-phase sets, read out of the endpoint's source.
+
+    ``chain_assignments`` are the assignments that build the set the
+    admission is handed; ``cas_argument`` is the expression the CAS is
+    handed; ``flags`` are the conditionals both sides consult.
+    """
+
+    chain_name: str
+    chain_assignments: tuple
+    cas_argument: ast.AST
+    flags: tuple
+
+
+def _start_function(tree):
+    """The endpoint's own function node, out of a parsed source."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == "start_verification":
+                return node
+    raise AssertionError(
+        "start_verification was not found in the parsed source — this "
+        "reader reads the endpoint's own source, so the endpoint has to "
+        "be in it"
+    )
+
+
+def _calls_to(func, attr):
+    """Every call to ``<something>.<attr>`` inside ``func``, in source order."""
+    return sorted(
+        (
+            node
+            for node in ast.walk(func)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == attr
+        ),
+        key=lambda node: node.lineno,
+    )
+
+
+def _conditional_flags(nodes):
+    """The names of the conditionals a set of phase expressions consult.
+
+    Ordered by where they appear in the source, so the list is stable.
+    """
+    found = []
+    for node in nodes:
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.IfExp):
+                assert isinstance(inner.test, ast.Name), (
+                    "a conditional source phase is expected to be guarded "
+                    f"by a name, got {ast.dump(inner.test)}"
+                )
+                if not any(inner is other for other in found):
+                    found.append(inner)
+    found.sort(key=lambda node: (node.lineno, node.col_offset))
+    names = []
+    for inner in found:
+        if inner.test.id not in names:
+            names.append(inner.test.id)
+    return names
+
+
+def _phase_expression(node, flags):
+    """Evaluate a source-phase expression under a set of flag values.
+
+    Three shapes are understood, and they are the three shapes the
+    endpoint uses: a tuple of phase names, a concatenation of two phase
+    tuples, and a conditional that contributes one phase or none.  A
+    shape this reader does not understand is a shape it must refuse to
+    guess about — so it fails loudly rather than reading a set that is
+    not there.
+    """
+    if isinstance(node, ast.Tuple):
+        phases = []
+        for element in node.elts:
+            assert (
+                isinstance(element, ast.Constant)
+                and isinstance(element.value, str)
+            ), f"expected a tuple of phase names, got {ast.dump(element)}"
+            phases.append(element.value)
+        return tuple(phases)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return (
+            _phase_expression(node.left, flags)
+            + _phase_expression(node.right, flags)
+        )
+    if isinstance(node, ast.IfExp):
+        assert isinstance(node.test, ast.Name), (
+            "a conditional source phase is expected to be guarded by a "
+            f"name, got {ast.dump(node.test)}"
+        )
+        branch = node.body if flags.get(node.test.id, False) else node.orelse
+        return _phase_expression(branch, flags)
+    raise AssertionError(
+        "this reader does not understand the shape of a source-phase "
+        f"expression: {ast.dump(node)}"
+    )
+
+
+def _read_sides(tree):
+    """Read BOTH source-phase sets out of the endpoint's own source.
+
+    Nothing here is a list of phases: the base tuple and every
+    conditional come from the parsed source, and the two sides are
+    compared by evaluating them against the same flag values.
+    """
+    func = _start_function(tree)
+
+    # --- the CAS side -------------------------------------------------
+    cas_calls = _calls_to(func, "try_mark_phase")
+    assert len(cas_calls) == 1, (
+        "expected exactly one try_mark_phase call in start_verification, "
+        f"found {len(cas_calls)} — the CAS's source-phase set has to be "
+        "unambiguous for this guard to read it"
+    )
+    cas_call = cas_calls[0]
+    assert len(cas_call.args) >= 3, (
+        "the routing CAS is expected to be called with (plan_id, "
+        f"source_phases, new_phase); got {len(cas_call.args)} positional "
+        "arguments"
+    )
+    target = cas_call.args[2]
+    assert (
+        isinstance(target, ast.Constant)
+        and target.value == "verification_running"
+    ), (
+        "the CAS in start_verification is expected to move the row to "
+        "'verification_running'; the call this file reads moves it to "
+        f"{ast.dump(target)}"
+    )
+
+    # --- the admission side -------------------------------------------
+    admission_calls = _calls_to(func, "admit_stage")
+    assert len(admission_calls) >= 2, (
+        "the start endpoint is expected to admit through at least two "
+        f"admit_stage call sites, found {len(admission_calls)}"
+    )
+    handed = []
+    for call in admission_calls:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        assert "allowed_source_phases" in keywords, (
+            "an admit_stage call site does not hand over "
+            "allowed_source_phases at all"
+        )
+        handed.append(keywords["allowed_source_phases"])
+    for value in handed:
+        assert isinstance(value, ast.Name), (
+            "the admission is expected to hand over the NAME of the "
+            "source-phase chain, not an inline expression: "
+            f"{ast.dump(value)}"
+        )
+    for value in handed[1:]:
+        assert value.id == handed[0].id, (
+            "every admit_stage call site has to hand over the SAME "
+            "source-phase chain; one of them hands over "
+            f"{value.id!r} instead of {handed[0].id!r}"
+        )
+    chain_name = handed[0].id
+
+    chain_assignments = tuple(
+        sorted(
+            (
+                node
+                for node in ast.walk(func)
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == chain_name
+            ),
+            key=lambda node: node.lineno,
+        )
+    )
+    assert len(chain_assignments) >= 2, (
+        f"the source-phase chain {chain_name!r} is expected to be a base "
+        "tuple plus at least one conditional append; found "
+        f"{len(chain_assignments)} assignments to it"
+    )
+
+    # --- the conditionals the two sides consult ------------------------
+    admission_flags = _conditional_flags(chain_assignments[1:])
+    cas_flags = _conditional_flags((cas_call.args[1],))
+    assert set(admission_flags) == set(cas_flags), (
+        "the admission and the CAS consult different conditionals: "
+        f"{sorted(set(admission_flags) ^ set(cas_flags))}"
+    )
+    flags = tuple(admission_flags)
+    assert len(flags) == _EXPECTED_CONDITIONAL_COUNT, (
+        "the endpoint's source-phase sets are expected to consult "
+        f"{_EXPECTED_CONDITIONAL_COUNT} conditionals, found "
+        f"{len(flags)}: {list(flags)}"
+    )
+
+    return _Sides(
+        chain_name=chain_name,
+        chain_assignments=chain_assignments,
+        cas_argument=cas_call.args[1],
+        flags=flags,
+    )
+
+
+def _admission_phases(sides, flags):
+    """The source-phase set the admission is handed, under ``flags``."""
+    chain = sides.chain_assignments
+    phases = _phase_expression(chain[0].value, flags)
+    for assignment in chain[1:]:
+        value = assignment.value
+        assert isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add), (
+            "the source-phase chain is expected to append with '+', got "
+            f"{ast.dump(value)}"
+        )
+        assert (
+            isinstance(value.left, ast.Name)
+            and value.left.id == sides.chain_name
+        ), (
+            "the source-phase chain is expected to append to itself, got "
+            f"{ast.dump(value.left)}"
+        )
+        phases = phases + _phase_expression(value.right, flags)
+    return phases
+
+
+def _cas_phases(sides, flags):
+    """The source-phase set the routing CAS is handed, under ``flags``."""
+    return _phase_expression(sides.cas_argument, flags)
+
+
+def _phases_agree(admission, cas):
+    """Do the two sides name the same phases, in the same order?
+
+    The order is part of the contract: the CAS's set is spelled out as
+    one expression, so a reordering there is a drift even though both
+    sets would still hold the same phases.
+    """
+    if set(admission) != set(cas):
+        return False
+    return list(admission) == list(cas)
+
+
+def _flag_combination(index, flags):
+    """The ``index``-th combination of the endpoint's conditionals."""
+    combinations = list(itertools.product((False, True), repeat=len(flags)))
+    return dict(zip(flags, combinations[index % len(combinations)]))
+
+
+def _combination_id(index):
+    """A readable id for a combination — the conditionals that are on."""
+    try:
+        sides = _read_sides(ast.parse(_START_SOURCE))
+    except Exception:  # noqa: BLE001 — an id must never break collection
+        return str(index)
+    flags = _flag_combination(index, sides.flags)
+    on = [name.lstrip("_") for name, value in flags.items() if value]
+    return "-".join(on) if on else "none"
+
+
+def test_the_cas_hands_over_one_set_and_moves_to_verification_running():
+    """The CAS this guard reads is the one the endpoint actually makes.
+
+    One call site, and it moves the row to ``verification_running`` —
+    the phase the admission admits towards.  A second call site, or a
+    CAS that moved the row somewhere else, would leave this file
+    reading a set that is not the one that decides anything.
+    """
+    func = _start_function(ast.parse(_START_SOURCE))
+    calls = _calls_to(func, "try_mark_phase")
+    assert len(calls) == 1, (
+        "expected exactly one try_mark_phase call in start_verification, "
+        f"found {len(calls)} — the CAS's source-phase set has to be "
+        "unambiguous for this guard to read it"
+    )
+    call = calls[0]
+    assert len(call.args) >= 3, (
+        "the routing CAS is expected to be called with (plan_id, "
+        f"source_phases, new_phase); got {len(call.args)} positional "
+        "arguments"
+    )
+    target = call.args[2]
+    assert (
+        isinstance(target, ast.Constant)
+        and target.value == "verification_running"
+    ), (
+        "the CAS in start_verification is expected to move the row to "
+        "'verification_running'; the call this file reads moves it to "
+        f"{ast.dump(target)}"
+    )
+
+
+def test_every_admission_call_site_hands_over_the_same_source_phase_chain():
+    """Both admission call sites hand over one and the same chain.
+
+    The start admits twice: once for a plan that already has a routing
+    row, and once more for a plan that only had the legacy state file
+    and had a row created for it.  If one of the two handed over a
+    different set, the second attempt would admit a plan the first
+    refused — and this guard would be reading a chain that nobody is
+    actually given.
+    """
+    func = _start_function(ast.parse(_START_SOURCE))
+    calls = _calls_to(func, "admit_stage")
+    assert len(calls) >= 2, (
+        "the start endpoint is expected to admit through at least two "
+        f"admit_stage call sites, found {len(calls)}"
+    )
+
+    handed = []
+    for call in calls:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        assert "allowed_source_phases" in keywords
+        handed.append(keywords["allowed_source_phases"])
+
+    for value in handed:
+        assert isinstance(value, ast.Name), (
+            "an admission call site hands over an inline expression "
+            "instead of the source-phase chain: "
+            f"{ast.dump(value)}"
+        )
+    assert len({value.id for value in handed}) == 1, (
+        "the admission call sites hand over different source-phase "
+        "chains: "
+        f"{sorted({value.id for value in handed})}"
+    )
+
+
+@pytest.mark.parametrize(
+    "combination",
+    range(2 ** _EXPECTED_CONDITIONAL_COUNT),
+    ids=_combination_id,
+)
+def test_the_admission_and_the_cas_are_handed_the_same_source_phases(
+    combination,
+):
+    """The two gates of the start endpoint agree, in every situation.
+
+    The admission asks "may a start begin from this phase?" and the CAS
+    asks "may the row move from this phase?".  They are two gates in
+    front of the same start, so the phase list they are handed has to
+    be the same list — for every combination of the conditionals the
+    endpoint consults, not just for the common one.
+
+    Both sides are read out of the endpoint's own source, so this test
+    compares the endpoint with ITSELF: it can only go red when the
+    endpoint's two sides have drifted apart.
+    """
+    sides = _read_sides(ast.parse(_START_SOURCE))
+    flags = _flag_combination(combination, sides.flags)
+
+    admission = _admission_phases(sides, flags)
+    cas = _cas_phases(sides, flags)
+
+    assert _phases_agree(admission, cas), (
+        "the admission and the routing CAS were handed different "
+        f"source-phase sets for {flags}: "
+        f"admission={list(admission)} cas={list(cas)}"
+    )
+
+
+def _source_without_admission_phase(tree, phase):
+    """A copy of the endpoint's source with ``phase`` dropped from the
+    admission side.
+
+    The CAS side is left alone — that is the point: the copy is what a
+    one-sided edit would look like.
+    """
+    mutated = copy.deepcopy(tree)
+    sides = _read_sides(mutated)
+    for assignment in sides.chain_assignments[1:]:
+        conditional = assignment.value.right
+        if not isinstance(conditional, ast.IfExp):
+            continue
+        body = conditional.body
+        if not isinstance(body, ast.Tuple):
+            continue
+        kept = [
+            element
+            for element in body.elts
+            if not (
+                isinstance(element, ast.Constant) and element.value == phase
+            )
+        ]
+        if len(kept) != len(body.elts):
+            conditional.body = ast.Tuple(elts=kept, ctx=ast.Load())
+            return ast.unparse(mutated)
+    raise AssertionError(
+        f"the admission side does not contribute {phase!r} — the negative "
+        "control could not be built"
+    )
+
+
+def _source_with_extra_admission_phase(tree, phase):
+    """A copy of the endpoint's source with one phase ADDED to the
+    admission side."""
+    mutated = copy.deepcopy(tree)
+    sides = _read_sides(mutated)
+    base = sides.chain_assignments[0].value
+    assert isinstance(base, ast.Tuple), (
+        "the source-phase chain is expected to start with a tuple, got "
+        f"{ast.dump(base)}"
+    )
+    base.elts.append(ast.Constant(value=phase))
+    return ast.unparse(mutated)
+
+
+def test_the_guard_catches_an_admission_side_that_lost_a_phase():
+    """The guard is not vacuous: it goes red when the admission drifts.
+
+    A source copy whose admission side no longer contributes one of the
+    phases — the drift this guard exists to catch — has to be judged
+    UNEQUAL by the very same decision the guard above makes.  Without
+    this, a guard that compared nothing would still read green.
+    """
+    original = _read_sides(ast.parse(_START_SOURCE))
+    flags = {name: True for name in original.flags}
+    assert _phases_agree(
+        _admission_phases(original, flags), _cas_phases(original, flags)
+    ), "the endpoint's two sides do not agree to begin with"
+
+    mutated = _read_sides(
+        ast.parse(_source_without_admission_phase(
+            ast.parse(_START_SOURCE), "queued",
+        ))
+    )
+    admission = _admission_phases(mutated, flags)
+    cas = _cas_phases(mutated, flags)
+
+    assert not _phases_agree(admission, cas), (
+        "the guard did not notice that the admission side lost 'queued' "
+        "— the guard is blind to admission-side drift"
+    )
+    assert "queued" in cas
+    assert "queued" not in admission
+
+
+def test_the_guard_catches_an_admission_side_that_gained_a_phase():
+    """The guard also goes red when the admission gains a phase.
+
+    The other direction of the drift: a phase the CAS does not accept
+    sneaks into the admission, so the plan is admitted for a phase the
+    CAS then refuses.  Same decision function, opposite direction.
+    """
+    original = _read_sides(ast.parse(_START_SOURCE))
+    flags = {name: True for name in original.flags}
+    assert _phases_agree(
+        _admission_phases(original, flags), _cas_phases(original, flags)
+    ), "the endpoint's two sides do not agree to begin with"
+
+    mutated = _read_sides(
+        ast.parse(_source_with_extra_admission_phase(
+            ast.parse(_START_SOURCE), _SYNTHETIC_PHASE,
+        ))
+    )
+    admission = _admission_phases(mutated, flags)
+    cas = _cas_phases(mutated, flags)
+
+    assert not _phases_agree(admission, cas), (
+        "the guard did not notice that the admission side gained "
+        f"{_SYNTHETIC_PHASE!r} — the guard is blind to admission-side "
+        "drift"
+    )
+    assert _SYNTHETIC_PHASE in admission
+    assert _SYNTHETIC_PHASE not in cas

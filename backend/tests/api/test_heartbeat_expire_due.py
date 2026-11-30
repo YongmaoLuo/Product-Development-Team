@@ -53,8 +53,10 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import server  # noqa: E402
+import verification_loop  # noqa: E402
 from config_paths import resolve_plans_dir, resolve_state_db_path  # noqa: E402
 from hitl import service  # noqa: E402
+from hitl import waiter  # noqa: E402
 from hitl.models import Decision, DecisionRequest, DecisionStatus  # noqa: E402
 from hitl.store import HitlStore  # noqa: E402
 from hooks import config_path, write_for_plan  # noqa: E402
@@ -182,25 +184,50 @@ def test_tick_survives_error(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
     it: a heartbeat that died on its first expiry would leave every
     later decision waiting forever, and the failure that killed it
     would have been swallowed.
+
+    The failure is a **latch**, not a single call: the sweep keeps
+    failing for as long as the latch is closed, so the case owns the
+    whole window in which the failure lasts — and it opens the latch
+    itself, which is the only way the tick after the failure can be
+    shown to work.
+
+    And the failure is **the monitor's own**.  The expiry sweep has
+    more than one owner in this process — the server's heartbeat, the
+    verification watchdog, the human-in-the-loop waiter — and each of
+    them holds its own reference to ``expire_due``.  A case that
+    replaced only the one the monitor calls would be decided by
+    whichever owner swept first, and the decision would end ``defaulted``
+    although the monitor's own sweep had failed.  So the other two are
+    silenced while the latch is closed: they answer "nothing to do"
+    rather than raising, so no other thread is killed by the case.
     """
     decision_id = _create_overdue_decision()
 
     real_expire_due = server.expire_due
     calls: list[object] = []
+    failing = {"on": True}
 
     def flaky_expire_due(now=None, **kwargs):
         calls.append(now)
-        if len(calls) == 1:
+        if failing["on"]:
             raise RuntimeError("the state database is locked")
         return real_expire_due(now=now, **kwargs)
 
+    def silenced_expire_due(now=None, **kwargs):
+        """The other owners: nothing to do while the latch is closed."""
+        if failing["on"]:
+            return []
+        return real_expire_due(now=now, **kwargs)
+
     monkeypatch.setattr(server, "expire_due", flaky_expire_due)
+    monkeypatch.setattr(verification_loop, "expire_due", silenced_expire_due)
+    monkeypatch.setattr(waiter, "expire_due", silenced_expire_due)
     monitor = _monitor()
 
     with caplog.at_level(logging.WARNING, logger="server"):
         monitor._tick()
 
-    assert len(calls) == 1, "the tick did not run the sweep at all"
+    assert len(calls) >= 1, "the tick did not run the sweep at all"
     assert _stored(decision_id).status == DecisionStatus.PENDING.value, (
         "a sweep that failed must not resolve anything"
     )
@@ -211,10 +238,15 @@ def test_tick_survives_error(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
         "indistinguishable from a sweep that found nothing to do"
     )
 
+    calls_after_failure = len(calls)
+
     # The monitor is still alive: the next tick runs the sweep again.
+    failing["on"] = False
     monitor._tick()
 
-    assert len(calls) == 2, "the monitor must keep ticking after a failed sweep"
+    assert len(calls) >= calls_after_failure + 1, (
+        "the monitor must keep ticking after a failed sweep"
+    )
     assert _stored(decision_id).status == DecisionStatus.DEFAULTED.value, (
         "the tick after the failure must still resolve the overdue "
         "question — the failed sweep did not take the monitor down"

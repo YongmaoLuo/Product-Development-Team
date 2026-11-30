@@ -284,27 +284,75 @@ def _statement_constants(tree: ast.AST) -> list[ast.Constant]:
     ]
 
 
+#: The kind recorded for a write that reaches the column through the
+#: state authority instead of a hand-written SQL statement.  The write
+#: path converged: the repository hands the authority a **payload** and
+#: the authority owns the row.
+AUTHORITY_WRITE_KIND = "authority"
+
+
+def _authority_payload_writers(tree: ast.AST) -> list[int]:
+    """The line numbers of the authority payloads that write the column.
+
+    The write path converged on the state authority, so the column is no
+    longer written by a hand-written ``UPDATE``: the repository builds a
+    payload — ``{"plan_routing": {"verification": ...}}`` — and the
+    authority turns it into the row write.  A scanner that only knows
+    about SQL strings therefore finds *nothing*, and "no violation" then
+    means "the scanner is looking in the wrong place", not "the column
+    is clean".  That is the failure this shape closes.
+
+    The shape is what counts: a dict literal whose ``plan_routing`` key
+    carries a dict literal with a ``verification`` key.  The value is not
+    inspected — what the authority does with the payload is the
+    authority's business; the payload only has to *name* the column to be
+    a write of that column.
+    """
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key, value in zip(node.keys, node.values):
+            if not (
+                isinstance(key, ast.Constant) and key.value == ROUTING_TABLE
+            ):
+                continue
+            if not isinstance(value, ast.Dict):
+                continue
+            for inner in value.keys:
+                if (
+                    isinstance(inner, ast.Constant)
+                    and inner.value == MIRROR_COLUMN
+                ):
+                    lines.append(node.lineno)
+                    break
+    return lines
+
+
 @lru_cache(maxsize=1)
 def _mirror_column_writers() -> tuple[tuple[str, int, str], ...]:
-    """``(path relative to backend/, line number, "update"/"insert")``.
+    """``(path relative to backend/, line number, kind)``.
 
     The whole production tree is scanned — the claim is "exactly one
     writer in the tree", and a claim about the tree cannot be answered by
     a list of files somebody remembered to add.
+
+    Two shapes of write count, and they land in the **same** set: the
+    hand-written SQL statement (``"update"`` / ``"insert"``) and the
+    payload the write path hands to the state authority
+    (``"authority"``).  A scanner that knew only about SQL would report
+    an empty tree, and an empty tree is not a clean tree.
     """
     hits: list[tuple[str, int, str]] = []
     for path, source in app_source_module.app_sources():
         tree = ast.parse(source)
+        rel_path = str(path.relative_to(BACKEND_DIR))
         for node in _statement_constants(tree):
             kind = _mirror_column_write_kind(node.value)
             if kind is not None:
-                hits.append(
-                    (
-                        str(path.relative_to(BACKEND_DIR)),
-                        node.lineno,
-                        kind,
-                    )
-                )
+                hits.append((rel_path, node.lineno, kind))
+        for lineno in _authority_payload_writers(tree):
+            hits.append((rel_path, lineno, AUTHORITY_WRITE_KIND))
     return tuple(hits)
 
 
@@ -415,11 +463,20 @@ def test_write_plan_state_takes_no_verification() -> None:
 def test_only_baseline_writer_touches_the_column() -> None:
     """One owner in the whole tree: ``write_verification_baseline``.
 
-    The baseline writer needs two statements — an ``INSERT`` for the row
-    that does not exist yet and an ``UPDATE`` for the one that does — so
-    the claim is about the **owner**, not about the number of
-    statements: exactly one function in the tree writes the column, and
-    it is ``RoutingRepository.write_verification_baseline``.
+    The claim has two halves and both of them are checked here.  The
+    **owner**: exactly one function in the tree writes the column, and it
+    is ``RoutingRepository.write_verification_baseline``.  The **count**:
+    exactly one write of the column exists — one statement, whether it is
+    a hand-written ``UPDATE`` / ``INSERT`` or the payload the write path
+    hands to the state authority (``{"plan_routing": {"verification": …}}``).
+    The write path converged on the authority, so the payload is the
+    write now, and the count is counted over *both* shapes: a scanner
+    that only knew about SQL would count zero and call it clean, and
+    "zero UPDATE statements" is not a clean tree, it is a blind one.
+
+    The two halves are not the same check.  The owner set says *where*
+    the write is; the count says there is no second one hiding in a
+    shape the scanner did not recognise.  Both are kept.
     """
     writers = _mirror_column_writers()
 
@@ -441,9 +498,8 @@ def test_only_baseline_writer_touches_the_column() -> None:
         f"{ROUTING_REPOSITORY}::{BASELINE_WRITER}."
     )
 
-    updates = [writer for writer in writers if writer[2] == "update"]
-    assert len(updates) == 1, (
-        f"{len(updates)} UPDATE statement(s) write the column: {updates}. "
+    assert len(writers) == 1, (
+        f"{len(writers)} statement(s) write the column: {writers}. "
         "There is one: the narrow baseline write."
     )
 
@@ -452,7 +508,7 @@ def test_only_baseline_writer_touches_the_column() -> None:
         f"{BASELINE_WRITER} is not defined in {ROUTING_REPOSITORY} — the "
         "column has no writer at all"
     )
-    rel_path, lineno, _kind = updates[0]
+    rel_path, lineno, _kind = writers[0]
     assert writer.lineno <= lineno <= (writer.end_lineno or writer.lineno), (
         f"{rel_path}:{lineno} is outside {BASELINE_WRITER} "
         f"(lines {writer.lineno}-{writer.end_lineno})"
@@ -868,6 +924,44 @@ def test_the_scanner_finds_a_violation() -> None:
     )
     assert not _writes_mirror_column(other_table), (
         "the scanner confused the authoritative table with the mirror"
+    )
+
+
+def test_the_authority_payload_scanner_finds_a_violation() -> None:
+    """The authority-payload detector is not blind.
+
+    The write path converged on the state authority, so the column is
+    written by a **payload** rather than by a hand-written ``UPDATE``.
+    A detector that reported "no violation" for every payload would make
+    ``test_only_baseline_writer_touches_the_column`` green forever — and
+    a green gate that cannot see a violation is worse than no gate,
+    because it is trusted.
+
+    The three inputs are the same three the SQL scanner is checked
+    against: the violation, a payload that writes a column the routing
+    row still owns, and a payload for the authoritative table.
+    """
+    violation = ast.parse(
+        "writes = {'plan_routing': {'verification': '{\"status\": \"x\"}'}}"
+    )
+    assert _authority_payload_writers(violation) == [1], (
+        "the payload scanner missed a mirror write it should have found"
+    )
+
+    clean = ast.parse(
+        "writes = {'plan_routing': {'completed_phases': '[]'}}"
+    )
+    assert _authority_payload_writers(clean) == [], (
+        "the payload scanner reported a mirror write in a payload that "
+        "writes none"
+    )
+
+    other_table = ast.parse(
+        "writes = {'plan_verification': {'verification_status': 'running'}}"
+    )
+    assert _authority_payload_writers(other_table) == [], (
+        "the payload scanner confused the authoritative table with the "
+        "mirror"
     )
 
 

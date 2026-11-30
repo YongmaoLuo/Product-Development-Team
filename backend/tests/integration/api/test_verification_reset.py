@@ -55,6 +55,27 @@ from state_machine.repositories.verification_repository import (
 
 PLAN_ID = "20260915-reset-target"
 
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25: a handle record is the process, the role, the
+#: generation, the token and the plan directory.  It carries no status
+#: string and no round fact, because those are the second answer to
+#: "is the round running?" and the second answer is the one that goes
+#: stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
+def _assert_handle_registry_holds_handles_only() -> None:
+    """The handle registry carries handle fields — and nothing else."""
+    for plan_id, record in server._verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; "
+            f"plan {plan_id!r} carries {sorted(extra)!r}"
+        )
+
 
 class _DormantThread:
     """``threading.Thread`` stub that never actually starts a thread."""
@@ -71,7 +92,21 @@ class _DormantThread:
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    """Per-test PLANS_DIR + state.db isolation."""
+    """Per-test PLANS_DIR + state.db isolation.
+
+    2026-11-25 (the state-authority migration): the round's own facts
+    live in ``server._verification_legacy_state`` — that is where the
+    production writers put them, and where the reset endpoint drops
+    them.  ``server._verification_state`` is the HANDLE registry: a
+    record there carries the process, the role, the generation, the
+    token and the plan directory, and nothing else.
+
+    Old contract: every fact was read from and written to
+    ``server._verification_state``.
+    New contract: the facts are read from and written to
+    ``server._verification_legacy_state``, and the handle registry is
+    additionally proven to hold handle fields ONLY.
+    """
     plans_dir = tmp_path / "plans"
     plans_dir.mkdir()
     db_path = tmp_path / "state.db"
@@ -81,12 +116,15 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
     server._execution_state.clear()
+    server._verification_legacy_state.clear()
     server._verification_state.clear()
     monkeypatch.setattr(server.threading, "Thread", _DormantThread)
 
     yield plans_dir, conn, db_path
 
+    _assert_handle_registry_holds_handles_only()
     server._execution_state.clear()
+    server._verification_legacy_state.clear()
     server._verification_state.clear()
     conn.close()
 
@@ -343,7 +381,7 @@ def test_clear_verification_plan_opts_back_into_regeneration(env, client):
 def test_reset_drops_the_in_memory_state(env, client):
     plans_dir, _conn, db_path = env
     _seed_mid_flight_plan(plans_dir, db_path)
-    server._verification_state[PLAN_ID] = {
+    server._verification_legacy_state[PLAN_ID] = {
         "verification_status": "failed",
         "verification_round": 2,
         "stop_reason": "no_repair_tasks",
@@ -353,7 +391,7 @@ def test_reset_drops_the_in_memory_state(env, client):
     resp = client.post(f"/api/verification/{PLAN_ID}/reset", json={})
     assert resp.status_code == 200, resp.text
 
-    assert PLAN_ID not in server._verification_state, (
+    assert PLAN_ID not in server._verification_legacy_state, (
         "a surviving in-memory entry is how a reset silently un-resets: "
         "/status keeps reporting the old verdict from it"
     )
@@ -401,7 +439,7 @@ def test_start_is_admitted_after_a_reset(env, client, monkeypatch):
 def test_a_live_round_is_refused_unless_forced(env, client):
     plans_dir, _conn, db_path = env
     _seed_mid_flight_plan(plans_dir, db_path)
-    server._verification_state[PLAN_ID] = {
+    server._verification_legacy_state[PLAN_ID] = {
         "verification_status": "running",
         "thread": None,
     }
@@ -418,7 +456,7 @@ def test_a_live_round_is_refused_unless_forced(env, client):
 def test_force_cancels_the_live_round_and_resets(env, client):
     plans_dir, _conn, db_path = env
     _seed_mid_flight_plan(plans_dir, db_path)
-    server._verification_state[PLAN_ID] = {
+    server._verification_legacy_state[PLAN_ID] = {
         "verification_status": "running",
         "thread": None,
     }

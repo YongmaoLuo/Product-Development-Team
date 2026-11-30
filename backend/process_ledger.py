@@ -139,6 +139,8 @@ _RECORD_FIELDS = (
     "cwd",
     "owner_pid",
     "owner_role",
+    "epoch",
+    "token",
     "state",
     "created_at",
     "ended_at",
@@ -194,6 +196,11 @@ class ProcessRecord:
     ``owner_pid`` / ``owner_role`` say who started it, which is what
     lets a shutdown sweep distinguish "our process" from "somebody
     else's process that happens to have the same pid".
+
+    ``epoch`` and ``token`` say **which generation** the process belongs
+    to.  They are what makes a fact recognisable as stale: a fact written
+    by an older generation is late, not current, and the recovery scan
+    and the orphan reaper both find their processes by the token.
     """
 
     plan_id: str
@@ -205,6 +212,8 @@ class ProcessRecord:
     cwd: str
     owner_pid: int
     owner_role: str
+    epoch: int = 0
+    token: str = ""
     state: str = STATE_ALIVE
     created_at: float = field(default_factory=time.time)
     ended_at: Optional[float] = None
@@ -233,6 +242,11 @@ class ProcessRecord:
         # line. A mutable list would let a caller change what the
         # ledger says a process was running after the fact.
         self.cmdline = _normalise_cmdline(self.cmdline)
+        # The generation is normalised the same way: a record read back
+        # from disk may carry anything at all, and a fact whose epoch is
+        # not a number cannot be compared with the epoch it expects.
+        self.epoch = _as_int(self.epoch)
+        self.token = str(self.token or "")
         self.argv0_alias = str(self.argv0_alias or "").strip() or (
             executable_identity(self.cmdline[0]) if self.cmdline else ""
         )
@@ -337,6 +351,12 @@ def record_spawn(plan_dir: Any, record: Any) -> None:
     The record is stored as *alive*: a spawn is the statement that the
     process is running, so any stale ``state`` on the object handed in
     is overwritten rather than carried into the ledger.
+
+    The event names the generation — ``role``, ``epoch`` and ``token`` —
+    at the top level as well as inside the record.  A reader that wants
+    to know "which generation is this process of" must not have to dig
+    into a nested dict to find out, and the orphan reaper finds its
+    processes by exactly this token.
     """
     live = replace(
         _coerce_record(record),
@@ -349,6 +369,8 @@ def record_spawn(plan_dir: Any, record: Any) -> None:
         "terminal": False,
         "pid": live.pid,
         "role": live.role,
+        "epoch": live.epoch,
+        "token": live.token,
         "record": live.to_dict(),
     }
     with _ledger_lock:
@@ -374,6 +396,10 @@ def record_exit(
     The event is appended either way — an exit for an unknown pid is
     still evidence, and dropping it would leave the ledger unable to
     explain what happened.
+
+    The generation — ``role``, ``epoch`` and ``token`` — is carried over
+    from the live record, so an exit says which generation it ended and
+    not merely which pid stopped.
     """
     pid = _as_int(pid)
     record = live_records(plan_dir).get(pid)
@@ -393,6 +419,8 @@ def record_exit(
             {
                 "plan_id": record.plan_id,
                 "role": record.role,
+                "epoch": record.epoch,
+                "token": record.token,
                 "pgid": record.pgid,
                 "cmdline": list(record.cmdline),
                 "cwd": record.cwd,
@@ -599,6 +627,8 @@ def _record_from_event(event: Mapping[str, Any]) -> Optional[ProcessRecord]:
             cwd=str(payload.get("cwd") or ""),
             owner_pid=_as_int(payload.get("owner_pid")),
             owner_role=str(payload.get("owner_role") or ""),
+            epoch=_as_int(payload.get("epoch")),
+            token=str(payload.get("token") or ""),
             state=str(payload.get("state") or STATE_ALIVE),
             created_at=_as_float(payload.get("created_at"), time.time()),
             ended_at=(

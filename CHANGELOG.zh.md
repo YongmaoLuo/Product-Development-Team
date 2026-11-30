@@ -116,8 +116,175 @@
 
 ### 判定语义变更
 
+- **静态门禁的冻结基线随已批准的设计前移。** 状态权威这一轮改动既改了 schema 长什么样，
+  也改了写路径怎么做，于是
+  `backend/tests/static_gates/test_verification_mode_scope_gates.py` 里的三处冻结基线，
+  以及
+  `backend/tests/static_gates/test_sqlite_schema_tables_exactly_four_plus_version.py`
+  里的那份期望表集合，都被重新钉到本分支的批准态：schema 的 DDL 哈希、
+  `backend/verification_loop.py` 的逐字节哈希、
+  `backend/state_machine/db/schema.py` 的逐字节哈希，以及期望的 `sqlite_master` 表集合 ——
+  后者恰好多出一个名字 `state_audit`，那是权威写在它自己那张表旁边的只追加审计表。
+  DDL 哈希背后的增量就是这张表，加上加到 `plan_routing` 上的执行器身份列。
+  **前移冻结不是放松门禁**：被比较的范围、被断言的集合、每一处逐字节比对的强度都没变，
+  所以这些文件下一次未获批准的编辑照样把门禁打红。
+
 *判定语义发生了变化。小节名在两种语言里保持一致，是刻意的：CI 门禁在两份变更
 日志里读的是同一个字符串，而只存在于其中一份的小节，有一半读者看不到。*
+
+- **状态快照的四个验证字段只有一个来源，而镜像列不是那个来源。**
+  `GET /api/plan/{id}/status` 回答 `verification_status` /
+  `verification_round` / `verification_max_rounds` / `verification_stop_reason`，
+  而卡片头是这四个字段的纯函数。它们曾经有**两个**来源：权威表
+  `plan_verification`，以及镜像列 `plan_routing.verification` —— 读路径过去会
+  和解两者：一个「终态」的镜像判决压过陈旧的 `plan_verification` 值，并为此发
+  一条限流告警。
+
+  和解层没了，因为镜像列不再承载判决。它剩下的唯一写者是
+  `backend/state_machine/repositories/routing_repository.py` 里的
+  `RoutingRepository.write_verification_baseline`，它往这一列里冻结被审过的基线
+  —— 以及基线所冻结自的那份文档的哈希。一个只装冻结基线的列回答不了「这条
+  计划的判决是什么」，所以它没有可被和解的对象；而让它压过权威行，发布的就是
+  一个没有任何写路径支持的判决。这一列本身**没有被删**：基线就住在那里，而且
+  只住在那里。和解层与它的限流表已从 `backend/plan_status.py` 和
+  `backend/routes/plans.py` 里删除；四个字段如今只来自 `plan_verification` 那一行。
+
+  停止动作也不再把状态字符串写进委派轮次的句柄记录。`backend/routes/verification.py`
+  带回 2026-11-13 的「process facts first」条件：只有背后没有进程的记录（legacy
+  轮次的记录）才接收 `verification_status` / `stop_reason` / `updated_at`。
+  持久的 `plan_verification` 写入不变。
+
+  **本次合并的已知遗留。每一项都是只在一侧存活下来的 hunk；这里逐条点名，
+  没有任何一项被当成已解决。下面把两种状态分开写，因为在本分支上它们分开了：
+  *元素* —— 落败那一侧带过来、而这棵树至今没有的那个元素 —— 每一条都仍是
+  未恢复的；挨着它的*门禁*则可能因为本分支的合同在合并中胜出而转绿、或者
+  冻结基线被前移。那边的门禁转绿并不等于元素回来了。**
+
+  - *本分支侧 ——* `backend/verification_loop.py:1708`
+    （`_update_plan_state_to_terminal`）不在合并后的树里。它把轮次的终态判决
+    写在状态权威之外的 `plan_routing.verification` 上。**不恢复**：恢复它等于
+    在 `state_authority.apply` / `bootstrap_plan` 之外写 `plan_routing.verification`，
+    这与单写路径门禁
+    （`backend/tests/static_gates/test_authority_write_path_is_single.py`）以及
+    「未声明的写入必须判失败、不得放宽」的守卫互斥，并且会把
+    `backend/tests/static_gates/test_verification_mirror_write_removed.py` 打红
+    —— 那道门禁钉的正是这台机器的消失。**元素仍未恢复**：这个函数在本树上
+    不存在 —— 本分支侧的镜像用例拿到的仍是
+    `AttributeError: module 'verification_loop' has no attribute '_update_plan_state_to_terminal'`
+    —— 而钉住它消失的那道门禁
+    `backend/tests/static_gates/test_verification_mirror_write_removed.py`
+    今天是绿的，恰恰是因为机器没了。
+    另一侧的语义落在轮次收尾那次对权威 `plan_verification` 行的写入上：
+    `backend/verification_loop.py` 里的 `_persist_verification_terminal`
+    把这个判决交给
+    `backend/state_machine/repositories/verification_repository.py:471`
+    （`complete_round`）—— 轮次终态就是在那里记到那一行上的，而那个文件的
+    字节被下面的 pin 表逐字节冻结
+    （`backend/tests/static_gates/test_verification_mode_scope_gates.py`），
+    所以这个锚点不会因为循环被改写而漂移。
+  - *本分支侧 ——* `backend/state_machine/repositories/verification_repository.py` 里的
+    `_mirror_verification_to_routing` 同样不在合并后的树里：同一台镜像写机器，
+    往下沉了一层，落在仓储自己身上。**不恢复**，理由同上。**元素仍未恢复**：
+    这个名字在整棵树里没有定义，唯一提及是
+    `backend/tests/unit/test_single_write_path.py:79` 的一处注释，该文件被冻结的
+    字节也正是没有它的那些（见下面冻结基线那一条）。这一列剩下的唯一写者是
+    `RoutingRepository.write_verification_baseline`
+    （`backend/state_machine/repositories/routing_repository.py:862`），而它发出的
+    那次写走的是权威路径（`backend/state_machine/repositories/routing_repository.py:909`）。
+  - *上游侧 ——* `backend/state_machine/repositories/routing_repository.py` 里直写的
+    `INSERT` / `UPDATE plan_routing ... verification` SQL 片段不在合并后的树里。
+    **不恢复**：本分支上每一次 `plan_routing` 写都走状态权威，所以仓储内部的一句
+    直写 SQL 正是单写路径门禁要禁的东西。**元素仍未恢复**：那个文件今天没有一句
+    手写的路由 SQL。它的语义由权威路径承接 ——
+    `backend/state_machine/repositories/routing_repository.py:862` 与 `:909`。
+  - *上游侧 ——* `backend/routes/verification.py` 里 2026-11-04 那十行理由（解释
+    相位重置为什么不能清 `verification` 列）没有以原文形态进树。**不逐字恢复**：
+    合并后的注记（`backend/routes/verification.py:421-430`）陈述的是同一条规则
+    —— 这一列装的是冻结基线，而相位重置并不作废它 —— 但想找上游那句话的读者
+    找不到它。**元素仍未恢复**：树里没有上游那句原文，只有陈述同一条规则的
+    合并后注记。
+  - *base 侧 ——* `backend/tests/static_gates/test_plan_routing_verification_is_not_a_source.py`
+    里的 `test_only_baseline_writer_touches_the_column` 在全树里扫描
+    `plan_routing.verification` 的写者，并断言恰好有一个。base 的期望（仓储内部
+    一句直写的 `UPDATE plan_routing`）与本分支的单写路径门禁互斥 —— 没有实现能
+    同时满足两者。**不恢复**：那份期望不在本树上，
+    `backend/state_machine/repositories/routing_repository.py` 里至今没有一句手写的
+    该列 SQL。它的语义由权威路径承接 ——
+    `backend/state_machine/repositories/routing_repository.py:862`（写者）与
+    `:909`（它发出的那次写）。**挨着它的门禁已转绿，但这不等于元素回来**：扫描器
+    现在把权威载荷 `{"plan_routing": {"verification": …}}` 也算作它写的那一次，
+    于是 base 那句「恰好一个写者」的断言按权威的口径成立 ——
+    `backend/tests/static_gates/test_plan_routing_verification_is_not_a_source.py`
+    里的那条用例在本树上通过，而它原先失败在「扫描器一个写者都没找到……『没有
+    违规』在这里什么也不说明」这句上。
+  - *base 侧 ——* base 新增的若干测试文件直接写 `plan_routing` 行，与本分支
+    「测试树里也只有权威 harness 能写」的规则冲突
+    （`backend/tests/static_gates/test_authority_write_path_is_single.py`）。
+    **不恢复**：base 那种手写路由行的写法不在本树上 —— 合并带进了 19 个上游测试
+    模块，它们各自用 `INSERT INTO plan_routing (...)` 写自己的行，这些写点改为
+    走 harness（`authority_harness.insert_plan_routing_row`，
+    `backend/tests/fixtures/authority_harness.py:357`），所以 base 的直写写法
+    没有被带回来。**挨着它的门禁已转绿，但这不等于元素回来**：
+    `test_the_write_path_is_single` 断言测试树里恰好只有一个权威行的写者，
+    扫描器报出的也只有 harness（`backend/tests/fixtures/authority_harness.py`）——
+    而守住这一点的那道门禁
+    `backend/tests/static_gates/test_authority_write_path_is_single.py`
+    在本树上是绿的。
+  - *本分支 ——* `backend/tests/unit/test_single_write_verification_repo.py` 里的
+    五条用例当时是照着镜像机器写的，而且当时是红的：轮次重置与陈旧终态修复各要一次
+    经权威写出的镜像写，另一个要一次恰好写一次的镜像写，还有一个要循环自己那台镜像
+    写机器，最后一个要重放时不该被动的镜像写。**不恢复**：镜像语义取的是上游那一侧，
+    这五条要找的那台镜像写机器已经没了 —— 让它们按写下来的样子转绿，就等于恢复上面
+    头两条点名的那个元素。**元素仍未恢复**：那台机器今天仍然不在这棵树里 ——
+    存活下来的契约把这份缺席钉在
+    `backend/tests/unit/test_single_write_verification_repo.py:255`，把机器整个钉死
+    的全树门禁在
+    `backend/tests/static_gates/test_verification_mirror_write_removed.py:17`。
+    这五条此后已按存活下来的契约改写（`bc1e786`），它们要找的语义如今落在存活的
+    那几条用例上 ——
+    `test_the_round_reset_writes_only_the_authoritative_row`
+    （`backend/tests/unit/test_single_write_verification_repo.py:142`）、
+    `test_the_repair_writes_only_the_authoritative_row`（`:174`）、
+    `test_the_verification_loop_holds_no_mirror_writer`（`:255`）、
+    `test_the_baseline_write_is_the_only_writer_and_it_goes_through_the_authority`
+    （`:284`）与 `test_a_replayed_reset_writes_no_routing_row`（`:425`）——
+    它们如今落脚的 `backend/tests/unit/test_single_write_verification_repo.py`
+    今天是绿的 —— 那是被改写的用例，不是被恢复的镜像机器。
+    `backend/tests/unit/test_single_write_routes.py` 里的五条同类用例 ——
+    `test_the_reset_goes_through_the_authority`、
+    `test_the_reset_carries_the_phase_and_version_it_read`、
+    `test_a_reset_that_cannot_be_applied_does_not_happen`、
+    `test_route_roll_uses_apply` 与 `test_a_refused_phase_roll_is_logged` ——
+    过去都经由同一个共享辅助函数，那里有一次
+    `RoutingRepository.write_plan_state(..., verification=...)` 调用 —— 而那个参数
+    上游已经从签名里删掉了 —— 于是五条全都报
+    `TypeError: ... got an unexpected keyword argument 'verification'`。那个辅助
+    函数此后已按存活下来的契约改写（计划改由 harness 建立 ——
+    `backend/tests/fixtures/authority_harness.py:639` —— 镜像列根本不再被写），
+    该文件 `backend/tests/unit/test_single_write_routes.py` 今天是绿的 ——
+    那是被改写的用例，不是被恢复的镜像机器。
+  - *这次合并还留下了两条没跟着走的冻结基线。*
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py` 在两张表里
+    分别钉住 `backend/state_machine/repositories/verification_repository.py` 的字节 ——
+    `FROZEN_WRITE_PATH_SURFACE_SHA256` 与
+    `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256`。**元素仍未恢复**：那个文件的
+    内容本身就是上面那条已知遗留 —— 本分支侧的镜像写机器没有进合并树 ——
+    而如今被钉住的字节正是没有它的那些。
+    **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
+    （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
+    即该文件当前的 sha256），位置在
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2544`
+    —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
+    `backend/state_machine/repositories/verification_repository.py` 那一项 ——
+    以及
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2619`
+    —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
+    于是 `test_write_path_surface_is_frozen` 与
+    `test_verification_repository_surface_is_frozen` 今天是绿的 ——
+    守住这两处 pin 的门禁
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py`
+    每次改动都会跑。
+    前移一条冻结不是把一条遗留说成已解决：被钉住的字节里依然没有那台镜像写机器。
 
 - **卡片的标题改按收尾生命周期走，收完的计划不再说「验证通过」。**
   `backend/notifications/cards.py` 按收尾生命周期的顺序判定标题：收尾中（`post_processing`）

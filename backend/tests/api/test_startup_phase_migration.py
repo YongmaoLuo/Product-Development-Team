@@ -29,6 +29,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from state_machine.db.schema import migrate as migrate_schema
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 #: 迁移计数行的前缀。每一轮启动都必须打出以它开头的一行，否则运维看不到
@@ -54,10 +55,11 @@ def _create_state_db(db_path: Path, rows: Sequence[Tuple[str, str]] = ()) -> Non
     try:
         migrate_schema(conn)
         for plan_id, phase in rows:
-            conn.execute(
-                "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-                "VALUES (?, ?, ?)",
-                (plan_id, phase, "2026-10-25T00:00:00Z"),
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                current_phase=phase,
+                updated_at="2026-10-25T00:00:00Z",
             )
     finally:
         conn.close()

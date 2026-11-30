@@ -211,13 +211,21 @@ CORE_GROUPS = ("evidence", "agent", "buckets")
 RUNNER_GROUPS = ("executor", "ci_runner")
 
 #: The remaining ``verification_*`` judgment modules — the ones the
-#: inventory names and no golden covers yet.
+#: inventory names and the first waves of goldens left open.
 #:
 #: The group name follows the module's own name: ``verification_loop``
 #: is the group ``loop`` and ``verification_subagent`` is the group
 #: ``subagent``.  ``verification_agent`` keeps its prefix because the
 #: short name is already taken — ``agent`` is ``agent.py``'s group.
-REMAINING_GROUPS = ("loop", "subagent", "verification_agent")
+#: ``verification_worker`` keeps its prefix too: the group's name is
+#: then the same string as the module's, so a reader who meets it in
+#: the snapshot file knows which file it came from.
+REMAINING_GROUPS = (
+    "loop",
+    "subagent",
+    "verification_agent",
+    "verification_worker",
+)
 
 #: The groups the judgment-point inventory does not describe yet.
 #:
@@ -1186,6 +1194,372 @@ def _render_verification_agent(root: Path | None = None) -> Mapping[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# The worker shell's own judgments
+# ---------------------------------------------------------------------------
+
+
+#: The declaration the stubbed agent holds for the service under test.
+#:
+#: It is written down here so that the cases below differ in the one
+#: thing they are about, and not in the shape of the input they all
+#: share.
+_DECLARATION: dict[str, Any] = {"service": "web", "port": 8080}
+
+
+class _PreflightAgent:
+    """The round's agent, as the service preflight sees it.
+
+    Every field here is an **input**: the services the round is bound
+    to, the declaration the agent holds for one of them, the answer its
+    start path gives, the identity the service publishes, and the
+    answer to the round's one re-ensure.  The stub answers questions;
+    the judgment — may the round dispatch at all — stays the module's
+    own.
+
+    The two methods the worker looks up with ``getattr`` — the
+    declaration and the epoch — are installed as **instance
+    attributes**, so that "the agent has no such method" is a fact
+    about the object rather than a flag the stub has to interpret.
+
+    ``ensure`` may be a list: the answers the start path gives in turn,
+    which is what a service that comes back on the second attempt looks
+    like.
+    """
+
+    def __init__(
+        self,
+        targets: Any = (),
+        *,
+        declaration: Any = _DECLARATION,
+        has_declaration: bool = True,
+        ensure: Any = None,
+        ensure_raises: bool = False,
+        observed: Any = None,
+        mismatch: Any = None,
+        reensure: Any = None,
+        reensure_raises: bool = False,
+        epoch: Any = None,
+        has_epoch: bool = False,
+        epoch_raises: bool = False,
+        targets_raise: bool = False,
+    ) -> None:
+        self.targets = targets
+        self.observed = observed
+        self.mismatch = mismatch
+        self._declaration = declaration
+        self._ensure = ensure
+        self._ensure_raises = ensure_raises
+        self._reensure = reensure
+        self._reensure_raises = reensure_raises
+        self._epoch = epoch
+        self._epoch_raises = epoch_raises
+        self._targets_raise = targets_raise
+        if has_declaration:
+            self.service_declaration = self._declared
+        if has_epoch:
+            self.round_instance_epoch = self._named_epoch
+
+    def _declared(self, service: str) -> Any:
+        """The declaration the agent holds for ``service``."""
+        return self._declaration
+
+    def _named_epoch(self) -> Any:
+        """The instance the round is talking to."""
+        if self._epoch_raises:
+            raise RuntimeError("the round's instance epoch could not be read")
+        return self._epoch
+
+    def service_preflight_targets(self) -> Any:
+        """The services the round is bound to."""
+        if self._targets_raise:
+            raise RuntimeError("the round could not read its own services")
+        return self.targets
+
+    def ensure_service_ready(self, declaration: Any) -> Any:
+        """The round's one precondition, as the agent answers it."""
+        if self._ensure_raises:
+            raise RuntimeError("the round's service precondition raised")
+        answers = self._ensure
+        if isinstance(answers, list):
+            return answers.pop(0) if answers else None
+        return answers
+
+    def probe_service_instance(self, port: int) -> Any:
+        """What the service says about itself."""
+        return self.observed
+
+    def service_identity_mismatch(
+        self, service: str, port: int, observed: Any = None,
+    ) -> Any:
+        """Whether the instance answering is the round's own."""
+        return self.mismatch
+
+    def reensure_preflight_service(self, service: str, port: int) -> Any:
+        """The round's one re-ensure, as the agent answers it."""
+        if self._reensure_raises:
+            raise RuntimeError("the re-ensure of the service raised")
+        return self._reensure
+
+
+class _PreflightOwner:
+    """An agent that can be given the round's preflight."""
+
+    def __init__(self, raises: bool = False) -> None:
+        self._raises = raises
+        self.installed: list[Any] = []
+
+    def set_round_service_preflight(self, callback: Any) -> None:
+        """Take the round's preflight, or refuse it."""
+        if self._raises:
+            raise RuntimeError("the round could not be given a preflight")
+        self.installed.append(callback)
+
+
+class _Round:
+    """The round's orchestrator, as the installer sees it."""
+
+    def __init__(self, agent: Any = None) -> None:
+        self.verification_agent = agent
+
+
+def _render_verification_worker(root: Path | None = None) -> Mapping[str, Any]:
+    """The worker shell's judgments: the round's service preflight.
+
+    The worker decides one thing — may the round dispatch its
+    verification points at all — and it decides it by asking about the
+    services the round is bound to, about the instance answering them,
+    and about the epoch the round believes it is talking to.
+
+    The inputs are stubs: an agent that holds a declaration, a start
+    path that answers, a service that publishes an identity.  The
+    outputs are the shell's own answers: whether a service is usable,
+    what the failure record says when it is not, whether the round's
+    preflight could be installed at all, and the error kind a round
+    blocked by an unnamed instance carries.
+
+    Nothing here starts a process, writes a file or opens a socket:
+    the shell is pure, and the goldens say so.
+    """
+    tree = _tree(root)
+    worker = _import_backend(tree, "verification_worker")
+
+    #: The service the round is bound to.
+    target = {"service": "web", "port": 8080, "pid": 4242}
+    #: The plan the round belongs to — the preflight names it, but
+    #: nothing here reads the disk for it.
+    plan_id = "plan-1"
+    plan_dir = "plans/plan-1"
+
+    rows: list[dict[str, Any]] = [
+        {
+            "id": "a-round-blocked-by-an-unnamed-instance-carries-one-kind",
+            "out": _jsonable(worker.epoch_unresolved_error_kind()),
+        },
+        {
+            "id": "an-agent-that-knows-no-epoch-has-no-epoch",
+            "out": _jsonable(worker.round_instance_epoch(_PreflightAgent())),
+        },
+        {
+            "id": "an-agent-that-cannot-read-its-epoch-has-no-epoch",
+            "out": _jsonable(worker.round_instance_epoch(
+                _PreflightAgent(has_epoch=True, epoch_raises=True),
+            )),
+        },
+        {
+            "id": "the-epoch-the-agent-names-is-the-round's-own",
+            "out": _jsonable(worker.round_instance_epoch(
+                _PreflightAgent(
+                    has_epoch=True, epoch={"pid": 7, "boot_id": "boot-1"},
+                ),
+            )),
+        },
+        {
+            "id": "an-epoch-that-is-not-a-mapping-is-no-epoch",
+            "out": _jsonable(worker.round_instance_epoch(
+                _PreflightAgent(has_epoch=True, epoch="soon"),
+            )),
+        },
+        {
+            "id": "an-agent-without-a-declaration-has-no-service",
+            "out": _jsonable(worker.ensure_service_ready_for_preflight(
+                _PreflightAgent(has_declaration=False), target,
+            )),
+        },
+        {
+            "id": "a-declaration-the-agent-cannot-answer-for-is-no-declaration",
+            "out": _jsonable(worker.ensure_service_ready_for_preflight(
+                _PreflightAgent(declaration=None), target,
+            )),
+        },
+        {
+            "id": "a-precondition-that-raises-is-a-preflight-error",
+            "out": _jsonable(worker.ensure_service_ready_for_preflight(
+                _PreflightAgent(ensure_raises=True), target,
+            )),
+        },
+        {
+            "id": "a-precondition-that-answers-nothing-is-a-preflight-error",
+            "out": _jsonable(worker.ensure_service_ready_for_preflight(
+                _PreflightAgent(ensure="not a result"), target,
+            )),
+        },
+        {
+            "id": "the-answers-of-the-precondition-are-the-round's-own",
+            "out": _jsonable(worker.ensure_service_ready_for_preflight(
+                _PreflightAgent(
+                    ensure={"ready": True, "detail": "the service is serving"},
+                ),
+                target,
+            )),
+        },
+        {
+            "id": "a-service-without-an-address-cannot-be-reached",
+            "out": _jsonable(worker.probe_service_for_preflight(
+                _PreflightAgent(), {"service": "web", "port": 0, "pid": None},
+            )),
+        },
+        {
+            "id": "a-service-that-is-not-ready-is-not-usable",
+            "out": _jsonable(worker.probe_service_for_preflight(
+                _PreflightAgent(ensure={
+                    "ready": False,
+                    "error_kind": "tcp_connect_failed",
+                    "detail": "the port is dead",
+                }),
+                target,
+            )),
+        },
+        {
+            "id": "a-service-that-answers-the-round's-own-instance-is-usable",
+            "out": _jsonable(worker.probe_service_for_preflight(
+                _PreflightAgent(ensure={"ready": True}), target,
+            )),
+        },
+        {
+            "id": "a-service-that-answers-another-instance-is-not-usable",
+            "out": _jsonable(worker.probe_service_for_preflight(
+                _PreflightAgent(
+                    ensure={"ready": True},
+                    mismatch={
+                        "reasons": ["pid"],
+                        "mismatched_fields": ["pid"],
+                    },
+                ),
+                target,
+            )),
+        },
+        {
+            "id": "a-re-ensure-that-raises-does-not-restore",
+            "out": _jsonable(worker.reensure_preflight_service(
+                _PreflightAgent(reensure_raises=True), target,
+            )),
+        },
+        {
+            "id": "a-re-ensure-that-answers-nothing-does-not-restore",
+            "out": _jsonable(worker.reensure_preflight_service(
+                _PreflightAgent(reensure="restored"), target,
+            )),
+        },
+        {
+            "id": "the-answer-of-the-re-ensure-is-the-round's-own",
+            "out": _jsonable(worker.reensure_preflight_service(
+                _PreflightAgent(reensure={
+                    "restored": True, "port": 8080, "pid": 4242,
+                }),
+                target,
+            )),
+        },
+        {
+            "id": "a-round-without-an-agent-installs-no-preflight",
+            "out": _jsonable(worker.install_round_service_preflight(
+                object(), plan_id, plan_dir,
+            )),
+        },
+        {
+            "id": "an-agent-that-cannot-take-a-preflight-installs-none",
+            "out": _jsonable(worker.install_round_service_preflight(
+                _Round(_PreflightAgent()), plan_id, plan_dir,
+            )),
+        },
+        {
+            "id": "an-agent-that-refuses-the-preflight-installs-none",
+            "out": _jsonable(worker.install_round_service_preflight(
+                _Round(_PreflightOwner(raises=True)), plan_id, plan_dir,
+            )),
+        },
+        {
+            "id": "an-agent-that-takes-the-preflight-installs-it",
+            "out": _jsonable(worker.install_round_service_preflight(
+                _Round(_PreflightOwner()), plan_id, plan_dir,
+            )),
+        },
+        {
+            "id": "a-round-that-cannot-read-its-own-services-dispatches-nothing",
+            "out": _jsonable(worker.run_service_preflight(
+                _PreflightAgent(targets_raise=True), plan_id, plan_dir,
+            )),
+        },
+        {
+            "id": "a-round-with-no-service-has-nothing-to-preflight",
+            "out": _jsonable(worker.run_service_preflight(
+                _PreflightAgent(), plan_id, plan_dir,
+            )),
+        },
+        {
+            "id": "a-service-that-stays-down-blocks-the-round",
+            "out": _jsonable(worker.run_service_preflight(
+                _PreflightAgent(
+                    targets=[target],
+                    ensure={
+                        "ready": False,
+                        "error_kind": "tcp_connect_failed",
+                        "detail": "the port is dead",
+                    },
+                    reensure={
+                        "restored": False,
+                        "detail": "the service did not come back",
+                    },
+                ),
+                plan_id,
+                plan_dir,
+            )),
+        },
+        {
+            "id": "a-service-that-comes-back-is-usable",
+            "out": _jsonable(worker.run_service_preflight(
+                _PreflightAgent(
+                    targets=[target],
+                    ensure=[
+                        {
+                            "ready": False,
+                            "error_kind": "tcp_connect_failed",
+                            "detail": "the port is dead",
+                        },
+                        {"ready": True},
+                    ],
+                    reensure={"restored": True, "port": 8080, "pid": 4242},
+                ),
+                plan_id,
+                plan_dir,
+            )),
+        },
+        {
+            "id": "a-round-that-cannot-name-its-instance-dispatches-nothing",
+            "out": _jsonable(worker.run_service_preflight(
+                _PreflightAgent(
+                    targets=[target],
+                    ensure={"ready": True},
+                    has_epoch=True,
+                    epoch={},
+                ),
+                plan_id,
+                plan_dir,
+            )),
+        },
+    ]
+
+    return _core_document("verification_worker", rows)
+
 # The framework-fix judgment surface
 # ---------------------------------------------------------------------------
 #
@@ -1371,6 +1745,19 @@ COVERAGE_REPORT: dict[str, dict[str, Any]] = {
         ),
         "undriven": {},
     },
+    "verification_worker.py": {
+        "group": "verification_worker",
+        "pinned": (
+            "epoch_unresolved_error_kind",
+            "round_instance_epoch",
+            "ensure_service_ready_for_preflight",
+            "probe_service_for_preflight",
+            "reensure_preflight_service",
+            "install_round_service_preflight",
+            "run_service_preflight",
+        ),
+        "undriven": {},
+    },
 }
 
 
@@ -1389,6 +1776,7 @@ REGISTRY: dict[str, Group] = {
     "loop": Group("loop", _render_loop),
     "subagent": Group("subagent", _render_subagent),
     "verification_agent": Group("verification_agent", _render_verification_agent),
+    "verification_worker": Group("verification_worker", _render_verification_worker),
     "framework_fix": Group("framework_fix", _render_framework_fix),
 }
 

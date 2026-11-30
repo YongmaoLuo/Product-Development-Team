@@ -87,6 +87,42 @@ clear.  It does not kill anything, does not know what a verification
 round is, and does not read any plan state.  The watchdog decides a
 round is dead and calls :func:`invalidate`; the code that might wake
 up calls :func:`is_invalidated` before it acts.
+
+Demotion — the marker is a redundant guard
+------------------------------------------
+2026-11-13.  This marker used to be the ONLY thing that stopped a
+dead verification round from writing the plan's terminal state: the
+watchdog wrote a mark into the plan directory, the round read it back
+before it wrote, and a round that had been written off was refused.
+
+That guard was real, and it is still real — but it was a *file* guard
+sitting next to a *database* that knows which generation owns the
+plan.  The file can only see what somebody remembered to write into
+it, and the database knows the generation as of the last committed
+write.  The round that was overtaken without anybody writing a mark —
+the round nobody noticed dying — is exactly the case the file cannot
+see, and it is the case that matters most.
+
+So the marker is **demoted, not deleted**.  Everything it used to do it
+still does: the mark lives where it always lived (the hidden
+``.verification_zombie_rounds.json`` in the plan directory), it is
+keyed by the round's own token, ``invalidate`` still records why the
+round died and who said so, ``clear`` still retires exactly one
+round's mark, and every read still degrades to "nothing is
+invalidated" rather than raising.
+
+What changed is only WHERE the decisive guard is:
+
+* the **early exit** before the round's subprocess acts asks the
+  DATABASE — the generation the round holds against the generation the
+  row holds (see ``verification_loop._repair_generation_is_stale``);
+* the **parent's terminal write** is judged by the same database
+  epoch (see ``verification_loop._persist_verification_terminal``).
+
+The marker is still consulted — it is a second, independent line of
+defence, and a round the watchdog actually saw die is refused by it
+whatever the row says.  But it is no longer the thing that decides:
+the row is.
 """
 
 from __future__ import annotations

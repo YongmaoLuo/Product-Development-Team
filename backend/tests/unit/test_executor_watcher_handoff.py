@@ -49,6 +49,7 @@ from typing import Optional
 
 import pytest
 from tests.app_source import find_def
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
@@ -86,19 +87,22 @@ def _seed_plan(db_path: Path, plan_id: str, project_dir: Path) -> None:
     conn = open_db(db_path)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, substage, current_phase, version, completed_phases, "
-            " review_rounds, flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, None, "queued", 0, "[]",
-                "{}", "{}",
-                json.dumps(
-                    {"status": "pending", "round": 0, "max_rounds": 3, "stop_reason": None}
-                ),
-                "2026-09-13T00:00:00", "2026-09-13T00:00:00Z",
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase="queued",
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps(
+                {"status": "pending", "round": 0, "max_rounds": 3,
+                 "stop_reason": None}
             ),
+            last_updated="2026-09-13T00:00:00",
+            updated_at="2026-09-13T00:00:00Z",
         )
         conn.execute(
             "INSERT OR REPLACE INTO plan_execution (plan_id, attempt_count, project_dir, stop_reason, task_progress, next_run_at, card_state, flags, exec_pid, exec_status, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

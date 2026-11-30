@@ -66,6 +66,7 @@ from plan_scheduler.commands import CommandExecutor
 from plan_scheduler.config import SchedulerConfig
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 #: The moment every case starts at.  It is written out rather than
@@ -171,10 +172,12 @@ def _open_db(path: Path) -> sqlite3.Connection:
 
 def _routing(conn: sqlite3.Connection, plan_id: str, phase: str) -> None:
     """Write the plan's routing fact: the phase it is in."""
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-        (plan_id, phase, _iso()),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        replace=True,
+        current_phase=phase,
+        updated_at=_iso(),
     )
 
 

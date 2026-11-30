@@ -49,6 +49,7 @@ from plan_scheduler.commands import CommandExecutor
 from plan_scheduler.config import SchedulerConfig
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 pytestmark = pytest.mark.integration
@@ -381,15 +382,19 @@ def _world(db_factory: Any, plan_factory: Any) -> World:
     # row, the working plan holds its slot, and neither of them is out
     # of step with the facts.
     stamp = _iso(BASE_EPOCH)
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-        ("q1", "queued", stamp),
+    insert_plan_routing_row(
+        conn,
+        "q1",
+        replace=True,
+        current_phase="queued",
+        updated_at=stamp,
     )
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-        ("r1", "verification_running", stamp),
+    insert_plan_routing_row(
+        conn,
+        "r1",
+        replace=True,
+        current_phase="verification_running",
+        updated_at=stamp,
     )
     conn.execute(
         "INSERT OR REPLACE INTO plan_verification "

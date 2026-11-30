@@ -26,7 +26,29 @@ import requests_mock
 from fastapi.testclient import TestClient
 from jsonschema import validate
 
-from server import app, _verification_state
+from server import app, _verification_legacy_state, _verification_state
+
+
+class _LiveThread:
+    """``threading.Thread`` stub that says it is still running.
+
+    2026-11-28 (VP-047): the start admission asks the round's
+    **handle** whether it is alive — a live thread is the in-process
+    round's own answer.  A status string is not an answer: it is a copy
+    of an older moment, and a round that died keeps saying ``"running"``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._alive = True
+
+    def start(self) -> None:
+        return None
+
+    def join(self, timeout=None) -> None:
+        return None
+
+    def is_alive(self) -> bool:
+        return self._alive
 
 
 def _delete_plan_rows(plan_id: str) -> None:
@@ -53,6 +75,43 @@ def _delete_plan_rows(plan_id: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def _read_routing_row(plan_id):
+    """The plan's routing row — the state a refusal is made against."""
+    from server import _state_db_path
+    from state_machine.db.connection import open as open_db
+    from state_machine.repositories.routing_repository import RoutingRepository
+
+    conn = open_db(_state_db_path())
+    try:
+        row = RoutingRepository(conn).current(plan_id) or {}
+        return {
+            "current_phase": row.get("current_phase"),
+            "version": int(row.get("version") or 0),
+        }
+    finally:
+        conn.close()
+
+
+def _assert_refusal_envelope(body, *, plan_id, code, current_phase):
+    """The ONE envelope every refusal travels in.
+
+    2026-11-28 (VP-015): a refusal speaks ``{"error": {"code",
+    "current_phase", "version"}}`` — the code is the machine-decidable
+    reason, and the phase and the version say WHICH state refused.
+
+    The version is read back from the routing row instead of being
+    spelled out as a constant: a refusal moves nothing, so the row the
+    refusal names is the row the refusal was made against, and that
+    row's own counter is the only honest source for the number.
+    """
+    assert set(body) == {"error"}, body
+    assert set(body["error"]) == {"code", "current_phase", "version"}, body
+    assert body["error"]["code"] == code, body
+    assert body["error"]["current_phase"] == current_phase, body
+    assert body["error"]["version"] == _read_routing_row(plan_id)["version"], body
+
 
 client = TestClient(app)
 
@@ -165,10 +224,15 @@ def clean_verification_state(monkeypatch, tmp_path):
     operator's live ``plans/`` tree.
     """
     _verification_state.clear()
+    # 2026-11-28 (VP-047): the legacy container holds the ROUND's own
+    # record — the one the liveness answer is read from.  It is cleared
+    # here so one case's seeded round cannot answer another's question.
+    _verification_legacy_state.clear()
     monkeypatch.setattr("server.PLANS_DIR", tmp_path / "plans")
     monkeypatch.setenv("PDT_PLANS_DIR", str(tmp_path / "plans"))
     yield
     _verification_state.clear()
+    _verification_legacy_state.clear()
 
 
 @pytest.fixture
@@ -455,8 +519,10 @@ class TestStatusCodes:
         resp = client.post("/api/verification/test-plan/start")
         assert resp.status_code == 409
         body = resp.json()
-        assert body["error"] == "conflict"
-        assert body["reason"] in ("stage_mismatch", "version_mismatch")
+        _assert_refusal_envelope(
+            body, plan_id="test-plan", code="STATE_NOT_ALLOWED",
+            current_phase="prd_review",
+        )
 
     def test_start_missing_project_dir_returns_400(self, sample_plan_factory):
         """Start on a plan with no recorded target project returns 400."""
@@ -465,20 +531,37 @@ class TestStatusCodes:
         assert resp.status_code == 400
 
     def test_start_already_running_returns_409(self, sample_plan_factory, monkeypatch):
-        """Start when already running returns 409."""
+        """Start when a round is really running returns 409.
+
+        2026-11-28 (VP-047): the round is running because its **thread**
+        says so — a live handle, asked with ``is_alive()``.  The status
+        string alone is not a witness (a dead round keeps saying
+        ``"running"``), so the seeding grows the thread instead.
+
+        The refusal is the ONE envelope: ``{"error": {"code",
+        "current_phase", "version"}}``.  Its code is machine-decidable —
+        ``EXECUTOR_RUNNING`` says the phase allowed the start and an
+        executor already holds the plan.
+        """
         plan_dir = sample_plan_factory("test-plan", phase="executing")
         project_dir = plan_dir / "project"
         project_dir.mkdir(parents=True, exist_ok=True)
         (plan_dir / "execution.json").write_text(
             json.dumps({"project_dir": str(project_dir)}), encoding="utf-8"
         )
-        _verification_state["test-plan"] = {
+        _verification_legacy_state["test-plan"] = {
             "plan_id": "test-plan",
             "verification_status": "running",
+            "thread": _LiveThread(),
         }
 
         resp = client.post("/api/verification/test-plan/start")
         assert resp.status_code == 409
+        body = resp.json()
+        assert set(body) == {"error"}, body
+        assert set(body["error"]) == {"code", "current_phase", "version"}, body
+        assert body["error"]["code"] == "EXECUTOR_RUNNING", body
+        assert body["error"]["current_phase"] == "executing", body
 
     def test_status_plan_not_found_returns_404(self):
         """Status on missing plan returns 404."""
@@ -528,8 +611,10 @@ class TestStatusCodes:
         resp = client.post("/api/verification/test-plan/stop")
         assert resp.status_code == 409
         body = resp.json()
-        assert body["error"] == "conflict"
-        assert body["reason"] in ("stage_mismatch", "version_mismatch")
+        _assert_refusal_envelope(
+            body, plan_id="test-plan", code="STATE_NOT_ALLOWED",
+            current_phase="executing",
+        )
 
     def test_stop_running_returns_200(self, sample_plan_factory):
         """Stop when running returns 200."""
@@ -592,8 +677,10 @@ class TestErrorMessages:
         resp = client.post("/api/verification/test-plan/start")
         assert resp.status_code == 409
         body = resp.json()
-        assert body["error"] == "conflict"
-        assert body["reason"] in ("stage_mismatch", "version_mismatch")
+        _assert_refusal_envelope(
+            body, plan_id="test-plan", code="STATE_NOT_ALLOWED",
+            current_phase="prd_review",
+        )
 
     def test_start_missing_project_dir_error(self, sample_plan_factory):
         sample_plan_factory("test-plan", phase="executing", with_project_dir=False)
@@ -602,19 +689,36 @@ class TestErrorMessages:
         assert "project directory" in resp.json()["detail"].lower()
 
     def test_start_already_running_error(self, sample_plan_factory):
+        """A running round answers the ONE refusal envelope.
+
+        2026-11-28 (VP-047): the old body was prose —
+        ``{"error": "Already running", "detail": ...}`` — and the round
+        was judged running by a **status string**.  Both are gone: the
+        refusal speaks the machine-decidable envelope, and the round is
+        running because its thread handle says so.
+
+        Not routed through ``_assert_error_response``: the refusal
+        envelope is ``{"error": {"code", "current_phase", "version"}}``,
+        not the ``ERROR_RESPONSE_SCHEMA`` family (404/400 with a
+        human-readable detail).
+        """
         plan_dir = sample_plan_factory("test-plan", phase="executing")
         project_dir = plan_dir / "project"
         project_dir.mkdir(parents=True, exist_ok=True)
         (plan_dir / "execution.json").write_text(
             json.dumps({"project_dir": str(project_dir)}), encoding="utf-8"
         )
-        _verification_state["test-plan"] = {
+        _verification_legacy_state["test-plan"] = {
             "plan_id": "test-plan",
             "verification_status": "running",
+            "thread": _LiveThread(),
         }
         resp = client.post("/api/verification/test-plan/start")
-        self._assert_error_response(resp, 409)
-        assert "already running" in resp.json()["detail"].lower()
+        assert resp.status_code == 409, resp.text
+        body = resp.json()
+        assert set(body) == {"error"}, body
+        assert set(body["error"]) == {"code", "current_phase", "version"}, body
+        assert body["error"]["code"] == "EXECUTOR_RUNNING", body
 
     def test_status_plan_not_found_error(self):
         resp = client.get("/api/verification/missing-plan/status")
@@ -643,8 +747,10 @@ class TestErrorMessages:
         resp = client.post("/api/verification/test-plan/stop")
         assert resp.status_code == 409
         body = resp.json()
-        assert body["error"] == "conflict"
-        assert body["reason"] in ("stage_mismatch", "version_mismatch")
+        _assert_refusal_envelope(
+            body, plan_id="test-plan", code="STATE_NOT_ALLOWED",
+            current_phase="executing",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -699,7 +805,10 @@ class TestBoundaryValues:
         # ``test_stop_not_running_returns_409``.
         resp = client.post("/api/verification/test-plan/stop")
         assert resp.status_code == 409
-        assert resp.json()["error"] == "conflict"
+        _assert_refusal_envelope(
+            resp.json(), plan_id="test-plan", code="STATE_NOT_ALLOWED",
+            current_phase="executing",
+        )
 
     def test_boundary_max_rounds_less_than_one(self, sample_plan_factory, monkeypatch):
         """max_rounds < 1 returns 400."""
@@ -757,9 +866,10 @@ class TestBoundaryValues:
         plan_dir = sample_plan_factory("boundary-plan", phase="prd_review")
         resp = client.post("/api/verification/boundary-plan/start")
         assert resp.status_code == 409
-        data = resp.json()
-        assert data["error"] == "conflict"
-        assert data["reason"] == "stage_mismatch"
+        _assert_refusal_envelope(
+            resp.json(), plan_id="boundary-plan", code="STATE_NOT_ALLOWED",
+            current_phase="prd_review",
+        )
 
     def test_boundary_current_phase_ready(self, sample_plan_factory):
         """Starting verification from ``ready`` returns the CAS conflict.
@@ -773,9 +883,10 @@ class TestBoundaryValues:
         sample_plan_factory("ready-plan", phase="ready")
         resp = client.post("/api/verification/ready-plan/start")
         assert resp.status_code == 409
-        data = resp.json()
-        assert data["error"] == "conflict"
-        assert data["reason"] == "stage_mismatch"
+        _assert_refusal_envelope(
+            resp.json(), plan_id="ready-plan", code="STATE_NOT_ALLOWED",
+            current_phase="ready",
+        )
 
     def test_boundary_empty_repair_tasks(self, sample_plan_factory):
         """Repair tasks when verification passed (no repairs) returns empty array."""
@@ -961,6 +1072,20 @@ class NoOpFakeThread:
 
     def join(self, timeout=None):
         pass
+
+    def is_alive(self):
+        # 2026-11-28 (VP-047): the start admission asks the HANDLE
+        # whether the round is running, and a handle that cannot be
+        # asked answers "not alive".  A double that stays silent would
+        # therefore look like a DEAD round — and a plan whose phase
+        # says ``verification_running`` with no live handle is a plan
+        # that may be re-entered, so the followers would start a
+        # SECOND round over the first one.
+        #
+        # This double stands for a round that IS running (that is the
+        # whole point of it), so it answers the way the round it stands
+        # for answers.
+        return True
 
 
 @pytest.mark.integration
@@ -1641,7 +1766,13 @@ class TestEndpointContractRegression:
         # it to ``plan_verification.max_rounds`` before the response is
         # returned — so assert there, using the connection the handler
         # bound to the in-memory state.
-        state = _verification_state.get("unknown-params", {})
+        #
+        # 2026-11-28 (VP-013): that in-memory state is the LEGACY
+        # registry — the round's own record.  The handle table
+        # (``_verification_state``) carries handles and nothing else, so
+        # the connection has to be read from where production binds it
+        # (``routes/verification.py`` binds it on the legacy record).
+        state = _verification_legacy_state.get("unknown-params", {})
         for unknown in ("unknown_field", "extra_int", "nested"):
             assert unknown not in state, (
                 f"unknown body field {unknown!r} must be discarded, "
@@ -1966,4 +2097,187 @@ def test_start_refuses_a_queued_plan_without_a_verification_checkpoint(
 
     resp = client.post(f"/api/verification/{plan_id}/start")
     assert resp.status_code == 409, resp.text
-    assert resp.json() == {"error": "conflict", "reason": "stage_mismatch"}
+    _assert_refusal_envelope(
+        resp.json(), plan_id=plan_id, code="STATE_NOT_ALLOWED",
+        current_phase="queued",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-28 (VP-015) — a round nobody can find is not a crashed round
+#
+# The start admission used to call a plan "recovered" — and therefore
+# re-enterable — whenever the routing phase said ``verification_running``
+# and no handle was alive.  A missing handle is a NECESSARY condition
+# for that answer (a live handle always wins) and never a sufficient
+# one: a round that really existed leaves a TRACE behind, and a plan
+# without one is a round nobody can find.
+#
+# Three shapes, three answers:
+#
+#   * a round with a trace and NO proof that it died — REFUSED with
+#     ``STATE_NOT_ALLOWED``: the phase forbids the start, and nothing
+#     says the round is over;
+#   * a round with a trace AND a proof that it died — ADMITTED: the
+#     proof is either the startup recovery's ``recovered`` marker (the
+#     round's own record, rebuilt from disk, saying the process that
+#     owned it is gone) or the round's lease file
+#     (``verification_round.lock`` — the round took it, and a hard kill
+#     left it on the disk);
+#   * a plan with NO trace at all — ADMITTED: there is nothing to
+#     collide with, so the parked phase is a leftover.
+#
+# Neither proof is a status string: both are facts about a process that
+# is not there any more.
+# ---------------------------------------------------------------------------
+
+
+def _dead_pid() -> int:
+    """A pid the operating system has already handed back.
+
+    A real process is started and waited for, so the number returned is
+    one the OS has already taken back.  The assertion at the end is what
+    makes that a fact rather than a hope: if the pid were somehow alive
+    again, the test says so instead of probing a stranger's process.
+    """
+    import os
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    pid = proc.pid
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return pid
+    raise AssertionError(
+        f"pid {pid} came back to life — it is not a dead pid, so this "
+        f"test would be probing a live process"
+    )
+
+
+def test_start_refuses_a_round_that_started_here_and_whose_thread_exited(
+    sample_plan_factory, monkeypatch
+):
+    """A round this process started is not re-entered by a second start.
+
+    The regression: "no live handle" was read as "the round is dead,
+    therefore recoverable", so a round whose thread had just exited was
+    called a CRASHED round — and the second start opened round 2 over
+    the first round's own row.
+
+    The refusal says ``STATE_NOT_ALLOWED``: the phase forbids the
+    start, because nothing proves the round died.
+    """
+    plan_id = "verification-running-round-started-here"
+    sample_plan_factory(plan_id, phase="verification_running")
+
+    monkeypatch.setattr("server.threading.Thread", FakeThread)
+    monkeypatch.setattr("server.VerificationOrchestrator", MagicMock())
+    monkeypatch.setattr("server._run_auto_verification_loop", MagicMock())
+
+    first = client.post(f"/api/verification/{plan_id}/start")
+    assert first.status_code == 200, first.text
+    assert first.json()["round"] == 1, first.text
+
+    second = client.post(f"/api/verification/{plan_id}/start")
+
+    assert second.status_code == 409, second.text
+    _assert_refusal_envelope(
+        second.json(), plan_id=plan_id, code="STATE_NOT_ALLOWED",
+        current_phase="verification_running",
+    )
+
+
+def test_start_admits_a_parked_phase_with_no_round_at_all(
+    sample_plan_factory, monkeypatch
+):
+    """``verification_running`` + no handle + no trace → admitted (200).
+
+    A plan parked at ``verification_running`` that never ran a round has
+    nothing to collide with: no round row, no round record, no lease.
+    The parked phase is a leftover, and admitting the start is what
+    lets the plan run its first round.
+    """
+    plan_id = "verification-running-without-a-round"
+    sample_plan_factory(plan_id, phase="verification_running")
+
+    monkeypatch.setattr("server.threading.Thread", FakeThread)
+    monkeypatch.setattr("server.VerificationOrchestrator", MagicMock())
+    monkeypatch.setattr("server._run_auto_verification_loop", MagicMock())
+
+    resp = client.post(f"/api/verification/{plan_id}/start")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "started", resp.text
+
+
+def test_start_admits_a_crashed_round_that_left_a_trace(
+    sample_plan_factory, monkeypatch
+):
+    """``verification_running`` + no handle + a trace → admitted (200).
+
+    The trace is the startup recovery's ``recovered`` marker: the
+    round's own record, rebuilt from disk, saying the process that
+    owned it is gone.  That is what makes the plan a crashed round
+    rather than a running one — and a crashed round may be re-entered.
+    """
+    plan_id = "verification-running-with-a-trace"
+    sample_plan_factory(plan_id, phase="verification_running")
+
+    monkeypatch.setattr("server.threading.Thread", FakeThread)
+    monkeypatch.setattr("server.VerificationOrchestrator", MagicMock())
+    monkeypatch.setattr("server._run_auto_verification_loop", MagicMock())
+
+    _verification_legacy_state[plan_id] = {
+        "plan_id": plan_id,
+        "verification_status": "running",
+        "recovered": True,
+        "thread": None,
+    }
+    try:
+        resp = client.post(f"/api/verification/{plan_id}/start")
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "started", resp.text
+    finally:
+        _verification_legacy_state.pop(plan_id, None)
+        _verification_state.pop(plan_id, None)
+
+
+def test_start_admits_a_crashed_round_that_left_its_lease(
+    sample_plan_factory, monkeypatch
+):
+    """``verification_running`` + a leftover lease → admitted (200).
+
+    The round took its lease (``verification_round.lock``) and a hard
+    kill left the file on the disk: the holder's pid is gone, so the
+    lease is crash residue rather than a running round.  Its presence is
+    the proof that a round WAS there and is NOT there any more — the
+    second proof besides the recovery marker, and a fact about a
+    process, not a status string.
+    """
+    from datetime import datetime
+
+    plan_id = "verification-running-with-a-lease"
+    plan_dir = sample_plan_factory(plan_id, phase="verification_running")
+
+    monkeypatch.setattr("server.threading.Thread", FakeThread)
+    monkeypatch.setattr("server.VerificationOrchestrator", MagicMock())
+    monkeypatch.setattr("server._run_auto_verification_loop", MagicMock())
+
+    (plan_dir / "verification_round.lock").write_text(
+        json.dumps({
+            "plan_id": plan_id,
+            "pid": _dead_pid(),
+            "started_at": datetime.now().isoformat(),
+            "heartbeat": datetime.now().isoformat(),
+            "token": "the-dead-round's-token",
+        }),
+        encoding="utf-8",
+    )
+
+    resp = client.post(f"/api/verification/{plan_id}/start")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "started", resp.text

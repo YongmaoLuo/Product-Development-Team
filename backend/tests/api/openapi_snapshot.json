@@ -875,6 +875,28 @@
       "_ExecutionStatusResponse": {
         "description": "The status answer, plus the provenance of that answer.\n\n``data_source`` says where the answer came from: ``state_db`` when\nit was assembled from the durable ``plan_execution`` row, and\n``default`` when the library really holds no row for this plan and\nthe answer is the empty default.\n\nThe field exists because the two answers used to look alike.  A\nreader that got ``status=not_started`` with every other field null\ncould not tell \"this plan never ran\" from \"this process knows\nnothing about this plan\" \u2014 and the second one is what a run that\nwas dying looked like.\n\n``data_source_detail`` is the same provenance in facts rather than\nin a word: the database by path and by inode, the moment the read\nopened it, the row it found (by rowid and by the row's own stamp)\nand the verdict of the integrity check that ran before the row was\ntrusted.  The kind alone is not enough inside a round that restarts\nthe service: two instances can read two different snapshots of the\nsame file, and a reader that cannot tell the snapshots apart\ncannot tell which run it is being told about.\n\nDeclared as a subclass of the server's own model rather than as an\nedit to it: the server module owns the shared response models, and\na route-local subclass inherits every field it already had \u2014 the\nstatus vocabulary, the pause fields \u2014 without a second place to\nkeep them in sync.",
         "properties": {
+          "current_phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Phase"
+          },
+          "current_phase_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Phase Label"
+          },
           "data_source": {
             "default": "default",
             "enum": [
@@ -896,6 +918,14 @@
             ],
             "title": "Data Source Detail"
           },
+          "divergences": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Divergences",
+            "type": "array"
+          },
           "ended_at": {
             "anyOf": [
               {
@@ -906,6 +936,34 @@
               }
             ],
             "title": "Ended At"
+          },
+          "epoch": {
+            "default": 0,
+            "title": "Epoch",
+            "type": "integer"
+          },
+          "executor": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executor"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
           },
           "interrupted_task_count": {
             "default": 0,
@@ -934,6 +992,28 @@
               }
             ],
             "title": "Paused At"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase"
+          },
+          "phase_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase Source"
           },
           "pid": {
             "anyOf": [
@@ -1001,6 +1081,11 @@
               }
             ],
             "title": "Sync Targets"
+          },
+          "version": {
+            "default": 0,
+            "title": "Version",
+            "type": "integer"
           }
         },
         "required": [
@@ -1599,7 +1684,7 @@
     },
     "/api/execution/{plan_id}/start": {
       "post": {
-        "description": "Start autonomous task execution as a background subprocess.\n\nSingle-instance contract (architecture decision point 4):\n\n  0. Before anything is spawned, the ledger is asked whether this\n     plan already has a live executor.  The in-memory handle\n     cannot answer that question after a backend restart, and a\n     plan with two executors has two runs writing the same task\n     rows.  A plan that already has one is refused with HTTP 409\n     ``{\"error\": \"already_running\", \"pids\": [...]}``.\n     ``?force=true`` sweeps the plan's tree from the ledger first\n     and continues only if that sweep was clean; a sweep that left\n     something alive answers HTTP 409\n     ``{\"error\": \"kill_incomplete\", \"pids\": [...]}``.  Neither\n     refusal spawns anything, and neither moves the plan's phase.\n\nState-machine contract (architecture decision point 3):\n\n  1. Reject archived plans with HTTP 410.\n  2. CAS ``RoutingRepository.try_mark_phase(pid,\n     _EXECUTION_START_SOURCE_PHASES, 'executing')`` \u2014 the\n     only legitimate states from which ``start`` may succeed.\n     A concurrent second ``start`` (or a state we don't expect\n     to start from) raises :class:`ConflictError` which we\n     surface as HTTP 409.\n  3. Persist ``project_dir`` and ``exec_pid`` via\n     :meth:`ExecutionRepository.update_fields`.  The workflow\n     phase is *not* written here \u2014 step 2's routing CAS owns it\n     (schema v6: one phase column, one owner).  The transition is\n     wrapped in the repository's own\n     ``BEGIN IMMEDIATE`` transaction so partial writes are\n     impossible.\n\nResume contract (architecture decision point 4):\n\n  4. A plan that was *stopped* has a pause checkpoint on disk. The\n     start continues it: the checkpoint carries the project\n     directory the work was happening in (so the operator does not\n     have to repeat it, and the request body cannot redirect it),\n     and it says per task whether that task continues in its own\n     session or is re-run whole. Only the tasks that continue in a\n     session are handed to the executor, through\n     ``PDT_RESUME_SESSIONS``. A resumed start answers with\n     ``resumed`` / ``resume_strategy`` / ``resume_plan`` on top of\n     the four fields every start answers with; a fresh start keeps\n     the response it has always published. The checkpoint is\n     retired only once the executor has been spawned.",
+        "description": "Start autonomous task execution as a background subprocess.\n\nRefusal contract:\n\n  0. A start that the plan does not allow is refused with HTTP 409\n     and ONE envelope: ``{\"error\": {\"code\", \"current_phase\",\n     \"version\"}}``.  The ``code`` is a member of a closed enum, so\n     a caller can branch on it without parsing prose \u2014\n     ``STATE_NOT_ALLOWED`` when the plan's phase does not allow\n     the start, ``EXECUTOR_RUNNING`` when the phase allows it but\n     an executor is already working on the plan.  The two are\n     different facts and they get different codes: \"somebody is\n     running\" is not an answer a caller can act on when the truth\n     is \"this plan may not start here\".  Neither refusal spawns\n     anything, and neither moves the plan's phase or its version.\n\nState-machine contract (architecture decision point 3):\n\n  1. Reject archived plans with HTTP 410.\n  2. The authority decides, in ONE transaction: it asks the phase\n     FIRST (``_EXECUTION_START_SOURCE_PHASES`` \u2014 the only\n     legitimate states from which ``start`` may succeed) and the\n     executor SECOND, and it moves the phase to ``executing`` and\n     mints the turn's generation in that same transaction.  A\n     concurrent second ``start`` sees ``current_phase`` already at\n     ``executing``, which is not a source phase, and is refused\n     with ``STATE_NOT_ALLOWED``.\n  3. Persist ``project_dir`` and ``exec_pid`` via\n     :meth:`ExecutionRepository.update_fields`.  The workflow\n     phase is *not* written here \u2014 step 2's authority call owns it\n     (schema v6: one phase column, one owner).  The transition is\n     wrapped in the repository's own\n     ``BEGIN IMMEDIATE`` transaction so partial writes are\n     impossible.\n\nResume contract (architecture decision point 4):\n\n  4. A plan that was *stopped* has a pause checkpoint on disk. The\n     start continues it: the checkpoint carries the project\n     directory the work was happening in (so the operator does not\n     have to repeat it, and the request body cannot redirect it),\n     and it says per task whether that task continues in its own\n     session or is re-run whole. Only the tasks that continue in a\n     session are handed to the executor, through\n     ``PDT_RESUME_SESSIONS``. A resumed start answers with\n     ``resumed`` / ``resume_strategy`` / ``resume_plan`` on top of\n     the four fields every start answers with; a fresh start keeps\n     the response it has always published. The checkpoint is\n     retired only once the executor has been spawned.",
         "operationId": "start_execution_api_execution__plan_id__start_post",
         "parameters": [
           {
@@ -2767,7 +2852,7 @@
     },
     "/api/plan/{plan_id}/state": {
       "get": {
-        "description": "Get plan workflow state.",
+        "description": "Get plan workflow state.\n\nThe state the card reads.  It used to answer from\n``PlanState.get_state()`` alone \u2014 a source of its own, with its own\nlegacy fallback \u2014 so it could describe a different record than the\nstatus endpoints did.  Now the envelope is rendered from the ONE\nsnapshot every outlet uses, and the state's own fields (the flags,\nthe completed phases, the review rounds) are published beside it.",
         "operationId": "get_plan_state_api_plan__plan_id__state_get",
         "parameters": [
           {
@@ -3849,7 +3934,7 @@
     },
     "/api/system/active": {
       "get": {
-        "description": "Quick snapshot of how many the workflow tasks are currently running.\n\nInspects:\n  - _execution_state: per-plan execution subprocess status\n  - _verification_state: per-plan verification cycle status\n  - Heartbeat check on subprocess poll() to detect \"running\" state\n  - pause checkpoints on disk: plans interrupted but not resumed\n\nReturns:\n  {\n    \"execution_running\": <int>,\n    \"verification_running\": <int>,\n    \"total_active\": <int>,\n    \"details\": [\n      {\"plan_id\": ..., \"type\": \"execution\"|\"verification\", \"status\": ..., ...},\n      ...\n    ],\n    \"paused_executions\": [\n      {\"plan_id\": ..., \"kind\": ..., \"paused_at\": ..., \"interrupted_task_count\": ...},\n      ...\n    ]\n  }\n\n``paused_executions`` is computed BEFORE the empty-state\nshort-circuit below and returned from every path. The short-circuit\nis exactly the state of a freshly-restarted server \u2014 which is the\none moment the pause list matters most, since a plan that was\npaused before the restart has no in-memory state left to report.\nA response that carried the list only on the non-empty path would\nanswer \"nothing is paused\" at precisely the moment a resume is\nwaiting to be found.",
+        "description": "Quick snapshot of how many the workflow tasks are currently running.\n\nInspects:\n  - server._live_plan_ids(): the one answer for \"what is running\n    right now\" \u2014 the authority's roster and the process facts,\n    asked of the same helper the scheduler's capacity panel asks\n  - pause checkpoints on disk: plans interrupted but not resumed\n\nReturns:\n  {\n    \"execution_running\": <int>,\n    \"verification_running\": <int>,\n    \"total_active\": <int>,\n    \"details\": [\n      {\"plan_id\": ..., \"type\": \"execution\"|\"verification\", \"status\": ..., ...},\n      ...\n    ],\n    \"paused_executions\": [\n      {\"plan_id\": ..., \"kind\": ..., \"paused_at\": ..., \"interrupted_task_count\": ...},\n      ...\n    ]\n  }\n\n``paused_executions`` is computed BEFORE the empty-state\nshort-circuit below and returned from every path. The short-circuit\nis exactly the state of a freshly-restarted server \u2014 which is the\none moment the pause list matters most, since a plan that was\npaused before the restart has no in-memory state left to report.\nA response that carried the list only on the non-empty path would\nanswer \"nothing is paused\" at precisely the moment a resume is\nwaiting to be found.",
         "operationId": "get_active_tasks_api_system_active_get",
         "responses": {
           "200": {

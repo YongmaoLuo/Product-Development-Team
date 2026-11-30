@@ -59,6 +59,7 @@ if str(_BACKEND_DIR) not in sys.path:
 # and then wires the ``routes`` package, and ``routes.execution``
 # late-binds back into it.
 import server  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 _PLAN_ID = "executor-stop-reason-refined-plan"
@@ -110,24 +111,26 @@ def _seed_plan(
     conn = open_db(db_path)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, substage, current_phase, version, completed_phases, "
-            " review_rounds, flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, None, "queued", 0, "[]",
-                "{}", "{}",
-                json.dumps(
-                    {
-                        "status": "pending",
-                        "round": 0,
-                        "max_rounds": 3,
-                        "stop_reason": None,
-                    }
-                ),
-                "2026-11-07T00:00:00", "2026-11-07T00:00:00Z",
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase="queued",
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps(
+                {
+                    "status": "pending",
+                    "round": 0,
+                    "max_rounds": 3,
+                    "stop_reason": None,
+                }
             ),
+            last_updated="2026-11-07T00:00:00",
+            updated_at="2026-11-07T00:00:00Z",
         )
         conn.execute(
             "INSERT OR REPLACE INTO plan_execution "

@@ -214,12 +214,16 @@ _MAIN_EDGES_BEFORE = {
     # 恢复）。**进** ``archived`` 的那条边不在表里 —— 归档是通用目标，由
     # ``PlanState._transition_to`` 的判定接住，所以任何相位都能归档。
     "archived": ["queued"],
-    # 2026-11-17: 新增——收尾阶段的三条边。``verification_passed →
-    # post_processing`` 让验证通过的计划能进收尾；``post_processing`` 的
-    # 三个目标是「收完了」「有条目没过」「先回队列等一次调度」；
-    # ``postprocess_failed → post_processing`` 是续跑。收尾阶段是**工作流
-    # 层**的相位，所以这些边落在主表里，验证子表一个字节都没动。
-    "verification_passed": ["post_processing"],
+    # 2026-11-17: 新增——收尾阶段的两条边。``post_processing`` 的三个目标是
+    # 「收完了」「有条目没过」「先回队列等一次调度」；``postprocess_failed →
+    # post_processing`` 是续跑。收尾阶段是**工作流层**的相位，所以这些边
+    # 落在主表里，验证子表一个字节都没动。
+    #
+    # 2026-11-27: 进收尾**不是**主表里的一条边 —— 主表**不得**给
+    # ``verification_passed`` 任何出边（C3）：验证通过这个判定不得被洗成
+    # 「可以再往前走一步」。收尾阶段由**显式覆盖**进入（生产上是「先试
+    # 合法转移、试不通就 ``force_set_phase``」），所以这里没有
+    # ``verification_passed`` 这一行；``post_processing`` 的出边照旧。
     "post_processing": ["completed", "postprocess_failed", "queued"],
     "postprocess_failed": ["post_processing"],
     # 2026-11-25: 阻塞相位（架构决策点 4）。验证系列的进边写在**主表**里 ——

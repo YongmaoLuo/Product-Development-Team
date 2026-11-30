@@ -81,6 +81,7 @@ from ._consistency_invariants import (
     assert_db_consistent,
 )
 from ._kill_harness import CUT_POINTS, kill_subprocess_at
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -162,11 +163,13 @@ def _seed_plan(
     the past.  Tests that need a different shape override the
     keyword args.
     """
-    conn.execute(
-        "INSERT INTO plan_routing "
-        "(plan_id, current_phase, substage, version, updated_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (plan_id, stage, None, version, "2026-08-05T00:00:00Z"),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=stage,
+        substage=None,
+        version=version,
+        updated_at="2026-08-05T00:00:00Z",
     )
     conn.execute(
         "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, stop_reason, task_progress, next_run_at, card_state, flags, exec_pid, exec_status, started_at, updated_at) VALUES (?, 0, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?)",

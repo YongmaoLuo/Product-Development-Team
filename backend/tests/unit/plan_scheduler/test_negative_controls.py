@@ -92,6 +92,7 @@ from plan_scheduler.engine import PlanSchedulerEngine
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = pytest.mark.unit
 
@@ -306,10 +307,11 @@ class _ReadPathWorld:
         the place in the line lives in ``scheduler_queue``, and the read
         model is the two of them together.
         """
-        conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, "queued", _utc_iso()),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            current_phase="queued",
+            updated_at=_utc_iso(),
         )
         SqliteSchedulerStore().enqueue(
             conn, plan_id, priority=0, now=_utc_iso()
@@ -591,10 +593,11 @@ class _SteadyWorld:
 
     def _working(self, plan_id: str) -> None:
         """Make the plan hold compute."""
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, "verify_first_pass", _utc_iso(self.clock())),
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase="verify_first_pass",
+            updated_at=_utc_iso(self.clock()),
         )
         self.conn.execute(
             "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, "
@@ -727,10 +730,11 @@ class _CommandWorld:
 
     def plan(self, plan_id: str, phase: str) -> None:
         """Register a plan that is in the phase the case needs."""
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, phase, _utc_iso(self.clock())),
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase=phase,
+            updated_at=_utc_iso(self.clock()),
         )
         self.conn.commit()
 
@@ -817,10 +821,11 @@ class _QueueWorld:
         migrate(self.conn)
         self.plans_root = tmp_path / "plans"
         (self.plans_root / "p1").mkdir(parents=True)
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            ("p1", "queued", _utc_iso()),
+        insert_plan_routing_row(
+            self.conn,
+            "p1",
+            current_phase="queued",
+            updated_at=_utc_iso(),
         )
         self.store = SqliteSchedulerStore()
         self.facts = PlanFactsReader(self.conn, self.plans_root)
