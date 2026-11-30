@@ -376,6 +376,45 @@ def list_stranded_card_plan_ids() -> list[str]:
     return sorted(out)
 
 
+def list_plan_ids_with_pending_card_state() -> list[str]:
+    """The plans whose card state says a push is still WAITING.
+
+    2026-11-30: a push that the min-interval gate held back is
+    recorded on the plan's card state (``pending_kinds``), so that the
+    worker can deliver it once the window closes.  That record is on
+    disk, so a restart has to find it again — otherwise the held card
+    is lost exactly when the server is restarted, which is when the
+    operator most wants to see what the notifier still has in hand.
+
+    Only the card-state files are read (one small JSON per plan); the
+    plans root is not walked any deeper than that.
+    """
+    plans_dir = _plans_dir()
+    if not plans_dir.is_dir():
+        return []
+    out: list[str] = []
+    try:
+        entries = sorted(plans_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        path = entry / "notifications" / "feishu_card.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if not data.get("pending_kinds"):
+            continue
+        plan_id = data.get("plan_id") or entry.name
+        if plan_id:
+            out.append(str(plan_id))
+    return sorted(out)
+
+
 # ---------------------------------------------------------------------------
 # Data fetch (HTTP to localhost backend)
 # ---------------------------------------------------------------------------
