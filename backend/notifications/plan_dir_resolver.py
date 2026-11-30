@@ -288,6 +288,55 @@ def list_active_plan_ids() -> list[str]:
     return sorted(out)
 
 
+#: ``PDT_STRANDED_CARD_MAX_AGE_HOURS`` 的默认值。
+#:
+#: 2026-11-30（历史计划在重启后弹出新卡片）: 一条 2026-11-04 的迁移把某个
+#: 10 月计划的 ``plan_routing.updated_at`` 推后到了迁移当天，于是它的
+#: ``last_push_ts``（10-29）总是早于 ``updated_at``，每次重启都被
+#: :func:`list_stranded_card_plan_ids` 当成"搁浅"重新推一次。该 sweep 的
+#: 前提 —— **正常终了的计划必然在终态转换时推过卡，所以 ``last_push_ts``
+#: 晚于 ``updated_at``** —— 被这类把时间戳推后的迁移打破了。
+#:
+#: 时间窗把这类历史遗留挡在外面：只有最近 ``PDT_STRANDED_CARD_MAX_AGE_HOURS``
+#: 小时内 **被状态机写过的** 计划才可能是"这次重启打断的"，更老的一律是
+#: 历史。``0`` 表示关闭这条 sweep；非法值回退默认值。
+STRANDED_CARD_MAX_AGE_HOURS_DEFAULT: float = 24.0
+
+
+def stranded_card_max_age_hours() -> float:
+    """读取 ``PDT_STRANDED_CARD_MAX_AGE_HOURS``（每次调用都读，便于测试/运维）。
+
+    * 未设置 / 空 → :data:`STRANDED_CARD_MAX_AGE_HOURS_DEFAULT`（24）；
+    * 非法值（非数字、负数）→ 记一条 warning 后回退默认值；
+    * ``0`` → 合法值，表示**关闭**搁浅卡片 sweep（:func:`list_stranded_card_plan_ids`
+      直接返回空），通知器里的 self-heal 年龄闸也随之关闭。
+
+    之所以每次调用重新读而不是像 ``STARTUP_SWEEP_MAX_AGE_DAYS`` 那样在
+    import 时固化：这个值同时约束 sweep 和 self-heal 闸门，测试需要
+    逐用例覆盖，运维也常在重启前后临时改它。
+    """
+    raw = os.environ.get("PDT_STRANDED_CARD_MAX_AGE_HOURS")
+    if raw is None or not raw.strip():
+        return STRANDED_CARD_MAX_AGE_HOURS_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "PDT_STRANDED_CARD_MAX_AGE_HOURS=%r is not a number; "
+            "falling back to %.0f hours",
+            raw, STRANDED_CARD_MAX_AGE_HOURS_DEFAULT,
+        )
+        return STRANDED_CARD_MAX_AGE_HOURS_DEFAULT
+    if value < 0:
+        logger.warning(
+            "PDT_STRANDED_CARD_MAX_AGE_HOURS=%r is negative; "
+            "falling back to %.0f hours",
+            raw, STRANDED_CARD_MAX_AGE_HOURS_DEFAULT,
+        )
+        return STRANDED_CARD_MAX_AGE_HOURS_DEFAULT
+    return value
+
+
 #: 终态 phase。用于 :func:`list_stranded_card_plan_ids` —— 只有已经终了的
 #: 计划才可能"卡片说在跑、其实早停了"。
 #:
@@ -319,18 +368,35 @@ def list_stranded_card_plan_ids() -> list[str]:
     正常写成 ``terminal_failed``，但**没有任何事件去推卡片**，于是卡片永远
     停在最后一次推送的那一版「执行中」。
 
-    判据（**三条全中**才算搁浅，刻意收得很紧）：
+    判据（**四条全中**才算搁浅，刻意收得很紧）：
 
       1. ``plan_routing.current_phase`` 已是终态；
-      2. 卡片确实推成功过（``message_id`` 或 ``telegram_message_id`` 存在）；
-      3. ``last_push_ts < updated_at`` —— 卡片**早于**计划最后一次状态变更。
+      2. ``plan_routing.updated_at`` 落在最近
+         ``PDT_STRANDED_CARD_MAX_AGE_HOURS`` 小时内（默认 24；``0`` 关闭
+         整个 sweep）—— 见下；
+      3. 卡片确实推成功过（``message_id`` 或 ``telegram_message_id`` 存在）；
+      4. ``last_push_ts < updated_at`` —— 卡片**早于**计划最后一次状态变更。
 
-    第 3 条是重点。**不能**只按"推过卡片"来扫：那样会在每次重启时命中两百
+    第 4 条是重点。**不能**只按"推过卡片"来扫：那样会在每次重启时命中两百
     多个历史计划，正是 2026-09-06 那条反馈（"过期卡片就不应该弹出来消息了"）
     要避免的。而正常终了的计划，它的终态转换会推一次卡片，于是
-    ``last_push_ts`` 必然晚于 ``updated_at``，第 3 条自然把它排除掉 ——
+    ``last_push_ts`` 必然晚于 ``updated_at``，第 4 条自然把它排除掉 ——
     只有"被强行打断、没人推"的那些才落进来。
+
+    第 2 条（2026-11-30 加）是第 4 条前提失效时的兜底：一条 2026-11-04 的
+    迁移把某个 10 月计划的 ``updated_at`` 推后到了迁移当天，使它的
+    ``last_push_ts`` 永远早于 ``updated_at``，于是**每次重启**都被当成
+    搁浅、重新推一张新卡片（用户现场：一个 10-29 就 completed 的计划在
+    11-30 弹出「❌ 验证失败」）。"正常终了必然推过卡"这个前提对"时间戳被
+    迁移推后"的计划不成立，而这类计划的时间戳必然是**历史**时间 ——
+    最近 24 小时内被状态机写过的计划才可能是**这次**重启打断的。窗口把
+    历史遗留挡在外面；确实需要更老的范围时可用环境变量放宽。
     """
+    max_age_hours = stranded_card_max_age_hours()
+    if max_age_hours <= 0:
+        # 0 = 关闭这条 sweep（运维显式选择）。整条 sweep 不发任何卡片。
+        return []
+    cutoff = time.time() - max_age_hours * 3600.0
     plans_dir = _plans_dir()
     state_db = _state_db()
     if not plans_dir.exists() or not state_db.exists():
@@ -360,6 +426,10 @@ def list_stranded_card_plan_ids() -> list[str]:
             ).timestamp()
         except (ValueError, AttributeError):
             continue
+        if state_ts < cutoff:
+            # 状态机时间戳比窗口还老：历史遗留（含被迁移推后时间戳的
+            # 计划），不可能是这次重启打断的。见 docstring 第 2 条。
+            continue
         try:
             data = json.loads(
                 card_state_path_for(plan_id).read_text(encoding="utf-8")
@@ -374,6 +444,47 @@ def list_stranded_card_plan_ids() -> list[str]:
         if isinstance(last_push, (int, float)) and float(last_push) < state_ts:
             out.append(plan_id)
     return sorted(out)
+
+
+def plan_routing_snapshot(plan_id: str) -> Optional[tuple[str, float]]:
+    """Return ``(current_phase, updated_at_epoch)`` for ``plan_id``.
+
+    2026-11-30: the notifier's self-heal age gate needs the plan's own
+    state-change stamp when a card state carries no ``last_push_ts``
+    (a card-state JSON written before that field existed, or a crash
+    between a send and the state save).  The gate only trusts a
+    ``plan_routing`` row that is TERMINAL and old — a running plan with
+    a legacy card state still deserves its self-heal.
+
+    Returns ``None`` when the database or the row is unavailable, or
+    when ``updated_at`` cannot be parsed — the caller then keeps the
+    pre-existing behaviour (self-heal).
+    """
+    state_db = _state_db()
+    if not state_db.exists():
+        return None
+    try:
+        with sqlite3.connect(str(state_db)) as conn:
+            row = conn.execute(
+                "SELECT current_phase, updated_at FROM plan_routing "
+                "WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+    except sqlite3.DatabaseError as exc:
+        logger.warning(
+            "could not read plan_routing for %s: %s", plan_id, exc,
+        )
+        return None
+    if not row:
+        return None
+    phase, updated_at = row
+    try:
+        ts = datetime.fromisoformat(
+            str(updated_at).replace("Z", "+00:00")
+        ).timestamp()
+    except (ValueError, AttributeError):
+        return None
+    return (str(phase or ""), ts)
 
 
 def list_plan_ids_with_pending_card_state() -> list[str]:
