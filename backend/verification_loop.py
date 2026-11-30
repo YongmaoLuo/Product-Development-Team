@@ -7874,6 +7874,7 @@ def _start_postprocess(plan_id: str) -> None:
             # finishing subsystem must not rewrite the verification
             # round's verdict — the round PASSED, and the finishing stage
             # is a stage of its own.
+            from postprocess.conflict_resolve import MergeConflictResolver
             from postprocess.executor import CommandRunner
             from postprocess.orchestrator import PostProcessOrchestrator
             from postprocess.spec import freeze, load_spec
@@ -7888,7 +7889,16 @@ def _start_postprocess(plan_id: str) -> None:
             orchestrator = PostProcessOrchestrator(
                 plan_id,
                 plan_dir=plan_dir,
-                executor=CommandRunner(frozen, workspace=workspace),
+                executor=CommandRunner(
+                    frozen,
+                    workspace=workspace,
+                    # A real conflict on the upstream merge is resolved in
+                    # place, under a bounded brief, and verified against
+                    # git's own state before the item may pass.
+                    conflict_resolver=MergeConflictResolver(
+                        plan_id=plan_id, plan_dir=plan_dir
+                    ),
+                ),
                 sink=_postprocess_notification_sink(plan_dir),
             )
             try:
@@ -7940,6 +7950,7 @@ def resume_postprocess(plan_id: str) -> None:
         try:
             # The imports live here, not in the function body: a broken
             # finishing subsystem must not rewrite the plan's phase.
+            from postprocess.conflict_resolve import MergeConflictResolver
             from postprocess.executor import CommandRunner
             from postprocess.orchestrator import PostProcessOrchestrator
             from postprocess.spec import freeze, load_spec
@@ -7954,7 +7965,16 @@ def resume_postprocess(plan_id: str) -> None:
             orchestrator = PostProcessOrchestrator(
                 plan_id,
                 plan_dir=plan_dir,
-                executor=CommandRunner(frozen, workspace=workspace),
+                executor=CommandRunner(
+                    frozen,
+                    workspace=workspace,
+                    # A real conflict on the upstream merge is resolved in
+                    # place, under a bounded brief, and verified against
+                    # git's own state before the item may pass.
+                    conflict_resolver=MergeConflictResolver(
+                        plan_id=plan_id, plan_dir=plan_dir
+                    ),
+                ),
                 sink=_postprocess_notification_sink(plan_dir),
             )
             try:
