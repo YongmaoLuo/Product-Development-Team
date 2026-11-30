@@ -231,7 +231,19 @@ def test_resolve_header_falls_through_when_execution_in_flight_passed():
 
 
 def test_resolve_header_honors_verified_when_no_in_progress():
-    """verification_status='passed' AND no in_progress / pending → '✅ 验证通过'."""
+    """verification_status='passed' AND no in_progress / pending.
+
+    2026-11-30: the phase is ``completed`` here, and a plan that is
+    DONE says what it is done with — 「✅ 已完成」 (no finishing stage ran
+    for it) or 「✅ 收尾成功」 (the finishing stage closed it).  It does
+    not say 「✅ 验证通过」: that is the state BEFORE the finishing stage,
+    and a card that says it about a finished plan walks the operator
+    backwards in the plan's life.
+
+    The 「验证通过」 header is still there for a plan that has NOT
+    entered the finishing stage and has not completed either — see
+    ``notifications/test_card_finishing_lifecycle_title.py``.
+    """
 
     plan_id = "test-plan"
     state = {"current_phase": "completed", "stage": "completed"}
@@ -244,9 +256,11 @@ def test_resolve_header_honors_verified_when_no_in_progress():
         verification_status="passed",
         execution_in_flight=False,
     )
-    assert "验证通过" in result["title"], (
-        f"header must say '验证通过' for completed plan with passed "
-        f"verification, got: {result!r}"
+    assert result["title"] == f"✅ 已完成 · {plan_id}", (
+        f"a completed plan must say what it is done with, got: {result!r}"
+    )
+    assert "验证通过" not in result["title"], (
+        f"a completed plan must not claim '验证通过', got: {result!r}"
     )
 
 

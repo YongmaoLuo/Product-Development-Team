@@ -81,6 +81,28 @@ languages on purpose: the CI gate reads one string out of both
 changelogs, and a section that exists in only one of them is a section
 half the readers never see.*
 
+- **The card's title now follows the finishing (收尾) lifecycle, and a
+  finished plan never says 「验证通过」 again.**
+  `backend/notifications/cards.py` decides the header in the finishing
+  lifecycle's order: a plan in `post_processing` says
+  「🧹 收尾中 · <plan_id>」 (the old title carried a 「✅ 验证通过 · 」
+  prefix), a plan parked at `postprocess_failed` keeps saying
+  「⚠️ 收尾失败（待决定是否续跑）· <plan_id>」, a plan the finishing stage
+  closed says 「✅ 收尾成功 · <plan_id>」, and a plan that never entered
+  the finishing stage keeps 「✅ 已完成 · <plan_id>」. **The judgment did
+  change**: 「✅ 验证通过」 is now the header of a plan that has neither
+  entered the finishing stage nor completed — a plan whose phase is
+  `completed` says what it is done with, not what it was verified as.
+  That is what the operator asked for: a plan that reached 收尾中 can end
+  as 收尾失败 or as 收尾成功, and it cannot go back to 验证通过. The fact
+  "this plan ran the finishing stage" travels in the snapshot
+  (`plan_status.PlanStatus.post_processing_seen`, read off the routing
+  row's phase ledger by `backend/routes/plans.py`), because the notifier
+  builds the card of a finished plan without the plan's summary — a
+  summary-only signal would be missing on exactly the cards that need
+  it. **No verification verdict changed**: a round still reports what it
+  reported; only the card's headline changed.
+
 - **The Feishu card no longer loses the 收尾失败, and an update the
   throttle held back is no longer lost with it.**
   `backend/notifications/feishu_notifier.py` takes `postprocess_failed`

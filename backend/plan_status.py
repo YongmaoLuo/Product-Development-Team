@@ -370,6 +370,23 @@ class PlanStatus:
     execution_in_flight: bool = False
     verification_in_flight: bool = False
 
+    #: 2026-11-30: has this plan been through the optional finishing
+    #: stage (收尾)?
+    #:
+    #: The phase ledger the routing row keeps (``completed_phases`` —
+    #: every phase the plan has LEFT is in it) carries ``post_processing``
+    #: once the finishing stage has run for the plan.  That is the fact
+    #: a reader needs to tell 「✅ 收尾成功」 (the finishing stage closed
+    #: this plan) from 「✅ 已完成」 (the plan went straight from
+    #: verification to done) — and it is the fact that keeps a finished
+    #: plan from being reported as 「✅ 验证通过」, which is the state
+    #: BEFORE the finishing stage.
+    #:
+    #: It travels in the snapshot because the notifier builds the card
+    #: of a finished plan without the plan's summary: a summary-only
+    #: signal would be missing on exactly the cards that need it.
+    post_processing_seen: bool = False
+
     tasks: Mapping[str, int] = field(default_factory=dict)
     current_task: Optional[Mapping[str, Any]] = None
     next_task: Optional[Mapping[str, Any]] = None
@@ -420,6 +437,7 @@ class PlanStatus:
             "verification_stop_reason": self.verification_stop_reason,
             "execution_in_flight": self.execution_in_flight,
             "verification_in_flight": self.verification_in_flight,
+            "post_processing_seen": self.post_processing_seen,
             "tasks": dict(self.tasks),
             "current_task": dict(self.current_task) if self.current_task else None,
             "next_task": dict(self.next_task) if self.next_task else None,
@@ -467,6 +485,7 @@ def from_payload(payload: Mapping[str, Any]) -> PlanStatus:
         verification_stop_reason=payload.get("verification_stop_reason") or None,
         execution_in_flight=bool(payload.get("execution_in_flight")),
         verification_in_flight=bool(payload.get("verification_in_flight")),
+        post_processing_seen=bool(payload.get("post_processing_seen")),
         tasks=dict(tasks) if isinstance(tasks, Mapping) else {},
         current_task=dict(current) if isinstance(current, Mapping) else None,
         next_task=dict(nxt) if isinstance(nxt, Mapping) else None,

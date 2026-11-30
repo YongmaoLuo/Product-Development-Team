@@ -20,11 +20,11 @@
   （验证其实过了，是收尾没过）；
 * 没有要求书的 ``passed`` 路径**一字不改**（回归）。
 
-关于第 2 条用例的措辞：收尾中的标题是「✅ 验证通过 · 🧹 收尾中」——
-它**含有**「验证通过」三个字。所以这里断言的不是「标题里没有出现过
-『验证通过』这几个字」，而是「**验证通过**那条分支没有**接管**标题」：
-标题不是裸的「✅ 验证通过 · <plan_id>」，而是带上了收尾中这一段。
-这正是需求里「后者会盖住收尾」的意思。
+关于第 2 条用例的措辞：2026-11-30 之前，收尾中的标题是
+「✅ 验证通过 · 🧹 收尾中」—— 它**含有**「验证通过」三个字，所以当时
+断言的是「**验证通过**那条分支没有**接管**标题」。现在收尾中的标题是
+「🧹 收尾中 · <plan_id>」：「验证通过」是收尾**之前**的状态，收尾中的
+卡片说它等于把操作者带回计划已经离开的那个阶段。
 """
 
 from __future__ import annotations
@@ -77,14 +77,15 @@ def test_post_processing_says_collecting_not_verifying():
 def test_post_processing_is_not_covered_by_the_passed_verdict():
     """收尾期间 ``verification_status`` 也可能是 ``passed``。
 
-    断言的是「验证通过那条分支没有接管标题」：标题不是裸的
-    「✅ 验证通过 · <plan_id>」，收尾中这一段还在。
+    2026-11-30：标题**不含**「验证通过」三个字了。「验证通过」是收尾
+    **之前**的状态 —— 收尾中的卡片说「验证通过」，等于把操作者带回计划
+    已经离开的那个阶段。
     """
     title = _header(phase="post_processing", verification_status="passed")
 
     assert "收尾中" in title, title
-    assert title != f"✅ 验证通过 · {PLAN_ID}", title
-    assert title.startswith("✅ 验证通过 · "), title
+    assert "验证通过" not in title, title
+    assert title == f"🧹 收尾中 · {PLAN_ID}", title
     assert title.endswith(f"· {PLAN_ID}"), title
 
 

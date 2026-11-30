@@ -19,7 +19,9 @@ correctly via its ``is_terminal`` branch (cards.py:813).
 
 These tests pin the routing table:
 
-  1. ``verification.status="passed"`` → build_verification_card → header "✅ 验证通过 · "
+  1. ``verification.status="passed"`` → build_verification_card (2026-11-30:
+     its header says what the plan is done with — 「✅ 已完成」 / 「✅ 收尾成功」 —
+     not 「✅ 验证通过」, which is the state before the finishing stage)
   2. ``verification.status="failed"`` → build_verification_card → header "❌ 验证失败 · "
   3. ``verification.status="loop_stopped"`` → build_verification_card → header "❌ 验证失败 · "
   4. ``current_phase in VERIFICATION_PHASES`` → build_verification_card (regression)
@@ -32,6 +34,7 @@ patched fetcher functions so no real network calls happen.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, Optional
 from unittest.mock import patch as _mock_patch
 
@@ -160,9 +163,15 @@ def test_wants_verification_when_verification_status_passed(
     notifier: FeishuNotifier,
 ) -> None:
     """Plans with ``current_phase="completed" + verification.status="passed"``
-    must render the verification card (header "✅ 验证通过 · ..."),
-    NOT the progress card. This is the 2026-09-11 regression case — in
-    that state the verification section disappeared entirely.
+    must render the verification card — NOT the progress card. This is the
+    2026-09-11 regression case — in that state the verification section
+    disappeared entirely.
+
+    2026-11-30: the *header* of such a card no longer says 「✅ 验证通过」
+    — a plan whose phase is ``completed`` says what it is done with
+    (「✅ 已完成」 / 「✅ 收尾成功」), because 「验证通过」 is the state
+    BEFORE the finishing stage.  What this test pins is the ROUTING:
+    the verification section is still there.
     """
     summary = _summary(
         phase="completed",
@@ -178,9 +187,14 @@ def test_wants_verification_when_verification_status_passed(
         verification=_verification_progress(status="passed"),
     )
     title = _header_title(card)
-    assert "✅ 验证通过" in title, (
-        f"plan with verification.status=passed must show '✅ 验证通过' "
-        f"header; got {title!r}"
+    body = json.dumps(card, ensure_ascii=False)
+    assert "🔍 verification 状态" in body, (
+        "the verification section must still be rendered — this card is "
+        f"the verification card; body={body[:400]!r}"
+    )
+    assert "验证通过" not in title, (
+        f"a plan whose phase is 'completed' must not claim 「验证通过」; "
+        f"got {title!r}"
     )
     assert "test-plan" in title, (
         f"header must include plan_id; got {title!r}"

@@ -1311,6 +1311,46 @@ def derive_phase(
     return DerivedPhase(DEFAULT_PHASE, PHASE_SOURCE_DEFAULT)
 
 
+def _saw_post_processing(route: Optional[Dict[str, Any]]) -> bool:
+    """Has this plan been through the optional finishing stage (收尾)?
+
+    2026-11-30: the answer comes from the routing row's phase ledger
+    (``completed_phases``) — every phase the plan has LEFT is in it, so
+    a plan the finishing stage ran for carries ``post_processing`` (or
+    ``postprocess_failed``) in that list, durably, long after the stage
+    closed the plan.
+
+    The card needs this to say 「✅ 收尾成功」 about a plan the finishing
+    stage closed, and to keep 「✅ 验证通过」 for what it is: the state
+    BEFORE the finishing stage.
+
+    Every way the answer can be unavailable answers ``False`` — a row
+    that is not there, a column that is missing, a column that is not
+    a JSON list.  The answer is "no evidence of a finishing stage", and
+    it never raises: the snapshot must not fail over a card's title.
+
+    Args:
+        route: the ``plan_routing`` row (or ``None``).
+
+    Returns:
+        ``True`` when the ledger says the finishing stage ran.
+    """
+    raw = (route or {}).get("completed_phases")
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(raw, (list, tuple)):
+        return False
+    return any(
+        str(phase) in ("post_processing", "postprocess_failed")
+        for phase in raw
+    )
+
+
 def _build_plan_status(plan_id: str) -> Any:
     """Assemble the one plan-status snapshot every reader renders from.
 
@@ -1523,6 +1563,12 @@ def _build_plan_status(plan_id: str) -> Any:
         verification_in_flight=_server._is_verification_in_flight(
             _server._verification_state.get(plan_id)
         ),
+        # 2026-11-30: the finishing stage (收尾) is the tail of the
+        # plan's life — the card says 「✅ 收尾成功」 about a plan it
+        # closed, and never falls back to 「✅ 验证通过」 about one.
+        # The evidence is the routing row's phase ledger, read on the
+        # same row the phase came from.
+        post_processing_seen=_saw_post_processing(route),
         tasks=_task_counts(rows, _read_disk_task_ids(plan_id)),
         current_task=current_task,
         next_task=next_task,
@@ -2131,6 +2177,11 @@ def _base_status_payload(plan_id: str) -> Dict[str, Any]:
             "verification_stop_reason": None,
             "execution_in_flight": False,
             "verification_in_flight": False,
+            # 2026-11-30: the snapshot could not be assembled at all, so
+            # there is no phase ledger to read — and "no evidence of a
+            # finishing stage" is the answer that keeps the card from
+            # claiming one.
+            "post_processing_seen": False,
             "tasks": {},
             "current_task": None,
             "next_task": None,
