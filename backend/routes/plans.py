@@ -398,10 +398,28 @@ LIST_PLANS_DIR_HEADERS = (
 #: flag this module derives for directory-archived plans: that flag
 #: says "this plan's directory was moved out of the tree", this phase
 #: says "we archived this plan and it never runs again".
+#:
+#: 2026-11-30: ``postprocess_failed`` joined the set.  The finishing
+#: stage failed and the chat never said so — the card still read
+#: 「🧹 收尾中」 because the phase event was throttled away and this
+#: phase was not terminal, so nothing rotated the card.  The set is
+#: also the notifier's set (the two must stay equal — see
+#: ``backend/tests/unit/notifications/test_card_new_message_on_terminal.py``),
+#: and a card that rotates on one set of phases and a listing that
+#: filters on another would disagree about which plans are over.
+#:
+#: The listing is NOT affected: a plan can only reach
+#: ``postprocess_failed`` through ``post_processing``, which is only
+#: reachable from ``verification_passed`` — so the plan carries a
+#: ``plan_verification`` row, and a plan with a verification row is
+#: judged by :data:`WORKFLOW_TERMINAL_PHASES` (which does NOT name
+#: ``postprocess_failed``) and not by this set.  See
+#: :func:`_workflow_phase_is_terminal`.
 TERMINAL_PHASES = frozenset({
     "completed", "failed", "stopped",
     "verification_passed",
     "verification_failed",
+    "postprocess_failed",
     "archived",
 })
 

@@ -81,6 +81,28 @@ languages on purpose: the CI gate reads one string out of both
 changelogs, and a section that exists in only one of them is a section
 half the readers never see.*
 
+- **The Feishu card no longer loses the 收尾失败, and an update the
+  throttle held back is no longer lost with it.**
+  `backend/notifications/feishu_notifier.py` takes `postprocess_failed`
+  into the terminal phase set (`backend/routes/plans.py` takes it too —
+  the two sets are pinned equal by an existing test): a finishing
+  failure now rotates the card and sends a fresh one, and the rotation
+  is a bypass, so the 收尾失败 card goes out **immediately** instead of
+  being held behind the min_interval (60 s). That is how the finishing
+  failure of 2026-11-29 23:25 was lost: the phase event arrived seven
+  seconds later, was skipped by the throttle, and the skip branch of
+  the time wrote no pending state at all, so that card was never
+  pushed again. The same change turns that branch from *dropping* into
+  *deferring*: the held update and its phase are recorded on the
+  plan's card state, and every worker tick delivers them once the
+  window closes — no new event needed. **The judgment did change**: the
+  terminal phase set carries one more phase, and the 收尾失败 card now
+  reaches the chat. The plans listing is unaffected — a plan parked at
+  `postprocess_failed` necessarily carries a verification row, is judged
+  by the workflow terminal phases, and stays in the listing. **No
+  verification verdict changed**: a round still reports what it
+  reported.
+
 - **A merged integration is reverted whole.** The merge that wired the
   code-execution backend into the tree is undone by one revert commit;
   the judgment modules it carried, such as
