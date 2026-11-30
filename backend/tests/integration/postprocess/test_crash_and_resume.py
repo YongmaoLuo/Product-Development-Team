@@ -917,3 +917,85 @@ def test_report_file_is_0600_after_a_resume_rewrites_it(
         "the rewritten report is private too — the mode is "
         f"{oct(mode)}"
     )
+
+
+def report_entry(item_id: str, verdict: str) -> Dict[str, Any]:
+    """One entry of a terminal report, as the report spells it.
+
+    Args:
+        item_id: The entry's id.
+        verdict: The verdict the earlier run recorded.
+
+    Returns:
+        The entry, ready for :func:`postprocess.report.write_report`.
+    """
+    return {
+        "id": item_id,
+        "verdict": verdict,
+        "evidence_excerpt": "",
+        "audit": {
+            "action": f"finish {item_id}",
+            "command": ["git", "status"],
+            "target": item_id,
+        },
+    }
+
+
+def test_resume_runs_items_that_an_earlier_report_left_unreached(
+    plan_dir: Path,
+    plans_root: Path,
+) -> None:
+    """A report's ``WAITING`` does not park an item the earlier run never reached.
+
+    The report on disk is the earlier run's terminal answer: it failed,
+    and it records item-3 as ``WAITING`` — not because a human was asked
+    about item-3, but because that run **never reached** it.  Read as a
+    wait, item-3 would sit there for ever: the stage could never finish,
+    and the plan stayed parked.
+
+    The progress file is the live record, and it says what really
+    happened: item-1 and item-2 are through the stage (item-2 is the
+    merge item a previous continuation fixed), item-3 was never
+    touched.  So item-3 is unfinished, and this run must run it.
+    """
+    from postprocess.progress import mark
+    from postprocess.report import write_report
+    from postprocess.spec import freeze, load_spec
+
+    write_book(
+        plan_dir,
+        [book_item("item-1"), book_item("item-2"), book_item("item-3")],
+    )
+    frozen = freeze(load_spec(plan_dir))
+
+    # The live record: two items are through the stage.
+    mark(PLAN_ID, "item-1", "passed", spec_sha256=frozen.spec_sha256)
+    mark(PLAN_ID, "item-2", "passed", spec_sha256=frozen.spec_sha256)
+
+    # The earlier run's terminal report: it never reached item-3, so it
+    # records item-3 as WAITING — and it failed on item-2.
+    write_report(
+        PLAN_ID,
+        frozen_spec=frozen,
+        item_verdicts=[
+            report_entry("item-1", "PASS"),
+            report_entry("item-2", "FAIL"),
+            report_entry("item-3", "WAITING"),
+        ],
+        terminal_status="postprocess_failed",
+        plans_dir=plans_root,
+    )
+
+    resumed = ScriptedExecutor({"item-3": [0]})
+    report = PostProcessOrchestrator.resume(PLAN_ID, plan_dir, executor=resumed)
+
+    assert resumed.calls == ["item-3"], (
+        "the item the earlier run never reached is run by this run — the "
+        f"executor was called {resumed.calls!r}"
+    )
+    assert report["terminal_status"] == "completed", report
+    assert [item["verdict"] for item in report["items"]] == [
+        "PASS",
+        "PASS",
+        "PASS",
+    ], report

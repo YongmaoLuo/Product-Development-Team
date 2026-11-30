@@ -1940,8 +1940,14 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 冲突解析走既有的 coding-tool 派发路径，验收由 git 自身状态机判，其余逻辑一字未动。
     # 按本 gate 的既定流程把冻结基线前移到本次批准态哈希（``shasum -a 256`` 实测值
     # ``f3d94297…``）。断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
+    #
+    # 2026-11-30：「收尾续跑的两个缺陷修复」落在 ``verification_loop.py`` 的收尾出口上
+    # —— ``_settle_postprocess_phase`` 多收一个 ``run_result``（本次运行自己的答案，
+    # 它比磁盘上那份可能来自上一次失败运行的报告更权威），两个调用点把本轮结果传进去。
+    # 按本 gate 的既定流程把冻结基线前移到本次批准态哈希（``shasum -a 256`` 实测值
+    # ``c0a199b3…``）。断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
     "backend/verification_loop.py": (
-        "f3d94297ef939709954dbf6771db3250332f9c7e5df5ba84772df42de2c0ebf5"
+        "c0a199b352b2429a275ec050ed102bc09ace9e6bb506ff22b5d043eddd0abeb7"
     ),
 }
 
