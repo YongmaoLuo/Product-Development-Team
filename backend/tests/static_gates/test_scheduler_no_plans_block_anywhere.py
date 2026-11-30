@@ -31,12 +31,17 @@ The rule
 --------
 * ``frontend/`` names neither ``scheduler-plans-list`` nor
   ``scheduler-plans-table``.
-* ``backend/tests/e2e/`` names neither of them either — the panel the
-  end-to-end tests drive is read through the two blocks that remain,
-  ``#scheduler-queue-list`` and ``#scheduler-running-list``.
-* The two end-to-end files that used to read the deleted block read the
-  queue instead: the operator case names ``#scheduler-queue-list``, and
-  the shutdown case waits for a queue row.
+* ``backend/tests/e2e/`` names neither of them either — nor the two
+  list ids that retired later (``scheduler-queue-list`` /
+  ``scheduler-running-list``).
+* The panel the end-to-end tests drive draws **one** list,
+  ``#scheduler-plan-list``.  Every plan in it is one card that says
+  which group it belongs to in its own ``data-span`` (``running`` /
+  ``queued`` / ``terminal``).
+* The two end-to-end files that used to read a deleted block read that
+  list instead: the operator case names ``#scheduler-plan-list`` and
+  the queued / running spans, and the shutdown case waits for a card
+  in the same list.
 
 Scan target
 -----------
@@ -65,19 +70,24 @@ _FRONTEND_DIR = _REPO_ROOT / "frontend"
 #: source scan is the only way to see what it selects.
 _E2E_DIR = _REPO_ROOT / "backend" / "tests" / "e2e"
 
-#: The two ids the deleted block was made of.  The empty state
-#: (``scheduler-plans-empty``) is not in this list: it was never
-#: selected by anything, and a name that nothing selects cannot be
-#: left behind by accident.
+#: The element ids a page or a driver must no longer name.  The first
+#: two belonged to the deleted 「可操作的计划」 block; the last two are
+#: the queue / running lists that the panel's one list replaced.
 _REMOVED_ELEMENT_IDS = (
     "scheduler-plans-list",
     "scheduler-plans-table",
+    "scheduler-queue-list",
+    "scheduler-running-list",
 )
 
-#: The two blocks that remain, and the ids the panel's two tables are
-#: drawn into.
-_QUEUE_LIST_ID = "scheduler-queue-list"
-_RUNNING_LIST_ID = "scheduler-running-list"
+#: The one list the panel draws; each card carries its group in its own
+#: ``data-span``.
+_PLAN_LIST_ID = "scheduler-plan-list"
+
+#: The two groups the end-to-end cases read back — the two states a
+#: plan an operator acts on can be in.
+_QUEUED_SPAN = 'data-span="queued"'
+_RUNNING_SPAN = 'data-span="running"'
 
 #: The operator's end-to-end case: the one that drives the four actions
 #: through the panel.
@@ -176,30 +186,37 @@ def test_no_plans_block_in_any_surface() -> None:
         )
 
 
-def test_operator_e2e_reads_queue_rows() -> None:
-    """The operator's case must read the panel through the queue.
+def test_operator_e2e_reads_plan_list_rows() -> None:
+    """The operator's case must read the panel through its one list.
 
     The case drives the four actions and then reads the panel back; the
-    rows it reads are the ones the panel still draws.  The queue is
-    where a waiting plan is named, so a case that reads the queue can
-    say what the panel says about a plan that is waiting.
+    rows it reads are the ones the panel still draws.  Every plan is one
+    card in ``#scheduler-plan-list``, and the card says which group it
+    belongs to in its own ``data-span`` — a waiting plan is the queued
+    span, a plan that holds a slot is the running one.  A case that reads
+    those two spans can say what the panel says about a plan.
     """
     source = _source(_OPERATOR_E2E)
 
-    assert _QUEUE_LIST_ID in source, (
-        "the operator's end-to-end case never names {0!r}. The panel's "
-        "queue is where a waiting plan is drawn, so this is the table "
-        "the case has to read.".format(_QUEUE_LIST_ID)
+    assert _PLAN_LIST_ID in source, (
+        "the operator's end-to-end case never names {0!r}. The panel "
+        "draws one list and every plan is one card in it, so this is "
+        "the list the case has to read.".format(_PLAN_LIST_ID)
     )
-    assert _RUNNING_LIST_ID in source, (
-        "the operator's end-to-end case never names {0!r}. The running "
-        "list is where a plan that holds a slot is drawn, so this is the "
-        "other table the case has to read.".format(_RUNNING_LIST_ID)
+    assert _QUEUED_SPAN in source, (
+        "the operator's end-to-end case never names {0!r}. A waiting "
+        "plan is a card in the queued span, so this is one of the two "
+        "groups the case has to read.".format(_QUEUED_SPAN)
+    )
+    assert _RUNNING_SPAN in source, (
+        "the operator's end-to-end case never names {0!r}. A plan that "
+        "holds a slot is a card in the running span, so this is the "
+        "other group the case has to read.".format(_RUNNING_SPAN)
     )
 
 
-def test_shutdown_e2e_waits_for_queue_rows() -> None:
-    """The shutdown case must wait for a queue row, not for a deleted one.
+def test_shutdown_e2e_waits_for_plan_list_rows() -> None:
+    """The shutdown case must wait for a card in the one list.
 
     The case opens the scheduler view and waits for the rows it is
     going to read.  A wait for a row the panel no longer draws does not
@@ -215,13 +232,13 @@ def test_shutdown_e2e_waits_for_queue_rows() -> None:
         "somewhere this gate cannot see."
     )
 
-    queue_waits = [
-        selector for selector in selectors if _QUEUE_LIST_ID in selector
+    plan_list_waits = [
+        selector for selector in selectors if _PLAN_LIST_ID in selector
     ]
-    assert queue_waits, (
-        "the shutdown case waits for {0!r} instead of a queue row. The "
-        "queue is the block that holds a waiting plan, and it is the "
-        "block the panel still draws.".format(
+    assert plan_list_waits, (
+        "the shutdown case waits for {0!r} instead of a card in the "
+        "panel's one list. The list is where a plan is drawn, and it is "
+        "the block the panel still draws.".format(
             ", ".join(repr(selector) for selector in selectors)
         )
     )

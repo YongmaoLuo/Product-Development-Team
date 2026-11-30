@@ -386,6 +386,18 @@ half the readers never see.*
   the verdict**: a layer whose blocking point was flipped by the re-run
   is no longer reported as deferred — it carries its own conclusion.
 
+- **The scheduler panel's projection module is held to a coverage floor,
+  and a browser that cannot be driven fails the E2E lane instead of
+  skipping it.** `.github/workflows/ci.yml` pins
+  `plan_scheduler/fleet.py` — the module that decides what the panel
+  shows — at 95% in the new-kernel coverage gate, turns on
+  `PDT_REQUIRE_PLAYWRIGHT` so the shared browser gate fails a case it
+  cannot drive rather than skipping it, leaves a junit report and the
+  screenshots next to the logs so a red run says which case failed, and
+  runs the two scheduler negative controls beside the existing ones.
+  **This changes what CI judges**: a browser case that cannot run is
+  now a red lane instead of a skip.
+
 ## [0.1.2] - 2026-10-07
 
 **What a run may touch, and what a green report proves.** Three capabilities
