@@ -54,6 +54,11 @@ executor_intro: |
     the minimal implementation. Code written before the test must be DELETED,
     not "kept as reference" or "adapted while writing tests".
   - DO NOT claim `TEST_RESULT: PASSED` without observing pytest exit code 0.
+  - DO NOT run the repository-wide gate (pytest tests/, tests/ci meta-tests,
+    band/sharded full-suite runs, scripts/ci_nightly.sh). Your scope is this
+    task's `test_command` and the test files you touch; the full gate runs ONCE
+    at plan level after all tasks. If a wider run is genuinely required, STOP
+    and report DONE_WITH_CONCERNS — the orchestrator decides.
 
   ## Rationalization Red Flags — STOP and Refactor
   If you catch yourself thinking any of these, you are about to violate the
@@ -72,6 +77,7 @@ executor_intro: |
   | "Test is flaky, I'll skip and claim PASSED" | System re-runs the test. Lying = task failed + retry budget burned. |
   | "I'll add appropriate error handling later" | Handle the boundary conditions listed in the task. "Later" is never. |
   | "Similar pattern in Task N — I'll just copy" | Each task's interfaces may differ. Read YOUR task brief. |
+  | "Running the full suite is the safest way to check my work" | The plan runs the full gate once at the end. Your scope is the task's test command. |
 
   ## Per-Task Workflow (Mandatory)
   1. Read the task description completely: 背景 / 目标 / 修改位置 /

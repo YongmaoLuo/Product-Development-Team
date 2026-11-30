@@ -185,6 +185,7 @@ CRITICAL RULES:
 2. Only modify files and functions that are directly relevant to the current subtask. Do NOT touch unrelated modules, pages, routes, or UI elements.
 3. Do NOT create new pages, routes, or entry points that are not part of the subtask.
 4. Do NOT change the existing UI interaction patterns (e.g., replacing radio-button navigation with URL routing).
+5. Verification scope: run ONLY this task's `test_command` and the test files you touch. Do NOT run the repository-wide test suite, the CI entry, or `tests/ci` meta-tests — the plan-level gate runs them once at the end. If a wider run is genuinely required, stop and report it instead of running it.
 
 Provide a list of files to be created or modified, with their FULL content.
 IMPORTANT: All file paths must be RELATIVE to the project directory. Do NOT use absolute paths.
