@@ -111,7 +111,9 @@ def wired(monkeypatch, tmp_path):
     monkeypatch.setattr(
         verification_loop,
         "_settle_postprocess_phase",
-        lambda plan_id, plan_dir: settled.append((plan_id, plan_dir)),
+        lambda plan_id, plan_dir, run_result=None: settled.append(
+            (plan_id, plan_dir)
+        ),
     )
 
     yield plan_dir, settled

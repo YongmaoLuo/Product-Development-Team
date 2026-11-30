@@ -645,6 +645,13 @@ class PostProcessOrchestrator:
         as passed stays passed.  A passed item has already done its
         outward action, and running it again would repeat that action —
         which is the one thing a resumed run must never do.
+
+        The report's ``WAITING`` does not put an item on hold: it only
+        says that the earlier run never reached that item.  A wait that
+        is really waiting for a human is recorded in the **progress**
+        file, and the progress file wins where it speaks — so the report
+        contributes no ``waiting`` status here, and an item the earlier
+        run never reached is run by this run.
         """
         recorded = self._progress_statuses(progress)
         for item_id, verdict in self._report_verdicts(report).items():
@@ -660,8 +667,12 @@ class PostProcessOrchestrator:
                 continue
             if verdict in (VERDICT_FAIL, VERDICT_SKIPPED):
                 recorded[item_id] = "failed"
-            elif verdict == VERDICT_WAITING:
-                recorded[item_id] = "waiting"
+            # The report's ``WAITING`` is deliberately not recorded here:
+            # it means "the earlier run never reached this item", not
+            # "a human is being asked about it".  A real wait lives in
+            # the progress file (which wins where it speaks), so an item
+            # the earlier run never reached keeps no status here and is
+            # therefore run by this run.
         return recorded
 
     def _progress_statuses(

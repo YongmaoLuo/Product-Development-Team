@@ -24,6 +24,17 @@ and this project adheres to
   framework's own bookkeeping. The exemption landed inside an unrelated
   pull request and was recorded nowhere; this entry is the backfill.
 
+- **Two finishing-stage resume defects fixed (`backend/verification_loop.py`,
+  `backend/postprocess/orchestrator.py`).** (1) On resume, an item the
+  earlier terminal report records as `WAITING` — which only means "that
+  run never reached it" — was read as a live human wait and skipped for
+  ever; the report no longer supplies a waiting status, and a real wait is
+  recorded in the progress file, which already wins where it speaks. (2)
+  `_settle_postprocess_phase` now follows this run's own result: a
+  suspended run (`terminal_status: None`) writes nothing, instead of
+  parking a merely suspended plan as `postprocess_failed` by reading a
+  stale failed report left on disk.
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 — an auditable round, and a first-class finishing stage.** This

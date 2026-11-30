@@ -25,6 +25,7 @@ from typing import (
     Any,
 )
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from datetime import datetime, timezone
 import json
@@ -7901,15 +7902,16 @@ def _start_postprocess(plan_id: str) -> None:
                 ),
                 sink=_postprocess_notification_sink(plan_dir),
             )
+            result = None
             try:
-                orchestrator.start()
+                result = orchestrator.start()
             finally:
                 # The stage owns the terminal exit: whatever it
                 # decided, the plan's phase follows the report
                 # it wrote — even when its failure notification
                 # could not be delivered, which is a failure of
                 # the delivery and not of the stage's verdict.
-                _settle_postprocess_phase(plan_id, plan_dir)
+                _settle_postprocess_phase(plan_id, plan_dir, result)
         except Exception:  # noqa: BLE001 — the stage's own failure
             _server.logger.exception(
                 "[postprocess] the finishing stage crashed plan=%s", plan_id
@@ -7977,15 +7979,16 @@ def resume_postprocess(plan_id: str) -> None:
                 ),
                 sink=_postprocess_notification_sink(plan_dir),
             )
+            result = None
             try:
                 # ``resume()`` continues what the files on disk say is
                 # unfinished (or failed); ``start()`` would recompute
                 # the first round.
-                orchestrator.resume()
+                result = orchestrator.resume()
             finally:
                 # The stage owns the terminal exit here too: whatever it
                 # decided, the plan's phase follows the report it wrote.
-                _settle_postprocess_phase(plan_id, plan_dir)
+                _settle_postprocess_phase(plan_id, plan_dir, result)
         except Exception:  # noqa: BLE001 — the stage's own failure
             _server.logger.exception(
                 "[postprocess] the finishing stage resume crashed plan=%s",
@@ -8033,7 +8036,11 @@ def _postprocess_notification_sink(plan_dir: Any) -> Any:
     return _sink
 
 
-def _settle_postprocess_phase(plan_id: str, plan_dir: Any) -> None:
+def _settle_postprocess_phase(
+    plan_id: str,
+    plan_dir: Any,
+    run_result: Any = None,
+) -> None:
     """The finishing stage's terminal exit — the plan's phase follows the report.
 
     The gate hands the plan to the finishing stage and writes nothing
@@ -8053,9 +8060,19 @@ def _settle_postprocess_phase(plan_id: str, plan_dir: Any) -> None:
       written at all: the phase stays ``post_processing``, which is
       where a stage that has not finished belongs.
 
+    When ``run_result`` is given it is **this run's** answer and it wins
+    over the report on disk: the report file may still hold the verdict
+    of an earlier, failed run, and reading it back would park a plan
+    that this run merely suspended.  A ``terminal_status`` of ``None``
+    in it means "the stage is suspended, waiting for a human" — nothing
+    at all is written in that case, not even a failure.
+
     Args:
         plan_id: The plan the stage ran for.
         plan_dir: The plan's directory — where the report lives.
+        run_result: The mapping the stage returned, when there is one.
+            ``None`` means "read the report from disk", which is the
+            path taken when the stage crashed before it could return.
     """
     from postprocess.report import (
         TERMINAL_STATUS_COMPLETED,
@@ -8063,14 +8080,17 @@ def _settle_postprocess_phase(plan_id: str, plan_dir: Any) -> None:
         read_report,
     )
 
-    try:
-        report = read_report(plan_id, plans_dir=Path(plan_dir).parent)
-    except Exception:  # noqa: BLE001 — a damaged report is not a verdict
-        _server.logger.exception(
-            "[postprocess] cannot read the report of plan=%s", plan_id,
-        )
-        return
-    terminal = (report or {}).get("terminal_status")
+    if isinstance(run_result, Mapping):
+        terminal = run_result.get("terminal_status")
+    else:
+        try:
+            report = read_report(plan_id, plans_dir=Path(plan_dir).parent)
+        except Exception:  # noqa: BLE001 — a damaged report is not a verdict
+            _server.logger.exception(
+                "[postprocess] cannot read the report of plan=%s", plan_id,
+            )
+            return
+        terminal = (report or {}).get("terminal_status")
     if terminal == TERMINAL_STATUS_COMPLETED:
         _server._record_verification_terminal(plan_id, "passed", None)
         return

@@ -19,6 +19,14 @@
   改判 FAILED —— 一次由框架自己的记账产生的假红。这条豁免随一个不相干的 PR
   合入，此前没有留下任何记录；这一条就是那次补记。
 
+- **收尾续跑的两个缺陷修复（`backend/verification_loop.py`、
+  `backend/postprocess/orchestrator.py`）。** ①续跑时，上一次失败终态报告里
+  记为 `WAITING` 的条目（它只表示「上一轮没走到这一条」）曾被当成「人在等回答
+  的等待项」永久跳过；报告不再提供 waiting 状态，真正的人工等待由 progress
+  文件记录（该文件在两者都发声处优先）。②`_settle_postprocess_phase` 改以本轮
+  运行自己的结果为准：本轮挂起（`terminal_status: None`）时什么都不写，不再因
+  读到磁盘上旧的失败报告，把只是挂起的计划 park 成 `postprocess_failed`。
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 —— 可审计的一轮验证，与一等公民的收尾阶段。** 这个版本把验证轮
