@@ -134,13 +134,22 @@ def test_unified_line_falls_back_to_id_only_task():
 
 
 def test_unified_line_unchanged_without_current_task():
-    """Backward compat: no current_task → the bare label stays."""
+    """No current_task → the bare label stays.
+
+    2026-11-27 (VP-027): the unified line always ends with the plan's
+    own clock slot — a plan that never ran reads 「—」 (the plan-clock
+    contract).  So the bare sub-label is no longer the *last* thing on
+    the line; it is still in it, and the clock slot follows it.
+    """
     elements = _unified_phase_section(
         "executing",
         verification_status="",
     )
     text = _line_text(elements)
-    assert text.endswith("正在跑 tasks")
+    assert "正在跑 tasks" in text, text
+    assert text.rstrip().endswith("—"), (
+        f"the unified line must end with the plan clock slot: {text!r}"
+    )
 
 
 def test_build_card_derives_current_task_from_progress():

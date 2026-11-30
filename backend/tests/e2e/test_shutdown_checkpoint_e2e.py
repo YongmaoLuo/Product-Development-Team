@@ -508,12 +508,10 @@ _SCHEDULER_DRIVER = r'''
 """Drive the scheduler panel and report the rows it shows.
 
 One question, two surfaces: what the plan list draws on its own, and
-what the scheduler panel draws.  The panel draws two blocks: the
-**queue** and the running plans, one card per plan.  The queue is
-where a plan that is waiting is named — with the reason it is waiting
-and the actions a waiting plan can be given — so a plan the shutdown
-parked is named there, and the actions beside it are the ones an
-operator may press.
+what the scheduler panel draws.  The panel draws one list — every plan
+it knows about is one card in it — and each card says which group the
+plan is in and which phase it is in, so a plan the shutdown parked is
+named there, with the actions an operator may press beside it.
 """
 import json
 import sys
@@ -565,25 +563,28 @@ def plan_cards(page):
 
 
 def panel_rows(page):
-    """The queue the panel draws: ``(plan_id, reason, action buttons)``.
+    """The cards the panel draws: ``(plan_id, span, phase, action buttons)``.
 
-    The panel draws the waiting plans as **cards**, one per plan.  A
-    card carries the plan it is about in ``data-plan-id`` and the facts
-    the panel draws in ``data-fact`` attributes, so the plan is read
-    from the attribute, the reason from the fact the panel gave it,
-    and the buttons from the card's own action box.  The table the
-    panel used to draw the rows into (``#scheduler-queue-list``) is
-    still in the markup and carries no rows any more.
+    The panel draws every plan it knows about as one card in one list.
+    A card carries the plan it is about in ``data-plan-id``, the group
+    it is drawn in in ``data-span``, the phase the plan is in on its
+    header, and the buttons the operator may press on it in its own
+    actions row.  The cards are read in one go, because the panel
+    redraws them whenever it reads the model again.
     """
     return page.evaluate(
         """() => Array.from(
-              document.querySelectorAll('#scheduler-queue-cards .scheduler-plan-card')
+              document.querySelectorAll('#scheduler-plan-list .scheduler-plan-card')
            ).map(card => {
-              const reason = card.querySelector('[data-fact="reason"]');
+              const header = card.querySelector('.scheduler-plan-header');
+              const phase = header
+                  ? header.querySelector('span:not([data-fact])')
+                  : null;
               const actions = card.querySelector('.scheduler-row-actions');
               return [
                 (card.dataset.planId || '').trim(),
-                reason ? (reason.dataset.value || '').trim() : '',
+                (card.dataset.span || '').trim(),
+                phase ? (phase.innerText || '').trim() : '',
                 actions ? actions.querySelectorAll('button').length : 0,
               ];
            })"""
@@ -622,14 +623,16 @@ with sync_playwright() as driver:
     page.wait_for_timeout(300)
     report["plan_cards"] = plan_cards(page)
 
-    # The panel: the queue is the block that names a waiting plan.
+    # The panel: the plan list is the block that names every plan.
     page.click("#btn-open-scheduler")
-    # The panel draws the waiting plans as cards.  The table it used to
-    # draw the rows into is still in the markup and stays hidden, so a
-    # panel that drew rows in it again would make this wait time out.
-    page.wait_for_selector("#scheduler-queue-list", state="hidden", timeout=30000)
+    # The panel draws every plan it knows about as one card in one
+    # list.  The card of the plan this case is about is the one that
+    # is waited for: a panel that does not draw it is a panel that
+    # cannot say anything about it.
+    page.wait_for_selector("#scheduler-plan-list", state="attached", timeout=30000)
     page.wait_for_selector(
-        "#scheduler-queue-cards .scheduler-plan-card", timeout=30000
+        '#scheduler-plan-list .scheduler-plan-card[data-plan-id="%s"]' % plan_id,
+        timeout=30000,
     )
     page.wait_for_timeout(500)
     report["rows"] = panel_rows(page)
@@ -1188,16 +1191,33 @@ def test_shutdown_writes_a_checkpoint_and_restart_parks_queued(tmp_path, monkeyp
         rows = panel.get("rows") or []
         row = next((r for r in rows if r and r[0] == PLAN_ID), None)
         assert row is not None, (
-            f"the scheduler panel's queue does not hold the parked plan: {rows!r}"
+            f"the scheduler panel's list does not hold the parked plan: {rows!r}"
         )
         report["panel_row"] = row
-        assert row[1], (
-            "the panel must say why the plan is waiting; got "
-            f"{row[1]!r}"
+        # The card says which group the plan is drawn in, and what phase
+        # it is in.  A plan the shutdown interrupted comes back *waiting*,
+        # and the card says so on the card itself — in its own words, the
+        # label and the raw phase.
+        assert row[2] == "{0}（queued）".format(QUEUED_LABEL), (
+            "the panel must say the plan is waiting; got "
+            f"{row[2]!r}"
         )
-        assert row[2] >= 1, (
+        # The group is the panel's own rule: a plan that holds a side — the
+        # execution row of its interrupted run — is drawn in the working
+        # group, and only a plan that holds nothing is drawn in the waiting
+        # one (``snapshot._card_span``: the group is derived from the phase
+        # and the side occupancy).  The parked plan still holds the row its
+        # interrupted run wrote, so the working group is where the panel
+        # draws it; what says the plan is waiting is the phase on the card
+        # and the scheduler's own waiting set (step 6).
+        assert row[1] == "running", (
+            f"the parked plan is drawn in the group {row[1]!r}; a plan that "
+            "holds the execution row of its interrupted run is drawn in the "
+            "working group"
+        )
+        assert row[3] >= 1, (
             "the parked plan must be actionable in the panel — that is the "
-            f"whole point of parking it; got {row[2]!r} action buttons"
+            f"whole point of parking it; got {row[3]!r} action buttons"
         )
 
         # --- step 8: the start resumes, and does not redo t1 -------------

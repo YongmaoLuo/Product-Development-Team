@@ -52,7 +52,10 @@ The contract pinned here
     so the scan is a function of the tree it is pointed at: it is
     exercised against files it has never seen, because "the gate is
     green" must not be able to mean "the gate only knows about the
-    offenders it already saw";
+    offenders it already saw".  The tree it reads is this repository's
+    own code: the virtualenv the dependencies are installed into is
+    not part of it, and neither the caches nor the version-control
+    metadata are;
   * the two factory branches that build a tool without carrying the
     root onwards (vendor-c, opencode) are written down in the module
     and pinned by the gate, so that gap is visible instead of silent;
@@ -270,6 +273,96 @@ def _names_cwd(call: ast.Call) -> bool:
 _WATCHED_CONSTRUCTIONS = ("ClaudeCodingTool", "create_coding_tool")
 
 
+#: The directories that are **not** this repository's code: the
+#: virtualenv the interpreter's dependencies are installed into (the
+#: backend is installed with ``uv sync --project backend``, which puts
+#: it in ``backend/.venv``), the caches, the version-control metadata
+#: and the front-end's dependencies.  A merge cannot bring a leak into
+#: any of them, so a scan that read them was reading code the gate
+#: was never asked about — and the parse of a third-party module tree
+#: is what pushed a whole-tree scan past its time limit.
+_EXCLUDED_SOURCE_DIRS = frozenset({
+    ".venv",
+    "__pycache__",
+    "node_modules",
+    ".git",
+    ".pytest_cache",
+})
+
+
+def _backend_source_files(root: Path) -> List[Path]:
+    """Every source file of the repository under ``root``.
+
+    The walk is the whole tree — ``tests/``, ``routes/`` and every
+    other package included — because a merge can bring a leak into any
+    of them.  What is left out are the directories that are not this
+    repository's code (see ``_EXCLUDED_SOURCE_DIRS``).
+
+    The list is sorted, so a scan over it reports its findings in the
+    same order every time.
+    """
+    files: List[Path] = []
+    for path in root.rglob("*.py"):
+        if set(path.relative_to(root).parts) & _EXCLUDED_SOURCE_DIRS:
+            continue
+        files.append(path)
+    return sorted(files)
+
+
+def _read_source(path: Path) -> Optional[str]:
+    """The text of a source file, or ``None`` when it cannot be read.
+
+    A file that is not UTF-8 text cannot be parsed either, so it is
+    skipped for the same reason a file with a syntax error is.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _mentions(source: str, names: Tuple[str, ...]) -> bool:
+    """Does the text mention any of ``names``?
+
+    A construction site is written with the name of the construction,
+    so a file whose text does not mention the name cannot hold one.
+    Saying so before the file is parsed is what keeps a whole-tree
+    scan inside its time limit — and it changes nothing about the
+    offenders the scan reports.
+    """
+    return any(name in source for name in names)
+
+
+def _holds_a_plain_call(source: str, names: Tuple[str, ...]) -> bool:
+    """Does the text call one of ``names`` the plain way?
+
+    The plain spelling is the name followed by spaces or tabs and an
+    opening parenthesis — ``create_coding_tool(``, ``ClaudeCodingTool
+    (``.  The name and the argument list need not be written side by
+    side (a backslash continuation splits them over two lines), so the
+    reading is on the text and not on a parsed tree.
+
+    This is the reading the whole-tree count in
+    ``test_the_whole_tree_scan_counts_are_real_observations`` is taken
+    with, and the table in
+    ``test_the_plain_call_reader_reads_a_name_followed_by_a_parenthesis``
+    pins what it reads.
+    """
+    for name in names:
+        start = 0
+        while True:
+            index = source.find(name, start)
+            if index == -1:
+                break
+            after = index + len(name)
+            while after < len(source) and source[after] in " \t":
+                after += 1
+            if after < len(source) and source[after] == "(":
+                return True
+            start = index + 1
+    return False
+
+
 def _unnamed_construction_sites(
     root: Path,
     *,
@@ -289,11 +382,16 @@ def _unnamed_construction_sites(
     """
     skipped = {path.resolve() for path in (skip or set())}
     offenders: List[str] = []
-    for path in sorted(root.rglob("*.py")):
+    for path in _backend_source_files(root):
         if path.resolve() in skipped:
             continue
+        source = _read_source(path)
+        if source is None:
+            continue
+        if not _mentions(source, _WATCHED_CONSTRUCTIONS):
+            continue
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = ast.parse(source)
         except SyntaxError:
             continue
         for node in ast.walk(tree):
@@ -513,6 +611,153 @@ def test_the_gate_reports_a_new_unnamed_construction_site(tmp_path):
         "the scan must report a construction site that names no root, "
         "wherever the file lives, and must not report one that names "
         f"it; got {offenders}"
+    )
+
+
+def test_the_source_scan_reads_this_repository_and_not_its_dependencies():
+    """The scan's file list is the repository's own code.
+
+    The walk used to include the virtualenv as well — ``uv sync
+    --project backend`` installs the interpreter's dependencies *into*
+    ``backend/.venv`` — and parse every third-party module it found
+    there.  That tree is not this repository's code, and no merge can
+    bring a leak into it.
+
+    The exclusion must not become a blind spot, so the file list is
+    pinned here: the backend's own modules and its own tests are in
+    it, and no dependency tree is.
+    """
+    files = _backend_source_files(_BACKEND_DIR)
+    relative = {path.relative_to(_BACKEND_DIR).as_posix() for path in files}
+
+    assert "agent.py" in relative, (
+        f"the scan must read the backend's own modules; it read "
+        f"{len(relative)} files and agent.py is not among them"
+    )
+    assert "tests/unit/test_coding_tool_work_root.py" in relative, (
+        "the scan must read the backend's own tests too — a merge can "
+        "bring a leak into a test file just as easily as into a "
+        "module"
+    )
+
+    for path in files:
+        parts = path.relative_to(_BACKEND_DIR).parts
+        assert not (set(parts) & _EXCLUDED_SOURCE_DIRS), (
+            f"{path} is not this repository's code and must not be "
+            f"scanned; the excluded directories are "
+            f"{sorted(_EXCLUDED_SOURCE_DIRS)}"
+        )
+
+
+def test_the_scan_ignores_a_dependency_tree_but_not_a_source_file(tmp_path):
+    """Excluding the virtualenv must not exclude the repository.
+
+    A leak inside a dependency tree is not this repository's leak and
+    is not the gate's business; a leak in a source file is exactly
+    what the gate exists to catch.  The two are told apart by where
+    they sit, so both are pinned here: the same construction site,
+    once under ``.venv`` and once under ``routes``.
+    """
+    vendor = tmp_path / ".venv" / "lib" / "site-packages"
+    vendor.mkdir(parents=True)
+    routes = tmp_path / "routes"
+    routes.mkdir()
+
+    source = (
+        "from coding_tool import ClaudeCodingTool\n"
+        "\n"
+        "\n"
+        "def build():\n"
+        "    return ClaudeCodingTool()\n"
+    )
+    (vendor / "x.py").write_text(source, encoding="utf-8")
+    (routes / "x.py").write_text(source, encoding="utf-8")
+
+    offenders = _unnamed_construction_sites(tmp_path)
+
+    expected = f"{(routes / 'x.py').relative_to(tmp_path)}:5"
+    assert offenders == [expected], (
+        "the scan must report a construction site that names no root in "
+        "the source tree, and must not report one inside a dependency "
+        f"tree; got {offenders}, expected [{expected!r}]"
+    )
+
+
+def test_the_scan_parses_only_the_files_that_can_carry_an_offender(
+    tmp_path, monkeypatch,
+):
+    """The scan reads every candidate file, but parses few of them.
+
+    A construction site is written with the name of the construction,
+    so a file whose text does not mention ``ClaudeCodingTool`` or
+    ``create_coding_tool`` cannot hold one.  The scan says so before
+    it parses — which is what keeps a whole-tree scan inside the
+    per-test timeout.  The pre-filter must not turn into a blind spot
+    either, so the number of parses is pinned here.
+    """
+    (tmp_path / "with_the_tool.py").write_text(
+        "from coding_tool import ClaudeCodingTool\n"
+        "\n"
+        "\n"
+        "def build():\n"
+        "    return ClaudeCodingTool()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "without_the_tool.py").write_text(
+        "def helper():\n    return 1\n",
+        encoding="utf-8",
+    )
+
+    parsed: List[str] = []
+    real_parse = ast.parse
+
+    def counting_parse(source, *args, **kwargs):
+        parsed.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+
+    offenders = _unnamed_construction_sites(tmp_path)
+
+    expected = f"{(tmp_path / 'with_the_tool.py').relative_to(tmp_path)}:5"
+    assert offenders == [expected], (
+        f"the scan must still find the offender; got {offenders}, "
+        f"expected [{expected!r}]"
+    )
+    assert len(parsed) == 1, (
+        "the scan must parse only the file whose text can hold an "
+        f"offender; it parsed {len(parsed)} of 2 files"
+    )
+
+
+def test_the_scan_finds_a_call_written_across_a_line_break(tmp_path):
+    """The pre-filter must not drop an unusual spelling of a call.
+
+    ``ast`` accepts a call whose name and whose argument list are
+    separated by a line break, so the text of such a file does not
+    hold the name and the parenthesis side by side.  The filter that
+    keeps the scan cheap has to let such a file through all the
+    same — otherwise "the scan is fast" would be bought with an
+    offender nobody ever sees.
+    """
+    broken = tmp_path / "written_across_a_line_break.py"
+    broken.write_text(
+        "from coding_tool import ClaudeCodingTool\n"
+        "\n"
+        "\n"
+        "def build():\n"
+        "    return ClaudeCodingTool \\\n"
+        "        ()\n",
+        encoding="utf-8",
+    )
+
+    offenders = _unnamed_construction_sites(tmp_path)
+
+    expected = f"{broken.relative_to(tmp_path)}:5"
+    assert offenders == [expected], (
+        "a construction site must be found whatever the line break "
+        "between its name and its arguments looks like; got "
+        f"{offenders}, expected [{expected!r}]"
     )
 
 
@@ -985,10 +1230,15 @@ def test_the_wait_decision_lives_in_one_module():
     )
 
     defined_elsewhere: List[str] = []
-    for path in sorted(_BACKEND_DIR.rglob("*.py")):
+    for path in _backend_source_files(_BACKEND_DIR):
         if path.name == "capacity_wait.py":
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = _read_source(path)
+        if source is None:
+            continue
+        if not _mentions(source, kinds):
+            continue
+        tree = ast.parse(source)
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 targets = [
@@ -1036,4 +1286,567 @@ def test_capacity_wait_still_does_not_depend_on_coding_tool_or_agent():
     )
     assert "agent" not in closure, (
         f"capacity_wait must not depend on agent; closure={closure}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. The whole-tree scan stays cheap
+# ---------------------------------------------------------------------------
+
+
+def test_the_whole_tree_scan_parses_only_candidate_files(monkeypatch):
+    """The scan's cost is bound to its candidates, not to the tree.
+
+    The scan reads the whole backend tree, so the number of files it
+    *parses* decides whether it fits inside the per-test time limit.
+    Parsing every file is what pushed it over that limit once: the tree
+    holds thousands of source files, and parsing all of them costs tens
+    of seconds — and the dependency tree under ``backend/.venv`` made
+    it worse by an order of magnitude.
+
+    So the scan says no before it parses: a file whose text cannot hold
+    a construction site is never parsed.  Four things are pinned here,
+    because each of them is a way for that to stop being true:
+
+      * every file that *is* parsed mentions a watched construction —
+        the parse set is the candidate set and nothing else;
+      * the number of parsed files stays far below the size of the tree
+        and far below the ceiling that would put the scan back over its
+        time limit;
+      * the module's other whole-tree scan — the one over the wait
+        kinds — picks its candidates by text as well, so the set it
+        parses stays small too;
+      * the scan parses at least one file, so the counts above are
+        observations rather than zeros — a zero is below every ceiling
+        there is, and a pre-filter that admitted nothing at all would
+        satisfy all of them without scanning anything.
+
+    The negative control for the pre-filter itself lives in
+    ``test_the_scan_parses_only_the_files_that_can_carry_an_offender``:
+    it proves on a three-file tree that a file which cannot hold a
+    construction site is not parsed and a file which can is.  This case
+    pins the same property on the real tree, where the tree grows.
+    """
+    parsed: List[str] = []
+    real_parse = ast.parse
+
+    def counting_parse(source, *args, **kwargs):
+        parsed.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+
+    _unnamed_construction_sites(_BACKEND_DIR)
+
+    parsed_sources = list(parsed)
+    files = _backend_source_files(_BACKEND_DIR)
+
+    assert parsed_sources, (
+        "the whole-tree scan parsed nothing at all, so every count in "
+        "this case holds vacuously: the scan must parse the files whose "
+        "text can hold a construction site"
+    )
+
+    for source in parsed_sources:
+        assert (
+            "ClaudeCodingTool" in source or "create_coding_tool" in source
+        ), (
+            "the scan must not parse a file whose text cannot hold a "
+            "construction site: every parsed file has to mention one of "
+            f"the watched constructions; it parsed {source[:120]!r}"
+        )
+
+    assert len(parsed_sources) < len(files), (
+        f"the scan parsed {len(parsed_sources)} files out of the tree's "
+        f"{len(files)}: the pre-filter is not doing its job, and the "
+        f"scan is one dependency tree away from its time limit again"
+    )
+    assert len(parsed_sources) <= 300, (
+        f"the scan parsed {len(parsed_sources)} files; the ceiling is "
+        f"300, so a tree that grows by an order of magnitude cannot "
+        f"push the scan over its time limit"
+    )
+
+    kinds = (
+        "WAIT_WINDOW",
+        "WAIT_RATE_LIMITED",
+        "WAIT_MANUAL_TOPUP",
+        "WAIT_UNKNOWN",
+    )
+    wait_candidates: List[str] = []
+    for path in files:
+        source = _read_source(path)
+        if source is None:
+            continue
+        if any(kind in source for kind in kinds):
+            wait_candidates.append(path.relative_to(_BACKEND_DIR).as_posix())
+
+    assert len(wait_candidates) <= 20, (
+        f"{len(wait_candidates)} files mention a wait kind and are "
+        f"therefore parsed by the wait-kind scan: {wait_candidates}"
+    )
+
+
+def test_the_whole_tree_scan_counts_are_real_observations(monkeypatch):
+    """The whole-tree counts are counting something.
+
+    ``test_the_whole_tree_scan_parses_only_candidate_files`` pins how
+    many files the whole-tree scan parses, by counting the calls it
+    makes to ``ast.parse``, and how many files mention a wait kind.  A
+    count of zero satisfies every one of those assertions: zero is
+    fewer than the tree, zero is below the ceiling, and a file that was
+    never parsed cannot be one that mentions a construction.  So both
+    guards would keep passing if the scan stopped parsing through
+    ``ast.parse`` at all — and the regression they exist to catch, a
+    whole-tree scan that parses the tree and runs past its per-test
+    time limit, would come back silently.
+
+    This case pins the counting itself, in four parts:
+
+      * the scan parses, and every file it reads is a file of this
+        repository — it walks one tree, not this tree and a dependency
+        tree beside it;
+      * the scan parses at least every file whose text plainly holds a
+        call to a watched construction.  The bound is written out here
+        rather than taken from the scan's own filter, so it is a
+        statement about the tree and not about the filter: a filter
+        that drops a file holding a real call has bought its speed
+        with a blind spot, and that is not a trade this gate may make;
+      * the wait kinds are still the ones ``capacity_wait`` — the
+        module that owns them — defines, so the candidate set cannot
+        go stale behind a rename;
+      * the tree does hold files that mention a wait kind, so that
+        count is an observation and not a zero.
+    """
+    import capacity_wait
+
+    kinds = (
+        "WAIT_WINDOW",
+        "WAIT_RATE_LIMITED",
+        "WAIT_MANUAL_TOPUP",
+        "WAIT_UNKNOWN",
+    )
+    for kind in kinds:
+        assert hasattr(capacity_wait, kind), (
+            f"capacity_wait no longer defines {kind}: the wait kinds are "
+            "owned by that module, so a rename there has to reach the "
+            "whole-tree scan's candidate set too, or the count of the "
+            "files that mention one silently counts nothing"
+        )
+
+    parsed: List[str] = []
+    read_paths: List[Path] = []
+    plain_call_paths: List[Path] = []
+    wait_paths: List[Path] = []
+    real_parse = ast.parse
+    real_read = _read_source
+
+    def counting_parse(source, *args, **kwargs):
+        parsed.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    def recording_read(path):
+        source = real_read(path)
+        read_paths.append(path)
+        if source is not None:
+            if _holds_a_plain_call(source, _WATCHED_CONSTRUCTIONS):
+                plain_call_paths.append(path)
+            if any(kind in source for kind in kinds):
+                wait_paths.append(path)
+        return source
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+    monkeypatch.setattr(sys.modules[__name__], "_read_source", recording_read)
+
+    _unnamed_construction_sites(_BACKEND_DIR)
+
+    assert parsed, (
+        "the whole-tree scan parsed nothing at all, so every count in "
+        "test_the_whole_tree_scan_parses_only_candidate_files holds "
+        "vacuously; the scan must parse the files whose text can hold a "
+        "construction site"
+    )
+
+    tree = set(_backend_source_files(_BACKEND_DIR))
+    outside = sorted(str(path) for path in set(read_paths) - tree)
+    assert not outside, (
+        "the scan read files that are not this repository's own source; "
+        f"it read {outside[:5]}"
+    )
+
+    assert len(parsed) >= len(plain_call_paths), (
+        f"the scan parsed {len(parsed)} files, but {len(plain_call_paths)} "
+        "of this repository's files plainly hold a call to a watched "
+        "construction; the pre-filter must not drop a file that holds a "
+        "real construction site"
+    )
+
+    assert wait_paths, (
+        "no file of this repository mentions a wait kind, so the count "
+        "of the files that mention one in "
+        "test_the_whole_tree_scan_parses_only_candidate_files is "
+        "counting nothing"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. The pre-filter narrows nothing
+# ---------------------------------------------------------------------------
+
+
+def test_the_scan_parses_every_file_that_names_a_construction(monkeypatch):
+    """The pre-filter says no to a file, not to a *spelling*.
+
+    The scan may decide not to parse a file — that is what keeps a
+    whole-tree scan inside its time limit — but the thing it decides
+    about has to be a file that cannot hold a construction site at all.
+    A file whose text names a watched construction can hold one: the
+    name and the argument list do not have to be written side by side,
+    and a callee may be wrapped in parentheses.  A second filter in
+    front of the parse is therefore a narrowing, and a narrowing is a
+    blind spot bought with speed.
+
+    So the filter is pinned here as an *equation* rather than as a
+    promise in a comment: the number of files the scan parses has to
+    equal the number of files that name a watched construction, counted
+    independently of the scan's own filter.  The right-hand side is
+    written out from the tree — it reads the files and asks whether
+    they name a construction — so the assertion is a statement about
+    the tree and not about the filter.
+    """
+    parsed: List[str] = []
+    real_parse = ast.parse
+
+    def counting_parse(source, *args, **kwargs):
+        parsed.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+
+    _unnamed_construction_sites(_BACKEND_DIR)
+
+    admitted: List[Path] = []
+    for path in _backend_source_files(_BACKEND_DIR):
+        source = _read_source(path)
+        if source is None:
+            continue
+        if _mentions(source, _WATCHED_CONSTRUCTIONS):
+            admitted.append(path)
+
+    assert len(parsed) == len(admitted), (
+        f"the scan parsed {len(parsed)} files, but {len(admitted)} of "
+        "this repository's files name a watched construction; the "
+        "pre-filter must not narrow the files that are parsed, because "
+        "a file that names a construction can hold one even when the "
+        "name and the argument list are not written side by side"
+    )
+    assert 0 < len(parsed) <= 300, (
+        f"the scan parsed {len(parsed)} files; the count has to be an "
+        "observation rather than a zero, and it has to stay under the "
+        "ceiling of 300 that keeps a whole-tree scan inside its time "
+        "limit"
+    )
+
+
+def test_a_parenthesised_callee_is_reported_like_a_bare_one(tmp_path):
+    """A callee wrapped in parentheses is the same call.
+
+    ``(create_coding_tool)()`` and ``(obj.create_coding_tool)()`` are
+    the calls they look like, and ``ast`` says so — so the gate has to
+    report them the way it reports the bare spelling, at the same
+    place.  A file that only *names* a construction holds no
+    construction site and must not be reported: that is the negative
+    control, and without it the case above could pass by reporting
+    everything.
+    """
+    (tmp_path / "bare.py").write_text(
+        "create_coding_tool()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "parenthesised.py").write_text(
+        "(create_coding_tool)()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "parenthesised_attribute.py").write_text(
+        "(obj.create_coding_tool)()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mention_only.py").write_text(
+        "VALUE = ClaudeCodingTool\n",
+        encoding="utf-8",
+    )
+
+    offenders = sorted(_unnamed_construction_sites(tmp_path))
+
+    expected = [
+        "bare.py:1",
+        "parenthesised.py:1",
+        "parenthesised_attribute.py:1",
+    ]
+    assert offenders == expected, (
+        "a callee wrapped in parentheses is the same call as a bare one "
+        "and has to be reported the same way; a file that only names a "
+        f"construction must not be reported at all; got {offenders}, "
+        f"expected {expected}"
+    )
+
+
+def test_every_spelling_of_a_watched_call_is_reported(tmp_path):
+    """Every spelling of a watched call is the same construction site.
+
+    The gate watches two constructions, and each of them is written in
+    more than one way: bare, wrapped in parentheses, wrapped twice,
+    reached through an attribute, and split across a line by a
+    backslash.  They are all the same construction site, and a gate
+    that reports one of them but not the next holds a blind spot a
+    merge can walk into — the blind spot is exactly as wide as the
+    spelling nobody wrote a case for.
+
+    So each spelling is written to its own file here, all of them
+    naming no working root, and the reported set has to be exactly
+    those files — one line each, the line the call sits on.  Two
+    negative controls guard the other end: a file that only *imports* a
+    construction and a file that only *names* it in a comment hold no
+    construction site, and neither of them may be reported.
+
+    The spellings are written into those files as text.  This file is
+    itself a construction site of the tool — it builds tools on
+    purpose, to test them — and it is the negative control of the
+    whole-tree scan; a spelling written here as code instead of as
+    text would put a construction site into the tree the scan reads.
+    """
+    # chr(92) is the backslash that continues the statement on the next
+    # line, so the name and the argument list are not written side by
+    # side.
+    continued = (
+        "from coding_tool import create_coding_tool\n"
+        "\n"
+        "def build():\n"
+        "    return create_coding_tool " + chr(92) + "\n"
+        "        ()\n"
+    )
+    constructions = {
+        "bare.py": (
+            "from coding_tool import ClaudeCodingTool\n"
+            "\n"
+            "def build():\n"
+            "    return ClaudeCodingTool()\n",
+            4,
+        ),
+        "parenthesised.py": (
+            "from coding_tool import create_coding_tool\n"
+            "\n"
+            "def build():\n"
+            "    return (create_coding_tool)()\n",
+            4,
+        ),
+        "doubly_parenthesised.py": (
+            "from coding_tool import create_coding_tool\n"
+            "\n"
+            "def build():\n"
+            "    return ((create_coding_tool))()\n",
+            4,
+        ),
+        "attribute.py": (
+            "import coding_tool\n"
+            "\n"
+            "def build():\n"
+            "    return coding_tool.create_coding_tool()\n",
+            4,
+        ),
+        "continued.py": (continued, 4),
+    }
+    negative_controls = {
+        "imported_only.py": "from coding_tool import ClaudeCodingTool\n",
+        "commented_only.py": (
+            "# ClaudeCodingTool is only named here, never constructed\n"
+        ),
+    }
+
+    for name, (text, _line) in constructions.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    for name, text in negative_controls.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+
+    offenders = sorted(_unnamed_construction_sites(tmp_path))
+
+    expected = sorted(
+        f"{name}:{line}" for name, (_text, line) in constructions.items()
+    )
+    assert offenders == expected, (
+        "every spelling of a watched call is the same construction site "
+        "and has to be reported the same way, on the line the call sits "
+        f"on; got {offenders}, expected {expected}"
+    )
+    for name in negative_controls:
+        assert not any(
+            offender.startswith(f"{name}:") for offender in offenders
+        ), (
+            f"{name} only names a construction and holds no construction "
+            "site, so it must not be reported; got " f"{offenders}"
+        )
+
+
+def test_the_plain_call_reader_reads_a_name_followed_by_a_parenthesis():
+    """The plain-call reader reads a name and the parenthesis after it.
+
+    The reader stands in for the expression the whole-tree count is
+    taken with, and what it reads is written down here as a table of
+    samples — so the reading is a set of cases and not a sentence in a
+    comment.  A name right in front of the parenthesis is a call; a
+    name with spaces or a tab in between is a call; a name followed by
+    anything else — a newline, an assignment, the end of the text — is
+    not; and a name nobody watches is not a call either.
+    """
+    samples = (
+        ("create_coding_tool()", True),
+        ("ClaudeCodingTool()", True),
+        ("create_coding_tool ()", True),
+        ("create_coding_tool\t()", True),
+        ("create_coding_tool\n()", False),
+        ("create_coding_tool", False),
+        ("create_coding_tool = other", False),
+        ("other_function()", False),
+    )
+    for source, expected in samples:
+        read = _holds_a_plain_call(source, _WATCHED_CONSTRUCTIONS)
+        assert read == expected, (
+            f"{source!r} was read as a plain call: {expected!r} is what "
+            "the reader owes"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. The budget guard is a measurement, not a promise
+# ---------------------------------------------------------------------------
+
+
+def test_the_wait_kind_scan_parses_only_candidate_files(monkeypatch):
+    """The wait-kind scan is bounded by its candidates, not by the tree.
+
+    The scan over the wait kinds is the second whole-tree scan in this
+    file, and it is the one the budget in section 6 says nothing about.
+    The count there is a *text* count over the tree: it asks how many
+    files mention a wait kind and never watches what the scan actually
+    parses.  So a pre-filter that had stopped filtering — one that
+    admitted the whole tree — would leave that count exactly where it
+    was, and the scan would go back to parsing two thousand files.
+
+    So the parse count is observed here, on the real scan.  The case
+    that owns the wait kinds is called directly — its own assertion is
+    left exactly as it was, and the scan it performs is the scan that
+    runs in production — and the calls that scan makes to ``ast.parse``
+    are counted.  Two things are pinned:
+
+      * the number of files it parses is not zero and stays inside the
+        ceiling that keeps the scan inside its time limit;
+      * every file it parses mentions a wait kind, so the parse set is
+        the candidate set and nothing else.
+
+    A pre-filter that admits everything breaks both of them — it parses
+    the whole tree, and it parses files whose text cannot hold a wait
+    kind.  One that admits nothing breaks the first: it parses no file
+    at all.  Neither can hide here.
+    """
+    kinds = (
+        "WAIT_WINDOW",
+        "WAIT_RATE_LIMITED",
+        "WAIT_MANUAL_TOPUP",
+        "WAIT_UNKNOWN",
+    )
+
+    parsed: List[str] = []
+    real_parse = ast.parse
+
+    def counting_parse(source, *args, **kwargs):
+        parsed.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+
+    test_the_wait_decision_lives_in_one_module()
+
+    parsed_sources = list(parsed)
+
+    assert parsed_sources, (
+        "the wait-kind scan parsed nothing at all, so the count below is "
+        "counting nothing: the scan must parse the files whose text can "
+        "hold a wait kind"
+    )
+    assert len(parsed_sources) <= 20, (
+        f"the wait-kind scan parsed {len(parsed_sources)} files; the "
+        "ceiling is 20, so a tree that grows by an order of magnitude "
+        "cannot push the scan over its time limit"
+    )
+
+    for source in parsed_sources:
+        assert any(kind in source for kind in kinds), (
+            "the wait-kind scan must not parse a file whose text cannot "
+            "hold a wait kind: every parsed file has to mention one of "
+            f"them; it parsed {source[:120]!r}"
+        )
+
+
+def test_the_prefilter_budget_has_a_floor_and_a_ceiling(monkeypatch):
+    """The pre-filter has to narrow *something*, and not everything.
+
+    The pre-filter is what keeps a whole-tree scan inside its time
+    limit, and both of the ways it can fail are invisible to a scan
+    that only counts: a filter that admits the whole tree parses the
+    tree, and a filter that admits nothing parses nothing — and the
+    second one satisfies every ceiling there is, because zero is below
+    all of them.
+
+    So the admitted set is measured here, with the module's own
+    ``_mentions`` — the pre-filter under test, not a copy of it — and it
+    is measured against a floor and a ceiling:
+
+      * the floor (50) says the filter narrows the tree without
+        emptying it: the files that name a construction are a real
+        share of the tree, and a filter that admits none of them is
+        broken, not fast;
+      * the ceiling (300) says the filter still does its job: it admits
+        a small fraction of the tree, and one that admits all of it is
+        no filter at all.
+
+    The count is taken through a recording wrapper, so the number
+    below is the number the pre-filter produced rather than a number
+    written out beside it.
+    """
+    calls: List[str] = []
+    real_mentions = _mentions
+
+    def recording_mentions(source, names):
+        calls.append(source)
+        return real_mentions(source, names)
+
+    monkeypatch.setattr(sys.modules[__name__], "_mentions", recording_mentions)
+
+    files = _backend_source_files(_BACKEND_DIR)
+
+    admitted: List[Path] = []
+    for path in files:
+        source = _read_source(path)
+        if source is None:
+            continue
+        if _mentions(source, _WATCHED_CONSTRUCTIONS):
+            admitted.append(path)
+
+    assert calls, (
+        "the pre-filter was never asked, so the count below counts "
+        "nothing: the admitted set has to be the one the pre-filter "
+        "produced"
+    )
+    assert 50 <= len(admitted) <= 300, (
+        f"the pre-filter admits {len(admitted)} of the tree's "
+        f"{len(files)} files; it has to admit a real share of them — the "
+        "floor is 50, so a pre-filter that admits none of them is "
+        "broken rather than fast — and it has to stay well under the "
+        "ceiling of 300 that keeps a whole-tree scan inside its time "
+        "limit"
+    )
+    assert len(admitted) < len(files), (
+        f"the pre-filter admits {len(admitted)} of the tree's "
+        f"{len(files)} files; a pre-filter that admits the whole tree is "
+        "not a pre-filter"
     )

@@ -257,6 +257,90 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），再与线上 app 实际
 #: 发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零差异（90 条路径，
 #: 路径集合、`components` 与 `info` 逐项相等，整份 schema 相等）、指纹相同——
+#: 才把该值写进本常量（`b021d16f…`）。
+# 2026-11-24（合入 origin/main / deb9b009 —— PR #194「验证从 queued 起跑」，
+# 本次合并）：**又一次**两侧各钉各的基线。本分支侧钉的是 `664fcf55…`
+# （88 条路径，描述 2026-11-20 合并后的形状），base 侧钉的是 `e164c9d7…`
+# （89 条路径，描述 base 自己那一半的形状）——**两者各自都只描述合并前的
+# 自己**，对合并态都已过期。合并后的快照文件是两侧改动的并集（90 条路径
+# = 本分支侧 88 条 + base 侧 89 条 − 公共 87 条），故按同一条规矩重取：
+# 先由合并态的 `openapi_snapshot.json` 规范形式现算（`23e44d09…`），再与
+# 线上 app 实际发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零
+# 差异、指纹相同——才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹
+# 比对的强度都未改动，移动的只是锚点。
+#
+# 2026-11-24（本次合并 origin/main@ed425efd）：**又一次**两侧各钉各的基线。
+# 本分支侧钉的是 `23e44d09…`（90 条路径，描述 2026-11-24 合并 deb9b009 后的
+# 形状），base 侧钉的是 `b021d16f…`（90 条路径，描述 base 自己那一半的形状）
+# ——**两者各自都只描述合并前的自己**，对合并态都已过期。合并后的快照文件是
+# 两侧改动的并集（91 条路径 = 本分支侧 90 条 + base 侧 90 条 − 公共 89 条；
+# 本分支侧的 `GET /api/verification/convergence-summary` 与 base 侧的
+# `GET /api/plan/{plan_id}/failure-review` 同时在），故按同一条规矩重取：
+# 先由合并态的 `openapi_snapshot.json` 规范形式现算（`5ac3569b…`），再与
+# 线上 app 实际发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零
+# 差异（91 条路径，路径集合、`components` 与 `info` 逐项相等，整份 schema
+# 相等）、指纹相同——才把该值写进本常量。判定强度不变：比对逻辑、负控与
+# 指纹比对的强度都未改动，移动的只是锚点。
+#
+#:
+#: 2026-11-25（调度读模型收成一条 / 本分支）：本次变更**删除**了一条对外端点
+#: —— `GET /api/scheduler/finishing`。收尾分区（正在收尾的那几条计划、它们的
+#: 相位、终态报告与等待项）不再有自己的聚合读端点，而是随
+#: `GET /api/scheduler/state` 一起返回（文档里的 `finishing_plans` 键）：调度
+#: 面板因此只有一个聚合读模型，一份数据不会从两次读取里拼出来。故按同一条
+#: 规矩重取基线：`openapi_snapshot.json` 相对上一版**只删不增**（删除 1 条路径
+#: `/api/scheduler/finishing`，新增 0 条；其余路径逐项相等，`components` 与
+#: `info` 逐项相等 —— 实测 89 条路径，整份 schema 相等）。快照与指纹在**同一次
+#: 变更**里更新：先由重新生成后落盘的快照现算
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），再与线上 app 实际
+#: 发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零差异、指纹相同——
+#: 才把该值写进本常量（`6e8d276d…`）。
+#:
+#: 2026-11-25（合入 origin/main@22c5f3a4 / 本分支）：两侧的改动落在**不同的
+#: 路径**上——本分支侧删掉了 `GET /api/scheduler/finishing`（路径集合），base 侧
+#: 改写了 `POST /api/verification/{plan_id}/reset` 的对外描述（补上"按轮次租约
+#: 判定活轮"那一段，路径集合未动）。合并后的对外形状是**两侧的并集**：路径
+#: 集合与本分支侧逐项相同（89 条，`/api/scheduler/finishing` 不在其中），而
+#: `/api/verification/{plan_id}/reset` 的描述取 base 侧那一版；`components` 与
+#: `info` 逐项相等，整份 schema 相等。两侧的指纹常量各自只描述自己那一半的
+#: 形状，合并后都已过期，故按同一条规矩重取：先由合并后的
+#: `openapi_snapshot.json` 规范形式现算指纹
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），再与线上 app 实际
+#: 发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零差异（89 条路径，
+#: 路径集合、`components` 与 `info` 逐项相等，整份 schema 相等）、指纹相同——
+#: 才把该值写进本常量（`27522f06…`）。
+# 2026-11-26（本次合并 origin/main@ae55ae26 —— PR #209「postprocess 收尾
+# 护栏」及其之前的 PR #206/#207/#208）：**又一次**两侧各钉各的基线。
+# 本分支侧钉的是 `5ac3569b…`（91 条路径，描述 2026-11-24 合并 ed425efd 后的
+# 形状），base 侧钉的是 `df12726c…`（90 条路径，描述 base 自己那一半的形状）
+# ——**两者各自都只描述合并前的自己**，对合并态都已过期。合并后的快照文件是
+# 两侧改动的并集（91 条路径 = 本分支侧 91 条 + base 侧 90 条 − 公共 90 条；
+# 本分支侧独有的 `GET /api/verification/convergence-summary` 仍在里面，base
+# 侧对 `POST /api/verification/{plan_id}/reset` 的文档改动（轮次租约拒绝
+# 刷新）也在里面 —— 两侧改的是快照文件的不同位置，自动合并无冲突），故按
+# 同一条规矩重取：先由合并态的 `openapi_snapshot.json` 规范形式现算
+# （`0f900535…`），再与线上 app 实际发布的 schema（`openapi_snapshot()`）
+# 交叉验证——两者逐项零差异（91 条路径，路径集合、`components` 与 `info`
+# 逐项相等，整份 schema 相等）、指纹相同——才把该值写进本常量。判定强度
+# 不变：比对逻辑、负控与指纹比对的强度都未改动，移动的只是锚点。
+#:
+#: 2026-11-27（合入 origin/main@9ef39911 / 本分支）：**又一次**两侧各钉各的基线。
+#: 本分支侧钉的是 `27522f06…`（89 条路径，描述本分支删掉
+#: `GET /api/scheduler/finishing` 之后的形状），base 侧钉的是 `0f900535…`
+#: （91 条路径，描述 base 自己那一半的形状）——**两者各自都只描述合并前的
+#: 自己**，对合并态都已过期。本次合并两侧改的是**不同的路径**：本分支侧删掉了
+#: `GET /api/scheduler/finishing`（路径集合 90 → 89），base 侧新增了
+#: `GET /api/verification/convergence-summary`（路径集合 90 → 91），自动合并无
+#: 冲突。合并后的对外形状是**两侧的并集减去本分支删掉的那一条**：90 条路径 =
+#: base 侧 91 条 − `/api/scheduler/finishing` = 本分支侧 89 条 +
+#: `/api/verification/convergence-summary`；`components` 与 `info` 逐项相等，
+#: 整份 schema 相等。故按同一条规矩重取：先由合并后的
+#: `openapi_snapshot.json` 规范形式现算指纹
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），再与线上 app 实际
+#: 发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零差异（90 条路径，
+#: 路径集合、`components` 与 `info` 逐项相等，整份 schema 相等）、指纹相同——
+#: 才把该值写进本常量（`70959231…`）。判定强度不变：比对逻辑、负控与指纹
+#: 比对的强度都未改动，移动的只是锚点。
 #: 才把该值写进本常量（`b021d16f…`；该值已被下一次合并的现算值取代，见下）。
 #: 
 #: 2026-11-24（框架修复车道重钉 / 本分支）：本车道给对外 HTTP 契约加了两处
@@ -367,7 +451,31 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #: 实际发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零差异、指纹
 #: 相同——才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度
 #: 都未改动，移动的只是锚点。
-BASELINE_FINGERPRINT = "0b603305cb03aef498c5fac31b5c416f0875ddfc91ced757e1c05d40035cf87c"
+# 2026-11-28（本次合并 origin/main@8c462f23）：**又一次**两侧各钉各的基线。
+# 本分支侧钉的是 `70959231…`（89 条路径，描述本分支删掉
+# `GET /api/scheduler/finishing` 之后的形状），base 侧钉的是 `0b603305…`
+# （92 条路径，描述 base 自己那一半的形状）——**两者各自都只描述合并前的自己**，
+# 对合并态都已过期。本次合并两侧改的是**不同的端点**：base 侧新增了框架修复车道的
+# 端点（`POST /api/plan/{plan_id}/framework-fix/dismiss`）并给
+# `GET /api/scheduler/state` 加了 `kind` 查询参数，本分支侧删掉了
+# `GET /api/scheduler/finishing`（收尾分区随 `GET /api/scheduler/state` 一起返回）。
+# 合并后的对外形状是**两侧的并集减去本分支删掉的那一条**：本分支侧的
+# `GET /api/scheduler/state` 带着 base 侧的 `kind` 参数（默认 `all`，故老调用方
+# 不受影响），base 侧的 `framework-fix/dismiss` 端点在，base 侧的
+# `GET /api/verification/convergence-summary` 也在，而
+# `GET /api/scheduler/finishing` 不在。另有一处**纯描述**的变更：`kind` 参数是
+# base 侧带来的，本分支侧把该 handler 的 docstring 里的键数措辞改成合并后的
+# 键数，docstring 就是 OpenAPI 里的 description，故 `/api/scheduler/state` 的
+# `description` 也变了。两侧的指纹常量各自只描述自己那一半的形状，合并后都已过期，
+# 故按同一条规矩重取：删掉 `openapi_snapshot.json` 让本门禁自己从**真实 app**
+# （独立子进程、关掉调试路由）重新生成一份，再由该快照的规范形式现算指纹
+# （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），并与线上 app 实际发布的
+# schema（`openapi_snapshot()`）交叉验证——两者逐项零差异、指纹相同——才把该值
+# 写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度都未改动，移动的只是
+# 锚点。
+# 实测（合并态）：91 条路径，快照文件规范形式的指纹 `7f65aaa2…`，与线上 app 实际
+# 发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "7f65aaa2a52011888a31b2df12389f8fd5d51db0b7e3c8d12ec3a1ba0b68867a"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from
@@ -671,7 +779,12 @@ _LEGACY_ENDPOINTS: Dict[str, Set[str]] = {
     "/api/execution/{plan_id}/status": {"get"},
     "/api/hitl/{plan_id}/decisions": {"get", "post"},
     "/api/scheduler/state": {"get"},
-    "/api/scheduler/finishing": {"get"},
+    # `/api/scheduler/finishing` is deliberately **not** here: this
+    # branch collapsed the finishing read model into
+    # `GET /api/scheduler/state` (the `finishing_plans` key), so the
+    # path is gone by an approved product decision and the merged
+    # contract does not carry it.  The pin below is about the contract
+    # the merged tree actually publishes.
     "/api/scheduler/capacity": {"post"},
     "/api/verification/{plan_id}/progress": {"get"},
     "/api/verification/{plan_id}/status": {"get"},

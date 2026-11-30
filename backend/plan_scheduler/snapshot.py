@@ -39,28 +39,110 @@ A phase says what a plan is *doing* — executing, repairing,
 verifying — and it is the routing layer's own word: the plan's
 ``plan_routing.current_phase``, read by the facts and carried on the
 row the engine writes into the state.  The snapshot does not know the
-phase vocabulary and does not map the phase to a label: a label is
-worked out further up, and a second mapping here would be a second
-answer to "what is this plan doing".
+phase vocabulary: the machine value is passed on as it is, and the
+label beside it is the one table's word — :func:`plan_state.phase_label`
+— so a phase cannot be called two different things on two screens.
 
 A row that carries no phase says ``None``.  A state written before the
 phase existed is a normal thing to read, and answering "I don't know"
 is the right answer to it — raising here would take the whole read
 model down over a field that is allowed to be absent.
 
+The cards are one list with a group
+-----------------------------------
+The scheduler page used to be three tables: the plans that are
+running, the ones that are waiting, and the ones that are over.  The
+cards are **one** list — ``plans`` — with a group field, ``span``, on
+every row: the three groups are still what the operator sees, but
+there is one list, one row shape and one card template, and one read
+behind all of them.
+
+A folded card shows four things — the plan's name, what the plan is
+doing, how long it has been running, and whether it occupies capacity
+— and **all four come out of the same read**.  A card whose phase came
+from one read and whose runtime came from another would show two
+moments at once, and nothing on the page would say so.
+
+The runtime on a card is the **plan** clock, never the slot clock: the
+slot clock starts again from zero whenever the scheduler restarts, and
+a card that showed zero for a plan that has been working for half an
+hour would tell the operator the plan has just started.
+
+Which plans are in scope
+------------------------
+A plan belongs to the scheduler's scope when it carries **one** of the
+three facts the scheduler already reads — a task, an execution, a
+verification — or when it is not still in a creation phase.  Only a
+creation phase with none of the three drops out of the page, and the
+criterion is a function of those facts and of nothing else.
+
+The scope decides the **cards** and nothing else.  It is a projection:
+the plan is still there, the fleet still counts it the way the fleet
+counts every plan, and the count the panel draws is the same before
+the filter and after it.  A filter that counted as it went would move
+the number on the page every time a leftover came and went, and the
+operator would have no way of telling that the number had moved.
+
+It never looks at a plan's *name*, because a name does not say whether
+a plan has done anything: the leftovers of finished work and the plans
+of real work are the same shape, and a filter that could tell them
+apart by their names would not know a newly created leftover from a
+newly created real plan either.  The trade-off is written into the
+rule: **an empty card is cheaper than a hidden plan the scheduler may
+be working on**, so everything outside the creation set stays visible.
+
+The creation set is :data:`plan_state.CREATION_PHASES` — the phase
+vocabulary's own statement of what "still creating" means, in one
+place, so that the question has one answer wherever it is asked.
+
 The shape is closed
 -------------------
-The document has exactly ten keys: ``capacity``, ``queue_length``,
-``over_capacity``, ``queue``, ``running``, ``waiting``, ``parked``,
-``framework_fixes``, ``stopping`` and ``generated_at``.  A field that
-appears without being declared is a field the panel cannot render and
-the LUI cannot rely on, so adding one is a decision and not an
-accident.  The six lists are always lists — an empty scheduler
-produces six empty lists, never six ``null``s, because ``null``
-would be a second answer to "how many are waiting".
+The document has exactly twelve keys: ``capacity``, ``queue_length``,
+``over_capacity``, ``queue``, ``running``, ``plans``, ``fleet``,
+``waiting``, ``parked``, ``framework_fixes``, ``stopping`` and
+``generated_at``.  A field that appears without being declared is a
+field the panel cannot render and the LUI cannot rely on, so adding one
+is a decision and not an accident.  The seven lists are always lists —
+an empty scheduler produces seven empty lists, never seven ``null``s,
+because ``null`` would be a second answer to "how many are waiting".
 
-The seventh key was added on purpose
-------------------------------------
+The fleet is handed on, not counted here
+----------------------------------------
+The ``fleet`` block is the fleet's own reading, built once by
+:mod:`plan_scheduler.fleet` and put on the state by the engine.  It is
+**passed on** here — value by value, every field of it — because a
+second count is a second answer to "how many plans are working", and
+the panel would have no way of telling which of the two answers the
+scheduler was using.
+
+The count the panel draws beside it — ``capacity.used`` — is that
+same number: it is **assigned** from the fleet's ``plan_count`` and
+computed nowhere else.  The two appear side by side in one document,
+so a consumer that reads one and a consumer that reads the other would
+otherwise be told two different numbers.
+
+A state that carries no fleet reading — an idle scheduler, a state
+written before the fleet existed — gets a reading **built here**, out
+of the numbers the state does carry: the capacity, the queue and the
+count of working plans.  The reading is a complete one, so the shape
+of the document does not depend on whether the scheduler was running:
+a caller does not have to branch on "is there anything to show" before
+it can read the answer, and a panel that polls an idle scheduler is
+not left guessing what an absent number means.  A state that carries
+**half** a reading is completed the same way — the fields it does not
+name are filled in, and the fields it does name win.
+
+The three numbers the reading carries are the state's own: the count
+of working plans is the count of working plans, the load is that same
+count — it is the only number there is when there is no per-plan
+reading to sum — and the entries are that same count, which is the
+lower bound :mod:`plan_scheduler.fleet` documents: a working plan
+holds at least one entry.  The reading is built by the fleet module
+like every other reading, so the two booleans are decided in the one
+place that decides them, and the count is never clamped.
+
+The waiting list is the operator's own answer
+---------------------------------------------
 The document had six keys until the panel could not show what the
 operator was waiting for: the queue's reason column said 「等待人工回
 答」 and stopped there — no question, no time left, no way of telling
@@ -109,15 +191,16 @@ terminal area shows, not to the scheduler's own facts — so it is built
 by its own function, :func:`postprocess_summary`, and attached to a
 plan entry by :func:`with_postprocess`.
 
-The eighth key was added; the others did not move
--------------------------------------------------
+The four new keys were added; the six did not move
+---------------------------------------------------
 The document used to carry six keys, and the six were a closed
-contract pinned by three tests.  ``parked`` was added beside them and
-not instead of one of them: the names, the types and the meanings of
-the other keys are unchanged, and the rows of the queue and of the
-running line keep their key sets.  A reader written against the six
-keys is still reading a document it was written for — it finds more
-keys, which is what a backward-compatible addition looks like.
+contract pinned by three tests.  ``plans``, ``fleet``, ``waiting`` and
+``parked`` were added beside them and not instead of one of them: the
+names, the types and the meanings of the other six are unchanged, and
+the rows of the queue and of the running line keep their key sets.  A
+reader written against the six keys is still reading a document it was
+written for — it finds more keys, which is what a backward-compatible
+addition looks like.
 
 The ninth key is the framework-fix lane's own column
 ---------------------------------------------------
@@ -128,12 +211,24 @@ name them: a repair plan is in the framework-fix column or in the
 ordinary one, never in both.  A panel that showed the same plan twice
 would show the operator two different things.
 
-The partition is read from the lane's own tables — the routing row,
-the registry, the attach table and the merge lease — and every entry
-carries the ``display_state`` the framework-fix lane's own read model
-projects (:func:`framework_fix.read_model.project_display_state`), so
-the panel, the notification and this document cannot tell the operator
-three different stories about one plan.
+The partition is projected from the lane's own tables — the routing
+row, the registry, the attach table and the merge lease.  Those facts
+are **read by the layer that owns the connection** and handed over on
+the state (``framework_fix_facts``); this module consumes them and
+opens nothing itself, so the read model stays a projection of the
+state.  Every entry carries the ``display_state`` the framework-fix
+lane's own read model projects
+(:func:`framework_fix.read_model.project_display_state`), so the panel,
+the notification and this document cannot tell the operator three
+different stories about one plan.
+
+Every entry carries the state's **label** beside the state too
+(``display_label``).  The words are the server's — the lane's own table
+for the four states that are not phases, the one phase table for
+``blocked_on_framework_fix`` and for the phases a repair plan falls back
+to — so the badge on the panel writes down a word instead of the raw
+token, and a state nobody knows reads as the server's own fallback word
+rather than as an English code.
 
 The key is always there: no repair plan is an **empty list**, not a
 missing key.  A caller that walks the column must not have to ask
@@ -238,33 +333,59 @@ layer that wrote it chose that word on purpose.
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from plan_state import CREATION_PHASES, TERMINAL_PHASES, phase_label
+
+# The runtime and the capacity words are the progress view's own: the
+# card and the detail panel describe the same plan, so they must say
+# the same things about it.  The duration formatter is the view's too —
+# it is imported under its private name on purpose: a second formatter
+# here would be a second answer to "how long has this plan been at
+# it", and the two answers would drift the first time one of them is
+# edited.
+from plan_status import (
+    CAPACITY_FREE_LABEL,
+    CAPACITY_OCCUPIED_LABEL,
+    NEVER_RAN_LABEL,
+    CapacityView,
+    RuntimeView,
+    _format_duration,
+)
+
+# The terminal truth of the finishing stage: the report the stage wrote
+# is read here, so the panel's terminal area and the report cannot tell
+# the operator two different stories.
 from postprocess.report import read_report
 
 from quota_resume import KIND_EXECUTION, QUOTA_PARK_REASON
 
-from config_paths import resolve_plans_dir, resolve_state_db_path
-
-from state_machine.db.connection import open as open_state_db
+from config_paths import resolve_plans_dir
 
 try:  # pragma: no cover - 两条路径等价，取先成功的那条
-    from framework_fix.read_model import project_display_state
+    from framework_fix.read_model import (
+        DISPLAY_STATE_LABELS,
+        project_display_state,
+    )
 except ImportError:  # pragma: no cover
-    from backend.framework_fix.read_model import project_display_state  # type: ignore
+    from backend.framework_fix.read_model import (  # type: ignore
+        DISPLAY_STATE_LABELS,
+        project_display_state,
+    )
 
 from .config import DEFAULT_CAPACITY, DEFAULT_MIN_RUNTIME_SECONDS
+from .facts import VERIFICATION_PHASES
+from .fleet import build_fleet_metrics
 from .policy import REASONS
 from .queue import FRAMEWORK_FIX_KIND, queue_key
 
 __all__ = [
     "build",
-    "framework_fix_facts",
     "framework_fix_view",
+    "in_scheduler_scope",
     "postprocess_summary",
     "with_postprocess",
     "CAPACITY_SOURCE_CONFIG",
@@ -299,6 +420,31 @@ CAPACITY_SOURCE_OVERRIDE = "override"
 #: capacity is the ordinary case; the override is the one that has to
 #: be announced.
 DEFAULT_CAPACITY_SOURCE = CAPACITY_SOURCE_CONFIG
+
+#: The group a card is drawn in: the plans that are working.
+SPAN_RUNNING = "running"
+
+#: The group a card is drawn in: the plans that are waiting.
+SPAN_QUEUED = "queued"
+
+#: The group a card is drawn in: the plans that are over.
+SPAN_TERMINAL = "terminal"
+
+#: The order the groups come out in — working first, waiting second,
+#: over last.  It is the order the operator reads them in, and it is
+#: written down here so that the list and the page cannot disagree
+#: about it.
+SPAN_ORDER: Tuple[str, ...] = (SPAN_RUNNING, SPAN_QUEUED, SPAN_TERMINAL)
+
+#: The phases in which a plan is working on something right now.
+#:
+#: ``executing`` is the execution side, and the verification phases are
+#: the scheduler's own statement of the plans a verification round is
+#: working on — they hold compute even though no execution subprocess
+#: exists.  The set is taken from the module that owns it rather than
+#: written out here, so a phase added to the verification vocabulary
+#: makes a plan that is working without a second list to keep in step.
+_ACTIVE_PHASES = frozenset({"executing"}) | VERIFICATION_PHASES
 
 #: The waiting row's eleven keys — the shape the panel draws.  A row
 #: that carried a twelfth key would be a field the panel cannot render,
@@ -349,12 +495,6 @@ FRAMEWORK_FIXES_KEY = "framework_fixes"
 KIND_ALL = "all"
 KIND_PLANS = "plans"
 KIND_FRAMEWORK_FIX = "framework_fix"
-
-#: The attach statuses the partition counts.  A **blocked** attachment
-#: is a plan whose work waits for this defect; a **registered** one is
-#: a plan that will be re-run once the fix lands.  The two numbers are
-#: the panel's "how much is waiting" and "how much is coming back".
-_ATTACH_COUNTED_STATUSES = ("blocked", "registered")
 
 #: The wait statuses that are **settled**.  A wait that is not pending
 #: any more cannot be extended: its deadline is a deadline nobody is
@@ -728,6 +868,401 @@ def _parked_view(state: Any) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# The cards
+# ---------------------------------------------------------------------------
+
+
+def _card_phase(row: Any) -> str:
+    """Return the phase the card shows, as the routing layer wrote it.
+
+    The value is passed on as it is: the card carries the phase
+    **beside** its label, so a consumer may branch on the machine value
+    and render the Chinese one.  A row without a phase answers the
+    empty string — the card's phase is a string, always, and a missing
+    one is "no phase", not a ``None`` every consumer has to
+    special-case.
+    """
+    value = _field(row, "phase", None)
+    return value if isinstance(value, str) else ""
+
+
+def _card_plan_name(row: Any, plan_id: str) -> str:
+    """Return the name the card shows for a plan.
+
+    The facts carry no title today, so the name is the plan's own id:
+    a card without a name is a card the operator cannot pick out of a
+    list of ids.  A row that does carry a title passes it on.
+
+    Only the row is read.  The name is not looked up anywhere else and
+    the snapshot does not open a database connection — a name read from
+    somewhere else would be a second read of the same plan, and the two
+    reads could disagree.
+    """
+    for key in ("plan_name", "title"):
+        value = _field(row, key, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return plan_id
+
+
+def _holds_side(row: Any) -> bool:
+    """Return whether the plan holds a side — an execution or a verification.
+
+    The two flags are the facts' own statement that the plan has an
+    execution row or a verification row behind it.  A row that carries
+    neither holds nothing, and a row that carries one holds a side.
+    """
+    return bool(_field(row, "has_execution", False)) or bool(
+        _field(row, "has_verification", False)
+    )
+
+
+def _card_span(row: Any, phase: str) -> str:
+    """Return the group the card is drawn in.
+
+    Three groups, and they are the three tables the scheduler page
+    used to have: the plans that are working, the plans that are
+    waiting, and the plans that are over.
+
+    A plan that is over is over, whatever else it says: a finished
+    plan keeps its execution row, and a row that outlives the run must
+    not put the card back into the working group.  A plan that holds a
+    side, or whose phase says it is executing or verifying, is working.
+    Everything else is waiting.
+    """
+    if phase in TERMINAL_PHASES:
+        return SPAN_TERMINAL
+    if phase in _ACTIVE_PHASES or _holds_side(row):
+        return SPAN_RUNNING
+    return SPAN_QUEUED
+
+
+def _plan_clock_start(value: Any) -> Optional[float]:
+    """Return the plan's own start as epoch seconds, or ``None``.
+
+    A stamp that carries its own offset is read with that offset; a
+    naive stamp is read as local time, because that is the zone the
+    writer used — the same rule the rest of this module applies to
+    the very same stamps.  A start that cannot be read answers
+    ``None``: the caller then says "not known" rather than making a
+    number up.
+    """
+    if isinstance(value, str):
+        return _started_epoch(_started_text(value))
+    return _epoch(value)
+
+
+def _card_runtime(
+    row: Any,
+    plan_id: str,
+    now: float,
+    plan_starts: Mapping[str, str],
+) -> Dict[str, Any]:
+    """Return the card's runtime — the **plan** clock.
+
+    The plan clock counts from the plan's own start
+    (``plan_execution.started_at``), so it keeps counting across a
+    scheduler restart.  The slot clock — the time since the scheduler
+    took the plan's slot — is not read here at all: a restart resets
+    it to zero, and a card that showed zero for a plan that has been
+    working for half an hour would tell the operator the plan has just
+    started.
+
+    The start is read from the facts row, and from the ledger's row
+    for the same plan when the facts row does not repeat it — the two
+    carry the very same stamp, and the ledger's row is the one place
+    the plans that are working are named.
+
+    ``has_run`` answers "has this plan ever run", and it is answered
+    by the **presence of the plan clock** — never by the value of a
+    duration.  A plan that never ran has no start, so it has no
+    elapsed time either: ``elapsed_sec`` is ``None`` and the label is
+    the dash.  Zero is a legal reading of "started less than a second
+    ago", and a sentinel that collides with a real reading is a
+    sentinel that makes consumers guess.
+    """
+    started = _plan_clock_start(_field(row, "started_at", None))
+    if started is None:
+        started = _plan_clock_start(plan_starts.get(plan_id))
+
+    if started is None:
+        return RuntimeView(
+            elapsed_sec=None,
+            label=NEVER_RAN_LABEL,
+            has_run=False,
+        ).to_dict()
+
+    elapsed = int(max(0.0, now - started))
+    return RuntimeView(
+        elapsed_sec=elapsed,
+        label=_format_duration(elapsed),
+        has_run=True,
+    ).to_dict()
+
+
+def _card_capacity(row: Any) -> Dict[str, Any]:
+    """Return the card's capacity occupancy.
+
+    A plan occupies capacity when it holds a side — an execution or a
+    verification.  The two words are the ones the progress view uses
+    for the same fact, so the card and the detail panel do not describe
+    the same plan in two ways.
+    """
+    occupied = _holds_side(row)
+    return CapacityView(
+        occupied=occupied,
+        label=CAPACITY_OCCUPIED_LABEL if occupied else CAPACITY_FREE_LABEL,
+    ).to_dict()
+
+
+def _card_row(
+    row: Any,
+    now: float,
+    plan_starts: Mapping[str, str],
+) -> Dict[str, Any]:
+    """Return one card row, as the panel draws it.
+
+    The row carries the four things a folded card shows — the plan's
+    name, its phase, how long it has been running and whether it
+    occupies capacity — and it carries the group the card is drawn in.
+    Every one of them comes out of the same read, so the card cannot
+    show two moments at once.
+
+    The keys are the seven the contract declares.  A field that appears
+    without being declared is a field the panel cannot render, and a
+    field that is declared and never filled is a field every consumer
+    has to special-case.
+    """
+    plan_id = str(_field(row, "plan_id", ""))
+    phase = _card_phase(row)
+
+    return {
+        "plan_id": plan_id,
+        "plan_name": _card_plan_name(row, plan_id),
+        "span": _card_span(row, phase),
+        "phase": phase,
+        "label": phase_label(phase),
+        "runtime": _card_runtime(row, plan_id, now, plan_starts),
+        "capacity": _card_capacity(row),
+    }
+
+
+def _plan_starts(state: Any) -> Dict[str, str]:
+    """Return the plan's own start for every plan the ledger holds.
+
+    The ledger's row carries the plan's start for the plans that are
+    working — the very same stamp the facts carry — and it is read
+    here so that a plan whose facts row does not repeat the stamp
+    still knows how long it has been at it.
+    """
+    starts: Dict[str, str] = {}
+    for row in _entries(state, "running"):
+        plan_id = str(_field(row, "plan_id", ""))
+        started = _field(row, "started_at", None)
+        if plan_id and isinstance(started, str) and started.strip():
+            starts[plan_id] = started
+    return starts
+
+
+def _plans_view(state: Any, now: float) -> List[Dict[str, Any]]:
+    """Return the cards, in the order the panel draws them.
+
+    The facts travel on the state the panel's request reads, so the
+    cards are described by the same moment as the rest of the read
+    model.  A state that carries no facts carries no cards: an idle
+    scheduler is a normal thing to look at, not an error.
+
+    Only the plans the scheduler's **scope** keeps become cards — the
+    leftovers of finished work drop out of the page, and the plans that
+    did something stay.  The scope is the one named criterion, read
+    from the facts themselves; nothing here knows a plan by its name.
+
+    The filter decides the cards and nothing else: the fleet reading
+    and the count beside it are the same before the filter and after
+    it, because neither of them is computed here.
+
+    The list comes out grouped — working first, waiting second, over
+    last — and the order inside a group is the order the facts were
+    read in, which is the plan id order.  The grouping is a **stable**
+    sort, so the plans of one group keep the order they came in.
+    """
+    plan_starts = _plan_starts(state)
+    rows = [
+        _card_row(row, now, plan_starts)
+        for row in _entries(state, "plan_facts")
+        if in_scheduler_scope(row)
+    ]
+    rows.sort(key=lambda card: SPAN_ORDER.index(card["span"]))
+    return rows
+
+
+def _state_used(state: Any) -> int:
+    """Return the number of working plans the state itself carries.
+
+    The state's own count is the number of plans that are working — the
+    facts and the process unioned, one plan counted once.  A state that
+    names no count is read as the number of running rows, which is the
+    count it can be read off without being told.
+    """
+    running = len(_entries(state, "running"))
+    return int(_number(_field(state, "used", running), float(running)))
+
+
+def _fleet_view(
+    state: Any,
+    *,
+    total: int,
+    queue: int,
+    now: float,
+) -> Dict[str, Any]:
+    """Return the fleet's reading, as the state carries it.
+
+    The reading is built once, by :mod:`plan_scheduler.fleet`, and put
+    on the state by the engine.  It is **passed on** here — every field
+    of it, value by value — because a second count is a second answer
+    to "how many plans are working", and the panel would have no way
+    of telling which of the two answers the scheduler was using.
+
+    A state that carries **no** fleet reading — an idle scheduler, a
+    state written before the fleet existed, a caller that asked the
+    read model for a state of its own — gets a reading **built here**
+    instead, out of the numbers the state does carry: the capacity,
+    the queue and the count of working plans.  The reading is a
+    complete one — every field the panel reads is there — so the shape
+    of the document does not depend on whether the scheduler was
+    running, and a panel that polls an idle scheduler is not left
+    guessing what an absent number means.
+
+    A state that carries **half** a reading — a fleet that names the
+    plan count and nothing else, the shape a state written by an
+    older engine has — is completed the same way: the fields it does
+    not name are the ones the reading built here stands in for, and a
+    field that is named but **empty** is a hole rather than a reading.
+    What the state does name wins, value by value, so a complete
+    reading still comes back untouched.
+
+    The three numbers the reading carries are the state's own: the
+    count of working plans is the count of working plans, the load is
+    that same count (it is the only number there is when there is no
+    per-plan reading to sum) and the entries are that same count too —
+    which is the lower bound :mod:`plan_scheduler.fleet` documents: a
+    working plan holds at least one entry.
+
+    The reading is built by :func:`plan_scheduler.fleet.build_fleet_metrics`
+    like every other reading, so ``over_capacity`` and ``high_load``
+    are decided in the one place that decides them, and the count is
+    never clamped: seven plans against six slots is seven.
+    """
+    fleet = _field(state, "fleet", None)
+    has_reading = isinstance(fleet, Mapping) and "plan_count" in fleet
+
+    # The count the reading stands at.  A state that carries a reading
+    # of its own says how many plans are working; a state that carries
+    # none says it in its own numbers.
+    plan_count: Optional[int] = None
+    if has_reading:
+        named = fleet.get("plan_count")
+        if named is not None:
+            plan_count = int(_number(named, 0.0))
+    if plan_count is None:
+        plan_count = _state_used(state)
+
+    metrics = build_fleet_metrics(
+        live_ids=(),
+        count=plan_count,
+        ledger_used=int(_number(_field(state, "ledger_used", 0), 0.0)),
+        capacity=total,
+        queue=queue,
+        agent_load=plan_count,
+        active_entries=plan_count,
+        now=datetime.fromtimestamp(float(now), tz=timezone.utc),
+    )
+    reading = metrics.to_dict()
+
+    if has_reading:
+        # The state's own reading wins, field by field: it is the
+        # reading the engine built, and it is handed on value by value.
+        # The fields it does not name are the ones the reading above
+        # filled in, and a field that is named but **empty** is a hole
+        # rather than a reading — the filled-in value stands there.
+        for key, value in fleet.items():
+            if value is not None:
+                reading[key] = value
+    return reading
+
+
+# ---------------------------------------------------------------------------
+# Which plans are in scope
+# ---------------------------------------------------------------------------
+
+
+def in_scheduler_scope(facts: Mapping[str, Any]) -> bool:
+    """Return whether a plan's facts put it in the scheduler's scope.
+
+    The criterion is **data facts, and only data facts**: a plan is in
+    scope when it carries a task, an execution or a verification — any
+    one of the three is enough — or when its phase is not a creation
+    phase.  A creation phase with none of the three is the shape of a
+    leftover: a plan that never got past its own first phase and never
+    did anything, and it is the only shape that drops out of the page.
+
+    The three facts are an **"or"**, and each clause is load-bearing:
+
+    * ``task_count`` — a plan whose tasks were generated but which has
+      not started yet carries no execution row and no verification row.
+      Dropping this clause hides exactly the plans the scheduler is
+      about to pick up, and a hidden real plan is worse than a leftover
+      card.
+    * ``has_execution`` — a plan that is executing is a plan the
+      scheduler is working on.
+    * ``has_verification`` — a plan that is verifying is holding a slot
+      too, and is just as much the scheduler's business.
+
+    A task counts whatever its status is.  The question is "did this
+    plan ever generate work", not "how much work is left", so a voided
+    or a failed task counts the same as a completed one.
+
+    Outside the creation set nothing is hidden: ``queued`` is the
+    scheduler's inbox, ``waiting_for_quota`` and the execution and
+    verification phases are what the scheduler is working on,
+    ``verification_plan_review`` is a decision the operator owes, and
+    the terminal phases are the operator's history.  A phase nobody
+    knows is kept as well — the conservative direction, since the
+    vocabulary may grow a word this function has not heard of, and an
+    empty card is cheaper than a hidden plan.
+
+    A field that is not there reads as zero or False, and a phase that
+    is not there reads as a phase nobody knows: a facts row that is
+    missing something is not an error, and the answer is still an
+    answer.
+
+    Args:
+        facts: the facts of one plan, as the reader writes them — the
+            ``phase``, the ``task_count``, the ``has_execution`` and the
+            ``has_verification``.  Every one of them may be absent.
+
+    Returns:
+        Whether the plan belongs to the scheduler's scope.  It is a pure
+        function of the facts: no clock, no database, no plan name.
+    """
+    phase = _field(facts, "phase", None)
+    task_count = _number(_field(facts, "task_count", 0), 0.0)
+    has_execution = bool(_field(facts, "has_execution", False))
+    has_verification = bool(_field(facts, "has_verification", False))
+
+    # Any one of the three facts puts the plan in scope.
+    if task_count > 0 or has_execution or has_verification:
+        return True
+
+    # A phase that is not a name is not a creation phase.
+    if not isinstance(phase, str):
+        return True
+
+    # Everything outside the creation set stays visible.
+    return phase not in CREATION_PHASES
+
+
+# ---------------------------------------------------------------------------
 # The waiting list
 # ---------------------------------------------------------------------------
 
@@ -870,21 +1405,6 @@ def _waiting_view(state: Any, now: float) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _query(conn: Any, sql: str, parameters: Sequence[Any] = ()) -> List[Any]:
-    """Run one read and return its rows.
-
-    A query that cannot run — a database that has not been migrated, a
-    table that is not there — answers **no rows** rather than raising.
-    The partition is then empty, which is the safe direction: a read
-    model that cannot see the lane's plans says so, and it does not
-    take the whole snapshot down over it.
-    """
-    try:
-        return list(conn.execute(sql, parameters))
-    except Exception:  # noqa: BLE001 — a read must not take the snapshot down
-        return []
-
-
 def _json_object(value: Any) -> Dict[str, Any]:
     """Read a JSON column as an object.
 
@@ -903,152 +1423,6 @@ def _json_object(value: Any) -> Dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return dict(parsed) if isinstance(parsed, dict) else {}
-
-
-def _in_clause(values: Sequence[str]) -> str:
-    """The ``IN`` clause for a list of values, as SQL text."""
-    return ", ".join("?" for _ in values)
-
-
-def framework_fix_facts() -> Dict[str, Any]:
-    """Read the framework-fix lane's own facts from the state database.
-
-    The facts are the lane's own tables: the routing layer's answer to
-    "which plans are the lane's own" (``plan_routing``), the registry's
-    answer to "what defect does each one repairs", the attach table's
-    counts and the merge lease's PR link.
-
-    A database that cannot be read answers an empty set of facts: the
-    partition is then empty and the ordinary lists are not filtered.  A
-    read model that cannot see the lane's plans must not pretend it has
-    seen them, and it must not take the whole snapshot down over it
-    either.
-
-    Returns:
-        A mapping with five keys:
-
-        * ``plans`` — the routing rows of the lane's plans, each with
-          its ``plan_id``, its ``current_phase`` and its
-          ``framework_fix`` block;
-        * ``registry`` — the registry row of each plan, by plan id;
-        * ``attaches`` — the attach counts of each fingerprint, by
-          status;
-        * ``leases`` — the merge lease of each repository, by
-          repository;
-        * ``hits`` — the first hit of each fingerprint, by fingerprint.
-    """
-    facts: Dict[str, Any] = {
-        "plans": [],
-        "registry": {},
-        "attaches": {},
-        "leases": {},
-        "hits": {},
-    }
-
-    try:
-        path = resolve_state_db_path()
-        if not path.exists():
-            return facts
-        conn = open_state_db(path)
-    except Exception:  # noqa: BLE001 — a read must not take the snapshot down
-        return facts
-
-    try:
-        conn.row_factory = sqlite3.Row
-
-        plans = _query(
-            conn,
-            "SELECT plan_id, current_phase, framework_fix FROM plan_routing "
-            "WHERE plan_kind = ?",
-            (FRAMEWORK_FIX_KIND,),
-        )
-        facts["plans"] = [
-            {
-                "plan_id": str(row["plan_id"] or ""),
-                "current_phase": row["current_phase"],
-                "block": _json_object(row["framework_fix"]),
-            }
-            for row in plans
-            if str(row["plan_id"] or "")
-        ]
-
-        plan_ids = [str(plan["plan_id"]) for plan in facts["plans"]]
-        if not plan_ids:
-            return facts
-
-        registry: Dict[str, Any] = {}
-        for row in _query(
-            conn,
-            "SELECT fingerprint, fix_plan_id, repo, status, key_json, "
-            "first_seen_at, created_at, merged_at, merge_commit "
-            "FROM framework_fix_registry WHERE fix_plan_id IN ("
-            + _in_clause(plan_ids)
-            + ")",
-            plan_ids,
-        ):
-            registry.setdefault(str(row["fix_plan_id"] or ""), dict(row))
-        facts["registry"] = registry
-
-        fingerprints = sorted(
-            {
-                str(row.get("fingerprint") or "")
-                for row in registry.values()
-                if str(row.get("fingerprint") or "")
-            }
-        )
-        repos = sorted(
-            {
-                str(row.get("repo") or "")
-                for row in registry.values()
-                if str(row.get("repo") or "")
-            }
-        )
-
-        if fingerprints:
-            marks = _in_clause(fingerprints)
-            counts: Dict[str, Dict[str, int]] = {}
-            for row in _query(
-                conn,
-                "SELECT fingerprint, status FROM framework_fix_attach "
-                "WHERE fingerprint IN (" + marks + ")",
-                fingerprints,
-            ):
-                fingerprint = str(row["fingerprint"] or "")
-                status = str(row["status"] or "")
-                if status not in _ATTACH_COUNTED_STATUSES:
-                    continue
-                counted = counts.setdefault(fingerprint, {})
-                counted[status] = counted.get(status, 0) + 1
-            facts["attaches"] = counts
-
-            hits: Dict[str, Any] = {}
-            for row in _query(
-                conn,
-                "SELECT fingerprint, plan_id, round FROM framework_fix_hit "
-                "WHERE fingerprint IN (" + marks + ") ORDER BY created_at, hit_id",
-                fingerprints,
-            ):
-                hits.setdefault(
-                    str(row["fingerprint"] or ""),
-                    {
-                        "plan_id": str(row["plan_id"] or ""),
-                        "round": int(row["round"] or 0),
-                    },
-                )
-            facts["hits"] = hits
-
-        if repos:
-            for row in _query(
-                conn,
-                "SELECT repo, fix_plan_id, pr_url FROM framework_fix_merge_lease "
-                "WHERE repo IN (" + _in_clause(repos) + ")",
-                repos,
-            ):
-                facts["leases"].setdefault(str(row["repo"] or ""), dict(row))
-    finally:
-        conn.close()
-
-    return facts
 
 
 def _plan_title(plan_id: str) -> str:
@@ -1095,6 +1469,31 @@ def _signature_summary(key: Mapping[str, Any]) -> str:
     return f"{head} [{shown}]"
 
 
+def _display_label(state: Optional[str]) -> str:
+    """The Chinese word of the state a framework-fix entry is in.
+
+    The words are the server's, and two vocabularies stand behind one
+    cell:
+
+    * the lane's own four states — their words live in
+      ``framework_fix.read_model.DISPLAY_STATE_LABELS``;
+    * ``blocked_on_framework_fix`` — which is also a **phase**, so its
+      word is the one the one phase table gives
+      (``plan_state.PHASE_LABELS``, read through ``phase_label()``);
+    * and a phase itself — a repair plan that is simply running has no
+      lane state of its own, so the column falls back to the plan's own
+      phase, and that phase is labelled by the same one table.
+
+    A state nobody knows reads 「未知阶段」 — the server's own fallback
+    word.  The raw token is **not** a label: it stays in the badge's
+    CSS class, where the operator cannot read it as text.
+    """
+    word = DISPLAY_STATE_LABELS.get(state) if state else None
+    if word:
+        return word
+    return phase_label(state)
+
+
 def _partition_entry(
     plan: Mapping[str, Any], facts: Mapping[str, Any]
 ) -> Dict[str, Any]:
@@ -1109,6 +1508,11 @@ def _partition_entry(
     function the notification reads — and it falls back to the plan's
     own phase when there is no special state to show.  A repair plan
     that is simply running has a state too: its phase.
+
+    The entry carries the state's **label** beside the state itself:
+    the words are the server's, so the panel writes them down instead
+    of making them up — and a state nobody knows reads as a word, not
+    as the raw token.
     """
     plan_id = str(plan.get("plan_id") or "")
     block = plan.get("block")
@@ -1167,6 +1571,7 @@ def _partition_entry(
             _json_object(registry_row.get("key_json"))
         ),
         "display_state": display_state,
+        "display_label": _display_label(display_state),
         "attach_blocked_count": blocked,
         "attach_registered_count": registered,
         "pr_url": pr_url,
@@ -1180,11 +1585,10 @@ def framework_fix_view(state: Any) -> List[Dict[str, Any]]:
     """The framework-fix partition — the lane's own plans, as the panel reads them.
 
     Args:
-        state: the state of one tick.  A state that carries the lane's
-            facts under ``framework_fix_facts`` is read from it — a
-            caller that has already read them does not read them
-            twice; otherwise the facts are read from the state
-            database.
+        state: the state of one tick.  The lane's facts are read from
+            it, under ``framework_fix_facts``: the read model consumes
+            the facts it is given and opens nothing itself.  A state
+            that carries none is an empty partition.
 
     Returns:
         One entry per framework-fix plan, in plan-id order.  No repair
@@ -1194,7 +1598,7 @@ def framework_fix_view(state: Any) -> List[Dict[str, Any]]:
     """
     facts = _field(state, "framework_fix_facts", None)
     if not isinstance(facts, Mapping):
-        facts = framework_fix_facts()
+        facts = {}
 
     entries = [
         _partition_entry(plan, facts)
@@ -1282,17 +1686,19 @@ def build(state: Any) -> Dict[str, Any]:
     Args:
         state: the state of a tick — the capacity, where the capacity
             came from, how many plans hold a slot, the moment the tick
-            read, the runtime a plan is protected for, the queued plans
-            and the running ones.  A state that carries nothing at all
-            is read as an idle scheduler rather than as an error.
+            read, the runtime a plan is protected for, the queued plans,
+            the running ones, the plan facts, the framework-fix lane's
+            facts and the fleet's reading.  A state that carries nothing
+            at all is read as an idle scheduler rather than as an error.
 
     Returns:
         The document the panel renders and the LUI reports.  Its keys
         are exactly ``capacity``, ``queue_length``, ``over_capacity``,
-        ``queue``, ``running``, ``waiting``, ``parked``,
-        ``framework_fixes``, ``stopping`` and ``generated_at``.  The
-        capacity block carries the number and its source — ``total``,
-        ``used`` and ``source`` — the waiting list carries one row per
+        ``queue``, ``running``, ``plans``, ``fleet``, ``waiting``,
+        ``parked``, ``framework_fixes``, ``stopping`` and
+        ``generated_at``.  The capacity block carries the number, its
+        source and the number of plans waiting — ``total``, ``used``,
+        ``source`` and ``queue``; the waiting list carries one row per
         wait, with the question and the time left on it, the parked list
         carries the plans stopped for want of provider capacity, and the
         stopping list carries the commands that were accepted and have
@@ -1300,19 +1706,14 @@ def build(state: Any) -> Dict[str, Any]:
 
         The framework-fix lane's own plans are in their own column and
         in **no** other one: a repair plan is either in the
-        framework-fix partition or in the ordinary lists, never in
+        framework-fix partition or in the ordinary lists — the queue,
+        the running one, the cards and the two lists below — never in
         both.
     """
-    running_rows = _entries(state, "running")
-
     total = int(
         _number(_field(state, "capacity", DEFAULT_CAPACITY), DEFAULT_CAPACITY)
     )
-    used = int(
-        _number(
-            _field(state, "used", len(running_rows)), float(len(running_rows))
-        )
-    )
+
     # Where the number came from — the override or the configuration.
     # A state that names no source is read as the configured capacity,
     # and a source that is named is passed on as it is.
@@ -1328,6 +1729,12 @@ def build(state: Any) -> Dict[str, Any]:
     partition = framework_fix_view(state)
     fix_ids = {str(entry.get("plan_id") or "") for entry in partition}
 
+    # The queue is read **once**: the document's own ``queue`` rows,
+    # the ``queue_length`` beside them and the number of plans waiting
+    # inside the capacity block are three names for one reading, and
+    # three counts of the same queue would be three answers to "how
+    # many are waiting".  The lane's own plans are not in it — they
+    # are in their own column and in no other one.
     queue = [
         row for row in _queue_view(state) if row["plan_id"] not in fix_ids
     ]
@@ -1343,12 +1750,56 @@ def build(state: Any) -> Dict[str, Any]:
         row for row in _waiting_view(state, now) if row["plan_id"] not in fix_ids
     ]
 
+    # The fleet's reading, passed on as it is.  It is the only place
+    # the number of working plans comes from, so the count the panel
+    # draws beside it is **that** number and not another one.  The
+    # capacity and the queue are read **before** it, so a reading
+    # built here — for a state that carries none — is built out of
+    # the very numbers the rest of the document carries.
+    fleet = _fleet_view(state, total=total, queue=len(queue), now=now)
+
+    # The used count is the fleet's plan count — assigned, not
+    # recomputed.  The two numbers appear side by side in one
+    # document, so a consumer that reads one and a consumer that reads
+    # the other must not be told two different things.
+    #
+    # A state that carries no fleet reading — an idle scheduler, a
+    # state written before the fleet existed — falls back to the count
+    # the state itself carries.
+    fleet_count = _field(fleet, "plan_count", None)
+    if fleet_count is None:
+        used = _state_used(state)
+    else:
+        used = int(_number(fleet_count, 0.0))
+
     return {
-        "capacity": {"total": total, "used": used, "source": source},
+        "capacity": {
+            "total": total,
+            "used": used,
+            "source": source,
+            # The plans waiting for a slot — read off the queue view
+            # above, so this number and ``queue_length`` are the same
+            # number and not two counts of the same queue.
+            "queue": len(queue),
+        },
         "queue_length": len(queue),
         "over_capacity": used > total,
         "queue": queue,
         "running": running,
+        # The cards — one row per plan, grouped by ``span``.  They are
+        # built out of the same state as the rest of the document, so
+        # the four things a folded card shows all come from this one
+        # read.  The lane's own plans are not among them: they are in
+        # their own column and in no other one.
+        "plans": [
+            row
+            for row in _plans_view(state, now)
+            if row["plan_id"] not in fix_ids
+        ],
+        # The fleet's reading, handed on value by value.
+        "fleet": fleet,
+        # The finishing stage's waits — one row per wait, with the
+        # question and the time left on it.
         "waiting": waiting,
         # The plans parked for quota — the facts' answer.  A state that
         # names none is an empty list: nothing parked is a normal thing

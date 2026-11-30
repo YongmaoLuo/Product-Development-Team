@@ -76,6 +76,10 @@ file obeys it:
 The test never writes a scheduler row.  Every row the scheduler's
 tables carry was written by the scheduler; the test only reads them.
 
+When the browser cannot be driven, this file does not decide what that
+is worth: the judgment belongs to ``_playwright_gate``, which fails the
+run on CI and skips it anywhere else — 面板未被驱动，不能作为证据.
+
 Two things the environment cannot give the test
 -----------------------------------------------
 **The import lane needs a model.**  ``POST /api/plan/import`` writes a
@@ -131,6 +135,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -148,6 +153,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pytest
 
 from tests import _readiness
+from tests.e2e.plan_scheduler._playwright_gate import (
+    browser_failure_or_skip,
+    interpreter_or_skip,
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -298,9 +307,9 @@ A step names an action and a plan, and says how the action is
 issued:
 
 * ``"via": "panel"`` (the default) — the button the panel drew is
-  pressed.  A waiting plan's buttons are drawn in its **queue** card,
-  so the button that is pressed is the queue card's own
-  ``.scheduler-action`` button;
+  pressed.  A waiting plan's buttons are drawn in its own card, in
+  that card's own actions row, so the button that is pressed is the
+  card's own ``.scheduler-action`` button;
 * ``"via": "api"`` — the command is issued as a command.  Two of the
   four actions have no button to press: the panel draws a promotion
   and a start for a waiting plan, and a pause for a plan that holds a
@@ -309,7 +318,10 @@ issued:
   header, on the same session — only the button is missing.
 
 Every step reads the panel back afterwards: what the action box says,
-what the line looks like now, and what is running.
+what the panel draws of the line, what is running, and what the read
+model says — the panel draws every plan as a card and says which
+group it is in, and the order of the line is the read model's own
+statement about it.
 
 The requests the panel's buttons issue are intercepted on the way out,
 so the report can say whether they carried the request guard's header.
@@ -363,12 +375,13 @@ from playwright.sync_api import Error, sync_playwright
 #: reads the panel and waits by it.
 sys.path.insert(0, os.environ["PDT_CASE_BACKEND_DIR"])
 from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (
+    CARD_SELECTOR,
     QUEUE_CARD_SELECTOR,
     RUNNING_CARD_SELECTOR,
     STATE_PATH,
     _wait_for_panel_parity,
     read_cards,
-    read_rows,
+    read_queue,
     read_running,
     served_state,
 )
@@ -453,39 +466,36 @@ def read_capacity(page, prefix):
     }
 
 
-def read_queue(page):
-    """The line, as the panel draws it.
-
-    The panel draws the waiting plans as **cards**, one per plan, and
-    the cards are what is read here.  A card is read as the columns
-    the queue's table used to draw — the position, the plan, the
-    number, the priority, the promotion and the reason — so that what
-    the panel says about a plan is read the way it always was.  The
-    table the panel used to draw the rows into
-    (``#scheduler-queue-list``) is still in the markup and carries no
-    rows any more.
-    """
-    return [
-        [
-            row["facts"].get("position", ""),
-            row["plan_id"],
-            row["facts"].get("seq", ""),
-            row["facts"].get("priority", ""),
-            row["facts"].get("promote_order", ""),
-            row["facts"].get("reason", ""),
-        ]
-        for row in read_cards(page, QUEUE_CARD_SELECTOR)
-    ]
-
-
 def outcome_text(page):
     """What the action box says."""
     return page.inner_text("#scheduler-action-outcome").strip()
 
 
 def queue_plan_ids(page):
-    """The plans the line holds, in the order the panel draws them."""
-    return [row[1] for row in read_queue(page) if len(row) > 1]
+    """The plans the line holds, as the panel draws them.
+
+    The panel draws every waiting plan as a card of the waiting group,
+    so the plans it draws are the plans it says are waiting.  The
+    order of the line is not drawn: the panel's cards are drawn in the
+    order the read model gives its plans, and the line's order is the
+    read model's own statement about the line.
+    """
+    return [row["plan_id"] for row in read_queue(page)]
+
+
+def read_model(page):
+    """The read model, read through the session the panel reads it with.
+
+    The panel draws one read model; the case reads the same endpoint
+    through the same session, so that the two readings are of the same
+    server and of the same session.  What the panel draws and what the
+    model says are two answers to one question, and the case compares
+    them.
+    """
+    return page.request.get(
+        url.rstrip("/") + STATE_PATH,
+        headers={GUARD_HEADER: GUARD_VALUE},
+    ).json()
 
 
 def expectation_met(page, step, api_outcome):
@@ -497,18 +507,28 @@ def expectation_met(page, step, api_outcome):
     the command's answer reaches the page.  A step that was issued as
     a command has no such box: the answer came back from the server,
     and that answer is what the step is judged by.
+
+    The place in the line is the read model's own statement about the
+    line: the panel draws every waiting plan as a card and says which
+    group it is in, and it does not draw the order of the line.  So
+    the expectations about the head of the line are read from the read
+    model, and the expectation about a plan leaving the line is read
+    from the panel — a plan that left the line is no longer drawn as
+    a card of the waiting group.
     """
     if "expect_outcome" in step:
         outcome = api_outcome if step.get("via") == "api" else outcome_text(page)
         if outcome != step["expect_outcome"]:
             return False
     if "expect_queue_head_seq" in step:
-        rows = read_queue(page)
-        if not rows or len(rows[0]) < 3 or rows[0][2] != str(step["expect_queue_head_seq"]):
+        line = read_model(page).get("queue") or []
+        if not line or str(line[0].get("seq")) != str(step["expect_queue_head_seq"]):
             return False
     if "expect_queue_head_plan" in step:
-        rows = read_queue(page)
-        if not rows or len(rows[0]) < 2 or rows[0][1] != str(step["expect_queue_head_plan"]):
+        line = read_model(page).get("queue") or []
+        if not line:
+            return False
+        if str(line[0].get("plan_id")) != str(step["expect_queue_head_plan"]):
             return False
     if "expect_queue_absent" in step:
         if str(step["expect_queue_absent"]) in queue_plan_ids(page):
@@ -618,18 +638,19 @@ def detail_text(detail):
 
 
 def press_queue_button(page, action, plan):
-    """Press the button the queue card of *plan* draws.
+    """Press the button the card of *plan* draws.
 
-    The panel draws a waiting plan's buttons in its queue card: a
-    promotion and a start.  The button is waited for, pressed, and the
-    request it made is watched on its way out — the intercepted request
-    is the proof that the button was really pressed, and the answer
-    that comes back is the proof that the command was carried out.
+    The panel draws a waiting plan's buttons in its own card, in the
+    card's own actions row: a promotion and a start.  The button is
+    waited for, pressed, and the request it made is watched on its way
+    out — the intercepted request is the proof that the button was
+    really pressed, and the answer that comes back is the proof that
+    the command was carried out.
     """
     selector = (
-        "#scheduler-queue-cards button.scheduler-action"
-        "[data-action='{0}'][data-plan='{1}']"
-    ).format(action, plan)
+        "{0} .scheduler-row-actions button.scheduler-action"
+        "[data-action='{1}'][data-plan='{2}']"
+    ).format(QUEUE_CARD_SELECTOR, action, plan)
     page.wait_for_selector(selector, timeout=30000)
     before = len(seen)
     before_answered = len(answered)
@@ -814,6 +835,7 @@ with sync_playwright() as driver:
     home = read_capacity(page, "#scheduler-capacity")
     view = read_capacity(page, "#scheduler-view-capacity")
     queue = read_queue(page)
+    cards = read_cards(page, CARD_SELECTOR)
     panel_read_at = time.time()
 
     # The read model, read through the same session, straight after the
@@ -893,6 +915,8 @@ with sync_playwright() as driver:
             "capacity": read_capacity(page, "#scheduler-view-capacity"),
             "queue": read_queue(page),
             "running": read_running(page),
+            "cards": read_cards(page, CARD_SELECTOR),
+            "model": read_model(page),
             "seconds": round(time.time() - started, 2),
         })
         page.screenshot(path=str(screens / ("step-" + action + ".png")), full_page=True)
@@ -902,6 +926,7 @@ with sync_playwright() as driver:
         "view": view,
         "queue": queue,
         "running": running,
+        "cards": cards,
         "api": api_state,
         "panel_generated_at": panel_stamp,
         "api_generated_at": api_state.get("generated_at"),
@@ -1151,33 +1176,46 @@ def _phase_of(world: "_World", plan_id: str) -> str:
 #: How many seconds each unit of a duration stands for.
 _DURATION_UNITS = {"h": 3600, "m": 60, "s": 1}
 
+#: The units the panel writes its durations in, in the panel's own
+#: words: 「5 秒」, 「30 分 30 秒」, 「1 小时 12 分」.
+_DURATION_WORDS = {"小时": "h", "分": "m", "秒": "s"}
+
+#: A duration as the panel writes it: a number and a unit, in the
+#: panel's words or in the short form.
+_DURATION_PATTERN = re.compile(r"(\d+)\s*(小时|分|秒|h|m|s)")
+
 
 def _duration_seconds(text: str) -> Tuple[Optional[int], int]:
     """The panel's duration text, in seconds, and the slack it left out.
 
     The panel draws how long a plan has been running as a duration —
-    ``45s``, ``1m 3s``, ``2h 5m`` — and the read model carries a
-    number of seconds.  The two are the same fact, so comparing them
-    needs the text turned back into seconds.
+    「5 秒」, 「30 分 30 秒」, 「1 小时 12 分」 — and the read model
+    carries a number of seconds.  The two are the same fact, so
+    comparing them needs the text turned back into seconds.  The short
+    form (``45s``, ``1m 3s``) is read as well: it is the same fact
+    written in letters, and a text that is not a duration at all — the
+    dash the panel draws for a plan that never ran — is no duration.
 
     The drawing leaves out what it does not show: an hour and a half is
-    drawn as ``1h 30m``, and the seconds are gone.  The second number
-    this returns is how many seconds the drawing may have left out —
-    the comparison may be that much off and still be right.
+    drawn as 「1 小时 12 分」, and the seconds are gone.  The second
+    number this returns is how many seconds the drawing may have left
+    out — the comparison may be that much off and still be right.
     """
+    raw = str(text).strip()
+    matches = list(_DURATION_PATTERN.finditer(raw))
+    if not matches:
+        return None, 0
+    # Every character of the drawing has to be part of a duration: a
+    # duration with something else in it is not a duration.
+    drawn = "".join(match.group(0) for match in matches)
+    if drawn.replace(" ", "") != raw.replace(" ", ""):
+        return None, 0
     total = 0
     units = set()
-    for token in str(text).split():
-        if not token or token[-1] not in _DURATION_UNITS:
-            return None, 0
-        try:
-            value = int(token[:-1])
-        except ValueError:
-            return None, 0
-        total += value * _DURATION_UNITS[token[-1]]
-        units.add(token[-1])
-    if not units:
-        return None, 0
+    for match in matches:
+        unit = _DURATION_WORDS.get(match.group(2), match.group(2))
+        total += int(match.group(1)) * _DURATION_UNITS[unit]
+        units.add(unit)
     slack = 0
     if "s" not in units:
         slack = 59 if "m" in units else 3599
@@ -1252,31 +1290,34 @@ def _clock_readings(row: Dict[str, Any]) -> List[int]:
 
 
 # ---------------------------------------------------------------------------
-# The panel's own readers: the rows it draws, and the models it was fed
+# The panel's own readers: the cards it draws, and the models it was fed
 # ---------------------------------------------------------------------------
 
 
-def read_rows(page: Any, selector: str) -> List[List[str]]:
-    """The cells of every row of a table, read in one go.
+#: The panel's one list, and the card it draws in it.
+#:
+#: The panel used to draw three blocks — the queue, the running plans
+#: and the terminal plans — and every one of them a table.  It draws
+#: one list now: every plan the scheduler knows about is one card in
+#: it, and the card says which group it belongs to through its own
+#: ``data-span`` attribute.
+PLAN_LIST_SELECTOR: str = "#scheduler-plan-list"
 
-    The panel redraws its tables whenever it reads the model again, so
-    a row that was located a moment ago may be gone by the time it is
-    read.  Reading the whole table in one evaluation avoids that race:
-    what is read is what is on the page at that moment.
-    """
-    return page.eval_on_selector_all(
-        selector,
-        """rows => rows.map(row => Array.from(row.querySelectorAll('td'))
-                                 .map(cell => cell.innerText.trim()))""",
-    )
+#: The card the panel draws in that list.
+CARD_SELECTOR: str = "#scheduler-plan-list .scheduler-plan-card"
 
-
-#: The two blocks of the panel, as the panel draws them: one card per
-#: waiting plan, and one card per plan that holds a slot.  A card
-#: carries the plan it is about in ``data-plan-id`` and the facts the
-#: panel draws in ``data-fact`` attributes.
-QUEUE_CARD_SELECTOR = "#scheduler-queue-cards .scheduler-plan-card"
-RUNNING_CARD_SELECTOR = "#scheduler-running-cards .scheduler-plan-card"
+#: The three groups the cards are drawn in.  The group is the card's
+#: own attribute, so a card is found by the group it says it is in:
+#: what works, what waits, and what is over.
+QUEUE_CARD_SELECTOR: str = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="queued"]'
+)
+RUNNING_CARD_SELECTOR: str = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
+)
+TERMINAL_CARD_SELECTOR: str = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="terminal"]'
+)
 
 
 def read_cards(page: Any, selector: str) -> List[Dict[str, Any]]:
@@ -1287,9 +1328,16 @@ def read_cards(page: Any, selector: str) -> List[Dict[str, Any]]:
     read.  Reading them all in one evaluation avoids that race: what is
     read is what is on the page at that moment.
 
-    A card is read as the plan it is about and the facts it carries:
-    the plan comes from the card's own ``data-plan-id``, and every fact
-    from the ``data-fact`` attribute the renderer gave it.
+    A card is read as what the card itself says:
+
+    * the plan it is about — the card's own ``data-plan-id``;
+    * the group it is drawn in — the card's own ``data-span``;
+    * the phase — the header's own span, which the panel writes as
+      「the label（the raw phase）」;
+    * the facts it carries — every ``data-fact`` attribute the
+      renderer gave it, read by its own name;
+    * the buttons it offers — every action in the card's own actions
+      row.
     """
     return page.eval_on_selector_all(
         selector,
@@ -1298,33 +1346,86 @@ def read_cards(page: Any, selector: str) -> List[Dict[str, Any]]:
                card.querySelectorAll('[data-fact]').forEach(node => {
                    facts[node.dataset.fact] = (node.dataset.value || '').trim();
                });
+               const header = card.querySelector('.scheduler-plan-header');
+               const phase = header
+                   ? header.querySelector('span:not([data-fact])')
+                   : null;
+               const actions = Array.from(
+                   card.querySelectorAll(
+                       '.scheduler-row-actions button.scheduler-action'
+                   )
+               ).map(button => (button.dataset.action || '').trim());
                return {
                    plan_id: (card.dataset.planId || '').trim(),
+                   span: (card.dataset.span || '').trim(),
+                   phase_text: phase ? (phase.innerText || '').trim() : '',
                    facts: facts,
+                   actions: actions,
                };
            })""",
     )
 
 
-def read_running(page: Any) -> List[List[str]]:
+def read_queue(page: Any) -> List[Dict[str, Any]]:
+    """The line, as the panel draws it.
+
+    The panel draws the waiting plans as **cards** — one card per
+    plan, in its one list — and the cards are what is read here.  A
+    card carries the plan it is about, the group it is drawn in, the
+    phase and the facts the panel draws; the place in the line is not
+    drawn any more, and the read model is where it is written.
+    """
+    return read_cards(page, QUEUE_CARD_SELECTOR)
+
+
+def read_running(page: Any) -> List[Dict[str, Any]]:
     """The running plans, as the panel draws them.
 
-    The panel draws them as cards too, and a card is read as the
-    columns the running table used to draw — the plan, the time it has
-    been running, whether it may be interrupted and its workspace.  The
-    table the panel used to draw the rows into
-    (``#scheduler-running-list``) is still in the markup and carries no
-    rows any more.
+    The panel draws them as cards too, in the same list: a card per
+    plan, with the group it is in in its own ``data-span``.  The
+    duration the panel draws for a running plan is the card's own
+    ``runtime`` fact — the **plan** clock, in the panel's words.
     """
-    return [
-        [
-            row["plan_id"],
-            row["facts"].get("running_sec", ""),
-            row["facts"].get("evictable", ""),
-            row["facts"].get("workspace", ""),
-        ]
-        for row in read_cards(page, RUNNING_CARD_SELECTOR)
-    ]
+    return read_cards(page, RUNNING_CARD_SELECTOR)
+
+
+def phase_text(carried: Dict[str, Any]) -> str:
+    """The phase text the panel draws for a plan.
+
+    The panel writes the phase as 「the label（the raw phase）」 — the
+    label the server sent, and the raw phase in brackets — and a plan
+    without a raw phase reads as the label alone.  This is the panel's
+    own wording, written down here so that the card and the read model
+    are compared in the words the card is written in.
+    """
+    raw = str(carried.get("phase") or "").strip()
+    label = str(carried.get("label") or "").strip() or "未知阶段"
+    return f"{label}（{raw}）" if raw else label
+
+
+#: How the panel writes a phase on a card: the label the server gave,
+#: and the raw phase in brackets.  The label is the server's own word,
+#: so it is Chinese; the raw phase is the machine's, so it is lower case
+#: letters and an underscore.  A card that writes a phase any other way
+#: is not writing a phase the panel is allowed to write.
+PHASE_TEXT_PATTERN: re.Pattern = re.compile(r"^[^A-Za-z（）]+（[a-z_]+）$")
+
+
+def card_for(
+    cards: List[Dict[str, Any]], plan_id: str
+) -> Optional[Dict[str, Any]]:
+    """The card of *plan_id*, or ``None`` when the panel draws no card for it.
+
+    The panel draws every plan it knows about as one card, and the
+    card says which plan it is about through its own ``data-plan-id``.
+    A plan the panel draws no card for is a plan the operator cannot
+    see — and that is a fact the case asks about, so it is answered
+    with ``None`` rather than with an empty card.
+    """
+    for card in cards:
+        if str(card.get("plan_id")) == str(plan_id):
+            return card
+    return None
 
 
 def served_state(
@@ -1403,14 +1504,61 @@ def _panel_parity_bound(read_gap: float, slack: int = 0) -> float:
     return PANEL_POLL_SECONDS + gap + 1 + slack
 
 
+def _drawn_plan_id(row: Any) -> str:
+    """The plan one drawn row is about.
+
+    A drawn row is either a card the panel drew — a mapping with the
+    plan in its own ``data-plan-id`` — or the list of cells the
+    running table used to draw, whose first cell was the plan.  Both
+    are read here, so that the comparison asks the same question
+    whichever shape the panel draws its rows in.
+    """
+    if isinstance(row, dict):
+        return str(row.get("plan_id", ""))
+    if isinstance(row, (list, tuple)) and row:
+        return str(row[0])
+    return ""
+
+
+def _drawn_evictable(row: Any) -> Optional[str]:
+    """Whether the panel says a running plan may be interrupted.
+
+    The card the panel draws does not carry the flag — the panel does
+    not draw it any more — so a card answers ``None``: there is
+    nothing on the screen to compare, and a comparison with nothing
+    would prove nothing.  The row of cells the running table used to
+    draw carried it, and it is read when it is there.
+    """
+    if isinstance(row, dict):
+        return None
+    if isinstance(row, (list, tuple)) and len(row) > 2:
+        return str(row[2])
+    return None
+
+
+def _drawn_duration(row: Any) -> str:
+    """The duration one drawn row carries.
+
+    The card carries it in its own ``runtime`` fact — the plan clock,
+    in the panel's own words — and the row of cells carried it in its
+    second cell.
+    """
+    if isinstance(row, dict):
+        facts = row.get("facts") or {}
+        return str(facts.get("runtime", ""))
+    if isinstance(row, (list, tuple)) and len(row) > 1:
+        return str(row[1])
+    return ""
+
+
 def _panel_rows_match(
-    drawn: List[List[str]], model: List[Dict[str, Any]]
+    drawn: List[Any], model: List[Dict[str, Any]]
 ) -> Tuple[bool, str]:
     """Whether the panel's running rows say what the read model says.
 
-    *drawn* is the running table as the panel draws it — a row is
-    ``[plan_id, duration, evictable, workspace]`` — and *model* is the
-    read model's own ``running`` list.
+    *drawn* is the running plans as the panel draws them — one card
+    per plan, in the panel's one list — and *model* is the read model's
+    own ``running`` list.
 
     The duration is compared against the clock the **panel** draws
     (:func:`_panel_clock_seconds`), and not against the slot clock: the
@@ -1418,6 +1566,10 @@ def _panel_rows_match(
     reading is compared.  The two clocks are told apart by
     :func:`_panel_clock_seconds`; the tolerance that lets two readings
     of one clock differ is :func:`_panel_parity_bound`.
+
+    A drawn row may also be the list of cells the running table used
+    to draw; the comparison asks the same question either way, and the
+    shape of a row is not the question.
 
     Returns ``(True, "")`` when the two agree, and ``(False, why)``
     with the reason when they do not.
@@ -1428,47 +1580,51 @@ def _panel_rows_match(
             f"carries {len(model)}"
         )
     for position, (row, carried) in enumerate(zip(drawn, model)):
-        if len(row) < 3:
+        if isinstance(row, (list, tuple)) and len(row) < 3:
             return False, (
                 f"the panel's running row {position} has {len(row)} cells, "
                 f"which is not a row the panel draws"
             )
         plan_id = str(carried.get("plan_id", ""))
-        if row[0] != plan_id:
+        drawn_id = _drawn_plan_id(row)
+        if drawn_id != plan_id:
             return False, (
-                f"the panel draws {row[0]!r} as running, the read model says "
+                f"the panel draws {drawn_id!r} as running, the read model says "
                 f"{plan_id!r}"
             )
-        evictable = bool(carried.get("evictable"))
-        expected_evictable = "是" if evictable else "否"
-        if row[2] != expected_evictable:
-            return False, (
-                f"the panel says {row[0]!r} may be interrupted is {row[2]!r}; "
-                f"the read model says evictable={carried.get('evictable')!r}"
-            )
-        drawn_seconds, slack = _duration_seconds(row[1])
+        evictable = _drawn_evictable(row)
+        if evictable is not None:
+            expected_evictable = "是" if bool(carried.get("evictable")) else "否"
+            if evictable != expected_evictable:
+                return False, (
+                    f"the panel says {plan_id!r} may be interrupted is "
+                    f"{evictable!r}; the read model says "
+                    f"evictable={carried.get('evictable')!r}"
+                )
+        duration = _drawn_duration(row)
+        drawn_seconds, slack = _duration_seconds(duration)
         if drawn_seconds is None:
             return False, (
-                f"the panel draws {row[1]!r} for {row[0]!r}, which is not a "
+                f"the panel draws {duration!r} for {plan_id!r}, which is not a "
                 f"duration"
             )
         clock = _panel_clock_seconds(carried)
         if clock is None:
             return False, (
-                f"the read model carries no clock for {row[0]!r}: neither "
+                f"the read model carries no clock for {plan_id!r}: neither "
                 f"running_sec nor elapsed_sec"
             )
         bound = _panel_parity_bound(0.0, slack)
         if abs(drawn_seconds - clock) > bound:
             return False, (
-                f"the panel says {row[0]!r} has been running for "
+                f"the panel says {plan_id!r} has been running for "
                 f"{drawn_seconds}s, the read model says {clock}s"
             )
     return True, ""
 
 
 def _panel_drew_the_model(
-    drawn: List[List[str]], model_rows: List[Dict[str, Any]]
+    drawn: List[Any], model_rows: List[Dict[str, Any]]
 ) -> Tuple[bool, str]:
     """Whether the panel's running rows are the model's rows, second for second.
 
@@ -1487,7 +1643,7 @@ def _panel_drew_the_model(
     if not matched:
         return False, why
     for row, carried in zip(drawn, model_rows):
-        drawn_seconds, slack = _duration_seconds(row[1])
+        drawn_seconds, slack = _duration_seconds(_drawn_duration(row))
         clock = _panel_clock_seconds(carried)
         if drawn_seconds is None or clock is None:
             # _panel_rows_match has already refused a row without a
@@ -1496,8 +1652,8 @@ def _panel_drew_the_model(
             continue
         if abs(drawn_seconds - clock) > slack:
             return False, (
-                f"the panel draws {row[0]!r} as running for {drawn_seconds}s, "
-                f"the read model it was fed says {clock}s"
+                f"the panel draws {_drawn_plan_id(row)!r} as running for "
+                f"{drawn_seconds}s, the read model it was fed says {clock}s"
             )
     return True, ""
 
@@ -1506,7 +1662,7 @@ def _wait_for_panel_parity(
     page: Any,
     served_states: List[Dict[str, Any]],
     timeout: float = 20.0,
-) -> Tuple[List[List[str]], Dict[str, Any]]:
+) -> Tuple[List[Any], Dict[str, Any]]:
     """Wait until the panel draws the read model it was fed.
 
     The panel is fed a model every few seconds and draws the one it
@@ -1848,6 +2004,21 @@ class _World:
             "SELECT plan_id, acquired_at FROM scheduler_slot ORDER BY plan_id",
         )
 
+    def working_directories(self) -> Dict[str, str]:
+        """The directory each plan works in, as the scheduler's own row holds it.
+
+        The row is the execution row, and its ``project_dir`` is the
+        directory the plan really works in — the same fact the read
+        model's running rows carry as their ``workspace``.
+        """
+        return {
+            str(row["plan_id"]): str(row["project_dir"] or "")
+            for row in _rows(
+                self.db_path,
+                "SELECT plan_id, project_dir FROM plan_execution ORDER BY plan_id",
+            )
+        }
+
     def exec_rows(self) -> List[Dict[str, Any]]:
         """The execution rows: the pid the spawn recorded, and its status."""
         return _rows(
@@ -1901,13 +2072,11 @@ class _World:
         ``panel_state``: the rows on the screen belong to that model and
         to no other, so they may be compared with it.
         """
-        interpreter = _playwright_interpreter()
-        if interpreter is None:
-            pytest.skip(
-                "no Playwright driver is installed in this environment; the "
-                "panel cannot be driven, and a panel that was not driven "
-                "proves nothing about the panel"
-            )
+        # The one judgment, not one of this file's own: a browser that
+        # cannot be driven fails the run on CI and skips it anywhere
+        # else, and either way it says the case is not evidence --
+        # 面板未被驱动，不能作为证据.
+        interpreter = interpreter_or_skip(_playwright_interpreter())
 
         script = self.root / "drive_panel.py"
         script.write_text(_PANEL_DRIVER_SOURCE, encoding="utf-8")
@@ -1928,19 +2097,7 @@ class _World:
         )
         if result.returncode != 0:
             combined = f"{result.stdout}\n{result.stderr}"
-            if (
-                "Executable doesn't exist" in combined
-                or "playwright install" in combined
-                or "BrowserType.launch" in combined
-            ):
-                pytest.skip(
-                    "the Playwright driver is installed but its browser "
-                    "binaries are not; the panel cannot be driven"
-                )
-            raise AssertionError(
-                f"the browser driver failed (exit {result.returncode}); "
-                f"stdout={result.stdout!r} stderr={result.stderr!r}"
-            )
+            browser_failure_or_skip(combined, result.returncode)
         return json.loads(result.stdout.strip().splitlines()[-1])
 
     # -- the teardown -------------------------------------------------------
@@ -2272,6 +2429,7 @@ def test_operator_full_flow(world):
         "total": CAPACITY,
         "used": CAPACITY,
         "source": "config",
+        "queue": len(waiting),
     }, (
         f"the capacity is {state['capacity']!r}"
     )
@@ -2368,23 +2526,60 @@ def test_operator_full_flow(world):
         f"({promoted['detail']!r})"
     )
     # Before the promotion the plan to promote stood second in the line...
-    assert len(first["queue"]) >= 2, (
-        f"the line the panel drew holds {len(first['queue'])} plans, not two: "
-        f"{first['queue']!r}"
+    #
+    # The panel does not draw the order of the line any more — it draws
+    # every waiting plan as a card and says which group the plan is in
+    # — so the order is the read model's own statement about the line,
+    # and the read model is what the case reads it from.
+    before_line = list(first["api"].get("queue") or [])
+    assert len(before_line) >= 2, (
+        f"the line the read model carries holds {len(before_line)} plans, not "
+        f"two: {before_line!r}"
     )
-    assert first["queue"][1][2] == str(tail_seq), (
-        f"the panel's second row is {first['queue'][1]!r}, which is not the "
-        f"plan the promotion was meant for (number {tail_seq})"
+    assert str(before_line[1].get("plan_id")) == tail, (
+        f"the read model's second plan in the line is "
+        f"{before_line[1].get('plan_id')!r}, not the plan the promotion was "
+        f"meant for ({tail!r})"
+    )
+    assert str(before_line[1].get("seq")) == str(tail_seq), (
+        f"the read model's second plan in the line carries the number "
+        f"{before_line[1].get('seq')!r}, not the number {tail_seq!r}"
     )
     # ...and after it, it stands first.
-    assert promoted["queue"] and promoted["queue"][0][2] == str(tail_seq), (
-        f"the panel's first row is "
-        f"{promoted['queue'][0] if promoted['queue'] else None!r}, which is not "
-        f"the promoted plan's row (number {tail_seq})"
+    promoted_line = list(promoted["model"].get("queue") or [])
+    assert promoted_line, "the read model carries no line after the promotion"
+    assert str(promoted_line[0].get("plan_id")) == tail, (
+        f"the read model's first plan in the line is "
+        f"{promoted_line[0].get('plan_id')!r}, not the promoted plan ({tail!r})"
     )
-    assert promoted["queue"][0][0].strip() == "1", (
-        f"the promoted plan is drawn at position {promoted['queue'][0][0]!r}, "
-        f"not first"
+    assert str(promoted_line[0].get("seq")) == str(tail_seq), (
+        f"the read model's first plan in the line carries the number "
+        f"{promoted_line[0].get('seq')!r}, not the promoted plan's number "
+        f"{tail_seq!r}"
+    )
+    assert str(promoted_line[0].get("position")) == "1", (
+        f"the promoted plan stands at position "
+        f"{promoted_line[0].get('position')!r}, not first"
+    )
+    # The panel draws the promoted plan as a card of the waiting group,
+    # and the card says which plan it is about and which phase the plan
+    # is in — in the panel's own words.
+    promoted_card = card_for(promoted["queue"], tail)
+    assert promoted_card is not None, (
+        f"the panel draws no card of the waiting group for the promoted plan "
+        f"({tail!r}); it draws {promoted['queue']!r}"
+    )
+    assert promoted_card["span"] == "queued", (
+        f"the promoted plan is drawn in the group {promoted_card['span']!r}, "
+        f"not the waiting group"
+    )
+    assert promoted_card["phase_text"] == "排队中（queued）", (
+        f"the promoted plan's card reads {promoted_card['phase_text']!r}, not "
+        f"the waiting phase in the panel's own words"
+    )
+    assert PHASE_TEXT_PATTERN.match(promoted_card["phase_text"]), (
+        f"the promoted plan's card reads {promoted_card['phase_text']!r}, which "
+        f"is not 「the label（the raw phase）」"
     )
     # A promotion moves a plan in the line; it takes no slot.
     assert promoted["capacity"]["used"] == str(before_capacity["used"]), (
@@ -2398,10 +2593,10 @@ def test_operator_full_flow(world):
 
     # -- phase 5: the pause --------------------------------------------------
     #
-    # The paused plan leaves the line: the panel's line is one plan
-    # shorter, and the plan's own row is the one that is gone.  The
-    # phase is read where it is written — the state machine's own
-    # routing table — because the panel draws no phase any more.
+    # The paused plan leaves the line: the line is one plan shorter, and
+    # the plan's own row is the one that is gone.  The phase is read
+    # where it is written — the state machine's own routing table — and
+    # the panel says the same thing on the card it draws for the plan.
     paused = first["steps"][1]
     assert paused["outcome"] == APPLIED, (
         f"the pause was answered with {paused['outcome']!r} ({paused['detail']!r})"
@@ -2409,13 +2604,41 @@ def test_operator_full_flow(world):
     assert paused_phase == STOPPED_PHASE, (
         f"the paused plan is in the phase {paused_phase!r}"
     )
-    assert str(head_seq) not in [row[2] for row in paused["queue"]], (
+    # The panel draws every plan as one card and says which group the
+    # plan is in through the card's own ``data-span``; a paused plan is
+    # in the group of the plans that are over, and in no other.
+    assert card_for(paused["queue"], head) is None, (
         f"the paused plan still holds a place in the line the panel drew: "
         f"{paused['queue']!r}"
     )
-    assert len(paused["queue"]) == len(first["queue"]) - 1, (
-        f"the line holds {len(paused['queue'])} plans after the pause, "
-        f"{len(first['queue']) - 1} should"
+    paused_card = card_for(paused["cards"], head)
+    assert paused_card is not None, (
+        f"the panel draws no card at all for the paused plan ({head!r}); it "
+        f"draws {paused['cards']!r}"
+    )
+    assert paused_card["span"] == "terminal", (
+        f"the paused plan is drawn in the group {paused_card['span']!r}, not "
+        f"the group of the plans that are over"
+    )
+    assert paused_card["phase_text"] == "已停止（stopped）", (
+        f"the paused plan's card reads {paused_card['phase_text']!r}, not the "
+        f"stopped phase in the panel's own words"
+    )
+    assert PHASE_TEXT_PATTERN.match(paused_card["phase_text"]), (
+        f"the paused plan's card reads {paused_card['phase_text']!r}, which is "
+        f"not 「the label（the raw phase）」"
+    )
+    paused_line = list(paused["model"].get("queue") or [])
+    assert len(paused_line) == len(before_line) - 1, (
+        f"the line holds {len(paused_line)} plans after the pause, "
+        f"{len(before_line) - 1} should"
+    )
+    assert all(str(row.get("plan_id")) != head for row in paused_line), (
+        f"the paused plan still holds a place in the line: {paused_line!r}"
+    )
+    assert str(head_seq) not in [str(row.get("seq")) for row in paused_line], (
+        f"the paused plan still holds the number {head_seq!r} in the line: "
+        f"{paused_line!r}"
     )
 
     # -- phase 6: the resume -------------------------------------------------
@@ -2434,14 +2657,35 @@ def test_operator_full_flow(world):
     resumed_row = next(
         row for row in world.queue_rows() if str(row["plan_id"]) == head
     )
-    assert resumed["queue"] and resumed["queue"][0][2] == str(resumed_row["seq"]), (
-        f"the panel's first row is "
-        f"{resumed['queue'][0] if resumed['queue'] else None!r}, which is not "
-        f"the resumed plan's row {resumed_row!r}"
+    resumed_line = list(resumed["model"].get("queue") or [])
+    assert resumed_line, "the read model carries no line after the resume"
+    assert str(resumed_line[0].get("plan_id")) == head, (
+        f"the read model's first plan in the line is "
+        f"{resumed_line[0].get('plan_id')!r}, not the resumed plan ({head!r})"
     )
-    assert resumed["queue"][0][0].strip() == "1", (
-        f"the resumed plan is drawn at position {resumed['queue'][0][0]!r}, "
-        f"not first"
+    assert str(resumed_line[0].get("seq")) == str(resumed_row["seq"]), (
+        f"the read model's first plan in the line carries the number "
+        f"{resumed_line[0].get('seq')!r}, not the resumed plan's number "
+        f"{resumed_row['seq']!r}"
+    )
+    assert str(resumed_line[0].get("position")) == "1", (
+        f"the resumed plan stands at position "
+        f"{resumed_line[0].get('position')!r}, not first"
+    )
+    # The panel draws the resumed plan as a card of the waiting group
+    # again, and the card says the plan is waiting.
+    resumed_card = card_for(resumed["queue"], head)
+    assert resumed_card is not None, (
+        f"the panel draws no card of the waiting group for the resumed plan "
+        f"({head!r}); it draws {resumed['queue']!r}"
+    )
+    assert resumed_card["span"] == "queued", (
+        f"the resumed plan is drawn in the group {resumed_card['span']!r}, "
+        f"not the waiting group"
+    )
+    assert resumed_card["phase_text"] == "排队中（queued）", (
+        f"the resumed plan's card reads {resumed_card['phase_text']!r}, not "
+        f"the waiting phase in the panel's own words"
     )
 
     # -- phase 7: the refused start -----------------------------------------
@@ -2456,8 +2700,8 @@ def test_operator_full_flow(world):
         f"the refused start changed the number of running plans: "
         f"{before_capacity['used']} -> {refused['capacity']['used']}"
     )
-    running_before = [row[0] for row in resumed["running"]]
-    running_after = [row[0] for row in refused["running"]]
+    running_before = [row["plan_id"] for row in resumed["running"]]
+    running_after = [row["plan_id"] for row in refused["running"]]
     assert running_before == running_after, (
         f"the refused start changed who is running: {running_before!r} -> "
         f"{running_after!r}"
@@ -2486,6 +2730,21 @@ def test_operator_full_flow(world):
     assert all(
         not row["evictable"] for row in after_start["running"]
     ), "a run that has not had its turn is not evictable"
+    # And the flag is the rule the server applies, read off the model's
+    # own **slot** clock: a run is protected for the configured number
+    # of seconds from the moment its slot was taken.  The card draws no
+    # such statement any more — the panel draws the plan's clock and
+    # its capacity — so the rule is checked here, where the read model
+    # is the subject and not a drawing of it.
+    for row in after_start["running"]:
+        assert bool(row["evictable"]) == (
+            int(row["elapsed_sec"]) >= MIN_RUNTIME_SECONDS
+        ), (
+            f"the read model says {row['plan_id']!r} may be interrupted is "
+            f"{row['evictable']!r}; it has held its slot for "
+            f"{row['elapsed_sec']!r}s, and a run is protected for "
+            f"{MIN_RUNTIME_SECONDS}s"
+        )
 
     # Every request the panel's buttons issued carried the guard's
     # header — and so did the two commands the case issued itself.
@@ -2650,31 +2909,87 @@ def test_panel_and_api_parity(world):
             f"says {home[field]!r}, the scheduler view says {view[field]!r}"
         )
 
-    # The line, row by row: position, number, priority and promotion.
-    panel_rows = report["queue"]
-    assert len(panel_rows) == len(state["queue"]), (
-        f"the panel draws {len(panel_rows)} rows, the read model carries "
-        f"{len(state['queue'])}"
+    # The cards: one card per plan the read model knows about.  A card
+    # says which plan it is about (its own ``data-plan-id``), which
+    # group it is drawn in (its own ``data-span``), which phase the plan
+    # is in (「the label（the raw phase）」) and the two facts the panel
+    # draws for it — the plan's own clock and whether it occupies
+    # capacity.
+    model_plans = {
+        str(row["plan_id"]): row for row in state.get("plans") or []
+    }
+    drawn_ids = [str(card["plan_id"]) for card in report["cards"]]
+    assert len(drawn_ids) == len(set(drawn_ids)), (
+        f"the panel draws a plan twice: {drawn_ids!r}"
     )
-    for drawn, carried in zip(panel_rows, state["queue"]):
-        assert drawn[0] == str(carried["position"]), (
-            f"the panel draws the position {drawn[0]!r}, the read model says "
-            f"{carried['position']}"
+    assert set(drawn_ids) == set(model_plans), (
+        f"the panel draws {sorted(drawn_ids)!r}, the read model carries "
+        f"{sorted(model_plans)!r}"
+    )
+    for card in report["cards"]:
+        carried = model_plans[str(card["plan_id"])]
+        assert card["span"] == carried["span"], (
+            f"the panel draws {card['plan_id']!r} in the group "
+            f"{card['span']!r}, the read model says {carried['span']!r}"
         )
-        assert drawn[2] == str(carried["seq"]), (
-            f"the panel draws the number {drawn[2]!r}, the read model says "
-            f"{carried['seq']}"
+        assert card["phase_text"] == phase_text(carried), (
+            f"the panel draws {card['plan_id']!r} in the phase "
+            f"{card['phase_text']!r}, the read model says "
+            f"{phase_text(carried)!r}"
         )
-        assert drawn[3] == str(carried["priority"]), (
-            f"the panel draws the priority {drawn[3]!r}, the read model says "
-            f"{carried['priority']}"
+        assert PHASE_TEXT_PATTERN.match(card["phase_text"]), (
+            f"the panel draws {card['plan_id']!r} in the phase "
+            f"{card['phase_text']!r}, which is not 「the label（the raw "
+            f"phase）」"
         )
-        expected_promotion = (
-            "—" if carried["promote_order"] is None else str(carried["promote_order"])
+        assert card["facts"].get("capacity") == carried["capacity"]["label"], (
+            f"the panel draws {card['plan_id']!r} with the capacity "
+            f"{card['facts'].get('capacity')!r}, the read model says "
+            f"{carried['capacity']['label']!r}"
         )
-        assert drawn[4] == expected_promotion, (
-            f"the panel draws the promotion {drawn[4]!r}, the read model says "
-            f"{carried['promote_order']!r}"
+
+    # The line: the panel draws every waiting plan as a card of the
+    # waiting group, so the plans it draws are the plans it says are
+    # waiting.  The place in the line is not drawn any more — the panel
+    # does not order the cards by it — and the line's own numbers are
+    # the read model's own statement about the line.
+    panel_queue_ids = {str(card["plan_id"]) for card in report["queue"]}
+    model_queue_ids = {str(row["plan_id"]) for row in state.get("queue") or []}
+    assert panel_queue_ids == model_queue_ids, (
+        f"the panel draws the waiting plans {sorted(panel_queue_ids)!r}, the "
+        f"read model carries {sorted(model_queue_ids)!r}"
+    )
+
+    # The line's own numbers — the place in the line, the number, the
+    # priority and the promotion — are checked against the scheduler's
+    # own table: the read model says what the scheduler decided, and
+    # the table is where the scheduler decided it.
+    table_rows = {int(row["seq"]): row for row in world.queue_rows()}
+    for position, carried in enumerate(state.get("queue") or [], start=1):
+        assert int(carried["position"]) == position, (
+            f"the read model draws the plan at position "
+            f"{carried['position']!r}, not at {position}"
+        )
+        table_row = table_rows.get(int(carried["seq"]))
+        assert table_row is not None, (
+            f"the line names the number {carried['seq']}, which no row of the "
+            f"scheduler's own table holds: {world.queue_rows()!r}"
+        )
+        assert int(carried["priority"]) == int(table_row["priority"]), (
+            f"the read model says the plan {table_row['plan_id']!r} has the "
+            f"priority {carried['priority']!r}, the scheduler's own table says "
+            f"{table_row['priority']!r}"
+        )
+        drawn_promotion = carried.get("promote_order")
+        table_promotion = table_row["promote_order"]
+        assert (
+            None if drawn_promotion is None else int(drawn_promotion)
+        ) == (
+            None if table_promotion is None else int(table_promotion)
+        ), (
+            f"the read model says the plan {table_row['plan_id']!r} carries "
+            f"the promotion {drawn_promotion!r}, the scheduler's own table "
+            f"says {table_promotion!r}"
         )
 
     # The running plans, row by row: the plan, and whether it may be
@@ -2735,6 +3050,9 @@ def test_panel_and_api_parity(world):
         str(row["plan_id"]): row for row in report["api_after"]["running"]
     }
     served_running = list(panel_state.get("running") or [])
+    served_by_id = {
+        str(row["plan_id"]): row for row in served_running
+    }
     panel_running = report["running"]
     assert len(panel_running) == len(state["running"]), (
         f"the panel draws {len(panel_running)} running plans, the read model "
@@ -2764,16 +3082,42 @@ def test_panel_and_api_parity(world):
         f"the panel draws {len(panel_running)} running plans, the read model "
         f"carries {len(api_running)}"
     )
+    declared_workspaces = world.working_directories()
     for drawn in panel_running:
-        carried = api_running.get(str(drawn[0]))
+        plan_id = str(drawn["plan_id"])
+        carried = api_running.get(plan_id)
         assert carried is not None, (
-            f"the panel draws {drawn[0]!r} as running, the read model does "
+            f"the panel draws {plan_id!r} as running, the read model does "
             f"not carry it"
         )
-        assert drawn[2] == ("是" if carried["evictable"] else "否"), (
-            f"the panel says {drawn[0]!r} may be interrupted is {drawn[2]!r}; "
-            f"the read model says evictable={carried['evictable']!r}"
+        # The card does not draw whether a plan may be interrupted any
+        # more — the panel draws the plan's clock and its capacity, and
+        # nothing else — so there is no drawing of the flag left to
+        # compare with the model.  What there is to compare is the
+        # model the panel was fed and the model the API answered with
+        # afterwards: the flag is the read model's own statement about
+        # the plan, and two readings of it a moment apart have to say
+        # the same thing.
+        served = served_by_id.get(plan_id)
+        assert served is not None, (
+            f"the read model the panel was fed carries no running plan "
+            f"{plan_id!r}"
         )
+        assert bool(carried.get("evictable")) == bool(served.get("evictable")), (
+            f"the read model says {plan_id!r} may be interrupted is "
+            f"{carried.get('evictable')!r}; the model the panel was fed says "
+            f"{served.get('evictable')!r}"
+        )
+        # The working directory is the read model's own statement too:
+        # it is where the plan really works, and the scheduler's own
+        # execution row is where that is written down.
+        workspace = str(carried.get("workspace") or "")
+        declared = str(declared_workspaces.get(plan_id) or "")
+        if workspace and declared:
+            assert workspace == os.path.normpath(os.path.realpath(declared)), (
+                f"the read model says {plan_id!r} works in {workspace!r}; the "
+                f"scheduler's own row says {declared!r}"
+            )
 
     # The two readings that surround the drive, indexed the same way.
     before_by_id = {
@@ -2784,9 +3128,11 @@ def test_panel_and_api_parity(world):
     }
 
     for drawn, carried in zip(panel_running, served_running):
-        drawn_elapsed, slack = _duration_seconds(drawn[1])
+        plan_id = str(drawn["plan_id"])
+        runtime = str((drawn.get("facts") or {}).get("runtime") or "")
+        drawn_elapsed, slack = _duration_seconds(runtime)
         assert drawn_elapsed is not None, (
-            f"the panel draws {drawn[1]!r} for {drawn[0]!r}, which is not a "
+            f"the panel draws {runtime!r} for {plan_id!r}, which is not a "
             f"duration"
         )
         # And the duration the panel draws is that model's own clock:
@@ -2801,7 +3147,7 @@ def test_panel_and_api_parity(world):
             f"{carried.get('plan_id')!r}: neither running_sec nor elapsed_sec"
         )
         assert abs(drawn_elapsed - expected) <= slack, (
-            f"the panel says {drawn[0]!r} has been running for {drawn_elapsed}s, "
+            f"the panel says {plan_id!r} has been running for {drawn_elapsed}s, "
             f"the read model it was fed says {expected}s"
         )
 
@@ -2820,7 +3166,6 @@ def test_panel_and_api_parity(world):
         # scheduler was busy and green exactly when it was not.  The
         # read model carries both clocks; the one the panel drew is the
         # one compared here.
-        plan_id = str(drawn[0])
         # The tight bracket: the read model sampled on both sides of the
         # panel's own reading, so the panel's number has to fall between
         # the two samples of the clock the panel draws, within the
@@ -2890,7 +3235,7 @@ def test_panel_and_api_parity(world):
             lo = min(before_clocks + after_clocks)
             hi = max(before_clocks + after_clocks)
         assert lo - slack <= drawn_elapsed <= hi + slack, (
-            f"the panel says {drawn[0]!r} has been running for {drawn_elapsed}s; "
+            f"the panel says {plan_id!r} has been running for {drawn_elapsed}s; "
             f"the read model read {before_clock}s before the drive and "
             f"{after_clock}s after it"
         )
@@ -2974,7 +3319,10 @@ def test_the_panel_and_the_read_model_agree_when_they_are_read_seconds_apart(
     monkeypatch.setenv("PDT_PANEL_READ_GAP_SECONDS", "6")
     report = world.drive([])
 
-    panel = {str(row[0]): str(row[1]) for row in report["running"]}
+    panel = {
+        str(card["plan_id"]): str((card.get("facts") or {}).get("runtime") or "")
+        for card in report["running"]
+    }
     assert panel, "the panel drew no running plans"
 
     differences: Dict[str, Tuple[int, int]] = {}

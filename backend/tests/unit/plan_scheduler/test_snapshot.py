@@ -7,7 +7,7 @@ ran another, and the only way to tell the two apart would be to watch
 plans start in the wrong order.
 
 So the read model is assembled in exactly one place, and this file holds
-down the four things that make it trustworthy:
+down the five things that make it trustworthy:
 
 1. **The order is the production one.**  The queue comes out sorted by
    :func:`plan_scheduler.queue.queue_key` — the function the admission
@@ -19,6 +19,10 @@ down the four things that make it trustworthy:
 4. **The shape is closed.**  The keys are fixed, the lists are lists and
    never ``null``, and every queue reason is one of the policy's own
    words.
+5. **The filter decides the cards, and nothing else.**  The plans the
+   scheduler's scope drops out are dropped from ``plans`` only: the
+   ``fleet`` reading and the count behind ``capacity.used`` are the
+   same before the filter and after it.
 
 The tests assert **the fields the panel reads**, not the whole
 document.  A whole-document golden file would break every time the
@@ -32,6 +36,7 @@ import ast
 from datetime import datetime
 from pathlib import Path
 
+from plan_scheduler.fleet import ACTIVE_ENTRIES_LABEL, AGENT_LOAD_LABEL
 from plan_scheduler.policy import REASONS
 from plan_scheduler.queue import queue_key
 from plan_scheduler.snapshot import build
@@ -67,6 +72,47 @@ def _running_row(
         "plan_id": plan_id,
         "acquired_at": acquired_at,
         "workspace": workspace,
+    }
+
+
+def _plan_fact(
+    plan_id: str,
+    phase: str = "executing",
+    task_count: int = 0,
+    has_execution: bool = False,
+    has_verification: bool = False,
+) -> dict:
+    """One row of the plan facts, shaped like the reader writes it.
+
+    The four fields are the ones the scope reads: the phase, the task
+    count, and the two sides the plan may hold.
+    """
+    return {
+        "plan_id": plan_id,
+        "phase": phase,
+        "task_count": task_count,
+        "has_execution": has_execution,
+        "has_verification": has_verification,
+        "started_at": None,
+        "workspace": "/ws",
+    }
+
+
+def _fleet(plan_count: int = 4) -> dict:
+    """The fleet's reading, shaped like the fleet's own projection."""
+    return {
+        "plan_count": plan_count,
+        "ledger_used": 3,
+        "capacity": 6,
+        "queue": 1,
+        "over_capacity": False,
+        "high_load": False,
+        "agent_load": 5,
+        "agent_load_label": "并发任务/验证点数（约等于子 agent 数）",
+        "active_entries": plan_count,
+        "active_entries_label": "活动条目数（执行与验证条目累加）",
+        "stale_plans": [],
+        "computed_at": "2026-11-01T10:00:00+08:00",
     }
 
 
@@ -232,7 +278,12 @@ def test_capacity_reports_total_and_used() -> None:
     """
     result = build(_state(capacity=4, used=5))
 
-    assert result["capacity"] == {"total": 4, "used": 5, "source": "config"}
+    assert result["capacity"] == {
+        "total": 4,
+        "used": 5,
+        "source": "config",
+        "queue": 1,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -263,31 +314,29 @@ def test_key_set_is_closed() -> None:
     cannot render and the LUI cannot rely on; the key set is closed so
     that adding one is a decision rather than an accident.
 
-    The seventh key — ``waiting`` — was added on purpose: the panel
-    could not show what the operator was waiting for, so the read model
-    grew a list of waiting rows.  The set is compared **exactly** and
-    not as a subset: a subset assertion would let the next key in
-    without anybody deciding to add it.
+    The document carries **twelve** keys now: the six it always carried,
+    the ``plans`` — one card row per plan the scheduler's scope keeps —
+    the ``fleet`` — the reading the panel draws its numbers from — the
+    ``waiting`` — the finishing stage's waits, one row per wait, with
+    the question and the time left on it — the ``parked`` — the
+    plans stopped for want of provider capacity, which hold no slot and
+    are in no line, so the two lists above could never name them — the
+    ``stopping`` — the commands the scheduler has accepted and not
+    answered yet, so a plan on its way to a stop is visible before it
+    is stopped — and the ``framework_fixes`` — the framework-fix lane's
+    own plans, which are in no ordinary line either.
 
-    The phase is one of the row's keys now — what the plan is doing,
-    in the routing layer's own words — and it is a key of **both** rows
-    and of neither of the document's ten keys.
+    The phase is one of the row's keys — what the plan is doing, in the
+    routing layer's own words — and it is a key of **both** rows and of
+    neither of the document's twelve keys.
 
-    The eighth key — ``parked`` — was added on purpose too: a plan
-    parked for quota holds no slot and is in no line, so the two lists
-    above could never name it.  The set is compared **exactly** and
-    not as a subset: a subset assertion would let the next key in
-    without anybody deciding to add it.
-
-    The ninth key — ``stopping`` — was added for the same reason: the
-    commands the scheduler has accepted and not answered yet are a
-    list of their own, so a plan on its way to a stop is visible before
-    it is stopped.  The set is still compared **exactly**.
-
-    The tenth key — ``framework_fixes`` — was added for the same reason
-    once more: the framework-fix lane's own plans are in no ordinary
-    line either, so the two lists above could never name them.  The
-    set is still compared **exactly**.
+    Each of the keys that came after the first six was added on
+    purpose: a plan parked for quota holds no slot and is in no line, a
+    plan on its way to a stop is not stopped yet, a repair of the
+    framework itself is in the lane's own column, and the cards and the
+    fleet's reading are what the panel draws.  The set is compared
+    **exactly** and not as a subset: a subset assertion would let the
+    next key in without anybody deciding to add it.
     """
     result = build(_state())
 
@@ -297,13 +346,15 @@ def test_key_set_is_closed() -> None:
         "over_capacity",
         "queue",
         "running",
+        "plans",
+        "fleet",
         "waiting",
         "parked",
         "stopping",
         "framework_fixes",
         "generated_at",
     }
-    assert set(result["capacity"]) == {"total", "used", "source"}
+    assert set(result["capacity"]) == {"total", "used", "source", "queue"}
     assert set(result["queue"][0]) == {
         "position",
         "plan_id",
@@ -386,6 +437,13 @@ def test_a_state_with_nothing_in_it_still_builds() -> None:
 
     The panel must not get an error because the scheduler had nothing
     to say: an empty scheduler is a normal thing to look at.
+
+    The document keeps the shape a busy one has: the ``plans`` are an
+    empty list — never a missing key — and the ``fleet`` is a
+    **complete reading** with the numbers at zero, built out of the
+    state's own numbers.  An empty block would leave the caller
+    deciding what an absent number means, and a caller that guesses is
+    a caller that lies: an idle scheduler would look like a broken one.
     """
     result = build({})
 
@@ -394,6 +452,16 @@ def test_a_state_with_nothing_in_it_still_builds() -> None:
     assert result["waiting"] == []
     assert result["queue_length"] == 0
     assert result["over_capacity"] is False
+    assert result["plans"] == []
+    assert result["fleet"]["plan_count"] == 0, result["fleet"]
+    assert result["fleet"]["agent_load"] == 0, result["fleet"]
+    assert result["fleet"]["active_entries"] == 0, result["fleet"]
+    assert result["fleet"]["ledger_used"] == 0, result["fleet"]
+    assert result["fleet"]["stale_plans"] == [], result["fleet"]
+    assert result["fleet"]["over_capacity"] is False, result["fleet"]
+    assert result["fleet"]["high_load"] is False, result["fleet"]
+    assert result["fleet"]["computed_at"], result["fleet"]
+    assert result["capacity"]["used"] == 0
     # Nothing is parked either, and that too is an empty list.
     assert result["parked"] == []
     # And nothing is stopping, for the same reason.
@@ -407,9 +475,166 @@ def test_a_state_with_nothing_in_it_still_builds() -> None:
         "over_capacity",
         "queue",
         "running",
+        "plans",
+        "fleet",
         "waiting",
         "parked",
         "stopping",
         "framework_fixes",
         "generated_at",
     }
+
+
+# ---------------------------------------------------------------------------
+# 5. The filter decides the cards, and nothing else
+# ---------------------------------------------------------------------------
+
+
+def test_filters_residuals_but_keeps_task_bearing_plan() -> None:
+    """The leftovers drop out; the plans that did something stay.
+
+    Six rows of the leftover shape — a plan in a creation phase with no
+    task, no execution and no verification — and four real plans.  Only
+    the four real ones come back as cards.
+
+    The one that carries the weight is the **task-bearing** plan: it is
+    still in a creation phase, so the phase alone would drop it, and it
+    has generated tasks, so it is a plan the scheduler may be about to
+    pick up.  A filter that could not tell it from a leftover would
+    hide a real plan, and a hidden real plan is worse than an extra
+    card.
+    """
+    leftovers = [
+        _plan_fact(f"leftover-{index}", phase="interview")
+        for index in range(6)
+    ]
+    real = [
+        # A creation phase with tasks: visible because the tasks are
+        # there, not because of the phase.
+        _plan_fact("p-tasks", phase="interview", task_count=3),
+        # A creation phase with an execution behind it.
+        _plan_fact("p-execution", phase="interview", has_execution=True),
+        # A creation phase with a verification behind it.
+        _plan_fact("p-verification", phase="interview", has_verification=True),
+        # A phase outside the creation set: visible with no facts at all.
+        _plan_fact("p-queued", phase="queued"),
+    ]
+
+    result = build(_state(plan_facts=leftovers + real, fleet=_fleet(4)))
+
+    assert len(result["plans"]) == 4, result["plans"]
+    assert {card["plan_id"] for card in result["plans"]} == {
+        "p-tasks",
+        "p-execution",
+        "p-verification",
+        "p-queued",
+    }
+
+
+def test_capacity_used_equals_fleet_plan_count() -> None:
+    """``capacity.used`` is the fleet's plan count, not another count.
+
+    The two appear side by side in one document, so a consumer that
+    read one and a consumer that read the other would be told two
+    different numbers.  The value is **assigned** from the fleet's
+    ``plan_count`` — the state's own ``used`` is not consulted once the
+    fleet reading is there, which is what makes the two agree by
+    construction rather than by coincidence.
+    """
+    result = build(_state(used=99, fleet=_fleet(4)))
+
+    assert result["fleet"]["plan_count"] == 4
+    assert result["capacity"]["used"] == 4, result["capacity"]
+
+
+def test_fleet_unaffected_by_filter() -> None:
+    """The filter decides the cards; it decides nothing else.
+
+    The fleet reading is the same document whether every plan is shown
+    or none of them is, and the count behind ``capacity.used`` moves
+    with it.  A filter that counted as it went would say "3 used" on a
+    page that shows no plan, and the panel would have no way of telling
+    that the number had moved.
+    """
+    fleet = _fleet(4)
+    shown = build(
+        _state(
+            plan_facts=[
+                _plan_fact("p-one", phase="executing", has_execution=True),
+                _plan_fact("p-two", phase="queued"),
+            ],
+            fleet=fleet,
+        )
+    )
+    hidden = build(
+        _state(
+            plan_facts=[
+                _plan_fact("leftover-one", phase="interview"),
+                _plan_fact("leftover-two", phase="interview"),
+            ],
+            fleet=fleet,
+        )
+    )
+
+    assert len(shown["plans"]) == 2, shown["plans"]
+    assert hidden["plans"] == []
+    # The fleet is passed on value by value — every field of it, not
+    # only the count.
+    assert hidden["fleet"] == shown["fleet"], (
+        hidden["fleet"],
+        shown["fleet"],
+    )
+    assert hidden["fleet"] == fleet
+    assert hidden["capacity"]["used"] == shown["capacity"]["used"] == 4
+
+
+def test_a_partial_fleet_is_completed_from_the_states_own_numbers() -> None:
+    """A state that carries half a reading answers with all of it.
+
+    The fleet's reading is passed on value by value — but a reading
+    that is **half** there is not a reading.  A state written by an
+    older engine, or by a caller that built one field at a time, can
+    carry a fleet that names the plan count and nothing else; handing
+    that on unchanged would leave the panel reading fields that are
+    not there, and a panel that has to decide what an absent number
+    means is a panel that guesses.
+
+    So the reading is completed from the numbers the state does carry:
+    the count of working plans is the count of working plans, the two
+    numbers that ride along with it stand at that same count (the
+    lower bound the fleet module documents — a working plan holds at
+    least one entry), and the two units are the fleet module's own
+    words, never a second copy of them.
+    """
+    result = build(_state(used=3, fleet={"plan_count": 3}))
+
+    fleet = result["fleet"]
+    assert fleet["plan_count"] == 3, fleet
+    assert fleet["agent_load"] == 3, fleet
+    assert fleet["active_entries"] == 3, fleet
+    assert fleet["agent_load_label"] == AGENT_LOAD_LABEL, fleet
+    assert fleet["active_entries_label"] == ACTIVE_ENTRIES_LABEL, fleet
+    assert fleet["ledger_used"] == 0, fleet
+    assert fleet["stale_plans"] == [], fleet
+    assert fleet["over_capacity"] is False, fleet
+    assert fleet["high_load"] is False, fleet
+    assert fleet["computed_at"], fleet
+    # The two numbers the document carries beside the reading are the
+    # reading's own: one document, one answer to "how many are
+    # waiting" and one answer to "how many slots are there".
+    assert fleet["capacity"] == result["capacity"]["total"], fleet
+    assert fleet["queue"] == result["queue_length"], fleet
+
+
+def test_a_state_without_facts_carries_no_plans() -> None:
+    """A state that carries no facts carries no cards.
+
+    The facts travel on the state the panel's request reads, and a
+    state written before they existed is a normal thing to read: the
+    panel must get an empty list, not an error.
+    """
+    result = build(_state(fleet=_fleet(0)))
+
+    assert result["plans"] == []
+    assert result["fleet"]["plan_count"] == 0
+    assert result["capacity"]["used"] == 0

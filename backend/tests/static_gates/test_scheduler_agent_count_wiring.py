@@ -1,71 +1,74 @@
-"""The scheduler panel must show how many agents are running in parallel.
+"""The parallel-agent number comes from the fleet — not from a second
+request.
 
 Why this gate exists
 --------------------
-The capacity widget answers 「已用 6 共 6 队列 7」 — that is the
-**scheduler's** view: how many plans hold a slot, how many slots there
-are, how many plans are queued.  It says nothing about the workflow
-itself.
+The capacity row answers two questions about **one instant**: how many
+plans are working, and how much load those plans carry.  The two used
+to be answered by two requests: the scheduler's read model for the
+first, and ``GET /api/system/active`` for the second.  Two requests are
+two moments — a plan may finish between them — and the second one wore
+the label 「并行 Agent」 while carrying the count of *entries*, because
+``total_active`` counts execution entries and verification entries, not
+agents.
 
-``GET /api/system/active`` is the workflow's own answer: how many
-execution subprocesses are running (``execution_running``), how many
-verification cycles are running (``verification_running``) and how many
-agents are in flight altogether (``total_active``).  The two numbers are
-different things — six plans occupying six slots can be driving eight
-agents, because one plan may be executing *and* verifying at the same
-time — and an operator watching a busy panel cannot tell that from the
-capacity widget alone.
+So the second read is gone.  The number the row draws comes out of the
+fleet's block, out of the same response that carries the plan count,
+and it carries the unit the server sent with it.
 
-The rule
---------
-* ``frontend/index.html``: the capacity row carries a 「并行 Agent」
-  label and a ``#scheduler-view-agent-count`` element that starts as a
-  dash.
-* ``frontend/app.js``: a named ``loadSchedulerAgentCount()`` reads
-  ``/api/system/active`` through the ``api()`` wrapper and writes
-  ``total_active`` into that element.
-* The read is **isolated**: a failed request paints a dash and stops.
-  It must not call ``renderSchedulerError()`` — that function paints an
-  error banner over the whole panel, and a missing agent count is not a
-  broken panel.  The panel's own refresh (``loadSchedulerState()``)
-  rides along with the read; it must not ``await`` it and it must not
-  own a timer of its own.
+The rules
+---------
+* ``frontend/app.js``: the scheduler page never asks
+  ``/api/system/active``; the read that answered it is gone with the
+  function that made it.
+* The strip is drawn from the read model's own fleet block — one
+  function, one reading, both rows.
+* The parallel-agent number and its unit come from that same block:
+  the load and the unit that explains it travel together.
+* The strip is quiet and owns no timer: it is a mapping, not a read.
 
 Why the shape, and not the behaviour
 ------------------------------------
 These are shape gates, like the rest of ``static_gates/``: they run on
 a plain Python environment with no JS toolchain, so they pin the
-contract in the source rather than executing the page.  The rules are
-therefore written against the *shape* of the code — a named function, a
-wrapper call, a dash in the failure branch — and each of those shapes
-is one an author would plausibly get wrong in a way that only shows up
-in the browser.
+contract in the source rather than executing the page.
 """
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Optional
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _APP_JS = _REPO_ROOT / "frontend" / "app.js"
 _INDEX_HTML = _REPO_ROOT / "frontend" / "index.html"
 
-#: The element that carries the parallel-agent count.
+#: The function that used to make the second read.  It is gone, and
+#: the gate says so: a function that is merely unused still carries
+#: the second reading in the page's source.
+_OLD_READER = "loadSchedulerAgentCount"
+
+#: The endpoint that used to answer 「how many agents are running right
+#: now」.  The fleet's block answers it, out of the read model.
+_ACTIVE_PATH = "/system/active"
+
+#: The one function that draws the strip.
+_STRIP_FN = "renderFleetStrip"
+
+#: The function that draws the scheduler view out of the read model.
+_RENDER_FN = "renderScheduler"
+
+#: The fields of the fleet's reading the parallel-agent readout draws.
+_AGENT_LOAD = "agent_load"
+_AGENT_LOAD_LABEL = "agent_load_label"
+
+#: The element that carries the parallel-agent number.
 _AGENT_COUNT_ID = "scheduler-view-agent-count"
 
 #: The label an operator reads next to the number.
 _AGENT_COUNT_LABEL = "并行 Agent"
-
-#: The endpoint that answers 「how many agents are running right now」.
-_ACTIVE_PATH = "/system/active"
-
-#: The field of that answer that counts the agents.
-_TOTAL_ACTIVE = "total_active"
-
-#: The dash a missing number is drawn as.
-_MISSING = "—"
 
 
 # ---------------------------------------------------------------------------
@@ -77,9 +80,7 @@ def _source(path: Path) -> str:
     """Return the text of ``path`` as UTF-8.
 
     ``errors="replace"`` keeps a stray byte from turning a shape gate
-    into an unhandled ``UnicodeDecodeError`` — a gate that dies on a
-    malformed byte reports nothing useful about the contract it was
-    written to protect.
+    into an unhandled ``UnicodeDecodeError``.
     """
     return path.read_text(encoding="utf-8", errors="replace")
 
@@ -114,14 +115,7 @@ def _strip_comments(source: str) -> str:
     """Return ``source`` with its ``//`` and ``/* ... */`` comments removed.
 
     A gate that reads prose as code is a gate that fails on a well
-    written comment and passes on a badly written one.  The docstring
-    of the function under test is allowed to *name* the function it
-    must not call — that is exactly what a careful author writes, and
-    the reason the rule exists.
-
-    String literals are not scanned: the bodies these gates look at
-    contain no ``//`` or ``/*`` inside a string, so the simple rule
-    holds for the code that is actually under test.
+    written comment and passes on a badly written one.
     """
     out: list[str] = []
     index = 0
@@ -150,29 +144,34 @@ def _function_code(source: str, name: str) -> str:
     return _strip_comments(_function_body(source, name))
 
 
-def _catch_block(body: str) -> str:
-    """Return the text inside the first ``catch (...) { ... }`` of ``body``.
-
-    Raises :class:`AssertionError` when there is no catch block — a
-    function whose failure branch is missing is not a function whose
-    failure branch is isolated.
-    """
-    match = re.search(r"catch\s*\([^)]*\)\s*\{", body)
-    assert match is not None, (
-        "the function has no catch block, so a failed request escapes "
-        "it instead of being absorbed into a dash."
+def _const_source(body: str, name: str) -> Optional[str]:
+    """Return the right-hand side of ``const <name> = ...;``."""
+    match = re.search(
+        r"\b(?:const|let|var)\s+" + re.escape(name) + r"\s*=\s*([^;]+);",
+        body,
     )
-    start = match.end() - 1  # index of the opening brace
-    depth = 0
-    for index in range(start, len(body)):
-        char = body[index]
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return body[start + 1 : index]
-    raise AssertionError("unterminated catch block")
+    return match.group(1).strip() if match else None
+
+
+def _element_source(body: str, element_id: str) -> Optional[str]:
+    """Return the name of the value written into ``element_id``."""
+    match = re.search(
+        r"\[\s*\"" + re.escape(element_id) + r"\"\s*,\s*([A-Za-z_$][\w$]*)\s*\]",
+        body,
+    )
+    return match.group(1) if match else None
+
+
+def _field_of(body: str, element_id: str) -> Optional[str]:
+    """Return the fleet field that feeds ``element_id``."""
+    value = _element_source(body, element_id)
+    if value is None:
+        return None
+    source = _const_source(body, value)
+    if source is None:
+        return None
+    match = re.search(r"\.([A-Za-z_$][\w$]*)", source)
+    return match.group(1) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -180,10 +179,89 @@ def _catch_block(body: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_agent_count_element_present() -> None:
+def test_scheduler_no_longer_requests_system_active() -> None:
+    """The scheduler page must not ask the API a second question.
+
+    Two requests are two moments.  A plan may finish between them, and
+    the two numbers on screen would then describe two instants — the
+    very thing the fleet's reading exists to prevent.
+
+    The read is gone with the function that made it: a function that
+    is merely unused still carries the second reading in the page, and
+    the next author may call it again.
+    """
+    source = _source(_APP_JS)
+
+    assert _OLD_READER not in source, (
+        f"{_OLD_READER}() still exists. It reads the fleet a second "
+        "time, and the two readings are two moments."
+    )
+
+    assert _ACTIVE_PATH not in source, (
+        f"frontend/app.js still names `{_ACTIVE_PATH}`. The fleet's "
+        "block answers the same question out of the read model the "
+        "panel already has."
+    )
+
+    assert not re.search(
+        r"api\(\s*[\"']" + re.escape(_ACTIVE_PATH) + r"[\"']", source
+    ), (
+        f"frontend/app.js still calls api(\"{_ACTIVE_PATH}\"). The "
+        "scheduler page reads one model; the strip is a mapping of it."
+    )
+
+
+def test_the_strip_is_drawn_from_the_state_fleet() -> None:
+    """The strip reads the read model's own fleet block.
+
+    The fleet block travels on the same response as the queue and the
+    running plans, so the plans on screen and the load beside them are
+    described by the same moment.
+    """
+    body = _function_code(_source(_APP_JS), _RENDER_FN)
+
+    assert _STRIP_FN + "(" in body, (
+        f"{_RENDER_FN}() never calls {_STRIP_FN}(), so the capacity rows "
+        "are not drawn from the read model."
+    )
+
+    assert re.search(
+        re.escape(_STRIP_FN) + r"\(\s*[A-Za-z_$][\w$]*\.fleet\s*\)", body
+    ), (
+        f"{_RENDER_FN}() does not call {_STRIP_FN}() with the read "
+        "model's fleet block. The strip is drawn from the one reading "
+        "that carries the plan count as well."
+    )
+
+
+def test_the_parallel_agent_number_comes_from_the_fleet() -> None:
+    """The number and its unit come out of the same block.
+
+    The load is the fleet's own number of concurrent tasks and
+    verification points, and the unit that explains it travels with
+    it: a number without its unit is a number the operator has to
+    guess at, and a number under the wrong unit is worse.
+    """
+    body = _function_code(_source(_APP_JS), _STRIP_FN)
+
+    assert _field_of(body, "#" + _AGENT_COUNT_ID) == _AGENT_LOAD, (
+        f"the parallel-agent number is not drawn from the fleet's "
+        f"`{_AGENT_LOAD}`. It used to be drawn from the count of "
+        "entries, which is a different number under the same name."
+    )
+
+    unit = _field_of(body, "#scheduler-view-agent-unit")
+    assert unit == _AGENT_LOAD_LABEL, (
+        f"the parallel-agent unit is not drawn from the fleet's "
+        f"`{_AGENT_LOAD_LABEL}`. The unit is the server's, so no "
+        "consumer can call the load 「the number of agents」."
+    )
+
+
+def test_the_parallel_agent_element_is_present() -> None:
     """The capacity row must carry the parallel-agent number.
 
-    Without the element there is nowhere to put the count, and without
+    Without the element there is nowhere to put the number, and without
     the 「并行 Agent」 label the number is a mystery: the row already
     shows 「已用」「共」「队列」, and a fourth bare number would be read
     as another slot counter.
@@ -192,7 +270,7 @@ def test_agent_count_element_present() -> None:
 
     assert _AGENT_COUNT_ID in html, (
         f"frontend/index.html has no `{_AGENT_COUNT_ID}` element, so the "
-        "parallel-agent count has nowhere to be written."
+        "parallel-agent number has nowhere to be written."
     )
 
     assert _AGENT_COUNT_LABEL in html, (
@@ -202,113 +280,24 @@ def test_agent_count_element_present() -> None:
     )
 
 
-def test_agent_count_reads_system_active() -> None:
-    """The count must come from ``/api/system/active``'s ``total_active``.
+def test_the_strip_is_quiet_and_owns_no_timer() -> None:
+    """The strip is a mapping, not a read.
 
-    ``total_active`` is the only field of that answer that counts the
-    agents in flight: ``execution_running`` and ``verification_running``
-    are two halves of it, and one of them alone would under-report a
-    plan that is executing and verifying at the same time.
+    It paints no error banner over a panel that is otherwise working,
+    and it drives no clock of its own: the panel is refreshed by the
+    plan's own refresh cycle, and a second timer would mean two clocks
+    disagreeing about when the panel was last read.
     """
-    body = _function_code(_source(_APP_JS), "loadSchedulerAgentCount")
-
-    assert re.search(r"api\(\s*[\"']" + re.escape(_ACTIVE_PATH) + r"[\"']", body), (
-        f"loadSchedulerAgentCount() does not read `api(\"{_ACTIVE_PATH}\")`. "
-        "The parallel-agent count is the workflow's own answer, not "
-        "something the panel may invent from the scheduler's numbers."
-    )
-
-    assert _TOTAL_ACTIVE in body, (
-        f"loadSchedulerAgentCount() never reads `{_TOTAL_ACTIVE}`, so the "
-        "count it shows is not the number of agents in flight."
-    )
-
-
-def test_agent_count_failure_is_isolated() -> None:
-    """A failed read must paint a dash and nothing else.
-
-    The count rides along with the panel's own refresh.  If it could
-    call ``renderSchedulerError()``, a hiccup in one optional read
-    would paint an error banner over a panel that is otherwise fine —
-    the operator would be told the scheduler is broken when only the
-    agent count is unknown.
-    """
-    source = _source(_APP_JS)
-    body = _function_code(source, "loadSchedulerAgentCount")
-
-    catch = _catch_block(body)
-
-    assert _MISSING in catch, (
-        f"the catch branch never draws {_MISSING!r}, so a failed read "
-        "leaves the previous number on screen — a stale count is worse "
-        "than no count, because it is believed."
-    )
+    body = _function_code(_source(_APP_JS), _STRIP_FN)
 
     assert "renderSchedulerError" not in body, (
-        "loadSchedulerAgentCount() calls renderSchedulerError(). That "
-        "function paints an error banner over the whole panel; an "
-        "unknown agent count must not make a working panel look broken."
+        f"{_STRIP_FN}() calls renderSchedulerError(). That function "
+        "paints an error banner over the whole panel; a missing number "
+        "in a row must not make a working panel look broken."
     )
 
-
-def test_agent_count_uses_the_api_wrapper() -> None:
-    """The read must go through ``api()``, never through a bare fetch.
-
-    ``backend/request_guard.py`` answers only requests carrying
-    ``X-PDT-Request: 1``.  A bare ``fetch()`` sends no such header and
-    the API answers 403 — a failure that looks exactly like "the
-    endpoint is down" and would send the reader looking in the wrong
-    place.  The wrapper is what carries the header.
-    """
-    body = _function_code(_source(_APP_JS), "loadSchedulerAgentCount")
-
-    assert "fetch(" not in body, (
-        "loadSchedulerAgentCount() issues a bare fetch(). Every call "
-        "must go through api(), which attaches the X-PDT-Request guard "
-        "header; without it the request is answered 403."
-    )
-
-    assert "api(" in body, (
-        "loadSchedulerAgentCount() never calls api(); there is no other "
-        "way to reach the API from this page."
-    )
-
-
-def test_agent_count_is_called_from_scheduler_state_without_await() -> None:
-    """The read must ride along with the panel's refresh, unawaited.
-
-    ``await``ing it would make the panel's own refresh wait on a
-    second endpoint that is allowed to fail — the count would then
-    delay the queue, and a slow count would delay the panel.
-    """
-    body = _function_code(_source(_APP_JS), "loadSchedulerState")
-
-    assert "loadSchedulerAgentCount(" in body, (
-        "loadSchedulerState() never calls loadSchedulerAgentCount(), so "
-        "the parallel-agent count is never read."
-    )
-
-    assert not re.search(r"await\s+loadSchedulerAgentCount\s*\(", body), (
-        "loadSchedulerState() awaits loadSchedulerAgentCount(). The count "
-        "is optional; the panel's refresh must not wait on it."
-    )
-
-
-def test_agent_count_owns_no_timer() -> None:
-    """Neither the count nor the refresh may own a timer.
-
-    The panel is refreshed by the plan's own refresh cycle.  A second
-    timer for the count would mean two clocks disagreeing about when
-    the panel was last read — and it would be a timer nobody scheduled
-    and nobody stops.
-    """
-    source = _source(_APP_JS)
-
-    for name in ("loadSchedulerAgentCount", "loadSchedulerState"):
-        body = _function_code(source, name)
-        for timer in ("setInterval", "setTimeout"):
-            assert timer not in body, (
-                f"{name}() calls {timer}(). The parallel-agent count "
-                "rides along with the panel's refresh; it must not own a "
-                "timer of its own."
-            )
+    for timer in ("setInterval", "setTimeout"):
+        assert timer not in body, (
+            f"{_STRIP_FN}() calls {timer}(). The strip rides along with "
+            "the panel's refresh; it must not own a timer of its own."
+        )

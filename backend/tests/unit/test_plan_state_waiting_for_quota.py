@@ -235,14 +235,25 @@ def test_status_response_models_accept_the_phase(tmp_path):
 
 
 def test_card_labels_are_chinese():
-    """The card must not show the operator a raw English phase."""
-    from notifications import cards
+    """The card must not show the operator a raw English phase.
 
-    assert "等待" in cards._PHASE_LABEL.get("waiting_for_quota", ""), (
-        f"card header label missing for waiting_for_quota: "
-        f"{cards._PHASE_LABEL.get('waiting_for_quota')!r}"
+    2026-11-27 (VP-027): the card keeps no label map of its own any
+    more.  There is ONE table — ``plan_state.phase_label`` — and the
+    card renders it through ``cards._phase_text``, which composes the
+    label with the raw phase value: 「等待配额（waiting_for_quota）」.
+    The operator reads the Chinese name and can still quote the machine
+    value.
+    """
+    from notifications import cards
+    from plan_state import phase_label
+
+    assert "等待" in phase_label("waiting_for_quota"), (
+        f"the canonical label for waiting_for_quota is missing: "
+        f"{phase_label('waiting_for_quota')!r}"
     )
-    assert "等待" in cards._EXECUTION_PHASE_LABEL.get("waiting_for_quota", ""), (
-        f"card sub-line label missing for waiting_for_quota: "
-        f"{cards._EXECUTION_PHASE_LABEL.get('waiting_for_quota')!r}"
+    assert cards._phase_text("waiting_for_quota") == (
+        "等待配额（waiting_for_quota）"
+    ), (
+        f"the card must render the label and the raw value: "
+        f"{cards._phase_text('waiting_for_quota')!r}"
     )

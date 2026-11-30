@@ -94,6 +94,10 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from .test_failed_plan_actions_api_e2e import BACKEND_DIR, FailedPlanWorld
+from tests.e2e.plan_scheduler._playwright_gate import (
+    browser_failure_or_skip,
+    interpreter_or_skip,
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -565,9 +569,22 @@ READ_DOM = """() => {
             (cell) => cell.textContent.trim()
         ),
     }));
-    const queue = Array.from(
-        document.querySelectorAll('#scheduler-queue-cards .scheduler-plan-card')
-    ).map((card) => card.getAttribute('data-plan-id'));
+    // The panel draws every plan it knows about as one card in one
+    // list.  A card says which group it is drawn in through its own
+    // ``data-span``, and which phase the plan is in on its header.
+    const cards = Array.from(
+        document.querySelectorAll('#scheduler-plan-list .scheduler-plan-card')
+    ).map((card) => {
+        const header = card.querySelector('.scheduler-plan-header');
+        const phase = header
+            ? header.querySelector('span:not([data-fact])')
+            : null;
+        return {
+            plan_id: (card.getAttribute('data-plan-id') || '').trim(),
+            span: (card.getAttribute('data-span') || '').trim(),
+            phase_text: phase ? (phase.innerText || '').trim() : '',
+        };
+    });
     const group = (id) => {
         const box = document.getElementById(id);
         if (!box) return null;
@@ -581,7 +598,7 @@ READ_DOM = """() => {
     };
     return {
         stopping: stopping,
-        queue_plans: queue,
+        cards: cards,
         groups: {
             pr_merge: group('review-queue-pr-merge'),
             hitl: group('review-queue-hitl'),
@@ -738,6 +755,13 @@ with sync_playwright() as driver:
 
     report["before"] = page.evaluate(READ_DOM)
 
+    # The server's own line, read at the same moment as the panel.  The
+    # plan is in the queue if the scheduler's queue says so — not
+    # because the panel happens to draw it in a particular group.
+    status_before, document_before = api_get(root, "/api/scheduler/state")
+    report["state_before_status"] = status_before
+    report["state_before"] = document_before
+
     # The click.  The reading that follows it is taken **inside** this
     # block: the repaint that follows the answer is caused by the
     # answer, so a panel read here is the panel the operator pressed
@@ -764,13 +788,17 @@ with sync_playwright() as driver:
     report["pause_response_status"] = response.status
     report["pause_response_body"] = response.text()
 
-    # The pause has landed: the plan is taken out of the queue, so its
-    # card goes off the page.  The panel is given time to say so — the
-    # repaint follows the answer — and the wait is bounded, so a panel
-    # that still shows the card is a failure and not a hang.
-    card = '.scheduler-plan-card[data-plan-id="%s"]' % stopping_plan
+    # The pause has landed: the plan is taken out of the line, and the
+    # card says so — it is drawn in the group of the plans that are over.
+    # The panel is given time to say so — the repaint follows the answer
+    # — and the wait is bounded, so a panel that still shows the card in
+    # the line is a failure and not a hang.
+    card = (
+        '#scheduler-plan-list .scheduler-plan-card'
+        '[data-plan-id="%s"][data-span="terminal"]' % stopping_plan
+    )
     try:
-        page.wait_for_selector(card, state="detached", timeout=15000)
+        page.wait_for_selector(card, timeout=15000)
         report["pause_landed"] = True
     except Exception:
         report["pause_landed"] = False
@@ -844,11 +872,7 @@ def playwright_interpreter() -> str:
             "no interpreter on this machine can import playwright, so no "
             "browser can be driven",
         )
-        pytest.skip(
-            "playwright unavailable: no interpreter on this machine can "
-            "import playwright, so no browser can be driven"
-        )
-    return interpreter
+    return interpreter_or_skip(interpreter)
 
 
 @pytest.fixture(scope="session")
@@ -932,14 +956,7 @@ def _run_driver(
                 "the Playwright driver is installed but its browser binaries "
                 "are not",
             )
-            pytest.skip(
-                "playwright unavailable: the Playwright driver is installed "
-                "but its browser binaries are not"
-            )
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        browser_failure_or_skip(combined, result.returncode)
     lines = result.stdout.strip().splitlines()
     assert lines, f"the browser driver printed nothing: {result.stdout!r}"
     return json.loads(lines[-1])
@@ -968,6 +985,32 @@ def _group(report: Dict[str, Any], when: str, name: str) -> Dict[str, Any]:
         "rows": int(group.get("rows") or 0),
         "plans": list(group.get("plans") or []),
     }
+
+
+def _card_for(cards: List[Dict[str, Any]], plan_id: str) -> Dict[str, Any]:
+    """The card the panel drew for a plan, or ``None``."""
+    for card in cards or []:
+        if str((card or {}).get("plan_id") or "") == plan_id:
+            return card
+    return None
+
+
+def _line_plan_ids(document: Dict[str, Any]) -> List[str]:
+    """The plans the server's own line holds.
+
+    The line is the scheduler's own table: it says which plans are
+    waiting for a slot, whatever the panel draws.  A panel and a read
+    model that disagree about that are telling the operator two
+    different stories.
+    """
+    queue = document.get("queue") if isinstance(document, dict) else None
+    ids: List[str] = []
+    for entry in queue or []:
+        if isinstance(entry, dict):
+            ids.append(str(entry.get("plan_id")))
+        else:
+            ids.append(str(entry))
+    return ids
 
 
 # ---------------------------------------------------------------------------
@@ -1002,7 +1045,8 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
     the panel while that answer is on its way back — the panel does not
     take the plan's word away before the answer arrives — and the last
     assertion here pins the landing down: once the pause has been
-    carried out, the card goes off the page.
+    carried out, the plan has left the line and its card is drawn among
+    the plans that are over.
     """
     report = browser_report
 
@@ -1019,10 +1063,24 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
         f"{before.get('stopping')!r}"
     )
 
-    queue = list(before.get("queue_plans") or [])
-    assert STOPPING_PLAN_ID in queue, (
-        f"the plan the panel says is stopping is not in the queue: "
-        f"{queue!r}"
+    # The plan the panel says is stopping is a plan the panel still has
+    # in its line: the card is drawn, and the card says the plan is
+    # waiting.  The server's own line says the same thing — the panel
+    # and the read model must not tell the operator two different
+    # stories about the same plan.
+    before_card = _card_for(before.get("cards") or [], STOPPING_PLAN_ID)
+    assert before_card is not None, (
+        f"the panel draws no card for the plan it says is stopping: "
+        f"{before.get('cards')!r}"
+    )
+    assert before_card["phase_text"] == "排队中（queued）", (
+        f"the card of the stopping plan reads {before_card['phase_text']!r}, "
+        "not the waiting phase in the panel's own words"
+    )
+    line_before = _line_plan_ids(report.get("state_before") or {})
+    assert STOPPING_PLAN_ID in line_before, (
+        f"the plan the panel says is stopping is not in the server's line: "
+        f"{line_before!r}"
     )
 
     # The click does not take the row away: the panel still says the
@@ -1035,10 +1093,27 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
         f"click: {after.get('stopping')!r}"
     )
 
-    # And the pause really was carried out: the plan leaves the queue.
+    # And the pause really was carried out: the plan leaves the line,
+    # and its card is drawn among the plans that are over.
     assert report.get("pause_landed"), (
-        "the plan is still in the queue after its pause was answered: the "
+        "the plan is still in the line after its pause was answered: the "
         "pause did not land"
+    )
+    settled_card = _card_for(
+        (report.get("settled") or {}).get("cards") or [], STOPPING_PLAN_ID
+    )
+    assert settled_card is not None, (
+        f"the panel draws no card at all for the paused plan: "
+        f"{(report.get('settled') or {}).get('cards')!r}"
+    )
+    assert settled_card["span"] == "terminal", (
+        f"the paused plan is drawn in the group {settled_card['span']!r}, not "
+        "the group of the plans that are over"
+    )
+    line_after = _line_plan_ids(report.get("state_document") or {})
+    assert STOPPING_PLAN_ID not in line_after, (
+        f"the paused plan still holds a place in the server's line: "
+        f"{line_after!r}"
     )
 
     assert (artifacts_dir / STOPPING_SCREEN).is_file(), (

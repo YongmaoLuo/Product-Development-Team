@@ -29,14 +29,18 @@
    （带着一个真的 checkout），等它真的在飞，再停。
 2. **终态的计划不进计划列表。** ``stopped`` 是终态相位，列表接口默认把
    终态计划过滤掉（``routes/plans.py`` 的 ``include_terminal``），前端
-   的计划卡片里**没有**「已停止」这个标签（``frontend/app.js`` 的卡片
-   映射只有 ``new / interviewed / prd / reviewed / ready / queued``）。
-   所以刷新之后，停掉的计划**不在卡片列表里** —— 这正是要断言的事实：
+   的计划卡片里**没有**「已停止」这个标签。所以刷新之后，停掉的计划
+   **不在卡片列表里** —— 这正是要断言的事实：
    用户不会看见一张还写着「排队中」或者「就绪」的过期卡片。
-3. **访谈建出来的计划在 ``interview`` 相位**，卡片标签是「已访谈」，不是
-   「排队中」。「排队中」说的是**等待相位**，而访谈中的计划还没到那一步。
-   断言是：新卡片出现、标签不是「就绪」（旧词汇），并且排队中那张卡片
-   的标签**仍然是**「排队中」。
+3. **访谈建出来的计划在 ``interview`` 相位**，卡片标签是服务端表里的
+   「需求澄清」，不是「排队中」。「排队中」说的是**等待相位**，而访谈中
+   的计划还没到那一步。断言是：新卡片出现、标签不是「就绪」（旧词汇），
+   并且排队中那张卡片的标签**仍然是**「排队中」。
+
+卡片的标签文字由 ``frontend/app.js`` 的 ``formatPhase()`` 拼成「中文标签
+（原始相位值）」：服务端的 ``label`` 与 ``phase`` 并列出现，例如
+「排队中（queued）」。所以 DOM 断言用的是带原始值的卡片文字，接口
+``current_phase_label`` 的断言仍然是纯标签「排队中」。
 
 手工复跑（不跑 pytest 的时候）
 --------------------------------
@@ -48,14 +52,15 @@
    ``mcp__playwright__browser_wait_for`` 等
    ``.plan-card[data-plan="<plan_id>"]`` 出现。
 2. ``mcp__playwright__browser_find``（或 ``browser_snapshot``）读
-   ``[data-plan="<plan_id>"] .plan-status`` —— 必须是「排队中」，不能是
-   「就绪」；``mcp__playwright__browser_take_screenshot`` 存成
-   ``queued.png``。
+   ``[data-plan="<plan_id>"] .plan-status`` —— 必须是「排队中（queued）」
+   （标签 + 原始相位），不能是「就绪」；``mcp__playwright__browser_take_screenshot``
+   存成 ``queued.png``。
 3. ``mcp__playwright__browser_click`` 点 ``#btn-new-plan``，
    ``mcp__playwright__browser_fill_form`` 在 ``#interview-input`` 里写需求，
    再 ``browser_click`` 点 ``#btn-send-interview``。
 4. ``mcp__playwright__browser_click`` 点 ``#btn-sidebar-home`` 回到计划
-   列表：新卡片出现，标签不是「就绪」；排队中那张卡片的标签仍是「排队中」。
+   列表：新卡片出现，标签不是「就绪」；排队中那张卡片的标签仍是
+   「排队中（queued）」。
 5. 点排队中那张卡片 → 任务视图：``#tasks-list`` 与 ``#btn-start-execution``
    都可见。
 6. 点 ``#btn-start-execution``（展开执行面板）→ ``#btn-confirm-execute``
@@ -66,7 +71,7 @@
    不在卡片列表里（终态不进列表）；``browser_take_screenshot`` 存成
    ``stopped.png``。
 8. ``POST /api/plan/<plan_id>/lifecycle/stop {"requeue": true}`` →
-   ``final_phase == 'queued'``；刷新后卡片回到「排队中」。
+   ``final_phase == 'queued'``；刷新后卡片回到「排队中（queued）」。
 """
 
 from __future__ import annotations
@@ -117,15 +122,18 @@ REQUEST_HEADERS = {
 #: Where the screenshots go: ``<repo>/backend/tests/e2e/artifacts/<plan_id>/``.
 ARTIFACTS_ROOT = Path(__file__).resolve().parent / "artifacts"
 
-#: The label the frontend shows for the waiting phase
+#: The label the plan API reports for the waiting phase
 #: (``plan_state.PHASE_LABELS['queued']``).
 QUEUED_LABEL = "排队中"
+#: What the card itself shows: the server's label and the raw phase side
+#: by side, put together by ``frontend/app.js`` ``formatPhase()``.
+QUEUED_CARD_LABEL = "排队中（queued）"
 #: The label of the **old** vocabulary.  The waiting phase must never show
 #: it again -- that is the whole point of the phase merge.
 LEGACY_READY_LABEL = "就绪"
-#: The label of the interview phase (a plan created through the interview
-#: has not reached the waiting phase yet).
-INTERVIEW_LABEL = "已访谈"
+#: The interview phase's card text: the server's label (``PHASE_LABELS
+#: ['interview']``) and the raw phase, side by side.
+INTERVIEW_CARD_LABEL = "需求澄清（interview）"
 
 #: The material the import brings in.  It must differ from the interview's
 #: requirement: the scripted LLM matches on substrings, and two identical
@@ -1342,10 +1350,10 @@ def test_end_to_end_queued_then_stop_and_requeue(lifecycle_ui_flow):
         "the imported plan never showed up in the plan listing"
     )
 
-    # --- step 3: the card says 排队中, and never 就绪 -------------------
+    # --- step 3: the card says 排队中（queued）, and never 就绪 ---------
     queued = obs["browser_queued"]
-    assert queued["queued_label"] == QUEUED_LABEL, (
-        f"the plan card of a waiting plan reads {QUEUED_LABEL!r}; got "
+    assert queued["queued_label"] == QUEUED_CARD_LABEL, (
+        f"the plan card of a waiting plan reads {QUEUED_CARD_LABEL!r}; got "
         f"{queued['queued_label']!r}"
     )
     assert LEGACY_READY_LABEL not in queued["queued_label"], (
@@ -1368,12 +1376,12 @@ def test_end_to_end_queued_then_stop_and_requeue(lifecycle_ui_flow):
         f"a plan created through the interview is labelled with the old "
         f"vocabulary {LEGACY_READY_LABEL!r}: {queued['interview_label']!r}"
     )
-    assert queued["interview_label"] == INTERVIEW_LABEL, (
+    assert queued["interview_label"] == INTERVIEW_CARD_LABEL, (
         f"a plan created through the interview is in the interview phase, "
-        f"labelled {INTERVIEW_LABEL!r}; got {queued['interview_label']!r}"
+        f"reading {INTERVIEW_CARD_LABEL!r}; got {queued['interview_label']!r}"
     )
-    assert queued.get("queued_label_after_interview") == QUEUED_LABEL, (
-        f"the waiting plan's card still reads {QUEUED_LABEL!r}; got "
+    assert queued.get("queued_label_after_interview") == QUEUED_CARD_LABEL, (
+        f"the waiting plan's card still reads {QUEUED_CARD_LABEL!r}; got "
         f"{queued.get('queued_label_after_interview')!r}"
     )
 
@@ -1477,8 +1485,8 @@ def test_end_to_end_queued_then_stop_and_requeue(lifecycle_ui_flow):
         f"the requeued plan has no card in the list; the cards were "
         f"{requeued['cards']!r}"
     )
-    assert requeued["requeued_label"] == QUEUED_LABEL, (
-        f"the requeued plan's card reads {QUEUED_LABEL!r}; got "
+    assert requeued["requeued_label"] == QUEUED_CARD_LABEL, (
+        f"the requeued plan's card reads {QUEUED_CARD_LABEL!r}; got "
         f"{requeued['requeued_label']!r}"
     )
     assert LEGACY_READY_LABEL not in requeued["requeued_label"], (

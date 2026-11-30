@@ -70,6 +70,7 @@ from typing import Any, Dict, FrozenSet, Optional
 
 __all__ = [
     "DISPLAY_STATES",
+    "DISPLAY_STATE_LABELS",
     "project_display_state",
 ]
 
@@ -104,6 +105,22 @@ DISPLAY_STATES: FrozenSet[str] = frozenset(
         REOPENED,
     }
 )
+
+#: 可见状态的中文标签 —— 面板徽章上写的那几个词。
+#:
+#: 这些词是**服务端**的：读模型把标签和状态一起交给面板，面板只负责把它写
+#: 出来，不自己决定一个状态叫什么 —— 词在这里写一遍，页面上的每一个徽章就
+#: 都是同一个词。
+#:
+#: 五个状态里只有 ``blocked_on_framework_fix`` 同时是一个**相位**，而相位是
+#: 另一张表（``plan_state.PHASE_LABELS``）的：它的词由那张表给出，这里不
+#: 重复登记 —— 同一个词在树里只写一遍。
+DISPLAY_STATE_LABELS: Dict[str, str] = {
+    WAITING_MERGE: "等待合并",
+    EXHAUSTED: "轮次耗尽",
+    DEADLOCK: "疑似调度死锁",
+    REOPENED: "合入后重现",
+}
 
 #: 被明确否决的状态。它不在 :data:`DISPLAY_STATES` 里，因此投影函数不可能
 #: 返回它 —— 这条不变量由返回值闸门保证，不靠「记得别写这个词」。

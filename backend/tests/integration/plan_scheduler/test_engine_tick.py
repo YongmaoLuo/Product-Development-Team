@@ -98,7 +98,12 @@ BASE_EPOCH = 1_700_000_000.0
 #: provider capacity, which hold no slot and are in no line, so the
 #: queue and the running line could never name them.
 #:
-#: The ninth key is ``stopping`` — the commands the scheduler has
+#: The ninth key is ``plans`` — the cards the panel draws, one row per
+#: plan the scheduler's scope keeps, and the tenth is ``fleet`` — the
+#: fleet's own reading, handed on value by value.  Neither replaces one
+#: of the others: they were added beside them.
+#:
+#: The eleventh key is ``stopping`` — the commands the scheduler has
 #: accepted and not been answered yet.  A plan that is asked to stop
 #: and is not answered is in neither the running line nor the queue,
 #: so the read model has to name it somewhere: that is the 「停止中」
@@ -119,6 +124,8 @@ SNAPSHOT_KEYS = {
     "queue",
     "running",
     "waiting",
+    "plans",
+    "fleet",
     "parked",
     "stopping",
     "framework_fixes",
@@ -578,6 +585,10 @@ def test_snapshot_is_the_read_model(db_factory, plan_factory) -> None:
 
     snapshot = engine.snapshot()
     assert isinstance(snapshot, dict), "the snapshot is not a document"
+    # 读模型是十一键：六键之外还有 plans（面板画的卡片）、fleet（车队读数）、
+    # waiting（收尾阶段的等待条目）、parked（停放等配额的计划）与 stopping
+    # （已接受、尚未被回答的在飞命令）。
+    # 形状仍按全等比较，多一个键或少一个键都打红。
     assert set(snapshot) == SNAPSHOT_KEYS, (
         "the snapshot has another shape: {0!r}".format(sorted(snapshot))
     )
@@ -607,7 +618,12 @@ def test_snapshot_is_the_read_model(db_factory, plan_factory) -> None:
     # 2026-10-30：快照的 capacity 增加了 source 字段（容量来自配置文件还是运行期
     # 覆盖），按本 gate 的既定流程把该字段纳入断言；形状仍按全等比较，多一个键或
     # 少一个键都打红。
-    assert snapshot["capacity"] == {"total": 1, "used": 0, "source": "config"}, (
+    assert snapshot["capacity"] == {
+        "total": 1,
+        "used": 0,
+        "source": "config",
+        "queue": 1,
+    }, (
         "the capacity is {0!r}".format(snapshot["capacity"])
     )
     assert snapshot["over_capacity"] is False

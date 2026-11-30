@@ -83,8 +83,15 @@ from plan_state import PlanState  # noqa: E402
 #: 2026-11-25: 按架构决策点 4 重钉 —— 词表多了 ``blocked_on_framework_fix``
 #: 这个相位（``VALID_PHASES`` 多一项、``PHASE_TRANSITIONS`` 多一行、
 #: ``PHASE_LABELS`` 多一项）。
+#:
+#: 2026-11-28: 合并 ``origin/main`` 后重钉 —— ``e8bb2721``（把 ``origin/main``
+#: 合进本分支）交付的合并态词表带上了**覆盖全部相位**的服务端标签表：
+#: ``PHASE_LABELS`` 的键从 5 个变成 38 个（原有 5 项的值逐字不变）。
+#: ``VALID_PHASES``（38 项，顺序不变）与 ``PHASE_TRANSITIONS``（35 个键，不变）
+#: 都没动。合并态词表正是 PRD 标签验收要的形态（相位到中文标签只有服务端
+#: 一处来源，未知相位有中文兜底），所以该重钉的是指纹，不是词表。
 _VOCABULARY_SHA256 = (
-    "a364a317b9f93037545189252efbacea6993d46283c4b612c6fb7f89f775d411"
+    "fe376e618cef67fe2a2c55db1188f9a5694a6886c79afa9d75acad0f7b224f05"
 )
 
 

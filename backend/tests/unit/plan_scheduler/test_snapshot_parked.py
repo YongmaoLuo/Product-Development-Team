@@ -354,8 +354,12 @@ def test_existing_keys_untouched() -> None:
     assert isinstance(result["queue"], list)
     assert isinstance(result["running"], list)
     assert isinstance(result["generated_at"], str)
-    # The capacity block keeps its own three keys.
-    assert set(result["capacity"]) == {"total", "used", "source"}
+    # The capacity block keeps its own four keys.  2026-11-27 (VP-027):
+    # ``queue`` was added beside the three — the plans waiting for a
+    # slot, read off the very queue view ``queue_length`` counts, so the
+    # two are the same number and not two counts of the same queue.
+    assert set(result["capacity"]) == {"total", "used", "source", "queue"}
+    assert isinstance(result["capacity"]["queue"], int)
 
 
 def test_existing_keys_keep_their_types_when_something_is_parked() -> None:

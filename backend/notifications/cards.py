@@ -24,16 +24,23 @@ source the notifier feeds into these builders.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-if TYPE_CHECKING:  # pragma: no cover - typing only
-    # ``cards`` deliberately keeps the backend import graph out (see the
-    # module docstring), so this is a contract, not a runtime dependency:
-    # every renderer here takes a ``PlanStatus`` and reads nothing else.
-    # ``from __future__ import annotations`` is on, so the annotations
-    # below are never evaluated.
-    from plan_status import PlanStatus
+# The card's wording comes from ONE source (architecture decision points
+# 2 and 3):
+#
+#   * ``plan_state.phase_label`` — the only phase-label table.  The card
+#     keeps no local one; a phase it does not know reads 「未知阶段」,
+#     the same way it reads on every other channel.
+#   * ``plan_status.build_progress_view`` — the only builder that turns
+#     a plan snapshot into display text.  The card renders that view
+#     instead of translating the snapshot a second time, so the counts,
+#     the round and the duration on the card are the very strings the
+#     page shows.
+from plan_state import UNKNOWN_PHASE_LABEL, phase_label
+from plan_status import PlanStatus, build_progress_view
 
 
 # ---------------------------------------------------------------------------
@@ -193,73 +200,6 @@ _VERIFICATION_TERMINAL_STATUSES = frozenset({
 # two names point to the same frozenset — keep them in sync.
 VERIFICATION_TERMINAL_STATUSES = _VERIFICATION_TERMINAL_STATUSES
 
-# 2026-09-17 (schema v5): the routing ``stage`` vocabulary is gone from
-# ``plan_routing`` — this table used to carry BOTH vocabularies side by
-# side (``ready`` AND ``tasks_ready``, ``completed`` AND
-# ``terminal_done``, …), which is how the card papered over the split
-# between the two state columns. ``current_phase`` is the only
-# workflow-state vocabulary now, so only its keys live here.
-#
-# 2026-10-25: ``ready`` left this table the way ``tasks_ready`` did.
-# It survives as an INPUT alias (callers may still send it; it is
-# normalised to ``queued`` upstream), but a phase the card renders has
-# exactly one spelling, and the waiting phase is spelled ``queued``.
-_PHASE_LABEL = {
-    "interview": "📝 需求澄清",
-    "prd_generation": "📄 PRD 生成",
-    "prd_review": "📄 PRD 审阅",
-    "arch_generation": "🏗 架构设计",
-    "arch_review": "🏗 架构审阅",
-    "test_generation": "🧪 测试设计",
-    "test_review": "🧪 测试审阅",
-    "tasks_generation": "📋 任务生成",
-    # 2026-09-15: the queued gate — the plan is waiting
-    # for the scheduler, which starts one plan at a time per workspace.
-    # 2026-10-25: the waiting phase is spelled the same way in every
-    # card vocabulary — 「排队中」.
-    "queued": "🕒 排队中",
-    # Executing — single sub-state, but include the execution
-    # phase hint so the user can distinguish running vs
-    # failed vs completed inside the executing window.
-    "executing": "▶️ 执行中",
-    # 2026-10-24: parked because every provider is out of capacity.
-    # Not a failure — the plan still has work left, it just cannot run
-    # it right now.
-    "waiting_for_quota": "⏳ 等待配额",
-    # Verification sub-machine — the user wants to see which
-    # sub-phase the loop is in (initial verify, repairing,
-    # rerunning).
-    "verification": "🔍 初次验证",
-    "verification_running": "🔍 初次验证",
-    "verify_first_pass": "🔍 初次验证",
-    "verification_repairing": "🔧 正在生成修复任务",
-    # 2026-10-22: ``verification_rerunning`` is gone (dead state); a
-    # residual row reads back as ``verification_repairing``.
-    "verify_recheck": "🔁 重跑验证",
-    # 2026-11-20: ``user_stopping`` —— plan 级的「正在停止」。
-    #
-    # 不是终态：停的动作已经发生，停的结果还没落地。卡片上要说得出来，
-    # 否则标题退回相位名本身，读者看到的是裸英文 ``user_stopping``。
-    "user_stopping": "🛑 正在停止",
-    # 2026-11-23: the finishing (post-processing) window.  A plan that
-    # declares a requirement book runs its finishing stage AFTER the
-    # verification verdict, and during that stage
-    # ``verification_status`` is still ``running`` — the verdict is not
-    # recorded until the stage closes.  Without these two labels the
-    # header said 「🔄 验证中」 for the whole stage, and a failed
-    # finishing stage said nothing at all (the card froze).
-    "post_processing": "🧹 收尾中",
-    # Parked, NOT terminal: a human decides whether to resume it.
-    "postprocess_failed": "⚠️ 收尾失败",
-    # Terminal vocabulary.
-    "verification_passed": "✅ 验证通过",
-    "verification_failed": "❌ 验证失败",
-    "verification_loop_stopped": "⏹ 循环停止",
-    "completed": "✅ 已完成",
-    "failed": "❌ 失败",
-    "stopped": "⏹ 已停止",
-}
-
 #: Phases that mean "the verification chain ended in failure and no
 #: worker is running". This is the one-column spelling of the routing
 #: value ``terminal_failed``, which projected from exactly these four.
@@ -272,27 +212,38 @@ _TERMINAL_FAILURE_PHASES = frozenset({
     "verification_loop_stopped",
 })
 
-# Execution phase vocabulary — the labels for the "what is the plan
-# doing right now" sub-line. Only rendered for phases that are not in
-# the verification family; see ``_unified_phase_section``.
-_EXECUTION_PHASE_LABEL = {
-    "executing": "正在跑 tasks",
-    # 2026-10-24: parked for capacity — the sub-line says WHAT is
-    # blocked, so the operator does not read "等待配额" as "nothing is
-    # happening".
-    #
-    # 2026-10-26 (merge): ``ready`` 随 main 的词表统一退出这张表 —— 它只是
-    # 输入别名，卡片上不渲染；「等人」在卡片上只有 ``queued`` 一个说法。
-    # ``waiting_for_quota`` 留下：它是独立相位，不是「等人」的一种，卡片上
-    # 必须说得出「等的是配额」。
-    "waiting_for_quota": "等待 provider 配额恢复",
-    # 2026-09-15: queued plans are auto-started by the scheduler.
-    # 2026-10-25: ``ready`` is an input alias, not a card phase — the
-    # waiting phase is spelled ``queued`` here too.
-    "queued": "排队中，等待调度",
-    "failed": "执行失败",
-    "completed": "执行已完成",
-}
+
+def _phase_text(code: Optional[str]) -> str:
+    """One phase, in the one form the card renders it: 「标签（原始值）」.
+
+    The label comes from the ONE table (``plan_state.phase_label``) and
+    the raw value is appended, so an operator reads the Chinese name and
+    can still quote the machine value.  A phase nobody knows reads
+    「未知阶段（<原值>）」 — the fallback label plus the value it fell
+    back on, never a silent empty cell.
+    """
+    raw = str(code or "")
+    return f"{phase_label(raw)}（{raw}）"
+
+
+def _phase_wording(code: Optional[str]) -> str:
+    """The one table's wording for a phase — the label, not the composed form.
+
+    ``plan_state.phase_label`` is the ONE table, so the card and the page
+    spell a phase the same way.  A phase the table knows reads as its
+    label（「执行中」）; a phase nobody knows keeps its raw identity
+    through :func:`_phase_text`（「未知阶段（no_such_phase）」）; and a
+    phase that is not there at all has no wording: the empty string.
+
+    The card's header (:func:`_resolve_header`) and the status section
+    (:func:`build_progress_sections`) both read the phase this way, so
+    the two cannot drift apart.
+    """
+    raw = str(code or "")
+    if not raw:
+        return ""
+    label = phase_label(raw)
+    return _phase_text(raw) if label == UNKNOWN_PHASE_LABEL else label
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +372,7 @@ def _unified_phase_section(
     current_vp: Optional[Dict[str, Any]] = None,
     current_activity: Optional[Dict[str, Any]] = None,
     verification_activity: Optional[str] = None,
+    progress_view: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Build a single, normalized "where am I now" header line.
 
@@ -447,23 +399,57 @@ def _unified_phase_section(
     columns could disagree. One column now; the single ``phase``
     argument drives both the primary label and the sub-line.
 
+    ``progress_view`` is the shared ``plan_status.ProgressView`` — the
+    same object the API hands out.  When it is given, the phase, the
+    round and the runtime on this line are the VIEW's: the card does
+    not translate the snapshot a second time, so the card and the page
+    cannot disagree about the same plan.  Without it the line falls
+    back to the phase argument alone — what a caller that holds no
+    snapshot can honestly render.
+
     Returns ``[]`` when ``phase`` is absent (a brand-new plan before
     any state row was written).
     """
-    primary = _PHASE_LABEL.get(phase or "", "")
-    if not primary:
+    code = str(phase or "")
+    if progress_view is not None:
+        phase_view = getattr(progress_view, "phase", None)
+        if phase_view is not None:
+            code = str(getattr(phase_view, "code", "") or "")
+    if not code:
         return []
+
+    # The phase wording comes from the ONE table (``phase_label``); the
+    # raw value rides along so an operator can quote it.
+    primary = _phase_text(code)
 
     parts: List[str] = [primary]
 
     sub_parts: List[str] = []
-    if (phase or "").startswith("verification") or phase in {
+    if code.startswith("verification") or code in {
         "verification", "verify_first_pass", "verify_recheck",
         "verification_running", "verification_repairing",
     }:
         round_n = verification_round or 0
         round_max = verification_max_rounds or 0
-        if round_max > 0:
+        verification_view = (
+            getattr(progress_view, "verification", None)
+            if progress_view is not None else None
+        )
+        if verification_view is not None:
+            round_n = int(getattr(verification_view, "round", round_n) or 0)
+        round_label = (
+            str(getattr(verification_view, "label", "") or "")
+            if verification_view is not None else ""
+        )
+        if round_label and round_n > 0:
+            # The round's own sentence is the view's; the card adds the
+            # round counter it has always shown, not a second phrasing
+            # of the round.
+            sub_parts.append(
+                f"{round_label}（round {round_n}/{round_max}）"
+                if round_max > 0 else round_label
+            )
+        elif round_max > 0:
             sub_parts.append(f"round {round_n}/{round_max}")
         # 2026-09-09: ``stop_reason='max_rounds_reached'``
         # means the auto-loop hit the cap and is waiting for the
@@ -508,19 +494,23 @@ def _unified_phase_section(
                 "partial": "⚠️ 部分通过",
             }.get(verification_status, verification_status)
             sub_parts.append(status_label)
-    else:
-        exec_label = _EXECUTION_PHASE_LABEL.get(phase or "", "")
+    elif code == "executing":
         # 2026-09-14: a bare "正在跑 tasks" label forces the
         # operator to hunt through the body for the in-progress
         # section. When the caller knows WHICH task is running,
         # name it right here in the unified line.
-        if exec_label == "正在跑 tasks" and current_task:
+        #
+        # The phase's own name is the table's ("执行中"); this part
+        # says what the executor is doing RIGHT NOW, which is a
+        # different fact and not a second spelling of the phase.
+        exec_label = "正在跑 tasks"
+        if current_task:
             tid, ttitle = current_task
             if ttitle:
                 exec_label = f"正在跑 `[{tid}]` {ttitle}"
             else:
                 exec_label = f"正在跑 task `[{tid}]`"
-        elif exec_label == "正在跑 tasks":
+        else:
             # No task row is in_progress. The executor is not idle in
             # every one of those windows — it is refining the task list
             # or crossing a layer boundary, work that writes no row.
@@ -529,8 +519,22 @@ def _unified_phase_section(
             activity_line = _activity_line(current_activity)
             if activity_line:
                 exec_label = activity_line
-        if exec_label:
-            sub_parts.append(exec_label)
+        sub_parts.append(exec_label)
+
+    # The plan's own clock.  The view carries it — a plan that never ran
+    # reads the dash, not "0 秒" — so the card shows the same duration
+    # the page shows.  Without a view the line falls back to the dash:
+    # a caller that holds no snapshot cannot know the clock either.
+    runtime_view = (
+        getattr(progress_view, "runtime", None)
+        if progress_view is not None else None
+    )
+    if runtime_view is None:
+        sub_parts.append("—")
+    elif getattr(runtime_view, "has_run", False):
+        sub_parts.append(f"已运行 {getattr(runtime_view, 'label', '')}")
+    else:
+        sub_parts.append(str(getattr(runtime_view, "label", "") or "—"))
 
     line = "**📍 当前状态：**" + parts[0]
     if sub_parts:
@@ -700,8 +704,16 @@ def _task_summary_data(
     return {"counts": counts, "percent": percent, "bar": bar}
 
 
-def _task_summary_section(tasks_info: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _task_summary_section(
+    tasks_info: Optional[Dict[str, Any]],
+    tasks_view: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
     """Render task progress bar + non-zero counts as a list of card elements.
+
+    ``tasks_view`` is the shared ``ProgressView``'s task view.  When it
+    is given, the one-sentence summary ("3/8 完成，1 个进行中") is the
+    VIEW's string: the card does not phrase the counts a second time,
+    so the number an operator reads here is the number the page shows.
 
     Returns ``[]`` when ``tasks_info`` has no tasks (total == 0).
     Pure function — same input always produces the same output, so
@@ -711,10 +723,20 @@ def _task_summary_section(tasks_info: Optional[Dict[str, Any]]) -> List[Dict[str
     if data is None:
         return []
     counts = data["counts"]
-    line = (
-        f"{TASK_SUMMARY_TITLE}{data['bar']} {data['percent']}%"
-        f" ({counts['completed']}/{counts['total']})"
+    summary_label = (
+        str(getattr(tasks_view, "summary_label", "") or "")
+        if tasks_view is not None else ""
     )
+    if summary_label:
+        line = (
+            f"{TASK_SUMMARY_TITLE}{data['bar']} {data['percent']}%"
+            f" {summary_label}"
+        )
+    else:
+        line = (
+            f"{TASK_SUMMARY_TITLE}{data['bar']} {data['percent']}%"
+            f" ({counts['completed']}/{counts['total']})"
+        )
     chips = [
         f"✅{counts['completed']}", f"⏳{counts['in_progress']}",
         f"📋{counts['pending']}", f"❌{counts['failed']}",
@@ -1226,9 +1248,9 @@ def _resolve_header(
     # 2026-10-22: ``verification_rerunning`` is gone (dead state); a
     # residual row reads back as ``verification_repairing`` and is
     # rendered by the branch above. The "🔁 重跑验证" header moves to
-    # ``verify_recheck`` — the LIVE phase that already carries that
-    # label in ``_PHASE_LABEL`` and that the orchestrator really
-    # enters (unstable-VP recheck).
+    # ``verify_recheck`` — the LIVE phase that the one label table
+    # (``plan_state.phase_label``) spells that way and that the
+    # orchestrator really enters (unstable-VP recheck).
     if phase == "verify_recheck":
         return {
             "title": f"🔁 重跑验证 · {plan_id}{_round_suffix}",
@@ -1360,15 +1382,14 @@ def _resolve_header(
             return {"title": f"⏸ 暂停（执行中断） · {plan_id}", "color": "orange"}
         return {"title": f"❌ 失败 · {plan_id}", "color": "red"}
 
-    # 6. Mid-plan — base phase label.
-    base = {
-        "new": "新建", "interview": "需求澄清", "interview_complete": "需求完成",
-        "prd_generation": "PRD生成", "prd_review": "PRD审阅", "prd_approved": "PRD通过",
-        "arch_generation": "架构设计", "arch_review": "架构审阅", "arch_approved": "架构通过",
-        "test_generation": "测试设计", "test_review": "测试审阅", "test_approved": "测试通过",
-        "tasks_generation": "任务生成", "queued": "排队中",
-        "executing": "执行中",
-    }.get(phase, phase)
+    # 6. Mid-plan — base phase label, from the ONE table.
+    #
+    # The card keeps no copy of the wording: the label comes from
+    # ``plan_state.phase_label``.  A phase the table does not know has
+    # no label at all, so the title falls back to the composed form
+    # 「未知阶段（<原值>）」 — the raw value is then the only thing that
+    # still says WHICH phase this is.
+    base = _phase_wording(phase)
     # Color: red if any failed task; orange if in-flight; else default blue.
     failed = tasks_info.get("failed", 0) or 0
     in_progress = tasks_info.get("in_progress", 0) or 0
@@ -2137,6 +2158,7 @@ def _execution_sections(
     tasks_info: Dict[str, Any],
     execution_progress: Optional[Dict[str, Any]],
     activity: Optional[Dict[str, Any]] = None,
+    tasks_view: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Render the execution sub-sections (under the 📋 task area).
 
@@ -2157,7 +2179,7 @@ def _execution_sections(
     never silently dropped.
     """
     elements: List[Dict[str, Any]] = []
-    elements.extend(_task_summary_section(tasks_info))
+    elements.extend(_task_summary_section(tasks_info, tasks_view))
     if not execution_progress:
         return elements
 
@@ -2174,10 +2196,18 @@ def _execution_sections(
         # NOT add another ``<hr>`` here — the previous code did and
         # the operator saw "任务执行状态 ——————— 当前任务" with two
         # parallel separators which looked like a duplicate.
-        if len(in_progress_tasks) == 1:
+        # How many are running is the shared view's number — the same
+        # one the page shows.  The rows below are the detail; the
+        # heading must not claim a different count than the snapshot
+        # says.
+        running_count = (
+            int(getattr(tasks_view, "running", 0) or 0)
+            if tasks_view is not None else len(in_progress_tasks)
+        )
+        if len(in_progress_tasks) == 1 and running_count <= 1:
             heading = "🔄 **当前任务：**"
         else:
-            heading = f"🔄 **当前并行任务 ({len(in_progress_tasks)})：**"
+            heading = f"🔄 **当前并行任务 ({running_count})：**"
         lines = [heading]
         for t in in_progress_tasks:
             tid = t.get("id", "")
@@ -2323,6 +2353,7 @@ def build_card(
     verification_progress: Optional[Dict[str, Any]] = None,
     *,
     verification_body_only: Optional[Dict[str, Any]] = None,
+    now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build the single, complete Feishu card for a plan.
 
@@ -2355,6 +2386,10 @@ def build_card(
         body. If both ``verification_progress`` and
         ``verification_body_only`` are provided, the live one wins
         (header gets the live status, body shows live data too).
+      * ``now``: the moment the card renders at, in epoch seconds.  It
+        is the clock the plan's runtime is measured against, and it is
+        an argument on purpose: two renderings of the same snapshot
+        must report the same duration.
 
     Returns a Feishu card dict (the notifier wraps it in
     ``interactive`` message type). Pure function — no I/O.
@@ -2369,6 +2404,20 @@ def build_card(
     )
 
     tasks_info = (summary or {}).get("tasks") or dict(plan_status.tasks)
+
+    # One snapshot, one view.  The card renders the shared
+    # ``ProgressView`` — the object the API hands out — so the phase
+    # wording, the counts, the verification round and the duration on
+    # the card are the very strings every other surface shows.  The
+    # card no longer translates the snapshot a second time.
+    progress_view = build_progress_view(
+        plan_status,
+        {
+            "counts": tasks_info,
+            "started_at": (execution_progress or {}).get("started_at"),
+        },
+        now=time.time() if now is None else now,
+    )
 
     # Header — one decision, from one snapshot. The body-only history
     # still must not leak into it (2026-09-11 plan v14: a plan with
@@ -2474,6 +2523,7 @@ def build_card(
         current_vp=_current_vp,
         current_activity=_activity,
         verification_activity=_v_activity,
+        progress_view=progress_view,
     ))
     # Separator only when the banner actually rendered — a brand-new
     # plan with no state row yet has no stage, and a dangling ``<hr>``
@@ -2481,7 +2531,12 @@ def build_card(
     if elements:
         elements.append({"tag": "hr"})
     elements.extend(
-        _execution_sections(tasks_info, execution_progress, activity=_activity)
+        _execution_sections(
+            tasks_info,
+            execution_progress,
+            activity=_activity,
+            tasks_view=progress_view.tasks,
+        )
     )
 
     # Pick the body section's source: live verification_progress wins,
@@ -2612,6 +2667,8 @@ def build_progress_card(
     progress: Optional[Dict[str, Any]] = None,
     verification_history: Optional[Dict[str, Any]] = None,
     plan_status: Optional["PlanStatus"] = None,
+    *,
+    now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Thin wrapper preserved for backwards compatibility with tests
     written before the v5 builder merge. Delegates to :func:`build_card`.
@@ -2638,6 +2695,11 @@ def build_progress_card(
     verification history in the body. Without this separation the
     header would incorrectly flip to "✅ 验证通过" and hide the
     execution outcome.
+
+    ``now`` pins the moment the card renders at (epoch seconds).  It
+    lets a caller that renders the card and the page side by side read
+    ONE instant for both: two clocks for one plan is exactly the drift
+    this module stops having.
     """
     # If verification_history wasn't passed, fall back to the
     # summary.state.verification snapshot so plans with prior
@@ -2667,6 +2729,7 @@ def build_progress_card(
         summary,
         execution_progress=progress,
         verification_body_only=verification_history,
+        now=now,
     )
 
 
@@ -2679,12 +2742,18 @@ def build_verification_card(
     max_rounds_override: Optional[int] = None,
     stop_reason_override: Optional[str] = None,
     plan_status: Optional["PlanStatus"] = None,
+    *,
+    now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Thin wrapper preserved for backwards compatibility with tests
     written before the v5 builder merge. Delegates to :func:`build_card`
     by constructing a minimal ``summary`` from the verification-only
     arguments the wrapper receives (the wrapper predates the unified
     snapshot pattern).
+
+    ``now`` pins the moment the card renders at (epoch seconds), for
+    the same reason as in :func:`build_progress_card`: one plan, one
+    clock, however many surfaces render it.
     """
     # The original ``build_verification_card`` rendered the verification
     # header directly from ``current_phase`` / verification status,
@@ -2726,6 +2795,7 @@ def build_verification_card(
         summary,
         execution_progress={"tasks": task_progress or []},
         verification_progress=progress,
+        now=now,
     )
 
 
@@ -2784,31 +2854,6 @@ def _int_or(value: Any, default: int) -> int:
         return default
 
 
-def _task_counts(
-    summary: Dict[str, Any],
-    status: "PlanStatus",
-    payload: Dict[str, Any],
-) -> Dict[str, Any]:
-    """The task-count mapping the card's progress bar renders from.
-
-    ``summary`` is the ``/api/plan/{id}/summary`` body, whose counts
-    live under ``tasks``; a payload that carries the counts directly
-    (a bare ``{"total": …, "completed": …}``) is accepted too, so the
-    same function serves both shapes. The order is the card's own:
-    the summary's counts first, the snapshot's counts second.
-    """
-    candidates = (
-        summary.get("tasks"),
-        summary if "total" in summary else None,
-        status.tasks,
-        payload.get("tasks"),
-    )
-    for candidate in candidates:
-        if isinstance(candidate, dict) and candidate:
-            return candidate
-    return {}
-
-
 def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Everything the progress area reads off one payload — read once.
 
@@ -2835,7 +2880,10 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
       the row that is running right now, ``activity`` — what the
       executor does when no task row says, ``current_vp`` and
       ``verification_activity`` — the verification window's two facts;
-    * ``tasks_info`` — the task counts the progress bar renders from.
+    * ``tasks_info`` — the task counts the progress bar renders from;
+    * ``progress_view`` — the shared progress view, built in the same
+      round as everything above, so the card and the page render the
+      same wording about the same plan.
     """
     data = payload if isinstance(payload, dict) else {}
     plan_id = str(data.get("plan_id") or "")
@@ -2856,18 +2904,27 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     verification_state = (
         verification_state if isinstance(verification_state, dict) else {}
     )
+    # The phase the payload reports wins over the summary's own copy —
+    # the payload IS the snapshot the server assembled, so the card and
+    # the page render the phase the payload carries.
+    phase = str(
+        data.get("current_phase") or data.get("phase")
+        or state.get("current_phase") or ""
+    )
+
+    tasks_counts = (
+        summary.get("tasks") if isinstance(summary.get("tasks"), dict) else {}
+    )
+
     status = _status_from_summary(plan_id, {
         "state": {
-            "current_phase": state.get("current_phase") or "",
+            "current_phase": phase,
             "verification": verification_state,
             # 2026-11-30: the plan's phase ledger travels with the
             # summary too — it is what says the finishing stage ran.
             "completed_phases": state.get("completed_phases") or [],
         },
-        "tasks": (
-            summary.get("tasks")
-            if isinstance(summary.get("tasks"), dict) else {}
-        ),
+        "tasks": tasks_counts,
     })
 
     # The payload IS the snapshot ``GET /api/plan/{id}/status`` answered
@@ -2881,6 +2938,10 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     # snapshot's word whenever it carries the field, and only then: a
     # payload that does not carry it (an older shape, or one a caller
     # assembled itself) keeps the degraded default.
+    #
+    # The override lands here, on the status the rest of this function
+    # reads — the header resolves its wording off that status, so the
+    # panel and the card answer from one liveness reading.
     _liveness = {
         key: value
         for key, value in (
@@ -2897,8 +2958,39 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if _liveness:
         status = replace(status, **_liveness)
 
-    phase = str(
-        data.get("current_phase") or data.get("phase") or status.phase or ""
+    # The task counts, read once by the card's own reader.  They are
+    # the counts the progress bar renders from **and** the counts the
+    # shared view counts from, so the bar and the view's sentence are
+    # two names for one reading.
+    #
+    # The counts themselves are **not** computed here: the shared view
+    # (plan_status.build_progress_view) computes them, and a card that
+    # counted them itself would be a second answer that drifts from
+    # the view's.  What is picked here is only **where** the counts
+    # live — the summary body's ``tasks``, the summary body itself, the
+    # snapshot, or the payload — and the first shape that carries them
+    # wins.  The order is the card's own: the summary's counts first,
+    # the snapshot's counts second.
+    tasks_info: Dict[str, Any] = {}
+    for candidate in (
+        summary.get("tasks"),
+        summary if "total" in summary else None,
+        status.tasks,
+        data.get("tasks"),
+    ):
+        if isinstance(candidate, dict) and candidate:
+            tasks_info = candidate
+            break
+
+    # The shared view.  The card and the page render the same object,
+    # so the wording on the two surfaces cannot drift apart.
+    progress_view = build_progress_view(
+        status,
+        {
+            "counts": tasks_info,
+            "started_at": execution.get("started_at") or data.get("started_at"),
+        },
+        now=time.time(),
     )
     verification_status = str(
         data.get("verification_status") or status.verification_status or ""
@@ -2960,7 +3052,11 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "activity": activity,
         "current_vp": current_vp,
         "verification_activity": verification_activity,
-        "tasks_info": _task_counts(summary, status, data),
+        "tasks_info": tasks_info,
+        # The shared view, read in the same round as everything else
+        # above.  Both the lines and the sections are rendered from
+        # it, so the two surfaces cannot disagree about the same plan.
+        "progress_view": progress_view,
     }
 
 
@@ -3163,8 +3259,11 @@ def build_progress_sections(
             ``None`` — the reader is told nothing rather than told
             something wrong.
         phase_label: the phase's label, when the caller has one of its
-            own. It wins over the card's own table, so a caller that
-            knows the phase better than the table does can say so.
+            own. It wins over the card's own reading of the phase, so a
+            caller that knows the phase better than the shared table
+            does can say so.  Without it the label comes from the ONE
+            table (``plan_state.phase_label``), the same wording the
+            card's header and the page use.
 
     Returns:
         The sections, each a mapping whose ``kind`` says what it is.
@@ -3202,7 +3301,7 @@ def build_progress_sections(
     if phase_label is not None:
         label = str(phase_label)
     else:
-        label = _PHASE_LABEL.get(phase, "")
+        label = _phase_wording(phase)
 
     started_at = execution.get("started_at")
     if not isinstance(started_at, str):
@@ -3230,6 +3329,7 @@ def build_progress_sections(
             current_vp=context["current_vp"],
             current_activity=context["activity"],
             verification_activity=context["verification_activity"],
+            progress_view=context["progress_view"],
         )))
         if phase_text:
             sections.append({"kind": "phase", "text": phase_text})
@@ -3243,7 +3343,9 @@ def build_progress_sections(
                 "percent": summary_data["percent"],
                 "bar": summary_data["bar"],
                 "text": "\n".join(_section_text_lines(
-                    _task_summary_section(context["tasks_info"])
+                    _task_summary_section(
+                        context["tasks_info"], context["progress_view"].tasks
+                    )
                 )),
             })
 
@@ -3312,12 +3414,15 @@ def build_progress_lines(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             current_vp=context["current_vp"],
             current_activity=context["activity"],
             verification_activity=context["verification_activity"],
+            progress_view=context["progress_view"],
         ))
     )
     lines.extend(
         {"kind": "summary", "text": text}
         for text in _section_text_lines(
-            _task_summary_section(context["tasks_info"])
+            _task_summary_section(
+                context["tasks_info"], context["progress_view"].tasks
+            )
         )
     )
     lines.extend(

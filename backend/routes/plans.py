@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import json
 import os
 import sqlite3
+import time
 
 import capacity_wait
 
@@ -56,12 +57,57 @@ from phase_vocabulary import (  # noqa: E402
     normalize_waiting_phase,
 )
 
+# The fleet's one read model.  ``fleet`` is the projection the scheduler's
+# snapshot carries and the scheduler state endpoint hands on unchanged, and
+# ``live_plans`` is the one function that knows how a plan is counted (a
+# plan executing *and* verifying holds **one** slot, so the two sides are
+# unioned by plan id rather than added up).  Both are leaf modules — no
+# database, no clock, no import of this package — so a module-level import
+# is safe, and it is what lets the active endpoint read the *same*
+# projection the scheduler state endpoint reads instead of counting the
+# working plans a second time.
+from plan_scheduler.fleet import ACTIVE_ENTRIES_LABEL  # noqa: E402
+from plan_scheduler.live_plans import live_plan_ids  # noqa: E402
+
 router = APIRouter()
 
 #: The plan-doc review phase — the verification branch's human review gate
 #: (introduced by task 14; the phase name lives in ``plan_state``'s
 #: vocabulary, this is only the constant the read paths below need).
 _PLAN_DOC_REVIEW_PHASE = "verification_plan_review"
+
+#: The phases the listing buckets **by name** instead of guessing.
+#:
+#: ``GET /api/plans`` speaks its own ``status`` vocabulary: a phase in this
+#: set is reported as a bucket named after the phase; every other phase is
+#: bucketed by the artifacts that happen to be on disk.
+#:
+#: This set is deliberately **not** derived from ``plan_state.PHASE_LABELS``.
+#: The label table is a **display** vocabulary — it says how a phase reads on
+#: screen — and it now covers every phase in the vocabulary (task 1). Tying
+#: the bucket to it would turn every label added to that table into a silent
+#: migration of the listing's bucket vocabulary: a plan in ``executing`` with
+#: no execution record behind it would start answering ``status="executing"``
+#: (the phase the execution store had just *refuted*), and a plan in
+#: ``verification_running`` would stop answering the artifact-derived
+#: ``queued``.
+#:
+#: Two phases need a bucket named after the phase, and both are named for
+#: what they are:
+#:
+#: * ``verification_plan_review`` — the artifact heuristic does not know the
+#:   plan-doc review gate and would label it ``reviewed`` (a phase that never
+#:   happened);
+#: * ``queued`` — the single waiting phase; the bucket for "tasks exist,
+#:   nobody started them" is spelled the same way the phase is (``ready`` is
+#:   only its legacy input alias and must not be emitted).
+#:
+#: Every other phase keeps the historical guess, so the listing's vocabulary
+#: does not move under the reader.
+_EXPLICIT_BUCKET_PHASES = frozenset({
+    _PLAN_DOC_REVIEW_PHASE,
+    QUEUED,
+})
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +211,7 @@ def artifact_conflict_payload(
     }
 
 
+
 def _artifact_names(artifacts: "ArtifactSet") -> List[str]:
     """判定结果里**实际存在**的产物，相对名。
 
@@ -197,18 +244,27 @@ def _stable_phase_label(phase: Optional[str]) -> Optional[str]:
     return PHASE_LABELS.get(key)
 
 
+
 def _phase_label(phase: Optional[str]) -> str:
     """The label to display for ``phase``.
 
-    The stable label when the phase has one, the phase name otherwise: a
-    label is a **supplement** to the phase name, never a replacement for
-    it (see ``plan_state.PHASE_LABELS``). An unknown phase therefore
-    still has a name — it just does not have a pretty one.
+    The label is read from **one** place — ``plan_state.phase_label()``,
+    the single reading entry of the one table (``plan_state.PHASE_LABELS``,
+    task 1) — so the same phase cannot be labelled two ways in two
+    endpoints.
+
+    A phase the table does not know gets the Chinese fallback
+    「未知阶段」.  The **raw English value is not a label**: this helper
+    used to answer the phase name itself when the table missed, which is
+    exactly the failure the single source removes — the page showed
+    ``verification_running`` and the operator had no idea what it meant.
+    The raw value still travels, in the ``phase`` field; the display
+    layer (``formatPhase``) is what puts the two side by side
+    (「验证中（verification_running）」).
     """
-    stable = _stable_phase_label(phase)
-    if stable is not None:
-        return stable
-    return str(phase or "")
+    from plan_state import phase_label
+
+    return phase_label(phase)
 
 
 def _artifact_status(
@@ -2078,6 +2134,13 @@ def _plan_status_payload(plan_id: str) -> Dict[str, Any]:
     # （它多做一件事：任务计数永远在场），main 的两个键加在上面。
     payload["current_phase"] = payload.get("phase", "")
     payload["current_phase_label"] = _phase_label(payload.get("phase"))
+    # The sibling pair the contract names (task 13): ``phase`` — the raw
+    # machine value, **unchanged** — and ``label`` — its Chinese label,
+    # never empty.  They are siblings, not a nested ``{code, label}``
+    # object: a reader that makes programmatic judgements on ``phase``
+    # keeps working untouched, and the display layer combines the two
+    # (「验证中（verification_running）」).
+    payload["label"] = _phase_label(payload.get("phase"))
     # 2026-11-09: 产物判定的事实也进载荷 —— **主分支**与**盘上实际存在的两份
     # 产物的相对名**。共存不是冲突：主分支是 dev（任务优先），计划书是附加
     # 产物。计划列表给的是同一份判定（:func:`plan_artifacts.detect`），两个
@@ -2120,7 +2183,86 @@ def _plan_status_payload(plan_id: str) -> Dict[str, Any]:
                 _degraded_execution_section(plan_id)
                 if key == "execution" else None
             )
+    # The progress view (task 15): the one formatted progress object the
+    # card and the page render, attached to the detail response that
+    # already exists.  It is **added** to the payload — every key above
+    # is still there, and the view is read *out of* the payload, so the
+    # phase it carries is the very phase the response carries.
+    payload["progress_view"] = _progress_view_section(payload)
     return payload
+
+
+def _now_epoch() -> float:
+    """The clock the progress view is measured against.
+
+    One read per response, and a function of its own rather than an
+    inline ``time.time()``: the view is pure and takes the moment as an
+    argument, so the moment has to be read in one place.  Two readers of
+    the same snapshot must not report two different durations.
+    """
+    return time.time()
+
+
+def _progress_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """The progress sub-payload the progress view is built from.
+
+    Two things, and only two:
+
+    * the **plan clock's origin** — the durable ``plan_execution`` row's
+      ``started_at``.  That is the clock the view reads: it is counted
+      from the moment the plan began, so it survives a restart, while
+      the slot clock (which a restart resets to zero) would tell the
+      operator that a plan that has been at it for half an hour just
+      started.  The in-process stamp is the fallback for a row that
+      carries none;
+    * the **running tasks** — the rows the execution section already
+      carries.  The route picks them out; the view formats them.
+
+    The task counts are deliberately **not** here.  The view falls back
+    to the snapshot's own counts, so the numbers inside
+    ``progress_view`` are the very numbers the response already carries
+    under ``tasks``: one response must not answer "how much is left to
+    do" twice.
+    """
+    execution = payload.get("execution")
+    execution = execution if isinstance(execution, Mapping) else {}
+    row = _persisted_execution_row(str(payload.get("plan_id") or "")) or {}
+    tasks = execution.get("tasks")
+    running = [
+        task for task in (tasks if isinstance(tasks, list) else [])
+        if isinstance(task, Mapping)
+        and str(task.get("status") or "").strip().lower() == "in_progress"
+    ]
+    return {
+        "started_at": row.get("started_at") or execution.get("started_at"),
+        "in_progress_tasks": running,
+    }
+
+
+def _progress_view_section(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """The plan's progress view — formatted once, by the one builder.
+
+    ``build_progress_view`` is pure and reads no clock: the moment is
+    handed to it, and it takes a snapshot (the payload) and a progress
+    sub-payload and answers with formatted strings.  What comes back is
+    handed on **as it is** — the route does not touch it, because a
+    route that reformats what the builder formatted is a second
+    translation point, and two translation points are the disease this
+    object was written to cure.
+
+    The snapshot is passed as the mapping it is: the builder reads a
+    mapping and an object alike, and handing it the very payload the
+    response carries is what keeps the view's phase and the response's
+    phase the same value by construction.
+    """
+    from plan_status import build_progress_view
+
+    view = build_progress_view(
+        payload,
+        _progress_payload(payload),
+        now=_now_epoch(),
+    )
+    return view.to_dict()
 
 
 def _base_status_payload(plan_id: str) -> Dict[str, Any]:
@@ -2415,8 +2557,119 @@ def _paused_executions() -> List[Dict[str, Any]]:
     return entries
 
 
+# ---------------------------------------------------------------------------
+# The fleet's reading, as the active endpoint sees it
+# ---------------------------------------------------------------------------
+#
+# ``GET /api/system/active`` and ``GET /api/scheduler/state`` answer the
+# same question — *how many plans are working right now* — and they used
+# to answer it two different ways: the scheduler asked the database's
+# rows and the process's tables, the active endpoint asked the two
+# in-memory tables alone.  The rules drifted apart, so the panel could
+# show a free slot while the workflow was working on it, and neither
+# number was wrong on its own terms.
+#
+# The plan count is therefore **read**, not counted a second time: it is
+# the fleet's own ``plan_count`` — the number the scheduler's snapshot
+# carries and the state endpoint hands on unchanged.  One projection,
+# two endpoints, one answer.
+#
+# The entry count stays what this endpoint has always counted — the
+# execution entries and the verification entries added up — and it
+# travels with its unit, so a reader cannot mistake it for the plan
+# count.  ``total_active`` stays the entry count: it is the field the
+# panel reads for the number of agents in flight, and it is kept for
+# compatibility, not because it counts plans.
+
+
+def _fleet_reading(request: Optional[Request]) -> Mapping[str, Any]:
+    """Return the fleet's reading, or an empty reading when there is none.
+
+    The reading is the block the scheduler's snapshot carries under
+    ``fleet``.  The scheduler state endpoint hands the very same block
+    on, so reading it here is what makes the two endpoints agree by
+    construction rather than by coincidence.
+
+    Every failure answers with **no reading** rather than raising: no
+    scheduler hung on the app, a snapshot that could not be read, a
+    snapshot that is not a document.  This endpoint is polled by the
+    supervisor and by the heartbeat, and an endpoint that fails takes
+    the poller down with it — the caller falls back to the process's
+    own tables instead.
+    """
+    if request is None:
+        # Called as a plain function (the stop-all route does that):
+        # there is no app to read a scheduler from.
+        return {}
+    engine = getattr(request.app.state, "scheduler_engine", None)
+    if engine is None:
+        return {}
+    try:
+        snapshot = engine.snapshot()
+    except Exception:  # noqa: BLE001 — the endpoint keeps answering
+        _server.logger.exception(
+            "[system_active] the scheduler's snapshot could not be read"
+        )
+        return {}
+    if not isinstance(snapshot, Mapping):
+        return {}
+    fleet = snapshot.get("fleet")
+    if not isinstance(fleet, Mapping):
+        return {}
+    return fleet
+
+
+def _fleet_plan_count(
+    fleet: Mapping[str, Any],
+    details: List[Dict[str, Any]],
+) -> int:
+    """Return how many **plans** are working.
+
+    The fleet's own count when there is a reading to take it from — the
+    scheduler's number, so the two endpoints cannot drift apart.
+
+    Without a reading (no scheduler, or a snapshot that could not be
+    read) the process's own tables are the fallback, and the fallback
+    unions the two sides by plan id rather than adding them up: a plan
+    that executes *and* verifies is one plan holding one slot, not two.
+    """
+    counted = fleet.get("plan_count")
+    if counted is not None:
+        try:
+            return int(counted)
+        except (TypeError, ValueError):
+            _server.logger.warning(
+                "[system_active] the fleet's plan count is not a number: %r",
+                counted,
+            )
+    execution_ids = [
+        detail["plan_id"]
+        for detail in details
+        if detail.get("type") == _EXECUTION_TYPE
+    ]
+    verification_ids = [
+        detail["plan_id"]
+        for detail in details
+        if detail.get("type") == _VERIFICATION_TYPE
+    ]
+    return len(live_plan_ids(execution_ids, verification_ids))
+
+
+def _active_entries_label(fleet: Mapping[str, Any]) -> str:
+    """Return the unit of the entry count.
+
+    The fleet's own wording when there is a reading to take it from, so
+    the number and its unit come from one place; the fleet's own
+    constant otherwise.
+    """
+    label = fleet.get("active_entries_label")
+    if isinstance(label, str) and label:
+        return label
+    return ACTIVE_ENTRIES_LABEL
+
+
 @router.get("/api/system/active")
-def get_active_tasks():
+def get_active_tasks(request: Request = None):
     """
     Quick snapshot of how many the workflow tasks are currently running.
 
@@ -2452,6 +2705,11 @@ def get_active_tasks():
     """
     details: list = []
     paused_executions = _paused_executions()
+    # The fleet's reading is read once, here, and it is the plan count's
+    # only source.  It is read on **both** paths — the empty answer and
+    # the busy one — so the two cannot answer "how many plans are
+    # working" two different ways.
+    fleet = _fleet_reading(request)
     # Hot-path optimization B-03: short-circuit when both state dicts are
     # empty. This is the common case in a freshly-started server and
     # after every completed cycle; iterating two dicts + building two
@@ -2462,6 +2720,9 @@ def get_active_tasks():
         return {
             "execution_running": 0,
             "verification_running": 0,
+            "plan_count": _fleet_plan_count(fleet, details),
+            "active_entries": 0,
+            "active_entries_label": _active_entries_label(fleet),
             "total_active": 0,
             "details": [],
             "paused_executions": paused_executions,
@@ -2499,6 +2760,14 @@ def get_active_tasks():
     return {
         "execution_running": execution_running,
         "verification_running": verification_running,
+        # How many **plans** those entries belong to — the scheduler's
+        # own count, so the panel and the API say one number.
+        "plan_count": _fleet_plan_count(fleet, details),
+        # How many **entries** the backend is tracking, and the unit it
+        # is counted in.  ``total_active`` is the same number under its
+        # old name and stays for compatibility.
+        "active_entries": len(details),
+        "active_entries_label": _active_entries_label(fleet),
         "total_active": len(details),
         "details": details,
         "paused_executions": paused_executions,
@@ -3443,29 +3712,34 @@ def _list_plans_body(
             ):
                 continue
 
-            # An **explicit bucket**: a phase that has a stable label
-            # (``plan_state.PHASE_LABELS``) is a phase the listing must
-            # not guess — the guess is made from which documents happen
-            # to exist on disk, and it does not know the plan-doc review
+            # An **explicit bucket**: a phase the listing must not
+            # guess — the guess is made from which documents happen to
+            # exist on disk, and it does not know the plan-doc review
             # phase, so that phase was labelled ``reviewed`` (a phase
             # that never happened). The bucket is named after the phase,
             # and the phase column is the authority.
             #
-            # Only a phase that actually has a stable label is bucketed
-            # this way. Every other phase keeps the historical guess, so
-            # the listing's bucket vocabulary does not change under the
-            # reader — and a plan with NO routing row keeps the guess as
-            # its only answer, because there is no recorded phase to
-            # bucket by.
+            # The set of such phases is ``_EXPLICIT_BUCKET_PHASES`` — the
+            # listing's own vocabulary. It is deliberately NOT "the phases
+            # that have a stable label" (``plan_state.PHASE_LABELS``): the
+            # label table is a **display** vocabulary and it now covers
+            # every phase in the vocabulary (task 1), so reading the
+            # bucket off it would give every phase a named bucket and
+            # silently migrate the listing's vocabulary — a plan in
+            # ``executing`` with no execution record behind it would start
+            # answering ``status="executing"``, the very phase the
+            # execution store refutes below. A plan with NO routing row
+            # keeps the guess as its only answer, because there is no
+            # recorded phase to bucket by.
             #
-            # The bucket is decided LAST (see below): for a phase with a
-            # stable label the phase column is the authority on "where is
-            # this plan", so the bucket is named after the phase even if
-            # an execution happens to be live — the entry still carries
+            # The bucket is decided LAST (see below): for a phase in that
+            # set the phase column is the authority on "where is this
+            # plan", so the bucket is named after the phase even if an
+            # execution happens to be live — the entry still carries
             # ``pid`` for that.
             explicit_bucket = (
                 routing_phase
-                if _stable_phase_label(routing_phase) is not None
+                if routing_phase in _EXPLICIT_BUCKET_PHASES
                 else None
             )
 
@@ -3670,11 +3944,26 @@ def _list_plans_body(
             # version keys (those are SQLite state-machine semantics
             # that do not apply to archived plans).
             entry["requirement_first_line"] = requirement_text
+            # The **display pair** is on every row, though (task 13):
+            # an archived plan's phase is the ``archived`` phase — the
+            # bucket this row already carries — and its label is
+            # 「已归档」.  A row without a label leaves the display
+            # surface to guess, which is the failure this contract
+            # removes; the state-machine keys stay absent above.
+            entry["phase"] = "archived"
+            entry["label"] = _phase_label("archived")
         else:
             entry["current_phase"] = current_phase
             # The same stable label the status interface returns, read
             # from the same table — one phase, one label, two endpoints.
             entry["current_phase_label"] = _phase_label(current_phase)
+            # The sibling pair the contract names (task 13): ``phase`` —
+            # the raw machine value, **unchanged** — and ``label`` — its
+            # Chinese label, never empty.  They sit **beside** the
+            # existing keys, which stay: the old names are what the
+            # current readers use, and the new ones are an addition.
+            entry["phase"] = current_phase
+            entry["label"] = _phase_label(current_phase)
         if degraded:
             # This row's phase is NOT authoritative: it came from the
             # directory fallback, where no phase could be read and the

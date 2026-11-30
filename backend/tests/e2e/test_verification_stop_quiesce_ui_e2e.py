@@ -600,7 +600,10 @@ with sync_playwright() as driver:
     # 调度视图可见 + 它的分区容器存在。
     page.click("#btn-open-scheduler")
     page.wait_for_selector("#scheduler-view:not(.hidden)", state="visible", timeout=15000)
-    page.wait_for_selector("#scheduler-running-cards", state="attached", timeout=15000)
+    # The panel draws every plan it knows about as one card in one
+    # list; the list itself is the anchor, because at this moment no
+    # plan is running yet — the execution starts further down.
+    page.wait_for_selector("#scheduler-plan-list", state="attached", timeout=15000)
     report["scheduler_view_visible"] = page.is_visible("#scheduler-view")
     page.click("#btn-scheduler-back-home")
     page.wait_for_selector("#plans-view:not(.hidden)", timeout=15000)

@@ -32,7 +32,9 @@ still in the worker's hands.
 
 The second half of the case is what happens **after** the lock is
 given back: the operator's own button is pressed, the command is
-answered, and the panel draws the new order.
+answered, the panel draws the promoted plan as a card of the plans that
+wait, and the read model says the promoted plan stands at the head of
+the line.
 
 Nothing here is a double.  The server is a child process, the browser
 is a real browser, the lock is a real SQLite lock, and the panel is
@@ -75,12 +77,17 @@ import pytest
 from tests.e2e.plan_scheduler import test_scheduler_operator_e2e as operator
 from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (
     MIN_RUNTIME_SECONDS,
+    PHASE_TEXT_PATTERN,
     SCREEN_DIR,
     TICK_SECONDS,
     _driver_env,
     _playwright_interpreter,
     _wait_for_settle,
     _World,
+)
+from tests.e2e.plan_scheduler._playwright_gate import (
+    browser_failure_or_skip,
+    interpreter_or_skip,
 )
 
 pytestmark = [pytest.mark.e2e]
@@ -199,12 +206,7 @@ class _LockWorld(_World):
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     """A running server, its own database, and a line that is never empty."""
-    if _playwright_interpreter() is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter_or_skip(_playwright_interpreter())
 
     # The shared settle gate asks whether the capacity is used and the
     # line is short — and it asks about **the** capacity, the one the
@@ -287,7 +289,9 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, os.environ["PDT_CASE_BACKEND_DIR"])
 from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (
+    PHASE_TEXT_PATTERN,
     QUEUE_CARD_SELECTOR,
+    card_for,
     read_cards,
 )
 
@@ -318,6 +322,9 @@ FETCH_SCRIPT = """async (arg) => {
             : -1,
         queue_ids: queue.map(row => String((row && row.plan_id) || "")),
         head: queue.length ? String((queue[0] && queue[0].plan_id) || "") : "",
+        head_position: queue.length
+            ? String((queue[0] && queue[0].position) || "")
+            : "",
     };
 }"""
 
@@ -466,6 +473,8 @@ report = {
     "clicked_at": 0.0,
     "action_after_unlock": False,
     "head_plan": "",
+    "head_span": "",
+    "head_phase_text": "",
     "head_position": "",
     "head_seconds": -1.0,
     "screenshot": screen_locked,
@@ -504,6 +513,10 @@ with sync_playwright() as driver:
         # the operator promotes with the button afterwards.  They are
         # two different plans, so the order the panel draws at the end
         # is the order the operator's own button made.
+        #
+        # The panel draws the waiting plans as cards and does not draw
+        # the line's order, so the two plans are simply two different
+        # plans that wait — which is all the case needs them to be.
         busy_plan = str(cards[0]["plan_id"])
         target = str(cards[-1]["plan_id"])
         report["busy_plan"] = busy_plan
@@ -575,8 +588,14 @@ with sync_playwright() as driver:
         report["busy_seconds"] = round(time.time() - busy_started, 3)
 
         # --- the operator's own button -------------------------------------
+        # The panel draws every plan it knows about as one card in one
+        # list, and the button the operator presses lives in the card of
+        # the plan it is about.  The button is therefore found through
+        # the card, through the group the card is drawn in, and through
+        # the plan's own id.
         selector = (
-            "#scheduler-queue-cards button.scheduler-action"
+            "#scheduler-plan-list .scheduler-plan-card[data-span='queued'] "
+            "button.scheduler-action"
             "[data-action='promote'][data-plan='{0}']"
         ).format(target)
         page.wait_for_selector(selector, timeout=30000)
@@ -598,13 +617,32 @@ with sync_playwright() as driver:
         )
 
         # --- the panel draws the new order ----------------------------------
+        # The panel draws the promoted plan as a card — the card says
+        # which plan it is about and which group it is drawn in — and the
+        # read model says where in the line the plan stands.  The panel
+        # does not draw the line's order any more, so the place in the
+        # line is read where it is written: in the read model.
         deadline = time.time() + head_budget
         while time.time() < deadline:
             drawn = read_cards(page, QUEUE_CARD_SELECTOR)
-            if drawn:
-                report["head_plan"] = str(drawn[0]["plan_id"])
-                report["head_position"] = str(drawn[0]["facts"].get("position", ""))
-                if report["head_plan"] == target and report["head_position"] == "1":
+            card = card_for(drawn, target)
+            if card is not None:
+                report["head_plan"] = str(card.get("plan_id"))
+                report["head_span"] = str(card.get("span"))
+                report["head_phase_text"] = str(card.get("phase_text"))
+                model = page.evaluate(
+                    FETCH_SCRIPT,
+                    {
+                        "path": STATE_PATH,
+                        "header": GUARD_HEADER,
+                        "value": GUARD_VALUE,
+                    },
+                )
+                report["head_position"] = str(model.get("head_position") or "")
+                if (
+                    report["head_plan"] == target
+                    and report["head_position"] == "1"
+                ):
                     report["head_seconds"] = round(time.time() - clicked_at, 3)
                     break
             page.wait_for_timeout(100)
@@ -625,13 +663,7 @@ print(json.dumps(report, ensure_ascii=False))
 
 def _drive(world: _LockWorld) -> Dict[str, Any]:
     """Run the driver and return what it reported."""
-    interpreter = _playwright_interpreter()
-    if interpreter is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter = interpreter_or_skip(_playwright_interpreter())
 
     script = world.root / "drive_read_path.py"
     script.write_text(_DRIVER_SOURCE, encoding="utf-8")
@@ -657,19 +689,7 @@ def _drive(world: _LockWorld) -> Dict[str, Any]:
     )
     if result.returncode != 0:
         combined = "{0}\n{1}".format(result.stdout, result.stderr)
-        if (
-            "Executable doesn't exist" in combined
-            or "playwright install" in combined
-            or "BrowserType.launch" in combined
-        ):
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not; the panel cannot be driven"
-            )
-        raise _DriverFailure(
-            "the browser driver failed (exit {0}); stdout={1!r} "
-            "stderr={2!r}".format(result.returncode, result.stdout, result.stderr)
-        )
+        browser_failure_or_skip(combined, result.returncode)
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
@@ -792,9 +812,10 @@ def test_action_applied_and_panel_updates_after_unlock(world):
 
     The lock is held, the worker is inside its write, the panel reads
     through it — the lock is given back, and then the operator presses
-    the promotion button on the last plan of the line.  The command is
-    answered, and the panel draws the new order: the promoted plan
-    stands at the head.
+    the promotion button on another plan of the line.  The command is
+    answered, the panel draws the promoted plan as a card of the plans
+    that wait, and the read model says the promoted plan stands at the
+    head of the line.
     """
     report = _say(_drive(world))
 
@@ -815,12 +836,24 @@ def test_action_applied_and_panel_updates_after_unlock(world):
         "the line held no plan to promote: {0!r}".format(report)
     )
     assert report["head_plan"] == report["promoted_plan"], (
-        "the panel does not show the promoted plan at the head of the "
-        "line: {0!r}".format(report)
+        "the panel does not draw a card for the promoted plan in the "
+        "group of the plans that wait: {0!r}".format(report)
+    )
+    assert report["head_span"] == "queued", (
+        "the panel draws the promoted plan in the group {0!r} and not "
+        "in the group of the plans that wait: {1!r}".format(
+            report["head_span"], report
+        )
+    )
+    assert PHASE_TEXT_PATTERN.match(report["head_phase_text"]), (
+        "the panel writes the phase of the promoted plan as {0!r} and "
+        "not as the label with the raw phase in brackets: {1!r}".format(
+            report["head_phase_text"], report
+        )
     )
     assert report["head_position"] == "1", (
-        "the panel draws the promoted plan at position "
-        "{0!r} and not at the head: {1!r}".format(
+        "the read model draws the promoted plan at position "
+        "{0!r} and not at the head of the line: {1!r}".format(
             report["head_position"], report
         )
     )

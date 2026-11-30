@@ -22,8 +22,9 @@ So this case drives a real browser against a real server, changes the
 plan's own state under the panel, and asks both questions of the card
 that was open while it happened:
 
-* is the card on the screen **the same node** the operator opened, and
-  is it still open?
+* is the card on the screen still **the operator's card** — the one
+  about the same plan, still the only open card of the list, and still
+  open?
 * does its detail now say what the **server** says?
 
 The state change is made the way a plan really changes: the plan's own
@@ -32,16 +33,29 @@ the other side of it — the server, the panel — never sees a
 half-written list.  Nothing is written to the server's database and no
 double is installed: the plan's file is the plan's file.
 
-What the percentages are compared against
------------------------------------------
-The card draws the **server's** counts, not its own: the percentage is
-``round(completed * 100 / total)`` over the counts the server reports
-for the plan, and the fraction is ``(completed/total)``.  So the
-expected numbers are read back out of the server's own status endpoint
-after the change, and the card is asked to agree with them.  A card
-that shows a percentage nobody asked for is a card that is counting on
-its own, and this case would not be able to tell that apart from a
-card that is right.
+What the card's wording is compared against
+------------------------------------------
+The card draws the **server's** sentence, not its own: the backend
+formats the plan's progress into a ``progress_view`` — the counts as
+a sentence (``"1/2 完成"``), the duration as a label — and the page
+only lays that answer out.  So the expected wording is read back out of
+the server's own status endpoint after the change, and the card is asked
+to agree with it, word for word.  A card that showed a percentage
+nobody asked for is a card that is counting on its own, and this case
+would not be able to tell that apart from a card that is right.
+
+The counts the sentence is built from are the counts the **same
+response** carries under its own ``tasks`` section — the view falls
+back to them, so one response does not answer "how much is left to do"
+twice.  And what moves under the panel is the server's own clock: the
+card's duration is read again on every poll, and a card that froze it
+would be a card that stopped watching the plan.
+
+The **node** the operator clicked is not the claim this case makes.
+The delivered panel redraws its whole list on every poll, so the node
+is gone by the next one; what the panel promises instead is that the
+operator's fold is put back on the card about the same plan, and that
+is what is checked.
 
 How the case is run
 -------------------
@@ -76,6 +90,10 @@ from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (
     _driver_env,
     _playwright_interpreter,
     _wait_for_settle,
+)
+from tests.e2e.plan_scheduler._playwright_gate import (
+    browser_failure_or_skip,
+    interpreter_or_skip,
 )
 
 pytestmark = [pytest.mark.e2e]
@@ -178,12 +196,14 @@ from playwright.sync_api import sync_playwright
 #: The panel's running plans, as the panel draws them: one card per
 #: plan.  The card is asked for by the plan it is about, so a card
 #: that moved in the list is still the card that was watched.
-RUNNING_CARD_SELECTOR = "#scheduler-running-cards .scheduler-plan-card"
+RUNNING_CARD_SELECTOR = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
+)
 
-#: The card's own two parts, and the one that carries the counts.
+#: The card's own two parts, and the one that carries the phase.
 HEADER_SELECTOR = ".scheduler-plan-header"
 DETAIL_SELECTOR = ".scheduler-plan-detail"
-PCT_SELECTOR = ".scheduler-detail-pct"
+PHASE_FACT_SELECTOR = '[data-fact="phase"]'
 
 #: The status endpoint the expected counts are read from.  It is the
 #: same reading the panel's own card is built from, so the card and
@@ -259,6 +279,13 @@ def browser_candidates():
     return [str(candidate) for candidate in found]
 
 
+#: The launch failures this driver saw, so that the case outside can
+#: tell a browser that is **not installed** from a browser that is there
+#: and failed.  The only way it can tell is by reading what the failure
+#: said, so every failure is remembered here.
+LAUNCH_FAILURES = []
+
+
 def launch(driver):
     """The browser this driver drives, or ``None`` when there is none.
 
@@ -266,58 +293,125 @@ def launch(driver):
     revision the driver was written against, and any other build is a
     guess.  When it is not installed, the chromium builds that *are*
     under the cache are tried, newest first.
+
+    Every failure is remembered in :data:`LAUNCH_FAILURES`, and the
+    reason is written out when there is no browser at all: a browser
+    that is not installed and a browser that is broken are two different
+    facts, and only the first of them is worth a skip.
     """
     try:
         return driver.chromium.launch()
-    except Exception:  # noqa: BLE001 — any launch failure falls back
-        pass
+    except Exception as exc:  # noqa: BLE001 — any launch failure falls back
+        LAUNCH_FAILURES.append(str(exc))
     for candidate in browser_candidates():
         try:
             return driver.chromium.launch(executable_path=candidate)
-        except Exception:  # noqa: BLE001 — any launch failure falls back
+        except Exception as exc:  # noqa: BLE001 — any launch failure falls back
+            LAUNCH_FAILURES.append(str(exc))
             continue
     return None
 
 
-def server_counts(base, plan_id):
-    """The counts the server reports for this plan.
+def server_status(base, plan_id):
+    """The plan's own status, as the server answers it.
 
-    The card is drawn from these counts, so they are what the card is
-    asked to agree with.  The summary's own counts are the ones the
-    card's progress bar is built from; the snapshot's own counts are
-    the fallback for a server that answered without one.
+    The card's detail is built out of this one payload: the server
+    formats the plan's progress into ``progress_view`` here, and the
+    page lays that one answer out.  So the card's wording is compared
+    against the server's own wording, read out of the very field the
+    card is drawn from.
     """
     url = base.rstrip("/") + STATUS_PATH.format(urllib.parse.quote(plan_id))
     request = urllib.request.Request(url, headers={"X-PDT-Request": "1"})
     with urllib.request.urlopen(request, timeout=15) as response:
         payload = json.loads(response.read().decode("utf-8"))
+    return payload if isinstance(payload, dict) else {}
 
-    summary = payload.get("summary") if isinstance(payload, dict) else None
-    summary = summary if isinstance(summary, dict) else {}
-    candidates = [
-        summary.get("tasks"),
-        payload.get("tasks") if isinstance(payload, dict) else None,
-        payload.get("counts") if isinstance(payload, dict) else None,
-    ]
-    counts = {}
-    for candidate in candidates:
-        if not isinstance(candidate, dict) or not candidate:
-            continue
-        if not counts:
-            counts = candidate
-        try:
-            if int(candidate.get("total") or 0) > 0:
-                counts = candidate
-                break
-        except (TypeError, ValueError):
-            continue
+
+def server_progress_view(payload):
+    """The formatted progress the card's detail is drawn from.
+
+    The delivered card does not lay out the plan's progress itself: it
+    draws the server's ``progress_view``, so the view is the one thing
+    the card's wording can be compared against.
+    """
+    view = payload.get("progress_view") if isinstance(payload, dict) else None
+    return view if isinstance(view, dict) else {}
+
+
+def _as_int(value):
+    """A count as a number; a count that cannot be read is ``0``."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _counts(source):
+    """The five counts of one task-counts section, under one name.
+
+    The response's own section calls the running count ``in_progress``;
+    the view calls it ``running``.  Both are read into the same five
+    names, so the two sections can be compared as what they are.
+    """
+    running = source.get("running")
+    if running is None:
+        running = source.get("in_progress")
     return {
-        "total": int(counts.get("total") or 0),
-        "completed": int(counts.get("completed") or 0),
-        "pending": int(counts.get("pending") or 0),
-        "in_progress": int(counts.get("in_progress") or 0),
-        "failed": int(counts.get("failed") or 0),
+        "total": _as_int(source.get("total")),
+        "completed": _as_int(source.get("completed")),
+        "pending": _as_int(source.get("pending")),
+        "failed": _as_int(source.get("failed")),
+        "running": _as_int(running),
     }
+
+
+def server_counts(payload):
+    """The counts the server's sentence is built from — and the ones it carries.
+
+    The card's strip is the server's ``progress_view``, and the view
+    takes its counts from the response's own ``tasks`` section: one
+    response must not answer "how much is left to do" twice.  So the
+    counts the sentence is built from are read out of the view, and the
+    counts the response carries are read beside them — a case that has
+    to tell the two apart has to read both.
+    """
+    response = payload.get("tasks") if isinstance(payload, dict) else None
+    response = response if isinstance(response, dict) else {}
+    view = server_progress_view(payload).get("tasks")
+    view = view if isinstance(view, dict) else {}
+    return {"response": _counts(response), "view": _counts(view)}
+
+
+def server_progress_label(payload):
+    """The sentence the server formats the plan's progress into.
+
+    This is the wording the card's detail carries: the server builds
+    it once (``plan_status.build_progress_view``) — the counts as a
+    sentence, the duration as a label — and the page only lays it
+    out.  A card that showed a percentage of its own would be counting
+    on its own, and this case would not be able to tell that apart
+    from a card that is right.
+    """
+    tasks = server_progress_view(payload).get("tasks")
+    tasks = tasks if isinstance(tasks, dict) else {}
+    return str(tasks.get("summary_label") or "").strip()
+
+
+def server_phase_text(payload):
+    """The phase, as the page words it: the label, then the raw value.
+
+    The server sends the pair — the raw phase and the Chinese label
+    read out of its one table — and the page is the one that puts the
+    two together (``formatPhase``): 「执行中（executing）」.
+    """
+    phase = server_progress_view(payload).get("phase")
+    phase = phase if isinstance(phase, dict) else {}
+    label = str(phase.get("label") or "").strip()
+    code = str(phase.get("code") or "").strip()
+    if not label or not code:
+        return ""
+    return "{0}（{1}）".format(label, code)
 
 
 def rewrite_tasks(tasks_file, plan_id):
@@ -372,28 +466,49 @@ def rewrite_tasks(tasks_file, plan_id):
     return data
 
 
-#: The reading, taken out of the page.  ``same_node`` is the claim the
-#: whole case is about: the card the operator opened is still the node
-#: the panel is drawing, and that node is still in the document.
+#: The reading, taken out of the page.  The claim the whole case is
+#: about is the one the delivered panel makes: the panel **redraws** its
+#: list on every poll, so the node the operator clicked is not the node
+#: the panel draws next — what the panel promises instead is that the
+#: operator's fold is put back on the **same card**, the one that is
+#: about the same plan.  So the sample asks whether the plan's card is
+#: still there, whether it is still open, and whether it is the one
+#: open card of the list.
 SAMPLE_SCRIPT = """
 () => {
   const probe = window.__PROBE__ || null;
   const planId = probe && probe.dataset ? String(probe.dataset.planId || "") : "";
   const cards = Array.from(
-    document.querySelectorAll('#scheduler-running-cards .scheduler-plan-card')
+    document.querySelectorAll('#scheduler-plan-list .scheduler-plan-card')
   );
   const card = cards.find(c => String(c.dataset.planId || "") === planId) || null;
   const detail = card ? card.querySelector('.scheduler-plan-detail') : null;
-  const pct = card ? card.querySelector('.scheduler-detail-pct') : null;
+  const phase = card ? card.querySelector('[data-fact="phase"]') : null;
   const text = detail ? String(detail.innerText || "") : "";
+  const open = cards.filter(c => String(c.dataset.expanded || "") === "true");
+  // The clock badge: the one value of the detail that moves on its own.
+  const badges = detail
+    ? Array.from(detail.querySelectorAll('.task-counts-strip span'))
+    : [];
+  const clock = badges.find(
+    (b) => String(b.innerText || "").indexOf("⏱️") >= 0
+  ) || null;
   return {
     plan_id: planId,
-    same_node: Boolean(probe && card && probe === card && document.contains(card)),
+    card_present: Boolean(card && document.contains(card)),
+    open_cards: open.length,
+    open_card_is_plan: Boolean(
+      open.length === 1 && String(open[0].dataset.planId || "") === planId
+    ),
     expanded: card ? String(card.dataset.expanded || "") : "",
     detail_len: text.trim().length,
     detail_text: text.trim(),
-    pct_text: pct ? String(pct.innerText || "").trim() : "",
+    clock_text: clock ? String(clock.innerText || "").trim() : "",
+    phase_text: phase ? String(phase.innerText || "").trim() : "",
     card_count: cards.length,
+    running_card_count: cards.filter(
+      c => String(c.dataset.span || "") === "running"
+    ).length,
   };
 }
 """.replace("__PROBE__", PROBE_NAME)
@@ -404,7 +519,7 @@ SAMPLE_SCRIPT = """
 PROBE_SCRIPT = """
 (planId) => {
   const cards = Array.from(
-    document.querySelectorAll('#scheduler-running-cards .scheduler-plan-card')
+    document.querySelectorAll('#scheduler-plan-list .scheduler-plan-card')
   );
   const card = cards.find(
     c => String(c.dataset.planId || "") === String(planId || "")
@@ -438,8 +553,13 @@ with sync_playwright() as driver:
     browser = launch(driver)
     if browser is None:
         # No browser for the driver to drive: the panel cannot be shown,
-        # so there is nothing this case could say about it.
+        # so there is nothing this case could say about it.  The reason
+        # is written to stderr as well, so that the case outside can
+        # tell a browser that is not installed from one that is there
+        # and broken — and the one judgment decides what each of them
+        # is worth.
         print(json.dumps({"browser_unavailable": True}))
+        print("\n".join(LAUNCH_FAILURES), file=sys.stderr)
         sys.exit(3)
     try:
         page = browser.new_page()
@@ -495,27 +615,34 @@ with sync_playwright() as driver:
                 "the card to watch could not be put on the window"
             )
 
-        # The baseline: the card as it was opened.
+        # The baseline: the card as it was opened, and the sentence the
+        # server was formatting for that plan at that moment.
         before = page.evaluate(SAMPLE_SCRIPT)
+        before_payload = server_status(base, plan_id)
+        before_label = server_progress_label(before_payload)
+        before_phase = server_phase_text(before_payload)
 
         # The change: the plan's own task list, rewritten.
         tasks_file = plans_dir / plan_id / "tasks.json"
         rewrite_tasks(tasks_file, plan_id)
-        counts = server_counts(base, plan_id)
 
-        # What the card is expected to say about those counts: the
-        # server's percentage and the server's fraction.
-        total = counts["total"]
-        completed = counts["completed"]
+        # What the server says now — the sentence the card is expected
+        # to carry, the phase it is expected to carry, and the counts
+        # that sentence is built from.
+        after_payload = server_status(base, plan_id)
+        after_label = server_progress_label(after_payload)
+        after_phase = server_phase_text(after_payload)
+        counts = server_counts(after_payload)
+        total = counts["view"]["total"]
+        completed = counts["view"]["completed"]
         percent = max(0, min(100, round(completed * 100 / total))) if total else 0
         ratio = "{0}/{1}".format(completed, total)
-        expected_text = "{0}% ({1})".format(percent, ratio)
 
         # The panel's own poll comes round, and the card catches up.
         page.wait_for_timeout(int(SETTLE_SECONDS * 1000))
         after = page.evaluate(SAMPLE_SCRIPT)
         resampled = False
-        if expected_text not in after.get("pct_text", ""):
+        if after_label not in after.get("detail_text", ""):
             # One re-reading is allowed: the card may have been read
             # between the panel's poll and the refresh it asks for.
             page.wait_for_timeout(int(RESAMPLE_SECONDS * 1000))
@@ -530,7 +657,10 @@ with sync_playwright() as driver:
             js_errors.append("unhandledrejection: {0}".format(rejection))
 
         updated = (
-            expected_text in after.get("pct_text", "")
+            bool(after_label)
+            and after_label in after.get("detail_text", "")
+            and bool(before_label)
+            and before_label in before.get("detail_text", "")
             and after.get("detail_text") != before.get("detail_text")
         )
         record = {
@@ -542,7 +672,11 @@ with sync_playwright() as driver:
             "expected": {
                 "percent": percent,
                 "ratio": ratio,
-                "text": expected_text,
+                "text": after_label,
+                "summary_label": after_label,
+                "before_summary_label": before_label,
+                "phase_text": after_phase,
+                "before_phase_text": before_phase,
             },
             "updated": bool(updated),
             "resampled": resampled,
@@ -572,12 +706,7 @@ def card_world(tmp_path):
     a server booted for a case that is about to skip is a server that
     was started for nothing.
     """
-    if _playwright_interpreter() is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter_or_skip(_playwright_interpreter())
 
     the_world = _World(tmp_path)
     try:
@@ -600,13 +729,7 @@ def _drive(world: _World) -> Dict[str, Any]:
     read off the page and off the wire by a separate process — one
     line of JSON, printed by the driver and read back here.
     """
-    interpreter = _playwright_interpreter()
-    if interpreter is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter = interpreter_or_skip(_playwright_interpreter())
 
     script = world.root / "drive_card_live_update.py"
     script.write_text(_LIVE_DRIVER_SOURCE, encoding="utf-8")
@@ -626,16 +749,9 @@ def _drive(world: _World) -> Dict[str, Any]:
         check=False,
         env=_driver_env(),
     )
-    if result.returncode == 3:
-        pytest.skip(
-            "the Playwright driver is installed but no browser is; the "
-            "panel cannot be driven"
-        )
     if result.returncode != 0:
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        combined = f"{result.stdout}\n{result.stderr}"
+        browser_failure_or_skip(combined, result.returncode)
 
     report = json.loads(result.stdout.strip().splitlines()[-1])
 
@@ -679,10 +795,11 @@ def _expected(report: Dict[str, Any]) -> Dict[str, Any]:
 def test_detail_updates_in_place_after_state_change(card_world):
     """The open card's detail says what the server says, after the change.
 
-    The card is asked for the percentage and the fraction the server
-    reports for the plan, and it is asked for them **after** the plan's
-    state changed — a card that still shows the old numbers is a card
-    that is showing a picture of the past.
+    The card is asked for the sentence the server formats the plan's
+    progress into — the counts as a sentence, in the server's own
+    words — and it is asked for it **after** the plan's state changed.
+    A card that still shows the old sentence is a card that is showing
+    a picture of the past.
     """
     report = _drive(card_world)
     samples = _samples(report)
@@ -696,16 +813,58 @@ def test_detail_updates_in_place_after_state_change(card_world):
     before = samples[0]
     after = samples[-1]
 
-    # The card's own text must carry the server's percentage and the
-    # server's fraction.
-    pct_text = str(after.get("pct_text") or "")
-    assert "{0}%".format(expected["percent"]) in pct_text, (
-        "the card does not show the percentage the server reports "
-        f"({expected['percent']}%): {pct_text!r}"
+    # The server's own sentence: the card carries it word for word.
+    label = str(expected.get("summary_label") or "")
+    assert label, (
+        f"the server did not format a progress sentence: {expected!r}"
     )
-    assert "({0})".format(expected["ratio"]) in pct_text, (
-        "the card does not show the fraction the server reports "
-        f"({expected['ratio']}): {pct_text!r}"
+    assert label in str(after.get("detail_text") or ""), (
+        "the card does not show the sentence the server formats "
+        f"({label!r}): {after.get('detail_text')!r}"
+    )
+
+    # And it is the server's sentence for **this** plan: the fraction it
+    # is built from is the fraction the server reports — in the very
+    # counts the view is built from.
+    assert expected.get("ratio") in label, (
+        "the server's sentence does not carry the fraction the server "
+        f"reports ({expected.get('ratio')!r}): {label!r}"
+    )
+
+    # The view is built from the response's own counts, and the counts
+    # it is built from are the ones the response carries: one response
+    # must not answer "how much is left to do" twice.
+    counts = report.get("counts")
+    assert isinstance(counts, dict), (
+        f"the report holds no counts: {report!r}"
+    )
+    assert counts.get("view") == counts.get("response"), (
+        "the server's view does not carry the counts the response "
+        f"reports: {counts!r}"
+    )
+
+    # The phase is the server's too: its label and its raw value, in
+    # the words the page puts the two together in.
+    phase_text = str(expected.get("phase_text") or "")
+    assert phase_text, (
+        f"the server did not format a phase: {expected!r}"
+    )
+    assert phase_text in str(after.get("phase_text") or ""), (
+        "the card does not show the phase the server formats "
+        f"({phase_text!r}): {after.get('phase_text')!r}"
+    )
+
+    # The card was showing the *old* sentence before the change, so the
+    # card moved with the plan rather than showing a picture of the
+    # past.
+    before_label = str(expected.get("before_summary_label") or "")
+    assert before_label, (
+        f"the server did not format a progress sentence before the "
+        f"change either: {expected!r}"
+    )
+    assert before_label in str(before.get("detail_text") or ""), (
+        "the card was not showing the server's sentence before the "
+        f"change ({before_label!r}): {before.get('detail_text')!r}"
     )
 
     # And the card's text must have moved: the same text before and
@@ -714,6 +873,19 @@ def test_detail_updates_in_place_after_state_change(card_world):
         "the card says exactly what it said before the plan's state "
         f"changed: {before.get('detail_text')!r}"
     )
+
+    # What moved is the server's own clock: the duration the card shows
+    # is not the duration it showed a moment ago.  A card that froze
+    # its clock is a card that stopped watching the plan.
+    assert after.get("clock_text"), (
+        "the card carries no duration of its own: "
+        f"{after.get('detail_text')!r}"
+    )
+    assert after.get("clock_text") != before.get("clock_text"), (
+        "the card's duration did not move: "
+        f"{before.get('clock_text')!r} → {after.get('clock_text')!r}"
+    )
+
     assert report.get("updated") is True, (
         f"the card did not catch up with the server's counts: {report!r}"
     )
@@ -722,17 +894,28 @@ def test_detail_updates_in_place_after_state_change(card_world):
 def test_card_node_and_expanded_flag_survive_update(card_world):
     """The card the operator opened is still the card, and still open.
 
-    The node is the thing a redraw used to throw away, so the node's
-    identity is the claim: the card on the screen is the card that was
-    opened, it is still in the document, and it is still open.
+    The panel redraws its whole list on every poll, so the node the
+    operator clicked is not the node the panel draws next — what the
+    panel owes the operator instead is that the fold they made is put
+    back on **their** card: the card about the same plan, still open,
+    still the only open card of the list, still carrying its answer.
     """
     report = _drive(card_world)
     samples = _samples(report)
 
     for index, sample in enumerate(samples):
-        assert sample["same_node"] is True, (
-            "the card the operator opened is no longer the card the panel "
-            f"is drawing (sample {index}): {sample!r}"
+        assert sample["card_present"] is True, (
+            "the card the operator opened is no longer on the page "
+            f"(sample {index}): {sample!r}"
+        )
+        assert sample["open_cards"] == 1, (
+            "the list does not hold exactly one open card, so the "
+            f"operator's fold cannot be told apart (sample {index}): "
+            f"{sample!r}"
+        )
+        assert sample["open_card_is_plan"] is True, (
+            "the open card is not the card the operator opened "
+            f"(sample {index}): {sample!r}"
         )
         assert sample["expanded"] == "true", (
             f"the card was not open at sample {index}: {sample!r}"

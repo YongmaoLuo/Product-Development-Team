@@ -119,17 +119,21 @@ def test_index_html_labels_the_finishing_section() -> None:
 
 
 def test_finishing_section_sits_between_the_queue_and_the_waiting() -> None:
-    """The section is drawn after 「队列」 and before 「等待中」.
+    """The section is drawn after the plan list and before 「等待中」.
 
-    The order is the reading order: what is coming, what is being
-    finished, what is being waited on.
+    The order is the reading order: what the scheduler is doing, what is
+    being finished, what is being waited on.  The panel's one list --
+    ``#scheduler-plan-list`` -- is the first of the three, and it is the
+    list every plan the scheduler knows about is drawn into, so a
+    finishing block that came before it would put the operator's own
+    list under a block about plans they are not waiting on.
     """
     view = _scheduler_view(_source(_INDEX_HTML))
-    queue = view.find("scheduler-queue")
+    plans = view.find('id="scheduler-plan-list"')
     finishing = view.find('id="scheduler-finishing-cards"')
     waiting = view.find('id="scheduler-waiting-table"')
-    assert -1 not in (queue, finishing, waiting), "调度视图里缺了一块"
-    assert queue < finishing < waiting, "收尾分区不在队列与等待中之间"
+    assert -1 not in (plans, finishing, waiting), "调度视图里缺了一块"
+    assert plans < finishing < waiting, "收尾分区不在计划列表与等待中之间"
 
 
 def test_app_js_defines_the_finishing_renderer() -> None:

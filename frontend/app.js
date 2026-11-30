@@ -14,28 +14,47 @@ window.verificationState = null;
 
 // --- Sidebar ---
 
-// The phases the sidebar knows how to name.  The execution phases
-// (running / failed / completed / stopped / verification / conflict /
-// archived) are named here too: they are the phases a plan spends most
-// of its life in, and a plan in one of them used to render as the raw
-// English word.  A phase this map does not know is shown as the raw
-// word it is (the `|| status` below) rather than as a word nobody else
-// uses.
-function phaseLabel(status) {
-    return {
-        new: "新建",
-        interviewed: "需求收集",
-        prd: "PRD已生成",
-        reviewed: "审阅中",
-        queued: "排队中",
-        running: "执行中",
-        failed: "失败",
-        completed: "已完成",
-        stopped: "已停止",
-        verification: "验证中",
-        conflict: "冲突",
-        archived: "已归档",
-    }[status] || status;
+/** The one place a phase becomes text.
+
+    The **label** is the server's: every row that carries a phase
+    carries its Chinese label beside it, read from one table
+    (``backend/plan_state.PHASE_LABELS``).  The frontend used to keep
+    two tables of its own and they disagreed — ``interviewed`` was
+    「需求收集」 in one and 「已访谈」 in the other — so the page showed
+    one plan under two names.  There is no table here any more: this
+    function combines what it is given.
+
+    The **phase** stays in the brackets: it is the machine value the
+    rest of the system speaks, and an operator reading 「验证中」 needs
+    to be able to name the phase without guessing.
+
+    A row that carries no label reads 「未知阶段」 — the server's own
+    fallback word.  A row that carries no phase shows its label alone.
+
+    The programmatic uses of a phase — ``phaseClass()``, the
+    conditionals that route a plan, the ``data-*`` attributes — do not
+    come through here: they read the raw phase, because they decide
+    *what* to show, not what the phase is called.
+
+    2026-11-20 (base 合并): base added a table of its own — a
+    ``phaseLabel`` helper keyed by the listing's status bucket — to
+    name the execution phases (running, failed, completed, stopped,
+    verification, conflict, archived) in the sidebar; this block is
+    where the two tables met.  Both sides want the same thing said: a
+    plan in one of those phases reads as a Chinese word in the sidebar,
+    not as ``running``.  That word now comes from the server's one
+    table, which already names every one of them (executing →
+    「执行中」, failed → 「失败」, completed → 「已完成」, stopped →
+    「已停止」, verification_running → 「验证中」, archived →
+    「已归档」), and every listing row carries it beside the phase.
+    So the sidebar says it through this function, and the frontend
+    keeps no second table to drift from the server's. */
+function formatPhase(entry) {
+    const { phase, label } = entry || {};
+    const raw = phase === null || phase === undefined ? "" : String(phase).trim();
+    const text = label === null || label === undefined ? "" : String(label).trim();
+    const name = text || "未知阶段";
+    return raw ? `${name}（${raw}）` : name;
 }
 
 function phaseClass(status) {
@@ -88,10 +107,15 @@ function renderSidebar(plans) {
         container.innerHTML = '<div class="sidebar-empty">暂无计划<br>点击 + 新建</div>';
         return;
     }
-    container.innerHTML = plans.map((p) => `
+    container.innerHTML = plans.map((p) => {
+        // The phase and its label are the server's; the pill's colour
+        // is the listing's own bucket, which is a CSS class and not a
+        // label — so it keeps reading the raw status.
+        const phaseText = formatPhase({ phase: p.phase, label: p.label });
+        return `
         <div class="sidebar-plan-item${escapeHtml(currentPlanId === p.id ? " active" : "")}" data-plan="${escapeHtml(p.id)}">
             <div class="sidebar-plan-name">${escapeHtml(p.id)}</div>
-            <div class="sidebar-plan-phase ${escapeHtml(phaseClass(p.status))}">${escapeHtml(phaseLabel(p.status))}</div>
+            <div class="sidebar-plan-phase ${escapeHtml(phaseClass(p.status))}">${escapeHtml(phaseText)}</div>
             <div class="sidebar-plan-dots">
                 <span class="sidebar-plan-dot${escapeHtml(p.steps.interview ? " done" : "")}"></span>
                 <span class="sidebar-plan-dot${escapeHtml(p.steps.prd ? " done" : "")}"></span>
@@ -101,7 +125,8 @@ function renderSidebar(plans) {
                 <span class="sidebar-plan-dot${escapeHtml(p.steps.tasks ? " done" : "")}"></span>
             </div>
         </div>
-    `).join("");
+    `;
+    }).join("");
 
     container.querySelectorAll(".sidebar-plan-item").forEach((item) => {
         item.addEventListener("click", () => {
@@ -260,10 +285,64 @@ function escapeHtml(value) {
         .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+// --- Step indicator ownership ---
+//
+// The step indicator (`#steps-nav`) sits in `<main>`, above every
+// view, and `show()` used to switch only the `.view` elements — the
+// indicator was never part of that switch.  So the scheduler page,
+// which creates no plan, showed the steps of a plan that was not
+// being created.
+//
+// The component stays where it is; what changed is who owns its
+// visibility.  `VIEW_STEPS_VISIBLE` is that ownership, declared: a
+// view key says whether the view shows the steps.  `show()` is the
+// only switch that reads it, so the indicator follows the view that
+// is on screen instead of being set by hand at each call site.
+//
+// A key that is not in the table shows no steps.  That is the safe
+// default: an unknown view is not known to be a creation-phase view,
+// so it does not claim the steps.
+const VIEW_STEPS_VISIBLE = {
+    interview: true,
+    prd: true,
+    prd_review: true,
+    tasks: true,
+    plans: false,
+    scheduler: false,
+};
+
+// The DOM id of a view → the key of `VIEW_STEPS_VISIBLE`.  The PRD
+// review view is the one the table calls `prd_review`; every other
+// view's id is its key with a `-view` suffix.
+const VIEW_STEP_KEYS = {
+    "interview-view": "interview",
+    "prd-view": "prd",
+    "review-view": "prd_review",
+    "tasks-view": "tasks",
+    "plans-view": "plans",
+    "scheduler-view": "scheduler",
+};
+
+// Does the view `id` show the step indicator?  An id that is in
+// neither table is unknown, and an unknown view shows no steps.
+function stepsVisibleFor(id) {
+    const key = VIEW_STEP_KEYS[id] ?? id;
+    return VIEW_STEPS_VISIBLE[key] === true;
+}
+
 function show(id) {
     $$(".view").forEach((v) => v.classList.add("hidden"));
     const el = $(`#${id}`);
     if (el) el.classList.remove("hidden");
+
+    // The step indicator follows the view that is on screen.  This is
+    // the only place that sets it: a caller that shows a view does
+    // not also have to decide whether the steps belong on the page.
+    const nav = $("#steps-nav");
+    if (nav) {
+        if (stepsVisibleFor(id)) nav.classList.remove("hidden");
+        else nav.classList.add("hidden");
+    }
     schedulerSyncUrl(id);
 }
 
@@ -713,14 +792,16 @@ async function loadPlans() {
     }
 
     container.innerHTML = plans
-        .map(
-            (p) => `
+        .map((p) => {
+            // The card's status class is the listing's own bucket; the
+            // text beside it is the phase and the label the server
+            // sent, put together by the one function that does that.
+            const phaseText = formatPhase({ phase: p.phase, label: p.label });
+            return `
         <div class="plan-card" data-plan="${escapeHtml(p.id)}">
             <div class="plan-card-header">
                 <span class="plan-id">${escapeHtml(p.id)}</span>
-                <span class="plan-status ${escapeHtml(p.status)}">${escapeHtml(
-                { new: "新建", interviewed: "已访谈", prd: "已生成PRD", reviewed: "已审阅", queued: "排队中" }[p.status] || p.status
-            )}</span>
+                <span class="plan-status ${escapeHtml(p.status)}">${escapeHtml(phaseText)}</span>
             </div>
             <div class="plan-requirement">${escapeHtml(p.requirement || "无需求描述")}</div>
             <div class="plan-steps">
@@ -731,8 +812,8 @@ async function loadPlans() {
                 <span class="plan-step-dot ${escapeHtml(p.steps.test ? "done" : "")}" title="测试"></span>
                 <span class="plan-step-dot ${escapeHtml(p.steps.tasks ? "done" : "")}" title="任务"></span>
             </div>
-        </div>`
-        )
+        </div>`;
+        })
         .join("");
 
     container.querySelectorAll(".plan-card").forEach((card) => {
@@ -1621,11 +1702,11 @@ function renderVerificationPanel(data) {
         const skippedVps = (data.vps || []).filter((v) => v.status === "skipped");
         const vpCountsContainer = $("#verification-counts-detail");
         if (vpCountsContainer) {
-            vpCountsContainer.innerHTML = `
-                ${renderTaskCountsStrip(data.counts)}
-                ${renderStatusDetailPanel("failed", "失败的验证点", failedVps)}
-                ${renderStatusDetailPanel("skipped", "跳过的验证点", skippedVps)}
-            `;
+            vpCountsContainer.innerHTML = [
+                renderProgressView(data.progress_view),
+                renderStatusDetailPanel("failed", "失败的验证点", failedVps),
+                renderStatusDetailPanel("skipped", "跳过的验证点", skippedVps),
+            ].join("");
         }
 
         if (container.children.length === 0 || !window.verificationState || idsChanged) {
@@ -1661,18 +1742,21 @@ async function fetchVerificationStatus() {
     if (!currentPlanId) return;
     try {
         // 2026-08-25: merge /status (plan + summary) with /progress
-        // (runtime per-VP status + counts). /status alone returns
+        // (runtime per-VP status). /status alone returns
         // the static plan definition with no per-VP status, so
         // the failed/skipped detail panel would always be empty.
-        const [statusResp, progressResp] = await Promise.all([
+        //
+        // The plan's own progress is not read from either of them: it
+        // comes from the plan status snapshot, already formatted.
+        const [statusResp, progressResp, progressView] = await Promise.all([
             api(`/verification/${currentPlanId}/status`),
             api(`/verification/${currentPlanId}/progress`).catch(() => null),
+            fetchProgressView(currentPlanId),
         ]);
         // Runtime overlays (preferred over /status's static fields):
         const data = Object.assign({}, statusResp);
         if (progressResp) {
             data.vps = progressResp.vps || [];
-            data.counts = progressResp.counts || data.counts;
             data.completed_vps = progressResp.completed_vps || [];
             data.failed_vps = progressResp.failed_vps || [];
             data.skipped_vps = progressResp.skipped_vps || [];
@@ -1682,6 +1766,9 @@ async function fetchVerificationStatus() {
             // renders this payload can show them.
             data.pending_decisions = progressResp.pending_decisions;
         }
+        // The progress view — the server's formatted progress. The
+        // panel renders it; it does not count the points again.
+        data.progress_view = progressView;
         window.verificationState = data;
         renderVerificationPanel(data);
     } catch (e) {
@@ -1792,7 +1879,7 @@ async function customExecuteRepairs() {
     }
 }
 
-async function resumeVerificationPanel(planId) {
+async function resumeVerificationPanel(planId, progressView = null) {
     const planPhase = currentPlanState?.current_phase || "";
     const isVerificationPhase = planPhase.startsWith("verification");
     const canStartVerification = ["queued", "executing"].includes(planPhase);
@@ -1810,6 +1897,9 @@ async function resumeVerificationPanel(planId) {
         }
 
         $("#verification-panel").classList.remove("hidden");
+        // The plan's progress is the server's formatted view — carried
+        // in, never counted here.
+        data.progress_view = progressView;
         window.verificationState = data;
         renderVerificationPanel(data);
         if (status === "running") {
@@ -2020,13 +2110,36 @@ async function showTasksView(planId) {
     currentPlanId = planId;
     setStep("tasks");
     show("tasks-view");
-    await loadTasks(planId);
+    // The plan's progress view is read once for this page and handed
+    // to the two renderers that show it: one snapshot, one answer.
+    const progressView = await fetchProgressView(planId);
+    await loadTasks(planId, progressView);
     await resumeExecutionPanel(planId);
-    await resumeVerificationPanel(planId);
+    await resumeVerificationPanel(planId, progressView);
     await loadUsagePanel(planId);
 }
 
-async function loadTasks(planId) {
+// The plan's progress view — the server's formatted progress.
+//
+// `/api/plan/{id}/status` is the one snapshot that carries
+// `progress_view`: the counts as a sentence and the duration as a
+// label, both formatted by the backend (`plan_status.build_progress_view`).
+// The page renders those two strings; it does not count the tasks
+// again, and it holds no clock of its own.
+//
+// A snapshot that cannot be read is not a failure of the page: the
+// detail still renders, it simply has no progress strip.
+async function fetchProgressView(planId) {
+    if (!planId) return null;
+    try {
+        const status = await api(`/plan/${planId}/status`);
+        return status.progress_view || null;
+    } catch {
+        return null;
+    }
+}
+
+async function loadTasks(planId, progressView = null) {
     showLoading("加载任务...");
     try {
         // The plan summary is read next to the task list because it
@@ -2040,6 +2153,7 @@ async function loadTasks(planId) {
         ]);
         renderTasks(Object.assign({}, taskData, {
             pending_decisions: summary ? summary.pending_decisions : undefined,
+            progress_view: progressView,
         }));
     } catch {
         $("#tasks-list").innerHTML = `
@@ -2083,14 +2197,6 @@ function renderTasks(data) {
     // payload has already put there.
     if (data.pending_decisions) renderPendingDecisions(data.pending_decisions);
 
-    const counts = data.counts || {
-        total: tasks.length,
-        completed: 0,
-        failed: 0,
-        skipped: 0,
-        in_progress: 0,
-        pending: 0,
-    };
     if (!tasks.length) {
         container.innerHTML = `
             <div class="empty-state"><p>暂无任务</p></div>
@@ -2102,36 +2208,54 @@ function renderTasks(data) {
     const skippedTasks = tasks.filter((t) => (t.status || "pending") === "skipped");
 
     container.innerHTML = [
-        renderTaskCountsStrip(counts),
+        renderProgressView(data.progress_view),
         renderStatusDetailPanel("failed", "失败的任务", failedTasks),
         renderStatusDetailPanel("skipped", "跳过的任务", skippedTasks),
         `<div class="tasks-card-list">${tasks.map((t) => renderTaskCard(t)).join("")}</div>`,
     ].join("");
 }
 
-// Counts strip — pill row above the task list. Same visual
-// language as the verification-points-list strip so the user
-// recognises it across views.
-function renderTaskCountsStrip(counts) {
-    const c = counts || {};
-    const pills = [
-        { key: "total", icon: "📊", label: "总数", color: "pending" },
-        { key: "completed", icon: "✅", label: "通过", color: "completed" },
-        { key: "failed", icon: "❌", label: "失败", color: "failed" },
-        { key: "skipped", icon: "⏭️", label: "跳过", color: "skipped" },
-        { key: "in_progress", icon: "🔄", label: "进行中", color: "in_progress" },
-        { key: "pending", icon: "⏳", label: "待执行", color: "pending" },
-    ];
+// Progress view — the server's formatted progress, laid out.
+//
+// The counts and the duration arrive as sentences: the backend formats
+// them once (plan_status build_progress_view) and ships them in
+// progress_view. This function only puts them on the screen — it
+// computes nothing. A frontend that re-derives "3/8" or "30 分 30 秒"
+// from raw numbers is a second dialect of the same facts, and the two
+// drift apart.
+//
+// The never-executed case is not special-cased here: the server says
+// "—", and "—" is what the page shows. The frontend holds no clock of
+// its own, so it has no duration it could fall back on.
+//
+// The pill row keeps the class the stylesheet already owns — the
+// stylesheet is not part of this change, and an unstyled strip would
+// read as a broken page.
+function renderProgressView(pv) {
+    if (!pv) return "";
+    const tasks = pv.tasks || {};
+    const runtime = pv.runtime || {};
+    const summaryLabel = tasks.summary_label || "";
+    const runtimeLabel = runtime.label || "";
+    // The phase arrives as a pair the server has already formatted: the
+    // raw machine value, kept for the programmatic readers, and the
+    // Chinese word the server read from its one table. formatPhase() is
+    // the one function that puts the two together — the frontend maps
+    // nothing itself.
+    const phaseText = formatPhase({
+        phase: pv.phase && pv.phase.code,
+        label: pv.phase && pv.phase.label,
+    });
+    // A plan may carry a phase and nothing else — no counts yet, no
+    // clock of its own. That is still a fact worth showing, so the
+    // phase alone keeps the strip alive.
+    const hasPhase = Boolean(pv.phase && (pv.phase.code || pv.phase.label));
+    if (!summaryLabel && !runtimeLabel && !hasPhase) return "";
     return `
-        <div class="task-counts-strip">
-            ${pills
-                .map(
-                    (p) => `
-                <span class="exec-badge ${p.color}">
-                    ${p.icon} ${p.label}: <strong>${c[p.key] ?? 0}</strong>
-                </span>`,
-                )
-                .join("")}
+        <div class="task-counts-strip progress-view">
+            <span class="exec-badge in_progress">📋 ${escapeHtml(summaryLabel)}</span>
+            <span class="exec-badge pending">⏱️ ${escapeHtml(runtimeLabel)}</span>
+            <span class="exec-badge pending" data-fact="phase">🧭 ${escapeHtml(phaseText)}</span>
         </div>
     `;
 }
@@ -2353,9 +2477,135 @@ function schedulerToggle(el, visible) {
     if (el) el.classList.toggle("hidden", !visible);
 }
 
-/** Render the capacity widget — used / total and the queue length.
-    The home widget and the scheduler view carry the same numbers: they
-    are read out of one read model, so they cannot disagree.
+/** The fleet strip — the readouts, out of one reading.
+
+    The row answers the operator's first question — 「how full is it?」
+    — and it answers it out of **one** reading: the fleet block the
+    scheduler's read model carries.  Both rows (the home page's and the
+    scheduler view's) are drawn here, so they cannot disagree, and no
+    second request is made to learn how busy the fleet is: a second
+    request is a second moment, and a plan may finish between them.
+
+    Three numbers, three dimensions, three units:
+
+    * 「计划数」 — how many plans are working (the fleet's
+      ``plan_count``), how many slots there are (``capacity``) and how
+      many plans are waiting (``queue``);
+    * 「并行 Agent」 — the load those plans carry (``agent_load``), with
+      the server's own unit for it (``agent_load_label``);
+    * 「活动条目数」 — the entries the backend is tracking
+      (``active_entries``), with its own unit
+      (``active_entries_label``).
+
+    Six plans holding six slots can carry eight agents, because one
+    plan may be executing *and* verifying at the same time.  Each
+    number keeps its own unit, so the operator can tell 「计划数少但
+    agent 多」 from 「计划数多但 agent 少」 at a glance — and the
+    entries are never dressed as agents.
+
+    The looks are the server's too: ``over_capacity`` and
+    ``high_load`` are read as they are, and the page compares no two
+    numbers of its own.  A fleet over its slots says so and is not
+    clamped — seven against six is seven, and that is the fact the
+    strip exists for. */
+function renderFleetStrip(fleet) {
+    const f = fleet && typeof fleet === "object" ? fleet : {};
+
+    // The plan readout: the plans that are working, the slots there
+    // are, and the plans waiting for one.
+    const planCount = fleetNumberText(f.plan_count);
+    const slots = fleetNumberText(f.capacity);
+    const waiting = fleetNumberText(f.queue);
+
+    // The load readout: the work the working plans carry, and the unit
+    // the server sent with it.  The unit travels with the number: a
+    // number without its unit is a number the operator has to guess at.
+    const agentLoad = fleetNumberText(f.agent_load);
+    const agentUnit = String(f.agent_load_label || "");
+
+    // The entries readout: the entries the backend is tracking.  A
+    // plan that executes and verifies at the same time is one plan and
+    // two entries, so this is a dimension of its own.
+    const entries = fleetNumberText(f.active_entries);
+    const entriesUnit = String(f.active_entries_label || "");
+
+    // The server's two booleans, read as they are.  A page that
+    // compared the numbers itself would be deciding a second time
+    // what the server has already decided.
+    const over = Boolean(f.over_capacity);
+    const high = Boolean(f.high_load);
+
+    const planReadout = [
+        ["#scheduler-capacity-used", planCount],
+        ["#scheduler-view-capacity-used", planCount],
+        ["#scheduler-capacity-total", slots],
+        ["#scheduler-view-capacity-total", slots],
+        ["#scheduler-capacity-queue", waiting],
+        ["#scheduler-view-capacity-queue", waiting],
+    ];
+
+    const agentReadout = [
+        ["#scheduler-capacity-agent-count", agentLoad],
+        ["#scheduler-view-agent-count", agentLoad],
+        ["#scheduler-capacity-agent-unit", agentUnit],
+        ["#scheduler-view-agent-unit", agentUnit],
+    ];
+
+    const entriesReadout = [
+        ["#scheduler-capacity-active-entries", entries],
+        ["#scheduler-view-active-entries", entries],
+        ["#scheduler-capacity-entries-unit", entriesUnit],
+        ["#scheduler-view-entries-unit", entriesUnit],
+    ];
+
+    [...planReadout, ...agentReadout, ...entriesReadout].forEach(
+        ([selector, text]) => schedulerSetText(selector, text)
+    );
+
+    // The over-capacity mark: the alarm, drawn as the alarm it is.  It
+    // stands next to the numbers it talks about, and those numbers are
+    // not clamped.
+    const flags = [
+        ["#scheduler-capacity-over", over],
+        ["#scheduler-view-capacity-over", over],
+    ];
+    flags.forEach(([selector, flagged]) => {
+        const el = $(selector);
+        if (!el) return;
+        el.classList.toggle("hidden", !flagged);
+        el.textContent = flagged ? "（超出）" : "";
+    });
+
+    // The load mark: a fleet carrying more work than it has slots for
+    // is busy, not broken — so it does not wear the alarm's mark, and
+    // it never stands in for one.
+    const loads = [
+        ["#scheduler-capacity-high", high],
+        ["#scheduler-view-capacity-high", high],
+    ];
+    loads.forEach(([selector, flagged]) => {
+        const el = $(selector);
+        if (!el) return;
+        el.classList.toggle("hidden", !flagged);
+    });
+}
+
+/** The number a readout draws — or a dash when the reading carries
+    none.  A dash says the server did not say; a zero says the server
+    said zero, and the two are not the same fact. */
+function fleetNumberText(value) {
+    if (value === null || value === undefined || value === "") return "—";
+    const number = Number(value);
+    return Number.isFinite(number) ? String(number) : "—";
+}
+
+/** Render the capacity control — the number in force, where it came
+    from, and the stamp of the reading it belongs to.
+
+    The numbers the operator reads are the fleet strip's (see
+    ``renderFleetStrip()``), and they are drawn there and nowhere
+    else: a number written in two places is two numbers, and the
+    operator cannot tell which of them the server had last said.
 
     The control that changes the capacity follows the server as well:
     the number in force is the server's, and the word beside it says
@@ -2374,30 +2624,6 @@ function schedulerToggle(el, visible) {
 function renderSchedulerCapacity(snapshot) {
     const capacity = (snapshot && snapshot.capacity) || {};
     const total = Number(capacity.total) || 0;
-    const used = Number(capacity.used) || 0;
-    const queued = Number(snapshot && snapshot.queue_length) || 0;
-    const over = Boolean(snapshot && snapshot.over_capacity);
-
-    const numbers = [
-        ["#scheduler-capacity-used", used],
-        ["#scheduler-view-capacity-used", used],
-        ["#scheduler-capacity-total", total],
-        ["#scheduler-view-capacity-total", total],
-        ["#scheduler-capacity-queue", queued],
-        ["#scheduler-view-capacity-queue", queued],
-    ];
-    numbers.forEach(([selector, value]) => schedulerSetText(selector, String(value)));
-
-    const flags = [
-        ["#scheduler-capacity-over", over],
-        ["#scheduler-view-capacity-over", over],
-    ];
-    flags.forEach(([selector, flagged]) => {
-        const el = $(selector);
-        if (!el) return;
-        el.classList.toggle("hidden", !flagged);
-        el.textContent = flagged ? "over-capacity" : "";
-    });
 
     schedulerSetText("#scheduler-view-generated-at", (snapshot && snapshot.generated_at) || "—");
 
@@ -2574,49 +2800,23 @@ function schedulerActionButtons(planId, actions, phase) {
         .join(" ");
 }
 
-/** How long one cached detail stays worth reading.
+/** The one plan whose card is open.
 
-    The panel polls its read model every five seconds, and an open card
-    is meant to show what the plan is doing **now**.  A detail that is
-    kept for ever shows the operator the answer they saw when they
-    opened the card, which is the opposite of what an open card is for.
+    The panel is an **accordion**: at most one card is open at any
+    moment, so the state is one value and not a collection of them.  A
+    collection would let two cards be open at once, and the read budget
+    would then depend on how many cards the operator happened to open
+    — the API's load would drift with the operator's curiosity, and two
+    detail panels would show two moments that do not belong together.
 
-    So a cached detail lives for one poll interval: long enough that
-    folding a card and opening it again is free, short enough that an
-    open card keeps up with the plan it is about. */
-const SCHEDULER_CARD_DETAIL_TTL_MS = 5000;
-
-/** The details a card has already fetched, keyed by the plan's id.
-
-    A card that is opened twice is asked for once: the second opening
-    reads what the first one brought back.  The cache is keyed by the
-    plan, so one plan's answer never stands in for another's.  Each
-    entry carries the moment it was fetched, so the panel can tell a
-    fresh answer from a stale one. */
-const _schedulerCardDetails = new Map();
-
-/** The failures a card's detail request ran into, keyed by the plan's
-    id.  A failure is remembered too: the panel repaints every five
-    seconds, and a plan whose detail cannot be read must go on saying
-    so instead of quietly going blank on the next repaint. */
-const _schedulerCardErrors = new Map();
-
-/** The plans whose detail is on its way.
-
-    A card that is opened asks for its detail, and the answer takes a
-    moment to arrive.  A repaint in between must not ask a second
-    time, so the plans that are being fetched are remembered until
-    their answer is here. */
-const _schedulerCardPending = new Set();
-
-/** The plans whose card the operator has opened.
-
-    The panel repaints every five seconds, and a card that is written
-    folded every time would fold itself out from under the operator
-    who opened it.  This set is what survives the repaint: the card is
-    written folded and then re-opened, and the detail it already has
-    is put back without asking for it again. */
-const _schedulerOpenCards = new Set();
+    The state is **not persisted**.  Not in ``localStorage``, not in
+    ``sessionStorage``, not in the URL: an open card shows what the plan
+    was doing a moment ago, and a page that came back with a restored
+    card would show that moment as if it were now — and a deep link to
+    a plan that has since finished would open a card that answers a
+    question nobody is asking.  So a reload brings every card back
+    folded, and the operator opens the one they are looking at again. */
+let _expandedPlanId = null;
 
 /** One plan's card.
 
@@ -2651,7 +2851,21 @@ const _schedulerOpenCards = new Set();
 function schedulerCard(row) {
     const item = row || {};
     const planId = item.plan_id ? String(item.plan_id) : "";
-    const phaseLabel = item.phase_label ? String(item.phase_label) : "";
+    // The plan's **name** — the title it carries, or its own id when
+    // it carries none.  The id stays on the card as its identity: it
+    // is what the buttons act on and what a detail is asked for.
+    const planName = item.plan_name ? String(item.plan_name) : planId;
+    // The group the card is drawn in — running, queued or terminal.
+    // It is the card's own attribute, and the stylesheet tells the
+    // three groups apart by it.
+    const span = item.span ? String(item.span) : "";
+    // The scheduler's rows name the label ``phase_label`` and the
+    // plans listing names it ``label``; both are the server's word for
+    // the phase, read from one table.  Read whichever arrived.
+    const phaseText = formatPhase({
+        phase: item.phase,
+        label: item.label || item.phase_label,
+    });
     const facts = Array.isArray(item.facts) ? item.facts : [];
 
     const factsHtml = facts
@@ -2669,15 +2883,15 @@ function schedulerCard(row) {
 
     const actionsHtml = item.actions_html ? String(item.actions_html) : "";
 
-    return `<div class="scheduler-plan-card" data-expanded="false" data-plan-id="${escapeHtml(planId)}">
+    return `<li class="scheduler-plan-card" data-expanded="false" data-plan-id="${escapeHtml(planId)}" data-span="${escapeHtml(span)}">
         <button type="button" class="scheduler-plan-header" data-scheduler-toggle="${escapeHtml(planId)}">
-            <strong>${escapeHtml(planId || "—")}</strong>
-            <span>${escapeHtml(phaseLabel || "—")}</span>
+            <strong>${escapeHtml(planName || "—")}</strong>
+            <span>${escapeHtml(phaseText)}</span>
             ${factsHtml}
         </button>
         <div class="scheduler-row-actions">${actionsHtml}</div>
         <div class="scheduler-plan-detail"></div>
-    </div>`;
+    </li>`;
 }
 
 /** The card of one plan, if the page is showing it. */
@@ -2910,9 +3124,16 @@ function schedulerSectionHtml(section) {
         const color = data.color ? String(data.color) : "grey";
         const title = data.title ? String(data.title) : "";
         const planId = data.plan_id ? String(data.plan_id) : "";
-        const badge = data.phase_label
-            ? String(data.phase_label)
-            : (data.phase ? String(data.phase) : "");
+        // The phase is worded by the server: it arrives as the raw
+        // value with the Chinese label beside it, and formatPhase() is
+        // the one function that puts the two together.  The panel does
+        // not fall back to the raw value on its own — a bare
+        // `verification_running` on the screen is the English value
+        // where the server's word belongs.
+        const badge = formatPhase({
+            phase: data.phase,
+            label: data.phase_label,
+        });
         return `<div class="scheduler-detail-section scheduler-detail-status" data-section="status" data-status-color="${escapeHtml(color)}">
             <span class="scheduler-detail-status-dot"></span>
             <span class="scheduler-detail-section-title">${escapeHtml(title)}</span>
@@ -3120,26 +3341,60 @@ function schedulerCardErrorHtml(message) {
     return `<p><span class="exec-badge failed">详情读取失败</span> ${escapeHtml(message || "未知错误")}</p>`;
 }
 
-/** Whether what a card shows has gone stale.
+/** Put the answer into the card, if that card is still the open one.
 
-    A cached detail is worth reading until it is older than the panel's
-    poll interval.  After that it says what the plan was doing a while
-    ago, and an open card has to ask again — an open card that never
-    catches up is a screenshot of the past.
+    The panel redraws its cards every five seconds, and a redraw
+    replaces the card a request was made from.  So the card is looked
+    up **again** after the request, and the answer goes to the card
+    that is on the page now — an answer written into a card that is no
+    longer there is an answer nobody reads.
 
-    A plan whose detail was never fetched is not stale: there is
-    nothing to be stale, and the card that has not been opened yet is
-    not the panel's to fetch. */
-function schedulerCardDetailStale(planId) {
-    const cached = _schedulerCardDetails.get(planId);
-    if (cached) {
-        return Date.now() - cached.at >= SCHEDULER_CARD_DETAIL_TTL_MS;
+    A card that is no longer the open one is left alone: the operator
+    folded it, or opened another one, while the answer was on its way,
+    and a word written into a folded card is a word nobody asked for. */
+function schedulerWriteCardDetail(detail) {
+    if (!detail) return;
+    if (_expandedPlanId !== detail.planId) return;
+    const card = schedulerCardElement(detail.planId);
+    if (!card) return;
+    const box = card.querySelector(".scheduler-plan-detail");
+    if (box) box.innerHTML = detail.html;
+}
+
+/** Ask the open plan how it is doing.
+
+    This is the **second** read of a tick.  The read model says which
+    plans run and which wait; the open card says what the one plan the
+    operator opened is doing right now.  The two are two reads on
+    purpose — the plan's own progress is not in the read model, and the
+    panel does not go and build it out of the model's fields.
+
+    The wording is the server's: the status carries a ``progress_view``
+    the backend has already formatted (the counts as a sentence, the
+    duration as a label), and ``renderProgressView`` only lays it out.
+    A front end that re-derived "3/8" from raw numbers would be a
+    second dialect of the same facts, and the two would drift.
+
+    At most one card is open, so this is at most one request per tick.
+    A panel whose cards are all folded spends the read model alone —
+    there is no open plan to ask about.
+
+    The answer is handed back rather than written into the card: the
+    caller knows whether a redraw is coming, and the answer belongs in
+    the card that is on the page when it lands. */
+async function refreshExpandedPlan() {
+    const planId = _expandedPlanId;
+    if (!planId) return null;
+    try {
+        const payload = await api(`/plan/${encodeURIComponent(planId)}/status`);
+        const html = renderProgressView(payload && payload.progress_view);
+        return { planId: planId, html: html || "<p>这个计划还没有进度信息</p>" };
+    } catch (err) {
+        // The failure belongs to this card: say what went wrong here
+        // rather than leaving the list blank.
+        const message = err && err.message ? err.message : String(err || "");
+        return { planId: planId, html: schedulerCardErrorHtml(message) };
     }
-    const failed = _schedulerCardErrors.get(planId);
-    if (failed) {
-        return Date.now() - failed.at >= SCHEDULER_CARD_DETAIL_TTL_MS;
-    }
-    return false;
 }
 
 /** Open one card, or fold it again.
@@ -3149,199 +3404,322 @@ function schedulerCardDetailStale(planId) {
     endpoint is called — opening a card is the operator's business,
     not the plan's.
 
-    Opening is the one moment the plan's progress lines are asked for.
-    A folded card is worth exactly what the panel already knows, and
-    asking for the rest of it up front would spend a request per plan
-    on every five-second poll.  A card that was opened before is not
-    asked again: the lines are kept, keyed by the plan's id, so
-    opening and folding and opening again is one request, not two.
+    Opening is the one moment the plan's own status is asked for, and
+    it is asked for once: the card is opened, the status is read, and
+    the answer goes into that card.
 
-    An answer that has **grown old** is refreshed in the background:
-    the card shows what it has until the new answer is here, and the
-    card is never blank while it waits.
+    The panel is an **accordion**: opening another card folds this one,
+    so at most one card is open at any moment — and the read budget
+    does not grow with the number of cards the operator opened.
 
-    A plan whose detail cannot be read says so **in its own card**:
-    the failure is that card's business, and a list that went blank
-    because one plan could not be read is a worse answer than a card
-    that says what went wrong. */
-async function toggleSchedulerCard(planId) {
-    const id = planId ? String(planId) : "";
-    const card = schedulerCardElement(id);
-    if (!card) return;
-
-    const detail = card.querySelector(".scheduler-plan-detail");
-    const wasExpanded = card.dataset.expanded === "true";
-
-    // The fold itself: the attribute, and nothing else.
-    card.dataset.expanded = wasExpanded ? "false" : "true";
-    if (wasExpanded) {
-        _schedulerOpenCards.delete(id);
-        return;
-    }
-    _schedulerOpenCards.add(id);
-
-    // Asked before?  Then the answer is already here — and asking
-    // again would be a second request for the same words.
-    const cached = _schedulerCardDetails.get(id);
-    if (cached) {
-        if (detail) detail.innerHTML = schedulerCardDetailHtml(cached.payload);
-        // The answer has grown old: the new one is asked for in the
-        // background, and the card keeps what it has until it is here.
-        if (schedulerCardDetailStale(id)) {
-            loadInBackground(() => schedulerRefreshCardDetail(id), "card detail refresh");
-        }
-        return;
-    }
-    const failed = _schedulerCardErrors.get(id);
-    if (failed) {
-        if (detail) detail.innerHTML = schedulerCardErrorHtml(failed.message);
-        // A failure that has grown old is worth asking about again.
-        if (schedulerCardDetailStale(id)) {
-            loadInBackground(() => schedulerRefreshCardDetail(id), "card detail refresh");
-        }
-        return;
-    }
-
-    // Already on its way?  Then it is asked once, not twice.
-    if (_schedulerCardPending.has(id)) return;
-
-    _schedulerCardPending.add(id);
-    try {
-        const payload = await api(`/scheduler/plan/${encodeURIComponent(id)}/detail`);
-        _schedulerCardDetails.set(id, {payload: payload, at: Date.now()});
-        _schedulerCardErrors.delete(id);
-        // The panel redraws its cards every five seconds, and a
-        // redraw replaces the card the request was made from.  The
-        // answer goes to the card that is on the page now — an answer
-        // written into a card that is no longer there is an answer
-        // nobody reads.
-        const current = schedulerCardElement(id);
-        const currentDetail = current ? current.querySelector(".scheduler-plan-detail") : null;
-        if (currentDetail) currentDetail.innerHTML = schedulerCardDetailHtml(payload);
-    } catch (err) {
-        // The failure belongs to this card: say what went wrong here
-        // rather than leaving the list blank.
-        const message = err && err.message ? err.message : String(err || "");
-        _schedulerCardErrors.set(id, {message: message, at: Date.now()});
-        // A card that still holds an answer keeps it: a failure is no
-        // reason to empty a card that has something to say.
-        if (_schedulerCardDetails.has(id)) return;
-        const current = schedulerCardElement(id);
-        const currentDetail = current ? current.querySelector(".scheduler-plan-detail") : null;
-        if (currentDetail) currentDetail.innerHTML = schedulerCardErrorHtml(message);
-    } finally {
-        _schedulerCardPending.delete(id);
-    }
-}
-
-/** Ask for one card's detail again, without taking the card's content
-    away.
-
-    A card's detail goes stale while the operator is looking at it: the
-    panel polls every five seconds, and the cached answer is worth
-    reading for exactly as long as that.  When it grows old the card
-    has to catch up — but catching up is a **background** job.  The
-    answer the card already has stays on the screen until the new one
-    arrives, and the new one replaces it in place.
-
-    So this never empties a card.  It asks once (a card that is
-    already being fetched is not asked again), it asks only for a card
-    that is **open** — a folded card is fetched when the operator opens
-    it, not behind their back — and it asks through ``api()`` like
-    every other request the page makes.
-
-    A failure is not the end of the card either: a card that still has
-    an answer keeps it, and only a card with nothing to show says what
-    went wrong. */
-async function schedulerRefreshCardDetail(planId) {
+    Folding asks for nothing.  A folded card is worth exactly what the
+    panel already knows, and a click that was only meant to look must
+    not spend a request. */
+async function togglePlanCard(planId) {
     const id = planId ? String(planId) : "";
     if (!id) return;
     const card = schedulerCardElement(id);
     if (!card) return;
-    // Only a card the operator has open is worth keeping fresh.
-    if (card.dataset.expanded !== "true") return;
-    // Already on its way: one card, one request.
-    if (_schedulerCardPending.has(id)) return;
 
-    _schedulerCardPending.add(id);
-    try {
-        const payload = await api(`/scheduler/plan/${encodeURIComponent(id)}/detail`);
-        _schedulerCardDetails.set(id, {payload: payload, at: Date.now()});
-        _schedulerCardErrors.delete(id);
-        // The panel redraws its cards between the question and the
-        // answer, so the card is looked up **again**: the answer goes
-        // to the card that is on the page now.
-        const current = schedulerCardElement(id);
-        const currentDetail = current ? current.querySelector(".scheduler-plan-detail") : null;
-        if (!currentDetail) return;
-        const html = schedulerCardDetailHtml(payload);
-        // Nothing changed: the card is left exactly as it is.
-        if (currentDetail.innerHTML === html) return;
-        currentDetail.innerHTML = html;
-    } catch (err) {
-        const message = err && err.message ? err.message : String(err || "");
-        _schedulerCardErrors.set(id, {message: message, at: Date.now()});
-        // A card that still holds an answer keeps it: a refresh that
-        // failed learned nothing, and what the card shows is still the
-        // best answer there is.
-        if (_schedulerCardDetails.has(id)) return;
-        const current = schedulerCardElement(id);
-        const currentDetail = current ? current.querySelector(".scheduler-plan-detail") : null;
-        if (currentDetail) currentDetail.innerHTML = schedulerCardErrorHtml(message);
-    } finally {
-        _schedulerCardPending.delete(id);
+    // The card that is open, if it is another one, folds itself.
+    if (_expandedPlanId && _expandedPlanId !== id) {
+        const previous = schedulerCardElement(_expandedPlanId);
+        if (previous) {
+            previous.dataset.expanded = "false";
+            const previousDetail = previous.querySelector(".scheduler-plan-detail");
+            if (previousDetail) previousDetail.innerHTML = "";
+        }
     }
+
+    // The same card, clicked again: it folds, and nothing is asked for.
+    if (_expandedPlanId === id) {
+        _expandedPlanId = null;
+        card.dataset.expanded = "false";
+        const detail = card.querySelector(".scheduler-plan-detail");
+        if (detail) detail.innerHTML = "";
+        return;
+    }
+
+    _expandedPlanId = id;
+    card.dataset.expanded = "true";
+    const detail = await refreshExpandedPlan();
+    schedulerWriteCardDetail(detail);
 }
 
-/** Put the cards the operator has opened back the way they left them.
+/** Put the open card back the way the operator left it.
 
-    The panel repaints every five seconds.  A card that was written
-    folded and left folded would close itself under the operator's
-    eyes, and the detail they had asked for would go with it — so the
-    open cards are re-opened after the repaint, and the detail they
-    already have is put back **without asking for it again**.
+    The panel repaints every five seconds.  A card that is written
+    folded every time would fold itself out from under the operator who
+    opened it, so the card that is open is re-opened after the repaint.
 
-    The repaint does not go through the toggle: the toggle is the
-    operator's, and going through it would fold the card and open it
-    again every five seconds.  Here the card is simply put back the
-    way the operator left it.
-
-    What they have may be stale, though: an open card is a window on
-    what the plan is doing now, and a window that shows the past is a
-    picture.  So a card whose detail has grown old is **refreshed** —
-    in the background, with the answer the card already has left on
-    the screen until the new one arrives.  The cached answer is not
-    dropped: dropping it is what made the card go blank. */
-function schedulerRestoreOpenCards() {
-    for (const planId of Array.from(_schedulerOpenCards)) {
-        const card = schedulerCardElement(planId);
-        if (!card) {
-            // The plan is not on the page any more — it was finished,
-            // or it was taken off the queue.  There is nothing left to
-            // keep open.
-            _schedulerOpenCards.delete(planId);
-            continue;
-        }
-        // The card stays open.  The repaint must not close it under
-        // the operator's eyes.
-        card.dataset.expanded = "true";
-        const detail = card.querySelector(".scheduler-plan-detail");
-        if (detail) {
-            const cached = _schedulerCardDetails.get(planId);
-            if (cached) {
-                detail.innerHTML = schedulerCardDetailHtml(cached.payload);
-            } else {
-                const failed = _schedulerCardErrors.get(planId);
-                if (failed) detail.innerHTML = schedulerCardErrorHtml(failed.message);
-            }
-        }
-        // What the card shows has grown old: the new answer is asked
-        // for in the background.  The card keeps what it has until the
-        // new answer is here — it never goes blank.
-        if (schedulerCardDetailStale(planId)) {
-            loadInBackground(() => schedulerRefreshCardDetail(planId), "card detail refresh");
-        }
+    A plan that is not on the page any more — it was finished, or it
+    was taken off the queue — has no card to open, so nothing is
+    open. */
+function schedulerRestoreExpandedCard() {
+    if (!_expandedPlanId) return;
+    const card = schedulerCardElement(_expandedPlanId);
+    if (!card) {
+        _expandedPlanId = null;
+        return;
     }
+    card.dataset.expanded = "true";
+}
+
+/** The order the cards are drawn in: what runs, what waits, what is
+    over.  The list says the same order in its own attribute; this is
+    the copy the script draws by. */
+const SCHEDULER_SPAN_ORDER = ["running", "queued", "terminal"];
+
+/** The label of one of a card's own measurements, or the dash.
+
+    The server measured these while it read the row the card is drawn
+    from, and it wrote them as labels — 「30 分 30 秒」, 「占用」.  The
+    card shows them as they are: a second measurement would be a
+    second answer to the same question.
+
+    A measurement the server did not make is the dash: "there is
+    nothing here", not "not filled in yet". */
+function schedulerCardLabel(value) {
+    if (value === null || value === undefined) return "—";
+    const text = String(value).trim();
+    return text || "—";
+}
+
+/** The panel's three states.
+
+    They are three different elements and exactly one of them is on
+    screen at a time:
+
+    * 空态 — the read succeeded and it carried no plan;
+    * 错误态 — the read failed and there is nothing to keep;
+    * 过期态 — the read failed and the panel still holds the last good
+      frame.
+
+    「没有计划」 and 「没读到计划」 are different facts, and an operator
+    who reads the first one when the second one happened believes
+    every plan has finished.  So they are three branches and three
+    containers, and the script says which one it is in rather than
+    saying something that could mean any of them. */
+const SCHEDULER_STATE_OK = "ok";
+const SCHEDULER_STATE_EMPTY = "empty";
+const SCHEDULER_STATE_ERROR = "error";
+const SCHEDULER_STATE_STALE = "stale";
+
+/** The mark a duration carries once the read that measured it is old.
+
+    The duration on a card is the server's own measurement of the
+    plan's clock, taken on the read that drew the card.  When that
+    read fails the number on screen has stopped walking — and a
+    number that has stopped walking has to say so, or it reads as a
+    live number that happens not to have moved. */
+const SCHEDULER_STALE_MARK = "（已过期）";
+
+/** The moment the last read that succeeded landed.
+
+    It is the **banner's** timestamp and nothing else: the stale banner
+    says how old the frame it kept is, and this is the moment that
+    answers it.  It does not decide which state a failure is drawn as —
+    the panel asks the scene for that (see renderSchedulerErrorOrStale),
+    because a read that succeeded and carried no plan drew no card, and
+    a timestamp cannot tell that apart from a read that drew a frame. */
+let _schedulerLastSuccessAt = null;
+
+/** Show exactly one of the panel's three states.
+
+    Each container is shown only when the state is its own, so the
+    three can never be on screen together — and one state drawn in
+    two places is not one state: the operator would read two facts
+    where there is one. */
+function renderSchedulerState(state) {
+    schedulerToggle($("#scheduler-empty"), state === SCHEDULER_STATE_EMPTY);
+    schedulerToggle($("#scheduler-error"), state === SCHEDULER_STATE_ERROR);
+    schedulerToggle($("#scheduler-stale-banner"), state === SCHEDULER_STATE_STALE);
+}
+
+/** Empty the panel's list of cards.
+
+    The two states that have nothing to show call this: no card is
+    drawn, and a row of grey boxes would read as 「the plans are
+    coming」 — which is a promise the panel cannot keep. */
+function clearSchedulerPlans() {
+    const body = $("#scheduler-plan-list");
+    if (!body) return;
+    body.innerHTML = "";
+    schedulerToggle(body, false);
+}
+
+/** The empty state: the read succeeded and it carried no plan.
+
+    The operator is told so, and offered the way out of it: a new plan
+    is the only thing that makes this answer different next time. */
+function renderSchedulerEmptyState() {
+    clearSchedulerPlans();
+    renderSchedulerState(SCHEDULER_STATE_EMPTY);
+}
+
+/** The error state: the read failed and there is nothing to keep.
+
+    The reason is written out, because 「读取失败」 on its own leaves
+    the operator guessing, and a retry is offered because the failure
+    may be over in a second. */
+function renderSchedulerErrorState(message) {
+    schedulerSetText("#scheduler-error-reason", message);
+    clearSchedulerPlans();
+    renderSchedulerState(SCHEDULER_STATE_ERROR);
+}
+
+/** The stale state: the read failed and the frame it had is kept.
+
+    The frame is the last thing the server said about the fleet, and
+    it is worth more than an error that replaced it — the operator may
+    be looking at a plan that is running right now.  So the cards stay
+    and the banner says how old they are. */
+function renderSchedulerStaleState(message) {
+    schedulerSetText("#scheduler-stale-time", schedulerClockText(_schedulerLastSuccessAt));
+    schedulerSetText("#scheduler-stale-reason", message ? `（${message}）` : "");
+    markSchedulerDurationsStale();
+    renderSchedulerState(SCHEDULER_STATE_STALE);
+}
+
+/** The moment of the last good read, as hh:mm:ss.
+
+    A time of day is what an operator can compare with the clock on
+    their own wall; a full timestamp is noise on a panel that
+    refreshes every five seconds. */
+function schedulerClockText(when) {
+    const date = when instanceof Date ? when : new Date(when);
+    if (!date || Number.isNaN(date.getTime())) return "—";
+    const pad = (number) => String(number).padStart(2, "0");
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/** Mark the durations on the cards as expired.
+
+    Only the runtime fact is marked: it is the one that was a live
+    measurement a moment ago, and it is the one that stops walking
+    when the read that measured it fails. */
+function markSchedulerDurationsStale() {
+    const facts = document.querySelectorAll('#scheduler-plan-list [data-fact="runtime"]');
+    facts.forEach((fact) => {
+        fact.setAttribute("data-stale", "true");
+        const text = fact.textContent || "";
+        if (text.indexOf(SCHEDULER_STALE_MARK) === -1) {
+            fact.textContent = `${text} ${SCHEDULER_STALE_MARK}`;
+        }
+    });
+}
+
+/** The read failed.  The panel says which kind of failure this is.
+
+    The criterion is the **scene**, not a memory of it: how many cards
+    the list holds right now.  A panel that holds a frame keeps it and
+    shows the stale banner; a panel that holds nothing shows the error
+    state — the reason and a retry.  The two say very different things
+    to the operator: one says 「here is what I knew a moment ago」, the
+    other says 「I know nothing」.
+
+    The question is asked of the document, because the document is the
+    only thing that knows.  A read that succeeded and carried no plan
+    drew no card, so the failure after it has nothing to keep — and a
+    memory of 「the last read succeeded」 would call that a frame and
+    hang a banner about one over a list that has never held anything. */
+function renderSchedulerErrorOrStale(err) {
+    const message = err && err.message ? String(err.message) : "调度请求失败";
+    const drawnCards = document.querySelectorAll("#scheduler-plan-list [data-plan-id]");
+    if (!drawnCards.length) {
+        renderSchedulerErrorState(message);
+        return;
+    }
+    renderSchedulerStaleState(message);
+}
+
+/** Every plan the scheduler knows about, drawn as one list of cards.
+
+    The rows come from the read model's own ``plans`` — one row per
+    plan, and every row carries the four things a folded card shows:
+    the plan's name, its phase, how long it has been running and
+    whether it holds capacity.  All four come out of the **same** row,
+    so the card cannot show two moments at once: a card whose phase is
+    from one read and whose duration is from another would look right
+    and be wrong.
+
+    The duration is the **plan** clock — the time since the plan itself
+    started, measured by the server on this very read.  The slot clock
+    is not read here at all: it restarts at zero when the scheduler
+    restarts, and a card that said 「0 秒」 for a plan that has been
+    working for half an hour would tell the operator the plan has just
+    started.
+
+    A folded card costs nothing beyond the read that drew it: no
+    plan's detail is asked for until the operator opens its card. */
+function renderSchedulerCards(state) {
+    const data = state && typeof state === "object" ? state : {};
+    const rows = Array.isArray(data.plans) ? data.plans : [];
+    const body = $("#scheduler-plan-list");
+    if (!body) return;
+
+    if (!rows.length) {
+        // The read succeeded and it carried no plan: the empty state.
+        // It is a fact about a read that worked, so it is never
+        // reached from a read that failed.
+        renderSchedulerEmptyState();
+        return;
+    }
+
+    // The groups come in the order the operator reads them: what runs,
+    // what waits, what is over.  The sort is a **stable** one, so the
+    // plans of one group keep the order the read model gave them, and
+    // a group the order does not name goes last rather than not at
+    // all: a plan in a group nobody knows about is still a plan.
+    const spanRank = (span) => {
+        const index = SCHEDULER_SPAN_ORDER.indexOf(String(span || ""));
+        return index === -1 ? SCHEDULER_SPAN_ORDER.length : index;
+    };
+    const ordered = rows
+        .map((row, index) => ({row: row || {}, index: index}))
+        .sort((a, b) => {
+            const bySpan = spanRank(a.row.span) - spanRank(b.row.span);
+            return bySpan !== 0 ? bySpan : a.index - b.index;
+        })
+        .map((entry) => entry.row);
+
+    body.innerHTML = ordered
+        .map((row) => {
+            const item = row || {};
+            const planId = item.plan_id ? String(item.plan_id) : "";
+            const runtime = item.runtime || {};
+            const capacity = item.capacity || {};
+            // The buttons are the phase's own: the matrix says what the
+            // server accepts, so a button on screen is a button the
+            // command will carry out.
+            const actions = SCHEDULER_ACTIONS_BY_PHASE[item.phase] || [];
+            return schedulerCard({
+                ...item,
+                facts: [
+                    {
+                        name: "runtime",
+                        label: "已运行",
+                        value: schedulerCardLabel(runtime.label),
+                    },
+                    {
+                        name: "capacity",
+                        label: "容量",
+                        value: schedulerCardLabel(capacity.label),
+                    },
+                ],
+                actions_html: actions.length
+                    ? schedulerActionButtons(planId, actions, item.phase)
+                    : "",
+            });
+        })
+        .join("");
+
+    // The read succeeded and it carried plans: the panel is in no
+    // state at all, and the stale banner and the error state both go
+    // off the screen — a failure that has been over must not outlive
+    // the read that ended it.
+    schedulerToggle(body, true);
+    renderSchedulerState(SCHEDULER_STATE_OK);
 }
 
 /** The queue, in the order the server gave it.  An empty queue is an
@@ -3762,9 +4140,10 @@ function schedulerWaitingActions(item, options) {
 // all, and a plan whose finishing stage failed looks like a plan that
 // is still working.
 //
-// The block is drawn from the server's own answer
-// (``GET /api/scheduler/finishing``): the phase, the failing items
-// and the waits are all the server's, and the panel draws them.
+// The block is drawn from the server's own answer — the read model
+// (``GET /api/scheduler/state``) carries the rows under
+// ``finishing_plans``: the phase, the failing items and the waits are
+// all the server's, and the panel draws them.
 
 /** How many failing items one card lists.
 
@@ -3842,7 +4221,14 @@ function schedulerFinishingCardHtml(plan) {
     const item = plan || {};
     const planId = String(item.plan_id || "");
     const phase = String(item.phase || "");
-    const label = String(item.phase_label || phase || "—");
+    // The badge names the phase the way every other display names it:
+    // the server's Chinese label beside the raw phase code, both put
+    // together by the one combination function.  A row that carries no
+    // label reads 「未知阶段」 — the same Chinese fallback the other
+    // displays use — so the raw phase never stands alone as the only
+    // visible word.  The badge's *colour* still reads the raw phase:
+    // that is a programmatic decision, not a name.
+    const phaseText = formatPhase({ phase: item.phase, label: item.phase_label });
 
     const failures = schedulerFinishingFailures(item.postprocess);
     const shown = failures.slice(0, SCHEDULER_FINISHING_ITEM_LIMIT);
@@ -3866,7 +4252,7 @@ function schedulerFinishingCardHtml(plan) {
     return `<article class="scheduler-finishing-card" data-plan-id="${escapeHtml(planId)}">
         <div class="scheduler-finishing-header">
             <span class="scheduler-finishing-id">${escapeHtml(planId || "—")}</span>
-            <span class="scheduler-finishing-badge ${schedulerFinishingBadgeClass(phase)}">${escapeHtml(label)}</span>
+            <span class="scheduler-finishing-badge ${schedulerFinishingBadgeClass(phase)}">${escapeHtml(phaseText)}</span>
             <span class="scheduler-finishing-time">${escapeHtml(schedulerLocalTime(item.updated_at))}</span>
         </div>
         ${items}
@@ -3896,22 +4282,23 @@ function renderSchedulerFinishing(plans) {
     schedulerToggle($("#scheduler-finishing-empty"), false);
 }
 
-/** Read the finishing block's own answer.
+/** Draw the finishing block out of the read model's own rows.
 
-    The read is a **second** one, and it rides along with the state
-    read rather than owning a timer of its own.
+    The rows come out of the very document the panel already read —
+    the state document carries them under ``finishing_plans`` — so
+    this block costs no read of its own.  There is one read model, and
+    the finishing block is part of it.
 
     A failure here is a failure of an addition to the panel, not of
     the panel: the last frame stays on screen and the failure is
     written to the console.  It never paints over a panel that is
     otherwise working. */
-async function loadSchedulerFinishing() {
+async function loadSchedulerFinishing(plans) {
     try {
-        const data = await api("/scheduler/finishing");
-        const plans = Array.isArray(data) ? data : (data.plans || []);
-        renderSchedulerFinishing(plans);
+        const rows = Array.isArray(plans) ? plans : [];
+        renderSchedulerFinishing(rows);
         schedulerClearPollError("finishing");
-        return plans;
+        return rows;
     } catch (err) {
         schedulerLogPollError(err, "finishing");
         return [];
@@ -4019,9 +4406,16 @@ function renderSchedulerTerminalPlans(plans) {
             const planId = plan && plan.id ? String(plan.id) : "";
             const phase = schedulerPlanPhase(plan);
             const actions = SCHEDULER_ACTIONS_BY_PHASE[phase] || [];
+            // The row's text is the phase and the label the server sent;
+            // the phase that decides which buttons the row offers stays
+            // the raw one.
+            const phaseText = formatPhase({
+                phase: plan.phase || phase,
+                label: plan.label,
+            });
             return `<tr>
                 <td>${escapeHtml(planId)}</td>
-                <td>${escapeHtml(phase || "—")}</td>
+                <td>${escapeHtml(phaseText)}</td>
                 <td class="scheduler-row-actions">${schedulerActionButtons(planId, actions, phase)}</td>
             </tr>`;
         })
@@ -4040,9 +4434,18 @@ function renderScheduler(snapshot) {
     // them — the panel does not take that on trust, because a plan
     // drawn twice would show the operator two different things.
     const data = withoutFrameworkFixes(snapshot);
+    // The strip first: the numbers the operator reads come out of the
+    // read model's own fleet block, and the control that follows them
+    // is drawn after.
+    renderFleetStrip(data.fleet);
     renderSchedulerCapacity(data);
-    renderSchedulerQueue(data);
-    renderSchedulerRunning(data);
+    // The panel's one list: every plan the read model knows about,
+    // drawn from the read model's own rows — one row per plan, and
+    // every row carries the four things a folded card shows.
+    renderSchedulerCards(data);
+    // The waiting list: what the operator is waiting for — one row per
+    // wait, with the question and the time left on it, and the three
+    // operations the operator may carry out on it.
     renderSchedulerWaiting(data);
     // The lane's own column, drawn from the snapshot as it came in.
     renderFrameworkFixes(snapshot);
@@ -4050,40 +4453,34 @@ function renderScheduler(snapshot) {
     // for the operator's answer is answered by the same document that
     // answers what is running.
     renderReviewQueue(data.review_queue);
-    // The cards are written folded; the ones the operator opened are
-    // re-opened here, so a repaint does not close them under the
+    // The cards are written folded; the one the operator opened is
+    // re-opened here, so a repaint does not close it under the
     // operator's eyes.
-    schedulerRestoreOpenCards();
+    schedulerRestoreExpandedCard();
 }
 
 // --- The framework-fix lane's own column ---
 
-/** The badge's word for each of the lane's display states.
+/** The badge's word for one entry of the lane's column.
 
-    The five states are a **closed** set — the backend's own vocabulary
-    (``framework_fix.read_model.DISPLAY_STATES``) — and this table
-    carries exactly those five words and no others.  A state nobody
-    wrote a word for would render as a raw token, and a raw token
-    tells the operator nothing; so the table and the backend's set
-    have to be the same set, and the gate that checks it says so. */
-const FRAMEWORK_FIX_BADGE_LABELS = {
-    blocked_on_framework_fix: "被框架缺陷阻塞",
-    waiting_on_user_merge: "等待合并",
-    framework_fix_exhausted: "轮次耗尽",
-    scheduler_deadlock_suspected: "疑似调度死锁",
-    reopened: "合入后重现",
-};
+    The words are the **server's**: the read model hands the state and
+    its label down together (``display_state`` and ``display_label``),
+    so the panel writes down the word it is given instead of making one
+    up.  The page keeps no table of its own — a second table is a
+    second answer to the same question, and the phase labels already
+    live in one place on the server (``plan_state.PHASE_LABELS``).
 
-/** The badge's word for one display state.
-
-    A state outside the closed set is drawn as the state itself: a word
-    the panel cannot name is still a word the operator can read, and
-    hiding it would hide the fact that the row is in a state nobody
-    wrote a label for. */
-function frameworkFixBadgeLabel(state) {
-    const key = String(state || "");
-    if (!key) return "未知状态";
-    return FRAMEWORK_FIX_BADGE_LABELS[key] || key;
+    A row that carries no label reads 「未知阶段」 — the server's own
+    fallback word.  What the badge must never show is the **raw token**:
+    a state outside the closed set (a repair plan's own phase, say)
+    is a word the operator cannot read, and it belongs in the badge's
+    CSS class, where it is a colour bucket and not text. */
+function frameworkFixBadgeLabel(entry) {
+    const label = entry && entry.display_label
+        ? String(entry.display_label).trim()
+        : "";
+    if (label) return label;
+    return "未知阶段";
 }
 
 /** The entries the operator has dismissed in this session.
@@ -4128,7 +4525,7 @@ function withoutFrameworkFixes(snapshot) {
     const ids = frameworkFixPlanIds(data);
     if (!ids.size) return data;
     const filtered = { ...data };
-    ["queue", "running", "waiting", "parked"].forEach((key) => {
+    ["queue", "running", "waiting", "parked", "plans"].forEach((key) => {
         const rows = Array.isArray(data[key]) ? data[key] : [];
         filtered[key] = rows.filter((row) => {
             const planId = row && row.plan_id ? String(row.plan_id) : "";
@@ -4221,7 +4618,7 @@ function renderFrameworkFixes(snapshot) {
         return `
             <div class="ff-entry" data-plan-id="${escapeHtml(planId)}">
                 <span class="ff-plan-id">${escapeHtml(planId)}</span>
-                <span class="ff-badge ${badge}">${escapeHtml(frameworkFixBadgeLabel(state))}</span>
+                <span class="ff-badge ${badge}">${escapeHtml(frameworkFixBadgeLabel(item))}</span>
                 ${summary ? `<span class="ff-summary">${escapeHtml(summary)}</span>` : ""}
                 ${sourceLabel ? `<span class="ff-source">${escapeHtml(sourceLabel)}</span>` : ""}
                 ${prUrl ? `<a class="ff-pr-link" href="${escapeHtml(prUrl)}" target="_blank" rel="noopener noreferrer">PR</a>` : ""}
@@ -4482,27 +4879,55 @@ async function loadSchedulerState(options = {}) {
         // has already been applied.
         if (seq !== schedulerStateSeq) return null;
         renderScheduler(snapshot);
+        // The read succeeded: the panel holds a frame now, and the
+        // frame is from this moment.  A later failure keeps this frame
+        // and says how old it is — so the moment is written down here
+        // and not read off the clock later.
+        _schedulerLastSuccessAt = new Date();
         if (options.quiet) schedulerClearPollError("state");
-        // The parallel-agent count is a second, optional read: it rides
-        // along with this refresh instead of owning a timer of its own.
-        loadSchedulerAgentCount();
-        // The finishing block is a third read, and it rides along in
-        // the same way: the plans that are being finished are in no
-        // queue and in no running line, so the read model above
-        // cannot name them.  It is fired and forgotten (see
-        // loadInBackground), so a failure here cannot take the panel
-        // down with it.
-        loadInBackground(() => loadSchedulerFinishing(), "scheduler finishing");
-        // The terminal plans are a third read: they are the plans the
-        // queue and the running list cannot show.
-        await loadSchedulerTerminalPlans();
+        // One read, one moment: the cards are drawn from the rows this
+        // very read carried, so the phase on a card and the duration
+        // beside it are two readings of the same instant.  A second
+        // read for the terminal plans would put another moment on the
+        // page — and the terminal plans are in ``plans`` as well, in
+        // their own group.
+        //
+        // The two other reads base's panel rode along with this refresh
+        // are answered by the very snapshot this function already has:
+        //
+        // * the parallel-agent count — the snapshot's own fleet block
+        //   carries it, and renderFleetStrip() draws it into the same
+        //   element base's own reader wrote to
+        //   (``#scheduler-view-agent-count``);
+        // * the terminal plans — they are the ``terminal`` group of
+        //   ``snapshot.plans``, and the one list draws them with the
+        //   buttons their phase allows.
+        //
+        // The finishing block reads its rows out of this very
+        // document: the plans that are being finished are in no queue
+        // and in no running line, so the engine's snapshot cannot name
+        // them — the state document carries them under
+        // ``finishing_plans``.  There is no second read here.
+        //
+        // It is fired and forgotten (see loadInBackground), so a
+        // failure to draw it cannot take the panel down with it.
+        loadInBackground(
+            () => loadSchedulerFinishing(snapshot.finishing_plans),
+            "scheduler finishing"
+        );
         return snapshot;
     } catch (err) {
         if (options.quiet) {
+            // The poll's read: the operator did not ask for it, so the
+            // failure is a note in the console rather than an error
+            // painted over a panel that is otherwise fine.
             schedulerLogPollError(err, "state");
-            return null;
         }
-        renderSchedulerError(err);
+        // The panel says what happened, in the way that fits what it
+        // holds: a frame to keep, or nothing to keep.  The poll's
+        // failure says it the same way — it keeps the frame and adds a
+        // banner, and it never throws the frame away.
+        renderSchedulerErrorOrStale(err);
         return null;
     }
 }
@@ -4520,33 +4945,6 @@ async function loadSchedulerTerminalPlans() {
     } catch {
         renderSchedulerTerminalPlans([]);
         return [];
-    }
-}
-
-/** How many agents are running right now.
-
-    ``GET /api/system/active`` is the workflow's own answer: how many
-    execution subprocesses and verification cycles are in flight, and
-    how many agents that is altogether.  It is not the scheduler's
-    capacity number — six plans holding six slots can be driving eight
-    agents, because one plan may be executing *and* verifying at the
-    same time.
-
-    The count is optional, and a failure must stay optional: this
-    paints a dash and stops.  It must never call renderSchedulerError()
-    — that paints an error banner over a panel that is otherwise
-    working, and an unknown agent count is not a broken scheduler. */
-async function loadSchedulerAgentCount() {
-    try {
-        const data = await api("/system/active");
-        const raw = data && data.total_active;
-        const total = Number(raw);
-        const text = (raw === null || raw === undefined || raw === "" || !Number.isFinite(total))
-            ? "—"
-            : String(total);
-        schedulerSetText("#scheduler-view-agent-count", text);
-    } catch (err) {
-        schedulerSetText("#scheduler-view-agent-count", "—");
     }
 }
 
@@ -4581,10 +4979,26 @@ function schedulerViewVisible() {
     The poll reads quietly.  It is the one reader the operator did not
     ask a question, so a failure it hits is a note in the console
     rather than an error painted over a panel that is otherwise fine —
-    and the panel keeps the frame it last drew. */
+    and the panel keeps the frame it last drew.
+
+    The open card rides on this tick.  It is a **second read of the
+    same tick**, not a second timer: the read model says which plans
+    run and which wait, and the open card says what the one plan the
+    operator opened is doing right now.  A panel whose cards are all
+    folded spends the read model alone; a panel with one card open
+    spends one request more, and no more than that.
+
+    The open card's status is read **before** the read model, so the
+    answer is already in hand when the list is redrawn: the redraw
+    replaces the cards, and the answer is written into the card the
+    redraw made, in the same moment it is drawn.  An answer that came
+    a round trip after the redraw would leave the open card empty long
+    enough for the operator to see it blink, once every tick. */
 async function refreshScheduler() {
     if (document.hidden || !schedulerViewVisible()) return;
+    const detail = await refreshExpandedPlan();
     await loadSchedulerState({ quiet: true });
+    schedulerWriteCardDetail(detail);
 }
 
 /** Start the panel's refresh timer.  The previous timer is cleared
@@ -5044,7 +5458,7 @@ function bindSchedulerCards() {
         const header = target.closest(".scheduler-plan-header");
         if (!header) return;
         event.preventDefault();
-        toggleSchedulerCard(header.dataset.schedulerToggle);
+        togglePlanCard(header.dataset.schedulerToggle);
     });
 }
 
@@ -5074,6 +5488,28 @@ function bindSchedulerReviewQueue() {
 
 // --- Event Bindings ---
 
+/** Start a new plan: the interview, from the beginning.
+
+    It is the sidebar's 「+」 and the scheduler's empty state's
+    「新建计划」 — the same action in two places, so it is one
+    function and the two buttons cannot drift apart. */
+function startNewPlan() {
+    currentPlanId = null;
+    interviewStarted = false;
+    renderSteps(false, false);
+    setStep("interview");
+    show("interview-view");
+    updateSidebarActiveItem(null);
+    $("#interview-chat").innerHTML = `
+        <div class="chat-msg system">
+            <div class="msg-label">Interviewer</div>
+            请描述你的需求（一句话即可）
+        </div>`;
+    $("#interview-complete-bar").classList.add("hidden");
+    $(".input-area").classList.remove("hidden");
+    $("#interview-input").focus();
+}
+
 function goHome() {
     currentPlanId = null;
     currentPlanState = null;
@@ -5096,23 +5532,10 @@ function init() {
     // Sidebar home button
     $("#btn-sidebar-home").addEventListener("click", goHome);
 
-    // New plan button (now in sidebar)
-    $("#btn-new-plan").addEventListener("click", () => {
-        currentPlanId = null;
-        interviewStarted = false;
-        renderSteps(false, false);
-        setStep("interview");
-        show("interview-view");
-        updateSidebarActiveItem(null);
-        $("#interview-chat").innerHTML = `
-            <div class="chat-msg system">
-                <div class="msg-label">Interviewer</div>
-                请描述你的需求（一句话即可）
-            </div>`;
-        $("#interview-complete-bar").classList.add("hidden");
-        $(".input-area").classList.remove("hidden");
-        $("#interview-input").focus();
-    });
+    // New plan button (now in sidebar) — and the empty state's way out
+    // of it, which is the same action.
+    safeBind("#btn-new-plan", "click", startNewPlan);
+    safeBind("#scheduler-empty-new-plan", "click", startNewPlan);
 
     // Send interview message
     $("#btn-send-interview").addEventListener("click", async () => {
@@ -5354,9 +5777,33 @@ function init() {
         startSchedulerPolling();
     });
     safeBind("#btn-refresh-scheduler", "click", () => {
-        loadInBackground(() => loadSchedulerState(), "scheduler state");
+        // The manual refresh answers at once, and it answers both
+        // questions the panel holds: the read model, and the open
+        // card's own status.  The open card's read comes first, for the
+        // same reason the tick's does — the answer has to be in hand
+        // when the list is redrawn.  This is the tick's two steps: the
+        // failure is painted onto the card instead of only logged.
+        loadInBackground(async () => {
+            const detail = await refreshExpandedPlan();
+            await loadSchedulerState();
+            schedulerWriteCardDetail(detail);
+        }, "scheduler state");
     });
     safeBind("#btn-scheduler-back-home", "click", goHome);
+    // The error state's retry: the operator asks for another read.  A
+    // read that succeeds takes the error off the screen and redraws
+    // the panel — the failure is over, and a banner that outlived it
+    // would be a lie of its own.
+    safeBind("#scheduler-error-retry", "click", () => {
+        loadInBackground(() => loadSchedulerState(), "scheduler state");
+    });
+    // The stale banner's retry: the same question, asked while the
+    // panel still holds the frame it drew.  The frame stays on the
+    // screen either way — a read that works redraws it, and a read
+    // that fails leaves it and says so again.
+    safeBind("#scheduler-stale-retry", "click", () => {
+        loadInBackground(() => loadSchedulerState(), "scheduler state");
+    });
     // The capacity knob: the picked number is written to the server,
     // and the reset puts the configured capacity back.
     // A pick that has not been applied yet is the operator's: the
@@ -5402,6 +5849,11 @@ function init() {
     // forgotten, so each one carries its own rejection handler (see
     // loadInBackground): a refused read must not become an uncaught
     // exception on a page nobody is looking at yet.
+    //
+    // The page opens on the plan list, which owns no steps.  The
+    // switch is `show()`, so the step indicator is hidden by the same
+    // call that opens the view.
+    show("plans-view");
     renderSteps(false, false);
     loadInBackground(loadPlans, "plans");
     loadInBackground(loadSidebar, "sidebar");

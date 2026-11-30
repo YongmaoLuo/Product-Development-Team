@@ -62,8 +62,15 @@ That split is what makes the invariants testable without a database.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
+
+#: The one phase-label table.  Every phase that is shown to a human is
+#: translated here and nowhere else, so a card and a page cannot end up
+#: calling the same phase two different names.
+from plan_state import phase_label
 
 
 # ---------------------------------------------------------------------------
@@ -866,3 +873,727 @@ def find_divergences(status: PlanStatus) -> Tuple[Divergence, ...]:
         ))
 
     return tuple(found)
+
+
+# ---------------------------------------------------------------------------
+# ProgressView
+# ---------------------------------------------------------------------------
+#
+# One snapshot in, one set of formatted strings out.
+#
+# ``PlanStatus`` made every reader render from the same *snapshot*; it
+# did not make them render the same *words*.  The Feishu card formatted
+# the counts, the scheduler page formatted the counts again, and a
+# third answer waited in the browser's ``renderTaskCountsStrip``.  Two
+# readers that share data but not wording is how "the card says X and
+# the page says Y" keeps happening after the snapshot itself was
+# unified — the snapshot fixed *where* the answer comes from, and this
+# object fixes *what the answer says*.
+#
+# ``ProgressView`` is the second half of that cure: the formatting
+# happens once, on the server, and the consumers render strings.
+#
+# Two properties make it usable as the single source:
+#
+# * it is **pure** — no file, no global, and no clock.  ``now`` is an
+#   argument because two consumers that render the same snapshot a
+#   millisecond apart must not report two different durations: if the
+#   builder read the clock itself, "same snapshot, same answer" would
+#   be a coincidence rather than a property;
+# * it is **already formatted** — a consumer renders the strings, it
+#   does not re-count the tasks, re-translate a phase or re-assemble a
+#   duration.  A fourth translation point is exactly what this object
+#   exists to remove.
+#
+# The clock that IS read is the plan clock, never the slot clock: see
+# :func:`_plan_clock_seconds`.
+
+
+#: How many recent-activity rows the view carries.  The card has always
+#: shown the last five; the page gets those five from the same source
+#: rather than counting its own.
+RECENT_ACTIVITY_LIMIT = 5
+
+#: What a runtime that does not exist yet renders as.  A dash, not a
+#: zero and not an empty string: "never ran" is a fact, and it is shown
+#: as one.
+NEVER_RAN_LABEL = "—"
+
+#: The two words a capacity slot is described with.
+CAPACITY_OCCUPIED_LABEL = "占用"
+CAPACITY_FREE_LABEL = "未占用"
+
+#: The label of a plan that has not entered a verification round yet.
+NO_VERIFICATION_LABEL = "未开始验证"
+
+#: The keys that carry the plan clock's *duration* (as opposed to its
+#: origin).  ``running_sec`` is the name the scheduler snapshot uses;
+#: the others are spellings a caller may hand over.
+_PLAN_DURATION_KEYS = ("running_sec", "plan_running_sec", "plan_elapsed_sec")
+
+#: The keys that carry the plan clock's *origin* — ``plan_execution``'s
+#: ``started_at``, which is what the plan clock counts from and what
+#: survives a scheduler restart.
+_PLAN_ORIGIN_KEYS = ("started_at", "plan_started_at")
+
+#: The stamp formats the text parser reads when the ``datetime`` class
+#: is not usable.  Naive stamps only — they are the ones this codebase
+#: writes (``datetime.now().isoformat()``).
+_TEXT_TIME_FORMATS = (
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%d %H:%M:%S",
+)
+
+#: The count keys the view reads, with the aliases each count answers
+#: to.  ``running`` is the name the view publishes; ``in_progress`` is
+#: the name the task store uses — both are read, so a payload written
+#: by either side renders the same sentence.
+_COUNT_ALIASES = {
+    "total": ("total",),
+    "completed": ("completed",),
+    "running": ("running", "in_progress"),
+    "failed": ("failed",),
+    "pending": ("pending",),
+}
+
+
+@dataclass(frozen=True)
+class PhaseView:
+    """The phase, raw and labelled.
+
+    ``code`` is the raw phase value — programmatic readers branch on
+    it, so it is kept verbatim, including values that are not in the
+    label table.  ``label`` comes from the one table
+    (:func:`plan_state.phase_label`), so an unknown phase reads
+    "未知阶段" while its code stays untouched.
+    """
+
+    code: str
+    label: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"code": self.code, "label": self.label}
+
+
+@dataclass(frozen=True)
+class VerificationView:
+    """Which verification round the plan is on."""
+
+    round: int
+    label: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"round": self.round, "label": self.label}
+
+
+@dataclass(frozen=True)
+class TasksView:
+    """The task counts, and the sentence they render as."""
+
+    total: int
+    completed: int
+    running: int
+    failed: int
+    pending: int
+    summary_label: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "total": self.total,
+            "completed": self.completed,
+            "running": self.running,
+            "failed": self.failed,
+            "pending": self.pending,
+            "summary_label": self.summary_label,
+        }
+
+
+@dataclass(frozen=True)
+class InProgressTaskView:
+    """One task that is running right now."""
+
+    task_id: str
+    title: str
+    elapsed_label: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "title": self.title,
+            "elapsed_label": self.elapsed_label,
+        }
+
+
+@dataclass(frozen=True)
+class RecentActivityView:
+    """One recent activity line."""
+
+    at: str
+    text: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"at": self.at, "text": self.text}
+
+
+@dataclass(frozen=True)
+class RuntimeView:
+    """How long the plan has been running — the plan clock.
+
+    Three real states, and the third one is why ``has_run`` exists:
+
+    ================  ==========  ==============  =========
+    state             has_run     elapsed_sec     label
+    ================  ==========  ==============  =========
+    never executed    ``False``   ``None``        ``"—"``
+    executed, idle    ``True``    seconds >= 0    formatted
+    executed, running ``True``    seconds >= 0    formatted
+    ================  ==========  ==============  =========
+
+    ``elapsed_sec`` is ``None`` — not ``0`` — when the plan never ran:
+    ``0`` is the legal reading of "started less than a second ago",
+    and a sentinel that collides with a real reading is a sentinel
+    that makes consumers guess.
+    """
+
+    elapsed_sec: Optional[int]
+    label: str
+    has_run: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "elapsed_sec": self.elapsed_sec,
+            "label": self.label,
+            "has_run": self.has_run,
+        }
+
+
+@dataclass(frozen=True)
+class CapacityView:
+    """Whether the plan holds a capacity slot."""
+
+    occupied: bool
+    label: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"occupied": self.occupied, "label": self.label}
+
+
+@dataclass(frozen=True)
+class ProgressView:
+    """The whole progress picture of one plan, formatted once.
+
+    Every field is either a number a programmatic reader may branch on
+    or a string that is ready to render.  There is no third kind: a
+    consumer that has to format something itself has found a field
+    this object forgot.
+    """
+
+    phase: PhaseView
+    verification: VerificationView
+    tasks: TasksView
+    in_progress_tasks: Tuple[InProgressTaskView, ...]
+    recent_activity: Tuple[RecentActivityView, ...]
+    runtime: RuntimeView
+    capacity: CapacityView
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "phase": self.phase.to_dict(),
+            "verification": self.verification.to_dict(),
+            "tasks": self.tasks.to_dict(),
+            "in_progress_tasks": [t.to_dict() for t in self.in_progress_tasks],
+            "recent_activity": [a.to_dict() for a in self.recent_activity],
+            "runtime": self.runtime.to_dict(),
+            "capacity": self.capacity.to_dict(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Reading the payload
+# ---------------------------------------------------------------------------
+
+
+def _as_int(value: Any) -> int:
+    """``value`` as an int, or ``0`` when it does not read as one."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_number(value: Any) -> Optional[float]:
+    """``value`` as a float, or ``None`` when it is not a number."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def _lookup(holder: Any, key: str) -> Any:
+    """Read ``key`` off a mapping or an object; ``None`` when absent."""
+    if holder is None:
+        return None
+    if isinstance(holder, Mapping):
+        return holder.get(key)
+    return getattr(holder, key, None)
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    """``value`` when it is a mapping, an empty mapping otherwise."""
+    return value if isinstance(value, Mapping) else {}
+
+
+def _as_text(value: Any) -> str:
+    """A value as text, without the ``.0`` an integral float would carry.
+
+    A payload that hands over an epoch as a float would otherwise be
+    rendered as "1699999940.0" — a timestamp with a decimal tail that
+    no reader of a card has ever seen.
+    """
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _first_number(holder: Any, keys: Tuple[str, ...]) -> Optional[float]:
+    """The first of ``keys`` that reads as a number, or ``None``."""
+    for key in keys:
+        number = _as_number(_lookup(holder, key))
+        if number is not None:
+            return number
+    return None
+
+
+def _epoch(value: Any) -> Optional[float]:
+    """Epoch seconds for ``value``, or ``None`` when it is not a time.
+
+    A number is already epoch seconds.  An ISO-8601 stamp is parsed,
+    and a **naive** stamp is read as local time — the machine's own
+    zone — because that is the zone the writer used: the execution
+    route stamps ``datetime.now().isoformat()``, and
+    ``plan_scheduler.snapshot`` reads the very same stamp the very same
+    way.  A reader that assumed UTC would move every plan's start by
+    exactly the offset it guessed, always in the same direction.
+    """
+    number = _as_number(value)
+    if number is not None:
+        return number
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    epoch = _epoch_from_datetime(raw)
+    if epoch is None:
+        epoch = _epoch_from_text(raw)
+    return epoch
+
+
+def _epoch_from_datetime(raw: str) -> Optional[float]:
+    """Epoch seconds of an ISO-8601 stamp, read with ``datetime``.
+
+    A **naive** stamp is read as local time — the machine's own zone —
+    because that is the zone the writer used: the execution route
+    stamps ``datetime.now().isoformat()``, and
+    ``plan_scheduler.snapshot`` reads the very same stamp the very same
+    way.  A reader that assumed UTC would move every plan's start by
+    exactly the offset it guessed, always in the same direction.
+
+    Returns ``None`` when the stamp cannot be read — including when the
+    ``datetime`` class itself is unusable, which is what
+    :func:`_epoch_from_text` is there for.
+    """
+    parser = getattr(datetime, "fromisoformat", None)
+    if parser is None:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = parser(raw)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if getattr(parsed, "tzinfo", None) is None:
+        try:
+            parsed = parsed.astimezone()
+        except (AttributeError, OverflowError, OSError, ValueError):
+            return None
+    try:
+        return parsed.timestamp()
+    except (AttributeError, OverflowError, OSError, ValueError):
+        return None
+
+
+def _epoch_from_text(raw: str) -> Optional[float]:
+    """Epoch seconds of a naive ISO-8601 stamp, parsed as text.
+
+    The fallback for the rare case where the ``datetime`` class is not
+    usable at all — a test that replaced it to prove this module reads
+    no clock, for instance.  A parser that cannot read a timestamp
+    without the class that also carries the clock is one dependency
+    away from reading it.
+
+    Naive stamps are local time, which is what ``time.mktime``
+    assumes — the same rule :func:`_epoch_from_datetime` applies.  A
+    stamp that carries its own offset is not guessed at here: the
+    offset would have to be undone, and a wrong start time is worse
+    than an unread one.
+    """
+    tail = raw[10:]
+    if "+" in tail or "-" in tail or tail.endswith(("Z", "z")):
+        return None
+    head = raw.split(".")[0]
+    for fmt in _TEXT_TIME_FORMATS:
+        try:
+            parsed = time.strptime(head, fmt)
+        except ValueError:
+            continue
+        try:
+            return time.mktime(parsed)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def _first_epoch(holder: Any, keys: Tuple[str, ...]) -> Optional[float]:
+    """The first of ``keys`` that reads as a time, or ``None``."""
+    for key in keys:
+        epoch = _epoch(_lookup(holder, key))
+        if epoch is not None:
+            return epoch
+    return None
+
+
+def _now_epoch(now: Any) -> Optional[float]:
+    """``now`` as epoch seconds.
+
+    A number is epoch seconds already; a datetime is asked for its own
+    timestamp.  Nothing here reads the clock — the caller pinned the
+    moment, and reading it a second time is the bug this builder must
+    not have.
+    """
+    number = _as_number(now)
+    if number is not None:
+        return number
+    timestamp = getattr(now, "timestamp", None)
+    if callable(timestamp):
+        try:
+            return float(timestamp())
+        except (TypeError, ValueError, OSError, OverflowError):
+            return None
+    return None
+
+
+def _format_duration(seconds: Optional[int]) -> str:
+    """A duration as Chinese words.
+
+    ``1830`` → ``"30 分 30 秒"``, ``4320`` → ``"1 小时 12 分"``,
+    ``5`` → ``"5 秒"``.  The smallest unit is dropped once a larger one
+    is present: "1 小时 12 分 0 秒" is a number nobody reads, and the
+    seconds are what make two renderings of the same duration look
+    like two different durations.
+    """
+    if seconds is None:
+        return NEVER_RAN_LABEL
+    total = max(0, int(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分"
+    if minutes:
+        return f"{minutes} 分 {secs} 秒"
+    return f"{secs} 秒"
+
+
+def _summary_label(total: int, completed: int, running: int) -> str:
+    """The task counts as one sentence: ``"3/8 完成，1 个进行中"``.
+
+    Only the counts that say something are in it — a plan with nothing
+    running does not need "0 个进行中" written next to it.
+    """
+    label = f"{completed}/{total} 完成"
+    if running > 0:
+        label += f"，{running} 个进行中"
+    return label
+
+
+def _task_counts(status: Any, progress: Any) -> Dict[str, int]:
+    """The five counts the task strip renders.
+
+    Read from the progress payload when it carries them, and from the
+    status snapshot otherwise.  A count that cannot be read is ``0``: a
+    status read must degrade, not fail.
+    """
+    progress_map = _mapping(progress)
+    source: Mapping[str, Any] = {}
+    for candidate in (
+        _mapping(progress_map.get("counts")),
+        _mapping(progress_map.get("tasks")),
+        _mapping(_lookup(status, "tasks")),
+    ):
+        if candidate:
+            source = candidate
+            break
+    counts: Dict[str, int] = {}
+    for name, aliases in _COUNT_ALIASES.items():
+        for alias in aliases:
+            if alias in source:
+                counts[name] = _as_int(source.get(alias))
+                break
+        else:
+            counts[name] = 0
+    return counts
+
+
+def _task_elapsed_label(row: Mapping[str, Any], now: Optional[float]) -> str:
+    """How long one running task has been running, as words.
+
+    A pre-formatted label is taken as-is; otherwise the duration is
+    computed from the task's own start against ``now``.  A task whose
+    start cannot be read renders as the dash — an unknown duration is
+    not a duration of zero.
+    """
+    label = row.get("elapsed_label")
+    if isinstance(label, str) and label.strip():
+        return label
+    seconds = _as_number(row.get("elapsed_sec"))
+    if seconds is None:
+        started = _epoch(row.get("started_at"))
+        if started is None or now is None:
+            return NEVER_RAN_LABEL
+        seconds = max(0.0, now - started)
+    return _format_duration(int(seconds))
+
+
+def _in_progress_views(
+    progress: Any,
+    now: Optional[float],
+) -> Tuple[InProgressTaskView, ...]:
+    """The tasks that are running right now.
+
+    In the order the payload gives them: the executor owns the order of
+    its own running tasks, and re-sorting them here would be a second
+    opinion about a fact the payload already states.
+    """
+    rows = _mapping(progress).get("in_progress_tasks")
+    if not isinstance(rows, (list, tuple)):
+        return ()
+    views = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        views.append(InProgressTaskView(
+            task_id=str(row.get("task_id") or row.get("id") or ""),
+            title=str(row.get("title") or row.get("name") or ""),
+            elapsed_label=_task_elapsed_label(row, now),
+        ))
+    return tuple(views)
+
+
+def _activity_order(item: RecentActivityView) -> Tuple[int, float, str]:
+    """Sort key for recent activity: real timestamps first, then text."""
+    epoch = _epoch(item.at)
+    if epoch is None:
+        return (0, 0.0, item.at)
+    return (1, epoch, item.at)
+
+
+def _recent_activity_views(progress: Any) -> Tuple[RecentActivityView, ...]:
+    """The recent activity lines, newest first, capped.
+
+    Newest first because the newest line is the one that answers "what
+    is this plan doing right now", and the cap is the one the card has
+    always used: a card that grows without bound stops being a card.
+    """
+    rows = _mapping(progress).get("recent_activity")
+    if not isinstance(rows, (list, tuple)):
+        return ()
+    items = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        at = _as_text(row.get("at") or row.get("end_ts") or row.get("ts") or "")
+        text = _as_text(row.get("text") or row.get("title") or "")
+        if not text:
+            continue
+        items.append(RecentActivityView(at=at, text=text))
+    items.sort(key=_activity_order, reverse=True)
+    return tuple(items[:RECENT_ACTIVITY_LIMIT])
+
+
+def _plan_clock_seconds(
+    status: Any,
+    progress: Any,
+    now: Optional[float],
+) -> Optional[int]:
+    """The plan clock's elapsed seconds, or ``None`` when it has none.
+
+    Two clocks measure a running plan.  The **slot clock**
+    (``elapsed_sec``) measures how long the scheduler has held the
+    slot, and it restarts from zero whenever the scheduler restarts.
+    The **plan clock** measures how long the plan itself has been
+    running, counted from ``plan_execution.started_at``, so it
+    survives a restart.  A card that shows the slot clock tells the
+    operator that a plan which has been running for half an hour just
+    started — so the plan clock is the only clock read here.
+
+    It is read from three places, in this order:
+
+    1. an explicit plan-clock duration (``running_sec`` and its
+       spellings);
+    2. the plan clock's origin (``started_at``), read against ``now``;
+    3. a **positive** slot clock — the one case in which the slot clock
+       is evidence of anything: the scheduler holding a slot for a plan
+       means the plan has run.  A slot clock of ``0`` is ambiguous (a
+       restart resets it), so it is not evidence and is not read.
+    """
+    progress_map = _mapping(progress)
+    runtime_map = _mapping(progress_map.get("runtime"))
+    holders = (
+        progress_map,
+        runtime_map,
+        _mapping(progress_map.get("execution")),
+        _mapping(progress_map.get("plan_execution")),
+        status,
+        _mapping(_lookup(status, "runtime")),
+        _mapping(_lookup(status, "execution")),
+    )
+
+    for holder in holders:
+        seconds = _first_number(holder, _PLAN_DURATION_KEYS)
+        if seconds is not None:
+            return int(max(0.0, seconds))
+
+    # ``runtime`` is this view's own namespace: inside it ``elapsed_sec``
+    # means the plan clock, while at the top level it means the slot
+    # clock — so it is read here and not there.
+    seconds = _first_number(runtime_map, ("elapsed_sec",))
+    if seconds is not None:
+        return int(max(0.0, seconds))
+
+    for holder in holders:
+        started = _first_epoch(holder, _PLAN_ORIGIN_KEYS)
+        if started is not None:
+            if now is None:
+                return None
+            return int(max(0.0, now - started))
+
+    for holder in (progress_map, status):
+        slot = _as_number(_lookup(holder, "elapsed_sec"))
+        if slot is not None and slot > 0:
+            return int(slot)
+    return None
+
+
+def _runtime_view(
+    status: Any,
+    progress: Any,
+    now: Optional[float],
+) -> RuntimeView:
+    """The runtime, in the plan clock.
+
+    ``has_run`` answers "did this plan ever execute", and it is
+    answered by the *presence of the plan clock* — never by the value
+    of a duration.  A slot clock of zero (a scheduler restart) and a
+    duration of zero (a plan that started a moment ago) are two
+    different facts, and neither one answers the question.
+    """
+    seconds = _plan_clock_seconds(status, progress, now)
+    if seconds is None:
+        return RuntimeView(
+            elapsed_sec=None,
+            label=NEVER_RAN_LABEL,
+            has_run=False,
+        )
+    return RuntimeView(
+        elapsed_sec=int(seconds),
+        label=_format_duration(int(seconds)),
+        has_run=True,
+    )
+
+
+def _capacity_view(status: Any, progress: Any) -> CapacityView:
+    """Whether the plan holds a capacity slot.
+
+    Read from the payload's capacity block, then from the payload
+    itself, then from the status's own liveness flag — a plan that is
+    executing holds a slot by definition.
+    """
+    progress_map = _mapping(progress)
+    occupied = False
+    for holder, key in (
+        (_mapping(progress_map.get("capacity")), "occupied"),
+        (progress_map, "occupied"),
+        (progress_map, "execution_in_flight"),
+        (status, "execution_in_flight"),
+    ):
+        value = _lookup(holder, key)
+        if isinstance(value, bool):
+            occupied = value
+            break
+        if isinstance(value, int):
+            occupied = bool(value)
+            break
+    return CapacityView(
+        occupied=occupied,
+        label=CAPACITY_OCCUPIED_LABEL if occupied else CAPACITY_FREE_LABEL,
+    )
+
+
+def build_progress_view(
+    status: PlanStatus,
+    progress: Any = None,
+    *,
+    now: Any,
+) -> ProgressView:
+    """The progress view of one plan, from one snapshot.
+
+    Pure: no file, no global, **no clock**.  ``now`` is an argument on
+    purpose — two consumers that render the same snapshot a millisecond
+    apart must report the same durations, and a builder that read the
+    clock itself would make "same snapshot, same answer" a coincidence.
+
+    ``progress`` is the progress sub-payload read in the same round as
+    ``status``.  Every field of it is optional: a payload that carries
+    none of them still produces a view, with empty lists and zero
+    counts, because a status read must degrade rather than fail.
+
+    ``now`` is epoch seconds (a datetime is accepted too) and is the
+    only clock this function ever sees.
+    """
+    now_epoch = _now_epoch(now)
+    phase_code = str(_lookup(status, "phase") or "")
+    verification_round = _as_int(_lookup(status, "verification_round"))
+    counts = _task_counts(status, progress)
+
+    return ProgressView(
+        phase=PhaseView(
+            code=phase_code,
+            label=phase_label(phase_code),
+        ),
+        verification=VerificationView(
+            round=verification_round,
+            label=(
+                f"第 {verification_round} 轮验证"
+                if verification_round > 0
+                else NO_VERIFICATION_LABEL
+            ),
+        ),
+        tasks=TasksView(
+            total=counts["total"],
+            completed=counts["completed"],
+            running=counts["running"],
+            failed=counts["failed"],
+            pending=counts["pending"],
+            summary_label=_summary_label(
+                counts["total"],
+                counts["completed"],
+                counts["running"],
+            ),
+        ),
+        in_progress_tasks=_in_progress_views(progress, now_epoch),
+        recent_activity=_recent_activity_views(progress),
+        runtime=_runtime_view(status, progress, now_epoch),
+        capacity=_capacity_view(status, progress),
+    )

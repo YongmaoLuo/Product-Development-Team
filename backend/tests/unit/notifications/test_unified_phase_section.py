@@ -15,6 +15,11 @@ loop_stopped) in one place.
 These tests pin:
 
   * The unified header line is present and uses ``📍 当前状态`` as the marker.
+  * The phase is spelled 「标签（原始相位）」 — the canonical label from
+    ``plan_state.phase_label`` with the raw phase value riding along, so
+    the operator reads the Chinese name and can still quote the machine
+    value.  (2026-11-27, VP-027: the card's own emoji vocabulary —
+    「▶️ 执行中」 and friends — is gone; there is one table.)
   * The executing window reports the execution sub-phase (``正在跑 tasks``).
   * The verification window reports the verification sub-stage and the
     ``round N/M`` denominator (when ``max_rounds`` is known).
@@ -78,18 +83,24 @@ def _flatten_card_text(card: Dict[str, Any]) -> str:
     "stage,execution_current_phase,verification_status,expect_substring",
     [
         # Executing window — inner sub-state reported.
-        ("executing", "executing", "pending", "▶️ 执行中"),
+        #
+        # 2026-11-27 (VP-027): the phase is rendered as 「标签（原始相位）」
+        # — the canonical label from ``plan_state.phase_label`` with the
+        # raw phase value riding along.  The card used to prefix the
+        # label with an emoji of its own (「▶️ 执行中」); there is no
+        # second vocabulary left to carry one.
+        ("executing", "executing", "pending", "执行中（executing）"),
         ("executing", "executing", "pending", "正在跑 tasks"),
         # Verification sub-stages — each maps to its own label.
-        ("verification_running", "completed", "running", "🔍 初次验证"),
-        ("verification_repairing", "completed", "running", "🔧 正在生成修复任务"),
+        ("verification_running", "completed", "running", "验证中（verification_running）"),
+        ("verification_repairing", "completed", "running", "生成修复任务（verification_repairing）"),
         # 2026-10-22: ``verification_rerunning`` was removed from the
-        # phase vocabulary (dead state); the "🔁 重跑验证" label belongs
+        # phase vocabulary (dead state); the recheck label belongs
         # to ``verify_recheck``.
-        ("verify_recheck", "completed", "running", "🔁 重跑验证"),
+        ("verify_recheck", "completed", "running", "重跑验证（verify_recheck）"),
         # Terminal verification states.
-        ("verification_passed", "completed", "passed", "✅ 验证通过"),
-        ("verification_failed", "completed", "failed", "❌ 验证失败"),
+        ("verification_passed", "completed", "passed", "验证通过（verification_passed）"),
+        ("verification_failed", "completed", "failed", "验证失败（verification_failed）"),
         ("verification_loop_stopped", "completed", "loop_stopped", "⏹ 循环停止"),
     ],
 )
@@ -249,7 +260,10 @@ def test_progress_card_has_unified_header_in_executing_stage():
     card = build_progress_card("plan-exec", summary, progress=progress)
     text = _flatten_card_text(card)
     assert "📍 当前状态" in text, text
-    assert "▶️ 执行中" in text
+    # 2026-11-27 (VP-027): the phase is 「标签（原始相位）」 — the
+    # canonical label with the raw value beside it, not an emoji-prefixed
+    # label of the card's own.
+    assert "执行中（executing）" in text
     # 2026-09-14: the unified line names the running task instead of
     # the bare "正在跑 tasks" label.
     assert "正在跑 `[t-1]` T1" in text
@@ -307,7 +321,9 @@ def test_verification_card_unified_header_replaces_old_status_line():
     )
     text = _flatten_card_text(card)
     assert "📍 当前状态" in text, text
-    assert "🔍 初次验证" in text
+    # 2026-11-27 (VP-027): 「标签（原始相位）」 — the canonical label with
+    # the raw phase value beside it.
+    assert "验证中（verification_running）" in text
     assert "round 2/3" in text
     # The old redundant line is gone — the unified section replaces it.
     assert "**验证状态：**" not in text, (
@@ -334,7 +350,9 @@ def test_verification_card_passes_max_rounds_override_through():
     )
     text = _flatten_card_text(card)
     assert "round 2/5" in text, text  # NOT 2/3 (the hard-coded fallback)
-    assert "🔧 正在生成修复任务" in text
+    # 2026-11-27 (VP-027): 「标签（原始相位）」 — the canonical label with
+    # the raw phase value beside it.
+    assert "生成修复任务（verification_repairing）" in text
 
 
 def test_verification_card_silent_on_in_progress_tasks_when_terminal():
@@ -353,7 +371,9 @@ def test_verification_card_silent_on_in_progress_tasks_when_terminal():
     )
     text = _flatten_card_text(card)
     assert "📍 当前状态" in text
-    assert "✅ 验证通过" in text
+    # 2026-11-27 (VP-027): 「标签（原始相位）」 — the canonical label with
+    # the raw phase value beside it.
+    assert "验证通过（verification_passed）" in text
     assert "正在执行" not in text
 
 
@@ -497,6 +517,8 @@ def test_progress_and_verification_cards_share_unified_helper():
     verif_text = _flatten_card_text(verif_card)
     assert "📍 当前状态" in prog_text
     assert "📍 当前状态" in verif_text
-    # Same stage label appears in both.
-    assert "🔍 初次验证" in prog_text
-    assert "🔍 初次验证" in verif_text
+    # Same stage label appears in both.  2026-11-27 (VP-027): the phase
+    # is 「标签（原始相位）」 — the canonical label with the raw phase
+    # value beside it.
+    assert "验证中（verification_running）" in prog_text
+    assert "验证中（verification_running）" in verif_text

@@ -3,12 +3,13 @@ card must never go blank while it waits for the new answer.
 
 Why this gate exists
 --------------------
-The scheduler panel polls its read model every five seconds, and a
-card's cached detail was given the same five seconds to live.  When the
-two are the same number, the cache expires on every poll — and the
-old code answered an expiry by **throwing the cached detail away** and
-re-opening the card from scratch.  That did two visible things at once,
-both of them wrong:
+The scheduler panel polls its read model every five seconds, and the
+open card's own status is read again on every one of those ticks.  The
+answer used to be given a lifetime of its own, and when the two were
+the same number the answer expired on every poll — and the old code
+answered an expiry by **throwing the answer away** and re-opening the
+card from scratch.  That did two visible things at once, both of them
+wrong:
 
 * the card was **folded and opened again** (the repaint folded it, and
   the re-open put it back), so an open card twitched every five
@@ -26,8 +27,9 @@ arrives.  Four promises follow from that, and each is pinned here:
   fetched when the operator opens it, not behind their back;
 * a **refresh never blanks the card** — the old answer is the card's
   answer until the new one replaces it;
-* a **stale cache is refreshed, not deleted** — deleting it is what
-  made the card go blank in the first place;
+* a **repaint keeps the open card open**, and keeps what it shows:
+  deleting the answer is what made the card go blank in the first
+  place;
 * the repaint **does not toggle** the card — the fold is the
   operator's, and the panel has no business folding a card the
   operator opened.
@@ -54,34 +56,45 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _APP_JS = _REPO_ROOT / "frontend" / "app.js"
 
-#: The function that refreshes one card's detail in the background.
-_REFRESH_FUNCTION = "schedulerRefreshCardDetail"
+#: The function that asks the open plan how it is doing.
+_REFRESH_FUNCTION = "refreshExpandedPlan"
 
-#: The function that puts the cards the operator has opened back the
-#: way they left them.
-_RESTORE_FUNCTION = "schedulerRestoreOpenCards"
+#: The function that puts the card the operator opened back the way
+#: they left it.
+_RESTORE_FUNCTION = "schedulerRestoreExpandedCard"
 
 #: The function that opens a card, or folds it again.  The operator's.
-_TOGGLE_FUNCTION = "toggleSchedulerCard"
+_TOGGLE_FUNCTION = "togglePlanCard"
+
+#: The function that puts an answer into the card that is on the page.
+_WRITE_FUNCTION = "schedulerWriteCardDetail"
 
 #: The function that finds the card of one plan on the page.
 _CARD_ELEMENT_FUNCTION = "schedulerCardElement"
 
-#: The function that decides whether a card's detail has gone stale.
-_STALE_FUNCTION = "schedulerCardDetailStale"
+#: The function that writes the word a failed request leaves behind.
+_ERROR_HTML_FUNCTION = "schedulerCardErrorHtml"
 
-#: The detail endpoint.  The path is matched loosely because the plan
-#: id is interpolated into it.
-_DETAIL_PATH = re.compile(r"/scheduler/plan/[^\s`'\"]*?/detail")
+#: The variable that names the one plan whose card is open.
+_EXPANDED_STATE = "_expandedPlanId"
 
 #: The element a card's detail is written into.
 _DETAIL_SELECTOR = ".scheduler-plan-detail"
 
-#: The cache the opened cards' details are kept in.
-_DETAIL_CACHE = "_schedulerCardDetails"
+#: The function that draws the panel's one list of cards, and the one
+#: that paints the whole panel.
+_PLAN_RENDERER = "renderSchedulerCards"
+_SCHEDULER_RENDERER = "renderScheduler"
 
-#: The plans whose detail is on its way.
-_PENDING = "_schedulerCardPending"
+#: The two functions a repaint writes through: the one that writes
+#: into a card that is still on the page, and the one that brings a
+#: container's cards in line with its rows.
+_UPDATE_FUNCTION = "schedulerUpdateCard"
+_SYNC_FUNCTION = "schedulerSyncCards"
+
+#: The detail endpoint.  The path is matched loosely because the plan
+#: id is interpolated into it.
+_DETAIL_PATH = re.compile(r"/plan/\$\{[^}]*\}/status")
 
 
 # ---------------------------------------------------------------------------
@@ -152,8 +165,8 @@ def test_refresh_only_for_expanded_card() -> None:
     details nobody is looking at — the very cost the fold exists to
     avoid.
 
-    So the refresh looks the card up, asks whether it is open, and only
-    then asks for the detail.
+    So the refresh looks at the one open plan, and returns **before it
+    asks** when there is none.
     """
     source = _source(_APP_JS)
     refresh = _function_body(source, _REFRESH_FUNCTION)
@@ -165,22 +178,20 @@ def test_refresh_only_for_expanded_card() -> None:
         "it is about."
     )
 
-    opened = re.search(r"""dataset\.expanded\s*!==\s*["']true["']""", refresh)
-    assert opened is not None, (
-        f"{_REFRESH_FUNCTION}() does not ask whether the card is open. A "
-        "folded card must not be fetched behind the operator's back — the "
-        "fold is what keeps a folded card free."
+    early = re.search(
+        r"if\s*\(\s*!\s*[A-Za-z_$][\w$]*\s*\)\s*return\s+null", refresh
+    )
+    assert early is not None, (
+        f"{_REFRESH_FUNCTION}() does not return early when no card is "
+        "open. A folded card is worth exactly what the panel already "
+        "knows, and the panel already has that — so the read is spent "
+        "on nothing."
     )
 
-    assert opened.start() < request.start(), (
+    assert early.start() < request.start(), (
         f"{_REFRESH_FUNCTION}() asks for the detail before it checks "
-        "whether the card is open. The check has to come first, or the "
+        "whether a card is open. The check has to come first, or the "
         "check is a comment."
-    )
-
-    assert _CARD_ELEMENT_FUNCTION + "(" in refresh, (
-        f"{_REFRESH_FUNCTION}() never looks the card up, so it cannot "
-        "know whether the card is open."
     )
 
 
@@ -194,80 +205,94 @@ def test_refresh_never_blanks_detail() -> None:
     was open.  That is the same blank window the old code had, only
     moved.
 
-    So the refresh writes the new answer **into** the card it already
-    has, and it never writes an empty string.  And when the new answer
-    says exactly what the card already says, the card is left alone:
-    the panel updates what changed, not everything.
+    So both paths of the refresh hand back **an answer** — the progress
+    on the way it worked, the word that says what went wrong on the way
+    it did not — and the write puts that answer **into** the card it
+    already has, without emptying it first.
+
+    The one place a card is emptied is the **explicit fold**: a card
+    the operator closed must not keep the detail of a plan they are no
+    longer looking at.
     """
     source = _source(_APP_JS)
+
     refresh = _function_body(source, _REFRESH_FUNCTION)
+    branch = _catch_branch(refresh)
+    try_part = refresh[: refresh.index("catch")]
 
-    assert 'innerHTML = ""' not in refresh, (
-        f"{_REFRESH_FUNCTION}() empties the card. The answer the card "
-        "already has stays on the screen until the new one replaces it — "
-        "an open card must not go blank while it waits."
+    for part, name in (
+        (try_part, "the successful path"),
+        (branch, "the failing path"),
+    ):
+        assert re.search(r"return\s*\{[^}]*\bhtml\b", part), (
+            f"{_REFRESH_FUNCTION}() returns no answer on {name}. A path "
+            "that returns nothing writes nothing, and the card keeps "
+            "whatever it had — which is not the same as answering."
+        )
+
+    write = _function_body(source, _WRITE_FUNCTION)
+    assert 'innerHTML = ""' not in write, (
+        f"{_WRITE_FUNCTION}() empties the card before it writes the new "
+        "answer. The answer the card already has stays on the screen "
+        "until the new one replaces it — an open card must not go blank "
+        "while it waits."
     )
-
-    assert _DETAIL_SELECTOR in refresh, (
-        f"{_REFRESH_FUNCTION}() does not write into the card's detail. A "
+    assert _DETAIL_SELECTOR in write, (
+        f"{_WRITE_FUNCTION}() does not write into the card's detail. A "
         "refresh that writes nowhere leaves the card showing the past "
         "for ever."
     )
 
-    assert "innerHTML =" in refresh, (
-        f"{_REFRESH_FUNCTION}() never writes the new answer into the "
-        "card. The refresh has to put the answer where the operator is "
-        "looking."
-    )
-
-    # The answer is compared with what the card already shows, and the
-    # card is only written when they differ.
-    assert re.search(r"innerHTML\s*===|innerHTML\s*!==", refresh), (
-        f"{_REFRESH_FUNCTION}() writes the answer over the card without "
-        "looking at what the card already says. A refresh that changes "
-        "nothing must change nothing on the screen."
+    toggle = _function_body(source, _TOGGLE_FUNCTION)
+    assert 'innerHTML = ""' in toggle, (
+        f"{_TOGGLE_FUNCTION}() never empties the card it folds. A folded "
+        "card must not keep the detail of a plan the operator is no "
+        "longer looking at."
     )
 
 
 def test_stale_cache_is_refreshed_not_deleted() -> None:
-    """A detail that has grown old must be refreshed, not thrown away.
+    """A repaint must keep the open card open, and keep what it shows.
 
-    The repaint knows that the cached answer is old.  Two answers are
-    open to it, and only one of them is right: throw the answer away
-    and fetch a new one (which is what the old code did — the card
-    went blank until the new answer arrived), or **keep** the answer
-    and fetch a new one to replace it.
+    The panel redraws its cards every five seconds, and the redraw
+    writes the cards **folded** — the fold is the operator's, and a
+    card that is written folded is a closed card.  So after the repaint
+    the open card is put back the way the operator left it: the fold
+    state goes back to "open", and the answer that was on the card
+    stays on it.
 
-    So the cache is never dropped on an expiry, and the repaint asks
-    the refresh for a new answer.
+    What the restore must **not** do is clear the detail: throwing the
+    answer away is what made the card go blank in the first place, and
+    the answer is the plan's, not the repaint's.
+
+    And the restore has to run **after** the cards are drawn —
+    restoring before would restore a card the repaint then replaces.
     """
     source = _source(_APP_JS)
+
     restore = _function_body(source, _RESTORE_FUNCTION)
 
-    assert f"{_DETAIL_CACHE}.delete" not in restore, (
-        f"{_RESTORE_FUNCTION}() throws the cached detail away when it has "
-        "grown old. Throwing it away is what made the card go blank: the "
-        "old answer must stay until the new one is here."
+    assert 'dataset.expanded = "true"' in restore, (
+        f"{_RESTORE_FUNCTION}() does not put the open card back. A "
+        "repaint would close it under the operator's eyes."
+    )
+    assert "innerHTML" not in restore, (
+        f"{_RESTORE_FUNCTION}() empties the card. Throwing the answer "
+        "away is what made the card go blank: the answer stays until the "
+        "new one replaces it."
+    )
+    assert _DETAIL_SELECTOR not in restore, (
+        f"{_RESTORE_FUNCTION}() touches the card's detail. The detail "
+        "belongs to the operator and to the plan, not to the repaint."
     )
 
-    assert _REFRESH_FUNCTION + "(" in restore, (
-        f"{_RESTORE_FUNCTION}() never refreshes a card whose detail has "
-        "grown old. A card that was opened shows what it showed when it "
-        "was opened, for ever."
-    )
-
-    assert _STALE_FUNCTION + "(" in restore, (
-        f"{_RESTORE_FUNCTION}() refreshes without asking whether what the "
-        "card shows has gone stale. A card that is fresh does not need a "
-        "request."
-    )
-
-    stale = restore.index(_STALE_FUNCTION + "(")
-    refresh = restore.index(_REFRESH_FUNCTION + "(")
-    assert stale < refresh, (
-        f"{_RESTORE_FUNCTION}() refreshes before it asks whether what the "
-        "card shows has gone stale. Every repaint would then spend a "
-        "request, whether the answer had changed or not."
+    render = _function_body(source, _SCHEDULER_RENDERER)
+    draw_at = render.index(f"{_PLAN_RENDERER}(")
+    restore_at = render.index(f"{_RESTORE_FUNCTION}(")
+    assert draw_at < restore_at, (
+        f"{_SCHEDULER_RENDERER}() puts the open card back before it draws "
+        "the cards, so the restore lands on a card the repaint then "
+        "replaces."
     )
 
 
@@ -280,8 +305,9 @@ def test_restore_does_not_toggle() -> None:
     the operator would watch their card close and open again every
     five seconds.
 
-    So the repaint puts the open cards back the way they were: it sets
-    the fold state to "open", and it never calls the toggle.
+    So the repaint puts the open card back the way it was: it sets the
+    fold state to "open", and it never calls the toggle, never folds
+    the card, and never empties it.
     """
     source = _source(_APP_JS)
     restore = _function_body(source, _RESTORE_FUNCTION)
@@ -293,14 +319,14 @@ def test_restore_does_not_toggle() -> None:
         "operator sees every five seconds."
     )
 
-    assert 'dataset.expanded = "false"' not in restore, (
+    assert '"false"' not in restore, (
         f"{_RESTORE_FUNCTION}() folds a card. A card the operator opened "
         "stays open."
     )
 
-    assert 'dataset.expanded = "true"' in restore, (
-        f"{_RESTORE_FUNCTION}() does not put the open cards back. A "
-        "repaint would close them under the operator's eyes."
+    assert 'innerHTML = ""' not in restore, (
+        f"{_RESTORE_FUNCTION}() empties the card. The answer the operator "
+        "is reading stays on it until the new one replaces it."
     )
 
 
@@ -311,69 +337,83 @@ def test_failure_keeps_cached_content() -> None:
     that was showing the plan's progress must go on showing it — the
     failure is worth saying only where there is nothing else to say.
 
-    So the error is written into the card only when the card has no
-    answer of its own, and the cached answer is never dropped because a
-    refresh failed.
+    So the failure is handed back as the word that says what went
+    wrong, the write does not empty the card first, and the write is
+    the one that decides which card the answer goes to.  A card whose
+    refresh failed is a card that says what went wrong — not a card
+    that went blank.
     """
     source = _source(_APP_JS)
+
     refresh = _function_body(source, _REFRESH_FUNCTION)
-
-    assert "catch" in refresh, (
-        f"{_REFRESH_FUNCTION}() does not catch a failed request. An "
-        "uncaught failure escapes the poll and the card keeps showing an "
-        "answer that is no longer being kept fresh."
-    )
-
     branch = _catch_branch(refresh)
 
-    assert f"{_DETAIL_CACHE}.delete" not in branch, (
-        f"{_REFRESH_FUNCTION}() drops the cached answer when the refresh "
-        "fails. A failed refresh is a refresh that learned nothing; the "
+    assert f"{_ERROR_HTML_FUNCTION}(" in branch, (
+        f"{_REFRESH_FUNCTION}() does not say what went wrong when the "
+        "refresh fails. The card would keep showing an answer that is no "
+        "longer being kept fresh, without saying that the refresh "
+        "failed."
+    )
+    assert "innerHTML" not in branch, (
+        f"{_REFRESH_FUNCTION}() writes into the card itself. The write "
+        f"belongs to {_WRITE_FUNCTION}(), which is what decides which "
+        "card the answer goes to."
+    )
+
+    write = _function_body(source, _WRITE_FUNCTION)
+    assert 'innerHTML = ""' not in write, (
+        f"{_WRITE_FUNCTION}() empties the card before it writes the "
+        "answer. A failed refresh is a refresh that learned nothing; the "
         "answer the card has is still the best answer there is."
     )
-
-    guard = f"{_DETAIL_CACHE}.has"
-    assert guard in branch, (
-        f"{_REFRESH_FUNCTION}() does not look at the cache when the "
-        "refresh fails. A card that still holds an answer must keep it."
+    assert _DETAIL_SELECTOR in write, (
+        f"{_WRITE_FUNCTION}() does not write into the card's detail, so "
+        "the failure is never said where the operator is looking."
     )
-
-    assert branch.index(guard) < branch.index("schedulerCardErrorHtml("), (
-        f"{_REFRESH_FUNCTION}() writes the failure into the card before "
-        "it has looked at the cache. A card that still holds an answer "
-        "must keep it — the failure belongs in a card with nothing to "
-        "show."
+    assert f"{_CARD_ELEMENT_FUNCTION}(" in write, (
+        f"{_WRITE_FUNCTION}() does not look the card up again. The panel "
+        "repaints every five seconds, so the card that was open when the "
+        "request went out may be a different one by the time the answer "
+        "comes back — the answer has to go to the card that is on the "
+        "page now."
     )
 
 
 def test_identical_answer_is_not_written_back() -> None:
-    """A refresh whose answer says the same thing must change nothing.
+    """A repaint must not rewrite the detail that is on the card.
 
-    The panel repaints every five seconds, and a plan that has not
-    moved answers with the same words every time.  Writing those same
-    words over the card anyway would tear down and rebuild the very
-    element the operator may be reading — for no change at all.
+    The panel repaints every five seconds, and a repaint that wrote
+    the detail again would tear down and rebuild the very element the
+    operator may be reading — for no change at all.  Worse, a repaint
+    that wrote the fold state again would close the card the operator
+    opened.
 
-    So the new answer is compared with what the card already shows, and
-    the card is left alone when they are the same.
+    So the repaint writes **the header and the actions** and nothing
+    else: the detail and the fold state belong to the operator and to
+    the plan.  The detail is written by one function — the one that
+    puts an answer into the card that is still the open one.
     """
     source = _source(_APP_JS)
-    refresh = _function_body(source, _REFRESH_FUNCTION)
 
-    writes = re.findall(r"\.innerHTML\s*=", refresh)
-    assert writes, (
-        f"{_REFRESH_FUNCTION}() never writes the new answer into the "
-        "card. The refresh has to put the answer where the operator is "
-        "looking."
+    for name in (_UPDATE_FUNCTION, _SYNC_FUNCTION):
+        body = _function_body(source, name)
+        assert _DETAIL_SELECTOR not in body, (
+            f"{name}() writes into the card's detail. The detail belongs "
+            "to the operator and to the plan; the repaint writes the "
+            "header and the actions."
+        )
+        assert "dataset.expanded" not in body, (
+            f"{name}() writes the card's fold state. The fold is the "
+            "operator's, and a repaint that folded the open card would "
+            "close it under their eyes."
+        )
+
+    write = _function_body(source, _WRITE_FUNCTION)
+    assert _DETAIL_SELECTOR in write, (
+        f"{_WRITE_FUNCTION}() does not write into the card's detail, so "
+        "nothing ever says what the plan is doing."
     )
-
-    assert re.search(r"innerHTML\s*===", refresh), (
-        f"{_REFRESH_FUNCTION}() writes the answer over the card without "
-        "comparing it with what the card already shows."
-    )
-
-    assert _PENDING in refresh, (
-        f"{_REFRESH_FUNCTION}() does not know which requests are already "
-        "on their way. A card that is being fetched must not be fetched "
-        "again."
+    assert _EXPANDED_STATE in write, (
+        f"{_WRITE_FUNCTION}() does not check which card is open, so an "
+        "answer can be written into a card the operator has folded."
     )

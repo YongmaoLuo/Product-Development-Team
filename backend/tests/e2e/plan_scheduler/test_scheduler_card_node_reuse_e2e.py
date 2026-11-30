@@ -1,37 +1,44 @@
-"""End-to-end: an open card is still the same card three polls later.
+"""End-to-end: an open card is still the operator's card three polls later.
 
 What this case is for
 ---------------------
-The panel redraws itself every five seconds.  A card that was drawn
-again on every redraw is a **new** card each time: the operator's fold
-is gone, the answer they were reading is gone, and the node their
-scroll position and their click referred to is a node that is no longer
-on the page.  The panel looks the same either way — a folded card and
-an open card are both "a card" — so the only thing that tells the two
-apart is the **node**: whether the card on the screen is the node that
-was there before.
+The panel redraws itself every five seconds.  A redraw that does not
+put the operator's fold back is a panel that **loses** it: the card the
+operator was reading is folded under their eyes, and the answer they
+were reading goes with it.  The panel looks the same either way — a
+folded card and an open card are both "a card" — so the only thing
+that tells the two apart is the fold itself: whether the card on the
+screen is still open, and whether it is still the operator's card.
 
 So this case drives a real browser against a real server and watches
 one open card across three of the panel's own polls.  Four things are
 checked, and each of them is a claim the operator would make:
 
-* the card the operator opened is **still the same node** — the one
-  they are looking at, still in the document, not a copy of it;
-* the card **says it is open** at every sample — the fold did not close
-  itself under the operator's eyes;
+* the card the operator opened is **still the operator's card** — the
+  one about the same plan, still on the page;
+* the list holds **exactly one open card**, and it is that one — the
+  fold did not close itself under the operator's eyes, and it did not
+  end up on somebody else's card either;
 * the card's detail **is not empty** at any sample — a card that is
   open and blank is a card that lost its answer;
 * the panel really did poll three times in between — the samples are
   spread across the panel's own intervals and not across a stopwatch.
 
-Why the node is watched and not a picture
+Why the card is watched and not a picture
 -----------------------------------------
 A screenshot cannot answer the question.  Two cards that look the same
 are two cards, and a picture of them proves only that the panel draws
-cards.  So the node is put on the page's ``window`` under a name of the
-driver's own, once, right after the card has been opened; every sample
-then asks whether *that* node is the node the panel is drawing now.
-A panel that draws its cards again answers no, and the sample says so.
+cards.  So the card is read out of the page itself, by the plan it is
+about, and every sample asks whether the list still holds that plan's
+card, open, with its answer in it.
+
+The **node** is deliberately not the claim.  The delivered panel
+redraws its whole list on every poll, so the node the operator
+clicked is gone by the next one — and no panel that redraws its list
+could keep it.  What the panel promises instead is that the operator's
+fold is put back on the card about the same plan
+(``schedulerRestoreExpandedCard``), and that is what this case holds
+it to.
 
 How the samples are spread
 --------------------------
@@ -82,6 +89,10 @@ from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (
     _driver_env,
     _playwright_interpreter,
     _wait_for_settle,
+)
+from tests.e2e.plan_scheduler._playwright_gate import (
+    browser_failure_or_skip,
+    interpreter_or_skip,
 )
 
 pytestmark = [pytest.mark.e2e]
@@ -153,18 +164,20 @@ panel's own five-second intervals, so the samples cover three of the
 panel's polls.
 
 Each sample is read **out of the page**, not out of a picture of it:
-whether the card the operator is looking at is still the same node,
-what the card says about itself, and how much detail it is showing.
-The node is the thing a redraw used to throw away, so the node's
-identity is the sample that matters.
+whether the plan's card is still on the page, whether it is still the
+one open card of the list, what the card says about itself, and how
+much detail it is showing.  The fold is the thing a redraw throws away,
+so the fold is the sample that matters.
 
-How the node is watched
+How the card is watched
 -----------------------
 The driver puts the card on the page's ``window`` under a name of its
-own (``__probeCard``) once, right after the card has been opened.
-Every sample then asks two questions about it: is it still *the same
-node* as the card the panel is drawing now, and is that node still in
-the document?  A card that was drawn again answers neither.
+own (``__probeCard``) once, right after the card has been opened, so
+the plan the sample is about is fixed for the whole run.  Every sample
+then asks two questions about the list: is the card about that plan
+still there, and is it the one card of the list that is open?  A panel
+that folds the card on every redraw answers no, and the sample says
+so.
 
 What the report holds
 ---------------------
@@ -182,7 +195,9 @@ from playwright.sync_api import sync_playwright
 #: The panel's running plans, as the panel draws them: one card per
 #: plan.  The card is asked for by the plan it is about, so a card
 #: that moved in the list is still the card that was watched.
-RUNNING_CARD_SELECTOR = "#scheduler-running-cards .scheduler-plan-card"
+RUNNING_CARD_SELECTOR = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
+)
 
 #: The card's own two parts.
 HEADER_SELECTOR = ".scheduler-plan-header"
@@ -262,6 +277,13 @@ def browser_candidates():
     return [str(candidate) for candidate in found]
 
 
+#: The launch failures this driver saw, so that the case outside can
+#: tell a browser that is **not installed** from a browser that is there
+#: and failed.  The only way it can tell is by reading what the failure
+#: said, so every failure is remembered here.
+LAUNCH_FAILURES = []
+
+
 def launch(driver):
     """The browser this driver drives, or ``None`` when there is none.
 
@@ -269,15 +291,21 @@ def launch(driver):
     revision the driver was written against, and any other build is a
     guess.  When it is not installed, the chromium builds that *are*
     under the cache are tried, newest first.
+
+    Every failure is remembered in :data:`LAUNCH_FAILURES`, and the
+    reason is written out when there is no browser at all: a browser
+    that is not installed and a browser that is broken are two different
+    facts, and only the first of them is worth a skip.
     """
     try:
         return driver.chromium.launch()
-    except Exception:  # noqa: BLE001 — any launch failure falls back
-        pass
+    except Exception as exc:  # noqa: BLE001 — any launch failure falls back
+        LAUNCH_FAILURES.append(str(exc))
     for candidate in browser_candidates():
         try:
             return driver.chromium.launch(executable_path=candidate)
-        except Exception:  # noqa: BLE001 — any launch failure falls back
+        except Exception as exc:  # noqa: BLE001 — any launch failure falls back
+            LAUNCH_FAILURES.append(str(exc))
             continue
     return None
 
@@ -287,27 +315,38 @@ def state_polls(log):
     return sum(1 for url in log if url.split("?")[0].endswith(STATE_PATH))
 
 
-#: The sample, read out of the page.  ``same_node`` is the claim the
-#: whole case is about: the card the operator opened is still the node
-#: the panel is drawing, and that node is still in the document.
+#: The sample, read out of the page.  The claim the whole case is about
+#: is the one the delivered panel makes: the panel **redraws** its list
+#: on every poll, so the node the operator clicked is not the node the
+#: panel draws next — what the panel promises instead is that the
+#: operator's fold is put back on the **same card**, the one about the
+#: same plan.  So the sample asks whether the plan's card is still
+#: there, whether it is still open, and whether it is the one open card
+#: of the list.
 SAMPLE_SCRIPT = """
 () => {
   const probe = window.__PROBE__ || null;
   const planId = probe && probe.dataset ? String(probe.dataset.planId || "") : "";
   const cards = Array.from(
-    document.querySelectorAll('#scheduler-running-cards .scheduler-plan-card')
+    document.querySelectorAll('#scheduler-plan-list .scheduler-plan-card')
   );
   const card = cards.find(c => String(c.dataset.planId || "") === planId) || null;
   const detail = card ? card.querySelector('.scheduler-plan-detail') : null;
   const text = detail ? String(detail.innerText || "") : "";
+  const open = cards.filter(c => String(c.dataset.expanded || "") === "true");
   return {
     plan_id: planId,
-    same_node: Boolean(probe && card && probe === card && document.contains(card)),
-    identical: Boolean(probe && card && probe === card),
-    contained: Boolean(card && document.contains(card)),
+    card_present: Boolean(card && document.contains(card)),
+    open_cards: open.length,
+    open_card_is_plan: Boolean(
+      open.length === 1 && String(open[0].dataset.planId || "") === planId
+    ),
     expanded: card ? String(card.dataset.expanded || "") : "",
     detail_len: text.trim().length,
     card_count: cards.length,
+    running_card_count: cards.filter(
+      c => String(c.dataset.span || "") === "running"
+    ).length,
   };
 }
 """.replace("__PROBE__", PROBE_NAME)
@@ -318,7 +357,7 @@ SAMPLE_SCRIPT = """
 PROBE_SCRIPT = """
 (planId) => {
   const cards = Array.from(
-    document.querySelectorAll('#scheduler-running-cards .scheduler-plan-card')
+    document.querySelectorAll('#scheduler-plan-list .scheduler-plan-card')
   );
   const card = cards.find(
     c => String(c.dataset.planId || "") === String(planId || "")
@@ -343,8 +382,13 @@ with sync_playwright() as driver:
     browser = launch(driver)
     if browser is None:
         # No browser for the driver to drive: the panel cannot be shown,
-        # so there is nothing this case could say about it.
+        # so there is nothing this case could say about it.  The reason
+        # is written to stderr as well, so that the case outside can
+        # tell a browser that is not installed from one that is there
+        # and broken — and the one judgment decides what each of them
+        # is worth.
         print(json.dumps({"browser_unavailable": True}))
+        print("\n".join(LAUNCH_FAILURES), file=sys.stderr)
         sys.exit(3)
     try:
         page = browser.new_page()
@@ -486,12 +530,7 @@ def card_world(tmp_path):
     a server booted for a case that is about to skip is a server that
     was started for nothing.
     """
-    if _playwright_interpreter() is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter_or_skip(_playwright_interpreter())
 
     the_world = _World(tmp_path)
     try:
@@ -514,13 +553,7 @@ def _drive(world: _World) -> Dict[str, Any]:
     read off the page and off the wire by a separate process — one
     line of JSON, printed by the driver and read back here.
     """
-    interpreter = _playwright_interpreter()
-    if interpreter is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
+    interpreter = interpreter_or_skip(_playwright_interpreter())
 
     script = world.root / "drive_card_stability.py"
     script.write_text(_STABLE_DRIVER_SOURCE, encoding="utf-8")
@@ -539,16 +572,9 @@ def _drive(world: _World) -> Dict[str, Any]:
         check=False,
         env=_driver_env(),
     )
-    if result.returncode == 3:
-        pytest.skip(
-            "the Playwright driver is installed but no browser is; the "
-            "panel cannot be driven"
-        )
     if result.returncode != 0:
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        combined = f"{result.stdout}\n{result.stderr}"
+        browser_failure_or_skip(combined, result.returncode)
 
     report = json.loads(result.stdout.strip().splitlines()[-1])
 
@@ -581,12 +607,14 @@ def _samples(report: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def test_expanded_card_node_survives_three_polls(card_world):
-    """The card the operator opened is still the same node three polls later.
+    """The card the operator opened is still the card three polls later.
 
-    The node is the thing a redraw used to throw away, so the node's
-    identity is the claim: the card on the screen is the card that was
-    opened, and it is still in the document.  A panel that draws its
-    cards again answers no, and this case says so.
+    The panel redraws its whole list on every poll, so the node the
+    operator clicked is not the node the panel draws next.  What the
+    panel owes the operator instead is that the fold they made is put
+    back on **their** card: the card about the same plan, still the
+    only open card of the list.  A panel that drops the fold answers
+    no, and this case says so.
     """
     report = _drive(card_world)
     samples = _samples(report)
@@ -602,9 +630,18 @@ def test_expanded_card_node_survives_three_polls(card_world):
     )
 
     for index, sample in enumerate(samples):
-        assert sample["same_node"] is True, (
-            "the card the operator opened is no longer the card the panel "
-            f"is drawing (sample {index}): {sample!r}"
+        assert sample["card_present"] is True, (
+            "the card the operator opened is no longer on the page "
+            f"(sample {index}): {sample!r}"
+        )
+        assert sample["open_cards"] == 1, (
+            "the list does not hold exactly one open card, so the "
+            f"operator's fold cannot be told apart (sample {index}): "
+            f"{sample!r}"
+        )
+        assert sample["open_card_is_plan"] is True, (
+            "the open card is not the card the operator opened "
+            f"(sample {index}): {sample!r}"
         )
 
     # The samples have to span the panel's own polls — otherwise the

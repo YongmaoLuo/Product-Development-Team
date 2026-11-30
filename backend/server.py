@@ -1426,6 +1426,63 @@ def _release_scheduler_engine(
     _close_scheduler_connection(conn, "the engine's connection")
 
 
+def _plan_load(plan_id: str) -> int:
+    """One plan's load — the work it carries right now.
+
+    The number is the sum of two counts, and **both** are read through
+    the readers this process already has — the scheduler is handed this
+    reader and asks it, because the task counts live in the task tables
+    and the verification counts live in the verification registries,
+    and the scheduler must not reach into either:
+
+    * the **tasks** in progress — the task rows' own bucket count
+      (:func:`routes.plans._task_counts` over
+      :func:`routes.plans._read_task_rows`), which is the very count the
+      plan's card draws;
+    * the **verification points** in progress — the verification
+      progress read (:func:`routes.verification.get_verification_progress`),
+      whose ``counts["in_progress"]`` is the number of verification
+      points running right now.
+
+    Without a reader the engine reads no load at all: every live plan
+    is then reported as unreadable and 「并行 Agent 数」 is a permanent
+    zero, which is not a fact about the fleet but about the wiring.
+
+    A read that fails is **not** swallowed here.  It is raised, so the
+    engine's own contract holds: the plan counts zero and is **named**
+    as stale, which says "this contribution is missing" instead of
+    "this plan carries nothing".
+    """
+    task_counts = _task_counts(_read_task_rows(plan_id))
+    tasks_in_progress = int(task_counts.get("in_progress") or 0)
+    return tasks_in_progress + _verification_points_in_progress(plan_id)
+
+
+def _verification_points_in_progress(plan_id: str) -> int:
+    """How many of a plan's verification points are running right now.
+
+    Read through the verification progress read the operator's card is
+    built from, so the panel's number and the scheduler's number cannot
+    disagree about the same plan.
+
+    A plan that has **not started verifying** carries no verification
+    load at all, and that is an *answer* rather than a fault — it is
+    the normal state of every plan that is still executing — so it
+    counts zero.  Every other failure is raised: a plan the engine
+    cannot read counts zero and is named as stale, and that only works
+    if the reader says "I could not read this" instead of pretending
+    the plan carries nothing.
+    """
+    try:
+        progress = get_verification_progress(plan_id)
+    except HTTPException as error:
+        if _is_verification_not_started(error):
+            return 0
+        raise
+    counts = progress.get("counts") or {}
+    return int(counts.get("in_progress") or 0)
+
+
 def _build_scheduler_engine() -> _SchedulerRuntime:
     """Build the scheduler engine, start its worker, and hand it back.
 
@@ -1546,6 +1603,13 @@ def _build_scheduler_engine() -> _SchedulerRuntime:
             # the worker — so the number has to outlive the import, even
             # when the scheduler was switched off at the time.
             plans_dir=PLANS_DIR,
+            # Where a plan's load is read from.  The scheduler must not
+            # reach into the task tables or the verification registries
+            # itself, so the server hands it a reader — the same two
+            # reads the operator's card is built from.  Without it the
+            # engine reads no load at all: every live plan is reported
+            # as unreadable and 「并行 Agent 数」 is a permanent zero.
+            load_reader=_plan_load,
         )
         engine.start()
     except Exception:
@@ -5881,6 +5945,7 @@ from routes.plans import (  # noqa: E402,F401
     _read_disk_task_ids,
     _task_counts,
     _log_divergences,
+    _is_verification_not_started,
     _build_plan_status,
     get_plan_status,
     _plan_status_payload,

@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from notifications import cards
 from notifications.cards import build_progress_lines, build_progress_sections
+import plan_state
 
 
 # ---------------------------------------------------------------------------
@@ -101,10 +102,17 @@ def test_status_phase_label_override_wins():
 
     assert sections[0]["phase_label"] == "自定义阶段"
 
-    # Without the override the label is the card's own — the one table
-    # that knows how a phase is called.
+    # Without the override the label is the one table's — the table that
+    # knows how a phase is called.  2026-11-27 (VP-027): that table is
+    # ``plan_state.phase_label``; the card keeps no second map of its
+    # own, so "the card's label" and "the canonical label" are the same
+    # answer by construction.
     default = build_progress_sections(_payload())[0]
-    assert default["phase_label"] == cards._PHASE_LABEL["executing"]
+    assert default["phase_label"] == plan_state.phase_label("executing")
+    assert default["phase_label"] != "executing", (
+        "the panel must not fall back to the raw phase value: "
+        f"got {default['phase_label']!r}"
+    )
 
 
 def test_phase_section_matches_progress_lines():

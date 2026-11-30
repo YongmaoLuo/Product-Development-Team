@@ -28,9 +28,9 @@ grew a **terminal summary**:
    database: the snapshot is what everybody reads, and a read that
    shells out or opens a connection is a read that can block the tick.
 
-The ten-key shape is asserted exactly — not as a subset.  The sixth
-key became the seventh on purpose (the waiting list), the eighth is the
-parked list, the ninth the stopping list and the tenth the
+The twelve-key shape is asserted exactly — not as a subset.  The
+cards the panel draws and the fleet's reading are among them, and so
+are the waiting list, the parked list, the stopping list and the
 framework-fix lane's own plans, and a subset
 assertion would let the next key in without anybody deciding to add
 it.
@@ -146,21 +146,25 @@ def _write_report(plans_dir: Path, plan_id: str = "p1") -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. The shape is closed — ten keys, and the waiting row's eleven
+# 1. The shape is closed — twelve keys, and the waiting row's eleven
 # ---------------------------------------------------------------------------
 
 
-def test_snapshot_has_ten_keys() -> None:
-    """The read model carries exactly ten keys.
+def test_snapshot_has_twelve_keys() -> None:
+    """The read model carries exactly twelve keys.
 
-    The seventh is ``waiting`` — added on purpose, because the panel
-    could not show what the operator was waiting for.  The eighth is
-    ``parked`` — the plans stopped for want of provider capacity, which
-    hold no slot and are in no line.  The ninth is ``stopping`` — the
-    commands the scheduler has accepted and not answered yet, so a
-    plan that is on its way to a stop is visible before it is stopped.
-    The tenth is ``framework_fixes`` — the framework-fix lane's own
-    plans, which are in no ordinary line either.
+    The keys that came after the first six were each added on purpose:
+    ``waiting`` — because the panel could not show what the operator was
+    waiting for; ``parked`` — the plans stopped for want of provider
+    capacity, which hold no slot and are in no line; ``stopping`` — the
+    commands the scheduler has accepted and not answered yet, so a plan
+    that is on its way to a stop is visible before it is stopped; and
+    ``framework_fixes`` — the framework-fix lane's own plans, which are
+    in no ordinary line either.
+
+    ``plans`` and ``fleet`` are among the keys as well — the cards the
+    panel draws and the fleet's reading, handed on value by value.
+
     The set is compared exactly and not as a subset: a subset assertion
     would let the next key in without anybody deciding to add it.
     """
@@ -172,6 +176,8 @@ def test_snapshot_has_ten_keys() -> None:
         "over_capacity",
         "queue",
         "running",
+        "plans",
+        "fleet",
         "waiting",
         "parked",
         "stopping",
@@ -264,7 +270,15 @@ def test_legacy_six_keys_still_present_with_same_types() -> None:
     # The old six are still there, with the old meanings.
     assert result["queue_length"] == 1
     assert result["over_capacity"] is True
-    assert result["capacity"] == {"total": 4, "used": 5, "source": "config"}
+    # The capacity block carries the queue length beside the two
+    # numbers and the source: it is the same reading, and the block
+    # says how long the line is without the caller counting the rows.
+    assert result["capacity"] == {
+        "total": 4,
+        "used": 5,
+        "source": "config",
+        "queue": 1,
+    }
 
 
 # ---------------------------------------------------------------------------

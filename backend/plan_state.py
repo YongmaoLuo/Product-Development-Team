@@ -33,7 +33,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Mapping
 
 from framework import clock as _framework_clock
 from config_paths import resolve_plans_dir, resolve_state_db_path
@@ -664,21 +664,135 @@ VALID_PHASES = [
 
 TERMINAL_PHASES = {"completed", "failed", "stopped", "archived"}
 
-#: 稳定标签映射：阶段名 → 展示用的稳定标签。
+#: 创建阶段集合：调度视野过滤（架构决策点 6）用的**创建相位**名单。
+#:
+#: 落在这个集合里、且既没有任务行、也没有执行行、也没有验证行的计划，不进
+#: 调度页的视野 —— 那是「还没开始做事」的残留形状。
+#:
+#: 名单是**显式枚举**，不是「``VALID_PHASES`` 的前 N 项」：相位词汇会长大，
+#: 而「算不算创建阶段」是一个业务判断，不是顺序。
+#:
+#: 取舍原则：**宁可多显示一张空卡，也不隐藏一条调度器可能正在处理的计划**。
+#: 所以不在名单里的相位一律保留 —— ``queued``（含历史别名 ``ready``）是
+#: 调度器的收件箱，``waiting_for_quota`` 与执行/验证各相位是调度器正在
+#: 处理的对象，``verification_plan_review`` 是操作者欠一个决定，终态是
+#: 操作者的历史。
+CREATION_PHASES: frozenset[str] = frozenset({
+    "interview",
+    "interview_complete",
+    "prd_generation",
+    "prd_review",
+    "prd_refining",
+    "prd_approved",
+    "arch_generation",
+    "arch_review",
+    "arch_refining",
+    "arch_approved",
+    "test_generation",
+    "test_review",
+    "test_refining",
+    "test_approved",
+    "preflight_review",
+    "tasks_generation",
+})
+
+#: 稳定标签映射：阶段名 → 展示用的稳定标签。**相位标签的唯一真源。**
 #:
 #: 2026-10-25: 新增 ``verification_plan_review``（计划书待审）。展示面此前按
 #: 文档存在性**猜**状态，会把这个阶段误标成 ``reviewed``；现在标签集中定义在
 #: 这一处，状态接口与列表接口共用同一份映射 —— 同一阶段的标签不可能在两个
 #: 接口里对不上。
 #:
-#: 未命中时回退为阶段名本身：标签是**补充**，不是阶段名的替身。往这张表里加
-#: 一行就多一个稳定标签，不加也只是回退，不会让任何阶段没有名字。
+#: 2026-11-01（架构决策点 2）：这张表扩成覆盖 ``VALID_PHASES`` **每一项**的
+#: 唯一标签表。此前只有两项，飞书卡片（``cards.py`` 的两张表）与前端
+#: （``app.js`` 的 ``phaseLabel()`` 与模板内联表）各自维护着另一份全量表，
+#: 同一个相位因此有四种说法；本表补齐之后，后续的接口、飞书、前端都从
+#: 这里收敛。
+#:
+#: 契约：
+#: * 键是相位码，值是中文标签；**值不得等于键** —— 值等于键等于把英文原值
+#:   抄进表里，页面照样显示 ``verification_running``；
+#: * 必须覆盖 ``VALID_PHASES`` 的每一项 —— 缺项在**导入期**就失败
+#:   （见 :func:`assert_phase_labels_complete`），而不是等到某个页面把英文
+#:   原值显示出来才发现；
+#: * 历史别名 ``ready`` 也在表里：写路径不再产生它，但既有数据行仍然带着
+#:   它，它必须有个名字可说（它说的是 ``queued`` 说的同一件事）。
+#:
+#: 与列表接口「显式桶」**解耦**（桶的语义是 ``routes/plans.py`` 的范围）：
+#: 列表曾经用「这个相位有没有稳定标签」来判该不该起显式桶。本表补齐之后每个
+#: 相位都有标签，于是每个相位都走显式桶 —— 一次标签表补全变成一次静默的
+#: 列表词汇迁移：没有执行记录的计划会开始自称 ``executing``，而
+#: ``verification_running`` 的计划不再回答启发式桶 ``queued``。桶的判据因此
+#: 改为它自己的相位名单（``routes/plans.py`` 的 ``_EXPLICIT_BUCKET_PHASES``）：
+#: **本表只管展示**。
 PHASE_LABELS: Dict[str, str] = {
-    "verification_plan_review": "计划书待审",
+    # —— 创建阶段（工作流）——
+    "interview": "需求澄清",
+    "interview_complete": "需求完成",
+    "prd_generation": "PRD 生成",
+    "prd_review": "PRD 审阅",
+    "prd_refining": "PRD 修订中",
+    "prd_approved": "PRD 通过",
+    "arch_generation": "架构设计",
+    "arch_review": "架构审阅",
+    "arch_refining": "架构修订中",
+    "arch_approved": "架构通过",
+    "test_generation": "测试设计",
+    "test_review": "测试审阅",
+    "test_refining": "测试修订中",
+    "test_approved": "测试通过",
+    "preflight_review": "预检审阅",
+    "tasks_generation": "任务生成",
+    # —— 等待 / 执行 ——
     # 2026-10-25 (R10): 等待相位合并成 ``queued`` 之后，等待中的计划在
     # 列表接口里有一个**显式桶**（「排队中」），不再靠启发式猜它属于哪一桶。
     "queued": "排队中",
+    # ``ready`` 是 ``queued`` 的历史**输入别名**：写路径不再产生它，但既有
+    # 数据行仍然带着它，所以它也得有标签 —— 说的是「排队中」这同一件事。
+    "ready": "排队中",
+    "executing": "执行中",
+    # 2026-10-24: 因为所有 provider 都没容量而停驻 —— 不是失败，是「眼下
+    # 做不了」；它和「等人开始」是两件事，所以不并进 ``queued``。
+    "waiting_for_quota": "等待配额",
+    # —— 验证分支 ——
+    "verification_plan_review": "计划书待审",
+    "verification": "初次验证",
+    "verification_running": "验证中",
+    "verify_first_pass": "初次验证",
+    "verify_recheck": "重跑验证",
+    "verification_passed": "验证通过",
+    "verification_failed": "验证失败",
+    "verification_repairing": "生成修复任务",
+    "verification_loop_stopped": "循环停止",
+    # —— 收尾阶段（可选）——
+    # 2026-11-14（base 合并）：``post_processing`` / ``postprocess_failed``
+    # 是 base 带进来的两个收尾相位。它们**不是**终态（见
+    # :data:`TERMINAL_PHASES`：收尾还在干活，失败那条还要等人决定是否续跑），
+    # 所以自成一组 —— 既不并进验证分支，也不并进终态组。
+    #
+    # 本表的契约是**覆盖 ``VALID_PHASES`` 的每一项**（缺项在导入期就失败，
+    # 见 :func:`assert_phase_labels_complete`），所以这两个相位也必须在这里
+    # 登记标签 —— 否则合并后的词表与标签表对不上，``import plan_state``
+    # 直接失败。
+    "post_processing": "收尾中",
+    "postprocess_failed": "收尾失败",
+    # —— 导入失败（非终态）——
+    # 2026-11-04: ``import_failed`` —— 快车道没能把材料变成一条可跑的计划。
+    #
+    # 它**故意不是** ``queued``（调度器只收 ``queued``，所以失败的导入永远
+    # 不会被拉进队列），也**故意不是**终态（终态会被列表过滤掉，而失败的
+    # 导入恰恰是操作者需要看见的那条计划）—— 所以它自成一组，不并进上面
+    # 任何一组。
+    "import_failed": "导入失败",
+    # —— 终态 ——
+    "completed": "已完成",
+    "failed": "失败",
+    "stopped": "已停止",
     # 2026-11-09: ``archived``（已归档）—— 主动归档、永远别再跑的计划。
+    #
+    # 它与 ``completed`` 是**两个**相位：「真的做完了」与「我们把它收起来了」。
+    # 归在终态组是因为它落在 ``TERMINAL_PHASES`` 里（见上），标签的存在与
+    # 分组无关。
     "archived": "已归档",
     # 2026-11-20: ``user_stopping``（正在停止）—— plan 级的「正在停止」。
     #
@@ -686,11 +800,62 @@ PHASE_LABELS: Dict[str, str] = {
     # 的样子出现在卡片与页面上 —— 那是**词表内部**的名词，读者认不出来。
     "user_stopping": "正在停止",
     # 2026-11-25: ``blocked_on_framework_fix``（被框架缺陷阻塞）—— 架构
-    # 决策点 4 的那个相位。字面与前端徽章表（``frontend/app.js`` 的
-    # ``FRAMEWORK_FIX_BADGE_LABELS``）一致：读者在卡片上看到的词与后端
-    # 词表里的词是同一个。
+    # 决策点 4 的那个相位。它同时是框架修复列的第五个可见状态，而那一列的
+    # 词由服务端下发：车道自己的词表（``framework_fix.read_model`` 的
+    # ``DISPLAY_STATE_LABELS``）不重复登记它 —— 同一个词在树里只写一遍，
+    # 读者在卡片上看到的词与后端词表里的词是同一个。
     "blocked_on_framework_fix": "被框架缺陷阻塞",
 }
+
+#: 未命中任何相位时的兜底标签。
+#:
+#: 「未知阶段」是**标签**，不是相位值：原始相位值由展示层（``formatPhase``）
+#: 拼进括号，服务端只给标签。
+UNKNOWN_PHASE_LABEL = "未知阶段"
+
+
+def phase_label(code: Any) -> str:
+    """相位的稳定标签。
+
+    ``code`` 是已知相位时返回它的中文标签；否则（``None``、空串、非字符串、
+    未知字面量）返回 :data:`UNKNOWN_PHASE_LABEL`，**不**抛异常。
+
+    返回值**不含**原始相位值 —— 「中文标签（原始相位）」是展示层
+    ``formatPhase`` 的活；服务端提前拼，接口与页面就会各拼一次。
+    """
+    if not isinstance(code, str):
+        return UNKNOWN_PHASE_LABEL
+    label = PHASE_LABELS.get(code)
+    if not label:
+        return UNKNOWN_PHASE_LABEL
+    return label
+
+
+def assert_phase_labels_complete(labels: Optional[Mapping[str, str]] = None) -> None:
+    """断言标签表覆盖 ``VALID_PHASES`` 的每一项。
+
+    导入期调用一次：新增相位却忘了登记标签，进程在 ``import`` 时就失败，
+    而不是等到某个页面把英文原值显示出来才发现。
+
+    ``labels`` 缺省时校验模块级的 :data:`PHASE_LABELS`；传入一份副本则校验
+    那份 —— 测试用后者证明这个校验不是空转（它对缺项真的会失败）。
+    """
+    table = PHASE_LABELS if labels is None else labels
+    missing = [
+        phase
+        for phase in VALID_PHASES
+        if not str(table.get(phase) or "").strip()
+    ]
+    if missing:
+        raise AssertionError(
+            "相位标签表缺少这些相位的中文标签："
+            + "、".join(missing)
+            + "；新增相位必须同时在 PHASE_LABELS 里登记标签"
+        )
+
+
+# 导入期完整性校验：新增相位而忘了登记标签，缺项即失败。
+assert_phase_labels_complete()
 
 #: Historical phase values that are no longer written anywhere, mapped
 #: onto the phase that replaced them.

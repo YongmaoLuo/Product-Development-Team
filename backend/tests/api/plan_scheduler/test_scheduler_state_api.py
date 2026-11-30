@@ -12,22 +12,27 @@ with a 404 (``{"detail": "Not found"}``) instead of the snapshot.
    the guard header is refused by the middleware before it reaches a
    handler, so a 403 here would mean the route sits outside the
    guarded surface; a 404 would mean the catch-all swallowed it.
-2. **The key set is closed.**  The document has exactly eleven keys.  A
+2. **The key set is closed.**  The document has exactly fourteen keys.  A
    field that appears without being declared is a field the panel
-   cannot render and the LUI cannot rely on.  The seventh key is
-   ``waiting`` — the finishing stage's waits, which
+   cannot render and the LUI cannot rely on.  The sixth and the
+   seventh keys are ``plans`` and ``fleet`` — the cards the panel
+   draws, and the fleet's reading handed on value by value.  The
+   eighth key is ``waiting`` — the finishing stage's waits, which
    ``routes.scheduler._state_with_waiting`` merges into the very
    document ``plan_scheduler.snapshot.build`` assembled.  The panel's
    waiting block and its terminal block therefore read **one** read
    model, and the two can be checked against each other here.  The
-   eighth key is ``parked`` — the plans stopped for want of provider
+   ninth key is ``parked`` — the plans stopped for want of provider
    capacity, which hold no slot and are in no line, so neither the
-   queue nor the running line can ever name them.  The ninth key is
+   queue nor the running line can ever name them.  The tenth key is
    ``stopping`` — the commands the scheduler has accepted and not
-   answered yet.  The tenth key is ``review_queue`` — the rows the
-   panel's review block draws, added by the route that answers.  The
-   eleventh key is ``framework_fixes`` — the framework-fix lane's own
-   plans, which are in no ordinary line either.
+   answered yet.  The eleventh key is ``framework_fixes`` — the
+   framework-fix lane's own plans, which are in no ordinary line
+   either.  The twelfth key is ``generated_at``.  The thirteenth key
+   is ``review_queue`` — the rows the panel's review block draws,
+   added by the route that answers.  The fourteenth key is
+   ``finishing_plans`` — the plans in the finishing stage, which ride
+   on this same document rather than on a route of their own.
 3. **The queue is in the production order.**  The rows come back
    sorted by ``plan_scheduler.queue.queue_key`` — the comparator the
    admission check uses — and the position of each row counts from
@@ -53,9 +58,10 @@ The read model and the report
 Four places carry the shape this file pins, and they are named here so
 that a reader of a failure knows where the truth lives:
 
-* ``plan_scheduler.snapshot.build`` — the **ten-key** document:
+* ``plan_scheduler.snapshot.build`` — the **twelve-key** document:
   ``capacity``, ``queue_length``, ``over_capacity``, ``queue``,
-  ``running``, ``waiting``, ``parked``, ``framework_fixes``,
+  ``running``, ``plans``, ``fleet``, ``waiting``, ``parked``,
+  ``framework_fixes``, ``stopping`` and ``generated_at``.
   ``stopping`` and ``generated_at``.
 * ``plan_scheduler.snapshot.WAITING_KEYS`` — the **eleven-key** waiting
   row: ``plan_id``, ``item_id``, ``wait_type``, ``question``,
@@ -152,41 +158,53 @@ STATE_PATH = "/api/scheduler/state"
 #: is a route that was registered too late.
 CATCH_ALL_PATH = "/{path:path}"
 
-#: The eleven keys the read model carries — and no others.
+#: The fourteen keys the answer carries — and no others.
 #:
-#: The seventh is ``waiting``: the finishing stage's waits, merged into
+#: The sixth and the seventh are ``plans`` and ``fleet``: the cards the
+#: panel draws, and the fleet's reading handed on value by value.  They
+#: came in with the branch side of the read model.
+#:
+#: The eighth is ``waiting``: the finishing stage's waits, merged into
 #: the document by ``routes.scheduler._state_with_waiting``.  It is a
 #: list, and it is always there — the panel reads it by name whether
 #: anything is waiting or not.
 #:
-#: The eighth is ``parked``: the plans stopped for want of provider
+#: The ninth is ``parked``: the plans stopped for want of provider
 #: capacity.  It is a list too, and it is always there — a plan parked
 #: for quota holds no slot and is in no line, so the read model is the
 #: only place that can name it.
 #:
-#: The ninth is ``stopping``: the commands the scheduler has accepted
+#: The tenth is ``stopping``: the commands the scheduler has accepted
 #: and not answered yet.  It is a list too, and it is always there — a
 #: plan on its way to a stop is visible before it is stopped.
-#:
-#: The tenth is ``review_queue``: the rows the panel's review block
-#: draws.  It is added by the route that answers, so it is a key of
-#: the answer and not of the engine's snapshot.
 #:
 #: The eleventh is ``framework_fixes``: the framework-fix lane's own
 #: plans — the panel's other column.  It is a list too, and it is
 #: always there: no repair plan is an empty list, not a missing key.
+#:
+#: The twelfth is ``generated_at``.  The thirteenth is ``review_queue``:
+#: the rows the panel's review block draws.  It is added by the route
+#: that answers, so it is a key of the answer and not of the engine's
+#: snapshot.
+#:
+#: The fourteenth is ``finishing_plans``: the plans in the finishing
+#: stage.  They ride on this same document rather than on a route of
+#: their own, so it is a list here too.
 EXPECTED_KEYS = {
     "capacity",
     "queue_length",
     "over_capacity",
     "queue",
     "running",
+    "plans",
+    "fleet",
     "waiting",
     "parked",
     "framework_fixes",
     "stopping",
     "generated_at",
     "review_queue",
+    "finishing_plans",
 }
 
 
@@ -298,28 +316,34 @@ def test_state_returns_200_not_catchall(install_engine):
 
 
 def test_state_key_set_closed(install_engine):
-    """The document has exactly eleven keys.
+    """The document has exactly fourteen keys.
 
     A field that appears without being declared is a field the panel
     cannot render and the LUI cannot rely on, so the set is asserted
     exactly — in both directions.
 
-    The seventh key is ``waiting`` — the finishing stage's waits, which
+    The sixth and the seventh keys are ``plans`` and ``fleet`` — the
+    cards the panel draws and the fleet's reading, handed on value by
+    value.
+
+    The eighth key is ``waiting`` — the finishing stage's waits, which
     ``routes.scheduler._state_with_waiting`` merges into the document
     that ``plan_scheduler.snapshot.build`` assembled.  The panel's
     waiting block and its terminal block read one read model, and this
     is where the two are checked against each other.
 
-    The eighth key is ``parked`` — the plans stopped for want of
+    The ninth key is ``parked`` — the plans stopped for want of
     provider capacity, which hold no slot and are in no line, so the
     read model is the only place that can name them.
 
-    The ninth key is ``stopping`` — the commands the scheduler has
-    accepted and not answered yet.  The tenth key is ``review_queue``
-    — the rows the panel's review block draws, added by the route that
-    answers.  The eleventh key is ``framework_fixes`` — the
-    framework-fix lane's own plans, which are in no ordinary line
-    either.
+    The tenth key is ``stopping`` — the commands the scheduler has
+    accepted and not answered yet.  The eleventh key is
+    ``framework_fixes`` — the framework-fix lane's own plans, which are
+    in no ordinary line either.  The twelfth key is ``generated_at``.
+    The thirteenth key is ``review_queue`` — the rows the panel's
+    review block draws, added by the route that answers.  The
+    fourteenth key is ``finishing_plans`` — the plans in the finishing
+    stage, which ride on this same document.
 
     The rows carry two more fields than the document does: the
     ``phase`` — the routing layer's own word for what the plan is
@@ -375,36 +399,45 @@ def test_state_key_set_closed(install_engine):
     }, sorted(body["running"][0])
 
 
-def test_state_key_set_is_the_eleven_key_contract(install_engine):
-    """The live document carries the eleven names — written out here.
+def test_state_key_set_is_the_fourteen_key_contract(install_engine):
+    """The live document carries the fourteen names — written out here.
 
     ``EXPECTED_KEYS`` is the constant the other cases compare against,
     and a constant can be edited in the same commit as the code that
     produced it: when the two drift together, the comparison still
     passes and the contract has quietly changed.  So this case writes
-    the eleven names out **literally** and does not read
+    the fourteen names out **literally** and does not read
     ``EXPECTED_KEYS`` at all — the contract itself is pinned here, and
-    a change to any of the eleven names has to be a decision somebody
+    a change to any of the fourteen names has to be a decision somebody
     made on purpose.
 
-    The seventh name is ``waiting``: the finishing stage's waits, which
+    The sixth and the seventh names are ``plans`` and ``fleet``: the
+    cards the panel draws, and the fleet's reading handed on value by
+    value.
+
+    The eighth name is ``waiting``: the finishing stage's waits, which
     ``routes.scheduler._state_with_waiting`` merges into the document
     ``plan_scheduler.snapshot.build`` assembled.  It is a list, and it
     is a list whether anything is waiting or not — the panel's waiting
     block and its terminal block read one read model, and this is where
     the two are checked against each other.
 
-    The eighth name is ``parked``: the plans stopped for want of
+    The ninth name is ``parked``: the plans stopped for want of
     provider capacity.  It is a list as well, and it is a list whether
     anything is parked or not.
 
-    The ninth name is ``stopping``: the commands the scheduler has
-    accepted and not answered yet.  The tenth name is ``review_queue``:
-    the rows the panel's review block draws.
+    The tenth name is ``stopping``: the commands the scheduler has
+    accepted and not answered yet.  The eleventh name is
+    ``framework_fixes``: the framework-fix lane's own plans — a list
+    whether the lane has any work or not.
 
-    The eleventh name is ``framework_fixes``: the framework-fix lane's
-    own plans.  It is a list as well, and it is a list whether the
-    lane has any work or not.
+    The twelfth name is ``generated_at``.  The thirteenth name is
+    ``review_queue``: the rows the panel's review block draws.
+
+    The fourteenth name is ``finishing_plans`` (2026-11-27, VP-027):
+    the plans in the finishing stage.  They ride on this same document
+    rather than on a route of their own — a second aggregate read would
+    be a second answer to the same question — so it is a list here too.
     """
     install_engine({"capacity": 4, "used": 0, "queue": [], "running": []})
 
@@ -418,18 +451,22 @@ def test_state_key_set_is_the_eleven_key_contract(install_engine):
         "over_capacity",
         "queue",
         "running",
+        "plans",
+        "fleet",
         "waiting",
         "parked",
         "framework_fixes",
         "stopping",
         "generated_at",
         "review_queue",
+        "finishing_plans",
     }, sorted(body)
     assert isinstance(body["waiting"], list), body["waiting"]
     assert isinstance(body["parked"], list), body["parked"]
     assert isinstance(body["framework_fixes"], list), body["framework_fixes"]
     assert isinstance(body["stopping"], list), body["stopping"]
     assert isinstance(body["review_queue"], dict), body["review_queue"]
+    assert isinstance(body["finishing_plans"], list), body["finishing_plans"]
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +572,7 @@ def test_state_broken_engine_answers_empty_not_500(monkeypatch):
 def test_state_non_document_snapshot_answers_empty_not_500(monkeypatch):
     """An engine that answers with something that is not a document.
 
-    The read model is a document with eleven keys, and the panel reads
+    The read model is a document with fourteen keys, and the panel reads
     those keys by name.  An engine that hands back something else —
     ``None`` today, a list tomorrow — has not answered the question,
     and a document that is not the read model would leave the panel
@@ -563,6 +600,11 @@ def test_state_non_document_snapshot_answers_empty_not_500(monkeypatch):
     assert body["queue"] == []
     assert body["running"] == []
     assert body["capacity"]["used"] == 0
+    # The finishing plans ride on the same document — the panel reads
+    # one read model, and an engine that cannot answer still leaves the
+    # panel with the empty list it drew before.
+    assert isinstance(body["finishing_plans"], list), body["finishing_plans"]
+    assert body["finishing_plans"] == [], body["finishing_plans"]
 
 
 # ---------------------------------------------------------------------------

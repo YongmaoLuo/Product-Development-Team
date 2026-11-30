@@ -13,9 +13,11 @@ The chain
 1. the server is a child process, with its own database and its own plans;
 2. the operator opens the scheduling view (``#btn-open-scheduler``);
 3. the line the panel draws has a card per waiting plan, and every one
-   of them names the plan it is about — a plan id, not a dash;
+   of them names the plan it is about — a plan id, not a dash — and
+   says which group it is drawn in through its own ``data-span``;
 4. the running plans carry a duration an operator can read: how long
-   the plan has been running, in hours and minutes or minutes and seconds;
+   the plan has been running, in hours and minutes or in minutes and
+   seconds, in the words the server writes them in;
 5. the operator picks a capacity (five) and presses "apply"
    (``#scheduler-capacity-select`` + ``#scheduler-capacity-apply``);
 6. the server's own read model answers with that capacity, and says
@@ -49,9 +51,12 @@ worlds that differ would be two different answers to one question.
 What the environment cannot give the test
 -----------------------------------------
 A browser.  When no Playwright driver is installed — or when the driver
-is installed but its browser binaries are not — the case is **skipped**:
-a panel that was not driven proves nothing about the panel, and a test
-that pretends to have driven it is worse than no test at all.
+is installed but its browser binaries are not — the case goes through
+the one judgment in ``_playwright_gate``: on CI it **fails**, and
+anywhere else it is **skipped** with a reason that says the case is
+not evidence — 面板未被驱动，不能作为证据.  A panel that was not driven
+proves nothing about the panel, and a test that pretends to have
+driven it is worse than no test at all.
 """
 
 from __future__ import annotations
@@ -78,9 +83,14 @@ if str(_BACKEND_DIR) not in sys.path:
 # the browser driver runs under.
 from tests.e2e.plan_scheduler.test_scheduler_operator_e2e import (  # noqa: E402
     PLAN_IDS,
+    PHASE_TEXT_PATTERN,
     _driver_env,
     _playwright_interpreter,
     _World,
+)
+from tests.e2e.plan_scheduler._playwright_gate import (  # noqa: E402
+    browser_failure_or_skip,
+    interpreter_or_skip,
 )
 
 pytestmark = [pytest.mark.e2e]
@@ -112,15 +122,19 @@ CAPACITY_TO_APPLY: int = 5
 QUEUE_TIMEOUT: float = 60.0
 
 #: How long the panel may take to draw a duration an operator can
-#: read.  The panel draws hours and minutes, or minutes and seconds —
-#: so a plan that has been running for less than a minute draws a
-#: number of seconds, which is not one of those two shapes.  The
-#: panel is therefore asked to read again until the duration it draws
-#: is one of them.
+#: read.  The panel draws the duration in the server's own words — the
+#: hours and the minutes, or the minutes and the seconds — so a plan
+#: that has been running for less than a minute draws a number of
+#: seconds, which is not one of those two shapes.  The panel is
+#: therefore asked to read again until the duration it draws is one of
+#: them.
 DURATION_TIMEOUT: float = 150.0
 
-#: The duration the panel draws.
-DURATION_PATTERN = re.compile(r"^(\d+[hms] )+\d+[smh]$")
+#: The duration the panel draws, in the server's own words: the hours
+#: and the minutes, or the minutes and the seconds.  A duration of one
+#: unit alone is what a plan that has just started draws, and it is
+#: not a duration an operator reads.
+DURATION_PATTERN = re.compile(r"^(?:\d+ 小时 \d+ 分|\d+ 分 \d+ 秒)$")
 
 #: What the panel draws when the start time of a plan is not known.
 UNKNOWN_DURATION: str = "—"
@@ -166,7 +180,7 @@ GUARD_HEADER = "x-pdt-request"
 GUARD_VALUE = "1"
 
 #: The duration the panel draws: hours and minutes, minutes and seconds.
-DURATION = r"^(\d+[hms] )+\d+[smh]$"
+DURATION = r"^(?:\d+ 小时 \d+ 分|\d+ 分 \d+ 秒)$"
 
 #: What the panel draws when the start time of a plan is not known.
 UNKNOWN = "—"
@@ -202,12 +216,15 @@ def browser_executable():
     return None
 
 
-#: The two blocks of the panel, as the panel draws them: one card per
-#: waiting plan, and one card per plan that holds a slot.  A card
-#: carries the plan it is about in ``data-plan-id`` and the facts the
-#: panel draws in ``data-fact`` attributes.
-QUEUE_CARD_SELECTOR = "#scheduler-queue-cards .scheduler-plan-card"
-RUNNING_CARD_SELECTOR = "#scheduler-running-cards .scheduler-plan-card"
+#: The panel's one list, and the cards it draws in it.  The panel used
+#: to draw three blocks — the queue, the running plans and the terminal
+#: plans — and it draws one list now: every plan the scheduler knows
+#: about is one card in it, and the card says which group it belongs to
+#: through its own ``data-span`` attribute.  A card carries the plan it
+#: is about in ``data-plan-id``, the phase in the header's own span, and
+#: the facts the panel draws in ``data-fact`` attributes.
+QUEUE_CARD_SELECTOR = '#scheduler-plan-list .scheduler-plan-card[data-span="queued"]'
+RUNNING_CARD_SELECTOR = '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
 
 
 def read_cards(page, selector):
@@ -218,9 +235,11 @@ def read_cards(page, selector):
     read.  Reading them all in one evaluation avoids that race: what is
     read is what is on the page at that moment.
 
-    A card is read as the plan it is about and the facts it carries:
-    the plan comes from the card's own ``data-plan-id``, and every fact
-    from the ``data-fact`` attribute the renderer gave it.
+    A card is read as what the card itself says: the plan it is about
+    (``data-plan-id``), the group it is drawn in (``data-span``), the
+    phase (the header's own span, written as the label with the raw
+    phase in brackets), and the facts it carries (every ``data-fact``
+    attribute the renderer gave it).
     """
     return page.eval_on_selector_all(
         selector,
@@ -229,8 +248,14 @@ def read_cards(page, selector):
                card.querySelectorAll('[data-fact]').forEach(node => {
                    facts[node.dataset.fact] = (node.dataset.value || '').trim();
                });
+               const header = card.querySelector('.scheduler-plan-header');
+               const phase = header
+                   ? header.querySelector('span:not([data-fact])')
+                   : null;
                return {
                    plan_id: (card.dataset.planId || '').trim(),
+                   span: (card.dataset.span || '').trim(),
+                   phase_text: phase ? (phase.innerText || '').trim() : '',
                    facts: facts,
                };
            })""",
@@ -240,47 +265,24 @@ def read_cards(page, selector):
 def read_queue(page):
     """The line, as the panel draws it.
 
-    The panel draws the waiting plans as **cards**, one per plan, and
-    the cards are what is read here.  A card is read as the columns
-    the queue's table used to draw — the position, the plan, the
-    number, the priority, the promotion and the reason — so that what
-    the panel says about a plan is read the way it always was.  The
-    table the panel used to draw the rows into
-    (``#scheduler-queue-list``) is still in the markup and carries no
-    rows any more.
+    The panel draws the waiting plans as **cards**, one per plan, in
+    its one list, and the cards are what is read here.  A card says
+    which plan it is about and which group it is drawn in; the place in
+    the line is not drawn any more, and the read model is where it is
+    written.
     """
-    return [
-        [
-            row["facts"].get("position", ""),
-            row["plan_id"],
-            row["facts"].get("seq", ""),
-            row["facts"].get("priority", ""),
-            row["facts"].get("promote_order", ""),
-            row["facts"].get("reason", ""),
-        ]
-        for row in read_cards(page, QUEUE_CARD_SELECTOR)
-    ]
+    return read_cards(page, QUEUE_CARD_SELECTOR)
 
 
 def read_running(page):
     """The running plans, as the panel draws them.
 
-    The panel draws them as cards too, and a card is read as the
-    columns the running table used to draw — the plan, the time it has
-    been running, whether it may be interrupted and its workspace.  The
-    table the panel used to draw the rows into
-    (``#scheduler-running-list``) is still in the markup and carries no
-    rows any more.
+    The panel draws them as cards too, in the same list — the cards
+    whose group is ``running`` — and the duration it draws for a
+    running plan is the card's own ``runtime`` fact, in the server's
+    own words.
     """
-    return [
-        [
-            row["plan_id"],
-            row["facts"].get("running_sec", ""),
-            row["facts"].get("evictable", ""),
-            row["facts"].get("workspace", ""),
-        ]
-        for row in read_cards(page, RUNNING_CARD_SELECTOR)
-    ]
+    return read_cards(page, RUNNING_CARD_SELECTOR)
 
 
 def read_text(page, selector):
@@ -308,13 +310,17 @@ def refresh(page):
 
 
 def readable(rows):
-    """Whether every row carries a duration an operator can read.
+    """Whether every card carries a duration an operator can read.
 
     A duration is readable when it is the two-part shape the panel
     draws — hours and minutes, minutes and seconds — or when it is the
-    dash the panel draws for a plan whose start time is not known.
+    dash the panel draws for a plan whose start time is not known.  The
+    duration is the card's own ``runtime`` fact: it is the one the
+    panel draws for a plan that is working.
     """
-    durations = [row[1] for row in rows if len(row) > 1]
+    durations = [
+        str((row.get("facts") or {}).get("runtime") or "") for row in rows
+    ]
     if not durations:
         return False
     return all(
@@ -367,7 +373,9 @@ with sync_playwright() as driver:
             break
         refresh(page)
     else:
-        raise AssertionError("the panel drew no queue row within 60s")
+        raise AssertionError(
+            "the panel drew no card for a waiting plan within 60s"
+        )
 
     # The running plans, and how long they have been running.  A plan
     # that has been running for less than a minute draws a number of
@@ -400,9 +408,9 @@ with sync_playwright() as driver:
     page.wait_for_timeout(2000)
 
     report = {
-        "queue_cells": read_queue(page),
-        "running_cells": running,
-        "running_cells_after_capacity": read_running(page),
+        "queue_cards": read_queue(page),
+        "running_cards": running,
+        "running_cards_after_capacity": read_running(page),
         "agent_count": read_text(page, "#scheduler-view-agent-count"),
         "panel_capacity_total": read_text(page, "#scheduler-view-capacity-total"),
         "panel_capacity_source": read_text(page, "#scheduler-capacity-source"),
@@ -482,7 +490,7 @@ def world(tmp_path, monkeypatch):
 
 @pytest.fixture
 def interpreter():
-    """An interpreter that can drive a real browser — or a skip.
+    """An interpreter that can drive a real browser — or the gate's verdict.
 
     The instrument is asked for **before** the world is built, so a
     machine without a browser pays nothing: no server is started, no
@@ -490,15 +498,12 @@ def interpreter():
     driven.  A panel that was not driven proves nothing about the
     panel, so a test that pretends to have driven it is worse than no
     test at all.
+
+    *What that is worth* is not this file's to decide: the judgment
+    belongs to ``_playwright_gate``, which fails the run on CI and
+    skips it anywhere else — 面板未被驱动，不能作为证据.
     """
-    found = _playwright_interpreter()
-    if found is None:
-        pytest.skip(
-            "no Playwright driver is installed in this environment; the "
-            "panel cannot be driven, and a panel that was not driven "
-            "proves nothing about the panel"
-        )
-    return found
+    return interpreter_or_skip(_playwright_interpreter())
 
 
 def _wait_for_a_queue(world: "_World", timeout: float = QUEUE_TIMEOUT) -> Dict[str, Any]:
@@ -542,19 +547,7 @@ def _drive_panel(world: "_World", interpreter: str) -> Dict[str, Any]:
     )
     if result.returncode != 0:
         combined = f"{result.stdout}\n{result.stderr}"
-        if (
-            "Executable doesn't exist" in combined
-            or "playwright install" in combined
-            or "BrowserType.launch" in combined
-        ):
-            pytest.skip(
-                "the Playwright driver is installed but its browser "
-                "binaries are not; the panel cannot be driven"
-            )
-        raise AssertionError(
-            f"the browser driver failed (exit {result.returncode}); "
-            f"stdout={result.stdout!r} stderr={result.stderr!r}"
-        )
+        browser_failure_or_skip(combined, result.returncode)
     return _last_document(result.stdout)
 
 
@@ -602,8 +595,8 @@ def test_panel_ux_end_to_end(interpreter, world):
 
     report = _drive_panel(world, interpreter)
 
-    queue_cells: List[List[str]] = report.get("queue_cells") or []
-    running_cells: List[List[str]] = report.get("running_cells") or []
+    queue_cards: List[Dict[str, Any]] = report.get("queue_cards") or []
+    running_cards: List[Dict[str, Any]] = report.get("running_cards") or []
     requests: List[Dict[str, Any]] = report.get("requests") or []
 
     # The read model, read after the operator's write.
@@ -612,10 +605,10 @@ def test_panel_ux_end_to_end(interpreter, world):
 
     summary = json.dumps(
         {
-            "queue_cells": queue_cells,
-            "running_cells": running_cells,
-            "running_cells_after_capacity": report.get(
-                "running_cells_after_capacity"
+            "queue_cards": queue_cards,
+            "running_cards": running_cards,
+            "running_cards_after_capacity": report.get(
+                "running_cards_after_capacity"
             ),
             "agent_count": report.get("agent_count"),
             "capacity_total": capacity.get("total"),
@@ -629,33 +622,47 @@ def test_panel_ux_end_to_end(interpreter, world):
         ensure_ascii=False,
     )
 
-    # 1. the line the panel draws, and the plan every row is about.
-    assert queue_cells, f"the panel drew no queue row: {summary}"
-    for row in queue_cells:
-        assert len(row) >= 2, f"the queue row has no plan column: {summary}"
-        plan_cell = row[1]
+    # 1. the line the panel draws, and the plan every card is about.
+    assert queue_cards, f"the panel drew no card for a waiting plan: {summary}"
+    for card in queue_cards:
+        plan_cell = str(card.get("plan_id") or "")
         assert plan_cell and plan_cell != UNKNOWN_DURATION, (
-            f"the queue row names no plan: {summary}"
+            f"the card names no plan: {summary}"
         )
         assert plan_cell in PLAN_IDS, (
-            f"the queue row names a plan that was never imported: {summary}"
+            f"the card names a plan that was never imported: {summary}"
+        )
+        assert card.get("span") == "queued", (
+            f"the card of the waiting plan is drawn in the group "
+            f"{card.get('span')!r} and not in the group of the plans that "
+            f"wait: {summary}"
+        )
+        assert PHASE_TEXT_PATTERN.match(str(card.get("phase_text") or "")), (
+            f"the card writes the phase as "
+            f"{card.get('phase_text')!r} and not as the label with the "
+            f"raw phase in brackets: {summary}"
         )
 
     # 2. the duration the running plans carry.
     #
-    # These are the rows as the operator read them when the scheduling
+    # These are the cards as the operator read them when the scheduling
     # view was opened.  They are read there and not after the capacity
     # is applied, because raising the capacity lets the scheduler start
-    # another plan — and a plan that started a second ago draws "0s",
-    # which is the panel telling the truth about a plan that has not
-    # been running for a minute yet.  The criterion is about the
-    # durations the panel draws for the plans that are running.
-    assert running_cells, f"the panel drew no running plan: {summary}"
-    for row in running_cells:
-        assert len(row) >= 2, f"the running row has no duration column: {summary}"
-        duration = row[1]
+    # another plan — and a plan that started a second ago draws a
+    # number of seconds, which is the panel telling the truth about a
+    # plan that has not been running for a minute yet.  The criterion is
+    # about the durations the panel draws for the plans that are
+    # running.
+    assert running_cards, f"the panel drew no running plan: {summary}"
+    for card in running_cards:
+        assert card.get("span") == "running", (
+            f"the card of the running plan is drawn in the group "
+            f"{card.get('span')!r} and not in the group of the plans that "
+            f"work: {summary}"
+        )
+        duration = str((card.get("facts") or {}).get("runtime") or "")
         assert duration == UNKNOWN_DURATION or DURATION_PATTERN.match(duration), (
-            f"the running row draws no duration an operator can read: {summary}"
+            f"the running card draws no duration an operator can read: {summary}"
         )
 
     # 3. the capacity the operator picked, and where it came from.

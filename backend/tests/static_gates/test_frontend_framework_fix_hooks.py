@@ -21,8 +21,12 @@ fails loudly when it is not:
 2. **The badge says which state the entry is in.**  The five states are
    a **closed** set — ``framework_fix.read_model.DISPLAY_STATES`` — and
    a badge that renders an unlabelled state token tells the operator
-   nothing.  The words are the backend's; the frontend only says which
-   of them a row is in, so the two cannot drift.
+   nothing.  The words are the backend's: they arrive with the row
+   (``display_label``), and the frontend keeps no table of its own, so
+   the two cannot drift.  A state **outside** the closed set — a repair
+   plan's own phase, which is what the column falls back to when the
+   lane has no state of its own — is labelled by the one phase table,
+   so it reads as a word too.
 3. **A dismissal is confirmed first.**  The endpoint refuses a
    dismissal nobody can explain (``missing_reason``) and refuses one
    while the defect is still being repaired (409).  The frontend's half
@@ -72,10 +76,22 @@ _BACKEND_DIR = _REPO_ROOT / "backend"
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from framework_fix.read_model import DISPLAY_STATES  # noqa: E402
+from framework_fix.read_model import (  # noqa: E402
+    DISPLAY_STATES,
+    DISPLAY_STATE_LABELS,
+)
+from plan_state import phase_label  # noqa: E402
 
-#: The name of the map that gives a display state its badge word.
+#: The name of the map that **used to** give a display state its badge
+#: word in the frontend.  The words are the server's now, so the gate
+#: holds that the table does not come back.
 _BADGE_MAP = "FRAMEWORK_FIX_BADGE_LABELS"
+
+#: The label the server falls back to when it does not know a phase
+#: (``plan_state.UNKNOWN_PHASE_LABEL``).  The frontend carries its own
+#: copy of that word — there is no build step that could import a
+#: Python constant — and the two must not drift.
+_UNKNOWN_LABEL = "未知阶段"
 
 #: The endpoint a dismissal is written to.
 _DISMISS_PATH = "/framework-fix/dismiss"
@@ -259,24 +275,64 @@ def test_partition_hooks() -> None:
     )
 
     # -- the badge's vocabulary is the backend's closed set -----------
-    mapping = _object_literal(js, _BADGE_MAP)
-    keys = set(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*:", mapping))
-    assert keys == set(DISPLAY_STATES), (
-        f"{_BADGE_MAP} must carry exactly the backend's closed set of "
-        f"display states. missing={sorted(set(DISPLAY_STATES) - keys)} "
-        f"extra={sorted(keys - set(DISPLAY_STATES))}"
+    # -- the badge's word is the server's, not the page's -------------
+    # The words used to be a table of the frontend's own: it carried
+    # the five states' Chinese words, one of them duplicated the phase
+    # table's wording, and a state the table did not know fell through
+    # to the raw token — which is how a repair plan's own phase
+    # (``executing``, ``queued``) ended up on the page as English.
+    # The label now arrives with the row, and the page keeps no table.
+    assert not re.search(
+        r"(?:const|let|var)\s+" + re.escape(_BADGE_MAP) + r"\s*=", js
+    ), (
+        f"{_BADGE_MAP} is back in frontend/app.js: the words are the "
+        "server's, and a second table is a second answer to the same "
+        "question."
     )
+    label_body = _function_body(js, "frameworkFixBadgeLabel")
+    assert "display_label" in label_body, (
+        "frameworkFixBadgeLabel() does not read the label the server "
+        "sent with the row, so the badge writes down a word of its own."
+    )
+    assert "display_state" not in label_body, (
+        "frameworkFixBadgeLabel() reads the raw state: a raw token is a "
+        "colour bucket, not a word — the label comes from the server."
+    )
+    assert _UNKNOWN_LABEL in label_body, (
+        f"frameworkFixBadgeLabel() does not fall back to {_UNKNOWN_LABEL!r} "
+        "when the row carries no label. A row with no label must read as "
+        "a word, never as the raw state."
+    )
+
+    # -- the words are the server's, and they cover every state -------
     for state in sorted(DISPLAY_STATES):
-        labelled = re.search(
-            re.escape(state) + r'\s*:\s*"([^"]*)"', mapping
+        word = DISPLAY_STATE_LABELS.get(state) or phase_label(state)
+        assert word.strip(), (
+            f"{state} has no word on the server: the badge would have to "
+            "write the raw token down."
         )
-        assert labelled is not None, (
-            f"{state} has no badge word in {_BADGE_MAP}: a badge that "
-            "renders a raw state token tells the operator nothing."
+        assert word not in js, (
+            f"frontend/app.js carries the word {word!r} for {state}: the "
+            "words are the server's, and a copy in the page is a second "
+            "answer to the same question."
         )
-        assert labelled.group(1).strip(), (
-            f"{state} has an empty badge word in {_BADGE_MAP}."
-        )
+
+    # -- and no table of the page's own carries a state --------------
+    for name in re.findall(
+        r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\{", js
+    ):
+        try:
+            body = _object_literal(js, name)
+        except AssertionError:
+            continue
+        for state in sorted(DISPLAY_STATES):
+            entry = re.search(
+                re.escape(state) + r'\s*:\s*"([^"]*)"', body
+            )
+            assert entry is None, (
+                f"{name} carries a word for {state}: the words are the "
+                "server's, and the page keeps no table of its own."
+            )
 
     # -- the badge and the dismiss button are on the entry -----------
     assert "ff-badge" in js, "app.js never draws a .ff-badge."
@@ -600,6 +656,7 @@ sandbox.renderFrameworkFixes({
     framework_fixes: [{
         plan_id: "fx1",
         display_state: "waiting_on_user_merge",
+        display_label: "等待合并",
         signature_summary: "unit test / assert",
         source: { plan_id: "20261123-foo", round: 2 },
         attach_blocked_count: 3,
@@ -615,6 +672,32 @@ out.entryHasPlanId = list.innerHTML.indexOf("fx1") !== -1;
 // the pull request that carries the fix are part of the same entry.
 out.entryHtml = list.innerHTML;
 
+// The states **outside** the closed set.  A repair plan that is simply
+// running has no lane state of its own, so the read model falls back
+// to the plan's own phase — and the phase is a word the server labels,
+// not an English token the page has to guess.  The raw token belongs
+// in the badge's CSS class, where it is a colour bucket.
+sandbox.renderFrameworkFixes({
+    framework_fixes: [
+        {
+            plan_id: "fx-phase",
+            display_state: "executing",
+            display_label: "执行中",
+        },
+        {
+            plan_id: "fx-phase-without-label",
+            display_state: "queued",
+        },
+        {
+            plan_id: "fx-unknown",
+            display_state: "no_such_state",
+        },
+    ],
+});
+out.badges = Array.from(
+    list.innerHTML.matchAll(/class="ff-badge ([^"]*)">([^<]*)</g)
+).map((match) => ({ state: match[1], text: match[2] }));
+
 // The negative control: an entry that names neither a round nor a pull
 // request draws neither — and neither does an entry whose round is
 // zero.  A field that is missing must not reach the panel as
@@ -624,6 +707,7 @@ sandbox.renderFrameworkFixes({
         {
             plan_id: "fx-plain",
             display_state: "waiting_on_user_merge",
+            display_label: "等待合并",
             signature_summary: "unit test / assert",
             source: { plan_id: "20261123-bar" },
             attach_blocked_count: 1,
@@ -631,6 +715,7 @@ sandbox.renderFrameworkFixes({
         {
             plan_id: "fx-zero",
             display_state: "waiting_on_user_merge",
+            display_label: "等待合并",
             signature_summary: "unit test / assert",
             source: { plan_id: "20261123-zero", round: 0 },
             attach_blocked_count: 1,
@@ -764,7 +849,10 @@ def test_partition_behaviour(tmp_path: Path) -> None:
     assert "ff-badge waiting_on_user_merge" in out["badgeClass"], (
         f"the badge does not carry the state token: {out['badgeClass']}"
     )
-    assert out["badgeText"], "the badge carries no word."
+    assert out["badgeText"] == "等待合并", (
+        f"the badge does not write the word the server sent: "
+        f"{out['badgeText']!r}"
+    )
     assert out["hasDismissButton"] is True, "the entry has no 忽略 button."
     assert out["entryHasPlanId"] is True, "the entry does not carry its plan id."
 
@@ -815,7 +903,51 @@ def test_partition_behaviour(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. A dismissal stays dismissed
+# 5. The badge writes a word, never the raw token
+# ---------------------------------------------------------------------------
+
+
+def test_badge_text_is_never_a_raw_token(tmp_path: Path) -> None:
+    """The badge writes a word — never the state as it stands.
+
+    The column's state is not always one of the lane's five: a repair
+    plan that is simply running has no lane state of its own, so the
+    read model falls back to the plan's own phase — ``executing``,
+    ``queued``, ``verification_running``.  The page used to write that
+    phase down as it stood: its own table of the five words knew
+    nothing about it and fell through to the token itself, so the
+    operator read three English words in a column whose other row read
+    Chinese.
+
+    The word comes from the server with the row now, and the raw token
+    stays where it cannot be read as text: in the badge's CSS class.
+    A row that carries no label at all reads 「未知阶段」 — the
+    server's own fallback word — and never the token.
+    """
+    out = _run_harness(tmp_path)
+
+    badges = {badge["state"]: badge["text"] for badge in out["badges"]}
+
+    assert badges.get("executing") == "执行中", (
+        f"the badge does not write the label the server sent: {badges}"
+    )
+    assert badges.get("queued") == _UNKNOWN_LABEL, (
+        f"a row with no label does not fall back to a word: {badges}"
+    )
+    assert badges.get("no_such_state") == _UNKNOWN_LABEL, (
+        f"a state nobody knows does not fall back to a word: {badges}"
+    )
+
+    for state, text in badges.items():
+        assert text.strip(), f"the badge of {state!r} carries no word."
+        assert state not in text, (
+            f"the badge writes the raw state as its text: {state!r} -> "
+            f"{text!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 6. A dismissal stays dismissed
 # ---------------------------------------------------------------------------
 
 
@@ -848,7 +980,7 @@ def test_dismissed_entry_stays_gone(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. The entry says where it came from
+# 7. The entry says where it came from
 # ---------------------------------------------------------------------------
 
 
