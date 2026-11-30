@@ -59,6 +59,8 @@ nav:
   - Home: index.md
   - Getting started: getting-started.md
   - Workflow: workflow.md
+  - Releases:
+      - v0.2.0: releases/v0.2.0.md
   - Architecture:
       - Execution: architecture/execution.md
       - Verification: architecture/verification.md

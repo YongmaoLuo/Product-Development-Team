@@ -10,13 +10,40 @@ and this project adheres to
 
 ## [Unreleased]
 
-**The keychain read left the process that serves requests.** The two
-notification secrets are now resolved once at startup by a launcher that
-publishes them onto anonymous pipes and then `exec`s the server, so the
-process answering HTTP never runs the keychain tool at all. Beside it, an
-opt-in reader that narrows an item's access control list to a binary you
-signed yourself — so `/usr/bin/security`, which every process on the
-machine may execute, stops being what grants the read.
+### 判定语义变更
+
+- **`_ran_the_declared_entry` command exemption (`88d898f9`).** A
+  command-kind verification point asks one question — does *this* command
+  exit 0 — and a verdict that records that same command together with the
+  exit code the framework read has answered it by construction. The file
+  names in its output are the log of what ran, not the subject of the
+  question, so `verdict_subject_mismatch` stopped comparing them
+  (`backend/verification_evidence.py`). Before this change, a command
+  point whose declared entry had just exited 0 was downgraded to FAILED
+  for "answering another question" — a false red produced by the
+  framework's own bookkeeping. The exemption landed inside an unrelated
+  pull request and was recorded nowhere; this entry is the backfill.
+
+## [0.2.0] - 2026-11-30
+
+**PDT 0.2 — an auditable round, and a first-class finishing stage.** This
+release turns the verification round into a ledger you can audit: the
+round's close re-decides the gates it deferred by the round's own final
+conclusions, a gate that could not answer says so instead of borrowing
+an older round's junit, and a verdict whose output does not conform is
+no longer filed as a code defect. The finishing (收尾) stage became a
+lifecycle of its own — 收尾中 / 收尾失败 / 收尾成功 — visible in the
+scheduler panel and on the notification card, with a bounded,
+human-triggered resume for a plan that failed to finish. The scheduler
+view gained a finishing section and an address of its own
+(`#/scheduler`). On the security side, the keychain read left the
+process that serves requests: a launcher resolves the notification
+secrets once and `exec`s the server, and an opt-in signed reader
+narrows each item's access list to a binary you built yourself. The CI
+gate set grew with it: a judgment-surface entry point, a five-commit
+cap per pull request, a changelog gate for judgment changes, and a red
+gate that names the lane that failed. The full version of these notes is
+docs/releases/v0.2.0.md.
 
 ### Added
 
@@ -30,12 +57,13 @@ machine may execute, stops being what grants the read.
 - **The scheduler panel has a 「收尾」 section of its own.** A plan that is
   being finished holds no slot and waits for no capacity, so it was in
   neither the queue nor the running list, and an operator could not see
-  that a plan had reached the finishing stage at all. `GET
-  /api/scheduler/finishing` (`backend/routes/scheduler.py`) names those
-  plans — the phase they are in, 收尾中 or 收尾失败 — and the questions
-  they wait on, with the same 延长 / 终止 / 回答 operations the waiting
-  table offers. The panel draws it in `frontend/index.html` and
-  `frontend/app.js`.
+  that a plan had reached the finishing stage at all. The scheduler
+  snapshot document carries `finishing_plans`
+  (`backend/routes/scheduler.py`) — the phase each plan is in, 收尾中 or
+  收尾失败 — and the questions they wait on, with the same 延长 / 终止 /
+  回答 operations the waiting table offers; it comes from the same read
+  as the queue, and the panel makes no second request for it. The panel
+  draws it in `frontend/index.html` and `frontend/app.js`.
 
 - **The scheduler view has an address of its own.** Clicking the panel
   writes `#/scheduler` into the URL (`frontend/app.js`), so a refresh
@@ -73,6 +101,15 @@ machine may execute, stops being what grants the read.
   for everything and explain nothing. It still prints `source=keychain`,
   which now means "this machine's keychain holds it" rather than "the
   server will resolve it".
+
+- **A Feishu card gets a new message only after a run has truly ended.**
+  A repair round re-dispatching the executor keeps the same card (the old
+  rule rotated whenever `started_at` moved, so one smoothly running plan
+  popped two extra cards in a day); the restart sweep for stranded cards
+  covers only plans the state machine wrote within the last 24 hours
+  (`PDT_STRANDED_CARD_MAX_AGE_HOURS`, `0` disables it); and a historical
+  plan's card self-heal (its old message was deleted) no longer sends a
+  new card — it only clears the dead message id.
 
 ### 判定语义变更
 
@@ -197,18 +234,6 @@ half the readers never see.*
   verification still reports whatever it reported, `verification_status`
   still reads `running` throughout the stage, and the plan keeps its
   scheduler slot.
-
-- **`_ran_the_declared_entry` command exemption (`88d898f9`).** A
-  command-kind verification point asks one question — does *this* command
-  exit 0 — and a verdict that records that same command together with the
-  exit code the framework read has answered it by construction. The file
-  names in its output are the log of what ran, not the subject of the
-  question, so `verdict_subject_mismatch` stopped comparing them
-  (`backend/verification_evidence.py`). Before this change, a command
-  point whose declared entry had just exited 0 was downgraded to FAILED
-  for "answering another question" — a false red produced by the
-  framework's own bookkeeping. The exemption landed inside an unrelated
-  pull request and was recorded nowhere; this entry is the backfill.
 
 - **`scripts/ci_judgment_surface.sh` is the one entry point for the three
   judgment-surface checks, and `.github/workflows/ci.yml` runs it as a
