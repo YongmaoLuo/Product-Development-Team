@@ -19,6 +19,21 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 
+def _saw_post_processing(completed_phases: Any) -> bool:
+    """Has this plan been through the optional finishing stage (收尾)?
+
+    The same rule the card applies and the server reads off the routing
+    row's phase ledger: a plan that has LEFT the finishing stage carries
+    ``post_processing`` (or ``postprocess_failed``) in that ledger.
+    """
+    if not isinstance(completed_phases, (list, tuple)):
+        return False
+    return any(
+        str(phase) in ("post_processing", "postprocess_failed")
+        for phase in completed_phases
+    )
+
+
 def build_payload(
     plan_id: str,
     summary: Optional[Dict[str, Any]] = None,
@@ -56,6 +71,14 @@ def build_payload(
         # the conservative direction.
         "execution_in_flight": False,
         "verification_in_flight": False,
+        # 2026-11-30: the finishing-stage flag.  The server derives it
+        # from the routing row's phase ledger; the summary carries the
+        # same ledger, so the double derives it from there — a fixture
+        # that says the plan ran the finishing stage must produce the
+        # same card the server would.
+        "post_processing_seen": _saw_post_processing(
+            state.get("completed_phases")
+        ),
         "current_task": None,
         "next_task": None,
         "divergences": [],

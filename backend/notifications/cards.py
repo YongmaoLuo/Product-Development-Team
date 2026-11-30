@@ -1021,6 +1021,36 @@ def _compute_overall_vp_progress(
 # ---------------------------------------------------------------------------
 
 
+def _saw_post_processing(completed_phases: Any) -> bool:
+    """Has this plan been through the optional finishing stage (收尾)?
+
+    2026-11-30: the plan's phase ledger — every phase the plan has
+    LEFT — carries ``post_processing`` once the finishing stage has run
+    for it (and ``postprocess_failed`` when that stage parked it).  The
+    card reads it to tell 「✅ 收尾成功」 (the finishing stage closed this
+    plan) from 「✅ 已完成」 (the plan went straight from verification to
+    done).
+
+    Pure, and it never raises: anything that is not a list of phase
+    names answers "no evidence of a finishing stage" — the safe
+    direction, since the card then says 「✅ 已完成」 rather than
+    claiming a stage that may never have run.
+
+    Args:
+        completed_phases: the ledger — a list of phase names, or
+            ``None``.
+
+    Returns:
+        ``True`` when the ledger says the finishing stage ran.
+    """
+    if not isinstance(completed_phases, (list, tuple)):
+        return False
+    return any(
+        str(phase) in ("post_processing", "postprocess_failed")
+        for phase in completed_phases
+    )
+
+
 def _resolve_header(
     status: PlanStatus, tasks_info: Dict[str, Any]
 ) -> Dict[str, str]:
@@ -1043,18 +1073,28 @@ def _resolve_header(
     be ONE coherent decision driven by the data, not by which builder
     the caller picked. Priority order (matches what operators read):
 
-      1. Empty plan (total == 0): smoke-test / fixture plan that
+      1. The finishing (收尾) lifecycle: "🧹 收尾中" / "⚠️ 收尾失败" /
+         "✅ 收尾成功". 2026-11-30: these three sit ABOVE everything
+         else, because the finishing stage is the tail of the plan's
+         life — once a plan is in it, the plan's outcome is decided
+         there, and a card that says "✅ 验证通过" about a plan that
+         already left the finishing stage is a card that walks the
+         operator backwards in time.
+      2. Empty plan (total == 0): smoke-test / fixture plan that
          never executed tasks → "⚪ 空 plan" regardless of verification
          status. A verification-status="passed" on a 0-task plan is
          only meaningful as a smoke-test verdict; showing the verbose
          "✅ 验证通过 · {plan_id}" header hides that.
-      2. Verification terminal (passed/failed/loop_stopped) →
+      3. Verification terminal (passed/failed/loop_stopped) →
          "✅/❌ 验证..." — the strongest signal of plan outcome.
-      3. Verification active (running/repairing/rerunning/...) →
+         2026-11-30: "✅ 验证通过" is only for a plan that has NOT
+         entered the finishing stage; a plan whose phase is
+         ``completed`` never says it (see the finishing branch above).
+      4. Verification active (running/repairing/rerunning/...) →
          "🔧 正在生成修复任务" / "🔁 重跑验证" / "🔍 初次验证" / "🔄 验证中".
-      4. Execution terminal (completed/failed/stopped) →
+      5. Execution terminal (completed/failed/stopped) →
          "✅ 已完成" / "⚠️ 已完成(N 个失败)" / "⏸ 暂停...".
-      5. Mid-plan (interview, prd_review, executing, ...) → base phase label.
+      6. Mid-plan (interview, prd_review, executing, ...) → base phase label.
 
     Returns ``{"title": str, "color": str}`` — the caller wraps the
     title in the Feishu header JSON. Pure function — no I/O.
@@ -1064,6 +1104,14 @@ def _resolve_header(
     how the header came to disagree with the database it was describing
     (`plan_status` documents the incident). Everything read here now
     comes from one snapshot, taken once.
+
+    2026-11-30: the finishing lifecycle is read off the same snapshot
+    (``status.post_processing_seen`` — the plan's phase ledger carries
+    ``post_processing`` once the finishing stage has run).  The fact has
+    to travel in the snapshot: the notifier builds the card of a
+    finished plan through ``build_verification_card``, which never sees
+    the plan's summary, so a summary-only signal would be missing on
+    exactly the cards that need it.
     """
     plan_id = status.plan_id
     phase = status.phase or ""
@@ -1071,11 +1119,56 @@ def _resolve_header(
     verification_round = status.verification_round
     max_rounds = status.verification_max_rounds
     stop_reason = status.verification_stop_reason
+    # 2026-11-30: has this plan been through the optional finishing
+    # stage?  The snapshot carries it (the plan's phase ledger holds
+    # ``post_processing`` once the stage has run) — see
+    # ``plan_status.PlanStatus.post_processing_seen``.
+    post_processing_seen = bool(
+        getattr(status, "post_processing_seen", False)
+    )
 
-    # 1. Empty plan — only treat as empty-plan (smoke-test / fixture)
-    # when the plan is in a TERMINAL state. Mid-plan with zero tasks
-    # is normal (e.g. interview, prd_review haven't generated tasks
-    # yet) and must show the base phase label, NOT "⚪ 空 plan".
+    # 1. The finishing (收尾) lifecycle — 2026-11-30.
+    #
+    # The finishing stage is the TAIL of a plan's life: once a plan is
+    # in it, the plan's outcome is decided there, and the card says so
+    # in the stage's own words:
+    #
+    # * ``post_processing`` — the finishing stage runs while
+    #   ``verification_status`` is still ``running`` (the verdict is not
+    #   recorded until the stage closes), so the header would say
+    #   「🔄 验证中」 for the whole stage.  The status may also read
+    #   ``passed`` — either way the phase must not be hidden.  The
+    #   title used to carry a 「✅ 验证通过 · 」 prefix; it does not any
+    #   more: 「验证通过」 is the state BEFORE the finishing stage, and
+    #   a card that says it while the stage is running sends the
+    #   operator back to a phase the plan has already left.
+    # * ``postprocess_failed`` — the plan is PARKED, not closed: the
+    #   verification itself passed, the finishing stage did not.  The
+    #   generic failed branch below would say 「❌ 验证失败」, which is
+    #   false.
+    # * ``completed`` + ``post_processing_seen`` — the finishing stage
+    #   ran and closed the plan: 「✅ 收尾成功」.  Without the flag the
+    #   same phase says 「✅ 已完成」 (below) — that is a plan that went
+    #   straight from verification to done, with no finishing stage.
+    #
+    # All three live ABOVE the verification-verdict branches on purpose,
+    # and ABOVE the empty-plan branch: a plan that has been finished is
+    # finished, whatever its task count says.
+    if phase == "post_processing":
+        return {"title": f"🧹 收尾中 · {plan_id}", "color": "blue"}
+    if phase == "postprocess_failed":
+        return {
+            "title": f"⚠️ 收尾失败（待决定是否续跑）· {plan_id}",
+            "color": "orange",
+        }
+    if phase == "completed" and post_processing_seen:
+        return {"title": f"✅ 收尾成功 · {plan_id}", "color": "green"}
+
+    # 2. Empty plan (total == 0): smoke-test / fixture plan that never
+    # executed tasks → 「⚪ 空 plan」 regardless of verification status.
+    # A verification-status="passed" on a 0-task plan is only
+    # meaningful as a smoke-test verdict; showing the verbose
+    # 「✅ 验证通过 · {plan_id}」 header hides that.
     total = tasks_info.get("total", 0) or 0
     if total == 0 and phase in ("failed", "completed"):
         if phase == "failed":
@@ -1084,7 +1177,7 @@ def _resolve_header(
         # have verification data) → smoke-test passed.
         return {"title": f"⚪ 空 plan · {plan_id}", "color": "green"}
 
-    # 2. Verification terminal — strongest signal of plan outcome.
+    # 3. Verification terminal — strongest signal of plan outcome.
     # 2026-09-11 (header staleness): only
     # honor the verification verdict when execution is NOT currently
     # in flight. Previously a plan that had been verified once (so
@@ -1103,27 +1196,24 @@ def _resolve_header(
     # ``/api/system/active`` read.
     execution_in_flight = status.execution_in_flight
 
-    # 2026-11-23: the finishing (post-processing) window.  Both branches
-    # live ABOVE the verification-verdict branches on purpose:
+    # 2026-11-30: 「✅ 验证通过」 is the state BEFORE the finishing
+    # stage, so it belongs to a plan that has not entered it.  Two
+    # guards say so:
     #
-    # * ``post_processing`` — the finishing stage runs while
-    #   ``verification_status`` is still ``running`` (the verdict is not
-    #   recorded until the stage closes), so the header would say
-    #   「🔄 验证中」 for the whole stage.  The status may also read
-    #   ``passed`` — either way the phase must not be hidden.
-    # * ``postprocess_failed`` — the plan is PARKED, not closed: the
-    #   verification itself passed, the finishing stage did not.  The
-    #   generic failed branch below would say 「❌ 验证失败」, which is
-    #   false.
-    if phase == "post_processing":
-        return {"title": f"✅ 验证通过 · 🧹 收尾中 · {plan_id}", "color": "blue"}
-    if phase == "postprocess_failed":
-        return {
-            "title": f"⚠️ 收尾失败（待决定是否续跑）· {plan_id}",
-            "color": "orange",
-        }
-
-    if verification_status == "passed" and not execution_in_flight:
+    # * ``phase == "completed"`` — the plan is done, and the card says
+    #   what it is done with: 「✅ 收尾成功」 (finished by the finishing
+    #   stage) or 「✅ 已完成」 (finished without one).  Before this,
+    #   a plan that the finishing stage had closed printed
+    #   「✅ 验证通过」 — the card walked the operator backwards.
+    # * ``post_processing_seen`` — the plan's phase ledger says the
+    #   finishing stage ran for it, so its verification verdict is not
+    #   the plan's outcome any more.
+    if (
+        verification_status == "passed"
+        and not execution_in_flight
+        and phase != "completed"
+        and not post_processing_seen
+    ):
         return {"title": f"✅ 验证通过 · {plan_id}", "color": "green"}
     # 2026-09-19: the "⏹ 循环停止" check moved ABOVE the generic
     # failed/loop_stopped branch. It used to sit below it, where it was
@@ -1143,7 +1233,7 @@ def _resolve_header(
     if verification_status == "partial" and not execution_in_flight:
         return {"title": f"⚠️ 部分通过 · {plan_id}", "color": "orange"}
 
-    # 3. Verification active — header shows the active sub-stage.
+    # 4. Verification active — header shows the active sub-stage.
     _effective_max = max_rounds or 0
     _round_suffix = (
         f" round {verification_round}/{_effective_max}"
@@ -1208,7 +1298,7 @@ def _resolve_header(
             "color": "blue",
         }
 
-    # 4. Empty plan in mid-plan state (e.g. interview) — show base
+    # 2b. Empty plan in mid-plan state (e.g. interview) — show base
     # phase label, NOT "⚪ 空 plan". This is the regression case
     # pinned by ``test_total_zero_interview_shows_base_phase_label``.
     if total == 0:
@@ -2561,6 +2651,12 @@ def _status_from_summary(
         verification_stop_reason=stop_reason,
         execution_in_flight=False,
         verification_in_flight=False,
+        # 2026-11-30: the summary carries the plan's phase ledger
+        # (``state.completed_phases``), so even this degraded path can
+        # tell a plan the finishing stage closed from one it did not.
+        post_processing_seen=_saw_post_processing(
+            state.get("completed_phases")
+        ),
         tasks=dict((summary or {}).get("tasks") or {}),
     )
 
@@ -2824,6 +2920,9 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "state": {
             "current_phase": phase,
             "verification": verification_state,
+            # 2026-11-30: the plan's phase ledger travels with the
+            # summary too — it is what says the finishing stage ran.
+            "completed_phases": state.get("completed_phases") or [],
         },
         "tasks": tasks_counts,
     })
@@ -2848,6 +2947,11 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         for key, value in (
             ("execution_in_flight", data.get("execution_in_flight")),
             ("verification_in_flight", data.get("verification_in_flight")),
+            # 2026-11-30: the same rule for the finishing-stage flag —
+            # the payload IS the snapshot the server answered with, and
+            # the snapshot is the one place that knows whether the
+            # finishing stage ran for this plan.
+            ("post_processing_seen", data.get("post_processing_seen")),
         )
         if isinstance(value, bool)
     }

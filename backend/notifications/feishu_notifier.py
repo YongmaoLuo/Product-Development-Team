@@ -88,6 +88,7 @@ from .plan_dir_resolver import (
     fetch_summary,
     fetch_verification_progress,
     list_active_plan_ids,
+    list_plan_ids_with_pending_card_state,
     list_stranded_card_plan_ids,
 )
 from .state_events import (
@@ -147,10 +148,23 @@ if os.environ.get("FEISHU_NOTIFY_DEBUG_LOG"):
 #: cycle. The equality is pinned by a test — see
 #: ``backend/tests/unit/notifications/
 #: test_card_new_message_on_terminal.py``.
+#:
+#: 2026-11-30: ``postprocess_failed`` joined the set.  The finishing
+#: stage failed, and the card the operator was looking at still said
+#: 「🧹 收尾中」 — the failure never reached the chat.  The phase event
+#: that says so was **throttled away**: it arrived seconds after the
+#: 「收尾中」 card and was dropped by the min-interval gate (60 s), and
+#: the phase was not in this set, so nothing rotated the card and
+#: nothing bypassed the gate either.  A finishing failure is the end of
+#: the finishing stage, and the end of a stage is what this set is
+#: about: the card is rotated (a fresh card at the bottom of the chat)
+#: and the rotation is a bypass, so the 「⚠️ 收尾失败」 card goes out
+#: immediately instead of waiting for the throttle window to close.
 TERMINAL_PHASES = frozenset({
     "completed", "failed", "stopped",
     "verification_passed",
     "verification_failed",
+    "postprocess_failed",
     "archived",
 })
 
@@ -234,6 +248,26 @@ class PlanCardState:
             is idempotent); a non-terminal phase clears it, so
             "finished → started again → finished" gets its own card
             for the second ending too.
+        pending_kinds: The event kinds whose update was HELD BACK by
+            the min-interval gate and has not been pushed yet.
+
+            2026-11-30: the gate used to DROP the update outright.
+            The comment in the skip branch claimed the next tick
+            would re-try the plan, but nothing recorded that there
+            was anything to re-try — and a plan that goes quiet right
+            after the gate (a plan that just ended is exactly that)
+            never sends another event, so the held card was a card
+            that never arrived at all.
+
+            So the gate DEFERS instead of dropping: the kinds are
+            kept here, and the worker re-pushes the plan on a later
+            tick, once the min-interval has expired. An empty list
+            means "nothing is waiting".
+        pending_phase: The phase the bus reported when the update was
+            held back. Kept with ``pending_kinds`` so the deferred
+            push knows which phase the held event was about — that is
+            what lets a deferred terminal phase still rotate the card.
+            ``None`` means "no phase was reported".
     """
 
     plan_id: str
@@ -246,6 +280,8 @@ class PlanCardState:
     last_execution_started_at: Optional[str] = None
     last_observed_phase: Optional[str] = None
     last_terminal_phase: Optional[str] = None
+    pending_kinds: List[str] = field(default_factory=list)
+    pending_phase: Optional[str] = None
 
 
 def _load_card_state(plan_id: str) -> PlanCardState:
@@ -271,6 +307,10 @@ def _load_card_state(plan_id: str) -> PlanCardState:
                 # every finished plan it finds.
                 last_observed_phase=data.get("last_observed_phase"),
                 last_terminal_phase=data.get("last_terminal_phase"),
+                # Absent in card-state JSONs written before the
+                # deferred push existed → empty → "nothing waiting".
+                pending_kinds=list(data.get("pending_kinds") or []),
+                pending_phase=data.get("pending_phase"),
             )
     except (OSError, ValueError) as exc:
         logger.warning(
@@ -308,6 +348,11 @@ def _save_card_state(state: PlanCardState) -> None:
                     # existed → loaded as None.
                     "last_observed_phase": state.last_observed_phase,
                     "last_terminal_phase": state.last_terminal_phase,
+                    # 2026-11-30: the update the min-interval gate
+                    # held back. Persisted so a restart does not
+                    # lose it either.
+                    "pending_kinds": list(state.pending_kinds),
+                    "pending_phase": state.pending_phase,
                 },
                 ensure_ascii=False,
             ),
@@ -663,6 +708,11 @@ class FeishuNotifier:
         # in /api/debug/notifications).
         self._exec_watch_refreshes = 0
         self._stale_refreshes = 0
+        # 2026-11-30: the plans whose held push is waiting on disk
+        # (a push the min-interval gate deferred before the last
+        # restart).  The scan runs ONCE — the first deferred flush
+        # adopts them, and from then on they live in ``_states``.
+        self._pending_scan_done = False
 
         # Worker thread lifecycle.
         self._stop_event = threading.Event()
@@ -824,8 +874,10 @@ class FeishuNotifier:
         2. For each dirty plan: try to load + rebuild its card.
         3. Skip if the plan is ``permanently_disabled`` (no chat_id).
         4. Skip if ``now - last_push_ts < min_interval_seconds`` —
-           but mark the plan as ``pending`` so the NEXT tick
-           retries (the worker's second drain will re-mark it).
+           but DEFER the plan: the kinds are recorded on the plan's
+           card state and ``_flush_deferred`` re-pushes the plan on
+           a later tick, once the window has expired.  Nothing is
+           dropped (2026-11-30: a held card was a lost card).
         5. Else: rebuild, fingerprint, dedup, push.
         """
         while not self._stop_event.is_set():
@@ -834,6 +886,11 @@ class FeishuNotifier:
                 self._watch_execution_progress()
                 self._watch_stale_cards()
                 self._drain_and_push()
+                # 2026-11-30: the plans whose update the min-interval
+                # gate held back.  This runs on every tick, so the
+                # deferred push lands on the first tick after the
+                # window closes — with no new event to trigger it.
+                self._flush_deferred()
             except Exception:
                 logger.exception("[feishu_notifier] tick failed")
 
@@ -848,8 +905,114 @@ class FeishuNotifier:
                     self._queue.qsize())
         try:
             self._drain_and_push(final_flush=True)
+            # The shutdown flush bypasses the throttle for the plans
+            # that still have events; the deferred ones get the same
+            # treatment, so a held card is not lost to a restart.
+            self._flush_deferred(force=True)
         except Exception:
             logger.exception("[feishu_notifier] final drain failed")
+
+    def _adopt_persisted_pending(self) -> None:
+        """Adopt the plans whose held push survived the last restart.
+
+        The held push is recorded on the plan's card state, i.e. on
+        disk — so a restart has to find it again, or the card is lost
+        exactly when the server is restarted.  The scan runs once: the
+        plans it finds join ``_states``, and from then on the ordinary
+        in-memory bookkeeping owns them.
+        """
+        if self._pending_scan_done:
+            return
+        self._pending_scan_done = True
+        try:
+            plan_ids = list_plan_ids_with_pending_card_state()
+        except Exception:
+            logger.exception(
+                "[feishu_notifier] could not scan for held pushes"
+            )
+            return
+        if not plan_ids:
+            return
+        with self._states_lock:
+            for plan_id in plan_ids:
+                if plan_id in self._states:
+                    continue
+                state = _load_card_state(plan_id)
+                if state.chat_id is None:
+                    state.chat_id = _resolve_chat_id(plan_id)
+                self._states[plan_id] = state
+        logger.warning(
+            "[feishu_notifier] adopted %d plan(s) with a held push",
+            len(plan_ids),
+        )
+
+    def _flush_deferred(self, force: bool = False) -> None:
+        """Re-push the plans whose update the min-interval gate held back.
+
+        The min-interval gate is a THROTTLE, not a filter: an update
+        that arrives inside the window belongs at the end of the
+        window, not nowhere.  The skip branch records what was held
+        back on the plan's card state (``pending_kinds`` /
+        ``pending_phase``); this method is what delivers it.
+
+        It runs on every tick, so the deferred push happens on the
+        first tick after the window expires — no new event is needed.
+        That is the point: the plan that needs the card most is the
+        one that goes quiet right afterwards (a plan that has just
+        ended sends no further events).
+
+        ``force`` ignores the window: it is used by the shutdown
+        flush, which already bypasses the throttle for the plans
+        that still have events.
+        """
+        self._adopt_persisted_pending()
+        now = time.time()
+        due: List[Tuple[str, Set[str], Optional[str]]] = []
+        with self._states_lock:
+            for plan_id, state in self._states.items():
+                if not state.pending_kinds:
+                    continue
+                if state.permanently_disabled:
+                    # No chat id — this plan can never be pushed.
+                    state.pending_kinds = []
+                    state.pending_phase = None
+                    _save_card_state(state)
+                    continue
+                last = state.last_push_ts
+                if (
+                    not force
+                    and last is not None
+                    and (now - last) < self._min_interval_seconds
+                ):
+                    # Still inside the window — wait for it.
+                    continue
+                due.append((
+                    plan_id, set(state.pending_kinds), state.pending_phase,
+                ))
+                state.pending_kinds = []
+                state.pending_phase = None
+                _save_card_state(state)
+
+        for plan_id, kinds, phase in due:
+            try:
+                self._handle_plan(
+                    plan_id, kinds, final_flush=False, phase_hint=phase,
+                )
+            except Exception:
+                # Put the work back: a failed deferred push must not
+                # silently swallow the update it was carrying.
+                logger.exception(
+                    "[feishu_notifier] deferred push for plan=%s failed",
+                    plan_id,
+                )
+                with self._states_lock:
+                    state = self._states.get(plan_id)
+                    if state is not None:
+                        state.pending_kinds = sorted(
+                            set(state.pending_kinds) | kinds
+                        )
+                        state.pending_phase = phase or state.pending_phase
+                        _save_card_state(state)
 
     def _watch_execution_progress(self) -> None:
         """Detect executor progress by polling each active plan's *state*.
@@ -1357,10 +1520,44 @@ class FeishuNotifier:
                 and state.last_push_ts is not None
                 and (time.time() - state.last_push_ts) < self._min_interval_seconds
             ):
-                # Mark pending so the NEXT tick re-tries this plan
-                # (the worker keeps draining events into dirty
-                # regardless).
+                # 2026-11-30 (a held card must not be a lost card):
+                # the gate used to DROP the update.  The comment
+                # below it claimed the next tick would re-try this
+                # plan, but nothing recorded that there was anything
+                # to re-try, and the plan that needs the card most is
+                # the one that goes quiet right afterwards — a plan
+                # that has just ended sends no further events, so the
+                # held card was a card that never arrived at all.
+                #
+                # So the gate DEFERS instead of dropping: the kinds
+                # and the phase are recorded on the plan's card
+                # state, and ``_flush_deferred`` re-pushes the plan
+                # on a later tick, once the min-interval has expired.
+                # No new event is needed — that is the whole point.
+                new_kinds = sorted(set(state.pending_kinds) | set(kinds))
+                new_phase = phase_hint or state.pending_phase
+                if (
+                    new_kinds != state.pending_kinds
+                    or new_phase != state.pending_phase
+                ):
+                    state.pending_kinds = new_kinds
+                    state.pending_phase = new_phase
+                    _save_card_state(state)
+                logger.info(
+                    "[feishu_notifier] plan=%s held by the min-interval "
+                    "gate — deferring the push to the end of the window",
+                    plan_id,
+                )
                 return
+
+            # The gate let the plan through, so whatever was held back
+            # for it is covered by this push: the pending record is
+            # cleared, otherwise the deferred flush would push the
+            # same plan a second time.
+            if state.pending_kinds or state.pending_phase:
+                state.pending_kinds = []
+                state.pending_phase = None
+                _save_card_state(state)
 
         # Build card off-lock (network calls happen here).
         card, phase, verification_status, summary = self._rebuild_card(
