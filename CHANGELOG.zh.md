@@ -31,6 +31,14 @@
   provider 链决定端点；只持有 settings 模板、没有 provider 链的调用方，则拿到
   合成出来的 `--settings` 文件，而不是子进程自己的那一份配置。
 
+- **收尾续跑的两个缺陷修复（`backend/verification_loop.py`、
+  `backend/postprocess/orchestrator.py`）。** ①续跑时，上一次失败终态报告里
+  记为 `WAITING` 的条目（它只表示「上一轮没走到这一条」）曾被当成「人在等回答
+  的等待项」永久跳过；报告不再提供 waiting 状态，真正的人工等待由 progress
+  文件记录（该文件在两者都发声处优先）。②`_settle_postprocess_phase` 改以本轮
+  运行自己的结果为准：本轮挂起（`terminal_status: None`）时什么都不写，不再因
+  读到磁盘上旧的失败报告，把只是挂起的计划 park 成 `postprocess_failed`。
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 —— 可审计的一轮验证，与一等公民的收尾阶段。** 这个版本把验证轮
