@@ -88,6 +88,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+from postprocess.conflict_resolve import (
+    abort_pending_merge as _abort_pending_merge,
+    pending_merge as _pending_merge,
+)
 from postprocess.models import AuditRecord, EvidenceRecord
 
 
@@ -254,6 +258,10 @@ class CommandRunner:
         workspace: 命令的工作目录 —— 被执行的进程在哪个仓里跑。
         run: 实际跑进程的可调用对象，默认 :func:`subprocess.run`。注入它
             是为了让「命令一次都没跑过」这种断言可以被数出来。
+        conflict_resolver: 上游合并冲突的解析器；``None`` 表示不自动解析
+            （测试与不装配收尾的调用方）。只有命令逐字等于
+            :data:`UPSTREAM_MERGE_COMMAND` 且真的留下了未合入路径时才会
+            用到它。
     """
 
     def __init__(
@@ -262,11 +270,13 @@ class CommandRunner:
         *,
         workspace: Any,
         run: Optional[Callable[..., Any]] = subprocess.run,
+        conflict_resolver: Any = None,
     ) -> None:
         self.frozen_spec = frozen_spec
         self.workspace = Path(workspace)
         self._run = run if run is not None else subprocess.run
         self._declared: Dict[str, Any] = _index_declared(frozen_spec)
+        self._conflict_resolver = conflict_resolver
 
     # -- 入口 ---------------------------------------------------------
 
@@ -322,6 +332,17 @@ class CommandRunner:
             if approval is not None:
                 return approval
 
+        # 「这条上游合并是不是在替一次被杀掉的合并收尾」必须在命令跑之前
+        # 问：命令跑完之后的 MERGE_HEAD 是它自己造成的，还是来之前就有，
+        # 分不出来。来之前就有时不做自动解析 —— 那条命令压根没执行合并，
+        # 解析它等于替上一次的运行把过期状态提交掉；残局交给 resume/重试轮
+        # 的 abort 清理。
+        already_merging = (
+            self._conflict_resolver is not None
+            and _is_upstream_merge(item)
+            and _pending_merge(self._run, self.workspace)
+        )
+
         completed = self._run(
             argv,
             cwd=str(self.workspace),
@@ -330,12 +351,51 @@ class CommandRunner:
             text=True,
         )
 
+        exit_code = _returncode(completed)
+        stdout = _stream_text(completed, "stdout")
+        stderr = _stream_text(completed, "stderr")
+
+        # 声明的上游合并撞上真实内容冲突：按 brief 起范围受限的解析 agent，
+        # 再用 git 自己的三条事实验收。只有三条都成立才把证据的退出码改成
+        # 0（判 PASS 的依据）；否则保持非零，并已 abort 回合并前状态。
+        if (
+            exit_code not in (None, 0)
+            and self._conflict_resolver is not None
+            and _is_upstream_merge(item)
+            and not already_merging
+        ):
+            try:
+                resolution = self._conflict_resolver.resolve(
+                    item=item,
+                    workspace=self.workspace,
+                    run=self._run,
+                    exit_code=exit_code,
+                )
+            except Exception as exc:  # noqa: BLE001 — 解析器坏了也不能吞掉合并失败
+                logger.exception(
+                    "[postprocess] item=%s: merge conflict resolution crashed",
+                    item_id,
+                )
+                resolution = None
+                stderr = _append_line(
+                    stderr,
+                    f"[postprocess] merge conflict auto-resolution crashed: {exc}",
+                )
+            if resolution is not None:
+                receipt = resolution.evidence_text()
+                if receipt:
+                    # 放在最前面：判据的摘录只取前 500 字，回执必须在
+                    # 那里，而不是排在 git 的冲突输出后面被截掉。
+                    stdout = _append_line(receipt, stdout)
+                if resolution.resolved:
+                    exit_code = 0
+
         evidence = EvidenceRecord(
             item_id=item_id,
             command=list(argv),
-            exit_code=_returncode(completed),
-            stdout=_stream_text(completed, "stdout"),
-            stderr=_stream_text(completed, "stderr"),
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
         )
         audit = AuditRecord(
             action=_action_of(argv),
@@ -343,6 +403,32 @@ class CommandRunner:
             target=_target_of(declared_target, argv, item_id),
         )
         return evidence, audit
+
+    def abort_pending_merge(self) -> Optional[EvidenceRecord]:
+        """清掉上一次被杀留下的合并残局，产出一条审计证据。
+
+        续跑与重试轮在跑任何条目之前调用它：git 在 ``MERGE_HEAD`` 存在时
+        会拒绝同一条 merge，不先清掉的话续跑入口事实上是死的。没有残局
+        时返回 ``None`` —— 那是正常答案，不是失败。
+
+        Returns:
+            一条证据记录（命令、退出码、abort 后的两项核验）；没有残局时
+            是 ``None``。abort 自己抛异常也折成一条失败证据，不往上抛 ——
+            残局清不掉这件事必须留在证据里，而不是变成一次崩溃。
+        """
+        try:
+            return _abort_pending_merge(run=self._run, workspace=self.workspace)
+        except Exception as exc:  # noqa: BLE001 — 失败要进证据，不许吞
+            logger.exception(
+                "[postprocess] workspace=%s: git merge --abort crashed",
+                self.workspace,
+            )
+            return EvidenceRecord(
+                item_id="",
+                command=["git", "merge", "--abort"],
+                exit_code=1,
+                stderr=f"git merge --abort failed: {exc}",
+            )
 
     def execute(
         self,
@@ -843,6 +929,15 @@ def _stream_text(completed: Any, name: str) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return str(value)
+
+
+def _append_line(first: str, rest: str) -> str:
+    """把一段文本接在另一段前面，中间只隔一个换行。"""
+    if not rest:
+        return first
+    if not first:
+        return rest
+    return first.rstrip("\n") + "\n" + rest
 
 
 # ---------------------------------------------------------------------
