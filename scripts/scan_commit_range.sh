@@ -214,7 +214,32 @@ if [ "$USE_CI" -eq 1 ]; then
         echo "note: PDT_BASE_SHA is the null SHA (new ref); scanning commits not on any remote" >&2
         RANGE_SPECS+=("HEAD --not --remotes")
     elif git -C "$PROJECT_ROOT" rev-parse --quiet --verify "${BASE}^{commit}" >/dev/null 2>&1; then
-        RANGE_SPECS+=("${BASE}..HEAD")
+        # GitHub checks out a pull request as a **synthetic merge commit**:
+        # HEAD's first parent is the base the PR would merge into, and its
+        # second parent is the PR head.  Counting ``base..HEAD`` therefore
+        # includes that synthetic commit, so a PR with exactly
+        # ``--max-commits`` real commits looks one over the limit while the
+        # pr-commit-cap check (which counts the PR's own commits) is green.
+        # Scan the PR head instead: same commits the PR would contribute,
+        # without the merge commit GitHub manufactured.
+        #
+        # Only this shape is rewritten.  An ordinary checkout — HEAD is not
+        # a merge, or its first parent is not the base — keeps ``base..HEAD``
+        # byte for byte, and the pre-push / --range paths are untouched.
+        RANGE_END="HEAD"
+        BASE_SHA="$(git -C "$PROJECT_ROOT" rev-parse "${BASE}^{commit}" 2>/dev/null || true)"
+        HEAD_PARENTS="$(git -C "$PROJECT_ROOT" rev-list --parents -n 1 HEAD 2>/dev/null || true)"
+        PARENT_TOKENS=()
+        if [ -n "$HEAD_PARENTS" ]; then
+            read -r -a PARENT_TOKENS <<<"$HEAD_PARENTS"
+        fi
+        if [ -n "$BASE_SHA" ] \
+            && [ "${#PARENT_TOKENS[@]}" -ge 3 ] \
+            && [ "${PARENT_TOKENS[1]:-}" = "$BASE_SHA" ]; then
+            RANGE_END="${PARENT_TOKENS[2]}"
+            echo "note: HEAD is the synthetic PR merge commit; scanning ${BASE}..${RANGE_END} (the PR head) instead of ${BASE}..HEAD" >&2
+        fi
+        RANGE_SPECS+=("${BASE}..${RANGE_END}")
     elif git -C "$PROJECT_ROOT" rev-parse --quiet --verify "HEAD~1" >/dev/null 2>&1; then
         # Loud, not silent: the narrow range still checks something, but
         # the caller must know the scan is smaller than it looks.

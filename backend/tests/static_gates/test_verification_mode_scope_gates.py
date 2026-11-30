@@ -1932,8 +1932,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 哈希（``shasum -a 256`` 实测值 ``5ed5aa92…``）。
     # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
     # 与 sha256 逐字节比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-11-30：已批准的「收尾阶段自动解析上游合并冲突」改动落在
+    # ``verification_loop.py`` 的收尾入口上 —— ``_start_postprocess`` 与
+    # ``resume_postprocess`` 构造 ``CommandRunner`` 时多传一个
+    # ``conflict_resolver``（``postprocess.conflict_resolve.MergeConflictResolver``），
+    # 冲突解析走既有的 coding-tool 派发路径，验收由 git 自身状态机判，其余逻辑一字未动。
+    # 按本 gate 的既定流程把冻结基线前移到本次批准态哈希（``shasum -a 256`` 实测值
+    # ``f3d94297…``）。断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
     "backend/verification_loop.py": (
-        "5ed5aa923ac8c49635042e5f68377ecf4435f65746917de206f45b1004f62f01"
+        "f3d94297ef939709954dbf6771db3250332f9c7e5df5ba84772df42de2c0ebf5"
     ),
 }
 

@@ -93,7 +93,9 @@ def wired(monkeypatch, tmp_path):
     _OrchestratorSpy.finished = threading.Event()
 
     monkeypatch.setattr(
-        executor_module, "CommandRunner", lambda frozen, workspace=None: object()
+        executor_module,
+        "CommandRunner",
+        lambda frozen, workspace=None, conflict_resolver=None: object(),
     )
     monkeypatch.setattr(
         spec_module, "load_spec", lambda plan_dir: {"items": []}

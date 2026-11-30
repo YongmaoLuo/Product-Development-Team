@@ -39,6 +39,7 @@ built at runtime from pieces.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -437,12 +438,18 @@ def _range_harness(tmp_path: Path) -> Path:
     return tree
 
 
-def _commit_bytes(repo: Path, rel: str, data: bytes, message: str) -> None:
+def _commit_bytes(repo: Path, rel: str, data: bytes, message: str) -> str:
     target = repo / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     _run_git(repo, "add", "--", rel)
     _run_git(repo, "commit", "--quiet", "-m", message)
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
 
 def _run_range_scan(tree: Path) -> subprocess.CompletedProcess[str]:
@@ -454,6 +461,106 @@ def _run_range_scan(tree: Path) -> subprocess.CompletedProcess[str]:
         cwd=str(tree),
         check=False,
     )
+
+
+def _run_ci_scan(
+    tree: Path, base: str, *, max_commits: int = 5
+) -> subprocess.CompletedProcess[str]:
+    """Run the ``--ci`` path with the base the workflow would pass."""
+    environment = dict(os.environ)
+    environment["PDT_BASE_SHA"] = base
+    return subprocess.run(
+        [
+            "bash",
+            str(tree / "scripts" / "scan_commit_range.sh"),
+            "--ci",
+            "--max-commits",
+            str(max_commits),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(tree),
+        env=environment,
+        check=False,
+    )
+
+
+def _pr_checkout_tree(tmp_path: Path, real_commits: int) -> tuple[Path, str, str]:
+    """A checkout shaped like GitHub's pull-request checkout.
+
+    ``main`` holds one base commit.  A ``pr`` branch carries ``real_commits``
+    commits.  ``main`` then merges ``pr`` with ``--no-ff``, producing the
+    synthetic merge commit GitHub builds: first parent = base, second
+    parent = the PR head.
+
+    Returns:
+        ``(tree, base_sha, pr_head_sha)``.
+    """
+    tree = _range_harness(tmp_path)
+    base = _commit_bytes(tree, "backend/base.py", b"X = 0\n", "base")
+
+    _run_git(tree, "checkout", "--quiet", "-b", "pr")
+    for index in range(real_commits):
+        _commit_bytes(
+            tree,
+            f"backend/pr_{index}.py",
+            f"X = {index}\n".encode("utf-8"),
+            f"pr commit {index}",
+        )
+    pr_head = subprocess.run(
+        ["git", "-C", str(tree), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    _run_git(tree, "checkout", "--quiet", "main")
+    _run_git(
+        tree,
+        "merge",
+        "--no-ff",
+        "--quiet",
+        "-m",
+        "synthetic pull request merge",
+        "pr",
+    )
+    return tree, base, pr_head
+
+
+def test_the_synthetic_pr_merge_commit_is_not_counted(tmp_path: Path) -> None:
+    """Five real commits plus GitHub's merge commit pass a limit of five.
+
+    This is the off-by-one the check existed with: ``base..HEAD`` counted
+    the merge commit GitHub manufactured, so a five-commit PR was rejected
+    as six while the PR's own commit count was five.  The ``--ci`` path
+    must scan ``base..<second parent>`` instead.
+    """
+    tree, base, pr_head = _pr_checkout_tree(tmp_path, real_commits=5)
+
+    got = _run_ci_scan(tree, base, max_commits=5)
+
+    combined = got.stdout + got.stderr
+    assert got.returncode == 0, (
+        "five real commits behind a synthetic merge commit must pass the "
+        f"five-commit budget:\n{combined}"
+    )
+    assert "checking 5 commit(s)" in got.stdout, combined
+    assert pr_head[:9] in got.stdout or "synthetic" in combined, combined
+    assert "FAIL:" not in got.stdout, combined
+
+
+def test_six_real_commits_still_fail_the_budget(tmp_path: Path) -> None:
+    """The fix must not raise the limit: six real commits still fail."""
+    tree, base, _ = _pr_checkout_tree(tmp_path, real_commits=6)
+
+    got = _run_ci_scan(tree, base, max_commits=5)
+
+    combined = got.stdout + got.stderr
+    assert got.returncode == 1, (
+        f"six real commits must fail the five-commit budget:\n{combined}"
+    )
+    assert "checking 6 commit(s)" in got.stdout, combined
+    assert "FAIL: 6 commits in range, limit is 5" in got.stderr, combined
 
 
 #: A source line carrying the Chinese measurement shape and a date. Built
