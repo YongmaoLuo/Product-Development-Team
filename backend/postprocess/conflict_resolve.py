@@ -929,7 +929,6 @@ def _default_agent_factory(workspace: Path) -> Any:
     return create_coding_tool(
         scene=AGENT_SCENE,
         cwd=str(workspace),
-        logger=logger,
     )
 
 
