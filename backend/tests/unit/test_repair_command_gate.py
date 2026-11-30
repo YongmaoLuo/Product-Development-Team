@@ -53,7 +53,7 @@ class _CountingCodingTool:
         self.content_prompts: List[str] = []
         self.fill_prompts: List[str] = []
 
-    def query_json(self, prompt: str, system_instruction: str = "") -> Any:
+    def query_json(self, prompt: str, system_instruction: str = "", **kwargs) -> Any:
         if "补验收命令" in prompt:
             self.fill_prompts.append(prompt)
             return {"commands": []}
@@ -68,7 +68,7 @@ class _CountingCodingTool:
 class _ExplodingCodingTool:
     """Any call is a failure -- used to prove no call is made at all."""
 
-    def query_json(self, prompt: str, system_instruction: str = "") -> Any:
+    def query_json(self, prompt: str, system_instruction: str = "", **kwargs) -> Any:
         raise AssertionError("the model must not be asked on this round")
 
 

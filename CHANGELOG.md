@@ -24,6 +24,21 @@ and this project adheres to
   framework's own bookkeeping. The exemption landed inside an unrelated
   pull request and was recorded nowhere; this entry is the backfill.
 
+- **Fail-closed provider selection (`backend/coding_tool.py`,
+  `backend/verification_agent.py`).** A dispatch that selected no
+  provider and pinned no endpoint of its own used to be handed to the
+  child process, which resolved the endpoint from its own
+  `~/.claude/settings.json` — the CC Switch proxy this fleet runs. The
+  model carried in the parent environment belonged to one provider and
+  the endpoint the child answered on belonged to another, so a round
+  could be judged by a model nobody asked for. The dispatch is now
+  refused instead: no provider and no `base_url` is an error, not a
+  fallback. Callers that own a scene — `backend/verification_agent.py`,
+  `backend/pipeline.py`, `backend/verification/orchestrator.py` — name
+  it, so the scene's provider chain decides the endpoint; a caller that
+  owns a settings template but no chain gets a synthesized `--settings`
+  file rather than the child's own configuration.
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 — an auditable round, and a first-class finishing stage.** This

@@ -95,6 +95,19 @@ from coding_tool import (  # noqa: E402
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+#: The endpoint these dispatches are pinned to.
+#:
+#: 2026-11-30 — the provider layer fails closed: a call with no
+#: selected provider and no endpoint of its own is REFUSED rather than
+#: dispatched against the child's own ``~/.claude/settings.json``.  The
+#: tests in this file are about session reuse across processes, not
+#: about provider selection, so the endpoint is a fixed dummy: the
+#: fake ``claude`` on ``PATH`` (or the mocked ``Popen``) is what
+#: answers.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
+
+
 # ---------------------------------------------------------------------------
 # argv capture -- the real spawn, no subprocess
 # ---------------------------------------------------------------------------
@@ -187,7 +200,11 @@ def recorder(monkeypatch):
 
 
 def _tool():
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+    )
     tool.EMPTY_RESPONSE_RETRY_BACKOFF_SEC = 0.0
     tool.logger = MagicMock()
     return tool
@@ -944,7 +961,18 @@ ct.subprocess.Popen = _popen
 # is about is the plan's own directory -- the same root production
 # falls back to when a plan has no project directory
 # (``_coding_tool_cwd`` in routes/phases.py).
-tool = ct.ClaudeCodingTool(cwd=str(plan_dir))
+#
+# 2026-11-30 — the provider layer fails closed: a call with no selected
+# provider and no endpoint of its own is refused instead of being
+# dispatched against the child's own ``~/.claude/settings.json``.  These
+# tests are about session reuse, not provider selection, so the tool
+# names the dummy endpoint it dispatches against; the mocked ``Popen``
+# above is what answers.
+tool = ct.ClaudeCodingTool(
+    cwd=str(plan_dir),
+    base_url="https://test.invalid/anthropic",
+    auth_token="test-token",
+)
 tool.EMPTY_RESPONSE_RETRY_BACKOFF_SEC = 0.0
 tool.logger = MagicMock()
 

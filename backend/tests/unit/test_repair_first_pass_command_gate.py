@@ -86,7 +86,7 @@ class _ScriptedTool:
         self._content_response = content_response
         self._fill_responses = list(fill_responses)
 
-    def query_json(self, prompt: str, system_instruction: str = "") -> Any:
+    def query_json(self, prompt: str, system_instruction: str = "", **kwargs) -> Any:
         self.prompts.append(prompt)
         if _is_fill_prompt(prompt):
             # Exhausting the script is itself an answer the loop must

@@ -85,6 +85,34 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 PLAN = "plan-llm-cancel"
 
+#: The endpoint these dispatches are pinned to.
+#:
+#: 2026-11-30 — the provider layer fails closed: a call with no
+#: selected provider and no endpoint of its own is REFUSED rather than
+#: dispatched against the child's own ``~/.claude/settings.json``.  A
+#: tool built here therefore has to name the endpoint it dispatches
+#: against, or the call never reaches the CLI at all.  These tests are
+#: about cancellation and the registry, not about provider selection,
+#: so the endpoint is a fixed dummy: nothing here talks to a provider.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
+
+
+def _tool(**kwargs) -> ClaudeCodingTool:
+    """A coding tool pinned to a fixed dummy endpoint.
+
+    The endpoint is what lets the dispatch reach the CLI at all under
+    the fail-closed provider contract; the value is a dummy because
+    nothing here talks to a provider — the fake ``claude`` on ``PATH``
+    answers.
+    """
+    return ClaudeCodingTool(
+        cwd=_REPO_ROOT,
+        base_url=_TEST_BASE_URL,
+        auth_token=_TEST_AUTH_TOKEN,
+        **kwargs,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Harness
@@ -247,7 +275,7 @@ def test_a_plan_dispatch_registers_a_handle_and_unregisters_it(
         tmp_path, monkeypatch, body=_wait_for_release(release),
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     box: dict = {}
     thread = _dispatch_in_background(tool, box)
     try:
@@ -300,7 +328,7 @@ def test_two_concurrent_dispatches_get_two_distinct_handles(
         tmp_path, monkeypatch, body=_wait_for_release(release),
     )
 
-    tools = [ClaudeCodingTool( cwd=_REPO_ROOT), ClaudeCodingTool( cwd=_REPO_ROOT)]
+    tools = [_tool(), _tool()]
     boxes: list = [{}, {}]
     threads = [
         _dispatch_in_background(tool, box)
@@ -339,7 +367,7 @@ def test_no_plan_means_no_registration(tmp_path, monkeypatch):
     monkeypatch.delenv("PDT_PLAN_ID", raising=False)
     _install_fake_claude(tmp_path, monkeypatch)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     assert tool.query_json(prompt="hello", system_instruction="sys") == {
         "ok": True
     }
@@ -397,7 +425,7 @@ def test_a_registration_failure_does_not_affect_the_dispatch(
 
     monkeypatch.setattr(sub_agent_registry, "register_sub_agent", _boom)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     try:
         with pytest.raises(VerificationCancelled) as excinfo:
             tool.query_json(prompt="hello", system_instruction="sys")
@@ -449,7 +477,7 @@ def test_an_unregistration_failure_does_not_affect_the_dispatch(
 
     monkeypatch.setattr(sub_agent_registry, "unregister", _boom)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     assert tool.query_json(prompt="hello", system_instruction="sys") == {
         "ok": True
     }
@@ -488,7 +516,7 @@ def test_a_cancelled_dispatch_raises_and_is_not_retried(
     launches, _args = _install_fake_claude(tmp_path, monkeypatch)
     verification_cancel.request_cancel(PLAN)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     with caplog.at_level("WARNING", logger="coding_tool"):
         with pytest.raises(VerificationCancelled) as excinfo:
             tool.query_json(prompt="hello", system_instruction="sys")
@@ -536,7 +564,7 @@ def test_without_a_cancel_flag_an_abnormal_exit_still_fails_and_retries(
         tmp_path, monkeypatch, body="exit 3", announce=False, answer=False,
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     tool.EMPTY_RESPONSE_RETRY_BACKOFF_SEC = 0.0
     with pytest.raises(EmptyResponseError):
         tool.query_json(prompt="hello", system_instruction="sys")
@@ -570,7 +598,7 @@ def test_the_stop_reaches_the_subprocess_through_the_registry(
         tmp_path, monkeypatch, body=_wait_for_release(release),
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     box: dict = {}
     thread = _dispatch_in_background(tool, box)
     try:
@@ -643,7 +671,7 @@ def test_the_repair_content_step_creates_then_resumes_one_stable_session(
     )
 
     _install_fake_claude(tmp_path, monkeypatch)
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = _tool()
     assert query_json_in_session(
         tool, session, prompt="hello", system_instruction="sys",
     ) == {"ok": True}

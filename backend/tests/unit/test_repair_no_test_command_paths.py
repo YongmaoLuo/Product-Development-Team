@@ -87,7 +87,7 @@ class _ScriptedCodingTool:
         self._fill_responses = list(fill_responses)
         self.prompts: List[str] = []
 
-    def query_json(self, prompt: str, system_instruction: str = "") -> Any:
+    def query_json(self, prompt: str, system_instruction: str = "", **kwargs) -> Any:
         self.prompts.append(prompt)
         if _is_fill_prompt(prompt):
             return self._fill_responses.pop(0)
