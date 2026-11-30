@@ -280,7 +280,15 @@ def test_watcher_ignores_silence_that_predates_its_own_start(
     clock = _StaleFirstStamp()
     monkeypatch.setattr(coding_tool, "time", clock)
 
-    tool = coding_tool.ClaudeCodingTool( cwd=_REPO_ROOT)
+    # 2026-11-30 — the provider layer fails closed: a call with no
+    # provider and no endpoint of its own is refused before the child is
+    # spawned.  This test is about the WATCHER, so the call needs an
+    # endpoint to be dispatched with.
+    tool = coding_tool.ClaudeCodingTool(
+        base_url="https://pinned.example/anthropic",
+        auth_token="sk-pinned",
+        cwd=_REPO_ROOT,
+    )
     with pytest.raises(coding_tool.HardTimeoutError) as excinfo:
         tool._run_claude_interactive(
             "hello",

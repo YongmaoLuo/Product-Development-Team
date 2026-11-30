@@ -69,8 +69,15 @@ def _mock_process():
     return proc
 
 
-def _dispatch(tmp_path: Path, *, mode: str, ambient: dict):
-    """Run one dispatch; return ``(cmd, written_settings_dict)``."""
+def _dispatch(tmp_path: Path, *, mode: str, ambient: dict, provider_row=None):
+    """Run one dispatch; return ``(cmd, written_settings_dict)``.
+
+    ``provider_row`` is the provider the walk is allowed to find, as
+    ``(base_url, api_key)``.  It is what the non-inherit path resolves
+    its endpoint from: since 2026-11-30 a call that resolves no
+    provider and pins no endpoint of its own is REFUSED rather than
+    dispatched, so the control below needs a provider to exist.
+    """
     base = tmp_path / "base_settings.json"
     base.write_text(
         json.dumps({
@@ -95,11 +102,31 @@ def _dispatch(tmp_path: Path, *, mode: str, ambient: dict):
     env.update(ambient)
     env["PDT_PROVIDER_MODE"] = mode
 
+    def _check(_name):
+        if provider_row is None:
+            return (False, {})
+        return (
+            True,
+            {
+                "base_url": provider_row[0],
+                "api_key": provider_row[1],
+                "models": {"default": "m"},
+            },
+        )
+
     with patch.dict(os.environ, env, clear=True), patch(
         "coding_tool.subprocess.Popen"
-    ) as popen:
+    ) as popen, patch.object(
+        ClaudeCodingTool,
+        "_check_provider_availability",
+        staticmethod(_check),
+    ):
         popen.return_value = _mock_process()
-        tool = ClaudeCodingTool(settings=base, cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+            settings=base,
+            provider_priority=["Vendor A Pro"],
+            cwd=_REPO_ROOT,
+        )
         tool._run_claude_interactive("do something")
 
         cmd = popen.call_args[1].get("args") or popen.call_args[0][0]
@@ -185,18 +212,24 @@ class TestTheNormalPathStillWritesProviderConfiguration:
     normal path — e.g. by never copying anything, for everyone.
 
     The assertion is deliberately about *whether* an endpoint is written
-    rather than *which* one: on a machine with CC Switch the provider
-    walk resolves a real row, and on one without it the ambient env is
-    promoted instead. Both are "the settings file carries provider
-    configuration", which is the property inherit mode must turn off.
+    rather than *which* one: the provider walk resolves a real row, and
+    that row's endpoint is what the settings file carries.  (Since
+    2026-11-30 the ambient env is NOT promoted any more — a call that
+    resolves no provider and pins no endpoint of its own is refused.)
     """
 
     def test_normal_mode_writes_a_provider_endpoint(self, tmp_path):
-        _cmd, written = _dispatch(tmp_path, mode="cc-switch", ambient=_AMBIENT)
-        assert written["env"].get("ANTHROPIC_BASE_URL"), (
-            "the normal path is expected to put an endpoint in the settings "
-            "file — from the provider walk when CC Switch is present, from "
-            "the ambient env otherwise"
+        _cmd, written = _dispatch(
+            tmp_path,
+            mode="cc-switch",
+            ambient=_AMBIENT,
+            provider_row=("https://api.vendor-a.invalid/anthropic", "sk-a"),
+        )
+        assert written["env"].get("ANTHROPIC_BASE_URL") == (
+            "https://api.vendor-a.invalid/anthropic"
+        ), (
+            "the normal path is expected to put the provider walk's "
+            f"endpoint in the settings file; got {written.get('env')!r}"
         )
 
 

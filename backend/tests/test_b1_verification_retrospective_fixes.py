@@ -188,6 +188,13 @@ class TestSubagentSettingsPropagatesAnthropicEnv(unittest.TestCase):
                 return mock_proc
 
             original_popen.side_effect = capture_popen
+            # 2026-11-30 — the call names a model, so it needs an
+            # endpoint of its own: a model without one is refused rather
+            # than dispatched (the child would resolve the endpoint from
+            # its own settings file, which is a different provider). The
+            # endpoint the test already declares is that endpoint.
+            tool.base_url = self.provider_config["base_url"]
+            tool.auth_token = self.provider_config["api_key"]
             tool.query("test prompt")
 
         # The settings file must have been generated
@@ -238,6 +245,14 @@ class TestProviderFallbackLogsWarning(unittest.TestCase):
         is emitted (not just info). The warning mentions the
         intended first-fallback so operators can SEE why sub-agents
         consumed parent quota instead of the configured provider.
+
+        2026-11-30 — the provider layer now fails CLOSED: a call that
+        resolves no provider and pins no endpoint of its own is REFUSED
+        rather than dispatched (the child would resolve the endpoint
+        from its own settings file — a different provider).  The
+        fallback this test is about is therefore the one shape that
+        still reaches it: the caller pinned an endpoint of its own, and
+        no provider in the priority list could serve the call.
         """
         # All checks return (False, {}) — every provider in priority
         # is unavailable.
@@ -261,7 +276,8 @@ class TestProviderFallbackLogsWarning(unittest.TestCase):
             mock_popen.return_value = mock_proc
             tool = ClaudeCodingTool(
                 provider_priority=["vendor-a-pro", "vendor-b", "vendor-c-app"],
-                model="m2.7",
+                base_url="https://pinned.example/anthropic",
+                auth_token="sk-pinned",
                 logger=mock_logger, cwd=_REPO_ROOT)
             # Force every provider's checker to return unavailable
             for prov in ("vendor_a_pro", "vendor-b", "vendor-c_apple"):
@@ -285,6 +301,37 @@ class TestProviderFallbackLogsWarning(unittest.TestCase):
         )
         self.assertIn("provider_parent_fallback", all_warning_text)
         self.assertIn("vendor-a-pro", all_warning_text)
+
+    def test_no_provider_and_no_endpoint_is_refused(self):
+        """2026-11-30 — no provider and no endpoint of its own: refuse.
+
+        The parent fallback is gone: the parent process carries a model
+        but no endpoint, so the child would resolve the endpoint from
+        its own ``~/.claude/settings.json`` — the CC Switch proxy on
+        this fleet — and run this provider's model against it.  The
+        call must fail before any child is spawned.
+        """
+        def unavailable(name):
+            return lambda: (False, {})
+
+        with patch("coding_tool.subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.stdout = iter(['{"type":"result","result":"ok"}'])
+            mock_popen.return_value = mock_proc
+            tool = ClaudeCodingTool(
+                provider_priority=["vendor-a-pro", "vendor-b", "vendor-c-app"],
+                logger=MagicMock(), cwd=_REPO_ROOT)
+            for prov in ("vendor_a_pro", "vendor-b", "vendor-c_apple"):
+                setattr(
+                    ClaudeCodingTool,
+                    f"_check_{prov}_availability",
+                    unavailable(prov),
+                )
+            with self.assertRaises(RuntimeError) as ctx:
+                tool.query("test prompt")
+
+        self.assertEqual(mock_popen.call_count, 0)
+        self.assertIn("vendor-a-pro", str(ctx.exception))
 
 
 if __name__ == "__main__":

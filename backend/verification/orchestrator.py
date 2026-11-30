@@ -1730,7 +1730,7 @@ class VerificationOrchestrator:
         # tool built without a working root runs its child in the
         # backend server's working directory, which is a different
         # checkout.
-        self.coding_tool = coding_tool or ClaudeCodingTool(cwd=self.project_dir)
+        self.coding_tool = coding_tool or ClaudeCodingTool(cwd=self.project_dir, scene="verification")
         # No ``max_parallel``. The round has no width to pass: the
         # provider slot pool decides how many verification points run at
         # once, per dispatch, so every orchestrator — including the fresh

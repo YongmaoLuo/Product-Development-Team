@@ -34,6 +34,17 @@ import coding_tool as ct
 #: in the backend server's directory instead.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
+#: An endpoint of the caller's own, with the credential that goes with
+#: it.  Since 2026-11-30 the provider layer fails CLOSED: a call that
+#: resolves no provider and pins no endpoint of its own is REFUSED
+#: rather than dispatched — the child would resolve the endpoint from
+#: its own ``~/.claude/settings.json``, which is a different provider
+#: from the one that was asked for.  A test whose subject is something
+#: else (stream parsing, prompt writing, session ids) must therefore pin
+#: an endpoint for the dispatch to happen at all.
+_PINNED_BASE_URL = "https://pinned.example/anthropic"
+_PINNED_AUTH_TOKEN = "sk-pinned"
+
 
 class TestClaudeCodingToolSubprocessInvocation:
     """Tests for ClaudeCodingTool._run_claude_interactive() subprocess behavior.
@@ -101,7 +112,10 @@ class TestClaudeCodingToolSubprocessInvocation:
             {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")},
             clear=True,
         ):
-            tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+            tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
             result, _sid, _meta = tool._run_claude_interactive("test prompt")
 
         assert result == "hello"
@@ -132,7 +146,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         tool._run_claude_interactive("test")
 
         _, kwargs = mock_popen.call_args
@@ -143,14 +160,27 @@ class TestClaudeCodingToolSubprocessInvocation:
 
     @patch("coding_tool.subprocess.Popen")
     def test_interactive_with_explicit_model(self, mock_popen):
-        """When model is explicitly passed, --model flag and env var are set."""
+        """When model is explicitly passed, --model flag and env var are set.
+
+        2026-11-30 — the model now needs an endpoint of its own: a
+        model without one is refused (see
+        ``test_interactive_with_a_model_and_no_endpoint_is_refused``).
+        The caller's ``base_url`` is that endpoint, so the assertions
+        below are unchanged in substance — the model still reaches the
+        child as a flag and as an env var.
+        """
         mock_proc = self._make_mock_process([
             self._init_event(),
             json.dumps({"type": "result", "result": "ok", "is_error": False}),
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool(model="claude-opus-4-7", cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+            model="claude-opus-4-7",
+            base_url="https://pinned.example/anthropic",
+            auth_token="sk-pinned",
+            cwd=_REPO_ROOT,
+        )
         tool._run_claude_interactive("test")
 
         args, kwargs = mock_popen.call_args
@@ -161,6 +191,32 @@ class TestClaudeCodingToolSubprocessInvocation:
         model_idx = cmd.index("--model")
         assert cmd[model_idx + 1] == "claude-opus-4-7"
         assert env.get("ANTHROPIC_MODEL") == "claude-opus-4-7"
+        assert env.get("ANTHROPIC_BASE_URL") == "https://pinned.example/anthropic"
+
+    @patch("coding_tool.subprocess.Popen")
+    def test_interactive_with_a_model_and_no_endpoint_is_refused(self, mock_popen):
+        """A model with no endpoint of its own must not reach a subprocess.
+
+        This is the leak the 2026-11-30 change closes: the model would
+        be written into the child's environment while the endpoint came
+        from the child's own ``~/.claude/settings.json`` — the CC Switch
+        proxy on this fleet — so the child would run one provider's
+        model against another provider's endpoint.
+        """
+        mock_proc = self._make_mock_process([
+            self._init_event(),
+            json.dumps({"type": "result", "result": "ok", "is_error": False}),
+        ])
+        mock_popen.return_value = mock_proc
+
+        tool = ClaudeCodingTool(model="claude-opus-4-7", cwd=_REPO_ROOT)
+        with pytest.raises(RuntimeError):
+            tool._run_claude_interactive("test")
+
+        assert mock_popen.call_count == 0, (
+            "a model without an endpoint must not spawn a subprocess: "
+            f"{mock_popen.call_count} spawn(s) happened"
+        )
 
     @patch("coding_tool.subprocess.Popen")
     def test_interactive_with_explicit_api_key(self, mock_popen):
@@ -171,7 +227,11 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool(api_key="sk-ant-test-key", cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                api_key="sk-ant-test-key",
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         tool._run_claude_interactive("test")
 
         _, kwargs = mock_popen.call_args
@@ -180,14 +240,25 @@ class TestClaudeCodingToolSubprocessInvocation:
 
     @patch("coding_tool.subprocess.Popen")
     def test_interactive_with_both_model_and_api_key(self, mock_popen):
-        """Both model and api_key explicitly passed."""
+        """Both model and api_key explicitly passed.
+
+        2026-11-30 — as above: the model needs an endpoint of its own,
+        so the call pins one explicitly.  The model and the key still
+        reach the child unchanged.
+        """
         mock_proc = self._make_mock_process([
             self._init_event(),
             json.dumps({"type": "result", "result": "ok", "is_error": False}),
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool(model="claude-opus-4-7", api_key="sk-ant-test", cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+            model="claude-opus-4-7",
+            api_key="sk-ant-test",
+            base_url="https://pinned.example/anthropic",
+            auth_token="sk-pinned",
+            cwd=_REPO_ROOT,
+        )
         tool._run_claude_interactive("test")
 
         args, kwargs = mock_popen.call_args
@@ -216,7 +287,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         result, _sid, _meta = tool._run_claude_interactive("test")
 
         assert result == "Hello world"
@@ -230,7 +304,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         result, _sid, _meta = tool._run_claude_interactive("test")
 
         assert result == "final answer"
@@ -245,7 +322,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         _result, sid, _meta = tool._run_claude_interactive("test")
         assert sid == target_sid
 
@@ -263,7 +343,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         with pytest.raises(ApiError) as exc_info:
             tool._run_claude_interactive("test")
 
@@ -279,7 +362,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         tool._run_claude_interactive("my prompt text")
 
         mock_proc.stdin.write.assert_called()
@@ -297,7 +383,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         tool._run_claude_interactive("test")
 
         mock_proc.stdin.close.assert_called()
@@ -312,7 +401,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         result = tool.query("test prompt", system_instruction="be helpful")
 
         assert result == "response text"
@@ -335,7 +427,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         result = tool.query_json("return json")
 
         assert result == {"key": "value", "num": 42}
@@ -353,7 +448,10 @@ class TestClaudeCodingToolSubprocessInvocation:
         ])
         mock_popen.return_value = mock_proc
 
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         result = tool.query_json("plan tasks")
 
         assert result == {"tasks": [{"id": "1", "title": "test"}]}
@@ -846,10 +944,18 @@ class TestClaudeCodingToolProviderSelection:
         assert env["ANTHROPIC_MODEL"] == "b-pro-4.7"
 
     @patch("coding_tool.subprocess.Popen")
-    def test_interactive_inherits_parent_when_no_provider_available(
+    def test_interactive_refuses_when_no_provider_and_no_endpoint(
         self, mock_popen, monkeypatch
     ):
-        """Nothing routable → inherit the parent process env without overrides."""
+        """Nothing routable and nothing pinned → the call is REFUSED.
+
+        2026-11-30 — this shape used to fall back to the parent process
+        env.  That answer is not a provider: the parent carries a model
+        but no endpoint, so the child would resolve the endpoint from
+        its own ``~/.claude/settings.json`` — a different provider from
+        the one that was asked for.  The call must fail instead of
+        dispatching.
+        """
         monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://parent-proxy.invalid/anthropic")
         monkeypatch.setenv("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-6")
         mock_popen.return_value = self._make_ok_proc()
@@ -860,12 +966,48 @@ class TestClaudeCodingToolProviderSelection:
             staticmethod(lambda name: (False, {})),
         ):
             tool = ClaudeCodingTool(provider_priority=["Vendor B Pro"], cwd=_REPO_ROOT)
+            with pytest.raises(RuntimeError) as excinfo:
+                tool._run_claude_interactive("test")
+
+        assert mock_popen.call_count == 0, (
+            "a call with no provider and no endpoint must not spawn a "
+            f"subprocess; {mock_popen.call_count} spawn(s) happened"
+        )
+        assert "Vendor B Pro" in str(excinfo.value), (
+            "the failure must name the chain it could not use: "
+            f"{excinfo.value!r}"
+        )
+
+    @patch("coding_tool.subprocess.Popen")
+    def test_interactive_uses_the_pinned_endpoint_when_no_provider_is_routable(
+        self, mock_popen, monkeypatch
+    ):
+        """Nothing routable, but the caller pinned an endpoint → that is the provider.
+
+        The pinned pair is what the child gets; the rest of the parent
+        process env is inherited as before.
+        """
+        monkeypatch.setenv("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-6")
+        mock_popen.return_value = self._make_ok_proc()
+
+        with patch.object(
+            ClaudeCodingTool,
+            "_check_provider_availability",
+            staticmethod(lambda name: (False, {})),
+        ):
+            tool = ClaudeCodingTool(
+                provider_priority=["Vendor B Pro"],
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT,
+            )
             tool._run_claude_interactive("test")
 
         _, kwargs = mock_popen.call_args
         env = kwargs["env"]
 
-        assert env["ANTHROPIC_BASE_URL"] == "https://parent-proxy.invalid/anthropic"
+        assert env["ANTHROPIC_BASE_URL"] == _PINNED_BASE_URL
+        assert env["ANTHROPIC_AUTH_TOKEN"] == _PINNED_AUTH_TOKEN
         assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "claude-sonnet-4-6"
 
     @patch("coding_tool.subprocess.Popen")
@@ -914,10 +1056,14 @@ class TestClaudeCodingToolProviderSelection:
         assert env["ANTHROPIC_BASE_URL"] == "https://api.vendor-b.example/anthropic"
 
     @patch("coding_tool.subprocess.Popen")
-    def test_interactive_explicit_api_key_used_when_no_provider_routed(
+    def test_interactive_refuses_an_api_key_without_an_endpoint(
         self, mock_popen
     ):
-        """Fallback path: with nothing routable the explicit key survives.
+        """A key on its own is not a provider — the call is REFUSED.
+
+        2026-11-30 — the key used to survive as a "fallback" while the
+        endpoint came from the child's own settings file.  That is the
+        cross-provider shape this whole change removes.
 
         The sentinel priority list is non-empty on purpose — ``[]`` is
         falsy and the constructor would then read ``PDT_PROVIDER_PRIORITY``
@@ -932,6 +1078,36 @@ class TestClaudeCodingToolProviderSelection:
         ):
             tool = ClaudeCodingTool(
                 api_key="explicit-key",
+                provider_priority=["__no_such_provider__"], cwd=_REPO_ROOT)
+            with pytest.raises(RuntimeError):
+                tool._run_claude_interactive("test")
+
+        assert mock_popen.call_count == 0, (
+            "a key without an endpoint must not spawn a subprocess; "
+            f"{mock_popen.call_count} spawn(s) happened"
+        )
+
+    @patch("coding_tool.subprocess.Popen")
+    def test_interactive_explicit_api_key_used_when_no_provider_routed(
+        self, mock_popen
+    ):
+        """With an endpoint of its own, the explicit key survives.
+
+        The sentinel priority list is non-empty on purpose — ``[]`` is
+        falsy and the constructor would then read ``PDT_PROVIDER_PRIORITY``
+        instead of using the list this test means to pin.
+        """
+        mock_popen.return_value = self._make_ok_proc()
+
+        with patch.object(
+            ClaudeCodingTool,
+            "_check_provider_availability",
+            staticmethod(lambda name: (False, {})),
+        ):
+            tool = ClaudeCodingTool(
+                api_key="explicit-key",
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
                 provider_priority=["__no_such_provider__"], cwd=_REPO_ROOT)
             tool._run_claude_interactive("test")
 
@@ -1044,14 +1220,20 @@ class TestClaudeCodingToolProviderSelection:
         assert kwargs2["env"].get("ANTHROPIC_BASE_URL") == "https://api.vendor-b.example/anthropic"
 
     @patch("coding_tool.subprocess.Popen")
-    def test_exhausted_falls_back_to_parent(self, mock_popen):
-        """A spent plan is not waited out — the retry falls back to the parent config.
+    def test_exhausted_chain_is_refused_not_a_parent_fallback(self, mock_popen):
+        """A spent plan is not waited out — and the chain is not silently degraded.
 
         This is the contract the old test held: a provider that cannot
-        serve the call must not be asked again, and the parent process
-        config is the answer. What changed is the REASON the provider
-        is not asked again: a spent plan is a window, so the provider is
-        parked for that window rather than written into the permanent
+        serve the call must not be asked again.  What changed is the
+        SECOND half: the answer is no longer the parent process config
+        (2026-11-30 — that is not a provider; the child would resolve
+        the endpoint from its own settings file), but a refusal.  The
+        chain here has a single entry, so once it is spent there is
+        nothing left to serve the call.
+
+        What changed the REASON the provider is not asked again is
+        unchanged: a spent plan is a window, so the provider is parked
+        for that window rather than written into the permanent
         exclusion set — and the park is what keeps it out of the pool
         until the window rolls.
         """
@@ -1098,18 +1280,22 @@ class TestClaudeCodingToolProviderSelection:
                 clear=True,
             ):
                 tool = ClaudeCodingTool(provider_priority=["Vendor B Pro"], cwd=_REPO_ROOT)
-                result = tool.query("test")
+                with pytest.raises(RuntimeError) as excinfo:
+                    tool.query("test")
 
-        assert result == "fallback-ok"
-        assert mock_popen.call_count == 2
+        assert mock_popen.call_count == 1, (
+            "the spent provider must not be asked again, and the call must "
+            f"not be re-dispatched against anything else; "
+            f"{mock_popen.call_count} spawn(s) happened"
+        )
+        assert "Vendor B Pro" in str(excinfo.value), (
+            "the failure must name the chain it could not use: "
+            f"{excinfo.value!r}"
+        )
 
-        # First call used the routed provider's endpoint.
+        # The first call used the routed provider's endpoint.
         _, kwargs1 = mock_popen.call_args_list[0]
         assert kwargs1["env"]["ANTHROPIC_BASE_URL"] == "https://api.vendor-b.example/anthropic"
-
-        # Second call (fallback) must not re-use it.
-        _, kwargs2 = mock_popen.call_args_list[1]
-        assert kwargs2["env"].get("ANTHROPIC_BASE_URL") != "https://api.vendor-b.example/anthropic"
 
     @patch("coding_tool.subprocess.Popen")
     def test_query_json_fallback_to_parent_when_provider_api_error(self, mock_popen):
@@ -1160,7 +1346,13 @@ class TestClaudeCodingToolProviderSelection:
 
     @patch("coding_tool.subprocess.Popen")
     def test_query_no_fallback_when_nothing_was_selected(self, mock_popen):
-        """If no provider was selected, ApiError is raised immediately."""
+        """If no provider was selected, the call is refused before it runs.
+
+        2026-11-30 — this used to reach the child, fail there, and
+        surface as an ``ApiError``.  The provider layer now fails CLOSED
+        before the dispatch: a call with no provider and no endpoint of
+        its own is refused, so there is no child to fail.
+        """
         mock_proc = MagicMock()
         mock_proc.stdout = iter([
             json.dumps({
@@ -1181,16 +1373,26 @@ class TestClaudeCodingToolProviderSelection:
         ):
             tool = ClaudeCodingTool(
                 provider_priority=["__no_such_provider__"], cwd=_REPO_ROOT)
-            with pytest.raises(ApiError) as exc_info:
+            with pytest.raises(RuntimeError) as exc_info:
                 tool.query("test")
 
-        assert exc_info.value.status == "unknown"
-        # Only called once — no fallback retry without a selected provider.
-        assert mock_popen.call_count == 1
+        assert "__no_such_provider__" in str(exc_info.value), (
+            "the failure must name the chain it could not use: "
+            f"{exc_info.value!r}"
+        )
+        # Nothing was dispatched — no fallback retry, and no child.
+        assert mock_popen.call_count == 0
 
     @patch("coding_tool.subprocess.Popen")
     def test_query_no_infinite_fallback_loop(self, mock_popen):
-        """Fallback only happens once; if the parent config also fails, raise."""
+        """The chain is exhausted once; there is no second round of asking.
+
+        2026-11-30 — the retry used to fall back to the parent config
+        and then fail there with an ``ApiError``.  The provider layer
+        now fails CLOSED: once the only entry of the chain is out of
+        the pool, the retry has no provider to dispatch to and is
+        refused.  Either way the loop terminates after one round.
+        """
         def _make_fail_proc():
             p = MagicMock()
             p.stdout = iter([
@@ -1227,15 +1429,15 @@ class TestClaudeCodingToolProviderSelection:
                 clear=True,
             ):
                 tool = ClaudeCodingTool(provider_priority=["Vendor B Pro"], cwd=_REPO_ROOT)
-                with pytest.raises(ApiError):
+                with pytest.raises(RuntimeError):
                     tool.query("test")
 
-        # Selected-provider attempt + exactly one provider switch + the
-        # resume attempt that could not be honoured (it degrades to a
-        # fresh session, which is the third spawn). The provider switch
-        # still happens exactly once: the ApiError the parent attempt
-        # raises is propagated, not retried again.
-        assert mock_popen.call_count == 3
+        # The provider was asked exactly once; the retry found nothing
+        # left in the chain and refused, so there is no second round.
+        assert mock_popen.call_count == 1, (
+            "the exhausted chain must not be asked again; "
+            f"{mock_popen.call_count} spawn(s) happened"
+        )
 
 
 def test_interactive_dispatch_has_no_hardcoded_provider_branches():
@@ -1325,7 +1527,10 @@ def test_query_returns_str_from_interactive_tuple(mock_popen):
     mock_proc.wait.return_value = 0
     mock_popen.return_value = mock_proc
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
     result = tool.query("hello")
     assert result == "the-answer"
     assert isinstance(result, str)
@@ -1361,7 +1566,10 @@ def test_query_interactive_pins_a_session_id_and_never_resumes(
     mock_proc.wait.return_value = 0
     mock_popen.return_value = mock_proc
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
     tool.query("hello")
 
     call_args = mock_popen.call_args
@@ -1398,7 +1606,10 @@ def test_query_interactive_no_print_flag(mock_popen):
     mock_proc.wait.return_value = 0
     mock_popen.return_value = mock_proc
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
     tool.query("hello")
 
     call_args = mock_popen.call_args
@@ -1485,7 +1696,10 @@ def test_query_timeout_fallback_resumes_the_same_session(
         {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")},
         clear=True,
     ):
-        tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+        tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
         call_count = {"n": 0}
 
         def fake_interactive(prompt, *args, **kwargs):
@@ -1562,7 +1776,10 @@ def test_query_api_error_fallback_resumes_the_same_session(
             raise ApiError("rate_limit", status="rate_limit")
         return ("fallback-ok", "session-z", {})
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
     fake_mock = MagicMock(side_effect=fake_interactive)
     with patch.object(tool, "_run_claude_interactive", fake_mock):
         result = tool.query("hello")
@@ -1610,7 +1827,10 @@ def test_query_internal_m1_api_error_falls_back_instead_of_name_error(monkeypatc
         ct, "_park_provider_after_error", lambda provider, exc: 60.0,
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
     tool.logger = MagicMock()
     tool.current_call_provider = "Vendor A API"
 
@@ -1767,7 +1987,10 @@ def test_a_blocking_registration_must_not_starve_the_child_of_its_prompt(
 
     monkeypatch.setattr(ct, "_record_dispatch_process", _slow_record)
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
     result, _session_id, _meta = tool._run_claude_interactive(
         "please review this", idle_timeout=30, total_timeout=30,
     )
@@ -1834,7 +2057,10 @@ def test_the_prompt_is_written_before_the_dispatch_registration(monkeypatch):
         staticmethod(lambda provider_name: {}),
     )
 
-    tool = ClaudeCodingTool( cwd=_REPO_ROOT)
+    tool = ClaudeCodingTool(
+                base_url=_PINNED_BASE_URL,
+                auth_token=_PINNED_AUTH_TOKEN,
+                cwd=_REPO_ROOT)
     tool._run_claude_interactive("the prompt")
 
     assert order[0] == "spawn"
