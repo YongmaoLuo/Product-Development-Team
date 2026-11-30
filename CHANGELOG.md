@@ -442,6 +442,23 @@ half the readers never see.*
   **This changes what CI judges**: a browser case that cannot run is
   now a red lane instead of a skip.
 
+- **When finishing meets an upstream merge conflict, the framework
+  resolves it instead of leaving a half-merged worktree behind.**
+  Both finishing entries in `backend/verification_loop.py` (start and
+  resume) install a conflict resolver: when `git merge origin/main`
+  leaves unmerged paths, it collects the conflict manifest (files and
+  conflict-block counts), then runs a scope-limited resolution agent
+  (only the listed files, both sides' intent preserved, the narrowest
+  test, `git commit --no-edit`), and verifies three machine facts
+  (`MERGE_HEAD` gone, no unmerged paths, HEAD is a new merge commit).
+  If verification fails it runs `git merge --abort` back to the
+  pre-merge state and records the manifest and the agent's receipt as
+  the item's evidence. Resume and the retry round abort a leftover
+  `MERGE_HEAD` before running any item. **The judgment did change**:
+  a conflict used to mean a failed finishing stage plus a stranded
+  worktree; it now means one bounded, auditable resolution, and a
+  clean rollback when that resolution does not hold.
+
 ## [0.1.2] - 2026-10-07
 
 **What a run may touch, and what a green report proves.** Three capabilities

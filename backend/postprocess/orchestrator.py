@@ -83,6 +83,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from postprocess.executor import (
     NeedsApproval,
     ProductCodeModified,
+    _is_upstream_merge,
     product_diff_guard,
     product_guard_root,
 )
@@ -440,6 +441,13 @@ class PostProcessOrchestrator:
         # heard of.
         self._repair_progress(items, progress)
 
+        # A run that was killed in the middle of the upstream merge leaves
+        # MERGE_HEAD behind, and git refuses to run the same merge again
+        # while it exists.  Clearing it before anything runs is what makes
+        # the resume entry point alive again; the abort is recorded as an
+        # evidence record, not silently performed.
+        self._abort_stale_merge(items, stage="resume")
+
         # The first round runs what is not settled yet; the retry round
         # takes its scope from the progress file — the file that survives
         # a crash — and not from what this process remembers doing.  A
@@ -551,11 +559,71 @@ class PostProcessOrchestrator:
         code: the items after it are not run at all.  A stage that
         stopped because of a violation does not go on to act outward
         while the product code is in an unknown state.
+
+        The retry round first clears a merge state an earlier attempt or a
+        killed process left behind — the same reason ``resume`` does it:
+        git refuses the upstream merge while ``MERGE_HEAD`` exists, so
+        without the abort the retried item can only fail the same way.
         """
+        if attempt >= 2 and scope:
+            self._abort_stale_merge(scope, stage="retry")
         for item in scope:
             if self._halted:
                 break
             self._run_item(item, attempt=attempt)
+
+    def _abort_stale_merge(
+        self, candidates: Sequence[SpecItem], *, stage: str
+    ) -> None:
+        """Abort a leftover merge, before the items that could hit it run.
+
+        Only a book that declares the literal upstream merge is a
+        candidate: aborting a merge nobody asked the stage to run is not
+        the stage's business.  The abort becomes an evidence record under
+        the merge item's id (the executor produces it), so the audit is
+        part of this round's evidence even when the item then runs and
+        produces fresh evidence of its own.
+
+        Args:
+            candidates: The items this round may run — the book's items on
+                ``resume``, the retry scope in the retry round.
+            stage: ``"resume"`` or ``"retry"`` — which entry point asked.
+        """
+        merge_item = next(
+            (item for item in candidates if _is_upstream_merge(item)), None
+        )
+        if merge_item is None:
+            return
+        abort = getattr(self._executor, "abort_pending_merge", None)
+        if not callable(abort):
+            return
+        try:
+            evidence = abort()
+        except Exception as exc:  # noqa: BLE001 — the abort failure is evidence
+            logger.exception(
+                "[postprocess] plan=%s item=%s: git merge --abort crashed",
+                self._plan_id,
+                merge_item.id,
+            )
+            evidence = EvidenceRecord(
+                item_id=merge_item.id,
+                command=["git", "merge", "--abort"],
+                exit_code=1,
+                stderr=f"git merge --abort failed: {exc}",
+            )
+        if evidence is None:
+            # No merge was pending — the normal case, not a failure.
+            return
+        evidence.item_id = merge_item.id
+        self._evidence.setdefault(merge_item.id, []).append(evidence)
+        logger.warning(
+            "[postprocess] plan=%s item=%s: aborted a stale merge before the "
+            "%s round (exit_code=%s)",
+            self._plan_id,
+            merge_item.id,
+            stage,
+            evidence.exit_code,
+        )
 
     # ------------------------------------------------------------------
     # What survived the crash
