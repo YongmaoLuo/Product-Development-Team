@@ -631,3 +631,21 @@ def test_declared_squash_item_keeps_its_porcelain_exemption(
     assert (repo / "backend/module.py").read_text(encoding="utf-8") == (
         "def alpha():\n    return 2\n"
     )
+
+
+def test_default_agent_factory_passes_no_stdlib_logger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent must not get a stdlib logger (it calls logger.info(data=))."""
+    import logging
+    import coding_tool
+    from postprocess import conflict_resolve
+    captured: Dict[str, Any] = {}
+
+    def fake_create_coding_tool(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(coding_tool, "create_coding_tool", fake_create_coding_tool)
+    conflict_resolve._default_agent_factory(tmp_path)
+    assert not isinstance(captured.get("logger"), logging.Logger), captured
