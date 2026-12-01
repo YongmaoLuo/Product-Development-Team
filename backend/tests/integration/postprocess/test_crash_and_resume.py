@@ -999,3 +999,61 @@ def test_resume_runs_items_that_an_earlier_report_left_unreached(
         "PASS",
         "PASS",
     ], report
+
+
+def test_resume_reruns_the_read_only_origin_refresh(plan_dir: Path) -> None:
+    """A resumed run re-runs the read-only upstream refresh, and only it.
+
+    The finishing stage may be killed and continued hours later.  The
+    upstream refresh (``git fetch origin``) is **read-only**: running it
+    again repeats no push and opens no pull request, so it is safe to
+    re-run — and necessary, because the ``origin/main`` the merge item
+    works on would otherwise still be the one of hours ago.  The
+    requirement book says the merge item brings the **latest**
+    ``origin/main`` in, precisely to avoid opening a pull request on a
+    stale baseline.
+
+    The merge item itself was already passed, and it stays untouched: a
+    passed item may carry an outward action, and repeating that is
+    exactly what a resumed run must never do.
+
+    So the resumed run runs: the refresh (first, it is first in the
+    book), and the item that never ran — and nothing else.
+    """
+    from postprocess.progress import mark
+    from postprocess.spec import freeze, load_spec
+
+    write_book(
+        plan_dir,
+        [
+            book_item("fetch", command=("git", "fetch", "origin")),
+            book_item("merge", command=("git", "merge", "origin/main")),
+            book_item("item-3"),
+        ],
+    )
+    frozen = freeze(load_spec(plan_dir))
+
+    # The earlier round finished the refresh and the merge; item-3 never
+    # started.
+    mark(PLAN_ID, "fetch", "passed", spec_sha256=frozen.spec_sha256)
+    mark(PLAN_ID, "merge", "passed", spec_sha256=frozen.spec_sha256)
+
+    resumed = ScriptedExecutor({"fetch": [0], "item-3": [0]})
+    PostProcessOrchestrator.resume(PLAN_ID, plan_dir, executor=resumed)
+
+    assert resumed.calls, (
+        "the read-only refresh is run again by a resumed run — the "
+        f"executor was called {resumed.calls!r}"
+    )
+    assert resumed.calls[0] == "fetch", (
+        "the refresh runs first, so the merge item that follows it works "
+        f"on the fresh origin/main — the executor was called {resumed.calls!r}"
+    )
+    assert "item-3" in resumed.calls, (
+        "the item the earlier run never reached is run by this run — "
+        f"the executor was called {resumed.calls!r}"
+    )
+    assert "merge" not in resumed.calls, (
+        "the merge item was already passed, and a passed item is never "
+        f"run again — the executor was called {resumed.calls!r}"
+    )
