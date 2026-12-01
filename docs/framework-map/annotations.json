@@ -1,6 +1,322 @@
 {
-  "schema": 1,
-  "_comment": "人工维护的相位中文一行语义。来源：/tmp/framework-map/inventory.md 第 1 节的「相位 → 允许的下一相位 → 转移由谁执行」表（已核实的盘点）。id 必须与 backend/plan_state.py 的 VALID_PHASES 完全一致；生成器只按 id 合并，缺失的相位 desc 留空。",
+  "schema": 2,
+  "phase_label_overrides": {
+    "verification": "待验证"
+  },
+  "_comment": "人工维护的语义层。代码真源在 backend/：相位词表与三张转移表在 backend/plan_state.py，阶段归属表在 scripts/generate_framework_map.py（生成器断言 37 个相位恰好覆盖）。本文件只写「怎么讲」——阶段一句话、结构节点的说明与出处、9 条工作流程、宏观坐标。id 必须与代码里的 id 完全一致；缺 desc 的相位 desc 留空。",
+  "stage_order": [
+    "start",
+    "interview",
+    "prd",
+    "arch",
+    "test",
+    "tasks",
+    "plan_review",
+    "queue",
+    "execution",
+    "verification",
+    "postprocess",
+    "blocked",
+    "terminal"
+  ],
+  "stages": {
+    "start": {
+      "desc": "旅程的入口：完整流程从访谈开始，快速通道从导入直接落到排队。"
+    },
+    "interview": {
+      "desc": "把一句话需求问成一份需求说明；访谈完成后进入 PRD。"
+    },
+    "prd": {
+      "desc": "生成 → 审阅 → 修订 → 通过；通过后可跳到架构、测试或直接进任务生成。"
+    },
+    "arch": {
+      "desc": "生成 → 审阅 → 修订 → 通过；通过后可跳到测试或直接进任务生成。"
+    },
+    "test": {
+      "desc": "生成 → 审阅 → 修订 → 通过；测试设计是任务生成的输入。"
+    },
+    "tasks": {
+      "desc": "预检审阅 → 任务生成：产出可执行的任务集。"
+    },
+    "plan_review": {
+      "desc": "验证任务列表（验证计划书）的人工审阅门：等人确认后才允许被调度。"
+    },
+    "queue": {
+      "desc": "调度器的收件箱：等容量、等优先级。快车道导入也直接落到这里。"
+    },
+    "execution": {
+      "desc": "执行器按任务图分层并发跑任务；provider 无余量时停在等待配额。"
+    },
+    "verification": {
+      "desc": "验证子机按轮次跑验证点：首轮 + 至多一次重跑，失败进修复回流。"
+    },
+    "postprocess": {
+      "desc": "可选的收尾阶段；失败后等人决定是否再跑一次。"
+    },
+    "blocked": {
+      "desc": "被框架缺陷挡住：让出执行/验证槽位，回调度队列等修复合入。"
+    },
+    "terminal": {
+      "desc": "完成、失败、停止、归档：计划生命周期的终点。"
+    }
+  },
+  "_macro_positions_comment": "宏观图是手写的 preset 坐标，不是自动布局。三行：上两行是准备阶段的 Z 字形（第一行左→右，第二行右→左），第三行是迭代循环（执行 ⇄ 验证）并向右接收尾与终态；blocked 是下部的侧道。",
+  "macro_positions": {
+    "start": {
+      "x": 0,
+      "y": 0
+    },
+    "interview": {
+      "x": 270,
+      "y": 0
+    },
+    "prd": {
+      "x": 540,
+      "y": 0
+    },
+    "arch": {
+      "x": 810,
+      "y": 0
+    },
+    "test": {
+      "x": 1080,
+      "y": 0
+    },
+    "queue": {
+      "x": 270,
+      "y": 380
+    },
+    "plan_review": {
+      "x": 675,
+      "y": 380
+    },
+    "tasks": {
+      "x": 1080,
+      "y": 380
+    },
+    "execution": {
+      "x": 270,
+      "y": 820
+    },
+    "verification": {
+      "x": 635,
+      "y": 820
+    },
+    "postprocess": {
+      "x": 1000,
+      "y": 820
+    },
+    "terminal": {
+      "x": 1365,
+      "y": 820
+    },
+    "blocked": {
+      "x": 1600,
+      "y": 1100
+    }
+  },
+  "structural_nodes": {
+    "exec-taskgraph": {
+      "label": "任务图分层",
+      "stage": "execution",
+      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2232）。",
+      "file": "backend/agent.py",
+      "line": 1263,
+      "anchor": "def _build_layers"
+    },
+    "exec-micro": {
+      "label": "文件冲突微层",
+      "stage": "execution",
+      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:1984），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:1979），因此哨兵任务之间不冲突，可以并行。",
+      "file": "backend/agent.py",
+      "line": 1927,
+      "anchor": "def _build_micro_layers"
+    },
+    "exec-agents": {
+      "label": "并行任务 Agent",
+      "stage": "execution",
+      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7298）。",
+      "file": "backend/provider_concurrency.py",
+      "line": 52,
+      "anchor": "DEFAULT_GLOBAL_LIMIT"
+    },
+    "exec-completion": {
+      "label": "完成判据",
+      "stage": "execution",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:9761）。",
+      "file": "backend/agent.py",
+      "line": 9761,
+      "anchor": "def _cross_verify_test_result"
+    },
+    "exec-split": {
+      "label": "任务拆分",
+      "stage": "execution",
+      "desc": "执行期把一个过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105），`_load_tasks` 再把它们 reconcile 进 DAG，所以它们能进任务图参与依赖分层（backend/agent.py:1092）。修复期另有一套拆分：过大的验证点被拆成子 VP，在下一轮验证里跑（backend/vp_split.py:65）。",
+      "file": "backend/refiner.py",
+      "line": 1094,
+      "anchor": "splits a parent task into children"
+    },
+    "ver-round": {
+      "label": "验证轮次",
+      "stage": "verification",
+      "desc": "一轮 = first_pass + 至多一次 recheck（backend/verification_orchestrator.py:163）。轮数上限默认 4 轮（backend/server.py:834）。",
+      "file": "backend/verification_orchestrator.py",
+      "line": 163,
+      "anchor": "def run_two_phase_round"
+    },
+    "ver-layers": {
+      "label": "VP 分层",
+      "stage": "verification",
+      "desc": "验证点分两层：PHASE_CORE(1) 是子任务级验证，PHASE_FINAL_GATE(2) 是全量关卡（backend/verification_phases.py:71、:73）。只有 Phase 1 全绿才放行 Phase 2（backend/verification_executor.py:4569）。",
+      "file": "backend/verification_phases.py",
+      "line": 71,
+      "anchor": "PHASE_CORE"
+    },
+    "ver-agents": {
+      "label": "并行 VP Agent",
+      "stage": "verification",
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:15305）。",
+      "file": "backend/verification_agent.py",
+      "line": 15305,
+      "anchor": "max_parallel=0"
+    },
+    "ver-verdicts": {
+      "label": "裁决闭集",
+      "stage": "verification",
+      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:187）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
+      "file": "backend/verification_executor.py",
+      "line": 187,
+      "anchor": "ALLOWED_STATUSES"
+    },
+    "ver-repair": {
+      "label": "修复回流",
+      "stage": "verification",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:8459），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "file": "backend/verification_loop.py",
+      "line": 8459,
+      "anchor": "def _get_pending_repair_tasks"
+    }
+  },
+  "structural_edges": [
+    {
+      "source": "executing",
+      "target": "exec-taskgraph",
+      "label": "拆层"
+    },
+    {
+      "source": "exec-taskgraph",
+      "target": "exec-micro",
+      "label": "切微层"
+    },
+    {
+      "source": "exec-micro",
+      "target": "exec-agents",
+      "label": "派发"
+    },
+    {
+      "source": "exec-agents",
+      "target": "exec-completion",
+      "label": "验收"
+    },
+    {
+      "source": "executing",
+      "target": "exec-split",
+      "label": "拆分",
+      "desc": "执行期把过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105）。"
+    },
+    {
+      "source": "exec-split",
+      "target": "exec-taskgraph",
+      "label": "入图",
+      "desc": "拆出的子任务回到任务图：refiner 拆出的子任务写进 tasks.json（backend/refiner.py:130），由 `_load_tasks` reconcile 进 DAG 后参与依赖分层（backend/agent.py:1092）。"
+    },
+    {
+      "source": "verification_running",
+      "target": "ver-round",
+      "label": "开轮"
+    },
+    {
+      "source": "ver-round",
+      "target": "ver-layers",
+      "label": "分层"
+    },
+    {
+      "source": "ver-layers",
+      "target": "ver-agents",
+      "label": "派发"
+    },
+    {
+      "source": "ver-agents",
+      "target": "ver-verdicts",
+      "label": "裁决"
+    },
+    {
+      "source": "ver-verdicts",
+      "target": "verification_failed",
+      "label": "失败"
+    },
+    {
+      "source": "ver-repair",
+      "target": "executing",
+      "label": "回执行"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "full_creation",
+      "name": "完整创建流程",
+      "desc": "访谈 → PRD → 架构 → 测试 → 预检 → 任务生成：把一句话需求变成可执行的任务集。",
+      "target": "interview"
+    },
+    {
+      "id": "fast_lane",
+      "name": "快速通道",
+      "desc": "POST /api/plan/import 跳过访谈/PRD/架构/测试，直接落到排队。",
+      "target": "queued"
+    },
+    {
+      "id": "execution",
+      "name": "执行",
+      "desc": "执行器按任务图分层并发跑任务；provider 无余量时停在等待配额。",
+      "target": "execution"
+    },
+    {
+      "id": "verification",
+      "name": "验证",
+      "desc": "验证子机按轮次跑验证点，core 层全绿才进 final gate。",
+      "target": "verification"
+    },
+    {
+      "id": "repair_loop",
+      "name": "修复回流",
+      "desc": "验证失败生成 RP-* 修复任务，回执行轮，重跑验证。",
+      "target": "verification_repairing"
+    },
+    {
+      "id": "postprocess",
+      "name": "收尾",
+      "desc": "可选收尾阶段；失败后等人决定是否续跑一次。",
+      "target": "postprocess"
+    },
+    {
+      "id": "framework_fix_blocked",
+      "name": "框架修复阻塞",
+      "desc": "被框架缺陷挡住时让出槽位，回队列等修复合入。",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "id": "hitl_wait",
+      "name": "HITL 人工等待",
+      "desc": "验证任务列表的人工审阅门：等人回答，Agent 停工。",
+      "target": "verification_plan_review"
+    },
+    {
+      "id": "scheduler_queue",
+      "name": "调度排队",
+      "desc": "计划进入调度器收件箱，等容量与优先级。",
+      "target": "queued"
+    }
+  ],
   "phases": {
     "interview": "访谈中，唯一出边是访谈完成",
     "interview_complete": "访谈完成，出边到 PRD 生成",
@@ -17,10 +333,9 @@
     "test_refining": "测试修订中，出边回 `test_review`",
     "test_approved": "测试通过；可退修，或跳到预检/任务生成/执行",
     "preflight_review": "预检审阅；可回到任一 `*_review` 或进任务生成",
-    "tasks_generation": "任务生成；出边 `ready`(→`queued`)/`queued`/`executing`/`verification_plan_review`",
-    "ready": "历史别名，语义 = `queued`（等人决定何时开始）；读路径归一化，写路径不再产生",
-    "queued": "唯一等待相位，也是调度器的收件箱；出边 `ready`/`executing`/`stopped`",
-    "executing": "执行中；出边 `completed`/`failed`/`stopped`/`ready`/`queued`/`waiting_for_quota`/`blocked_on_framework_fix`，验证子表另加 `verification`/`completed`/`failed`/`stopped`/`ready`/`queued`/`user_stopping`",
+    "tasks_generation": "任务生成；出边 `queued`/`executing`/`verification_plan_review`",
+    "queued": "唯一等待相位，也是调度器的收件箱；出边 `executing`/`stopped`",
+    "executing": "执行中；出边 `completed`/`failed`/`stopped`/`queued`/`waiting_for_quota`/`blocked_on_framework_fix`，验证子表另加 `verification`/`completed`/`failed`/`stopped`/`queued`/`user_stopping`",
     "waiting_for_quota": "所有 provider 无余量而停驻（执行期状态，非工作流相位，非终态）",
     "verification_plan_review": "验证分支的计划书人工审阅门；出边 `verification`/`tasks_generation`/`stopped`；不在执行门禁之后",
     "verification": "初次验证（待验证 / HITL 停轮后的静止相位）；出边 `verification_running`/`verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
@@ -35,8 +350,8 @@
     "blocked_on_framework_fix": "被框架缺陷阻塞（非终态、非失败）；出边 `queued`/`stopped`",
     "import_failed": "快车道导入失败（非终态、可查找、调度器不捡）；转移表无对应行 —— 查不到声明的出边，只有 `archived` 通用目标适用",
     "completed": "真做完了；主表出边 `verification`；验证子表出边 `verification_passed`/`verification_failed`",
-    "failed": "失败；出边 `executing`/`ready`/`queued`/`stopped`",
-    "stopped": "已停；出边 `executing`/`ready`/`queued`",
+    "failed": "失败；出边 `executing`/`queued`/`stopped`",
+    "stopped": "已停；出边 `executing`/`queued`",
     "archived": "主动归档、永远别再跑；唯一出边 `queued`（显式恢复）",
     "post_processing": "可选收尾阶段（非终态）；出边 `completed`/`postprocess_failed`/`queued`",
     "postprocess_failed": "收尾失败、等人决定是否续跑；出边 `post_processing`"

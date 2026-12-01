@@ -15,18 +15,22 @@
     <span class="brand-sub">Framework map</span>
   </div>
   <nav class="breadcrumb" id="breadcrumb" aria-label="面包屑">
-    <button type="button" class="crumb" data-level="global">全局</button>
+    <span class="crumb current">全局</span>
   </nav>
+  <button type="button" id="toggle-manual" class="edge-toggle" aria-pressed="false"
+          title="手动操作：显示操作者手动做的流转（停止 / 归档 / 重跑 / 重新入队 / 退回评审），默认只画自动流转">手动操作</button>
   <div class="search-wrap">
     <input id="search" type="search" autocomplete="off" spellcheck="false"
-           placeholder="搜索相位 id / 标签（按 / 聚焦）" aria-label="搜索相位">
+           placeholder="搜索阶段 / 相位 / 结构节点 / 工作流（按 / 聚焦）" aria-label="搜索">
     <span class="search-hint" id="search-hint"></span>
   </div>
 </header>
 
 <main class="stage">
   <div id="cy" class="cy"></div>
+  <div id="detail" class="detail" hidden role="dialog" aria-live="polite"></div>
   <aside id="panel" class="panel" hidden aria-live="polite"></aside>
+  <div id="legend" class="legend" aria-label="边的语义图例"></div>
 </main>
 
 <footer class="footer" id="stats"></footer>

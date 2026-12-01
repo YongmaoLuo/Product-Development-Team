@@ -250,13 +250,6 @@
         "main"
       ],
       "source": "tasks_generation",
-      "target": "ready"
-    },
-    {
-      "kinds": [
-        "main"
-      ],
-      "source": "tasks_generation",
       "target": "queued"
     },
     {
@@ -277,48 +270,6 @@
       "kinds": [
         "main"
       ],
-      "source": "ready",
-      "target": "queued"
-    },
-    {
-      "kinds": [
-        "main"
-      ],
-      "source": "ready",
-      "target": "executing"
-    },
-    {
-      "kinds": [
-        "verification"
-      ],
-      "source": "ready",
-      "target": "verification"
-    },
-    {
-      "kinds": [
-        "verification"
-      ],
-      "source": "ready",
-      "target": "verification_running"
-    },
-    {
-      "kinds": [
-        "main"
-      ],
-      "source": "ready",
-      "target": "stopped"
-    },
-    {
-      "kinds": [
-        "main"
-      ],
-      "source": "queued",
-      "target": "ready"
-    },
-    {
-      "kinds": [
-        "main"
-      ],
       "source": "queued",
       "target": "executing"
     },
@@ -328,14 +279,6 @@
       ],
       "source": "queued",
       "target": "stopped"
-    },
-    {
-      "kinds": [
-        "main",
-        "verification"
-      ],
-      "source": "executing",
-      "target": "ready"
     },
     {
       "kinds": [
@@ -396,13 +339,6 @@
       ],
       "source": "executing",
       "target": "stopped"
-    },
-    {
-      "kinds": [
-        "main"
-      ],
-      "source": "waiting_for_quota",
-      "target": "ready"
     },
     {
       "kinds": [
@@ -774,14 +710,6 @@
         "verification"
       ],
       "source": "failed",
-      "target": "ready"
-    },
-    {
-      "kinds": [
-        "main",
-        "verification"
-      ],
-      "source": "failed",
       "target": "queued"
     },
     {
@@ -798,14 +726,6 @@
       ],
       "source": "failed",
       "target": "stopped"
-    },
-    {
-      "kinds": [
-        "main",
-        "verification"
-      ],
-      "source": "stopped",
-      "target": "ready"
     },
     {
       "kinds": [
@@ -859,115 +779,1013 @@
       "target": "post_processing"
     }
   ],
-  "group_edges": [
+  "facts": {
+    "concurrency": [
+      {
+        "agents": null,
+        "agents_display": "—（账本按「计划」计）",
+        "agents_note": "调度器自己不跑 Agent；容量账本的单位是「计划」。",
+        "id": "scheduler",
+        "limits": [
+          {
+            "label": "全局容量（同时运行的计划）· 默认",
+            "source": {
+              "anchor": "DEFAULT_CAPACITY =",
+              "file": "backend/plan_scheduler/config.py",
+              "line": 57
+            },
+            "unit": "个计划",
+            "value": 4
+          },
+          {
+            "label": "框架修复车道 · 全局同时活跃 · 默认",
+            "source": {
+              "anchor": "DEFAULT_FRAMEWORK_FIX_MAX_ACTIVE =",
+              "file": "backend/plan_scheduler/capacity.py",
+              "line": 310
+            },
+            "unit": "个计划",
+            "value": 2
+          },
+          {
+            "label": "框架修复车道 · 每仓库上限 · 默认",
+            "source": {
+              "anchor": "DEFAULT_FRAMEWORK_FIX_MAX_PER_REPO =",
+              "file": "backend/plan_scheduler/capacity.py",
+              "line": 311
+            },
+            "unit": "个计划",
+            "value": 2
+          },
+          {
+            "label": "框架修复车道 · 超额订阅 · 默认",
+            "source": {
+              "anchor": "DEFAULT_FRAMEWORK_FIX_OVERSUBSCRIBE =",
+              "file": "backend/plan_scheduler/capacity.py",
+              "line": 312
+            },
+            "unit": "个槽",
+            "value": 1
+          }
+        ],
+        "note": "账本把执行侧与验证侧并集计数：一个计划占一个槽，不是两个。这四个数都是默认：backend/config.yaml 的 scheduler.capacity 能改全局容量（backend/plan_scheduler/config.py:45、203），运行时的 capacity_override 设置优先（backend/plan_scheduler/engine.py:5683-5760；backend/routes/scheduler.py:1234-1236 写入/删除）；框架修复车道的三个数同理由 backend/config.yaml 的 framework_fix 段（backend/config.py:136）改，运行时的 framework_fix.max_active / .max_per_repo / .oversubscribe 设置优先（backend/plan_scheduler/capacity.py:274-293、873-905）。",
+        "scope": "调度"
+      },
+      {
+        "agents": null,
+        "agents_display": "按 provider 配置",
+        "agents_note": "每个 provider 按它自己配置的 max_concurrency 并发，全局上限由 MAX_PARALLEL_TASKS 决定（未设置时默认 5）。修复任务也在这个执行池里跑。",
+        "id": "execution",
+        "limits": [
+          {
+            "label": "全局上限 · MAX_PARALLEL_TASKS 未设置时的默认",
+            "source": {
+              "anchor": "DEFAULT_GLOBAL_LIMIT",
+              "file": "backend/provider_concurrency.py",
+              "line": 52
+            },
+            "unit": "个 Agent",
+            "value": 5
+          },
+          {
+            "label": "每 provider 上限 · 未配置时的默认",
+            "source": {
+              "anchor": "DEFAULT_PROVIDER_LIMIT",
+              "file": "backend/provider_concurrency.py",
+              "line": 60
+            },
+            "unit": "个 Agent",
+            "value": 5
+          },
+          {
+            "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
+            "source": {
+              "anchor": "def _read_dynamic_provider_limits",
+              "file": "backend/server.py",
+              "line": 7298
+            },
+            "unit": "",
+            "value": "按 provider 配置"
+          }
+        ],
+        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7298，7349 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
+        "scope": "每计划 · 执行"
+      },
+      {
+        "agents": null,
+        "agents_display": "≤ provider 槽池宽度",
+        "agents_note": "1 轮 + 并行 VP Agent；宽度由 provider 槽池当场决定，不设固定上限。",
+        "id": "verification",
+        "limits": [
+          {
+            "label": "默认验证轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
+            "source": {
+              "anchor": "DEFAULT_MAX_VERIFICATION_ROUNDS =",
+              "file": "backend/server.py",
+              "line": 834
+            },
+            "unit": "轮",
+            "value": 4
+          }
+        ],
+        "note": "一轮 = first_pass + 至多一次 recheck；core 层全绿才进 final gate。失败生成修复任务（repair-r{N}-/RP-*），交回执行轮；验证侧只生成、不执行修复（backend/agent.py:2759、2782）。",
+        "scope": "每计划 · 验证"
+      },
+      {
+        "agents": 1,
+        "agents_display": "1（串行）",
+        "agents_note": "串行条目：一次只跑一个收尾步骤。",
+        "id": "postprocess",
+        "limits": [],
+        "note": "收尾是可选的；失败后等人决定是否再跑一次。",
+        "scope": "收尾"
+      },
+      {
+        "agents": 0,
+        "agents_display": "0（等待不占 provider 槽）",
+        "agents_note": "等的是人，不是 Agent：没有 provider 槽被占用。",
+        "id": "hitl",
+        "limits": [],
+        "note": "但计划槽位只在进程存活期间保留 —— 人没答而进程已死，槽位就还回去了（backend/plan_scheduler/engine.py:4567 `_release_hitl_slots`）。",
+        "scope": "HITL 人工等待"
+      }
+    ],
+    "structural": {
+      "exec-agents": [
+        {
+          "label": "全局上限 · MAX_PARALLEL_TASKS 未设置时的默认",
+          "source": "backend/provider_concurrency.py:52",
+          "value": 5
+        },
+        {
+          "label": "每 provider 上限 · 未配置时的默认",
+          "source": "backend/provider_concurrency.py:60",
+          "value": 5
+        },
+        {
+          "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
+          "source": "backend/server.py:7298（7335、7349 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "value": "按 provider 配置"
+        }
+      ],
+      "exec-completion": [
+        {
+          "label": "权威判据",
+          "source": "backend/agent.py:9761",
+          "value": "pytest 退出码"
+        }
+      ],
+      "exec-split": [
+        {
+          "label": "修复期每轮最多拆分 VP",
+          "source": "backend/vp_split.py:65",
+          "value": 3
+        },
+        {
+          "label": "修复期最大拆分深度",
+          "source": "backend/vp_split.py:70",
+          "value": 2
+        }
+      ],
+      "ver-layers": [
+        {
+          "label": "core 层",
+          "source": "backend/verification_phases.py:71",
+          "value": 1
+        },
+        {
+          "label": "final gate 层",
+          "source": "backend/verification_phases.py:73",
+          "value": 2
+        }
+      ],
+      "ver-round": [
+        {
+          "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
+          "source": "backend/server.py:834",
+          "value": 4
+        }
+      ],
+      "ver-verdicts": [
+        {
+          "label": "裁决闭集大小",
+          "source": "backend/verification_executor.py:187",
+          "value": 7
+        },
+        {
+          "label": "闭集",
+          "source": "backend/verification_executor.py:187",
+          "value": "PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE"
+        }
+      ]
+    }
+  },
+  "phases": [
     {
-      "count": 2,
-      "source": "creation",
-      "target": "intake"
+      "creation": true,
+      "desc": "访谈中，唯一出边是访谈完成",
+      "file": "backend/plan_state.py",
+      "id": "interview",
+      "label": "需求澄清",
+      "line": 787,
+      "product_label": "需求澄清",
+      "stage": "interview",
+      "terminal": false
     },
     {
-      "count": 4,
-      "source": "creation",
-      "target": "execution"
+      "creation": true,
+      "desc": "访谈完成，出边到 PRD 生成",
+      "file": "backend/plan_state.py",
+      "id": "interview_complete",
+      "label": "需求完成",
+      "line": 788,
+      "product_label": "需求完成",
+      "stage": "interview",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "PRD 生成中，出边到 PRD 审阅",
+      "file": "backend/plan_state.py",
+      "id": "prd_generation",
+      "label": "PRD 生成",
+      "line": 789,
+      "product_label": "PRD 生成",
+      "stage": "prd",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "PRD 审阅；可退回修订或通过；另有专用边直接进 `tasks_generation`（仅 `start_verification_plan_generation` 可走，通用 `POST /api/plan/{id}/phase` 走不到）",
+      "file": "backend/plan_state.py",
+      "id": "prd_review",
+      "label": "PRD 审阅",
+      "line": 790,
+      "product_label": "PRD 审阅",
+      "stage": "prd",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "PRD 修订中，出边回 `prd_review`",
+      "file": "backend/plan_state.py",
+      "id": "prd_refining",
+      "label": "PRD 修订中",
+      "line": 791,
+      "product_label": "PRD 修订中",
+      "stage": "prd",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "PRD 通过；可回修订，或直接跳到架构/测试/预检/任务生成/执行",
+      "file": "backend/plan_state.py",
+      "id": "prd_approved",
+      "label": "PRD 通过",
+      "line": 792,
+      "product_label": "PRD 通过",
+      "stage": "prd",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "架构设计中，出边到 `arch_review`",
+      "file": "backend/plan_state.py",
+      "id": "arch_generation",
+      "label": "架构设计",
+      "line": 793,
+      "product_label": "架构设计",
+      "stage": "arch",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "架构审阅；可退修或通过",
+      "file": "backend/plan_state.py",
+      "id": "arch_review",
+      "label": "架构审阅",
+      "line": 794,
+      "product_label": "架构审阅",
+      "stage": "arch",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "架构修订中，出边回 `arch_review`",
+      "file": "backend/plan_state.py",
+      "id": "arch_refining",
+      "label": "架构修订中",
+      "line": 795,
+      "product_label": "架构修订中",
+      "stage": "arch",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "架构通过；可退修，或跳到测试/预检/任务生成/执行",
+      "file": "backend/plan_state.py",
+      "id": "arch_approved",
+      "label": "架构通过",
+      "line": 796,
+      "product_label": "架构通过",
+      "stage": "arch",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "测试设计中，出边到 `test_review` 或直接 `test_approved`",
+      "file": "backend/plan_state.py",
+      "id": "test_generation",
+      "label": "测试设计",
+      "line": 797,
+      "product_label": "测试设计",
+      "stage": "test",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "测试审阅；可退修或通过",
+      "file": "backend/plan_state.py",
+      "id": "test_review",
+      "label": "测试审阅",
+      "line": 798,
+      "product_label": "测试审阅",
+      "stage": "test",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "测试修订中，出边回 `test_review`",
+      "file": "backend/plan_state.py",
+      "id": "test_refining",
+      "label": "测试修订中",
+      "line": 799,
+      "product_label": "测试修订中",
+      "stage": "test",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "测试通过；可退修，或跳到预检/任务生成/执行",
+      "file": "backend/plan_state.py",
+      "id": "test_approved",
+      "label": "测试通过",
+      "line": 800,
+      "product_label": "测试通过",
+      "stage": "test",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "预检审阅；可回到任一 `*_review` 或进任务生成",
+      "file": "backend/plan_state.py",
+      "id": "preflight_review",
+      "label": "预检审阅",
+      "line": 801,
+      "product_label": "预检审阅",
+      "stage": "tasks",
+      "terminal": false
+    },
+    {
+      "creation": true,
+      "desc": "任务生成；出边 `queued`/`executing`/`verification_plan_review`",
+      "file": "backend/plan_state.py",
+      "id": "tasks_generation",
+      "label": "任务生成",
+      "line": 802,
+      "product_label": "任务生成",
+      "stage": "tasks",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "唯一等待相位，也是调度器的收件箱；出边 `executing`/`stopped`",
+      "file": "backend/plan_state.py",
+      "id": "queued",
+      "label": "排队中",
+      "line": 806,
+      "product_label": "排队中",
+      "stage": "queue",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "执行中；出边 `completed`/`failed`/`stopped`/`queued`/`waiting_for_quota`/`blocked_on_framework_fix`，验证子表另加 `verification`/`completed`/`failed`/`stopped`/`queued`/`user_stopping`",
+      "file": "backend/plan_state.py",
+      "id": "executing",
+      "label": "执行中",
+      "line": 810,
+      "product_label": "执行中",
+      "stage": "execution",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "所有 provider 无余量而停驻（执行期状态，非工作流相位，非终态）",
+      "file": "backend/plan_state.py",
+      "id": "waiting_for_quota",
+      "label": "等待配额",
+      "line": 813,
+      "product_label": "等待配额",
+      "stage": "execution",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "验证分支的计划书人工审阅门；出边 `verification`/`tasks_generation`/`stopped`；不在执行门禁之后",
+      "file": "backend/plan_state.py",
+      "id": "verification_plan_review",
+      "label": "计划书待审",
+      "line": 815,
+      "product_label": "计划书待审",
+      "stage": "plan_review",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "初次验证（待验证 / HITL 停轮后的静止相位）；出边 `verification_running`/`verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "id": "verification",
+      "label": "待验证",
+      "line": 816,
+      "product_label": "初次验证",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "验证轮正在跑；出边 `verify_first_pass`/`verification_passed`/`verification_failed`/`user_stopping`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "id": "verification_running",
+      "label": "验证中",
+      "line": 817,
+      "product_label": "验证中",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "首轮验证；出边 `verify_recheck`/`verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "id": "verify_first_pass",
+      "label": "初次验证",
+      "line": 818,
+      "product_label": "初次验证",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "重跑验证；出边 `verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "id": "verify_recheck",
+      "label": "重跑验证",
+      "line": 819,
+      "product_label": "重跑验证",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "验证通过 —— 冻结的安全边界：验证子表出边为空；唯一前向边在主表 `→ post_processing`",
+      "file": "backend/plan_state.py",
+      "id": "verification_passed",
+      "label": "验证通过",
+      "line": 820,
+      "product_label": "验证通过",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "验证失败；出边 `verification_repairing`/`verification_passed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "id": "verification_failed",
+      "label": "验证失败",
+      "line": 821,
+      "product_label": "验证失败",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "修复轮；出边 `verification`/`verification_passed`/`verification_loop_stopped`/`verification_failed`/`executing`/`user_stopping`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "id": "verification_repairing",
+      "label": "生成修复任务",
+      "line": 822,
+      "product_label": "生成修复任务",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "被框架缺陷阻塞（非终态、非失败）；出边 `queued`/`stopped`",
+      "file": "backend/plan_state.py",
+      "id": "blocked_on_framework_fix",
+      "label": "被框架缺陷阻塞",
+      "line": 864,
+      "product_label": "被框架缺陷阻塞",
+      "stage": "blocked",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "计划级「正在停止」中间相位（执行/验证/修复共用一个名字）；出边 `stopped`/`verification`/`verification_repairing`",
+      "file": "backend/plan_state.py",
+      "id": "user_stopping",
+      "label": "正在停止",
+      "line": 858,
+      "product_label": "正在停止",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "验证循环停止（非终态）；出边 `failed`/`verification_passed`",
+      "file": "backend/plan_state.py",
+      "id": "verification_loop_stopped",
+      "label": "循环停止",
+      "line": 823,
+      "product_label": "循环停止",
+      "stage": "verification",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "快车道导入失败（非终态、可查找、调度器不捡）；转移表无对应行 —— 查不到声明的出边，只有 `archived` 通用目标适用",
+      "file": "backend/plan_state.py",
+      "id": "import_failed",
+      "label": "导入失败",
+      "line": 843,
+      "product_label": "导入失败",
+      "stage": "queue",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "真做完了；主表出边 `verification`；验证子表出边 `verification_passed`/`verification_failed`",
+      "file": "backend/plan_state.py",
+      "id": "completed",
+      "label": "已完成",
+      "line": 845,
+      "product_label": "已完成",
+      "stage": "terminal",
+      "terminal": true
+    },
+    {
+      "creation": false,
+      "desc": "失败；出边 `executing`/`queued`/`stopped`",
+      "file": "backend/plan_state.py",
+      "id": "failed",
+      "label": "失败",
+      "line": 846,
+      "product_label": "失败",
+      "stage": "terminal",
+      "terminal": true
+    },
+    {
+      "creation": false,
+      "desc": "已停；出边 `executing`/`queued`",
+      "file": "backend/plan_state.py",
+      "id": "stopped",
+      "label": "已停止",
+      "line": 847,
+      "product_label": "已停止",
+      "stage": "terminal",
+      "terminal": true
+    },
+    {
+      "creation": false,
+      "desc": "主动归档、永远别再跑；唯一出边 `queued`（显式恢复）",
+      "file": "backend/plan_state.py",
+      "id": "archived",
+      "label": "已归档",
+      "line": 853,
+      "product_label": "已归档",
+      "stage": "terminal",
+      "terminal": true
+    },
+    {
+      "creation": false,
+      "desc": "可选收尾阶段（非终态）；出边 `completed`/`postprocess_failed`/`queued`",
+      "file": "backend/plan_state.py",
+      "id": "post_processing",
+      "label": "收尾中",
+      "line": 834,
+      "product_label": "收尾中",
+      "stage": "postprocess",
+      "terminal": false
+    },
+    {
+      "creation": false,
+      "desc": "收尾失败、等人决定是否续跑；出边 `post_processing`",
+      "file": "backend/plan_state.py",
+      "id": "postprocess_failed",
+      "label": "收尾失败",
+      "line": 835,
+      "product_label": "收尾失败",
+      "stage": "postprocess",
+      "terminal": false
+    }
+  ],
+  "schema": 2,
+  "source_hash": {
+    "base_drift.py": "639e6773da4bbfd661ae1bbe9383a80b3084a836477c678bb66d44edad35bc5f",
+    "engine.py": "c81eea8e5e603a78d9b3ee4381503648979eb32bef00769c041c494c39497307",
+    "plan_scheduler/capacity.py": "b5b2c11f2cea444e48af4c2cff2205e3ed04f96cdd3b629f71cb3c03303ef5a9",
+    "plan_state.py": "3869e6507415225baa01b38ca673ad69316a50496d6792f0f16e57c5956e5622",
+    "provider_concurrency.py": "90175ae23cf632765c4fd613170a6dfe3c486c5ae5cba1ccbf935b66b2b9fec3"
+  },
+  "stage_edges": [
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "forward",
+      "source": "interview",
+      "target": "prd"
     },
     {
       "count": 1,
-      "source": "creation",
-      "target": "verification"
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "forward",
+      "source": "prd",
+      "target": "arch"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "skip",
+      "source": "prd",
+      "target": "test"
+    },
+    {
+      "count": 3,
+      "desc": "",
+      "kinds": [
+        "main",
+        "dedicated"
+      ],
+      "label": "",
+      "role": "skip",
+      "source": "prd",
+      "target": "tasks"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "forward",
+      "source": "arch",
+      "target": "test"
     },
     {
       "count": 2,
-      "source": "intake",
-      "target": "execution"
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "skip",
+      "source": "arch",
+      "target": "tasks"
     },
     {
       "count": 2,
-      "source": "intake",
-      "target": "verification"
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "forward",
+      "source": "test",
+      "target": "tasks"
     },
     {
-      "count": 2,
-      "source": "intake",
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
+      "source": "tasks",
+      "target": "prd"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
+      "source": "tasks",
+      "target": "arch"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
+      "source": "tasks",
+      "target": "test"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "forward",
+      "source": "tasks",
+      "target": "plan_review"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "skip",
+      "source": "tasks",
+      "target": "queue"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
+      "source": "plan_review",
+      "target": "tasks"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
+      "source": "plan_review",
       "target": "terminal"
     },
     {
-      "count": 4,
-      "source": "execution",
-      "target": "intake"
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "forward",
+      "source": "queue",
+      "target": "execution"
+    },
+    {
+      "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
+      "source": "queue",
+      "target": "terminal"
     },
     {
       "count": 2,
+      "desc": "",
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "label": "",
+      "role": "manual",
+      "source": "execution",
+      "target": "queue"
+    },
+    {
+      "count": 2,
+      "desc": "",
+      "kinds": [
+        "verification"
+      ],
+      "label": "",
+      "role": "loop",
       "source": "execution",
       "target": "verification"
     },
     {
       "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "skip",
       "source": "execution",
       "target": "blocked"
     },
     {
       "count": 4,
+      "desc": "",
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "label": "",
+      "role": "skip",
       "source": "execution",
       "target": "terminal"
     },
     {
       "count": 1,
-      "source": "verification",
-      "target": "creation"
-    },
-    {
-      "count": 1,
+      "desc": "",
+      "kinds": [
+        "verification"
+      ],
+      "label": "",
+      "role": "loop",
       "source": "verification",
       "target": "execution"
     },
     {
       "count": 6,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "skip",
       "source": "verification",
       "target": "blocked"
     },
     {
-      "count": 9,
+      "count": 8,
+      "desc": "",
+      "kinds": [
+        "verification"
+      ],
+      "label": "",
+      "role": "skip",
       "source": "verification",
       "target": "terminal"
     },
     {
       "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
       "source": "postprocess",
-      "target": "intake"
+      "target": "queue"
     },
     {
       "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "skip",
       "source": "postprocess",
       "target": "terminal"
     },
     {
       "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
       "source": "blocked",
-      "target": "intake"
+      "target": "queue"
     },
     {
       "count": 1,
+      "desc": "",
+      "kinds": [
+        "main"
+      ],
+      "label": "",
+      "role": "manual",
       "source": "blocked",
       "target": "terminal"
     },
     {
-      "count": 5,
+      "count": 3,
+      "desc": "",
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "label": "",
+      "role": "manual",
       "source": "terminal",
-      "target": "intake"
+      "target": "queue"
     },
     {
       "count": 2,
+      "desc": "",
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "label": "",
+      "role": "manual",
       "source": "terminal",
       "target": "execution"
     },
     {
       "count": 3,
+      "desc": "",
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "label": "",
+      "role": "manual",
       "source": "terminal",
+      "target": "verification"
+    },
+    {
+      "count": 0,
+      "desc": "从访谈开始的完整创建流程。",
+      "kinds": [
+        "main"
+      ],
+      "label": "完整流程",
+      "role": "forward",
+      "source": "start",
+      "target": "interview"
+    },
+    {
+      "count": 0,
+      "desc": "POST /api/plan/import：跳过访谈/PRD/架构/测试，直接落到 queued。",
+      "kinds": [
+        "dedicated"
+      ],
+      "label": "快速通道",
+      "role": "skip",
+      "source": "start",
+      "target": "queue"
+    },
+    {
+      "count": 0,
+      "desc": "验证任务列表审核通过后进入调度排队；容量空时由调度器准入启动验证。（目标形态，对应 feat/verification-queue-admission）",
+      "kinds": [
+        "main"
+      ],
+      "label": "验证队列准入",
+      "role": "forward",
+      "source": "plan_review",
+      "target": "queue"
+    },
+    {
+      "count": 0,
+      "desc": "排队等容量的计划被调度器准入后启动验证轮次。（目标形态，对应 feat/verification-queue-admission）",
+      "kinds": [
+        "main"
+      ],
+      "label": "调度准入启动验证",
+      "role": "skip",
+      "source": "queue",
       "target": "verification"
     }
   ],
-  "group_facts": {
+  "stage_facts": {
+    "arch": [],
     "blocked": [
+      {
+        "label": "框架修复车道优先级",
+        "value": "0（普通计划 1）"
+      },
       {
         "label": "唯一阻塞的 base drift 状态",
         "value": "conflicts"
@@ -977,21 +1795,7 @@
         "value": "7 个稳定事件名"
       }
     ],
-    "creation": [
-      {
-        "label": "创建相位数",
-        "value": "16"
-      },
-      {
-        "label": "相位标签真源",
-        "value": "PHASE_LABELS（plan_state.py:785）"
-      }
-    ],
     "execution": [
-      {
-        "label": "默认全局并发上限",
-        "value": "5"
-      },
       {
         "label": "调度器动作闭集",
         "value": "promote / pause / resume / start"
@@ -1001,22 +1805,15 @@
         "value": "refresh_config → read_state → reconcile_queue → reconcile_capacity → converge → fill → execute → record"
       },
       {
-        "label": "拒绝理由词表",
-        "value": "13 个闭集词"
-      },
-      {
-        "label": "框架修复车道优先级",
-        "value": "0（普通计划 1）"
+        "label": "允许开始执行的源相位（server.py:5534）",
+        "value": "queued / failed / stopped / verification_failed / verification_loop_stopped / completed / verification_passed / waiting_for_quota"
       }
     ],
-    "intake": [
+    "interview": [],
+    "plan_review": [
       {
-        "label": "等待相位",
-        "value": "queued（唯一等待相位）"
-      },
-      {
-        "label": "历史别名",
-        "value": "ready → queued"
+        "label": "验证任务列表审阅",
+        "value": "人工门：verification_plan_review"
       }
     ],
     "postprocess": [
@@ -1025,514 +1822,577 @@
         "value": "2"
       }
     ],
+    "prd": [],
+    "queue": [
+      {
+        "label": "唯一等待相位",
+        "value": "queued（56）"
+      },
+      {
+        "label": "拒绝理由词表",
+        "value": "13 个闭集词"
+      }
+    ],
+    "start": [],
+    "tasks": [
+      {
+        "label": "创建相位数（代码真源）",
+        "value": "16"
+      }
+    ],
     "terminal": [
       {
         "label": "终态数",
         "value": "4"
-      },
-      {
-        "label": "终态集合",
-        "value": "archived / completed / failed / stopped"
       }
     ],
+    "test": [],
     "verification": [
       {
         "label": "裁决状态闭集",
         "value": "PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE"
       },
       {
-        "label": "默认验证轮数上限",
+        "label": "默认验证轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
         "value": "4"
       },
       {
         "label": "同指纹修复上限",
         "value": "2"
-      },
-      {
-        "label": "base drift 状态数",
-        "value": "7"
       }
     ]
   },
-  "groups": [
+  "stage_of": {
+    "arch_approved": "arch",
+    "arch_generation": "arch",
+    "arch_refining": "arch",
+    "arch_review": "arch",
+    "archived": "terminal",
+    "blocked_on_framework_fix": "blocked",
+    "completed": "terminal",
+    "executing": "execution",
+    "failed": "terminal",
+    "import_failed": "queue",
+    "interview": "interview",
+    "interview_complete": "interview",
+    "post_processing": "postprocess",
+    "postprocess_failed": "postprocess",
+    "prd_approved": "prd",
+    "prd_generation": "prd",
+    "prd_refining": "prd",
+    "prd_review": "prd",
+    "preflight_review": "tasks",
+    "queued": "queue",
+    "stopped": "terminal",
+    "tasks_generation": "tasks",
+    "test_approved": "test",
+    "test_generation": "test",
+    "test_refining": "test",
+    "test_review": "test",
+    "user_stopping": "verification",
+    "verification": "verification",
+    "verification_failed": "verification",
+    "verification_loop_stopped": "verification",
+    "verification_passed": "verification",
+    "verification_plan_review": "plan_review",
+    "verification_repairing": "verification",
+    "verification_running": "verification",
+    "verify_first_pass": "verification",
+    "verify_recheck": "verification",
+    "waiting_for_quota": "execution"
+  },
+  "stages": [
+    {
+      "color": "#4ade80",
+      "desc": "旅程的入口：完整流程从访谈开始，快速通道从导入直接落到排队。",
+      "id": "start",
+      "kind": "meta",
+      "label": "开始 · 计划入口",
+      "macro_row": 0,
+      "phases": [],
+      "x": 0.0,
+      "y": 0.0
+    },
     {
       "color": "#38bdf8",
-      "desc": "访谈 -> PRD -> 架构 -> 测试 -> 预检 -> 任务生成：把一句话需求变成可执行的任务集。",
-      "id": "creation",
+      "desc": "把一句话需求问成一份需求说明；访谈完成后进入 PRD。",
+      "id": "interview",
       "kind": "flow",
-      "label": "创建"
+      "label": "访谈",
+      "macro_row": 0,
+      "phases": [
+        "interview",
+        "interview_complete"
+      ],
+      "x": 270.0,
+      "y": 0.0
+    },
+    {
+      "color": "#38bdf8",
+      "desc": "生成 → 审阅 → 修订 → 通过；通过后可跳到架构、测试或直接进任务生成。",
+      "id": "prd",
+      "kind": "flow",
+      "label": "PRD",
+      "macro_row": 0,
+      "phases": [
+        "prd_generation",
+        "prd_review",
+        "prd_refining",
+        "prd_approved"
+      ],
+      "x": 540.0,
+      "y": 0.0
+    },
+    {
+      "color": "#818cf8",
+      "desc": "生成 → 审阅 → 修订 → 通过；通过后可跳到测试或直接进任务生成。",
+      "id": "arch",
+      "kind": "flow",
+      "label": "架构设计",
+      "macro_row": 0,
+      "phases": [
+        "arch_generation",
+        "arch_review",
+        "arch_refining",
+        "arch_approved"
+      ],
+      "x": 810.0,
+      "y": 0.0
+    },
+    {
+      "color": "#c084fc",
+      "desc": "生成 → 审阅 → 修订 → 通过；测试设计是任务生成的输入。",
+      "id": "test",
+      "kind": "flow",
+      "label": "测试设计",
+      "macro_row": 0,
+      "phases": [
+        "test_generation",
+        "test_review",
+        "test_refining",
+        "test_approved"
+      ],
+      "x": 1080.0,
+      "y": 0.0
+    },
+    {
+      "color": "#38bdf8",
+      "desc": "预检审阅 → 任务生成：产出可执行的任务集。",
+      "id": "tasks",
+      "kind": "flow",
+      "label": "任务列表生成",
+      "macro_row": 1,
+      "phases": [
+        "preflight_review",
+        "tasks_generation"
+      ],
+      "x": 1080.0,
+      "y": 380.0
+    },
+    {
+      "color": "#fbbf24",
+      "desc": "验证任务列表（验证计划书）的人工审阅门：等人确认后才允许被调度。",
+      "id": "plan_review",
+      "kind": "flow",
+      "label": "验证任务列表",
+      "macro_row": 1,
+      "phases": [
+        "verification_plan_review"
+      ],
+      "x": 675.0,
+      "y": 380.0
     },
     {
       "color": "#f59e0b",
-      "desc": "计划进入调度器收件箱的等待相位，以及快车道导入失败的落点。",
-      "id": "intake",
+      "desc": "调度器的收件箱：等容量、等优先级。快车道导入也直接落到这里。",
+      "id": "queue",
       "kind": "flow",
-      "label": "接入"
+      "label": "排队 / 调度",
+      "macro_row": 1,
+      "phases": [
+        "queued",
+        "import_failed"
+      ],
+      "x": 270.0,
+      "y": 380.0
     },
     {
       "color": "#34d399",
-      "desc": "执行子进程正在跑任务，以及所有 provider 都无余量时的停驻。",
+      "desc": "执行器按任务图分层并发跑任务；provider 无余量时停在等待配额。",
       "id": "execution",
       "kind": "flow",
-      "label": "执行"
+      "label": "执行",
+      "macro_row": 2,
+      "phases": [
+        "executing",
+        "waiting_for_quota"
+      ],
+      "x": 270.0,
+      "y": 820.0
     },
     {
       "color": "#a78bfa",
-      "desc": "验证子机的轮次结构：验证计划书、首轮、重跑、修复与计划级停止。",
+      "desc": "验证子机按轮次跑验证点：首轮 + 至多一次重跑，失败进修复回流。",
       "id": "verification",
       "kind": "flow",
-      "label": "验证"
+      "label": "验证",
+      "macro_row": 2,
+      "phases": [
+        "verification",
+        "verification_running",
+        "verify_first_pass",
+        "verify_recheck",
+        "verification_passed",
+        "verification_failed",
+        "verification_repairing",
+        "verification_loop_stopped",
+        "user_stopping"
+      ],
+      "x": 635.0,
+      "y": 820.0
     },
     {
       "color": "#2dd4bf",
-      "desc": "可选的收尾阶段与它的续跑预算；失败后等人决定是否再跑一次。",
+      "desc": "可选的收尾阶段；失败后等人决定是否再跑一次。",
       "id": "postprocess",
       "kind": "flow",
-      "label": "收尾"
+      "label": "收尾",
+      "macro_row": 2,
+      "phases": [
+        "post_processing",
+        "postprocess_failed"
+      ],
+      "x": 1000.0,
+      "y": 820.0
     },
     {
       "color": "#f87171",
       "desc": "被框架缺陷挡住：让出执行/验证槽位，回调度队列等修复合入。",
       "id": "blocked",
       "kind": "branch",
-      "label": "阻塞"
+      "label": "框架修复阻塞",
+      "macro_row": -1,
+      "phases": [
+        "blocked_on_framework_fix"
+      ],
+      "x": 1600.0,
+      "y": 1100.0
     },
     {
       "color": "#94a3b8",
       "desc": "完成、失败、停止、归档：计划生命周期的终点。",
       "id": "terminal",
       "kind": "endpoint",
-      "label": "终态"
+      "label": "终态",
+      "macro_row": 2,
+      "phases": [
+        "completed",
+        "failed",
+        "stopped",
+        "archived"
+      ],
+      "x": 1365.0,
+      "y": 820.0
     }
   ],
-  "phases": [
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "访谈中，唯一出边是访谈完成",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "interview",
-      "label": "需求澄清",
-      "line": 787,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "访谈完成，出边到 PRD 生成",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "interview_complete",
-      "label": "需求完成",
-      "line": 788,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "PRD 生成中，出边到 PRD 审阅",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "prd_generation",
-      "label": "PRD 生成",
-      "line": 789,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "PRD 审阅；可退回修订或通过；另有专用边直接进 `tasks_generation`（仅 `start_verification_plan_generation` 可走，通用 `POST /api/plan/{id}/phase` 走不到）",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "prd_review",
-      "label": "PRD 审阅",
-      "line": 790,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "PRD 修订中，出边回 `prd_review`",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "prd_refining",
-      "label": "PRD 修订中",
-      "line": 791,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "PRD 通过；可回修订，或直接跳到架构/测试/预检/任务生成/执行",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "prd_approved",
-      "label": "PRD 通过",
-      "line": 792,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "架构设计中，出边到 `arch_review`",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "arch_generation",
-      "label": "架构设计",
-      "line": 793,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "架构审阅；可退修或通过",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "arch_review",
-      "label": "架构审阅",
-      "line": 794,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "架构修订中，出边回 `arch_review`",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "arch_refining",
-      "label": "架构修订中",
-      "line": 795,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "架构通过；可退修，或跳到测试/预检/任务生成/执行",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "arch_approved",
-      "label": "架构通过",
-      "line": 796,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "测试设计中，出边到 `test_review` 或直接 `test_approved`",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "test_generation",
-      "label": "测试设计",
-      "line": 797,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "测试审阅；可退修或通过",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "test_review",
-      "label": "测试审阅",
-      "line": 798,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "测试修订中，出边回 `test_review`",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "test_refining",
-      "label": "测试修订中",
-      "line": 799,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "测试通过；可退修，或跳到预检/任务生成/执行",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "test_approved",
-      "label": "测试通过",
-      "line": 800,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "预检审阅；可回到任一 `*_review` 或进任务生成",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "preflight_review",
-      "label": "预检审阅",
-      "line": 801,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": true,
-      "desc": "任务生成；出边 `ready`(→`queued`)/`queued`/`executing`/`verification_plan_review`",
-      "file": "backend/plan_state.py",
-      "group": "creation",
-      "id": "tasks_generation",
-      "label": "任务生成",
-      "line": 802,
-      "terminal": false
-    },
-    {
-      "alias_of": "queued",
-      "creation": false,
-      "desc": "历史别名，语义 = `queued`（等人决定何时开始）；读路径归一化，写路径不再产生",
-      "file": "backend/plan_state.py",
-      "group": "intake",
-      "id": "ready",
-      "label": "排队中",
-      "line": 809,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "唯一等待相位，也是调度器的收件箱；出边 `ready`/`executing`/`stopped`",
-      "file": "backend/plan_state.py",
-      "group": "intake",
-      "id": "queued",
-      "label": "排队中",
-      "line": 806,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "执行中；出边 `completed`/`failed`/`stopped`/`ready`/`queued`/`waiting_for_quota`/`blocked_on_framework_fix`，验证子表另加 `verification`/`completed`/`failed`/`stopped`/`ready`/`queued`/`user_stopping`",
-      "file": "backend/plan_state.py",
-      "group": "execution",
-      "id": "executing",
-      "label": "执行中",
-      "line": 810,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "所有 provider 无余量而停驻（执行期状态，非工作流相位，非终态）",
-      "file": "backend/plan_state.py",
-      "group": "execution",
-      "id": "waiting_for_quota",
-      "label": "等待配额",
-      "line": 813,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "验证分支的计划书人工审阅门；出边 `verification`/`tasks_generation`/`stopped`；不在执行门禁之后",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verification_plan_review",
-      "label": "计划书待审",
-      "line": 815,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "初次验证（待验证 / HITL 停轮后的静止相位）；出边 `verification_running`/`verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verification",
-      "label": "初次验证",
-      "line": 816,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "验证轮正在跑；出边 `verify_first_pass`/`verification_passed`/`verification_failed`/`user_stopping`/`stopped`；主表另加 `blocked_on_framework_fix`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verification_running",
-      "label": "验证中",
-      "line": 817,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "首轮验证；出边 `verify_recheck`/`verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verify_first_pass",
-      "label": "初次验证",
-      "line": 818,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "重跑验证；出边 `verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verify_recheck",
-      "label": "重跑验证",
-      "line": 819,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "验证通过 —— 冻结的安全边界：验证子表出边为空；唯一前向边在主表 `→ post_processing`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verification_passed",
-      "label": "验证通过",
-      "line": 820,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "验证失败；出边 `verification_repairing`/`verification_passed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verification_failed",
-      "label": "验证失败",
-      "line": 821,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "修复轮；出边 `verification`/`verification_passed`/`verification_loop_stopped`/`verification_failed`/`executing`/`user_stopping`/`stopped`；主表另加 `blocked_on_framework_fix`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verification_repairing",
-      "label": "生成修复任务",
-      "line": 822,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "被框架缺陷阻塞（非终态、非失败）；出边 `queued`/`stopped`",
-      "file": "backend/plan_state.py",
-      "group": "blocked",
-      "id": "blocked_on_framework_fix",
-      "label": "被框架缺陷阻塞",
-      "line": 864,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "计划级「正在停止」中间相位（执行/验证/修复共用一个名字）；出边 `stopped`/`verification`/`verification_repairing`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "user_stopping",
-      "label": "正在停止",
-      "line": 858,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "验证循环停止（非终态）；出边 `failed`/`verification_passed`",
-      "file": "backend/plan_state.py",
-      "group": "verification",
-      "id": "verification_loop_stopped",
-      "label": "循环停止",
-      "line": 823,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "快车道导入失败（非终态、可查找、调度器不捡）；转移表无对应行 —— 查不到声明的出边，只有 `archived` 通用目标适用",
-      "file": "backend/plan_state.py",
-      "group": "intake",
-      "id": "import_failed",
-      "label": "导入失败",
-      "line": 843,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "真做完了；主表出边 `verification`；验证子表出边 `verification_passed`/`verification_failed`",
-      "file": "backend/plan_state.py",
-      "group": "terminal",
-      "id": "completed",
-      "label": "已完成",
-      "line": 845,
-      "terminal": true
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "失败；出边 `executing`/`ready`/`queued`/`stopped`",
-      "file": "backend/plan_state.py",
-      "group": "terminal",
-      "id": "failed",
-      "label": "失败",
-      "line": 846,
-      "terminal": true
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "已停；出边 `executing`/`ready`/`queued`",
-      "file": "backend/plan_state.py",
-      "group": "terminal",
-      "id": "stopped",
-      "label": "已停止",
-      "line": 847,
-      "terminal": true
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "主动归档、永远别再跑；唯一出边 `queued`（显式恢复）",
-      "file": "backend/plan_state.py",
-      "group": "terminal",
-      "id": "archived",
-      "label": "已归档",
-      "line": 853,
-      "terminal": true
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "可选收尾阶段（非终态）；出边 `completed`/`postprocess_failed`/`queued`",
-      "file": "backend/plan_state.py",
-      "group": "postprocess",
-      "id": "post_processing",
-      "label": "收尾中",
-      "line": 834,
-      "terminal": false
-    },
-    {
-      "alias_of": null,
-      "creation": false,
-      "desc": "收尾失败、等人决定是否续跑；出边 `post_processing`",
-      "file": "backend/plan_state.py",
-      "group": "postprocess",
-      "id": "postprocess_failed",
-      "label": "收尾失败",
-      "line": 835,
-      "terminal": false
-    }
-  ],
-  "schema": 1,
-  "source_hash": {
-    "base_drift.py": "639e6773da4bbfd661ae1bbe9383a80b3084a836477c678bb66d44edad35bc5f",
-    "engine.py": "c81eea8e5e603a78d9b3ee4381503648979eb32bef00769c041c494c39497307",
-    "plan_state.py": "3869e6507415225baa01b38ca673ad69316a50496d6792f0f16e57c5956e5622"
-  },
   "stats": {
-    "edge_count": 121,
-    "phase_count": 38
-  }
+    "edge_count": 110,
+    "phase_count": 37,
+    "stage_count": 13,
+    "stage_edge_count": 34,
+    "structural_node_count": 10,
+    "workflow_count": 9
+  },
+  "structural_edges": [
+    {
+      "desc": "",
+      "label": "拆层",
+      "source": "executing",
+      "target": "exec-taskgraph"
+    },
+    {
+      "desc": "",
+      "label": "切微层",
+      "source": "exec-taskgraph",
+      "target": "exec-micro"
+    },
+    {
+      "desc": "",
+      "label": "派发",
+      "source": "exec-micro",
+      "target": "exec-agents"
+    },
+    {
+      "desc": "",
+      "label": "验收",
+      "source": "exec-agents",
+      "target": "exec-completion"
+    },
+    {
+      "desc": "执行期把过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105）。",
+      "label": "拆分",
+      "source": "executing",
+      "target": "exec-split"
+    },
+    {
+      "desc": "拆出的子任务回到任务图：refiner 拆出的子任务写进 tasks.json（backend/refiner.py:130），由 `_load_tasks` reconcile 进 DAG 后参与依赖分层（backend/agent.py:1092）。",
+      "label": "入图",
+      "source": "exec-split",
+      "target": "exec-taskgraph"
+    },
+    {
+      "desc": "",
+      "label": "开轮",
+      "source": "verification_running",
+      "target": "ver-round"
+    },
+    {
+      "desc": "",
+      "label": "分层",
+      "source": "ver-round",
+      "target": "ver-layers"
+    },
+    {
+      "desc": "",
+      "label": "派发",
+      "source": "ver-layers",
+      "target": "ver-agents"
+    },
+    {
+      "desc": "",
+      "label": "裁决",
+      "source": "ver-agents",
+      "target": "ver-verdicts"
+    },
+    {
+      "desc": "",
+      "label": "失败",
+      "source": "ver-verdicts",
+      "target": "verification_failed"
+    },
+    {
+      "desc": "",
+      "label": "回执行",
+      "source": "ver-repair",
+      "target": "executing"
+    }
+  ],
+  "structural_nodes": [
+    {
+      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2232）。",
+      "facts": [],
+      "file": "backend/agent.py",
+      "id": "exec-taskgraph",
+      "label": "任务图分层",
+      "line": 1263,
+      "stage": "execution"
+    },
+    {
+      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:1984），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:1979），因此哨兵任务之间不冲突，可以并行。",
+      "facts": [],
+      "file": "backend/agent.py",
+      "id": "exec-micro",
+      "label": "文件冲突微层",
+      "line": 1927,
+      "stage": "execution"
+    },
+    {
+      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7298）。",
+      "facts": [
+        {
+          "label": "全局上限 · MAX_PARALLEL_TASKS 未设置时的默认",
+          "source": "backend/provider_concurrency.py:52",
+          "value": 5
+        },
+        {
+          "label": "每 provider 上限 · 未配置时的默认",
+          "source": "backend/provider_concurrency.py:60",
+          "value": 5
+        },
+        {
+          "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
+          "source": "backend/server.py:7298（7335、7349 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "value": "按 provider 配置"
+        }
+      ],
+      "file": "backend/provider_concurrency.py",
+      "id": "exec-agents",
+      "label": "并行任务 Agent",
+      "line": 52,
+      "stage": "execution"
+    },
+    {
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:9761）。",
+      "facts": [
+        {
+          "label": "权威判据",
+          "source": "backend/agent.py:9761",
+          "value": "pytest 退出码"
+        }
+      ],
+      "file": "backend/agent.py",
+      "id": "exec-completion",
+      "label": "完成判据",
+      "line": 9761,
+      "stage": "execution"
+    },
+    {
+      "desc": "执行期把一个过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105），`_load_tasks` 再把它们 reconcile 进 DAG，所以它们能进任务图参与依赖分层（backend/agent.py:1092）。修复期另有一套拆分：过大的验证点被拆成子 VP，在下一轮验证里跑（backend/vp_split.py:65）。",
+      "facts": [
+        {
+          "label": "修复期每轮最多拆分 VP",
+          "source": "backend/vp_split.py:65",
+          "value": 3
+        },
+        {
+          "label": "修复期最大拆分深度",
+          "source": "backend/vp_split.py:70",
+          "value": 2
+        }
+      ],
+      "file": "backend/refiner.py",
+      "id": "exec-split",
+      "label": "任务拆分",
+      "line": 1094,
+      "stage": "execution"
+    },
+    {
+      "desc": "一轮 = first_pass + 至多一次 recheck（backend/verification_orchestrator.py:163）。轮数上限默认 4 轮（backend/server.py:834）。",
+      "facts": [
+        {
+          "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
+          "source": "backend/server.py:834",
+          "value": 4
+        }
+      ],
+      "file": "backend/verification_orchestrator.py",
+      "id": "ver-round",
+      "label": "验证轮次",
+      "line": 163,
+      "stage": "verification"
+    },
+    {
+      "desc": "验证点分两层：PHASE_CORE(1) 是子任务级验证，PHASE_FINAL_GATE(2) 是全量关卡（backend/verification_phases.py:71、:73）。只有 Phase 1 全绿才放行 Phase 2（backend/verification_executor.py:4569）。",
+      "facts": [
+        {
+          "label": "core 层",
+          "source": "backend/verification_phases.py:71",
+          "value": 1
+        },
+        {
+          "label": "final gate 层",
+          "source": "backend/verification_phases.py:73",
+          "value": 2
+        }
+      ],
+      "file": "backend/verification_phases.py",
+      "id": "ver-layers",
+      "label": "VP 分层",
+      "line": 71,
+      "stage": "verification"
+    },
+    {
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:15305）。",
+      "facts": [],
+      "file": "backend/verification_agent.py",
+      "id": "ver-agents",
+      "label": "并行 VP Agent",
+      "line": 15305,
+      "stage": "verification"
+    },
+    {
+      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:187）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
+      "facts": [
+        {
+          "label": "裁决闭集大小",
+          "source": "backend/verification_executor.py:187",
+          "value": 7
+        },
+        {
+          "label": "闭集",
+          "source": "backend/verification_executor.py:187",
+          "value": "PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE"
+        }
+      ],
+      "file": "backend/verification_executor.py",
+      "id": "ver-verdicts",
+      "label": "裁决闭集",
+      "line": 187,
+      "stage": "verification"
+    },
+    {
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:8459），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "facts": [],
+      "file": "backend/verification_loop.py",
+      "id": "ver-repair",
+      "label": "修复回流",
+      "line": 8459,
+      "stage": "verification"
+    }
+  ],
+  "workflows": [
+    {
+      "desc": "访谈 → PRD → 架构 → 测试 → 预检 → 任务生成：把一句话需求变成可执行的任务集。",
+      "id": "full_creation",
+      "name": "完整创建流程",
+      "stage": "interview",
+      "target": "interview"
+    },
+    {
+      "desc": "POST /api/plan/import 跳过访谈/PRD/架构/测试，直接落到排队。",
+      "id": "fast_lane",
+      "name": "快速通道",
+      "stage": "queue",
+      "target": "queued"
+    },
+    {
+      "desc": "执行器按任务图分层并发跑任务；provider 无余量时停在等待配额。",
+      "id": "execution",
+      "name": "执行",
+      "stage": "execution",
+      "target": "execution"
+    },
+    {
+      "desc": "验证子机按轮次跑验证点，core 层全绿才进 final gate。",
+      "id": "verification",
+      "name": "验证",
+      "stage": "verification",
+      "target": "verification"
+    },
+    {
+      "desc": "验证失败生成 RP-* 修复任务，回执行轮，重跑验证。",
+      "id": "repair_loop",
+      "name": "修复回流",
+      "stage": "verification",
+      "target": "verification_repairing"
+    },
+    {
+      "desc": "可选收尾阶段；失败后等人决定是否续跑一次。",
+      "id": "postprocess",
+      "name": "收尾",
+      "stage": "postprocess",
+      "target": "postprocess"
+    },
+    {
+      "desc": "被框架缺陷挡住时让出槽位，回队列等修复合入。",
+      "id": "framework_fix_blocked",
+      "name": "框架修复阻塞",
+      "stage": "blocked",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "desc": "验证任务列表的人工审阅门：等人回答，Agent 停工。",
+      "id": "hitl_wait",
+      "name": "HITL 人工等待",
+      "stage": "plan_review",
+      "target": "verification_plan_review"
+    },
+    {
+      "desc": "计划进入调度器收件箱，等容量与优先级。",
+      "id": "scheduler_queue",
+      "name": "调度排队",
+      "stage": "queue",
+      "target": "queued"
+    }
+  ]
 }
