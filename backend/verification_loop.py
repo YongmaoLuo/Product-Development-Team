@@ -8168,6 +8168,18 @@ def _handle_passed_round(
     finishing stage owns its terminal exit (it is what closes the
     plan, and only when it is really done); a plan that declares
     nothing walks steps 1 and 2 exactly as before, line for line.
+
+    2026-12-01 (基准对齐归验证，收尾只交付不合并): the base-alignment
+    gate.  The plan's directory is resolved BEFORE the routing CAS, and
+    a plan that declares a requirement book is asked one more question
+    first: is the branch still in sync with its base?  If it is not, the
+    base is merged in HERE — and the tree that is about to be delivered
+    has changed, so the round that just passed says nothing about it:
+    the gate starts the next round instead of the finishing stage.  The
+    gate sits after the invalidated-round refusal (a dead round may not
+    touch the tree) and before the routing CAS (the CAS says "this round
+    is over"; the gate has to ask its question before that is written
+    down).
     """
     if _round_is_invalidated(plan_id, round_token):
         _server.logger.warning(
@@ -8177,6 +8189,36 @@ def _handle_passed_round(
             plan_id, round_token,
         )
         return
+    # 2026-12-01: the plan's directory is resolved before ANY write —
+    # the alignment gate below has to run before the routing CAS.
+    try:
+        plan_dir = _server._plan_dir(plan_id)
+    except Exception:  # noqa: BLE001 — a bad id names no requirement book
+        plan_dir = None
+    # 2026-12-01: 「这个计划有没有收尾阶段」只问**一次** —— 基准对齐闸门
+    # 与收尾阶段是同一个答案（闸门只对有要求书的计划存在），所以这一次
+    # 提问的结果两处都用它。
+    has_finishing_stage = has_postprocess_spec(plan_dir)
+    if has_finishing_stage:
+        # 2026-12-01: the base-alignment gate.  It may merge the base
+        # into the branch, and a merged tree is a tree nobody has
+        # verified yet — so the gate may say "no" to the finishing stage.
+        try:
+            project_dir = _server._get_project_dir(plan_id)
+        except Exception:  # noqa: BLE001 — 拿不到就当没有闸门
+            project_dir = None
+        tool = None
+        try:
+            tool = (_server._verification_state.get(plan_id) or {}).get(
+                "tool"
+            )
+        except Exception:  # noqa: BLE001 — 工具名拿不到就用缺省的
+            tool = None
+        if _close_base_alignment_gate(
+            plan_id, plan_dir, project_dir, round_num,
+            tool=tool, round_token=round_token,
+        ):
+            return
     try:
         from state_machine.repositories.routing_repository import (
             ConflictError as _RoutingConflict,
@@ -8200,11 +8242,12 @@ def _handle_passed_round(
     # (the stage is what closes the plan, and it closes it only when it
     # is really done).  A plan that declares nothing walks the old path,
     # line for line.
-    try:
-        plan_dir = _server._plan_dir(plan_id)
-    except Exception:  # noqa: BLE001 — a bad id names no requirement book
-        plan_dir = None
-    if has_postprocess_spec(plan_dir):
+    #
+    # 2026-12-01: ``plan_dir`` is resolved at the TOP of this function
+    # (the base-alignment gate needs it before the routing CAS), so it is
+    # not resolved again here — and the answer to "does this plan have a
+    # finishing stage" was computed there too.
+    if has_finishing_stage:
         try:
             ps.transition_to(POST_PROCESSING)
         except ValueError:
@@ -10956,6 +10999,415 @@ def _record_base_drift_round_block(
             pass
 
 
+# ---------------------------------------------------------------------------
+# The close gate — the base is aligned at the END of the verification
+# ---------------------------------------------------------------------------
+#
+# 2026-12-01（基准对齐归验证，收尾只交付不合并）。事故的形状：验证在
+# 分支树 A 上全绿，收尾阶段才把上游合进来，交付出去的树 B 从来没有被
+# 验证过 —— B 上的门禁是红的。
+#
+# 所以「合入上游」这件事被搬到了**验证收口**：验证通过之后先看一眼分支
+# 与上游是否一致，不一致就在这里合，**然后重新验证**。只有「基准与上游
+# 一致 + 验证通过」这一对事实同时成立，收尾阶段才被允许开始；而收尾阶段
+# 自己**不再执行任何 merge**（见 ``postprocess/executor.py``）。
+#
+# 闸门的位置有讲究：它在「本轮已作废」的检查**之后**、任何 routing CAS /
+# 相位写入**之前**。合入上游会改树 —— 一个已经作废的轮次没有资格改这棵树
+# （那是别的轮次的地盘），而一次 CAS / 相位写入会把「这一轮结束了」这件事
+# 写死在案：闸门要在「结束」被写下来之前问出「树是不是对齐了」。
+#
+# 闸门**只对声明了要求书的计划生效**（``has_postprocess_spec``）：没有
+# 要求书的计划没有收尾阶段，也就没什么可交付的树 —— 它们的行为一个字都
+# 没变。
+
+#: 收口闸门合并了上游时写下的审计事件名。
+BASE_DRIFT_CLOSE_MERGED_EVENT = "verification_close_base_merged"
+
+#: 收口闸门启动的那一轮的理由 —— 这一轮是**因为基准对齐**才跑的。
+BASE_DRIFT_REVERIFY_REASON = "base_drift_reverify"
+
+#: 工作树不干净时收不了口：基准没法合进去，交付的树也不是被验证过的那棵。
+BASE_DRIFT_DIRTY_TREE_STOP_REASON = "base_drift_dirty_tree"
+
+#: 基准对齐这件事自己失败了（git 叫不动、ref 读不出来……）。
+BASE_DRIFT_FAILED_STOP_REASON = "base_drift_failed"
+
+#: 轮次预算用完了 —— 这一轮对齐用的轮次占的是正常的轮次预算。
+BASE_DRIFT_REVERIFY_EXHAUSTED_STOP_REASON = (
+    "base_drift_reverify_max_rounds_reached"
+)
+
+
+def _base_drift_payload(report: Any) -> Dict[str, Any]:
+    """基准漂移报告的 JSON 形态 —— 事件与证据都用它。
+
+    报告自己的 ``to_dict`` 是它的契约；一个替身（测试里的假报告）没有
+    契约，就按字段一个一个读出来。
+    """
+    to_dict = getattr(report, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+        except Exception:  # noqa: BLE001 — 坏报告不是致命的
+            data = None
+        if isinstance(data, dict):
+            return dict(data)
+    if isinstance(report, Mapping):
+        return dict(report)
+    return {"status": str(getattr(report, "status", "") or "")}
+
+
+def _record_base_drift_close_merge(
+    plan_id: str,
+    plan_dir: Any,
+    report: Any,
+    round_token: Any,
+) -> None:
+    """写下「收口闸门合并了上游」这件事。
+
+    合并前后的两个 HEAD sha 与基准 sha 都在事件里：合了上游这件事会改
+    树，而这一轮验证的结论是关于**合之前**那棵树的 —— 读事件的人要能
+    自己看见「树变了」这个事实。
+
+    写事件永远不阻塞：审计写不进去是一条洞，不是把计划带下去的理由。
+    """
+    payload = _base_drift_payload(report)
+    try:
+        directory = Path(plan_dir)
+    except (TypeError, ValueError):
+        return
+    if not directory.is_dir():
+        return
+    try:
+        plan_logger = _verification_event_logger(directory)
+        if plan_logger is None:
+            return
+        plan_logger.warning(
+            BASE_DRIFT_CLOSE_MERGED_EVENT,
+            "the close gate merged the base into the branch — the round "
+            "has to run again on the merged tree",
+            data={
+                "plan_id": plan_id,
+                "status": str(payload.get("status") or ""),
+                "base_ref": str(payload.get("base_ref") or ""),
+                "base_sha": str(payload.get("base_sha") or ""),
+                "head_before": str(payload.get("head_before") or ""),
+                "head_after": str(payload.get("head_after") or ""),
+                "merge_commit": str(payload.get("merge_commit") or ""),
+                "behind": payload.get("behind"),
+                "ahead": payload.get("ahead"),
+                "round_token": _round_token_of(round_token),
+                "base_drift": payload,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 — 审计写不进去不阻塞收口
+        try:
+            _server.logger.warning(
+                "[base_drift] the close-gate merge event did not land "
+                "(plan=%s): %s", plan_id, exc,
+            )
+        except Exception:  # noqa: BLE001 — 连这条 warning 都不许抛
+            pass
+
+
+def _verification_round_budget(plan_id: str) -> int:
+    """这个计划的轮次预算 —— 它建立时定下的那个上限。
+
+    上限是不可变的（见 :func:`_plan_next_round`）：这一轮对齐用的轮次占
+    的是**正常**的轮次预算，所以预算用完了就按现有的语义结束。
+    """
+    row: Any = None
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            row = verif.current(plan_id)
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — 读不到预算就用缺省值
+        row = None
+    if isinstance(row, Mapping):
+        try:
+            value = int(row.get("max_rounds") or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    return int(_server.DEFAULT_MAX_VERIFICATION_ROUNDS)
+
+
+def _persist_close_base_drift_repair_task(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any,
+    round_number: int,
+    report: Any,
+) -> str:
+    """把冲突变成一条修复任务 —— 走验证 agent 自己的那一条路。
+
+    2026-12-01：收口闸门跑在验证 agent **之外**（它跑在一轮通过之后），
+    所以这里用一个只带三份属性的替身去调 agent 自己的
+    ``_persist_base_drift_repair_task``。「冲突变成任务」只有一份实现
+    （连同它那份收敛守卫），收口闸门与轮前预检说的是同一件事。
+    """
+    try:
+        from verification_agent import Orchestrator as _AgentOrchestrator
+    except Exception:  # noqa: BLE001 — 拿不到 agent 就先不生成任务
+        return ""
+
+    class _CloseGateStub:
+        """agent 的那个方法要读的三份属性，仅此而已。"""
+
+        def __init__(self) -> None:
+            self.plan_dir = Path(plan_dir)
+            self.project_dir = project_dir
+            self._current_round = int(round_number or 0)
+
+    try:
+        task_id = _AgentOrchestrator._persist_base_drift_repair_task(
+            _CloseGateStub(), report,
+        )
+    except Exception as exc:  # noqa: BLE001 — 丢一条任务不许把轮次带下去
+        _server.logger.warning(
+            "[base_drift] the close gate could not write the conflict "
+            "repair task (plan=%s): %s", plan_id, exc,
+        )
+        return ""
+    return str(task_id or "")
+
+
+def _start_base_drift_reverify_round(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any,
+    round_num: int,
+    *,
+    tool: Optional[str] = None,
+    round_token: Any = None,
+) -> Optional[str]:
+    """树变了（上游合进来了）—— 下一轮验证从这里开始。
+
+    2026-12-01：这一轮通过的结论是关于**合之前**那棵树的。树变了，结论
+    就不再关于将被交付的那棵树，所以必须**重新验证**一轮。
+
+    下一轮走的是**修复轮启动下一轮的那条路**
+    （:func:`_make_repair_on_complete`）：它已经会起一轮新的验证、判它、
+    判红就接着走修复链。复用它而不是另写一份，是为了让「再跑一轮」在
+    这个代码库里只有一种做法。
+
+    这一轮占**正常**的轮次预算：轮次是 ``round + 1``，预算用完了就按现有
+    的语义结束（返回停止原因，由调用方写下终态）。
+
+    Returns:
+        ``None`` —— 下一轮已经起了；或者一个停止原因（预算用完了）。
+    """
+    next_round = int(round_num) + 1
+    max_rounds = _verification_round_budget(plan_id)
+    if next_round > max_rounds:
+        _server.logger.warning(
+            "[base_drift] the close gate merged the base, but the round "
+            "budget is spent (round %d would exceed max_rounds=%d) — "
+            "the plan stops plan=%s",
+            next_round, max_rounds, plan_id,
+        )
+        return BASE_DRIFT_REVERIFY_EXHAUSTED_STOP_REASON
+
+    # 这一轮的 dispatch 绑定：理由写明它**为什么**跑 —— 是基准对齐。
+    _record_dispatch_bindings(
+        plan_dir, plan_id, reason=BASE_DRIFT_REVERIFY_REASON,
+    )
+
+    # 让这一行落在轮次行上：修复轮启动下一轮时算的是「当前轮次 + 1」。
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            verif.init_round(
+                plan_id, round_n=int(round_num), max_rounds=max_rounds,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — 写不上就按现有的行算
+        pass
+
+    on_complete = _make_repair_on_complete(
+        plan_id, project_dir, tool, round_token=round_token,
+    )
+    on_complete(0)
+    return None
+
+
+def _handle_close_base_drift_conflicts(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any,
+    round_num: int,
+    report: Any,
+    *,
+    tool: Optional[str] = None,
+    round_token: Any = None,
+) -> None:
+    """冲突：走现有的 base-drift 阻塞轮那条路。
+
+    2026-12-01：冲突不是「这一轮失败」，而是「这一轮测的不是 anybody 想
+    测的那棵树」。它被写成一条**被阻塞的轮次**（行 + 审计事件），冲突变成
+    一条修复任务交给执行器，执行器修完以后再验证一轮 —— 与轮前预检撞上
+    冲突时走的是同一条路。
+    """
+    def _record_terminal(
+        status: str, reason: str, token: Any = None,
+    ) -> None:
+        """写下终态 —— 与既有的那两处 hand-off 同一个说法。"""
+        _server._record_verification_terminal(
+            plan_id, status, reason,
+            round_token=_round_token_of(token) or round_token,
+        )
+
+    payload = _base_drift_payload(report)
+    task_id = _persist_close_base_drift_repair_task(
+        plan_id, plan_dir, project_dir, round_num, report,
+    )
+    # 这一轮的报告 —— 与既有那两处 hand-off 同一个形状：冲突的证据、
+    # 停止原因与它变成的那条任务。
+    round_report = {
+        "stop_reason": BASE_DRIFT_CONFLICTS_STOP_REASON,
+        "base_drift_conflicts": payload,
+        "base_drift_repair_task_id": task_id,
+    }
+    blocked = _base_drift_blocked_report(round_report) or dict(payload)
+    if _base_drift_round_action(round_report) == "repair":
+        # 冲突变成了任务 → 这一轮被阻塞，执行器去修，修完再验证一轮。
+        # 阻塞的轮次先写下来：行与审计事件是「这一轮没跑过」的证据，
+        # 交出去之前不能没有它们。
+        _record_base_drift_round_block(
+            plan_id, round_token, blocked, repair_task_id=task_id,
+        )
+        on_complete = _make_repair_on_complete(
+            plan_id, project_dir, tool, round_token=round_token,
+        )
+        _server._run_repair_execution_async(
+            plan_id, project_dir, tool=tool,
+            on_complete=on_complete,
+            scene=base_drift.BASE_DRIFT_MERGE_SCENE,
+        )
+        return
+    # 冲突没有变成任务：没有东西可修，这一轮到此为止，并说清为什么。
+    _server.logger.warning(
+        "[base_drift] the close gate found a conflict, but the "
+        "conflict became no repair task — stopping plan=%s", plan_id,
+    )
+    _record_terminal(
+        "loop_stopped", BASE_DRIFT_CONFLICTS_STOP_REASON,
+        token=round_token,
+    )
+
+
+def _close_base_alignment_gate(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any,
+    round_num: int,
+    *,
+    tool: Optional[str] = None,
+    round_token: Any = None,
+) -> bool:
+    """验证收口的基准对齐闸门。
+
+    返回 ``True`` 表示**这一轮不许进收尾阶段**（闸门挡住了）；返回
+    ``False`` 表示可以照旧往下走。
+
+    分派（按 :func:`base_drift.check_and_merge_base` 的状态）：
+
+    * ``none`` —— 已经一致，继续；
+    * ``merged`` —— 刚把上游合进来了，树变了：不许进收尾阶段；写下审计
+      事件，然后**开始下一轮验证**（round+1）。预算用完了就按现有语义
+      结束（终态 failed，停止原因看得出是基准对齐导致的）；
+    * ``conflicts`` —— 走现有的 base-drift 阻塞轮那条路（修复任务 +
+      执行器 + 再验证）；
+    * ``dirty_tree`` —— 工作树不干净，收不了口：终态 failed，
+      停止原因 ``base_drift_dirty_tree``；
+    * ``failed`` —— 同上，停止原因 ``base_drift_failed``；
+    * ``disabled`` / ``skipped`` —— 核验不了对齐：记一条 WARNING，然后
+      继续现有流程（收尾阶段自己也不合并了，所以它交付的仍然是刚才被
+      验证过的那棵树）。
+    """
+    if not project_dir:
+        _server.logger.warning(
+            "[base_drift] plan=%s has no project directory — the base "
+            "alignment could not be checked; the finishing stage goes on",
+            plan_id,
+        )
+        return False
+
+    try:
+        report = base_drift.check_and_merge_base(
+            project_dir,
+            config=base_drift.BaseDriftConfig.from_plan_dir(plan_dir),
+        )
+    except Exception as exc:  # noqa: BLE001 — 闸门坏了不许把轮次带下去
+        _server.logger.warning(
+            "[base_drift] the close gate could not check the base "
+            "alignment (plan=%s): %s", plan_id, exc,
+        )
+        return False
+
+    status = str(getattr(report, "status", "") or "")
+    if status == base_drift.STATUS_NONE:
+        return False
+
+    if status == base_drift.STATUS_MERGED:
+        _record_base_drift_close_merge(
+            plan_id, plan_dir, report, round_token,
+        )
+        stop_reason = _start_base_drift_reverify_round(
+            plan_id, plan_dir, project_dir, round_num,
+            tool=tool, round_token=round_token,
+        )
+        if stop_reason:
+            _server._record_verification_terminal(
+                plan_id, "failed", stop_reason, round_token=round_token,
+            )
+        return True
+
+    if status == base_drift.STATUS_CONFLICTS:
+        _handle_close_base_drift_conflicts(
+            plan_id, plan_dir, project_dir, round_num, report,
+            tool=tool, round_token=round_token,
+        )
+        return True
+
+    if status == base_drift.STATUS_DIRTY_TREE:
+        _server.logger.warning(
+            "[base_drift] the close gate could not align the base: the "
+            "working tree is dirty (plan=%s)", plan_id,
+        )
+        _server._record_verification_terminal(
+            plan_id, "failed", BASE_DRIFT_DIRTY_TREE_STOP_REASON,
+            round_token=round_token,
+        )
+        return True
+
+    if status == base_drift.STATUS_FAILED:
+        _server.logger.warning(
+            "[base_drift] the close gate could not align the base "
+            "(plan=%s)", plan_id,
+        )
+        _server._record_verification_terminal(
+            plan_id, "failed", BASE_DRIFT_FAILED_STOP_REASON,
+            round_token=round_token,
+        )
+        return True
+
+    # disabled / skipped（以及任何不认识的状态）：核验不了对齐。
+    _server.logger.warning(
+        "[base_drift] the base alignment could not be verified "
+        "(plan=%s status=%s) — the finishing stage goes on",
+        plan_id, status,
+    )
+    return False
+
+
 class _VerificationLoopOutcome:
     """Whether the loop ended the workflow or handed it off.
 
@@ -12673,6 +13125,18 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
             print(f"[Auto-Verification] Verification already running for {plan_id}, skipping duplicate auto-start")
             return
         _init_verification_state(plan_id, max_rounds)
+
+    # 2026-12-01: the tool this run uses is written onto the state, so
+    # the round the close gate starts (the base was merged in, so the
+    # round has to run again) uses the SAME tool as the round it
+    # follows.
+    try:
+        with _server._verification_lock:
+            _v_state = _server._verification_state.get(plan_id)
+            if isinstance(_v_state, dict):
+                _v_state["tool"] = tool
+    except Exception:  # noqa: BLE001 — 工具名写不上就用缺省的
+        pass
 
     # 2026-11-01: open the round and name it.  The ledger round is what
     # the coding tools below are registered into, and the state's copy

@@ -1198,20 +1198,58 @@ def test_an_upstream_merge_followed_by_a_hand_edit_is_still_a_violation(tmp_path
     assert "backend/upstream.py" in excinfo.value.paths, excinfo.value.paths
 
 
-def test_the_orchestrator_passes_an_upstream_merge_item(
+def _add_origin_remote(repo: Path, tmp_path: Path) -> Path:
+    """给仓一个真的 ``origin`` 远端 —— 基准核验要 fetch 它。
+
+    2026-12-01（基准对齐归验证，收尾只交付不合并）：收尾阶段不再执行
+    ``git merge origin/main``，它改成 ``git fetch origin`` + 祖先判据 ——
+    所以这个场景要有一个**真的**远端可 fetch。
+
+    Args:
+        repo: 仓的目录。
+        tmp_path: 远端仓落地的位置。
+
+    Returns:
+        远端仓的目录。
+    """
+    remote = tmp_path / "remote.git"
+    remote.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "--bare", "--quiet", str(remote)],
+        check=True,
+        capture_output=True,
+    )
+    # 远端的 HEAD 必须明确指着 main：``git init --bare`` 的默认 HEAD 跟
+    # git 编译时的默认分支走（CI 上不是 main），而这个远端里只有 main，
+    # HEAD 指错了会让人 clone 出一个**空工作树**（本地有
+    # init.defaultBranch=main 时看不出来）。
+    subprocess.run(
+        ["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"],
+        check=True,
+        capture_output=True,
+    )
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+    return remote
+
+
+def test_the_orchestrator_passes_an_upstream_merge_item_when_the_base_is_aligned(
     tmp_path: Path,
     plan_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """生产入口上：收尾要求书里那一条上游合并判 PASS。
+    """生产入口上：基准已对齐时，那一条上游合并判 PASS —— 而且没有合并。
 
-    真的 git、真的临时仓、真的编排器、真的执行器（不注入桩）—— 豁免
-    是在生产路径上生效的，不只是守卫单测里成立。
+    真的 git、真的临时仓、真的远端、真的编排器、真的执行器（不注入桩）。
+
+    2026-12-01：收尾阶段不再执行 ``git merge origin/main``，它核验的是
+    「基准已经对齐」这一事实。所以判 PASS 时 HEAD 一个字节都没有动。
     """
     repo = _make_repo(tmp_path / "repo")
-    _make_upstream_ref(repo)
+    _add_origin_remote(repo, tmp_path)
     monkeypatch.setenv("GIT_MERGE_AUTOEDIT", "no")
     monkeypatch.setenv("GIT_EDITOR", "true")
+    head_before = _git(repo, "rev-parse", "HEAD").strip()
     write_book(plan_dir, [book_item("merge-upstream", command=UPSTREAM_MERGE)])
     executor = CommandRunner(freeze(load_spec(plan_dir)), workspace=repo)
     orchestrator = PostProcessOrchestrator(
@@ -1226,7 +1264,83 @@ def test_the_orchestrator_passes_an_upstream_merge_item(
     entry = next(e for e in report["items"] if e["id"] == "merge-upstream")
     assert report["terminal_status"] == "completed", report["terminal_status"]
     assert entry["verdict"] == "PASS", entry
-    assert (repo / "backend" / "upstream.py").is_file(), "合并没把上游内容带进来"
+    assert "基准对齐已在验证收口完成，收尾阶段不合并" in entry["evidence_excerpt"], (
+        entry["evidence_excerpt"]
+    )
+    assert _git(repo, "rev-parse", "HEAD").strip() == head_before, (
+        "收尾阶段不许合并：HEAD 不许动"
+    )
+
+
+def test_the_orchestrator_fails_an_upstream_merge_item_when_the_branch_is_behind(
+    tmp_path: Path,
+    plan_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """生产入口上：分支落后上游 → 判 FAIL，收尾阶段不替它合。
+
+    2026-12-01：基准对齐属于**验证收口**；收尾阶段只交付，不合并。
+    """
+    repo = _make_repo(tmp_path / "repo")
+    remote = _add_origin_remote(repo, tmp_path)
+    # 上游往前走一步：这个仓就落后了
+    upstream = tmp_path / "upstream"
+    subprocess.run(
+        ["git", "clone", "--quiet", "-b", "main", str(remote), str(upstream)],
+        check=True,
+        capture_output=True,
+    )
+    for key, value in (
+        ("user.email", "runner@example.com"),
+        ("user.name", "runner"),
+        ("commit.gpgsign", "false"),
+    ):
+        subprocess.run(
+            ["git", "-C", str(upstream), "config", key, value], check=True
+        )
+    (upstream / "backend" / "upstream.py").write_text(
+        "UPSTREAM = 1\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(upstream), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(upstream), "commit", "--quiet", "-m", "upstream"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(upstream), "push", "--quiet", "origin", "HEAD:refs/heads/main"],
+        check=True,
+        capture_output=True,
+    )
+
+    monkeypatch.setenv("GIT_MERGE_AUTOEDIT", "no")
+    monkeypatch.setenv("GIT_EDITOR", "true")
+    head_before = _git(repo, "rev-parse", "HEAD").strip()
+    write_book(plan_dir, [book_item("merge-upstream", command=UPSTREAM_MERGE)])
+    executor = CommandRunner(freeze(load_spec(plan_dir)), workspace=repo)
+    orchestrator = PostProcessOrchestrator(
+        PLAN_ID,
+        plan_dir=plan_dir,
+        executor=executor,
+        sink=FakeNotifier(),
+    )
+
+    report = orchestrator.start()
+
+    entry = next(e for e in report["items"] if e["id"] == "merge-upstream")
+    assert report["terminal_status"] == "postprocess_failed", (
+        report["terminal_status"]
+    )
+    assert entry["verdict"] == "FAIL", entry
+    assert "分支落后 origin/main" in entry["evidence_excerpt"], (
+        entry["evidence_excerpt"]
+    )
+    assert _git(repo, "rev-parse", "HEAD").strip() == head_before, (
+        "收尾阶段不许合并：HEAD 不许动"
+    )
+    assert not (repo / "backend" / "upstream.py").exists(), (
+        "上游的内容不许被带进来"
+    )
 
 
 # ---------------------------------------------------------------------

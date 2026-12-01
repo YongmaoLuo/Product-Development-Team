@@ -102,6 +102,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ALLOWED_BINARIES",
+    "ALIGNMENT_CHECK_COMMAND",
+    "ALIGNMENT_FETCH_COMMAND",
     "DECLARED_SQUASH_COMMAND",
     "DECLARED_SQUASH_TARGET",
     "FINISHING_ARTIFACT_ROOT",
@@ -205,6 +207,24 @@ DECLARED_SQUASH_COMMAND: Tuple[str, ...] = ("git", "reset", "--soft")
 #: 声明的 squash 条目压扁到的基线 —— 与声明的上游合并同形（那条也只认
 #: ``origin/main``）。别的基线不是「声明的那一条」。
 DECLARED_SQUASH_TARGET: str = "origin/main"
+
+#: 2026-12-01（基准对齐归验证，收尾只交付不合并）：收尾阶段**不再执行**
+#: :data:`UPSTREAM_MERGE_COMMAND`。这一条命令改为一次**核验**：先 fetch
+#: 上游，再用 git 自己的祖先判据问「上游是不是已经在我的历史里了」。
+#:
+#: 事故的形状是：验证在分支树 A 上全绿，收尾阶段才把上游合进来，交付的
+#: 树 B 从来没有被验证过。所以合入上游这件事被搬到了**验证收口**（那里
+#: 合完会重新验证），收尾阶段只负责核验「基准已经对齐」这一事实。
+#:
+#: 两条命令都只读：``fetch`` 只更新远端跟踪引用，``merge-base`` 只问祖先
+#: 关系。它们都不动工作树，也不产生提交。
+ALIGNMENT_FETCH_COMMAND: Tuple[str, ...] = ("git", "fetch", "origin")
+
+#: 基准对齐的判据命令 —— 退出码 0 表示「``origin/main`` 已经是 ``HEAD``
+#: 的祖先」，也就是上游的内容已经在被验证过的那棵树里了。
+ALIGNMENT_CHECK_COMMAND: Tuple[str, ...] = (
+    "git", "merge-base", "--is-ancestor", "origin/main", "HEAD",
+)
 
 
 class CommandRejected(Exception):
@@ -324,6 +344,16 @@ class CommandRunner:
 
         self._check_declared(item_id, argv)
 
+        # 2026-12-01（基准对齐归验证，收尾只交付不合并）：声明的那一条
+        # 上游合并**不再执行**。收尾阶段把「合入上游」这件事交给验证
+        # 收口（那里合完会重新验证一遍），这里只**核验**基准是不是已经
+        # 对齐 —— 上游的内容是不是已经在被验证过的那棵树里。
+        #
+        # 这条分支在放行之后、spawn 之前：``git merge origin/main`` 一个
+        # 字符都没有跑过，所以工作树、HEAD 与提交历史都没有被它动过。
+        if _is_upstream_merge(item):
+            return self._base_alignment_evidence(item_id, declared_target)
+
         if approved_command:
             # 人已经批准了这条动作：不再问第二次，直接进 spawn。
             argv = self._approved_argv(item_id, argv, approved_command)
@@ -401,6 +431,106 @@ class CommandRunner:
             action=_action_of(argv),
             command=list(argv),
             target=_target_of(declared_target, argv, item_id),
+        )
+        return evidence, audit
+
+    def _base_alignment_evidence(
+        self, item_id: str, declared_target: str,
+    ) -> Tuple[EvidenceRecord, AuditRecord]:
+        """核验基准是否已经对齐 —— 收尾阶段不再合并上游。
+
+        2026-12-01（基准对齐归验证，收尾只交付不合并）：这一条是要求书
+        里那一条 ``git merge origin/main`` 的**替代**。它做两件只读的事：
+
+        1. ``git fetch origin`` —— 让远端跟踪引用是最新的；
+        2. ``git merge-base --is-ancestor origin/main HEAD`` —— 用 git 自己
+           的祖先判据问「上游是不是已经在我的历史里了」。
+
+        对齐了（退出码 0）→ 判 PASS：基准对齐这件事已经在**验证收口**
+        完成，收尾阶段只是核验它没有被人改掉。
+        没对齐 → 判 FAIL：分支落后上游，而**基准对齐属于验证收口**，
+        收尾阶段不替它合 —— 请重跑验证。证据里写明落后/领先多少。
+
+        fetch 失败 → 判 FAIL：核验不了对齐，就不能说对齐了。
+
+        产出的证据里带着两个 sha（``HEAD`` 与 ``origin/main``），所以
+        「对齐」这一条是可以被第三方复核的事实，而不是一句承诺。
+
+        Returns:
+            ``(EvidenceRecord, AuditRecord)`` —— 证据的退出码 0 表示对齐，
+            非 0 表示没对齐或核验不了；审计三元组记的是**真的跑过**的
+            那条核验命令，不是被取代的那条合并命令。
+        """
+
+        def _git(argv: Sequence[str]) -> Any:
+            """跑一条只读的 git 命令（不经 shell，argv 数组）。"""
+            return self._run(
+                list(argv),
+                cwd=str(self.workspace),
+                shell=False,
+                capture_output=True,
+                text=True,
+            )
+
+        def _out(completed: Any) -> str:
+            """一条命令的 stdout（去掉首尾空白）。"""
+            return _stream_text(completed, "stdout").strip()
+
+        fetch = _git(ALIGNMENT_FETCH_COMMAND)
+        fetch_code = _returncode(fetch)
+        fetch_err = _stream_text(fetch, "stderr") or _stream_text(
+            fetch, "stdout"
+        )
+
+        check = _git(ALIGNMENT_CHECK_COMMAND)
+        check_code = _returncode(check)
+
+        head = _out(_git(["git", "rev-parse", "HEAD"]))
+        base = _out(_git(["git", "rev-parse", "origin/main"]))
+        behind, ahead = _base_divergence(
+            _out(_git(["git", "rev-list", "--left-right", "--count",
+                       "origin/main...HEAD"]))
+        )
+
+        if fetch_code != 0:
+            # 核验不了对齐 —— 不能说对齐了，也不能替它合。
+            exit_code = 1
+            stdout = (
+                "无法核验基准对齐：git fetch origin 失败；"
+                "基准对齐属于验证收口，请重跑验证\n"
+                f"HEAD={head}\n"
+                f"origin/main={base}"
+            )
+            stderr = fetch_err
+        elif check_code == 0:
+            exit_code = 0
+            stdout = (
+                "基准对齐已在验证收口完成，收尾阶段不合并\n"
+                f"HEAD={head}\n"
+                f"origin/main={base}"
+            )
+            stderr = ""
+        else:
+            exit_code = 1
+            stdout = (
+                f"分支落后 origin/main（behind={behind}, ahead={ahead}）；"
+                "基准对齐属于验证收口，请重跑验证\n"
+                f"HEAD={head}\n"
+                f"origin/main={base}"
+            )
+            stderr = _stream_text(check, "stderr")
+
+        evidence = EvidenceRecord(
+            item_id=item_id,
+            command=list(ALIGNMENT_CHECK_COMMAND),
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+        )
+        audit = AuditRecord(
+            action="base-alignment-check",
+            command=list(ALIGNMENT_CHECK_COMMAND),
+            target=declared_target or item_id,
         )
         return evidence, audit
 
@@ -914,6 +1044,25 @@ def _target_of(declared_target: str, argv: Sequence[str], item_id: str) -> str:
         if positional:
             return positional[0]
     return item_id
+
+
+def _base_divergence(raw: str) -> Tuple[int, int]:
+    """``git rev-list --left-right --count`` 的两个数：落后多少、领先多少。
+
+    左边的数是「只在 ``origin/main`` 里、不在 ``HEAD`` 里」的提交数 ——
+    也就是**落后**；右边是「只在 ``HEAD`` 里」的提交数 —— 也就是**领先**。
+
+    读不出来时两个数都是 0：数字读不出来不是「没有落后」，但证据里
+    写着的两个 0 是一句「读不出来」，而不是一句谎话 —— 而判 PASS/FAIL
+    靠的是祖先判据，不是这两个数。
+    """
+    parts = str(raw or "").split()
+    if len(parts) < 2:
+        return 0, 0
+    try:
+        return int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        return 0, 0
 
 
 def _returncode(completed: Any) -> Optional[int]:

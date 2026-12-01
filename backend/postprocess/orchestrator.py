@@ -307,6 +307,11 @@ class PostProcessOrchestrator:
         # the offending action behind a human's back.
         self._violation: Optional[Dict[str, Any]] = None
         self._halted: bool = False
+        # 2026-12-01: the base was not aligned with the upstream when the
+        # merge item was judged.  The stage stops there, and the terminal
+        # status is a failure even when the item was optional: the tree
+        # this stage would deliver is not the tree that was verified.
+        self._base_misaligned: bool = False
 
     # ------------------------------------------------------------------
     # The public surface
@@ -332,6 +337,7 @@ class PostProcessOrchestrator:
         self._carried = {}
         self._violation = None
         self._halted = False
+        self._base_misaligned = False
 
         items = list(self._frozen.spec.items)
 
@@ -416,6 +422,7 @@ class PostProcessOrchestrator:
         self._carried = {}
         self._violation = None
         self._halted = False
+        self._base_misaligned = False
 
         items = list(self._frozen.spec.items)
 
@@ -907,6 +914,17 @@ class PostProcessOrchestrator:
 
         verdict = self._judge_item(item)
         self._verdicts[item.id] = verdict
+        # 2026-12-01（基准对齐归验证，收尾只交付不合并）：基准没对齐时，
+        # 这一轮到此为止 —— 后面那条 squash / commit / push / PR **一项都
+        # 不许跑**。收尾阶段交付的是一棵已经被验证过的树；基准没对齐时
+        # 那棵树不是它，所以这一轮不能带着一棵没对齐的树去压扁、提交、
+        # 推送、开 PR。
+        #
+        # ``_halted`` 同时挡掉了重试轮：基准没对齐不是一条会自己变好的
+        # 判据，重跑一次只会再判一次 FAIL。
+        if not verdict.passed and _is_upstream_merge(item):
+            self._base_misaligned = True
+            self._halted = True
         mark(
             self._plan_id,
             item.id,
@@ -1329,11 +1347,16 @@ class PostProcessOrchestrator:
         required_failed = [item.id for item in failed if item.required]
         waiting = [item for item in items if self._verdict_of(item) == VERDICT_WAITING]
 
-        if required_failed or self._violation is not None:
+        if required_failed or self._violation is not None or self._base_misaligned:
             # A product-code violation fails the stage even when the item
             # that caused it was optional: the finishing stage is not
             # allowed to change the product code, and that is a fact
             # about the stage, not about one item's requirement.
+            #
+            # 2026-12-01: the same is true of a base that is not aligned
+            # with the upstream. The tree this stage would deliver is not
+            # the tree that was verified, so the stage fails — whether or
+            # not the merge item was required.
             terminal: Optional[str] = TERMINAL_STATUS_FAILED
         elif waiting:
             # The stage is suspended, not finished: a report written now
@@ -1421,7 +1444,14 @@ class PostProcessOrchestrator:
             return self._settled.get(item.id, VERDICT_WAITING)
         if verdict.passed:
             return VERDICT_PASS
-        if item.required or self._violated_item() == item.id:
+        if (
+            item.required
+            or self._violated_item() == item.id
+            # 2026-12-01: a base that is not aligned with the upstream is
+            # a FAIL, not a SKIPPED — the item ran, it ran into a fact it
+            # could not fix, and the stage stopped there.
+            or (self._base_misaligned and _is_upstream_merge(item))
+        ):
             return VERDICT_FAIL
         return VERDICT_SKIPPED
 
