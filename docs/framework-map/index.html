@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>框架地图 · Framework map</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="stars" aria-hidden="true"></canvas>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-title">框架地图</span>
+    <span class="brand-sub">Framework map</span>
+  </div>
+  <nav class="breadcrumb" id="breadcrumb" aria-label="面包屑">
+    <button type="button" class="crumb" data-level="global">全局</button>
+  </nav>
+  <div class="search-wrap">
+    <input id="search" type="search" autocomplete="off" spellcheck="false"
+           placeholder="搜索相位 id / 标签（按 / 聚焦）" aria-label="搜索相位">
+    <span class="search-hint" id="search-hint"></span>
+  </div>
+</header>
+
+<main class="stage">
+  <div id="cy" class="cy"></div>
+  <aside id="panel" class="panel" hidden aria-live="polite"></aside>
+</main>
+
+<footer class="footer" id="stats"></footer>
+
+<div id="tooltip" class="tooltip" hidden></div>
+
+<div id="fatal" class="fatal" hidden>
+  <div class="fatal-box">
+    <h2>框架地图加载失败</h2>
+    <p id="fatal-detail"></p>
+    <p class="fatal-hint">
+      页面本身是静态的：它只缺 <code>graph.json</code>。
+      在仓库根目录运行 <code>python3 scripts/generate_framework_map.py</code> 可以重新生成。
+    </p>
+  </div>
+</div>
+
+<script src="vendor/cytoscape.min.js"></script>
+<script src="vendor/layout-base.min.js"></script>
+<script src="vendor/cose-base.min.js"></script>
+<script src="vendor/cytoscape-fcose.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
