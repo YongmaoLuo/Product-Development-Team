@@ -1,0 +1,1550 @@
+{
+  "edges": [
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "interview",
+      "target": "interview_complete"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "interview_complete",
+      "target": "prd_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_generation",
+      "target": "prd_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_review",
+      "target": "prd_refining"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_review",
+      "target": "prd_approved"
+    },
+    {
+      "kinds": [
+        "dedicated"
+      ],
+      "source": "prd_review",
+      "target": "tasks_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_refining",
+      "target": "prd_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_approved",
+      "target": "prd_refining"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_approved",
+      "target": "arch_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_approved",
+      "target": "test_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_approved",
+      "target": "preflight_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_approved",
+      "target": "tasks_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "prd_approved",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_generation",
+      "target": "arch_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_review",
+      "target": "arch_refining"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_review",
+      "target": "arch_approved"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_refining",
+      "target": "arch_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_approved",
+      "target": "arch_refining"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_approved",
+      "target": "test_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_approved",
+      "target": "preflight_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_approved",
+      "target": "tasks_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "arch_approved",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_generation",
+      "target": "test_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_generation",
+      "target": "test_approved"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_review",
+      "target": "test_refining"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_review",
+      "target": "test_approved"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_refining",
+      "target": "test_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_approved",
+      "target": "test_refining"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_approved",
+      "target": "preflight_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_approved",
+      "target": "tasks_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "test_approved",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "preflight_review",
+      "target": "prd_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "preflight_review",
+      "target": "arch_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "preflight_review",
+      "target": "test_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "preflight_review",
+      "target": "tasks_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "tasks_generation",
+      "target": "ready"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "tasks_generation",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "tasks_generation",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "tasks_generation",
+      "target": "verification_plan_review"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "ready",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "ready",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "ready",
+      "target": "verification"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "ready",
+      "target": "verification_running"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "ready",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "queued",
+      "target": "ready"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "queued",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "queued",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "executing",
+      "target": "ready"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "executing",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "executing",
+      "target": "waiting_for_quota"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "executing",
+      "target": "verification"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "executing",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "executing",
+      "target": "user_stopping"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "executing",
+      "target": "completed"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "executing",
+      "target": "failed"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "executing",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "waiting_for_quota",
+      "target": "ready"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "waiting_for_quota",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "waiting_for_quota",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "waiting_for_quota",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_plan_review",
+      "target": "tasks_generation"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_plan_review",
+      "target": "verification"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_plan_review",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification",
+      "target": "verification_running"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification",
+      "target": "verification_failed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification",
+      "target": "verification_loop_stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_running",
+      "target": "verify_first_pass"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_running",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_running",
+      "target": "verification_failed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_running",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_running",
+      "target": "user_stopping"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_running",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_first_pass",
+      "target": "verify_recheck"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_first_pass",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_first_pass",
+      "target": "verification_failed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verify_first_pass",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_first_pass",
+      "target": "verification_loop_stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_first_pass",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_recheck",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_recheck",
+      "target": "verification_failed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verify_recheck",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_recheck",
+      "target": "verification_loop_stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verify_recheck",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_passed",
+      "target": "post_processing"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_failed",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_failed",
+      "target": "verification_repairing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_failed",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_failed",
+      "target": "verification_loop_stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_failed",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_repairing",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_repairing",
+      "target": "verification"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_repairing",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_repairing",
+      "target": "verification_failed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_repairing",
+      "target": "blocked_on_framework_fix"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_repairing",
+      "target": "user_stopping"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_repairing",
+      "target": "verification_loop_stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_repairing",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "blocked_on_framework_fix",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "blocked_on_framework_fix",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "user_stopping",
+      "target": "verification"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "user_stopping",
+      "target": "verification_repairing"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "user_stopping",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_loop_stopped",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "verification_loop_stopped",
+      "target": "failed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "completed",
+      "target": "verification"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "completed",
+      "target": "verification_passed"
+    },
+    {
+      "kinds": [
+        "verification"
+      ],
+      "source": "completed",
+      "target": "verification_failed"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "failed",
+      "target": "ready"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "failed",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "failed",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "failed",
+      "target": "stopped"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "stopped",
+      "target": "ready"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "stopped",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main",
+        "verification"
+      ],
+      "source": "stopped",
+      "target": "executing"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "archived",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "post_processing",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "post_processing",
+      "target": "completed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "post_processing",
+      "target": "postprocess_failed"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "postprocess_failed",
+      "target": "post_processing"
+    }
+  ],
+  "group_edges": [
+    {
+      "count": 2,
+      "source": "creation",
+      "target": "intake"
+    },
+    {
+      "count": 4,
+      "source": "creation",
+      "target": "execution"
+    },
+    {
+      "count": 1,
+      "source": "creation",
+      "target": "verification"
+    },
+    {
+      "count": 2,
+      "source": "intake",
+      "target": "execution"
+    },
+    {
+      "count": 2,
+      "source": "intake",
+      "target": "verification"
+    },
+    {
+      "count": 2,
+      "source": "intake",
+      "target": "terminal"
+    },
+    {
+      "count": 4,
+      "source": "execution",
+      "target": "intake"
+    },
+    {
+      "count": 2,
+      "source": "execution",
+      "target": "verification"
+    },
+    {
+      "count": 1,
+      "source": "execution",
+      "target": "blocked"
+    },
+    {
+      "count": 4,
+      "source": "execution",
+      "target": "terminal"
+    },
+    {
+      "count": 1,
+      "source": "verification",
+      "target": "creation"
+    },
+    {
+      "count": 1,
+      "source": "verification",
+      "target": "execution"
+    },
+    {
+      "count": 1,
+      "source": "verification",
+      "target": "postprocess"
+    },
+    {
+      "count": 6,
+      "source": "verification",
+      "target": "blocked"
+    },
+    {
+      "count": 9,
+      "source": "verification",
+      "target": "terminal"
+    },
+    {
+      "count": 1,
+      "source": "postprocess",
+      "target": "intake"
+    },
+    {
+      "count": 1,
+      "source": "postprocess",
+      "target": "terminal"
+    },
+    {
+      "count": 1,
+      "source": "blocked",
+      "target": "intake"
+    },
+    {
+      "count": 1,
+      "source": "blocked",
+      "target": "terminal"
+    },
+    {
+      "count": 5,
+      "source": "terminal",
+      "target": "intake"
+    },
+    {
+      "count": 2,
+      "source": "terminal",
+      "target": "execution"
+    },
+    {
+      "count": 3,
+      "source": "terminal",
+      "target": "verification"
+    }
+  ],
+  "group_facts": {
+    "blocked": [
+      {
+        "label": "唯一阻塞的 base drift 状态",
+        "value": "conflicts"
+      },
+      {
+        "label": "状态 → 事件名映射",
+        "value": "7 个稳定事件名"
+      }
+    ],
+    "creation": [
+      {
+        "label": "创建相位数",
+        "value": "16"
+      },
+      {
+        "label": "相位标签真源",
+        "value": "PHASE_LABELS（plan_state.py:728）"
+      }
+    ],
+    "execution": [
+      {
+        "label": "默认全局并发上限",
+        "value": "5"
+      },
+      {
+        "label": "调度器动作闭集",
+        "value": "promote / pause / resume / start"
+      },
+      {
+        "label": "tick 相位序",
+        "value": "refresh_config → read_state → reconcile_queue → reconcile_capacity → converge → fill → execute → record"
+      },
+      {
+        "label": "拒绝理由词表",
+        "value": "13 个闭集词"
+      },
+      {
+        "label": "框架修复车道优先级",
+        "value": "0（普通计划 1）"
+      }
+    ],
+    "intake": [
+      {
+        "label": "等待相位",
+        "value": "queued（唯一等待相位）"
+      },
+      {
+        "label": "历史别名",
+        "value": "ready → queued"
+      }
+    ],
+    "postprocess": [
+      {
+        "label": "收尾续跑上限",
+        "value": "2"
+      }
+    ],
+    "terminal": [
+      {
+        "label": "终态数",
+        "value": "4"
+      },
+      {
+        "label": "终态集合",
+        "value": "archived / completed / failed / stopped"
+      }
+    ],
+    "verification": [
+      {
+        "label": "裁决状态闭集",
+        "value": "PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE"
+      },
+      {
+        "label": "默认验证轮数上限",
+        "value": "4"
+      },
+      {
+        "label": "同指纹修复上限",
+        "value": "2"
+      },
+      {
+        "label": "base drift 状态数",
+        "value": "7"
+      }
+    ]
+  },
+  "groups": [
+    {
+      "color": "#38bdf8",
+      "desc": "访谈 -> PRD -> 架构 -> 测试 -> 预检 -> 任务生成：把一句话需求变成可执行的任务集。",
+      "id": "creation",
+      "kind": "flow",
+      "label": "创建"
+    },
+    {
+      "color": "#f59e0b",
+      "desc": "计划进入调度器收件箱的等待相位，以及快车道导入失败的落点。",
+      "id": "intake",
+      "kind": "flow",
+      "label": "接入"
+    },
+    {
+      "color": "#34d399",
+      "desc": "执行子进程正在跑任务，以及所有 provider 都无余量时的停驻。",
+      "id": "execution",
+      "kind": "flow",
+      "label": "执行"
+    },
+    {
+      "color": "#a78bfa",
+      "desc": "验证子机的轮次结构：验证计划书、首轮、重跑、修复与计划级停止。",
+      "id": "verification",
+      "kind": "flow",
+      "label": "验证"
+    },
+    {
+      "color": "#2dd4bf",
+      "desc": "可选的收尾阶段与它的续跑预算；失败后等人决定是否再跑一次。",
+      "id": "postprocess",
+      "kind": "flow",
+      "label": "收尾"
+    },
+    {
+      "color": "#f87171",
+      "desc": "被框架缺陷挡住：让出执行/验证槽位，回调度队列等修复合入。",
+      "id": "blocked",
+      "kind": "branch",
+      "label": "阻塞"
+    },
+    {
+      "color": "#94a3b8",
+      "desc": "完成、失败、停止、归档：计划生命周期的终点。",
+      "id": "terminal",
+      "kind": "endpoint",
+      "label": "终态"
+    }
+  ],
+  "phases": [
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "访谈中，唯一出边是访谈完成",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "interview",
+      "label": "需求澄清",
+      "line": 730,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "访谈完成，出边到 PRD 生成",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "interview_complete",
+      "label": "需求完成",
+      "line": 731,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "PRD 生成中，出边到 PRD 审阅",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "prd_generation",
+      "label": "PRD 生成",
+      "line": 732,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "PRD 审阅；可退回修订或通过；另有专用边直接进 `tasks_generation`（仅 `start_verification_plan_generation` 可走，通用 `POST /api/plan/{id}/phase` 走不到）",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "prd_review",
+      "label": "PRD 审阅",
+      "line": 733,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "PRD 修订中，出边回 `prd_review`",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "prd_refining",
+      "label": "PRD 修订中",
+      "line": 734,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "PRD 通过；可回修订，或直接跳到架构/测试/预检/任务生成/执行",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "prd_approved",
+      "label": "PRD 通过",
+      "line": 735,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "架构设计中，出边到 `arch_review`",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "arch_generation",
+      "label": "架构设计",
+      "line": 736,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "架构审阅；可退修或通过",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "arch_review",
+      "label": "架构审阅",
+      "line": 737,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "架构修订中，出边回 `arch_review`",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "arch_refining",
+      "label": "架构修订中",
+      "line": 738,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "架构通过；可退修，或跳到测试/预检/任务生成/执行",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "arch_approved",
+      "label": "架构通过",
+      "line": 739,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "测试设计中，出边到 `test_review` 或直接 `test_approved`",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "test_generation",
+      "label": "测试设计",
+      "line": 740,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "测试审阅；可退修或通过",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "test_review",
+      "label": "测试审阅",
+      "line": 741,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "测试修订中，出边回 `test_review`",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "test_refining",
+      "label": "测试修订中",
+      "line": 742,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "测试通过；可退修，或跳到预检/任务生成/执行",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "test_approved",
+      "label": "测试通过",
+      "line": 743,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "预检审阅；可回到任一 `*_review` 或进任务生成",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "preflight_review",
+      "label": "预检审阅",
+      "line": 744,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": true,
+      "desc": "任务生成；出边 `ready`(→`queued`)/`queued`/`executing`/`verification_plan_review`",
+      "file": "backend/plan_state.py",
+      "group": "creation",
+      "id": "tasks_generation",
+      "label": "任务生成",
+      "line": 745,
+      "terminal": false
+    },
+    {
+      "alias_of": "queued",
+      "creation": false,
+      "desc": "历史别名，语义 = `queued`（等人决定何时开始）；读路径归一化，写路径不再产生",
+      "file": "backend/plan_state.py",
+      "group": "intake",
+      "id": "ready",
+      "label": "排队中",
+      "line": 752,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "唯一等待相位，也是调度器的收件箱；出边 `ready`/`executing`/`stopped`",
+      "file": "backend/plan_state.py",
+      "group": "intake",
+      "id": "queued",
+      "label": "排队中",
+      "line": 749,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "执行中；出边 `completed`/`failed`/`stopped`/`ready`/`queued`/`waiting_for_quota`/`blocked_on_framework_fix`，验证子表另加 `verification`/`completed`/`failed`/`stopped`/`ready`/`queued`/`user_stopping`",
+      "file": "backend/plan_state.py",
+      "group": "execution",
+      "id": "executing",
+      "label": "执行中",
+      "line": 753,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "所有 provider 无余量而停驻（执行期状态，非工作流相位，非终态）",
+      "file": "backend/plan_state.py",
+      "group": "execution",
+      "id": "waiting_for_quota",
+      "label": "等待配额",
+      "line": 756,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "验证分支的计划书人工审阅门；出边 `verification`/`tasks_generation`/`stopped`；不在执行门禁之后",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verification_plan_review",
+      "label": "计划书待审",
+      "line": 758,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "初次验证（待验证 / HITL 停轮后的静止相位）；出边 `verification_running`/`verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verification",
+      "label": "初次验证",
+      "line": 759,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "验证轮正在跑；出边 `verify_first_pass`/`verification_passed`/`verification_failed`/`user_stopping`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verification_running",
+      "label": "验证中",
+      "line": 760,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "首轮验证；出边 `verify_recheck`/`verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verify_first_pass",
+      "label": "初次验证",
+      "line": 761,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "重跑验证；出边 `verification_passed`/`verification_failed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verify_recheck",
+      "label": "重跑验证",
+      "line": 762,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "验证通过 —— 冻结的安全边界：验证子表出边为空；唯一前向边在主表 `→ post_processing`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verification_passed",
+      "label": "验证通过",
+      "line": 763,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "验证失败；出边 `verification_repairing`/`verification_passed`/`verification_loop_stopped`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verification_failed",
+      "label": "验证失败",
+      "line": 764,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "修复轮；出边 `verification`/`verification_passed`/`verification_loop_stopped`/`verification_failed`/`executing`/`user_stopping`/`stopped`；主表另加 `blocked_on_framework_fix`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verification_repairing",
+      "label": "生成修复任务",
+      "line": 765,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "被框架缺陷阻塞（非终态、非失败）；出边 `queued`/`stopped`",
+      "file": "backend/plan_state.py",
+      "group": "blocked",
+      "id": "blocked_on_framework_fix",
+      "label": "被框架缺陷阻塞",
+      "line": 807,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "计划级「正在停止」中间相位（执行/验证/修复共用一个名字）；出边 `stopped`/`verification`/`verification_repairing`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "user_stopping",
+      "label": "正在停止",
+      "line": 801,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "验证循环停止（非终态）；出边 `failed`/`verification_passed`",
+      "file": "backend/plan_state.py",
+      "group": "verification",
+      "id": "verification_loop_stopped",
+      "label": "循环停止",
+      "line": 766,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "快车道导入失败（非终态、可查找、调度器不捡）；转移表无对应行 —— 查不到声明的出边，只有 `archived` 通用目标适用",
+      "file": "backend/plan_state.py",
+      "group": "intake",
+      "id": "import_failed",
+      "label": "导入失败",
+      "line": 786,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "真做完了；主表出边 `verification`；验证子表出边 `verification_passed`/`verification_failed`",
+      "file": "backend/plan_state.py",
+      "group": "terminal",
+      "id": "completed",
+      "label": "已完成",
+      "line": 788,
+      "terminal": true
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "失败；出边 `executing`/`ready`/`queued`/`stopped`",
+      "file": "backend/plan_state.py",
+      "group": "terminal",
+      "id": "failed",
+      "label": "失败",
+      "line": 789,
+      "terminal": true
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "已停；出边 `executing`/`ready`/`queued`",
+      "file": "backend/plan_state.py",
+      "group": "terminal",
+      "id": "stopped",
+      "label": "已停止",
+      "line": 790,
+      "terminal": true
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "主动归档、永远别再跑；唯一出边 `queued`（显式恢复）",
+      "file": "backend/plan_state.py",
+      "group": "terminal",
+      "id": "archived",
+      "label": "已归档",
+      "line": 796,
+      "terminal": true
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "可选收尾阶段（非终态）；出边 `completed`/`postprocess_failed`/`queued`",
+      "file": "backend/plan_state.py",
+      "group": "postprocess",
+      "id": "post_processing",
+      "label": "收尾中",
+      "line": 777,
+      "terminal": false
+    },
+    {
+      "alias_of": null,
+      "creation": false,
+      "desc": "收尾失败、等人决定是否续跑；出边 `post_processing`",
+      "file": "backend/plan_state.py",
+      "group": "postprocess",
+      "id": "postprocess_failed",
+      "label": "收尾失败",
+      "line": 778,
+      "terminal": false
+    }
+  ],
+  "schema": 1,
+  "source_hash": {
+    "base_drift.py": "639e6773da4bbfd661ae1bbe9383a80b3084a836477c678bb66d44edad35bc5f",
+    "engine.py": "3ce23a7894f41fcda6e4e92f88800e59017aa11a4dbdd7ccfce2bf7ff73b9eda",
+    "plan_state.py": "672b6a05c209313ab87575b653be59b2f814f1c5f6e5439a24700295b71c4ad3"
+  },
+  "stats": {
+    "edge_count": 122,
+    "phase_count": 38
+  }
+}
