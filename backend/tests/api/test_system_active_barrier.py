@@ -21,7 +21,9 @@ PRD 的硬约束：「scheduler 与 nightly 等计划之外的执行器不在本
 2. 进程内的两个字典**不再是**名单的来源 —— 往里塞一条记录不会让计划上名单；
 3. 活着的执行器让计划上名单，活着的**服务 / 子进程**不会；
 4. 非 dispatch 相位（生成阶段）里残留的执行器行不算「在执行中」；
-5. 响应体的形状不变（五个键）。
+5. 响应体的形状是**合并后**的形状：本分支的五个键，加上调度面板带来的三个
+   （``plan_count`` / ``active_entries`` / ``active_entries_label``）——
+   两个接口读的是同一支队伍，所以两种说法一起走。
 """
 
 from __future__ import annotations
@@ -316,12 +318,27 @@ def test_a_generation_phase_with_a_stale_executor_row_is_not_reported(
 
 
 def test_the_answer_keeps_its_shape() -> None:
-    """The five keys the supervisor reads are still there."""
+    """The keys the supervisor reads are still there.
+
+    The shape is the **merged** one: the five keys this branch's
+    contract names, plus the three the scheduler's panel added
+    (``plan_count`` / ``active_entries`` / ``active_entries_label`` —
+    the plan count and the entry count, each with its unit, so a
+    reader cannot tell a plan count from an entry count).  Both
+    endpoints read the same fleet, so both spellings travel together.
+
+    The set is compared exactly: a key that quietly appears is a shape
+    change, and a key that quietly disappears is a supervisor that
+    stops being answered.
+    """
     body = _active_body()
 
     assert set(body) == {
         "execution_running",
         "verification_running",
+        "plan_count",
+        "active_entries",
+        "active_entries_label",
         "total_active",
         "details",
         "paused_executions",

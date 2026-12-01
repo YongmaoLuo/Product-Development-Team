@@ -112,8 +112,9 @@ CALL_POINTS: Tuple[str, ...] = (
 #: 五个调用点在共存目录上的答案（状态码）。
 #:
 #: 只有任务生成入口还答 409 —— 共存是**单向**的。``verification_start`` 不在
-#: 这张表里：它的答案由验证流水线自己的门决定（计划书翻译、等价性、CAS），
-#: 本文件只钉「产物门不再拦它」这一条。
+#: 这张表里：它的答案由**相位门**决定（本分支的入场判定收敛到相位门，见
+#: ``tests/api/test_start_rejection_semantics.py``），本文件只钉「产物门不再
+#: 拦它」这一条。
 COEXISTENCE_STATUS: Dict[str, int] = {
     "tasks_generate": 409,
     "plan_status": 200,
@@ -322,7 +323,8 @@ def test_five_call_points_return_coexist_semantics(
       任务、后补计划书」，不允许把一条纯验证分支的 plan 改造成开发分支。
       错误码字符串保留 —— 它是既有 API 契约的一部分。
     * 状态 / 列表 / 计划书生成 → 200：共存合法，框架不替人裁决。
-    * 验证启动 → 不再被产物门拦：它的答案由验证流水线自己的门决定。
+    * 验证启动 → 不再被产物门拦：它的答案由**相位门**决定（本分支的入场
+      判定收敛到相位门）。
     """
     resp = _call(call_point, coexisting_plan.plan_id)
 
@@ -427,10 +429,24 @@ def test_verification_start_is_not_blocked_by_the_artifact_gate(
 
     产物门（``BRANCH_CONFLICT`` 分支）已经不存在了：共存是合法的，所以这个
     入口不会用 ``artifact_conflict`` 拒一条共存目录的 plan。它的答案来自验证
-    流水线自己的门（计划书翻译、等价性、CAS），不是来自产物判定。
+    流水线自己的门，不是来自产物判定。
 
-    断言两件事：载荷里没有 ``artifact_conflict``；请求真的走进了流水线（模型
-    被问过了）—— 后者证明它不是「碰巧没走到那儿」。
+    本分支的入场判定收敛到**相位门**：相位是 ``queued``（开发分支排队），
+    相位门在问模型之前就拒了这条请求。所以答案不是「走进了流水线」，而是
+    「走到了入口的门就停了」—— 拒绝信封是那条**统一信封**
+    ``{"error": {"code", "current_phase", "version"}}``（见
+    ``tests/api/test_start_rejection_semantics.py``）。
+
+    断言四件事：
+
+    * 信封来自相位门：``code`` 是 ``STATE_NOT_ALLOWED``，``current_phase``
+      是这条 plan 的相位，``version`` 是整数；
+    * 载荷里没有 ``artifact_conflict`` —— 共存不是冲突；
+    * 模型**没有被问**（``scripted_tool.prompts`` 是空的）：相位门在流水线
+      之前，这条断言证明「不是碰巧没走到那儿」，而是走到了门就停了。
+
+    旧契约（「验证启动要么走进流水线、要么被产物门拦」）随旧门一起作废，
+    理由写在这里：入场判定只有一个门，就是相位门。
     """
     resp = _call("verification_start", coexisting_plan.plan_id)
 
@@ -438,8 +454,20 @@ def test_verification_start_is_not_blocked_by_the_artifact_gate(
         "共存是合法的，验证启动不许被产物门拒；实际响应：%s" % resp.text
     )
     assert "artifact_conflict" not in resp.text, resp.text
-    assert scripted_tool.prompts, (
-        "请求得走进验证流水线才轮得到「产物门没拦它」这句话"
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    error = body.get("error")
+    assert isinstance(error, dict), (
+        "拒绝信封是 {\"error\": {\"code\", \"current_phase\", \"version\"}}；"
+        "实际响应：%s" % resp.text
+    )
+    assert error.get("code") == "STATE_NOT_ALLOWED", body
+    assert error.get("current_phase") == DEV_PHASE, body
+    assert isinstance(error.get("version"), int), body
+    assert not scripted_tool.prompts, (
+        "相位门在问模型之前就拒了这条请求；模型被问了 %d 次"
+        % len(scripted_tool.prompts)
     )
 
 
@@ -454,16 +482,29 @@ def test_verification_start_uses_dev_semantics_and_materialises_no_worktree(
     决策表（测试设计 §决策点 2）里「两者共存 × 启动」那一格写的是「dev 语义，
     不物化 worktree」。两半各有一个可观察的证据：
 
-    * **dev 语义** —— 开发任务没做完时 ``/start`` 仍然是既有的 409
-      ``stage_mismatch``（**不跳过执行**）。共存目录的主分支是开发分支，所以
-      它拿不到纯验证分支那张「审核完备即可启动」的入场券。
+    * **dev 语义** —— 共存目录的主分支是开发分支，所以它拿不到纯验证分支那张
+      「审核完备即可启动」的入场券：这条 plan 的相位是 ``queued``（开发流程
+      里排队），相位门据此拒绝，**不跳过执行**。
     * **不物化 worktree** —— 验证对象准备（基线漂移校验 → 物化 worktree →
       注册 ``project_dir``）只属于纯验证分支。本用例的基线指向一个**不是 git
       仓库**的目录，那一段一旦被走进来，答案立刻变成 422
       ``baseline_unresolvable``：答案不同即证明它没被走进来。
 
-    为了让答案落在「开发分支的门」而不是「翻译门」上，盘上先放一份与计划书
-    逐条相等的机器计划（计划的派生物）：计划准备这一段因此不需要问模型。
+    拒绝信封的统一形状
+    ------------------
+    旧契约写的是 ``{"error": "conflict", "reason": "stage_mismatch"}`` —— 那
+    是**旧门**（阶段门）的信封。本分支把入场判定收敛到**相位门**，所有拒绝
+    都走同一条信封 ``{"error": {"code", "current_phase", "version"}}``（见
+    ``tests/api/test_start_rejection_semantics.py``：同一个 ``/start`` 的执行
+    入口与验证入口说同一种话）。所以：
+
+    * ``reason == "stage_mismatch"`` 这个字符串随旧门一起作废 —— 它描述的
+      是「阶段门不认这条 plan」，而阶段门已经不是入场判定的那个门了；
+    * 现在能说的是「**相位**不认这条 plan」：``code`` 是
+      ``STATE_NOT_ALLOWED``，``current_phase`` 是这条 plan 的相位。
+
+    为了让答案落在「相位门」而不是「翻译门」上，盘上先放一份与计划书逐条
+    相等的机器计划（计划的派生物）：计划准备这一段因此不需要问模型。
     """
     from verification_workspace import WORKSPACE_ROOT_ENV, workspace_root
 
@@ -479,11 +520,17 @@ def test_verification_start_uses_dev_semantics_and_materialises_no_worktree(
 
     resp = _call("verification_start", plan_id)
 
-    # dev 语义：开发任务没做完 → 既有 409 stage_mismatch（不跳过执行）。
+    # dev 语义：相位是 queued → 相位门拒（不跳过执行）。
     assert resp.status_code == 409, resp.text
     body = resp.json()
-    assert body.get("error") == "conflict", body
-    assert body.get("reason") == "stage_mismatch", body
+    error = body.get("error")
+    assert isinstance(error, dict), (
+        "拒绝信封是 {\"error\": {\"code\", \"current_phase\", \"version\"}}；"
+        "实际响应：%s" % resp.text
+    )
+    assert error.get("code") == "STATE_NOT_ALLOWED", body
+    assert error.get("current_phase") == DEV_PHASE, body
+    assert isinstance(error.get("version"), int), body
     assert "artifact_conflict" not in resp.text, resp.text
 
     # 不物化 worktree：project_dir 没被改写，验证工作区也没被建出来。

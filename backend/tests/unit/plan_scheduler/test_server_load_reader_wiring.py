@@ -50,6 +50,7 @@ task table or the verification registry.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterator
@@ -61,6 +62,7 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import server  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 
 
 #: The plan the cases make live.  It is not a real plan: the two
@@ -138,15 +140,35 @@ def engine(monkeypatch) -> Iterator[Any]:
 
 
 @pytest.fixture
-def live_plan() -> Iterator[str]:
+def live_plan(isolated_data_root) -> Iterator[str]:
     """Make one plan live for the block, and clean up afterwards.
 
-    The live set is the server's own in-memory table — the same one
-    ``_live_plan_ids`` reads — so the plan is live for the facts reader
-    and the fleet reading sees it.  The table is a process global, and
-    a record left behind would decide the next case's answer.
+    The live set is the **authority's roster** — the same answer
+    ``_live_plan_ids`` gives — and a plan is on it when its routing row
+    declares an executor identity and the process facts say the
+    executor is running.  The in-memory table (``server._execution_state``)
+    is a record cache, not a roster: a record left there does not put a
+    plan on the list any more, so the fixture writes the routing row the
+    authority owns, through the harness that owns the writes in the
+    test tree.
+
+    The executor identity names **this** process: a live process, so the
+    liveness probe answers truthfully instead of failing on a pid that
+    is not there.  The row is written for the block only — the database
+    is this test's own, so nothing outlives it.
     """
-    server._execution_state[PLAN_ID] = {"status": "running", "ended_at": None}
+    conn = isolated_data_root.connect()
+    try:
+        insert_plan_routing_row(
+            conn,
+            PLAN_ID,
+            current_phase="executing",
+            executor_role="execution",
+            executor_pid=os.getpid(),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     try:
         yield PLAN_ID
     finally:
@@ -255,7 +277,7 @@ def test_a_plan_that_has_not_started_verifying_carries_no_verification_load(
 
 
 def test_the_fleet_reading_carries_the_load_of_the_live_plans(
-    engine: Any, stub_readers: None, live_plan: str
+    live_plan: str, engine: Any, stub_readers: None
 ) -> None:
     """Through the production read model the load is the sum of the live plans.
 
@@ -274,7 +296,7 @@ def test_the_fleet_reading_carries_the_load_of_the_live_plans(
 
 
 def test_the_fleet_names_a_plan_the_reader_cannot_read(
-    engine: Any, monkeypatch, live_plan: str
+    live_plan: str, engine: Any, monkeypatch
 ) -> None:
     """A plan the reader cannot read counts zero — and is named.
 

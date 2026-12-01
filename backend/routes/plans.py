@@ -1182,33 +1182,17 @@ def _build_plan_status(plan_id: str) -> Any:
     共存按「任务优先」解决。所以这里接住装配点的那一次拒绝，按同一条规则
     再问一次 —— 拒绝留给没有规则的读者，路线给出它自己的答案。
 
+    2026-12-01（续）：那条规则现在住在
+    :func:`plan_status.build_plan_status_for_reader` 里 —— 一处规则、一扇门，
+    于是没有任何两个出口能对同一条 plan 给出两个答案。这条路线也是从那扇门
+    进来的。
+
     Raises:
         PlanDataMissing: the plan's rows are not there, and the phase
             rule refuses to invent one.  The route turns the refusal
             into a 503 that names the store that could not answer.
     """
-    try:
-        return plan_status.build_plan_status(plan_id)
-    except HTTPException as error:
-        if not _is_artifact_conflict_refusal(error):
-            raise
-        return plan_status.build_plan_status(
-            plan_id, resolve_artifact_conflict=True,
-        )
-
-
-def _is_artifact_conflict_refusal(error: HTTPException) -> bool:
-    """Is this the assembly's artifact-conflict refusal?
-
-    The refusal is the one the assembly raises for a directory that holds
-    both branches' artefacts: 409 with the machine-readable code
-    ``artifact_conflict`` in the body.  Nothing else is caught here — a
-    refusal the route cannot resolve travels up unchanged.
-    """
-    detail = error.detail
-    if not isinstance(detail, dict):
-        return False
-    return detail.get("error") == ARTIFACT_CONFLICT_ERROR
+    return plan_status.build_plan_status_for_reader(plan_id)
 
 
 # ---------------------------------------------------------------------------

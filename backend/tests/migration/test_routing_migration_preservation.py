@@ -3,7 +3,8 @@
 Background
 ----------
 The migration that gave ``plan_routing`` its executor-identity columns
-is additive: ``ALTER TABLE ... ADD COLUMN`` for the seven new columns,
+is additive: ``ALTER TABLE ... ADD COLUMN`` for the new columns --
+the seven identity columns and the two framework-fix columns -- and
 ``CREATE TABLE IF NOT EXISTS`` for the ``state_audit`` table.
 "Additive" is a claim about the DDL, not about the data -- and the
 data is the part an operator actually owns.  A routing row that said
@@ -92,6 +93,14 @@ CREATE TABLE plan_routing (
 """
 
 #: The columns the migration appends, in the order it appends them.
+#:
+#: Two groups arrive, and the order is the order the migration appends
+#: them in — which is the order ``_DDL_PLAN_ROUTING`` declares them in:
+#: the executor-identity columns first (2026-11-12), then the two
+#: framework-fix columns (2026-11-23).  ``ALTER TABLE ... ADD COLUMN``
+#: appends, so an upgraded table and a table created by the DDL carry
+#: the same shape — a reader that compares ``PRAGMA table_info`` of the
+#: two sees one shape, not two.
 NEW_COLUMNS: tuple[str, ...] = (
     "executor_role",
     "executor_pid",
@@ -100,6 +109,8 @@ NEW_COLUMNS: tuple[str, ...] = (
     "executor_token",
     "lease_expires_at",
     "last_applied_seq",
+    "plan_kind",
+    "framework_fix",
 )
 
 #: The new columns that stay empty on a row nobody owns.

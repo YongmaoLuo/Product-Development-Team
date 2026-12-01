@@ -12,6 +12,28 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A round that was written off no longer locks the plan out of its own
+  recovery (`backend/server.py`).** The verification `/start` asked
+  "is a round running?" and answered it from the round's handle — a live
+  thread means a live round. But a thread cannot be killed: when the
+  watchdog declared the round dead, the coding tool read the kill as an
+  empty reply and started a retry, and the thread was still there. The
+  death sequence had handed the plan back all the same (the round's
+  processes were killed, the plan's workflow lease was released, and the
+  round was written off), so every later `/start` was refused with
+  `EXECUTOR_RUNNING` — for a round that no longer owned the plan, and
+  the death that opened the recovery closed it again. The liveness
+  answer now asks the **round**, not the thread: a round the watchdog
+  wrote off (`backend/zombie_rounds.py`) does not own the plan, so the
+  leftover thread it leaves behind does not refuse the start. The
+  write-off is a durable fact on disk — it names the round, says who
+  wrote it and why, and says the round may not take the plan back — not
+  a status string. `backend/server.py` also keeps the recent state
+  events (bounded, fed by the bus as a subscriber) and
+  `backend/routes/debug.py` exposes them, so "the terminal was
+  published exactly once" is a question the bus can answer and an
+  end-to-end test can ask.
+
 - **`_ran_the_declared_entry` command exemption (`88d898f9`).** A
   command-kind verification point asks one question — does *this* command
   exit 0 — and a verdict that records that same command together with the
@@ -177,6 +199,20 @@ docs/releases/v0.2.0.md.
   (`PDT_STRANDED_CARD_MAX_AGE_HOURS`, `0` disables it); and a historical
   plan's card self-heal (its old message was deleted) no longer sends a
   new card — it only clears the dead message id.
+
+- **The status readers adjudicate coexistence instead of degrading.** A plan
+  directory that holds both a task list and a plan document is a legal plan —
+  the task list owns it, the plan document is an extra artefact — so the
+  readers that describe it now say so. The assembly
+  (`backend/plan_status.py`) still refuses a directory it cannot adjudicate;
+  the readers carry the rule and ask again under it, and they all come in
+  through one door (`plan_status.build_plan_status_for_reader`), so no two
+  outlets can answer differently about the same plan. Before this,
+  `GET /api/plan/{id}/state`, `GET /api/verification/{id}/status` and
+  `GET /api/execution/{id}/status` degraded such a plan to an empty snapshot
+  — no phase, no version — while `GET /api/plan/{id}/status` answered it.
+  Routes: `backend/routes/plans.py`, `backend/routes/phases.py`,
+  `backend/routes/verification.py`, `backend/routes/execution.py`.
 
 ### 判定语义变更
 
@@ -365,10 +401,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2551`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2553`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2626`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2628`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

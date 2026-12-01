@@ -6,6 +6,8 @@ late-binding rule that governs every module in this package.
 
 from __future__ import annotations
 
+from typing import Optional
+
 from fastapi import APIRouter
 
 from fastapi import HTTPException
@@ -102,7 +104,7 @@ def debug_fire_event(plan_id: str, payload: dict):
 
 
 @router.get("/api/debug/notifications")
-def debug_notifications():
+def debug_notifications(plan_id: Optional[str] = None):
     """Observability for the in-process event bus + Feishu notifier.
 
     Distinguishes the three failure modes the user previously
@@ -119,12 +121,22 @@ def debug_notifications():
       ``{"bus": {"published": N, "handler_errors": 0, ...},
         "notifier": {"enabled": true, "pushes_ok": N,
         "pushes_failed": 0, "dropped": 0, "deduped": N, ...}}``
+
+    ``events`` carries the events themselves (kind, plan id, payload),
+    newest last.  The counters say HOW MANY; this says WHICH — and
+    "the terminal was published exactly once" is a question about the
+    events, not about a counter.  The list is bounded, so it answers
+    "what happened just now".  ``plan_id`` narrows it to one plan.
     """
     from notifications.state_events import STATE_EVENT_BUS
     bus_stats = STATE_EVENT_BUS.stats()
     notifier = getattr(_server.app.state, "feishu_notifier", None)
     notifier_stats = notifier.stats() if notifier is not None else {"enabled": False}
-    return {"bus": bus_stats, "notifier": notifier_stats}
+    return {
+        "bus": bus_stats,
+        "notifier": notifier_stats,
+        "events": _server._recent_state_event_records(plan_id=plan_id),
+    }
 
 
 @router.post("/api/debug/repush_plan_card/{plan_id:path}")

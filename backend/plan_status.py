@@ -2048,6 +2048,96 @@ def build_plan_status(
 
 
 # ---------------------------------------------------------------------------
+# The reader's door: the snapshot, with the coexistence rule
+# ---------------------------------------------------------------------------
+#
+# The assembly refuses a directory that holds both branches' artefacts.
+# It does not adjudicate: a reader without a rule has no answer to give,
+# so the refusal says "I cannot say" instead of guessing.
+#
+# The readers that DO carry the rule know what coexistence means here:
+# the task list owns the plan and the plan document is an additional
+# artefact ("任务优先"), so the plan is a development plan that happens
+# to carry a plan document.  They catch that one refusal and ask again
+# under their rule.
+#
+# The rule lives HERE, in one function, so that no two outlets can
+# answer differently about the same plan: every reader that describes a
+# plan goes through this door.
+
+
+def build_plan_status_for_reader(
+    plan_id: str,
+    conn: Any = None,
+) -> PlanStatus:
+    """The snapshot, with the coexistence rule applied.
+
+    The assembly (:func:`build_plan_status`) refuses a directory that
+    holds both branches' artefacts, and it refuses on purpose: it does
+    not adjudicate, because a reader without a rule has no answer to
+    give.  A reader that HAS the rule — coexistence is legal here, the
+    task list owns the plan and the plan document is an additional
+    artefact ("任务优先") — catches that one refusal and asks again
+    under its rule.
+
+    Only the assembly's artefact refusal is caught.  Every other
+    refusal travels up unchanged: the phase rule's "I cannot say"
+    (:class:`PlanDataMissing`) is a missing fact, and a reader without
+    a fact is not a reader with a default.
+
+    Args:
+        plan_id: the plan the answer is about.
+        conn: the caller's own handle on the state database, when it
+            has one.  The assembly reads the whole snapshot from it, so
+            one request sees one view of the file.
+
+    Returns:
+        The one snapshot every reader renders from.
+    """
+    from fastapi import HTTPException
+
+    try:
+        return _assemble_for_reader(plan_id, conn)
+    except HTTPException as error:
+        if not _is_artifact_conflict_refusal(error):
+            raise
+        return _assemble_for_reader(
+            plan_id, conn, resolve_artifact_conflict=True,
+        )
+
+
+def _assemble_for_reader(
+    plan_id: str,
+    conn: Any,
+    **kwargs: Any,
+) -> PlanStatus:
+    """The assembly, called the way the reader needs it.
+
+    The call goes through the module attribute on purpose: that is what
+    makes ``plan_status.build_plan_status`` patchable, so a test that
+    wants to see what a reader would do with the snapshot can stand in
+    for the snapshot itself.
+    """
+    if conn is None:
+        return build_plan_status(plan_id, **kwargs)
+    return build_plan_status(plan_id, conn=conn, **kwargs)
+
+
+def _is_artifact_conflict_refusal(error: Exception) -> bool:
+    """Is this the assembly's artefact-conflict refusal?
+
+    The refusal is the one the assembly raises for a directory that
+    holds both branches' artefacts: ``409`` with the machine-readable
+    code ``artifact_conflict`` in the body.  Nothing else is caught by
+    it — a refusal the reader cannot resolve travels up unchanged.
+    """
+    detail = getattr(error, "detail", None)
+    if not isinstance(detail, dict):
+        return False
+    return detail.get("error") == ARTIFACT_CONFLICT_ERROR
+
+
+# ---------------------------------------------------------------------------
 # The per-plan snapshot cache
 # ---------------------------------------------------------------------------
 #

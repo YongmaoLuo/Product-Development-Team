@@ -5608,9 +5608,15 @@ def _execution_snapshot(plan_id: str, conn: Any = None) -> Any:
     progress endpoint has one already, and the snapshot is read from it
     rather than from a second handle: one open per request, and one
     view of the file.
+
+    The snapshot is read through the reader's door
+    (:func:`plan_status.build_plan_status_for_reader`), so a plan that
+    holds both branches' artefacts is described the same way every other
+    outlet describes it: coexistence is legal, and a legal plan has a
+    phase.
     """
     try:
-        return plan_status.build_plan_status(plan_id, conn=conn)
+        return plan_status.build_plan_status_for_reader(plan_id, conn=conn)
     except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
         _server.logger.exception(
             "[execution_status] the snapshot of plan=%s could not be read",

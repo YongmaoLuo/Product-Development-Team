@@ -1477,7 +1477,12 @@ def get_plan_state(plan_id: str):
     state = _server.PlanState(plan_dir)
     payload = state.get_state()
     try:
-        snapshot = plan_status.build_plan_status(plan_id)
+        # The reader's door, not the bare assembly: a directory that holds
+        # both branches' artefacts is a legal plan (the task list owns it,
+        # the plan document is an additional artefact), and this route
+        # carries that rule — so it gets the plan's real phase instead of
+        # a degraded snapshot.  See ``plan_status.build_plan_status_for_reader``.
+        snapshot = plan_status.build_plan_status_for_reader(plan_id)
     except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
         _server.logger.exception(
             "[plan_state] the snapshot of plan=%s could not be read", plan_id,

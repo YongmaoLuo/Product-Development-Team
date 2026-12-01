@@ -920,9 +920,15 @@ def _verification_snapshot(plan_id: str) -> Any:
     degrades to the empty one — "I cannot say" is an answer, not a
     failure, and this surface's own contract (a 200 with the
     verification's own fields) is not changed by it.
+
+    The snapshot is read through the reader's door
+    (:func:`plan_status.build_plan_status_for_reader`), so a plan that
+    holds both branches' artefacts is described the same way every other
+    outlet describes it: coexistence is legal, and a legal plan has a
+    phase.
     """
     try:
-        return plan_status.build_plan_status(plan_id)
+        return plan_status.build_plan_status_for_reader(plan_id)
     except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
         _server.logger.exception(
             "[verification_status] the snapshot of plan=%s could not be read",
@@ -2386,6 +2392,25 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # source set and the old refusal.
     _review_ready = _verification_review_ready(plan_dir)
 
+    # 2026-12-01: ONE name for the fact the two gates consult.
+    #
+    # The admission chain below and the routing CAS further down answer
+    # the same question — "may this plan enter the verification flow
+    # from ``verification_plan_review``?" — and they have to be handed
+    # the SAME source-phase set.  A question guarded by two names
+    # (``_verification_branch and _review_ready``) is two questions: the
+    # chain asked one of them and the CAS asked the other, so the two
+    # sides could answer differently and the endpoint would admit a
+    # phase the CAS then refused.  The fact is therefore named once,
+    # here, and both sides consult the name.
+    #
+    # The conjunction is not a new fact: ``_review_ready`` already
+    # implies the branch — the first condition of
+    # ``verification_gate.verification_branch_ready`` IS "the artefacts
+    # on disk are the verification branch" — so the two names said one
+    # thing all along, and this says it once.
+    _verification_branch_ready = _verification_branch and _review_ready
+
     # 2026-10-20: the pause checkpoint, read before anything is
     # written. It is one of the two traces of an interrupted round (the
     # other is the ``plan_verification`` row's own status) and it is
@@ -2579,10 +2604,11 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     )
     # 2026-10-25: the verification branch adds ONE more source phase,
     # and only when the branch is ready (see
-    # ``_verification_review_ready`` above). The shape is deliberately
+    # ``_verification_branch_ready`` above — ONE name, so this side and
+    # the CAS consult the same conditional). The shape is deliberately
     # the same as the ``_recovered`` entry above.
     _source_phases = _source_phases + (
-        ("verification_plan_review",) if _review_ready else ()
+        ("verification_plan_review",) if _verification_branch_ready else ()
     )
     # 2026-11-15: a plan parked for quota — every provider ran
     # out of capacity — is waiting for the window to reopen, and
@@ -2881,9 +2907,16 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # so it never gets ``verification_plan_review`` — its
             # development tasks still have to be finished before a
             # verification round may start.
+            #
+            # 2026-12-01: the conditional is ONE name
+            # (``_verification_branch_ready``), the very name the
+            # admission chain above consults.  It used to be spelled
+            # ``_verification_branch and _review_ready`` here and
+            # ``_review_ready`` there — two questions, asked of two
+            # names, on two sides of the same gate.
             + (
                 ("verification_plan_review",)
-                if (_verification_branch and _review_ready)
+                if _verification_branch_ready
                 else ()
             )
             + (("waiting_for_quota",) if _quota_parked else ())
@@ -6386,7 +6419,7 @@ def _round_can_be_delegated(plan_dir: Any) -> bool:
     if _running_under_pytest():
         return False
     try:
-        return (Path(plan_dir) / "verification_plan.json").is_file()
+        return (Path(plan_dir) / MACHINE_PLAN_FILENAME).is_file()
     except OSError:  # noqa: BLE001 — an unreadable dir is "no round"
         return False
 

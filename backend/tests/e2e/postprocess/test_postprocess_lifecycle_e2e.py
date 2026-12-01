@@ -71,6 +71,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -797,6 +798,38 @@ class _Harness:
         assert isinstance(bus, dict), f"the debug answer carries no bus: {body!r}"
         return int(bus.get("published") or 0)
 
+    def bus_events(self) -> List[Dict[str, Any]]:
+        """The events the bus published for THIS plan, oldest first.
+
+        The counters say how many events there were; this says which.
+        The list is what an assertion about "the terminal was published
+        exactly once" has to be asked of.
+        """
+        status, body = _http_json(
+            "GET",
+            f"{self.base_url}/api/debug/notifications"
+            f"?plan_id={urllib.parse.quote(self.plan_id)}",
+        )
+        assert status == 200, f"the debug endpoint answered {status}: {body!r}"
+        assert isinstance(body, dict), f"the debug answer is not an object: {body!r}"
+        events = body.get("events")
+        assert isinstance(events, list), f"the debug answer carries no events: {body!r}"
+        return events
+
+    def bus_events_of_kind(self, kind: str) -> List[Dict[str, Any]]:
+        """The published events of one kind, oldest first."""
+        return [
+            event for event in self.bus_events()
+            if str(event.get("kind")) == kind
+        ]
+
+    def bus_phase_events(self) -> List[Dict[str, Any]]:
+        """The published phase-change events, oldest first.
+
+        Each one carries the phase it moved TO in its payload.
+        """
+        return self.bus_events_of_kind("plan_phase_changed")
+
     def scheduler_state(self) -> Dict[str, Any]:
         """The scheduler's read model."""
         status, body = _http_json("GET", f"{self.base_url}/api/scheduler/state")
@@ -865,10 +898,14 @@ def test_no_spec_plan_completes_without_postprocess_artifacts(boot_plan):
     验证轮自己的。断言因此落在两件事上：基线点名的文件一个都没少，以及 plan
     目录里**没有任何** ``postprocess*`` 文件（收尾阶段可能写的文件，一个都
     没有出现）。
+
+    终态事件那条断言按**事件类型**钉，不数总事件数：分支把相位的写入收敛到
+    state_authority 这一个写者，每一次相位移动都发一条事件，于是"总共三个
+    事件"这个数不再是契约（旧计数断言作废，理由写在断言处）。契约是这两条：
+    ``plan_closed`` **恰好一次**，终态相位**恰好一次**。
     """
     plan = boot_plan(None)
 
-    before = plan.bus_published()
     plan.start_verification()
 
     # The plan reaches its terminal phase on its own: no requirement book
@@ -919,16 +956,46 @@ def test_no_spec_plan_completes_without_postprocess_artifacts(boot_plan):
     )
 
     # --- the terminal is published exactly once ---------------------------
-    # The flow publishes two phase changes (the start, and the terminal
-    # move to ``completed``) and the terminal event itself.  Three events
-    # in total means the terminal was published once and only once: a
-    # second ``plan_closed`` would make it four.
-    after = plan.bus_published()
-    assert after - before == 3, (
-        "the flow published {0} events, not the three it should (the start's "
-        "phase change, the terminal phase change and one plan_closed)".format(
-            after - before
+    #
+    # The OLD assertion counted EVERY event the bus published and wanted
+    # exactly three.  That count is **void**: the plan's phase is written
+    # by ONE writer (the state authority), and every phase move is
+    # published — so the number of events is a property of how many phase
+    # moves the flow made, not of the contract this test is about.  The
+    # flow here makes three phase moves (the start, the round's verdict
+    # phase, the terminal move), and it would be wrong to freeze that
+    # number: the next phase a flow grows would break a count for no
+    # reason at all.
+    #
+    # What IS the contract, and is pinned here by NAME:
+    #
+    # * the terminal is published **exactly once** — a second
+    #   ``plan_closed`` would push a second card for the same plan;
+    # * the plan reaches its terminal phase in **exactly one** phase
+    #   change — the terminal move is published once, not twice.
+    #
+    # (The "exactly three" world was: one phase change for the start,
+    # one for the terminal move, one ``plan_closed``.  The verdict phase
+    # in between is published too now, because the phase moved.)
+    closed = plan.bus_events_of_kind("plan_closed")
+    assert len(closed) == 1, (
+        "the terminal was published {0} times, not once: {1!r}".format(
+            len(closed), closed
         )
+    )
+    terminal_moves = [
+        event for event in plan.bus_phase_events()
+        if str((event.get("payload") or {}).get("phase")) == "completed"
+    ]
+    assert len(terminal_moves) == 1, (
+        "the plan reached its terminal phase {0} times, not once: {1!r}".format(
+            len(terminal_moves), terminal_moves
+        )
+    )
+    # The two views of the bus have to agree: the counter says how many
+    # events were published, the list says which ones.
+    assert plan.bus_published() >= len(plan.bus_events()), (
+        "the bus counter and the bus events disagree"
     )
 
     # --- nothing reached GitHub -------------------------------------------

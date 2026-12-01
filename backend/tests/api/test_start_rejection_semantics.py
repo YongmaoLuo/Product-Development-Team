@@ -542,6 +542,53 @@ def test_verification_start_refuses_executor_running_when_the_phase_allows_it(
     )
 
 
+def test_verification_start_admits_a_plan_whose_round_was_written_off(
+    env, client, monkeypatch,
+):
+    """相位允许 + 轮次已被判死（写掉）+ 残留线程还活着 → 放行（200）。
+
+    判死不是「写一个状态」：它把计划**交回来**了 —— 子进程被杀、工作流
+    租约被放开、轮次被**写掉**（``zombie_rounds`` 的那张标记说这一轮不许
+    再拿租约，也不许再写终态）。可是线程杀不掉：coding tool 把被杀掉的
+    子进程读成「空回复」，两秒后重试，线程还在那儿。
+
+    旧的门问「有没有线程活着」，于是残留线程把这个计划锁死在恢复之外：
+    判死打开了恢复，残留线程又把它关上 —— 每一次 ``/start`` 都被
+    ``EXECUTOR_RUNNING`` 挡掉。
+
+    新的门问的是「**这一轮**还占着这个计划吗」，而那张标记说的正是这件
+    事：被写掉的轮次不再拥有这个计划。
+    """
+    import zombie_rounds
+
+    plans_dir, db_path = env
+    plan_dir = _seed_admissible_verification_plan(
+        plans_dir, db_path, phase="failed"
+    )
+
+    monkeypatch.setattr(server, "_run_auto_verification_loop", _noop_auto_loop)
+
+    token = "verification_loop-1-written-off"
+    zombie_rounds.invalidate(
+        plan_dir, token,
+        reason="verification_log_stale", actor="verification_watchdog",
+    )
+    try:
+        server._verification_legacy_state[PLAN_ID] = {
+            "verification_status": "failed",
+            "thread": _FakeThread(),
+            "round_token": token,
+        }
+
+        resp = client.post(f"/api/verification/{PLAN_ID}/start")
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "started", resp.text
+    finally:
+        server._verification_legacy_state.pop(PLAN_ID, None)
+        server._verification_state.pop(PLAN_ID, None)
+
+
 def test_verification_start_admits_a_round_that_only_claims_to_be_running(
     env, client, monkeypatch,
 ):

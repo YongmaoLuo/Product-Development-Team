@@ -29,6 +29,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Deque,
     Dict,
     List,
     Literal,
@@ -4726,6 +4727,37 @@ def _verification_process_is_alive(plan_id: str) -> bool:
     "nothing is known" must not be read as "the round is over" (so it
     answers ``True``), while a thread that cannot be asked is not alive
     (so it answers ``False``).
+
+    2026-12-01 (the written-off round).  One more thing is asked of the
+    legacy round's thread, and it is asked of the ROUND, not of the
+    thread: **is this round still the one that owns the plan?**
+
+    A thread cannot be killed, so the round that the watchdog declared
+    dead does not stop when the watchdog says so — its coding tool sees
+    the kill as an empty reply and starts a retry, and the thread is
+    still there minutes later.  The death sequence handed the plan back
+    all the same: the round's processes were killed, the plan's workflow
+    lease was released, and the round was **written off** — the durable
+    mark of :mod:`zombie_rounds` says that this round may not take the
+    plan back and may not write an ending for it.
+
+    So the leftover thread is a round that is winding down, NOT a round
+    that owns the plan.  And the question this helper answers is not
+    "is there a thread?" but "is a round running for this plan?" — a
+    written-off round is not one: the plan has moved past it, and the
+    mark is what says so (it is written by the watchdog, it is on disk,
+    and it survives the process that wrote it).
+
+    Without this the plan was locked out of its own recovery: the
+    watchdog wrote the plan off, and then every later ``/start`` was
+    refused with ``EXECUTOR_RUNNING`` — for a round that had already
+    been handed back.  The death opened the recovery, and the leftover
+    closed it again.
+
+    The mark is a FACT, not a status string: it is the watchdog's own
+    declaration, it is keyed by the round's identity, and it says what
+    happened to THAT round and not what the plan's last copy of the
+    world looks like.
     """
     plan_key = str(plan_id)
     process = _process_of(_verification_state.get(plan_key))
@@ -4739,10 +4771,49 @@ def _verification_process_is_alive(plan_id: str) -> bool:
         thread = record.get("thread")
         if thread is not None:
             try:
-                return bool(thread.is_alive())
+                alive = bool(thread.is_alive())
             except Exception:  # noqa: BLE001 — a thread that cannot be asked is not alive
                 return False
+            if alive and _round_was_written_off(plan_key, record):
+                return False
+            return alive
     return False
+
+
+def _round_was_written_off(plan_id: str, record: Any) -> bool:
+    """Has the round this record describes been written off?
+
+    The write-off is the watchdog's death sequence marking a round dead
+    on disk (see :mod:`zombie_rounds`): the mark names the round, says
+    who wrote it and why, and — the part that matters here — says the
+    round may not take the plan back and may not write an ending for it.
+    A round that carries that mark does not own the plan any more.
+
+    ``False`` in every case that is not an explicit "yes":
+
+    * a record that names no round (no token) — nothing was written off,
+      so nothing may be concluded;
+    * a round that was never marked;
+    * a plan whose marker file cannot be read — the same degradation
+      :mod:`zombie_rounds` itself promises.  A damaged bookkeeping file
+      must not be the reason a live round is treated as dead.
+
+    Never raises: a marker that cannot be read is not a verdict.
+    """
+    if not isinstance(record, dict):
+        return False
+    token = record.get("round_token")
+    if not isinstance(token, str) or not token.strip():
+        return False
+    try:
+        return bool(_round_is_invalidated(plan_id, token))
+    except Exception:  # noqa: BLE001 — a broken marker is not a verdict
+        logger.warning(
+            "[verification] the round's write-off marker could not be "
+            "read for plan=%s round=%s; treating the round as live",
+            plan_id, token, exc_info=True,
+        )
+        return False
 
 
 # 2026-11-28 (VP-047): the plans whose ``/start`` this process is
@@ -5135,14 +5206,48 @@ def _live_plan_ids() -> set[str]:
 
     The answer is a **set**: a plan that is executing *and* verifying at
     the same time holds one slot, not two, so it is named once.
+
+    A plan whose **stop is still in progress** is on it too.  A stop is
+    a process, not an instant (2026-11-20, G2/G3): the request answers
+    ``stopping``, the phase is parked at ``user_stopping``, and the
+    plan keeps its slot until the background layer confirms the
+    silence.  A plan that dropped its slot at the request would hand it
+    to somebody else while its own worker is still winding down.  The
+    scheduler's own facts reader already counts a stopping plan as busy
+    (:data:`plan_scheduler.facts.VERIFICATION_PHASES`), so this is the
+    other half of the same answer.
     """
     import plan_status
 
     live: set[str] = set()
     for plan_id in plan_status.declared_executor_plans():
-        if _executor_is_running(plan_id):
+        if _executor_is_running(plan_id) or _stop_is_in_progress(plan_id):
             live.add(plan_id)
     return live
+
+
+def _stop_is_in_progress(plan_id: str) -> bool:
+    """Whether this plan's stop has not finished yet.
+
+    The stop record is the one answer to that question: it is written
+    when the stop begins (:func:`stop_state.begin`) and cleared when
+    the stop is over (:func:`stop_state.clear`), and it is the very
+    record that refuses a restart with ``plan_user_stopping``.  The
+    count and the gate therefore cannot disagree about the same stop.
+
+    The record lives in the process, so a plan whose stop never
+    finished does not hold a slot for ever: the next start of the
+    process forgets it.
+    """
+    import stop_state
+
+    try:
+        return stop_state.is_stopping(plan_id)
+    except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
+        logger.exception(
+            "[live_plan_ids] the stop of plan=%s could not be read", plan_id,
+        )
+        return False
 
 
 def _executor_is_running(plan_id: str) -> bool:
@@ -6996,6 +7101,97 @@ def debug_routes_enabled() -> bool:
 
 if debug_routes_enabled():
     app.include_router(_routes_debug.router)
+
+
+# --- the recent state events ----------------------------------------
+#
+# The in-process state bus (``notifications/state_events.py``) publishes
+# every state change: a plan's phase moved, a round started, a plan
+# closed.  Its counters say HOW MANY events were published; they do not
+# say WHICH.  Some questions need the second half:
+#
+#   * "was the terminal published exactly once?" — a second
+#     ``plan_closed`` pushes a second card for the same plan;
+#   * "did the plan reach its terminal phase in one move, or in two?".
+#
+# Both are questions about the events themselves, so something has to
+# keep them.
+#
+# The bus is deliberately tiny ("no retry queue, no persistence, no
+# cross-process bridge"), so the history lives HERE, in the application,
+# as a **subscriber** — the bus's own documented extension point.  The
+# window is bounded: this is "what happened just now", not "everything
+# that ever happened", and a long-running server must not grow a
+# history of every write it ever made.
+#
+# The subscriber is registered at import time, so the history exists
+# before the first event is published and survives the notifier's
+# subscribe/unsubscribe cycle in the lifespan.
+
+#: How many of the most recent events are kept.
+_RECENT_STATE_EVENTS_KEPT = 256
+
+_recent_state_events: Deque[Dict[str, Any]] = deque(
+    maxlen=_RECENT_STATE_EVENTS_KEPT
+)
+_recent_state_events_lock = threading.Lock()
+
+
+def _record_recent_state_event(event: Any) -> None:
+    """Remember one published state event.
+
+    The bus calls this; it never raises — a history that cannot be
+    written must not cost the publisher its event.  An event that
+    names no kind or no plan is not remembered: it would be a record
+    that answers no question.
+    """
+    try:
+        kind = str(getattr(event, "kind", "") or "")
+        plan_id = str(getattr(event, "plan_id", "") or "")
+        payload = dict(getattr(event, "payload", {}) or {})
+    except Exception:  # noqa: BLE001 — a malformed event is not worth a crash
+        return
+    if not kind or not plan_id:
+        return
+    with _recent_state_events_lock:
+        _recent_state_events.append({
+            "kind": kind,
+            "plan_id": plan_id,
+            "payload": payload,
+        })
+
+
+def _recent_state_event_records(
+    plan_id: Any = None, limit: int = 0,
+) -> List[Dict[str, Any]]:
+    """The published state events, oldest first.
+
+    ``plan_id`` narrows the answer to one plan; ``limit`` keeps the
+    newest ``limit`` events (0 = all of them).  Never raises.
+    """
+    with _recent_state_events_lock:
+        events = list(_recent_state_events)
+    if plan_id is not None:
+        key = str(plan_id)
+        events = [
+            event for event in events
+            if str(event.get("plan_id")) == key
+        ]
+    if limit and int(limit) > 0:
+        events = events[-int(limit):]
+    return events
+
+
+try:
+    from notifications.state_events import STATE_EVENT_BUS as _STATE_EVENT_BUS
+
+    _STATE_EVENT_BUS.subscribe(_record_recent_state_event)
+except Exception:  # noqa: BLE001 — no bus, no history; nothing else breaks
+    logger.warning(
+        "[state_events] the recent-event history could not be subscribed; "
+        "the debug endpoint will report no events",
+        exc_info=True,
+    )
 
 
 # --- routes/failure_review.py -------------------------------------

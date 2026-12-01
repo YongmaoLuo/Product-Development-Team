@@ -249,3 +249,97 @@ def test_the_helper_does_not_delegate_to_the_legacy_status_fallback():
                 called.append(func.attr)
 
     assert "_is_legacy_verification_in_flight" not in called, called
+
+
+# ---------------------------------------------------------------------------
+# 5. the round that was WRITTEN OFF
+# ---------------------------------------------------------------------------
+#
+# A thread cannot be killed.  When the watchdog declares a round dead, the
+# coding tool reads the kill as an empty reply and starts a retry two
+# seconds later — so the thread is still there long after the verdict.
+#
+# The death sequence handed the plan back all the same: the round's
+# processes were killed, the plan's workflow lease was released, and the
+# round was WRITTEN OFF (the durable mark of ``zombie_rounds`` says that
+# this round may not take the plan back and may not write an ending for
+# it).  A round that carries that mark does not own the plan any more,
+# so the thread it leaves behind is a leftover winding down — not a round
+# that is running.
+#
+# Without this the plan was locked out of its own recovery: the watchdog
+# wrote it off, and then every later ``/start`` was refused with
+# ``EXECUTOR_RUNNING`` — for a round that had already been handed back.
+
+
+def test_a_written_off_round_is_not_running_for_the_plan_any_more(
+    tmp_path, monkeypatch,
+):
+    """被写掉的轮次留下的线程，不再是「在跑」。
+
+    这一格是 E2E ``test_e2e_second_start_is_accepted_after_death`` 的
+    单元形状：判死把计划交回来了，残留线程不许再把它锁死。
+    """
+    import zombie_rounds
+
+    monkeypatch.setattr(server, "PLANS_DIR", tmp_path)
+    plan_dir = tmp_path / PLAN
+    plan_dir.mkdir()
+
+    token = "verification_loop-1-written-off"
+    zombie_rounds.invalidate(
+        plan_dir, token,
+        reason="verification_log_stale", actor="verification_watchdog",
+    )
+    server._verification_legacy_state[PLAN] = {
+        "verification_status": "failed",
+        "thread": _FakeThread(True),
+        "round_token": token,
+    }
+
+    assert server._verification_process_is_alive(PLAN) is False
+
+
+def test_a_round_that_was_not_written_off_is_still_running(
+    tmp_path, monkeypatch,
+):
+    """没有被写掉的轮次，线程活着就是活着。
+
+    负控：那张标记是唯一的区别。没有它，门就必须照旧回答「在跑」。
+    """
+    monkeypatch.setattr(server, "PLANS_DIR", tmp_path)
+    (tmp_path / PLAN).mkdir()
+
+    server._verification_legacy_state[PLAN] = {
+        "verification_status": "running",
+        "thread": _FakeThread(True),
+        "round_token": "verification_loop-2-still-running",
+    }
+
+    assert server._verification_process_is_alive(PLAN) is True
+
+
+def test_a_round_of_another_plan_written_off_does_not_answer_for_this_one(
+    tmp_path, monkeypatch,
+):
+    """标记是按轮次身份命名的：别人的死亡不是这一轮的死。
+
+    负控：一张按轮次命名的标记不许变成「这个计划上没有轮次了」。
+    """
+    import zombie_rounds
+
+    monkeypatch.setattr(server, "PLANS_DIR", tmp_path)
+    plan_dir = tmp_path / PLAN
+    plan_dir.mkdir()
+
+    zombie_rounds.invalidate(
+        plan_dir, "verification_loop-9-somebody-else",
+        reason="verification_log_stale", actor="verification_watchdog",
+    )
+    server._verification_legacy_state[PLAN] = {
+        "verification_status": "running",
+        "thread": _FakeThread(True),
+        "round_token": "verification_loop-3-mine",
+    }
+
+    assert server._verification_process_is_alive(PLAN) is True

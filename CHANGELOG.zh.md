@@ -11,6 +11,20 @@
 
 ### 判定语义变更
 
+- **被判死（写掉）的轮次不再把计划锁死在它自己的恢复之外
+  （`backend/server.py`）。** 验证的 `/start` 问的是「有没有轮次在跑？」，答案
+  取自轮次的句柄 —— 线程活着就是轮次在跑。可线程是杀不掉的：守护进程判死的时候，
+  coding tool 把那次 kill 读成「空回复」，两秒后开始重试，线程于是还在那儿。而判死
+  其实已经把计划**交回来**了（轮次的子进程被杀、计划的工作流租约被放开、轮次被
+  写掉），于是此后每一次 `/start` 都被 `EXECUTOR_RUNNING` 挡掉 —— 挡它的是一个
+  早已不再拥有这个计划的轮次：判死打开了恢复，残留线程又把它关上。现在判活问的是
+  **这一轮**，不是那个线程：被守护进程写掉的轮次（`backend/zombie_rounds.py`）不
+  再拥有这个计划，它留下的残留线程因此不再挡 start。那张写掉的标记是落在盘上的
+  事实 —— 它点名这一轮、记下谁写的、为什么写，并写明这一轮不许再拿回这个计划 ——
+  不是状态字符串。`backend/server.py` 还留着最近的状态事件（有界，由总线以订阅者
+  的身份喂进来），`backend/routes/debug.py` 把它们暴露出来，于是「终态恰好发布了
+  一次」成了总线答得上、端到端测试问得出的问题。
+
 - **`_ran_the_declared_entry` 命令豁免（`88d898f9`）。** 命令类验证点只问
   一件事 —— 这条命令退出码是不是 0 —— 而裁决记录着同一条命令与框架读到的退出
   码，就已经回答了它。输出里的文件名是这次运行的日志，不是这道题的主语，于是
@@ -128,6 +142,17 @@
   一天里因两次修复轮多弹两张卡）；重启搁浅扫描只覆盖最近 24 小时内被状态机写过
   的计划（`PDT_STRANDED_CARD_MAX_AGE_HOURS`，`0` 关闭）；历史计划的卡片自愈
   （旧消息已被删除）不再发新卡，只清掉失效的消息 id。
+
+- **状态读侧自己裁决共存，不再降级。** 一个 plan 目录里同时躺着任务清单与计划书，
+  是一条合法的 plan —— 任务清单是主人，计划书是附加产物 —— 所以描述它的读侧现在
+  如实说出来。装配点（`backend/plan_status.py`）仍然拒绝它无法裁决的目录；带规则的
+  读侧按同一条规则再问一次，而且都从同一扇门进
+  （`plan_status.build_plan_status_for_reader`），于是没有任何两个出口能对同一条
+  plan 给出两个答案。改之前，`GET /api/plan/{id}/state`、
+  `GET /api/verification/{id}/status` 与 `GET /api/execution/{id}/status` 会把这样的
+  plan 降级成空快照（没有相位、没有版本），而 `GET /api/plan/{id}/status` 却答得
+  出来。涉及路线：`backend/routes/plans.py`、`backend/routes/phases.py`、
+  `backend/routes/verification.py`、`backend/routes/execution.py`。
 
 ### 判定语义变更
 
@@ -288,11 +313,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2551`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2553`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2626`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2628`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
