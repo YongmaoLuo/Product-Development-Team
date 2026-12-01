@@ -381,16 +381,21 @@ def _calls(node, name):
 
 
 def test_both_call_sites_call_it():
-    """Both hand-off points record the block BEFORE they dispatch.
+    """Every hand-off point records the block BEFORE it dispatches.
 
     The record has to be on the row when the merge runs — the repair
     that follows re-enters verification, and the round that comes back
     has to find the evidence that this round was blocked.
+
+    2026-12-01：收口闸门（``_handle_close_base_drift_conflicts``）是第三处
+    hand-off —— 一轮验证通过之后、进入收尾阶段之前，基准对齐撞上冲突，
+    走的是同一条路（修复任务 + 阻塞轮 + 执行器）。它与既有两处一样：
+    先写阻塞，再派活。
     """
     branches = _repair_branches()
 
-    assert len(branches) == 2, (
-        f"expected exactly 2 base-drift repair branches, found "
+    assert len(branches) == 3, (
+        f"expected exactly 3 base-drift repair branches, found "
         f"{len(branches)}: {[str(p) for p, _ in branches]}"
     )
 

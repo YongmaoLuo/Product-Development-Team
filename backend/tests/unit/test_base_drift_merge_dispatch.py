@@ -15,12 +15,15 @@ has to accept a ``scene`` and hand it to ``_spawn_executor_subprocess`` as
 ``extra_env={"PDT_EXECUTOR_SCENE": scene}``.  A scene that stops at the
 Python call site is a scene the executor never hears about.
 
-Two dispatch sites hand the plan to the executor when a base-drift conflict
+Dispatch sites hand the plan to the executor when a base-drift conflict
 went through the repair channel:
 
 * ``_make_repair_on_complete``'s inner callback — the chain that comes
-  back from a repair round, and
-* ``_run_auto_verification_loop_inner`` — the loop's own round.
+  back from a repair round,
+* ``_run_auto_verification_loop_inner`` — the loop's own round, and
+* (2026-12-01) ``_handle_close_base_drift_conflicts`` — the closing gate:
+  a round that passed is asked one more question (is the base still
+  aligned?) and a conflict there is repaired the same way.
 
 Both of them dispatch a **base merge**, so both of them have to name the
 scene.  A third dispatch site that repairs product code must NOT name one:
@@ -280,14 +283,19 @@ def test_without_scene_no_executor_scene_env(plan_dir, spawn_spy, tmp_path):
 def test_both_base_drift_branches_pass_the_scene():
     """Every base-drift repair dispatch names the merge scene.
 
-    Both branches dispatch a **base merge**, so both have to name the
-    scene.  A branch that forgets it does not fail loudly: the merge runs,
-    on the ordinary provider chain, with no sign of what went wrong.
+    Every branch dispatches a **base merge**, so every one of them has to
+    name the scene.  A branch that forgets it does not fail loudly: the
+    merge runs, on the ordinary provider chain, with no sign of what went
+    wrong.
+
+    2026-12-01：收口闸门（``_handle_close_base_drift_conflicts``）是第三处
+    —— 一轮验证通过之后、进入收尾阶段之前，基准对齐撞上冲突时走的也是
+    「修基准」这条路，所以它一样要带上合并的场景。
     """
     branches = _base_drift_repair_branches()
 
-    assert len(branches) == 2, (
-        f"expected exactly 2 base-drift repair branches, found "
+    assert len(branches) == 3, (
+        f"expected exactly 3 base-drift repair branches, found "
         f"{len(branches)}: {[str(p) for p, _ in branches]}"
     )
 
@@ -327,8 +335,8 @@ def test_both_branches_hand_over_an_on_complete():
     """
     branches = _base_drift_repair_branches()
 
-    assert len(branches) == 2, (
-        f"expected exactly 2 base-drift repair branches, found "
+    assert len(branches) == 3, (
+        f"expected exactly 3 base-drift repair branches, found "
         f"{len(branches)}: {[str(p) for p, _ in branches]}"
     )
 

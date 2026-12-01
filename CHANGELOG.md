@@ -50,6 +50,28 @@ and this project adheres to
   parking a merely suspended plan as `postprocess_failed` by reading a
   stale failed report left on disk.
 
+- **Base alignment moved to the verification close (`backend/verification_loop.py`,
+  `backend/postprocess/executor.py`, `backend/postprocess/orchestrator.py`).**
+  A round that passed is asked one more question before it may enter the
+  finishing stage: is the branch still in sync with its base? If it is
+  behind, the base is merged in here — and the tree that is about to be
+  delivered has changed, so the verdict of the round that just passed says
+  nothing about it and does not carry the plan any further: the gate
+  starts the next round instead (round + 1, reason `base_drift_reverify`).
+  That round spends the plan's normal round budget; when the budget is
+  spent the plan ends as failed, with a stop reason that names the base
+  alignment. A conflict goes down the existing blocked-round path — the
+  conflict becomes a repair task, the round is blocked, the executor
+  repairs, and verification runs again. A dirty working tree or a failed
+  check cannot be closed over at all: the verification ends `failed`
+  (`base_drift_dirty_tree` / `base_drift_failed`). When the check is
+  switched off or cannot be run, a WARNING is recorded and the flow goes
+  on. The finishing stage no longer runs `git merge origin/main` at all:
+  that entry is now a read-only check (`git fetch origin` plus
+  `git merge-base --is-ancestor origin/main HEAD`), an aligned base is a
+  PASS, and a branch that is behind is a FAIL that stops the stage before
+  the later squash / commit / push / PR entries run.
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 — an auditable round, and a first-class finishing stage.** This

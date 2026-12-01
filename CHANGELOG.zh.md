@@ -39,6 +39,21 @@
   运行自己的结果为准：本轮挂起（`terminal_status: None`）时什么都不写，不再因
   读到磁盘上旧的失败报告，把只是挂起的计划 park 成 `postprocess_failed`。
 
+- **基准对齐挪到验证收口（`backend/verification_loop.py`、
+  `backend/postprocess/executor.py`、`backend/postprocess/orchestrator.py`）。**
+  一轮验证通过之后、进入收尾阶段之前，计划要再问一次：分支还跟上游对齐吗？
+  落后就在这里把上游合进来 —— 合完树就变了，刚才那轮通过的结论是关于合之前
+  那棵树的，对将被交付的树什么也没说，所以那一轮的结论不作数、不能把计划送进
+  收尾阶段：闸门改为起下一轮重新验证（round+1，理由 `base_drift_reverify`）。
+  这一轮占计划正常的轮次预算；预算用完就按现有语义结束（终态 `failed`，停止
+  原因看得出是基准对齐导致的）。冲突走既有的阻塞轮那条路 —— 冲突变成一条
+  修复任务、轮次被阻塞、执行器修完再验证一轮。工作树不干净或核验失败收不了
+  口：验证以 failed 终止（`base_drift_dirty_tree` / `base_drift_failed`）。
+  检查被禁用或核验不了时，记一条 WARNING 放行。收尾阶段也不再执行
+  `git merge origin/main`：那一条改为只读核验（`git fetch origin` 加
+  `git merge-base --is-ancestor origin/main HEAD`），已对齐判 PASS，落后判
+  FAIL，并拦住后面的 squash / commit / push / PR —— 一项都不许跑。
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 —— 可审计的一轮验证，与一等公民的收尾阶段。** 这个版本把验证轮

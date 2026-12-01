@@ -1946,8 +1946,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 它比磁盘上那份可能来自上一次失败运行的报告更权威），两个调用点把本轮结果传进去。
     # 按本 gate 的既定流程把冻结基线前移到本次批准态哈希（``shasum -a 256`` 实测值
     # ``c0a199b3…``）。断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
+    #
+    # 2026-12-01：「基准对齐归验证、收尾只交付不合并」落在 ``verification_loop.py``
+    # 的通过出口上 —— ``_handle_passed_round`` 在路由 CAS 与相位写入**之前**多了一道
+    # 基准对齐闸门（有要求书的计划才走）：上游刚合进来（``merged``）就不进收尾阶段，
+    # 改起下一轮验证；冲突（``conflicts``）走既有的 base-drift 阻塞轮那条路；工作树
+    # 不干净（``dirty_tree``）/ 核验失败（``failed``）收不了口，写终态 failed。
+    # 按本 gate 的既定流程把冻结基线前移到本次批准态哈希（``shasum -a 256`` 实测值
+    # ``008b3320…``）。断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
     "backend/verification_loop.py": (
-        "c0a199b352b2429a275ec050ed102bc09ace9e6bb506ff22b5d043eddd0abeb7"
+        "008b33206ee107a0f2292c9d1d2c54ad25ef8df3663bc978b1ac139fdd0b3763"
     ),
 }
 

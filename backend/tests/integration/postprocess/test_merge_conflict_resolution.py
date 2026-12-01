@@ -1,44 +1,44 @@
-"""The finishing stage resolves a real upstream-merge conflict by itself.
+"""收尾阶段不再合并上游：它核验基准是不是已经对齐。
 
 Why this file exists
 --------------------
-A plan's ``git merge origin/main`` step can stop on a genuine content
-conflict.  The first attempt fails, and without a resolution the stage is
-stuck for two reasons: the report says ``postprocess_failed``, and — worse —
-the working tree is left with ``MERGE_HEAD`` set, so every later resume
-re-runs a merge git refuses.  The stage is therefore supposed to resolve the
-conflict the way an agent would, under a written-down scope, and to believe
-none of it until git agrees.
+2026-12-01（基准对齐归验证、收尾只交付不合并）：事故的形状是 —— 验证
+在分支树 A 上全绿，上游是在**收尾阶段**才合进去的，交付出去的树 B 从来
+没有被验证过。
+
+所以合入上游这件事搬到了**验证收口**（那里合完会重新验证一遍），收尾
+阶段只负责**核验**「基准已经对齐」这一事实：它执行 ``git fetch origin``
+与 ``git merge-base --is-ancestor origin/main HEAD``，**一条 ``git merge``
+都不跑**。
+
+对齐了 → 判 PASS（证据里写着「基准对齐已在验证收口完成，收尾阶段不合并」
+与两个 sha）；没对齐 → 判 FAIL（证据里写着落后/领先多少），这一轮
+**到此为止**：后面那条 squash / commit / push / PR 一项都不许跑。
 
 What is real and what is injected
 ---------------------------------
-Real: temporary git repositories with a real ``origin`` remote, a real
-two-sided conflict, the real ``CommandRunner``, the real judge, the real
-orchestrator, and the real manifest/evidence writers.
+Real: temporary git repositories with a real ``origin`` remote, the real
+``CommandRunner``, the real judge, the real orchestrator, and the real
+manifest/evidence writers.
 
-Injected: the resolution **agent** (a fake coding tool that either edits the
-conflicted files and finishes the merge, or does nothing) and the
-notification sink.  A model call is not what these cases are about; the
-hand-off, the machine checks and the rollback are.
+Injected: nothing in the cases below — the alignment check runs real git
+commands against a real repository, and a spy around ``subprocess.run``
+records every argv so that "no ``git merge`` ran" is a fact, not a claim.
 
 The cases
 ---------
-* ``test_conflict_is_resolved_and_the_merge_commit_verified`` — the happy
-  path: item PASS, ``MERGE_HEAD`` gone, HEAD is the merge commit, manifest on
-  disk.
-* ``test_agent_that_does_nothing_fails_and_the_worktree_is_aborted`` — the
-  first negative control: FAIL, and the pre-merge tree is back.
-* ``test_resume_aborts_a_stale_merge_before_running`` — the second negative
-  control: a killed run's ``MERGE_HEAD`` is aborted first, and the audit is
-  in this round's evidence.
-* ``test_a_commit_that_is_not_a_merge_does_not_pass`` — the verification is
-  not satisfied by "the agent said it committed".
-* ``test_attempt_limit_can_be_raised_for_one_run`` — attempts are bounded and
-  the bound is configurable.
+* ``test_an_aligned_base_passes_and_nothing_is_merged`` — the happy
+  path: the item PASSes, HEAD is untouched, no merge commit appears.
+* ``test_a_branch_behind_the_base_fails_and_nothing_is_merged`` — the
+  item FAILs, HEAD is untouched, the upstream content is **not** in the
+  tree.
+* ``test_the_items_after_the_merge_item_do_not_run`` — the stage stops
+  there: the later item never ran (its tag was never created).
+* ``test_a_conflicting_worktree_is_left_untouched`` — the merge is never
+  attempted, so no conflict, no ``MERGE_HEAD``, no ``abort``.
 * ``test_a_non_merge_failure_never_consults_the_resolver`` and
-  ``test_declared_squash_item_keeps_its_porcelain_exemption`` — the third
-  negative control: everything that was not the upstream merge keeps its
-  old semantics.
+  ``test_declared_squash_item_keeps_its_porcelain_exemption`` — everything
+  that was not the upstream merge keeps its old semantics.
 """
 
 from __future__ import annotations
@@ -125,6 +125,21 @@ def merge_item() -> Dict[str, Any]:
     }
 
 
+def tag_item(item_id: str = "later-item") -> Dict[str, Any]:
+    """A second entry — one that leaves a fact behind when it runs."""
+    return {
+        "id": item_id,
+        "action": "打一个标签（跑过的证据）",
+        "command": ["git", "tag", "later-item-ran"],
+        "acceptance_predicate": {"kind": "exit_code", "equals": 0},
+        "evidence_requirement": {"kind": "exit_code"},
+        "external": False,
+        "target": "HEAD",
+        "required": True,
+        "wait": {"type": "none"},
+    }
+
+
 def write_book(plan_dir: Path, items: Sequence[Dict[str, Any]]) -> None:
     """Write the requirement book of one plan."""
     (plan_dir / "postprocess.json").write_text(
@@ -203,13 +218,10 @@ def _commit(repo: Path, relative: str, text: str, message: str) -> str:
     return _git_out(repo, "rev-parse", "HEAD")
 
 
-def conflicting_worktree(tmp_path: Path) -> Path:
-    """A clone whose ``origin/main`` conflicts with its local HEAD.
-
-    Two files are changed on both sides, so the manifest has two files and
-    two conflict blocks — one per file.
-    """
+def _remote_repo(tmp_path: Path) -> Path:
+    """A bare remote with one commit on ``main``."""
     remote = tmp_path / "remote.git"
+    remote.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["git", "init", "--bare", "--quiet", str(remote)],
         check=True,
@@ -225,8 +237,12 @@ def conflicting_worktree(tmp_path: Path) -> Path:
     _git(seed, "commit", "--quiet", "-m", "base")
     _git(seed, "remote", "add", "origin", str(remote))
     _git(seed, "push", "--quiet", "origin", "main")
+    return remote
 
-    work = tmp_path / "work"
+
+def _clone(tmp_path: Path, remote: Path, name: str) -> Path:
+    """A clone of ``remote`` with a local committing identity."""
+    work = tmp_path / name
     subprocess.run(
         ["git", "clone", "--quiet", "-b", "main", str(remote), str(work)],
         check=True,
@@ -239,22 +255,48 @@ def conflicting_worktree(tmp_path: Path) -> Path:
         ("commit.gpgsign", "false"),
     ):
         _git(work, "config", key, value)
+    return work
+
+
+def aligned_worktree(tmp_path: Path) -> Path:
+    """A clone whose ``origin/main`` is already in its history.
+
+    The branch is one commit **ahead** of the base — the base is an
+    ancestor of ``HEAD``, which is exactly what "aligned" means.
+    """
+    remote = _remote_repo(tmp_path)
+    work = _clone(tmp_path, remote, "work")
+    _commit(work, "backend/local.py", "LOCAL = 1\n", "local work")
+    _git(work, "fetch", "--quiet", "origin")
+    return work
+
+
+def behind_worktree(tmp_path: Path) -> Path:
+    """A clone whose ``origin/main`` moved ahead of it (no conflict)."""
+    remote = _remote_repo(tmp_path)
+    work = _clone(tmp_path, remote, "work")
+    _commit(work, "backend/local.py", "LOCAL = 1\n", "local work")
+
+    upstream = _clone(tmp_path, remote, "upstream")
+    _commit(upstream, "backend/upstream.py", "UPSTREAM = 1\n", "upstream")
+    _git(upstream, "push", "--quiet", "origin", "main")
+
+    _git(work, "fetch", "--quiet", "origin")
+    return work
+
+
+def conflicting_worktree(tmp_path: Path) -> Path:
+    """A clone whose ``origin/main`` conflicts with its local HEAD.
+
+    Two files are changed on both sides, so a merge would leave two
+    conflict blocks behind.
+    """
+    remote = _remote_repo(tmp_path)
+    work = _clone(tmp_path, remote, "work")
     _commit(work, "backend/module.py", MODULE_LOCAL, "local module")
     _commit(work, "backend/other.py", OTHER_LOCAL, "local other")
 
-    upstream = tmp_path / "upstream"
-    subprocess.run(
-        ["git", "clone", "--quiet", "-b", "main", str(remote), str(upstream)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    for key, value in (
-        ("user.email", "gate@example.invalid"),
-        ("user.name", "gate"),
-        ("commit.gpgsign", "false"),
-    ):
-        _git(upstream, "config", key, value)
+    upstream = _clone(tmp_path, remote, "upstream")
     _commit(upstream, "backend/module.py", MODULE_UPSTREAM, "upstream module")
     _commit(upstream, "backend/other.py", OTHER_UPSTREAM, "upstream other")
     _git(upstream, "push", "--quiet", "origin", "main")
@@ -272,99 +314,29 @@ def simple_repo(tmp_path: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# The fake resolution agent
+# The executor, with a spy on every command it runs
 # ---------------------------------------------------------------------------
 
 
-class FakeResolutionAgent:
-    """A coding tool double: edits the files, stages them, commits the merge.
+def _spy_run(recorded: List[List[str]]):
+    """A ``subprocess.run`` that records every argv and really runs it."""
 
-    ``resolve_after`` delays the edit by that many calls, so a case can
-    watch the attempt limit without another fake.  ``act=False`` is the
-    "agent returned without doing anything" negative control.
-    """
+    def _run(argv: Any, **kwargs: Any) -> Any:
+        recorded.append(list(argv))
+        return subprocess.run(argv, **kwargs)
 
-    def __init__(
-        self,
-        workspace: Path,
-        resolutions: Dict[str, str],
-        *,
-        act: bool = True,
-        resolve_after: int = 1,
-        commit_as: str = "merge",
-    ) -> None:
-        self.workspace = Path(workspace)
-        self.resolutions = dict(resolutions)
-        self.act = act
-        self.resolve_after = resolve_after
-        self.commit_as = commit_as
-        self.calls: List[str] = []
-
-    def query(self, prompt: str, *, timeout: Optional[int] = None, **_: Any) -> str:
-        """Answer as the real tool would: do the work, then report."""
-        self.calls.append(prompt)
-        if not self.act or len(self.calls) < self.resolve_after:
-            return "nothing done yet"
-        if self.commit_as == "merge":
-            for relative, text in self.resolutions.items():
-                _write(self.workspace, relative, text)
-            _git(
-                self.workspace,
-                "add",
-                "--",
-                *self.resolutions.keys(),
-            )
-            _git(self.workspace, "commit", "--no-edit")
-        else:
-            # The "agent committed, but not as a merge commit" shape: it
-            # abandons the merge state and commits the edits itself.
-            _git(self.workspace, "merge", "--abort", check=False)
-            for relative, text in self.resolutions.items():
-                _write(self.workspace, relative, text)
-            _git(self.workspace, "add", "--", *self.resolutions.keys())
-            # ``--allow-empty`` keeps a second attempt from failing for the
-            # uninteresting reason "nothing to commit"; the shape under test
-            # is the commit's parent count, not its diff.
-            _git(
-                self.workspace,
-                "commit",
-                "--quiet",
-                "--allow-empty",
-                "-m",
-                "not a merge",
-            )
-        return "resolved the conflict"
-
-
-class ExplodingResolver:
-    """A resolver that must never be consulted, and records it if it is."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def resolve(self, **_: Any) -> Any:
-        """Fail the case loudly if the runner ever reaches this."""
-        self.calls += 1
-        raise AssertionError("the resolver must not run for this item")
+    return _run
 
 
 def _runner(
     plan_dir: Path,
     workspace: Path,
-    agent: Optional[FakeResolutionAgent],
+    recorded: Optional[List[List[str]]] = None,
 ) -> CommandRunner:
-    """The real executor over the real repository, with an injected agent."""
+    """The real executor over the real repository."""
     frozen = freeze(load_spec(plan_dir))
-    resolver = None
-    if agent is not None:
-        resolver = MergeConflictResolver(
-            plan_id=PLAN_ID,
-            plan_dir=plan_dir,
-            agent_factory=lambda _workspace: agent,
-        )
-    return CommandRunner(
-        frozen, workspace=workspace, conflict_resolver=resolver
-    )
+    run = _spy_run(recorded) if recorded is not None else subprocess.run
+    return CommandRunner(frozen, workspace=workspace, run=run)
 
 
 def _orchestrator(plan_dir: Path, executor: CommandRunner) -> PostProcessOrchestrator:
@@ -377,193 +349,161 @@ def _orchestrator(plan_dir: Path, executor: CommandRunner) -> PostProcessOrchest
     )
 
 
+def _merges_run(recorded: List[List[str]]) -> List[List[str]]:
+    """Every recorded argv that is a ``git merge``."""
+    return [
+        argv
+        for argv in recorded
+        if len(argv) >= 2 and argv[0] == "git" and argv[1] == "merge"
+    ]
+
+
 # ---------------------------------------------------------------------------
-# The happy path
+# The happy path — the base is already aligned
 # ---------------------------------------------------------------------------
 
 
-def test_conflict_is_resolved_and_the_merge_commit_verified(
+def test_an_aligned_base_passes_and_nothing_is_merged(
     tmp_path: Path, plan_dir: Path
 ) -> None:
-    """A real conflict is resolved; the item passes on git's own evidence."""
-    work = conflicting_worktree(tmp_path)
-    local_head = _git_out(work, "rev-parse", "HEAD")
+    """基准已对齐 → 判 PASS，而且**一条 ``git merge`` 都没跑**。"""
+    work = aligned_worktree(tmp_path)
+    head_before = _git_out(work, "rev-parse", "HEAD")
     upstream = _git_out(work, "rev-parse", "origin/main")
     write_book(plan_dir, [merge_item()])
 
-    agent = FakeResolutionAgent(work, RESOLUTIONS)
-    report = _orchestrator(plan_dir, _runner(plan_dir, work, agent)).start()
+    recorded: List[List[str]] = []
+    report = _orchestrator(plan_dir, _runner(plan_dir, work, recorded)).start()
 
     entry = _entry(report, "merge-origin-main")
     assert report["terminal_status"] == "completed", report
     assert entry["verdict"] == "PASS", entry
-    assert "resolved=true" in entry["evidence_excerpt"], entry["evidence_excerpt"]
-    assert "conflict manifest" in entry["evidence_excerpt"], entry["evidence_excerpt"]
-
-    assert "git commit --no-edit" in agent.calls[0], (
-        "the brief must tell the agent how to finish the merge"
+    assert "基准对齐已在验证收口完成，收尾阶段不合并" in entry["evidence_excerpt"], (
+        entry["evidence_excerpt"]
     )
-    assert "backend/module.py" in agent.calls[0]
-
-    assert not pending_merge(subprocess.run, work), "MERGE_HEAD must be gone"
-    assert unmerged_paths(subprocess.run, work) == []
-
-    head = _git_out(work, "rev-parse", "HEAD")
-    parents = _git_out(work, "rev-list", "--parents", "-n", "1", head).split()[1:]
-    assert parents == [local_head, upstream], (
-        "HEAD must be a new merge commit whose parents are the pre-merge "
-        f"HEAD and origin/main; got {parents!r}"
+    assert f"HEAD={head_before}" in entry["evidence_excerpt"], (
+        entry["evidence_excerpt"]
+    )
+    assert f"origin/main={upstream}" in entry["evidence_excerpt"], (
+        entry["evidence_excerpt"]
     )
 
-    artifacts = sorted(plan_dir.glob("postprocess_conflicts_*.json"))
-    assert len(artifacts) == 1, artifacts
-    document = json.loads(artifacts[0].read_text(encoding="utf-8"))
-    assert document["total_files"] == 2, document
-    assert document["total_hunks"] == 2, document
-    assert document["resolution"]["resolved"] is True, document["resolution"]
+    # 没有合并：HEAD 没动，历史上没有合并提交，命令记录里没有 git merge
+    assert _git_out(work, "rev-parse", "HEAD") == head_before, "HEAD moved"
+    # 「sha + 一个父」= 不是合并提交（合并提交有两个父）
+    parents = _git_out(work, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert len(parents) == 2, parents
+    assert _merges_run(recorded) == [], recorded
 
 
 # ---------------------------------------------------------------------------
-# Negative control 1: the agent does nothing
+# The negative control — the branch is behind the base
 # ---------------------------------------------------------------------------
 
 
-def test_agent_that_does_nothing_fails_and_the_worktree_is_aborted(
+def test_a_branch_behind_the_base_fails_and_nothing_is_merged(
     tmp_path: Path, plan_dir: Path
 ) -> None:
-    """No resolution → FAIL, and the pre-merge working tree is restored."""
-    work = conflicting_worktree(tmp_path)
-    local_head = _git_out(work, "rev-parse", "HEAD")
-    local_module = (work / "backend/module.py").read_text(encoding="utf-8")
+    """落后上游 → 判 FAIL，而且收尾阶段**不替它合**。"""
+    work = behind_worktree(tmp_path)
+    head_before = _git_out(work, "rev-parse", "HEAD")
     write_book(plan_dir, [merge_item()])
 
-    agent = FakeResolutionAgent(work, RESOLUTIONS, act=False)
-    report = _orchestrator(plan_dir, _runner(plan_dir, work, agent)).start()
+    recorded: List[List[str]] = []
+    report = _orchestrator(plan_dir, _runner(plan_dir, work, recorded)).start()
 
     entry = _entry(report, "merge-origin-main")
     assert report["terminal_status"] == "postprocess_failed", report
     assert entry["verdict"] == "FAIL", entry
-    assert "resolved=false" in entry["evidence_excerpt"], entry["evidence_excerpt"]
-    assert "[postprocess] abort:" in entry["evidence_excerpt"], entry["evidence_excerpt"]
-
-    artifacts = sorted(plan_dir.glob("postprocess_conflicts_*.json"))
-    assert artifacts, "the failed attempt must leave its manifest on disk"
-    document = json.loads(artifacts[0].read_text(encoding="utf-8"))
-    assert document["resolution"]["resolved"] is False, document["resolution"]
-    assert document["resolution"]["abort"]["ok"] is True, document["resolution"]
-    assert document["resolution"]["verification"]["merge_head_absent"] is False
-
-    assert not pending_merge(subprocess.run, work), (
-        "the failed resolution must abort the merge — MERGE_HEAD left behind "
-        "is what makes the resume entry point dead"
+    assert "分支落后 origin/main" in entry["evidence_excerpt"], (
+        entry["evidence_excerpt"]
     )
+    assert "基准对齐属于验证收口，请重跑验证" in entry["evidence_excerpt"], (
+        entry["evidence_excerpt"]
+    )
+
+    # 什么都没合进来
+    assert _git_out(work, "rev-parse", "HEAD") == head_before, "HEAD moved"
+    assert not (work / "backend" / "upstream.py").exists(), (
+        "the upstream content must not be in the tree"
+    )
+    assert _merges_run(recorded) == [], recorded
+
+
+# ---------------------------------------------------------------------------
+# The stage stops there — the later items do not run
+# ---------------------------------------------------------------------------
+
+
+def test_the_items_after_the_merge_item_do_not_run(
+    tmp_path: Path, plan_dir: Path
+) -> None:
+    """基准没对齐 → 后面那条 squash / commit / push / PR 一项都不许跑。"""
+    work = behind_worktree(tmp_path)
+    write_book(plan_dir, [merge_item(), tag_item()])
+
+    recorded: List[List[str]] = []
+    report = _orchestrator(plan_dir, _runner(plan_dir, work, recorded)).start()
+
+    assert report["terminal_status"] == "postprocess_failed", report
+    assert _entry(report, "merge-origin-main")["verdict"] == "FAIL"
+
+    later = _entry(report, "later-item")
+    assert later["verdict"] == "WAITING", later
+
+    # 那一条命令真的没有跑过（标签不存在）
+    tags = _git(work, "tag", "--list", check=False).stdout.strip()
+    assert tags == "", tags
+    assert not any(
+        argv[:2] == ["git", "tag"] for argv in recorded
+    ), recorded
+
+
+# ---------------------------------------------------------------------------
+# A conflict is never met — the merge is never attempted
+# ---------------------------------------------------------------------------
+
+
+def test_a_conflicting_worktree_is_left_untouched(
+    tmp_path: Path, plan_dir: Path
+) -> None:
+    """会冲突的树也一样：没有合并，就没有冲突，也没有残局。"""
+    work = conflicting_worktree(tmp_path)
+    head_before = _git_out(work, "rev-parse", "HEAD")
+    module_before = (work / "backend/module.py").read_text(encoding="utf-8")
+    write_book(plan_dir, [merge_item()])
+
+    recorded: List[List[str]] = []
+    report = _orchestrator(plan_dir, _runner(plan_dir, work, recorded)).start()
+
+    entry = _entry(report, "merge-origin-main")
+    assert report["terminal_status"] == "postprocess_failed", report
+    assert entry["verdict"] == "FAIL", entry
+
+    assert not pending_merge(subprocess.run, work), "MERGE_HEAD must be absent"
     assert unmerged_paths(subprocess.run, work) == []
-    assert _git_out(work, "rev-parse", "HEAD") == local_head, (
-        "the working tree must be back at the pre-merge commit"
-    )
+    assert _git_out(work, "rev-parse", "HEAD") == head_before, "HEAD moved"
     assert (
         work / "backend/module.py"
-    ).read_text(encoding="utf-8") == local_module, (
-        "the conflict markers must not be left in the restored file"
-    )
-    assert len(agent.calls) == 2, (
-        "the first round and the retry round each dispatch one attempt: "
-        f"{len(agent.calls)}"
-    )
+    ).read_text(encoding="utf-8") == module_before, "the file was touched"
+    assert _merges_run(recorded) == [], recorded
 
 
 # ---------------------------------------------------------------------------
-# Negative control 2: a killed run left MERGE_HEAD behind
+# Negative control: everything else keeps its old semantics
 # ---------------------------------------------------------------------------
 
 
-def test_resume_aborts_a_stale_merge_before_running(
-    tmp_path: Path, plan_dir: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Resume clears the leftover merge first, and the audit is evidence."""
-    work = conflicting_worktree(tmp_path)
+class ExplodingResolver:
+    """A resolver that must never be consulted, and records it if it is."""
 
-    # Simulate the killed run: the merge ran, conflicted, and died there.
-    merged = subprocess.run(
-        ["git", "-C", str(work), "merge", "origin/main"],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
-    )
-    assert merged.returncode != 0, merged.stdout + merged.stderr
-    assert pending_merge(subprocess.run, work), (
-        "the scenario needs the killed run's MERGE_HEAD"
-    )
+    def __init__(self) -> None:
+        self.calls = 0
 
-    write_book(plan_dir, [merge_item()])
-    agent = FakeResolutionAgent(work, RESOLUTIONS)
-    orchestrator = _orchestrator(plan_dir, _runner(plan_dir, work, agent))
-
-    with caplog.at_level("WARNING", logger="postprocess.orchestrator"):
-        report = orchestrator.resume()
-
-    assert report["terminal_status"] == "completed", report
-    assert _entry(report, "merge-origin-main")["verdict"] == "PASS"
-
-    cleanup = orchestrator._evidence["merge-origin-main"][0]
-    assert cleanup.command == ["git", "merge", "--abort"], (
-        "the stale-merge abort must be this round's first evidence record"
-    )
-    assert cleanup.exit_code == 0, cleanup
-    assert '"ok":true' in cleanup.stdout, cleanup.stdout
-    assert "aborted a stale merge" in caplog.text, caplog.text
-    assert not pending_merge(subprocess.run, work)
-
-
-# ---------------------------------------------------------------------------
-# The machine checks are not an agent's self-report
-# ---------------------------------------------------------------------------
-
-
-def test_a_commit_that_is_not_a_merge_does_not_pass(
-    tmp_path: Path, plan_dir: Path
-) -> None:
-    """An agent that commits the edits as a normal commit still fails."""
-    work = conflicting_worktree(tmp_path)
-    write_book(plan_dir, [merge_item()])
-
-    agent = FakeResolutionAgent(work, RESOLUTIONS, commit_as="normal")
-    report = _orchestrator(plan_dir, _runner(plan_dir, work, agent)).start()
-
-    entry = _entry(report, "merge-origin-main")
-    assert report["terminal_status"] == "postprocess_failed", report
-    assert entry["verdict"] == "FAIL", entry
-    assert "new_merge_commit" in entry["evidence_excerpt"], entry["evidence_excerpt"]
-
-
-# ---------------------------------------------------------------------------
-# The attempt limit
-# ---------------------------------------------------------------------------
-
-
-def test_attempt_limit_can_be_raised_for_one_run(
-    tmp_path: Path,
-    plan_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One failed attempt would fail by default; with two, the second passes."""
-    monkeypatch.setenv("PDT_POSTPROCESS_CONFLICT_ATTEMPTS", "2")
-    work = conflicting_worktree(tmp_path)
-    write_book(plan_dir, [merge_item()])
-
-    agent = FakeResolutionAgent(work, RESOLUTIONS, resolve_after=2)
-    report = _orchestrator(plan_dir, _runner(plan_dir, work, agent)).start()
-
-    entry = _entry(report, "merge-origin-main")
-    assert report["terminal_status"] == "completed", report
-    assert entry["verdict"] == "PASS", entry
-    assert len(agent.calls) == 2, agent.calls
-    assert "attempts=2" in entry["evidence_excerpt"], entry["evidence_excerpt"]
-
-
-# ---------------------------------------------------------------------------
-# Negative control 3: everything else keeps its old semantics
-# ---------------------------------------------------------------------------
+    def resolve(self, **_: Any) -> Any:
+        """Fail the case loudly if the runner ever reaches this."""
+        self.calls += 1
+        raise AssertionError("the resolver must not run for this item")
 
 
 def test_a_non_merge_failure_never_consults_the_resolver(tmp_path: Path) -> None:
