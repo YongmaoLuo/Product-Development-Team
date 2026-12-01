@@ -1446,6 +1446,12 @@ class RoutingRepository:
         does: the routing row has exactly one writer, and a caller that
         removed the row behind its back would be a second one.
 
+        The write goes through the **state authority's** door
+        (:func:`state_authority.delete_routing_row`): the delete runs
+        under the plan's lock, in one transaction with the audit row
+        that records it, so "the row is gone" and "the trail says why"
+        cannot disagree.
+
         Returns:
             ``True`` when a row was deleted; ``False`` when the plan had
             no routing row (nothing was written).
@@ -1454,9 +1460,21 @@ class RoutingRepository:
             ConflictError: the row could not be deleted (the database
                 was busy).
         """
-        with self._txn():
-            cur = self._conn.execute(
-                "DELETE FROM plan_routing WHERE plan_id = ?",
-                (plan_id,),
+        try:
+            return state_authority.delete_routing_row(
+                plan_id,
+                state_authority.Actor(role="routing_repository"),
+                db_path=self._db_path(),
+                reason="routing_repository.delete",
             )
-        return cur.rowcount > 0
+        except state_authority.StageRefused as exc:
+            result = exc.result
+            raise ConflictError(
+                plan_id=plan_id,
+                reason=(
+                    "the routing row could not be deleted: "
+                    f"{result.code.value if result.code else 'unknown'}"
+                ),
+                current_phase=result.phase,
+                current_version=result.version,
+            ) from exc

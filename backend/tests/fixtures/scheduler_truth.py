@@ -81,6 +81,7 @@ from plan_scheduler.facts import VERIFICATION_PHASES, VERIFICATION_STALE_SECONDS
 from plan_state import CREATION_PHASES, TERMINAL_PHASES
 from state_machine.db.connection import open as open_state_db
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 __all__ = [
     "PlanSeed",
@@ -297,10 +298,13 @@ def _write_plan_rows(conn: Any, seed: PlanSeed, now: float) -> None:
     stamp = _iso(now)
     terminal = seed.phase in TERMINAL_PHASES
 
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-        (seed.plan_id, seed.phase, stamp),
+    # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    insert_plan_routing_row(
+        conn,
+        seed.plan_id,
+        replace=True,
+        current_phase=seed.phase,
+        updated_at=stamp,
     )
 
     if seed.execution:

@@ -56,6 +56,7 @@ if str(_BACKEND_DIR) not in sys.path:
 from framework_fix.read_model import BLOCKED as READ_MODEL_BLOCKED  # noqa: E402
 from framework_fix.registry import FrameworkFixRegistry  # noqa: E402
 from plan_state import PlanState  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 from repair_generator import (  # noqa: E402
     GUARD_ATTACH_SOURCE,
     SKIPPED_BLOCKED_ON_FRAMEWORK_FIX,
@@ -558,11 +559,14 @@ def _set_plan_kind(state_db: Path, plan_id: str, kind: str) -> None:
     """
     conn = sqlite3.connect(str(state_db))
     try:
-        conn.execute(
-            "INSERT OR IGNORE INTO plan_routing "
-            "(plan_id, current_phase, version, updated_at) "
-            "VALUES (?, ?, 0, ?)",
-            (plan_id, "queued", "2026-01-01T00:00:00Z"),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            ignore=True,
+            current_phase="queued",
+            version=0,
+            updated_at="2026-01-01T00:00:00Z",
         )
         conn.execute(
             "UPDATE plan_routing SET plan_kind = ? WHERE plan_id = ?",

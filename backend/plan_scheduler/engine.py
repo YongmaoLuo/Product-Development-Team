@@ -855,6 +855,13 @@ DEADLOCK_SUSPECTED_REASON = "scheduler_deadlock_suspected"
 #: the words in :data:`plan_scheduler.policy.REASONS`.
 WAITING_FOR_SLOT_REASON = "waiting_for_slot"
 
+#: The reason a plan carries while a **person** is the one who has to
+#: act: a merge to approve, a merge to do, an escalation to answer, a
+#: permanent failure to look at.  It is one of the words in
+#: :data:`plan_scheduler.policy.REASONS`, so the panel, the dry run and
+#: the API all draw it.
+WAITING_ON_A_PERSON_REASON = "hitl_pending"
+
 #: The phase a repair plan reaches when its repair is in the tree.
 #:
 #: It is the plan's own phase, not a word of the scheduler's: the repair
@@ -3505,7 +3512,7 @@ class PlanSchedulerEngine:
             # Nothing changed — a tick that says the same thing again
             # does not write it again.
             return
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(plan_id, wanted, reason=reason)
 
     def _framework_fix_block(self, plan_id: str) -> Dict[str, Any]:
         """The plan's own framework-fix block — empty when there is none."""
@@ -3532,19 +3539,72 @@ class PlanSchedulerEngine:
         return block if isinstance(block, dict) else {}
 
     def _write_framework_fix_block(
-        self, plan_id: str, block: Dict[str, Any]
+        self, plan_id: str, block: Dict[str, Any], *, reason: str
     ) -> None:
-        """Write the plan's own framework-fix block back."""
+        """Write the plan's own framework-fix block back.
+
+        The write goes through the **state authority's** door
+        (:func:`state_authority.apply`): the routing row has exactly
+        one writer, and this is the scheduler's share of that writer.
+        The block is one of the row's own columns -- it is not the
+        phase -- so the transition carries no phase change and nothing
+        to check the row against.
+
+        ``reason`` is the scheduler's word for the write.  It is one of
+        the words of :data:`plan_scheduler.policy.REASONS`, because the
+        panel, the dry run and the API draw those words and nothing
+        else; the caller says which of them applies.
+
+        A block that cannot be written is a warning and nothing more:
+        the tick has to survive it.
+        """
+        import state_authority
+
         try:
-            with self._store.transaction(self._conn):
-                self._conn.execute(
-                    "UPDATE plan_routing SET framework_fix = ?, "
-                    "updated_at = ? WHERE plan_id = ?",
-                    (
-                        json.dumps(block, ensure_ascii=False),
-                        _stamp(self._now()),
-                        plan_id,
-                    ),
+            db_path = state_authority.db_path_of(self._conn)
+        except Exception:  # noqa: BLE001 — the default database is fine
+            db_path = None
+        if not db_path:
+            # The connection has no file behind it (an in-memory
+            # database).  The authority opens a file of its own, so it
+            # cannot write here -- and the operator's own database is
+            # not a place this write may land.
+            log.warning(
+                "[scheduler] the framework fix block of the plan %s could "
+                "not be written (the scheduler's database has no file)",
+                plan_id,
+            )
+            return
+
+        try:
+            result = state_authority.apply(
+                plan_id,
+                # The block is not the phase and not the version: there
+                # is nothing to check the row against.
+                state_authority.Expectation(),
+                state_authority.Transition(
+                    table_writes={
+                        "plan_routing": {
+                            "framework_fix": json.dumps(
+                                block, ensure_ascii=False
+                            ),
+                        }
+                    },
+                    # The block is not the phase: the phase is the
+                    # workflow's own column, and only the phase CAS
+                    # writes it.
+                    enforce_transition=False,
+                    reason=reason,
+                ),
+                state_authority.Actor(role="plan_scheduler"),
+                db_path=db_path,
+            )
+            if not result.ok:
+                log.warning(
+                    "[scheduler] the framework fix block of the plan %s "
+                    "could not be written (%s)",
+                    plan_id,
+                    result.code.value if result.code else "unknown",
                 )
         except Exception as exc:  # noqa: BLE001 — the tick must survive
             log.warning(
@@ -3696,7 +3756,9 @@ class PlanSchedulerEngine:
         wanted["merge_ready_at"] = _stamp(self._now())
         wanted["ci_conclusion"] = ci_conclusion
         wanted["pr_url"] = pr_url
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=WAITING_ON_A_PERSON_REASON
+        )
 
     def _remind_merge(self, plan_id: str, now: datetime) -> None:
         """Ask again — the question has been waiting for a while.
@@ -3727,7 +3789,9 @@ class PlanSchedulerEngine:
 
         wanted = dict(self._framework_fix_block(plan_id))
         wanted["merge_reminder_30m_at"] = _stamp(self._now())
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=WAITING_ON_A_PERSON_REASON
+        )
 
     def _escalate_merge(
         self, plan_id: str, now: datetime, escalation_hours: int
@@ -3756,7 +3820,9 @@ class PlanSchedulerEngine:
         wanted = dict(block)
         wanted["status"] = WAITING_ON_USER_MERGE_STATUS
         wanted["waiting_on_user_merge_at"] = _stamp(self._now())
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=WAITING_ON_A_PERSON_REASON
+        )
 
         emit_framework_fix_event(
             "waiting_on_user_merge",
@@ -4021,7 +4087,9 @@ class PlanSchedulerEngine:
         wanted.pop(RERUN_AFTER_MERGE_MARKER, None)
         wanted.pop("rerun_after_merge_verdicts", None)
         wanted.pop(MERGED_NOTIFIED_MARKER, None)
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=FRAMEWORK_FIX_PRIORITY_REASON
+        )
 
     def _announce_merged(
         self, plan_id: str, summary: Optional[Dict[str, Any]] = None
@@ -4086,7 +4154,9 @@ class PlanSchedulerEngine:
 
         wanted = dict(block)
         wanted[MERGED_NOTIFIED_MARKER] = _stamp(self._now())
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=FRAMEWORK_FIX_PRIORITY_REASON
+        )
         log.info(
             "[scheduler] the repair plan %s was merged and announced",
             plan_id,
@@ -4136,7 +4206,9 @@ class PlanSchedulerEngine:
         wanted = dict(block)
         wanted[RERUN_AFTER_MERGE_MARKER] = _stamp(self._now())
         wanted["rerun_after_merge_verdicts"] = len(outcomes)
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=FRAMEWORK_FIX_PRIORITY_REASON
+        )
         log.info(
             "[scheduler] the merged repair plan %s was re-verified on %s "
             "verification points",
@@ -4434,7 +4506,14 @@ class PlanSchedulerEngine:
                             "previous_phase": current_phase,
                             "substage": None,
                         },
-                        reason="plan_scheduler._mark_plan_stopped",
+                        # The plan was pruned because its failure was
+                        # an answer (it is not there, it is archived,
+                        # it conflicts with its own state): it is
+                        # parked now, and a person has to look at it.
+                        # The word is one of the scheduler's, because
+                        # the panel, the dry run and the API draw
+                        # those words and nothing else.
+                        reason=WAITING_ON_A_PERSON_REASON,
                     ),
                     state_authority.Actor(role="plan_scheduler"),
                     db_path=db_path,

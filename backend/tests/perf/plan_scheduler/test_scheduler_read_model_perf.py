@@ -136,6 +136,7 @@ from plan_status import (  # noqa: E402
     NEVER_RAN_LABEL,
     _format_duration,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 
 
 #: The endpoint the operator's panel polls.  It is the **only** read the
@@ -385,10 +386,13 @@ def _world(
             ),
             encoding="utf-8",
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-            (plan_id, QUEUED, _iso(now)),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase=QUEUED,
+            updated_at=_iso(now),
         )
         conn.execute(
             "INSERT OR REPLACE INTO plan_execution "

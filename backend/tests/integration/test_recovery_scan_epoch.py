@@ -594,11 +594,12 @@ def test_the_execution_turn_mints_a_generation(
     compared, so a late ending could not be told from an on-time one.
     """
     import server  # noqa: F401 — the routes module needs the server first
-    from routes import execution as routes_execution
 
     plan_id = make_plan(phase="executing", version=3, epoch=1)
 
-    epoch = routes_execution._mint_execution_generation(plan_id)
+    # The turn's number is minted by the authority itself; the route
+    # module mints it inside the start's own transaction.
+    epoch = start_stage(plan_id, role="execution").epoch
 
     assert epoch is not None
     row = _routing_row(isolated_data_root.state_db, plan_id)

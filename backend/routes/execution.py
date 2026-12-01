@@ -4255,34 +4255,6 @@ def _mirror_executing_phase(plan_dir: Path) -> None:
 # disagree.  See :mod:`state_authority`.
 
 
-def _mint_execution_generation(plan_id: str) -> Optional[int]:
-    """Mint the generation this execution turn owns the plan with.
-
-    ``None`` when the generation could not be minted — the plan has no
-    routing row, the database is busy, the plan is not there any more.
-    The turn then runs unguarded, which is what every writer did
-    before the generation existed: a turn that cannot be guarded must
-    still be able to run.
-    """
-    try:
-        import state_authority as _state_authority
-
-        handle = _state_authority.start_stage(plan_id, role="execution")
-    except Exception:  # noqa: BLE001 — an unguarded turn still runs
-        _server.logger.exception(
-            "[execution] could not mint the generation for plan=%s; the "
-            "turn runs unguarded",
-            plan_id,
-        )
-        return None
-    _server.logger.info(
-        "[execution] the turn owns the plan plan=%s generation=%s",
-        plan_id,
-        handle.epoch,
-    )
-    return handle.epoch
-
-
 def _write_execution_terminal(
     plan_dir: Path,
     plan_id: str,

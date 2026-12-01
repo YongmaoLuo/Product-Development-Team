@@ -76,6 +76,7 @@ from request_guard import REQUEST_HEADER, REQUEST_HEADER_VALUE
 from plan_artifacts import PLAN_DOC_FILENAME, TASKS_FILENAME
 from tests.e2e.test_execution_status_restart_e2e import _free_port
 from tests.fixtures.verification_mode import build_plan_doc, build_upstream_repo
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: 这份文件是端到端验收：它起服务、开浏览器、走完用户的那条路。
 #: **不带** ``time_sensitive`` —— 那条 marker 会被 addopts 的
@@ -243,11 +244,14 @@ def _seed(work: Path) -> Tuple[Any, Path]:
     conn = db_open(work / "state.db")
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, version, verification, updated_at) "
-            "VALUES (?, ?, 0, ?, datetime('now'))",
-            (PLAN_ID, "executing", json.dumps(verification, ensure_ascii=False)),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn,
+            PLAN_ID,
+            replace=True,
+            current_phase="executing",
+            version=0,
+            verification=json.dumps(verification, ensure_ascii=False),
         )
         conn.commit()
     finally:

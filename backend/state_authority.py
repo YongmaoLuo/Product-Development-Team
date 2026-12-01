@@ -1637,6 +1637,100 @@ def ensure_routing_row(
     raise StageRefused(result)
 
 
+def delete_routing_row(
+    plan_id: str,
+    actor: Actor,
+    *,
+    db_path: Optional[str | Path] = None,
+    reason: str = "delete_routing_row",
+) -> bool:
+    """Delete the plan's routing row -- the whole row goes.
+
+    The row carries the phase, so removing it is a write **of the
+    phase**: the plan's workflow state leaves the world in one stroke.
+    That is why this door exists here and not in the module that
+    happens to hold a connection -- the authority is the one place that
+    writes the authority table, and a row that is deleted behind its
+    back is a row whose version, generation and epoch nobody decided
+    together.
+
+    So the delete is what every other write is:
+
+      * it runs under the **plan's** lock, so a delete cannot race a
+        write of the same plan;
+      * it runs in **one transaction** with the audit row that records
+        it, so "the row is gone" and "the trail says why" cannot
+        disagree;
+      * it **audits** the removal, because a trail that forgets the
+        deletions is a trail that cannot answer "what was there".
+
+    The audit row survives the row it describes: the trail is
+    append-only, and it is the only place left that says what the
+    plan's phase was when the row was taken away.
+
+    Returns:
+        ``True`` when a row was deleted; ``False`` when the plan had
+        no routing row (nothing was written).
+
+    Raises:
+        StageRefused: the plan was busy for the whole budget and the
+            row was **not** deleted.
+    """
+    deleted = False
+
+    def _body(
+        conn: sqlite3.Connection,
+    ) -> tuple[ApplyResult, Optional[dict[str, Any]]]:
+        nonlocal deleted
+        row = conn.execute(
+            "SELECT current_phase, version FROM plan_routing "
+            "WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if row is None:
+            # Nothing to delete: the answer the caller asked for.
+            return (
+                ApplyResult(ok=True, code=None, version=0, phase=None),
+                None,
+            )
+
+        cur = conn.execute(
+            "DELETE FROM plan_routing WHERE plan_id = ?", (plan_id,)
+        )
+        deleted = cur.rowcount > 0
+        _write_audit(
+            conn,
+            plan_id,
+            Expectation(),
+            Transition(reason=reason),
+            actor,
+            outcome="applied",
+            reason_code=None,
+            epoch=None,
+            detail={
+                "reason": reason,
+                "phase": row[0],
+                "version": int(row[1] or 0),
+                "tables": ["plan_routing"],
+                "deleted": deleted,
+            },
+        )
+        return (
+            ApplyResult(
+                ok=True,
+                code=None,
+                version=int(row[1] or 0),
+                phase=None,
+            ),
+            None,
+        )
+
+    result, _event = _locked(plan_id, _body, db_path=db_path)
+    if not result.ok:
+        raise StageRefused(result)
+    return deleted
+
+
 def _locked(
     plan_id: str,
     body: Callable[

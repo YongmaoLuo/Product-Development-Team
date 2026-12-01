@@ -573,19 +573,23 @@ def _seed_parked_plan(
     conn = open_db(db_path)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, substage, current_phase, version, completed_phases, "
-            " review_rounds, flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, None, phase, 1, "[]", "{}", "{}",
-                json.dumps(
-                    {"status": "pending", "round": 0, "max_rounds": 3,
-                     "stop_reason": None}
-                ),
-                "2026-11-02T00:00:00Z", "2026-11-02T00:00:00Z",
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase=phase,
+            version=1,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps(
+                {"status": "pending", "round": 0, "max_rounds": 3,
+                 "stop_reason": None}
             ),
+            last_updated="2026-11-02T00:00:00Z",
+            updated_at="2026-11-02T00:00:00Z",
         )
         conn.execute(
             "INSERT OR REPLACE INTO plan_execution (plan_id, attempt_count, "

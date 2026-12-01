@@ -31,7 +31,7 @@ import json
 import logging
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, List, Dict, Any, Mapping
@@ -256,20 +256,6 @@ def _decode_json_column(value: Any, default: Any) -> Any:
         return default
 
 
-def _utc_now_iso() -> str:
-    """当前 UTC 时间的 ISO-8601 串（``...Z``）。
-
-    与 ``RoutingRepository._now_iso`` 同一口径 —— ``plan_routing.updated_at``
-    是那一列的写者，两边格式不同会让按字符串排序的消费者看到错乱的顺序。
-    """
-    return (
-        datetime.now(tz=timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
-
 def _read_framework_fix_columns(
     conn: Any,
     plan_id: str,
@@ -331,31 +317,53 @@ def _write_routing_framework_fix(plan_id: str, block: Dict[str, Any]) -> None:
     读模型会按「没挂起」渲染，而计划其实停在被阻塞的状态上。抛错让调用方
     能重试。
 
-    行不存在时先建一行：``insert_if_missing`` 只写 ``plan_id`` /
-    ``current_phase`` / ``version`` / ``updated_at``，不碰别人拥有的列
-    （相位 CAS 的 ``version`` / ``substage`` 尤其不能被顺手动）。
-    """
-    from state_machine.db.connection import open as _open_db
-    from state_machine.db.schema import migrate as _migrate
-    from state_machine.repositories.routing_repository import RoutingRepository
+    这一行**由权威建、由权威写**：行不存在时先通过
+    :func:`state_authority.ensure_routing_row` 建一行（相位 ``interview``、
+    版本是新行的版本），然后这一列的写也走权威的门
+    (:func:`state_authority.apply`)。相位 CAS 的 ``version`` / ``substage``
+    仍然只属于相位那条路 —— 权威在同一次写里决定版本与代次，本模块只声明
+    自己那一列该是什么。
 
-    conn = _open_db(_state_db_path())
-    try:
-        # 迁移是幂等的补列步骤 —— 列不存在时写不进去。
-        _migrate(conn)
-        RoutingRepository(conn).insert_if_missing(plan_id, "interview")
-        conn.execute(
-            "UPDATE plan_routing SET framework_fix = ?, updated_at = ? "
-            "WHERE plan_id = ?",
-            (
-                json.dumps(block, ensure_ascii=False),
-                _utc_now_iso(),
-                plan_id,
-            ),
+    写不进去就抛错：挂起写不进去却报告成功，比写失败更糟。
+    """
+    # ``state_authority`` 导入本模块，所以只能在函数内导入（模块级导入会成环）。
+    import state_authority
+
+    db_path = _state_db_path()
+    actor = state_authority.Actor(role="plan_state")
+
+    # 行不存在时先建一行 —— 建的相位是 ``interview``，是这一行的默认值。
+    state_authority.ensure_routing_row(
+        plan_id,
+        "interview",
+        actor,
+        db_path=db_path,
+        reason="plan_state.write_framework_fix",
+    )
+
+    result = state_authority.apply(
+        plan_id,
+        # 这一列不是相位，也不是版本：没有需要核对的快照。
+        state_authority.Expectation(),
+        state_authority.Transition(
+            table_writes={
+                "plan_routing": {
+                    "framework_fix": json.dumps(block, ensure_ascii=False),
+                }
+            },
+            # 这一列不是相位；相位是工作流的状态列，写它的只有相位 CAS。
+            enforce_transition=False,
+            reason="plan_state.write_framework_fix",
+        ),
+        actor,
+        db_path=db_path,
+    )
+    if not result.ok:
+        raise RuntimeError(
+            "the framework_fix block of plan "
+            f"{plan_id!r} could not be written: "
+            f"{result.code.value if result.code else 'unknown'}"
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _verification_status_for_phase(phase: Optional[str]) -> Optional[str]:

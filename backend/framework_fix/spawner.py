@@ -1624,25 +1624,49 @@ def _write_routing(plan_id: str, envelope: Dict[str, Any]) -> None:
 
     ``plan_kind='framework_fix'`` 就是执行器那道接缝读的那一列：读成
     ``framework_fix`` 的计划自己开跑，不用等普通批次。
+
+    路由行**由权威建、由权威写**：行不存在时先通过
+    :func:`state_authority.ensure_routing_row` 建一行（相位 ``queued``），
+    然后这两列的写也走权威的门（:func:`state_authority.apply`）。相位是
+    工作流的状态列，写它的只有相位那条路 —— 这里声明的只是自己那两列。
     """
+    import state_authority
+
     block = _framework_fix_block(envelope)
-    conn = open_db(resolve_state_db_path())
-    try:
-        migrate(conn)
-        RoutingRepository(conn).insert_if_missing(plan_id, "queued")
-        conn.execute(
-            "UPDATE plan_routing SET plan_kind = ?, framework_fix = ?, "
-            "updated_at = ? WHERE plan_id = ?",
-            (
-                FRAMEWORK_FIX_KIND,
-                json.dumps(block, ensure_ascii=False),
-                utcnow_iso(),
-                plan_id,
-            ),
+    db_path = resolve_state_db_path()
+    actor = state_authority.Actor(role="framework_fix")
+
+    state_authority.ensure_routing_row(
+        plan_id,
+        "queued",
+        actor,
+        db_path=db_path,
+        reason="framework_fix.spawner.write_routing",
+    )
+    result = state_authority.apply(
+        plan_id,
+        # 这两列不是相位，也不是版本：没有需要核对的快照。
+        state_authority.Expectation(),
+        state_authority.Transition(
+            table_writes={
+                "plan_routing": {
+                    "plan_kind": FRAMEWORK_FIX_KIND,
+                    "framework_fix": json.dumps(block, ensure_ascii=False),
+                }
+            },
+            # 这两列不是相位；相位是工作流的状态列，写它的只有相位 CAS。
+            enforce_transition=False,
+            reason="framework_fix.spawner.write_routing",
+        ),
+        actor,
+        db_path=db_path,
+    )
+    if not result.ok:
+        raise RuntimeError(
+            "the routing row of the framework-fix plan "
+            f"{plan_id!r} could not be written: "
+            f"{result.code.value if result.code else 'unknown'}"
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _framework_fix_block(envelope: Dict[str, Any]) -> Dict[str, Any]:

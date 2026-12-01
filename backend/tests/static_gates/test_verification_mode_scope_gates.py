@@ -2512,8 +2512,15 @@ FROZEN_CAPACITY_WAIT_SURFACE_SHA256: dict[str, str] = {
 #: 范围与 sha256 逐字节比对的强度都不变，这三个文件此后仍被逐字节钉住，
 #: 任何再编辑照样红。
 FROZEN_WRITE_PATH_SURFACE_SHA256: dict[str, str] = {
+    # 2026-12-01（写路径收敛到 state_authority）：``RoutingRepository.delete``
+    # 不再自己发 ``DELETE FROM plan_routing``，改走权威的门
+    # （``state_authority.delete_routing_row``）—— 删行与它的审计行落在同一个
+    # 事务里，「行没了」与「留痕说为什么」不会各说各话。文件字节因此变化，
+    # 按本 gate 的既定流程把冻结基线前移到**当前实测值**（`shasum -a 256`）。
+    # 表内条目集合与断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对，
+    # 该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/routing_repository.py": (
-        "065d52641790a99a710a7c9c796083914a2560c12b90a19cd02c8a12d2a66cbc"
+        "0882f71c28a4baab975dbae1b8c1ec5487df270b17f0acd7aa1c772a72ce5cfa"
     ),
     # 2026-11-26（本次合并 origin/main@ae55ae26 之后）：base 侧的「配额停放写行」
     # （`mark_parked` 与 `_PARKED_VERIFICATION_STATUS`）随合并进入本文件，但本分支
@@ -2647,8 +2654,15 @@ FROZEN_ROUTING_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # （两侧的改动逐块合并），冻结基线按本 gate 的既定流程前移到实测值
     # `065d52641790a99a710a7c9c796083914a2560c12b90a19cd02c8a12d2a66cbc`（`shasum -a 256
     # backend/state_machine/repositories/routing_repository.py` 的输出）。
+    # 2026-12-01（写路径收敛到 state_authority）：``RoutingRepository.delete``
+    # 不再自己发 ``DELETE FROM plan_routing``，改走权威的门
+    # （``state_authority.delete_routing_row``）。文件字节因此变化，按本 gate
+    # 的既定流程把冻结基线前移到**当前实测值** `0882f71c28a4baab975dbae1b8c1ec5487df270b17f0acd7aa1c772a72ce5cfa`
+    # （`shasum -a 256 backend/state_machine/repositories/routing_repository.py`
+    # 的输出）。表内条目集合与断言强度不变：被钉文件的范围不变、sha256 仍
+    # 逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/routing_repository.py": (
-        "065d52641790a99a710a7c9c796083914a2560c12b90a19cd02c8a12d2a66cbc"
+        "0882f71c28a4baab975dbae1b8c1ec5487df270b17f0acd7aa1c772a72ce5cfa"
     ),
 }
 

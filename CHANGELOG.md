@@ -72,6 +72,25 @@ and this project adheres to
   PASS, and a branch that is behind is a FAIL that stops the stage before
   the later squash / commit / push / PR entries run.
 
+- **One writer for the plan's routing row, and a snapshot that refuses
+  before it reads (`backend/state_machine/repositories/routing_repository.py`).**
+  Every writer of a `plan_routing` row — the framework-fix lane, the
+  spawner, the scheduler engine, the phase rules — now goes through
+  `state_authority.apply(...)` (`backend/state_authority.py`), which is
+  where the generation guard and the phase-transition rule live. The
+  routing repository's own write methods are that authority's thin
+  callers (`backend/state_machine/repositories/routing_repository.py`),
+  so a stale write has exactly one place that can refuse it. The
+  plan-status snapshot (`backend/plan_status.py`) judges the directory's
+  artefacts **before** it reads a row: a directory that holds both
+  branches' artefacts is refused with `409 artifact_conflict` instead of
+  being answered with `PlanDataMissing`, because the question such a
+  plan raises is "which branch is this?", not "which phase is it?". The
+  one caller that owns the rule (`backend/routes/plans.py`) resolves
+  coexistence by the task-first rule and says so when it asks for the
+  snapshot; the assembly point itself still refuses, because an
+  assembly does not adjudicate.
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 — an auditable round, and a first-class finishing stage.** This
@@ -346,10 +365,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2544`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2551`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2619`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2626`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

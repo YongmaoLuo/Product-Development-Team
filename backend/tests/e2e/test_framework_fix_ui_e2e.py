@@ -80,6 +80,8 @@ from typing import Any, Dict
 
 import pytest
 
+from tests.fixtures.authority_harness import insert_plan_routing_row
+
 pytestmark = [pytest.mark.e2e]
 
 
@@ -214,6 +216,16 @@ def _insert(db_path: Path, statement: str, parameters: tuple) -> None:
         conn.close()
 
 
+def _insert_routing_row(db_path: Path, plan_id: str, **columns: Any) -> None:
+    """Write one authority row — through the harness, the one writer."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        insert_plan_routing_row(conn, plan_id, replace=True, **columns)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _seed_framework_fix_entry(work: Path) -> None:
     """把一条框架修复数据写进状态库 —— 读模型真正读的那几张表。
 
@@ -233,30 +245,26 @@ def _seed_framework_fix_entry(work: Path) -> None:
     """
     db_path = work / "state.db"
 
-    _insert(
+    # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    _insert_routing_row(
         db_path,
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at, plan_kind, framework_fix) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (
-            FX_PLAN_ID,
-            "executing",
-            FX_STAMP,
-            "framework_fix",
-            json.dumps(
-                {
-                    "fingerprint": FX_FINGERPRINT,
-                    "status": WAITING_MERGE_STATE,
-                    "source_plan_id": "p-source",
-                    "source_round": 3,
-                    "attach_blocked_count": 1,
-                    "attach_registered_count": 2,
-                    "repo": FX_REPO,
-                    "branch": "fix/fx-ui-e2e",
-                    "created_at": FX_STAMP,
-                },
-                ensure_ascii=False,
-            ),
+        FX_PLAN_ID,
+        current_phase="executing",
+        updated_at=FX_STAMP,
+        plan_kind="framework_fix",
+        framework_fix=json.dumps(
+            {
+                "fingerprint": FX_FINGERPRINT,
+                "status": WAITING_MERGE_STATE,
+                "source_plan_id": "p-source",
+                "source_round": 3,
+                "attach_blocked_count": 1,
+                "attach_registered_count": 2,
+                "repo": FX_REPO,
+                "branch": "fix/fx-ui-e2e",
+                "created_at": FX_STAMP,
+            },
+            ensure_ascii=False,
         ),
     )
 

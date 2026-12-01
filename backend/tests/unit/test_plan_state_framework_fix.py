@@ -70,6 +70,7 @@ if str(_BACKEND_DIR) not in sys.path:
 
 import plan_state as plan_state_module  # noqa: E402
 from plan_state import PlanState  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 #: 当前相位词表的指纹。
@@ -90,8 +91,17 @@ from plan_state import PlanState  # noqa: E402
 #: ``VALID_PHASES``（38 项，顺序不变）与 ``PHASE_TRANSITIONS``（35 个键，不变）
 #: 都没动。合并态词表正是 PRD 标签验收要的形态（相位到中文标签只有服务端
 #: 一处来源，未知相位有中文兜底），所以该重钉的是指纹，不是词表。
+#:
+#: 2026-12-01：按本文件自己的契约重钉 —— 本分支把收尾阶段的进入方式改了：
+#: 主表 ``PHASE_TRANSITIONS`` **不再**给 ``verification_passed`` 任何出边
+#: （收尾由显式覆盖进入，不是主表里的一条边；见 ``backend/plan_state.py``
+#: 里 2026-11-27 那段注释与冻结的验证子表
+#: ``VERIFICATION_PHASE_TRANSITIONS["verification_passed"]``，后者一个字节
+#: 都没动）。所以 ``PHASE_TRANSITIONS`` 的键少了一项
+#: （``verification_passed``），``VALID_PHASES``（38 项）与 ``PHASE_LABELS``
+#: （38 项）都没动。指纹随词表重钉 —— 断言强度不变：整份词表仍逐字比对。
 _VOCABULARY_SHA256 = (
-    "fe376e618cef67fe2a2c55db1188f9a5694a6886c79afa9d75acad0f7b224f05"
+    "5e21101a6b8947c4902479100f543c06af04d7fa5b8ae49d3c563dcc55557416"
 )
 
 
@@ -150,11 +160,14 @@ def _seed_legacy_routing_row(plan_id: str) -> None:
             " last_updated TEXT,"
             " updated_at TEXT NOT NULL)"
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, version, updated_at) "
-            "VALUES (?, ?, 0, ?)",
-            (plan_id, "executing", "2026-11-23T00:00:00Z"),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase="executing",
+            version=0,
+            updated_at="2026-11-23T00:00:00Z",
         )
         conn.commit()
     finally:

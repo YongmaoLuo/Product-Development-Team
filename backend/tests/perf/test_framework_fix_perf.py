@@ -108,6 +108,7 @@ from plan_scheduler.store import SqliteSchedulerStore  # noqa: E402
 from state_machine.db.connection import open as open_db  # noqa: E402
 from state_machine.db.schema import migrate  # noqa: E402
 from tests import _host_load  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: The marker this file carries — the serial lane, and with it the
 #: shared host-load gate.  See the module docstring.
@@ -597,11 +598,14 @@ def _write_ordinary_plans(conn: Any, plans_root: Path) -> None:
                 (plan_id, str(project_dir), pid, "running", stamp)
             )
 
-    conn.executemany(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        routing,
-    )
+    # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    for plan_id, phase, stamp_row in routing:
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            current_phase=phase,
+            updated_at=stamp_row,
+        )
     conn.executemany(
         "INSERT INTO plan_execution (plan_id, project_dir, exec_pid, "
         "exec_status, updated_at) VALUES (?, ?, ?, ?, ?)",
@@ -697,11 +701,16 @@ def _write_repair_plans(
             )
         )
 
-    conn.executemany(
-        "INSERT INTO plan_routing (plan_id, current_phase, plan_kind, "
-        "framework_fix, updated_at) VALUES (?, ?, ?, ?, ?)",
-        routing,
-    )
+    # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    for plan_id, phase, kind, block, stamp_row in routing:
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            current_phase=phase,
+            plan_kind=kind,
+            framework_fix=block,
+            updated_at=stamp_row,
+        )
     conn.executemany(
         "INSERT INTO framework_fix_registry (fingerprint, fix_plan_id, repo, "
         "status, key_json, framework_files_json, evidence_summary_json, "

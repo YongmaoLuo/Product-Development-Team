@@ -54,6 +54,21 @@
   `git merge-base --is-ancestor origin/main HEAD`），已对齐判 PASS，落后判
   FAIL，并拦住后面的 squash / commit / push / PR —— 一项都不许跑。
 
+- **计划的路由行只有一个写者，而快照在读之前先拒绝
+  （`backend/state_machine/repositories/routing_repository.py`）。**
+  `plan_routing` 行的每一个写者 —— 修复车道、spawner、调度引擎、阶段规则 ——
+  现在都走 `state_authority.apply(...)`（`backend/state_authority.py`），
+  代次守卫与阶段迁移规则就住在那里；路由仓储自己的写方法是那个权威的薄调用方
+  （`backend/state_machine/repositories/routing_repository.py`），
+  于是迟到的写入只有一个地方能拒绝它。计划状态快照
+  （`backend/plan_status.py`）**先**判目录里的产物，**再**读行：
+  同时放着两条分支产物的目录被以 `409 artifact_conflict` 拒绝，
+  而不是被回答成 `PlanDataMissing` —— 这条计划真正问的是
+  「这条 plan 走哪条分支」，不是「它现在什么阶段」。
+  持有裁决规则的那一侧是唯一的调用方（`backend/routes/plans.py`）：
+  共存按「任务优先」解决，并且把这个裁决随取快照的要求一起说出来；
+  装配点本身仍然拒绝 —— 装配不替人裁决。
+
 ## [0.2.0] - 2026-11-30
 
 **PDT 0.2 —— 可审计的一轮验证，与一等公民的收尾阶段。** 这个版本把验证轮
@@ -273,11 +288,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2544`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2551`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2619`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2626`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

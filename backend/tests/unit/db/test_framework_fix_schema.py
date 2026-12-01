@@ -60,6 +60,7 @@ import pytest
 
 from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 #: The eight tables the framework-fix lane needs.  Spelled out by hand
@@ -287,9 +288,9 @@ def test_the_output_shape_of_a_migrated_database(tmp_path: Path) -> None:
         migrate(conn)
 
         tables = len(EXPECTED_TABLES & set(_table_names(conn)))
-        conn.execute(
-            "INSERT INTO plan_routing (plan_id, updated_at) VALUES (?, ?)",
-            ("p-normal", "2026-11-23T00:00:00Z"),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn, "p-normal", updated_at="2026-11-23T00:00:00Z"
         )
         row = conn.execute(
             "SELECT plan_kind, framework_fix FROM plan_routing WHERE plan_id = ?",
@@ -328,9 +329,9 @@ def test_plan_kind_default(tmp_path: Path) -> None:
     try:
         migrate(conn)
 
-        conn.execute(
-            "INSERT INTO plan_routing (plan_id, updated_at) VALUES (?, ?)",
-            ("p-old", "2026-11-23T00:00:00Z"),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn, "p-old", updated_at="2026-11-23T00:00:00Z"
         )
         row = conn.execute(
             "SELECT plan_kind, framework_fix FROM plan_routing WHERE plan_id = ?",
@@ -364,9 +365,9 @@ def test_an_existing_plan_routing_table_gains_the_two_columns(
     conn = open_db(tmp_path / "state.db")
     try:
         conn.execute(PRE_FRAMEWORK_FIX_PLAN_ROUTING_DDL)
-        conn.execute(
-            "INSERT INTO plan_routing (plan_id, updated_at) VALUES (?, ?)",
-            ("p-legacy", "2026-11-23T00:00:00Z"),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn, "p-legacy", updated_at="2026-11-23T00:00:00Z"
         )
         assert "plan_kind" not in _columns(conn, "plan_routing")
         assert "framework_fix" not in _columns(conn, "plan_routing")

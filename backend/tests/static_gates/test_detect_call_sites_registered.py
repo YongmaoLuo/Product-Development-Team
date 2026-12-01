@@ -267,6 +267,26 @@ DETECT_CALL_SITE_TABLE: Tuple[DetectCallSite, ...] = (
             "这个调用点没有自己的端点，端点层的用例钉不到它，所以登记在此。"
         ),
     ),
+    DetectCallSite(
+        module="plan_status.py",
+        function="build_plan_status",
+        column="plan_status 快照装配",
+        cells={
+            "only_tasks": "允许（dev 分支的快照）",
+            "only_plan_doc": "允许（verification 分支的快照）",
+            "coexist": "拒绝，错误码 artifact_conflict（调用方声明已裁决时按其裁决）",
+            "neither": "拒绝（没有产物就没有快照）",
+        },
+        note=(
+            "装配点**不替人裁决**：共存目录抛 409 artifact_conflict，而且"
+            "判定发生在读行之前 —— 先读行会让这条 plan 报成 PlanDataMissing，"
+            "而它真正问的问题是「这条 plan 走哪条分支」。"
+            "**带裁决规则的那一侧是调用方**：`routes/plans.py` 的状态路线"
+            "按「任务优先」解决共存，于是它接住装配点的这一次拒绝，"
+            "用 `resolve_artifact_conflict=True` 再问一次；"
+            "装配点本身对没有规则的读者仍然拒绝。"
+        ),
+    ),
 )
 
 #: The registry: every ``detect()`` call site in the production tree, as a

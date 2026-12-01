@@ -105,6 +105,7 @@ from backend.tests.fixtures.verification_mode import (  # noqa: E402
     make_verification_plan,
     no_worker_thread,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 
 client = TestClient(server.app)
 
@@ -309,10 +310,13 @@ def _open_db(path: Path) -> Any:
 
 def _routing(conn: Any, plan_id: str, phase: str, now: float) -> None:
     """Write the plan's routing fact: the phase it is in."""
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-        (plan_id, phase, _iso(now)),
+    # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        replace=True,
+        current_phase=phase,
+        updated_at=_iso(now),
     )
 
 

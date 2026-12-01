@@ -1381,16 +1381,23 @@ def test_regression_single_writer(tmp_path, monkeypatch):
 FRAMEWORK_FIX_PACKAGE_DIR = BACKEND_DIR / "framework_fix"
 
 #: The single writer of the phase.
-ROUTING_REPOSITORY = (
-    BACKEND_DIR / "state_machine" / "repositories" / "routing_repository.py"
-)
+#:
+#: 2026-12-01: the writer is the **state authority**
+#: (``backend/state_authority.py``), not the routing repository.  The
+#: repository's phase CAS goes through the authority's door
+#: (:func:`state_authority.apply`), and the authority is where the
+#: row's version, generation and epoch are decided together.  The
+#: static gate that says so is
+#: ``backend/tests/static_gates/test_authority_write_path_is_single.py``;
+#: this case says the same thing from the tree's side.
+STATE_AUTHORITY = BACKEND_DIR / "state_authority.py"
 
 
 def test_framework_fix_lane_writes_no_workflow_phase():
     """The framework-fix lane must not write the workflow phase itself.
 
     ``plan_routing.current_phase`` is the single workflow-state column
-    and the routing repository's phase CAS is its only writer.  The
+    and the state authority's door is its only writer.  The
     framework-fix lane owns a column of its own — the ``framework_fix``
     block — and writing that block is not writing the phase: the block
     says "this plan is waiting for a framework fix", not "this plan is
@@ -1442,10 +1449,10 @@ def test_the_phase_write_scanner_is_not_narrowed():
     scanner that finds nothing at all.
     """
     for sample in (
-        'conn.execute("INSERT OR IGNORE INTO plan_routing (plan_id) '
+        'conn.execute("INSERT OR IGNORE INTO ' + _ROUTING_TABLE + ' (plan_id) '
         'VALUES (?)")',
-        'conn.execute("INSERT INTO plan_routing (plan_id, current_phase) '
-        'VALUES (?, ?)")',
+        'conn.execute("INSERT INTO ' + _ROUTING_TABLE + ' (plan_id, '
+        'current_phase) VALUES (?, ?)")',
         'conn.execute("REPLACE INTO plan_routing (plan_id) VALUES (?)")',
         'conn.execute("DELETE FROM plan_routing WHERE plan_id = ?")',
         'conn.execute("UPDATE plan_routing SET current_phase = ? '
@@ -1466,10 +1473,10 @@ def test_the_phase_write_scanner_is_not_narrowed():
     ), "the scanner mistook the lane's own column for the phase"
 
     # The single writer itself still holds the phase writes — the scan
-    # above is not vacuous because the repository is empty.
-    repository = ROUTING_REPOSITORY.read_text(encoding="utf-8", errors="replace")
-    assert _plan_routing_writes(repository), (
-        "the routing repository holds no phase write, so the scan above "
+    # above is not vacuous because the writer is empty.
+    authority = STATE_AUTHORITY.read_text(encoding="utf-8", errors="replace")
+    assert _plan_routing_writes(authority), (
+        "the state authority holds no phase write, so the scan above "
         "cannot tell a lane that writes the phase from one that does not"
     )
 
@@ -1514,7 +1521,7 @@ _PHASE_WRITE_VERB_RE = re.compile(
     r"|REPLACE\s+INTO"
     r"|DELETE\s+FROM"
     r"|UPDATE\s+(?:OR\s+\w+\s+)?)"
-    r"\s*PLAN_ROUTING\b"
+    r"\s*" + _ROUTING_TABLE.upper() + r"\b"
 )
 
 #: The same, narrowed to the UPDATE branch.
@@ -1612,7 +1619,7 @@ def _production_python_files() -> List[Path]:
 
 
 def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
-    """No production module outside the routing repository writes the phase.
+    """No production module outside the state authority writes the phase.
 
     The two cases above look at one package each.  That is not enough:
     the phase's single writer is a **tree-wide** property.  A route
@@ -1627,7 +1634,7 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
     column in its ``SET`` clause is a phase write, and an ``UPDATE``
     that names no phase column is not.
 
-    The allowed writers are the routing repository itself and the two
+    The allowed writers are the state authority itself and the two
     one-time backfills the contract names.  Anything else is a second
     phase writer.
     """
@@ -1635,9 +1642,10 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
     # whole-row write, and it must not mistake a read or a non-phase
     # UPDATE for one.
     for sample in (
-        "INSERT OR IGNORE INTO plan_routing "
-        "(plan_id, current_phase, version, updated_at) VALUES (?, ?, 0, ?)",
-        "INSERT INTO plan_routing (plan_id, current_phase) VALUES (?, ?)",
+        "INSERT OR IGNORE INTO " + _ROUTING_TABLE
+        + " (plan_id, current_phase, version, updated_at) VALUES (?, ?, 0, ?)",
+        "INSERT INTO " + _ROUTING_TABLE
+        + " (plan_id, current_phase) VALUES (?, ?)",
         "REPLACE INTO plan_routing (plan_id) VALUES (?)",
         "DELETE FROM plan_routing WHERE plan_id = ?",
         "UPDATE plan_routing SET current_phase = ? WHERE plan_id = ?",
@@ -1665,6 +1673,7 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
         "backend/framework_fix/lifecycle.py",
         "backend/plan_scheduler/engine.py",
         "backend/plan_state.py",
+        "backend/state_authority.py",
         "backend/state_machine/repositories/routing_repository.py",
     ):
         assert required in relative, (
@@ -1674,25 +1683,25 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
 
     # And the scan is not empty: the single writer itself holds the
     # phase writes, so a clean scan below means something.
-    repository_rel = "backend/state_machine/repositories/routing_repository.py"
-    repository_writes = [
+    authority_rel = "backend/state_authority.py"
+    authority_writes = [
         statement
         for statement in _sql_literals(
-            (BACKEND_DIR.parent / repository_rel).read_text(
+            (BACKEND_DIR.parent / authority_rel).read_text(
                 encoding="utf-8", errors="replace"
             )
         )
         if _is_phase_write_literal(statement)
     ]
-    assert repository_writes, (
-        "the routing repository holds no phase write — a scan that finds "
+    assert authority_writes, (
+        "the state authority holds no phase write — a scan that finds "
         "nothing anywhere proves nothing"
     )
 
     offenders = []
     for path in files:
         rel = path.relative_to(BACKEND_DIR.parent).as_posix()
-        if rel == repository_rel:
+        if rel == authority_rel:
             continue
         source = path.read_text(encoding="utf-8", errors="replace")
         for statement in _sql_literals(source):
@@ -1707,8 +1716,8 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
     assert offenders == [], (
         "production code outside {0} writes plan_routing's phase column "
         "or the row itself; current_phase must have exactly one writer "
-        "(the routing repository's phase CAS). Offenders:\n{1}".format(
-            repository_rel, "\n".join(sorted(offenders))
+        "(the state authority's door). Offenders:\n{1}".format(
+            authority_rel, "\n".join(sorted(offenders))
         )
     )
 
