@@ -111,6 +111,7 @@ __all__ = [
     "PRODUCT_CODE_PATHS",
     "PROTECTED_BRANCHES",
     "UPSTREAM_MERGE_COMMAND",
+    "UPSTREAM_REFRESH_COMMAND",
     "CommandRejected",
     "CommandRunner",
     "NeedsApproval",
@@ -192,6 +193,18 @@ FINISHING_ARTIFACT_ROOT: str = "plans"
 #: --no-ff``、``git -c x=y merge origin/main`` 都不算 —— 那些不是
 #: 「合上游主干的这一条」。
 UPSTREAM_MERGE_COMMAND: Tuple[str, ...] = ("git", "merge", "origin/main")
+
+#: 收尾要求书里声明的**上游刷新**命令 —— 逐字匹配，不做宽判据。
+#:
+#: 这一条命令（``git fetch origin``）是**只读**的：它只把远端引用刷新到
+#: 本地，不推送、不开 PR、不改动任何工作区文件。重跑它不会重复任何对外
+#: 动作 —— 这正是它与「已 passed 的条目一律不重跑」这条规则的区别所在。
+#:
+#: 它的意义在于时间：收尾阶段可能在中途被杀掉，几小时甚至几天之后才
+#: resume。此时若不刷新，merge 条目用的就是**过期的** ``origin/main``，
+#: 开出的 PR 对最新 main 是 CONFLICTING 的 —— 而 spec 里 merge 条目的
+#: 语义正是「把最新 origin/main 合入，避免以过期基线开 PR」。
+UPSTREAM_REFRESH_COMMAND: Tuple[str, ...] = ("git", "fetch", "origin")
 
 #: 收尾要求书里声明的 **squash（压扁）** 命令前缀 —— 逐字匹配，不做宽判据。
 #:
@@ -1384,6 +1397,35 @@ def _is_upstream_merge(item: Any) -> bool:
     except TypeError:
         return False
     return argv == UPSTREAM_MERGE_COMMAND
+
+
+def _is_origin_refresh(item: Any) -> bool:
+    """这一条是不是「声明的上游刷新」。
+
+    判据是**精确 argv 匹配** :data:`UPSTREAM_REFRESH_COMMAND`
+    （``["git", "fetch", "origin"]``）—— 与 :func:`_is_upstream_merge`
+    同一种写法：不是「命令里含 fetch 字样」。
+
+    这一条是**只读**的（只把远端引用刷新到本地），重跑它不会重复任何
+    对外动作 —— 所以收尾阶段 resume 时它允许被重跑，而别的已 passed
+    条目仍然不可。
+
+    条目的形状可以是 dataclass（``SpecItem``）也可以是映射 —— 两种都认。
+
+    Args:
+        item: 要求书条目。
+
+    Returns:
+        ``True`` 表示这一条就是那一条上游刷新命令。
+    """
+    command = _field(item, "command")
+    if command is None or isinstance(command, (str, bytes)):
+        return False
+    try:
+        argv = tuple(str(token) for token in command)
+    except TypeError:
+        return False
+    return argv == UPSTREAM_REFRESH_COMMAND
 
 
 def _is_declared_squash(item: Any) -> bool:
