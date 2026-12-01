@@ -26,6 +26,16 @@ def verification_env(monkeypatch, tmp_path):
 
     monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
+    # 2026-11-25: the authority (``state_authority``) is now the writer
+    # of the routing row, and it resolves the database through
+    # ``config_paths.resolve_state_db_path()`` — i.e. through
+    # ``PDT_STATE_DB_PATH`` — NOT through ``server._state_db_path``.
+    # Patching the latter alone leaves the authority writing to a
+    # DIFFERENT file than the one this fixture seeds, so the row the
+    # route moves is not the row the test reads back.  Both seams have
+    # to point at the same file — the same pairing
+    # ``backend/tests/conftest.py``'s ``isolated_plans_dir`` installs.
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     server._verification_state.clear()
 
     class DormantThread:
@@ -78,6 +88,48 @@ def _seed_plan(
             server.DEFAULT_MAX_VERIFICATION_ROUNDS
             if max_rounds is None else max_rounds
         ),
+    )
+
+
+def _assert_refusal_envelope(
+    body: dict, *, code: str, current_phase: str,
+) -> None:
+    """Assert the ONE refusal envelope every 409 travels in.
+
+    2026-11-25 (repair-07): the old contract was a per-endpoint shape
+    — ``{"error": "conflict", "reason": "stage_mismatch"}`` — and the
+    reason was free text.  The new contract is
+    ``{"error": {"code", "current_phase", "version"}}``: the code is
+    machine-decidable (a member of ``state_authority.ReasonCode``), and
+    the phase and the version say WHICH state refused.
+
+    The facts pinned here are not fewer than the old ones.  The old
+    assertion pinned "it is a conflict" plus "the reason is
+    stage_mismatch"; this one pins the code that says the same thing
+    (the PHASE refused, not the version) plus the phase that refused
+    plus the version it refused against.
+    """
+    error = body.get("error")
+    assert isinstance(error, dict), (
+        f"a refusal travels in the envelope, not in a bare string; "
+        f"got {body!r}"
+    )
+    assert set(error) == {"code", "current_phase", "version"}, (
+        f"the envelope carries exactly code / current_phase / version; "
+        f"got {sorted(error)!r}"
+    )
+    assert error["code"] == code, (
+        f"the refusal code must be {code}; got {error['code']!r}; "
+        f"full body={body!r}"
+    )
+    assert error["current_phase"] == current_phase, (
+        f"the envelope must name the phase that refused "
+        f"({current_phase!r}); got {error['current_phase']!r}; "
+        f"full body={body!r}"
+    )
+    assert isinstance(error["version"], int), (
+        f"the envelope must carry the version it refused against; "
+        f"got {error['version']!r}"
     )
 
 
@@ -159,7 +211,16 @@ def test_start_verification_409_when_already_running(verification_env):
     response = client.post(f"/api/verification/{plan_id}/start")
 
     assert response.status_code == 409
-    assert response.json() == {"error": "conflict", "reason": "stage_mismatch"}
+    # Old contract: ``{"error": "conflict", "reason": "stage_mismatch"}``.
+    # New contract (2026-11-25, repair-07): the ONE refusal envelope.
+    # The second start sees the phase the FIRST start moved the plan to
+    # (``verification_running``), which is not a source phase for a
+    # start — so the PHASE refuses, with ``STATE_NOT_ALLOWED``.
+    _assert_refusal_envelope(
+        response.json(),
+        code="STATE_NOT_ALLOWED",
+        current_phase="verification_running",
+    )
 
 
 def test_start_verification_409_when_stage_mismatch(verification_env):
@@ -170,7 +231,14 @@ def test_start_verification_409_when_stage_mismatch(verification_env):
     response = TestClient(app).post(f"/api/verification/{plan_id}/start")
 
     assert response.status_code == 409
-    assert response.json() == {"error": "conflict", "reason": "stage_mismatch"}
+    # Old contract: ``{"error": "conflict", "reason": "stage_mismatch"}``.
+    # New contract (2026-11-25, repair-07): the ONE refusal envelope,
+    # whose code says the PHASE refused.
+    _assert_refusal_envelope(
+        response.json(),
+        code="STATE_NOT_ALLOWED",
+        current_phase="interview",
+    )
 
 
 def test_start_verification_410_for_archived_plan(verification_env):
@@ -192,7 +260,14 @@ def test_stop_verification_409_when_not_running(verification_env):
     response = TestClient(app).post(f"/api/verification/{plan_id}/stop")
 
     assert response.status_code == 409
-    assert response.json() == {"error": "conflict", "reason": "stage_mismatch"}
+    # Old contract: ``{"error": "conflict", "reason": "stage_mismatch"}``.
+    # New contract (2026-11-25, repair-07): the ONE refusal envelope —
+    # the phase says which state refused.
+    _assert_refusal_envelope(
+        response.json(),
+        code="STATE_NOT_ALLOWED",
+        current_phase="executing",
+    )
 
 
 def test_status_reflects_db_state(verification_env):

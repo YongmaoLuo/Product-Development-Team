@@ -67,6 +67,7 @@ import pytest
 
 from notifications.cards import _resolve_header
 from plan_status import PlanStatus, find_divergences
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -96,13 +97,18 @@ def _seed_routing(db: Path, plan_id: str, phase: str, verification="null") -> No
     conn = open_db(db)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, version, completed_phases, review_rounds, "
-            " flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (plan_id, phase, 0, "[]", "{}", "{}", payload,
-             "2026-10-05T14:39:19Z", "2026-10-05T14:39:19Z"),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase=phase,
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=payload,
+            last_updated="2026-10-05T14:39:19Z",
+            updated_at="2026-10-05T14:39:19Z",
         )
         conn.commit()
     finally:

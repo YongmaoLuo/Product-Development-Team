@@ -56,6 +56,7 @@ from plan_scheduler.capacity import CapacityLedger
 from plan_scheduler.commands import APPLIED, CommandExecutor
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = pytest.mark.unit
 
@@ -167,10 +168,11 @@ class _World:
 
     def plan(self, plan_id: str, phase: str) -> None:
         """Register a plan that is in the phase the case needs."""
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, phase, _utc_iso(self.clock())),
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase=phase,
+            updated_at=_utc_iso(self.clock()),
         )
         self.conn.commit()
 

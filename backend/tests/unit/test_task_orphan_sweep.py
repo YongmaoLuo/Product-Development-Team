@@ -67,6 +67,24 @@ from verification_loop import _mark_failed_dead, _reap_orphaned_in_progress_task
 DEAD_PID = 99999
 
 
+#: The statuses the product's own write point accepts.  Spelled out here
+#: rather than read from the repository module, so that narrowing the
+#: vocabulary shows up in this file as a failure instead of hiding
+#: inside the constant.
+_PRODUCT_VERIFICATION_STATUSES = frozenset(
+    {
+        "not_started",
+        "pending",
+        "running",
+        "verifying",
+        "passed",
+        "failed",
+        "loop_stopped",
+        "waiting_for_quota",
+    }
+)
+
+
 def _seed_execution_row(plan_id, **fields):
     """Insert/update a ``plan_execution`` row in the hermetic test DB.
 
@@ -815,6 +833,51 @@ class TestDeadExecutorVerificationGate:
         finally:
             conn.close()
 
+    def _seed_historical_verification_row(
+        self, plan_id, status, round_=2, max_rounds=4,
+    ):
+        """Write a ``plan_verification`` row the way the rows of yesterday are.
+
+        The repository refuses a status outside the product's vocabulary,
+        and that refusal belongs to the product's write point: a row
+        that says a status nobody can act on answers none of the readers
+        that ask about it.
+
+        The guard polices **new** writes.  A row written before the
+        guard existed is still in the table, and the reader has to cope
+        with what it finds there — so the row is planted straight into
+        the migrated table, with the same statement the repository would
+        have issued for a status inside the vocabulary.
+        """
+        from datetime import datetime, timezone
+
+        from server import _state_db_path
+        from state_machine.db.connection import open as db_open
+        from state_machine.db.schema import migrate
+
+        conn = db_open(_state_db_path())
+        try:
+            migrate(conn)
+            conn.execute(
+                "INSERT INTO plan_verification ("
+                "plan_id, verification_status, round, max_rounds, "
+                "verification_stop_reason, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    plan_id,
+                    status,
+                    round_,
+                    max_rounds,
+                    None,
+                    datetime.now(tz=timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                ),
+            )
+        finally:
+            conn.close()
+
     def _read_phase(self, plan_id):
         from server import _state_db_path
         from state_machine.db.connection import open as db_open
@@ -863,7 +926,14 @@ class TestDeadExecutorVerificationGate:
             project_dir=str(plan_dir),
         )
         if status is not None:
-            self._seed_verification_row(plan_id, status)
+            if status in _PRODUCT_VERIFICATION_STATUSES:
+                self._seed_verification_row(plan_id, status)
+            else:
+                # A status the product's write point refuses is planted
+                # the way the rows that predate the guard are planted:
+                # the row is what the reader finds, and the reader has
+                # to survive finding it.
+                self._seed_historical_verification_row(plan_id, status)
         return plan_dir
 
     def test_a_pending_verification_keeps_the_executing_phase(

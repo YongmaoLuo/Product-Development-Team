@@ -228,6 +228,13 @@ def test_migrate_creates_five_tables_and_version(tmp_path: Path) -> None:
     The test's name keeps the count it was written with, the way the
     backend's copy of the same gate keeps its own name: the anchor
     should keep pointing at the same gate.
+
+    Old contract: the migrated schema had exactly eleven tables (ten
+    ``plan_*`` / ``scheduler_*`` tables plus ``schema_version``).
+    New contract (2026-11-25, the plan's arch decision point 7): the
+    append-only ``state_audit`` audit table joins them, so the exact
+    set has twelve members — the same set the two other table-set
+    anchors already pin.  The assertion stays an **exact** equality.
     """
     from state_machine.db.connection import open as open_db
     from state_machine.db.schema import migrate
@@ -257,6 +264,7 @@ def test_migrate_creates_five_tables_and_version(tmp_path: Path) -> None:
             "scheduler_setting",
             "scheduler_slot",
             "schema_version",
+            "state_audit",
         ]
     finally:
         conn.close()

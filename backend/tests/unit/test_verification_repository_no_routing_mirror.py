@@ -39,6 +39,8 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
+
 
 def _open_state_machine_db(tmp_path: Path):
     """Open a fresh state-machine SQLite file with the schema applied."""
@@ -83,13 +85,15 @@ def _seed_plan_row(
             "max_rounds": 3,
             "stop_reason": None,
         }
-    conn.execute(
-        "INSERT INTO plan_routing "
-        "(plan_id, current_phase, verification, completed_phases, "
-        " review_rounds, flags, updated_at) "
-        "VALUES (?, 'verification_running', ?, '{}', '{}', '{}', "
-        "        '2026-11-04T07:00:00Z')",
-        (plan_id, json.dumps(routing_verification)),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase="verification_running",
+        verification=json.dumps(routing_verification),
+        completed_phases="{}",
+        review_rounds="{}",
+        flags="{}",
+        updated_at="2026-11-04T07:00:00Z",
     )
     conn.commit()
 

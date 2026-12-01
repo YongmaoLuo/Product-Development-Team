@@ -48,6 +48,8 @@ from typing import Any, Iterator, List
 
 import pytest
 
+from tests.fixtures.authority_harness import insert_plan_routing_row
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -94,10 +96,11 @@ def _routing(
     conn: sqlite3.Connection, plan_id: str, updated_at: str, phase: str = "queued"
 ) -> None:
     """Write the plan's routing row: the phase it is in and its timestamp."""
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        (plan_id, phase, updated_at),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=phase,
+        updated_at=updated_at,
     )
 
 

@@ -97,6 +97,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 import pytest
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: The e2e layer, and only the e2e layer — the same marker the rest of
 #: ``tests/e2e/`` carries, so the CI e2e lane picks this file up.
@@ -296,11 +297,14 @@ def _seed_queued_plan(state_db: Path, plan_id: str) -> None:
         # too: ``sqlite3`` makes a bare file otherwise, and the INSERT
         # below dies with "no such table: plan_routing".
         migrate(connection)
-        connection.execute(
-            "INSERT OR IGNORE INTO plan_routing "
-            "(plan_id, current_phase, substage, version, updated_at) "
-            "VALUES (?, ?, NULL, 0, ?)",
-            (plan_id, "queued", _now_iso()),
+        insert_plan_routing_row(
+            connection,
+            plan_id,
+            ignore=True,
+            current_phase="queued",
+            substage=None,
+            version=0,
+            updated_at=_now_iso(),
         )
         connection.commit()
     finally:

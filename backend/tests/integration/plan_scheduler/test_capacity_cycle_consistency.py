@@ -76,6 +76,7 @@ from plan_scheduler.dryrun import ExecuteSink
 from plan_scheduler.engine import PlanSchedulerEngine
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 #: The moment every case starts at.  It is written out rather than taken
@@ -240,10 +241,12 @@ class CycleLifecycle:
                 _iso(BASE_EPOCH),
             ),
         )
-        self._conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-            (plan_id, EXECUTING, _iso(BASE_EPOCH)),
+        insert_plan_routing_row(
+            self._conn,
+            plan_id,
+            replace=True,
+            current_phase=EXECUTING,
+            updated_at=_iso(BASE_EPOCH),
         )
         return LifecycleResult(plan_id, "start_execution(fresh)")
 
@@ -567,10 +570,12 @@ def _build(
 
     # The scene: every plan waits for its turn.
     for plan_id in plan_ids:
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-            (plan_id, QUEUED, _iso(BASE_EPOCH)),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase=QUEUED,
+            updated_at=_iso(BASE_EPOCH),
         )
 
     return _World(

@@ -27,6 +27,8 @@ What is pinned here
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -93,8 +95,39 @@ def client():
     return TestClient(app)
 
 
-def _seed_running_plan(plans_dir: Path, db_path: Path):
-    """A plan the executor is working on right now."""
+@pytest.fixture
+def live_child():
+    """A child process that is still running while the case runs.
+
+    It is reaped defensively in the teardown: the case must not leave a
+    sleeping process behind, whatever the case itself did.
+    """
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        yield proc
+    finally:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _seed_running_plan(plans_dir: Path, db_path: Path, child: subprocess.Popen):
+    """A plan the executor is working on right now.
+
+    The roster of the plans that hold compute is the authority's: a plan
+    is on it when its ``plan_routing`` row **declares** an executor, and
+    it is alive when the process facts say so (see
+    :func:`server._live_plan_ids`).  So the seed declares one — the
+    role, the pid of a child that is really running, and the token —
+    and the phase stays ``executing``, the phase the authority hands a
+    plan to an executor in.
+    """
     plan_dir = plans_dir / PLAN_ID
     plan_dir.mkdir(parents=True, exist_ok=True)
     (plan_dir / "logs").mkdir(exist_ok=True)
@@ -113,6 +146,13 @@ def _seed_running_plan(plans_dir: Path, db_path: Path):
             project_dir=str(project_dir),
             exec_status="running",
         )
+        conn.execute(
+            "UPDATE plan_routing "
+            "SET executor_role = ?, executor_pid = ?, executor_token = ? "
+            "WHERE plan_id = ?",
+            ("execution", child.pid, "executor-token", PLAN_ID),
+        )
+        conn.commit()
     finally:
         conn.close()
 
@@ -158,7 +198,7 @@ def _read_batch(root: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_stop_all_counts_stopping_as_handled(env, client, monkeypatch):
+def test_stop_all_counts_stopping_as_handled(env, client, monkeypatch, live_child):
     """A plan whose stop is still in progress is a handled plan.
 
     The global stop asks every running plan to stop and reports one row
@@ -172,7 +212,7 @@ def test_stop_all_counts_stopping_as_handled(env, client, monkeypatch):
 
     plans_dir, root = env
     db_path = root / "state.db"
-    _seed_running_plan(plans_dir, db_path)
+    _seed_running_plan(plans_dir, db_path, live_child)
 
     # The answer the global stop actually received.  The route imports
     # ``stop_execution`` inside the function, so it resolves the module

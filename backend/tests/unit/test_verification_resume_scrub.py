@@ -6,11 +6,11 @@ PREVIOUS execution cycle on the CURRENT round-1 verification card.
 
 Root cause chain:
 
-  * The previous cycle's ``_verification_state`` (including the
+  * The previous cycle's ``_verification_legacy_state`` (including the
     round-close ``repair_tasks`` payload) is persisted to disk as the
     plan's verification runtime state.
   * On server restart, ``_recover_verification_states`` spread the
-    persisted dict back into ``_verification_state`` wholesale —
+    persisted dict back into ``_verification_legacy_state`` wholesale —
     ``repair_tasks`` included.
   * When the operator later restarted execution + verification, the
     ``/start`` handler's ``setdefault`` preserved those stale fields
@@ -26,6 +26,19 @@ Fixes pinned here:
   * The card's ``_verification_sections`` drops repair tasks whose
     ``round`` is greater than the displayed round (defensive; see
     test_verification_card_routing.py for the card-level pins).
+
+2026-11-25 (the state-authority migration) — the contract moved:
+
+  * Old contract: the recovered entry was spread back into
+    ``server._verification_state``.
+  * New contract: it is spread back into
+    ``server._verification_legacy_state`` — the container the
+    production writers use for a round's own facts.
+    ``server._verification_state`` is the HANDLE registry now: a record
+    there carries the process, the role, the generation, the token and
+    the plan directory, and nothing else.  The scrub itself is
+    unchanged — the same ``repair_tasks`` are dropped, the same round
+    and status survive.
 """
 
 from __future__ import annotations
@@ -59,7 +72,7 @@ class TestRecoverVerificationStateScrub(unittest.TestCase):
             _server_mod, "_load_verification_runtime_state",
             return_value=stale,
         ), mock.patch.object(
-            _server_mod, "_verification_state", {},
+            _server_mod, "_verification_legacy_state", {},
         ) as _vs, mock.patch.object(
             _server_mod, "PLANS_DIR",
         ) as _plans:
@@ -90,7 +103,7 @@ class TestRecoverVerificationStateScrub(unittest.TestCase):
             return_value={"verification_status": "failed",
                           "repair_tasks": [{"id": "R2-1"}]},
         ), mock.patch.object(
-            _server_mod, "_verification_state", {},
+            _server_mod, "_verification_legacy_state", {},
         ) as _vs, mock.patch.object(
             _server_mod, "PLANS_DIR",
         ) as _plans:

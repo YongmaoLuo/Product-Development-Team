@@ -44,6 +44,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, List, Optional
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -75,10 +76,12 @@ def _iso(offset_seconds: float = 0.0) -> str:
 
 def _routing(conn: sqlite3.Connection, plan_id: str, phase: str) -> None:
     """Write the plan's routing fact: the phase it is in."""
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        (plan_id, phase, _iso()),
+    # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=phase,
+        updated_at=_iso(),
     )
 
 

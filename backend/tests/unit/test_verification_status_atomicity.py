@@ -35,6 +35,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
@@ -78,17 +79,16 @@ def _seed_plan_row(
     if routing_verification is None:
         routing_verification = {"status": verification_status, "round": 0,
                                 "max_rounds": 3, "stop_reason": None}
-    conn.execute(
-        # 2026-09-17 (schema v5): one workflow-state column.
-        "INSERT INTO plan_routing "
-        "(plan_id, current_phase, verification, completed_phases, "
-        " review_rounds, flags, updated_at) "
-        "VALUES (?, ?, ?, '{}', '{}', '{}', '2026-09-09T07:00:00Z')",
-        (
-            plan_id,
-            routing_current_phase,
-            json.dumps(routing_verification),
-        ),
+    # 2026-09-17 (schema v5): one workflow-state column.
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=routing_current_phase,
+        verification=json.dumps(routing_verification),
+        completed_phases="{}",
+        review_rounds="{}",
+        flags="{}",
+        updated_at="2026-09-09T07:00:00Z",
     )
     conn.commit()
 

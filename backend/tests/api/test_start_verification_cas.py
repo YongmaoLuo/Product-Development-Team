@@ -3,10 +3,17 @@
 背景
 ----
 ``/start`` 的**唯一**放行判定是 :meth:`RoutingRepository.try_mark_phase` 的源阶段
-集合：计划当前的阶段不在集合里 → ``409 {"error": "conflict", "reason":
-"stage_mismatch"}``。阶段词汇表变大**不会**让新阶段自动被接纳——所以「验证分支
+集合：计划当前的阶段不在集合里 → ``409 {"error": {"code", "current_phase",
+"version"}}``。阶段词汇表变大**不会**让新阶段自动被接纳——所以「验证分支
 已就绪」这个事实必须由 :func:`verification_gate.verification_branch_ready` 回答，
 而它的答案只以「多一个源阶段」的形式进入 CAS。
+
+2026-11-26（状态权威迁移）：拒绝信封换了形状。**旧契约**是散文 + 自由文本
+``{"error": "conflict", "reason": "stage_mismatch"}``；**新契约**是唯一的信封
+``{"error": {"code", "current_phase", "version"}}``——``code`` 是可机器判定的
+原因（``STATE_NOT_ALLOWED``），``current_phase`` 与 ``version`` 说明**是哪一份
+状态**拒绝了这次写入。断言的事实一条不少，还多了一条（版本），而且原因不再需要
+解析散文。
 
 本文件钉住六件事：
 
@@ -242,20 +249,42 @@ def test_incomplete_review_or_baseline_409(
     make_verification_plan,
     no_worker_thread,
 ) -> None:
-    """审核不完备 / 基线漂移 → 409 ``stage_mismatch``。"""
+    """审核不完备 / 基线漂移 → 409。
+
+    2026-11-26（状态权威迁移）：**旧契约**是
+    ``{"error": "conflict", "reason": "stage_mismatch"}``；**新契约**是唯一信封
+    ``{"error": {"code", "current_phase", "version"}}``——``code`` 是可判定的
+    原因（``STATE_NOT_ALLOWED``），相位与版本说明拒绝来自哪份状态。事实一条不少，
+    还多一条（版本），原因不用再解析散文。
+
+    2026-11-26（合并 origin/main）：版本是 **1**，不是 0。夹具按生产的写法写
+    两行——先写 routing 行，再由 ``write_verification_baseline`` 冻结基线——
+    第二写是一次真正的 CAS，版本因此前进一格。信封报的就是那份状态的版本，
+    所以它报 1。
+    """
     incomplete = make_verification_plan(review_complete=False)
     resp = client.post(f"/api/verification/{incomplete.plan_id}/start")
     assert resp.status_code == 409, resp.text
     body = resp.json()
-    assert body["error"] == "conflict"
-    assert body["reason"] == "stage_mismatch"
+    assert body == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": REVIEW_PHASE,
+            "version": 1,
+        },
+    }, body
 
     drifted = make_verification_plan(ref_moved=True)
     resp = client.post(f"/api/verification/{drifted.plan_id}/start")
     assert resp.status_code == 409, resp.text
     body = resp.json()
-    assert body["error"] == "conflict"
-    assert body["reason"] == "stage_mismatch"
+    assert body == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": REVIEW_PHASE,
+            "version": 1,
+        },
+    }, body
 
 
 def test_predicate_exception_is_treated_as_not_ready(
@@ -266,6 +295,11 @@ def test_predicate_exception_is_treated_as_not_ready(
     """谓词抛异常 → 按假处理：409，而不是 500。
 
     「读不懂」与「没准备好」对调用方是同一件事：还没到能跑的时候。
+
+    2026-11-26（状态权威迁移）：**旧契约**读的是顶层 ``reason ==
+    "stage_mismatch"``；**新契约**是唯一信封
+    ``{"error": {"code", "current_phase", "version"}}``——原因变成可判定的
+    ``code``，相位与版本说明拒绝来自哪份状态。
     """
     plan = make_verification_plan()
 
@@ -277,7 +311,13 @@ def test_predicate_exception_is_treated_as_not_ready(
     resp = client.post(f"/api/verification/{plan.plan_id}/start")
 
     assert resp.status_code == 409, resp.text
-    assert resp.json()["reason"] == "stage_mismatch"
+    assert resp.json() == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": REVIEW_PHASE,
+            "version": 1,
+        },
+    }, resp.json()
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +330,13 @@ def test_existing_stage_mismatch_still_green(
     plan_sqlite_seeder,
     no_worker_thread,
 ) -> None:
-    """阶段不在源集合里 → 既有 409 ``stage_mismatch`` 保持不变。"""
+    """阶段不在源集合里 → 既有 409 保持不变。
+
+    2026-11-26（状态权威迁移）：**旧契约**是
+    ``{"error": "conflict", "reason": "stage_mismatch"}``；**新契约**是唯一信封
+    ``{"error": {"code", "current_phase", "version"}}``——``code`` 是可判定的
+    原因（``STATE_NOT_ALLOWED``），相位与版本说明拒绝来自哪份状态。
+    """
     plan_id = "prd-review-plan"
     plan_dir = hermetic_env / plan_id
     plan_dir.mkdir(parents=True)
@@ -316,8 +362,13 @@ def test_existing_stage_mismatch_still_green(
 
     assert resp.status_code == 409, resp.text
     body = resp.json()
-    assert body["error"] == "conflict"
-    assert body["reason"] == "stage_mismatch"
+    assert body == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": "prd_review",
+            "version": 0,
+        },
+    }, body
 
 
 # ---------------------------------------------------------------------------

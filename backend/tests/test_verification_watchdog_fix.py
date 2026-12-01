@@ -48,7 +48,7 @@ from server import (
     _lazy_check_verification,
     _mark_verification_failed_dead,
     _verification_locks,
-    _verification_state,
+    _verification_legacy_state,
     _WATCHDOG_STATS,
     _latest_mtime,
     _record_watchdog_action,
@@ -72,7 +72,7 @@ def clean_state():
     watchdog-action dedup so a stale dedup from a prior test doesn't
     suppress the new test's actions.
     """
-    _verification_state.clear()
+    _verification_legacy_state.clear()
     _verification_locks.clear()
     _execution_state.clear()
     for plan_id in list(sub_agent_registry._by_plan.keys()):
@@ -82,7 +82,7 @@ def clean_state():
     _WATCHDOG_STATS["last_sweep_at"] = None
     _WATCHDOG_STATS["last_sweep_count"] = 0
     yield
-    _verification_state.clear()
+    _verification_legacy_state.clear()
     _verification_locks.clear()
     _execution_state.clear()
     for plan_id in list(sub_agent_registry._by_plan.keys()):
@@ -97,7 +97,7 @@ def short_grace(monkeypatch):
 
     The guard exists in production to avoid racing the
     ``POST /start`` round-trip; in tests we synthesize the
-    ``_verification_state`` directly and want the watchdog to act
+    ``_verification_legacy_state`` directly and want the watchdog to act
     immediately on the first ``_lazy_check_verification`` call.
     """
     monkeypatch.setattr("server._VERIFICATION_STARTUP_GRACE_SECONDS", 0.0)
@@ -154,7 +154,7 @@ def _setup_plan(plan_id: str, phase: str = "verification_running") -> Path:
 
 
 def _running_verification_state(thread_obj=None, started_at=None):
-    """Build an ``_verification_state`` dict for an in-flight run."""
+    """Build an ``_verification_legacy_state`` dict for an in-flight run."""
     iso_started = started_at or datetime.now().isoformat()
     return {
         "plan_id": "test-plan",
@@ -272,7 +272,7 @@ class TestThreadDeathForcesTerminal:
 
         # started_at well in the past so the grace-period guard doesn't fire.
         past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-        _verification_state[plan_id] = _running_verification_state(
+        _verification_legacy_state[plan_id] = _running_verification_state(
             thread_obj=dead_thread, started_at=past_iso
         )
 
@@ -294,7 +294,7 @@ class TestThreadDeathForcesTerminal:
         assert results.get("recorded_by") == "_persist_verification_terminal"
 
         # In-memory state must also reflect the transition so /status is consistent.
-        assert _verification_state[plan_id]["verification_status"] == "failed"
+        assert _verification_legacy_state[plan_id]["verification_status"] == "failed"
 
         # Watchdog stats must have an entry (observability contract).
         actions = list(_WATCHDOG_STATS["actions"])
@@ -308,7 +308,7 @@ class TestThreadDeathForcesTerminal:
         """Regression (the post-repair re-entry): the post-repair re-entry
         runs ``start_verification_cycle`` on the repair-watcher thread and
         never passed through the binding in
-        ``POST /api/verification/{id}/start``. ``_verification_state[plan]
+        ``POST /api/verification/{id}/start``. ``_verification_legacy_state[plan]
         ["thread"]`` therefore kept the round-1 orchestrator handle — dead
         since round 1 ended — and this very detection ladder declared the
         plan dead seconds into the round, terminally failing it while a
@@ -334,17 +334,17 @@ class TestThreadDeathForcesTerminal:
         assert not round_one_thread.is_alive()
 
         past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-        _verification_state[plan_id] = _running_verification_state(
+        _verification_legacy_state[plan_id] = _running_verification_state(
             thread_obj=round_one_thread, started_at=past_iso
         )
 
         # Round 2 starts — on this (the current) thread.
         _mark_verification_round_running(plan_id, 2)
-        assert _verification_state[plan_id]["thread"] is threading.current_thread()
+        assert _verification_legacy_state[plan_id]["thread"] is threading.current_thread()
 
         _lazy_check_verification(plan_id)
 
-        assert _verification_state[plan_id]["verification_status"] == "running", (
+        assert _verification_legacy_state[plan_id]["verification_status"] == "running", (
             "a freshly re-entered round must not be declared dead — the "
             "watchdog was looking at the previous round's thread handle"
         )
@@ -408,7 +408,7 @@ class TestStalenessForcesTerminal:
         live_thread.start()
         try:
             past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-            _verification_state[plan_id] = _running_verification_state(
+            _verification_legacy_state[plan_id] = _running_verification_state(
                 thread_obj=live_thread, started_at=past_iso
             )
 
@@ -453,7 +453,7 @@ class TestStalenessForcesTerminal:
         live_thread.start()
         try:
             past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-            _verification_state[plan_id] = _running_verification_state(
+            _verification_legacy_state[plan_id] = _running_verification_state(
                 thread_obj=live_thread, started_at=past_iso
             )
 
@@ -484,14 +484,14 @@ class TestStalenessForcesTerminal:
         live_thread.start()
         try:
             past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-            _verification_state[plan_id] = _running_verification_state(
+            _verification_legacy_state[plan_id] = _running_verification_state(
                 thread_obj=live_thread, started_at=past_iso
             )
 
             _lazy_check_verification(plan_id)
 
             # No transition; in-memory state still "running".
-            assert _verification_state[plan_id]["verification_status"] == "running"
+            assert _verification_legacy_state[plan_id]["verification_status"] == "running"
             assert len(_WATCHDOG_STATS["actions"]) == 0
         finally:
             stop_event.set()
@@ -517,7 +517,7 @@ class TestForceTerminalAPI:
 
         # Also seed an in-memory state so the endpoint can update it.
         past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-        _verification_state[plan_id] = _running_verification_state(started_at=past_iso)
+        _verification_legacy_state[plan_id] = _running_verification_state(started_at=past_iso)
 
         resp = client.post(f"/api/verification/{plan_id}/force_terminal")
         assert resp.status_code == 200, resp.text
@@ -533,8 +533,8 @@ class TestForceTerminalAPI:
         assert results.get("stop_reason") == "user_force_terminal"
 
         # In-memory state also reflects the new status.
-        assert _verification_state[plan_id]["verification_status"] == "failed"
-        assert _verification_state[plan_id]["stop_reason"] == "user_force_terminal"
+        assert _verification_legacy_state[plan_id]["verification_status"] == "failed"
+        assert _verification_legacy_state[plan_id]["stop_reason"] == "user_force_terminal"
 
         # Watchdog stats recorded the user-driven action.
         actions = list(_WATCHDOG_STATS["actions"])
@@ -754,7 +754,7 @@ class TestEventFiring:
         # Synthesize a dead thread.
         dead_thread = threading.Thread(target=lambda: None)
         past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-        _verification_state[plan_id] = _running_verification_state(
+        _verification_legacy_state[plan_id] = _running_verification_state(
             thread_obj=dead_thread, started_at=past_iso
         )
 
@@ -865,7 +865,7 @@ class TestWatchdogDedup:
 
         dead_thread = threading.Thread(target=lambda: None)
         past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
-        _verification_state[plan_id] = _running_verification_state(
+        _verification_legacy_state[plan_id] = _running_verification_state(
             thread_obj=dead_thread, started_at=past_iso
         )
 

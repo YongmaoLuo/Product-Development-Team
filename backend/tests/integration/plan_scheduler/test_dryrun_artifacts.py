@@ -60,6 +60,7 @@ from plan_scheduler.dryrun import (
 from plan_scheduler.engine import PlanSchedulerEngine
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 pytestmark = pytest.mark.integration
@@ -341,10 +342,13 @@ def _world(
     plan_factory(plan_id=PLAN_ID, priority=PRIORITY)
 
     conn = _open_db(database.path)
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, version, updated_at) VALUES (?, ?, ?, ?)",
-        (PLAN_ID, "queued", VERSION, _iso(BASE_EPOCH)),
+    insert_plan_routing_row(
+        conn,
+        PLAN_ID,
+        replace=True,
+        current_phase="queued",
+        version=VERSION,
+        updated_at=_iso(BASE_EPOCH),
     )
     conn.execute(
         "INSERT OR REPLACE INTO scheduler_queue "
@@ -794,10 +798,13 @@ def test_the_production_dry_run_leaves_the_three_artifacts(
     database = db_factory()
     plan = plan_factory(plan_id=PLAN_ID, priority=PRIORITY)
     conn = _open_db(database.path)
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, version, updated_at) VALUES (?, ?, ?, ?)",
-        (PLAN_ID, "queued", VERSION, _iso(BASE_EPOCH)),
+    insert_plan_routing_row(
+        conn,
+        PLAN_ID,
+        replace=True,
+        current_phase="queued",
+        version=VERSION,
+        updated_at=_iso(BASE_EPOCH),
     )
     conn.commit()
     conn.close()

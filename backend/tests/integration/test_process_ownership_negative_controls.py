@@ -1864,13 +1864,30 @@ def test_n5_second_start_409_and_manual_executor_already_running(
 ):
     """Two starts at once: the second is refused.  A third is refused too.
 
-    The guard is the ledger, so the refusal is only as good as the
-    record: the executor that is already running has to be a *live*
-    process in the ledger, or a second start would go through.
+    The refusal is the phase gate's answer, and it travels in the one
+    envelope every door uses: ``409`` with
+    ``{"error": {"code", "current_phase", "version"}}``.
+
+    The old contract — ``{"error": "already_running", "pids": [...]}`` —
+    is void on this branch, and deliberately so.  The double-start guard
+    is not a rule of its own any more: it is a consequence of the phase
+    check (the design note in ``backend/routes/execution.py`` says it
+    outright — "the double-start guard (bug 2) is a consequence of the
+    phase check, not a separate rule").  The second caller sees
+    ``current_phase='executing'``, which is not in the source phases, so
+    the authority refuses it with ``STATE_NOT_ALLOWED``.  Asking the
+    ledger first and answering "already running" answered a question
+    the caller cannot act on: the plan is not busy, it is forbidden.
+
+    So what this test still pins is the substance, not the wording: two
+    concurrent starts spawn **one** executor, the second start is
+    refused, and the third one is refused as well.
 
     And the guard at the door is the lock: an executor started by hand
     against a plan that is already running has to refuse to start, with
-    its own exit code — not to fail halfway through a run.
+    its own exit code — not to fail halfway through a run.  That door
+    is the executor's own file lock, not the phase gate, so it still
+    answers ``already_running`` on stderr.
     """
     plans_dir, db_path = plan_env
     plan_id = _plan_id("n5")
@@ -1938,19 +1955,25 @@ def test_n5_second_start_409_and_manual_executor_already_running(
         )
 
         refused = [r for r in responses if r.status_code == 409][0]
-        assert refused.json().get("error") in (
-            "already_running", "conflict",
-        ), refused.json()
+        # One envelope, one code: the phase does not allow this stage.
+        # The phase and the version say WHICH state refused, so a caller
+        # can decide whether to re-read the plan and try again.
+        body = refused.json()
+        assert body["error"]["code"] == "STATE_NOT_ALLOWED", body
+        assert body["error"]["current_phase"] == "executing", body
+        assert isinstance(body["error"]["version"], int), body
 
-        # The ledger is what refuses the next one, by name.
+        # The next one is refused the same way: the plan sits at
+        # ``executing``, which is not a phase a start may begin from.
         again = client.post(
             "/api/execution/{}/start".format(plan_id),
             json={"project_dir": str(project_dir)},
         )
         assert again.status_code == 409, again.text
         body = again.json()
-        assert body["error"] == "already_running", body
-        assert body["pids"] == [spawned[0].pid], body
+        assert body["error"]["code"] == "STATE_NOT_ALLOWED", body
+        assert body["error"]["current_phase"] == "executing", body
+        assert isinstance(body["error"]["version"], int), body
 
         # --- the guard at the door: the lock --------------------------
         # An executor started by hand against a plan that is already

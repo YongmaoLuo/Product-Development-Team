@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -174,10 +175,11 @@ def test_verification_side_plan_has_no_started_at(
     report.  The rest of the row — the plan id, the side it is active
     on — is unchanged.
     """
-    conn.execute(
-        "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-        "VALUES (?, ?, ?)",
-        ("p-ver", "verification_running", _now()),
+    insert_plan_routing_row(
+        conn,
+        "p-ver",
+        current_phase="verification_running",
+        updated_at=_now(),
     )
     conn.execute(
         "INSERT INTO plan_verification "

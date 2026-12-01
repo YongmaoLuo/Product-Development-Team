@@ -49,6 +49,7 @@ from pathlib import Path
 
 from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # The seed value and the dirty value are pinned strings so the
@@ -74,17 +75,13 @@ def _bootstrap(db_path: Path) -> None:
     bootstrap = open_db(db_path)
     try:
         migrate(bootstrap)
-        bootstrap.execute(
-            "INSERT INTO plan_routing "
-            "(plan_id, current_phase, substage, version, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                SEED_PLAN_ID,
-                SEED_STAGE,
-                SEED_SUBSTAGE,
-                SEED_VERSION,
-                "2026-08-05T10:00:00Z",
-            ),
+        insert_plan_routing_row(
+            bootstrap,
+            SEED_PLAN_ID,
+            current_phase=SEED_STAGE,
+            substage=SEED_SUBSTAGE,
+            version=SEED_VERSION,
+            updated_at="2026-08-05T10:00:00Z",
         )
     finally:
         bootstrap.close()

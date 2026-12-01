@@ -51,6 +51,7 @@ from pathlib import Path
 
 import pytest
 from tests.app_source import find_def
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -87,20 +88,22 @@ def _seed_running_verification(
     conn = open_db(db_path)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, substage, current_phase, version, completed_phases, "
-            " review_rounds, flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, None, phase, 0, "[]",
-                "{}", "{}",
-                json.dumps(
-                    {"status": "running", "round": 1, "max_rounds": 3,
-                     "stop_reason": None}
-                ),
-                "2026-09-13T00:00:00", "2026-09-13T00:00:00Z",
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase=phase,
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps(
+                {"status": "running", "round": 1, "max_rounds": 3,
+                 "stop_reason": None}
             ),
+            last_updated="2026-09-13T00:00:00",
+            updated_at="2026-09-13T00:00:00Z",
         )
         conn.commit()
         repo = VerificationRepository(conn)

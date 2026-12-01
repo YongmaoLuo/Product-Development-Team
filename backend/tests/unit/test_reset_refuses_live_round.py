@@ -238,6 +238,15 @@ def test_start_refuses_a_round_with_a_fresh_lease(env, client):
     The holder is ANOTHER live process — a lease of this process is
     not evidence (see
     ``test_same_process_ghost_lease_does_not_refuse_reset_or_start``).
+
+    The refusal travels in the ONE envelope every refusal travels in
+    (``state_authority.refusal_body``): the lease is a FACT the
+    admission is told, and the authority decides what it means in the
+    authority's own order — the phase first (this plan sits at
+    ``verification``, which allows the start), the executor second
+    (somebody else holds the plan's round).  So the code is
+    ``EXECUTOR_RUNNING``, and the phase and the version say WHICH
+    state refused.
     """
     plans_dir, _conn, db_path = env
     plan_dir = _seed_plan(plans_dir, db_path)
@@ -247,10 +256,19 @@ def test_start_refuses_a_round_with_a_fresh_lease(env, client):
         heartbeat=datetime.now().isoformat(),
     )
 
+    # The version the refusal has to carry: the state that refused, as
+    # it stood BEFORE the call.  The admission writes nothing, so this
+    # is the row's version after the call too.
+    version_before = _row(db_path, "plan_routing")["version"]
+
     resp = client.post(f"/api/verification/{PLAN_ID}/start")
     assert resp.status_code == 409, resp.text
-    assert resp.json()["error"] == "Already running"
-    assert resp.json().get("resumed") is not True
+
+    body = resp.json()
+    assert set(body["error"]) == {"code", "current_phase", "version"}, body
+    assert body["error"]["code"] == "EXECUTOR_RUNNING", body
+    assert body["error"]["current_phase"] == "verification", body
+    assert body["error"]["version"] == version_before, body
 
 
 # ---------------------------------------------------------------------------

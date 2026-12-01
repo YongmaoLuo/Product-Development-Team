@@ -85,6 +85,7 @@ from plan_scheduler.capacity import (  # noqa: E402
 from plan_scheduler.facts import PlanFactsReader  # noqa: E402
 from plan_scheduler.policy import COUNTED_PHASES, REASONS  # noqa: E402
 from plan_scheduler.store import SqliteSchedulerStore  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: 一个固定的时刻，让每个用例读同一个时钟。
 BASE_EPOCH = datetime(2026, 11, 24, 3, 0, 0, tzinfo=timezone.utc).timestamp()
@@ -147,10 +148,14 @@ class _World:
             {"repo": repo, "fingerprint": "sha256:" + plan_id},
             ensure_ascii=False,
         )
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at, "
-            "plan_kind, framework_fix) VALUES (?, ?, ?, ?, ?)",
-            (plan_id, phase, _utc_iso(self.clock()), kind, block),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase=phase,
+            updated_at=_utc_iso(self.clock()),
+            plan_kind=kind,
+            framework_fix=block,
         )
         self.conn.commit()
 

@@ -799,13 +799,6 @@ def import_plan(req: ImportPlanRequest, request: Request):
     warnings.extend(_harden_warnings(tasks_data))
 
     written = _persist_tasks(plan_dir, seed, tasks_data)
-    # The plan's mode is written with its phase and kept there: the
-    # caller declares it once, here, and every reader downstream reads it
-    # from the plan's flags.  The value that comes back is the one the
-    # plan actually carries (an unknown mode was resolved to
-    # ``production`` and logged), so the response never disagrees with
-    # the plan.
-    mode = _mark_queued(plan_id, plan_dir, req.mode)
     # The plan's place in the scheduler's line, and the priority the
     # caller asked for when it asked for the plan.  The number is the
     # caller's, so it is written into the plan's own artifact — and the
@@ -813,14 +806,21 @@ def import_plan(req: ImportPlanRequest, request: Request):
     # scheduler's own fact and it has one writer.  The route only hands
     # the job over.
     #
+    # The artifact is written **before** the plan's phase is published:
+    # the scheduler collects the plans waiting in the queued phase, and
+    # a tick that read the phase in the window between the two would
+    # admit the plan at the default priority — the caller's number would
+    # still be missing when the worker copies it.  The ordering is the
+    # contract: the intent exists before the plan is collectable.
+    #
     # An artifact that could not be written does not undo the import:
-    # the plan is on disk, its task list is written and it is parked in
-    # the phase the scheduler collects from.  The scheduler reconciles a
-    # waiting plan that has no queue row at its next tick, so the plan
-    # still runs - at the default priority, because the number the
-    # caller gave is gone.  The failure is logged loudly and the caller
-    # is told, because a caller that asked for a priority deserves to
-    # know it did not get one.
+    # the plan is on disk, its task list is written, and the phase write
+    # happens afterwards — it is parked in the phase the scheduler
+    # collects from.  The scheduler reconciles a waiting plan that has no
+    # queue row at its next tick, so the plan still runs - at the
+    # default priority, because the number the caller gave is gone.  The
+    # failure is logged loudly and the caller is told, because a caller
+    # that asked for a priority deserves to know it did not get one.
     try:
         priority = _record_scheduler_intent(plan_dir, req.priority)
     except Exception as exc:  # noqa: BLE001 - logged, never swallowed
@@ -838,6 +838,14 @@ def import_plan(req: ImportPlanRequest, request: Request):
             "priority"
         )
         priority = int(req.priority)
+
+    # The plan's mode is written with its phase and kept there: the
+    # caller declares it once, here, and every reader downstream reads it
+    # from the plan's flags.  The value that comes back is the one the
+    # plan actually carries (an unknown mode was resolved to
+    # ``production`` and logged), so the response never disagrees with
+    # the plan.
+    mode = _mark_queued(plan_id, plan_dir, req.mode)
 
     # The hand-over.  A scheduler that is not running has no worker to
     # take the job, and that is not a failure: the plan's own artifact

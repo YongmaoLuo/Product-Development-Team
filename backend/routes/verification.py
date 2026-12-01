@@ -31,6 +31,13 @@ import time
 # this module (see the wiring at the bottom of server.py).
 import server as _server
 
+# The one rendering point.  The verification answers used to read the
+# routing row and recompute the phase themselves, which made another
+# answer about the plan's state — one that could disagree with the plan
+# endpoint's and the execution endpoint's.  Now every outlet renders the
+# same snapshot through this module's ``render_status``.
+import plan_status  # noqa: E402
+
 # 2026-10-23: 读侧与写侧共用同一条「verdicts → 索引桶」规则。
 # ``verification_buckets`` 是那条规则的**唯一**实现：写侧
 # ``VerificationExecutor._backfill_index_lists_from_verdicts`` 与读侧
@@ -242,14 +249,28 @@ def _round_lease_state(plan_dir: Path) -> Dict[str, Any]:
                   than the threshold, the holder's pid is gone, and the
                   plan has no live verification child;
     ``same_process``  the holder IS this process (its pid is ours);
-    ``blocking``  the lease has to be respected: it is live, or it is
-                  not provably stale yet (a fresh heartbeat whose
-                  holder has just died becomes stale on its own within
-                  the threshold, and nothing may start beside it in
-                  the meantime) — **unless** the holder is this very
+    ``blocking``  the lease has to be respected: somebody is ALIVE to
+                  hold it — the holder's pid, or a live verification
+                  child of the plan — and the holder is not this very
                   process (see below);
     ``holder``    the record the lease file carries;
     ``age``       the heartbeat age in seconds.
+
+    A crash residue is not a round (2026-11-27)
+    --------------------------------------------
+    The blocking rule used to be "the lease is present and not provably
+    stale", and "not provably stale" was a question about the
+    **heartbeat**: a lease whose holder had died kept a fresh heartbeat
+    for up to three intervals (10s x 3 = 30s), and until that heartbeat
+    aged out the lease looked alive.  So a crashed round's leftover
+    lock kept refusing starts for half a minute after the process that
+    held it was gone.
+
+    A lease is evidence about **processes**, so the question it has to
+    answer is about processes too: the holder's pid, or a live
+    verification child of the plan.  The heartbeat only decides
+    ``stale`` — it is how a lease with no readable pid at all is
+    eventually given up on.
 
     A lease held by THIS process is not evidence (2026-11-25)
     ----------------------------------------------------------
@@ -333,8 +354,15 @@ def _round_lease_state(plan_dir: Path) -> Dict[str, Any]:
         and not holder_alive
         and not vp_alive
     )
+    # The lease blocks only while somebody is ALIVE to hold it.  A
+    # holder that died and left a fresh heartbeat behind is a crash
+    # residue, not a running round, and it must not keep the plan out
+    # of recovery (see the docstring above).
     state["blocking"] = bool(
-        state["present"] and not state["stale"] and not state["same_process"]
+        state["present"]
+        and not state["stale"]
+        and not state["same_process"]
+        and (holder_alive or vp_alive)
     )
     return state
 
@@ -479,6 +507,81 @@ def _open_verification_state():
     return conn, RoutingRepository(conn), VerificationRepository(conn)
 
 
+def _reset_routing_phase_to_verification(conn, plan_id: str) -> bool:
+    """把计划的相位重置为 ``verification``，并清掉 substage。
+
+    写入走状态权威（``state_authority.apply``）：相位列与版本列是权威的列，
+    绕过它写进去的值，权威自己不知道 —— 版本不会自增、审计里没有这一笔、
+    并发写者看到的也不是权威承诺过的那个状态。相位重置必须走那扇门。
+
+    2026-11-26（合并 origin/main）：重置**不再清** ``verification`` 列。
+    那一列现在只装冻结基线，唯一的写者是
+    ``RoutingRepository.write_verification_baseline``（架构决策点 3）；
+    相位重置把它一起清掉，等于让第二个写者抹掉冻结基线 —— 而基线不是
+    验证状态，重置相位并不作废它。所以这里只写 ``substage``。
+
+    读取走仓储（``RoutingRepository.current``）：路由层**不自己读表判断相位**。
+    它要的那一格（当前相位与版本）是期望，不是判决 —— 期望由权威在写之前的
+    同一个事务里重新核对，所以这一读只是「我以为是这样」，由权威来定夺。
+    真正读表的是仓储，真正写表的是权威，路由层只负责说清楚自己想改成什么。
+
+    期望带着这一行**读到**的相位与版本：权威在写之前会重新核对它们，
+    所以一条在我们读之后被别人改写过的行会被拒绝而不是被盖掉 —— 那种情况
+    下重读一次再写（读到的相位变了，重置的语义不变：计划回到「在验证阶段、
+    没有在跑」）。
+
+    返回 ``True`` 表示相位确实被重置了；计划没有 routing 行时返回
+    ``False``（没有行可改）；权威拒了三次也返回 ``False`` —— 那种情况下
+    相位留在原地，所以**留一条 warning**：一次静默的拒绝会让调用方以为
+    计划已经回到验证阶段，而它其实还卡在原处。
+    """
+    import state_authority
+    from state_authority import Actor, Expectation, Transition
+    from state_machine.repositories.routing_repository import RoutingRepository
+
+    routing = RoutingRepository(conn)
+
+    for _attempt in range(3):
+        row = routing.current(plan_id)
+        if row is None:
+            # 没有 routing 行就没有相位可重置 —— 与旧实现（一条影响 0 行的
+            # UPDATE）一致，不算错误。
+            return False
+        result = state_authority.apply(
+            plan_id,
+            Expectation(
+                phase=row.get("current_phase"),
+                version=int(row.get("version") or 0),
+            ),
+            Transition(
+                target_phase="verification",
+                table_writes={
+                    "plan_routing": {"substage": None},
+                },
+                # 相位历史不动：重置改的是「现在在哪」，不是「走过哪」。
+                completed_phases=[],
+                # 重置是操作者的动作，不是工作流的一步 —— 冻结的相位边表
+                # 不参与判断。
+                enforce_transition=False,
+                reason="routes.verification.reset_rounds",
+            ),
+            Actor(role="routes.verification"),
+            db_path=state_authority.db_path_of(conn),
+        )
+        if result.ok:
+            return True
+    # 权威拒了三次：相位还在原地（多半是 ``verification_repairing``），而
+    # 计划因此留在一个「重置不了」的相位上。这件事必须留痕 —— 一次静默的
+    # 拒绝等于一次「计划已经回到验证阶段」的谎，而计划其实还卡在那里。
+    _server.logger.warning(
+        "[verification] the phase roll for %s was refused by the authority "
+        "(%s) — the plan stays where it was",
+        plan_id,
+        result.code.value if result.code else "unknown",
+    )
+    return False
+
+
 def _archived_plan_response(plan_dir: Path):
     """Return a ``410 {"error": "archived"}`` response, or ``None``.
 
@@ -517,6 +620,42 @@ def _conflict_reason(exc: Exception) -> str:
     """Map repository conflict details to the public API reason."""
     return "stage_mismatch" if "predicate mismatch" in str(exc) else "version_mismatch"
 
+
+def _conflict_envelope(exc: Exception) -> Dict[str, Any]:
+    """The one envelope a routing conflict travels in.
+
+    The conflict comes out of the authority — the CAS is a
+    version-checked write inside it — and the authority's codes are the
+    contract:
+
+    * ``STATE_NOT_ALLOWED`` when the **phase** is what refused (the
+      predicate did not hold, or the phase could not be moved);
+    * ``VERSION_CONFLICT`` when somebody else wrote the row between the
+      read and the write.
+
+    The envelope carries the phase and the version the conflict was
+    made against, so the caller knows which state it has to re-read.
+    """
+    import state_authority as _state_authority
+
+    text = str(exc)
+    phase_refused = (
+        "predicate mismatch" in text
+        or "the phase could not be moved" in text
+    )
+    code = (
+        _state_authority.ReasonCode.STATE_NOT_ALLOWED
+        if phase_refused
+        else _state_authority.ReasonCode.VERSION_CONFLICT
+    )
+    return _state_authority.refusal_body(
+        _state_authority.ApplyResult(
+            ok=False,
+            code=code,
+            version=int(getattr(exc, "current_version", 0) or 0),
+            phase=getattr(exc, "current_phase", None),
+        )
+    )
 
 def _plan_stop_record(plan_id: str) -> Optional[Any]:
     """The plan's stop record, or ``None`` when it is not stopping.
@@ -773,6 +912,31 @@ def _consume_verification_checkpoint(plan_dir: Path) -> None:
         )
 
 
+def _verification_snapshot(plan_id: str) -> Any:
+    """The plan's snapshot, for the verification surface.
+
+    The verification answer says what the VERIFICATION did; the envelope
+    says WHICH plan it did it to.  A snapshot that cannot be read
+    degrades to the empty one — "I cannot say" is an answer, not a
+    failure, and this surface's own contract (a 200 with the
+    verification's own fields) is not changed by it.
+
+    The snapshot is read through the reader's door
+    (:func:`plan_status.build_plan_status_for_reader`), so a plan that
+    holds both branches' artefacts is described the same way every other
+    outlet describes it: coexistence is legal, and a legal plan has a
+    phase.
+    """
+    try:
+        return plan_status.build_plan_status_for_reader(plan_id)
+    except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
+        _server.logger.exception(
+            "[verification_status] the snapshot of plan=%s could not be read",
+            plan_id,
+        )
+        return plan_status.degraded_status(plan_id)
+
+
 def _verification_status_from_db(plan_id: str) -> dict:
     """Build status solely from the routing and verification tables."""
     conn, routing, verification = _server._open_verification_state()
@@ -843,7 +1007,7 @@ def _verification_status_from_db(plan_id: str) -> dict:
     # verification report, then ``{}`` — the field is optional for
     # clients that don't render a budget card.
     execution_profile: dict = {}
-    _live_profile = (_server._verification_state.get(plan_id) or {}).get("execution_profile")
+    _live_profile = (_server._legacy_round_record(plan_id) or {}).get("execution_profile")
     if isinstance(_live_profile, dict) and _live_profile:
         execution_profile = _live_profile
     else:
@@ -857,9 +1021,17 @@ def _verification_status_from_db(plan_id: str) -> dict:
             except (OSError, json.JSONDecodeError, AttributeError):
                 execution_profile = {}
 
+    # The envelope: the identity of the plan this answer is about.  It
+    # is rendered from the ONE snapshot every outlet uses, so the
+    # verification answer cannot describe a different record than the
+    # plan's own answer does.
+    rendered = plan_status.render_status(
+        _verification_snapshot(plan_id), "verification",
+    )
+
     return {
+        **rendered,
         "plan_id": plan_id,
-        "current_phase": route["current_phase"],
         "verification_status": status,
         "verification_round": record.get("round", 0),
         "verification_max_rounds": record.get(
@@ -995,7 +1167,7 @@ _framework_fix_hold_refusal = framework_fix_hold_refusal
 
 def _get_verification_status(plan_id: str) -> dict:
     """Build verification status response from in-memory state or plan_state fallback."""
-    state = _server._verification_state.get(plan_id)
+    state = _server._legacy_round_record(plan_id)
     plan_dir = _server._plan_dir(plan_id)
     verification_points = []
     if plan_dir.exists():
@@ -1834,7 +2006,7 @@ def _persist_auto_loop_crash(plan_id: str, exc: BaseException) -> None:
     那条 ``logger.exception``），排查时从日志看，不从终态看。
     """
     reason = f"auto_loop_crash: {type(exc).__name__}"
-    state = _server._verification_state.get(plan_id)
+    state = _server._legacy_round_record(plan_id)
     if state:
         state.update({
             "verification_status": "failed",
@@ -1873,6 +2045,104 @@ def _run_auto_loop_with_crash_persistence(
     except Exception as exc:  # noqa: BLE001 — 崩溃也要落盘，不能只记日志
         _server.logger.exception("verification auto-loop crashed for %s", plan_id)
         _persist_auto_loop_crash(plan_id, exc)
+
+
+# ---------------------------------------------------------------------------
+# The generation a round owns the plan with
+# ---------------------------------------------------------------------------
+#
+# 2026-11-13: a round that runs the verification is one executor's turn
+# with the plan, and every turn has its own number.  The number is what
+# tells a late ending from an on-time one: a round that wakes up after
+# the next turn took over carries a number the row has moved past, and
+# its ending is discarded instead of closing a plan that is not its own.
+#
+# See :mod:`state_authority`.
+
+
+def _mint_round_generation(
+    plan_id: str, token: str = ""
+) -> Optional[Any]:
+    """Mint the generation a round owns the plan with; return the handle.
+
+    The handle carries the generation AND the token that belongs to it,
+    so the round's ending can name both: the generation says *which*
+    turn this is, and the token says *which* executor held it.
+
+    ``token`` names the round itself when the caller already knows it
+    (the auto-fix chain's round token, for instance).  Passing it keeps
+    ONE identity in the system: the token the round carries is the
+    token the row carries, and :func:`state_authority.stage_epoch_for`
+    can then answer "which generation does this token belong to?" for
+    the writer that kept the token but not the handle.
+
+    ``None`` when the generation could not be minted AT ALL: the
+    authority could not be reached.  That is not a refusal, so the
+    caller has to decide what to do with it — and it may NOT let the
+    round run: a round whose ending cannot be guarded would land
+    whatever it says.
+
+    **A refusal is not swallowed.**  :class:`state_authority.StageRefused`
+    is the authority's own machine-decidable answer — "this round may
+    not start here" — and the caller renders it in the one envelope
+    every refusal travels in.  Swallowing it and running the round
+    anyway would run a round whose ending cannot be guarded.
+    """
+    try:
+        import state_authority as _state_authority
+    except Exception:  # noqa: BLE001 — a broken install is not a refusal
+        _server.logger.exception(
+            "[verification] the state authority could not be loaded for "
+            "plan=%s; the round cannot be guarded and must not run",
+            plan_id,
+        )
+        return None
+
+    try:
+        handle = _state_authority.start_stage(
+            plan_id, role="verification",
+            token=str(token or "") or None,
+        )
+    except _state_authority.StageRefused:
+        # The authority said no.  The caller renders the refusal — in
+        # the one envelope, with the authority's own code.
+        raise
+    except Exception:  # noqa: BLE001 — the authority could not be reached
+        _server.logger.exception(
+            "[verification] could not mint the generation for plan=%s; the "
+            "round cannot be guarded and must not run",
+            plan_id,
+        )
+        return None
+    _server.logger.info(
+        "[verification] the round owns the plan plan=%s generation=%s",
+        plan_id,
+        handle.epoch,
+    )
+    return handle
+
+
+def _mint_legacy_round_generation(plan_id: str) -> Optional[int]:
+    """Mint the generation the single round owns the plan with.
+
+    The single-round path (``auto_fix=False``) runs ONE round and ends
+    with a terminal write.  That write is the round's ending, so it
+    has to carry the round's generation.  The round has no token of its
+    own, so the authority mints one.
+
+    ``None`` when the generation could not be minted AT ALL — the
+    authority could not be reached.  A round in that state must not
+    run: its ending could not be guarded, and an ending that cannot be
+    guarded lands whatever it says.
+
+    A REFUSAL (the authority said no) is raised, not swallowed: it is
+    machine-decidable, and the caller renders it in the one envelope
+    every refusal travels in.
+    """
+    handle = _mint_round_generation(plan_id)
+    if handle is None:
+        return None
+    return int(handle.epoch)
 
 
 @router.post("/api/verification/{plan_id}/start")
@@ -1928,16 +2198,16 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # and a guard that cannot read the hold state refuses with 500 rather
     # than letting the start through.
     #
-    # It sits next to the stopping gate and the round-lease gate: all
+    # It sits next to the stopping gate and the round-lease witness: all
     # three are refusals, and a refusal must not touch the plan's work.
     # The hold gate comes first because it is the most specific answer
-    # about the plan ("wait for a framework fix"); the round-lease gate
+    # about the plan ("wait for a framework fix"); the round-lease witness
     # below answers the process-level question ("a round is running").
     _hold_refusal = framework_fix_hold_refusal(plan_id)
     if _hold_refusal is not None:
         return _hold_refusal
 
-    # --- The round-lease gate (2026-11-25) --------------------------------
+    # --- The round-lease witness (2026-11-25, 2026-11-27) ----------------
     # A plan whose round is running cannot be started again.  The
     # in-memory guard further down can only see THIS process: after a
     # backend restart it is empty, so a start beside a round that is
@@ -1948,47 +2218,62 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # The plan's round LEASE is the durable record of "a round owns this
     # plan right now": the holder refreshes its heartbeat every
     # ``_VERIFICATION_ROUND_LEASE_HEARTBEAT_SECONDS`` while the round
-    # runs.  A fresh lease whose holder (or whose live verification
-    # child) is alive means a round is running, so the start is refused
-    # with the same 409 "Already running" the in-memory guard uses —
-    # never a ``resumed: true`` and never a silent no-op that answers
-    # 200.
+    # runs.  A lease whose holder (or whose live verification child) is
+    # alive means a round is running.
+    #
+    # The lease is a **witness**, not a verdict (2026-11-27)
+    # --------------------------------------------------------
+    # It used to refuse here, on its own, with a prose body:
+    # ``{"error": "Already running", "detail": ...}``.  That is a
+    # sentence where the contract asks for a code — a caller cannot
+    # branch on it, and ``body["error"]["code"]`` raises instead of
+    # answering.  Worse, it answered the WRONG question: the lease was
+    # asked before the phase, so the cell "the phase forbids this start
+    # AND somebody is running" came back as "somebody is running", and
+    # the caller could not tell a busy plan from a forbidden one.
+    #
+    # So the lease is handed to the ONE admission door further down as
+    # a FACT — "another process holds this plan's executor" — and the
+    # authority decides what it means, in the authority's own order:
+    # the phase first, the executor second.  The two cells are then
+    # told apart by their code: ``STATE_NOT_ALLOWED`` (the phase
+    # forbids it) and ``EXECUTOR_RUNNING`` (the phase allows it and
+    # somebody holds it).
     #
     # A STALE lease (old heartbeat, dead holder, no live verification
-    # child) does NOT refuse: a dead round's leftover lock must not
-    # lock the plan out of recovery.  The reset is what removes it; the
-    # start only refuses to be blocked by it.
+    # child) is not a witness at all: a dead round's leftover lock must
+    # not lock the plan out of recovery.  The reset is what removes it;
+    # the start only refuses to be blocked by it.
     #
-    # A lease of THIS process does NOT refuse either.  The holder pid of
+    # A lease of THIS process is not a witness either.  The holder pid of
     # a round is the backend process itself, so a lease of ours says
     # nothing this process does not know better — and right after a
     # round of ours is judged dead its lease file can still be on disk
     # with a fresh heartbeat (the owning thread is on its way to its
-    # ``finally``).  Refusing there would block the very recovery the
-    # death sequence opens; the round that starts next waits for the
-    # lease properly (``_acquire_verification_round_lease`` waits up to
-    # 30s for the old holder to let go).  For a round of ours the
-    # in-memory guard further down is the authority.
+    # ``finally``).  For a round of ours the in-memory guard further
+    # down is the authority.
     #
-    # The gate sits next to the stopping gate on purpose: both are
-    # refusals, and a refusal must not touch the plan's work.  The
+    # The witness is READ here, next to the stopping gate, because a
+    # refusal must not touch the plan's work — and the branch pipeline
+    # further down materialises a worktree.  The refusal itself is
+    # raised by the admission, which still runs before that pipeline.
     # framework-fix hold gate above is a third refusal of the same kind;
     # all of them are checked before anything is written.
     _lease = _round_lease_state(plan_dir)
-    if _lease["blocking"]:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "error": "Already running",
-                "detail": (
-                    "A verification round is already running for this plan: "
-                    "it holds the round lease (verification_round.lock) and "
-                    "its heartbeat is fresh. Stop it first — /stop is the "
-                    "only way to end a round."
-                ),
-                "lease_holder_pid": _lease.get("holder_pid"),
-                "lease_heartbeat": _lease.get("heartbeat"),
-            },
+    _lease_blocking = bool(_lease.get("blocking"))
+    if _lease_blocking:
+        # The holder's pid and heartbeat go to the LOG, not to the
+        # response: the response is the authority's envelope
+        # (``{"error": {"code", "current_phase", "version"}}``) and
+        # nothing else.  A refusal that carries prose beside its code
+        # is a refusal a caller has to parse.
+        _server.logger.info(
+            "[verification-start] the plan's round lease is held by "
+            "another process: plan=%s holder_pid=%s heartbeat=%s age=%s",
+            plan_id,
+            _lease.get("holder_pid"),
+            _lease.get("heartbeat"),
+            _lease.get("age"),
         )
 
     try:
@@ -2062,36 +2347,69 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # that still expected 400 were relics of the pre-SQLite endpoint.
     # ---------------------------------------------------------------
 
-    # The *live thread* guard below is a different concern and stays:
-    # ``_verification_state`` is the only record that a verification
-    # thread owns this plan, so without it a caller racing the first
-    # ``/start`` gets a second orchestrator thread spawned over the
-    # same plan. See ``tests/test_verification_state_machine.py``
+    # The *live round* is a different concern from the phase, and the
+    # authority asks about it SECOND: the round's handle is the only
+    # record that a verification round owns this plan, so without it a
+    # caller racing the first ``/start`` gets a second orchestrator
+    # thread spawned over the same plan. See
+    # ``tests/test_verification_state_machine.py``
     # (``...rejects_already_running_with_409``).
-    _live = _server._verification_state.get(plan_id) or {}
-    _live_status = str(_live.get("verification_status") or "").lower()
-    # 2026-10-20: a RECOVERED entry is not a running round. The process
-    # that owned it is gone — the backend was killed — so the in-memory
-    # state still says "running" while nothing is running, and the
-    # guard turned every subsequent ``/start`` into a permanent 409.
-    # The ``recovered`` marker (set by ``_recover_verification_states``,
-    # in memory only, never persisted) is what tells the two apart, and
-    # the missing thread is the second half of the proof: a live round
-    # always owns one.
-    _recovered = (
-        _live.get("recovered") is True and _live.get("thread") is None
-    )
-    if _live_status in ("running", "verification_running") and not _recovered:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "error": "Already running",
-                "detail": (
-                    "A verification round is already running for this "
-                    "plan; stop it before starting a new one."
-                ),
-            },
-        )
+    #
+    # It is a FACT the admission below is told, not a verdict this
+    # route renders.  The old order asked the thread first, so the cell
+    # "the phase forbids it AND a round is running" answered "already
+    # running" — and a caller could not tell a busy plan from a
+    # forbidden one.
+    #
+    # 2026-11-28 (VP-047): the fact is now a **handle** fact.  The old
+    # guard read the round's status string, and a status string is a copy
+    # of an older moment: a round whose process died keeps saying
+    # ``"running"`` forever, so every later start was refused with
+    # ``EXECUTOR_RUNNING`` for a round nobody was running — while a live
+    # round with no status string at all was not seen as running, and the
+    # start admitted a second round over the same plan.  The handle is
+    # the moment: a delegated round is a child process (``poll()``), the
+    # legacy round is a thread (``is_alive()``).
+    #
+    # The fact is READ next to the routing row, not here: the phase and
+    # the liveness have to be read together, and the reason why is
+    # written where they are read.
+    #
+
+    # 2026-10-25: the verification branch's own entry ticket.
+    #
+    # A plan on the verification branch sits at ``verification_plan_review``
+    # — the plan doc exists and waits for a human to accept / skip its
+    # items. That phase is NOT one of the accepted source phases, so the
+    # admission refuses the start with ``STATE_NOT_ALLOWED`` — the very
+    # "the state machine let it through, the API says 409 forever"
+    # shape the shared predicate exists to prevent.
+    #
+    # The predicate answers "is the verification branch ready?" — the
+    # same question the state machine asks, so the two gates cannot
+    # disagree. It enters the source set as **one more source phase**,
+    # and only when it holds: a plan that is not ready keeps the old
+    # source set and the old refusal.
+    _review_ready = _verification_review_ready(plan_dir)
+
+    # 2026-12-01: ONE name for the fact the two gates consult.
+    #
+    # The admission chain below and the routing CAS further down answer
+    # the same question — "may this plan enter the verification flow
+    # from ``verification_plan_review``?" — and they have to be handed
+    # the SAME source-phase set.  A question guarded by two names
+    # (``_verification_branch and _review_ready``) is two questions: the
+    # chain asked one of them and the CAS asked the other, so the two
+    # sides could answer differently and the endpoint would admit a
+    # phase the CAS then refused.  The fact is therefore named once,
+    # here, and both sides consult the name.
+    #
+    # The conjunction is not a new fact: ``_review_ready`` already
+    # implies the branch — the first condition of
+    # ``verification_gate.verification_branch_ready`` IS "the artefacts
+    # on disk are the verification branch" — so the two names said one
+    # thing all along, and this says it once.
+    _verification_branch_ready = _verification_branch and _review_ready
 
     # 2026-10-20: the pause checkpoint, read before anything is
     # written. It is one of the two traces of an interrupted round (the
@@ -2110,12 +2428,308 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     )
 
     from state_machine.repositories.routing_repository import ConflictError, PlanNotFoundError
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
 
     conn = None
     try:
         conn, routing, verification = _server._open_verification_state()
     except (sqlite3.OperationalError, OSError) as exc:
         raise HTTPException(404, {"error": "Plan not found", "detail": str(exc)})
+
+    # 2026-11-15: the plan's own routing phase decides whether the
+    # parked source phase joins the source set below.  The CAS compares
+    # the **routing** phase, so this read is the very fact the CAS will
+    # compare against.
+    #
+    # It is read HERE — before the admission — so that the admission and
+    # the CAS are given the SAME source set.  A plan parked at
+    # ``waiting_for_quota`` has to be admitted by the phase gate, not
+    # only tolerated by the CAS; a source phase that the CAS accepts and
+    # the admission refuses is a start that is refused for a reason the
+    # operator cannot see.  A plan with no routing row yet reads as no
+    # phase at all, which is the same answer ``ensure_row()`` would give.
+    _routing_row = routing.current(plan_id) or {}
+    _quota_parked = (
+        _routing_row.get("current_phase") == "waiting_for_quota"
+    )
+
+    # 2026-10-20 (2026-11-28 改写): a RECOVERED plan is not a running
+    # round.  The round that owned it is gone — the backend was killed —
+    # so the plan stays parked at ``verification_running`` while nothing
+    # is running, and the guard turned every subsequent ``/start`` into
+    # a permanent 409.
+    #
+    # The old proof was the in-memory ``recovered`` marker plus a
+    # missing thread.  The marker no longer carries the admission: the
+    # phase is the durable half of the proof, and the handle is the
+    # other half.  A plan parked at ``verification_running`` whose round
+    # has **no handle left** is a round that died — the phase says where
+    # the crash left it, and the missing handle says that nobody is
+    # working on it.  Two facts, one answer, and neither of them is a
+    # status string.
+    #
+    # A plan whose round IS alive keeps the old source set: a round that
+    # is genuinely running must not be re-entered.
+    #
+    # 2026-11-28 (VP-047): the liveness fact is read HERE, next to the
+    # phase, because the two answers have to be read TOGETHER.  The
+    # phase and the handle are published at two different moments — the
+    # phase moves when the CAS commits, the handle when the round's
+    # worker is spawned — and a reader that takes the phase first and the
+    # handle second can be shown a phase that a concurrent start has
+    # just committed while its handle is still unpublished.  That is the
+    # shape of a plan left parked by a crash, and answering "recovered"
+    # for it admits a SECOND round over a plan that already has one.
+    #
+    # Reading the two together closes the window: a phase this process
+    # has just committed is always accompanied by this process's CLAIM
+    # on the plan (taken before the CAS, given back once the handle is
+    # published), so the reader sees the claim and knows the round is
+    # starting rather than dead.
+    _live_round_running = (
+        _server._verification_process_is_alive(plan_id)
+        or _server._verification_start_in_progress(plan_id)
+    )
+    #
+    # 2026-11-28 (VP-015, repair-44): "no live handle" is NOT enough to
+    # call a round dead.  It was: any plan parked at
+    # ``verification_running`` without a live handle was read as a
+    # crashed round and admitted — so a round this process had just
+    # started (and whose thread then exited) was re-entered, and the
+    # second start opened round 2 over the first round's own row.
+    #
+    # A round is re-entered only when the round that was there is
+    # PROVABLY gone, and there are exactly two proofs:
+    #
+    # * the startup recovery marker (``recovered is True``) — the
+    #   process that ran the round is gone and the recovery scan said
+    #   so; or
+    # * the round's OWN lease (``verification_round.lock``) — a hard
+    #   kill leaves it on disk, so its presence IS the crash residue.
+    #
+    # Neither is a status string: both are facts about a process that
+    # is not there any more.
+    #
+    # And a round that left NO trace at all is not a round that might
+    # still be running: there is nothing to collide with, so the phase
+    # is a leftover and the start is admitted.  The committed
+    # contract pins this cell (a plan parked at ``verification_running``
+    # with no round trace is admitted) — see
+    # ``backend/tests/api/test_start_rejection_semantics.py``.
+    #
+    # What is NOT admitted is the middle: a round's trace is there —
+    # this process's own record, its lease, or the plan's durable
+    # round row — and nothing proves it died.  The phase then forbids
+    # the start, and the refusal is ``STATE_NOT_ALLOWED``: the phase
+    # is what refused, so the phase is what the code says.
+    _round_record = _server._legacy_round_record(plan_id) or {}
+    _round_left_a_lease = bool(_lease.get("present"))
+    _round_row = verification.current(plan_id) or {}
+    _round_left_a_trace = (
+        bool(_round_record)
+        or _round_left_a_lease
+        or int(_round_row.get("round") or 0) > 0
+    )
+    _round_is_provably_gone = (
+        _round_record.get("recovered") is True
+        or _round_left_a_lease
+    )
+    _recovered = (
+        str(_routing_row.get("current_phase") or "") == "verification_running"
+        and not _live_round_running
+        and (_round_is_provably_gone or not _round_left_a_trace)
+    )
+
+    # The phases a verification round may start from.  Spelled out HERE
+    # so the admission below and the CAS further down cannot disagree
+    # about it — they used to be two lists in two places, and a gate
+    # that is written twice is a gate that is half true.
+    #
+    # 2026-08-26 audit: previously only ``executing`` and the
+    # two terminal routing values were valid source states for
+    # re-entering verification. This blocked Round 2 / Round 3
+    # re-triggers after a verification round completed (PASSED,
+    # FAILED, or loop-stopped) — those ARE the legitimate starting
+    # points for the next round (the auto-loop inside
+    # ``_run_auto_verification_loop`` already chains round → round; the
+    # manual ``/start`` path needs the same source reachability so an
+    # operator can drive Round 2 / Round 3 manually after a repair
+    # commit). The downstream orchestrator's ``force_set_phase(
+    # "verification")`` already handles the in-PlanState transition
+    # from these terminal states; only the routing CAS gate needed
+    # widening.
+    #
+    # 2026-09-17 (schema v5): the three old entries
+    # (``terminal_failed``, ``terminal_done``, ``verification_idle``)
+    # are spelled out as the phases they projected from. The routing
+    # vocabulary collapsed four non-pass terminals into
+    # ``terminal_failed`` and two pass terminals into ``terminal_done``,
+    # so the pre-v5 gate accepted all six; listing them individually
+    # preserves that reachability exactly instead of silently narrowing
+    # it to ``failed`` / ``completed``.
+    #
+    # ``verification`` (formerly ``verification_idle``) is accepted
+    # because ``POST /api/verification/{id}/stop`` CASes the phase back
+    # to ``verification`` when the operator interrupts a round
+    # mid-flight. After the stop, the next ``/start`` call must be able
+    # to re-enter the verification flow without a manual routing patch.
+    _source_phases = (
+        "executing",
+        "verification",
+        "verification_failed",
+        "verification_loop_stopped",
+        "verification_passed",
+        "completed",
+        "failed",
+        "stopped",
+        # 2026-10-22: a plan parked in the REPAIR half of the loop is
+        # resumed by the branches above (the repair executor is a
+        # stateless scanner — "continue" is "spawn it once more").
+        # This entry is the safety net for the case where those
+        # branches do not apply: the plan is still re-enterable as a
+        # verification round instead of being refused.
+        "verification_repairing",
+    )
+    # 2026-10-20: a recovered plan is still parked at
+    # ``verification_running`` — the process died before it could move
+    # the routing row. Its own recovered in-memory state is the only
+    # evidence that nothing is running, so in exactly that case the
+    # current phase is an acceptable source. Every other plan keeps the
+    # old source set: a round that is genuinely running must not be
+    # re-entered.
+    _source_phases = _source_phases + (
+        ("verification_running",) if _recovered else ()
+    )
+    # 2026-10-25: the verification branch adds ONE more source phase,
+    # and only when the branch is ready (see
+    # ``_verification_branch_ready`` above — ONE name, so this side and
+    # the CAS consult the same conditional). The shape is deliberately
+    # the same as the ``_recovered`` entry above.
+    _source_phases = _source_phases + (
+        ("verification_plan_review",) if _verification_branch_ready else ()
+    )
+    # 2026-11-15: a plan parked for quota — every provider ran
+    # out of capacity — is waiting for the window to reopen, and
+    # the round it parked on is still the round it is on (the
+    # row keeps its number and its verdicts).  Without this
+    # entry the start was refused with ``409 stage_mismatch``
+    # before the round resolution was ever reached, so the
+    # parked round could never be resumed no matter what
+    # ``_resolve_start_round`` answered.
+    #
+    # The entry is **conditional**, and the shape is deliberately
+    # the same as the ``_recovered`` / ``_review_ready`` entries
+    # above: the source phase joins the set only when the plan
+    # is actually parked on it.  The development branch's source
+    # set therefore stays item-for-item identical for every
+    # plan that is not parked — the frozen tuple is not
+    # widened, only a plan that needs it gets one more item.
+    _source_phases = _source_phases + (
+        ("waiting_for_quota",) if _quota_parked else ()
+    )
+    # 2026-11-23: the scheduler requeues a stopped plan to
+    # ``queued`` before it admits it again, so an interrupted
+    # verification round that is resumed through the scheduler
+    # reaches this endpoint sitting on ``queued``.  Without this
+    # entry the start was refused with
+    # ``409 stage_mismatch`` every single time, and the
+    # scheduler read that refusal as a permanent failure and
+    # pruned the plan back to ``stopped`` — a plan that could
+    # never be started again.
+    #
+    # The entry is conditional on the plan really carrying a
+    # verification checkpoint, for the same reason the entries
+    # above are conditional: a plan that is not carrying an
+    # interrupted verification round keeps the old source set
+    # item-for-item, and is still refused with the existing
+    # ``409 stage_mismatch`` instead of a new error code.
+    _source_phases = _source_phases + (
+        ("queued",) if _verification_checkpoint else ()
+    )
+
+    # --- The admission: the phase first, the executor second ---------
+    # The authority decides whether a round may start, and it decides
+    # in ONE order: the phase first, the executor second.  A plan whose
+    # phase does not allow the start is refused with
+    # ``STATE_NOT_ALLOWED`` whether or not a round is running — the old
+    # order asked the thread first, so that cell answered "already
+    # running" and the caller could not tell a busy plan from a
+    # forbidden one.
+    #
+    # The executor is running when EITHER witness says so: this
+    # process's in-memory round, or another process's lease on the
+    # plan.  Both are FACTS the admission is told — neither is a
+    # verdict this route renders, and neither is a second gate here.
+    # The order the authority asks them in is what tells the two cells
+    # apart: "the phase forbids it AND somebody is running" answers
+    # ``STATE_NOT_ALLOWED``, "the phase allows it AND somebody is
+    # running" answers ``EXECUTOR_RUNNING``.
+    #
+    # The admission writes nothing: the row is not touched, no phase
+    # moves, no version moves.  The phase move itself is the CAS
+    # further down, which is a version-checked write inside the same
+    # authority.
+    #
+    # It runs BEFORE the ``ensure_row`` below on purpose.  ``ensure_row``
+    # is a write — a metadata write, but a write — and a refusal that
+    # bumps the version is a refusal that moved the plan.  A plan that
+    # has a row gets its refusal with nothing moved at all.
+    import state_authority as _state_authority
+
+    _executor_running = bool(_live_round_running or _lease_blocking)
+    # The lease's holder pid and heartbeat fill in the audit trail
+    # around the authority's own reason.  They are NOT part of the
+    # response: the envelope carries the code, the phase and the
+    # version, and nothing else.
+    _executor_detail = (
+        {
+            "lease_holder_pid": _lease.get("holder_pid"),
+            "lease_heartbeat": _lease.get("heartbeat"),
+        }
+        if _lease_blocking
+        else None
+    )
+    _admission = _state_authority.admit_stage(
+        plan_id,
+        role="verification",
+        allowed_source_phases=_source_phases,
+        target_phase="verification_running",
+        # The move is a MIRROR of a decision made elsewhere (the start
+        # may begin from these phases), so the edge tables are not
+        # consulted — exactly what the routing CAS has always done.
+        enforce_transition=False,
+        executor_running=_executor_running,
+        executor_detail=_executor_detail,
+    )
+    if not _admission.ok and str(
+        (_admission.detail or {}).get("reason") or ""
+    ) == "the plan has no routing row":
+        # 2026-11-11: a plan that has only a legacy ``plan_state.json``
+        # has no routing row, and the authority cannot say anything
+        # about a phase it cannot read.  Create the row and ask again.
+        _server.PlanState(plan_dir).ensure_row()
+        _admission = _state_authority.admit_stage(
+            plan_id,
+            role="verification",
+            allowed_source_phases=_source_phases,
+            target_phase="verification_running",
+            enforce_transition=False,
+            executor_running=_executor_running,
+            executor_detail=_executor_detail,
+        )
+    if not _admission.ok:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        # ONE envelope, ONE code: the code says which fact it was, and
+        # the phase and the version say which state refused.
+        return JSONResponse(
+            status_code=409,
+            content=_state_authority.refusal_body(_admission),
+        )
 
     # 2026-11-11: the routing CAS further down needs a ``plan_routing``
     # row to move — a plan that has only a legacy ``plan_state.json``
@@ -2149,22 +2763,6 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     if _repair_resume is not None:
         return _repair_resume
 
-    # 2026-10-25: the verification branch's own entry ticket.
-    #
-    # A plan on the verification branch sits at ``verification_plan_review``
-    # — the plan doc exists and waits for a human to accept / skip its
-    # items. That phase is NOT one of the accepted source phases below,
-    # so the CAS refuses the start with ``409 stage_mismatch`` — the very
-    # "the state machine let it through, the API says 409 forever"
-    # shape the shared predicate exists to prevent.
-    #
-    # The predicate answers "is the verification branch ready?" — the
-    # same question the state machine asks, so the two gates cannot
-    # disagree. It enters the CAS as **one more source phase**, and only
-    # when it holds: a plan that is not ready keeps the old source set
-    # and the old 409. No new error code is introduced.
-    _review_ready = _verification_review_ready(plan_dir)
-
     # 2026-10-25: the verification branch's pipeline, **before** the CAS.
     #
     # The order is the contract: the machine plan has to match the reviewed
@@ -2186,18 +2784,27 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             pass
         return _prelude
 
+    # 2026-11-28 (VP-047): THIS request's claim on the plan.
+    #
+    # The claim is taken before the phase moves (at the CAS below) and
+    # given back once the round's handle is published.  It is what a
+    # concurrent start reads to tell "a round is starting here" from
+    # "a round died here" — from the phase alone the two look
+    # identical, and only one of them may be answered with a second
+    # round.  The release is guarded by a flag because the claim is
+    # taken INSIDE the try below: a failure that happens before the
+    # claim must not give back a claim this request never took.
+    _start_claimed = False
+
+    def _release_start_claim() -> None:
+        nonlocal _start_claimed
+        if not _start_claimed:
+            return
+        _start_claimed = False
+        _server._release_verification_start_claim(plan_id)
+
     try:
         current = verification.current(plan_id)
-        # 2026-11-15: the plan's own routing phase decides whether the
-        # parked source phase joins the CAS's source set below.  The CAS
-        # compares the **routing** phase, so this read is the very fact
-        # the CAS will compare against — and ``ensure_row()`` above has
-        # already made sure the row exists, so the read answers a
-        # phase or answers nothing at all.
-        _routing_row = routing.current(plan_id) or {}
-        _quota_parked = (
-            _routing_row.get("current_phase") == "waiting_for_quota"
-        )
         # 2026-10-20: an interrupted round is RESUMED, not replaced.
         # ``_resolve_start_round`` answers "is there a round to pick up?"
         # from the two traces that survive an interruption — the
@@ -2241,39 +2848,34 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
                     ),
                 },
             )
+        # 2026-11-28 (VP-047): this process CLAIMS the plan before it
+        # moves the phase.  The claim is what a concurrent start reads
+        # to tell "a round is starting here" from "a round died here" —
+        # from the phase alone the two look identical, and only one of
+        # them may be answered with a second round.  The claim is given
+        # back once the round's handle is published (the handle is the
+        # fact from then on); a claim that is never given back lapses on
+        # its own, so it can never hold a plan hostage.
+        _server._claim_verification_start(plan_id)
+        _start_claimed = True
         routing.try_mark_phase(
             plan_id,
-            # 2026-08-26 audit: previously only ``executing`` and the
-            # two terminal routing values were valid source states for
-            # re-entering verification. This blocked Round 2 / Round 3
-            # re-triggers after a verification round completed (PASSED,
-            # FAILED, or loop-stopped) — those ARE the legitimate
-            # starting points for the next round (the auto-loop inside
-            # ``_run_auto_verification_loop`` already chains round →
-            # round; the manual ``/start`` path needs the same
-            # source reachability so an operator can drive Round 2 /
-            # Round 3 manually after a repair commit). The downstream
-            # orchestrator's ``force_set_phase("verification")``
-            # already handles the in-PlanState transition from these
-            # terminal states; only the routing CAS gate needed
-            # widening.
+            # The source set is the one the admission above was given —
+            # the SAME list, so the gate that refuses and the gate that
+            # admits cannot be two different lists.
             #
-            # 2026-09-17 (schema v5): the three old entries
-            # (``terminal_failed``, ``terminal_done``,
-            # ``verification_idle``) are spelled out as the phases they
-            # projected from. The routing vocabulary collapsed
-            # four non-pass terminals into ``terminal_failed`` and two
-            # pass terminals into ``terminal_done``, so the pre-v5 gate
-            # accepted all six; listing them individually preserves
-            # that reachability exactly instead of silently narrowing it
-            # to ``failed`` / ``completed``.
-            #
-            # ``verification`` (formerly ``verification_idle``) is
-            # accepted because ``POST /api/verification/{id}/stop`` CASes
-            # the phase back to ``verification`` when the operator
-            # interrupts a round mid-flight. After the stop, the next
-            # ``/start`` call must be able to re-enter the verification
-            # flow without a manual routing patch.
+            # 2026-11-26 (merge of origin/main@ae55ae26): the set is
+            # spelled out HERE, in full, instead of being handed over as
+            # the bare name ``_source_phases``.  The base branch reads
+            # the CAS's source set out of THIS expression — it parses
+            # the endpoint's own source rather than keeping a copy of
+            # the list, precisely so the two cannot drift — and a bare
+            # name leaves that reader with an EMPTY set, which fails
+            # every parked-phase test.  The phases below are the same
+            # ones ``_source_phases`` holds above: same phases, same
+            # conditions, same order, so the tuple that reaches the CAS
+            # is the tuple the admission was given.  The two spellings
+            # have to move together.
             (
                 "executing",
                 "verification",
@@ -2283,39 +2885,8 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
                 "completed",
                 "failed",
                 "stopped",
-                # 2026-10-22: a plan parked in the REPAIR half of the
-                # loop is resumed by the branches above (the repair
-                # executor is a stateless scanner — "continue" is
-                # "spawn it once more"). This entry is the safety net
-                # for the case where those branches do not apply: the
-                # plan is still re-enterable as a verification round
-                # instead of being refused with 409 stage_mismatch.
                 "verification_repairing",
             )
-            # 2026-11-15: a plan parked for quota — every provider ran
-            # out of capacity — is waiting for the window to reopen, and
-            # the round it parked on is still the round it is on (the
-            # row keeps its number and its verdicts).  Without this
-            # entry the start was refused with ``409 stage_mismatch``
-            # before the round resolution was ever reached, so the
-            # parked round could never be resumed no matter what
-            # ``_resolve_start_round`` answered.
-            #
-            # The entry is **conditional**, and the shape is deliberately
-            # the same as the ``_recovered`` / ``_review_ready`` entries
-            # below: the source phase joins the set only when the plan
-            # is actually parked on it.  The development branch's source
-            # set therefore stays item-for-item identical for every
-            # plan that is not parked — the frozen tuple is not
-            # widened, only a plan that needs it gets one more item.
-            + (("waiting_for_quota",) if _quota_parked else ())
-            # 2026-10-20: a recovered plan is still parked at
-            # ``verification_running`` — the process died before it
-            # could move the routing row. Its own recovered in-memory
-            # state is the only evidence that nothing is running, so
-            # in exactly that case the current phase is an acceptable
-            # source. Every other plan keeps the old source set: a
-            # round that is genuinely running must not be re-entered.
             + (("verification_running",) if _recovered else ())
             # 2026-10-25: the verification branch adds ONE more source
             # phase, and only when the branch is ready (see
@@ -2336,11 +2907,19 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # so it never gets ``verification_plan_review`` — its
             # development tasks still have to be finished before a
             # verification round may start.
+            #
+            # 2026-12-01: the conditional is ONE name
+            # (``_verification_branch_ready``), the very name the
+            # admission chain above consults.  It used to be spelled
+            # ``_verification_branch and _review_ready`` here and
+            # ``_review_ready`` there — two questions, asked of two
+            # names, on two sides of the same gate.
             + (
                 ("verification_plan_review",)
-                if (_verification_branch and _review_ready)
+                if _verification_branch_ready
                 else ()
             )
+            + (("waiting_for_quota",) if _quota_parked else ())
             # 2026-11-23: the scheduler requeues a stopped plan to
             # ``queued`` before it admits it again, so an interrupted
             # verification round that is resumed through the scheduler
@@ -2374,11 +2953,29 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             conn.rollback()
         except sqlite3.OperationalError:
             pass
-        return JSONResponse(status_code=409, content={"error": "conflict", "reason": _conflict_reason(exc)})
+        # The conflict comes out of the authority: the phase refused it
+        # (``STATE_NOT_ALLOWED``) or somebody else wrote the row first
+        # (``VERSION_CONFLICT``).  ONE envelope, ONE code.
+        _release_start_claim()
+        return JSONResponse(status_code=409, content=_conflict_envelope(exc))
     except (PlanNotFoundError, KeyError):
+        _release_start_claim()
         return JSONResponse(status_code=404, content={"error": "Plan not found", "detail": "The requested plan does not exist."})
     except sqlite3.OperationalError:
-        return JSONResponse(status_code=409, content={"error": "conflict", "reason": "version_mismatch"})
+        import state_authority as _state_authority
+
+        _release_start_claim()
+        return JSONResponse(
+            status_code=409,
+            content=_state_authority.refusal_body(
+                _state_authority.ApplyResult(
+                    ok=False,
+                    code=_state_authority.ReasonCode.VERSION_CONFLICT,
+                    version=0,
+                    phase=None,
+                )
+            ),
+        )
     # 2026-08-25 audit: do NOT close ``conn`` here. The
     # ``verification`` (VerificationRepository) instance is bound to
     # this connection and is handed to the VerificationOrchestrator
@@ -2397,6 +2994,10 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # cleanup path).
     project_dir = _server._get_project_dir(plan_id)
     if not project_dir:
+        # No round is going to run, so the claim this request took has
+        # to go back — otherwise the plan would look "starting" for the
+        # rest of the claim's life although nothing is starting.
+        _release_start_claim()
         return JSONResponse(status_code=400, content={"error": "Missing project directory", "detail": "No project directory configured for this plan."})
 
     tool_type = req.tool if req else None
@@ -2410,7 +3011,89 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # chains round → round automatically. ``auto_fix=False`` preserves the
     # legacy single-round path so operators can pause between rounds.
     auto_fix = bool(req.auto_fix) if req else True
+    # 2026-11-13: the round's GENERATION.  The single-round path ends
+    # with a terminal write, and that write has to carry the round's
+    # generation: a round that was overtaken must not close the plan.
+    # The auto-fix path mints its own generation inside the auto-loop
+    # (the loop owns the plan for its whole length), so it does not
+    # need one here.
+    round_epoch: Optional[int] = None
+    round_token: str = ""
+    round_stage: Optional[Any] = None
+    # 2026-11-13 (process facts first): the round's EXECUTOR.
+    #
+    # A thread cannot be killed and has no exit status, so "is this
+    # round still running?" and "how did it end?" had to be inferred
+    # from a heartbeat that stopped or a log that went quiet.  When the
+    # round is delegated, it runs in a **child process**: the parent
+    # asks it with ``Popen.poll()`` and gets the kernel's own answer.
+    delegated = _round_can_be_delegated(plan_dir)
+    if not auto_fix:
+        # 2026-11-27: a round that cannot be guarded must not run.
+        #
+        # The single-round path ends with a terminal write, and that
+        # write is the round's ending — so it has to carry the round's
+        # generation.  A round whose generation could not be minted has
+        # no ending that CAN be guarded, and an ending that cannot be
+        # guarded lands whatever it says.  So the start is REFUSED here,
+        # in the one envelope every refusal travels in, rather than
+        # letting a round run whose verdict nothing can hold it to.
+        try:
+            _stage = _mint_round_generation(plan_id)
+        except _state_authority.StageRefused as _refused:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 — closing must not raise
+                pass
+            # No round will run: the claim goes back (see the note at
+            # the ``project_dir`` refusal above).
+            _release_start_claim()
+            return JSONResponse(
+                status_code=409,
+                content=_state_authority.refusal_body(_refused.result),
+            )
+        if _stage is None:
+            # The authority could not be reached at all.  That is not a
+            # refusal the authority made, so the envelope carries the
+            # state the plan is actually in.
+            #
+            # 2026-11-28 (VP-049): the row is read BEFORE the
+            # connection is closed.  The repository is bound to THIS
+            # connection, so a read after the close raises instead of
+            # answering — and an exception here is not a refusal: it
+            # leaves the caller with a 500 and no envelope to branch
+            # on, which is exactly what the contract promises never to
+            # happen.  The connection is still returned below (no round
+            # will run, so nothing else may hold it), but it is
+            # returned AFTER the facts it still owes an answer about
+            # have been read.
+            _row = routing.current(plan_id) or {}
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 — closing must not raise
+                pass
+            _release_start_claim()
+            return JSONResponse(
+                status_code=409,
+                content=_state_authority.refusal_body(
+                    _state_authority.ApplyResult(
+                        ok=False,
+                        code=_state_authority.ReasonCode.STATE_NOT_ALLOWED,
+                        version=int(_row.get("version") or 0),
+                        phase=_row.get("current_phase"),
+                    )
+                ),
+            )
+        round_stage = _stage
+        round_epoch = int(_stage.epoch)
+        round_token = str(_stage.token or "")
     with _server._verification_lock:
+        if delegated:
+            # The handle table is the whole in-memory record of a
+            # delegated round, and the connection is machinery that
+            # lives beside it — neither of them belongs in a record
+            # that claims to hold handle fields only.
+            _server._bind_verification_connection(plan_id, conn)
         if auto_fix:
             # Defer ``_init_verification_state`` to the auto-loop
             # (server.py:4048) — otherwise the auto-loop's
@@ -2427,8 +3110,17 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # connection (used by ``/api/verification/{id}/progress``
             # and ``HeartbeatMonitor``) so the verification
             # thread can be observed and stopped.
-            _server._verification_state.setdefault(plan_id, {})
-            _server._verification_state[plan_id]["_state_db_conn"] = conn
+            #
+            # 2026-11-20 (VP-013): this branch is no longer the
+            # ``elif`` of "delegated or not" — a DELEGATED round runs
+            # the auto-fix chain too, and the chain is a thread in this
+            # process, so the chain needs a record of its own.  It used
+            # to be skipped for a delegated round, and the record it
+            # writes (``_verification_legacy_state[plan_id]["thread"]``,
+            # further down) then raised ``KeyError``: the delegated
+            # round never had an entry to write into.
+            _server._verification_legacy_state.setdefault(plan_id, {})
+            _server._verification_legacy_state[plan_id]["_state_db_conn"] = conn
             # 2026-09-15: a fresh start clears any stop flag left by a
             # previous ``/stop`` — otherwise the new round's executor
             # would immediately skip every VP as "cancelled".
@@ -2445,7 +3137,7 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # the previous cycle's repair_tasks / stop_reason on the
             # new round's card (cross-round bleed); the round-close
             # handler repopulates them for the CURRENT round.
-            _fresh_vs = _server._verification_state[plan_id]
+            _fresh_vs = _server._verification_legacy_state[plan_id]
             _fresh_vs["repair_tasks"] = []
             _fresh_vs.pop("stop_reason", None)
             _fresh_vs.pop("repair_generation_error", None)
@@ -2459,15 +3151,33 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # one, so the field is demoted to "pending" — the state
             # the plan is in between the request and the loop's own
             # initialisation.
-            if _recovered:
+            #
+            # 2026-11-28 (VP-047): the phase now carries the first half
+            # of that proof (where the crash left the plan) and the
+            # handle the second (whether anybody is still working on
+            # it), so ``_recovered`` decides for a plan parked at
+            # ``verification_running``.  The plan the SHUTDOWN put back
+            # in the queue is the one the phase cannot cover: its phase
+            # says ``queued``, yet the round's own record — rebuilt from
+            # disk by the startup recovery — still carries the
+            # ``recovered`` marker and no thread.  The marker is a
+            # process fact (the process that owned the round is gone),
+            # so the demotion still asks for it.  Without this the
+            # resume would be admitted, the auto-loop would read the
+            # stale "running", skip the round, and the plan would sit
+            # there with nothing running it.
+            if _recovered or (
+                _fresh_vs.get("recovered") is True
+                and _fresh_vs.get("thread") is None
+            ):
                 _fresh_vs["verification_status"] = "pending"
             try:
                 _round_row = verification.current(plan_id)
                 if _round_row is not None:
-                    _server._verification_state[plan_id]["verification_round"] = int(_round_row.get("round", 0))
+                    _server._verification_legacy_state[plan_id]["verification_round"] = int(_round_row.get("round", 0))
             except Exception:
                 pass
-        else:
+        elif not delegated:
             _server._init_verification_state(plan_id, max_rounds)
             # Seed the in-memory round counter from the SQLite row that
             # ``init_round`` just wrote; without this, the
@@ -2479,7 +3189,7 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             try:
                 _round_row = verification.current(plan_id)
                 if _round_row is not None:
-                    _server._verification_state[plan_id]["verification_round"] = int(_round_row.get("round", 0))
+                    _server._verification_legacy_state[plan_id]["verification_round"] = int(_round_row.get("round", 0))
             except Exception:
                 pass
             # Bind the SQLite connection backing ``verification`` to the
@@ -2488,7 +3198,82 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # connection is closed in three places: (1)
             # stop_verification user stop, (2) the verification thread
             # cleanup path, (3) server shutdown.
-            _server._verification_state[plan_id]["_state_db_conn"] = conn
+            _server._verification_legacy_state[plan_id]["_state_db_conn"] = conn
+
+    if delegated and not auto_fix:
+        # The round's executor is a child process.  The parent does not
+        # run the round: it starts the worker, keeps the handle, and
+        # asks the process for its exit status when it comes back.
+        #
+        # The parent's half of that contract is :func:`reap_verification_round`
+        # — it applies the facts the worker wrote and ends the round
+        # through the authority.  It is not the executor: the executor
+        # is the process, and killing the round kills THAT.
+        try:
+            handle = spawn_verification_round(
+                plan_id, plan_dir, project_dir,
+                epoch=round_epoch,
+                token=round_token,
+                round_number=next_round,
+                max_rounds=max_rounds,
+                tool_type=tool_type,
+                force=force_verify,
+                resumed=resumed,
+                stage_handle=round_stage,
+            )
+        except Exception as exc:  # noqa: BLE001 — a refused start is a 409
+            _server.logger.exception(
+                "[verification] the round's worker could not be started "
+                "plan=%s", plan_id,
+            )
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 — closing must not raise
+                pass
+            # The worker never started, so there is no handle to take
+            # over from the claim: the claim goes back (see the note at
+            # the ``project_dir`` refusal above).
+            _release_start_claim()
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "conflict",
+                    "reason": "executor_start_failed",
+                    "detail": str(exc),
+                },
+            )
+
+        # 2026-11-13 (process facts first): there is **no thread** here.
+        #
+        # A thread cannot be killed and has no exit status, so the round's
+        # ending used to be a guess.  The worker is a child process
+        # instead: the parent asks it with ``Popen.poll()`` and gets the
+        # kernel's own answer.  The watchdog asks the same question on
+        # every tick and ends the round when the answer arrives — see
+        # :func:`reap_verification_round`.
+        _server.logger.info(
+            "[verification] the round's worker started plan=%s pid=%s "
+            "generation=%s", plan_id, handle.pid, round_epoch,
+        )
+        # 2026-11-28 (VP-047): the worker's process handle is registered
+        # by now (``spawn_verification_worker`` registers it before it
+        # returns), so the handle is the fact from here on and the claim
+        # has nothing left to guard.  Giving it back is what lets the
+        # NEXT start read "no round is running" honestly — the handle
+        # says "a round IS running" instead.
+        _release_start_claim()
+        return {
+            "plan_id": plan_id,
+            "status": "started",
+            "project_dir": str(project_dir),
+            "round": next_round,
+            "resumed": resumed,
+            # 2026-11-13: the executor's identity, so a caller can see
+            # that the round is a process and not a thread.
+            "executor_pid": handle.pid,
+            "executor_epoch": round_epoch,
+            "executor_token": round_token,
+        }
 
     def _run():
         # 2026-08-26 audit: under ``auto_fix=True`` (default), delegate
@@ -2513,7 +3298,7 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             return
 
         try:
-            _server._verification_state[plan_id]["updated_at"] = datetime.now().isoformat()
+            _server._verification_legacy_state[plan_id]["updated_at"] = datetime.now().isoformat()
             coding_tool = _server.create_coding_tool(
                 tool_type, cwd=str(project_dir), scene="verification",
                 logger=_server._verification_event_logger(plan_dir),
@@ -2531,7 +3316,7 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
                 plan_dir, project_dir, coding_tool=coding_tool,
                 verif_repo=verification,
             )
-            _server._verification_state[plan_id]["orchestrator"] = orch
+            _server._verification_legacy_state[plan_id]["orchestrator"] = orch
             ps = _server.PlanState(plan_dir)
             ps.set_verification_max_rounds(max_rounds)
             current = ps.get_current_phase()
@@ -2575,19 +3360,44 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
                 resume=(resumed or next_round > 1),
             )
             result = orch.check_cycle_conditions(report, round_number=next_round)
-            v_state = _server._verification_state[plan_id]
+            _status = result.get("status", "failed")
+            # 2026-11-27: the round's ending goes through the GUARD.
+            #
+            # The verdict is TWO facts — the status on
+            # ``plan_verification`` and the phase on ``plan_routing`` —
+            # and both of them are the round's ending.  An ending that
+            # does not carry the round's generation belongs to a round
+            # that may no longer own the plan: a round that was
+            # overtaken while it was working must not close the plan.
+            #
+            # So the verdict is written by a writer that NAMES the
+            # generation.  The repository compares it with the row
+            # inside the transaction that performs the write, and a
+            # verdict from a superseded generation is discarded and
+            # audited (``STALE_EPOCH``) — it lands nowhere.
+            _guarded = VerificationRepository(conn, epoch=round_epoch)
+            if not _guarded.complete_round(
+                plan_id,
+                {"status": _status},
+                status=_status,
+            ):
+                # The round was overtaken.  Its verdict is not the
+                # plan's to accept: not on the verification row, not on
+                # the routing row, and not in the in-memory mirror.
+                _server.logger.warning(
+                    "[verification] the round's verdict was discarded "
+                    "plan=%s generation=%s — the round was overtaken",
+                    plan_id, round_epoch,
+                )
+                return
+            v_state = _server._verification_legacy_state[plan_id]
             v_state.update({
-                "verification_status": result.get("status", "failed"),
+                "verification_status": _status,
                 "verification_round": next_round,
                 "repair_tasks": result.get("repair_tasks", []),
                 "stop_reason": result.get("stop_reason"),
                 "updated_at": datetime.now().isoformat(),
             })
-            verification.complete_round(
-                plan_id,
-                {"status": result.get("status", "failed")},
-                status=result.get("status", "failed"),
-            )
             # 2026-08-25: also persist the terminal status to
             # ``plan_verification.verification_status`` AND advance
             # ``plan_routing.stage`` out of
@@ -2601,10 +3411,19 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # (server.py:4984) and forces ``status="running"`` on
             # the response. Mirrors the helper called from
             # ``_run_auto_verification_loop``'s closure.
+            #
+            # 2026-11-27: this half carries the SAME generation as the
+            # half above, and it comes second: a plan that must not be
+            # closed must not have its phase moved out of the
+            # verification family either.
             _server._persist_verification_terminal(
                 plan_id,
-                result.get("status", "failed"),
+                _status,
                 result.get("stop_reason"),
+                # 2026-11-13: the ending carries the round's
+                # generation, so a round that was overtaken does not
+                # close the plan.
+                epoch=round_epoch,
             )
         except ValueError as exc:
             # 2026-08-19 audit: the previous blanket ``except Exception``
@@ -2618,12 +3437,12 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
                 "verification worker ValueError for %s: %s",
                 plan_id, exc,
             )
-            state = _server._verification_state.get(plan_id)
+            state = _server._legacy_round_record(plan_id)
             if state:
                 state.update({"verification_status": "failed", "stop_reason": f"value_error: {exc}", "updated_at": datetime.now().isoformat()})
         except Exception as exc:
             _server.logger.exception("Verification worker crashed for %s", plan_id)
-            state = _server._verification_state.get(plan_id)
+            state = _server._legacy_round_record(plan_id)
             if state:
                 state.update({"verification_status": "failed", "stop_reason": str(exc), "updated_at": datetime.now().isoformat()})
         finally:
@@ -2633,7 +3452,7 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # would eventually exhaust sqlite handles. The conn
             # lives in ``_verification_state[plan_id]["_state_db_conn"]``
             # from start_verification until the thread terminates.
-            _state_for_cleanup = _server._verification_state.get(plan_id)
+            _state_for_cleanup = _server._legacy_round_record(plan_id)
             if _state_for_cleanup:
                 _conn_to_close = _state_for_cleanup.pop("_state_db_conn", None)
                 if _conn_to_close is not None:
@@ -2657,12 +3476,16 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
         daemon=True,
     )
     verification_thread.start()
-    _server._verification_state[plan_id]["thread"] = verification_thread
+    _server._verification_legacy_state[plan_id]["thread"] = verification_thread
+    # 2026-11-28 (VP-047): the round's thread handle is published, so
+    # the handle is the fact from here on and the claim has nothing
+    # left to guard (see the note at the delegated path above).
+    _release_start_claim()
     # 2026-10-20: the recovery marker has done its job. From here on
     # the live thread is what keeps a second ``/start`` out — and the
     # marker must not survive, or a later start would treat a plan
     # whose thread has died as a recoverable one.
-    _server._verification_state[plan_id].pop("recovered", None)
+    _server._verification_legacy_state[plan_id].pop("recovered", None)
     return {
         "plan_id": plan_id,
         "status": "started",
@@ -3040,7 +3863,7 @@ def reset_verification(
             plan_dir, lease,
         )
 
-    live = _server._verification_state.get(plan_id) or {}
+    live = _server._legacy_round_record(plan_id) or {}
     live_status = str(live.get("verification_status") or "").lower()
     live_thread = live.get("thread")
     thread_alive = bool(live_thread is not None and live_thread.is_alive())
@@ -3084,7 +3907,7 @@ def reset_verification(
         summary["cancelled_live_round"] = True
 
     # --- in-memory --------------------------------------------------------
-    dropped = _server._verification_state.pop(plan_id, None)
+    dropped = _server._verification_legacy_state.pop(plan_id, None)
     if dropped is not None:
         # The entry may hold an open SQLite connection (the /start path
         # stashes one). Dropping the dict without closing it leaks the
@@ -3149,46 +3972,44 @@ def reset_verification(
                 "WHERE plan_id = ?",
                 (now, plan_id),
             )
-        # The phase write goes through the **routing repository**.
-        # ``plan_routing.current_phase`` is the single workflow-state
-        # column and the repository is its only writer — a bare
-        # ``UPDATE plan_routing`` here was a second writer, and the
-        # repository's CAS is what keeps the phase and the phase history
-        # from drifting apart.
-        #
-        # ``verification`` is the honest "in the verification phase,
-        # nothing running" value AND one of the phases the verify
-        # ``/start`` CAS admits, so the plan is immediately restartable
-        # without another transition.  The repository bumps ``version``
-        # (so the CAS readers that snapshot it stay consistent) and
-        # leaves ``completed_phases`` alone: a reset discards the
-        # verdicts, not the record of which phases the plan has been
-        # through.
-        #
-        # 2026-09-17 (schema v5): this used to write the routING-only
-        # spelling ``verification_idle`` and leave ``current_phase``
-        # at ``verification_repairing`` — so a reset plan read as
-        # "repairing" to the API and "idle" to the scheduler. One
-        # column, one value now.
-        #
-        # 2026-11-04: the statement used to clear the ``verification``
-        # column as well.  It must not: that column is not a state
-        # source any more (architecture decision point 3) — it holds the
-        # frozen baseline and the hash of the document it was frozen
-        # from, and a whole-column clear took the baseline with it.
-        # The reset's verdict semantics live in the authoritative
-        # ``plan_verification`` row, which ``reset_round_counter`` above
-        # already rewrote.
-        from state_machine.repositories.routing_repository import ConflictError
-
-        try:
-            routing.reset_phase(plan_id, "verification")
-        except ConflictError as exc:
-            return JSONResponse(
-                status_code=409,
-                content={"error": "conflict", "reason": _conflict_reason(exc)},
-            )
+            # The phase roll.  ``verification`` is the honest
+            # "in the verification phase, nothing running" value AND one
+            # of the phases the verify ``/start`` CAS admits, so the plan
+            # is immediately restartable without another transition.
+            #
+            # The write goes through the state authority: the route says
+            # what it wants the phase to become, the authority decides
+            # whether that is allowed and owns the ``version`` counter
+            # that the CAS readers snapshot.  The route used to write
+            # ``plan_routing.current_phase`` itself, which moved the
+            # phase without moving the version and without a line in the
+            # audit trail — the authority never knew it had happened.
+            #
+            # 2026-09-17 (schema v5): the old direct write used to spell
+            # the routING-only value ``verification_idle`` and leave
+            # ``current_phase`` at ``verification_repairing`` — so a reset
+            # plan read as "repairing" to the API and "idle" to the
+            # scheduler. One column, one value now.
+            #
+            # 2026-11-04: the reset must NOT clear the ``verification``
+            # column.  That column is not a state source any more
+            # (architecture decision point 3) — it holds the frozen
+            # baseline and the hash of the document it was frozen from,
+            # and a whole-column clear took the baseline with it.  The
+            # reset's verdict semantics live in the authoritative
+            # ``plan_verification`` row, which ``reset_round_counter``
+            # above already rewrote.
+        # The phase history (``completed_phases``) is left alone: a reset
+        # discards the verdicts, not the record of which phases the plan has
+        # been through.
+            phase_reset = _reset_routing_phase_to_verification(conn, plan_id)
         summary["cleared"]["verification_row"] = True
+        # Whether the phase really moved.  It is reported separately from
+        # ``verification_row`` (the verification row was cleared either
+        # way) because a refused roll leaves the plan in the phase it was
+        # in — a caller that only sees ``verification_row`` would believe
+        # a plan is back at ``verification`` while it is still stuck.
+        summary["cleared"]["verification_phase_reset"] = phase_reset
         summary["max_rounds"] = max_rounds
         summary["restart_at_round"] = req.restart_at_round
 
@@ -3508,7 +4329,7 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
         # rejected by the "already running" guard (a recovered entry can
         # carry ``verification_status='running'``) and the dashboard keeps
         # showing the previous round's stop reason.
-        v_state = _server._verification_state.get(plan_id)
+        v_state = _server._legacy_round_record(plan_id)
         if v_state is not None:
             v_state["verification_round"] = round_target
             v_state["verification_max_rounds"] = original_max_rounds
@@ -4373,9 +5194,11 @@ def _verification_progress_body(
     # ``_persist_verification_terminal`` step 1 partial-wrote
     # ``results`` without updating ``verification_status``, the
     # card generator would otherwise still see ``pending`` and
-    # render "🔄 验证中" forever. The repair mirrors the verdict to
-    # ``plan_routing.verification`` JSON column too, which is the
-    # source this endpoint actually reads via PlanState.
+    # render "🔄 验证中" forever. The repair writes the authoritative
+    # ``plan_verification`` row, which is what this endpoint reads (see
+    # the docstring above). It no longer mirrors the verdict into
+    # ``plan_routing.verification`` — that column is not a state source
+    # any more, so mirroring into it would be a second, unread answer.
     if sm is not None:
         _, _routing, _execution, verification_repo, _artifact = sm
         if verification_repo is not None and hasattr(
@@ -4774,7 +5597,15 @@ def _verification_progress_body(
     # and a module-level import between them would be a cycle.
     from routes.plans import _pending_decisions_block
 
+    # The envelope: the same snapshot every other outlet renders.  The
+    # frontend polls this endpoint, so a poller that cannot compare its
+    # answer with the card's cannot notice that they differ.
+    rendered = plan_status.render_status(
+        _verification_snapshot(plan_id), "verification",
+    )
+
     return {
+        **rendered,
         "plan_id": plan_id,
         "verification_status": verification_status,
         "verification_round": verification_round,
@@ -4867,7 +5698,7 @@ def _load_vp_splits_for_progress(plan_id: str) -> List[Dict[str, Any]]:
                 })
     except (OSError, json.JSONDecodeError):
         out = []
-    mem_state = _server._verification_state.get(plan_id, {}) or {}
+    mem_state = _server._legacy_round_record(plan_id) or {}
     for record in mem_state.get("vp_splits") or []:
         if not isinstance(record, dict):
             continue
@@ -4966,8 +5797,13 @@ def _load_repair_tasks_for_progress(plan_id: str) -> List[Dict[str, Any]]:
 
     # 2) In-memory — fills gaps when disk snapshot was for a prior
     # round and the live round has generated a fresh list.
+    #
+    # 2026-11-20 (VP-013): the in-memory round's record lives in the
+    # legacy table, and the reader goes through the ladder — so a
+    # record that a legacy writer filed in the old place is still
+    # found.
     try:
-        mem = _server._verification_state.get(plan_id, {}) or {}
+        mem = _server._legacy_round_record(plan_id) or {}
         mem_tasks = mem.get("repair_tasks")
         if isinstance(mem_tasks, list):
             _append_tasks(mem_tasks)
@@ -5110,7 +5946,12 @@ def get_verification_repair_tasks(plan_id: str):
         pass
 
     # 2) In-memory (fills gaps for live round).
-    state = _server._verification_state.get(plan_id, {})
+    #
+    # ``or {}``: a plan with no live round has no record at all, and the
+    # ladder answers that with ``None``.  The read is a lookup, not a
+    # claim that the record exists — a missing record means "nothing in
+    # memory", and the disk snapshot above is still worth reading.
+    state = _server._legacy_round_record(plan_id) or {}
     _append_tasks(state.get("repair_tasks") or [])
 
     # 3) state.db.plan_tasks rows whose task_group starts with
@@ -5343,6 +6184,1182 @@ def _persist_round_snapshot(
         "verdicts=%d", plan_id, round_n, len(results),
     )
     return report
+
+
+def _interrupted_task_rows(
+    vp_ids: List[str], *, reason: str = "user_stopped"
+) -> List[Dict[str, Any]]:
+    """The rows a paused round owes.
+
+    A task the stop cut short is **interrupted**, never **failed**.
+    The difference is the whole point of a pause: an interrupted task
+    is work a later ``/start`` still owes and will do, while a failed
+    one is work the plan has been told will not happen.  Writing
+    ``failed`` here would tell the operator that the round's work was
+    written off when it was only put down for a moment — and the resume
+    would then skip it.
+
+    The reason travels with the row: the checkpoint says why the round
+    was interrupted, and a row that disagrees with it is a lie inside
+    the document (see :func:`_interrupted_tasks_with_reason`).
+    """
+    return [
+        {
+            "task_id": str(vp_id),
+            "status": "interrupted",
+            "phase": "verification",
+            "session_id": None,
+            "strategy": "verification_round_resume",
+            "reason": reason,
+        }
+        for vp_id in (vp_ids or [])
+    ]
+
+
+def _stop_verification_worker(plan_id: str) -> bool:
+    """Stop the plan's verification worker process, if it has one.
+
+    A thread cannot be killed: a stop could only ask it to stop, and a
+    round wedged in a syscall would keep running (and keep spending)
+    after the operator pressed stop.  A child process can be signalled,
+    so the stop is a real stop: SIGTERM first, SIGKILL when the term is
+    ignored, and the process group — the child leads its own session,
+    so one signal reaches everything it started.
+
+    2026-11-20 (VP-013): the group is found by the **token on the
+    child's command line**, not by a remembered pid.  A pid is not an
+    identity: pids are recycled, so a pid read out of a record may
+    belong to a stranger by the time the signal goes out, and killing
+    that stranger is the worst thing this function could do.  The token
+    is written into the command line of the process it belongs to, and
+    the command line stays readable from the process table — so the
+    group is *found*, and the kill is aimed at something that is
+    provably the round's own.
+
+    The handle's own process is the fallback: it is the one process the
+    parent started and therefore the one process whose pid cannot have
+    been recycled under it.
+
+    Returns whether a worker was signalled.  A plan whose round runs
+    in-process has no worker, and that is not an error.
+    """
+    handle = _server._verification_handle(plan_id)
+    if not isinstance(handle, dict):
+        return False
+    process = handle.get("process")
+    if process is None:
+        return False
+    token = str(handle.get("token") or "").strip()
+    try:
+        if process.poll() is not None:
+            # Already gone: signalling it now would signal a recycled
+            # pid, which is somebody else's process.
+            return False
+    except Exception:  # noqa: BLE001 — a poll that fails says nothing
+        return False
+
+    try:
+        import executor_runtime
+    except Exception:  # noqa: BLE001 — the runtime is always there
+        _server.logger.exception(
+            "[stop_verification] the executor runtime could not be "
+            "imported plan=%s", plan_id,
+        )
+        return False
+
+    plan_dir = _server._plan_dir(plan_id)
+    signalled = False
+
+    # 2026-11-20 (VP-013): the group is found BY THE TOKEN.  This is
+    # the identity the round writes on its own command line, and the
+    # process table is the only place that still holds it once the
+    # child is gone.
+    if token:
+        try:
+            killed = executor_runtime.kill_group_by_token(
+                token,
+                plan_dir=plan_dir,
+                plan_id=plan_id,
+                epoch=int(handle.get("epoch") or 0),
+            )
+        except Exception:  # noqa: BLE001 — the kill must not take the stop down
+            _server.logger.exception(
+                "[stop_verification] the worker's process group could not "
+                "be found by its token plan=%s", plan_id,
+            )
+            killed = 0
+        if killed:
+            signalled = True
+
+    # The fallback: the process the parent started, and the group the
+    # kernel gave it.  The group travels with the HANDLE — the record
+    # holds the five fields a reader needs, and the group is the
+    # kernel's own answer, so it is asked of the handle.
+    #
+    # 2026-11-20 (VP-013): the runtime's own kill chain is used when
+    # the handle is there — it is the chain that hands the handle's
+    # process group down to the signals, and the group is what reaches
+    # everything the round started.
+    worker_handle = _server._verification_worker_handle(plan_id)
+    pgid = 0
+    try:
+        pgid = int(getattr(worker_handle, "pgid", 0) or 0)
+    except (TypeError, ValueError):
+        pgid = 0
+    try:
+        if worker_handle is not None:
+            executor_runtime.kill_escalating(worker_handle)
+        else:
+            executor_runtime.kill_process_escalating(
+                process,
+                plan_dir=plan_dir,
+                token=token,
+                epoch=int(handle.get("epoch") or 0),
+                plan_id=plan_id,
+                pgid=pgid or None,
+            )
+        signalled = True
+    except Exception:  # noqa: BLE001 — the kill must not take the stop down
+        _server.logger.exception(
+            "[stop_verification] the verification worker could not be "
+            "killed plan=%s", plan_id,
+        )
+    return signalled
+
+
+# ---------------------------------------------------------------------------
+# The verification worker: the round's executor, as a child process
+# ---------------------------------------------------------------------------
+#
+# 2026-11-13 (process facts first).  A verification round used to run
+# in a **thread** of the backend process.  A thread cannot be killed
+# and it has no exit status, so the two questions the rest of the
+# system kept asking — "is the round still running?" and "how did the
+# round end?" — had to be *inferred*: from a heartbeat that stopped,
+# from a log that went quiet.  An inference is not a fact, and an
+# inference goes stale.
+#
+# The round now runs in a **child process** (``verification_worker``).
+# The parent asks the child with ``Popen.poll()`` / ``waitpid`` and
+# gets an exit code or a signal — the kernel's own answer.  Everything
+# the child learned about the round travels back as **facts**
+# (``executor_facts``), and the parent applies them: the child has no
+# business writing the plan's state.
+#
+# The three pieces below are the parent's side of that contract:
+# :func:`spawn_verification_worker` starts the child and files its
+# handle, :func:`wait_verification_worker` waits for it, and
+# :func:`pump_verification_facts` applies what the child reported.
+
+#: The backend package root — the directory the worker is started in.
+#:
+#: It comes from the backend process (``server._BACKEND_DIR``) rather
+#: than from this file's own path: a route module may be extracted into
+#: a package one directory deeper, and a root derived from ``__file__``
+#: would then point at the wrong place while still looking correct.
+#: ``server._BACKEND_DIR`` is the same directory on every machine that
+#: checks the tree out.
+def _backend_dir() -> Any:
+    """The directory the worker is started in."""
+    return _server._BACKEND_DIR
+
+#: Which executor this deployment runs the round with.
+#:
+#: ``legacy`` keeps the old in-process round, ``subprocess`` forces the
+#: child, and ``auto`` — the default — hands a plan that HAS a
+#: verification plan to the child.  A plan without one has no round to
+#: hand over, so it keeps the in-process round.
+_ENV_EXECUTOR = "PDT_VERIFICATION_EXECUTOR"
+
+
+def _verification_executor_mode() -> str:
+    """Which executor this deployment runs a verification round with."""
+    raw = str(os.environ.get(_ENV_EXECUTOR, "") or "").strip().lower()
+    if raw in ("legacy", "inline", "thread"):
+        return "legacy"
+    if raw in ("subprocess", "worker", "process"):
+        return "subprocess"
+    return "auto"
+
+
+def _running_under_pytest() -> bool:
+    """Whether this process is a pytest session.
+
+    The PRD asks for exactly this split: "lifecycle tests run in-process
+    by default (the same state machine, no fork); only a few e2e tests
+    start a real process".  A pytest session's plans are fixtures — a
+    real child process would run the real engine against them — so the
+    suite keeps the in-process round unless it asks for the child
+    explicitly (``PDT_VERIFICATION_EXECUTOR=subprocess``).
+    """
+    import sys
+
+    if "pytest" in sys.modules:
+        return True
+    return bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _round_can_be_delegated(plan_dir: Any) -> bool:
+    """Whether this plan's round may run in a child process.
+
+    The round is defined by the plan's verification plan; a plan that
+    has none has no round to hand to a worker, and it keeps the
+    in-process round.  An operator can say which one they want with
+    ``PDT_VERIFICATION_EXECUTOR``.
+
+    The default (``auto``) hands the round to the child **outside** a
+    pytest session: in production the executor is a process, and the
+    suite keeps the in-process round so its fixtures stay fixtures.
+    """
+    mode = _verification_executor_mode()
+    if mode == "legacy":
+        return False
+    if mode == "subprocess":
+        return True
+    if _running_under_pytest():
+        return False
+    try:
+        return (Path(plan_dir) / MACHINE_PLAN_FILENAME).is_file()
+    except OSError:  # noqa: BLE001 — an unreadable dir is "no round"
+        return False
+
+
+def _fact_seq_reached(plan_dir: Any) -> int:
+    """The sequence number the plan's facts have reached.
+
+    The fact file is one file per plan and it **accumulates**: the
+    child's facts are numbered after the ones already there, so the
+    parent's pump can tell this round's facts from an earlier round's.
+    Applying an earlier round's verdicts a second time would double
+    them, and a doubled verdict is a lie about how many points the
+    round judged.
+    """
+    import executor_facts
+
+    try:
+        rows = list(executor_facts.read_facts(plan_dir))
+    except Exception:  # noqa: BLE001 — an unreadable file is "no facts"
+        return 0
+    reached = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            reached = max(reached, int(row.get("seq") or 0))
+        except (TypeError, ValueError):
+            continue
+    return reached
+
+
+def _worker_sandbox_db() -> Optional[str]:
+    """A scratch copy of the state database for the child to write to.
+
+    The child runs the real verification engine, and the engine writes:
+    it opens the round, it moves the phase, it records the verdicts.
+    None of that may reach the authoritative database — the child's
+    writes are the child's, and the authority is the parent's.
+
+    So the child gets a **copy**.  Its writes land there and nowhere
+    else, and what the round concluded travels back as facts, which the
+    parent applies against the real database.
+
+    ``None`` when there is nothing to copy: a plan whose state database
+    does not exist yet has no state for the child to copy, and the
+    child is pointed at the operator's own path instead — the plan
+    would have no row to work with either way.
+    """
+    import sqlite3 as _sqlite3
+    import tempfile
+
+    try:
+        from config_paths import resolve_state_db_path
+        from state_machine.db.connection import open as open_db
+
+        source = Path(resolve_state_db_path())
+        if not source.exists():
+            return None
+        conn = open_db(source)
+    except Exception:  # noqa: BLE001 — no copy means no sandbox
+        _server.logger.exception(
+            "[verification] the state database could not be copied for "
+            "the worker",
+        )
+        return None
+
+    try:
+        target_dir = Path(tempfile.mkdtemp(prefix="pdt-verification-worker-"))
+        # The copy's *name* is irrelevant — the child is handed the exact
+        # path through ``PDT_STATE_DB_PATH``, and the canonical database
+        # file name belongs to the resolver module alone.
+        target = target_dir / "worker-scratch.db"
+        destination = _sqlite3.connect(str(target))
+        try:
+            conn.backup(destination)
+        finally:
+            destination.close()
+        return str(target)
+    except Exception:  # noqa: BLE001 — no copy means no sandbox
+        _server.logger.exception(
+            "[verification] the state database could not be copied for "
+            "the worker",
+        )
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — closing must not raise
+            pass
+
+
+def _verification_worker_env(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any = None,
+    *,
+    epoch: int,
+    token: str,
+    round_number: int = 1,
+    max_rounds: int = 0,
+    tool: Optional[str] = None,
+    force: bool = False,
+    resume: bool = False,
+    auto_fix: bool = True,
+    runner: Optional[str] = None,
+    state_db_path: Optional[str] = None,
+    seq_start: int = 0,
+) -> Dict[str, str]:
+    """The environment the parent writes for the worker.
+
+    Everything the worker needs is here, because the parent is the one
+    that knows it: which plan, which generation, which round, which
+    tree, where the fact channel stands, and — importantly — which
+    database the child may write to.
+    """
+    import verification_worker as _worker
+
+    env: Dict[str, str] = {
+        _worker.ENV_PLAN_ID: str(plan_id),
+        _worker.ENV_EPOCH: str(int(epoch)),
+        _worker.ENV_TOKEN: str(token),
+        _worker.ENV_PLAN_DIR: str(plan_dir),
+        _worker.ENV_ROUND: str(int(round_number)),
+        _worker.ENV_MAX_ROUNDS: str(int(max_rounds or 0)),
+        _worker.ENV_AUTO_FIX: "1" if auto_fix else "0",
+        _worker.ENV_FORCE: "1" if force else "0",
+        _worker.ENV_RESUME: "1" if resume else "0",
+        _worker.ENV_SEQ_START: str(int(seq_start or 0)),
+        "PYTHONUNBUFFERED": "1",
+    }
+    if project_dir:
+        env[_worker.ENV_PROJECT_DIR] = str(project_dir)
+    if tool:
+        env[_worker.ENV_TOOL] = str(tool)
+    if runner:
+        env[_worker.ENV_RUNNER] = str(runner)
+    if state_db_path:
+        # The child's writes go HERE, not to the operator's database.
+        env["PDT_STATE_DB_PATH"] = str(state_db_path)
+    return env
+
+
+def spawn_verification_worker(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any = None,
+    *,
+    epoch: int,
+    token: str,
+    round_number: int = 1,
+    max_rounds: int = 0,
+    tool: Optional[str] = None,
+    force: bool = False,
+    resume: bool = False,
+    auto_fix: bool = True,
+    runner: Optional[str] = None,
+    stage_handle: Optional[Any] = None,
+) -> Any:
+    """Start the round's executor: a child process, not a thread.
+
+    The handle that comes back is the round's identity from now on:
+    the parent polls it for the exit status, the watchdog asks it
+    whether the round is still alive, and the stop path signals it.
+
+    ``stage_handle`` is the generation the round owns the plan with.
+    The pid is bound to it here — the process is known only after the
+    spawn, and a row that says "the executor of this generation is pid
+    1234" is what a recovery scan needs.
+    """
+    import executor_runtime
+    import verification_worker
+
+    sandbox = _worker_sandbox_db()
+    # 2026-11-20 (VP-013): the fact channel is one file per plan and it
+    # accumulates.  The child continues the history from where it
+    # stands, and the parent's pump starts from the same number — so
+    # this round's facts are applied once, and an earlier round's facts
+    # are not applied a second time.
+    seq_start = _fact_seq_reached(plan_dir)
+    env = _verification_worker_env(
+        plan_id,
+        plan_dir,
+        project_dir,
+        epoch=epoch,
+        token=token,
+        round_number=round_number,
+        max_rounds=max_rounds,
+        tool=tool,
+        force=force,
+        resume=resume,
+        auto_fix=auto_fix,
+        runner=runner,
+        state_db_path=sandbox,
+        seq_start=seq_start,
+    )
+    spec = executor_runtime.ExecutorSpec(
+        # 2026-11-20 (process facts first): the token travels on the
+        # child's **command line**, not only in its environment.  The
+        # environment dies with the process that set it, and the process
+        # table shows only the command line — so a token that only ever
+        # rode in the environment left the kill ladder and the orphan
+        # reaper with nothing to match on, and neither could reach the
+        # executors this backend actually starts.
+        argv=verification_worker.cli_argv(
+            plan_id, int(epoch), str(token),
+        ),
+        plan_dir=str(plan_dir),
+        log_name="verification_worker.log",
+        token=str(token),
+        role=executor_runtime.ROLE_EXECUTOR,
+        epoch=int(epoch),
+        cwd=str(_backend_dir()),
+        env=env,
+        plan_id=str(plan_id),
+    )
+    handle = executor_runtime.spawn(spec)
+    handle.fact_seq_start = int(seq_start)
+    # The record's role is the *stage* role — what this turn of the plan
+    # is ("verification").  The process-ledger role is a different
+    # vocabulary (the worker is an "executor" there), and it is the
+    # ledger's, not the record's.
+    _server._register_verification_handle(
+        plan_id, handle,
+        role=str(getattr(stage_handle, "role", "") or ""),
+    )
+    _bind_worker_pid(stage_handle, handle)
+    _server.logger.info(
+        "[verification] the round's worker started plan=%s pid=%s epoch=%s",
+        plan_id, handle.pid, epoch,
+    )
+    return handle
+
+
+def _bind_worker_pid(stage_handle: Optional[Any], handle: Any) -> None:
+    """Bind the worker's pid to the generation the round owns.
+
+    The binding stays inside the generation: the counter does not
+    move, because the process being described is the process of the
+    generation that is already current.
+    """
+    if stage_handle is None:
+        return
+    try:
+        import state_authority as _state_authority
+
+        _state_authority.bind_pid(
+            stage_handle,
+            int(handle.pid),
+            datetime.now().isoformat(),
+        )
+    except Exception:  # noqa: BLE001 — a missing binding is not a crash
+        _server.logger.exception(
+            "[verification] the worker's pid could not be bound to the "
+            "round's generation plan_id=%s", getattr(handle, "pid", "?"),
+        )
+
+
+def wait_verification_worker(
+    handle: Any, *, budget_seconds: Optional[float] = None
+) -> Optional[int]:
+    """Wait for the worker to exit and return its exit status.
+
+    ``None`` means the budget ran out — the child is still running, so
+    the round is still running and nothing may be concluded about it
+    yet.  Any other value is the child's own status: ``0`` for a round
+    that finished, a positive number for a round that failed, and a
+    negative number for a round a signal killed.
+    """
+    import time
+
+    process = getattr(handle, "process", None)
+    if process is None:
+        return None
+    deadline = None if budget_seconds is None else time.time() + budget_seconds
+    while True:
+        try:
+            code = process.poll()
+        except Exception:  # noqa: BLE001 — a poll that fails says nothing
+            return None
+        if code is not None:
+            return code
+        if deadline is not None and time.time() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def pump_verification_facts(
+    plan_id: str,
+    plan_dir: Any,
+    *,
+    after_seq: int = 0,
+) -> Tuple[int, int, Optional[Dict[str, Any]]]:
+    """Apply the facts the worker wrote, and return the round's report.
+
+    This is the parent's **fact pump**: the child's claims become the
+    plan's state here, in the parent's process, against the parent's
+    database.  A fact that has already been applied is skipped — the
+    sequence number is the fact's identity, and applying it twice would
+    write the same verdict twice.
+
+    Returns ``(applied, last_seq, report)``:
+
+    * ``applied`` — how many facts this call applied;
+    * ``last_seq`` — the sequence number of the last fact applied,
+      which is where the next pump continues from;
+    * ``report`` — the round's report, when the worker sent one.
+    """
+    import executor_facts
+    import verification_worker as _worker
+
+    applied = 0
+    last_seq = int(after_seq or 0)
+    verdicts: List[Dict[str, Any]] = []
+    progress: Optional[Dict[str, Any]] = None
+    results: Optional[Dict[str, Any]] = None
+    report: Optional[Dict[str, Any]] = None
+
+    try:
+        rows = list(executor_facts.read_facts(plan_dir))
+    except Exception:  # noqa: BLE001 — a missing fact file is "no facts"
+        _server.logger.exception(
+            "[verification] the fact file could not be read plan=%s",
+            plan_id,
+        )
+        rows = []
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            seq = int(row.get("seq") or 0)
+        except (TypeError, ValueError):
+            continue
+        if seq <= last_seq:
+            # Already applied: the fact's identity says so.
+            continue
+        kind = str(row.get("kind") or "")
+        if kind == _worker.FACT_VERDICT_APPENDED:
+            verdict = row.get("verdict")
+            if isinstance(verdict, dict):
+                verdicts.append(verdict)
+        elif kind == _worker.FACT_PROGRESS_UPDATED:
+            candidate = row.get("progress")
+            if isinstance(candidate, dict):
+                progress = candidate
+        elif kind == _worker.FACT_EXECUTION_RESULTS:
+            candidate = row.get("results")
+            if isinstance(candidate, dict):
+                results = candidate
+        elif kind == _worker.FACT_ROUND_REPORT:
+            candidate = row.get("report")
+            if isinstance(candidate, dict):
+                report = candidate
+        applied += 1
+        last_seq = seq
+
+    if verdicts or progress or results:
+        _apply_verification_facts(
+            plan_id, verdicts=verdicts, progress=progress, results=results,
+        )
+    return applied, last_seq, report
+
+
+def _apply_verification_facts(
+    plan_id: str,
+    *,
+    verdicts: Optional[List[Dict[str, Any]]] = None,
+    progress: Optional[Dict[str, Any]] = None,
+    results: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Write the worker's claims into the plan's own state.
+
+    The parent is the authority, so the parent writes — with the same
+    repository the in-process round uses, so the two paths cannot drift
+    apart in what a verdict looks like once it has landed.
+    """
+    if not verdicts and progress is None and results is None:
+        return
+    try:
+        conn, _routing, verification = _server._open_verification_state()
+    except Exception:  # noqa: BLE001 — a closed state means "not applied"
+        _server.logger.exception(
+            "[verification] the state could not be opened to apply the "
+            "worker's facts plan=%s", plan_id,
+        )
+        return
+    try:
+        for verdict in verdicts or []:
+            try:
+                verification.append_verdict(plan_id, dict(verdict))
+            except Exception:  # noqa: BLE001 — one bad verdict is not fatal
+                _server.logger.exception(
+                    "[verification] a verdict could not be applied plan=%s",
+                    plan_id,
+                )
+        if progress is not None:
+            try:
+                verification.update_progress_state(
+                    plan_id,
+                    progress.get("current_vp"),
+                    list(progress.get("completed_vps") or []),
+                    list(progress.get("failed_vps") or []),
+                    list(progress.get("skipped_vps") or []),
+                )
+            except Exception:  # noqa: BLE001 — the mirror is best-effort
+                _server.logger.exception(
+                    "[verification] the progress view could not be "
+                    "applied plan=%s", plan_id,
+                )
+        if results is not None:
+            try:
+                verification.save_execution_results(plan_id, dict(results))
+            except Exception:  # noqa: BLE001 — the envelope is best-effort
+                _server.logger.exception(
+                    "[verification] the execution envelope could not be "
+                    "applied plan=%s", plan_id,
+                )
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — closing must not raise
+            pass
+
+
+def finish_verification_stage(
+    plan_id: str,
+    *,
+    epoch: Optional[int],
+    token: str = "",
+    outcome: str = "",
+    seq: Optional[int] = None,
+) -> Any:
+    """End the round's generation through the one authoritative door.
+
+    ``state_authority.finish_stage`` is where a stage's ending goes:
+    it compares the generation inside the transaction, refuses a stale
+    one, and retires the generation so a second ending inside the same
+    generation cannot happen.
+    """
+    try:
+        import state_authority
+    except Exception:  # noqa: BLE001 — the authority is always there
+        _server.logger.exception(
+            "[verification] the authority could not be imported plan=%s",
+            plan_id,
+        )
+        return None
+    try:
+        result = state_authority.finish_stage(
+            outcome=str(outcome or ""),
+            plan_id=plan_id,
+            role="verification",
+            epoch=epoch,
+            token=str(token or "") or None,
+            seq=seq,
+        )
+    except Exception:  # noqa: BLE001 — a refused ending is not a crash
+        _server.logger.exception(
+            "[verification] the round's ending could not be written "
+            "plan=%s epoch=%s", plan_id, epoch,
+        )
+        return None
+    _server.logger.info(
+        "[verification] the round's ending was written plan=%s epoch=%s "
+        "outcome=%s", plan_id, epoch, outcome,
+    )
+    return result
+
+
+def spawn_verification_round(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any = None,
+    *,
+    epoch: Optional[int],
+    token: str,
+    round_number: int = 1,
+    max_rounds: int = 0,
+    tool_type: Optional[str] = None,
+    force: bool = False,
+    resumed: bool = False,
+    stage_handle: Optional[Any] = None,
+    runner: Optional[str] = None,
+) -> Any:
+    """Start the round's executor and return its handle.
+
+    The executor is a **process**: the parent polls it for its exit
+    status, the watchdog asks it whether the round is still alive, and
+    the stop path signals it.  Its record goes into the handle table
+    (``server._verification_state``) — the process, the role, the
+    generation, the token, the plan directory and the process group,
+    and nothing else.  The process is the answer to "is the round
+    running?"; a status string beside it would be a second answer, and
+    the second answer is the one that goes stale.
+    """
+    handle = spawn_verification_worker(
+        plan_id, plan_dir, project_dir,
+        epoch=int(epoch or 0),
+        token=token,
+        round_number=round_number,
+        max_rounds=max_rounds,
+        tool=tool_type,
+        force=force,
+        resume=resumed,
+        stage_handle=stage_handle,
+        runner=runner,
+    )
+    return handle
+
+
+def _round_was_cancelled(plan_id: str) -> bool:
+    """Whether the operator stopped this plan.
+
+    A round the operator stopped on purpose was **interrupted**, not
+    failed: an interrupted task is work a later ``/start`` still owes
+    and will do, while a failed one is work the plan has been told will
+    not happen.  The difference is the whole point of a pause.
+    """
+    try:
+        import verification_cancel
+
+        return bool(verification_cancel.is_cancelled(plan_id))
+    except Exception:  # noqa: BLE001 — a missing flag says "not cancelled"
+        return False
+
+
+def run_verification_round_in_child(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any = None,
+    *,
+    round_number: int = 1,
+    max_rounds: int = 0,
+    tool_type: Optional[str] = None,
+    force: bool = False,
+    resumed: bool = False,
+    token: str = "",
+    epoch: Optional[int] = None,
+    runner: Optional[str] = None,
+    budget_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run ONE verification round in a child process, and report it.
+
+    The round's **measurement** is the round's own work — it runs the
+    verification points — and it has to be a **process**: a thread
+    cannot be killed and it has no exit status, so "is the round still
+    running?" and "how did it end?" would have to be *inferred* from a
+    heartbeat that stopped or a log that went quiet.  An inference is
+    not a fact, and an inference goes stale.
+
+    The **judgment** — whether the plan repairs and re-runs — stays in
+    the parent: that is the chain's work, and the chain lives here.
+
+    What comes back is therefore the child's own answer:
+
+    * ``status`` — ``"round_finished"`` (the child measured and
+      stopped), ``"interrupted"`` (the operator stopped the plan),
+      ``"failed"`` (the child died on its own) or ``"running"`` (the
+      budget ran out and the child has not said anything yet);
+    * ``report`` — what the child measured (it arrives as a **fact**);
+    * ``exit_code`` — the child's own status: the fact.
+    """
+    import executor_runtime
+    import verification_worker
+
+    handle = spawn_verification_worker(
+        plan_id, plan_dir, project_dir,
+        epoch=int(epoch or 0),
+        token=token,
+        round_number=round_number,
+        max_rounds=max_rounds,
+        tool=tool_type,
+        force=force,
+        resume=resumed,
+        runner=runner or verification_worker.ROUND_RUNNER,
+    )
+
+    # The parent is on the hook for this round from here on: the chain
+    # waits for the child's exit code and judges the round itself.  The
+    # watchdog must not conclude it meanwhile — the ending the watchdog
+    # would write comes from a report nobody judged, and a round that
+    # was measured but not judged has no verdict to write down.
+    _server._claim_verification_round(plan_id)
+    try:
+        exit_code = wait_verification_worker(
+            handle, budget_seconds=budget_seconds,
+        )
+        if exit_code is None:
+            # The child has not said anything yet: nothing may be
+            # concluded about the round.  A quiet child is not a dead
+            # child.
+            return {
+                "status": "running",
+                "report": None,
+                "exit_code": None,
+                "handle": handle,
+                "facts_applied": 0,
+                "last_seq": 0,
+            }
+
+        # The exit fact: how this generation ended belongs on the ledger,
+        # and only the parent may write it.
+        try:
+            executor_runtime.wait_and_record(handle)
+        except Exception:  # noqa: BLE001 — a missing fact is not a crash
+            _server.logger.exception(
+                "[verification] the round worker's exit could not be recorded "
+                "plan=%s", plan_id,
+            )
+
+        applied, last_seq, payload = pump_verification_facts(
+            plan_id, plan_dir, after_seq=_fact_seq_start(handle),
+        )
+        report = payload.get("report") if isinstance(payload, dict) else None
+
+        status = "round_finished"
+        if exit_code != 0:
+            status = "failed"
+            if exit_code < 0 and _round_was_cancelled(plan_id):
+                # The operator stopped the plan while the round was
+                # running: the round was interrupted, not failed.  A
+                # later ``/start`` resumes it, and a failed round would
+                # not.
+                status = "interrupted"
+                _server.logger.warning(
+                    "[verification] the round was interrupted by the "
+                    "operator's stop plan=%s round=%s", plan_id,
+                    round_number,
+                )
+
+        # The round is over: its handle goes away, so nobody reads a
+        # process that is gone as if it were running.
+        _server._clear_verification_handle(plan_id)
+
+        return {
+            "status": status,
+            "report": report,
+            "exit_code": exit_code,
+            "facts_applied": applied,
+            "last_seq": last_seq,
+        }
+    finally:
+        _server._release_verification_round(plan_id)
+
+
+def _fact_seq_start(handle: Any) -> int:
+    """The sequence number the plan's facts had reached when this ran.
+
+    The fact file is one file per plan and it **accumulates**: the
+    child's facts are numbered after the ones already applied, so the
+    parent's pump knows which lines are this round's and which are an
+    earlier round's.  Applying an earlier round's verdicts a second
+    time would double them.
+    """
+    try:
+        return int(getattr(handle, "fact_seq_start", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _routing_last_applied_seq(plan_id: str) -> Optional[int]:
+    """The plan's persisted fact cursor, read through the reader that owns it.
+
+    The route does not read the routing row itself: the cursor's
+    vocabulary belongs to :mod:`verification_loop`, which owns the one
+    reader of it, and the route asks that reader here.  The route still
+    holds no SQL against the routing table — it names the row, and the
+    reader fetches it.
+
+    ``None`` means **unknown** — the reader could not say where the
+    facts got to.  It is NOT ``0``: ``0`` is a real cursor (the plan
+    has applied no fact yet), and the two mean opposite things.
+    """
+    # The import is inside the function: ``verification_loop`` reaches
+    # back into ``server``, so a module-level edge would close a cycle.
+    try:
+        import verification_loop
+    except Exception:  # noqa: BLE001 — a missing reader says "unknown"
+        _server.logger.exception(
+            "[verification_cursor] the cursor reader could not be imported "
+            "plan=%s", plan_id,
+        )
+        return None
+    reader = getattr(verification_loop, "_read_plan_applied_cursor", None)
+    if reader is None:
+        _server.logger.warning(
+            "[verification_cursor] the cursor reader is missing plan=%s",
+            plan_id,
+        )
+        return None
+    try:
+        value = reader(plan_id)
+    except Exception:  # noqa: BLE001 — a failed read says "unknown"
+        _server.logger.exception(
+            "[verification_cursor] the plan's cursor could not be read "
+            "plan=%s", plan_id,
+        )
+        return None
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _round_end_seq(
+    plan_id: str, last_seq: Any, applied: Any
+) -> Optional[int]:
+    """The sequence number the round's ending may carry — or ``None``.
+
+    The ending goes through the authority, and the authority has a
+    replay guard: a sequence number that is not greater than the
+    plan's stored cursor is taken as a fact that has ALREADY been
+    applied.  The guard answers ``ok`` and writes NOTHING — not the
+    cursor, not even the phase's ending.  A round would then end
+    without its ending landing, and nothing would say why.
+
+    So the ending carries a sequence number only when it is CERTAINLY
+    not a replay:
+
+    * nothing was applied → there is no sequence number to carry;
+    * the pump's last sequence number is missing or is not a number →
+      there is nothing to carry;
+    * the plan's cursor is unknown → it cannot be told whether this
+      sequence number is a replay, so nothing is offered;
+    * the sequence number is not strictly past the cursor → it IS a
+      replay, so nothing is offered.
+
+    ``None`` is the safe answer in every one of those cases: the
+    ending still lands (the phase still finishes), it simply does not
+    claim to have moved the cursor.
+    """
+    try:
+        applied_count = int(applied)
+    except (TypeError, ValueError):
+        return None
+    if applied_count <= 0:
+        return None
+    try:
+        sequence = int(last_seq)
+    except (TypeError, ValueError):
+        return None
+    if sequence <= 0:
+        return None
+    cursor = _routing_last_applied_seq(plan_id)
+    if cursor is None:
+        return None
+    if sequence <= cursor:
+        return None
+    return sequence
+
+
+def _judge_round(
+    report: Optional[Dict[str, Any]], *, exit_code: Optional[int]
+) -> Dict[str, Any]:
+    """The round's outcome: what the child judged, and how it ended.
+
+    The child sends both halves: the round's report (what was
+    measured) and the judgment it reached about it.  The judgment is
+    what the ending is written from; the exit code is what says
+    whether the round got to keep that judgment at all.
+
+    A child that exited with anything but ``0`` has not reached a
+    verdict — whatever it managed to say, the round failed.
+    """
+    payload: Dict[str, Any] = dict(report or {})
+    judgment = payload.get("judgment")
+    if not isinstance(judgment, dict):
+        judgment = payload
+    outcome: Dict[str, Any] = dict(judgment)
+    status = str(outcome.get("status") or "")
+    stop_reason = str(outcome.get("stop_reason") or "")
+    if exit_code is None:
+        # The child has not said anything yet: nothing may be
+        # concluded about the round.
+        status = status or "running"
+    elif exit_code != 0:
+        status = "failed"
+        if exit_code < 0:
+            # ``Popen`` reports a signalled child as a negative
+            # signal number.
+            stop_reason = stop_reason or "verification_worker_killed"
+        else:
+            stop_reason = stop_reason or "verification_worker_failed"
+    else:
+        status = status or "passed"
+    outcome["status"] = status
+    outcome["stop_reason"] = stop_reason
+    outcome["exit_code"] = exit_code
+    outcome["report"] = payload.get("report")
+    return outcome
+
+
+def reap_verification_round(
+    plan_id: str, state: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """Conclude a delegated round whose child process is gone.
+
+    ``None`` means the child is still running: it has not said
+    anything yet, so nothing may be concluded about the round.  A
+    quiet log is an inference, and an inference must not end a round
+    that is still going — the exit status is the fact, and there is no
+    exit status yet.
+
+    Otherwise the child's own exit status is the fact, and the round
+    is ended from it: the facts the child wrote are applied here, in
+    the parent's process, against the parent's database, and the
+    ending is written through the authority — the generation the round
+    owned is retired there, so a second ending inside the same
+    generation cannot happen.
+    """
+    import executor_runtime
+
+    process = _server._process_of(state)
+    if process is None:
+        return None
+    try:
+        exit_status = process.poll()
+    except Exception:  # noqa: BLE001 — a poll that fails says nothing
+        return None
+    if exit_status is None:
+        return None
+
+    plan_dir = _server._plan_dir(plan_id)
+    epoch = int((state or {}).get("epoch") or 0) or None
+
+    # The exit fact: how this generation ended belongs on the ledger,
+    # and only the parent may write it.
+    handle = _server._verification_worker_handle(plan_id)
+    if handle is not None:
+        try:
+            executor_runtime.wait_and_record(handle)
+        except Exception:  # noqa: BLE001 — a missing fact is not a crash
+            _server.logger.exception(
+                "[verification] the worker's exit could not be recorded "
+                "plan=%s", plan_id,
+            )
+
+    # Where the pump continues from.  A LIVE handle knows: it carries
+    # the sequence number its own round started from, which is exactly
+    # what this round's facts follow.  A handle that is GONE — a
+    # restart, where the process table did not survive — does not, and
+    # then the plan's own persisted cursor is the answer: it is where
+    # the facts had reached when the last ending landed.  Without it
+    # the pump would re-apply every fact the plan has ever applied, and
+    # a verdict applied twice is a verdict written twice.
+    #
+    # An UNKNOWN cursor (the row is not there, the read failed) keeps
+    # the old fallback of 0: re-applying facts is wasteful, skipping
+    # facts that were never applied loses them.
+    after_seq = _fact_seq_start(handle)
+    if handle is None:
+        persisted = _routing_last_applied_seq(plan_id)
+        if persisted is not None:
+            after_seq = int(persisted)
+
+    applied, last_seq, report = pump_verification_facts(
+        plan_id, plan_dir, after_seq=after_seq,
+    )
+    outcome = _judge_round(report, exit_code=int(exit_status))
+    outcome["facts_applied"] = applied
+    outcome["last_seq"] = last_seq
+
+    status = str(outcome.get("status") or "")
+    stop_reason = str(outcome.get("stop_reason") or "")
+    # 2026-11-20 (VP-013): the round's own token.  It names the round
+    # this ending belongs to, and the zombie check needs it: a round the
+    # watchdog declared dead has been written off already, and whatever
+    # its child said on the way out is not the plan's to accept.
+    round_token = str((state or {}).get("token") or "").strip()
+    if (
+        status == "failed"
+        and int(exit_status) < 0
+        and _round_was_cancelled(plan_id)
+    ):
+        # The operator stopped the plan while the round was running.
+        # The round was **interrupted** — it is not a failed round, and a
+        # failed round is not one a later ``/start`` resumes.
+        status = "interrupted"
+        outcome["status"] = status
+        _server.logger.warning(
+            "[verification] the delegated round was interrupted by the "
+            "operator's stop plan=%s exit_code=%s", plan_id, exit_status,
+        )
+    dead_round = _server._round_is_invalidated(plan_id, round_token)
+    if dead_round:
+        _server.logger.warning(
+            "[verification] the round was declared dead; its verdict is not "
+            "the plan's to accept plan=%s round=%s", plan_id, round_token,
+        )
+    elif status and status not in ("running", "interrupted"):
+        try:
+            _server._persist_verification_terminal(
+                plan_id, status, stop_reason, epoch=epoch,
+                round_token=round_token or None,
+            )
+        except Exception:  # noqa: BLE001 — a refused ending is not a crash
+            _server.logger.exception(
+                "[verification] the round's verdict could not be written "
+                "plan=%s", plan_id,
+            )
+        if epoch is not None:
+            # The ending goes through the authority: it compares the
+            # generation inside the transaction and retires it, so a
+            # second ending inside the same generation cannot happen.
+            #
+            # The sequence number goes with it, so the authority writes
+            # the plan's cursor forward in the SAME transaction as the
+            # ending.  The route writes no cursor of its own: a replay
+            # sequence number would be swallowed by the authority's
+            # guard, and the ending with it — which is why the number is
+            # only offered when it is certainly not a replay.
+            finish_verification_stage(
+                plan_id, epoch=epoch, outcome=status, token=round_token,
+                seq=_round_end_seq(plan_id, last_seq, applied),
+            )
+
+    # The round is over: its handle and its record go away, so nobody
+    # reads a process that is gone as if it were running.
+    #
+    # 2026-11-20 (VP-013): only the **handle** goes away here.  The
+    # legacy table is the in-process round's own record (its thread,
+    # its facts) — a delegated round's reaping is not that round's
+    # business, and dropping the entry here took the record away from
+    # a thread that was still running.
+    _server._clear_verification_handle(plan_id)
+    _release_verification_connection(plan_id)
+    return outcome
+
+
+def _release_verification_connection(plan_id: str) -> None:
+    """Close the plan's long-lived state.db connection, if any."""
+    conn = _server._release_verification_connection(plan_id)
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001 — closing must not raise
+        pass
 
 
 def _interrupted_tasks_with_reason(
@@ -5671,6 +7688,14 @@ def _record_verification_stopped(verification, plan_id: str) -> None:
     the in-memory mirror (the fast one a reader sees first).  Neither
     is allowed to raise: a stop that cannot be recorded must not turn
     into a crash of the background layer.
+
+    The mirror write is conditional, and the condition is the
+    process-facts-first rule (2026-11-13): a record that still has a
+    process behind it belongs to a DELEGATED round, and that record is
+    a handle record — it answers "is the round running?", not "what was
+    the round's verdict".  The durable row above is the one that says
+    "the operator stopped this plan"; the mirror only carries the
+    status for a round that runs in this process.
     """
     try:
         verification.mark_stopped(plan_id, "user_stopped")
@@ -5679,8 +7704,15 @@ def _record_verification_stopped(verification, plan_id: str) -> None:
             "[stop_verification] could not write the verification row "
             "plan=%s", plan_id,
         )
-    state = _server._verification_state.get(plan_id)
-    if state:
+    state = _server._legacy_round_record(plan_id)
+    if state and _server._process_of(state) is None:
+        # 2026-11-13 (process facts first): a DELEGATED round's record
+        # is a handle record — the process, the token, the generation and
+        # the start time.  It has no status string, and writing one
+        # would put a second answer to "is the round running?" into the
+        # record: an answer that is read as truth long after the process
+        # it describes is gone.  The stop says the round is over by
+        # taking the record away (below), not by writing into it.
         state.update({
             "verification_status": "loop_stopped",
             "stop_reason": "user_stopped",
@@ -5874,15 +7906,16 @@ def stop_verification(plan_id: str):
     # orchestrator's ``verif_repo`` stays usable. Fall back to a
     # fresh short-lived connection if no thread-owned one exists
     # (server restart between start and stop).
-    _stop_state = _server._verification_state.get(plan_id)
+    _stop_state = _server._legacy_round_record(plan_id)
     owned_conn = bool(_stop_state and _stop_state.get("_state_db_conn") is not None)
 
     # 2026-09-14: "not running" is decided by the routing CAS below,
     # not by ``_verification_state``. A pre-SQLite version of this
     # endpoint answered 400 here; the SQLite rewrite made the CAS the
     # single decider, so a plan whose stage is not
-    # ``verification_running`` gets
-    # ``409 {"error": "conflict", "reason": "stage_mismatch"}``.
+    # ``verification_running`` is refused — with the ONE envelope every
+    # refusal travels in, ``{"error": {"code", "current_phase",
+    # "version"}}``, and the code ``STATE_NOT_ALLOWED``.
     # Re-adding the 400 was tried and reverted — it masked the conflict
     # signal VP-018 pins for every write consumer. See
     # ``tests/integration/api/test_api_error_matrix.py``
@@ -6041,7 +8074,10 @@ def stop_verification(plan_id: str):
             pass
         if not owned_conn:
             conn.close()
-        return JSONResponse(status_code=409, content={"error": "conflict", "reason": _conflict_reason(exc)})
+        # A stop refused because the phase does not allow it answers in
+        # the SAME envelope the start refusals use — ONE envelope, ONE
+        # closed code — so a caller reads one shape on every door.
+        return JSONResponse(status_code=409, content=_conflict_envelope(exc))
     except (PlanNotFoundError, KeyError):
         if not owned_conn:
             conn.close()
@@ -6109,7 +8145,15 @@ def stop_verification(plan_id: str):
     # The in-memory state is read for the round number; the terminal
     # write (``loop_stopped``) belongs to the finalize — the round is
     # not over yet while the answer goes out.
-    state = _server._verification_state.get(plan_id)
+    #
+    # 2026-11-13 (process facts first): a DELEGATED round's record is a
+    # handle record — the process, the token, the generation and the
+    # start time.  It has no status string, and writing one would put a
+    # second answer to "is the round running?" into the record: an
+    # answer that is read as truth long after the process it describes
+    # is gone.  The stop says the round is over by taking the record
+    # away (below), not by writing into it.
+    state = _server._legacy_round_record(plan_id)
 
     # The round the stop interrupted. The DB row is authoritative (it
     # survives a backend restart); the in-memory state is the fallback
@@ -6185,19 +8229,134 @@ def stop_verification(plan_id: str):
             # The operator pressed stop — that is the caller's truth about
             # why this round was interrupted, and the checkpoint says so.
             reason="user_stopped",
-            interrupted_tasks=[
-                {
-                    "task_id": vp_id,
-                    "status": "interrupted",
-                    "phase": "verification",
-                    "session_id": None,
-                    "strategy": "verification_round_resume",
-                    "reason": "user_stopped",
-                }
-                for vp_id in _interrupted_vp_ids
-            ],
+            interrupted_tasks=_interrupted_task_rows(
+                _interrupted_vp_ids, reason="user_stopped",
+            ),
         )
 
+        # 2026-09-15 — a stop must actually STOP the work.
+        #
+        # The CAS above only parks the routing row; the verification thread
+        # kept running: the in-flight VP sub-agent stayed alive (tokens + CPU)
+        # and the thread carried on into the next round, re-stamping the stage
+        # the operator had just parked (which then blocked the next ``/start``
+        # with ``409 stage_mismatch``). Two layers close that gap:
+        #
+        #   1. hard kill — SIGTERM the registered sub-agent subprocesses and
+        #      sweep the orphaned pytest/bash children they disowned;
+        #   2. cooperative cancel — the executor skips every not-yet-started
+        #      VP (and reports an interrupted attempt as SKIPPED), and the
+        #      auto-loop exits instead of running judgment → repair → next
+        #      round. ``/start`` clears the flag.
+        try:
+            import verification_cancel
+            verification_cancel.request_cancel(plan_id)
+        except Exception:  # noqa: BLE001
+            _server.logger.exception(
+                "[stop_verification] cancel flag failed plan=%s", plan_id,
+            )
+        # 2026-11-20 (abbae73) — the request thread does NOT kill the
+        # round's processes.  The kill belongs to the background layer:
+        # ``_cleanup_dead_verification_processes`` has its only production
+        # call site in the watchdog, and taking it here would take the
+        # survivor away before the finalize could look at it — the stop
+        # would then park a plan whose work was still running, which is
+        # exactly the "said it stopped and kept running" defect the
+        # finalize chain exists to kill.  The background layer owns the
+        # kill ladder and the quiet window; the phase is flipped by
+        # ``_finalize_verification_stop`` alone.
+
+        # 2026-11-13 (process facts first): the round's own EXECUTOR is a
+        # child process when the round was delegated, and a stop that left
+        # it running would be a lie: the round would keep working — and keep
+        # spending — after the stop was requested.  A process can be
+        # signalled (SIGTERM, then SIGKILL); a thread could only be asked,
+        # and an ask is not a stop.
+        #
+        # 2026-11-20 (VP-013): the executor's **token** — the one on the
+        # child's own command line — is taken before the handle goes away.
+        # It is the round's identity in the process table: a pid is not (pids
+        # are recycled), and the environment is not either (it dies with the
+        # process that set it).  The command line is what is left.
+        _executor_token = str(
+            (_server._verification_handle(plan_id) or {}).get("token") or ""
+        ).strip()
+        try:
+            if _stop_verification_worker(plan_id):
+                _server.logger.warning(
+                    "[stop_verification] killed the round's worker process "
+                    "plan=%s", plan_id,
+                )
+        except Exception:  # noqa: BLE001 — the kill must not take the stop down
+            _server.logger.exception(
+                "[stop_verification] the worker's kill failed plan=%s", plan_id,
+            )
+
+        # 2026-11-20 (VP-013): the round's orphans.  The kill above took the
+        # group the child led; whatever is left of the round is a process
+        # nobody is waiting for, and the token on the command line is what
+        # finds it.  This is the same identity the kill ladder used, and it
+        # is the only one that survives the process itself — which is why a
+        # stop asks for it by name rather than by pid.
+        if _executor_token:
+            try:
+                import executor_runtime as _executor_runtime
+
+                _reaped = _executor_runtime.reap_orphans(_executor_token)
+                if _reaped:
+                    _server.logger.warning(
+                        "[stop_verification] reaped the round's orphaned "
+                        "processes plan=%s count=%s", plan_id, _reaped,
+                    )
+            except Exception:  # noqa: BLE001 — a reaper must not take the stop down
+                _server.logger.exception(
+                    "[stop_verification] the orphan reaper failed plan=%s",
+                    plan_id,
+                )
+
+        # The round is over, so its record goes away.  It is NOT written
+        # off as failed: the pause checkpoint above is what a later
+        # ``/start`` resumes, and the routing row is parked at
+        # ``verification``.  Taking the record away also keeps the watchdog
+        # from writing an ending for a round the operator stopped — a
+        # stopped round is a pause, and a pause is not a death.
+        #
+        # 2026-11-20 (VP-013): "was this round delegated?" is decided by the
+        # **handle table** — the table that holds the round's executor.  The
+        # legacy record is the in-process round's own facts, and it says
+        # nothing about whether a child process exists; asking it used to
+        # answer the wrong question, and the answer decided whether the
+        # round's record was taken away.
+        try:
+            _was_delegated = _server._verification_handle(plan_id) is not None
+            _server._clear_verification_handle(plan_id)
+            if _was_delegated:
+                _server.logger.warning(
+                    "[stop_verification] the round's executor record is gone "
+                    "plan=%s — a delegated round is paused, never written off "
+                    "as failed", plan_id,
+                )
+            _release_verification_connection(plan_id)
+        except Exception:  # noqa: BLE001 — a stale record is not a crash
+            _server.logger.exception(
+                "[stop_verification] the round's record could not be cleared "
+                "plan=%s", plan_id,
+            )
+
+        # 2026-11-08 — the phase has to be TRUE when the stop answers.
+        #
+        # A sub-agent whose process the kill could not reach keeps
+        # running, and its verdict lands minutes later.  Parking the
+        # routing row at ``verification`` in that case tells the rest of
+        # the system the plan is parked when it is not:
+        # ``/api/system/active`` drops it, capacity sees a free slot, and
+        # the scheduler may hand that slot to somebody else while the
+        # round keeps spending.
+        #
+        # 2026-11-20 (abbae73) — so the phase is NOT flipped here.  The
+        # row stays at the plan-level stopping phase, and only
+        # ``_finalize_verification_stop`` may park it — after a fresh
+        # silence check that still sees the survivors.
     # --- the background layer takes the rest --------------------------
     # The supervisor owns the quiet window: it waits for the plan to
     # fall silent, stops this plan's live dispatches cooperatively,
@@ -6328,7 +8487,7 @@ def force_verification_terminal(plan_id: str):
     # Update in-memory state so /api/verification/{id}/status reflects it
     # on the very next call (without waiting for the next heartbeat
     # tick to re-read the DB).
-    state = _server._verification_state.get(plan_id)
+    state = _server._legacy_round_record(plan_id)
     forced_at = datetime.now().isoformat()
     if state:
         state["verification_status"] = "failed"

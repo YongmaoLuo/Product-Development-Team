@@ -73,6 +73,11 @@ ROUND_VERDICTS = [
 #: answer is added at runtime and only while a stop is in progress, so
 #: an idle plan's answer is exactly these keys — nothing more.
 #:
+#: The status **envelope** is part of that shape: one record, one
+#: version, three answers — the plan's, the execution's and the
+#: verification's all carry the same snapshot identity (see
+#: ``backend/tests/contract/test_status_envelope_contract.py``).
+#:
 #: ``vp_results`` (2026-11-26, the framework-fix lane's own verification
 #: points) is part of the answer like any other key: it is the
 #: **per-verification-point** verdicts read out of the append-only
@@ -92,6 +97,15 @@ _IDLE_STATUS_KEYS = {
     "started_at",
     "updated_at",
     "stop_reason",
+    # the status envelope
+    "phase",
+    "phase_source",
+    "version",
+    "epoch",
+    "generated_at",
+    "current_phase_label",
+    "executor",
+    "divergences",
     "vp_results",
 }
 

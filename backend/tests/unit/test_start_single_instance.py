@@ -20,13 +20,22 @@ sweeps.
 What is pinned here:
 
   1. **one executor per plan** — a live executor in the ledger means
-     409 ``already_running``, the pids that are running, and no spawn.
+     409, no spawn, and the running pid still recorded in the ledger.
   2. **force reclaims first** — ``?force=true`` sweeps the plan's tree
      from the ledger and starts only if the sweep was clean.
-  3. **an unclean sweep does not start** — 409 ``kill_incomplete`` and
-     the surviving pids: the stop's vocabulary, the same shape.
+  3. **an unclean sweep does not start** — 409, and the surviving pid
+     still recorded in the ledger.
   4. **dead records do not block** — a ledger that only knows processes
      that are gone starts normally.
+
+2026-11-26 (the state-authority migration) — the refusal travels in
+ONE envelope: ``{"error": {"code", "current_phase", "version"}}``.  The
+OLD contract was ``{"error": "already_running", "pids": [...]}`` and
+``{"error": "kill_incomplete", "pids": [...]}`` — a prose error string
+plus the pids.  The NEW contract carries the machine-decidable reason
+in ``code`` (``EXECUTOR_RUNNING``) and says WHICH state refused in
+``current_phase`` / ``version``; the pids live on in the ledger, which
+is where the durable "what is still running" answer belongs.
 """
 
 from __future__ import annotations
@@ -308,6 +317,14 @@ def test_start_returns_409_when_live_executor_in_ledger(env, client, spawns):
     handle is gone, the ledger is not.  The old code asked the handle,
     found nothing and spawned a second executor for a plan whose first
     one was still running.
+
+    2026-11-26 (the state-authority migration) — the refusal travels in
+    ONE envelope.  Old contract: ``{"error": "already_running", "pids":
+    [pid]}``.  New contract: ``{"error": {"code", "current_phase",
+    "version"}}`` — the code is the machine-decidable reason
+    (``EXECUTOR_RUNNING``), and the phase and the version say WHICH
+    state refused.  The pid the old body named is still the fact it
+    named, so it is asserted where that fact now lives: the ledger.
     """
     plans_dir, db_path = env
     plan_dir, project_dir = _seed_plan(plans_dir, db_path)
@@ -323,9 +340,18 @@ def test_start_returns_409_when_live_executor_in_ledger(env, client, spawns):
         assert resp.status_code == 409, resp.text
         body = resp.json()
         assert body == {
-            "error": "already_running",
-            "pids": [child.pid],
+            "error": {
+                "code": "EXECUTOR_RUNNING",
+                "current_phase": "queued",
+                "version": 0,
+            },
         }, body
+        # The live pid the old body named: it is still live, and the
+        # ledger — the durable record of what this backend started — is
+        # where it lives now.
+        assert child.pid in ledger.live_records(plan_dir), (
+            "the live executor must still be in the ledger"
+        )
         assert spawns == [], (
             "the refused start spawned an executor anyway"
         )
@@ -396,6 +422,16 @@ def test_force_start_returns_kill_incomplete_when_survivor_remains(
     stops looking, and the process that is still burning tokens is
     then nobody's problem.  The vocabulary and the shape are the stop's
     — ``kill_incomplete`` plus the pids that are still alive.
+
+    2026-11-26 (the state-authority migration) — the refusal travels in
+    ONE envelope.  Old contract: ``{"error": "kill_incomplete", "pids":
+    [pid]}``.  New contract: ``{"error": {"code", "current_phase",
+    "version"}}`` — the code is the machine-decidable reason
+    (``EXECUTOR_RUNNING``: the phase allows the start, but the sweep
+    could not prove the tree is dead, so the plan may still be
+    running), and the phase and the version say WHICH state refused.
+    The surviving pid the old body named is still the fact it named, so
+    it is asserted where that fact now lives: the ledger.
     """
     plans_dir, db_path = env
     plan_dir, project_dir = _seed_plan(plans_dir, db_path)
@@ -412,9 +448,17 @@ def test_force_start_returns_kill_incomplete_when_survivor_remains(
         assert resp.status_code == 409, resp.text
         body = resp.json()
         assert body == {
-            "error": "kill_incomplete",
-            "pids": [child.pid],
+            "error": {
+                "code": "EXECUTOR_RUNNING",
+                "current_phase": "queued",
+                "version": 0,
+            },
         }, body
+        # The surviving pid the old body named: the sweep left it alone,
+        # so the ledger still holds it as live.
+        assert child.pid in ledger.live_records(plan_dir), (
+            "the survivor of the sweep must still be in the ledger"
+        )
         assert spawns == [], (
             "the start went ahead although the sweep left a survivor"
         )

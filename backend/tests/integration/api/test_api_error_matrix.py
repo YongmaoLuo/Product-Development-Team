@@ -13,9 +13,17 @@ and the 5 conditions each consumer must handle consistently:
     nonexistent_plan        ->  404  (both read and write)
     archived_plan_read      ->  200  +  archived=True  (read)
     archived_plan_write     ->  410  +  {"error":"archived"} (write)
-    cas_predicate_fail      ->  409  +  reason=stage_mismatch|version_mismatch
+    cas_predicate_fail      ->  409  +  the refusal envelope
     concurrent_start        ->  exactly 1x2xx + (N-1)x409
     normal_plan             ->  2xx  +  library-verifiable persistence
+
+2026-11-26 (the state-authority migration): every refusal travels in
+ONE envelope — ``{"error": {"code", "current_phase", "version"}}``.  The
+OLD contract was a prose error string plus a free-text reason
+(``{"error": "conflict", "reason": "stage_mismatch" |
+"version_mismatch"}``); the NEW contract carries the machine-decidable
+reason in ``code`` and says WHICH state refused in ``current_phase`` /
+``version``.
 """
 
 from __future__ import annotations
@@ -43,6 +51,28 @@ from state_machine.repositories.verification_repository import (
 # ---------------------------------------------------------------------------
 # Subprocess / thread stubs
 # ---------------------------------------------------------------------------
+
+
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25 (the state-authority migration): a handle record is the
+#: process, the role, the generation, the token and the plan directory.
+#: It carries no status string and no round fact, because those are the
+#: second answer to "is the round running?" and the second answer is the
+#: one that goes stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
+def _assert_handle_registry_holds_handles_only() -> None:
+    """The handle registry carries handle fields — and nothing else."""
+    for plan_id, record in server._verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; "
+            f"plan {plan_id!r} carries {sorted(extra)!r}"
+        )
 
 
 class _DormantThread:
@@ -80,7 +110,23 @@ class _StubPopen:
 
 @pytest.fixture
 def matrix_env(monkeypatch, tmp_path):
-    """Per-test PLANS_DIR + state.db isolation."""
+    """Per-test PLANS_DIR + state.db isolation.
+
+    2026-11-26 (the state-authority migration): the in-memory registries
+    were split — ``server._verification_state`` is the HANDLE registry
+    (a record there carries the process, the role, the generation, the
+    token and the plan directory, and nothing else), and the round's own
+    facts live in ``server._verification_legacy_state``.  This fixture
+    used to clear the one container that held the facts; after the split
+    it has to clear BOTH, or a fact written by one cell survives into
+    the next one — and a fact that carries a database connection makes
+    the next cell read the PREVIOUS test's database.
+
+    Old contract: one registry held both the handles and the facts.
+    New contract: the handle registry holds handle fields only, and the
+    facts live in their own table; this fixture clears both and proves
+    the handle registry holds handles only.
+    """
     plans_dir = tmp_path / "plans"
     plans_dir.mkdir()
     db_path = tmp_path / "state.db"
@@ -90,6 +136,7 @@ def matrix_env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
     server._execution_state.clear()
+    server._verification_legacy_state.clear()
     server._verification_state.clear()
     if hasattr(server, "_execution_locks"):
         server._execution_locks.clear()
@@ -104,7 +151,9 @@ def matrix_env(monkeypatch, tmp_path):
 
     yield plans_dir, conn, db_path
 
+    _assert_handle_registry_holds_handles_only()
     server._execution_state.clear()
+    server._verification_legacy_state.clear()
     server._verification_state.clear()
     conn.close()
 
@@ -358,6 +407,65 @@ def _seed_for_condition(
 # ---------------------------------------------------------------------------
 
 
+#: The body marker that means "the ONE refusal envelope".
+#:
+#: The literal stays ``"conflict"`` because it is part of this cell's
+#: node id (``test_api_error_matrix[verify_start-cas_predicate_fail-
+#: 409-conflict]``) — the pinned CI node ids must keep resolving.
+_CONFLICT_MARKER = "conflict"
+
+#: The phase each condition seeds — the refusal envelope says WHICH
+#: state refused, so the matrix asserts that phase, not a prose string.
+_CONDITION_PHASE = {
+    "cas_predicate_fail": "prd_review",
+    "normal_plan": "executing",
+}
+
+
+def _audit_write_reasons(
+    conn: sqlite3.Connection, plan_id: str,
+) -> list:
+    """The reason each authority write of ``plan_id`` recorded.
+
+    ``state_audit`` is the authority's own append-only trail: one row
+    per applied write, carrying the reason the writer gave.  Reading
+    it back is how a test says "these writes happened" instead of
+    inferring it from a counter.
+    """
+    rows = conn.execute(
+        "SELECT detail FROM state_audit WHERE plan_id = ? ORDER BY rowid",
+        (plan_id,),
+    ).fetchall()
+    reasons = []
+    for (detail,) in rows:
+        reasons.append(json.loads(detail).get("reason"))
+    return reasons
+
+
+def _assert_refusal_envelope(
+    body_text: str, *, expected_phase: str, expected_version: int,
+) -> None:
+    """The ONE envelope every refusal travels in.
+
+    2026-11-26 (the state-authority migration) — the OLD contract was a
+    prose error string plus a free-text reason: ``{"error": "conflict",
+    "reason": "stage_mismatch" | "version_mismatch"}``.  The NEW
+    contract is ``{"error": {"code", "current_phase", "version"}}``:
+    the machine-decidable reason in ``code``, and the state that
+    refused in ``current_phase`` / ``version``.  The same facts are
+    asserted (a refusal happened, and it happened because of the
+    phase), one more fact is asserted (the version), and the reason no
+    longer has to be read out of prose.
+    """
+    envelope = json.loads(body_text)
+    assert set(envelope) == {"error"}, envelope
+    error = envelope["error"]
+    assert set(error) == {"code", "current_phase", "version"}, error
+    assert error["code"] == "STATE_NOT_ALLOWED", error
+    assert error["current_phase"] == expected_phase, error
+    assert error["version"] == expected_version, error
+
+
 _MATRIX_CELLS: tuple = (
     # ----- nonexistent_plan -> 404 on every consumer -----
     ("plans_list",          "nonexistent_plan",    200, None),
@@ -437,7 +545,16 @@ def test_api_error_matrix(
         f"got HTTP {response.status_code}; body={body_text!r}"
     )
 
-    if body_marker is not None:
+    if body_marker == _CONFLICT_MARKER:
+        # The refusal envelope, asserted on its facts: the code says
+        # WHY, the phase and the version say WHICH state refused.
+        row = RoutingRepository(conn).current(plan_id) or {}
+        _assert_refusal_envelope(
+            body_text,
+            expected_phase=_CONDITION_PHASE[condition],
+            expected_version=int(row.get("version") or 0),
+        )
+    elif body_marker is not None:
         assert body_marker in body_text, (
             f"{consumer_id}x{condition}: expected body to contain "
             f"{body_marker!r}; got body={body_text!r}"
@@ -491,7 +608,26 @@ _FOUR_PLAN_TABLES: tuple = (
 
 @pytest.mark.api_error_matrix
 def test_normal_plan_write_persists_to_db(matrix_env) -> None:
-    """A normal-plan verify_start writes the routing stage transition."""
+    """A normal-plan verify_start writes the routing stage transition.
+
+    2026-11-26 (the state-authority migration): the version counts
+    WRITES, and the count is now the number of authority writes the
+    start performed.
+
+    OLD contract: the metadata write was an ``ON CONFLICT DO UPDATE``
+    that left ``version`` alone, so only the routing CAS moved the
+    counter — a start advanced the version by exactly 1.
+
+    NEW contract: every write goes through ``state_authority.apply``,
+    and ``apply`` does ``version += 1`` unconditionally — the approved
+    write path says so in words ("a metadata write, which moves the
+    version and nothing else", ``routing_repository.py``'s CAS-retry
+    note; "version 自增 = 写次数", the test design's per-plan-lock
+    table).  The start path performs exactly TWO declared writes — the
+    PlanState metadata persist (``ensure_row``) and the routing CAS
+    (``try_mark_phase``) — so the version advances by exactly 2, and the
+    audit trail names both of them.
+    """
     plans_dir, conn, _db_path = matrix_env
     plan_id = "20260901-matrix-persist"
     _seed_for_condition(plans_dir, conn, plan_id, "normal_plan")
@@ -514,9 +650,20 @@ def test_normal_plan_write_persists_to_db(matrix_env) -> None:
         f"routing stage must have transitioned to verification_running; "
         f"got {after['stage']!r}"
     )
-    assert int(after["version"]) == int(before["version"]) + 1, (
-        f"version must increment by exactly 1; got before={before['version']!r} "
-        f"after={after['version']!r}"
+    assert int(after["version"]) == int(before["version"]) + 2, (
+        f"version must increment by exactly the two writes the start "
+        f"performed (the PlanState metadata persist + the routing CAS); "
+        f"got before={before['version']!r} after={after['version']!r}"
+    )
+    # The two writes are pinned by NAME, not only by their number: the
+    # authority's audit trail says which writes happened, in order.
+    assert _audit_write_reasons(conn, plan_id) == [
+        "routing_repository.insert",           # the seed
+        "routing_repository.write_plan_state",  # the metadata persist
+        "routing_repository.try_mark_phase",    # the phase CAS
+    ], (
+        "the start's writes must be the two the approved write path "
+        "declares — the PlanState metadata persist and the routing CAS"
     )
 
 
@@ -562,7 +709,19 @@ def test_archived_plan_write_returns_410_and_db_zero_change(matrix_env) -> None:
 
 @pytest.mark.api_error_matrix
 def test_cas_conflict_distinguishes_stage_mismatch(matrix_env) -> None:
-    """A cas_predicate_fail on verify_start must return 409 with reason field."""
+    """A cas_predicate_fail on verify_start must return 409 with reason field.
+
+    2026-11-26 (the state-authority migration) — the refusal envelope
+    carries the reason as a CODE now.  OLD contract: the body said
+    ``"stage_mismatch"`` or ``"version_mismatch"`` in free text.  NEW
+    contract: the ONE envelope ``{"error": {"code", "current_phase",
+    "version"}}`` — ``code`` is the machine-decidable reason
+    (``STATE_NOT_ALLOWED``) and ``current_phase`` / ``version`` say
+    WHICH state refused.  The same facts are asserted (the refusal
+    happened, and it happened because of the phase), one more fact is
+    asserted (the version), and the reason no longer has to be read out
+    of prose.
+    """
     plans_dir, conn, _db_path = matrix_env
     plan_id = "20260901-matrix-conflict"
     _seed_for_condition(plans_dir, conn, plan_id, "cas_predicate_fail")
@@ -574,6 +733,9 @@ def test_cas_conflict_distinguishes_stage_mismatch(matrix_env) -> None:
         f"cas_predicate_fail must return 409; got HTTP {response.status_code}; "
         f"body={body_text!r}"
     )
-    assert "stage_mismatch" in body_text or "version_mismatch" in body_text, (
-        f"409 body must surface the conflict reason field; got {body_text!r}"
+    row = RoutingRepository(conn).current(plan_id) or {}
+    _assert_refusal_envelope(
+        body_text,
+        expected_phase=_CONDITION_PHASE["cas_predicate_fail"],
+        expected_version=int(row.get("version") or 0),
     )

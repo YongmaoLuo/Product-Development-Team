@@ -34,7 +34,10 @@ TDD spec (4 tests, the same ones pinned by the task brief):
 
   2. test_start_execution_409_when_already_executing
      After ``start`` succeeds, a second ``start`` returns 409 with
-     ``{"error": "conflict", "reason": "stage_mismatch"}``.
+     the ONE refusal envelope
+     ``{"error": {"code": "STATE_NOT_ALLOWED", "current_phase",
+     "version"}}`` (2026-11-25, repair-07 — it used to be
+     ``{"error": "conflict", "reason": "stage_mismatch"}``).
 
   3. test_start_execution_410_for_archived_plan
      An archived plan (dirname pre-2026-08-05) returns HTTP 410.
@@ -146,6 +149,16 @@ def execution_env(monkeypatch, tmp_path):
 
     monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
+    # 2026-11-25: the authority (``state_authority``) is now the writer
+    # of the routing row, and it resolves the database through
+    # ``config_paths.resolve_state_db_path()`` — i.e. through
+    # ``PDT_STATE_DB_PATH`` — NOT through ``server._state_db_path``.
+    # Patching the latter alone leaves the authority writing to a
+    # DIFFERENT file than the one this fixture seeds, so the row the
+    # route moves is not the row the test reads back.  Both seams have
+    # to point at the same file — the same pairing
+    # ``backend/tests/conftest.py``'s ``isolated_plans_dir`` installs.
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     server._execution_state.clear()
 
     # Block real subprocess spawn + daemon thread so the route's
@@ -250,15 +263,20 @@ def test_start_execution_succeeds_from_queued(execution_env):
 
 @pytest.mark.bug_2
 def test_start_execution_409_when_already_executing(execution_env):
-    """Second POST /api/execution/{id}/start → 409 stage_mismatch.
+    """Second POST /api/execution/{id}/start → 409 refusal envelope.
 
     **Bug 2 anchor**:  the old implementation accepted both calls
     silently — both passed through to ``subprocess.Popen``, leading
-    to two executors racing on the same plan.  The CAS in
-    ``RoutingRepository.try_mark_phase`` rejects the second call
-    because ``stage='executing'`` is NOT in
-    ``expected_phases=('queued', 'failed',
-    'completed')``.
+    to two executors racing on the same plan.  The authority's
+    admission rejects the second call because ``executing`` is NOT a
+    source phase for a start.
+
+    Old contract: the body was ``{"error": "conflict", "reason":
+    "stage_mismatch"}``.  New contract (2026-11-25, repair-07): the
+    ONE refusal envelope ``{"error": {"code", "current_phase",
+    "version"}}`` — the code says WHICH fact refused (the phase, not
+    the version), and the phase and the version say which state
+    refused.
     """
     plans_dir, conn, _db_path = execution_env
     plan_id = "20260810-twice-start"
@@ -286,12 +304,29 @@ def test_start_execution_409_when_already_executing(execution_env):
         f"got HTTP {second.status_code}; body={second.text!r}"
     )
     body = second.json()
-    assert body.get("error") == "conflict", (
-        f"409 body must report error=conflict; got {body!r}"
+    # 2026-11-25 (repair-07): every refusal travels in ONE envelope —
+    # ``{"error": {"code", "current_phase", "version"}}`` — so a caller
+    # can branch on the code without knowing which endpoint it called.
+    #
+    # Old contract: ``{"error": "conflict", "reason": "stage_mismatch"}``
+    # — a per-endpoint shape with one free-text reason.
+    # New contract: the machine-decidable code ``STATE_NOT_ALLOWED``
+    # (the PHASE refused, not the version), plus the phase and the
+    # version that refused, so the caller knows which state to re-read.
+    # The facts asserted here are NOT fewer than the old ones: the old
+    # test pinned "conflict" + "stage_mismatch"; the new one pins the
+    # code that says the same thing (the phase is not a legal source
+    # for this stage) AND the phase that refused AND the version.
+    assert body.get("error") == {
+        "code": "STATE_NOT_ALLOWED",
+        "current_phase": "executing",
+        "version": body["error"]["version"],
+    }, (
+        f"409 body must be the refusal envelope; got {body!r}"
     )
-    assert body.get("reason") == "stage_mismatch", (
-        f"409 reason must be stage_mismatch (not version_mismatch); "
-        f"got reason={body.get('reason')!r}; full body={body!r}"
+    assert isinstance(body["error"]["version"], int), (
+        f"the envelope must carry the version it refused against; "
+        f"got {body['error']['version']!r}"
     )
 
 

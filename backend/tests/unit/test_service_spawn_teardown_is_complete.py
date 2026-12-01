@@ -414,12 +414,34 @@ def test_a_started_service_is_written_down(tmp_path, monkeypatch):
 #: The service is started detached -- its own session -- so the
 #: watchdog's kill of the gate's process group does not reach it.
 #: That is the shape of the 2026-10-31 failure, reproduced.
+#:
+#: The service is started and written down by a **starter** of its own,
+#: whose exit the gate waits for.  The registry entry therefore names
+#: an owner that is *gone*: the reaper's own owner contract says that an
+#: owner that has been waited for is an orphan whose process the run
+#: has to give back, while a killed owner that nobody waited for is a
+#: zombie -- and a zombie still answers ``kill(pid, 0)``, so the answer
+#: to "is the owner still there?" then depends on the window between
+#: two liveness probes of a process that is already gone.  The fixture
+#: pins the contract -- the runner gives the service back -- and not
+#: that window.
 _HANGING_GATE_SOURCE = '''#!/usr/bin/env python3
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, {backend_dir!r})
+
+import orphan_reaper
+
+#: The starter: the process that starts the service and writes it
+#: down.  It is a process of its own, and the gate waits for it.
+_STARTER = """
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
 
 import orphan_reaper
 
@@ -434,6 +456,17 @@ orphan_reaper.register_spawned_process(
     name="backend.server",
 )
 print("SERVICE_PID=%d" % child.pid, flush=True)
+print("OWNER_PID=%d" % os.getpid(), flush=True)
+"""
+
+starter = subprocess.Popen(
+    [sys.executable, "-c", _STARTER, {backend_dir!r}],
+    stdout=subprocess.PIPE, text=True,
+)
+started = starter.stdout.read()
+starter.wait()
+sys.stdout.write(started)
+sys.stdout.flush()
 time.sleep(600)
 '''
 
@@ -449,6 +482,17 @@ def _service_pid(output: str) -> Optional[int]:
     return None
 
 
+def _owner_pid(output: str) -> Optional[int]:
+    """The pid of the process that wrote the service down, if it said."""
+    for line in output.splitlines():
+        if line.startswith("OWNER_PID="):
+            try:
+                return int(line.split("=", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
 def test_a_gate_that_was_killed_leaves_no_live_service(tmp_path):
     """The watchdog kills the gate; the service the gate started goes too.
 
@@ -457,6 +501,22 @@ def test_a_gate_that_was_killed_leaves_no_live_service(tmp_path):
     a session of its own -- is still there afterwards.  The runner is
     the process that outlives the gate, so the runner is the process
     that gives the service back.
+
+    OLD contract: the registry entry named the **gate** as the owner,
+    so the answer to "is the owner still there?" was read off a process
+    the watchdog had just killed -- and a killed owner that nobody
+    waited for is a zombie, which still answers ``kill(pid, 0)``.  The
+    entry's fate then turned on the window between two liveness probes
+    of a process that was already gone, and a CI runner under load saw
+    that window the wrong way round and left the service running.
+
+    NEW contract: the entry names an owner whose exit **was** waited
+    for -- the reaper's own owner contract, "a dead owner is an
+    orphan".  The scenario is unchanged (the gate is still killed from
+    the outside and never gets to clean up after itself) and both
+    assertions are unchanged; what the fixture pins is now the owner
+    the registry entry names, and the owner is asserted to be that
+    process.
     """
     gate = tmp_path / "hanging_gate.py"
     gate.write_text(
@@ -491,6 +551,24 @@ def test_a_gate_that_was_killed_leaves_no_live_service(tmp_path):
     assert isinstance(reaped, list) and pid in [
         int(entry["pid"]) for entry in reaped
     ], f"the runner did not record giving the service back: {reaped}"
+
+    # The entry the runner gave back names the owner it was written
+    # down by.  The owner is the process that started the service, and
+    # it is gone: the gate waited for it to exit, so its pid is gone
+    # rather than a zombie.  That is what makes the entry the runner's
+    # to give back -- an entry whose owner is still there is left to
+    # its owner, and the service would outlive the run.
+    owner_pid = _owner_pid(result.evidence.get("stdout_tail", ""))
+    assert owner_pid is not None, (
+        "the gate never said which process wrote the service down:\n"
+        + str(result.evidence.get("stdout_tail"))
+    )
+    entry = next(
+        item for item in reaped if int(item["pid"]) == pid
+    )
+    assert int(entry.get("owner_pid") or 0) == owner_pid, (
+        f"the entry the runner gave back names another owner: {entry}"
+    )
 
 
 def test_a_gate_that_finished_leaves_no_live_service(tmp_path):

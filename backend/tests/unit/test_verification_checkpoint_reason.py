@@ -44,7 +44,10 @@ if str(_BACKEND_DIR) not in sys.path:
 # ``server`` 必须先 import：``server`` 自己会 import ``routes.verification``，
 # 反过来先 import 会撞成半个模块的循环 import。
 import server  # noqa: E402,F401
-from routes.verification import _write_verification_checkpoint  # noqa: E402
+from routes.verification import (  # noqa: E402
+    _interrupted_task_rows,
+    _write_verification_checkpoint,
+)
 
 
 _VERIFICATION_PY = _BACKEND_DIR / "routes" / "verification.py"
@@ -209,7 +212,18 @@ def test_stop_call_site_passes_user_stopped():
 
 
 def test_stop_interrupted_tasks_say_user_stopped():
-    """``/stop`` 写下的被中断任务，理由也是 user_stopped。"""
+    """``/stop`` 写下的被中断任务，理由也是 user_stopped。
+
+    2026-11-26（状态权威迁移 / 硬约束 16）：**旧契约**是调用点自己写出那行
+    dict（``{"task_id": ..., "status": "interrupted", ..., "reason":
+    "user_stopped"}``），静态扫描在调用点就能读到那行字面量。**新契约**是那行
+    字面量搬进了 ``_interrupted_task_rows`` 这个构件，调用点改为把调用方的
+    reason 递进去 —— ``reason="user_stopped"``。
+
+    事实一条没少，还多了一条：任务级 reason 仍然是 ``user_stopped``，并且按
+    硬约束 16，任务记的是 **interrupted** 而不是 **failed** —— 被停止时正在
+    执行的任务是"因中断而欠下的活"，不是"被判失败的活"，resume 还要还它。
+    """
     call = _stop_checkpoint_call()
 
     interrupted = next(
@@ -217,15 +231,29 @@ def test_stop_interrupted_tasks_say_user_stopped():
         for kw in call.keywords
         if kw.arg == "interrupted_tasks"
     )
+    # The rows are built by a helper now, and the reason the operator's
+    # stop states travels into it as a keyword argument.
+    assert isinstance(interrupted, ast.Call), ast.dump(interrupted)
+    assert (
+        isinstance(interrupted.func, ast.Name)
+        and interrupted.func.id == "_interrupted_task_rows"
+    ), ast.dump(interrupted)
     reasons = [
-        element.value
-        for row in ast.walk(interrupted)
-        if isinstance(row, ast.Dict)
-        for key, element in zip(row.keys, row.values)
-        if isinstance(key, ast.Constant) and key.value == "reason"
+        kw.value
+        for kw in interrupted.keywords
+        if kw.arg == "reason"
     ]
     assert reasons, "the interrupted tasks of /stop must state a reason"
-    assert set(reasons) == {"user_stopped"}
+    assert len(reasons) == 1, reasons
+    assert isinstance(reasons[0], ast.Constant), ast.dump(reasons[0])
+    assert reasons[0].value == "user_stopped", ast.dump(reasons[0])
+
+    # And the rows that helper builds carry that reason — and are
+    # ``interrupted``, never ``failed`` (hard constraint 16).
+    rows = _interrupted_task_rows(["VP-003"], reason="user_stopped")
+    assert [row["reason"] for row in rows] == ["user_stopped"], rows
+    assert [row["status"] for row in rows] == ["interrupted"], rows
+    assert "failed" not in {row["status"] for row in rows}, rows
 
 
 if __name__ == "__main__":  # pragma: no cover - manual run helper

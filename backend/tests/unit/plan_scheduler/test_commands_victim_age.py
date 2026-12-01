@@ -50,6 +50,7 @@ from plan_scheduler.commands import CommandExecutor
 from plan_scheduler.config import DEFAULT_MIN_RUNTIME_SECONDS
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = pytest.mark.unit
 
@@ -179,10 +180,11 @@ class _World:
         execution row carries ``started_at``, the moment the plan's own
         work began, and that is the timestamp the eligibility rule reads.
         """
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, "verify_first_pass", _utc_iso(self.clock())),
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase="verify_first_pass",
+            updated_at=_utc_iso(self.clock()),
         )
         self.conn.execute(
             "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, "

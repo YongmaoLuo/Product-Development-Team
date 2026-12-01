@@ -32,6 +32,7 @@ import json
 from pathlib import Path
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: ``backend/tests/unit/test_*.py`` → repo root is three levels up.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -67,19 +68,22 @@ def _seed_routing_row(db_path: Path, plan_id: str, phase: str) -> None:
     conn = open_db(db_path)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, substage, current_phase, version, completed_phases, "
-            " review_rounds, flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, None, phase, 0, "[]", "{}", "{}",
-                json.dumps(
-                    {"status": "failed", "round": 1, "max_rounds": 3,
-                     "stop_reason": "no_repair_tasks"}
-                ),
-                "2026-10-25T00:00:00", "2026-10-25T00:00:00Z",
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase=phase,
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps(
+                {"status": "failed", "round": 1, "max_rounds": 3,
+                 "stop_reason": "no_repair_tasks"}
             ),
+            last_updated="2026-10-25T00:00:00",
+            updated_at="2026-10-25T00:00:00Z",
         )
         conn.commit()
     finally:

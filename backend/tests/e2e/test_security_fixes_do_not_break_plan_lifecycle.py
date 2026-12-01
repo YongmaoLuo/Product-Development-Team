@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any, Tuple
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # -- Marker contract ----------------------------------------------------------
@@ -383,11 +384,13 @@ def _seed_plan_sqlite(
     try:
         migrate(conn)
         now = _utcnow_iso()
-        conn.execute(
-            "INSERT OR IGNORE INTO plan_routing "
-            "(plan_id, current_phase, version, updated_at) "
-            "VALUES (?, ?, 0, ?)",
-            (plan_id, phase, now),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            ignore=True,
+            current_phase=phase,
+            version=0,
+            updated_at=now,
         )
         conn.execute(
             "INSERT OR IGNORE INTO plan_verification "

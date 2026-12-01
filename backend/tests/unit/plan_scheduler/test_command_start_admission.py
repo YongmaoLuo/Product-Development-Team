@@ -55,6 +55,7 @@ from plan_scheduler.capacity import CapacityLedger, admit_plan
 from plan_scheduler.commands import CommandExecutor
 from plan_scheduler.facts import PlanFactsReader
 from plan_scheduler.store import SqliteSchedulerStore
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 pytestmark = pytest.mark.unit
 
@@ -202,10 +203,12 @@ class _World:
         executes looks like.  ``started_at`` says when the plan's own
         work began — the moment the eligibility rule reads.
         """
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, "verify_first_pass", _utc_iso(self.clock())),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase="verify_first_pass",
+            updated_at=_utc_iso(self.clock()),
         )
         self.conn.execute(
             "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, "
@@ -254,10 +257,12 @@ class _World:
         looks for — and the queue row gives the plan a place in the
         line.
         """
-        self.conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, "queued", _utc_iso(self.clock())),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            self.conn,
+            plan_id,
+            current_phase="queued",
+            updated_at=_utc_iso(self.clock()),
         )
         self.conn.commit()
         self.store.enqueue(self.conn, plan_id)

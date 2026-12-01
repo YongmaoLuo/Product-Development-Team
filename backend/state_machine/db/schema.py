@@ -125,6 +125,29 @@ are created with ``CREATE TABLE IF NOT EXISTS`` and their indexes with
 ``CREATE [UNIQUE] INDEX IF NOT EXISTS``, so re-running the migration
 is a no-op.
 
+The executor-identity columns (2026-11-12) add to ``plan_routing`` the
+seven columns that answer "who owns this plan": ``executor_role`` /
+``executor_pid`` / ``executor_started_at`` / ``executor_epoch`` /
+``executor_token`` / ``lease_expires_at`` / ``last_applied_seq``.  The
+phase and the identity of whoever drives the plan live on the SAME row
+on purpose: split across two records they can disagree, and the
+disagreement stays invisible until a plan wedges.
+
+The same change adds ``state_audit`` — an append-only trail of what
+each writer tried to do and what the authority decided, in the same
+database as the authority row so that a state change and the audit row
+describing it can be written in ONE transaction.
+
+Both are pure additions in the sense the scheduler tables were: the new
+columns are appended with ``ALTER TABLE ... ADD COLUMN`` (nullable, or
+carrying a default), the new table is created with ``CREATE TABLE IF
+NOT EXISTS``, no existing column changes shape and no existing row is
+touched.  That is also why no schema version is bumped — the recorded
+version cannot tell an OLD ``plan_routing`` apart from a current one
+(the version row says "7" for both), so the upgrade is presence-guarded
+and runs on EVERY ``migrate`` call, exactly like the per-task
+deliverable columns.
+
 The framework-fix tables (2026-11-23) are the eight tables the
 framework-fix lane keeps its facts in — ``framework_fix_hit`` (every
 hit and its disposition), ``framework_fix_registry`` (the defect
@@ -205,6 +228,42 @@ CREATE TABLE IF NOT EXISTS plan_routing (
   verification TEXT,
   last_updated TEXT,
   updated_at TEXT NOT NULL,
+  -- ----------------------------------------------------------------
+  -- Executor identity (2026-11-12).  The phase and the identity of
+  -- whoever is driving the plan live on the SAME row: split across two
+  -- records they can disagree, and the disagreement stays invisible
+  -- until a plan wedges.  One read answers "where is it" and "who owns
+  -- it" at the same time, out of the same record.
+  --
+  -- Every column here is nullable -- or carries a default -- because
+  -- they are appended to an existing table with ``ALTER TABLE ... ADD
+  -- COLUMN``: a row that existed before them must survive the upgrade
+  -- untouched, and a row written by a writer that knows nothing about
+  -- them must still be accepted.
+  --
+  --   executor_role       -- which executor owns the plan
+  --                         ("execution" / "verification" / ...);
+  --                         NULL when nobody does.
+  --   executor_pid        -- the OS process id of that executor.
+  --   executor_started_at -- when that executor took the plan.
+  --   executor_epoch      -- the generation counter: every takeover
+  --                         bumps it, so a fact written by an older
+  --                         generation is recognisable as stale.
+  --   executor_token      -- the opaque token the executor's child
+  --                         process carries; its fact rows carry it
+  --                         back.
+  --   lease_expires_at    -- when the executor's lease runs out.
+  --   last_applied_seq    -- the sequence number of the last fact row
+  --                         applied to this plan, so a restarted
+  --                         backend resumes the replay here.
+  -- ----------------------------------------------------------------
+  executor_role TEXT,
+  executor_pid INTEGER,
+  executor_started_at TEXT,
+  executor_epoch INTEGER,
+  executor_token TEXT,
+  lease_expires_at TEXT,
+  last_applied_seq INTEGER NOT NULL DEFAULT 0,
   -- Which kind of plan this is (2026-11-23).  ``normal`` is an
   -- ordinary business plan; ``framework_fix`` is a repair plan the
   -- framework-fix lane created for a defect in the framework itself.
@@ -468,6 +527,35 @@ _PLAN_DECISION_CONTEXT_COLUMNS: tuple[tuple[str, str], ...] = (
 _DDL_PLAN_DECISIONS_INDEX = """
 CREATE INDEX IF NOT EXISTS idx_plan_decisions_plan_status
   ON plan_decisions(plan_id, status)
+"""
+
+#: The audit trail (2026-11-12): an append-only record of what each
+#: writer tried to do to the authority, and of what the authority
+#: decided.
+#:
+#: It lives in the SAME database as ``plan_routing`` on purpose: a
+#: state change and the audit row that describes it are written in one
+#: transaction, and an audit trail in another file cannot be that
+#: precise.  It is append-only -- rows are added, never edited -- so it
+#: carries no primary key of its own: the rowid orders the trail.
+#:
+#: The columns are the ones the architecture names: ``plan_id`` / ``ts``
+#: / ``actor_role`` / ``epoch`` / ``expect`` / ``outcome`` /
+#: ``reason_code`` / ``detail``.  There is deliberately NO ``seq``
+#: column: the sequence number of a fact lives on the routing row
+#: (``last_applied_seq``) and on the fact rows themselves, and a second
+#: copy of it here would be a second thing to keep in agreement.
+_DDL_STATE_AUDIT = """
+CREATE TABLE IF NOT EXISTS state_audit (
+  plan_id TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  actor_role TEXT,
+  epoch INTEGER,
+  expect TEXT,
+  outcome TEXT,
+  reason_code TEXT,
+  detail TEXT
+)
 """
 
 _DDL_SCHEMA_VERSION = """
@@ -967,6 +1055,57 @@ _V5_STAGE_TO_PHASE: dict[str, str] = {
 }
 
 
+def _sql_literal(value: str) -> str:
+    """A SQL string literal for *value*.
+
+    The values that go through here are the phase vocabulary, so they
+    are plain identifiers; the quoting is done anyway, because a value
+    that needed it must not turn into a syntax error in the middle of a
+    migration.
+    """
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _v5_backfill_case() -> str:
+    """The expression that decides the rebuilt row's ``current_phase``.
+
+    The rule, in SQL:
+
+      * ``current_phase`` non-empty → **kept verbatim**.  It carries the
+        richer vocabulary and is the survivor of the two columns, so it
+        wins every disagreement.
+      * ``current_phase`` NULL / empty → derived from ``stage`` via
+        :data:`_V5_STAGE_TO_PHASE`; anything not in that map is already
+        shared vocabulary and passes through.
+      * neither → ``'interview'`` (the column default).
+
+    The expression is **part of the copy**, not a statement of its own.
+    The collapse used to backfill with an ``UPDATE`` before the
+    rebuild, which made this module a second writer of the authority
+    row -- and the one writer the architecture allows is the authority
+    itself.  Computing the value inside the copy keeps the migration to
+    what a migration is: a change of shape, not a change of opinion
+    about a row.
+    """
+    stage_branches = "".join(
+        f" WHEN stage = {_sql_literal(stage)} THEN {_sql_literal(phase)}"
+        for stage, phase in _V5_STAGE_TO_PHASE.items()
+    )
+    return (
+        "CASE"
+        " WHEN current_phase IS NOT NULL AND current_phase != ''"
+        " THEN current_phase"
+        " WHEN stage IS NULL OR stage = '' THEN 'interview'"
+        f"{stage_branches}"
+        " ELSE stage END"
+    )
+
+
+#: The expression the rebuild's ``SELECT`` evaluates.  Built once, from
+#: the same map the old backfill used, so the two cannot drift apart.
+_V5_BACKFILL_CASE = _v5_backfill_case()
+
+
 def _v5_collapse_routing_stage(conn: sqlite3.Connection) -> None:
     """Drop ``plan_routing.stage``; ``current_phase`` becomes the only column.
 
@@ -984,6 +1123,14 @@ def _v5_collapse_routing_stage(conn: sqlite3.Connection) -> None:
         :data:`_V5_STAGE_TO_PHASE`; anything not in that map is already
         shared vocabulary and passes through.
       * neither → ``'interview'`` (the column default).
+
+    The rule is evaluated **by the copy itself** (see
+    :func:`_v5_backfill_case`), not by a statement of its own.  The
+    collapse used to backfill with an ``UPDATE`` before the rebuild,
+    which made this module a second writer of the authority row — and
+    the only writer of an authority row is the authority.  A migration
+    changes the shape of a table; it does not get an opinion about a
+    row.
 
     Guarded by a column-presence check rather than a version number so
     it is self-describing and idempotent: once ``stage`` is gone the
@@ -1018,22 +1165,18 @@ def _v5_collapse_routing_stage(conn: sqlite3.Connection) -> None:
                 conn.execute("COMMIT")
             return
 
-        # Step 1: materialise the surviving value into ``current_phase``
-        # for every row that does not already have one.
-        cur = conn.execute(
-            "SELECT plan_id, stage FROM plan_routing "
+        # Step 1: how many rows the backfill has to decide.  The value
+        # itself is computed by the copy below -- the backfill is part
+        # of the rebuild, not a write of its own.
+        backfilled = conn.execute(
+            "SELECT count(*) FROM plan_routing "
             "WHERE current_phase IS NULL OR current_phase = ''"
-        )
-        backfilled = 0
-        for plan_id, stage in cur.fetchall():
-            phase = _V5_STAGE_TO_PHASE.get(stage, stage) or "interview"
-            conn.execute(
-                "UPDATE plan_routing SET current_phase = ? WHERE plan_id = ?",
-                (phase, plan_id),
-            )
-            backfilled += 1
+        ).fetchone()[0]
 
-        # Step 2: rebuild without ``stage``.
+        # Step 2: rebuild without ``stage``.  The copy evaluates the
+        # backfill rule as it goes (see :func:`_v5_backfill_case`), so
+        # the surviving phase of every row is decided in the same
+        # statement that carries it into the new table.
         conn.execute("DROP TABLE IF EXISTS plan_routing_v5")
         conn.execute(_DDL_PLAN_ROUTING.replace(
             "CREATE TABLE IF NOT EXISTS plan_routing",
@@ -1045,7 +1188,7 @@ def _v5_collapse_routing_stage(conn: sqlite3.Connection) -> None:
             " plan_id, current_phase, substage, version, completed_phases,"
             " review_rounds, flags, verification, last_updated, updated_at"
             ") SELECT "
-            " plan_id, COALESCE(NULLIF(current_phase, ''), 'interview'),"
+            " plan_id, " + _V5_BACKFILL_CASE + ","
             " substage, version, completed_phases, review_rounds, flags,"
             " verification, last_updated, updated_at "
             "FROM plan_routing"
@@ -1324,6 +1467,99 @@ def _add_missing_plan_task_columns(conn: sqlite3.Connection) -> None:
             pass
 
 
+#: The executor-identity columns ``plan_routing`` gained on 2026-11-12.
+#:
+#: They answer "who owns this plan" from the SAME row that says which
+#: phase the plan is in — one record, one read, and no second source of
+#: truth that can disagree with the first.
+#:
+#: Every declaration is nullable or carries a default, because these
+#: columns are appended to an existing table with ``ALTER TABLE ... ADD
+#: COLUMN``: a row that existed before them must survive the upgrade
+#: untouched, and a row written by a writer that knows nothing about
+#: them must still be accepted.
+#:
+#: The order is the order they are appended in, which is also the order
+#: a freshly created table gets them from :data:`_DDL_PLAN_ROUTING`.
+_ROUTING_IDENTITY_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("executor_role", "TEXT"),
+    ("executor_pid", "INTEGER"),
+    ("executor_started_at", "TEXT"),
+    ("executor_epoch", "INTEGER"),
+    ("executor_token", "TEXT"),
+    ("lease_expires_at", "TEXT"),
+    ("last_applied_seq", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _add_missing_plan_routing_columns(conn: sqlite3.Connection) -> None:
+    """Add the executor-identity columns a routing table created before them lacks.
+
+    ``CREATE TABLE IF NOT EXISTS`` cannot change a table that already
+    exists, so a database written by an older backend keeps the ten
+    columns it was created with — and a row that cannot say WHO owns
+    the plan is a row whose phase and owner live in two places, which
+    is the split this migration exists to close.
+
+    The upgrade is therefore *additive*: read the live column set with
+    ``PRAGMA table_info`` and ``ALTER TABLE`` the missing ones in.  The
+    read is what makes it safe to run on every ``migrate``: a current
+    table has all seven columns, so the step costs one ``PRAGMA`` and
+    no write lock — the hot path a per-request connection open depends
+    on is untouched.
+
+    ``ALTER TABLE ... ADD COLUMN`` appends, so an upgraded table ends
+    up with the same column order as one created by the DDL above.
+    """
+    existing = {
+        row[1] for row in conn.execute("PRAGMA table_info(plan_routing)")
+    }
+    if not existing:
+        # ``plan_routing`` itself is missing — a database whose
+        # ``schema_version`` row says "current" but whose table was
+        # dropped by hand.  The version-gated schema pass owns creating
+        # the table; this step only upgrades a table that is there.
+        return
+    for name, column_type in _ROUTING_IDENTITY_COLUMNS:
+        if name in existing:
+            continue
+        try:
+            conn.execute(
+                f"ALTER TABLE plan_routing ADD COLUMN {name} {column_type}"
+            )
+        except sqlite3.OperationalError:
+            # Another process added the column between the PRAGMA and
+            # the ALTER (SQLite's write lock serialises the two, so
+            # this is the only way to lose the race).  The column is
+            # there, which is all this step wanted.
+            pass
+
+
+def _ensure_state_audit(conn: sqlite3.Connection) -> None:
+    """Create ``state_audit`` when it is missing.
+
+    Self-describing, in the same spirit as :func:`_ensure_plan_decisions`
+    and :func:`_ensure_scheduler_tables`: the *presence of the table* is
+    the logbook, not the ``schema_version`` row.  :func:`migrate`
+    deliberately skips the schema-shape DDL on a database whose recorded
+    version is already current, so a version-gated step would leave an
+    operator's database without its audit trail forever.
+
+    One lookup on ``sqlite_master`` per ``migrate`` call turns that into
+    a no-op: the table is created on the first call and costs one read
+    on every call after that.  The DDL is ``IF NOT EXISTS``, so two
+    processes racing here serialise on SQLite's write lock and the loser
+    gets a no-op rather than an error.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='state_audit'"
+    ).fetchone()
+    if row is not None:
+        return
+    conn.execute(_DDL_STATE_AUDIT)
+
+
 def _ensure_scheduler_tables(conn: sqlite3.Connection) -> None:
     """Create the scheduler tables and their indexes when missing.
 
@@ -1563,6 +1799,25 @@ def migrate(conn: sqlite3.Connection) -> None:
     # presence guard is what makes a database that somehow missed the
     # tables heal itself instead of failing every later read.
     _ensure_scheduler_tables(conn)
+
+    # The executor-identity columns on ``plan_routing`` are ensured on
+    # EVERY call, for the same reason the per-task deliverable columns
+    # are: the recorded schema version cannot tell an OLD routing table
+    # apart from a current one (the version row says "7" for both), and
+    # a routing row that predates the identity columns cannot say WHO
+    # owns the plan -- the phase and the owner would then live in two
+    # places that can disagree.  The guard is the presence of the
+    # columns themselves rather than the version row, so an operator's
+    # database written by an older backend is upgraded in place instead
+    # of being left behind.  See ``_add_missing_plan_routing_columns``.
+    _add_missing_plan_routing_columns(conn)
+
+    # The audit table is ensured on EVERY call, for the same reason the
+    # HITL table is: it is a NEW table next to the authority row, so it
+    # must be created on a database that already reached the current
+    # version, and its presence is a better logbook than the version
+    # row.  See ``_ensure_state_audit``.
+    _ensure_state_audit(conn)
 
     # The framework-fix tables are ensured on EVERY call, for the same
     # reason the scheduler tables are: the framework-fix lane's own

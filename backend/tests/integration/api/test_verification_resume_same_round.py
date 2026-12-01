@@ -62,6 +62,27 @@ PLAN_ID = "20261020-resume-same-round"
 
 VP_IDS = ["VP-001", "VP-002", "VP-003"]
 
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25: a handle record is the process, the role, the
+#: generation, the token and the plan directory.  It carries no status
+#: string and no round fact, because those are the second answer to
+#: "is the round running?" and the second answer is the one that goes
+#: stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
+def _assert_handle_registry_holds_handles_only() -> None:
+    """The handle registry carries handle fields — and nothing else."""
+    for plan_id, record in server._verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; "
+            f"plan {plan_id!r} carries {sorted(extra)!r}"
+        )
+
 #: The verdicts the interrupted round had already reached. The shape is
 #: the executor's own (``verification_executor.py`` writes ``vp_id`` /
 #: ``status`` / ``reasons`` / ``evidence``).
@@ -87,7 +108,22 @@ ROUND_VERDICTS = [
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    """Per-test plans directory + state.db isolation."""
+    """Per-test plans directory + state.db isolation.
+
+    2026-11-25 (the state-authority migration): the round's own facts
+    (its status, its round number, the ``recovered`` marker) live in
+    ``server._verification_legacy_state`` — that is where the
+    production writers put them.  ``server._verification_state`` is the
+    HANDLE registry: a record there carries the process, the role, the
+    generation, the token and the plan directory, and nothing else.
+
+    Old contract: every fact was read from and written to
+    ``server._verification_state``.
+    New contract: the facts are read from and written to
+    ``server._verification_legacy_state``, and the handle registry is
+    additionally proven to hold handle fields ONLY — which the old test
+    said nothing about.
+    """
     plans_dir = tmp_path / "plans"
     plans_dir.mkdir()
     db_path = tmp_path / "state.db"
@@ -99,11 +135,14 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
     server._execution_state.clear()
+    server._verification_legacy_state.clear()
     server._verification_state.clear()
 
     yield plans_dir, db_path
 
+    _assert_handle_registry_holds_handles_only()
     server._execution_state.clear()
+    server._verification_legacy_state.clear()
     server._verification_state.clear()
     conn.close()
 
@@ -158,7 +197,7 @@ def stub_auto_loop(monkeypatch):
 
     def _fake(plan_id, plan_dir, project_dir, max_rounds=None, tool=None,
               start_round=1):
-        state = server._verification_state.get(plan_id) or {}
+        state = server._verification_legacy_state.get(plan_id) or {}
         calls.append({
             "plan_id": plan_id,
             "max_rounds": max_rounds,
@@ -396,7 +435,7 @@ def test_start_after_hard_kill_recovers_stage(env, client, init_round_calls,
         plans_dir, db_path, phase="verification_running", round_n=2,
         status=None,
     )
-    server._verification_state[PLAN_ID] = {
+    server._verification_legacy_state[PLAN_ID] = {
         "plan_id": PLAN_ID,
         "verification_status": "running",
         "verification_round": 2,
@@ -435,7 +474,7 @@ def test_resume_after_hard_kill_actually_runs_the_round(env, client,
         plans_dir, db_path, phase="verification_running", round_n=2,
         status=None,
     )
-    server._verification_state[PLAN_ID] = {
+    server._verification_legacy_state[PLAN_ID] = {
         "plan_id": PLAN_ID,
         "verification_status": "running",
         "verification_round": 2,
@@ -489,7 +528,7 @@ def test_recovery_marks_recovered(env):
 
     server._recover_verification_states(plans_dir)
 
-    recovered = server._verification_state.get(PLAN_ID)
+    recovered = server._verification_legacy_state.get(PLAN_ID)
     assert recovered is not None, "the running plan must be recovered"
     assert recovered.get("recovered") is True
     assert recovered.get("thread") is None

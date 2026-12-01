@@ -61,6 +61,7 @@ from state_machine.repositories.routing_repository import RoutingRepository
 from state_machine.repositories.verification_repository import (
     VerificationRepository,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -133,11 +134,13 @@ def _seed_plan(
     caller who wants the plan to be *excluded* (e.g. by setting a
     non-executing routing stage) overrides the keyword args.
     """
-    conn.execute(
-        "INSERT INTO plan_routing "
-        "(plan_id, current_phase, substage, version, updated_at) "
-        "VALUES (?, ?, ?, 0, ?)",
-        (plan_id, stage, None, "2026-08-05T00:00:00Z"),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=stage,
+        substage=None,
+        version=0,
+        updated_at="2026-08-05T00:00:00Z",
     )
     conn.execute(
         "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, stop_reason, task_progress, next_run_at, card_state, flags, exec_pid, exec_status, started_at, updated_at) VALUES (?, 0, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?)",

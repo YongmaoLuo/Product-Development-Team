@@ -110,6 +110,13 @@ router = APIRouter()
 
 import server as _server  # noqa: E402  (late binding — see the module docstring)
 
+# The one rendering point.  ``/api/plan/{id}/state`` used to answer from
+# ``PlanState.get_state()`` — a FOURTH independent source, with its own
+# legacy sidecar fallback — so a reader that compared it with the status
+# endpoints was comparing four answers about one plan.  Now it renders
+# the same snapshot through ``plan_status.render_status``.
+import plan_status  # noqa: E402
+
 
 class StartInterviewRequest(_server.StartInterviewRequest):
     """``POST /api/interview/start``'s body, plus the plan's hook binding.
@@ -1454,13 +1461,37 @@ def add_test_decision_point(plan_id: str, req: _server.AddDecisionPointRequest):
 
 @router.get("/api/plan/{plan_id}/state")
 def get_plan_state(plan_id: str):
-    """Get plan workflow state."""
+    """Get plan workflow state.
+
+    The state the card reads.  It used to answer from
+    ``PlanState.get_state()`` alone — a source of its own, with its own
+    legacy fallback — so it could describe a different record than the
+    status endpoints did.  Now the envelope is rendered from the ONE
+    snapshot every outlet uses, and the state's own fields (the flags,
+    the completed phases, the review rounds) are published beside it.
+    """
     plan_dir = _server._plan_dir(plan_id)
     if not plan_dir.exists():
         raise HTTPException(404, "Plan not found")
 
     state = _server.PlanState(plan_dir)
-    return state.get_state()
+    payload = state.get_state()
+    try:
+        # The reader's door, not the bare assembly: a directory that holds
+        # both branches' artefacts is a legal plan (the task list owns it,
+        # the plan document is an additional artefact), and this route
+        # carries that rule — so it gets the plan's real phase instead of
+        # a degraded snapshot.  See ``plan_status.build_plan_status_for_reader``.
+        snapshot = plan_status.build_plan_status_for_reader(plan_id)
+    except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
+        _server.logger.exception(
+            "[plan_state] the snapshot of plan=%s could not be read", plan_id,
+        )
+        snapshot = plan_status.degraded_status(plan_id)
+    return {
+        **payload,
+        **plan_status.render_status(snapshot, "state"),
+    }
 
 
 def read_plan_routing_row(plan_id: str) -> Optional[dict[str, Any]]:

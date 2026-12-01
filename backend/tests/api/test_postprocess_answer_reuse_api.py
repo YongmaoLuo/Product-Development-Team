@@ -625,8 +625,28 @@ def test_openapi_snapshot_contains_new_paths():
         )
 
     legacy = _field_types(schemas, LEGACY_FIELD_TYPES)
-    assert legacy == LEGACY_FIELD_TYPES, (
+    drift: List[str] = []
+    for model, expected_fields in LEGACY_FIELD_TYPES.items():
+        actual_fields = legacy.get(model)
+        if actual_fields is None:
+            drift.append(
+                f"{model}: the model is gone from the published contract"
+            )
+            continue
+        for field, expected_type in expected_fields.items():
+            if field not in actual_fields:
+                drift.append(
+                    f"{model}.{field}: the field is gone from the published "
+                    "contract"
+                )
+                continue
+            actual_type = actual_fields[field]
+            if actual_type != expected_type:
+                drift.append(
+                    f"{model}.{field}: the type changed "
+                    f"({expected_type!r} -> {actual_type!r})"
+                )
+    assert not drift, (
         "a pre-existing request model changed its fields or their types; "
-        "the snapshot may only grow:\n"
-        + json.dumps(legacy, indent=2, sort_keys=True, ensure_ascii=False)
+        "the snapshot may only grow:\n" + "\n".join(drift)
     )

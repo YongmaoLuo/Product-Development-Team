@@ -517,7 +517,7 @@ def test_reset_rounds_enforces_immutable_cap(tmp_path, monkeypatch):
     plan_dir = tmp_path / "plans" / plan_id
     plan_dir.mkdir(parents=True)
     monkeypatch.setattr(server, "PLANS_DIR", tmp_path / "plans")
-    monkeypatch.setattr("server._state_db_path", lambda *_: str(tmp_path / "state.db"))
+    monkeypatch.setattr("server._state_db_path", lambda *_: tmp_path / "state.db")
 
     con = _open_db(str(tmp_path / "state.db"))
     _migrate(con)
@@ -580,7 +580,7 @@ def test_reset_rounds_resets_counter_not_cap(tmp_path, monkeypatch):
     plan_dir = tmp_path / "plans" / plan_id
     plan_dir.mkdir(parents=True)
     monkeypatch.setattr(server, "PLANS_DIR", tmp_path / "plans")
-    monkeypatch.setattr("server._state_db_path", lambda *_: str(tmp_path / "state.db"))
+    monkeypatch.setattr("server._state_db_path", lambda *_: tmp_path / "state.db")
 
     con = _open_db(str(tmp_path / "state.db"))
     _migrate(con)
@@ -674,12 +674,29 @@ def test_reset_rounds_resets_counter_not_cap(tmp_path, monkeypatch):
 
 
 
-def test_start_handler_rejects_when_next_round_exceeds_max_rounds(monkeypatch):
+def test_start_handler_rejects_when_next_round_exceeds_max_rounds(
+    monkeypatch, tmp_path,
+):
     """Smoke test of the start handler ceiling check via TestClient.
 
     We don't exercise the full happy path (that would require spinning
     up SQLite + routing + a real project_dir); we only verify that
     the ceiling check fires its 409 response.
+
+    2026-11-26 (the state-authority migration): a start is **admitted**
+    before it is **budgeted**.  The authority checks the phase first, so
+    only an admitted start ever reaches the ceiling check.
+
+    OLD contract: the ceiling check was the first thing the handler did,
+    so a fixture with no routing row at all still reached it, and the
+    refusal body was the ceiling body.
+
+    NEW contract: the fixture has to put the plan at a phase a
+    verification round may start from (``executing``) — and then the
+    ceiling check fires exactly as before.  The refusal that comes
+    BEFORE it (a plan whose phase does not allow a round) travels in the
+    ONE envelope (``{"error": {"code", "current_phase", "version"}}``),
+    so both contracts are asserted here: two refusals, two shapes.
     """
     from server import _open_verification_state
 
@@ -696,9 +713,27 @@ def test_start_handler_rejects_when_next_round_exceeds_max_rounds(monkeypatch):
 
     # We patch the existence check so we get past the early 404.
     import server as srv
-    monkeypatch.setattr(srv, "PLANS_DIR", Path("/tmp/_plan_dir"))
-    (Path("/tmp/_plan_dir")).mkdir(parents=True, exist_ok=True)
-    (Path("/tmp/_plan_dir") / plan_id).mkdir(parents=True, exist_ok=True)
+    plans_dir = tmp_path / "plans"
+    monkeypatch.setattr(srv, "PLANS_DIR", plans_dir)
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    (plans_dir / plan_id).mkdir(parents=True, exist_ok=True)
+    # The plan the ceiling check is about: a verification round may
+    # start from ``executing``, so the admission lets it through and
+    # the budget check is what answers.
+    (plans_dir / plan_id / "plan_state.json").write_text(
+        json.dumps({
+            "plan_id": plan_id,
+            "current_phase": "executing",
+            "completed_phases": [],
+            "review_rounds": {"prd": 0, "arch": 0, "test": 0},
+            "flags": {"arch_enabled": False, "test_enabled": False},
+        }),
+        encoding="utf-8",
+    )
+    # A plan with no state at all: its phase is the default one, which
+    # is not a phase a verification round may start from.
+    no_phase_plan = "t-ceiling-no-phase"
+    (plans_dir / no_phase_plan).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(srv, "_get_project_dir", lambda _: "/tmp/_dummy_project")
 
     import sys
@@ -708,18 +743,33 @@ def test_start_handler_rejects_when_next_round_exceeds_max_rounds(monkeypatch):
     from server import start_verification, StartVerificationRequest
 
     req = StartVerificationRequest(max_rounds=5)
+
+    # (1) The refusal that comes first: the phase does not allow a
+    #     round.  ONE envelope — the code says which fact it was, the
+    #     phase and the version say WHICH state refused.
+    refused = start_verification(no_phase_plan, req)
+    assert isinstance(refused, Response), f"unexpected return type: {type(refused)}"
+    assert refused.status_code == 409, refused.body
+    envelope = json.loads(refused.body)
+    assert set(envelope) == {"error"}, envelope
+    error = envelope["error"]
+    assert set(error) == {"code", "current_phase", "version"}, error
+    assert error["code"] == "STATE_NOT_ALLOWED", error
+    assert error["current_phase"] == "interview", error
+    assert error["version"] == 0, error
+
+    # (2) The ceiling refusal: the plan is admitted, and the budget
+    #     says the next round is past ``max_rounds``.
     result = start_verification(plan_id, req)
 
     # JSONResponse is the actual return type. Check for the ceiling marker.
-    if isinstance(result, Response):
-        assert result.status_code == 409
-        body = json.loads(result.body)
-        assert body["error"] == "max_rounds_exceeded"
-        assert "round 5" in body["detail"]
-    else:
-        # If it's a dict, the ceiling check probably short-circuited.
-        # That'd be wrong, but let's be permissive.
-        pytest.fail(f"unexpected return type: {type(result)}")
+    assert isinstance(result, Response), f"unexpected return type: {type(result)}"
+    assert result.status_code == 409
+    body = json.loads(result.body)
+    assert body["error"] == "max_rounds_exceeded"
+    assert "round 5" in body["detail"]
+    assert "max_rounds=5" in body["detail"]
+    assert "reset_rounds" in body["action"]
 
 
 # ----------------------------------------------------------------------------
@@ -737,7 +787,7 @@ def plan_with_inflight_round(tmp_path, monkeypatch):
     plan_id = "t-persist-terminal"
     plan_dir = tmp_path / "plans" / plan_id
     plan_dir.mkdir(parents=True)
-    monkeypatch.setattr("server._state_db_path", lambda *_: str(tmp_path / "state.db"))
+    monkeypatch.setattr("server._state_db_path", lambda *_: tmp_path / "state.db")
 
     from state_machine.db.connection import open as _open_db
     from state_machine.db.schema import migrate as _migrate

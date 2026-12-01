@@ -20,7 +20,7 @@ that are working*.
 ``used`` is the union of two sources — the database's rows and the live
 set (:func:`server._live_plan_ids`) — and the round that ``/start``
 begins is in **both**: its own ``plan_verification`` row says
-``running``, and the in-memory record says ``running`` too.  To see the
+``running``, and the round's own record says ``running`` too.  To see the
 live set's own contribution, the row has to be quiet — and a row that
 has not been refreshed for fifteen minutes is exactly what a round that
 is alive but busy looks like to the reader
@@ -57,7 +57,7 @@ Going down again
 ``used`` has to come back down when the round is over.  The round ends
 the way production ends it: ``POST /api/verification/{id}/stop`` parks
 the plan at the plan-level stopping phase and answers ``stopping``, and
-the background layer marks the in-memory record ``loop_stopped`` and
+the background layer marks the round's own record ``loop_stopped`` and
 parks the persistent rows once the plan is quiet.  ``loop_stopped`` is
 not in ``_VERIFICATION_IN_FLIGHT_STATUSES``, so the live set no longer
 names the plan — the record itself stays, it is the predicate that
@@ -316,17 +316,22 @@ def _wait_for_the_release(plan_id: str, *, timeout: float = 30.0) -> bool:
 
     The stop is a process (2026-11-20): the request answers
     ``stopping`` and the background layer writes the terminal verdict
-    once the plan is quiet.  The in-memory status is the LAST of those
-    writes, so waiting for it is waiting for the whole release.
+    once the plan is quiet.  The round record's status is the LAST of
+    those writes — the persistent row and the routing row are written
+    before it — so waiting for it is waiting for the whole release.
+
+    The record is read through :func:`server._legacy_round_record`: the
+    round's own facts live in the round's own table, and the handle
+    registry is not a place to read them from.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        state = server._verification_state.get(plan_id) or {}
-        if state.get("verification_status") == "loop_stopped":
+        record = server._legacy_round_record(plan_id) or {}
+        if record.get("verification_status") == "loop_stopped":
             return True
         time.sleep(0.05)
-    state = server._verification_state.get(plan_id) or {}
-    return state.get("verification_status") == "loop_stopped"
+    record = server._legacy_round_record(plan_id) or {}
+    return record.get("verification_status") == "loop_stopped"
 
 
 def _verification_row(plan_id: str) -> dict:
@@ -396,13 +401,13 @@ def test_start_verification_increments_used(
         "negative control it was meant to be"
     )
     # The rows alone hold nothing: the round's own row has gone quiet,
-    # and what is left is the in-memory record.
+    # and what is left is the live set.
     assert _active_plans_without_the_live_set() == []
-    # And that record says the round is running.
+    # And the round's own record says the round is running.
     assert plan.plan_id in server._live_plan_ids()
-    assert server._verification_state[plan.plan_id]["verification_status"] == (
-        "running"
-    )
+    record = server._legacy_round_record(plan.plan_id)
+    assert record is not None, "the round left no record of itself"
+    assert record["verification_status"] == "running"
 
     # The round is ended the way production ends it, so this case's own
     # teardown cannot be mistaken for the release path being exercised.
@@ -493,10 +498,10 @@ def test_stopping_verification_decrements_used(
 
     # b) The record the process kept: the route demotes it, it does not
     #    delete it.
-    assert plan.plan_id in server._verification_state
-    state = server._verification_state[plan.plan_id]
-    assert state["verification_status"] == "loop_stopped"
-    assert state["stop_reason"] == "user_stopped"
+    record = server._legacy_round_record(plan.plan_id)
+    assert record is not None, "the round's record was deleted, not demoted"
+    assert record["verification_status"] == "loop_stopped"
+    assert record["stop_reason"] == "user_stopped"
 
     # c) The persistent row says the same thing.
     assert _verification_row(plan.plan_id)["verification_status"] == (

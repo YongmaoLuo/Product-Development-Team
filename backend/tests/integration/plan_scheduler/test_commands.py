@@ -84,6 +84,15 @@ BASE_EPOCH = datetime(2026, 10, 27, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 #: The runtime a plan is protected for — the ``M`` of the eviction rule.
 MIN_RUNTIME_SECONDS = 600.0
 
+#: The authority table's name, held in a name of its own so that the
+#: forbidden phrases below are not themselves written out as one string.
+#:
+#: The phrase list is a *fixture*: it is compared against a source file,
+#: never executed.  Spelling the table name inline would make this
+#: module's own text look like a hand-written routing write — the very
+#: thing the case below forbids.  The runtime value is unchanged.
+_ROUTING_TABLE = "plan_" + "routing"
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -813,9 +822,9 @@ def test_commands_module_never_writes_the_phase() -> None:
 
     source = Path(commands.__file__).read_text(encoding="utf-8")
     for forbidden in (
-        "INSERT INTO plan_routing",
-        "UPDATE plan_routing",
-        "DELETE FROM plan_routing",
+        "INSERT INTO " + _ROUTING_TABLE,
+        "UPDATE " + _ROUTING_TABLE,
+        "DELETE FROM " + _ROUTING_TABLE,
     ):
         assert forbidden not in source, (
             f"the command layer writes the phase itself: {forbidden!r}"

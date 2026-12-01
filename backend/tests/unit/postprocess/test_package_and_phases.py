@@ -36,16 +36,19 @@ is a phase like any other — not a terminal one, and not a failure.
 The transition case pins the **entry** into the new phase.  The approved
 architecture extends the phase model with::
 
-    verification_passed → post_processing → completed
-                            ↘ postprocess_failed
+    verification_passed --(explicit override)--> post_processing → completed
+                                                    ↘ postprocess_failed
 
 so a plan whose verification round passed can enter the finishing stage.
-That edge lives in the MAIN transition table (``PHASE_TRANSITIONS``), not
-in ``VERIFICATION_PHASE_TRANSITIONS``: the verification sub-table's
-``verification_passed`` row is a frozen security boundary (a passing
-verdict may not be laundered onwards by a stray retry), while the
-finishing stage is a workflow-level phase the orchestrator's terminal exit
-enters — not a step of the verification sub-machine.
+That entry is an **explicit override**, not an edge.  The MAIN table
+(``PHASE_TRANSITIONS``) must not give ``verification_passed`` any outgoing
+edge (C3), and the verification sub-table's ``verification_passed`` row is
+a frozen security boundary (a passing verdict may not be laundered
+onwards by a stray retry).  A passing verdict is not a workflow step that
+may legally be walked forward: the finishing stage is entered by
+``force_set_phase`` — a deliberate, named override — which is exactly
+what the production entry points do (try the legal move, and override
+when there is none).
 
 The unknown-phase case is the other half of the same contract: widening
 the vocabulary must not widen what the state machine *accepts*.
@@ -170,14 +173,31 @@ def test_new_phases_are_additive():
     assert set(PHASE_ADDITIONS) <= set(PHASES_AFTER)
 
 
-def test_new_phases_transition_allowed(sample_plan_factory):
-    """A passed plan may enter the finishing stage — the edge exists."""
+def test_entering_the_finishing_stage_is_an_explicit_override(
+    sample_plan_factory,
+):
+    """Entering the finishing stage is an override — there is no edge for it.
+
+    ``verification_passed`` has no outgoing edge in either transition
+    table: the MAIN table must not give it one (C3), and the verification
+    sub-table's row is the frozen security boundary.  So the declared
+    move is refused and the plan does not move; the finishing stage is
+    entered by ``force_set_phase``, which is what the production entry
+    points fall back to.
+    """
     plan_dir = sample_plan_factory(
         plan_id="postprocess-entry", phase="verification_passed"
     )
     ps = PlanState(plan_dir)
 
-    ps.transition_to(POST_PROCESSING)
+    with pytest.raises(ValueError, match="Illegal transition"):
+        ps.transition_to(POST_PROCESSING)
+
+    assert ps.get_current_phase() == "verification_passed", (
+        "a refused transition must not move the plan"
+    )
+
+    ps.force_set_phase(POST_PROCESSING)
 
     assert ps.get_current_phase() == POST_PROCESSING, (
         f"expected the plan to sit in {POST_PROCESSING!r}, got "

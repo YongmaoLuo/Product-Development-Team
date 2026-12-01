@@ -1,9 +1,9 @@
 """Heartbeat tick isolation: one plan's failure must not swallow the others.
 
-``HeartbeatMonitor._check_once`` walks ``_verification_state`` and calls
-``_lazy_check_verification(plan_id)`` once per plan.  Before the fix the
-call had no per-plan guard, so a single plan that raised aborted the
-whole loop: the plans *after* it were never checked in that tick.  The
+``HeartbeatMonitor._check_once`` walks the verification registries and
+calls ``_lazy_check_verification(plan_id)`` once per plan.  Before the
+fix the call had no per-plan guard, so a single plan that raised aborted
+the whole loop: the plans *after* it were never checked in that tick.  The
 outer ``HeartbeatMonitor._tick`` guard (``except Exception: pass``)
 swallowed the error, so the loss of coverage was invisible — a stuck
 plan stayed unchecked while the log said nothing.
@@ -15,8 +15,17 @@ These cases pin the isolation contract:
   - the failure is logged with the offending ``plan_id`` (and with the
     traceback attached, so the failure is not silent),
   - a tick in which nothing raises still checks every plan exactly once,
-  - the idle-server early exit is unchanged: with all three registries
-    empty, no lazy check runs at all.
+  - the idle-server early exit is unchanged: with every registry empty,
+    no lazy check runs at all.
+
+The verification side has **two** tables and the sweep reads both, so
+both are cleared here.  The old contract kept every verification fact
+in ``_verification_state``; the new contract keeps the facts in
+``_verification_legacy_state`` and leaves ``_verification_state`` as
+the handle table — a table of Popen handles and nothing else.  A case
+that seeds a fact must therefore seed it where the production writers
+do, and a case that leaves a fact behind must not leave it where the
+next case's sweep will find it.
 """
 
 import logging
@@ -29,7 +38,7 @@ from server import HeartbeatMonitor
 
 
 def _verification_record(plan_id: str) -> dict:
-    """A minimal ``_verification_state`` entry — the shape the sweep reads."""
+    """A minimal ``_verification_legacy_state`` entry — the shape the sweep reads."""
     return {
         "plan_id": plan_id,
         "verification_status": "running",
@@ -41,15 +50,26 @@ def _verification_record(plan_id: str) -> dict:
 
 @pytest.fixture(autouse=True)
 def _isolated_registries(monkeypatch):
-    """Empty the three registries the sweep reads, and stub the other two
+    """Empty the registries the sweep reads, and stub the other two
     lazy checks so each case observes the verification pass alone.
 
     The stubbing also keeps the cases hermetic: the real
     ``_lazy_check_sub_agents`` would read the process-wide sub-agent
     registry, whose contents depend on what other cases left behind.
+
+    The verification facts are cleared too, and so are the two tables
+    that live beside the handle table.  The sweep reads
+    ``_verification_legacy_state`` *first* — that is where the
+    production writers put the facts — and then the handle table; a
+    record left behind by an earlier module in the same pytest process
+    would otherwise be swept by this module's heartbeat and show up as
+    an extra ``_lazy_check_verification`` call.
     """
     monkeypatch.setattr(server, "_execution_state", {})
     monkeypatch.setattr(server, "_verification_state", {})
+    monkeypatch.setattr(server, "_verification_legacy_state", {})
+    monkeypatch.setattr(server, "_verification_handles", {})
+    monkeypatch.setattr(server, "_verification_connections", {})
 
     execution_check = Mock()
     sub_agent_check = Mock()
@@ -70,7 +90,7 @@ def test_first_plan_exception_does_not_skip_second(monkeypatch):
     """
     monkeypatch.setattr(
         server,
-        "_verification_state",
+        "_verification_legacy_state",
         {"p1": _verification_record("p1"), "p2": _verification_record("p2")},
     )
     lazy_check = Mock(side_effect=[RuntimeError("boom"), None])
@@ -93,7 +113,7 @@ def test_exception_is_logged_with_plan_id(monkeypatch, caplog):
     """
     monkeypatch.setattr(
         server,
-        "_verification_state",
+        "_verification_legacy_state",
         {"p1": _verification_record("p1"), "p2": _verification_record("p2")},
     )
     lazy_check = Mock(side_effect=[RuntimeError("boom"), None])
@@ -124,7 +144,7 @@ def test_all_plans_run_when_none_raise(monkeypatch):
     """A healthy tick still checks every plan exactly once."""
     monkeypatch.setattr(
         server,
-        "_verification_state",
+        "_verification_legacy_state",
         {"p1": _verification_record("p1"), "p2": _verification_record("p2")},
     )
     lazy_check = Mock()
@@ -136,11 +156,16 @@ def test_all_plans_run_when_none_raise(monkeypatch):
 
 
 def test_idle_server_early_exit_unchanged(monkeypatch):
-    """With all three registries empty, no lazy check runs at all.
+    """With every registry empty, no lazy check runs at all.
 
     The early exit is a deliberate cost optimisation (an idle server
     must not take three registry locks every 30s).  The per-plan
     isolation must not weaken it.
+
+    "Empty" covers the verification **facts** table as well as the
+    handle table: the sweep reads the facts table first, so a fact
+    left behind by an earlier module in the same pytest process would
+    keep the early exit from firing — and the sweep would run.
     """
     lazy_check = Mock()
     monkeypatch.setattr(server, "_lazy_check_verification", lazy_check)
@@ -151,6 +176,7 @@ def test_idle_server_early_exit_unchanged(monkeypatch):
 
     assert server._execution_state == {}
     assert server._verification_state == {}
+    assert server._verification_legacy_state == {}
     assert server.sub_agent_registry._by_plan == {}
 
     HeartbeatMonitor(interval=30)._check_once()

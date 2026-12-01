@@ -12,6 +12,28 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A round that was written off no longer locks the plan out of its own
+  recovery (`backend/server.py`).** The verification `/start` asked
+  "is a round running?" and answered it from the round's handle — a live
+  thread means a live round. But a thread cannot be killed: when the
+  watchdog declared the round dead, the coding tool read the kill as an
+  empty reply and started a retry, and the thread was still there. The
+  death sequence had handed the plan back all the same (the round's
+  processes were killed, the plan's workflow lease was released, and the
+  round was written off), so every later `/start` was refused with
+  `EXECUTOR_RUNNING` — for a round that no longer owned the plan, and
+  the death that opened the recovery closed it again. The liveness
+  answer now asks the **round**, not the thread: a round the watchdog
+  wrote off (`backend/zombie_rounds.py`) does not own the plan, so the
+  leftover thread it leaves behind does not refuse the start. The
+  write-off is a durable fact on disk — it names the round, says who
+  wrote it and why, and says the round may not take the plan back — not
+  a status string. `backend/server.py` also keeps the recent state
+  events (bounded, fed by the bus as a subscriber) and
+  `backend/routes/debug.py` exposes them, so "the terminal was
+  published exactly once" is a question the bus can answer and an
+  end-to-end test can ask.
+
 - **`_ran_the_declared_entry` command exemption (`88d898f9`).** A
   command-kind verification point asks one question — does *this* command
   exit 0 — and a verdict that records that same command together with the
@@ -71,6 +93,25 @@ and this project adheres to
   `git merge-base --is-ancestor origin/main HEAD`), an aligned base is a
   PASS, and a branch that is behind is a FAIL that stops the stage before
   the later squash / commit / push / PR entries run.
+
+- **One writer for the plan's routing row, and a snapshot that refuses
+  before it reads (`backend/state_machine/repositories/routing_repository.py`).**
+  Every writer of a `plan_routing` row — the framework-fix lane, the
+  spawner, the scheduler engine, the phase rules — now goes through
+  `state_authority.apply(...)` (`backend/state_authority.py`), which is
+  where the generation guard and the phase-transition rule live. The
+  routing repository's own write methods are that authority's thin
+  callers (`backend/state_machine/repositories/routing_repository.py`),
+  so a stale write has exactly one place that can refuse it. The
+  plan-status snapshot (`backend/plan_status.py`) judges the directory's
+  artefacts **before** it reads a row: a directory that holds both
+  branches' artefacts is refused with `409 artifact_conflict` instead of
+  being answered with `PlanDataMissing`, because the question such a
+  plan raises is "which branch is this?", not "which phase is it?". The
+  one caller that owns the rule (`backend/routes/plans.py`) resolves
+  coexistence by the task-first rule and says so when it asks for the
+  snapshot; the assembly point itself still refuses, because an
+  assembly does not adjudicate.
 
 ## [0.2.0] - 2026-11-30
 
@@ -159,12 +200,237 @@ docs/releases/v0.2.0.md.
   plan's card self-heal (its old message was deleted) no longer sends a
   new card — it only clears the dead message id.
 
+- **The status readers adjudicate coexistence instead of degrading.** A plan
+  directory that holds both a task list and a plan document is a legal plan —
+  the task list owns it, the plan document is an extra artefact — so the
+  readers that describe it now say so. The assembly
+  (`backend/plan_status.py`) still refuses a directory it cannot adjudicate;
+  the readers carry the rule and ask again under it, and they all come in
+  through one door (`plan_status.build_plan_status_for_reader`), so no two
+  outlets can answer differently about the same plan. Before this,
+  `GET /api/plan/{id}/state`, `GET /api/verification/{id}/status` and
+  `GET /api/execution/{id}/status` degraded such a plan to an empty snapshot
+  — no phase, no version — while `GET /api/plan/{id}/status` answered it.
+  Routes: `backend/routes/plans.py`, `backend/routes/phases.py`,
+  `backend/routes/verification.py`, `backend/routes/execution.py`.
+
 ### 判定语义变更
 
 *Judgment semantics changed. The heading is spelled the same in both
 languages on purpose: the CI gate reads one string out of both
 changelogs, and a section that exists in only one of them is a section
 half the readers never see.*
+
+- **The status snapshot's four verification fields have exactly one source,
+  and the mirror column is not it.** `GET /api/plan/{id}/status` answers with
+  `verification_status` / `verification_round` / `verification_max_rounds` /
+  `verification_stop_reason`, and the card header is a pure function of them.
+  They used to have TWO sources: `plan_verification` (the authoritative table)
+  and the `plan_routing.verification` mirror column, which the read path
+  reconciled — a TERMINAL mirror verdict overrode a stale `plan_verification`
+  value, and said so in a rate-limited warning.
+
+  The overlay is gone, because the mirror no longer carries a verdict. Its one
+  remaining writer, `RoutingRepository.write_verification_baseline` in
+  `backend/state_machine/repositories/routing_repository.py`, freezes the
+  reviewed baseline — and the hash of the document it was frozen from — into
+  it; a column that holds a frozen baseline cannot answer "what is this
+  plan's verdict", so there is nothing in it to reconcile against, and letting
+  it override the authoritative row published a verdict no write path
+  supported. The column itself was NOT deleted: the baseline lives there and
+  nowhere else. The reconciliation and its rate-limit table are removed from
+  `backend/plan_status.py` and `backend/routes/plans.py`; the four fields now
+  come from the `plan_verification` row and from nothing else.
+
+  A stop also stopped writing a status string into a delegated round's handle
+  record. `backend/routes/verification.py` restores the 2026-11-13
+  "process facts first" condition: only a record with no process behind it —
+  a legacy round's record — receives `verification_status` / `stop_reason` /
+  `updated_at`. The durable `plan_verification` write is unchanged.
+
+  **Known leftovers of this merge. Each one is a hunk that survived on one
+  side only; each is named here, and none of them is treated as resolved.
+  Two statuses are kept apart below, because on this branch they moved apart:
+  the *element* — what the losing side carried and this tree still does not
+  carry — is unrestored in every single entry below; the *gate* that sits
+  beside an entry may have turned green, or had its frozen baseline moved
+  forward, because this branch's contract won the merge. A green gate there
+  is not the element coming back.**
+
+  - *This branch's side —* `backend/verification_loop.py:1708`
+    (`_update_plan_state_to_terminal`) is not in the merged tree. It wrote the
+    round's terminal verdict into `plan_routing.verification` outside the state
+    authority. **Not restored**: restoring it would write
+    `plan_routing.verification` outside `state_authority.apply` /
+    `bootstrap_plan`, which is mutually exclusive with the single-write-path
+    gate (`backend/tests/static_gates/test_authority_write_path_is_single.py`)
+    and with the undeclared-write guard — an undeclared write must fail, not be
+    loosened — and it would turn
+    `backend/tests/static_gates/test_verification_mirror_write_removed.py`
+    red, since that gate pins the machine's disappearance. **The element is
+    still unrestored**: the function is absent from this tree — the branch-side
+    mirror test still gets `AttributeError: module 'verification_loop' has no attribute '_update_plan_state_to_terminal'` — and the gate
+    `backend/tests/static_gates/test_verification_mirror_write_removed.py`,
+    which pins its disappearance, is green today precisely because the
+    machine is gone. The other side's semantics live in the round-close
+    write to the authoritative `plan_verification` row:
+    `_persist_verification_terminal` (in `backend/verification_loop.py`)
+    hands that verdict to
+    `backend/state_machine/repositories/verification_repository.py:471`
+    (`complete_round`) — the round's terminal state is recorded on that
+    row there, and that file's bytes are the ones the pin table below
+    freezes (`backend/tests/static_gates/test_verification_mode_scope_gates.py`),
+    so this anchor cannot drift under a rewrite of the loop.
+  - *This branch's side —* `_mirror_verification_to_routing` in
+    `backend/state_machine/repositories/verification_repository.py` is not in
+    the merged tree either: the same mirror write machine one layer down, in
+    the repository itself. **Not restored**, for the same reason as the entry
+    above. **The element is still unrestored**: the name has no definition in
+    the tree — its only mention is a comment at
+    `backend/tests/unit/test_single_write_path.py:79` — and the file's frozen
+    bytes are the ones without it (see the frozen-baseline entry below). The
+    column's only remaining writer is
+    `RoutingRepository.write_verification_baseline`
+    (`backend/state_machine/repositories/routing_repository.py:862`), and the
+    write it issues goes through the authority path
+    (`backend/state_machine/repositories/routing_repository.py:909`).
+  - *The upstream side —* the direct `INSERT` / `UPDATE plan_routing ... verification`
+    SQL in `backend/state_machine/repositories/routing_repository.py`
+    is not in the merged tree. **Not restored**: on this branch every
+    `plan_routing` write goes through the state authority, so a direct SQL
+    write inside the repository is exactly what the single-write-path gate
+    forbids. **The element is still unrestored**: that file carries no
+    hand-written routing SQL today. The semantics are carried by the authority
+    path — `backend/state_machine/repositories/routing_repository.py:862` and
+    `:909`.
+  - *The upstream side —* the 2026-11-04 ten-line rationale in
+    `backend/routes/verification.py`, which explains why a phase reset must not
+    clear the `verification` column, is not in the merged tree in its original
+    wording. **Not restored verbatim**: the merged note
+    (`backend/routes/verification.py:421-430`) states the same rule — the
+    column holds the frozen baseline, and a phase reset does not invalidate it
+    — but a reader looking for the upstream sentence will not find it.
+    **The element is still unrestored**: the upstream wording is not in the
+    tree, only the merged note that carries the same rule.
+  - *The base side —* `test_only_baseline_writer_touches_the_column` in
+    `backend/tests/static_gates/test_plan_routing_verification_is_not_a_source.py`
+    scans the tree for a writer of `plan_routing.verification` and asserts
+    there is exactly one. The base's expectation (a direct `UPDATE plan_routing`
+    inside the repository) and this branch's single-write-path gate are
+    mutually exclusive — no implementation satisfies both. **Not restored**:
+    that expectation is not in this tree, and the column still has no
+    hand-written SQL writer in
+    `backend/state_machine/repositories/routing_repository.py`. The semantics
+    are carried by the authority path —
+    `backend/state_machine/repositories/routing_repository.py:862` (the owner)
+    and `:909` (the write it issues). **The gate next to it has turned green,
+    and that is not the element coming back**: the scanner now counts the
+    authority payload `{"plan_routing": {"verification": …}}` as the write it
+    is, so the base's "exactly one writer" assertion holds on the authority's
+    terms — the test in
+    `backend/tests/static_gates/test_plan_routing_verification_is_not_a_source.py`
+    passes on this tree, where it used to fail on "the scanner found no
+    writer … 'no violation' means nothing here".
+  - *The base side —* test files that write `plan_routing` rows directly
+    conflict with this branch's rule that only the authority harness writes in
+    the test tree (`backend/tests/static_gates/test_authority_write_path_is_single.py`).
+    **Not restored**: base's hand-written routing-row writes are not in this
+    tree — the merge brought in 19 upstream test modules that wrote
+    `INSERT INTO plan_routing (...)` with their own SQL, and those call sites
+    were migrated to reach the harness instead
+    (`authority_harness.insert_plan_routing_row`,
+    `backend/tests/fixtures/authority_harness.py:357`), so base's direct-write
+    style was not brought back. **The gate next to it has turned green, and
+    that is not the element coming back**: `test_the_write_path_is_single`
+    asserts that the test tree has exactly one writer of an authority row, and
+    the scan reports the harness
+    (`backend/tests/fixtures/authority_harness.py`) as the only one — and the
+    gate that keeps it that way,
+    `backend/tests/static_gates/test_authority_write_path_is_single.py`, is
+    green on this tree.
+  - *This branch —* five cases in
+    `backend/tests/unit/test_single_write_verification_repo.py` were written
+    against the mirror machinery, and they were red: the round reset and the
+    repair each wanted a mirror write that went through the authority,
+    another wanted one that reached it exactly once, a fourth wanted the
+    loop's own mirror writer, and the fifth wanted a mirror write that a
+    replay left alone. **Not restored**: the mirror semantics took the
+    upstream side, so the mirror write machine these five look for is gone —
+    making them green the way they were written would mean restoring the very
+    element the first two entries above name. **The element is still
+    unrestored**: the machine is still absent from this tree — the surviving
+    contract asserts that absence at
+    `backend/tests/unit/test_single_write_verification_repo.py:255`, and the
+    tree-wide gate that pins the machine's disappearance is
+    `backend/tests/static_gates/test_verification_mirror_write_removed.py:17`.
+    Those five cases have since been rewritten against the surviving contract
+    (`bc1e786`), and the semantics they looked for now live in the surviving
+    cases — `test_the_round_reset_writes_only_the_authoritative_row`
+    (`backend/tests/unit/test_single_write_verification_repo.py:142`),
+    `test_the_repair_writes_only_the_authoritative_row` (`:174`),
+    `test_the_verification_loop_holds_no_mirror_writer` (`:255`),
+    `test_the_baseline_write_is_the_only_writer_and_it_goes_through_the_authority`
+    (`:284`) and `test_a_replayed_reset_writes_no_routing_row` (`:425`) — and
+    the file `backend/tests/unit/test_single_write_verification_repo.py`,
+    where they now live, is green today: a rewritten test, not a restored
+    mirror machine.
+    The five sibling tests in `backend/tests/unit/test_single_write_routes.py`
+    — `test_the_reset_goes_through_the_authority`,
+    `test_the_reset_carries_the_phase_and_version_it_read`,
+    `test_a_reset_that_cannot_be_applied_does_not_happen`,
+    `test_route_roll_uses_apply` and `test_a_refused_phase_roll_is_logged` —
+    all went through one shared helper that called
+    `RoutingRepository.write_plan_state(..., verification=...)` — a parameter
+    upstream had already taken off the signature — so all five failed with
+    `TypeError: ... got an unexpected keyword argument 'verification'`. That
+    helper has since been rewritten against the surviving contract (the plan
+    is made through the harness —
+    `backend/tests/fixtures/authority_harness.py:639` — and the mirror column
+    is not written at all), and the file
+    `backend/tests/unit/test_single_write_routes.py` is green today — a
+    rewritten test, not a restored mirror machine.
+  - *This merge also left two frozen baselines behind.*
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py` pins the
+    bytes of `backend/state_machine/repositories/verification_repository.py`
+    in two separate tables — `FROZEN_WRITE_PATH_SURFACE_SHA256` and
+    `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256`. **The element is still
+    unrestored**: that file's content is itself the known leftover named
+    above — the branch's mirror write machine is not in the merged tree — and
+    the bytes now pinned are the ones without it. **The baselines have moved
+    forward, and that is not the element coming back**: both pins were
+    advanced to the branch's approved state
+    (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
+    the file's current sha256) at
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2553`
+    — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
+    `backend/state_machine/repositories/verification_repository.py` — and at
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2628`
+    — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
+    file — so `test_write_path_surface_is_frozen` and
+    `test_verification_repository_surface_is_frozen` are green today — the
+    gate that holds those two pins,
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py`, runs
+    on every change.
+    Moving a freeze is not declaring a leftover resolved: the pinned bytes
+    still contain no mirror write machine.
+
+- **The frozen baselines of the static gates moved with the approved
+  design.** The state-authority work changes what the schema looks like
+  and what the write path does, so three frozen baselines in
+  `backend/tests/static_gates/test_verification_mode_scope_gates.py` and
+  one expected set in
+  `backend/tests/static_gates/test_sqlite_schema_tables_exactly_four_plus_version.py`
+  were re-pinned to the branch's approved state: the schema DDL hash,
+  the byte-for-byte hash of `backend/verification_loop.py`, the
+  byte-for-byte hash of `backend/state_machine/db/schema.py`, and the
+  expected `sqlite_master` table set, which grows by exactly one name —
+  `state_audit`, the append-only audit table the authority writes beside
+  the tables it owns. The delta behind the DDL hash is that same table
+  plus the executor-identity columns added to `plan_routing`. **Moving a
+  freeze is not loosening a gate**: the compared scope, the asserted set
+  and the byte-for-byte strength of every comparison are unchanged, so
+  the next unapproved edit to any of those files still turns the gate
+  red.
 
 - **The card's title now follows the finishing (收尾) lifecycle, and a
   finished plan never says 「验证通过」 again.**

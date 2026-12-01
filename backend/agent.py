@@ -12,6 +12,7 @@ import sys
 import re
 import json
 import math
+import sqlite3
 import time
 import threading
 import logging
@@ -2037,6 +2038,195 @@ def _build_micro_layers(layer_tasks: list) -> list:
         micro_layers.append(pending_singletons)
 
     return micro_layers
+
+
+# ---------------------------------------------------------------------------
+# The task boundary: a fact, and the write that fact asks for
+# ---------------------------------------------------------------------------
+#
+# The executor used to write a task's status straight into the state
+# database and stop there.  The boundary now **says what happened**: it
+# emits a fact into the plan's fact file
+# (``plans/<id>/executor_facts.jsonl``), and the fact is what writes the
+# row.  The write itself goes through the one door —
+# ``state_authority.apply`` in its task-level form.
+#
+# The executor's own mirror of the status
+# (``task_manager.update_task_status``) is still there, and it stays
+# there: it is what the dispatcher reads and what ``tasks.json`` carries.
+# It writes the same status the fact asks for, so the two cannot
+# disagree about the value — but the *audited* write of the row is the
+# one the fact asks for, and that is the one this branch adds.
+#
+# Two things this section deliberately does NOT do:
+#
+# * it knows nothing about concurrency.  Which tasks may run at the
+#   same moment is decided by :func:`_build_layers` and
+#   :func:`_build_micro_layers`, which are pure reads of ``depends_on``
+#   and ``files_to_modify``.  The write path below never asks whether
+#   a sibling is running and never refuses one because of it: the
+#   task-level expectation compares the fact's sequence number, not the
+#   plan's version, so two siblings that finish at the same moment both
+#   succeed.
+# * it does not move the phase.  A task boundary is not a workflow
+#   transition — ``target_phase=None`` says exactly that, and the only
+#   table the transition writes is ``plan_tasks``.
+
+#: The fact kinds the task boundary emits.
+FACT_TASK_STARTED = "task_started"
+FACT_TASK_COMPLETED = "task_completed"
+
+#: The status each boundary fact asks the task's row to carry.
+_TASK_FACT_STATUS: Dict[str, str] = {
+    FACT_TASK_STARTED: "in_progress",
+    FACT_TASK_COMPLETED: "completed",
+}
+
+#: Guards the creation of an agent's boundary lock.
+#:
+#: The lock itself lives on the agent (one executor drives one plan);
+#: this guard only makes sure that two threads reaching a fresh agent
+#: at the same moment end up with the SAME lock.  Without it each would
+#: build one, the second assignment would silently replace the first,
+#: and the two threads would not exclude each other at all.
+_TASK_BOUNDARY_LOCK_GUARD = threading.Lock()
+
+
+def _task_boundary_lock_for(agent: Any) -> threading.Lock:
+    """The lock that serialises one agent's boundary writes.
+
+    The authority's own per-plan lock already serialises the write
+    transactions; this lock has a narrower job.  It keeps the **facts**
+    and their **applications** in the same order, because the authority
+    reads a sequence number that is behind the plan's as a replay: it
+    writes nothing and reports success.  That is the right answer for a
+    fact that has already been applied, and the wrong one for a fact
+    that was applied out of order — its row would never be written.
+    """
+    lock = getattr(agent, "_task_boundary_lock", None)
+    if lock is not None:
+        return lock
+    with _TASK_BOUNDARY_LOCK_GUARD:
+        lock = getattr(agent, "_task_boundary_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                agent._task_boundary_lock = lock
+            except Exception:  # noqa: BLE001 — an agent that refuses attributes
+                pass
+    return lock
+
+
+def _plan_routing_position(plan_id: str) -> Optional[Dict[str, Any]]:
+    """The plan's routing row, as the task boundary needs it.
+
+    A read, not a write.  The row says which phase the plan is in, which
+    generation owns it, and how far its fact history has come: the
+    boundary asserts the first two and continues the third.
+
+    ``None`` when the plan has no routing row — a plan the authority
+    does not know about has no boundary to record.
+    """
+    try:
+        from state_machine.db.connection import open as _open_db
+
+        conn = _open_db(resolve_state_db_path())
+    except Exception:  # noqa: BLE001 — no database means no boundary write
+        return None
+    try:
+        try:
+            row = conn.execute(
+                "SELECT current_phase, executor_epoch, last_applied_seq "
+                "FROM plan_routing WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            # A database from before the executor-identity columns: the
+            # boundary still works, it just cannot say which generation
+            # it belongs to and continues the fact history from zero.
+            row = conn.execute(
+                "SELECT current_phase FROM plan_routing WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {"phase": row[0], "epoch": None, "seq_start": 0}
+        if row is None:
+            return None
+        return {
+            "phase": row[0],
+            "epoch": None if row[1] is None else int(row[1]),
+            "seq_start": 0 if row[2] is None else int(row[2]),
+        }
+    except Exception:  # noqa: BLE001 — an unreadable row means no write
+        return None
+    finally:
+        conn.close()
+
+
+def apply_task_boundary_fact(
+    plan_id: str,
+    *,
+    fact: Mapping[str, Any],
+    phase: Optional[str],
+    epoch: Optional[int],
+    status: str,
+) -> Optional[Any]:
+    """Apply one task-boundary fact, in the task-level form.
+
+    The form is the whole point of this helper:
+
+    * ``target_phase=None`` — a task boundary is not a workflow
+      transition, so the phase does not move;
+    * the expectation compares the **phase** the caller read, the
+      **generation** the caller belongs to and the fact's **sequence
+      number** — and NOT the plan's version.  The version answers "is
+      my snapshot the latest one", and a task boundary carries no
+      snapshot: two siblings that finish at the same moment must both
+      succeed, and comparing the version would make the second one
+      refuse;
+    * the only table written is ``plan_tasks``: one row, one task, one
+      status.
+
+    Returns the authority's result, or ``None`` when the authority could
+    not be reached at all.
+    """
+    import state_authority
+
+    expect = state_authority.Expectation(
+        phase=phase,
+        # A task-level write does not compare the version: the sibling
+        # that finishes at the same moment would be refused by it.
+        version=None,
+        epoch=epoch,
+        seq=int(fact["seq"]),
+    )
+    transition = state_authority.Transition(
+        target_phase=None,
+        table_writes={
+            "plan_tasks": {"task_id": fact["task_id"], "status": status},
+        },
+        reason="task_boundary:{0}".format(fact.get("kind") or ""),
+    )
+    try:
+        return state_authority.apply(
+            plan_id,
+            expect,
+            transition,
+            state_authority.Actor(role="execution"),
+        )
+    except Exception as exc:  # noqa: BLE001 — a boundary that cannot write is not fatal
+        # The boundary is best-effort, so the failure is swallowed — but
+        # not silently: a swallowed exception with no trace is a write
+        # nobody can debug, and this one is the whole point of the
+        # boundary.
+        log.warning(
+            "the task-boundary fact %s for plan %s could not be applied: %s",
+            fact.get("kind"),
+            plan_id,
+            exc,
+        )
+        return None
 
 
 def _validate_dependencies(tasks: list[SubTask]) -> None:
@@ -7238,6 +7428,151 @@ class AutonomousAgent:
         task_manager = getattr(self, "task_manager", None)
         return getattr(task_manager, "stop_reason", None) == "waiting_for_quota"
 
+    def _plan_directory(self) -> Optional[Path]:
+        """The directory of the plan this agent is working on.
+
+        The plan's directory is where its fact file lives: the fact file
+        is named after the plan and lives beside the plan's other
+        artefacts.
+
+        ``None`` when there is no plan directory to speak of — an agent
+        built by ``__new__`` in a test, or one whose task manager has
+        no tasks file, has no plan to record a boundary for.  The
+        ``isinstance`` check is what keeps a stand-in task manager (whose
+        ``tasks_file`` is a mock, and therefore path-like enough to be
+        turned into ``Path('.')``) from pointing the fact file at the
+        process's working directory.
+        """
+        raw = getattr(getattr(self, "task_manager", None), "tasks_file", None)
+        if not isinstance(raw, (str, Path)):
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        plan_dir = Path(text).parent
+        if not plan_dir.is_dir():
+            return None
+        return plan_dir
+
+    def _task_boundary_emitter(
+        self, plan_dir: Path, position: Mapping[str, Any]
+    ) -> Any:
+        """The emitter this agent writes its facts through.
+
+        One emitter per agent *per generation*: it owns the plan's fact
+        numbering, and a second emitter over the same file would start a
+        second history.  It is created from the plan's own row, so a
+        restart continues the history instead of starting a second one.
+
+        A generation change replaces the emitter: the facts of the old
+        generation belong to the old generation, and an emitter that
+        kept numbering them would file the new generation's facts under
+        the old one's epoch.  The new emitter continues the plan's
+        numbering from the row, so the sequence stays one history.
+        """
+        epoch = int(position.get("epoch") or 0)
+        emitter = getattr(self, "_task_boundary_fact_emitter", None)
+        if emitter is not None and emitter.epoch == epoch:
+            return emitter
+        from executor_facts import FactEmitter
+
+        emitter = FactEmitter(
+            plan_dir,
+            epoch,
+            int(position.get("seq_start") or 0),
+        )
+        self._task_boundary_fact_emitter = emitter
+        return emitter
+
+    def _log_task_boundary(
+        self, event: str, kind: str, task: SubTask, detail: str = ""
+    ) -> None:
+        """Say, in the plan's log, that the boundary could not write.
+
+        A boundary that fails is not a task that fails — the executor's
+        own mirror of the task's status is what the dispatcher reads. But
+        a boundary that fails *silently* is a boundary nobody can debug,
+        so it says so once, in the log the operator reads.
+        """
+        logger = getattr(self, "logger", None)
+        if not logger:
+            return
+        try:
+            logger.info(
+                event,
+                f"Task [{task.id}] boundary fact was not applied",
+                task_id=task.id,
+                data={"kind": kind, "detail": detail},
+            )
+        except Exception:  # noqa: BLE001 — logging must not break the run
+            pass
+
+    def _record_task_boundary(self, kind: str, task: SubTask) -> Optional[Any]:
+        """The task boundary: say what happened, then let the fact write it.
+
+        The boundary is where a task starts and where it finishes.  It
+        used to write the task's row itself; now it says what happened
+        — one fact, appended to the plan's fact file — and the fact is
+        what writes the row, through the one door.
+
+        Nothing here asks whether a sibling is running, and nothing here
+        compares the plan's version: the scheduler decides who may run
+        at the same moment, and the write path only records what those
+        tasks did.  That is why two siblings that finish together both
+        succeed.
+
+        A boundary that cannot write is not fatal: the executor's own
+        mirror of the task's status is what the dispatcher reads, and a
+        task must not die because the fact channel is unwritable.
+        """
+        status = _TASK_FACT_STATUS.get(kind)
+        if status is None:
+            return None
+        plan_id = getattr(self, "plan_id", None)
+        if not isinstance(plan_id, str) or not plan_id:
+            return None
+        plan_dir = self._plan_directory()
+        if plan_dir is None:
+            return None
+
+        with _task_boundary_lock_for(self):
+            position = _plan_routing_position(plan_id)
+            if position is None:
+                return None
+            try:
+                emitter = self._task_boundary_emitter(plan_dir, position)
+                seq = emitter.emit({"kind": kind, "task_id": task.id})
+            except Exception as exc:  # noqa: BLE001 — an unwritable fact file is not fatal
+                self._log_task_boundary(
+                    "task_boundary_fact_not_emitted", kind, task, str(exc)
+                )
+                return None
+            fact = {
+                "kind": kind,
+                "task_id": task.id,
+                "seq": seq,
+                "epoch": emitter.epoch,
+            }
+            result = apply_task_boundary_fact(
+                plan_id,
+                fact=fact,
+                phase=position.get("phase"),
+                epoch=position.get("epoch"),
+                status=status,
+            )
+            if result is None:
+                self._log_task_boundary(
+                    "task_boundary_fact_not_applied", kind, task, "no result"
+                )
+            elif not getattr(result, "ok", False):
+                self._log_task_boundary(
+                    "task_boundary_fact_not_applied",
+                    kind,
+                    task,
+                    str(getattr(result, "code", "") or ""),
+                )
+            return result
+
     def _execute_task_with_retry(self, task: SubTask, max_retries: int = 5, timeout: Optional[int] = None) -> bool:
         """
         Execute a task with retry mechanism.
@@ -7319,6 +7654,11 @@ class AutonomousAgent:
                     f"[{task.id}]; skipping subagent invocation."
                 )
                 self.task_manager.update_task_status(task.id, "completed")
+                # The boundary: the task is done, so say so.  The fact
+                # is what writes the row — the write path does not
+                # decide anything about the tasks that run beside this
+                # one.
+                self._record_task_boundary(FACT_TASK_COMPLETED, task)
                 return True
             # preflight failed — fall through to the normal subagent
             # path; the executor will run the test again after the
@@ -7410,6 +7750,8 @@ class AutonomousAgent:
                                      data={"title": task.title, "attempt": attempt + 1,
                                            "max_retries": attempt_bound})
                 self.task_manager.update_task_status(task.id, "in_progress")
+                # The boundary: the task starts, so say so.
+                self._record_task_boundary(FACT_TASK_STARTED, task)
 
                 # Get context and add retry modifier if this is a retry.
                 # No-bulk-context contract (a 2026-08-19 production plan):
@@ -8587,6 +8929,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     # is still defined for legacy callers but no longer
                     # called here.
                     self.task_manager.update_task_status(task.id, "completed")
+                    # The boundary: the task is done, so say so.  The
+                    # fact is what writes the row.
+                    self._record_task_boundary(FACT_TASK_COMPLETED, task)
                     # Same-id loop guard bookkeeping: count how many
                     # times each task_id has completed in this session
                     # so the dispatcher can detect re-execution of an

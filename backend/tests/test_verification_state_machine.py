@@ -92,6 +92,7 @@ from plan_state import (  # noqa: E402
 )
 from coding_tool import HardTimeoutError  # noqa: E402
 from verification import VerificationOrchestrator  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # =============================================================================
@@ -243,6 +244,28 @@ class _DormantThread:
 
     def __init__(self, *args, **kwargs):
         self._alive = False
+
+    def start(self) -> None:
+        return None
+
+    def join(self, timeout=None) -> None:
+        return None
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+
+class _LiveThread:
+    """``threading.Thread`` stub that says it is still running.
+
+    The start admission asks the round's **handle** whether it is alive
+    (2026-11-28, VP-047) — a live thread is the in-process round's own
+    answer.  The status string is not an answer: it is a copy of an
+    older moment, and a round that died keeps saying ``"running"``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._alive = True
 
     def start(self) -> None:
         return None
@@ -618,16 +641,44 @@ class TestStateMachineIllegalTransitionsRejected:
         return HTTP 409 (Conflict), not 500.
 
         The endpoint's
-        ``_verification_state[plan_id]["verification_status"]``
+        ``_verification_legacy_state[plan_id]["verification_status"]``
         guard is what makes concurrent starts safe — a
         refactor that drops it (and falls through to
         spawning a second ``VerificationOrchestrator`` thread)
         would double-execute the verification round.
+
+        2026-11-26 (the state-authority migration) — two contracts
+        moved.  Old: the round's facts (its status, its round) lived
+        in ``server._verification_state``, and the refusal was the
+        prose body ``{"error": "Already running", "detail": ...}``.
+        New: the round's facts live in ``server._verification_legacy_state``
+        (the container the production writers use) — the handle
+        registry ``server._verification_state`` carries handle fields
+        only — and the refusal is the ONE envelope,
+        ``{"error": {"code", "current_phase", "version"}}``, whose code
+        says the machine-decidable reason (``EXECUTOR_RUNNING`` — the
+        phase allowed the start, an executor already holds the plan).
+        The same facts are asserted, plus the phase and the version,
+        and the reason is decidable instead of prose.
+
+        2026-11-28 (VP-047) — the third contract moved: **the round is
+        running because its handle says so**, not because a string
+        says so.  The status string is a copy of an older moment, so a
+        round whose thread died kept saying ``"running"`` and every
+        later start was refused with ``EXECUTOR_RUNNING`` for a round
+        nobody was running.  The seeding therefore grows a **live
+        thread** — the round's own handle — and the refusal stays the
+        three-key envelope.
         """
         # Avoid pulling in the full ``server`` module — we
         # only need the FastAPI app for the testclient.
         from fastapi.testclient import TestClient
-        from server import app, _verification_state, _verification_lock
+        from server import (
+            app,
+            _verification_legacy_state,
+            _verification_lock,
+            _verification_state,
+        )
 
         client = TestClient(app)
         plan_id = "illegal-start-running"
@@ -664,11 +715,18 @@ class TestStateMachineIllegalTransitionsRejected:
         )
 
         # Pre-seed the in-memory state to mark the plan as
-        # currently running. The endpoint's contract: if the
-        # state says running, the request is rejected with
-        # 409 regardless of the on-disk phase.
+        # currently running. The endpoint's contract: if a round
+        # is really running, the request is rejected with 409
+        # regardless of the on-disk phase.
+        #
+        # The round's OWN facts go into the legacy container — the
+        # handle registry holds handle fields only — and the fact
+        # that says "running" is the round's **thread**: a live
+        # handle, asked with ``is_alive()``.  The status string
+        # alone says nothing (a dead round keeps saying "running"),
+        # so it is not what this case seeds as the running witness.
         try:
-            _verification_state[plan_id] = {
+            _verification_legacy_state[plan_id] = {
                 "plan_id": plan_id,
                 "verification_status": "running",
                 "verification_round": 0,
@@ -679,6 +737,7 @@ class TestStateMachineIllegalTransitionsRejected:
                 "updated_at": "2026-01-01T00:00:00",
                 "orchestrator": None,
                 "stop_reason": None,
+                "thread": _LiveThread(),
             }
 
             resp = client.post(f"/api/verification/{plan_id}/start")
@@ -687,11 +746,15 @@ class TestStateMachineIllegalTransitionsRejected:
                 f"{resp.status_code}: {resp.text!r}"
             )
             body = resp.json()
-            assert "error" in body, f"409 response missing 'error': {body!r}"
-            assert "Already running" in body["error"] or "already" in body["detail"].lower(), (
-                f"409 error message should mention 'already running', got: {body!r}"
-            )
+            assert body == {
+                "error": {
+                    "code": "EXECUTOR_RUNNING",
+                    "current_phase": "executing",
+                    "version": 0,
+                },
+            }, f"409 body must be the refusal envelope, got: {body!r}"
         finally:
+            _verification_legacy_state.pop(plan_id, None)
             _verification_state.pop(plan_id, None)
 
     def test_start_verification_endpoint_rejects_wrong_phase_with_409(
@@ -707,12 +770,22 @@ class TestStateMachineIllegalTransitionsRejected:
         SQLite-first rewrite made the routing CAS
         (``try_mark_phase``) the single decider, so "you may not start"
         is now expressed as the documented conflict envelope
-        (``{"error": "conflict", "reason": "stage_mismatch"}``) — the
+        (``{"error": {"code", "current_phase", "version"}}``) — the
         same answer every write consumer gives, which is what VP-018
         pins. See ``tests/integration/api/test_api_error_matrix.py``
         (``verify_start x cas_predicate_fail``) and
         ``state_machine/tests/integration/test_verification_routes.py``
         (``test_start_verification_409_when_stage_mismatch``).
+
+        2026-11-26 (the state-authority migration) — the envelope moved
+        once more.  Old contract: ``{"error": "conflict", "reason":
+        "stage_mismatch" | "version_mismatch"}``.  New contract: the ONE
+        envelope ``{"error": {"code", "current_phase", "version"}}`` —
+        the code is the machine-decidable reason
+        (``STATE_NOT_ALLOWED``), and the phase + version say which state
+        refused.  The same facts are asserted (the refusal happened, and
+        it happened because of the phase), plus the version, and the
+        reason is decidable instead of prose.
 
         The fixture also has to seed a ``project_dir``: the endpoint's
         "no target project recorded yet" guard is a genuine 400 and sits
@@ -765,12 +838,13 @@ class TestStateMachineIllegalTransitionsRejected:
                 f"{resp.status_code}: {resp.text!r}"
             )
             body = resp.json()
-            assert body["error"] == "conflict", (
-                f"409 response must be the conflict envelope, got {body!r}"
-            )
-            assert body["reason"] in ("stage_mismatch", "version_mismatch"), (
-                f"409 body must surface the conflict reason, got {body!r}"
-            )
+            assert body == {
+                "error": {
+                    "code": "STATE_NOT_ALLOWED",
+                    "current_phase": "prd_review",
+                    "version": 0,
+                },
+            }, f"409 response must be the refusal envelope, got {body!r}"
         finally:
             _verification_state.pop(plan_id, None)
 
@@ -860,15 +934,19 @@ class TestStateMachineIllegalTransitionsRejected:
             conn = _open_db(str(tmp_path / "state.db"))
             _migrate(conn)
             try:
-                # Use raw SQL — different repos have different
-                # insert signatures (insert / insert_or_replace /
-                # upsert), and we want to seed three tables in one
-                # place without depending on each repo's exact API.
-                conn.execute(
-                    "INSERT OR REPLACE INTO plan_routing "
-                    "(plan_id, current_phase, substage, version, updated_at) "
-                    "VALUES (?, ?, NULL, 0, ?)",
-                    (plan_id, terminal_phase, _now_iso()),
+                # The routing row goes through the harness — the one
+                # writer of an authority row — while the two sibling
+                # tables keep their own statements: they are not
+                # authority rows, and each repo has its own insert
+                # signature (insert / insert_or_replace / upsert).
+                insert_plan_routing_row(
+                    conn,
+                    plan_id,
+                    replace=True,
+                    current_phase=terminal_phase,
+                    substage=None,
+                    version=0,
+                    updated_at=_now_iso(),
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO plan_execution (plan_id, exec_status, project_dir, updated_at) VALUES (?, ?, ?, ?)",

@@ -9,7 +9,7 @@ from __future__ import annotations
 from utils.atomic_io import atomic_write_json
 from fastapi import APIRouter, HTTPException, Request
 
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Any, Literal
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Any, Literal, Union
 from fastapi.responses import JSONResponse
 from pathlib import Path
 from datetime import datetime, timezone
@@ -97,6 +97,13 @@ from log_guardian import spawn_guardian
 # cannot answer differently about the same plan.
 from plan_status import normalize_exec_status
 
+# The one rendering point.  The execution answers used to read the
+# ``plan_execution`` row and recompute the phase themselves, which made
+# a THIRD answer about the plan's state — one that could disagree with
+# the plan endpoint's and with the verification endpoint's.  Now every
+# outlet renders the same snapshot through this module's
+# ``render_status``.
+import plan_status  # noqa: E402
 # The failure review — the question a human is asked when a run ends in
 # a terminal failure.  It is imported at module level and reached through
 # its module object, so the route calls ``failure_review.announce_failure``
@@ -3170,7 +3177,12 @@ def _judge_process_dead(
     return True
 
 
-def _write_failed_phase(plan_dir: Path, *, force: bool = False) -> None:
+def _write_failed_phase(
+    plan_dir: Path,
+    *,
+    force: bool = False,
+    epoch: Optional[int] = None,
+) -> None:
     """Stamp the plan's terminal phase — ``failed``.
 
     ``force=True`` overwrites whatever phase the plan is in: a plan that
@@ -3180,16 +3192,21 @@ def _write_failed_phase(plan_dir: Path, *, force: bool = False) -> None:
     plan already in a terminal phase keeps it — the row stays the
     authority about the run.
 
+    ``epoch`` is the generation the run was given.  When the caller
+    knows it, the write carries it (2026-11-13): the phase write is
+    guarded, so a run that was overtaken writes nothing — the phase
+    neither advances nor retreats.
+
+    The write itself is the ONE phase writer — ``_write_execution_terminal``
+    — so the guarded write and the tolerant one are the same write.
+
     A phase write that fails is not a failed verdict: the memory and
     the row already carry it.
     """
     try:
-        ps = _server.PlanState(plan_dir)
-        if force:
-            if ps.get_current_phase() not in _server._TERMINAL_PHASES:
-                ps.force_set_phase("failed")
-            return
-        ps.transition_to("failed")
+        _write_execution_terminal(
+            plan_dir, plan_dir.name, "failed", epoch=epoch, force=force,
+        )
     except ValueError:
         # The plan is already in a terminal phase (e.g. from a previous
         # interrupted run); the execution status is still authoritative
@@ -3265,6 +3282,8 @@ def _mark_failed_with_reason(
     plan_id: str,
     stop_reason: str,
     state: Optional[Dict[str, Any]] = None,
+    *,
+    epoch: Optional[int] = None,
 ) -> None:
     """Write the failure verdict with the reason the caller named.
 
@@ -3336,7 +3355,9 @@ def _mark_failed_with_reason(
 
     plan_dir = _server._plan_dir(plan_id)
     if plan_dir.exists():
-        _write_failed_phase(plan_dir, force=True)
+        # 2026-11-13: the verdict carries the generation the run was
+        # given, so a run that was overtaken writes nothing.
+        _write_failed_phase(plan_dir, force=True, epoch=epoch)
 
     _write_failed_row(plan_id, stop_reason)
 
@@ -3354,6 +3375,8 @@ def _judge_executor_dead(
     plan_dir: Path,
     stop_reason: str,
     state: Optional[Dict[str, Any]] = None,
+    *,
+    epoch: Optional[int] = None,
 ) -> bool:
     """Judge an executor that is gone — through the one verdict writer.
 
@@ -3390,7 +3413,7 @@ def _judge_executor_dead(
     if _shutdown_interrupted_this_run(plan_dir, state.get("started_at")):
         _park_shutdown_interrupted(plan_id, plan_dir=plan_dir)
         return True
-    _mark_failed_with_reason(plan_id, stop_reason, state=state)
+    _mark_failed_with_reason(plan_id, stop_reason, state=state, epoch=epoch)
     return True
 
 
@@ -3946,22 +3969,19 @@ def _record_project_dir_rejection(
 #
 #   * ``?force=true`` — sweep the plan's tree from the ledger first
 #     (``reap_plan``) and start only if the sweep was clean.  A sweep
-#     that could not take everything down answers ``kill_incomplete``
-#     and names the survivors: starting on top of a survivor is the
-#     two-executor situation the guard exists to prevent.
-#   * no force — the answer is ``already_running`` and the pids that
-#     are still running.
+#     that could not take everything down means the plan may still be
+#     running, and starting on top of a survivor is the two-executor
+#     situation the guard exists to prevent.
+#   * no force — the ledger names the pids that are still running.
 #
-# Both refusals are HTTP 409, and neither of them spawns anything.
+# Either way the answer is a FACT and not a verdict: the route reports
+# whether an executor is alive, and the authority decides whether the
+# plan may start.  The two questions are asked in that order, and the
+# first one — "may this plan start here?" — is not allowed to hide
+# behind the second.  A refusal spawns nothing either way.
 
 #: The reason written on the ledger events of a forced start's sweep.
 START_FORCE_REAP_REASON = "start_force"
-
-#: The error a start answers when the plan already has a live executor.
-START_ERROR_ALREADY_RUNNING = "already_running"
-
-#: The error a start answers when a forced sweep left something alive.
-START_ERROR_KILL_INCOMPLETE = "kill_incomplete"
 
 #: The plan-directory member that says "this plan came from the import
 #: lane".  The import lane writes the caller's upstream material there
@@ -4165,39 +4185,123 @@ def _start_force_sweep(plan_dir: Path, plan_id: str) -> Tuple[bool, List[int]]:
     return outcome.clean(), _reap_survivor_pids(outcome)
 
 
-def _start_single_instance_guard(
+def _start_executor_liveness(
     plan_id: str, plan_dir: Path, *, force: bool
-) -> Optional[JSONResponse]:
-    """The one-executor-per-plan guard.  ``None`` means the start may go on.
+) -> Tuple[bool, Dict[str, Any]]:
+    """Is somebody already working on this plan?  The facts, not a verdict.
 
-    ``force`` is the operator saying "reclaim the plan first": the
-    tree is swept from the ledger and the start continues only if that
-    sweep was clean.  Without it, a plan that already has a live
-    executor is refused — the ledger is asked, because the in-memory
-    handle cannot answer after a backend restart.
+    The authority decides whether the plan may start; this only says
+    whether an executor is alive.  The two questions are asked in that
+    order, and the answer to the first one must not be hidden behind
+    the answer to the second one.
+
+    ``force`` is the operator saying "reclaim the plan first": the tree
+    is swept from the ledger, and the start continues only if that
+    sweep was clean.  A sweep that did NOT come back clean means the
+    plan may still be running — "we could not prove it is dead" is not
+    "it is dead" — so the answer is "yes, it may be running".
     """
     if force:
         clean, survivors = _start_force_sweep(plan_dir, plan_id)
-        if not clean:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": START_ERROR_KILL_INCOMPLETE,
-                    "pids": survivors,
-                },
-            )
-        return None
+        if clean:
+            return False, {}
+        return True, {
+            "pids": list(survivors),
+            "detail": "the forced sweep did not come back clean",
+        }
 
     live_pids = _live_executor_pids(plan_dir)
-    if live_pids:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "error": START_ERROR_ALREADY_RUNNING,
-                "pids": live_pids,
-            },
+    if not live_pids:
+        return False, {}
+    return True, {"pids": list(live_pids)}
+
+
+def _mirror_executing_phase(plan_dir: Path) -> None:
+    """Mirror the legacy PlanState transition to ``executing``.
+
+    The state-machine row is the source of truth for the phase; the
+    JSON mirror keeps the legacy consumers happy.  A plan in a terminal
+    phase is forced back to ``queued`` first — the phase a
+    re-execution lands in must be one the start whitelist accepts.
+    """
+    ps = _server.PlanState(plan_dir)
+    try:
+        ps.transition_to("executing")
+    except ValueError:
+        current = ps.get_current_phase()
+        if current in (
+            "completed", "verification_passed", "verification_loop_stopped",
+        ):
+            # 2026-10-25 (R10): the phase must be ``queued``, the only
+            # waiting phase the start whitelist accepts.
+            ps.force_set_phase("queued")
+            ps.transition_to("executing")
+        else:
+            raise
+
+
+# ---------------------------------------------------------------------------
+# The generation this turn owns the plan with
+# ---------------------------------------------------------------------------
+#
+# 2026-11-13: a turn that runs the plan's tasks is one executor's turn
+# with the plan, and every turn has its own number.  The number is
+# what tells a late ending from an on-time one: a run that wakes up
+# after the next turn took over carries a number the row has moved
+# past, and its ending is discarded.
+#
+# The number is minted in the transaction that writes the executor's
+# identity, so "which turn is current" and "who owns the plan" cannot
+# disagree.  See :mod:`state_authority`.
+
+
+def _write_execution_terminal(
+    plan_dir: Path,
+    plan_id: str,
+    phase: str,
+    *,
+    epoch: Optional[int],
+    force: bool = False,
+) -> bool:
+    """The run's ending — written only if this run still owns the plan.
+
+    The write carries the generation the run was given, and the row
+    says which generation is current.  A run that was overtaken writes
+    nothing: its ending belongs to a turn that is over, and the plan
+    has moved on since.  The phase neither advances nor retreats.
+
+    ``force=True`` writes the phase even when the plan is in no state
+    that has a legal edge into it: a plan that was still ``ready``
+    when the server went down has no legal transition into ``failed``,
+    and the run is over either way.
+
+    ``False`` when the ending was refused.  The refusal is logged,
+    because a run that comes back and finds its ending discarded is
+    exactly the thing an operator needs to see.
+    """
+    from state_machine.repositories.routing_repository import ConflictError
+
+    try:
+        ps = _server.PlanState(plan_dir)
+        # 2026-11-13: the ending belongs to the generation this run was
+        # given.  The PlanState carries it, so the write is checked
+        # against the row inside the transaction that performs it.
+        ps.executor_epoch = epoch
+        if force:
+            if ps.get_current_phase() not in _server._TERMINAL_PHASES:
+                ps.force_set_phase(phase)
+            return True
+        ps.transition_to(phase)
+    except ConflictError as exc:
+        _server.logger.warning(
+            "[execution] the run's ending was REFUSED plan=%s phase=%s — "
+            "the run's generation is no longer the current one (%s)",
+            plan_id,
+            phase,
+            exc,
         )
-    return None
+        return False
+    return True
 
 
 @router.post("/api/execution/{plan_id}/start")
@@ -4208,32 +4312,34 @@ def start_execution(
 ):
     """Start autonomous task execution as a background subprocess.
 
-    Single-instance contract (architecture decision point 4):
+    Refusal contract:
 
-      0. Before anything is spawned, the ledger is asked whether this
-         plan already has a live executor.  The in-memory handle
-         cannot answer that question after a backend restart, and a
-         plan with two executors has two runs writing the same task
-         rows.  A plan that already has one is refused with HTTP 409
-         ``{"error": "already_running", "pids": [...]}``.
-         ``?force=true`` sweeps the plan's tree from the ledger first
-         and continues only if that sweep was clean; a sweep that left
-         something alive answers HTTP 409
-         ``{"error": "kill_incomplete", "pids": [...]}``.  Neither
-         refusal spawns anything, and neither moves the plan's phase.
+      0. A start that the plan does not allow is refused with HTTP 409
+         and ONE envelope: ``{"error": {"code", "current_phase",
+         "version"}}``.  The ``code`` is a member of a closed enum, so
+         a caller can branch on it without parsing prose —
+         ``STATE_NOT_ALLOWED`` when the plan's phase does not allow
+         the start, ``EXECUTOR_RUNNING`` when the phase allows it but
+         an executor is already working on the plan.  The two are
+         different facts and they get different codes: "somebody is
+         running" is not an answer a caller can act on when the truth
+         is "this plan may not start here".  Neither refusal spawns
+         anything, and neither moves the plan's phase or its version.
 
     State-machine contract (architecture decision point 3):
 
       1. Reject archived plans with HTTP 410.
-      2. CAS ``RoutingRepository.try_mark_phase(pid,
-         _EXECUTION_START_SOURCE_PHASES, 'executing')`` — the
-         only legitimate states from which ``start`` may succeed.
-         A concurrent second ``start`` (or a state we don't expect
-         to start from) raises :class:`ConflictError` which we
-         surface as HTTP 409.
+      2. The authority decides, in ONE transaction: it asks the phase
+         FIRST (``_EXECUTION_START_SOURCE_PHASES`` — the only
+         legitimate states from which ``start`` may succeed) and the
+         executor SECOND, and it moves the phase to ``executing`` and
+         mints the turn's generation in that same transaction.  A
+         concurrent second ``start`` sees ``current_phase`` already at
+         ``executing``, which is not a source phase, and is refused
+         with ``STATE_NOT_ALLOWED``.
       3. Persist ``project_dir`` and ``exec_pid`` via
          :meth:`ExecutionRepository.update_fields`.  The workflow
-         phase is *not* written here — step 2's routing CAS owns it
+         phase is *not* written here — step 2's authority call owns it
          (schema v6: one phase column, one owner).  The transition is
          wrapped in the repository's own
          ``BEGIN IMMEDIATE`` transaction so partial writes are
@@ -4262,10 +4368,10 @@ def start_execution(
         ExecutionRepository,
         PlanNotFoundError as ExecPlanNotFoundError,
     )
-    from state_machine.repositories.routing_repository import (
-        ConflictError,
-        PlanNotFoundError as RoutingPlanNotFoundError,
-    )
+    # The authority is the single writer of the plan's row: it is the
+    # only thing that may say whether this plan may start, and it says
+    # it in a code the caller can branch on.
+    import state_authority as _state_authority
 
     plan_dir = _server._plan_dir(plan_id)
 
@@ -4413,22 +4519,26 @@ def start_execution(
         _record_project_dir_rejection(plan_id, plan_dir, exc)
         raise HTTPException(400, str(exc))
 
-    # --- The single-instance guard --------------------------------------
-    # The ledger is asked whether this plan already has a live
-    # executor.  It runs AFTER the request is known to be well-formed
-    # (a start that cannot name a working directory must not kill a
-    # running executor on its way to a 400) and BEFORE the routing CAS
-    # (a refusal must leave the plan in the phase it was in — never
-    # ``executing``) and before the spawn (a refusal spawns nothing).
-    refusal = _start_single_instance_guard(plan_id, plan_dir, force=force)
-    if refusal is not None:
-        return refusal
-
-    # Kill any existing execution for this plan
-    existing = _server._execution_state.get(plan_id, {})
-    proc = existing.get("process")
-    if proc and proc.poll() is None:
-        _server._kill_process_tree(proc)
+    # --- The single transaction entry: the authority decides ---------
+    # The plan may start or it may not, and the answer is the
+    # authority's to give: it reads the row, it asks the phase FIRST
+    # and the executor SECOND, and it does both inside the ONE
+    # transaction that moves the phase and mints this turn's
+    # generation.  A refusal therefore moves nothing — no phase, no
+    # version, no generation — and spawns nothing.
+    #
+    # The executor's liveness is a FACT the authority is told, not a
+    # verdict the route renders.  Asking the ledger first and refusing
+    # here is what let "the phase forbids it AND somebody is running"
+    # answer "already running", which is not an answer a caller can
+    # act on: the plan is not busy, it is forbidden.
+    #
+    # It runs AFTER the request is known to be well-formed (a start
+    # that cannot name a working directory must not kill a running
+    # executor on its way to a 400).
+    _executor_running, _executor_detail = _start_executor_liveness(
+        plan_id, plan_dir, force=force,
+    )
 
     # State is persisted directly in plans/{plan_id}/tasks.json via --tasks-file
 
@@ -4439,6 +4549,90 @@ def start_execution(
     effective_sync_targets: List[str] = (
         ["telegram"] if req.sync_targets is None else list(req.sync_targets)
     )
+
+    # --- Step 2: the authority's single transaction entry --------------
+    # ONE transaction decides the whole start: the phase (asked FIRST),
+    # the executor (asked SECOND), the move to ``executing`` and the
+    # minting of this turn's generation.  A refusal writes nothing at
+    # all — no phase, no version, no generation — and spawns nothing.
+    #
+    # The double-start guard (bug 2) is a consequence of the phase
+    # check, not a separate rule: the second caller sees
+    # ``current_phase='executing'``, which is NOT in the source phases,
+    # so the authority refuses it with ``STATE_NOT_ALLOWED``.
+    #
+    # 2026-11-13: the plan is being executed, so this turn owns it.
+    # The row says so, in the row's own words: the turn's number
+    # becomes the row's ``executor_epoch``.  The number is what the
+    # run's ENDING is checked against — a run that comes back after
+    # the next turn took over carries a number the row has moved past,
+    # and its ending is discarded instead of landing on a plan that is
+    # not its own.  It is minted in the same transaction as the move,
+    # because "which turn owns the plan" and "the phase says the plan
+    # is executing" cannot be allowed to disagree.
+    backend_dir = _server._BACKEND_DIR
+    execution_epoch: Optional[int] = None
+    try:
+        _handle = _state_authority.start_stage(
+            plan_id,
+            role="execution",
+            target_phase="executing",
+            # 2026-09-15: ``queued`` is the phase a
+            # queued plan carries — the scheduler starts it from here, so
+            # the admission must accept it alongside the manual ``ready``
+            # gate and the terminal re-entry phases.
+            allowed_source_phases=_server._EXECUTION_START_SOURCE_PHASES,
+            # The move is a MIRROR of a decision the workflow made
+            # elsewhere (the start may begin from these phases), so the
+            # edge tables are not consulted — exactly what the routing
+            # CAS has always done.
+            enforce_transition=False,
+            executor_running=_executor_running,
+            executor_detail=_executor_detail,
+        )
+    except _state_authority.StageRefused as exc:
+        _result = exc.result
+        if str((_result.detail or {}).get("reason") or "") != (
+            "the plan has no routing row"
+        ):
+            # A refusal the authority made: ONE envelope, ONE code.
+            # The code says WHICH fact it was — the phase does not
+            # allow this stage, or an executor is already running —
+            # and the phase and the version say which state refused.
+            return JSONResponse(
+                status_code=409,
+                content=_state_authority.refusal_body(_result),
+            )
+        # The plan is unknown to the state-machine (never went through
+        # bootstrap).  Fall back to the legacy transition so the
+        # executor can still run for legacy plans whose routing row was
+        # never inserted.  The turn then runs unguarded, which is what
+        # every writer did before the generation existed.
+        execution_epoch = None
+        _mirror_executing_phase(plan_dir)
+    else:
+        execution_epoch = int(_handle.epoch)
+        _server.logger.info(
+            "[execution] the turn owns the plan plan=%s generation=%s",
+            plan_id,
+            execution_epoch,
+        )
+        # Mirror the legacy PlanState transition so consumers that
+        # still read plan_state.json (and downstream routes that
+        # derive status from it) see ``current_phase == 'executing'``.
+        # The state-machine row is the source of truth; the JSON mirror
+        # keeps the legacy consumers happy.
+        _mirror_executing_phase(plan_dir)
+
+    # Kill any existing execution for this plan.
+    #
+    # It happens AFTER the authority admitted the start: a refusal is a
+    # refusal and not a stop, and it must not take a running executor
+    # with it.
+    existing = _server._execution_state.get(plan_id, {})
+    proc = existing.get("process")
+    if proc and proc.poll() is None:
+        _server._kill_process_tree(proc)
 
     logs: deque = deque(maxlen=2000)
     state = {
@@ -4458,98 +4652,6 @@ def start_execution(
         "sync_targets": effective_sync_targets,
     }
     _server._execution_state[plan_id] = state
-
-    # --- Step 2: routing CAS (the start-execution mutex) ---------------
-    # The CAS rejects concurrent double-start (bug 2): the second
-    # caller sees ``current_phase='executing'`` which is NOT in
-    # ``expected_phases``, so ``try_mark_phase`` raises
-    # :class:`ConflictError` and we return HTTP 409.
-    backend_dir = _server._BACKEND_DIR
-    conn = None
-    exec_pid_for_repo: Optional[int] = None
-    try:
-        conn = open_db(_server._state_db_path())
-        migrate(conn)
-        from state_machine.repositories.routing_repository import (
-            RoutingRepository,
-        )
-        routing = RoutingRepository(conn)
-        execution = ExecutionRepository(conn)
-        # We don't yet know the subprocess pid; we'll insert/update
-        # plan_execution AFTER spawn so exec_pid is non-null.  The
-        # CAS row update can proceed without exec_pid.
-        routing.try_mark_phase(
-            plan_id,
-            # 2026-09-15: ``queued`` is the phase a
-            # queued plan carries — the scheduler starts it from here, so
-            # the CAS must accept it alongside the manual ``ready``
-            # gate and the terminal re-entry phases.
-            _server._EXECUTION_START_SOURCE_PHASES,
-            "executing",
-        )
-    except ConflictError as exc:
-        try:
-            conn.rollback()  # type: ignore[union-attr]
-        except sqlite3.OperationalError:
-            pass
-        if conn is not None:
-            conn.close()
-        # Surface 409 with the public reason mapping.
-        return JSONResponse(
-            status_code=409,
-            content={"error": "conflict", "reason": _server._conflict_reason(exc)},
-        )
-    except (RoutingPlanNotFoundError, ExecPlanNotFoundError):
-        if conn is not None:
-            conn.close()
-        # The plan is unknown to the state-machine (never went
-        # through bootstrap).  Fall back to the legacy transition so
-        # # the executor can still run for legacy plans whose routing
-        # row was never inserted.  We then transition PlanState below
-        # exactly as before.
-        ps = _server.PlanState(plan_dir)
-        try:
-            ps.transition_to("executing")
-        except ValueError:
-            current = ps.get_current_phase()
-            if current in ("completed", "verification_passed", "verification_loop_stopped"):
-                # 2026-10-25 (R10): the phase a re-execution lands in
-                # must be one the start whitelist accepts — ``queued``.
-                # It used to be ``ready``, which the write path no
-                # longer produces: the plan was parked in a phase that
-                # could neither be started nor be picked up.
-                ps.force_set_phase("queued")
-                ps.transition_to("executing")
-            else:
-                raise
-    else:
-        # CAS succeeded — close the routing-only connection so we
-        # don't leak it through the long-running subprocess.
-        if conn is not None:
-            conn.close()
-
-        # Mirror the legacy PlanState transition so consumers that
-        # still read plan_state.json (and downstream routes that
-        # derive status from it) see ``current_phase == 'executing'``.
-        # The state-machine row is the source of truth for the CAS;
-        # the JSON mirror keeps the legacy consumers happy.
-        ps = _server.PlanState(plan_dir)
-        try:
-            ps.transition_to("executing")
-        except ValueError:
-            # Re-execution from terminal / post-verification states
-            # should not require manual state repair.  Force the plan
-            # back to a state from which execution can start, then
-            # proceed normally.
-            current = ps.get_current_phase()
-            if current in ("completed", "verification_passed", "verification_loop_stopped"):
-                # 2026-10-25 (R10): same contract as the fallback
-                # above — the phase must be ``queued``, the only
-                # waiting phase the start whitelist accepts.
-                ps.force_set_phase("queued")
-                ps.transition_to("executing")
-            else:
-                raise
 
     # --- Step 2b: clear the cooperative cancel flag --------------------
     # 2026-10-23: a stop flips ``verification_cancel`` for this plan
@@ -4624,7 +4726,9 @@ def start_execution(
         _write_failed_row(
             plan_id, "process_died_unexpectedly", create_if_missing=True,
         )
-        _write_failed_phase(plan_dir)
+        # 2026-11-13: the ending carries the turn's generation, so a
+        # run that was overtaken writes nothing.
+        _write_failed_phase(plan_dir, epoch=execution_epoch)
         # The failure is announced to a human like any other — after the
         # terminal writes, so the announcement can neither delay nor
         # change them.
@@ -5056,7 +5160,10 @@ def start_execution(
                         # (e.g. from a previous interrupted run); the
                         # executor status update is still authoritative
                         # via the DB row.
-                        _write_failed_phase(plan_dir)
+                        # 2026-11-13: the ending carries the turn's
+                        # generation, so a run that was overtaken
+                        # writes nothing.
+                        _write_failed_phase(plan_dir, epoch=execution_epoch)
                         # A run that exits with unfinished tasks is a
                         # terminal failure: announce it to a human —
                         # after the terminal writes, so the announcement
@@ -5179,6 +5286,10 @@ def start_execution(
                         plan_id, plan_dir,
                         _crash_stop_reason(process.returncode),
                         state=state,
+                        # 2026-11-13: the verdict carries the turn's
+                        # generation, so a run that was overtaken writes
+                        # nothing.
+                        epoch=execution_epoch,
                     )
                 elif _shutdown_interrupted_this_run(
                     plan_dir, state.get("started_at")
@@ -5223,6 +5334,10 @@ def start_execution(
                         plan_id, plan_dir,
                         _crash_stop_reason(process.returncode),
                         state=state,
+                        # 2026-11-13: the verdict carries the turn's
+                        # generation, so a run that was overtaken writes
+                        # nothing.
+                        epoch=execution_epoch,
                     )
             else:
                 # 2026-11-03: the run did NOT hand off to auto-verification
@@ -5313,7 +5428,10 @@ def start_execution(
                 state["status"] = "failed"
                 state["stop_reason"] = "process_died_unexpectedly"
                 state["ended_at"] = datetime.now().isoformat()
-                _server.PlanState(plan_dir).transition_to("failed")
+                # 2026-11-13: the ending carries the turn's
+                # generation, so a run that was overtaken writes
+                # nothing.
+                _write_failed_phase(plan_dir, epoch=execution_epoch)
                 # 2026-11-24（本次合并 origin/main@ed425efd）：两侧在这里写的是
                 # **同一个终态写入**，只是一边自己展开、另一边走共享 helper ——
                 # base 侧把它抽成了 `_write_failed_row(...)`（顺带把「终态失败要
@@ -5478,6 +5596,34 @@ def _status_logs(plan_id: str, state: Optional[dict], status: str) -> list[str]:
     )
 
 
+def _execution_snapshot(plan_id: str, conn: Any = None) -> Any:
+    """The plan's snapshot, for the execution surface.
+
+    The execution answer says what the RUN did (``status``); the
+    envelope says WHICH plan it did it to.  A snapshot that cannot be
+    read degrades to the empty one — "I cannot say" is an answer, not a
+    failure.
+
+    ``conn`` is the caller's own handle on the state database.  The
+    progress endpoint has one already, and the snapshot is read from it
+    rather than from a second handle: one open per request, and one
+    view of the file.
+
+    The snapshot is read through the reader's door
+    (:func:`plan_status.build_plan_status_for_reader`), so a plan that
+    holds both branches' artefacts is described the same way every other
+    outlet describes it: coexistence is legal, and a legal plan has a
+    phase.
+    """
+    try:
+        return plan_status.build_plan_status_for_reader(plan_id, conn=conn)
+    except Exception:  # noqa: BLE001 — a status read degrades, it does not fail
+        _server.logger.exception(
+            "[execution_status] the snapshot of plan=%s could not be read",
+            plan_id,
+        )
+        return plan_status.degraded_status(plan_id)
+
 def _status_answer(plan_id: str, payload: Dict[str, Any]) -> Any:
     """The status answer, with the stopping half when the plan is stopping.
 
@@ -5592,6 +5738,14 @@ def get_execution_status(plan_id: str):
     """
     _server._validated_plan_id(plan_id)   # uniform contract — see that function
 
+    # The envelope: the identity of the plan this answer is about.  It
+    # is rendered from the ONE snapshot every outlet uses, so the
+    # execution answer and the plan's own answer cannot be describing
+    # two different records.
+    rendered = plan_status.render_status(
+        _execution_snapshot(plan_id), "execution",
+    )
+
     # The row is the truth about the run; this process's memory is one
     # view of it and can be stale.  Read the row first and adopt its
     # verdict, so that anything acting on the in-memory status — the
@@ -5673,6 +5827,7 @@ def get_execution_status(plan_id: str):
         # shown — see ``plan_status.normalize_exec_status``.
         status = normalize_exec_status(read.phase, status)
         return _status_answer(plan_id, {
+            **rendered,
             "plan_id": plan_id,
             "status": status,
             "logs": _status_logs(plan_id, s, status),
@@ -5698,6 +5853,7 @@ def get_execution_status(plan_id: str):
         # outranks the last run's verdict when the phase IS a verdict.
         status = normalize_exec_status(read.phase, status)
         return _status_answer(plan_id, {
+            **rendered,
             "plan_id": plan_id,
             "status": status,
             "logs": _status_logs(plan_id, s, status),
@@ -5726,6 +5882,7 @@ def get_execution_status(plan_id: str):
     # has never run, and a reader must never be handed a fabricated
     # failure instead.
     return _status_answer(plan_id, {
+        **rendered,
         "plan_id": plan_id,
         "status": "not_started",
         "logs": [],
@@ -6803,9 +6960,59 @@ def _request_verification_cancel(plan_id: str) -> None:
         )
 
 
+def _stop_routing_snapshot(plan_id: str) -> Tuple[Optional[str], int]:
+    """The plan's routing row as the authority sees it: (phase, version).
+
+    A refusal is made against a state, so it has to NAME that state:
+    the phase the plan is in, and the version of the row that says so.
+    The row is read through the repository — the very row the phase
+    moves are made against — and not out of a legacy JSON file: a copy
+    of an older moment is not a state a refusal may be made against.
+    """
+    sm = _server._open_state_machine()
+    if sm is None:
+        return None, 0
+    _conn, routing, _execution, _verification, _artifact = sm
+    try:
+        row = routing.current(plan_id) or {}
+    finally:
+        _server._close_state_machine(sm)
+    phase = str(row.get("current_phase") or "") or None
+    return phase, int(row.get("version") or 0)
+
+
+def _stop_phase_refusal(plan_id: str) -> JSONResponse:
+    """The answer to a stop the phase refused.
+
+    2026-11-28 (VP-015).  A refusal travels in the ONE envelope every
+    refusal travels in: ``{"error": {"code", "current_phase",
+    "version"}}`` — the code is ``STATE_NOT_ALLOWED`` (the phase is
+    what refused, so the phase is what the code says), and the phase
+    and the version name the state that refused.
+
+    The RUNNING path keeps its own shape (200 + a prose
+    ``phase_transition_error``): there the work WAS killed and only the
+    parking failed, which is a partial result and not a refusal.
+    """
+    import state_authority as _state_authority
+
+    phase, version = _stop_routing_snapshot(plan_id)
+    return JSONResponse(
+        status_code=409,
+        content=_state_authority.refusal_body(
+            _state_authority.ApplyResult(
+                ok=False,
+                code=_state_authority.ReasonCode.STATE_NOT_ALLOWED,
+                version=version,
+                phase=phase,
+            )
+        ),
+    )
+
+
 def _stop_idle_execution(
     plan_id: str, plan_dir: Path, *, discard: bool
-) -> Dict[str, Any]:
+) -> Union[Dict[str, Any], JSONResponse]:
     """A stop against a plan that is not running.
 
     Two cases, one answer shape:
@@ -6825,33 +7032,33 @@ def _stop_idle_execution(
     the phase. The plan is now parked in ``stopped`` whenever it is
     not already in a terminal phase, on BOTH branches (the one with a
     checkpoint and the one without).
+
+    2026-11-28 (VP-015): a phase that REFUSES the parking refuses the
+    STOP.  The idle path kills no work, so there is no partial result
+    to report — the answer is the refusal envelope, and the plan is
+    left exactly as it was (a refusal writes nothing).
     """
     from pause_state import clear_pause_checkpoint, read_pause_checkpoint
 
-    # Park the phase first: a refusal is reported in the body, and it
-    # must not stop the checkpoint bookkeeping from happening.
+    # Park the phase first: the phase is what the answer is made
+    # against, and a phase that refuses the parking refuses the stop.
     phase_transition_error = _park_plan_in_stopped_phase(
         plan_id, plan_dir, skip_terminal=True,
     )
+    if phase_transition_error is not None:
+        return _stop_phase_refusal(plan_id)
 
     existing = read_pause_checkpoint(plan_dir)
     if discard:
         clear_pause_checkpoint(plan_dir)
-        return _stop_response(
-            paused=False, paused_at=None, interrupted=0,
-            phase_transition_error=phase_transition_error,
-        )
+        return _stop_response(paused=False, paused_at=None, interrupted=0)
     if existing is not None:
         return _stop_response(
             paused=True,
             paused_at=existing.get("paused_at"),
             interrupted=len(existing.get("interrupted_tasks") or []),
-            phase_transition_error=phase_transition_error,
         )
-    return _stop_response(
-        paused=False, paused_at=None, interrupted=0,
-        phase_transition_error=phase_transition_error,
-    )
+    return _stop_response(paused=False, paused_at=None, interrupted=0)
 
 
 # ---------------------------------------------------------------------------
@@ -7607,6 +7814,12 @@ def stop_execution(plan_id: str, discard: bool = False):
             )
     else:
         response = _stop_idle_execution(plan_id, plan_dir, discard=discard)
+        if isinstance(response, JSONResponse):
+            # The phase refused the parking, so the stop is refused
+            # (409 + the authority's envelope).  The idle path killed
+            # no work, so there is nothing to reap and nothing to
+            # record: the plan is left exactly as it was.
+            return response
 
     # 2026-09-18 C3: stopping the execution phase is also an exit from
     # the workflow. The execution phase does not itself start declared
@@ -7783,6 +7996,10 @@ def get_execution_progress(plan_id: str):
     runtime: dict = {}
     db_progress: Optional[dict] = None
     exec_row: Optional[dict] = None
+    # The snapshot the envelope is rendered from.  Assembled on the
+    # connection this request opened; ``None`` when the state database
+    # could not be opened at all, and the envelope degrades.
+    snapshot: Optional[Any] = None
     # The plan's workflow phase — the authority on where the plan IS,
     # as opposed to the execution row's answer about how the LAST run
     # ended.  Read on the same connection as the row.
@@ -7851,6 +8068,12 @@ def get_execution_progress(plan_id: str):
                 exec_row = exec_repo.summary(plan_id) or exec_row
                 runtime = PlanTaskRepository(sm_conn).load_all(plan_id)
                 _adopt_row_verdict(plan_id, exec_row)
+            # The envelope: the same snapshot every other outlet renders,
+            # read HERE — on the connection this request already opened,
+            # while it is still open, and after the watchdog has had its
+            # say, so the answer describes the state as it is now.  One
+            # open per request, one view of the file, one moment.
+            snapshot = _execution_snapshot(plan_id, conn=sm_conn)
         finally:
             sm_conn.close()
     except (sqlite3.OperationalError, OSError):
@@ -8205,7 +8428,16 @@ def get_execution_progress(plan_id: str):
     # cycle.
     from routes.plans import _pending_decisions_block
 
+    # The envelope: the same snapshot every other outlet renders.  The
+    # frontend polls this endpoint, so a poller that cannot compare its
+    # answer with the card's cannot notice that they differ.
+    rendered = plan_status.render_status(
+        snapshot if snapshot is not None else _execution_snapshot(plan_id),
+        "execution",
+    )
+
     return {
+        **rendered,
         "plan_id": plan_id,
         "pid": s.get("pid"),
         # A plan whose row carries no project dir reports an empty

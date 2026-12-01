@@ -34,6 +34,7 @@ from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
 from state_machine.repositories.execution_repository import ExecutionRepository
 from state_machine.repositories.verification_repository import VerificationRepository
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 EXECUTION_WRITE_METHODS = [
@@ -82,11 +83,13 @@ def _bootstrap_all_tables(db_path):
     setup = open_db(db_path)
     try:
         migrate(setup)
-        setup.execute(
-            "INSERT INTO plan_routing "
-            "(plan_id, current_phase, substage, version, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("p1", "executing", "task_1", 3, "2026-08-05T12:00:00Z"),
+        insert_plan_routing_row(
+            setup,
+            "p1",
+            current_phase="executing",
+            substage="task_1",
+            version=3,
+            updated_at="2026-08-05T12:00:00Z",
         )
         setup.execute(
             "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, stop_reason, task_progress, next_run_at, card_state, flags, exec_pid, exec_status, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

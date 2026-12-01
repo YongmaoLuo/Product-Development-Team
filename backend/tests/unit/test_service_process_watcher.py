@@ -65,6 +65,7 @@ from tests.unit.test_service_manager import (  # noqa: E402
     _free_port,
     _port_block_base,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -271,10 +272,11 @@ def fixture_db(tmp_path: Path, monkeypatch) -> Path:
     try:
         migrate(conn)
         for index in range(_FIXTURE_ROWS):
-            conn.execute(
-                "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-                "VALUES (?, 'interview', '2026-10-26T00:00:00Z')",
-                (f"fixture-plan-{index}",),
+            insert_plan_routing_row(
+                conn,
+                f"fixture-plan-{index}",
+                current_phase="interview",
+                updated_at="2026-10-26T00:00:00Z",
             )
         conn.commit()
     finally:

@@ -37,6 +37,7 @@ from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
 from state_machine.tests.unit._consistency_invariants import assert_db_consistent
 from state_machine.tests.unit._kill_harness import kill_subprocess_at
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -85,11 +86,13 @@ def _seed_plan(
     WILL commit.  After COMMIT the harness sleeps BEFORE the
     side-effect write so we can SIGKILL it cleanly.
     """
-    conn.execute(
-        "INSERT INTO plan_routing "
-        "(plan_id, current_phase, substage, version, updated_at) "
-        "VALUES (?, ?, NULL, ?, '2026-08-05T00:00:00Z')",
-        (plan_id, stage, version),
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=stage,
+        substage=None,
+        version=version,
+        updated_at="2026-08-05T00:00:00Z",
     )
     conn.execute(
         "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, task_progress, next_run_at, updated_at) VALUES (?, 0, NULL, NULL, ?, '2026-08-05T00:00:00Z')",

@@ -57,6 +57,7 @@ import config_paths  # noqa: E402
 import service_freshness  # noqa: E402
 import verification_agent  # noqa: E402
 from service_freshness import DataPlaneFingerprint  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 from verification_agent import Orchestrator  # noqa: E402
 
 
@@ -78,15 +79,24 @@ BLOCK_REASON_CODE = "service_data_plane_mismatch"
 
 
 def _make_db(path: Path, rows: int) -> Path:
-    """A state database with *rows* ``plan_routing`` rows."""
-    conn = sqlite3.connect(str(path))
+    """A state database with *rows* ``plan_routing`` rows.
+
+    The table is the **real** one -- built by the production migration --
+    because the production code counts the rows of a table named
+    ``plan_routing``: a fixture with a table of that name and a shape of
+    its own would not be the thing the production code reads.
+
+    The rows are written through the authority harness -- the one place
+    in the test tree that writes an authority row -- so the shape of
+    each row is decided there and not here.
+    """
+    from state_machine.db.schema import migrate
+
+    conn = sqlite3.connect(str(path), isolation_level=None)
     try:
-        conn.execute("CREATE TABLE plan_routing (id INTEGER PRIMARY KEY)")
-        conn.executemany(
-            "INSERT INTO plan_routing (id) VALUES (?)",
-            [(i,) for i in range(rows)],
-        )
-        conn.commit()
+        migrate(conn)
+        for index in range(rows):
+            insert_plan_routing_row(conn, f"plan-{index}")
     finally:
         conn.close()
     return path

@@ -5,7 +5,7 @@ verification thread died across a server restart keeps
 ``plan_routing.stage = 'verification_running'`` on disk while
 ``plan_verification.verification_status`` is already terminal.  The
 in-memory watchdog (``_lazy_check_verification``) only inspects plans
-present in ``_verification_state``, so after a restart the stranded
+present in ``_verification_legacy_state``, so after a restart the stranded
 row is invisible forever — and every notifier startup sweep re-pushes
 the plan's failed card (the "卡片一直处于失败状态" report).
 
@@ -16,6 +16,18 @@ verification row is terminal and re-emits
 ``_persist_verification_terminal(..., chain_ending=True)``, which
 CASes the routing stage to ``completed`` / ``failed`` and
 mirrors ``current_phase``.
+
+2026-11-25 (the state-authority migration): the recovered round's
+facts live in ``server._verification_legacy_state`` — that is where the
+production writers put them, and where the reconciler drops them.
+``server._verification_state`` is the HANDLE registry: a record there
+carries the process, the role, the generation, the token and the plan
+directory, and nothing else.
+
+Old contract: the recovered in-memory entry lived in
+``server._verification_state``.
+New contract: it lives in ``server._verification_legacy_state``, and
+the handle registry is additionally proven to hold handle fields ONLY.
 
 Contract pins:
 
@@ -28,7 +40,7 @@ Contract pins:
     with a terminal verification status from the previous round;
   * a genuinely-running row (``verification_status = 'running'``) is
     left for the watchdog;
-  * a recovered in-memory ``_verification_state`` entry for a
+  * a recovered in-memory ``_verification_legacy_state`` entry for a
     reconciled plan is dropped so /status cannot report "running";
   * no state.db on disk → no-op (fresh install).
 """
@@ -43,6 +55,30 @@ import pytest
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
+
+
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25: a handle record is the process, the role, the
+#: generation, the token and the plan directory.  It carries no status
+#: string and no round fact, because those are the second answer to
+#: "is the round running?" and the second answer is the one that goes
+#: stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
+def _assert_handle_registry_holds_handles_only() -> None:
+    """The handle registry carries handle fields — and nothing else."""
+    import server
+
+    for plan_id, record in server._verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; "
+            f"plan {plan_id!r} carries {sorted(extra)!r}"
+        )
 
 
 @pytest.fixture
@@ -84,7 +120,7 @@ def test_stranded_verification_running_cas_to_failed(
     import server
 
     plan_id, routing, _verif, conn = seeded_stalled_plan
-    server._verification_state[plan_id] = {
+    server._verification_legacy_state[plan_id] = {
         "verification_status": "running",
         "orchestrator": None,
         "thread": None,
@@ -98,12 +134,13 @@ def test_stranded_verification_running_cas_to_failed(
             f"stranded verification_running row must CAS to "
             f"failed, got {row['stage']!r}"
         )
-        assert plan_id not in server._verification_state, (
+        assert plan_id not in server._verification_legacy_state, (
             "reconciled plan must be evicted from the in-memory "
             "verification state so /status cannot report 'running'"
         )
     finally:
-        server._verification_state.pop(plan_id, None)
+        _assert_handle_registry_holds_handles_only()
+        server._verification_legacy_state.pop(plan_id, None)
         conn.close()
 
 

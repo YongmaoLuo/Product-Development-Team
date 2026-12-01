@@ -32,6 +32,8 @@ What is pinned here:
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -43,10 +45,12 @@ from fastapi.testclient import TestClient
 import pause_state
 import server
 from routes import execution as routes_execution
+from routes import plans as routes_plans
 from routes import verification as routes_verification
 from server import app
 from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 EXEC_PLAN_ID = "20261020-sysall-exec"
 VERIF_PLAN_ID = "20261020-sysall-verif"
@@ -98,13 +102,31 @@ def env(monkeypatch, tmp_path):
 
     monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
+    # 2026-11-25 (the state-authority migration): the authority
+    # (``state_authority``) is the writer of the routing row, and it
+    # resolves the database through ``config_paths.resolve_state_db_path()``
+    # — i.e. through ``PDT_STATE_DB_PATH`` — NOT through
+    # ``server._state_db_path``.  Patching the latter alone leaves the
+    # authority writing to a DIFFERENT file than the one this fixture
+    # seeds, so the row the route moves is not the row the test reads
+    # back.  Both seams have to point at the same file — the same
+    # pairing ``backend/tests/conftest.py``'s ``isolated_plans_dir``
+    # installs.
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     server._execution_state.clear()
     server._verification_state.clear()
+    # 2026-11-28 (VP-013): the legacy registry is where the ROUND's own
+    # facts live (status, round, thread, the recovered marker) — the
+    # handle table above carries handles only.  It is cleared here for
+    # the same reason: one case's seeded round must not answer another
+    # case's question.
+    server._verification_legacy_state.clear()
 
-    yield plans_dir, db_path
+    yield plans_dir, db_path, conn
 
     server._execution_state.clear()
     server._verification_state.clear()
+    server._verification_legacy_state.clear()
     conn.close()
 
 
@@ -113,8 +135,66 @@ def client():
     return TestClient(app)
 
 
-def _mark_execution_running(plans_dir: Path, plan_id: str) -> Path:
-    """A plan the executor is working on right now."""
+def _declare_executor(
+    conn,
+    plan_id: str,
+    *,
+    phase: str,
+    role: str,
+    token: str,
+) -> None:
+    """Write the executor identity into the plan's authority row.
+
+    2026-11-25 (the state-authority migration): the roster the
+    system-wide stop enumerates comes from the authority's record —
+    ``plan_routing``'s executor columns — and NOT from the two
+    in-memory registries the endpoint used to read (its own comment
+    says so: "not the two in-memory registries this endpoint used to
+    read").  A test that wants a plan on that roster therefore has to
+    declare the executor in the record, the way a dispatch does.
+
+    The row is written through the authority harness
+    (``insert_plan_routing_row``): it is the one writer of an
+    authority row in the test tree, and the static gate
+    ``test_no_handwritten_authority_inserts`` says so.
+
+    ``executor_pid`` is this process's pid on purpose: the roster only
+    counts a plan whose executor is ALIVE, so a pid nobody owns would
+    answer "nothing is running" and the plan would never reach the
+    stop.
+    """
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        current_phase=phase,
+        version=1,
+        executor_role=role,
+        executor_pid=os.getpid(),
+        executor_epoch=1,
+        executor_token=token,
+        executor_started_at="2026-10-20T11:00:00+00:00",
+    )
+    conn.commit()
+
+
+def _mark_execution_running(plans_dir: Path, conn, plan_id: str) -> Path:
+    """A plan the executor is working on right now.
+
+    Two facts, and they live in two places since the migration:
+
+    * the **live execution record** (``server._execution_state``) — the
+      subprocess handle the backend process holds.  It is also what
+      tells a reader that the ``executing`` phase is not a stale row
+      (``plan_status`` refutes ``executing`` when nothing is running
+      behind it);
+    * the **executor identity** in the authority's row — who owns the
+      plan.  This is what the system-wide stop enumerates.
+
+    Old contract: the two in-memory registries were the only places a
+    plan could be, so seeding one of them was enough.
+    New contract: the ownership lives in the authority's record, so it
+    has to be declared there.
+    """
     plan_dir = plans_dir / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
     server._execution_state[plan_id] = {
@@ -126,20 +206,41 @@ def _mark_execution_running(plans_dir: Path, plan_id: str) -> Path:
         "started_at": "2026-10-20T11:00:00",
         "pid": None,
     }
+    _declare_executor(
+        conn, plan_id,
+        phase="executing", role="execution", token=f"exec-token-{plan_id}",
+    )
     return plan_dir
 
 
-def _mark_verification_running(plans_dir: Path, plan_id: str) -> Path:
-    """A plan whose verification round is cycling right now."""
+def _mark_verification_running(plans_dir: Path, conn, plan_id: str) -> Path:
+    """A plan whose verification round is cycling right now.
+
+    The **handle registry** (``server._verification_state``) carries the
+    handle — the process, the role, the generation, the token and the
+    plan directory — and nothing else.  The round's own facts (status,
+    round number, timestamps) are not here any more: they live in the
+    database, and the handle is only "who is running it".
+
+    Old contract: this dictionary carried the round's facts
+    (``verification_status`` / ``verification_round`` / ``thread``).
+    New contract: it carries handle fields only, and the ownership
+    that the system-wide stop reads is declared in the authority's row.
+    """
     plan_dir = plans_dir / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
     server._verification_state[plan_id] = {
-        "verification_status": "running",
-        "verification_round": 1,
-        "started_at": "2026-10-20T11:00:00",
-        "updated_at": "2026-10-20T11:00:00",
-        "thread": None,
+        "role": "verification",
+        "epoch": 1,
+        "token": f"verif-token-{plan_id}",
+        "plan_dir": str(plan_dir),
+        "process": None,
     }
+    _declare_executor(
+        conn, plan_id,
+        phase="verification_running", role="verification",
+        token=f"verif-token-{plan_id}",
+    )
     return plan_dir
 
 
@@ -187,6 +288,42 @@ def _write_batch(db_path: Path, plan_ids: List[str]) -> Path:
     return path
 
 
+def _wait_for_execution_stop(
+    plan_dir: Path, timeout: float = 30.0
+) -> Dict[str, Any]:
+    """Wait for the background stop to leave the plan's resume point behind.
+
+    The global stop answers as soon as the hand-over is made: the tree is
+    shut down on a worker thread of its own, because the kill takes
+    seconds (a SIGTERM grace, then an escalation) and the answer has to
+    come back in milliseconds.  The resume point is written by that
+    worker, and only after the termination was confirmed — so a case
+    that reads it straight after the request reads a file that is not
+    there yet.
+
+    So the case waits for the **terminal condition** — the plan is
+    stopped *and* the checkpoint is on disk — and not for a fixed number
+    of seconds.  The wait is bounded, and it polls.
+
+    Returns the checkpoint, or raises when the terminal condition did not
+    arrive in time: a timeout is a failure, not an excuse to assert on
+    a half-finished stop.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        state = server._execution_state.get(EXEC_PLAN_ID) or {}
+        checkpoint = pause_state.read_pause_checkpoint(plan_dir)
+        if state.get("status") == "stopped" and checkpoint is not None:
+            return checkpoint
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"the global stop did not reach its terminal condition "
+                f"within {timeout}s (status={state.get('status')!r}, "
+                f"checkpoint={'written' if checkpoint else 'missing'})"
+            )
+        time.sleep(0.02)
+
+
 # ---------------------------------------------------------------------------
 # 1) stop_all stops every running plan, of either kind
 # ---------------------------------------------------------------------------
@@ -194,9 +331,9 @@ def _write_batch(db_path: Path, plan_ids: List[str]) -> Path:
 
 def test_stop_all_two_plans(env, client, monkeypatch):
     """One execution and one verification, both stopped by one call."""
-    plans_dir, _db_path = env
-    _mark_execution_running(plans_dir, EXEC_PLAN_ID)
-    _mark_verification_running(plans_dir, VERIF_PLAN_ID)
+    plans_dir, _db_path, conn = env
+    _mark_execution_running(plans_dir, conn, EXEC_PLAN_ID)
+    _mark_verification_running(plans_dir, conn, VERIF_PLAN_ID)
 
     exec_stop = Recorder()
     verif_stop = Recorder()
@@ -231,9 +368,9 @@ def test_stop_all_two_plans(env, client, monkeypatch):
 
 def test_stop_all_isolates_failure(env, client, monkeypatch):
     """A plan that refuses to stop does not stop the others."""
-    plans_dir, _db_path = env
-    _mark_execution_running(plans_dir, EXEC_PLAN_ID)
-    _mark_verification_running(plans_dir, VERIF_PLAN_ID)
+    plans_dir, _db_path, conn = env
+    _mark_execution_running(plans_dir, conn, EXEC_PLAN_ID)
+    _mark_verification_running(plans_dir, conn, VERIF_PLAN_ID)
 
     exec_stop = Recorder(error=HTTPException(409, "conflict"))
     verif_stop = Recorder()
@@ -262,14 +399,29 @@ def test_stop_all_reports_a_conflict_response(env, client, monkeypatch):
     The verification routes answer a CAS conflict with a 409 response
     rather than by raising, so a dispatcher that only catches
     exceptions would report that plan as stopped — which it was not.
+
+    Old contract: the refusal body was
+    ``{"error": "conflict", "reason": "stage_mismatch"}`` — a
+    per-endpoint shape with one free-text reason.
+    New contract (2026-11-25, repair-07): the ONE refusal envelope
+    ``{"error": {"code", "current_phase", "version"}}``, whose code is
+    machine-decidable.  The row the dispatcher reports repeats that
+    code, so the operator's answer says WHICH refusal it was — the old
+    row said only "conflict".
     """
-    plans_dir, _db_path = env
-    _mark_verification_running(plans_dir, VERIF_PLAN_ID)
+    plans_dir, _db_path, conn = env
+    _mark_verification_running(plans_dir, conn, VERIF_PLAN_ID)
 
     verif_stop = Recorder(
         outcome=JSONResponse(
             status_code=409,
-            content={"error": "conflict", "reason": "stage_mismatch"},
+            content={
+                "error": {
+                    "code": "STATE_NOT_ALLOWED",
+                    "current_phase": "verification_running",
+                    "version": 1,
+                },
+            },
         ),
     )
     monkeypatch.setattr(routes_verification, "stop_verification", verif_stop)
@@ -280,20 +432,41 @@ def test_stop_all_reports_a_conflict_response(env, client, monkeypatch):
 
     results = {row["plan_id"]: row for row in body["results"]}
     assert results[VERIF_PLAN_ID]["ok"] is False, body
-    assert results[VERIF_PLAN_ID]["error"] == "conflict", body
+    assert "STATE_NOT_ALLOWED" in results[VERIF_PLAN_ID]["error"], body
 
 
 def test_stop_all_handles_one_plan_once(env, client, monkeypatch):
     """A plan that is somehow both kinds is stopped once, not twice.
 
-    The two registries are independent, so a plan can be listed as an
-    execution and as a verification at the same time. Stopping it twice
-    would stop a phase that has already been stopped, and the second
-    stop would report a conflict for a plan that is in fact fine.
+    Old contract: the two registries were independent, so a plan could
+    be listed as an execution and as a verification at the same time.
+    Stopping it twice would stop a phase that has already been stopped,
+    and the second stop would report a conflict for a plan that is in
+    fact fine.
+
+    New contract (2026-11-25): the roster comes from the authority's
+    record — ONE routing row per plan, carrying ONE executor role — so
+    a plan cannot be two kinds at the same time any more.  The
+    dispatcher still guards with its ``handled`` set, and the state the
+    old contract allowed (a live execution AND a verification handle
+    for the same plan) still exists in the process — it just no longer
+    produces a second listing.
+
+    The facts pinned are the old ones and one more: the plan is
+    stopped once, by the stop that owns its kind, and the roster that
+    produced the listing names the plan once.
     """
-    plans_dir, _db_path = env
-    _mark_execution_running(plans_dir, EXEC_PLAN_ID)
-    _mark_verification_running(plans_dir, EXEC_PLAN_ID)
+    plans_dir, _db_path, conn = env
+    _mark_execution_running(plans_dir, conn, EXEC_PLAN_ID)
+    # The same plan also owns a verification handle — the state the
+    # old contract allowed, and still reachable in the process.
+    server._verification_state[EXEC_PLAN_ID] = {
+        "role": "verification",
+        "epoch": 1,
+        "token": "verif-token-dual",
+        "plan_dir": str(plans_dir / EXEC_PLAN_ID),
+        "process": None,
+    }
 
     exec_stop = Recorder()
     verif_stop = Recorder()
@@ -309,6 +482,11 @@ def test_stop_all_handles_one_plan_once(env, client, monkeypatch):
     assert exec_stop.plan_ids == [EXEC_PLAN_ID], exec_stop.calls
     assert verif_stop.calls == [], verif_stop.calls
 
+    # And the roster itself names the plan once — the listing the
+    # dispatcher walks is one row per plan, not one row per registry.
+    details = routes_plans.get_active_tasks()["details"]
+    assert [detail["plan_id"] for detail in details] == [EXEC_PLAN_ID], details
+
 
 # ---------------------------------------------------------------------------
 # 3) start_all resumes every pause checkpoint
@@ -317,7 +495,7 @@ def test_stop_all_handles_one_plan_once(env, client, monkeypatch):
 
 def test_start_all_resumes_checkpoints(env, client, monkeypatch):
     """Each checkpoint of the batch is resumed by the start that matches its kind."""
-    plans_dir, db_path = env
+    plans_dir, db_path, conn = env
     _write_checkpoint(plans_dir, EXEC_PLAN_ID, kind="execution")
     _write_checkpoint(plans_dir, VERIF_PLAN_ID, kind="verification")
     _write_batch(db_path, [EXEC_PLAN_ID, VERIF_PLAN_ID])
@@ -359,7 +537,7 @@ def test_start_all_ignores_a_checkpoint_outside_the_batch(env, client, monkeypat
     happened — otherwise a restart wakes up plans an unrelated stop
     left days ago.
     """
-    plans_dir, db_path = env
+    plans_dir, db_path, conn = env
     _write_checkpoint(plans_dir, EXEC_PLAN_ID, kind="execution")
     _write_checkpoint(plans_dir, VERIF_PLAN_ID, kind="verification")
     _write_batch(db_path, [EXEC_PLAN_ID])
@@ -395,10 +573,15 @@ def test_start_all_includes_recovered_verification(env, client, monkeypatch):
     The batch filters it too: a recovered verification the batch does
     not name is not started.
     """
-    plans_dir, db_path = env
+    plans_dir, db_path, conn = env
     plan_dir = plans_dir / ORPHAN_PLAN_ID
     plan_dir.mkdir(parents=True, exist_ok=True)
-    server._verification_state[ORPHAN_PLAN_ID] = {
+    # 2026-11-28 (VP-013): the recovered round's facts live in the
+    # LEGACY registry — that is where the production recovery path
+    # writes them (``_recover_verification_states``).  The handle
+    # table carries handles and nothing else, so seeding it here would
+    # test a shape production never produces.
+    server._verification_legacy_state[ORPHAN_PLAN_ID] = {
         "verification_status": "running",
         "verification_round": 2,
         "recovered": True,
@@ -431,10 +614,12 @@ def test_start_all_skips_a_live_verification(env, client, monkeypatch):
     round that is genuinely running has a live thread and must be left
     alone, or the global start would run two rounds over one plan.
     """
-    plans_dir, db_path = env
+    plans_dir, db_path, conn = env
     plan_dir = plans_dir / ORPHAN_PLAN_ID
     plan_dir.mkdir(parents=True, exist_ok=True)
-    server._verification_state[ORPHAN_PLAN_ID] = {
+    # The facts live in the LEGACY registry (VP-013) — the handle table
+    # carries handles and nothing else.
+    server._verification_legacy_state[ORPHAN_PLAN_ID] = {
         "verification_status": "running",
         "verification_round": 2,
         "recovered": True,
@@ -470,12 +655,18 @@ def test_stop_all_reaches_the_real_execution_stop(env, client):
     checkpoint a single-plan stop would leave — otherwise a restart
     would lose the resume point of every plan it stopped.
     """
-    plans_dir, _db_path = env
-    plan_dir = _mark_execution_running(plans_dir, EXEC_PLAN_ID)
+    plans_dir, _db_path, conn = env
+    plan_dir = _mark_execution_running(plans_dir, conn, EXEC_PLAN_ID)
 
     resp = client.post("/api/system/stop_all")
     assert resp.status_code == 200, resp.text
     body = resp.json()
+
+    # The stop is asynchronous: the answer says the hand-over was made,
+    # and the worker writes the resume point after it confirmed the
+    # termination.  So the case waits for that terminal condition before
+    # it reads the plan's state.
+    checkpoint = _wait_for_execution_stop(plan_dir)
 
     results = {row["plan_id"]: row for row in body["results"]}
     assert results[EXEC_PLAN_ID] == {
@@ -483,7 +674,6 @@ def test_stop_all_reaches_the_real_execution_stop(env, client):
     }, body
     assert server._execution_state[EXEC_PLAN_ID]["status"] == "stopped"
 
-    checkpoint = pause_state.read_pause_checkpoint(plan_dir)
     assert checkpoint is not None, "the global stop left no resume point"
     assert checkpoint["kind"] == "execution", checkpoint
 
@@ -496,7 +686,7 @@ def test_start_all_reaches_the_real_execution_start(env, client):
     than swallowed. A global start that hid the refusal would tell the
     operator a plan was resumed when it was not.
     """
-    plans_dir, db_path = env
+    plans_dir, db_path, conn = env
     _write_checkpoint(plans_dir, EXEC_PLAN_ID, kind="execution")
     _write_batch(db_path, [EXEC_PLAN_ID])
 
@@ -534,9 +724,9 @@ def test_stop_all_empty(env, client):
 
 def test_stop_all_records_the_batch_it_stopped(env, client, monkeypatch):
     """The stop writes down the plans it stopped, for the start to use."""
-    plans_dir, db_path = env
-    _mark_execution_running(plans_dir, EXEC_PLAN_ID)
-    _mark_verification_running(plans_dir, VERIF_PLAN_ID)
+    plans_dir, db_path, conn = env
+    _mark_execution_running(plans_dir, conn, EXEC_PLAN_ID)
+    _mark_verification_running(plans_dir, conn, VERIF_PLAN_ID)
 
     monkeypatch.setattr(routes_execution, "stop_execution", Recorder())
     monkeypatch.setattr(routes_verification, "stop_verification", Recorder())

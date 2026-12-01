@@ -102,6 +102,21 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
     #: 合并的结果，它与合并后的树逐项相等，指纹与它一致。判定强度不变 ——
     #: 比对逻辑、负控与指纹比对的强度都未改动，移动的只是锚点。
 #:
+#: 2026-11-26（状态权威迁移）：本指纹**重新钉过一次**，与
+#: ``openapi_snapshot.json`` 在**同一个 commit** 内更新。重新钉的理由是
+#: 本计划批准的 HTTP 面变更：
+#:
+#:   * ``/api/execution/{plan_id}/start`` —— 拒绝面统一成
+#:     ``{"error": {"code", "current_phase", "version"}}``（旧的
+#:     ``{"error": "already_running", "pids": [...]}`` 形状退役）；
+#:   * ``/api/plan/{plan_id}/state`` —— 状态信封改由唯一快照渲染；
+#:   * ``components`` —— ``_ExecutionStatusResponse`` 增补了状态权威带来的
+#:     字段（``current_phase`` / ``phase`` / ``phase_source`` /
+#:     ``current_phase_label`` / ``version`` / ``epoch`` / ``executor`` /
+#:     ``generated_at`` / ``divergences``）。
+#:
+#: 差异经人工逐条核对：**没有新端点混进快照**，只有上述三处。
+
 #: The value is **computed**, never copied: it is the canonical fingerprint
 #: of the committed ``openapi_snapshot.json`` — the file parsed, re-serialised
 #: with sorted keys and no whitespace, SHA-256'd, which is exactly what
@@ -342,7 +357,7 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #: 才把该值写进本常量（`70959231…`）。判定强度不变：比对逻辑、负控与指纹
 #: 比对的强度都未改动，移动的只是锚点。
 #: 才把该值写进本常量（`b021d16f…`；该值已被下一次合并的现算值取代，见下）。
-#: 
+#:
 #: 2026-11-24（框架修复车道重钉 / 本分支）：本车道给对外 HTTP 契约加了两处
 #: 东西——新增端点 `POST /api/plan/{plan_id}/framework-fix/dismiss`（框架修复
 #: 条目的显式关闭），以及给 `GET /api/scheduler/state` 加了 `kind` 查询参数
@@ -451,6 +466,44 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #: 实际发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零差异、指纹
 #: 相同——才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度
 #: 都未改动，移动的只是锚点。
+#:
+#: 2026-11-26（合入 origin/main / ae55ae26）：两侧各自的指纹常量各自只描述
+#: 自己那一半的对外形状，合并后**都已过期** —— 合并后的对外形状是**两侧的
+#: 并集**（90 条路径；本分支侧的状态权威字段与 base 侧的导入请求体字段、
+#: 收尾等待扩展请求体同时在）。故按同一条规矩重取基线：先由合并后的
+#: ``openapi_snapshot.json`` 规范形式现算指纹
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），再与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异
+#: （90 条路径，整份 schema 相等）、指纹相同 —— 才把该值写进本常量。
+#:
+#: 2026-11-28（活跃名册收敛为一条来源 / 本分支）：上一次重钉之后，一次**已
+#: 批准**的改动改了对外契约的描述文字，却漏了「同一次变更里重取基线」这一步
+#: —— `f9ee722`（task-repair-36）把 `backend/routes/plans.py` 的
+#: `get_active_tasks` docstring 改写成「名册只问 `server._live_plan_ids()`，
+#: 同一份答案给调度容量面板」（对应「活跃名册只有一条来源」的已批准契约），
+#: 而 FastAPI 的 OpenAPI `description` 正是由 docstring 生成，故
+#: `GET /api/system/active` 的描述随之改变。按同一条规矩重取基线：先删掉
+#: `openapi_snapshot.json` 让门禁由**线上 app**（debug 路由关闭）重新生成一份
+#: 落盘，再由该快照的规范形式现算指纹
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），并与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异、
+#: 指纹相同 —— 才把该值写进本常量（`b78ea14f…`）。
+#:
+#: 与**上一版已提交快照**逐项核对的 delta **只有一条**
+#: `changed endpoint: /api/system/active`：路径集合零增零删（两侧各 90 条，
+#: `added` 与 `removed` 皆空），`components` 与 `info` 逐项相等，唯一的取值
+#: 差异是该端点 GET 的 `description`（其余方法、请求体、响应逐项相等）。
+#: 没有新端点、没有 schema 变化混进基线。
+#:
+#: 2026-11-30（本次合并 origin/main@b5b2c705）：两侧又各自重钉了基线。
+#: 本分支侧钉的是 `b78ea14f…`（90 条路径，描述 2026-11-28 本分支自己那一半
+#: 的形状），base 侧钉的是 `0b603305…`（92 条路径，描述 base 自己那一半的
+#: 形状）——两者各自都只描述合并前的自己，对合并态都已过期，故按同一条规矩
+#: 重取。合并后的快照文件实测 92 条路径；指纹由该快照的规范形式现算
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），再与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）交叉验证——两者逐项零差异、指纹
+#: 相同——才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度
+#: 都未改动，移动的只是锚点。
 # 2026-11-28（本次合并 origin/main@8c462f23）：**又一次**两侧各钉各的基线。
 # 本分支侧钉的是 `70959231…`（89 条路径，描述本分支删掉
 # `GET /api/scheduler/finishing` 之后的形状），base 侧钉的是 `0b603305…`
@@ -475,7 +528,20 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 # 锚点。
 # 实测（合并态）：91 条路径，快照文件规范形式的指纹 `7f65aaa2…`，与线上 app 实际
 # 发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "7f65aaa2a52011888a31b2df12389f8fd5d51db0b7e3c8d12ec3a1ba0b68867a"
+#: 2026-12-01（本次合并 origin/main@731f03b）：**又一次**两侧各钉各的基线 ——
+#: 本分支侧钉的是 `0217e018…`（描述本分支自己那一半的形状），上游侧钉的是
+#: `7f65aaa2…`（描述上游自己那一半的形状），**两者各自都只描述合并前的自己**，
+#: 对合并态都已过期。按同一条规矩重取基线：删掉 `openapi_snapshot.json` 让本门禁
+#: 由**线上 app**（独立子进程、调试路由关闭）重新生成一份落盘，再由该快照的规范
+#: 形式现算指纹（`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），并与线上
+#: app 实际发布的 schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异、指纹
+#: 相同 —— 才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度都未
+#: 改动，移动的只是锚点。
+#: 实测（合并态）：91 条路径（= 上游侧 91 条；本分支侧删掉的
+#: `GET /api/scheduler/finishing` 不在，上游带来的 `kind` 查询参数在
+#: `GET /api/scheduler/state` 上），快照文件规范形式的指纹 `23fc3cbf…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "23fc3cbfea87a80ca6e58a3bd39996ca1239e7166f29d68c63ae1f6aee4910c0"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

@@ -84,6 +84,7 @@ from routes import execution as routes_execution  # noqa: E402
 from coding_tool import ApiError  # noqa: E402
 from task import SubTask  # noqa: E402
 from task_manager import TaskManager  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 pytestmark = pytest.mark.integration
@@ -348,22 +349,26 @@ def _seed_plan(
     conn = open_db(db_path)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, substage, current_phase, version, completed_phases, "
-            " review_rounds, flags, verification, last_updated, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, None, phase, 0, "[]",
-                "{}", "{}",
-                json.dumps({
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase=phase,
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps(
+                {
                     "status": "pending",
                     "round": 0,
                     "max_rounds": 3,
                     "stop_reason": None,
-                }),
-                "2026-10-24T00:00:00", "2026-10-24T00:00:00Z",
+                }
             ),
+            last_updated="2026-10-24T00:00:00",
+            updated_at="2026-10-24T00:00:00Z",
         )
         conn.execute(
             "INSERT OR REPLACE INTO plan_execution "

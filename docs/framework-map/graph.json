@@ -609,13 +609,6 @@
     },
     {
       "kinds": [
-        "main"
-      ],
-      "source": "verification_passed",
-      "target": "post_processing"
-    },
-    {
-      "kinds": [
         "verification"
       ],
       "source": "verification_failed",
@@ -928,11 +921,6 @@
       "target": "execution"
     },
     {
-      "count": 1,
-      "source": "verification",
-      "target": "postprocess"
-    },
-    {
       "count": 6,
       "source": "verification",
       "target": "blocked"
@@ -996,7 +984,7 @@
       },
       {
         "label": "相位标签真源",
-        "value": "PHASE_LABELS（plan_state.py:728）"
+        "value": "PHASE_LABELS（plan_state.py:785）"
       }
     ],
     "execution": [
@@ -1126,7 +1114,7 @@
       "group": "creation",
       "id": "interview",
       "label": "需求澄清",
-      "line": 730,
+      "line": 787,
       "terminal": false
     },
     {
@@ -1137,7 +1125,7 @@
       "group": "creation",
       "id": "interview_complete",
       "label": "需求完成",
-      "line": 731,
+      "line": 788,
       "terminal": false
     },
     {
@@ -1148,7 +1136,7 @@
       "group": "creation",
       "id": "prd_generation",
       "label": "PRD 生成",
-      "line": 732,
+      "line": 789,
       "terminal": false
     },
     {
@@ -1159,7 +1147,7 @@
       "group": "creation",
       "id": "prd_review",
       "label": "PRD 审阅",
-      "line": 733,
+      "line": 790,
       "terminal": false
     },
     {
@@ -1170,7 +1158,7 @@
       "group": "creation",
       "id": "prd_refining",
       "label": "PRD 修订中",
-      "line": 734,
+      "line": 791,
       "terminal": false
     },
     {
@@ -1181,7 +1169,7 @@
       "group": "creation",
       "id": "prd_approved",
       "label": "PRD 通过",
-      "line": 735,
+      "line": 792,
       "terminal": false
     },
     {
@@ -1192,7 +1180,7 @@
       "group": "creation",
       "id": "arch_generation",
       "label": "架构设计",
-      "line": 736,
+      "line": 793,
       "terminal": false
     },
     {
@@ -1203,7 +1191,7 @@
       "group": "creation",
       "id": "arch_review",
       "label": "架构审阅",
-      "line": 737,
+      "line": 794,
       "terminal": false
     },
     {
@@ -1214,7 +1202,7 @@
       "group": "creation",
       "id": "arch_refining",
       "label": "架构修订中",
-      "line": 738,
+      "line": 795,
       "terminal": false
     },
     {
@@ -1225,7 +1213,7 @@
       "group": "creation",
       "id": "arch_approved",
       "label": "架构通过",
-      "line": 739,
+      "line": 796,
       "terminal": false
     },
     {
@@ -1236,7 +1224,7 @@
       "group": "creation",
       "id": "test_generation",
       "label": "测试设计",
-      "line": 740,
+      "line": 797,
       "terminal": false
     },
     {
@@ -1247,7 +1235,7 @@
       "group": "creation",
       "id": "test_review",
       "label": "测试审阅",
-      "line": 741,
+      "line": 798,
       "terminal": false
     },
     {
@@ -1258,7 +1246,7 @@
       "group": "creation",
       "id": "test_refining",
       "label": "测试修订中",
-      "line": 742,
+      "line": 799,
       "terminal": false
     },
     {
@@ -1269,7 +1257,7 @@
       "group": "creation",
       "id": "test_approved",
       "label": "测试通过",
-      "line": 743,
+      "line": 800,
       "terminal": false
     },
     {
@@ -1280,7 +1268,7 @@
       "group": "creation",
       "id": "preflight_review",
       "label": "预检审阅",
-      "line": 744,
+      "line": 801,
       "terminal": false
     },
     {
@@ -1291,7 +1279,7 @@
       "group": "creation",
       "id": "tasks_generation",
       "label": "任务生成",
-      "line": 745,
+      "line": 802,
       "terminal": false
     },
     {
@@ -1302,7 +1290,7 @@
       "group": "intake",
       "id": "ready",
       "label": "排队中",
-      "line": 752,
+      "line": 809,
       "terminal": false
     },
     {
@@ -1313,7 +1301,7 @@
       "group": "intake",
       "id": "queued",
       "label": "排队中",
-      "line": 749,
+      "line": 806,
       "terminal": false
     },
     {
@@ -1324,7 +1312,7 @@
       "group": "execution",
       "id": "executing",
       "label": "执行中",
-      "line": 753,
+      "line": 810,
       "terminal": false
     },
     {
@@ -1335,7 +1323,7 @@
       "group": "execution",
       "id": "waiting_for_quota",
       "label": "等待配额",
-      "line": 756,
+      "line": 813,
       "terminal": false
     },
     {
@@ -1346,7 +1334,7 @@
       "group": "verification",
       "id": "verification_plan_review",
       "label": "计划书待审",
-      "line": 758,
+      "line": 815,
       "terminal": false
     },
     {
@@ -1357,7 +1345,7 @@
       "group": "verification",
       "id": "verification",
       "label": "初次验证",
-      "line": 759,
+      "line": 816,
       "terminal": false
     },
     {
@@ -1368,7 +1356,7 @@
       "group": "verification",
       "id": "verification_running",
       "label": "验证中",
-      "line": 760,
+      "line": 817,
       "terminal": false
     },
     {
@@ -1379,7 +1367,7 @@
       "group": "verification",
       "id": "verify_first_pass",
       "label": "初次验证",
-      "line": 761,
+      "line": 818,
       "terminal": false
     },
     {
@@ -1390,7 +1378,7 @@
       "group": "verification",
       "id": "verify_recheck",
       "label": "重跑验证",
-      "line": 762,
+      "line": 819,
       "terminal": false
     },
     {
@@ -1401,7 +1389,7 @@
       "group": "verification",
       "id": "verification_passed",
       "label": "验证通过",
-      "line": 763,
+      "line": 820,
       "terminal": false
     },
     {
@@ -1412,7 +1400,7 @@
       "group": "verification",
       "id": "verification_failed",
       "label": "验证失败",
-      "line": 764,
+      "line": 821,
       "terminal": false
     },
     {
@@ -1423,7 +1411,7 @@
       "group": "verification",
       "id": "verification_repairing",
       "label": "生成修复任务",
-      "line": 765,
+      "line": 822,
       "terminal": false
     },
     {
@@ -1434,7 +1422,7 @@
       "group": "blocked",
       "id": "blocked_on_framework_fix",
       "label": "被框架缺陷阻塞",
-      "line": 807,
+      "line": 864,
       "terminal": false
     },
     {
@@ -1445,7 +1433,7 @@
       "group": "verification",
       "id": "user_stopping",
       "label": "正在停止",
-      "line": 801,
+      "line": 858,
       "terminal": false
     },
     {
@@ -1456,7 +1444,7 @@
       "group": "verification",
       "id": "verification_loop_stopped",
       "label": "循环停止",
-      "line": 766,
+      "line": 823,
       "terminal": false
     },
     {
@@ -1467,7 +1455,7 @@
       "group": "intake",
       "id": "import_failed",
       "label": "导入失败",
-      "line": 786,
+      "line": 843,
       "terminal": false
     },
     {
@@ -1478,7 +1466,7 @@
       "group": "terminal",
       "id": "completed",
       "label": "已完成",
-      "line": 788,
+      "line": 845,
       "terminal": true
     },
     {
@@ -1489,7 +1477,7 @@
       "group": "terminal",
       "id": "failed",
       "label": "失败",
-      "line": 789,
+      "line": 846,
       "terminal": true
     },
     {
@@ -1500,7 +1488,7 @@
       "group": "terminal",
       "id": "stopped",
       "label": "已停止",
-      "line": 790,
+      "line": 847,
       "terminal": true
     },
     {
@@ -1511,7 +1499,7 @@
       "group": "terminal",
       "id": "archived",
       "label": "已归档",
-      "line": 796,
+      "line": 853,
       "terminal": true
     },
     {
@@ -1522,7 +1510,7 @@
       "group": "postprocess",
       "id": "post_processing",
       "label": "收尾中",
-      "line": 777,
+      "line": 834,
       "terminal": false
     },
     {
@@ -1533,18 +1521,18 @@
       "group": "postprocess",
       "id": "postprocess_failed",
       "label": "收尾失败",
-      "line": 778,
+      "line": 835,
       "terminal": false
     }
   ],
   "schema": 1,
   "source_hash": {
     "base_drift.py": "639e6773da4bbfd661ae1bbe9383a80b3084a836477c678bb66d44edad35bc5f",
-    "engine.py": "3ce23a7894f41fcda6e4e92f88800e59017aa11a4dbdd7ccfce2bf7ff73b9eda",
-    "plan_state.py": "672b6a05c209313ab87575b653be59b2f814f1c5f6e5439a24700295b71c4ad3"
+    "engine.py": "c81eea8e5e603a78d9b3ee4381503648979eb32bef00769c041c494c39497307",
+    "plan_state.py": "3869e6507415225baa01b38ca673ad69316a50496d6792f0f16e57c5956e5622"
   },
   "stats": {
-    "edge_count": 122,
+    "edge_count": 121,
     "phase_count": 38
   }
 }

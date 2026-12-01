@@ -33,6 +33,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # backend/tests/integration/task_sync/xxx.py  ->  parents[4] is project root
@@ -92,10 +93,12 @@ def test_task_sync_does_not_hold_in_memory_stage_queue(tmp_path: Path) -> None:
             "  updated_at TEXT NOT NULL"
             ")"
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing(plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            ("plan-vp22", "interview", "2026-08-05T00:00:00Z"),
+        insert_plan_routing_row(
+            conn,
+            "plan-vp22",
+            replace=True,
+            current_phase="interview",
+            updated_at="2026-08-05T00:00:00Z",
         )
         conn.commit()
 

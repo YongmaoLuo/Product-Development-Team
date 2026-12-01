@@ -42,6 +42,11 @@ issued), created by the same ``migrate`` call as the tables above.
 operator changes while the scheduler runs, the capacity override above
 all -- a row in the state database, because the configuration file it
 overrides is tracked by git and may not be rewritten at runtime.
+``state_audit`` (2026-11-25) joined them: the append-only audit trail
+the authority writes beside the tables it owns — one row per applied
+transition, carrying the plan, the timestamp, the actor, the epoch and
+the reason code.  It is a new table of its own, not a column on an
+existing one, so the set below grew by exactly one name.
 
 The framework-fix lane (2026-11-26) added eight more: the seven
 ``framework_fix_*`` tables -- ``framework_fix_hit`` (every hit and its
@@ -105,7 +110,14 @@ from state_machine.db.schema import migrate  # noqa: E402
 # ``_ensure_plan_decisions``), and the four v7 ``scheduler_*`` tables
 # (the native scheduler's queue order, slot occupancy, operator
 # commands and runtime settings — see the same schema module's
-# ``_SCHEDULER_OBJECTS``).
+# ``_SCHEDULER_OBJECTS``), and the append-only ``state_audit`` table
+# (the audit trail the authority writes beside the tables it owns --
+# see the same schema module's ``_ensure_state_audit``).
+#
+# 2026-11-25: the plan's arch decision point 7 adds ``state_audit``,
+# the audit table.  The baseline moves with the approved design.
+# 2026-11-25：本计划 arch 决策点 7 新增 state_audit 审计表，
+# 基线随批准的设计更新。
 #
 # The framework-fix lane's eight tables joined that set on 2026-11-26:
 # the seven ``framework_fix_*`` tables and ``plan_verification_result``.
@@ -125,6 +137,7 @@ EXPECTED_SCHEMA_TABLES: frozenset[str] = frozenset(
         "scheduler_slot",
         "scheduler_command",
         "scheduler_setting",
+        "state_audit",
         "framework_fix_hit",
         "framework_fix_registry",
         "framework_fix_alias",

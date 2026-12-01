@@ -80,6 +80,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 pytestmark = pytest.mark.integration
@@ -387,10 +388,13 @@ def _seed_plan(
     """
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, version, updated_at) VALUES (?, ?, ?, ?)",
-            (plan_id, phase, version, STAMP),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase=phase,
+            version=version,
+            updated_at=STAMP,
         )
         if next_run_at is not None:
             conn.execute(

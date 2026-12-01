@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -193,6 +194,60 @@ def _seed_verification(
             round=round_n,
             max_rounds=max_rounds,
             verification_stop_reason=stop_reason,
+        )
+    finally:
+        conn.close()
+
+
+def _seed_historical_verification(
+    plan_id: str,
+    *,
+    status: str,
+    round_n: int = 2,
+    max_rounds: int = 3,
+    stop_reason: Optional[str] = None,
+) -> None:
+    """Write a ``plan_verification`` row the way the rows of yesterday are.
+
+    The repository refuses a status outside the product's vocabulary, and
+    that refusal is the product's own write point: a row that says a
+    status nobody can act on answers none of the readers that ask about
+    it, so the write is stopped before the transaction opens.
+
+    The guard polices **new** writes.  A row written before the guard
+    existed is still in the table — the guard did not go looking for it
+    — and the read path has to cope with what it finds there.  So this
+    helper writes the row straight into the migrated table, with the
+    same statement the repository would have issued for a status inside
+    the vocabulary.
+
+    It is a *test* path on purpose: the guard stays exactly as it is on
+    the product's write point, and only the row that predates it is
+    planted here.
+    """
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+
+    db_path = server._state_db_path(None)
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        conn.execute(
+            "INSERT INTO plan_verification ("
+            "plan_id, verification_status, round, max_rounds, "
+            "verification_stop_reason, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                plan_id,
+                status,
+                round_n,
+                max_rounds,
+                stop_reason,
+                datetime.now(tz=timezone.utc)
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z"),
+            ),
         )
     finally:
         conn.close()
@@ -440,7 +495,9 @@ def test_summary_keeps_unknown_status_verbatim() -> None:
     plan_id = "20261104-summary-unknown-status"
     _plan_dir(plan_id)
     _seed_routing(plan_id, phase="ready")
-    _seed_verification(plan_id, status="quantum_flux", round_n=1, max_rounds=4)
+    _seed_historical_verification(
+        plan_id, status="quantum_flux", round_n=1, max_rounds=4,
+    )
 
     block = _summary_verification(plan_id)
 
@@ -454,7 +511,9 @@ def test_summary_normalizes_legacy_status() -> None:
     plan_id = "20261104-summary-legacy-status"
     _plan_dir(plan_id)
     _seed_routing(plan_id, phase="ready")
-    _seed_verification(plan_id, status="verification_passed", round_n=1)
+    _seed_historical_verification(
+        plan_id, status="verification_passed", round_n=1,
+    )
 
     block = _summary_verification(plan_id)
 

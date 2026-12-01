@@ -63,6 +63,7 @@ from notifications import feishu_notifier as fn
 from notifications import plan_dir_resolver as pdr
 from notifications.feishu_client import UPDATE_GONE
 from notifications.feishu_notifier import FeishuNotifier, PlanCardState
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 PLAN_ID = "plan-history"
 
@@ -108,10 +109,13 @@ def sweep_env(tmp_path: Path, monkeypatch):
                 "(plan_id TEXT PRIMARY KEY, current_phase TEXT, "
                 " updated_at TEXT)"
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO plan_routing "
-                "(plan_id, current_phase, updated_at) VALUES (?, ?, ?)",
-                (plan_id, phase, _iso(updated_epoch)),
+            # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                replace=True,
+                current_phase=phase,
+                updated_at=_iso(updated_epoch),
             )
         card_dir = plans_dir / plan_id / "notifications"
         card_dir.mkdir(parents=True)

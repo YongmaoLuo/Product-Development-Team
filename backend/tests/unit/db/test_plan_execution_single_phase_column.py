@@ -66,6 +66,7 @@ from state_machine.db.schema import (
     _v6_drop_execution_current_phase,
     migrate,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: The pre-v6 column list, hand-written rather than imported -- the whole
 #: point of the migration is that the old shape no longer exists in the
@@ -168,17 +169,18 @@ def _build_v5_db(path: Path, *, with_version_row: bool = True) -> sqlite3.Connec
         conn.execute("INSERT INTO schema_version (version) VALUES (5)")
 
     for plan_id, routing_phase, mirror, _status in _V5_ROWS:
-        conn.execute(
-            "INSERT INTO plan_routing ("
-            " plan_id, current_phase, substage, version, completed_phases,"
-            " review_rounds, flags, verification, last_updated, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                plan_id, routing_phase, f"sub-{plan_id}", 7,
-                '["interview"]', '{"prd": 2}', '{"arch_enabled": true}',
-                '{"status": "pending"}', "2026-10-16T00:00:00Z",
-                "2026-10-16T00:00:00Z",
-            ),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            current_phase=routing_phase,
+            substage=f"sub-{plan_id}",
+            version=7,
+            completed_phases='["interview"]',
+            review_rounds='{"prd": 2}',
+            flags='{"arch_enabled": true}',
+            verification='{"status": "pending"}',
+            last_updated="2026-10-16T00:00:00Z",
+            updated_at="2026-10-16T00:00:00Z",
         )
         if mirror is None:
             # Mirrors the real database: most plans never ran, so they
@@ -511,9 +513,11 @@ def test_caller_owned_transaction_is_not_committed_underneath(
     try:
         conn.execute(_V5_ROUTING_DDL)
         conn.execute(_V5_EXECUTION_DDL)
-        conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at)"
-            " VALUES ('p1', 'completed', 'z')"
+        insert_plan_routing_row(
+            conn,
+            "p1",
+            current_phase="completed",
+            updated_at="z",
         )
         conn.execute(
             "INSERT INTO plan_execution (plan_id, current_phase, updated_at)"

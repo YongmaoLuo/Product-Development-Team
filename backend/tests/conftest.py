@@ -105,6 +105,23 @@ from tests.fixtures.verification_mode import (  # noqa: E402
     workspace_root,
 )
 
+# The authority harness: a per-test data root (its own ``plans/`` tree and
+# its own ``state.db``, with the schema already built) and the ``make_plan``
+# factory that writes authority rows without a test hand-writing SQL.
+#
+# It lives in its own module because it is a coherent set with a contract
+# between its parts, and a contract spread over two files is a contract half
+# of which nobody reads — the same reason ``verification_mode`` is separate.
+# The fixtures are imported here for the same reason: this file is where the
+# suite's fixtures are declared, so the harness is registered in the one
+# place a reader looks for them.
+from tests.fixtures.authority_harness import (  # noqa: E402
+    _real_state_db_is_never_written,
+    insert_plan_routing_row,
+    isolated_data_root,
+    make_plan,
+)
+
 # The census of the reaper daemons running right now, and the reclaim that
 # takes back the ones this run started.  They live in their own module
 # because the *rule* — which daemons belong to this run — is the part worth
@@ -2785,12 +2802,16 @@ def seed_plan_sqlite(
                 (payload, plan_id),
             )
             if cur.rowcount == 0:
-                conn.execute(
-                    "INSERT INTO plan_routing "
-                    "(plan_id, current_phase, version, verification, "
-                    "updated_at) "
-                    "VALUES (?, ?, 0, ?, datetime('now'))",
-                    (plan_id, phase or "ready", payload),
+                # No routing row exists yet, so the update found nothing
+                # to update.  The row is written through the authority
+                # harness -- the one place in the test tree that writes
+                # an authority row -- so its shape is decided there.
+                insert_plan_routing_row(
+                    conn,
+                    plan_id,
+                    current_phase=phase or "ready",
+                    version=0,
+                    verification=payload,
                 )
 
         # 5. ``plan_verification`` — the *runtime* round/verdict store.

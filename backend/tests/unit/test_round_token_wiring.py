@@ -272,7 +272,7 @@ def test_state_carries_the_round_token(
     watchdog reads it.
 
     The watchdog does not hold the ledger: it reads
-    ``_verification_state[plan_id]`` and asks "which round is this?" to
+    ``_verification_legacy_state[plan_id]`` and asks "which round is this?" to
     find out what to clean up.  A state without the token cannot answer
     that, and the cleanup falls back to killing nothing.
     """
@@ -281,7 +281,7 @@ def test_state_carries_the_round_token(
     project_dir = _project_dir(tmp_path)
 
     token = "verification_loop-7777-beef"
-    srv._verification_state.pop(plan_id, None)
+    srv._verification_legacy_state.pop(plan_id, None)
 
     capture: Dict[str, Any] = {}
     _wire_inner(
@@ -293,7 +293,7 @@ def test_state_carries_the_round_token(
         plan_id, plan_dir, project_dir, round_token=token,
     )
 
-    state = srv._verification_state.get(plan_id) or {}
+    state = srv._verification_legacy_state.get(plan_id) or {}
     assert state.get("round_token") == token, (
         f"the verification state carries {state.get('round_token')!r} "
         f"instead of {token!r} — the watchdog reads the token from here"
@@ -320,7 +320,7 @@ def test_orchestrator_tool_is_registered_under_the_round(
     project_dir = _project_dir(tmp_path)
 
     token = "verification_loop-1357-acef"
-    srv._verification_state.pop(plan_id, None)
+    srv._verification_legacy_state.pop(plan_id, None)
 
     tool = _FakeCodingTool("orchestrator")
     capture: Dict[str, Any] = {}
@@ -363,7 +363,7 @@ def test_loop_ends_the_round_in_finally(
     project_dir = _project_dir(tmp_path)
 
     token = "verification_loop-2468-dead"
-    srv._verification_state.pop(plan_id, None)
+    srv._verification_legacy_state.pop(plan_id, None)
 
     tool = _FakeCodingTool("orchestrator")
     capture: Dict[str, Any] = {}
@@ -431,7 +431,7 @@ def test_the_boundary_conditions_register_nothing(
 
     # The default token: the old callers keep the old behaviour.
     plan_dir = _plan_dir(tmp_path, plan_id)
-    srv._verification_state.pop(plan_id, None)
+    srv._verification_legacy_state.pop(plan_id, None)
 
     capture: Dict[str, Any] = {}
     _wire_inner(
@@ -440,7 +440,7 @@ def test_the_boundary_conditions_register_nothing(
 
     vl._run_auto_verification_loop_inner(plan_id, plan_dir, project_dir)
 
-    state = srv._verification_state.get(plan_id) or {}
+    state = srv._verification_legacy_state.get(plan_id) or {}
     assert "round_token" not in state, (
         f"the state grew a round_token ({state.get('round_token')!r}) for a "
         f"caller that named no round — the old callers must be untouched"

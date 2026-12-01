@@ -58,6 +58,7 @@ from framework_fix.repro import ReproAttempt, ReproductionResult  # noqa: E402
 from framework_fix.spawner import build_envelope, spawn  # noqa: E402
 from plan_state import PlanState  # noqa: E402
 import verification_persistence  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 
 
 #: 生命周期在重跑这条链上写进审计链的事件类型。
@@ -1012,10 +1013,14 @@ def _engine_with_a_merged_repair(state_db: Path, tmp_path: Path) -> Any:
     from state_machine.db.connection import open as open_db
 
     conn = open_db(state_db)
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, plan_kind, updated_at) VALUES (?, ?, ?, ?)",
-        ("fx1", "completed", "framework_fix", "2026-11-25T00:00:00+00:00"),
+    # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    insert_plan_routing_row(
+        conn,
+        "fx1",
+        replace=True,
+        current_phase="completed",
+        plan_kind="framework_fix",
+        updated_at="2026-11-25T00:00:00+00:00",
     )
 
     plans_root = tmp_path / "plans"

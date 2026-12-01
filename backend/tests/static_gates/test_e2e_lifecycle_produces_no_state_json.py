@@ -70,6 +70,7 @@ from state_machine.repositories.routing_repository import (  # noqa: E402
 from state_machine.repositories.verification_repository import (  # noqa: E402
     VerificationRepository,
 )
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -162,11 +163,13 @@ def _seed_initial_state(db_path: Path, plan_id: str) -> None:
             "SELECT 1 FROM plan_routing WHERE plan_id = ?", (plan_id,)
         )
         if cur.fetchone() is None:
-            conn.execute(
-                "INSERT INTO plan_routing "
-                "(plan_id, current_phase, substage, version, updated_at) "
-                "VALUES (?, ?, NULL, 0, ?)",
-                (plan_id, "interview", _now_iso()),
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                current_phase="interview",
+                substage=None,
+                version=0,
+                updated_at=_now_iso(),
             )
         cur = conn.execute(
             "SELECT 1 FROM plan_verification WHERE plan_id = ?",
@@ -204,11 +207,13 @@ def _drive_stage(db_path: Path, plan_id: str, target: str) -> None:
         v_repo = VerificationRepository(conn)
         current = repo.find(plan_id)
         if current is None:
-            conn.execute(
-                "INSERT INTO plan_routing "
-                "(plan_id, current_phase, substage, version, updated_at) "
-                "VALUES (?, ?, NULL, 0, ?)",
-                (plan_id, target, _now_iso()),
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                current_phase=target,
+                substage=None,
+                version=0,
+                updated_at=_now_iso(),
             )
         else:
             repo.try_mark_phase(

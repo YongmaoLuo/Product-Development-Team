@@ -33,8 +33,9 @@ of agents in flight, and it is kept for compatibility.
 What these cases pin
 --------------------
 * the two endpoints' plan counts are the **same number** — and it is 4;
-* a plan working on both sides is counted **once** among the plans and
-  **twice** among the entries;
+* a plan is counted **once**: one plan holds one entry, and a stale
+  in-memory record left over from the old world does not make a second
+  one;
 * ``total_active`` is still there, still an ``int``, and still the
   entry count;
 * an idle system answers **0** for the plan count and carries the
@@ -53,6 +54,29 @@ The worker is **not** started: these cases read the engine's snapshot,
 and a worker would tick over the very rows the cases are about.  The
 engine is bound by hand instead, which is what the worker's first tick
 would have done.
+
+Why the roster is written into the authority's row
+--------------------------------------------------
+The roster is the **authority's**: a plan is on it when its routing row
+declares an executor identity, and it is *running* when the process
+facts say so (:func:`server._live_plan_ids`).  The two in-memory tables
+(``server._execution_state`` / ``server._verification_state``) are **not**
+a roster — the first is a record cache and the second a handle
+registry, and a record that says "running" is a copy of an older moment.
+So the fixture writes the rows the authority owns, through the harness
+that owns the writes in the test tree, and gives each of them a live
+executor identity.
+
+Why the old "five entries / four plans" world is void
+-----------------------------------------------------
+The old fixture made one plan work on **both** sides at once: it was in
+the execution table *and* in the verification table, so the two
+in-memory tables counted it twice — five entries for four plans.  Under
+this branch that world is not a different reading, it is a **lie**: a
+plan has one phase, holds one slot, and is named once.  The cases below
+therefore pin the new contract (four plans, four entries), and they keep
+the stale in-memory records in place to prove that a leftover does not
+add an entry.
 
 The guard header
 ----------------
@@ -75,10 +99,10 @@ deliberately has none — the sibling files say the whole of it.
 
 from __future__ import annotations
 
+import os
 import sys
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Tuple
 
 import pytest
 from fastapi.testclient import TestClient
@@ -88,6 +112,7 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import server  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 
 
 client = TestClient(server.app)
@@ -98,22 +123,40 @@ STATE_PATH = "/api/scheduler/state"
 #: The active endpoint — ``plan_count`` and ``total_active`` live here.
 ACTIVE_PATH = "/api/system/active"
 
-#: The plan that works on **both** sides: it executes and it verifies
-#: at the same time.  It is two entries and one plan.
+#: The plan the old world called "dual": it was in the execution table
+#: **and** in the verification table, so it was counted twice.  Under
+#: this branch it is one plan in one phase, holding one entry — and the
+#: stale verification record left in the memory table below must not
+#: make a second one.
 DUAL_PLAN_ID = "p-dual"
 
-#: The plans that only execute — two of them, so with the dual plan
-#: there are three executions.
+#: The plans that only execute — two of them.
 EXECUTION_PLAN_IDS = ("p-exec-1", "p-exec-2")
 
-#: The plan that only verifies — one of it, so with the dual plan
-#: there are two verifications.
+#: The plan that only verifies — one of it.
 VERIFICATION_PLAN_IDS = ("p-ver-1",)
 
-#: Three executions and two verifications, one of the plans on both
-#: sides — four plans, five entries.
+#: Four plans, four entries.
+#:
+#: The old numbers were four plans and **five** entries: the dual plan
+#: was counted on both sides because the two in-memory tables were each
+#: counted separately.  That world is void here — one plan, one phase,
+#: one entry — so the entry count is the plan count.
 EXPECTED_PLAN_COUNT = 4
-EXPECTED_ACTIVE_ENTRIES = 5
+EXPECTED_ACTIVE_ENTRIES = 4
+
+#: The roster the authority holds: every plan, the phase it is in, and
+#: the executor role that owns it.
+#:
+#: The phase is a **dispatch** phase in every case (the authority only
+#: mints an executor identity in those), and the executor role is what
+#: decides which bucket the entry is counted in.
+BUSY_FLEET: Tuple[Tuple[str, str, str], ...] = (
+    (EXECUTION_PLAN_IDS[0], "executing", "execution"),
+    (EXECUTION_PLAN_IDS[1], "executing", "execution"),
+    (DUAL_PLAN_ID, "executing", "execution"),
+    (VERIFICATION_PLAN_IDS[0], "verification_running", "verification"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -121,22 +164,42 @@ EXPECTED_ACTIVE_ENTRIES = 5
 # ---------------------------------------------------------------------------
 
 
-@contextmanager
-def _busy_fleet() -> Iterator[None]:
-    """Make three executions and two verifications live for the block.
+@pytest.fixture
+def busy_fleet(isolated_data_root) -> Iterator[None]:
+    """Make four plans live for the block, through the authority's rows.
 
-    The records are the shapes the two tables really hold: an execution
-    record says it is running and has not ended, a verification record
-    says its round is cycling.  Both are read through the predicates
-    that decide what "working" means, so these records are alive.
+    The roster is the authority's (:func:`server._live_plan_ids`), so a
+    plan is live when its routing row declares an executor identity and
+    the process facts say the executor is running.  Each row therefore
+    names this process as the executor: it is a live process, so the
+    liveness probe answers truthfully instead of failing on a pid that
+    is not there.
 
-    One plan is on **both** sides — it executes and it verifies — which
-    is the case the two numbers have to tell apart: five entries, four
-    plans.
+    The rows are written through the harness — the one writer of an
+    authority row in the test tree — so the row has the shape the
+    production schema has, and the two readers of that row (the status
+    snapshot and the roster) cannot disagree about it.
 
-    Both tables are cleaned up afterwards.  They are process globals,
-    and a record left behind would decide the next case's answer.
+    The two in-memory tables are **also** filled, on purpose: they are
+    the leftovers of the old world, and the cases below assert that they
+    add no entry.  A record left behind in a process-global table would
+    otherwise decide the next case's answer, so both tables are cleared
+    afterwards.
     """
+    conn = isolated_data_root.connect()
+    try:
+        for plan_id, phase, role in BUSY_FLEET:
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                current_phase=phase,
+                executor_role=role,
+                executor_pid=os.getpid(),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
     server._execution_state.update({
         plan_id: {"status": "running", "ended_at": None}
         for plan_id in EXECUTION_PLAN_IDS
@@ -149,6 +212,9 @@ def _busy_fleet() -> Iterator[None]:
         plan_id: {"verification_status": "running", "thread": None}
         for plan_id in VERIFICATION_PLAN_IDS
     })
+    # The dual plan's **stale** verification record: the old world said
+    # it was working on both sides.  The authority says it holds one
+    # entry, so this leftover must not make a second one.
     server._verification_state[DUAL_PLAN_ID] = {
         "verification_status": "running",
         "thread": None,
@@ -215,7 +281,9 @@ def _fleet() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def test_plan_count_matches_scheduler_state(scheduler: Any) -> None:
+def test_plan_count_matches_scheduler_state(
+    busy_fleet: None, scheduler: Any,
+) -> None:
     """The two endpoints' plan counts are the **same** number.
 
     Not "the same today" — the *same number*, read from the same
@@ -223,12 +291,11 @@ def test_plan_count_matches_scheduler_state(scheduler: Any) -> None:
     on unchanged, and the active endpoint reads that very reading, so
     the two cannot drift apart the way two counters do.
 
-    Four plans are working here: three that execute, one that verifies,
-    and one that does both — four plans, five entries.
+    Four plans are working here: three that execute and one that
+    verifies — four plans, four entries.
     """
-    with _busy_fleet():
-        active = _active()
-        fleet = _fleet()
+    active = _active()
+    fleet = _fleet()
 
     assert active["plan_count"] == EXPECTED_PLAN_COUNT, active
     assert fleet["plan_count"] == EXPECTED_PLAN_COUNT, fleet
@@ -241,29 +308,50 @@ def test_plan_count_matches_scheduler_state(scheduler: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2 — a plan on both sides is one plan
+# 2 — a plan is one plan, however many records name it
 # ---------------------------------------------------------------------------
 
 
-def test_plan_count_dedupes_dual_activity(scheduler: Any) -> None:
-    """A plan that executes *and* verifies is **one** plan.
+def test_plan_count_dedupes_dual_activity(
+    busy_fleet: None, scheduler: Any,
+) -> None:
+    """A plan is **one** plan, and it holds **one** entry.
 
     It holds one slot, not two.  Counting it twice would say the
     scheduler is over capacity while it is not — the same mistake the
     live plan set exists to prevent.
 
-    The **entries** are a different dimension and are counted as they
-    are: the dual plan is two entries, so five entries belong to four
-    plans.
+    The old world made this plan work on **both** sides at once: it sat
+    in the execution table *and* in the verification table, so five
+    entries were counted for four plans.  Under this branch that world
+    is void — a plan has one phase, holds one entry, and is named once.
+    The dedupe is not gone; it moved.  It used to be the readers' job to
+    subtract the double count, and now it is the **authority's** job to
+    hold one entry, so the readers never see a second one to subtract.
+
+    The stale verification record is still in the memory table while
+    this case runs, so the assertion is about the authority's answer and
+    not about a tidy fixture.
     """
-    with _busy_fleet():
-        active = _active()
+    active = _active()
 
     assert active["plan_count"] == EXPECTED_PLAN_COUNT, active
     assert active["active_entries"] == EXPECTED_ACTIVE_ENTRIES, active
     assert active["total_active"] == EXPECTED_ACTIVE_ENTRIES, active
     assert active["execution_running"] == 3, active
-    assert active["verification_running"] == 2, active
+    assert active["verification_running"] == 1, active
+
+    # The plan the old world called "dual" is named **once**: it is one
+    # entry, in one bucket, even though a stale verification record
+    # still names it.
+    dual = [
+        detail for detail in active["details"]
+        if detail.get("plan_id") == DUAL_PLAN_ID
+    ]
+    assert len(dual) == 1, (
+        "the dual plan must hold one entry; it is named %d times: %r"
+        % (len(dual), active["details"])
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +359,9 @@ def test_plan_count_dedupes_dual_activity(scheduler: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_total_active_preserved(scheduler: Any) -> None:
+def test_total_active_preserved(
+    busy_fleet: None, scheduler: Any,
+) -> None:
     """``total_active`` is still there, still an int, still the entries.
 
     It is the field the panel reads for the number of agents in flight
@@ -279,8 +369,7 @@ def test_total_active_preserved(scheduler: Any) -> None:
     (``tests/static_gates/test_scheduler_agent_count_wiring.py``), so it
     does not move: the same number, under the old name.
     """
-    with _busy_fleet():
-        active = _active()
+    active = _active()
 
     assert "total_active" in active, active
     assert isinstance(active["total_active"], int), active
@@ -302,6 +391,10 @@ def test_empty_state_returns_zero_plan_count(scheduler: Any) -> None:
     that answers "0" on the busy path and "nothing at all" on the idle
     one leaves the reader guessing which state it is looking at.
 
+    The roster is empty here because **no row declares an executor** —
+    the authority's answer, not the two in-memory tables' (they are
+    cleared too, so the case cannot pass by accident).
+
     The label travels with the number even here — a reader that gets a
     count with no unit cannot tell a plan count from an entry count.
     """
@@ -322,30 +415,32 @@ def test_empty_state_returns_zero_plan_count(scheduler: Any) -> None:
 
 
 def test_plan_count_falls_back_without_a_scheduler(
+    busy_fleet: None,
     scheduler: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No scheduler on the app → the process's own tables answer.
+    """No scheduler on the app → the endpoint's own reading answers.
 
     The endpoint is polled by the supervisor and by the heartbeat, and a
     backend that has not started its scheduler yet — or has stopped it —
     still has to answer.  A 503 here would take the poller down with
-    it, so the fallback is the process's own tables: the two sides
-    unioned by plan id, which is the same rule the fleet uses.
+    it, so the fallback reads the same roster the endpoint itself
+    renders: the details, unioned by plan id, which is the same rule
+    the fleet uses.
 
-    The number is therefore still **4** — three executions, two
-    verifications, one plan on both sides — and the endpoint answers
-    200.
+    The number is therefore still **4** — four plans, four entries — and
+    the endpoint answers 200.  The fallback and the details cannot
+    disagree: both count the same roster.
     """
     monkeypatch.setattr(
         server.app.state, "scheduler_engine", None, raising=False
     )
 
-    with _busy_fleet():
-        response = client.get(ACTIVE_PATH)
+    response = client.get(ACTIVE_PATH)
 
     assert response.status_code == 200, response.text
     active = response.json()
     assert active["plan_count"] == EXPECTED_PLAN_COUNT, active
     assert active["active_entries"] == EXPECTED_ACTIVE_ENTRIES, active
     assert active["active_entries_label"], active
+    assert active["plan_count"] == len(active["details"]), active

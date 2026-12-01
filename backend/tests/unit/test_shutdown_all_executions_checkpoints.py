@@ -64,6 +64,14 @@ client = TestClient(server.app)
 #: The file a checkpoint lives in -- ``<plan_dir>/pause_state.json``.
 CHECKPOINT_NAME = "pause_state.json"
 
+#: The fields a handle record may carry -- and ONLY these (2026-11-25,
+#: the state-authority migration): the process, the role, the
+#: generation, the token and the plan directory.  A handle record
+#: carries no status string and no round fact.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
 
 class _FakeProc:
     """The only two attributes the shutdown path touches on a process.
@@ -102,7 +110,13 @@ class _Env:
     def __init__(self, root):
         self.root = Path(root)
         self.execution_state = {}
+        #: The HANDLE registry — process / role / epoch / token / plan_dir
+        #: and nothing else.  The round facts live in the legacy registry
+        #: below (2026-11-25, the state-authority migration).
         self.verification_state = {}
+        #: The in-process round facts ("is this round running?", "which
+        #: round?").  This is the container the shutdown path reads.
+        self.verification_legacy_state = {}
         self.kills = _Kills()
         self.reaped = []
 
@@ -138,12 +152,24 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "PLANS_DIR", e.root)
     monkeypatch.setattr(server, "_execution_state", e.execution_state)
     monkeypatch.setattr(server, "_verification_state", e.verification_state)
-    monkeypatch.setattr(server, "_kill_process_tree", e.kills)
     monkeypatch.setattr(
-        server,
-        "_reap_all_plans",
-        lambda plans_dir, **kwargs: e.reaped.append(kwargs),
+        server, "_verification_legacy_state", e.verification_legacy_state,
     )
+    monkeypatch.setattr(server, "_kill_process_tree", e.kills)
+
+    def _fake_reap(plans_dir, **kwargs):
+        """The sweep's own return value is a list of reports.
+
+        ``service_manager.reap_all_plans`` returns one report per plan
+        it swept; the shutdown path logs them.  A stub that returns
+        ``None`` (what ``list.append`` returns) would make that log
+        line raise — the stub has to honour the contract it stands in
+        for.
+        """
+        e.reaped.append(kwargs)
+        return []
+
+    monkeypatch.setattr(server, "_reap_all_plans", _fake_reap)
     # The writer's interruption lists are task 1's seam.  Stubbing them
     # keeps this file a unit test of the wiring: the real lookup reads an
     # execution log and the state database, neither of which is what this
@@ -323,8 +349,17 @@ def test_a_second_shutdown_call_does_not_rewrite(env, monkeypatch):
 
 
 def test_a_verification_round_is_checkpointed(env):
-    """A running verification is checkpointed with the round it reached."""
-    env.verification_state["p2"] = {
+    """A running verification is checkpointed with the round it reached.
+
+    2026-11-26 (the state-authority migration): the round facts moved
+    out of the handle registry.  OLD contract: the round's status and
+    number lived in ``server._verification_state`` — the same dict that
+    holds the handle.  NEW contract: ``_verification_state`` holds
+    HANDLE fields only (process / role / epoch / token / plan_dir); the
+    in-process round facts live in ``_verification_legacy_state``, and
+    that is the container the shutdown path reads.
+    """
+    env.verification_legacy_state["p2"] = {
         "verification_status": "running",
         "verification_round": 2,
     }
@@ -336,6 +371,14 @@ def test_a_verification_round_is_checkpointed(env):
     assert checkpoint is not None
     assert checkpoint["kind"] == "verification"
     assert checkpoint["verification_round"] == 2
+    # The handle registry stays a handle registry: the round facts are
+    # NOT smuggled back into it.
+    for plan_id, record in env.verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; plan "
+            f"{plan_id!r} carries {sorted(extra)!r}"
+        )
 
 
 def test_a_restored_row_with_no_process_handle_is_checkpointed(env):

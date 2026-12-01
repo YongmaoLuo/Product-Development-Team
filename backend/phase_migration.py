@@ -57,6 +57,13 @@ from phase_vocabulary import (
     normalize_waiting_phase,
 )
 
+import state_authority
+from state_authority import Actor, Expectation, Transition
+
+# 路由行背后的那些行由仓储读：读是仓储的活，写是权威的活。这个模块只说
+# 「哪些行还停在旧词汇上」，不自己抄一份路由表。
+from state_machine.repositories.routing_repository import RoutingRepository
+
 # 遗留相位快照的文件名。**不**在本模块里再写一遍字面量：仓库里已经有一处
 # 规范定义（``plan_state.PLAN_STATE_FILENAME``），而
 # ``backend/tests/static_gates/test_no_json_state_filename_in_backend_source.py``
@@ -70,16 +77,22 @@ __all__ = ["migrate_ready_to_queued"]
 #: 本模块自己的 logger。调用方传了 ``logger`` 就用调用方的。
 _LOGGER = logging.getLogger(__name__)
 
-#: 迁移用的那条 UPDATE 语句。
+#: 迁移改写的那一对相位，钉成词汇闸门读得懂的形状：
+#: ``current_phase='ready'`` 变成 ``current_phase='queued'``。
 #:
-#: 两个字面量就是 :data:`phase_vocabulary.QUEUED` 与
-#: :data:`phase_vocabulary.LEGACY_READY` 的取值 —— 它们必须一致，
-#: 否则会出现「数据库改了、文件没改」的半迁移状态。漂移由
-#: ``backend/tests/unit/test_phase_migration.py`` 里的
-#: ``test_update_sql_matches_phase_vocabulary`` 钉住。
-_UPDATE_ROUTING_SQL = (
-    "UPDATE plan_routing SET current_phase='queued' WHERE current_phase='ready'"
-)
+#: 它**不再是一条语句**。写入走状态权威（:func:`state_authority.apply`）——
+#: 相位列是权威的列：裸 UPDATE 能把相位改掉，却不会让版本自增、不会在审计里
+#: 留下这一笔，权威自己也不知道这一行动过。改写相位必须走那扇门。
+#:
+#: 常量本身住在状态权威里（:data:`state_authority.LEGACY_READY_TO_QUEUED_SQL`），
+#: 这里只是**重新导出**它：这份「遗留改写长什么样」的说法只有一处，权威是那个
+#: 说了算的地方，迁移是它的使用者而不是第二个作者。
+#:
+#: 常量的名字留着，是因为词汇闸门
+#: （``backend/tests/unit/test_phase_migration.py`` 里的
+#: ``test_update_sql_matches_phase_vocabulary``）读的就是它；两个值都取自
+#: :mod:`phase_vocabulary`，所以它们不可能与词汇漂移。
+_UPDATE_ROUTING_SQL = state_authority.LEGACY_READY_TO_QUEUED_SQL
 
 
 def migrate_ready_to_queued(
@@ -153,6 +166,19 @@ def _routing_table_present(db_path: Path) -> bool:
 def _migrate_routing_rows(db_path: Path, log: logging.Logger) -> int:
     """把 ``plan_routing`` 里 ``current_phase='ready'`` 的行改成 ``queued``。
 
+    读走仓储（``RoutingRepository.list_by_phase``），写走状态权威
+    （:func:`state_authority.apply`）：路由行背后的那些行是权威的事，模块
+    自己不该再抄一份 —— 自己读一遍的行就是一个关于「哪些计划还停在旧词汇
+    上」的第二份真相，它迟早会跟第一份对不上。
+
+    每一条匹配的行都通过状态权威（:func:`state_authority.apply`）改写：
+    调用方带着它读到的相位与版本作为期望，权威在**同一个事务**里检查这个
+    期望、把相位改写成 ``queued``、让版本自增，并把这一笔记进审计。
+
+    为什么不再是一条裸 UPDATE：相位列是权威的列。绕过它写进去的值，权威
+    自己不知道 —— 版本号不会自增、审计里没有这一笔、并发写者看到的也不是
+    权威承诺过的那个状态。改写相位必须走那扇门。
+
     返回改动的行数。数据库层面的错误（锁、损坏、只读……）只记 warning：
     它们不该让整个迁移炸掉 —— 数据库会在下次启动时再被试一次，而状态
     文件那一侧是独立的，值得单独推进。
@@ -163,19 +189,76 @@ def _migrate_routing_rows(db_path: Path, log: logging.Logger) -> int:
         log.warning("[phase_migration] cannot open %s: %s", db_path, exc)
         return 0
     try:
-        cursor = conn.execute(_UPDATE_ROUTING_SQL)
-        rows = cursor.rowcount
-        conn.commit()
+        routing = RoutingRepository(conn)
+        rows = routing.list_by_phase(LEGACY_READY)
     except sqlite3.Error as exc:
         log.warning(
-            "[phase_migration] cannot migrate plan_routing rows in %s: %s",
+            "[phase_migration] cannot read plan_routing rows in %s: %s",
             db_path,
             exc,
         )
         return 0
     finally:
         conn.close()
-    return rows if rows and rows > 0 else 0
+
+    migrated = 0
+    for row in rows:
+        if _migrate_one_row(
+            db_path,
+            row["plan_id"],
+            row["current_phase"],
+            row["version"],
+            log,
+        ):
+            migrated += 1
+    return migrated
+
+
+def _migrate_one_row(
+    db_path: Path,
+    plan_id: str,
+    current_phase: str,
+    version: int,
+    log: logging.Logger,
+) -> bool:
+    """把一条 ``ready`` 行改成 ``queued``；成功返回 ``True``。
+
+    期望带着这一行**读到**的相位与版本：权威在写之前会重新核对它们，
+    所以一条在我们读之后被别人改写过的行会被拒绝，而不是被我们盖掉。
+    """
+    try:
+        result = state_authority.apply(
+            plan_id,
+            Expectation(phase=current_phase, version=int(version)),
+            Transition(
+                target_phase=QUEUED,
+                # 相位历史不动：这条迁移改的是**词汇**，不是一次工作流
+                # 步骤 —— 它没有离开任何相位，所以没有新的历史条目。
+                completed_phases=[],
+                # 迁移不是工作流的一步，冻结的相位边表不参与判断。
+                enforce_transition=False,
+                reason="phase_migration.ready_to_queued",
+            ),
+            Actor(role="phase_migration"),
+            db_path=str(db_path),
+        )
+    except Exception as exc:  # noqa: BLE001 — 一行失败不该中断迁移
+        log.warning(
+            "[phase_migration] cannot migrate plan %s in %s: %s",
+            plan_id,
+            db_path,
+            exc,
+        )
+        return False
+    if not result.ok:
+        log.warning(
+            "[phase_migration] plan %s was not migrated (%s) — the next "
+            "run will retry it",
+            plan_id,
+            result.code.value if result.code else "unknown",
+        )
+        return False
+    return True
 
 
 def _migrate_state_files(plans_dir: Path, log: logging.Logger) -> int:

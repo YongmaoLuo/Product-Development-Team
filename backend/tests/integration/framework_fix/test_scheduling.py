@@ -61,6 +61,7 @@ from plan_scheduler.engine import PlanSchedulerEngine, tick  # noqa: E402
 from plan_scheduler.facts import PlanFactsReader  # noqa: E402
 from plan_scheduler.policy import REASONS  # noqa: E402
 from plan_scheduler.store import SqliteSchedulerStore  # noqa: E402
+from tests.fixtures.authority_harness import insert_plan_routing_row  # noqa: E402
 
 
 #: 每一个用例都从这一刻开始 —— 时钟是注入的，答案不该取决于用例什么时候跑。
@@ -811,17 +812,20 @@ def _route_framework_fix(
     repo: str = REPO,
     phase: str = "queued",
 ) -> None:
-    """写下路由行：这个计划是一个框架修复计划，此刻在排队。"""
-    conn.execute(
-        "INSERT OR REPLACE INTO plan_routing "
-        "(plan_id, current_phase, plan_kind, framework_fix, updated_at) "
-        "VALUES (?, ?, 'framework_fix', ?, ?)",
-        (
-            plan_id,
-            phase,
-            json.dumps({"repo": repo, "fingerprint": "sha256:" + "0" * 64}),
-            "2026-11-24T00:00:00Z",
+    """写下路由行：这个计划是一个框架修复计划，此刻在排队。
+
+    路由行由权威 harness 写 —— 测试树里只有它写权威行。
+    """
+    insert_plan_routing_row(
+        conn,
+        plan_id,
+        replace=True,
+        current_phase=phase,
+        plan_kind="framework_fix",
+        framework_fix=json.dumps(
+            {"repo": repo, "fingerprint": "sha256:" + "0" * 64}
         ),
+        updated_at="2026-11-24T00:00:00Z",
     )
     conn.commit()
 

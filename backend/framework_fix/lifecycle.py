@@ -75,11 +75,6 @@ except ImportError:  # pragma: no cover
     from backend.config_paths import resolve_plans_dir  # type: ignore
 
 try:  # pragma: no cover
-    from framework.clock import utcnow_iso
-except ImportError:  # pragma: no cover
-    from backend.framework.clock import utcnow_iso  # type: ignore
-
-try:  # pragma: no cover
     from framework_fix.registry import (
         ATTACH_STATUS_EXHAUSTED,
         REGISTRY_STATUS_FIXED,
@@ -2051,40 +2046,51 @@ class FrameworkFixLifecycle:
         状态列，写它的只有路由仓库的相位 CAS），而这条路曾经自己
         ``INSERT OR IGNORE`` 一行 —— 相位写死 ``'interview'``。那是**造一行**：
         造出来的行带着一个编出来的相位，于是这条道就成了相位 CAS 之外的第二个
-        相位写入者。现在这里只 ``UPDATE``：行不在 → 抛错。写不进计划状态却报告
+        相位写入者。现在这里只声明自己那一列：行不在 → 抛错。写不进计划状态却报告
         成功，比写失败更糟。
+
+        这一列的写**走权威的门**（``state_authority.apply``）—— 权威是唯一
+        写 ``plan_routing`` 行的模块，版本与代次由它在同一次写里决定；这里
+        声明的只是「这一列该是什么」。
 
         行本身是由**路由仓库**建的（``plan_state`` 的挂起/解挂走
         ``RoutingRepository.insert_if_missing``）—— 谁建行不是这里的事，这里只
         负责写自己那一列。
         """
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = conn.execute(
-                    "UPDATE plan_routing SET framework_fix = ?, updated_at = ? "
-                    "WHERE plan_id = ?",
-                    (
-                        json.dumps(block, ensure_ascii=False),
-                        utcnow_iso(),
-                        plan_id,
-                    ),
+        import state_authority
+
+        result = state_authority.apply(
+            plan_id,
+            # 这一列不是相位，也不是版本：没有需要核对的快照。
+            state_authority.Expectation(),
+            state_authority.Transition(
+                table_writes={
+                    "plan_routing": {
+                        "framework_fix": json.dumps(block, ensure_ascii=False),
+                    }
+                },
+                # 这一列不是相位；相位是工作流的状态列，写它的只有相位 CAS。
+                enforce_transition=False,
+                reason="framework_fix.lifecycle.write_framework_fix_block",
+            ),
+            state_authority.Actor(role="framework_fix"),
+            db_path=self._registry.db_path,
+        )
+        if not result.ok:
+            detail = dict(result.detail or {})
+            if detail.get("reason") == "the plan has no routing row":
+                raise RuntimeError(
+                    "the framework_fix block of plan "
+                    f"{plan_id!r} could not be written: the plan has "
+                    "no routing row, and this path does not fabricate "
+                    "one (a fabricated row would carry a made-up "
+                    "workflow phase)."
                 )
-                if cur.rowcount == 0:
-                    raise RuntimeError(
-                        "the framework_fix block of plan "
-                        f"{plan_id!r} could not be written: the plan has "
-                        "no routing row, and this path does not fabricate "
-                        "one (a fabricated row would carry a made-up "
-                        "workflow phase)."
-                    )
-                conn.execute("COMMIT")
-            except BaseException:
-                self._rollback(conn)
-                raise
-        finally:
-            conn.close()
+            raise RuntimeError(
+                "the framework_fix block of plan "
+                f"{plan_id!r} could not be written: "
+                f"{result.code.value if result.code else 'unknown'}"
+            )
 
     def _plan_kind(self, plan_id: str) -> str:
         """这个计划是普通计划还是框架修复计划。"""

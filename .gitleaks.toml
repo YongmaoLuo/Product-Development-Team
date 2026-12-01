@@ -16,7 +16,27 @@ useDefault = true
 # "token" trip the generic-api-key rule on entropy alone. The exemption is
 # on the SECRET value only, and only when the whole value is that shape —
 # a real credential never looks like this.
-[allowlist]
+#
+# Written as `[[allowlists]]` rather than the deprecated `[allowlist]`:
+# gitleaks refuses a config that carries both spellings ("[allowlist] is
+# deprecated, it cannot be used alongside [[allowlists]]"), and the
+# second exemption below needs the plural form. The semantics are the
+# same — one global allowlist with one condition each.
+[[allowlists]]
 description = "verification-loop round tokens are lease ids, not credentials"
 regexTarget = "secret"
 regexes = ['''^verification_loop-[0-9a-z-]+$''']
+
+# 2026-12-01: `backend/tests/security/test_token_and_endpoint_auth.py`
+# mints a synthetic endpoint-auth token to pin the guard's behaviour —
+# `a1b2c3d4e5f60718293a4b5c6d7e8f90`. It is a fixed test vector, not a
+# credential: it opens nothing, is the same string in the accept case and
+# in the reject case, and grants access to no service. The generic-api-key
+# rule fires on its entropy alone. The exemption is on the SECRET value
+# only, and only when the whole value is that exact string — a real
+# credential never looks like this, and the file's other contents stay
+# inside the scan.
+[[allowlists]]
+description = "synthetic endpoint-auth token in the auth test, not a credential"
+regexTarget = "secret"
+regexes = ['''^a1b2c3d4e5f60718293a4b5c6d7e8f90$''']

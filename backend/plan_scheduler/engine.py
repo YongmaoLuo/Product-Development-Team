@@ -263,6 +263,13 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger(__name__)
 
+#: How many times the scheduler reads the routing row again before it
+#: gives up on writing the terminal phase.  The same number the routing
+#: repository uses: the conflict the loop is there for is "somebody
+#: wrote the row between the read and the write", and reading it again
+#: is what settles it.
+_STOP_CAS_ATTEMPTS = 5
+
 __all__ = [
     "ACTIONS",
     "DEADLOCK_SUSPECTED_REASON",
@@ -847,6 +854,13 @@ DEADLOCK_SUSPECTED_REASON = "scheduler_deadlock_suspected"
 #: The reason a plan carries while it waits for a slot.  It is one of
 #: the words in :data:`plan_scheduler.policy.REASONS`.
 WAITING_FOR_SLOT_REASON = "waiting_for_slot"
+
+#: The reason a plan carries while a **person** is the one who has to
+#: act: a merge to approve, a merge to do, an escalation to answer, a
+#: permanent failure to look at.  It is one of the words in
+#: :data:`plan_scheduler.policy.REASONS`, so the panel, the dry run and
+#: the API all draw it.
+WAITING_ON_A_PERSON_REASON = "hitl_pending"
 
 #: The phase a repair plan reaches when its repair is in the tree.
 #:
@@ -3498,7 +3512,7 @@ class PlanSchedulerEngine:
             # Nothing changed — a tick that says the same thing again
             # does not write it again.
             return
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(plan_id, wanted, reason=reason)
 
     def _framework_fix_block(self, plan_id: str) -> Dict[str, Any]:
         """The plan's own framework-fix block — empty when there is none."""
@@ -3525,19 +3539,72 @@ class PlanSchedulerEngine:
         return block if isinstance(block, dict) else {}
 
     def _write_framework_fix_block(
-        self, plan_id: str, block: Dict[str, Any]
+        self, plan_id: str, block: Dict[str, Any], *, reason: str
     ) -> None:
-        """Write the plan's own framework-fix block back."""
+        """Write the plan's own framework-fix block back.
+
+        The write goes through the **state authority's** door
+        (:func:`state_authority.apply`): the routing row has exactly
+        one writer, and this is the scheduler's share of that writer.
+        The block is one of the row's own columns -- it is not the
+        phase -- so the transition carries no phase change and nothing
+        to check the row against.
+
+        ``reason`` is the scheduler's word for the write.  It is one of
+        the words of :data:`plan_scheduler.policy.REASONS`, because the
+        panel, the dry run and the API draw those words and nothing
+        else; the caller says which of them applies.
+
+        A block that cannot be written is a warning and nothing more:
+        the tick has to survive it.
+        """
+        import state_authority
+
         try:
-            with self._store.transaction(self._conn):
-                self._conn.execute(
-                    "UPDATE plan_routing SET framework_fix = ?, "
-                    "updated_at = ? WHERE plan_id = ?",
-                    (
-                        json.dumps(block, ensure_ascii=False),
-                        _stamp(self._now()),
-                        plan_id,
-                    ),
+            db_path = state_authority.db_path_of(self._conn)
+        except Exception:  # noqa: BLE001 — the default database is fine
+            db_path = None
+        if not db_path:
+            # The connection has no file behind it (an in-memory
+            # database).  The authority opens a file of its own, so it
+            # cannot write here -- and the operator's own database is
+            # not a place this write may land.
+            log.warning(
+                "[scheduler] the framework fix block of the plan %s could "
+                "not be written (the scheduler's database has no file)",
+                plan_id,
+            )
+            return
+
+        try:
+            result = state_authority.apply(
+                plan_id,
+                # The block is not the phase and not the version: there
+                # is nothing to check the row against.
+                state_authority.Expectation(),
+                state_authority.Transition(
+                    table_writes={
+                        "plan_routing": {
+                            "framework_fix": json.dumps(
+                                block, ensure_ascii=False
+                            ),
+                        }
+                    },
+                    # The block is not the phase: the phase is the
+                    # workflow's own column, and only the phase CAS
+                    # writes it.
+                    enforce_transition=False,
+                    reason=reason,
+                ),
+                state_authority.Actor(role="plan_scheduler"),
+                db_path=db_path,
+            )
+            if not result.ok:
+                log.warning(
+                    "[scheduler] the framework fix block of the plan %s "
+                    "could not be written (%s)",
+                    plan_id,
+                    result.code.value if result.code else "unknown",
                 )
         except Exception as exc:  # noqa: BLE001 — the tick must survive
             log.warning(
@@ -3689,7 +3756,9 @@ class PlanSchedulerEngine:
         wanted["merge_ready_at"] = _stamp(self._now())
         wanted["ci_conclusion"] = ci_conclusion
         wanted["pr_url"] = pr_url
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=WAITING_ON_A_PERSON_REASON
+        )
 
     def _remind_merge(self, plan_id: str, now: datetime) -> None:
         """Ask again — the question has been waiting for a while.
@@ -3720,7 +3789,9 @@ class PlanSchedulerEngine:
 
         wanted = dict(self._framework_fix_block(plan_id))
         wanted["merge_reminder_30m_at"] = _stamp(self._now())
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=WAITING_ON_A_PERSON_REASON
+        )
 
     def _escalate_merge(
         self, plan_id: str, now: datetime, escalation_hours: int
@@ -3749,7 +3820,9 @@ class PlanSchedulerEngine:
         wanted = dict(block)
         wanted["status"] = WAITING_ON_USER_MERGE_STATUS
         wanted["waiting_on_user_merge_at"] = _stamp(self._now())
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=WAITING_ON_A_PERSON_REASON
+        )
 
         emit_framework_fix_event(
             "waiting_on_user_merge",
@@ -4014,7 +4087,9 @@ class PlanSchedulerEngine:
         wanted.pop(RERUN_AFTER_MERGE_MARKER, None)
         wanted.pop("rerun_after_merge_verdicts", None)
         wanted.pop(MERGED_NOTIFIED_MARKER, None)
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=FRAMEWORK_FIX_PRIORITY_REASON
+        )
 
     def _announce_merged(
         self, plan_id: str, summary: Optional[Dict[str, Any]] = None
@@ -4079,7 +4154,9 @@ class PlanSchedulerEngine:
 
         wanted = dict(block)
         wanted[MERGED_NOTIFIED_MARKER] = _stamp(self._now())
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=FRAMEWORK_FIX_PRIORITY_REASON
+        )
         log.info(
             "[scheduler] the repair plan %s was merged and announced",
             plan_id,
@@ -4129,7 +4206,9 @@ class PlanSchedulerEngine:
         wanted = dict(block)
         wanted[RERUN_AFTER_MERGE_MARKER] = _stamp(self._now())
         wanted["rerun_after_merge_verdicts"] = len(outcomes)
-        self._write_framework_fix_block(plan_id, wanted)
+        self._write_framework_fix_block(
+            plan_id, wanted, reason=FRAMEWORK_FIX_PRIORITY_REASON
+        )
         log.info(
             "[scheduler] the merged repair plan %s was re-verified on %s "
             "verification points",
@@ -4266,6 +4345,16 @@ class PlanSchedulerEngine:
             )
             return
 
+        # 2026-11-13: the generation the plan belongs to RIGHT NOW.
+        #
+        # It is read before the pruning writes, not after: the point of
+        # the number is to say "the plan I saw is still the plan", and a
+        # number read after the pruning would answer the question the
+        # pruning already changed.  A plan that was handed to the next
+        # turn between this read and the phase write is NOT the plan
+        # this decision was about, and the phase write says so.
+        generation = self._observed_generation(plan_id)
+
         try:
             self._store.remove(self._conn, plan_id)
         except Exception as exc:  # noqa: BLE001 — the prune must not raise
@@ -4289,7 +4378,7 @@ class PlanSchedulerEngine:
                     exc,
                 )
 
-        self._mark_plan_stopped(plan_id)
+        self._mark_plan_stopped(plan_id, epoch=generation)
 
         log.warning(
             "the scheduler pruned plan %s after %s failed permanently "
@@ -4300,7 +4389,31 @@ class PlanSchedulerEngine:
             error,
         )
 
-    def _mark_plan_stopped(self, plan_id: str) -> None:
+    def _observed_generation(self, plan_id: str) -> Optional[int]:
+        """The generation the plan belongs to right now — if the row says.
+
+        ``None`` when the row cannot answer: the plan has no routing
+        row, the row carries no generation (no executor ever owned the
+        plan), or the database cannot be read.  A write with no
+        generation is an unguarded write, which is what every writer
+        did before the generation existed — a plan nobody ever handed
+        to an executor has no executor fact to be late.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT executor_epoch FROM plan_routing WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+        except Exception:  # noqa: BLE001 — an unreadable row is no answer
+            return None
+        if row is None or row[0] is None:
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return None
+
+    def _mark_plan_stopped(self, plan_id: str, *, epoch: Optional[int] = None) -> None:
         """Put the plan's phase where it will never move again.
 
         The phase is the **state machine's** word, so it is written
@@ -4316,16 +4429,128 @@ class PlanSchedulerEngine:
         that is not running must not stay in the queue because a word
         could not be written about it.
 
+        2026-11-13: the write carries the **generation** the scheduler
+        saw when it decided to stop the plan.  Two questions, asked
+        together and answered together, inside the transaction that
+        performs the write:
+
+        * the phase predicate — "the plan is still in the queue";
+        * the generation — "the plan still belongs to the turn this
+          decision was about".
+
+        The predicate alone is not enough.  A plan that was handed to
+        the next turn between the decision and this write can be back
+        in the queue — waiting for capacity, waiting for a slot — and
+        the predicate then holds while the plan belongs to somebody
+        else.  Stopping it would take a running plan out of the world
+        on the strength of a fact that has since been overtaken.  A
+        stale generation is refused: the phase neither advances nor
+        retreats, the version does not move, and the attempt is
+        audited with the two generations it met.
+
         Args:
             plan_id: the plan to stop.
+            epoch: the generation the decision was made against.
         """
-        from state_machine.repositories.routing_repository import (
-            RoutingRepository,
-        )
+        import state_authority
+        from notifications.state_events import KIND_PLAN_PHASE_CHANGED
 
         try:
-            RoutingRepository(self._conn).try_mark_phase(
-                plan_id, (QUEUED_PHASE,), "stopped"
+            db_path = state_authority.db_path_of(self._conn)
+        except Exception:  # noqa: BLE001 — the default database is fine
+            db_path = None
+
+        try:
+            for _attempt in range(_STOP_CAS_ATTEMPTS):
+                row = self._conn.execute(
+                    "SELECT current_phase, version FROM plan_routing "
+                    "WHERE plan_id = ?",
+                    (plan_id,),
+                ).fetchone()
+                if row is None:
+                    log.warning(
+                        "the scheduler could not mark plan %s as stopped: "
+                        "the plan has no routing row",
+                        plan_id,
+                    )
+                    return
+                current_phase = row[0]
+                current_version = int(row[1])
+                if current_phase != QUEUED_PHASE:
+                    log.warning(
+                        "the scheduler could not mark plan %s as stopped: "
+                        "the phase is %r and not the queue",
+                        plan_id,
+                        current_phase,
+                    )
+                    return
+
+                result = state_authority.apply(
+                    plan_id,
+                    state_authority.Expectation(
+                        phase=current_phase,
+                        version=current_version,
+                        epoch=epoch,
+                    ),
+                    state_authority.Transition(
+                        target_phase="stopped",
+                        table_writes={"plan_routing": {"substage": None}},
+                        # The routing row is a MIRROR of a decision the
+                        # workflow made elsewhere: the edge tables are
+                        # not consulted, because this write is not the
+                        # workflow taking a step.
+                        enforce_transition=False,
+                        event={
+                            "kind": KIND_PLAN_PHASE_CHANGED,
+                            "phase": "stopped",
+                            "previous_phase": current_phase,
+                            "substage": None,
+                        },
+                        # The plan was pruned because its failure was
+                        # an answer (it is not there, it is archived,
+                        # it conflicts with its own state): it is
+                        # parked now, and a person has to look at it.
+                        # The word is one of the scheduler's, because
+                        # the panel, the dry run and the API draw
+                        # those words and nothing else.
+                        reason=WAITING_ON_A_PERSON_REASON,
+                    ),
+                    state_authority.Actor(role="plan_scheduler"),
+                    db_path=db_path,
+                )
+
+                if result.ok:
+                    return
+
+                if result.code == state_authority.ReasonCode.VERSION_CONFLICT:
+                    # Somebody wrote the row between the read and the
+                    # write.  Read it again and write against what is
+                    # there now.
+                    continue
+
+                if result.code == state_authority.ReasonCode.STALE_EPOCH:
+                    log.warning(
+                        "the scheduler did not mark plan %s as stopped: the "
+                        "plan belongs to a newer generation (%s is no "
+                        "longer the current one)",
+                        plan_id,
+                        epoch,
+                    )
+                    return
+
+                log.warning(
+                    "the scheduler could not mark plan %s as stopped "
+                    "(%s)",
+                    plan_id,
+                    result.code.value if result.code else "unknown",
+                )
+                return
+
+            log.warning(
+                "the scheduler could not mark plan %s as stopped: the row "
+                "kept moving (%s attempts)",
+                plan_id,
+                _STOP_CAS_ATTEMPTS,
             )
         except Exception as exc:  # noqa: BLE001 — the phase is not the queue
             log.warning(

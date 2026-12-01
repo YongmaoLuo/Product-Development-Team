@@ -227,6 +227,52 @@ def _signal_trace(caplog) -> str:
     )
 
 
+#: The fields a verification **handle** record may carry -- and ONLY
+#: these (2026-11-26, the state-authority migration): the process, the
+#: role, the generation, the token and the plan directory.  A handle
+#: record carries no status string and no round fact.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
+class _LiveProcess:
+    """A child process that is still running (``poll()`` is ``None``).
+
+    The delegated round is answered by its process -- ``poll()`` is the
+    kernel's own answer, so a stub that says "still running" is the
+    whole truth the predicate needs.
+    """
+
+    def poll(self):
+        """``None`` means "still running"."""
+        return None
+
+
+class _LiveThread:
+    """A round thread that is still running."""
+
+    def is_alive(self) -> bool:
+        return True
+
+
+class _FakeSpec:
+    """The worker's spec -- the source of the handle record's fields."""
+
+    role = "verification"
+    epoch = 3
+    token = "token-fake"
+    plan_dir = "/plans/plan-fake"
+
+
+class _FakeHandle:
+    """A worker handle: a process plus the spec that describes it."""
+
+    def __init__(self, process=None) -> None:
+        self.process = process
+        self.spec = _FakeSpec()
+
+
 @pytest.mark.unit
 class TestInFlightTraceIsFiltered:
     """``_execution_state`` is a record cache, not an in-flight set.
@@ -249,6 +295,28 @@ class TestInFlightTraceIsFiltered:
     def test_terminal_records_are_not_reported_as_in_flight(
         self, monkeypatch, caplog
     ):
+        """A terminal record is not in flight; an active round is.
+
+        2026-11-26 (the state-authority migration): the round facts left
+        the handle registry.  OLD contract: ``_verification_state`` held
+        ONE record per plan, the round's status word lived in it, and
+        the in-flight question was answered by that word -- "running",
+        "repairing" and "rerunning" counted as active, "passed" did
+        not.  NEW contract: ``_verification_state`` is the HANDLE
+        registry (process / role / epoch / token / plan_dir and nothing
+        else) and the round facts live in
+        ``_verification_legacy_state``.  The question is now answered by
+        the thing that can answer it: the **process** of a delegated
+        round, the **thread** of the legacy in-process round.  The
+        status word is only a fallback, for a round that is not bound to
+        a thread yet.
+
+        So the same facts are pinned by the new means -- and one more is
+        pinned with them: a delegated round (a live process in the
+        handle registry) is in flight, and a legacy round whose thread
+        is alive is in flight *even though its status word says
+        "repairing"*.
+        """
         self._defer(monkeypatch)
         monkeypatch.setattr(server, "_execution_state", {
             "plan-done": {
@@ -259,11 +327,27 @@ class TestInFlightTraceIsFiltered:
             },
             "plan-live": {"status": "running", "ended_at": None},
         })
+        # The handle registry -- handle fields only.  A delegated round
+        # is in flight because its child process is still running.
         monkeypatch.setattr(server, "_verification_state", {
+            "plan-worker": {
+                "process": _LiveProcess(),
+                "role": "verification",
+                "epoch": 7,
+                "token": "token-plan-worker",
+                "plan_dir": "/plans/plan-worker",
+            },
+        })
+        # The round facts -- the legacy in-process round's own record.
+        monkeypatch.setattr(server, "_verification_legacy_state", {
             "plan-past": {"verification_status": "passed"},
             # ``repairing`` is active work — the old inline filter only
-            # recognised ``running`` and under-reported this one.
-            "plan-repair": {"verification_status": "repairing"},
+            # recognised ``running`` and under-reported this one.  Under
+            # the new contract it is the round's thread that says so.
+            "plan-repair": {
+                "verification_status": "repairing",
+                "thread": _LiveThread(),
+            },
         })
 
         with caplog.at_level(logging.WARNING):
@@ -272,9 +356,18 @@ class TestInFlightTraceIsFiltered:
         trace = _signal_trace(caplog)
         assert "'plan-live'" in trace
         assert "'plan-repair'" in trace
+        assert "'plan-worker'" in trace
         assert "plan-done" not in trace
         assert "plan-failed" not in trace
         assert "plan-past" not in trace
+
+        # The handle registry is a handle registry: the record the
+        # source itself writes carries the handle's own fields and no
+        # round fact.
+        handle_record = server._handle_fields(_FakeHandle(), role="verification")
+        assert set(handle_record) == _HANDLE_FIELDS, sorted(handle_record)
+        for plan_id, record in server._verification_state.items():
+            assert set(record) <= _HANDLE_FIELDS, (plan_id, sorted(record))
 
     def test_trace_reports_empty_when_nothing_is_running(
         self, monkeypatch, caplog

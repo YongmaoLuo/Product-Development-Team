@@ -284,12 +284,29 @@ def test_snapshot_preserves_existing_fields(env, client):
 
 def test_stop_not_running_still_409(env, client):
     """A plan that is not verifying is still a conflict — and still writes
-    nothing: a refused stop must not leave a checkpoint behind."""
+    nothing: a refused stop must not leave a checkpoint behind.
+
+    2026-11-26 (the state-authority migration) — the refusal travels in
+    ONE envelope.  Old contract: ``{"error": "conflict", "reason":
+    "stage_mismatch"}`` — a prose error string plus a reason.  New
+    contract: ``{"error": {"code", "current_phase", "version"}}`` — the
+    code is the machine-decidable reason (``STATE_NOT_ALLOWED``), and
+    the phase and the version say WHICH state refused.  The same facts
+    are asserted (the refusal happened, and it happened because of the
+    phase), plus the version, and the reason is decidable instead of
+    prose.
+    """
     plans_dir, db_path = env
     plan_dir, _project_dir = _seed_plan(plans_dir, db_path, phase="executing")
 
     resp = client.post(f"/api/verification/{PLAN_ID}/stop")
 
     assert resp.status_code == 409
-    assert resp.json() == {"error": "conflict", "reason": "stage_mismatch"}
+    assert resp.json() == {
+        "error": {
+            "code": "STATE_NOT_ALLOWED",
+            "current_phase": "executing",
+            "version": 0,
+        },
+    }
     assert not (plan_dir / "pause_state.json").exists()

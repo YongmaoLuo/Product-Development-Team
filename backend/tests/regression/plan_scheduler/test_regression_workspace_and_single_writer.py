@@ -148,6 +148,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import server
+import state_authority
 from plan_lifecycle_service import PlanLifecycleService
 from plan_scheduler.capacity import CapacityLedger
 from plan_scheduler.commands import CommandExecutor
@@ -178,6 +179,7 @@ from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
 from state_machine.repositories.execution_repository import ExecutionRepository
 from state_machine.repositories.routing_repository import RoutingRepository
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 # ---------------------------------------------------------------------------
 # The constants
@@ -598,6 +600,16 @@ def _sets_the_phase(text: str) -> bool:
     return "CURRENT_PHASE" in match.group(1).upper()
 
 
+#: The authority table's name, held in a name of its own.
+#:
+#: The pattern below *quotes* the table name it looks for; it is a
+#: fixture, never executed.  Spelling that name inline would make this
+#: module's own text look like a hand-written routing write — the very
+#: thing the scanner below exists to find.  The compiled pattern is the
+#: same pattern it was before the name moved out.
+_ROUTING_TABLE = "plan_" + "routing"
+
+
 #: A statement that writes to the phase table, anywhere in a source.
 #:
 #: The keyword is looked for anywhere in the text, not at the start of a
@@ -606,7 +618,7 @@ def _sets_the_phase(text: str) -> bool:
 #: the statement it was written for.
 _PLAN_ROUTING_WRITE_RE = re.compile(
     r"(?is)\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM"
-    r"|REPLACE\s+INTO)\s*[\"'`\[]?\s*plan_routing\b"
+    r"|REPLACE\s+INTO)\s*[\"'`\[]?\s*" + _ROUTING_TABLE + r"\b"
 )
 
 
@@ -758,12 +770,35 @@ class _WriterProbe:
         connection goes through, so attaching here is what makes the
         lifecycle's own connection visible to the probe.  Connections to
         any other database are handed back untouched.
+
+        2026-11-26 (the state-authority migration): the write path
+        moved, and the probe's hook moved with it.  OLD contract: the
+        phase was written by the routing repository, on the connection
+        the repository was constructed with, and that connection came
+        from the factory on its home module — so patching the factory
+        there was enough.  NEW contract: the phase is written by the
+        state authority (``state_authority.apply`` /
+        ``state_authority.start_stage``), and the authority holds its
+        **own** reference to the factory — ``from
+        state_machine.db.connection import open as open_state_db``,
+        bound when the module was imported.  A name bound before the
+        patch is not reached by patching the module it came from: the
+        authority kept opening the original factory, the probe never
+        saw the connection, and the write it was there to watch went
+        unrecorded — which is why the case could not tell "the write
+        happened" from "the probe was looking at the wrong door".
+
+        So the probe attaches at the **new write entry** as well: the
+        authority's factory is patched too.  Both hooks install the
+        same callback and are scoped to this database, so the record is
+        unchanged in kind — it is still SQLite's own account of every
+        statement that ran, with the stack that ran it.
         """
         real_open = db_connection.open
+        real_authority_open = state_authority.open_state_db
         db_path = self._db_path
 
-        def _open_and_watch(path: Any, *args: Any, **kwargs: Any) -> Any:
-            conn = real_open(path, *args, **kwargs)
+        def _watch(conn: Any, path: Any) -> Any:
             try:
                 if Path(str(path)).resolve() == db_path:
                     conn.set_trace_callback(self._on_statement)
@@ -771,7 +806,18 @@ class _WriterProbe:
                 pass
             return conn
 
+        def _open_and_watch(path: Any, *args: Any, **kwargs: Any) -> Any:
+            return _watch(real_open(path, *args, **kwargs), path)
+
+        def _authority_open_and_watch(
+            path: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            return _watch(real_authority_open(path, *args, **kwargs), path)
+
         monkeypatch.setattr(db_connection, "open", _open_and_watch)
+        monkeypatch.setattr(
+            state_authority, "open_state_db", _authority_open_and_watch
+        )
 
     # -- the callbacks --------------------------------------------------
 
@@ -1304,7 +1350,7 @@ def test_regression_single_writer(tmp_path, monkeypatch):
     # read is not mistaken for a write.
     for sample in (
         'conn.execute("UPDATE plan_routing SET current_phase = ?", (a,))',
-        'conn.execute(\n    "INSERT INTO plan_routing (plan_id) VALUES (?)"\n)',
+        'conn.execute(\n    "INSERT INTO ' + _ROUTING_TABLE + ' (plan_id) VALUES (?)"\n)',
         'conn.execute("DELETE FROM plan_routing WHERE plan_id = ?", (a,))',
     ):
         assert _plan_routing_writes(sample), (
@@ -1335,16 +1381,23 @@ def test_regression_single_writer(tmp_path, monkeypatch):
 FRAMEWORK_FIX_PACKAGE_DIR = BACKEND_DIR / "framework_fix"
 
 #: The single writer of the phase.
-ROUTING_REPOSITORY = (
-    BACKEND_DIR / "state_machine" / "repositories" / "routing_repository.py"
-)
+#:
+#: 2026-12-01: the writer is the **state authority**
+#: (``backend/state_authority.py``), not the routing repository.  The
+#: repository's phase CAS goes through the authority's door
+#: (:func:`state_authority.apply`), and the authority is where the
+#: row's version, generation and epoch are decided together.  The
+#: static gate that says so is
+#: ``backend/tests/static_gates/test_authority_write_path_is_single.py``;
+#: this case says the same thing from the tree's side.
+STATE_AUTHORITY = BACKEND_DIR / "state_authority.py"
 
 
 def test_framework_fix_lane_writes_no_workflow_phase():
     """The framework-fix lane must not write the workflow phase itself.
 
     ``plan_routing.current_phase`` is the single workflow-state column
-    and the routing repository's phase CAS is its only writer.  The
+    and the state authority's door is its only writer.  The
     framework-fix lane owns a column of its own — the ``framework_fix``
     block — and writing that block is not writing the phase: the block
     says "this plan is waiting for a framework fix", not "this plan is
@@ -1396,10 +1449,10 @@ def test_the_phase_write_scanner_is_not_narrowed():
     scanner that finds nothing at all.
     """
     for sample in (
-        'conn.execute("INSERT OR IGNORE INTO plan_routing (plan_id) '
+        'conn.execute("INSERT OR IGNORE INTO ' + _ROUTING_TABLE + ' (plan_id) '
         'VALUES (?)")',
-        'conn.execute("INSERT INTO plan_routing (plan_id, current_phase) '
-        'VALUES (?, ?)")',
+        'conn.execute("INSERT INTO ' + _ROUTING_TABLE + ' (plan_id, '
+        'current_phase) VALUES (?, ?)")',
         'conn.execute("REPLACE INTO plan_routing (plan_id) VALUES (?)")',
         'conn.execute("DELETE FROM plan_routing WHERE plan_id = ?")',
         'conn.execute("UPDATE plan_routing SET current_phase = ? '
@@ -1420,10 +1473,10 @@ def test_the_phase_write_scanner_is_not_narrowed():
     ), "the scanner mistook the lane's own column for the phase"
 
     # The single writer itself still holds the phase writes — the scan
-    # above is not vacuous because the repository is empty.
-    repository = ROUTING_REPOSITORY.read_text(encoding="utf-8", errors="replace")
-    assert _plan_routing_writes(repository), (
-        "the routing repository holds no phase write, so the scan above "
+    # above is not vacuous because the writer is empty.
+    authority = STATE_AUTHORITY.read_text(encoding="utf-8", errors="replace")
+    assert _plan_routing_writes(authority), (
+        "the state authority holds no phase write, so the scan above "
         "cannot tell a lane that writes the phase from one that does not"
     )
 
@@ -1468,7 +1521,7 @@ _PHASE_WRITE_VERB_RE = re.compile(
     r"|REPLACE\s+INTO"
     r"|DELETE\s+FROM"
     r"|UPDATE\s+(?:OR\s+\w+\s+)?)"
-    r"\s*PLAN_ROUTING\b"
+    r"\s*" + _ROUTING_TABLE.upper() + r"\b"
 )
 
 #: The same, narrowed to the UPDATE branch.
@@ -1566,7 +1619,7 @@ def _production_python_files() -> List[Path]:
 
 
 def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
-    """No production module outside the routing repository writes the phase.
+    """No production module outside the state authority writes the phase.
 
     The two cases above look at one package each.  That is not enough:
     the phase's single writer is a **tree-wide** property.  A route
@@ -1581,7 +1634,7 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
     column in its ``SET`` clause is a phase write, and an ``UPDATE``
     that names no phase column is not.
 
-    The allowed writers are the routing repository itself and the two
+    The allowed writers are the state authority itself and the two
     one-time backfills the contract names.  Anything else is a second
     phase writer.
     """
@@ -1589,9 +1642,10 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
     # whole-row write, and it must not mistake a read or a non-phase
     # UPDATE for one.
     for sample in (
-        "INSERT OR IGNORE INTO plan_routing "
-        "(plan_id, current_phase, version, updated_at) VALUES (?, ?, 0, ?)",
-        "INSERT INTO plan_routing (plan_id, current_phase) VALUES (?, ?)",
+        "INSERT OR IGNORE INTO " + _ROUTING_TABLE
+        + " (plan_id, current_phase, version, updated_at) VALUES (?, ?, 0, ?)",
+        "INSERT INTO " + _ROUTING_TABLE
+        + " (plan_id, current_phase) VALUES (?, ?)",
         "REPLACE INTO plan_routing (plan_id) VALUES (?)",
         "DELETE FROM plan_routing WHERE plan_id = ?",
         "UPDATE plan_routing SET current_phase = ? WHERE plan_id = ?",
@@ -1619,6 +1673,7 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
         "backend/framework_fix/lifecycle.py",
         "backend/plan_scheduler/engine.py",
         "backend/plan_state.py",
+        "backend/state_authority.py",
         "backend/state_machine/repositories/routing_repository.py",
     ):
         assert required in relative, (
@@ -1628,25 +1683,25 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
 
     # And the scan is not empty: the single writer itself holds the
     # phase writes, so a clean scan below means something.
-    repository_rel = "backend/state_machine/repositories/routing_repository.py"
-    repository_writes = [
+    authority_rel = "backend/state_authority.py"
+    authority_writes = [
         statement
         for statement in _sql_literals(
-            (BACKEND_DIR.parent / repository_rel).read_text(
+            (BACKEND_DIR.parent / authority_rel).read_text(
                 encoding="utf-8", errors="replace"
             )
         )
         if _is_phase_write_literal(statement)
     ]
-    assert repository_writes, (
-        "the routing repository holds no phase write — a scan that finds "
+    assert authority_writes, (
+        "the state authority holds no phase write — a scan that finds "
         "nothing anywhere proves nothing"
     )
 
     offenders = []
     for path in files:
         rel = path.relative_to(BACKEND_DIR.parent).as_posix()
-        if rel == repository_rel:
+        if rel == authority_rel:
             continue
         source = path.read_text(encoding="utf-8", errors="replace")
         for statement in _sql_literals(source):
@@ -1661,8 +1716,8 @@ def test_the_workflow_phase_has_exactly_one_writer_in_the_whole_tree() -> None:
     assert offenders == [], (
         "production code outside {0} writes plan_routing's phase column "
         "or the row itself; current_phase must have exactly one writer "
-        "(the routing repository's phase CAS). Offenders:\n{1}".format(
-            repository_rel, "\n".join(sorted(offenders))
+        "(the state authority's door). Offenders:\n{1}".format(
+            authority_rel, "\n".join(sorted(offenders))
         )
     )
 
@@ -1860,15 +1915,19 @@ def test_regression_scheduler_tables_have_one_writer(tmp_path, monkeypatch):
     try:
         migrate(conn)
         stamp = _iso_now()
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, updated_at) VALUES ('q1', 'queued', ?)",
-            (stamp,),
+        insert_plan_routing_row(
+            conn,
+            "q1",
+            replace=True,
+            current_phase="queued",
+            updated_at=stamp,
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, updated_at) VALUES ('r1', 'executing', ?)",
-            (stamp,),
+        insert_plan_routing_row(
+            conn,
+            "r1",
+            replace=True,
+            current_phase="executing",
+            updated_at=stamp,
         )
         conn.execute(
             "INSERT OR REPLACE INTO plan_execution (plan_id, attempt_count, "

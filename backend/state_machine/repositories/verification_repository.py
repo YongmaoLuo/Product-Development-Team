@@ -9,20 +9,81 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
+import state_authority
+
 __all__ = ["VerificationRepository"]
 
 logger = logging.getLogger(__name__)
-
-# A verification round in one of these states has already reached its
-# end — no further transition is expected.
-_TERMINAL_VERIFICATION_STATUSES = frozenset({"passed", "failed", "loop_stopped"})
 
 # 2026-11-15: the status a PARKED verification round carries — the round
 # stopped because the providers ran out of quota, but it still has work
 # left and it resumes under the same round number.  It is deliberately
 # NOT one of ``_TERMINAL_VERIFICATION_STATUSES``: parking is not a
 # verdict (arch decision R1 — 停放不等于失败).
+#
+# It is named here, above the vocabulary that lists it, so that the
+# vocabulary and the writer that produces the status are the same
+# constant: a status the product writes but the vocabulary does not
+# know is a write the choke point refuses.
 _PARKED_VERIFICATION_STATUS = "waiting_for_quota"
+
+#: The verification statuses a plan can be in.
+#:
+#: The vocabulary is closed.  A status outside it is not a state a plan
+#: can be in, and a row that carries one answers none of the readers
+#: that ask the question — "is the round still running?", "did it
+#: pass?".  A reader that does not know the status reads it as "not
+#: finished yet", so a typo would turn a finished round back into a
+#: running one.  The refusal happens *before* the write, so a refused
+#: status leaves nothing behind: no row, and no mirror either.
+#:
+#: 2026-11-14: the set is the product's own vocabulary, read off the
+#: callers rather than guessed at: ``not_started`` is the resting state
+#: (and the API's own default), ``pending`` is the row before the
+#: first round, ``running`` is a round in flight, ``verifying`` is the
+#: same resting state under the name the seeders use, and ``passed`` /
+#: ``failed`` / ``loop_stopped`` are the terminal verdicts.  A set
+#: narrower than this refuses statuses the product itself writes — and
+#: a refusal raised from a write path is a refusal the caller of that
+#: path cannot answer.
+#:
+#: 2026-11-26 (merge of ``origin/main@ae55ae26``): ``waiting_for_quota``
+#: joined the vocabulary — it is the status :meth:`VerificationRepository.
+#: mark_parked` writes when the round parks for lack of quota, and the
+#: write path that parks a round is the quota wait in
+#: ``verification_loop.py``.  The merge brought that writer in together
+#: with :data:`_PARKED_VERIFICATION_STATUS`, but the closed vocabulary
+#: above was not widened with it, so the parked write was refused by the
+#: very choke point that is supposed to police the vocabulary: the round
+#: parked with a ``ValueError`` instead of a status.  The member is
+#: spelled as the constant, so the vocabulary and the writer cannot
+#: drift apart again.
+_VERIFICATION_STATUSES = frozenset(
+    {
+        "not_started",
+        "pending",
+        "running",
+        "verifying",
+        "passed",
+        "failed",
+        "loop_stopped",
+        _PARKED_VERIFICATION_STATUS,
+    }
+)
+
+#: The statuses a round *verdict* can carry.  Narrower than the
+#: vocabulary above, and deliberately so: a verdict is the answer to
+#: "how did the round end", and a resting state is not an answer.  The
+#: verdict writers (``complete_round`` / ``mark_stopped``) refuse
+#: anything outside this set — which is exactly what they did before
+#: the vocabulary existed.
+_VERIFICATION_VERDICT_STATUSES = frozenset(
+    {"pending", "running", "passed", "failed", "loop_stopped"}
+)
+
+# A verification round in one of these states has already reached its
+# end — no further transition is expected.
+_TERMINAL_VERIFICATION_STATUSES = frozenset({"passed", "failed", "loop_stopped"})
 
 _COLUMNS = (
     "plan_id",
@@ -55,8 +116,27 @@ def _now_iso() -> str:
 
 
 class VerificationRepository:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        epoch: Optional[int] = None,
+    ) -> None:
+        """A repository over ``conn``.
+
+        ``epoch`` names the generation this repository writes FOR.
+        A repository that names one is a guarded writer: every write it
+        performs is compared with the generation the row holds, inside
+        the transaction that performs it, and a write from a generation
+        that has been superseded is discarded and audited
+        (``STALE_EPOCH``).
+
+        ``None`` — the default — is the unguarded writer every caller
+        was before the generation existed: the write lands, and the
+        round that owns it is trusted to be the round that is running.
+        """
         self._conn = conn
+        self._epoch = None if epoch is None else int(epoch)
 
     @contextlib.contextmanager
     def _txn(self) -> Iterator[sqlite3.Connection]:
@@ -76,6 +156,12 @@ class VerificationRepository:
         unknown = set(fields) - _WRITEABLE_COLUMNS
         if unknown:
             raise ValueError(f"unknown verification fields: {sorted(unknown)}")
+        # Refuse a status the plan cannot be in before the transaction
+        # opens: a row that says a status nobody knows is a row every
+        # reader has to guess about, and a row that is written cannot
+        # be un-written by the reader that finds it.
+        if verification_status not in _VERIFICATION_STATUSES:
+            raise ValueError(f"invalid verification status: {verification_status!r}")
         values = {"verification_status": verification_status, **fields}
         encoded = self._encode_fields(values)
         columns = ("plan_id", *encoded.keys(), "updated_at")
@@ -389,8 +475,14 @@ class VerificationRepository:
         status: str = "failed",
         stop_reason: Optional[str] = None,
         publish_closed: bool = True,
-    ) -> None:
+    ) -> bool:
         """Mark the current verification round as completed.
+
+        Returns ``True`` when the verdict landed and ``False`` when it
+        was refused because the writer's generation is no longer the
+        current one.  A refusal writes nothing to ``plan_verification``
+        and publishes nothing: a round that was overtaken does not get
+        to close the plan, and it does not get to announce that it did.
 
         Args:
             plan_id: The plan whose round just ended.
@@ -442,12 +534,17 @@ class VerificationRepository:
         ``verification_status_inconsistent`` event instead of
         letting a stuck "🔄 验证中" card linger.
         """
-        if status not in {"passed", "failed", "loop_stopped", "running", "pending"}:
+        if status not in _VERIFICATION_VERDICT_STATUSES:
             raise ValueError(f"invalid verification status: {status!r}")
         fields: dict[str, Any] = {"verification_status": status, "results": results}
         if stop_reason is not None:
             fields["verification_stop_reason"] = stop_reason
-        self._update(plan_id, **fields)
+        if not self._update(plan_id, **fields):
+            # The writer's generation is no longer the current one: the
+            # verdict was discarded, audited and nothing else.  A round
+            # that was overtaken does not close the plan, and it does not
+            # announce that it did.
+            return False
 
         # plan_closed hook: ``complete_round`` is normally the terminal exit
         # for a verification round. Fire ``plan_closed`` so the
@@ -466,6 +563,7 @@ class VerificationRepository:
         # post-write invariant assertion. Raises
         # ``VerificationStatusInconsistent`` if the column drifted.
         self._assert_terminal_state_consistent(plan_id, expected_status=status)
+        return True
 
     def append_verdict(self, plan_id: str, verdict: dict[str, Any]) -> None:
         """Atomically append a verdict under one IMMEDIATE transaction."""
@@ -579,7 +677,7 @@ class VerificationRepository:
                 ``"passed"`` if the orchestrator just decided to stop on a
                 passing round.
         """
-        if status not in {"passed", "failed", "loop_stopped", "running", "pending"}:
+        if status not in _VERIFICATION_VERDICT_STATUSES:
             raise ValueError(f"invalid verification status: {status!r}")
 
         # Write-once guard: a terminal round keeps the reason it was
@@ -936,19 +1034,81 @@ class VerificationRepository:
             )
         return status
 
-    def _update(self, plan_id: str, **fields: Any) -> None:
+    def _update(self, plan_id: str, *, epoch: Optional[int] = None, **fields: Any) -> bool:
+        """Write the columns of ``plan_verification`` for ``plan_id``.
+
+        ``True`` when the write landed, ``False`` when it was refused
+        because the writer's generation is no longer the current one.
+
+        The generation is compared INSIDE the transaction that performs
+        the write, against the row as it is at that moment: a round
+        that was overtaken while it was working must not be able to
+        write the plan's verdict, and the only place that can tell is
+        the row at the moment of the write.  The refusal writes nothing
+        to ``plan_verification`` — the column keeps the value it had —
+        and it leaves exactly one audit row behind, written by the
+        authority, which is the one writer of the audit trail.
+        """
         unknown = set(fields) - _WRITEABLE_COLUMNS
         if unknown:
             raise ValueError(f"unknown verification fields: {sorted(unknown)}")
+        # The one choke point every column write goes through, so this
+        # is where the status vocabulary is enforced: a write that names
+        # a status the plan cannot be in is refused before the
+        # transaction opens, and the row keeps the status it had.
+        status = fields.get("verification_status")
+        if status is not None and status not in _VERIFICATION_STATUSES:
+            raise ValueError(f"invalid verification status: {status!r}")
         encoded = self._encode_fields(fields)
         assignments = ", ".join(f"{name} = ?" for name in encoded)
         with self._txn() as conn:
+            guarded = self._epoch if epoch is None else int(epoch)
+            if guarded is not None:
+                refusal = self._refuse_stale_generation(conn, plan_id, guarded)
+                if refusal is not None:
+                    logger.warning(
+                        "refused a verification write from a superseded "
+                        "generation (plan=%s epoch=%s): %s",
+                        plan_id,
+                        guarded,
+                        getattr(refusal, "code", None),
+                    )
+                    return False
             cursor = conn.execute(
                 f"UPDATE plan_verification SET {assignments}, updated_at = ? WHERE plan_id = ?",
                 (*encoded.values(), _now_iso(), plan_id),
             )
             if cursor.rowcount == 0:
                 raise KeyError(plan_id)
+        return True
+
+    def _refuse_stale_generation(
+        self,
+        conn: sqlite3.Connection,
+        plan_id: str,
+        epoch: int,
+    ) -> Optional[Any]:
+        """Ask the authority whether this writer still owns the plan.
+
+        The decision and the audit row belong to the authority: it owns
+        the rule that says what a stale generation is, and it is the
+        one writer of the audit trail.  This method only asks — and it
+        asks through the connection this repository is holding, so the
+        comparison and the write it guards are the same transaction.
+
+        ``None`` when the write may land: the writer is the current
+        generation, or it names no generation at all.
+        """
+        return state_authority.check_generation_in_transaction(
+            conn,
+            plan_id,
+            epoch,
+            role="verification",
+            reason=(
+                "verification_repository: the writer's generation is no "
+                "longer the current one"
+            ),
+        )
 
     # ------------------------------------------------------------------
     # State-change hooks

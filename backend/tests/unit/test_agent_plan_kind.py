@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # Ensure backend/ is on sys.path so `import agent` works regardless of
@@ -154,11 +155,14 @@ def _seed_plan_kind(plan_id: str, kind: Optional[str]) -> None:
     conn = open_db(resolve_state_db_path())
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_routing "
-            "(plan_id, current_phase, version, updated_at) "
-            "VALUES (?, ?, 0, ?)",
-            (plan_id, "executing", "2026-11-23T00:00:00Z"),
+        # 路由行由权威 harness 写 —— 测试树里只有它写权威行。
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            current_phase="executing",
+            version=0,
+            updated_at="2026-11-23T00:00:00Z",
         )
         if kind is not None:
             conn.execute(

@@ -33,7 +33,7 @@ Defense 2: SQL schema gate (test_sqlite_schema_tables_exactly_four_plus_version)
     {"plan_routing", "plan_execution", "plan_verification",
      "plan_artifacts", "plan_tasks", "plan_decisions",
      "scheduler_queue", "scheduler_slot", "scheduler_command",
-     "scheduler_setting", "schema_version"}
+     "scheduler_setting", "state_audit", "schema_version"}
 
   No ``plans``, ``plan_meta``, or ``plan_activity`` legacy tables.
 
@@ -135,6 +135,12 @@ LEGACY_TABLE_NAMES: tuple[str, ...] = (
 #: ``scheduler_setting`` (2026-10-29), the operator's runtime capacity
 #: override, which is a member of the same tuple.
 #:
+#: 2026-11-25: the plan's arch decision point 7 (``arch-design.md:69``)
+#: added ``state_audit``, the append-only audit trail the authority
+#: writes beside the tables it owns (see the same schema module's
+#: ``_ensure_state_audit``).  The exact-equality assertion is unchanged:
+#: only the membership of the approved set moved.
+#:
 #: The framework-fix lane (2026-11-26) added eight more — the seven
 #: ``framework_fix_*`` tables (``framework_fix_hit``,
 #: ``framework_fix_registry``, ``framework_fix_alias``,
@@ -161,6 +167,7 @@ EXPECTED_SCHEMA_TABLES: frozenset[str] = frozenset(
         "scheduler_slot",
         "scheduler_command",
         "scheduler_setting",
+        "state_audit",
         "framework_fix_hit",
         "framework_fix_registry",
         "framework_fix_alias",

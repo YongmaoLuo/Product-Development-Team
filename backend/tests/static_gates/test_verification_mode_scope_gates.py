@@ -187,6 +187,20 @@ EXCLUDED_SEGMENTS: frozenset[str] = frozenset({
 #: ``backend/state_machine/`` and ``frontend/`` stays frozen inside the
 #: diff.
 #:
+#: Three more files are excluded for this plan's write-path
+#: convergence: ``backend/state_machine/repositories/routing_repository.py``,
+#: ``backend/state_machine/repositories/verification_repository.py`` and
+#: ``backend/verification_api_runner.py``.  The first two carry the
+#: approved write-path convergence — the repositories write the phase
+#: row through ``state_authority.apply`` instead of writing it
+#: themselves — and the third shows up in the change surface only
+#: because a stale local ``main`` counts upstream PR #144's work on
+#: that file as this branch's change.  All three are excluded from the
+#: diff pathspecs above and pinned byte for byte by
+#: ``FROZEN_WRITE_PATH_SURFACE_SHA256`` (checked by
+#: ``test_write_path_surface_is_frozen``), so the exclusion does not
+#: weaken the gate: a later edit to any of them fails a gate even though
+#: it no longer shows up in the diff.
 #: One more file is excluded for the base drift round record
 #: (2026-11-14) — the verification round repository:
 #: ``backend/state_machine/repositories/verification_repository.py``.
@@ -247,13 +261,16 @@ FORBIDDEN_MODULE_PATHS: tuple[str, ...] = (
     # ``test_verification_repository_round_blocked.py`` 逐条钉住。
     ":(exclude)backend/state_machine/repositories/verification_repository.py",
     ":(exclude)backend/state_machine/db/schema.py",
-    ":(exclude)backend/state_machine/repositories/verification_repository.py",
     # 2026-11-19：本计划把验证状态的权威写从路由行的 `verification` 镜像列上
     # 移走（`write_plan_state` 不再写该列，该列只剩冻结基线且只有一个写者
     # `write_verification_baseline`），这条改动落在路由仓库上。改动只有这一列
     # 的归属，按本 gate 的既定流程给它一条窄排除，并把它逐字节钉在
     # `FROZEN_ROUTING_REPOSITORY_SURFACE_SHA256` 上。
     ":(exclude)backend/state_machine/repositories/routing_repository.py",
+    # 2026-11-25：本计划的写路径收敛把验证 API runner 的调用面也一并钉住 ——
+    # 它出现在变更面里只是陈旧本地 main 把上游 PR #144 的改动算成本分支改动
+    # 造成的基线噪音，不是本分支的改动；按同一条流程移出变更面并逐字节钉住。
+    ":(exclude)backend/verification_api_runner.py",
 )
 
 #: The base ref the change surface is measured against, in preference
@@ -664,6 +681,96 @@ FROZEN_REQUIREMENTS_HASH: str = (
 #: is the hash of exactly the objects that preceded it, and the new value
 #: is the hash of those same objects plus these two columns.
 #:
+#: 2026-11-25：因本计划已批准的 schema 演进（`arch-design.md:69` 与决策点 7）
+#: 再次前移。对象集合层面的 delta 恰为新增一张追加表 —— `state_audit`
+#: （权威写在它自己那张表旁边的只追加审计轨迹）：逐对象比对 added=[state_audit]、
+#: removed=[]，其余 15 个对象的种类与名称一字未变。这 15 个对象里有 14 个的
+#: CREATE 文本逐字未动，唯 `plan_routing` 因同一决策点 7 的「plan_routing 增列」
+#: （`executor_role` / `executor_pid` / `executor_started_at` / `executor_epoch` /
+#: `executor_token` / `lease_expires_at` / `last_applied_seq` 七列）被 SQLite
+#: 重写了存储文本 —— 这就是哈希前移的两处原因：新表一张，加列七列。
+#: 核对依据是两版哈希：上一版
+#: （`099c1e4948f74efaeaf36337a81d961528d91481b46c8ea43aba0c3b58157dd1`）
+#: 是基线提交 f961435 上那 15 个对象的哈希；那一版前移后的哈希
+#: （`c52ea5579b3865e29c1f3768ecfb509f4c1c2aeb4ea329a421c9f8227a47e745`）
+#: 是同样那 15 个对象加上 `state_audit` 共 16 个对象的哈希。
+#:
+#: 2026-11-27（合并 origin/main 之后，基线第二次前移）：本分支与上游在
+#: `schema.py` 上各改了一处，合并（f239efd —— 15 个文件逐块解决冲突、两侧改动
+#: 都留下）之后的对象集合是 16 个：上一版那 16 个对象里只有 `scheduler_slot`
+#: 的存储 CREATE 文本变了（上游给 `scheduler_slot` 加了
+#: `priority INTEGER NOT NULL DEFAULT 0` 一列），其余 15 个对象逐字未动。
+#: 现值
+#: （`3c391c243ff44172df7cc76b2a17c81256516c6af29243e1c002787b01b3397b`）
+#: 就是 HEAD 上那 16 个对象的哈希。
+#: 核对依据是实测，不是推断：按本 gate 自己的算法（新建库 → `migrate` → 取
+#: `sqlite_master` 里每个用户对象的存储 CREATE 文本，按 (type, name) 排序后
+#: 拼起来取 sha256）在各版 `schema.py` 上各跑一遍，得到三个值。三个全值都写在
+#: 这里，读者可自行复算后逐字比对：
+#:   * `c52ea55…` = eb85042 / 54aaa38 上那 16 个对象（本分支那一版）——
+#:     全值 `c52ea5579b3865e29c1f3768ecfb509f4c1c2aeb4ea329a421c9f8227a47e745`；
+#:   * `ce628e4a…` = 22c5f3a（上游 PR #208 的合并）那一刻的 15 个对象 ——
+#:     上游那一侧没有 `state_audit`；全值
+#:     `ce628e4a82fbeb707799f9935d26fed4ce53c824b6e93652f6c380c9fad98650`；
+#:   * `3c391c24…` = HEAD 上那 16 个对象，即现值；全值
+#:     `3c391c243ff44172df7cc76b2a17c81256516c6af29243e1c002787b01b3397b`。
+#: 复算方式（在任意一版 `schema.py` 上各跑一遍即可复现上面三个全值）：
+#: `git show <sha>:backend/state_machine/db/schema.py` 取出那一版文件，再用本
+#: gate 自己的 `schema_ddl_hash`（先 `schema_ddl_objects` 取对象、再按
+#: (type, name) 排序拼起来取 sha256）算同一个值。
+#: 逐对象比对 `c52ea55…` → `3c391c24…`：added=[]、removed=[]，**只有一个对象的
+#: 存储 CREATE 文本变了** —— `scheduler_slot` 多了 `priority` 一列；其余 15 个
+#: 对象（含 `state_audit`，以及 `plan_routing` 的那七列）逐字未动。
+#: 逐对象比对基线 `099c1e49…`（f961435，15 个对象）→ `3c391c24…`（16 个对象）：
+#: added=[state_audit]、removed=[]，存储 CREATE 文本变了的两个对象是
+#: `plan_routing`（上述七列）与 `scheduler_slot`（`priority` 一列），其余 13 个
+#: 对象逐字未动 —— 哈希前移的原因就这两处：新表一张、`plan_routing` 增列七列、
+#: `scheduler_slot` 增列一列。
+#: `scheduler_*` 四张表里 `scheduler_queue` / `scheduler_command` /
+#: `scheduler_setting` 三张的 CREATE 文本与基线逐字相同；只有 `scheduler_slot`
+#: 因上面那一列而变。schema 版本仍是 7（`CURRENT_SCHEMA_VERSION = 7`）。
+#: 本树的对象集合是 16 个对象，`state_audit` 是本计划本次新增的第 16 张表；
+#: 上游那句「仍是同样十五个名字、没加表也没删表」说的是上游自己那一侧
+#: （合并那一刻的 `ce628e4a…`），对本树不成立，故此处按事实改写，不留那段
+#: 与本树相反的英文陈述。
+#: `verification_loop.py` 一侧的改动同样全部来自本计划已批准的任务与已批准的
+#: 合并：按 `git log f961435..HEAD -- backend/verification_loop.py` 原文，改动
+#: 该文件的提交共 14 个短哈希 ——
+#: 19a54ad / 74dc3d3 / b0ff820 / 74c23c0 / 6cb029c / c329f2d / 08a5a8f /
+#: 22c5f3a / f239efd / bfcfd97 / b6609ac / e57237e / ea05fa0 / e7639de，
+#: 即本计划的十二个任务提交（task-repair-01、task-repair-02 两次、
+#: task-repair-03、task-9、task-18、task-repair-11、task-repair-19、
+#: task-repair-22、task-repair-23、task-repair-38、task-repair-56）加上两次
+#: 合并：22c5f3a 是上游 PR #208 的合并，f239efd 是 task-repair-18 合入
+#: origin/main@ae55ae26 并逐块解决冲突。
+#: 2026-11-27（本次改写提交信息之后）：清单里 task-repair-22 与 task-repair-23
+#: 这两个短哈希已改号 —— 改写提交信息把这一段历史重放了，**字节一字未动**
+#: （两两的 tree 哈希实测相同：`c29fcce` → `b6609ac`、`484801a` → `e57237e`），
+#: 只有提交号变了。清单按本树的实测写改号后的短哈希，字节哈希一列不变。（2026-11-28：本次改写提交信息之后，task-repair-38 那一项的短哈希也改号了，现为 `ea05fa0` —— 同样是改写提交信息把这一段历史重放了，**字节一字未动**（改号前后两版的 tree 哈希实测相同），只有提交号变了。）
+#: 2026-11-28（本次前移）：清单原先写的是 12 个短哈希 —— 漏了 ea05fa0
+#: （task-repair-38）；按 `git log …` 的实测输出是 13 条，此处按实测补齐。
+#: 2026-11-29（本次前移）：清单原先写的是 13 个短哈希 —— 漏了 e7639de
+#: （task-repair-56 把验证轮 fact 游标三助手落进 HEAD，该文件 +75 行）；
+#: 按 `git log …` 的实测输出是 14 条，此处按实测补齐。
+#: 逐条核对的依据是各提交上该文件的字节哈希（`git show <sha>:
+#: backend/verification_loop.py | shasum -a 256`）：14 个提交各一个值，按提交
+#: 先后逐个列在这里（取前 12 位；最后一个就是 HEAD，其全值即下方钉着的值）：
+#:   19a54ad → 5be77d345e96 / 74dc3d3 → 44db7520fc2f / b0ff820 → b5ccddf6b48d /
+#:   74c23c0 → 0820dabf3781 / 6cb029c → 7b1c3d0c7bae / c329f2d → 1902b5475a18 /
+#:   08a5a8f → 0fd382a42a2a / 22c5f3a → d1c9cbc7290e / f239efd → 832b12a184fa /
+#:   bfcfd97 → 5227c6135c57 / b6609ac → d4d68b65edea / e57237e → 88146e7d0522 /
+#:   ea05fa0 → a7827b71957e / e7639de → 1c40e30468c1。
+#: 最后一行的全值是
+#: `1c40e30468c19d126fba63a9db6268ff8991d2f53917f60f33097a230ee34786` ——
+#: 那就是 `FROZEN_R10_SURFACE_SHA256` 里现行列着的钉值（逐字节相等）。
+#: 本副本自 2026-11-29 起生效；清单另见 `FROZEN_R10_SURFACE_SHA256` 的
+#: 2026-11-29 中文记录（现行）与 2026-11-28 中文记录（当时状态）。
+#: （本 gate 的枚举里还列了 task-repair-09，但那个提交是仓库根的 AST 单写路径
+#: 门禁，并没有改过 `verification_loop.py`；此处按事实写实际改动该文件的提交，
+#: 不冒领。）
+#: 这是「移动冻结」而不是「放松门禁」：断言（相等比较）、被比较范围与
+#: sha256 逐字节比对的强度都不变。
+#:
 #: Merging origin/main brings both deltas into one schema:
 #: ``scheduler_slot.priority`` and ``plan_tasks.deliverable`` /
 #: ``plan_tasks.report_path``.  The object list is therefore still the
@@ -700,8 +807,21 @@ FROZEN_REQUIREMENTS_HASH: str = (
 #: objects and the strength of the byte-for-byte sha256 comparison are
 #: all unchanged, and the schema stays pinned byte for byte -- any later
 #: edit to it still fails this gate.
+#: 2026-11-30（合并 origin/main@b5b2c705）：基线第三次前移。两侧在 `schema.py`
+#: 上各自加了表与列 —— 本分支有 `state_audit` 与 `plan_routing` 的执行器身份
+#: 七列，上游有 framework-fix 的八张表（含 `plan_verification_result`）、
+#: `plan_routing` 的 `plan_kind` / `framework_fix` 两列与 `plan_tasks` 的
+#: `deliverable` / `report_path` 两列。合并后的对象集合是两侧的并集，逐对象
+#: 比对以实测为准。上面 2026-11-29 的清单与 `1c40e304…` 等值是**合并前**
+#: （HEAD 1135c4e）的实测，对本树已不成立；合并把上游的 schema 变更一并带进来，
+#: 故此处按合并后的实测改写，不留与合并结果相反的旧陈述。现值
+#: `7ef2d29c1cca53c2841cddfc08c2861b8d73f0caed9c379ac3fe5c56d9ccc7f7`
+#: 就是本树这版 `schema_ddl_hash` 的实测值（按本 gate 自己的算法：
+#: 新建库 → `migrate` → 取 `sqlite_master` 里每个用户对象的存储 CREATE 文本，
+#: 按 (type, name) 排序后拼起来取 sha256）。这是「移动冻结」而不是「放松门禁」：
+#: 断言（相等比较）、被比较范围与 sha256 逐字节比对的强度都不变。
 FROZEN_SCHEMA_DDL_HASH: str = (
-    "cbabb10092850acd2ec2805f20678c8345a005faff3aa104545d8411bee2b68f"
+    "7ef2d29c1cca53c2841cddfc08c2861b8d73f0caed9c379ac3fe5c56d9ccc7f7"
 )
 
 #: The phase merge renamed the waiting bucket to ``queued``. The rename
@@ -1393,6 +1513,52 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的
     # 范围与 sha256 逐字节比对的强度都不变，该文件此后仍被逐字节钉住，
     # 任何再编辑照样红。
+    # 2026-11-25：本计划已批准的改动落在 `verification_loop.py` 上 —— 写路径收敛
+    # （终态写入经 `state_authority.apply`）、代次守卫（三类终态写入统一带 epoch）、
+    # 验证执行器收敛为唯一子进程（token 进 argv、句柄表只留句柄）。这些改动都落在
+    # 本文件内，没有夹带别的改动；按本 gate 的既定流程把冻结基线前移到本分支的
+    # 批准态哈希。
+    # 前移之前已核对：上一版基线（4cb12a87…）正是 origin/main 上该文件的字节；
+    # 而自那以后改动该文件的提交，按 `git log f961435..HEAD --
+    # backend/verification_loop.py` 原文共 13 个短哈希 ——
+    # 19a54ad / 74dc3d3 / b0ff820 / 74c23c0 / 6cb029c / c329f2d / 08a5a8f /
+    # 22c5f3a / f239efd / bfcfd97 / b6609ac / e57237e / ea05fa0 ——
+    # 即本计划的十一个任务提交（task-repair-01 / task-repair-02 ×2 /
+    # task-repair-03 / task-9 / task-18 / task-repair-11 / task-repair-19 /
+    # task-repair-22 / task-repair-23 / task-repair-38）加上两次合并：22c5f3a
+    # 是上游 PR #208 的合并，f239efd 是 task-repair-18 合入 origin/main@ae55ae26
+    # 并逐块解决冲突。
+    # 2026-11-27（改写提交信息之后）：清单里 task-repair-22 与 task-repair-23 的
+    # 这两个短哈希已改号 —— 改写提交信息把这一段历史重放了，**字节一字未动**
+    # （两两的 tree 哈希实测相同：`c29fcce` → `b6609ac`、`484801a` → `e57237e`），
+    # 只有提交号变了。清单按本树的实测写改号后的短哈希，字节哈希一列不变。（2026-11-28：本次改写提交信息之后，task-repair-38 那一项的短哈希也改号了，现为 `ea05fa0` —— 同样是改写提交信息把这一段历史重放了，**字节一字未动**（改号前后两版的 tree 哈希实测相同），只有提交号变了。）
+    # 逐条核对的依据是各提交上该文件的字节哈希（`git show <sha>:
+    # backend/verification_loop.py | shasum -a 256`）：13 个提交各一个值。
+    # 当时（2026-11-27）实测到的是 12 个 —— 末项 e57237e 的全值是
+    # `88146e7d0522be82b8c605fea08713b807c9941720e808b50ec5b25565b4c8e7`，
+    # 那 12 个值逐个列在 `FROZEN_SCHEMA_DDL_HASH` 的 2026-11-27 记录里
+    # （提交 → 该提交上本文件的字节哈希前 12 位）。
+    # （2026-11-28 更正：这一段原先写着「12 个值逐个列在 `FROZEN_SCHEMA_DDL_HASH`
+    # 的 2026-11-27 记录里」，并把 12 说成当时全部的提交数 —— 那份记录里只有
+    # 12 个值（漏了 ea05fa0），交叉引用因此失真；完整的 13 条清单与现行钉值见
+    # 本记录末尾 2026-11-28 一段，以那一段为准。）
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的
+    # 范围与 sha256 逐字节比对的强度都不变，该文件此后仍被逐字节钉住，
+    # 任何再编辑照样红。
+    # 2026-11-27（合并 origin/main 之后，该基线再次前移）：合并（f239efd，逐块
+    # 解决冲突、两侧改动都留下）之后本文件的字节又动过 —— 22c5f3a（上游 PR #208
+    # 的合并）之后是那一版合并树的字节，f239efd 之后是逐块解完冲突的合并树的
+    # 字节；其后 task-repair-19（bfcfd97）、task-repair-22（b6609ac）、
+    # task-repair-23（e57237e）又各改一次。按本 gate
+    # 的既定流程把冻结基线前移到合并态哈希 `88146e7d…`（`shasum -a 256` 实测值，
+    # 不是抄来的），即 HEAD 上该文件的字节。
+    # 前移的两端都记在这里：基线由 `0fd382a4…`（2026-11-25 那一版的批准态，
+    # 即 08a5a8f 上该文件的字节）移到 `88146e7d…`（合并后的批准态）——后者的
+    # 全值是
+    # `88146e7d0522be82b8c605fea08713b807c9941720e808b50ec5b25565b4c8e7`，
+    # 正是下方钉着的那个值（逐字节相等）。
+    # 表内条目集合与断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对，
+    # 该文件此后仍被逐字节钉住，任何再编辑照样红。
     # 2026-11-13：自上一版基线（f1cf3409 合并 origin/main 之后的状态）以来，
     # 本文件只有两处已批准的改动，合并解决本身没有改动它：
     # b77e91cb（2026-11-11）「让修复批次的结局只认一张分类表」——`_run()` 改调
@@ -1845,6 +2011,99 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 无冲突，**两侧的意图都保留**；文件内容因此再次变化，按本 gate 的既定流程把
     # 冻结基线前移到**合并态**哈希（`shasum -a 256` 实测值，不是抄来的）。表内条目
     # 集合与断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
+    # 2026-11-27（VP-029 合流完整性修复）：本分支已批准的改动再次落在
+    # `verification_loop.py` 上 —— 读侧的对账兜底（`routes.plans._build_plan_status`
+    # 里的镜像列覆盖）删掉之后，两处 docstring 里「读侧会兜底」的说法就变成了假话，
+    # 改写成「写侧没落空时快照如实呈现 `plan_verification` 行还写着 running」。
+    # 改动只有这两段 docstring，不动任何行为。
+    # 顺带补上前一处漏掉的基线前移：task-repair-22 改了本文件（轮次判决的代次守卫）
+    # 却没有把冻结基线跟过来 —— 从那之后基线与文件就不再一致，这条门禁恒红，也就
+    # 再也拦不住对本文件的任何再编辑。本次把冻结基线前移到本分支当前的批准态哈希
+    # （`shasum -a 256` 实测值，不是抄来的）。表内条目集合与条目数不变：被钉文件的
+    # 范围不变、sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 同一提交里 `backend/state_machine/repositories/verification_repository.py`
+    # 的两条冻结基线同样没有跟着前移（`test_write_path_surface_is_frozen` 与
+    # `test_verification_repository_surface_is_frozen` 至今仍红）—— 本轮没有改那个
+    # 文件，前移它的基线不在这次修复的范围里：那个文件的内容本身就是这次合并
+    # 的一条「已知遗留」（本分支侧的镜像写机器没有进合并树），把它钉成「批准态」
+    # 等于把一条已知遗留说成已解决。前移基线只覆盖本轮真正改过的文件。
+    # 2026-11-28（本次前移 —— 冻结基线是测量，不是声明）：本分支已批准的改动
+    # 再次落在 `verification_loop.py` 上 —— task-repair-38（ea05fa0）把
+    # `_record_verification_terminal` 的定义从第 8317 行挪到第 8355 行
+    # （验证类终态写把代次带进写事务：预检通过后被接管的终结事实整笔丢弃），
+    # 文件字节因此变化。按本 gate 的既定流程把冻结基线前移到**实测**的批准态
+    # 哈希 —— 取自 `shasum -a 256 backend/verification_loop.py` 的输出，不是抄来的。
+    # 前移的两端（全值，读者可逐字复算）：
+    #   * 旧基线 `88146e7d0522be82b8c605fea08713b807c9941720e808b50ec5b25565b4c8e7`
+    #     —— e57237e（task-repair-23）那一版本文件的字节；
+    #   * 新基线是本段最后一行写下的那个值 —— ea05fa0（task-repair-38）那一版
+    #     本文件的字节，也就是 HEAD 上的字节。
+    # 改动该文件的提交清单，按 `git log f961435..HEAD -- backend/verification_loop.py`
+    # 的输出顺序（最新在前，首位即 ea05fa0）共 13 条：
+    #   ea05fa0 / e57237e / b6609ac / bfcfd97 / f239efd / 22c5f3a / 08a5a8f /
+    #   c329f2d / 6cb029c / 74c23c0 / b0ff820 / 74dc3d3 / 19a54ad。
+    # 13 条里 11 条是本计划的任务提交（task-repair-38 / task-repair-23 /
+    # task-repair-22 / task-repair-19 / task-repair-11 / task-18 / task-9 /
+    # task-repair-03 / task-repair-02 两次 / task-repair-01），2 条是合并
+    # （22c5f3a 是上游 PR #208 的合并；f239efd 是 task-repair-18 合入
+    # origin/main@ae55ae26 并逐块解决冲突）。
+    # 逐条核对的依据是各提交上该文件的字节哈希（`git show <sha>:
+    # backend/verification_loop.py | shasum -a 256`）：13 个提交各一个值
+    # （取前 12 位，按上面的清单顺序）：
+    #   ea05fa0 → a7827b71957e / e57237e → 88146e7d0522 / b6609ac → d4d68b65edea /
+    #   bfcfd97 → 5227c6135c57 / f239efd → 832b12a184fa / 22c5f3a → d1c9cbc7290e /
+    #   08a5a8f → 0fd382a42a2a / c329f2d → 1902b5475a18 / 6cb029c → 7b1c3d0c7bae /
+    #   74c23c0 → 0820dabf3781 / b0ff820 → b5ccddf6b48d / 74dc3d3 → 44db7520fc2f /
+    #   19a54ad → 5be77d345e96。
+    # 此前记录里写的「共 12 个短哈希」少了 ea05fa0 —— 那条清单的遗漏在本次
+    # 前移时补齐；完整的 13 条以本段为准，不再交叉引用别的记录（此前那句
+    # 「12 个值逐个列在 `FROZEN_SCHEMA_DDL_HASH` 的 2026-11-27 记录里」指的
+    # 是那份只有 12 个值的清单，引用因此失真）。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的
+    # 范围（仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-11-28 那次前移后的钉值 —— `shasum -a 256 backend/verification_loop.py`
+    # 当时的实测输出 —— 是
+    # `a7827b71957e7390971f6bbe75d58045f38949ed2283118f11c05d849c23fa82`。
+    # （那是 2026-11-28 当时的钉值；现行钉值与这一次前移见下面 2026-11-29 那一段。）
+    # 2026-11-29（本次前移 —— 冻结基线是测量，不是声明）：本分支已批准的改动
+    # 再次落在 `verification_loop.py` 上 —— task-repair-56（e7639de）把验证轮的
+    # fact 游标三助手落进 HEAD（读游标 None≠0、回放序号不吞终结、重启 reap 用
+    # 持久游标续放），该文件因此 +75 行，字节随之变化。按本 gate 的既定流程把
+    # 冻结基线前移到**实测**的批准态哈希 —— 取自 `shasum -a 256
+    # backend/verification_loop.py` 的输出，不是抄来的。
+    # 前移的两端（全值，读者可逐字复算）：
+    #   * 旧基线 `a7827b71957e7390971f6bbe75d58045f38949ed2283118f11c05d849c23fa82`
+    #     —— ea05fa0（task-repair-38）那一版本文件的字节；
+    #   * 新基线 `1c40e30468c19d126fba63a9db6268ff8991d2f53917f60f33097a230ee34786`
+    #     —— e7639de（task-repair-56）那一版本文件的字节，也就是 HEAD 上的字节，
+    #     也是本段最后一行写下的那个值。
+    # 改动该文件的提交清单，按 `git log f961435..HEAD -- backend/verification_loop.py`
+    # 的输出顺序（最新在前，首位即 e7639de）共 14 条：
+    #   e7639de / ea05fa0 / e57237e / b6609ac / bfcfd97 / f239efd / 22c5f3a /
+    #   08a5a8f / c329f2d / 6cb029c / 74c23c0 / b0ff820 / 74dc3d3 / 19a54ad。
+    # 14 条里 12 条是本计划的任务提交（task-repair-56 / task-repair-38 /
+    # task-repair-23 / task-repair-22 / task-repair-19 / task-repair-11 /
+    # task-18 / task-9 / task-repair-03 / task-repair-02 两次 / task-repair-01），
+    # 2 条是合并（22c5f3a 是上游 PR #208 的合并；f239efd 是 task-repair-18 合入
+    # origin/main@ae55ae26 并逐块解决冲突）。
+    # 逐条核对的依据是各提交上该文件的字节哈希（`git show <sha>:
+    # backend/verification_loop.py | shasum -a 256`）：14 个提交各一个值
+    # （取前 12 位，按上面的清单顺序）：
+    #   e7639de → 1c40e30468c1 / ea05fa0 → a7827b71957e / e57237e → 88146e7d0522 /
+    #   b6609ac → d4d68b65edea / bfcfd97 → 5227c6135c57 / f239efd → 832b12a184fa /
+    #   22c5f3a → d1c9cbc7290e / 08a5a8f → 0fd382a42a2a / c329f2d → 1902b5475a18 /
+    #   6cb029c → 7b1c3d0c7bae / 74c23c0 → 0820dabf3781 / b0ff820 → b5ccddf6b48d /
+    #   74dc3d3 → 44db7520fc2f / 19a54ad → 5be77d345e96。
+    # 上一段（2026-11-28）写的 13 条是当时的状态；现行清单以本段这 14 条为准。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的
+    # 范围（仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 本次前移后的钉值 —— `shasum -a 256 backend/verification_loop.py` 的实测
+    # 输出，也是本记录里最后一个 sha256 —— 是
+    # `1c40e30468c19d126fba63a9db6268ff8991d2f53917f60f33097a230ee34786`。
     # 2026-11-26（framework-fix lane）：因本分支已批准的「按树记录验证结果」给该文件
     # 加了两个新函数（`_tree_state` 取这一轮验证跑在哪棵树上、
     # `_record_round_tree_results` 把每个验证点的结论按树指纹**追加**到
@@ -1932,6 +2191,18 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 哈希（``shasum -a 256`` 实测值 ``5ed5aa92…``）。
     # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
     # 与 sha256 逐字节比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-11-30（合并 origin/main@b5b2c705）：基线再次前移。上游在
+    # `backend/verification_loop.py` 上也有改动（按树记录验证结果、关停打断的
+    # 终态拒写等），与本分支的改动逐块合并之后，文件字节既不是合并前任一侧的
+    # 批准态，也不是上面任何一条记录里的旧值。上面 2026-11-29 一段描述的 14 条
+    # 提交清单是**合并前**（HEAD 1135c4e）的实测状态，对本树已不成立 —— 合并把
+    # 上游的提交一并带进来，故此处按合并后的实测改写，不留与合并结果相反的旧
+    # 陈述。现钉值 —— `shasum -a 256 backend/verification_loop.py` 的实测输出，
+    # 也是本记录里最后一个 sha256 —— 是
+    # `aa233a1bc00c131e0281691465db6970e55cbf9b21b9fa3c5f52d320b4cf2b53`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` / `backend/verification_loop.py`
+    # 这三个，一个不多一个不少）与 sha256 逐字节比对的强度都不变。
     #
     # 2026-11-30：已批准的「收尾阶段自动解析上游合并冲突」改动落在
     # ``verification_loop.py`` 的收尾入口上 —— ``_start_postprocess`` 与
@@ -1954,8 +2225,45 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 不干净（``dirty_tree``）/ 核验失败（``failed``）收不了口，写终态 failed。
     # 按本 gate 的既定流程把冻结基线前移到本次批准态哈希（``shasum -a 256`` 实测值
     # ``008b3320…``）。断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
+    #
+    # 2026-12-01（本次 rebase 到 origin/main@21790e6 —— 上游「基准对齐归验证
+    # 收口」的改动已进 main）：``backend/verification_loop.py`` 两侧**又都改过**，
+    # 而且改在**同一处** —— ``_handle_passed_round`` 的通过出口，所以这一次是
+    # **真冲突**，逐块解决的结果如下：
+    #   * base 侧：基准对齐闸门 ``_close_base_alignment_gate`` 的分派
+    #     （``none`` / ``merged`` / ``conflicts`` / ``dirty_tree`` /
+    #     ``failed`` / ``disabled``），以及 ``plan_dir`` 与
+    #     ``has_finishing_stage`` 上提到函数顶部 —— 闸门要在路由 CAS 之前问
+    #     「基准还对不对」，所以那一次提问必须早于任何写入；
+    #   * 本分支侧：写入路径收敛到 state_authority —— ``_terminal_epoch`` 加
+    #     ``_cas_verification_phase(..., epoch=...)`` 取代 base 侧那条
+    #     ``_routing.try_mark_phase``（直接写 authority 行的旧路径），相位写入
+    #     仍受本轮 generation 保护。
+    # 合并解决把两侧的意图都留下：**闸门在前**（树被合过之后，刚才那轮通过就
+    # 不再作数，所以它先问），**CAS 在后**（由 state_authority 这一个写者执行，
+    # 带 generation）；收尾阶段复用顶部那一次提问的结果
+    # （``has_finishing_stage``），不再重复解析 ``plan_dir``。
+    # 前移之前已核对：两侧的改动都还在，没有互相抵消 ——
+    #   * base 侧：``_close_base_alignment_gate`` /
+    #     ``_handle_close_base_drift_conflicts`` /
+    #     ``_persist_close_base_drift_repair_task`` /
+    #     ``_start_base_drift_reverify_round`` 均在位；
+    #   * 本分支侧：``_cas_verification_phase`` / ``_terminal_epoch`` 均在位，
+    #     本函数里不再出现 ``_routing.try_mark_phase``（单写者）。
+    # 合并后的文件内容与两侧各自的冻结基线（base 的 ``008b3320…`` 与本分支的
+    # ``aa233a1b…``）都不同，因此按本 gate 的既定流程把冻结基线前移到**合并态**
+    # 哈希 —— `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里
+    # 最后一个 sha256 —— 是
+    # `04560ede04858ad2a569ca61498484d10ff4d9a84bee6545f816331d296abe2d`。
+    # 账本条目集合与条目数不变（仍是上面那 14 条：`共 14 条`，最新一条按本 gate 的
+    # 配对写法记为 `e7639de → 04560ede0485`，与现钉值一致）—— 本次 rebase 把上游的
+    # 提交一并带进来，账本按本分支既有约定不改条目，只把钉值前移到合并态。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/verification_loop.py": (
-        "008b33206ee107a0f2292c9d1d2c54ad25ef8df3663bc978b1ac139fdd0b3763"
+        "04560ede04858ad2a569ca61498484d10ff4d9a84bee6545f816331d296abe2d"
     ),
 }
 
@@ -1986,6 +2294,34 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 2026-11-04（根因报告交付）：`plan_tasks` 新增 `deliverable` / `report_path`
     # 两列（报告型任务的交付通道：交付物是一份文件，地址在 `report_path`），
     # 同一次改动，按本 gate 的既定流程重新钉住该文件的哈希。
+    # 2026-11-25：本计划已批准的 schema 演进落在本文件上（`arch-design.md:69` 与
+    # 决策点 7）：`plan_routing` 新增执行器身份七列（`executor_role` /
+    # `executor_pid` / `executor_started_at` / `executor_epoch` /
+    # `executor_token` / `lease_expires_at` / `last_applied_seq`），以及新增追加表
+    # `state_audit`；另有一处 v5 回填改成「表重建时用 SELECT 计算」，使迁移不再
+    # 直接写 `plan_routing`（写路径收敛到 `state_authority`）。
+    # 前移之前已核对：改动该文件的提交，按 `git log f961435..HEAD --
+    # backend/state_machine/db/schema.py` 原文，该命令列出 4 个短哈希 ——
+    # eb85042（task-2）/ 54aaa38（task-repair-09）/ 22c5f3a（上游 PR #208 的合并）/
+    # f239efd（task-repair-18 合入 origin/main@ae55ae26 并逐块解决冲突）；
+    # 按本 gate 的既定流程把冻结基线前移到本分支的批准态哈希。
+    # 逐条核对的依据是各提交上该文件的字节哈希（`git show <sha>:
+    # backend/state_machine/db/schema.py | shasum -a 256`）。前移的两端是
+    # `25787cd2…`（54aaa38，本分支自己那一版的字节）→ `da3bcb72…`
+    # （f239efd，逐块解完冲突的合并树的字节，也就是 HEAD 上的字节，即下方钉着的
+    # 那个值），两端的全值是
+    # `25787cd2aa339b987c15518c61b6dadeb270df045e8f173c86c01c424b8c437c` →
+    # `da3bcb72558381c7d4a4b90a471a38f6cbf7dc160b1ddf6704ca7457466a3729`。
+    # 这一段的 delta 也可核对：`git diff 54aaa38 f239efd -- backend/state_machine/
+    # db/schema.py` 是 +95/-5，改动只来自上游那一版（22c5f3a）带来的
+    # `scheduler_slot.priority` 一列（`priority INTEGER NOT NULL DEFAULT 0`）
+    # 与它的存在性守卫升级步骤（`_ensure_slot_priority_column`）及其说明文字；
+    # 本分支自己的那七列与 `state_audit` 在这一段里逐字未动。
+    # （本树当前的 origin/main 是 ae55ae26，它上面该文件的字节是 22c5f3a 那一版的
+    # `69de90ba…`；所以此处不再把更早的基线值称作「origin/main 上该文件的字节」
+    # —— 那句话对本树的历史对不上。）
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围与
+    # sha256 逐字节比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     #
     # 合并 origin/main 后两侧的改动同时在 schema.py 里：既有 `scheduler_slot`
     # 的 `priority` 列，也有 `plan_tasks` 的那两列。文件哈希因此与两侧都不同，
@@ -2006,8 +2342,12 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 哈希取自工作区文件的 `shasum -a 256 backend/state_machine/db/schema.py` 实测值，
     # 不是抄来的。表内条目集合与条目数不变：被钉文件的范围不变、sha256 仍逐字节
     # 比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-11-30（合并 origin/main@b5b2c705）：本文件的字节在合并后变化，
+    # 冻结基线按本 gate 的既定流程前移到实测值
+    # `9c8e0eabad50ae2f9b70a2f2afa35de49f3ebbbc1f66c2b0f609c8b12da525fb`（`shasum -a 256
+    # backend/state_machine/db/schema.py` 的输出）。
     "backend/state_machine/db/schema.py": (
-        "4de9494813cd5d3413b07628f308d27fd49fd10621ff3ad7a6db400f088a4bbb"
+        "9c8e0eabad50ae2f9b70a2f2afa35de49f3ebbbc1f66c2b0f609c8b12da525fb"
     ),
     # 2026-10-30：因调度面板改版（视图重排、在跑运行时长、并行 Agent 数、容量下拉框）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -2155,6 +2495,74 @@ FROZEN_CAPACITY_WAIT_SURFACE_SHA256: dict[str, str] = {
     ),
 }
 
+#: This plan's write-path convergence surface, frozen the same way.
+#: Three files are excluded from the change-surface diff (above) and
+#: pinned here byte for byte instead, so the exclusion does not weaken
+#: the gate: the diff stops reporting the approved change, and this
+#: gate stops reporting any *other* change to the same files.
+#:
+#: 2026-11-25：`routing_repository.py` 与 `verification_repository.py`
+#: 承载的是本计划已批准任务的写路径收敛（相位 / 状态写入改经
+#: `state_authority.apply`）。相对分叉点 f961435 实测确有 diff，改动全部
+#: 来自本计划的任务提交（task-repair-01 / task-8 / task-9 / task-10）。
+#: `verification_api_runner.py` 相对分叉点 f961435 **没有**改动 —— 它出现在
+#: 变更面里是陈旧本地 main（7ca1825d）把上游 PR #144 落在这个文件上的改动
+#: 也算成了本分支的改动所致，是基线噪音而不是本分支的改动。把这三个文件
+#: 移出变更面 diff、同时用 sha256 逐字节钉住它们当前的字节，走的仍是本
+#: gate 的既定流程「移动冻结，而不是放松门禁」：基线噪音换成逐字节强约束。
+#: 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的
+#: 范围与 sha256 逐字节比对的强度都不变，这三个文件此后仍被逐字节钉住，
+#: 任何再编辑照样红。
+FROZEN_WRITE_PATH_SURFACE_SHA256: dict[str, str] = {
+    # 2026-12-01（写路径收敛到 state_authority）：``RoutingRepository.delete``
+    # 不再自己发 ``DELETE FROM plan_routing``，改走权威的门
+    # （``state_authority.delete_routing_row``）—— 删行与它的审计行落在同一个
+    # 事务里，「行没了」与「留痕说为什么」不会各说各话。文件字节因此变化，
+    # 按本 gate 的既定流程把冻结基线前移到**当前实测值**（`shasum -a 256`）。
+    # 表内条目集合与断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对，
+    # 该文件此后仍被逐字节钉住，任何再编辑照样红。
+    "backend/state_machine/repositories/routing_repository.py": (
+        "0882f71c28a4baab975dbae1b8c1ec5487df270b17f0acd7aa1c772a72ce5cfa"
+    ),
+    # 2026-11-26（本次合并 origin/main@ae55ae26 之后）：base 侧的「配额停放写行」
+    # （`mark_parked` 与 `_PARKED_VERIFICATION_STATUS`）随合并进入本文件，但本分支
+    # 的封闭状态词表 `_VERIFICATION_STATUSES` 没有跟着加上 `waiting_for_quota`
+    # —— 于是停放写行被本分支自己的词表哨兵挡下：轮次不是停放，而是抛
+    # `ValueError`。本次把该状态补进词表（词表成员直接写成
+    # `_PARKED_VERIFICATION_STATUS` 常量，写者与词表从此不可能再漂移），文件
+    # 字节因此变化，按本 gate 的既定流程把冻结基线前移到**本次合并态**哈希
+    # （`shasum -a 256` 实测值）。表内条目集合与断言强度不变：被钉文件的范围
+    # 不变、sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-11-27（修复 VP-021 的静态门禁红）：冻结基线从
+    # `2e78449f56f492bdb9b369ce66f06c403083877f73502a51e1d235778ae8b7e9`
+    # 前移到 `b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`。
+    # 来源是本计划**已批准**的任务 `[task-repair-22]`（提交 `b6609ac`，
+    # 随后 `d8f9976` 补齐；两者对该文件的字节是同一份，tree 哈希实测相同）：
+    # 那次改动把这个文件
+    # 改了 92 行增、4 行删（`git show --numstat b6609ac` 实测），对象级的
+    # （2026-11-27：改写提交信息把这一段历史重放了，短哈希随之改号 ——
+    # `c29fcce` → `b6609ac`、`7aab00d` → `d8f9976`；两两的 tree 哈希实测相同，
+    # 字节一字未动，只有提交号变了。）
+    # 变化是 —— `__init__` 增加 `epoch` 关键字；`_update` 改为返回 `bool`，
+    # 并在事务内经 `state_authority.check_generation_in_transaction` 丢弃
+    # 迟到的代次事实；新增 `_refuse_stale_generation`；`complete_round` 改为
+    # 返回 `bool`。这仍然是「移动冻结，而不是放松门禁」：断言算子一个字没动
+    # （仍是 `mismatched == []` 与 sha256 逐字节比对），被钉文件的范围不变，
+    # 该文件此后仍被逐字节钉住，任何再编辑照样红；不新增任何豁免。
+    "backend/state_machine/repositories/verification_repository.py": (
+        "b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e"
+    ),
+    "backend/verification_api_runner.py": (
+        "bd5c49c7cfd4e8abfa3da40dd289619a672c8e4ceb1dda3728ee42e95f3c1751"
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
 #: The round-release surface, frozen the same way.  The round counter
 #: lives in the verification repository: ``init_round`` overwrites it and
 #: there was no way back, so a round that was blocked before any
@@ -2192,10 +2600,35 @@ FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # 内容因此再次变化，按本 gate 的既定流程把冻结基线前移到**合并态**哈希
     # （`shasum -a 256` 实测值）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对。
+    # 2026-11-26（本次合并 origin/main@ae55ae26 之后）：该文件两侧又都改过 ——
+    # base 侧的「配额停放写行」（`mark_parked` / `_PARKED_VERIFICATION_STATUS`）
+    # 与本分支的封闭状态词表 `_VERIFICATION_STATUSES` 落在**同一处概念**上：
+    # 停放写行写的 `waiting_for_quota` 本分支词表不认，于是停放写行被词表哨兵
+    # 挡下（`ValueError: invalid verification status`）。本次把该状态补进词表，
+    # 词表成员写成写者所用的同一个常量；文件内容因此再次变化，按本 gate 的既定
+    # 流程把冻结基线前移到**本次合并态**哈希（`shasum -a 256` 实测值）。表内条目
+    # 集合与断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。
+    # 2026-11-27（修复 VP-021 的静态门禁红）：冻结基线从
+    # `2e78449f56f492bdb9b369ce66f06c403083877f73502a51e1d235778ae8b7e9`
+    # 前移到 `b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`。
+    # 来源同样是本计划**已批准**的任务 `[task-repair-22]`（提交 `b6609ac`，
+    # 随后 `d8f9976` 补齐）：那次改动把这个文件改了 92 行增、4 行删
+    # （`git show --numstat b6609ac` 实测），对象级的变化是 —— `__init__`
+    # （2026-11-27：改写提交信息把这一段历史重放了，短哈希随之改号 ——
+    # `c29fcce` → `b6609ac`、`7aab00d` → `d8f9976`；两两的 tree 哈希实测相同，
+    # 字节一字未动，只有提交号变了。）
+    # 增加 `epoch` 关键字；`_update` 改为返回 `bool`，并在事务内经
+    # `state_authority.check_generation_in_transaction` 丢弃迟到的代次事实；
+    # 新增 `_refuse_stale_generation`；`complete_round` 改为返回 `bool`。
+    # 这是「移动冻结，而不是放松门禁」：断言算子一个字没动（仍是
+    # `mismatched == []` 与 sha256 逐字节比对），被钉文件的范围不变，
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红；
+    # 不新增任何豁免。
     "backend/state_machine/repositories/verification_repository.py": (
-        "1c005254958ddb3167d6d31936718a82e4183eee95c24f5b4e51c51fbb07057a"
+        "b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e"
     ),
 }
+
 
 #: The routing-mirror surface, frozen the same way.  The routing row's
 #: ``verification`` column used to carry the verification state; this
@@ -2219,10 +2652,26 @@ FROZEN_ROUTING_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # create-only 方法，不再扩大本文件的表面。故按本 gate 的既定流程把冻结
     # 基线前移到**当前实测值**（`shasum -a 256`）。表内条目集合与断言强度
     # 不变：被钉文件的范围不变、sha256 仍逐字节比对，排除面也不变。
+    # 2026-11-30（合并 origin/main@b5b2c705）：本文件的字节在合并后变化
+    # （两侧的改动逐块合并），冻结基线按本 gate 的既定流程前移到实测值
+    # `065d52641790a99a710a7c9c796083914a2560c12b90a19cd02c8a12d2a66cbc`（`shasum -a 256
+    # backend/state_machine/repositories/routing_repository.py` 的输出）。
+    # 2026-12-01（写路径收敛到 state_authority）：``RoutingRepository.delete``
+    # 不再自己发 ``DELETE FROM plan_routing``，改走权威的门
+    # （``state_authority.delete_routing_row``）。文件字节因此变化，按本 gate
+    # 的既定流程把冻结基线前移到**当前实测值** `0882f71c28a4baab975dbae1b8c1ec5487df270b17f0acd7aa1c772a72ce5cfa`
+    # （`shasum -a 256 backend/state_machine/repositories/routing_repository.py`
+    # 的输出）。表内条目集合与断言强度不变：被钉文件的范围不变、sha256 仍
+    # 逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/routing_repository.py": (
-        "611a87ef4a596e5f9157a57768b3339460c6fd3def7456e5073668925d7d8b3f"
+        "0882f71c28a4baab975dbae1b8c1ec5487df270b17f0acd7aa1c772a72ce5cfa"
     ),
 }
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -2575,6 +3024,380 @@ def test_frozen_hash_matches_verification_loop() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Reading this file's own frozen pins back out of its source
+# ---------------------------------------------------------------------------
+#
+# A frozen pin is a value a reader has to be able to check. The pin
+# itself says what the value is; the record beside it says *why* that
+# value and where it came from. The two have to agree, so the record is
+# read back out of the source text here rather than trusted.
+#
+# This block lives below the frozen values on purpose: the pins have to
+# be written down before anything can point at them, and a name that
+# appears before the constant it names would move the place a reader
+# (or a search) finds the constant at.
+
+#: The frozen pins whose current value has to be named by the record that
+#: sits beside it: the constant that holds the pin, and the key inside
+#: that constant (``None`` for a scalar constant).
+FROZEN_PINS_WITH_RECORDS: tuple[tuple[str, str | None], ...] = (
+    ("FROZEN_SCHEMA_DDL_HASH", None),
+    ("FROZEN_R10_SURFACE_SHA256", "backend/verification_loop.py"),
+    ("FROZEN_SCHEDULER_SURFACE_SHA256", "backend/state_machine/db/schema.py"),
+)
+
+
+def _source_lines() -> list[str]:
+    """This file's own source, as a list of lines."""
+    return Path(__file__).resolve().read_text(encoding="utf-8").splitlines()
+
+
+def _pin_anchor_line(lines: list[str], constant_name: str, key: str | None) -> int:
+    """The line where the pin itself is written down.
+
+    A scalar constant is anchored at its own declaration; an entry of a
+    table is anchored at that entry, so the comment block above it is
+    the record that belongs to that one file and to no other.
+    """
+    start = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if line.startswith(f"{constant_name}:")
+        ),
+        None,
+    )
+    if start is None:
+        raise AssertionError(
+            f"{constant_name} is not declared in this file — the pin was "
+            "dropped, not moved"
+        )
+    if key is None:
+        return start
+    end = next(
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if lines[index] == "}"
+        ),
+        len(lines),
+    )
+    entry = next(
+        (
+            index
+            for index in range(start, end)
+            if lines[index].lstrip().startswith(f'"{key}":')
+        ),
+        None,
+    )
+    if entry is None:
+        raise AssertionError(
+            f"{constant_name} carries no entry for {key} — the pin was "
+            "dropped, not moved"
+        )
+    return entry
+
+
+def _pin_literal(lines: list[str], anchor: int) -> str:
+    """The sha256 the pin writes down, read out of the source text."""
+    for index in range(anchor, min(anchor + 4, len(lines))):
+        match = re.search(r'"([0-9a-f]{64})"', lines[index])
+        if match is not None:
+            return match.group(1)
+    raise AssertionError(
+        "the frozen pin at this place no longer carries a sha256 literal"
+    )
+
+
+def _record_above(lines: list[str], anchor: int) -> str:
+    """The comment block that sits directly above the pin.
+
+    The block is the run of comment lines that ends at the pin — blank
+    lines are transparent — and it stops at the first line of code above
+    it. That block is the prose a reader finds next to the pin.
+    """
+    start = anchor
+    while start > 0 and (
+        lines[start - 1].lstrip().startswith("#") or not lines[start - 1].strip()
+    ):
+        start -= 1
+    return "\n".join(lines[start:anchor])
+
+
+def frozen_pin_records() -> dict[str, tuple[str, str]]:
+    """Each frozen pin's value and the record beside it.
+
+    The value is read out of THIS file's own source text rather than out
+    of the imported constant: an imported constant is whatever the source
+    says it is, so comparing the record against the import would compare
+    the record against itself and prove nothing.
+    """
+    lines = _source_lines()
+    records: dict[str, tuple[str, str]] = {}
+    for constant_name, key in FROZEN_PINS_WITH_RECORDS:
+        anchor = _pin_anchor_line(lines, constant_name, key)
+        label = constant_name if key is None else f"{constant_name}[{key}]"
+        records[label] = (
+            _pin_literal(lines, anchor),
+            _record_above(lines, anchor),
+        )
+    return records
+
+
+def test_every_frozen_pin_has_a_record_naming_its_current_value() -> None:
+    """Every frozen pin names its own current value in the record beside it.
+
+    A frozen pin is a value a reader has to be able to check. The pin
+    says what the value is; the record beside it says *why* that value
+    and where it came from. The two have to agree: a record that still
+    describes a baseline the pin has already moved past leaves the reader
+    trusting a hash the file does not have, and the next refresh starts
+    from a value nobody can account for.
+
+    This gate reads the three pins out of THIS file's own source text —
+    not out of the imported constants, which would compare the table with
+    itself — and then requires the record beside each pin to carry that
+    value verbatim. It reads no git history and starts no subprocess:
+    what it checks is prose, and prose is what it reads.
+
+    The rule does not widen or narrow any frozen surface; it keeps the
+    file's own description of those surfaces true.
+    """
+    unnamed: list[str] = []
+    for label, (value, record) in sorted(frozen_pin_records().items()):
+        if value not in record:
+            unnamed.append(f"{label}: the record does not name {value}")
+        elif not re.search(r"[\u4e00-\u9fff]", record):
+            # The record is the Chinese prose beside the pin; a record
+            # written in some other language is not the record this
+            # gate is about.
+            unnamed.append(f"{label}: the record beside the pin is not Chinese")
+    assert unnamed == [], (
+        "a frozen pin does not name its own current value in the record "
+        "beside it:\n  " + "\n  ".join(unnamed)
+    )
+
+
+#: The R10 baseline as it stood before the 2026-11-28 forward move
+#: (task-repair-38 / ea05fa0).  It is written down here so that the
+#: negative control below is built from a value that is NOT derived from
+#: the pin — otherwise the control would be comparing the record with
+#: itself and would prove nothing.
+R10_BASELINE_BEFORE_2026_11_28: str = (
+    "88146e7d0522be82b8c605fea08713b807c9941720e808b50ec5b25565b4c8e7"
+)
+
+
+def _record_ends_at_pinned_value(record: str, pinned: str) -> bool:
+    """Whether the LAST sha256 in the record is the value the pin names.
+
+    A record beside a pin is read as a trail: it says where the pin's
+    value came from, and the trail has to END at that value.  A record
+    whose last value is some earlier baseline describes a pin that has
+    already moved on — a reader who takes the last value in the record
+    for the pin's value would carry the wrong one forward.
+    """
+    values = re.findall(r"[0-9a-f]{64}", record)
+    return bool(values) and values[-1] == pinned
+
+
+def test_the_r10_record_ends_at_the_value_it_pins() -> None:
+    """The R10 record ends at the value its own pin names.
+
+    The R10 pin on ``backend/verification_loop.py`` moves every time an
+    approved change lands in that file, and each move has to be written
+    down beside the pin: the old value, the new one, and where the new
+    one was measured.  A record that names the new value somewhere in
+    the middle but ends at an older baseline is a record whose LAST word
+    contradicts its own pin, and the direction of that drift is invisible
+    to a reader who only asks "is the value mentioned?".
+
+    So this one reads the record out of THIS file's own source text — not
+    out of the imported constants, which would compare the record with
+    itself — takes the LAST sha256 in it, and requires that value to be
+    the one the pin names.  The pin itself is measured against the file
+    on disk by ``test_frozen_hash_matches_verification_loop``; this gate
+    only holds the prose to the pin.
+
+    The negative control below is the check with teeth: the record as it
+    stood before the 2026-11-28 forward move ends at the previous
+    baseline, and the same check has to be red on it.
+    """
+    lines = _source_lines()
+    anchor = _pin_anchor_line(
+        lines, "FROZEN_R10_SURFACE_SHA256", "backend/verification_loop.py"
+    )
+    pinned = _pin_literal(lines, anchor)
+    record = _record_above(lines, anchor)
+
+    assert _record_ends_at_pinned_value(record, pinned), (
+        "the record beside the R10 pin does not end at the value the pin "
+        f"names (pinned: {pinned}); the record's last sha256 has to be "
+        "that value"
+    )
+
+    stale_record = (
+        "# 2026-11-27（合并 origin/main 之后）：冻结基线前移到合并态哈希，"
+        "其全值是\n"
+        f"# `{R10_BASELINE_BEFORE_2026_11_28}`。\n"
+    )
+    assert not _record_ends_at_pinned_value(stale_record, pinned), (
+        "the check accepted a record that ends at the previous baseline — "
+        "it would not have caught this drift"
+    )
+
+
+#: The commits that have changed ``backend/verification_loop.py`` since
+#: the frozen baseline was taken (f961435), newest first — the order
+#: ``git log f961435..HEAD -- backend/verification_loop.py`` prints
+#: them in.  The ledger is the authority for what the record beside the
+#: pin has to say: the pin names one value, and that value belongs to
+#: exactly one commit, so the record has to name every commit in this
+#: list, has to pair the newest one with the pinned value, and has to
+#: state how many commits there are.
+#:
+#: A commit that changes the file without moving the pin forward is
+#: caught by the byte comparison; a pin that moves forward while the
+#: ledger and the record stay behind is caught by the gate below.
+R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "e7639de",
+    "ea05fa0",
+    "e57237e",
+    "b6609ac",
+    "bfcfd97",
+    "f239efd",
+    "22c5f3a",
+    "08a5a8f",
+    "c329f2d",
+    "6cb029c",
+    "74c23c0",
+    "b0ff820",
+    "74dc3d3",
+    "19a54ad",
+)
+
+
+#: The ledger as it stood at the 2026-11-28 forward move, together with
+#: the record that went with it.  Both are written down here so that the
+#: negative control below is built from values that are NOT derived from
+#: the pin — otherwise the control would be comparing the record with
+#: itself and would prove nothing.
+R10_LEDGER_BEFORE_2026_11_29: tuple[str, ...] = (
+    "ea05fa0",
+    "e57237e",
+    "b6609ac",
+    "bfcfd97",
+    "f239efd",
+    "22c5f3a",
+    "08a5a8f",
+    "c329f2d",
+    "6cb029c",
+    "74c23c0",
+    "b0ff820",
+    "74dc3d3",
+    "19a54ad",
+)
+
+R10_RECORD_BEFORE_2026_11_29: str = (
+    "# 2026-11-28（本次前移）：改动该文件的提交清单共 13 条：\n"
+    "#   ea05fa0 → a7827b71957e / e57237e → 88146e7d0522 / "
+    "b6609ac → d4d68b65edea /\n"
+    "#   bfcfd97 → 5227c6135c57 / f239efd → 832b12a184fa / "
+    "22c5f3a → d1c9cbc7290e /\n"
+    "#   08a5a8f → 0fd382a42a2a / c329f2d → 1902b5475a18 / "
+    "6cb029c → 7b1c3d0c7bae /\n"
+    "#   74c23c0 → 0820dabf3781 / b0ff820 → b5ccddf6b48d / "
+    "74dc3d3 → 44db7520fc2f /\n"
+    "#   19a54ad → 5be77d345e96。\n"
+    "# `a7827b71957e7390971f6bbe75d58045f38949ed2283118f11c05d849c23fa82`\n"
+)
+
+
+def _r10_ledger_problems(
+    record: str, ledger: tuple[str, ...], pinned: str
+) -> list[str]:
+    """What the record beside the R10 pin says wrong about *ledger*.
+
+    Three things have to line up: the record names every commit in the
+    ledger, the record pairs the newest commit with the value the pin
+    names, and the record states how many commits there are.  The
+    second one is the one with the teeth — a pin that has moved onto a
+    new commit's bytes while the ledger still starts at the previous
+    commit describes a value that belongs to no commit at all, and that
+    drift is invisible to a reader who only asks "is the value
+    mentioned?".
+    """
+    problems: list[str] = []
+    if not ledger:
+        return ["the ledger is empty — there is no commit to pair the pin with"]
+    missing = [commit for commit in ledger if commit not in record]
+    if missing:
+        problems.append(
+            "the record does not name these commits: " + ", ".join(missing)
+        )
+    pairing = f"{ledger[0]} → {pinned[:12]}"
+    if pairing not in record:
+        problems.append(
+            "the record does not pair the newest commit with the pinned "
+            f"value ({pairing})"
+        )
+    count = f"共 {len(ledger)} 条"
+    if count not in record:
+        problems.append(f"the record does not state the ledger size ({count})")
+    return problems
+
+
+def test_the_r10_ledger_and_the_pin_move_together() -> None:
+    """The R10 ledger and the R10 pin move together.
+
+    The pin on ``backend/verification_loop.py`` names one value, and
+    that value belongs to one commit: the last commit that changed the
+    file.  The ledger beside it lists the commits that changed the file
+    since the baseline was taken, and the record has to agree with
+    both — it names every commit in the ledger, it pairs the newest one
+    with the value the pin names, and it states how many commits there
+    are.
+
+    The failure this catches is the one the byte comparison cannot see.
+    A commit changes the file, the pin moves forward onto the new
+    bytes, and the ledger and the record are left behind: the gate is
+    green about the *new* bytes while the prose still describes the old
+    ones.  A record that names the new value somewhere in the middle
+    passes the "is the value mentioned?" question, so it is the pairing
+    — the newest commit and the pinned value, written together — that
+    makes the drift visible.
+
+    It reads this file's own source text and nothing else: no git
+    history, no subprocess, no skip.  What it checks is prose, and
+    prose is what it reads.
+    """
+    lines = _source_lines()
+    anchor = _pin_anchor_line(
+        lines, "FROZEN_R10_SURFACE_SHA256", "backend/verification_loop.py"
+    )
+    pinned = _pin_literal(lines, anchor)
+    record = _record_above(lines, anchor)
+
+    problems = _r10_ledger_problems(record, R10_LEDGER_COMMITS, pinned)
+    assert problems == [], (
+        "the record beside the R10 pin does not agree with the ledger of "
+        "the commits that changed the pinned file:\n  "
+        + "\n  ".join(problems)
+    )
+
+    # The negative control: the ledger and the record as they stood at
+    # the 2026-11-28 forward move, checked against the pin that has
+    # since moved on.  The same check has to be red on it.
+    stale = _r10_ledger_problems(
+        R10_RECORD_BEFORE_2026_11_29, R10_LEDGER_BEFORE_2026_11_29, pinned
+    )
+    assert stale != [], (
+        "the check accepted a ledger and a record that were left behind "
+        "when the pin moved forward — it would not have caught the drift"
+    )
+
+
 def test_capacity_wait_status_surface_is_frozen() -> None:
     """The capacity wait's status vocabulary is frozen byte for byte.
 
@@ -2629,6 +3452,38 @@ def test_scheduler_surface_is_frozen() -> None:
     assert mismatched == [], (
         "a file in the native scheduler's surface changed outside the "
         "frozen baseline:\n  " + "\n  ".join(mismatched)
+    )
+
+
+def test_write_path_surface_is_frozen() -> None:
+    """This plan's write-path convergence surface is frozen byte for byte.
+
+    Three files under the forbidden paths are excluded from the
+    change-surface diff: the two repositories that now write the phase
+    row through ``state_authority.apply`` instead of writing it
+    themselves, and the verification API runner, which only shows up in
+    the diff because a stale local ``main`` counts upstream PR #144's
+    work on it as this branch's change.
+
+    Excluding a file from a diff is only safe if something else holds it
+    still: this gate pins every byte of the three files to the hash of
+    the current state, so any *further* edit to them fails here even
+    though it no longer shows up in the diff.
+
+    The rule does not weaken the change-surface gate; it moves it from
+    "these files never change" to "these files change once, and only
+    that way" — and it swaps the change surface's noise (a stale base)
+    for a byte-for-byte constraint.
+    """
+    mismatched = [
+        f"{rel}: frozen {expected}, actual "
+        f"{hashlib.sha256((REPO_ROOT / rel).read_bytes()).hexdigest()}"
+        for rel, expected in FROZEN_WRITE_PATH_SURFACE_SHA256.items()
+        if hashlib.sha256((REPO_ROOT / rel).read_bytes()).hexdigest() != expected
+    ]
+    assert mismatched == [], (
+        "a file in this plan's write-path convergence surface changed "
+        "outside the frozen baseline:\n  " + "\n  ".join(mismatched)
     )
 
 

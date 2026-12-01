@@ -62,6 +62,7 @@ import pytest
 import server
 import verification_loop
 from plan_status import QUOTA_WAIT_PHASE
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 
 # ---------------------------------------------------------------------------
@@ -127,10 +128,11 @@ def _seed_plan(
     conn = open_db(db_path)
     try:
         migrate(conn)
-        conn.execute(
-            "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-            "VALUES (?, ?, ?)",
-            (plan_id, "executing", "2026-11-03T00:00:00"),
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            current_phase="executing",
+            updated_at="2026-11-03T00:00:00",
         )
         conn.execute(
             "INSERT INTO plan_execution (plan_id, attempt_count, project_dir, "

@@ -51,6 +51,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server import app
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 client = TestClient(app)
 
@@ -110,19 +111,32 @@ def _insert(db_path: Path, statement: str, parameters: tuple) -> None:
 
 
 def _routing_row(
+    db_path: Path,
     plan_id: str,
     *,
     kind: str,
     phase: str,
     block: Dict[str, Any],
-) -> tuple:
-    """One ``plan_routing`` row — the kind and the framework-fix block."""
-    return (
-        "INSERT INTO plan_routing "
-        "(plan_id, current_phase, updated_at, plan_kind, framework_fix) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (plan_id, phase, STAMP, kind, json.dumps(block)),
-    )
+) -> None:
+    """One ``plan_routing`` row — the kind and the framework-fix block.
+
+    The row is written by the **authority harness**, which is the one
+    place in the test tree that writes an authority row: the shape of
+    that row is decided there and nowhere else.
+    """
+    conn = sqlite3.connect(str(db_path))
+    try:
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            current_phase=phase,
+            updated_at=STAMP,
+            plan_kind=kind,
+            framework_fix=json.dumps(block),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 @pytest.fixture
@@ -132,49 +146,46 @@ def repair_plans(state_db: Path) -> List[str]:
     One waits in the queue, one holds a slot.  The ordinary plan is in
     the database too, so the ordinary partition has something to keep.
     """
-    _insert(
+    _routing_row(
         state_db,
-        *_routing_row(
-            QUEUED_REPAIR_PLAN_ID,
-            kind="framework_fix",
-            phase="queued",
-            block={
-                "fingerprint": QUEUED_FINGERPRINT,
-                "status": "waiting_on_user_merge",
-                "source_plan_id": "p-source",
-                "source_round": 3,
-                "attach_blocked_count": 0,
-                "attach_registered_count": 0,
-                "repo": "app",
-                "branch": "fix/fx1",
-                "created_at": STAMP,
-            },
-        ),
+        QUEUED_REPAIR_PLAN_ID,
+        kind="framework_fix",
+        phase="queued",
+        block={
+            "fingerprint": QUEUED_FINGERPRINT,
+            "status": "waiting_on_user_merge",
+            "source_plan_id": "p-source",
+            "source_round": 3,
+            "attach_blocked_count": 0,
+            "attach_registered_count": 0,
+            "repo": "app",
+            "branch": "fix/fx1",
+            "created_at": STAMP,
+        },
     )
-    _insert(
+    _routing_row(
         state_db,
-        *_routing_row(
-            RUNNING_REPAIR_PLAN_ID,
-            kind="framework_fix",
-            phase="executing",
-            block={
-                "fingerprint": RUNNING_FINGERPRINT,
-                "status": "active",
-                "source_plan_id": "p-source",
-                "source_round": 1,
-                "attach_blocked_count": 0,
-                "attach_registered_count": 0,
-                "repo": "app",
-                "branch": "fix/fx2",
-                "created_at": STAMP,
-            },
-        ),
+        RUNNING_REPAIR_PLAN_ID,
+        kind="framework_fix",
+        phase="executing",
+        block={
+            "fingerprint": RUNNING_FINGERPRINT,
+            "status": "active",
+            "source_plan_id": "p-source",
+            "source_round": 1,
+            "attach_blocked_count": 0,
+            "attach_registered_count": 0,
+            "repo": "app",
+            "branch": "fix/fx2",
+            "created_at": STAMP,
+        },
     )
-    _insert(
+    _routing_row(
         state_db,
-        *_routing_row(
-            ORDINARY_PLAN_ID, kind="normal", phase="queued", block={}
-        ),
+        ORDINARY_PLAN_ID,
+        kind="normal",
+        phase="queued",
+        block={},
     )
 
     for fingerprint, fix_plan_id in (
@@ -288,25 +299,23 @@ def attach_count_plans(state_db: Path) -> List[str]:
         (EXHAUSTED_REPAIR_PLAN_ID, EXHAUSTED_FINGERPRINT, (2, 2)),
         (LIVE_REPAIR_PLAN_ID, LIVE_FINGERPRINT, (5, 6)),
     ):
-        _insert(
+        _routing_row(
             state_db,
-            *_routing_row(
-                plan_id,
-                kind="framework_fix",
-                phase="executing",
-                block={
-                    "fingerprint": fingerprint,
-                    "status": "active",
-                    "source_plan_id": "p-source",
-                    "source_round": 1,
-                    # 生成器写下的快照 —— 读模型不读它。
-                    "attach_blocked_count": snapshot[0],
-                    "attach_registered_count": snapshot[1],
-                    "repo": "app",
-                    "branch": f"fix/{plan_id}",
-                    "created_at": STAMP,
-                },
-            ),
+            plan_id,
+            kind="framework_fix",
+            phase="executing",
+            block={
+                "fingerprint": fingerprint,
+                "status": "active",
+                "source_plan_id": "p-source",
+                "source_round": 1,
+                # 生成器写下的快照 —— 读模型不读它。
+                "attach_blocked_count": snapshot[0],
+                "attach_registered_count": snapshot[1],
+                "repo": "app",
+                "branch": f"fix/{plan_id}",
+                "created_at": STAMP,
+            },
         )
         _insert(
             state_db,

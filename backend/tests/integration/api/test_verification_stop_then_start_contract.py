@@ -149,11 +149,26 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_state_db_path", lambda request=None: db_path)
     server._execution_state.clear()
     server._verification_state.clear()
+    # 2026-11-26 (the state-authority migration): the legacy registry is
+    # a THIRD in-memory registry now.  ``_verification_legacy_state``
+    # holds the in-process round's own facts — its status, its round,
+    # and the database connection its thread owns.  The two clears above
+    # are the ones this fixture was written with; the legacy registry
+    # came later, and a record left over from the previous test is not
+    # harmless here: the stop route reads the round's own connection out
+    # of it (``_legacy_round_record``), so the second test's stop would
+    # CAS the FIRST test's database — and the start that follows reads
+    # the phase the stop never moved, and refuses a plan that is not
+    # running.  The leak is invisible in isolation (a test that runs
+    # alone passes) and fatal in a file (the second test of the file
+    # fails), so it is cleared here with the other two.
+    server._verification_legacy_state.clear()
 
     yield plans_dir, db_path
 
     server._execution_state.clear()
     server._verification_state.clear()
+    server._verification_legacy_state.clear()
     conn.close()
 
 

@@ -27,6 +27,7 @@ import phase_migration
 from phase_migration import migrate_ready_to_queued
 from phase_vocabulary import LEGACY_READY, QUEUED
 from state_machine.db.schema import migrate as migrate_schema
+from tests.fixtures.authority_harness import insert_plan_routing_row
 
 #: 遗留相位快照的文件名（测试侧可以直接写文件名）。
 _STATE_FILENAME = "plan_state.json"
@@ -47,10 +48,11 @@ def _make_db(db_path: Path, rows: dict) -> None:
     try:
         migrate_schema(conn)
         for plan_id, phase in rows.items():
-            conn.execute(
-                "INSERT INTO plan_routing (plan_id, current_phase, updated_at) "
-                "VALUES (?, ?, ?)",
-                (plan_id, phase, "2026-10-25T00:00:00Z"),
+            insert_plan_routing_row(
+                conn,
+                plan_id,
+                current_phase=phase,
+                updated_at="2026-10-25T00:00:00Z",
             )
     finally:
         conn.close()

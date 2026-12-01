@@ -231,6 +231,13 @@ def test_full_plan_lifecycle_routes_through_plan_routing() -> None:
     # (``None`` = leave it alone). It must mirror the pre-seeded row
     # below — "interview", the phase we start from.
     state._persisted_phase = "interview"
+    # 2026-11-25: the write path also reads the writer's generation
+    # (``executor_epoch``) — the CAS the authority guards the row with.
+    # ``PlanState.__init__`` gives it ``None`` (this stand-in owns no
+    # generation, so its writes are unguarded); ``__new__`` bypasses
+    # ``__init__``, so the attribute has to be wired by hand exactly the
+    # way the other write-path attributes are.
+    state.executor_epoch = None
     # Pre-seed the row so the very first transition's write path
     # is exercised.
     from server import _seed_plan_routing_phase

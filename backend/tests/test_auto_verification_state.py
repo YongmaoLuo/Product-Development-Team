@@ -10,6 +10,7 @@ from server import (
     app,
     _execution_state,
     _execution_locks,
+    _verification_legacy_state,
     _verification_state,
     DEFAULT_MAX_VERIFICATION_ROUNDS,
 )
@@ -17,17 +18,63 @@ from plan_state import PlanState
 
 client = TestClient(app)
 
+#: The fields a handle record may carry — and ONLY these.
+#:
+#: 2026-11-25: a handle record is the process, the role, the
+#: generation, the token and the plan directory.  It carries no status
+#: string and no round fact, because those are the second answer to
+#: "is the round running?" and the second answer is the one that goes
+#: stale.
+_HANDLE_FIELDS = frozenset(
+    {"process", "role", "epoch", "token", "plan_dir"}
+)
+
+
+def _assert_handle_registry_holds_handles_only() -> None:
+    """The handle registry carries handle fields — and nothing else.
+
+    This is the invariant the migration exists for: a fact smuggled
+    into the handle table is a second copy of a truth, and the second
+    copy is the one that goes stale.
+    """
+    for plan_id, record in _verification_state.items():
+        extra = set(record) - _HANDLE_FIELDS
+        assert not extra, (
+            f"the handle registry must hold handle fields only; "
+            f"plan {plan_id!r} carries {sorted(extra)!r}"
+        )
+
 
 @pytest.fixture(autouse=True)
 def clean_state(monkeypatch, tmp_path):
-    """Clear global execution/verification state and redirect PLANS_DIR."""
+    """Clear global execution/verification state and redirect PLANS_DIR.
+
+    2026-11-25 (the state-authority migration): the round's own facts
+    (status / round number / stop reason / results / liveness thread)
+    live in ``_verification_legacy_state`` — that is where the
+    production writers put them.  ``_verification_state`` is the HANDLE
+    registry: a record there carries the process, the role, the
+    generation, the token and the plan directory, and nothing else.
+
+    Old contract: every fact was read from and written to
+    ``_verification_state``.
+    New contract: the facts are read from and written to
+    ``_verification_legacy_state``, and the handle registry is
+    additionally proven to hold handle fields ONLY — which the old test
+    said nothing about.
+    """
     _execution_state.clear()
     _execution_locks.clear()
+    _verification_legacy_state.clear()
     _verification_state.clear()
     monkeypatch.setattr("server.PLANS_DIR", tmp_path / "plans")
     yield
+    # The handle registry is checked while the test's own writes are
+    # still in it, and only then cleared.
+    _assert_handle_registry_holds_handles_only()
     _execution_state.clear()
     _execution_locks.clear()
+    _verification_legacy_state.clear()
     _verification_state.clear()
 
 
@@ -125,10 +172,10 @@ def _wait_for_db_status(state_db_reader, plan_id, target_status, timeout=5):
 
 
 class TestAutoVerificationState:
-    """Regression tests ensuring auto-verification updates _verification_state."""
+    """Regression tests ensuring auto-verification updates _verification_legacy_state."""
 
     def test_auto_verification_populates_state(self, monkeypatch, state_db_reader):
-        """After execution exits 0, auto-verification must register in _verification_state."""
+        """After execution exits 0, auto-verification must register in _verification_legacy_state."""
         plan_id = "test-auto-verify-state"
         plan_dir = _setup_plan_dir(plan_id)
         project_dir = plan_dir / "project"
@@ -153,15 +200,15 @@ class TestAutoVerificationState:
 
         # Wait for auto-verification to register and finish
         for _ in range(100):
-            state = _verification_state.get(plan_id)
+            state = _verification_legacy_state.get(plan_id)
             if state and state.get("verification_status") in ("passed", "failed", "loop_stopped"):
                 break
             time.sleep(0.05)
 
-        state = _verification_state.get(plan_id)
-        assert state is not None, "auto-verification did not register _verification_state"
+        state = _verification_legacy_state.get(plan_id)
+        assert state is not None, "auto-verification did not register _verification_legacy_state"
         assert state["verification_status"] == "passed"
-        # The budget that reaches ``_verification_state`` is the default
+        # The budget that reaches ``_verification_legacy_state`` is the default
         # from ``StartVerificationRequest`` — asserted against the
         # constant so this stays a *wiring* test (the policy value
         # itself is pinned once, in
@@ -275,7 +322,7 @@ class TestAutoVerificationState:
                 # returned repair tasks and no convergence verdict. The
                 # dead-end reroute is the one that arrives with the
                 # convergence reason already stamped on the in-memory state.
-                _seen = _verification_state.get(plan_id) or {}
+                _seen = _verification_legacy_state.get(plan_id) or {}
                 if _seen.get("stop_reason") in (
                     "same_failure_repeated",
                     "same_failure_repeated_after_max_attempts",
@@ -330,7 +377,7 @@ class TestAutoVerificationState:
         # wait for it to register itself first.
         _loop_thread = None
         for _ in range(200):
-            _loop_thread = (_verification_state.get(plan_id) or {}).get("thread")
+            _loop_thread = (_verification_legacy_state.get(plan_id) or {}).get("thread")
             if _loop_thread is not None:
                 break
             time.sleep(0.05)
@@ -354,7 +401,7 @@ class TestAutoVerificationState:
             "the loop tried to route a converged plan to executing instead "
             "of stopping — the auto-loop is ignoring the convergence verdict"
         )
-        state = _verification_state.get(plan_id)
+        state = _verification_legacy_state.get(plan_id)
         assert state is not None
         # 2026-09-12 closed-loop contract: a convergence verdict records
         # terminal status ``loop_stopped`` (the plan is recoverable via
@@ -436,7 +483,7 @@ class TestAutoVerificationState:
                 }
 
             def confirm_repair_and_rerun(self):
-                _seen = _verification_state.get(plan_id) or {}
+                _seen = _verification_legacy_state.get(plan_id) or {}
                 if _seen.get("stop_reason") in (
                     "same_failure_repeated",
                     "same_failure_repeated_after_max_attempts",
@@ -471,7 +518,7 @@ class TestAutoVerificationState:
         _wait_for_db_status(state_db_reader, plan_id, "completed")
         _loop_thread = None
         for _ in range(200):
-            _loop_thread = (_verification_state.get(plan_id) or {}).get("thread")
+            _loop_thread = (_verification_legacy_state.get(plan_id) or {}).get("thread")
             if _loop_thread is not None:
                 break
             time.sleep(0.05)
@@ -487,7 +534,7 @@ class TestAutoVerificationState:
             "the main loop tried to route a converged plan to executing "
             "instead of stopping — its guard is not honouring the verdict"
         )
-        state = _verification_state.get(plan_id)
+        state = _verification_legacy_state.get(plan_id)
         assert state is not None
         assert state["verification_status"] == "loop_stopped"
         assert state["stop_reason"] == "same_failure_repeated_after_max_attempts", (
@@ -496,14 +543,14 @@ class TestAutoVerificationState:
         )
 
     def test_auto_verification_skips_duplicate(self, monkeypatch, state_db_reader):
-        """If _verification_state already says running, auto-verification should not start again."""
+        """If _verification_legacy_state already says running, auto-verification should not start again."""
         plan_id = "test-auto-verify-dup"
         plan_dir = _setup_plan_dir(plan_id)
         project_dir = plan_dir / "project"
         project_dir.mkdir(parents=True, exist_ok=True)
 
         # Pre-populate as if a manual verification is running
-        _verification_state[plan_id] = {
+        _verification_legacy_state[plan_id] = {
             "plan_id": plan_id,
             "verification_status": "running",
             "verification_round": 1,
@@ -535,7 +582,7 @@ class TestAutoVerificationState:
         time.sleep(0.3)
 
         assert not calls, "auto-verification should not spawn orchestrator when one is already running"
-        assert _verification_state[plan_id]["verification_round"] == 1
+        assert _verification_legacy_state[plan_id]["verification_round"] == 1
 
 
 class TestAutoVerificationStartRoundParam:
@@ -609,7 +656,7 @@ class TestAutoVerificationStartRoundParam:
             f"got {rounds_called}"
         )
 
-        state = _verification_state.get(plan_id)
+        state = _verification_legacy_state.get(plan_id)
         assert state is not None
         assert state["verification_status"] == "passed"
 
@@ -720,7 +767,7 @@ class TestStartVerificationAutoFix:
                 "start_round": start_round,
             }
             # Simulate a successful run by setting terminal state.
-            _verification_state[plan_id_] = {
+            _verification_legacy_state[plan_id_] = {
                 "plan_id": plan_id_,
                 "verification_status": "passed",
                 "verification_round": start_round,
@@ -814,9 +861,9 @@ class TestStartVerificationAutoFix:
 
         # /start is async — wait for the background thread to actually
         # run the single round. We don't get a handle back, so poll
-        # the (now-populated) _verification_state for a terminal status.
+        # the (now-populated) _verification_legacy_state for a terminal status.
         for _ in range(200):
-            state = _verification_state.get(plan_id)
+            state = _verification_legacy_state.get(plan_id)
             if state and state.get("verification_status") in ("passed", "failed", "loop_stopped"):
                 break
             time.sleep(0.05)
@@ -846,7 +893,7 @@ class TestStartVerificationAutoFix:
         def fake_auto_loop(plan_id_, plan_dir_, project_dir, max_rounds=None, tool=None, start_round=1):
             delegated["called"] = True
             delegated["start_round"] = start_round
-            _verification_state[plan_id_] = {
+            _verification_legacy_state[plan_id_] = {
                 "plan_id": plan_id_,
                 "verification_status": "passed",
                 "verification_round": start_round,
@@ -870,7 +917,7 @@ class TestStartVerificationAutoFix:
         # immediately after spawning the thread, so the assertion
         # would race otherwise.
         for _ in range(200):
-            state = _verification_state.get(plan_id)
+            state = _verification_legacy_state.get(plan_id)
             if state and state.get("verification_status") in ("passed", "failed", "loop_stopped"):
                 break
             time.sleep(0.05)

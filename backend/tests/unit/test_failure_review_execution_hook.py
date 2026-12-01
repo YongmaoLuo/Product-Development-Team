@@ -63,9 +63,65 @@ def _announce_calls(tree: ast.Module) -> List[ast.Call]:
     ]
 
 
-def _failed_status_lines(tree: ast.Module) -> List[int]:
-    """The lines that write ``state["status"] = "failed"``."""
-    lines: List[int] = []
+def _parent_map(tree: ast.Module) -> Dict[ast.AST, ast.AST]:
+    """Every node mapped to the node that holds it."""
+    parents: Dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    return parents
+
+
+def _enclosing_function(
+    node: ast.AST, parents: Dict[ast.AST, ast.AST]
+) -> Any:
+    """The innermost function that contains ``node`` — ``None`` at module level."""
+    current = node
+    while current in parents:
+        current = parents[current]
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return current
+    return None
+
+
+def _own_calls(func: ast.AST) -> List[ast.Call]:
+    """The calls a function makes itself.
+
+    Nested functions and lambdas are not descended into: a call inside a
+    nested def belongs to that def, not to the enclosing one.
+    """
+    calls: List[ast.Call] = []
+
+    def _walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+            ):
+                continue
+            if isinstance(child, ast.Call):
+                calls.append(child)
+            _walk(child)
+
+    _walk(func)
+    return calls
+
+
+def _called_name(call: ast.Call) -> str:
+    """The bare name a call targets (``""`` for attribute calls)."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return ""
+
+
+def _failed_writes_by_function(
+    tree: ast.Module, parents: Dict[ast.AST, ast.AST]
+) -> Dict[Any, List[int]]:
+    """The failed-status writes, grouped by the function that holds them.
+
+    A write at module level is grouped under the module itself: it belongs
+    to no branch, so it can never be the failed branch of an announcement.
+    """
+    grouped: Dict[Any, List[int]] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign):
             continue
@@ -79,8 +135,55 @@ def _failed_status_lines(tree: ast.Module) -> List[int]:
                 and isinstance(node.value, ast.Constant)
                 and node.value.value == "failed"
             ):
-                lines.append(node.lineno)
-    return lines
+                func = _enclosing_function(node, parents)
+                key = func if func is not None else tree
+                grouped.setdefault(key, []).append(node.lineno)
+    return grouped
+
+
+def _failed_writer_index(
+    failed_by_func: Dict[Any, List[int]],
+) -> Dict[str, ast.AST]:
+    """The functions that write a failed status, by name."""
+    index: Dict[str, ast.AST] = {}
+    for func in failed_by_func:
+        if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            index.setdefault(func.name, func)
+    return index
+
+
+def _failed_branch_evidence(
+    call: ast.Call,
+    parents: Dict[ast.AST, ast.AST],
+    failed_by_func: Dict[Any, List[int]],
+    failed_writers: Dict[str, ast.AST],
+) -> str:
+    """Why this announcement sits in a failed branch — ``""`` when it does not.
+
+    The property being pinned is *structural*, not a line window: the
+    announcement is in the same function as the failed terminal write, and
+    the write comes first.  A function that does not write the failed
+    status itself may still be a failed branch when it calls the one
+    function that does — that call must come first too.
+    """
+    func = _enclosing_function(call, parents)
+    if func is None:
+        return ""
+    own = failed_by_func.get(func) or []
+    if [line for line in own if line < call.lineno]:
+        return (
+            f"the failed status is written at line {min(own)} of "
+            f"{func.name}()"
+        )
+    called = [
+        c for c in _own_calls(func)
+        if _called_name(c) in failed_writers and c.lineno < call.lineno
+    ]
+    writers = {_called_name(c) for c in called}
+    if len(writers) == 1:
+        writer = writers.pop()
+        return f"{func.name}() calls the failed writer {writer}() first"
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -105,36 +208,61 @@ def test_execution_route_calls_announce_failure_four_times() -> None:
 
 
 def test_each_call_is_a_failed_branch() -> None:
-    """每一处宣告都在同一失败分支内、状态改写之后（20 行以内）。"""
-    tree = _route_tree()
-    calls = _announce_calls(tree)
-    failed_lines = _failed_status_lines(tree)
-    assert calls, "路由里没有 announce_failure 调用"
-    assert failed_lines, "路由里没有 state['status'] = 'failed' 的状态改写"
+    """每一处宣告都在同一失败分支内、且位于终态失败写之后。
 
+    判据是结构而不是行距：宣告与那次终态写 ``state['status'] =
+    'failed'`` 必须在同一个函数里，而且写在宣告之前。行距只是代理指标
+    —— 已批准的设计把宣告放在三次终态写（memory / phase / row）之后，
+    任何行数窗口都会把那条设计误判成失败。
+    """
+    tree = _route_tree()
+    parents = _parent_map(tree)
+    calls = _announce_calls(tree)
+    failed_by_func = _failed_writes_by_function(tree, parents)
+    failed_writers = _failed_writer_index(failed_by_func)
+    assert calls, "路由里没有 announce_failure 调用"
+    assert failed_by_func, "路由里没有 state['status'] = 'failed' 的状态改写"
+
+    orphans = []
     for call in calls:
-        line = call.lineno
-        nearby = [failed for failed in failed_lines if 0 < line - failed <= 20]
-        assert nearby, (
-            f"第 {line} 行的 announce_failure 不在任何失败分支内 —— "
-            f"它之前 20 行内没有 state['status'] = 'failed'；"
-            f"路由里的状态改写在第 {sorted(failed_lines)} 行"
+        evidence = _failed_branch_evidence(
+            call, parents, failed_by_func, failed_writers,
         )
+        if not evidence:
+            orphans.append(call.lineno)
+    assert not orphans, (
+        f"第 {orphans} 行的 announce_failure 不在任何失败分支内 —— "
+        "它所在的函数里没有在它之前写 state['status'] = 'failed'，"
+        "也没有先调用那个唯一写失败终态的函数"
+    )
 
 
 def test_no_announce_call_outside_a_failed_branch() -> None:
-    """负控：非失败分支不得宣告（completed / stopped 不得产生记录）。"""
-    tree = _route_tree()
-    calls = _announce_calls(tree)
-    failed_lines = _failed_status_lines(tree)
+    """负控：非失败分支不得宣告（completed / stopped 不得产生记录）。
 
-    orphans = [
-        call.lineno
-        for call in calls
-        if not [failed for failed in failed_lines if 0 < call.lineno - failed <= 20]
-    ]
+    反向判据：不存在一个"整个函数里都没有失败终态写"的宣告点 ——
+    宣告所在的函数要么自己写失败终态，要么调用唯一写失败终态的函数。
+    """
+    tree = _route_tree()
+    parents = _parent_map(tree)
+    calls = _announce_calls(tree)
+    failed_by_func = _failed_writes_by_function(tree, parents)
+    failed_writers = _failed_writer_index(failed_by_func)
+
+    orphans = []
+    for call in calls:
+        func = _enclosing_function(call, parents)
+        if func is None:
+            orphans.append(call.lineno)
+            continue
+        has_own_failed_write = bool(failed_by_func.get(func))
+        calls_failed_writer = any(
+            _called_name(c) in failed_writers for c in _own_calls(func)
+        )
+        if not has_own_failed_write and not calls_failed_writer:
+            orphans.append(call.lineno)
     assert not orphans, (
-        f"第 {orphans} 行的 announce_failure 不在任何失败分支内 —— "
+        f"第 {orphans} 行的 announce_failure 所在的函数里没有任何失败终态写 —— "
         "非失败分支不得产生失败复盘记录"
     )
 
