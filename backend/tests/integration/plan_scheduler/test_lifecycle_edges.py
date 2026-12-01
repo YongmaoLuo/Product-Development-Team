@@ -192,7 +192,16 @@ _MAIN_EDGES_BEFORE = {
         "executing",
         "verification_plan_review",
     ],
-    "verification_plan_review": ["verification", "tasks_generation", "stopped"],
+    # 2026-12-01: 新增一条出边 —— 纯验证分支的计划书审完之后进
+    # ``queued``（等调度器准入，准入时跑的是**验证轮次**，不是开发任务）。
+    # 这条边只从审核相位出发，所以已经排队或已经跑起来的计划不会被它
+    # 拽回队列。
+    "verification_plan_review": [
+        "verification",
+        "tasks_generation",
+        "stopped",
+        "queued",
+    ],
     "ready": ["executing", "queued", "stopped"],
     "queued": ["ready", "executing", "stopped"],
     "executing": [
@@ -584,6 +593,12 @@ def test_phase_and_edge_sets_unchanged():
     every plan in it, and an edge that disappeared makes a transition that
     used to work raise.  The facade's two new entries **reuse** edges; they
     do not add any.
+
+    The one edge added since that snapshot (2026-12-01) is
+    ``verification_plan_review → queued``: the pure verification branch's
+    plan doc is reviewed, the plan waits in the scheduler's queue, and the
+    admission runs a **verification round**.  It is spelled out above, in
+    the table it belongs to.
     """
     import plan_state
 

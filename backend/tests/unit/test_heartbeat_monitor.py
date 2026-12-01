@@ -23,6 +23,7 @@ from server import (
     _lazy_check_execution,
     _lazy_check_sub_agents,
     _mark_verification_failed_dead,
+    _verification_legacy_state,
     _verification_locks,
     _verification_state,
     app,
@@ -45,8 +46,16 @@ THREAD_DEATH_STOP_REASON = "verification_thread_died_unexpectedly"
 
 @pytest.fixture(autouse=True)
 def clean_state(monkeypatch, tmp_path):
-    """Clear global verification state and redirect PLANS_DIR before each test."""
+    """Clear global verification state and redirect PLANS_DIR before each test.
+
+    ``_verification_legacy_state`` is one of the four registries
+    ``HeartbeatMonitor._check_once`` consults before its early exit, so a
+    leftover entry from another test module is enough to keep the monitor
+    awake. It is cleared on both sides of the test, like the other three
+    registries.
+    """
     _verification_state.clear()
+    _verification_legacy_state.clear()
     _verification_locks.clear()
     _execution_state.clear()
     # Drain sub-agent registry to a known empty state.
@@ -55,6 +64,7 @@ def clean_state(monkeypatch, tmp_path):
     monkeypatch.setattr("server.PLANS_DIR", tmp_path / "plans")
     yield
     _verification_state.clear()
+    _verification_legacy_state.clear()
     _verification_locks.clear()
     _execution_state.clear()
     for plan_id in list(sub_agent_registry._by_plan.keys()):

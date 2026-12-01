@@ -229,13 +229,12 @@ CURATED_STAGE_EDGES = [
         "desc": "POST /api/plan/import：跳过访谈/PRD/架构/测试，直接落到 queued。",
     },
     {
-        # 目标形态：验证任务列表（plan_review）审核通过之后进入排队 /
-        # 调度（queue），由调度器在容量空时准入，再启动验证。
+        # 验证任务列表（plan_review）审核通过之后进入排队 / 调度（queue），
+        # 由调度器在容量空时准入，再启动验证。
         #
-        # 这条边在当前的相位转移表里还不存在（今天的代码是
-        # ``verification_plan_review -> verification`` 直连），它画的是
-        # 在飞分支 ``feat/verification-queue-admission`` 的目标形态：
-        # 审核通过 -> queued，调度器准入后才启动验证。
+        # 2026-12-01 合入 feat/verification-queue-admission 后，这条边
+        # 已由相位转移表真实提供（``verification_plan_review -> queued``），
+        # 不再只是目标形态；curated 条目只负责补 label / desc。
         #
         # 角色由 ``stage_edge_role`` 从 ``STAGE_ORDER`` 派生：plan_review
         # 紧挨在 queue 之前（+1），所以这条边是 ``forward``。
@@ -245,25 +244,22 @@ CURATED_STAGE_EDGES = [
         "label": "验证队列准入",
         "desc": (
             "验证任务列表审核通过后进入调度排队；容量空时由调度器准入启动验证。"
-            "（目标形态，对应 feat/verification-queue-admission）"
         ),
     },
     {
-        # 目标形态的后半段：计划在队列里等容量，调度器准入后启动验证轮次
-        # （在飞分支 feat/verification-queue-admission 的「准入时按分支
+        # 计划在队列里等容量，调度器准入后按分支派发：纯验证分支启动
+        # 验证轮次（feat/verification-queue-admission 的「准入时按分支
         # 判定派发验证侧」）。
         #
-        # 今天代码里这一跳只有一条路：转移表的 ``ready -> verification``
-        # / ``ready -> verification_running`` —— 而 ``ready`` 是
-        # ``queued`` 的历史写法（见 ``alias_of``），那两条边不画。所以
-        # 这一跳是**策展**出来的目标形态，不是代码里现成的一跳。
+        # 这一跳由调度器的准入路径（``server._scheduler_sink`` ->
+        # ``start_verification``）提供，不在相位转移表里，所以仍是
+        # **策展**边：它描述的是准入代码真实做的事，不是转移表的一行。
         "source": "queue",
         "target": "verification",
         "kinds": ["main"],
         "label": "调度准入启动验证",
         "desc": (
             "排队等容量的计划被调度器准入后启动验证轮次。"
-            "（目标形态，对应 feat/verification-queue-admission）"
         ),
     },
 ]
@@ -271,15 +267,17 @@ CURATED_STAGE_EDGES = [
 #: Stage edges the code can produce that the map deliberately does not
 #: draw, because the map shows the *target* shape of the flow.
 #:
-#: ``plan_review -> verification`` is the shape the code has today: the
-#: verification task list is approved and the plan goes straight into the
-#: verification sub-machine.  The target shape is
-#: ``plan_review -> queue -> verification``: the approved plan waits in
-#: the scheduler's inbox and is admitted when there is capacity
-#: (in-flight branch ``feat/verification-queue-admission``).
+#: ``plan_review -> verification`` is still a real code path after the
+#: merge of ``feat/verification-queue-admission``: a plan sitting on
+#: ``verification_plan_review`` may still be started directly (the
+#: compatibility path), while the new shape routes the approved plan
+#: through ``plan_review -> queue -> verification`` and lets the
+#: scheduler admit it.  The map draws the new shape and suppresses this
+#: direct jump; the suppression stays because the code really still
+#: offers the jump.
 #:
-#: TODO: when that branch is merged, re-check the code and delete this
-#: suppression if the code really stops offering the direct jump.
+#: Re-checked 2026-12-01 when the branch merged; the suppression still
+#: matches a code-derived edge.
 TARGET_FORM_SUPPRESSED_STAGE_EDGES = [
     ("plan_review", "verification"),
 ]
@@ -781,7 +779,7 @@ def build_facts(
                         "unit": "",
                         "source": citation(
                             "backend/server.py",
-                            7298,
+                            7337,
                             "def _read_dynamic_provider_limits",
                         ),
                     },
@@ -789,7 +787,7 @@ def build_facts(
                 "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS"
                     "（backend/provider_concurrency.py:64，272 行读取）；"
                     "每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency"
-                    "（backend/server.py:7298，7349 行组装成 PROVIDER_LIMITS），"
+                    "（backend/server.py:7337，7388 行组装成 PROVIDER_LIMITS），"
                     "读不到才回退 PROVIDER_LIMITS 环境变量"
                     "（backend/provider_concurrency.py:65，286 行读取）或默认 {}。"
                     "任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。".format(
@@ -864,7 +862,7 @@ def build_facts(
                 "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
                 "value": "按 provider 配置",
                 "source": (
-                    "backend/server.py:7298（7335、7349 行组装）；读不到才回退 "
+                    "backend/server.py:7337（7374、7388 行组装）；读不到才回退 "
                     "PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）"
                     "或默认 5（backend/provider_concurrency.py:60）"
                 ),

@@ -245,11 +245,37 @@ def test_review_phase_declares_its_edges():
     # ``transition_to`` unions the two tables before it looks a target up,
     # so the contract is the *effective* legality set — which table holds
     # a row is not a behavioural difference.
+    #
+    # 2026-12-01: ``queued`` 加入出边 —— 纯验证分支的计划审核完成后**排队**
+    # 等调度器准入，而不是当场跳进验证子机。
     allowed = set(PHASE_TRANSITIONS.get(REVIEW_PHASE, []))
     allowed.update(VERIFICATION_PHASE_TRANSITIONS.get(REVIEW_PHASE, []))
-    assert allowed == {"verification", "tasks_generation", "stopped"}, (
-        f"{REVIEW_PHASE} 的出边必须是 verification / tasks_generation / stopped；"
-        f"实际有 {sorted(allowed)!r}"
+    assert allowed == {
+        "verification",
+        "tasks_generation",
+        "stopped",
+        "queued",
+    }, (
+        f"{REVIEW_PHASE} 的出边必须是 verification / tasks_generation / "
+        f"stopped / queued；实际有 {sorted(allowed)!r}"
+    )
+
+
+def test_review_phase_can_queue(tmp_path):
+    """审核相位可以进队列（纯验证分支的排队入口）。
+
+    2026-12-01。开发分支**不会**走这条边（它的计划书是附加产物，审核不改
+    相位）；这条边是纯验证分支排队的那个入口。
+    """
+    plan_dir = _make_plan_dir(tmp_path, "plan-queued")
+    _write_plan_state(plan_dir, REVIEW_PHASE, completed_phases=[])
+    ps = PlanState(plan_dir)
+    ps.reload()
+
+    ps.transition_to("queued")
+
+    assert ps.get_current_phase() == "queued", (
+        f"{REVIEW_PHASE} → queued 必须合法；实际停在 {ps.get_current_phase()!r}"
     )
 
 

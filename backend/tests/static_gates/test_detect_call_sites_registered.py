@@ -287,6 +287,38 @@ DETECT_CALL_SITE_TABLE: Tuple[DetectCallSite, ...] = (
             "装配点本身对没有规则的读者仍然拒绝。"
         ),
     ),
+    DetectCallSite(
+        module="routes/phases.py",
+        function="_maybe_queue_verified_plan",
+        column="phases 审核完成排队",
+        cells={
+            "only_tasks": "不改相位（dev 分支的计划书是附加产物）",
+            "only_plan_doc": "审核完备 → 相位进 queued",
+            "coexist": "不改相位（主分支是 dev）",
+            "neither": "不改相位（没有计划书就没有审核）",
+        },
+        note=(
+            "2026-12-01：纯验证分支的计划审核完成后**排队**等调度器准入，"
+            "而不是当场跳进验证子机。共用目录的主分支是 dev，所以它的审核"
+            "不改变相位（既有语义逐字不变）。"
+        ),
+    ),
+    DetectCallSite(
+        module="server.py",
+        function="_is_verification_branch_plan",
+        column="scheduler 准入分派",
+        cells={
+            "only_tasks": "派给执行侧（既有路径）",
+            "only_plan_doc": "派给验证侧（start_verification）",
+            "coexist": "派给执行侧（既有路径）",
+            "neither": "派给执行侧（既有路径）",
+        },
+        note=(
+            "2026-12-01：调度器准入时，纯验证分支的计划要跑的是**验证轮次**"
+            "而不是开发任务，所以派给验证侧的显式入口。读不懂目录时按 dev "
+            "处理：宁可准入失败，也不把一条开发计划当验证计划放进去。"
+        ),
+    ),
 )
 
 #: The registry: every ``detect()`` call site in the production tree, as a

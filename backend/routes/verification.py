@@ -2427,6 +2427,21 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
         and _checkpoint.get("kind") == "verification"
     )
 
+    # 2026-12-01: 从 ``queued`` 起步的单一条件。
+    #
+    # 纯验证分支（``_verification_branch_ready``）审核完成后进队列，
+    # 与检查点无关；开发分支仍只认「带着被打断的验证轮次」
+    # （``_verification_checkpoint``，2026-11-23 的语义一个字没动）。
+    # 两条入口合并成一个 name，原因有二：
+    #
+    # 1. 一个相位只由一个条件贡献，admission 链与 CAS 两侧的
+    #    ``IfExp.test`` 才能保持单一 name —— 静态守卫
+    #    ``tests/unit/test_verification_start_round_quota.py`` 逐条
+    #    读取 ``test``，且它的负控假定 ``queued`` 在 admission 侧
+    #    只出现一次；
+    # 2. 同一个相位不会被两个条件各加一次。
+    _queued_source = _verification_branch_ready or _verification_checkpoint
+
     from state_machine.repositories.routing_repository import ConflictError, PlanNotFoundError
     from state_machine.repositories.verification_repository import (
         VerificationRepository,
@@ -2607,6 +2622,11 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # ``_verification_branch_ready`` above — ONE name, so this side and
     # the CAS consult the same conditional). The shape is deliberately
     # the same as the ``_recovered`` entry above.
+    #
+    # 2026-12-01: 纯验证分支的「入场券」现在有两个相位，但一个相位只
+    # 由一个条件贡献：``verification_plan_review`` 仍由这里贡献，
+    # 新路的 ``queued`` 由下面的 ``_queued_source`` 单独贡献（详见
+    # CAS 表达式处的注释）。
     _source_phases = _source_phases + (
         ("verification_plan_review",) if _verification_branch_ready else ()
     )
@@ -2639,14 +2659,19 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
     # pruned the plan back to ``stopped`` — a plan that could
     # never be started again.
     #
-    # The entry is conditional on the plan really carrying a
-    # verification checkpoint, for the same reason the entries
-    # above are conditional: a plan that is not carrying an
-    # interrupted verification round keeps the old source set
-    # item-for-item, and is still refused with the existing
-    # ``409 stage_mismatch`` instead of a new error code.
+    # The entry is conditional on ``_queued_source``, for the same
+    # reason the entries above are conditional: a plan that is neither
+    # carrying an interrupted verification round nor a ready pure
+    # verification branch keeps the old source set item-for-item, and
+    # is still refused with the existing ``409 stage_mismatch`` instead
+    # of a new error code.
+    #
+    # 2026-12-01: 这一条现在由一个条件覆盖两侧 —— 开发分支（带着被
+    # 打断的验证轮次检查点，2026-11-23 的语义一个字没动）与纯验证
+    # 分支（审核完成 → queued，与检查点无关）。一个相位只由一个条件
+    # 贡献，admission 链与 CAS 才能逐项对齐。
     _source_phases = _source_phases + (
-        ("queued",) if _verification_checkpoint else ()
+        ("queued",) if _queued_source else ()
     )
 
     # --- The admission: the phase first, the executor second ---------
@@ -2908,8 +2933,29 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # development tasks still have to be finished before a
             # verification round may start.
             #
-            # 2026-12-01: the conditional is ONE name
-            # (``_verification_branch_ready``), the very name the
+            # 2026-12-01: 纯验证分支的「入场券」现在有两个相位，但一个
+            # 相位只由一个条件贡献：
+            #
+            # * ``verification_plan_review`` —— 存量兼容：计划还停在审核
+            #   相位上时直接 ``/start``（老路一个字没动），由
+            #   ``_verification_branch_ready`` 贡献；
+            # * ``queued`` —— 新路：审核完成 → 进队列 → 调度器准入 →
+            #   验证轮次，由下面的 ``_queued_source`` 单独贡献。计划坐在
+            #   ``queued`` 上时**没有被打断过**（它是从没跑过的，不是恢复
+            #   了什么），所以纯验证分支的这一路与检查点无关。
+            #
+            # 纯验证分支的 ``queued`` 仍以 readiness 为门槛，这不是巧合：
+            # 前奏（``_verification_branch_prelude``）在 ``not
+            # review_ready`` 时明确「交给既有的 409 stage_mismatch」，而
+            # 那句话成立的前提是**当前相位不在源阶段集合里** —— 若分支
+            # 未就绪时 ``queued`` 也进集合，验证轮次会在**旧目录**里跑
+            # 起来，验的不是被审过的那一份东西。前奏不做那一步（不建
+            # worktree、不改写 ``project_dir``），所以那条不变量必须由
+            # 源阶段集合守住。（带检查点的计划仍按 2026-11-23 的入口
+            # 放行 —— 那是恢复一条被打断的验证轮次，不是新起一轮。）
+            #
+            # 2026-12-01: ``verification_plan_review`` 的条件是
+            # ONE name (``_verification_branch_ready``), the very name the
             # admission chain above consults.  It used to be spelled
             # ``_verification_branch and _review_ready`` here and
             # ``_review_ready`` there — two questions, asked of two
@@ -2930,13 +2976,23 @@ def start_verification(plan_id: str, req: _server.StartVerificationRequest = Non
             # pruned the plan back to ``stopped`` — a plan that could
             # never be started again.
             #
-            # The entry is conditional on the plan really carrying a
-            # verification checkpoint, for the same reason the entries
-            # above are conditional: a plan that is not carrying an
-            # interrupted verification round keeps the old source set
+            # The entry is conditional on ``_queued_source``, for the
+            # same reason the entries above are conditional: a plan that
+            # is neither carrying an interrupted verification round nor
+            # a ready pure verification branch keeps the old source set
             # item-for-item, and is still refused with the existing
             # ``409 stage_mismatch`` instead of a new error code.
-            + (("queued",) if _verification_checkpoint else ()),
+            #
+            # 2026-12-01: 这一条现在由一个条件覆盖两侧 —— 开发分支
+            # （带着被打断的验证轮次检查点，2026-11-23 的语义一个字没
+            # 动）与纯验证分支（审核完成 → ``queued``，与检查点无关）。
+            # 一个相位只由一个条件贡献，admission 链与 CAS 才能逐项
+            # 对齐，静态守卫也才读得出一条唯一的入场边。
+            + (
+                ("queued",)
+                if _queued_source
+                else ()
+            ),
             "verification_running",
         )
         verification.init_round(plan_id, round_n=next_round, max_rounds=max_rounds)

@@ -1344,10 +1344,27 @@ def _scheduler_sink(
             # A fresh execution has to be given the directory it works
             # in; the facts reader is the one that knows it.
             spec = facts.start_spec(plan_id)
-            lifecycle.start_plan(
-                plan_id,
-                StartPlanSpec(project_dir=spec.get("project_dir")),
-            )
+            if _is_verification_branch_plan(plan_id):
+                # 2026-12-01: 纯验证分支的计划**不执行**开发任务 —— 它排的
+                # 是**验证轮次**。所以准入要派给验证侧，而不是执行侧。
+                #
+                # 为什么不能走 ``start_plan``：那条路按 pause 检查点的 kind
+                # 分派，而一条刚从计划书审核走进队列的计划**没有**检查点
+                # （它不是被打断的），于是会被派给执行侧 —— 而它没有任务
+                # 清单可执行。显式入口（``start_verification``）把这件事说
+                # 清楚：调用方知道要跑的是验证。
+                #
+                # 开发分支**逐字不变**：仍然走 ``start_plan``（它的恢复语义
+                # 依赖检查点）。
+                lifecycle.start_verification(
+                    plan_id,
+                    StartPlanSpec(project_dir=spec.get("project_dir")),
+                )
+            else:
+                lifecycle.start_plan(
+                    plan_id,
+                    StartPlanSpec(project_dir=spec.get("project_dir")),
+                )
         elif action == "stop":
             # The plan is over the capacity: it is stopped **and** put
             # back into the queue, so it keeps its place in the line.
@@ -1355,6 +1372,28 @@ def _scheduler_sink(
         return decision
 
     return ExecuteSink(_execute)
+
+
+def _is_verification_branch_plan(plan_id: str) -> bool:
+    """这条计划是不是**纯验证分支**（目录里只有验证计划书）。
+
+    判定来自 :func:`plan_artifacts.detect` —— 产物判定的**唯一**入口。共用
+    目录（``tasks.json`` + 计划书）的主分支是开发分支，所以它**不是**验证
+    分支：那条路径要走开发任务，开发任务没做完时验证轮次不许开始。
+
+    读不懂目录（目录不在、读不了）时按**开发分支**处理：宁可让准入失败，
+    也不要把一条开发计划当验证计划放进去 —— 那会跳过它的开发任务。
+    """
+    from plan_artifacts import BRANCH_VERIFICATION, detect
+
+    try:
+        plan_dir = _plan_dir(plan_id)
+    except Exception:  # noqa: BLE001 — 读不懂 = 按开发分支处理
+        return False
+    try:
+        return detect(plan_dir).branch == BRANCH_VERIFICATION
+    except Exception:  # noqa: BLE001 — 读不懂 = 按开发分支处理
+        return False
 
 
 #: The environment variable that names the comparison side of a dry

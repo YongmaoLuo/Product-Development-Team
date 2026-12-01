@@ -993,6 +993,64 @@ class PlanLifecycleService:
     # start
     # ------------------------------------------------------------------
 
+    def start_verification(
+        self, plan_id: str, spec: Optional[StartPlanSpec] = None,
+    ) -> LifecycleResult:
+        """显式启动验证轮次（**不**依赖 pause checkpoint）。
+
+        :meth:`start_plan` 按 pause 检查点的 ``kind`` 分派：没有检查点时一律
+        走执行侧。这对「恢复被打断的那一侧」是对的，但对**新**的验证计划不
+        对 —— 一条刚从计划书审核走进队列的纯验证计划**没有**检查点（它不是
+        被打断的，它是从没跑过），走 ``start_plan`` 会被派给执行侧，而它
+        压根没有任务清单可执行。
+
+        所以这里给一个**显式**入口：调用方已经知道要跑的是验证，就直接说
+        「跑验证」，不再让检查点替它做决定。
+
+        与 :meth:`start_plan` 的差别只有一处：检查点**不参与分派**。检查点
+        仍然会被那一侧读到并退休（``routes/verification.py`` 自己管这件事），
+        所以被打断的验证轮次从这里启动仍然是「恢复」。
+
+        检查点仍然在派发**之前**读，为的是回显：门面回显的是「派发之前读到
+        的那一份」（:meth:`start_plan` 的同一份约定），所以一条被打断的
+        验证轮次从这里启动时，回显里带着它那份检查点，``detail`` 也说的是
+        ``start_verification(resume)`` 而不是 ``fresh`` —— 回显说的是**这
+        一次启动干了什么**，不是「有没有检查点文件」。
+
+        :param plan_id: 目标计划。
+        :param spec: 启动参数；``None`` 等价于一个全空的 :class:`StartPlanSpec`。
+        :return: :class:`LifecycleResult`。
+        :raises PlanNotFoundError: 计划不存在。
+        :raises fastapi.HTTPException: 处理器抛出的异常原样透传；处理器用错误
+            响应回答的拒绝（409 / 410）也会被还原成异常。
+        """
+        import server as _server
+
+        spec = spec if spec is not None else StartPlanSpec()
+
+        plan_dir = _server._plan_dir(plan_id)
+        if not plan_dir.exists():
+            raise PlanNotFoundError(plan_id)
+
+        # 检查点在派发**之前**读：被派发的那一侧启动成功后会把检查点退休
+        # 掉（验证侧自己 retire），派发之后再读就只剩 ``None``，回显里也就
+        # 没有「恢复了什么」。
+        checkpoint = read_pause_checkpoint(plan_dir)
+
+        self._start_verification(plan_id, spec)
+        return LifecycleResult(
+            plan_id=plan_id,
+            dispatched="verification",
+            berth_phase="verification",
+            final_phase="verification_running",
+            checkpoint=checkpoint,
+            detail=(
+                "start_verification(resume)"
+                if checkpoint
+                else "start_verification(fresh)"
+            ),
+        )
+
     def start_plan(
         self, plan_id: str, spec: Optional[StartPlanSpec] = None,
     ) -> LifecycleResult:

@@ -272,6 +272,13 @@ def world(monkeypatch: Any, tmp_path: Path):
 
     yield w
 
+    # This fixture drives the callback against a plan id of its own; the
+    # callback may leave that plan in the process-wide registries.  A
+    # leftover entry keeps ``HeartbeatMonitor._check_once`` from taking
+    # its "all four registries empty" early exit in a later test module,
+    # so the fixture gives the registries back as it found them.
+    server._verification_legacy_state.pop(plan_id, None)
+    server._verification_state.pop(plan_id, None)
     round_process_ledger.reset_for_tests()
 
 

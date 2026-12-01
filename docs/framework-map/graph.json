@@ -373,6 +373,13 @@
         "main"
       ],
       "source": "verification_plan_review",
+      "target": "queued"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "verification_plan_review",
       "target": "verification"
     },
     {
@@ -862,13 +869,13 @@
             "source": {
               "anchor": "def _read_dynamic_provider_limits",
               "file": "backend/server.py",
-              "line": 7298
+              "line": 7337
             },
             "unit": "",
             "value": "按 provider 配置"
           }
         ],
-        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7298，7349 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
+        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7337，7388 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
         "scope": "每计划 · 执行"
       },
       {
@@ -924,7 +931,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:7298（7335、7349 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:7337（7374、7388 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -1394,7 +1401,7 @@
     "base_drift.py": "639e6773da4bbfd661ae1bbe9383a80b3084a836477c678bb66d44edad35bc5f",
     "engine.py": "c81eea8e5e603a78d9b3ee4381503648979eb32bef00769c041c494c39497307",
     "plan_scheduler/capacity.py": "b5b2c11f2cea444e48af4c2cff2205e3ed04f96cdd3b629f71cb3c03303ef5a9",
-    "plan_state.py": "3869e6507415225baa01b38ca673ad69316a50496d6792f0f16e57c5956e5622",
+    "plan_state.py": "84cf2c438edb7229056b012bcff9af48d1f9f325ea651300462b11b93db5d683",
     "provider_concurrency.py": "90175ae23cf632765c4fd613170a6dfe3c486c5ae5cba1ccbf935b66b2b9fec3"
   },
   "stage_edges": [
@@ -1541,6 +1548,17 @@
       "role": "manual",
       "source": "plan_review",
       "target": "tasks"
+    },
+    {
+      "count": 1,
+      "desc": "验证任务列表审核通过后进入调度排队；容量空时由调度器准入启动验证。",
+      "kinds": [
+        "main"
+      ],
+      "label": "验证队列准入",
+      "role": "forward",
+      "source": "plan_review",
+      "target": "queue"
     },
     {
       "count": 1,
@@ -1758,18 +1776,7 @@
     },
     {
       "count": 0,
-      "desc": "验证任务列表审核通过后进入调度排队；容量空时由调度器准入启动验证。（目标形态，对应 feat/verification-queue-admission）",
-      "kinds": [
-        "main"
-      ],
-      "label": "验证队列准入",
-      "role": "forward",
-      "source": "plan_review",
-      "target": "queue"
-    },
-    {
-      "count": 0,
-      "desc": "排队等容量的计划被调度器准入后启动验证轮次。（目标形态，对应 feat/verification-queue-admission）",
+      "desc": "排队等容量的计划被调度器准入后启动验证轮次。",
       "kinds": [
         "main"
       ],
@@ -1805,7 +1812,7 @@
         "value": "refresh_config → read_state → reconcile_queue → reconcile_capacity → converge → fill → execute → record"
       },
       {
-        "label": "允许开始执行的源相位（server.py:5534）",
+        "label": "允许开始执行的源相位（server.py:5573）",
         "value": "queued / failed / stopped / verification_failed / verification_loop_stopped / completed / verification_passed / waiting_for_quota"
       }
     ],
@@ -2096,7 +2103,7 @@
     }
   ],
   "stats": {
-    "edge_count": 110,
+    "edge_count": 111,
     "phase_count": 37,
     "stage_count": 13,
     "stage_edge_count": 34,
@@ -2197,7 +2204,7 @@
       "stage": "execution"
     },
     {
-      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7298）。",
+      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7337）。",
       "facts": [
         {
           "label": "全局上限 · MAX_PARALLEL_TASKS 未设置时的默认",
@@ -2211,7 +2218,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:7298（7335、7349 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:7337（7374、7388 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
