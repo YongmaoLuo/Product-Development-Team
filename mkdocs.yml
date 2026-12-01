@@ -59,6 +59,7 @@ nav:
   - Home: index.md
   - Getting started: getting-started.md
   - Workflow: workflow.md
+  - Framework map: map.md
   - Releases:
       - v0.2.0: releases/v0.2.0.md
   - Architecture:
@@ -128,6 +129,7 @@ plugins:
             Home: 首页
             Getting started: 快速开始
             Workflow: 工作流
+            Framework map: 框架地图
             Architecture: 架构
             Execution: 执行
             Verification: 验证
