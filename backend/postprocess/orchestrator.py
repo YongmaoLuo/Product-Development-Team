@@ -83,6 +83,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from postprocess.executor import (
     NeedsApproval,
     ProductCodeModified,
+    _is_origin_refresh,
     _is_upstream_merge,
     product_diff_guard,
     product_guard_root,
@@ -513,6 +514,17 @@ class PostProcessOrchestrator:
         answered — or one answered with something else — keeps waiting:
         running an action behind a human's back is exactly what a wait
         forbids.
+
+        One exemption: the **read-only upstream refresh**
+        (``git fetch origin``) is run again even when the progress file
+        records it as passed.  Fetching is not an outward action — it
+        repeats no push, no pull request — and the resume may happen
+        hours later, when the ``origin/main`` the merge item works on is
+        already stale.  The requirement book says the merge item exists
+        to bring the **latest** ``origin/main`` in, so a refresh that ran
+        in an earlier round must not freeze the baseline.  Every other
+        passed item stays untouchable: those may carry an outward
+        action, and repeating one is exactly what this rule forbids.
         """
         scope = []
         for item in items:
@@ -522,6 +534,11 @@ class PostProcessOrchestrator:
                     scope.append(item)
                 continue
             if status in SETTLED_STATUSES or status == "failed":
+                # 只有「只读的上游刷新」允许重跑：它不是对外动作，
+                # 而 resume 可能发生在很久以后，merge 条目否则会以
+                # 过期的 origin/main 为基线（spec 明说要避免这种情况）。
+                if status == "passed" and _is_origin_refresh(item):
+                    scope.append(item)
                 continue
             scope.append(item)
         return scope
