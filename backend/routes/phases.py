@@ -60,7 +60,7 @@ from test_design_generator import TestDesignGenerator
 from test_design_refiner import TestDesignRefiner
 from test_design_reviewer import TestDesignReviewer
 from framework.ids import InvalidPlanIdError, derive_plan_id, validate_plan_id
-from plan_artifacts import PLAN_DOC_FILENAME, detect
+from plan_artifacts import BRANCH_VERIFICATION, PLAN_DOC_FILENAME, detect
 from plan_state import (
     DEDICATED_PHASE_TRANSITIONS,
     PHASE_TRANSITIONS,
@@ -3167,11 +3167,79 @@ def review_verification_plan_item(
             },
         )
 
+    resolved = is_resolved(state, raw)
+
+    # 审核完备 → 进队列（2026-12-01）。
+    #
+    # 纯验证分支的计划没有任务清单：它不做开发执行，验证轮次就是它唯一的
+    # 工作面。审核一完成，它就**排队**等调度器给一个空槽位，而不是当场就
+    # 把验证轮跑起来 —— 跑起来的时机由调度器说了算（容量是全局的）。
+    #
+    # 三道门都过了才走这条边：
+    #   * 审核完备（``resolved``）—— 否则还有什么没审完；
+    #   * 当前相位是 ``verification_plan_review`` —— 这条边只从审核相位
+    #     出发，计划已经进队列或已经跑起来时**不动**它（幂等：重复审核
+    #     最后一条不会把计划从 ``verification_running`` 打回队列）；
+    #   * 纯验证分支（``detect``）—— 开发分支的计划书是**附加产物**，
+    #     它的审核不改变相位（既有语义，逐字不变）。
+    #
+    # 相位推进失败（非法转移 / 存储不可写）**不**让这次审核失败：审核已经
+    # 落盘、基线已经冻结，那两件事是真的。计划留在
+    # ``verification_plan_review``，操作者仍可以 ``/start`` 直连（兼容路径）。
+    _maybe_queue_verified_plan(plan_id, plan_dir, resolved=resolved)
+
     return {
         "items": _verification_plan_review_payload(plan_dir, parsed),
         "doc_sha256": current_sha,
-        "resolved": is_resolved(state, raw),
+        "resolved": resolved,
     }
+
+
+def _maybe_queue_verified_plan(
+    plan_id: str, plan_dir: Path, *, resolved: bool
+) -> None:
+    """审核完备的纯验证计划进入 ``queued``（等调度器准入）。
+
+    这是「审核完成 → 排队」那一步的**唯一**实现，理由写在这里，调用点只说
+    「审核完备了」。
+
+    门（缺一不可）：
+
+    * ``resolved`` —— 审核完备（全部条目 accepted / skipped，且审核覆盖当前
+      文档字节）。
+    * 纯验证分支（:func:`plan_artifacts.detect`）—— 共存目录（``tasks.json``
+      + 计划书）的主分支是开发分支，它的计划书是附加产物，审核不改变相位。
+    * 当前相位是 ``verification_plan_review`` —— 只有从审核相位出发才走这条
+      边。已经排队或已经跑起来的计划**不动**。
+
+    失败（非法转移 / 存储不可写）只记一条 warning，不改相位、不抛异常：审核
+    落盘与基线冻结已经是既成事实，为一次相位推进失败把审核整体回滚，会让
+    「审过了」这件事凭空消失 —— 而计划还停在审核相位，操作者仍可 ``/start``。
+
+    Args:
+        plan_id: 计划 id。
+        plan_dir: 计划目录。
+        resolved: 本次动作之后审核是否完备。
+    """
+    if not resolved:
+        return
+
+    artifacts = detect(plan_dir)
+    if artifacts.branch != BRANCH_VERIFICATION:
+        return
+
+    state = _server.PlanState(plan_dir)
+    if state.get_current_phase() != "verification_plan_review":
+        return
+
+    try:
+        state.transition_to("queued")
+    except Exception as exc:  # noqa: BLE001 — 相位推进失败不否定已落盘的审核
+        _server.logger.warning(
+            "Verification plan %s is reviewed but could not be queued: %s",
+            plan_id,
+            exc,
+        )
 
 
 # ---------------------------------------------------------------------------

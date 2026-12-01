@@ -998,12 +998,20 @@ PHASE_TRANSITIONS = {
     # ``verification_plan_review`` waiting for a human to accept / skip
     # every item.
     "tasks_generation": ["ready", "queued", "executing", "verification_plan_review"],
-    # The review phase's own exits. Three meanings:
+    # The review phase's own exits. Four meanings:
     #   * ``verification`` — the review is complete and the baseline is
     #     frozen; the plan enters the verification sub-machine;
     #   * ``tasks_generation`` — regenerate the plan doc (the review found
     #     something wrong with it);
-    #   * ``stopped`` — the operator parks the plan.
+    #   * ``stopped`` — the operator parks the plan;
+    #   * ``queued`` — 2026-12-01: the review is complete, so the plan
+    #     waits in the scheduler's queue instead of jumping straight into
+    #     the verification sub-machine. This is the **pure verification
+    #     branch**'s queue entry: the plan has no task list, so the
+    #     scheduler's admission is what decides when a verification round
+    #     starts. The edge exists for every plan on the phase, but only
+    #     the pure verification branch ever takes it (the dev branch's
+    #     review is an add-on and never reaches this phase).
     #
     # The row lives in the MAIN table, next to the edge that enters the
     # phase: ``transition_to`` unions both tables before it looks a target
@@ -1012,7 +1020,12 @@ PHASE_TRANSITIONS = {
     # from ``tasks_generation`` and it sits in ``VALID_PHASES`` next to the
     # other workflow phases). The verification sub-table's row set is
     # frozen by ``tests/unit/test_state_machine_completed_transition.py``.
-    "verification_plan_review": ["verification", "tasks_generation", "stopped"],
+    "verification_plan_review": [
+        "verification",
+        "tasks_generation",
+        "stopped",
+        "queued",
+    ],
     # 2026-10-23: ``stopped`` is reachable from every phase the
     # operator can stop a plan in. A stop that cannot park the phase
     # leaves a plan that still reads as live — the stop does not hold.
