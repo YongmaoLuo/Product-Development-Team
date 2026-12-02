@@ -11,6 +11,24 @@
 
 ### 判定语义变更
 
+- **自 0.2.1 之后没有新的判定语义变更。** `88d898f9` 那条补记 —— 让
+  `verdict_subject_mismatch` 不再拿命令类验证点输出里的文件名做比对
+  （`backend/verification_evidence.py`）的 `_ran_the_declared_entry` 命令豁免 ——
+  已随下面的 0.2.1 一节发布；这一段在下一次变更之前是空的。
+
+## [0.2.1] - 2026-12-02
+
+**PDT 0.2.1 —— 状态只有一个写者，验证轮次前面有一道队列，框架有一张地图。**
+本次补丁版覆盖 2026-11-30（0.2.0）到 2026-12-02 之间的 **36 个提交**，对应 PR
+#230 到 #242。它不改 schema，也不改部署形态。它做的是：把计划状态的写入收敛到
+一个权威，把调度队列放到纯验证轮次前面，provider 选不出来时直接拒绝，而不是
+回落到子进程自己解析到的东西，并把十三阶段的框架旅程画成一张可交互的地图。
+
+`docs/releases/v0.2.1.zh.md` 是同一件事按机制组织的版本，每个机制讲自己的问
+题、做法与代价；本文件仍然是逐条变更的一页索引。
+
+### 判定语义变更
+
 - **被判死（写掉）的轮次不再把计划锁死在它自己的恢复之外
   （`backend/server.py`）。** 验证的 `/start` 问的是「有没有轮次在跑？」，答案
   取自轮次的句柄 —— 线程活着就是轮次在跑。可线程是杀不掉的：守护进程判死的时候，
@@ -82,6 +100,106 @@
   持有裁决规则的那一侧是唯一的调用方（`backend/routes/plans.py`）：
   共存按「任务优先」解决，并且把这个裁决随取快照的要求一起说出来；
   装配点本身仍然拒绝 —— 装配不替人裁决。
+
+- **执行与验证状态机只有一条写路径、一份快照，判活只认进程事实
+  （`backend/state_authority.py`、`backend/plan_state.py`、
+  `backend/plan_status.py`、`backend/executor_facts.py`、
+  `backend/executor_runtime.py`）。** 计划的相位过去由好几条车道各写各的，每条
+  车道都带着自己的一份「什么算合法迁移」；读回去时又有好几个读侧，各自拿手头
+  看到的东西拼一份状态出来。「现在有没有人在干这条计划？」这个问题，一处从路由行
+  答、一处从进程表答、还有一处从线程句柄答，于是同一时刻两个答案可以不一样。
+  现在写路径只有一道门 —— `state_authority.apply(...)` —— 读路径只有一份快照：
+  执行与验证的状态机住在 `backend/plan_state.py`，关于执行者自身进程的事实住在
+  `backend/executor_facts.py` 与 `backend/executor_runtime.py`，读侧用路由行加
+  这些进程事实拼出自己的答案。被停止的计划在停止尚未走完时仍然占着槽位 ——
+  `stop_state` 就是那一个答案，停止开始时写下、停止结束时清掉 —— 验证的入场门禁
+  也只问一个名字，`_verification_branch_ready`，而不是同一个问题的两个名字
+  （`_verification_branch and _review_ready` 对 `_review_ready`），于是准入链与
+  路由 CAS 再也不会对「哪些相位可以起验证轮次」给出不同的答案。
+
+- **审核完备的纯验证计划不再当场起验证轮次，而是先在调度队列里排队
+  （`backend/plan_state.py`、`backend/routes/phases.py`、
+  `backend/routes/verification.py`、`backend/plan_lifecycle_service.py`）。**
+  验证计划书的审核过去以「当场开始一轮验证」结束：计划离开审核相位就立刻起了
+  轮次，于是调度器的容量规则（一条计划占的槽位、整支机队同时能跑几条计划）是在
+  轮次已经跑起来之后才被决定的。现在审核的终点是 `queued`：转移表多了一条
+  `verification_plan_review → queued` 的边，完成审核的路由把纯验证计划推进
+  `queued`，由调度器在有空槽位时准入并在那时起轮次。准入按分支派发 —— 走开发
+  分支的计划逐字不变 —— 验证轮次的源相位集合对验证分支也纳入了 `queued`。
+  队列调的是 `backend/plan_lifecycle_service.py` 里那个显式的 `start_verification`
+  入口，它不依赖暂停检查点的分派。
+
+### 新增
+
+- **框架地图：十三个阶段、一个视图，以及代码给出的事实
+  （`scripts/generate_framework_map.py`、`docs/framework-map/`、
+  `docs/map.md`）。** 计划的生命周期此前散在散文与转移表里，两边会漂：一条计划
+  实际走过的阶段图，只存在于正在排查它的那个人脑子里。现在这张图是生成出来的
+  产物。`scripts/generate_framework_map.py` 用 `ast` 从 `backend/plan_state.py`
+  等真源里读出相位词表与转移表 —— 读的是真源，不是抄一份手抄的清单 —— 再写出
+  `docs/framework-map/graph.json`；取不到、或形状不认识的常量被跳过并打印原因，
+  不猜值。`--check` 重新生成到内存里再与已提交的文件比对，于是「地图过期了」
+  变成一处差异和一个退出码。各阶段的中文一行语义人工维护在
+  `docs/framework-map/annotations.json`，生成器按 id 合并，缺项留空。
+  `backend/tests/static_gates/test_framework_map_is_fresh.py` 跑 `--check` 并钉住
+  图的形状（13 个阶段、37 个相位、35 条阶段边、9 条工作流），把「地图漂了」变成
+  一次测试失败而不是一句提醒。页面本身（`docs/framework-map/index.html`）是一个
+  自成一页的静态页面：暗色星图，十三个阶段排成一条从**开始**到**终态**的 Z 字
+  旅程；只有一个视图，自动流转画成实线，操作者手动做的流转画成默认隐藏、等你
+  开口要才出现的虚线；点一个阶段就在它旁边展开详情卡，写着这个阶段走的相位、
+  代码给出的阶段事实、属于它的工作流与它占的并发行。前端依赖（cytoscape
+  3.35.0、cytoscape-fcose 2.2.0 及其外置依赖）固化进仓库，确切版本、来源 URL 与
+  sha256 记在 `docs/framework-map/vendor/README.md` —— 运行时不取 CDN。
+  `docs/map.md` 用 iframe 把它嵌进站点，`mkdocs.yml` 的 nav 里也有它。
+
+- **地图把收尾门控画成显式覆盖，而不是转移表的一行
+  （`scripts/generate_framework_map.py`、`docs/map.zh.md`）。** 转移表故意不给
+  `verification_passed` 出边 —— 那是安全边界，不是疏漏 —— 而生产路径确实会把
+  计划从验证通过推进到收尾阶段，靠的是收尾门控的一次显式覆盖。地图此前没画这一
+  步，于是画出来的旅程恰好在代码最明确的地方断了：读者看到验证与终态，中间
+  什么都没有。现在这条边补上了，而且照它本来的样子画：收尾门控的显式覆盖，与
+  `queue → verification` 同类，不是转移表的一行。
+
+- **文档站、地图与仓库双向互链（`README.md`、`docs/index.md`、
+  `docs/map.md`、`docs/framework-map/index.html`）。** 框架地图此前从站点能
+  进去、站点从仓库也能进去，但地图本身哪儿也不指：读者在新标签页里打开它之后
+  回不去解释它的那一页，从仓库进来的读者则要猜地图是否存在。现在这三者互链：仓库
+  的 README 与站点首页指向地图，地图指回嵌入它的那一页。
+
+### 变更
+
+- **冲突解析 agent 不再接收 stdlib logger
+  （`backend/postprocess/conflict_resolve.py`）。** 收尾阶段的合流冲突解析 agent
+  一启动就崩：`create_coding_tool` 按事件日志接口调用
+  `logger.info(event, msg, data=...)`，而 stdlib 的 `logging.Logger._log()` 不接受
+  `data=` 这个关键字 —— 异常在子进程里抛出，agent 还没做任何事就死了
+  （生产路径实测）。工厂不再传 logger，与其他调用方
+  （`backend/routes/phases.py` 就在其中）保持一致；新增的回归测试钉住这个约定。
+
+- **执行期子 agent 不得自行运行整仓 CI
+  （`backend/config_registry.py`、`backend/configs/coding.yaml`）。** 执行者的
+  提示词对整仓测试这件事什么都没划线：曾有一个任务子 agent 自己跑了
+  `pytest tests/`、`tests/ci` 元测试与一次 band/分片全量跑，那条任务跑的时间远超
+  它自己那条测试命令所需，整条计划的队列都堵在它后面 —— 而整仓门禁属于计划级的
+  `full_ci` 验证点，它在每条任务都结束之后才跑一次。现在这条提示词说的是与从前
+  相反的话：范围是本任务的 `test_command` 与它碰到的测试文件；整仓测试、CI 入口
+  与 `tests/ci` 元测试属于计划级门禁。确实需要更大范围的子 agent 停下来并报
+  `DONE_WITH_CONCERNS`，而不是自己跑，由编排器决定。规划者的提示词刻意不带这条
+  规则：规划者不是那个会去跑门禁的角色。
+
+### 移除
+
+- **token 收敛验收账本退役
+  （`docs/development/token-convergence-acceptance.md`、
+  `backend/tests/static_gates/test_token_convergence_acceptance_doc.py`）。**
+  token 收敛的六条验收条件原先还配着一份内部验收账本：一份记录着操作者复核项
+  仍待本机复跑的文档，以及一个要求这份文档存在的静态门禁。那份账本是某次未完成
+  复跑的快照，却被一个读起来像「已经审完」的门禁养着 —— 0.2.0 的发布说明里本
+  来就写着它不是发布内容。这里把它连同那份门禁一起删掉，中英文两份都删。扫描
+  一致性的判据随之改口径：提交扫描与树扫描现在比对的是待提交这一次提交写下的
+  那棵树（`git write-tree`），而不是 `HEAD` —— 于是删除类的提交不再必然让两边
+  对不上：`HEAD` 是上一个提交，一次暂存的删除恰恰是那种「因为你有未提交的改动而
+  失败」的情形。
 
 ## [0.2.0] - 2026-11-30
 

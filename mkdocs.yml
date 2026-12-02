@@ -61,6 +61,7 @@ nav:
   - Workflow: workflow.md
   - Framework map: map.md
   - Releases:
+      - v0.2.1: releases/v0.2.1.md
       - v0.2.0: releases/v0.2.0.md
   - Architecture:
       - Execution: architecture/execution.md
