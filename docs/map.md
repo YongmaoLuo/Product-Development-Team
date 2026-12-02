@@ -6,6 +6,8 @@ The interactive map of the plan lifecycle: thirteen stages laid out as a
 task list) reads left to right on the first row and right to left on the
 second, and the iteration loop sits below them as a ring.
 
+<a href="../framework-map/index.html" target="_blank" rel="noopener">Open the standalone map in a new tab →</a>
+
 <div style="margin: -0.5rem -0.75rem -1rem; padding: 0;">
 <iframe src="../framework-map/index.html" title="Framework map" loading="lazy" style="display: block; width: 100%; height: 78vh; min-height: 520px; border: 1px solid rgba(148,163,184,0.25); border-radius: 10px; background: #05070f;"></iframe>
 </div>

@@ -147,6 +147,54 @@ body {
   white-space: nowrap;
 }
 
+/* the way out of the map and back into the docs: same row as the rest of
+ * the top bar, same ink, one line -- it must not cost the canvas height */
+.site-links {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.site-links a {
+  color: var(--ink-dim);
+  font-size: 12.5px;
+  text-decoration: none;
+  line-height: 1.4;
+}
+
+.site-links a:hover {
+  color: #7dd3fc;
+  text-decoration: underline;
+}
+
+.site-links a:focus-visible {
+  outline: 2px solid rgba(56, 189, 248, 0.6);
+  outline-offset: 3px;
+  border-radius: 3px;
+}
+
+/* narrow screens: the links drop onto their own row rather than being
+ * squeezed off the bar -- they stay visible and clickable */
+@media (max-width: 900px) {
+  .topbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .site-links {
+    order: 10;
+    flex: 1 0 100%;
+    justify-content: flex-start;
+    gap: 12px;
+  }
+
+  .site-links a {
+    font-size: 12px;
+  }
+}
+
 .view-toggle {
   display: flex;
   align-items: center;

@@ -4,6 +4,8 @@
 准备段（访谈 → PRD → 架构设计 → 测试设计 → 任务列表生成 → 验证任务列表）第一行左→右、
 第二行右→左地折回来，迭代循环成环落在下面。
 
+<a href="../../framework-map/index.html" target="_blank" rel="noopener">在新窗口打开独立地图页 →</a>
+
 <div style="margin: -0.5rem -0.75rem -1rem; padding: 0;">
 <iframe src="../../framework-map/index.html" title="框架地图" loading="lazy" style="display: block; width: 100%; height: 78vh; min-height: 520px; border: 1px solid rgba(148,163,184,0.25); border-radius: 10px; background: #05070f;"></iframe>
 </div>

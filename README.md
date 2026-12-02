@@ -49,6 +49,8 @@ makes the result auditable: you can read *why*, not just *what*.
 (source in [`docs/`](docs/); preview locally with `mkdocs serve`)
 （源码在 [`docs/`](docs/)，`mkdocs serve` 可本地预览）
 
+🗺️ **[Interactive framework map →](https://yongmaoluo.github.io/Product-Development-Team/framework-map/)**
+
 ## How it works / 工作流
 
 ```
