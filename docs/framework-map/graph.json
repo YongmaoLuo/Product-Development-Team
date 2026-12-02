@@ -1784,6 +1784,17 @@
       "role": "skip",
       "source": "queue",
       "target": "verification"
+    },
+    {
+      "count": 0,
+      "desc": "验证通过且存在收尾要求书时，收尾门控以显式覆盖进入收尾阶段；转移表故意不给 verification_passed 出边（安全边界）。",
+      "kinds": [
+        "main"
+      ],
+      "label": "收尾门控（显式覆盖）",
+      "role": "forward",
+      "source": "verification",
+      "target": "postprocess"
     }
   ],
   "stage_facts": {
@@ -2106,7 +2117,7 @@
     "edge_count": 111,
     "phase_count": 37,
     "stage_count": 13,
-    "stage_edge_count": 34,
+    "stage_edge_count": 35,
     "structural_node_count": 10,
     "workflow_count": 9
   },

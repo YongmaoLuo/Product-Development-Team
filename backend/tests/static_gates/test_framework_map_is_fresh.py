@@ -30,8 +30,8 @@ PHASE_COUNT = 37
 STRUCTURAL_NODE_COUNT = 10
 STRUCTURAL_EDGE_COUNT = 12
 WORKFLOW_COUNT = 9
-STAGE_EDGE_COUNT = 34
-FORWARD_EDGE_COUNT = 8
+STAGE_EDGE_COUNT = 35
+FORWARD_EDGE_COUNT = 9
 SKIP_EDGE_COUNT = 11
 LOOP_EDGE_COUNT = 2
 MANUAL_EDGE_COUNT = 13
@@ -297,7 +297,7 @@ def test_the_manual_edges_are_exactly_the_operator_moves():
 
 
 def test_the_stage_edges_are_only_the_flow():
-    """The flow is 34 edges: 8 steps forward, 11 jumps, 2 loops, 13 manual."""
+    """The flow is 35 edges: 9 steps forward, 11 jumps, 2 loops, 13 manual."""
     payload = _payload()
     roles = [edge["role"] for edge in payload["stage_edges"]]
     assert len(payload["stage_edges"]) == STAGE_EDGE_COUNT, len(payload["stage_edges"])
