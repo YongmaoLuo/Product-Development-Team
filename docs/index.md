@@ -56,6 +56,7 @@ That has three consequences you can observe:
 - [Security](security.md) — the trust model and how to report a problem.
 - [Project rules](development/project-rules.md) — the rules learned from real
   failures, and the failure each one prevents.
+- [Framework map](framework-map/index.html) — the interactive stage/phase graph.
 
 ## Requirements
 

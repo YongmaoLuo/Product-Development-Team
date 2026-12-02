@@ -31,6 +31,7 @@
 - [验证](architecture/verification.md) —— 并行验证器，以及回到执行的 loop。
 - [运行它](operations/running.md) —— 本机限定范围、request guard、UI 的 fetch 契约。
 - [安全](security.md) —— 信任模型，以及怎么报告问题。
+- <a href="../framework-map/index.html">框架地图</a> —— 可交互的阶段/相位图。
 
 ## 环境要求
 
