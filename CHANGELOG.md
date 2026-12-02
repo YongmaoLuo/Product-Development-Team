@@ -12,6 +12,29 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **No new judgment-semantics change since 0.2.1.** The standing backfill of
+  `88d898f9` — the `_ran_the_declared_entry` command exemption, which stops
+  `verdict_subject_mismatch` from comparing a command point's output file
+  names (`backend/verification_evidence.py`) — is published in the 0.2.1
+  section below; this block stays empty until the next change.
+
+## [0.2.1] - 2026-12-02
+
+**PDT 0.2.1 — one writer for the state, a queue in front of the verification
+round, and a map of the framework.** This patch release covers the **36
+commits** between 2026-11-30 (0.2.0) and 2026-12-02, PR #230 through #242.
+It changes no schema and no deployment shape. What it does is converge the
+writes of a plan's state onto one authority, put the scheduler's queue in
+front of a pure-verification round, close the provider selection instead of
+falling back on whatever the child process resolves for itself, and publish an
+interactive map of the thirteen-stage framework journey.
+
+`docs/releases/v0.2.1.md` is the same account organized by mechanism — each
+mechanism with its own problem, approach and cost. This file stays the
+one-line-per-change index.
+
+### 判定语义变更
+
 - **A round that was written off no longer locks the plan out of its own
   recovery (`backend/server.py`).** The verification `/start` asked
   "is a round running?" and answered it from the round's handle — a live
@@ -112,6 +135,157 @@ and this project adheres to
   coexistence by the task-first rule and says so when it asks for the
   snapshot; the assembly point itself still refuses, because an
   assembly does not adjudicate.
+
+- **The execution and verification state machine writes through one path,
+  reads one snapshot, and answers liveness from process facts
+  (`backend/state_authority.py`, `backend/plan_state.py`,
+  `backend/plan_status.py`, `backend/executor_facts.py`,
+  `backend/executor_runtime.py`).** A plan's phase used to be written by
+  several lanes that each carried their own idea of what a legal move is,
+  and read back through several readers that each rebuilt a status out of
+  whatever they happened to find; "is somebody working on this plan?" was
+  answered from the routing row, from the process table and from a thread
+  handle, so two of them could disagree about the same plan at the same
+  moment. The write path is now one door — `state_authority.apply(...)` —
+  and the read path is one snapshot: the execution and verification state
+  machine lives in `backend/plan_state.py`, the facts about the executor's
+  own processes live in `backend/executor_facts.py` and
+  `backend/executor_runtime.py`, and the readers build their answer from
+  the routing row plus those process facts. A stopped plan keeps its slot
+  while the stop is still running — `stop_state` is the one answer, written
+  when the stop starts and cleared when it ends — and the verification
+  entry gate asks one named question, `_verification_branch_ready`, instead
+  of two names for the same question (`_verification_branch and
+  _review_ready` versus `_review_ready`), so the admission chain and the
+  routing CAS can no longer disagree about which phases may start a
+  verification round.
+
+- **A pure-verification plan whose plan review is complete waits in the
+  scheduler's queue instead of starting its round on the spot
+  (`backend/plan_state.py`, `backend/routes/phases.py`,
+  `backend/routes/verification.py`, `backend/plan_lifecycle_service.py`).**
+  The review of a verification plan used to end in the verification round
+  starting right there: the plan left the review phase and a round began
+  immediately, so the scheduler's capacity rules — the slot a plan holds,
+  the number of plans the fleet may run at once — were decided after the
+  round was already running. The review now ends in `queued`: the
+  transition table carries a `verification_plan_review → queued` edge, the
+  route that completes the review pushes a verification-only plan to
+  `queued`, and the scheduler admits it when a slot is free and starts the
+  round then. The admission dispatches by branch — a plan on a development
+  branch is dispatched exactly as before, word for word — and the
+  verification round's source-phase set now includes `queued` for the
+  verification branch. What the queue calls is the explicit
+  `start_verification` entry in `backend/plan_lifecycle_service.py`, which
+  does not depend on the pause checkpoint's dispatch.
+
+### Added
+
+- **The framework map: thirteen stages, one view, and the facts the code
+  states (`scripts/generate_framework_map.py`, `docs/framework-map/`,
+  `docs/map.md`).** The plan lifecycle was written down in prose and in
+  the transition table, and the two drifted apart: the map of the stages
+  a plan actually walks through existed only in the head of whoever was
+  debugging it. The map is now a generated artefact.
+  `scripts/generate_framework_map.py` reads the phase vocabulary and the
+  transition tables out of `backend/plan_state.py` and its neighbours with
+  `ast` — it reads the source of truth, it does not copy a hand-written
+  list — and writes `docs/framework-map/graph.json`; a constant it cannot
+  find, or cannot recognise the shape of, is skipped with a printed reason
+  rather than guessed at. `--check` regenerates into memory and compares
+  against the committed file, so "the map is stale" becomes a difference
+  and an exit code. The Chinese one-line semantics of each phase are
+  maintained by hand in `docs/framework-map/annotations.json` and merged
+  by id; a phase with no annotation keeps an empty line.
+  `backend/tests/static_gates/test_framework_map_is_fresh.py` runs the
+  `--check` and pins the shape of the graph (13 stages, 37 phases, 35
+  stage edges, 9 workflows), which turns "the map drifted" into a failed
+  test instead of a reminder. The page itself
+  (`docs/framework-map/index.html`) is a standalone static page: a dark
+  star map, thirteen stages laid out as a Z-shaped journey from **Start**
+  to **Terminal**, one single view that draws the automatic flow as solid
+  lines and the operator's manual moves as dashed lines that stay hidden
+  until asked for; clicking a stage opens its detail card beside it,
+  with the phases it runs through, the facts the code states about it, the
+  workflows that belong to it and the concurrency rows it owns. The
+  frontend dependencies (cytoscape 3.35.0, cytoscape-fcose 2.2.0 and
+  their externals) are vendored into the repository, with their exact
+  versions, source URLs and sha256 recorded in
+  `docs/framework-map/vendor/README.md` — no CDN is fetched at runtime.
+  `docs/map.md` embeds the page and `mkdocs.yml` carries it in the nav.
+
+- **The map draws the finishing gate as an explicit override, not as a row
+  of the transition table (`scripts/generate_framework_map.py`,
+  `docs/map.zh.md`).** The transition table deliberately gives
+  `verification_passed` no outgoing edge — that is a safety boundary, not
+  an oversight — while the production path does move a plan from a passed
+  verification into the finishing stage, by an explicit override in the
+  finishing gate. The map left that move out, so the drawn journey broke
+  exactly where the code is explicit: the reader saw verification and
+  terminal with nothing in between. The edge is drawn now, and it is
+  drawn as what it is — an explicit override by the finishing gate, in the
+  same class as `queue → verification`, not a line of the transition
+  table.
+
+- **The docs site, the map and the repository link to each other in both
+  directions (`README.md`, `docs/index.md`, `docs/map.md`,
+  `docs/framework-map/index.html`).** The framework map was reachable
+  from the site and the site was reachable from the repository, but the
+  map itself pointed nowhere: a reader who opened it in a new tab had no
+  way back to the page that explains it, and a reader who arrived at the
+  repository had to guess that the map existed. The three now link to each
+  other in both directions — the repository's README and the site's front
+  page point at the map, and the map points back at the page that embeds
+  it.
+
+### Changed
+
+- **The conflict-resolution agent no longer receives a stdlib logger
+  (`backend/postprocess/conflict_resolve.py`).** The finishing stage's
+  merge-conflict agent crashed the moment it started: `create_coding_tool`
+  calls the event-log interface `logger.info(event, msg, data=...)`, and a
+  stdlib `logging.Logger._log()` does not accept a `data=` keyword — the
+  exception was raised inside the child, before the agent did any work
+  (observed on a production run). The factory no longer passes a logger,
+  which is what every other caller (`backend/routes/phases.py` among them)
+  does; a regression test in
+  `backend/tests/unit/postprocess/test_merge_conflict_resolution.py` pins
+  the convention.
+
+- **A running sub-agent may not run the whole-repository gate on its own
+  (`backend/config_registry.py`, `backend/configs/coding.yaml`).** The
+  executor's prompt bounded nothing about the repository-wide suite: a task
+  sub-agent once ran `pytest tests/`, the `tests/ci` meta-tests and a
+  band/sharded full-suite run on its own, the task ran far longer than its
+  own test command needs, and the whole plan queue stalled behind it —
+  while the repository-wide gate belongs to the plan-level `full_ci`
+  verification point, which runs it once after every task has finished. The
+  prompt now says the opposite of what it used to leave open: the scope is
+  this task's `test_command` and the test files it touches; the
+  repository-wide suite, the CI entry and the `tests/ci` meta-tests belong
+  to the plan-level gate. A sub-agent that genuinely needs a wider run
+  stops and reports `DONE_WITH_CONCERNS` instead of running it, and the
+  orchestrator decides. The planner's prompt is deliberately left without
+  the rule: the planner is not the actor that would run the gate.
+
+### Removed
+
+- **The token-convergence acceptance ledger is retired
+  (`docs/development/token-convergence-acceptance.md`,
+  `backend/tests/static_gates/test_token_convergence_acceptance_doc.py`).**
+  The six token-convergence acceptance conditions were accompanied by an
+  internal acceptance ledger: a document of operator-run cells whose local
+  re-runs were still pending, and a static gate that held that document in
+  place. The ledger was a snapshot of an unfinished re-run, kept alive by a
+  gate that read like a completed audit — and the 0.2.0 release notes
+  already said so: it is not release content. It is deleted here, in both
+  languages, together with the gate that required it to exist. The
+  scan-consistency criterion moves with it: the commit scan and the tree
+  scan now compare against the tree the pending commit writes
+  (`git write-tree`) rather than against `HEAD`, so a deletion commit no
+  longer makes the two sides disagree by construction — `HEAD` is the
+  previous commit, and a staged deletion is exactly the case that made
+  this test fail for the ordinary reason "you have uncommitted work".
 
 ## [0.2.0] - 2026-11-30
 
