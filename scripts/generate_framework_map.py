@@ -262,6 +262,19 @@ CURATED_STAGE_EDGES = [
             "排队等容量的计划被调度器准入后启动验证轮次。"
         ),
     },
+    {
+        # 验证通过后进入收尾：转移表故意不给 ``verification_passed`` 出边
+        # （安全边界 C3），生产路径是收尾门控用 ``force_set_phase`` 显式覆盖。
+        # 与 ``queue -> verification`` 同类：描述代码真实做的事，不是转移表的一行。
+        "source": "verification",
+        "target": "postprocess",
+        "kinds": ["main"],
+        "label": "收尾门控（显式覆盖）",
+        "desc": (
+            "验证通过且存在收尾要求书时，收尾门控以显式覆盖进入收尾阶段；"
+            "转移表故意不给 verification_passed 出边（安全边界）。"
+        ),
+    },
 ]
 
 #: Stage edges the code can produce that the map deliberately does not
