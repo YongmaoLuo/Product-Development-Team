@@ -38,12 +38,17 @@ from failure_classification import (  # noqa: E402
     CODER_TIMEOUT,
     EMPTY_DIFF,
     INFRA,
+    LOCK_CONFLICT,
+    NEVER_SPLIT,
     REPORT_FORMAT,
     RETRY_THEN_SPLIT,
     TEST_FAILURE,
+    UNDECLARED_WRITE,
     UNKNOWN,
     VERIFIER_TIMEOUT,
     classify_failure,
+    is_split_allowed,
+    remedy_for,
 )
 
 
@@ -122,6 +127,43 @@ def test_empty_error_is_unknown_not_a_failure():
     an absence of information.
     """
     assert classify_failure("").kind == UNKNOWN
+
+
+def test_unknown_is_never_split():
+    """2026-12-04: no error text is no evidence to decompose on.
+
+    Splitting on an absence of information authorises a split on
+    nothing. The RETRY is untouched — ``_failure_disposition`` only
+    short-circuits on ``REVERIFY_WITH_MORE_BUDGET``, so the first
+    occurrence of an ``unknown`` failure still buys the one extra
+    attempt. Only the split licence is gone.
+    """
+    failure = classify_failure("")
+    assert failure.kind == UNKNOWN
+    assert failure.remedy == NEVER_SPLIT
+    assert remedy_for(UNKNOWN) == NEVER_SPLIT
+    assert is_split_allowed(failure) is False
+
+
+@pytest.mark.parametrize(
+    "kind,expected_remedy",
+    [
+        (REPORT_FORMAT, RETRY_THEN_SPLIT),
+        (EMPTY_DIFF, RETRY_THEN_SPLIT),
+        (TEST_FAILURE, RETRY_THEN_SPLIT),
+        (CODER_TIMEOUT, RETRY_THEN_SPLIT),
+        (INFRA, NEVER_SPLIT),
+        (LOCK_CONFLICT, NEVER_SPLIT),
+        (UNDECLARED_WRITE, "refine_with_detail"),
+    ],
+)
+def test_the_other_kinds_keep_their_remedy(kind, expected_remedy):
+    """The ``unknown`` tightening is scoped to ``unknown`` alone.
+
+    Every other kind keeps the remedy it had, so the change cannot
+    have quietly closed the gate for a kind that earns it.
+    """
+    assert remedy_for(kind) == expected_remedy
 
 
 # ---------------------------------------------------------------------------

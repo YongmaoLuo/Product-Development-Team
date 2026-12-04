@@ -264,3 +264,51 @@ def test_the_executor_counts_a_reworded_repeat_as_a_repeat():
         "read as a REPEAT; otherwise the split gate is unreachable for "
         "exactly the failures it was built for"
     )
+
+
+#: A failure that is NOT the one above: a different exception class, so
+#: a different fingerprint.
+OTHER_FAILURE = "claude run failed: backend/calc.py raised TypeError"
+
+
+def test_two_different_failures_are_two_entries_in_the_lineage():
+    """2026-12-04: the fingerprint COUNTS; it no longer DECIDES.
+
+    The split gate used to ask "is this the SAME failure again". It
+    now asks two different questions — may this KIND be split, and has
+    the one extra attempt been spent — so a lineage that failed two
+    different ways must be able to say so.
+
+    The fingerprint still has to be right about what is the same
+    failure, because the OCCURRENCE count is what proves the extra
+    attempt was spent, and because the failure history de-duplicates
+    on it.
+    """
+    from agent import AutonomousAgent
+    from task import SubTask
+
+    executor = AutonomousAgent.__new__(AutonomousAgent)
+    executor.logger = None
+    executor.project_dir = Path("/tmp/_failure_fingerprint_dummy")
+    executor._failure_occurrences = {}
+    executor._failure_history = {}
+    task = SubTask(
+        id="1", title="t", description="d", test_command="echo ok",
+        status="pending",
+    )
+
+    first, first_occurrence = executor._note_failure(task, FIRST_WORDING)
+    second, second_occurrence = executor._note_failure(task, OTHER_FAILURE)
+
+    assert first.fingerprint != second.fingerprint, (
+        "the premise: these are two DIFFERENT failures"
+    )
+    assert first_occurrence == 1
+    assert second_occurrence == 1, (
+        "a different failure is its own first occurrence; the count is "
+        "per fingerprint, and it is no longer what opens the gate"
+    )
+    history = executor._failure_history["1"]
+    assert len(history) == 2, (
+        f"both failures belong to the lineage's history; got {history}"
+    )

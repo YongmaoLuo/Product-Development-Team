@@ -1,6 +1,6 @@
 """
-Contract for the refiner split gate — "split on the SECOND occurrence
-of the SAME failure".
+Contract for the refiner split gate — "the KIND may be split, and the
+task has already spent its one extra attempt".
 
 The incident this pins
 ======================
@@ -21,9 +21,17 @@ On a failure the executor classifies it (report_format / empty_diff /
 test_failure / infra) and stamps it with a stable signature. If that
 signature has not been seen before in the task's lineage, the executor
 does NOT split — it grants one extra subagent attempt, with feedback
-naming the problem as the ANSWER rather than the code. Only on a repeat
-of the same signature may the refiner split, and it is handed the
-classification so its own prompt can obey the gate.
+naming the problem as the ANSWER rather than the code.
+
+2026-12-04: the gate was "the SECOND occurrence of the SAME failure",
+and that was too narrow. A task that failed three DIFFERENT ways (a
+hard timeout, a test failure, a subagent that edited the tests) was
+refined three times and never allowed to split: the task died and
+blocked everything downstream. The gate is now "this KIND's remedy
+allows a split AND the one extra attempt has already been spent".
+Failing differently is not evidence that a task is too SMALL — but it
+IS evidence that one answer at a time did not work, and the extra
+attempt is exactly the budget the executor spends on that.
 
 What these tests pin
 ====================
@@ -31,9 +39,9 @@ What these tests pin
 1. A first occurrence costs an extra attempt and no split.
 2. A repeat of the SAME signature splits exactly once, and the refiner
    is told so.
-3. Two DIFFERENT signatures are two first occurrences — neither unlocks
-   a split. Failing differently each time is not evidence that a task
-   is too big.
+3. Two DIFFERENT failures in one lineage ALSO unlock a split once the
+   extra attempt is spent — failing differently must not leave the
+   task unrefined.
 4. The attempt budget is bounded: ``max_retries=2`` means at most three
    subagent runs, not an unbounded loop.
 
@@ -315,14 +323,24 @@ def test_the_classification_is_persisted_alongside_the_refiner_result():
 
 
 # ---------------------------------------------------------------------------
-# 3. Different failures are not confirmation of each other
+# 3. Different failures: one answer at a time did not work
 # ---------------------------------------------------------------------------
 
 
-def test_two_different_signatures_each_count_as_a_first_occurrence():
-    """Failing differently on each attempt is not evidence that the
-    task is too big — it is evidence the executor has not yet found the
-    one thing that is wrong. Neither failure may unlock a split.
+def test_two_different_failures_unlock_a_split_once_the_extra_attempt_is_spent():
+    """2026-12-04 — the gate is no longer "the SAME failure twice".
+
+    Failing differently on each attempt is not evidence that the task
+    is too big — it is evidence that one answer at a time did not work,
+    and the executor's answer to that is the one extra attempt. Once
+    that attempt has been spent, the second (DIFFERENT) failure opens
+    the gate.
+
+    The old rule kept the gate shut here, and the run died with the
+    task unrefined: a lineage that failed three different ways (a hard
+    timeout, a test failure, a subagent that edited the tests) was
+    refined three times and never allowed to split, so the task died
+    and blocked everything downstream.
     """
     agent, _ = _build_mock_agent(max_retries=2)
 
@@ -336,10 +354,15 @@ def test_two_different_signatures_each_count_as_a_first_occurrence():
     )
 
     assert result is False
-    assert agent.refiner.refine.call_count == 0, (
-        "the third failure is a NEW signature (occurrence 1), so the gate "
-        "must stay shut — an unrelated second failure must never be "
-        "mistaken for confirmation of the first"
+    assert agent.refiner.refine.call_count == 1, (
+        "the extra attempt was already spent by the time the third "
+        "failure arrived, so the refiner must be asked — the task may "
+        "not die unrefined just because it failed a DIFFERENT way"
+    )
+    last_result = agent.refiner.refine.call_args.kwargs["last_result"]
+    assert "split_allowed: true" in last_result, (
+        "a splittable kind (report_format) plus a spent extra attempt "
+        f"is the whole gate; got:\n{last_result}"
     )
 
 

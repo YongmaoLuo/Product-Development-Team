@@ -15,10 +15,15 @@ not a fix: it would put another plan's file into this plan's
 declaration, and the fix round would be editing a file nobody here owns.
 
 So an out-of-scope refusal is not a write-contract failure at all. It is
-"we cannot tell what this is" -- which is what ``unknown`` means, and
-``unknown``'s remedy is a retry, not a refinement. The paths that were
-outside are recorded on ``scope_violation`` so the run record says which
-files the plan never owned.
+"we cannot tell what this is" -- which is what ``unknown`` means. The
+paths that were outside are recorded on ``scope_violation`` so the run
+record says which files the plan never owned.
+
+2026-12-04: ``unknown``'s remedy changed from ``retry_then_split`` to
+``never_split`` -- with no error text there is no evidence to decompose
+on. The RETRY is untouched: the executor's ``_failure_disposition``
+only short-circuits on ``REVERIFY_WITH_MORE_BUDGET``, so the first
+occurrence of a downgraded failure still buys the one extra attempt.
 
 What is pinned here
 -------------------
@@ -48,6 +53,7 @@ if str(_BACKEND_DIR) not in sys.path:
 
 from failure_classification import (  # noqa: E402
     INFRA,
+    NEVER_SPLIT,
     REFINE_WITH_DETAIL,
     REPORT_FORMAT,
     RETRY_THEN_SPLIT,
@@ -129,19 +135,46 @@ def test_downgraded_failure_never_reaches_refine():
     )
     assert remedy_for(failure.kind) != REFINE_WITH_DETAIL
     assert failure.remedy != REFINE_WITH_DETAIL
-    assert remedy_for(failure.kind) == RETRY_THEN_SPLIT
+    # 2026-12-04: ``unknown`` is ``never_split``. With no error text
+    # there is no evidence to decompose on, so the split licence is
+    # gone -- the retry is not (see the test below).
+    assert remedy_for(failure.kind) == NEVER_SPLIT
+    assert is_split_allowed(failure) is False
 
 
 # ---------------------------------------------------------------------------
 # what the downgrade records
 # ---------------------------------------------------------------------------
-def test_downgraded_failure_is_retryable():
-    """``unknown``'s remedy is a retry, and the failure says so."""
+def test_downgraded_failure_is_still_retried_by_the_executor():
+    """``NEVER_SPLIT`` is about the SPLIT; the RETRY still happens.
+
+    2026-12-04: ``unknown``'s remedy is ``never_split`` -- there is no
+    error text, so there is no evidence to decompose on. The retry is
+    untouched: ``_failure_disposition`` only short-circuits on
+    ``REVERIFY_WITH_MORE_BUDGET``, so the first occurrence of a
+    downgraded failure still buys the one extra attempt.
+
+    The DERIVED ``retryable`` property follows the remedy, so it now
+    says False. That is why this test asks the EXECUTOR -- the thing
+    that decides -- whether the task runs again, instead of asking the
+    property.
+    """
+    from agent import AutonomousAgent
+
     failure = classify_failure(
         f"undeclared_write: {FOREIGN_PATH}",
         project_dir=PROJECT_DIR,
     )
-    assert failure.retryable is True
+    assert failure.retryable is False, (
+        "the property follows the remedy, and the remedy no longer says "
+        "retry_then_split"
+    )
+    executor = AutonomousAgent.__new__(AutonomousAgent)
+    disposition = executor._failure_disposition(failure, 1, False)
+    assert disposition == "extra_attempt", (
+        "the retry must still happen; only the split licence is gone. "
+        f"Got {disposition!r}"
+    )
 
 
 def test_a_mixed_list_downgrades_and_records_every_foreign_path():

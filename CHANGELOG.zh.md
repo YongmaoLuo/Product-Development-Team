@@ -11,10 +11,21 @@
 
 ### 判定语义变更
 
-- **自 0.2.1 之后没有新的判定语义变更。** `88d898f9` 那条补记 —— 让
-  `verdict_subject_mismatch` 不再拿命令类验证点输出里的文件名做比对
-  （`backend/verification_evidence.py`）的 `_ran_the_declared_entry` 命令豁免 ——
-  已随下面的 0.2.1 一节发布；这一段在下一次变更之前是空的。
+- **执行阶段的拆分闸门不再要求「两次失败长得一样」
+  （`backend/agent.py`、`backend/failure_classification.py`）。** 同一任务三次
+  以**不同**原因失败 —— 硬超时、测试失败、子 agent 改了测试 —— 过去会 refine
+  三次却始终不允许拆分，因为闸门要求同一指纹出现两次；任务于是死掉、下游全部
+  阻塞。现在闸门是「**这一类**失败允许拆分（remedy 为 `retry_then_split`）**且**
+  这一次额外尝试已经用掉」；指纹仍然用于计数与历史去重，但不再参与判定。refiner
+  同时拿到整条 lineage 的失败历史（`[FAILURE HISTORY]`，按 fingerprint+kind
+  去重，保留最新 5 条）而不是只看最后一条，于是它能看出「一个子 agent 不够」。
+  `UNKNOWN` 由 `retry_then_split` 收紧为 `never_split` —— 没有错误文本就没有
+  拆分依据；首次失败的那一次额外尝试照旧。
+
+- **常设补记：`88d898f9` 的命令类豁免（`backend/verification_evidence.py`）。**
+  `_ran_the_declared_entry` 命令豁免 —— 让 `verdict_subject_mismatch` 不再拿
+  命令类验证点输出里的文件名做比对 —— 已随下面的 0.2.1 一节发布；这里同时再
+  点名一次，好让本次未发布记录仍然指向它所补记的那个提交。
 
 ## [0.2.1] - 2026-12-02
 
