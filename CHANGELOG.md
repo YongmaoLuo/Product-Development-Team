@@ -12,11 +12,29 @@ and this project adheres to
 
 ### 判定语义变更
 
-- **No new judgment-semantics change since 0.2.1.** The standing backfill of
-  `88d898f9` — the `_ran_the_declared_entry` command exemption, which stops
-  `verdict_subject_mismatch` from comparing a command point's output file
-  names (`backend/verification_evidence.py`) — is published in the 0.2.1
-  section below; this block stays empty until the next change.
+- **The execution-phase split gate stops asking for two identical
+  failures (`backend/agent.py`, `backend/failure_classification.py`).**
+  A task that failed three *different* ways — a hard timeout, a failing
+  test, a subagent that edited the tests — refined three times and was
+  never allowed to split, because the gate demanded the same
+  fingerprint twice; the task then died and blocked everything
+  downstream. The gate is now "this KIND may be split (its remedy says
+  `retry_then_split`) AND the task has already spent its one extra
+  attempt"; the fingerprint still counts occurrences and de-duplicates
+  the history, but it no longer decides. The refiner is also handed the
+  lineage's whole failure history (`[FAILURE HISTORY]`, de-duplicated
+  by fingerprint and kind, newest five) instead of only the last
+  failure, so it can see that one subagent was not enough. `UNKNOWN` is
+  tightened from `retry_then_split` to `never_split` — with no error
+  text there is no evidence to decompose on; the first occurrence still
+  buys its extra attempt.
+
+- **Standing backfill: the `88d898f9` command exemption
+  (`backend/verification_evidence.py`).** The `_ran_the_declared_entry`
+  command exemption — which stops `verdict_subject_mismatch` from
+  comparing a command point's output file names — is published in the
+  0.2.1 section below; it is named here as well, so this release's
+  unreleased record still points at the commit it backfills.
 
 ## [0.2.1] - 2026-12-02
 

@@ -82,7 +82,12 @@ EXPECTED_REMEDIES = [
     (REPORT_FORMAT, RETRY_THEN_SPLIT),
     (EMPTY_DIFF, RETRY_THEN_SPLIT),
     (TEST_FAILURE, RETRY_THEN_SPLIT),
-    (UNKNOWN, RETRY_THEN_SPLIT),
+    # 2026-12-04: no error text is no evidence at all. Splitting on an
+    # absence of information authorises a split on nothing — the retry
+    # still happens (the first occurrence of an ``unknown`` failure
+    # still buys the one extra attempt), but the split licence is
+    # gone.
+    (UNKNOWN, NEVER_SPLIT),
     (UNDECLARED_WRITE, REFINE_WITH_DETAIL),
     (INFRA, NEVER_SPLIT),
     (LOCK_CONFLICT, NEVER_SPLIT),
@@ -236,7 +241,10 @@ def test_unregistered_kind_raises():
         ("audit_second_pass_failed: evidence table truncated", True),
         ("AssertionError: expected 3, got 2", True),
         ("empty_diff_no_changes: task produced no modifications", True),
-        ("", True),
+        # 2026-12-04: an empty error text is ``unknown`` — no evidence
+        # to decompose on, so the gate stays shut. The retry still
+        # happens; only the split licence is gone.
+        ("", False),
     ],
 )
 def test_is_split_allowed_follows_remedy(error, expected_allowed):

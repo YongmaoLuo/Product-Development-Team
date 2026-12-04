@@ -16,12 +16,22 @@ reported. The code may well have been correct. Splitting it further
 cannot fix a report-shape problem; it only reproduces the same failure
 in the children, one level deeper each time.
 
-The gate is "split only on the SECOND occurrence of the SAME failure".
+The gate was "split only on the SECOND occurrence of the SAME failure".
 That word *same* is what this module supplies: a stable signature, so
 the executor can count occurrences of one error across a task lineage
 and treat every other error as a first occurrence. The rules are pure
 functions with no I/O so they can be unit-tested directly, with no
 agent, no config and no database.
+
+2026-12-04 — the gate is no longer "the SAME failure twice". It is now
+"the KIND allows a split AND the task has already spent its one extra
+attempt". The fingerprint is still what the module supplies, but it no
+longer decides the gate: a task that failed three times with three
+DIFFERENT fingerprints (a hard timeout, a test failure, a subagent that
+edited the tests) had refined three times and had never been allowed to
+split, so it died and blocked everything downstream. The fingerprint now
+only counts and de-duplicates; the DECISION is the remedy's, and the
+budget that has to be spent first is the retry.
 
 The split that matters most is ``report_format`` (the answer's shape was
 rejected, the code may be fine) versus ``test_failure`` (the code
@@ -182,7 +192,16 @@ REMEDY_BY_KIND = {
     TEST_FAILURE: RETRY_THEN_SPLIT,
     # No evidence at all. Splitting on an absence of information
     # authorises a split on nothing; retrying gathers the information.
-    UNKNOWN: RETRY_THEN_SPLIT,
+    #
+    # 2026-12-04: the retry stays, the split goes. ``NEVER_SPLIT`` here
+    # does NOT skip the extra attempt — ``_failure_disposition`` only
+    # short-circuits on ``REVERIFY_WITH_MORE_BUDGET``, so the FIRST
+    # occurrence of an ``unknown`` failure still buys the one extra
+    # attempt, exactly as before. What changes is only the licence to
+    # split: with no error text there is no evidence to decompose on,
+    # so a split would be authorised on an absence rather than on a
+    # fact.
+    UNKNOWN: NEVER_SPLIT,
     # One path, precisely named, is missing from the declaration.
     UNDECLARED_WRITE: REFINE_WITH_DETAIL,
     # Timeouts and provider/environment problems are not decomposition

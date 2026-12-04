@@ -3555,6 +3555,16 @@ class AutonomousAgent:
         # runaway this replaces.
         self._failure_occurrences: Dict[str, int] = {}
 
+        # 2026-12-04 — the failure HISTORY of each lineage, so the
+        # refiner is told what has already gone wrong in this task's
+        # family rather than only what went wrong last. Keyed by the
+        # same lineage key as ``_failure_occurrences`` and with the same
+        # lifetime: one run, never persisted between runs. The value is
+        # a list of ``{kind, label, fingerprint, occurrence}`` entries,
+        # de-duplicated by fingerprint+kind and capped (see
+        # ``_note_failure``).
+        self._failure_history: Dict[str, List[dict]] = {}
+
         # 2026-11-01 — the detail-refine budget, which is NOT the shared
         # refinement budget above. ``REFINE_WITH_DETAIL`` means "the fix
         # is a targeted refinement (declare this path)", not "the task
@@ -8148,6 +8158,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             exit_code=1,
                             failure=failure,
                             occurrence=occurrence,
+                            extra_attempt_granted=extra_attempt_granted,
                         )
                         # 2026-09-08: auto-split succeeded — transition
                         # plan state so the orchestrator re-runs the new
@@ -8600,6 +8611,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     exit_code=1,
                                     failure=failure,
                                     occurrence=occurrence,
+                                    extra_attempt_granted=extra_attempt_granted,
                                 )
                                 self.task_manager.record_task_failure(
                                     task.id, error_msg,
@@ -8785,6 +8797,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 exit_code=1,
                                 failure=failure,
                                 occurrence=occurrence,
+                                extra_attempt_granted=extra_attempt_granted,
                             )
                             self.task_manager.record_task_failure(
                                 task.id, error_msg,
@@ -9207,6 +9220,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     self._refine_after_failure(
                         task, coder_response, result_context, "", 1,
                         failure=failure, occurrence=occurrence,
+                        extra_attempt_granted=extra_attempt_granted,
                     )
 
                     print("All retries exhausted for this run.")
@@ -11723,8 +11737,15 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             many times *this exact failure* has now been seen in
             this lineage. ``occurrence == 1`` is the first time — the
             gate keeps the task whole and buys another iteration.
-            ``occurrence >= 2`` is a repeat — only then is a split
-            even a candidate.
+            ``occurrence >= 2`` is a repeat.
+
+            2026-12-04: a repeat is no longer what opens the split
+            gate. The gate asks the KIND's remedy (may this kind be
+            split at all?) and whether the one extra attempt has
+            already been spent (see ``_refine_after_failure``). The
+            count is still returned because it is the executor's memory
+            of the lineage, and because a repeat is the one thing that
+            proves the extra attempt was already spent.
 
         The key is ``failure.fingerprint``, not ``failure.signature``:
         the signature hashes the failure TEXT, and the same broken test
@@ -11735,13 +11756,25 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         miscount rather than by the rule. The fingerprint keys on the
         tool, exit code, exception classes, test ids and paths, which a
         paraphrase cannot change.
+
+        2026-12-04 — the occurrence count no longer decides the split
+        gate (the gate is the KIND's remedy plus the spent retry), but
+        the count is still the executor's memory of this lineage, so it
+        is kept. What is added here is the failure HISTORY: every
+        distinct failure this lineage has seen, so the refiner can be
+        told what has already gone wrong in the task's family and not
+        only what went wrong last. The history lives on the agent
+        instance, exactly like ``_failure_occurrences``: it is
+        accumulated within one run and is never persisted between runs.
         """
         failure = classify_failure(error, project_dir=self.project_dir)
-        key = f"{self._lineage_id(task.id)}:{failure.fingerprint}"
+        lineage = self._lineage_id(task.id)
+        key = f"{lineage}:{failure.fingerprint}"
         self._failure_occurrences[key] = (
             self._failure_occurrences.get(key, 0) + 1
         )
         occurrence = self._failure_occurrences[key]
+        self._note_failure_history(lineage, failure, occurrence)
         if self.logger:
             self.logger.info(
                 "failure_classified",
@@ -11765,6 +11798,91 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 },
             )
         return failure, occurrence
+
+    #: How many distinct failures of one lineage the refiner is told
+    #: about. Five is what fits in the prompt without burying the
+    #: current failure; the OLDEST entries are the ones dropped, so the
+    #: most recent failures — the ones the refiner is reasoning about —
+    #: are the ones that stay.
+    _FAILURE_HISTORY_MAX = 5
+
+    def _note_failure_history(
+        self,
+        lineage: str,
+        failure: Failure,
+        occurrence: int,
+    ) -> None:
+        """Record this failure in the lineage's failure history.
+
+        2026-12-04. The refiner used to be told only about the LAST
+        failure of a lineage, so it could not tell "this task failed
+        the same way again" from "this task failed three different
+        ways". The second reading is the one that matters: three
+        different failures are three different pieces of evidence that
+        the task is too big for one subagent, and the refiner cannot
+        see that from a single line.
+
+        The history is de-duplicated by fingerprint AND kind — the same
+        failure seen again updates its own entry (and moves to the end,
+        so the failure being handled right now is always the last line)
+        instead of adding a duplicate. It is capped at
+        ``_FAILURE_HISTORY_MAX`` entries, keeping the newest.
+
+        Lifetime: the agent instance, exactly like
+        ``_failure_occurrences``. It is accumulated within one run and
+        is never persisted between runs — a history that survived a run
+        would claim failures this plan never had.
+        """
+        # ``getattr`` because the test suite builds agents with
+        # ``__new__`` — which bypasses ``__init__`` — so the state is
+        # created here rather than assumed.
+        history = getattr(self, "_failure_history", None)
+        if history is None:
+            history = {}
+            self._failure_history = history
+        entries = history.setdefault(lineage, [])
+        entry = {
+            "kind": failure.kind,
+            "label": failure.label,
+            "fingerprint": failure.fingerprint,
+            "occurrence": occurrence,
+        }
+        for index, existing in enumerate(entries):
+            if (
+                existing.get("fingerprint") == entry["fingerprint"]
+                and existing.get("kind") == entry["kind"]
+            ):
+                # A repeat of a failure already in the history: update
+                # the entry in place and move it to the end, so the
+                # entry for the failure being handled NOW is the last
+                # line of the block.
+                entries.pop(index)
+                entries.append(entry)
+                break
+        else:
+            entries.append(entry)
+        if len(entries) > self._FAILURE_HISTORY_MAX:
+            del entries[: len(entries) - self._FAILURE_HISTORY_MAX]
+
+    def _failure_history_block(self, lineage: str) -> str:
+        """The ``[FAILURE HISTORY]`` block for the refiner's context.
+
+        Empty when the lineage has no history yet (which is the case
+        for the tails that call the refiner without a classification),
+        so the block never appears as an empty header.
+        """
+        history = getattr(self, "_failure_history", None) or {}
+        entries = history.get(lineage) or []
+        if not entries:
+            return ""
+        lines = ["[FAILURE HISTORY]"]
+        for entry in entries:
+            lines.append(
+                f"- kind={entry.get('kind', '')} | "
+                f"label={entry.get('label', '')} | "
+                f"fingerprint={entry.get('fingerprint', '')}"
+            )
+        return "\n".join(lines) + "\n\n"
 
     def _failure_disposition(
         self,
@@ -11891,7 +12009,8 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
     def _refine_after_failure(self, task: SubTask, coder_response: str, result_context: str,
                               file_context: str, exit_code: int,
                               *, failure: Failure | None = None,
-                              occurrence: int = 0):
+                              occurrence: int = 0,
+                              extra_attempt_granted: bool = False):
         """
         Refine task list after a task failure.
 
@@ -11911,10 +12030,25 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 that is the correct default for the timeout tails,
                 which are unchanged by this gate.
             occurrence: How many times ``failure``'s signature has been
-                seen in this task's lineage. Only a value ``>= 2``
-                permits a split -- and only a value ``>= 2`` buys the
-                detail refine (``REFINE_WITH_DETAIL``), whose budget is
-                its own and is not the shared one.
+                seen in this task's lineage. A value ``>= 2`` also
+                proves the lineage's one extra attempt was already
+                spent (the first occurrence consumed it), and only a
+                value ``>= 2`` buys the detail refine
+                (``REFINE_WITH_DETAIL``), whose budget is its own and
+                is not the shared one.
+            extra_attempt_granted: Whether the task's one extra attempt
+                has already been spent. 2026-12-04: this is the second
+                half of the split gate. The gate used to be "the same
+                failure twice", which never opened for a task that
+                failed three DIFFERENT ways (a hard timeout, a test
+                failure, a subagent that edited the tests): the run
+                refined three times and was never allowed to split, so
+                the task died and blocked everything downstream. The
+                gate is now "this KIND may be split (its remedy says
+                ``retry_then_split``) AND the task has already spent
+                its one extra attempt". Failing differently is not
+                evidence that the task is small enough -- but it IS
+                evidence that one answer at a time did not work.
         """
         # 2026-11-01 — the detail refine has its OWN budget, so it is
         # asked for FIRST: the shared cap below must not veto it. The
@@ -12012,7 +12146,23 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # report *that* it is out of budget, not silently report
         # "deferred, first occurrence" and leave the operator with two
         # plausible explanations for the same absence.
-        if failure is not None and occurrence < 2:
+        #
+        # 2026-12-04 — the gate is no longer "the same failure twice".
+        # It is "the task has already spent its one extra attempt".
+        # The extra attempt is the executor's own answer to "one answer
+        # was wrong": it is spent on the FIRST occurrence of a failure
+        # (see ``_failure_disposition``), and a lineage that has
+        # already spent it has already had its second go at the task.
+        # What is left after that is a task that did not answer
+        # correctly — and three DIFFERENT failures are three different
+        # pieces of evidence that one subagent is not enough, which is
+        # exactly the case the old gate could never open.
+        #
+        # ``occurrence >= 2`` counts as spent for the same reason: the
+        # first occurrence of that fingerprint is what consumed the
+        # grant, so a repeat proves it was spent.
+        extra_attempt_spent = bool(extra_attempt_granted) or occurrence >= 2
+        if failure is not None and not extra_attempt_spent:
             if self.logger:
                 self.logger.info(
                     "refine_deferred_first_occurrence",
@@ -12116,6 +12266,20 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # block leads the context because the prompt tells it to read
         # this block FIRST.
         if failure is not None:
+            # 2026-12-04 — the gate: this KIND may be split (its
+            # remedy says ``retry_then_split``) AND the task has already
+            # spent its one extra attempt. It no longer asks the current
+            # failure to match a previous one: a task that failed three
+            # different ways has three pieces of evidence that one
+            # subagent is not enough, and the old rule could not open
+            # the gate for it at all.
+            #
+            # ``occurrences_in_lineage`` stays: it is still the count of
+            # this fingerprint in the lineage, and the refiner reads it
+            # as "how often did exactly this happen".
+            split_allowed = bool(
+                extra_attempt_spent and is_split_allowed(failure)
+            )
             result_context = (
                 "[FAILURE CLASSIFICATION]\n"
                 f"kind: {failure.kind}\n"
@@ -12123,7 +12287,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 f"label: {failure.label}\n"
                 + (f"detail: {failure.detail}\n" if failure.detail else "")
                 + f"occurrences_in_lineage: {occurrence}\n"
-                f"split_allowed: {'true' if occurrence >= 2 and is_split_allowed(failure) else 'false'}\n\n"
+                f"split_allowed: {'true' if split_allowed else 'false'}\n\n"
+                # The lineage's whole failure history, so the refiner
+                # can see that the task failed in SEVERAL different
+                # ways and not only in the last one.
+                + self._failure_history_block(self._lineage_id(task.id))
             ) + result_context
 
         print("Refining task list...")
