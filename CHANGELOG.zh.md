@@ -11,6 +11,16 @@
 
 ### 判定语义变更
 
+- **refiner 可以停下来问人，而不是继续拆（`backend/agent.py`）。** 当 refiner
+  判断「拆解解决不了这个失败」—— 问题在测试标准里、在任务被禁止改动的层里、
+  或需求本身自相矛盾 —— 它现在回
+  `{"verdict": "ESCALATE_TO_HUMAN", ...}`，而不是回任务列表。executor 把它变成
+  一条绑定该任务的 HITL 决策（`source="executor_refiner"`），**不**把任务标
+  失败；开放中的决策会把这个任务及其全部下游移出调度，直到人回答；回答后自动
+  解闸。没有给理由（`why_split_wont_help` 为空）的升级、或决策创建失败，一律
+  回落到旧行为（任务失败）—— 绝不让这次结局静默消失。正常拆分一字未变：
+  能拆就拆。
+
 - **执行阶段的拆分闸门不再要求「两次失败长得一样」
   （`backend/agent.py`、`backend/failure_classification.py`）。** 同一任务三次
   以**不同**原因失败 —— 硬超时、测试失败、子 agent 改了测试 —— 过去会 refine

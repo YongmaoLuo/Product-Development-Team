@@ -3378,6 +3378,191 @@ def _declared_environment(root: Path) -> Dict[str, Set[Any]]:
     return {"env_vars": env_vars, "ports": ports, "services": services}
 
 
+# ---------------------------------------------------------------------------
+# The refiner's THIRD outcome — escalate to a human (2026-12-04)
+# ---------------------------------------------------------------------------
+#
+# The refiner used to have two answers: split the task, or leave the task
+# list alone.  Both are answers a machine can give.  A third question is
+# not: "splitting this task cannot possibly fix this — the problem is in
+# the acceptance criterion, or in a layer this task is forbidden to
+# touch, or the requirement contradicts itself".  No amount of
+# decomposition fixes those, and the old behaviour was to keep
+# decomposing until the task died and took its downstream with it.
+#
+# So the refiner may now say "a human has to decide", and the executor
+# turns that into a HITL question (see
+# :meth:`AutonomousAgent._escalate_refiner_to_human`).  The question is
+# computed by the HITL gate — the task and everything downstream of it
+# stop being scheduled while the question is open, and answering it
+# releases them.  No task status is written: the task keeps the status
+# it had, so it is still there to be run once the human has answered.
+
+#: The verdict a refiner reply carries when it refuses to split.
+ESCALATE_VERDICT = "ESCALATE_TO_HUMAN"
+
+#: The ``source`` recorded on the HITL decision this outcome creates.
+REFINER_ESCALATION_SOURCE = "executor_refiner"
+
+#: What ``_refine_after_failure`` returns when the refiner escalated the
+#: task to a human.
+#:
+#: A sentinel and not a bool: the callers must be able to tell
+#: "escalated" from "whatever a stand-in for the method returned".  A
+#: test double that returns a truthy object must NOT be able to claim
+#: that a task was escalated — that would silently stop the task from
+#: being marked failed.
+REFINER_ESCALATED = object()
+
+#: The paragraph handed to the refiner that names its three outcomes.
+#:
+#: It is written into the context the refiner is given (see
+#: :meth:`AutonomousAgent._refine_after_failure`), right after the
+#: failure classification block, because that is the block the prompt
+#: tells the refiner to read FIRST.
+_REFINER_OUTCOMES_BLOCK = """
+[REFINER OUTCOMES]
+This round you have three possible outcomes. Pick exactly one.
+
+1. SPLIT OR MODIFY THE TASK LIST — the normal answer. Reply with the
+   task list ("tasks": [...]).
+2. KEEP GOING WITHOUT A SPLIT — reply with the task list unchanged
+   ("tasks": [...] holding the same tasks) when the failure needs no
+   structural change.
+3. ESCALATE_TO_HUMAN — use this ONLY when splitting cannot possibly
+   solve the problem, for example:
+     - the problem is in the test standard / the acceptance criterion
+       itself, not in the implementation;
+     - the fix would have to change a layer this task is explicitly
+       forbidden to change;
+     - the requirement contradicts itself, so no implementation can
+       satisfy it.
+   Do NOT use this outcome to avoid a normal split: if the task can be
+   split, split it.  Escalating is a last resort, not a shortcut.
+   When you choose this outcome, reply with a SINGLE JSON object and
+   NO "tasks" key:
+   {"verdict": "ESCALATE_TO_HUMAN",
+    "why_split_wont_help": "<non-empty: why decomposing cannot fix this>",
+    "question": "<one sentence, for a human to answer>",
+    "options": ["<option 1>", "<option 2>"],
+    "default_option": "<optional; must be one of the options>",
+    "diagnosis": "<what you found, and which layer it is stuck at>"}
+"""
+
+
+def _escalation_from_reply(reply: Any) -> Optional[Dict[str, Any]]:
+    """The escalation a refiner reply carries — or ``None``.
+
+    2026-12-04.  A reply is an escalation when its ``verdict`` says so.
+    It is a QUESTION a human can answer only when it also says why
+    splitting cannot help, what to ask, and what the answers are: an
+    escalation without a reason is a refiner that gave up, and a
+    question with no options is not a question.  Both are refused
+    here, and the caller then does what it did before this outcome
+    existed — the task fails.
+
+    Returns ``None`` for a reply that is not an escalation at all, and
+    for an escalation that cannot be asked.
+    """
+    if not isinstance(reply, dict):
+        return None
+    verdict = str(reply.get("verdict") or "").strip().upper()
+    if verdict != ESCALATE_VERDICT:
+        return None
+    why = str(reply.get("why_split_wont_help") or "").strip()
+    question = str(reply.get("question") or "").strip()
+    raw_options = reply.get("options")
+    options = [
+        str(item).strip()
+        for item in (raw_options if isinstance(raw_options, (list, tuple)) else [])
+        if str(item).strip()
+    ]
+    if not why or not question or not options:
+        return None
+    default_option = reply.get("default_option")
+    default_option = (
+        str(default_option).strip() if default_option is not None else ""
+    )
+    if default_option and default_option not in options:
+        # A default that is not one of the options cannot be stored:
+        # the decision would refuse the request, and the escalation
+        # would be lost.  Dropping it leaves the decision to be
+        # answered by a person.
+        default_option = ""
+    return {
+        "why_split_wont_help": why,
+        "question": question,
+        "options": options,
+        "default_option": default_option or None,
+        "diagnosis": str(reply.get("diagnosis") or "").strip(),
+    }
+
+
+class _RefinerReplyProbe:
+    """Reads the refiner's own JSON reply.
+
+    2026-12-04.  The refiner's third outcome (see
+    :data:`ESCALATE_VERDICT`) is not a task list, and the refiner's
+    ``refine()`` returns task lists — the list IS the plan, and a
+    verdict is not a task.  The reply itself is what carries the
+    outcome, and the reply is what the coding tool hands back.
+
+    So this wraps the tool for the duration of one ``refine()`` call
+    and reads the replies there.  Everything else is forwarded
+    untouched, so the refiner cannot tell it is being read.
+    """
+
+    def __init__(self, tool: Any) -> None:
+        self._tool = tool
+        #: The FIRST reply that carried the escalation verdict.  A
+        #: later round may answer with something else, but a refiner
+        #: that asked for a human must not have that request dropped
+        #: by a follow-up round.
+        self.escalation_reply: Optional[Dict[str, Any]] = None
+
+    def query_json(self, *args: Any, **kwargs: Any) -> Any:
+        reply = self._tool.query_json(*args, **kwargs)
+        if (
+            isinstance(reply, dict)
+            and self.escalation_reply is None
+            and str(reply.get("verdict") or "").strip().upper()
+            == ESCALATE_VERDICT
+        ):
+            self.escalation_reply = reply
+        return reply
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tool, name)
+
+
+def _attach_refiner_probe(refiner: Any) -> Optional[_RefinerReplyProbe]:
+    """Put a reply probe on ``refiner`` for the duration of one call.
+
+    Returns the probe, or ``None`` when the refiner has no readable
+    tool (a stand-in in a test, say) — in which case the refiner simply
+    cannot escalate, which is the old behaviour.
+    """
+    tool = getattr(refiner, "coding_tool", None)
+    if tool is None or not hasattr(tool, "query_json"):
+        return None
+    probe = _RefinerReplyProbe(tool)
+    try:
+        refiner.coding_tool = probe
+    except Exception:  # noqa: BLE001 — a refiner that refuses the probe cannot escalate
+        return None
+    return probe
+
+
+def _detach_refiner_probe(refiner: Any, probe: Optional[_RefinerReplyProbe]) -> None:
+    """Put the refiner's own tool back."""
+    if probe is None:
+        return
+    try:
+        refiner.coding_tool = probe._tool
+    except Exception:  # noqa: BLE001 — a probe that cannot be removed is not fatal
+        pass
+
+
 class AutonomousAgent:
     """Configurable autonomous agent for various task types."""
 
@@ -8149,8 +8334,12 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 },
                             )
                         continue
+                    # 2026-12-04: ``True`` when the refiner escalated the
+                    # task to a human instead of splitting it. The task
+                    # must then NOT be marked failed.
+                    escalated = False
                     try:
-                        self._refine_after_failure(
+                        escalated = self._refine_after_failure(
                             task=task,
                             coder_response="",
                             result_context=error_msg,
@@ -8159,7 +8348,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             failure=failure,
                             occurrence=occurrence,
                             extra_attempt_granted=extra_attempt_granted,
-                        )
+                        ) is REFINER_ESCALATED
                         # 2026-09-08: auto-split succeeded — transition
                         # plan state so the orchestrator re-runs the new
                         # task list on next dispatch. ``executing → queued``
@@ -8173,7 +8362,15 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         # ``queued``, but it would do so through the
                         # deprecated word and fire the deprecation log
                         # on every auto-split.
-                        plan_state = getattr(self, "plan_state", None)
+                        #
+                        # 2026-12-04: an ESCALATION is not a split — no
+                        # new task list was produced, so the plan is not
+                        # re-queued for one. The task is held by the open
+                        # HITL decision instead.
+                        plan_state = (
+                            None if escalated
+                            else getattr(self, "plan_state", None)
+                        )
                         if plan_state is not None:
                             try:
                                 plan_state.reload()
@@ -8204,16 +8401,31 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 )
                             except Exception:
                                 pass
-                    self._record_failure_or_supersede(task, error_msg)
+                    # 2026-12-04: an escalated task is NOT failed. A
+                    # human has been asked, and the open decision holds
+                    # this task and its downstream out of the schedule
+                    # until the question is answered.
+                    if not escalated:
+                        self._record_failure_or_supersede(task, error_msg)
                     duration = int(time.monotonic() - task_start_time)
                     if self.logger:
-                        self.logger.error(
-                            "task_failed",
-                            f"Task [{task.id}] failed after {max_retries} hard timeouts",
-                            task_id=task.id,
-                            data={"error": error_msg[:500], "duration_sec": duration,
-                                  "attempts": max_retries},
-                        )
+                        if escalated:
+                            self.logger.info(
+                                "task_held_for_human_decision",
+                                f"Task [{task.id}] is held for a human decision "
+                                f"after {max_retries} hard timeouts",
+                                task_id=task.id,
+                                data={"error": error_msg[:500], "duration_sec": duration,
+                                      "attempts": max_retries},
+                            )
+                        else:
+                            self.logger.error(
+                                "task_failed",
+                                f"Task [{task.id}] failed after {max_retries} hard timeouts",
+                                task_id=task.id,
+                                data={"error": error_msg[:500], "duration_sec": duration,
+                                      "attempts": max_retries},
+                            )
                     return False
                 except TimeoutError as e:
                     print(f"Task timed out: {e}")
@@ -8241,14 +8453,18 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     # is intentionally best-effort and never raises — a
                     # refiner failure must not mask the underlying task
                     # failure that already returned False.
+                    # 2026-12-04: ``True`` when the refiner escalated the
+                    # task to a human instead of splitting it. The task
+                    # must then NOT be marked failed.
+                    escalated = False
                     try:
-                        self._refine_after_failure(
+                        escalated = self._refine_after_failure(
                             task=task,
                             coder_response="",
                             result_context=error_msg,
                             file_context="",
                             exit_code=1,
-                        )
+                        ) is REFINER_ESCALATED
                     except Exception as refine_exc:
                         if self.logger:
                             try:
@@ -8261,13 +8477,27 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 )
                             except Exception:
                                 pass
-                    self._record_failure_or_supersede(task, error_msg)
+                    # 2026-12-04: an escalated task is NOT failed — a
+                    # human has been asked, and the open decision holds
+                    # this task and its downstream out of the schedule.
+                    if not escalated:
+                        self._record_failure_or_supersede(task, error_msg)
                     duration = int(time.monotonic() - task_start_time)
                     if self.logger:
-                        self.logger.error("task_failed", f"Task [{task.id}] failed after {max_retries} timeouts",
-                                          task_id=task.id,
-                                          data={"error": error_msg[:500], "duration_sec": duration,
-                                                "attempts": max_retries})
+                        if escalated:
+                            self.logger.info(
+                                "task_held_for_human_decision",
+                                f"Task [{task.id}] is held for a human decision "
+                                f"after {max_retries} timeouts",
+                                task_id=task.id,
+                                data={"error": error_msg[:500], "duration_sec": duration,
+                                      "attempts": max_retries},
+                            )
+                        else:
+                            self.logger.error("task_failed", f"Task [{task.id}] failed after {max_retries} timeouts",
+                                              task_id=task.id,
+                                              data={"error": error_msg[:500], "duration_sec": duration,
+                                                    "attempts": max_retries})
                     return False
 
                 if coder_response is None:
@@ -8603,7 +8833,10 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                             },
                                         )
                                     continue
-                                self._refine_after_failure(
+                                # 2026-12-04: ``True`` when the refiner
+                                # escalated the task to a human. The task
+                                # must then NOT be marked failed.
+                                escalated = self._refine_after_failure(
                                     task=task,
                                     coder_response="",
                                     result_context=error_msg,
@@ -8612,28 +8845,49 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     failure=failure,
                                     occurrence=occurrence,
                                     extra_attempt_granted=extra_attempt_granted,
-                                )
-                                self.task_manager.record_task_failure(
-                                    task.id, error_msg,
-                                )
+                                ) is REFINER_ESCALATED
+                                # 2026-12-04: an escalated task is NOT
+                                # failed — a human has been asked, and the
+                                # open decision holds this task and its
+                                # downstream out of the schedule.
+                                if not escalated:
+                                    self.task_manager.record_task_failure(
+                                        task.id, error_msg,
+                                    )
                                 duration = int(
                                     time.monotonic() - task_start_time,
                                 )
                                 if self.logger:
-                                    self.logger.error(
-                                        "task_failed",
-                                        f"Task [{task.id}] failed after "
-                                        f"{max_retries} attempts without "
-                                        f"writing its report: "
-                                        f"{error_msg[:200]}",
-                                        task_id=task.id,
-                                        data={
-                                            "error": error_msg[:500],
-                                            "duration_sec": duration,
-                                            "attempts": max_retries,
-                                            "reason": "report_deliverable_missing",
-                                        },
-                                    )
+                                    if escalated:
+                                        self.logger.info(
+                                            "task_held_for_human_decision",
+                                            f"Task [{task.id}] is held for a "
+                                            f"human decision: it delivered no "
+                                            f"report and the refiner says "
+                                            f"splitting cannot fix it",
+                                            task_id=task.id,
+                                            data={
+                                                "error": error_msg[:500],
+                                                "duration_sec": duration,
+                                                "attempts": max_retries,
+                                                "reason": "report_deliverable_missing",
+                                            },
+                                        )
+                                    else:
+                                        self.logger.error(
+                                            "task_failed",
+                                            f"Task [{task.id}] failed after "
+                                            f"{max_retries} attempts without "
+                                            f"writing its report: "
+                                            f"{error_msg[:200]}",
+                                            task_id=task.id,
+                                            data={
+                                                "error": error_msg[:500],
+                                                "duration_sec": duration,
+                                                "attempts": max_retries,
+                                                "reason": "report_deliverable_missing",
+                                            },
+                                        )
                                 return False
                         elif is_audit or expects_clean_tree:
                             if self.logger:
@@ -8789,7 +9043,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             # attempt): same downstream treatment as the
                             # test-failed branch — refine once, mark as
                             # failed, return False.
-                            self._refine_after_failure(
+                            #
+                            # 2026-12-04: unless the refiner escalated the
+                            # task to a human, in which case it is NOT
+                            # marked failed.
+                            escalated = self._refine_after_failure(
                                 task=task,
                                 coder_response="",
                                 result_context=error_msg,
@@ -8798,27 +9056,44 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 failure=failure,
                                 occurrence=occurrence,
                                 extra_attempt_granted=extra_attempt_granted,
-                            )
-                            self.task_manager.record_task_failure(
-                                task.id, error_msg,
-                            )
+                            ) is REFINER_ESCALATED
+                            if not escalated:
+                                self.task_manager.record_task_failure(
+                                    task.id, error_msg,
+                                )
                             duration = int(
                                 time.monotonic() - task_start_time,
                             )
                             if self.logger:
-                                self.logger.error(
-                                    "task_failed",
-                                    f"Task [{task.id}] failed after "
-                                    f"{max_retries} empty-diff attempts: "
-                                    f"{error_msg[:200]}",
-                                    task_id=task.id,
-                                    data={
-                                        "error": error_msg[:500],
-                                        "duration_sec": duration,
-                                        "attempts": max_retries,
-                                        "reason": "empty_diff_no_changes",
-                                    },
-                                )
+                                if escalated:
+                                    self.logger.info(
+                                        "task_held_for_human_decision",
+                                        f"Task [{task.id}] is held for a human "
+                                        f"decision: it produced an empty diff "
+                                        f"and the refiner says splitting "
+                                        f"cannot fix it",
+                                        task_id=task.id,
+                                        data={
+                                            "error": error_msg[:500],
+                                            "duration_sec": duration,
+                                            "attempts": max_retries,
+                                            "reason": "empty_diff_no_changes",
+                                        },
+                                    )
+                                else:
+                                    self.logger.error(
+                                        "task_failed",
+                                        f"Task [{task.id}] failed after "
+                                        f"{max_retries} empty-diff attempts: "
+                                        f"{error_msg[:200]}",
+                                        task_id=task.id,
+                                        data={
+                                            "error": error_msg[:500],
+                                            "duration_sec": duration,
+                                            "attempts": max_retries,
+                                            "reason": "empty_diff_no_changes",
+                                        },
+                                    )
                             return False
 
                     # Inline spec+code self-review (DP3).
@@ -9217,21 +9492,39 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             )
                         continue
 
-                    self._refine_after_failure(
+                    # 2026-12-04: ``True`` when the refiner escalated the
+                    # task to a human instead of splitting it. The task
+                    # must then NOT be marked failed.
+                    escalated = self._refine_after_failure(
                         task, coder_response, result_context, "", 1,
                         failure=failure, occurrence=occurrence,
                         extra_attempt_granted=extra_attempt_granted,
-                    )
+                    ) is REFINER_ESCALATED
 
                     print("All retries exhausted for this run.")
-                    self._record_failure_or_supersede(task, error_msg)
+                    # 2026-12-04: an escalated task is NOT failed — a
+                    # human has been asked, and the open decision holds
+                    # this task and its downstream out of the schedule.
+                    if not escalated:
+                        self._record_failure_or_supersede(task, error_msg)
                     duration = int(time.monotonic() - task_start_time)
                     if self.logger:
-                        self.logger.error("task_failed",
-                                          f"Task [{task.id}] failed after all retries: {error_msg[:200]}",
-                                          task_id=task.id,
-                                          data={"error": error_msg[:500], "duration_sec": duration,
-                                                "attempts": max_retries})
+                        if escalated:
+                            self.logger.info(
+                                "task_held_for_human_decision",
+                                f"Task [{task.id}] is held for a human decision: "
+                                f"the refiner says splitting it cannot fix the "
+                                f"failure",
+                                task_id=task.id,
+                                data={"error": error_msg[:500], "duration_sec": duration,
+                                      "attempts": max_retries},
+                            )
+                        else:
+                            self.logger.error("task_failed",
+                                              f"Task [{task.id}] failed after all retries: {error_msg[:200]}",
+                                              task_id=task.id,
+                                              data={"error": error_msg[:500], "duration_sec": duration,
+                                                    "attempts": max_retries})
                     return False
 
             except QuotaWaitExhausted as exc:
@@ -12014,6 +12307,35 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         """
         Refine task list after a task failure.
 
+        The refiner has THREE outcomes, and this method is where they
+        are told apart (2026-12-04):
+
+        1. **Split / modify the task list.**  The normal answer.  The
+           refiner's reply is a task list, it is applied through
+           :meth:`_apply_refiner_structure` and the plan carries on.
+           This path is byte-for-byte what it was before the third
+           outcome existed.
+        2. **Keep refining / change nothing.**  The reply is a task
+           list that says the same thing the current list says.  The
+           plan is left alone and the caller decides what a task that
+           did not get fixed is (see :meth:`_record_failure_or_supersede`).
+        3. **Escalate to a human** (``ESCALATE_TO_HUMAN``).  The
+           refiner says that decomposing the task cannot possibly fix
+           it — the problem is in the acceptance criterion, in a layer
+           the task is forbidden to change, or in a requirement that
+           contradicts itself.  The executor then asks a human (see
+           :meth:`_escalate_refiner_to_human`) and the task is NOT
+           marked failed: the open HITL decision holds this task and
+           everything downstream of it out of the schedule
+           (:meth:`_decision_blocked_tasks`), and answering the
+           question releases them again.
+
+        Returns:
+            :data:`REFINER_ESCALATED` when the failure was escalated to
+            a human — the caller must then NOT write the task's failure
+            down.  ``False`` for every other outcome, including a
+            refinement that changed nothing.
+
         Args:
             task: Failed task
             coder_response: Last AI implementation attempt
@@ -12104,7 +12426,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             "task_count": len(self.task_manager.tasks),
                         },
                     )
-                return
+                return False
         # 2026-10-23 — defence in depth. The executor's dispatch (see
         # ``_failure_disposition``) already keeps a verifier timeout
         # away from the refiner, but this method is also called from
@@ -12140,7 +12462,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         "lineage": self._lineage_id(task.id),
                     },
                 )
-            return
+            return False
         # 2026-10-19 — the split gate. Placed AFTER the run-level cap
         # check on purpose: a run that is out of refinement budget must
         # report *that* it is out of budget, not silently report
@@ -12182,7 +12504,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         "lineage": self._lineage_id(task.id),
                     },
                 )
-            return
+            return False
         # 2026-10-16 — the per-task breakdown cap that applies to EVERY
         # task, reviving ``EXECUTOR_BREAKDOWN_MAX`` (dead since
         # ``_breakdown_task`` was deleted). Checked before the
@@ -12217,7 +12539,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         "task_count": len(self.task_manager.tasks),
                     },
                 )
-            return
+            return False
         # 2026-10-13 — per-task repair breakdown budget. Same shape as
         # the run-wide cap above, one level down: a repair task that has
         # already been split once and fails again is offered one more
@@ -12249,7 +12571,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         "task_count": len(self.task_manager.tasks),
                     },
                 )
-            return
+            return False
         # A detail refine does NOT spend the shared budget: it is a
         # targeted fix, not a plan restructure, and charging it there
         # would let an unrelated budget eat a chance it does not
@@ -12292,7 +12614,15 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 # can see that the task failed in SEVERAL different
                 # ways and not only in the last one.
                 + self._failure_history_block(self._lineage_id(task.id))
+                # The three outcomes the refiner may choose between.
+                # It sits right behind the classification block, which
+                # the prompt tells the refiner to read FIRST.
+                + _REFINER_OUTCOMES_BLOCK
             ) + result_context
+        else:
+            # No classification, but the refiner still has three
+            # outcomes to choose between.
+            result_context = _REFINER_OUTCOMES_BLOCK + result_context
 
         print("Refining task list...")
         if self.logger:
@@ -12300,23 +12630,32 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                              task_id=task.id,
                              data={"title": task.title, "result_preview": result_context[:200]})
         current_tasks_dict = [t.model_dump() for t in self.task_manager.tasks]
+        # 2026-12-04 — the refiner may answer with a third outcome
+        # (``ESCALATE_TO_HUMAN``).  It does not travel through the
+        # return value (that is the task list, and a verdict is not a
+        # task), so the reply is read where it is produced — see
+        # :class:`_RefinerReplyProbe`.
+        probe = _attach_refiner_probe(self.refiner)
         try:
-            updated_tasks = self.refiner.refine(
-                requirement=self.task_manager.requirement,
-                tasks=current_tasks_dict,
-                last_coder_response=coder_response,
-                last_result=result_context,
-                file_context="",  # no-bulk-context: drop the snapshot
-                exit_code=exit_code,
-                last_task_id=task.id,
-                # The necessity audit reads what the project provides.
-                # Without this the collect-only probe, the empty-shell
-                # check and the environment check never fire outside
-                # the tests.
-                project_index=_necessity_project_index(
-                    self.project_dir, current_tasks_dict, task.id
-                ),
-            )
+            try:
+                updated_tasks = self.refiner.refine(
+                    requirement=self.task_manager.requirement,
+                    tasks=current_tasks_dict,
+                    last_coder_response=coder_response,
+                    last_result=result_context,
+                    file_context="",  # no-bulk-context: drop the snapshot
+                    exit_code=exit_code,
+                    last_task_id=task.id,
+                    # The necessity audit reads what the project provides.
+                    # Without this the collect-only probe, the empty-shell
+                    # check and the environment check never fire outside
+                    # the tests.
+                    project_index=_necessity_project_index(
+                        self.project_dir, current_tasks_dict, task.id
+                    ),
+                )
+            finally:
+                _detach_refiner_probe(self.refiner, probe)
             # 2026-09-17 (C1): the refiner's parsed conclusion is an
             # auditable artifact, not just an in-memory return value.
             self._persist_refiner_output(
@@ -12356,7 +12695,60 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             if self.logger:
                 self.logger.error("refine_failed", f"Refiner threw exception for task [{task.id}]: {e}",
                                   task_id=task.id, data={"error": str(e)[:500]})
-            return
+            return False
+
+        # 2026-12-04 — the third outcome.  The refiner said "splitting
+        # this cannot work, a human has to decide": ask the human, and
+        # do NOT write the task's fate down.
+        #
+        # It is checked BEFORE the delta is compared, because an
+        # escalation reply carries no task list: the refiner returns
+        # the list unchanged, and without this branch that would read
+        # as "the refiner had nothing to say" — the old behaviour,
+        # which is the behaviour this outcome exists to replace.
+        escalation_reply = (
+            probe.escalation_reply if probe is not None else None
+        )
+        if escalation_reply is not None:
+            escalation = _escalation_from_reply(escalation_reply)
+            if escalation is None:
+                # An escalation that cannot be asked is not an
+                # escalation: it is a refiner that gave up.  The old
+                # behaviour (the task fails) is the honest answer to
+                # that, and it is what happens below.
+                if self.logger:
+                    self.logger.warning(
+                        "refiner_escalation_invalid",
+                        (
+                            f"Refiner asked to escalate task [{task.id}] to a "
+                            f"human, but the request cannot be asked (it "
+                            f"needs a reason, a question and at least one "
+                            f"option); treating it as a normal refinement."
+                        ),
+                        task_id=task.id,
+                        data={
+                            "why_split_wont_help": str(
+                                escalation_reply.get("why_split_wont_help") or ""
+                            )[:200],
+                            "has_question": bool(
+                                str(escalation_reply.get("question") or "").strip()
+                            ),
+                            "option_count": len(
+                                escalation_reply.get("options") or []
+                            ),
+                        },
+                    )
+            elif self._escalate_refiner_to_human(
+                task,
+                escalation=escalation,
+                failure=failure,
+                occurrence=occurrence,
+            ):
+                # The question is open.  The HITL gate holds this task
+                # and everything downstream of it until a human
+                # answers; the task keeps the status it had, so it is
+                # still there to run once the gate opens.
+                return REFINER_ESCALATED
 
         old_tasks_repr = json.dumps(current_tasks_dict, sort_keys=True)
         new_tasks_repr = json.dumps(updated_tasks, sort_keys=True)
@@ -12373,7 +12765,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                         f"Refiner dropped {len(dropped)} pending tasks, rejecting",
                                         task_id=task.id,
                                         data={"dropped_ids": list(dropped)})
-                return
+                return False
 
             # Enforce the workspace allow-list on NEW sub-tasks only
             # (siblings / pre-existing tasks keep their own
@@ -12451,7 +12843,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 # retry will rebuild the view from disk anyway.
                 # For now, swallowing keeps the dispatcher alive
                 # without losing the disk write.
-                return
+                return False
             old_count = len(current_tasks_dict)
             new_count = len(self.task_manager.tasks)
             print(f"Task list updated. Total tasks: {new_count}")
@@ -12466,6 +12858,138 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 self.logger.info("refine_no_change",
                                  f"Refiner returned no changes for task [{task.id}]",
                                  task_id=task.id)
+        return False
+
+    def _escalate_refiner_to_human(
+        self,
+        task: SubTask,
+        *,
+        escalation: Dict[str, Any],
+        failure: Failure | None = None,
+        occurrence: int = 0,
+    ) -> bool:
+        """Ask a human what to do about a task the refiner could not split.
+
+        2026-12-04.  The refiner said "decomposing this cannot fix it".
+        The question is asked through :func:`hitl.service.create_decision`
+        — the one path a decision is written down by — and the plan's
+        outlet is told about it by the service itself.
+
+        The task is NOT marked failed.  It keeps the status it had, and
+        the open decision holds it (and everything downstream of it)
+        out of the schedule through :meth:`_decision_blocked_tasks`;
+        answering the question releases them again.  Marking the task
+        failed would be a lie: nobody has decided anything yet.
+
+        Returns:
+            ``True`` when the question is open — the caller must not
+            write the failure down.  ``False`` when the question could
+            not be asked (no plan directory, a refused request, an
+            error): the caller then does what it did before this
+            outcome existed, and the task fails.
+        """
+        plan_dir = self._plan_directory()
+        if plan_dir is None:
+            if self.logger:
+                self.logger.warning(
+                    "refiner_escalation_failed",
+                    (
+                        f"Refiner asked to escalate task [{task.id}] to a "
+                        f"human, but this run has no plan directory to ask "
+                        f"in; treating it as a normal refinement."
+                    ),
+                    task_id=task.id,
+                    data={"why_split_wont_help": escalation["why_split_wont_help"][:500]},
+                )
+            return False
+
+        from hitl.models import DecisionRequest
+
+        try:
+            decision = hitl_service.create_decision(
+                DecisionRequest(
+                    plan_id=self.plan_id,
+                    source=REFINER_ESCALATION_SOURCE,
+                    task_id=task.id,
+                    question=escalation["question"],
+                    options=list(escalation["options"]),
+                    default_option=escalation["default_option"],
+                    failure_class=failure.kind if failure is not None else None,
+                    # Which refinement round raised the question.  The
+                    # refinement counter is what a reader counts
+                    # rounds with, and it is already at this round when
+                    # the refiner runs.
+                    round=max(1, int(getattr(self, "_refinement_count", 0) or 0)),
+                ),
+                plan_dir,
+                # The question has to wait for a person, not for the
+                # clock: this is the case where the plan itself cannot
+                # say what "done" means, so only a human can.  The
+                # expiry sweep must not answer it on the plan's behalf.
+                require_answer=True,
+                # ...and it has to stay answerable.  A plan whose
+                # outlet names nobody would otherwise close the
+                # question as ``unroutable`` before anybody could
+                # answer it — and a closed question holds nothing, so
+                # the task would run again into the same wall.
+                settle_unrouted=False,
+            )
+        except Exception as exc:  # noqa: BLE001 — a question that cannot be asked must not crash the run
+            if self.logger:
+                self.logger.warning(
+                    "refiner_escalation_failed",
+                    (
+                        f"Refiner asked to escalate task [{task.id}] to a "
+                        f"human, but the question could not be asked "
+                        f"({type(exc).__name__}: {exc}); falling back to the "
+                        f"old behaviour (the task fails)."
+                    ),
+                    task_id=task.id,
+                    data={
+                        "error": str(exc)[:500],
+                        "error_type": type(exc).__name__,
+                        "why_split_wont_help": escalation["why_split_wont_help"][:500],
+                    },
+                )
+            return False
+
+        decision_id = str(getattr(decision, "decision_id", "") or "")
+        self._persist_refiner_output(
+            task.id,
+            {
+                "kind": "refiner_escalation",
+                "decision_id": decision_id,
+                "plan_id": self.plan_id,
+                "task_id": task.id,
+                "failure_kind": failure.kind if failure is not None else None,
+                "failure_signature": failure.signature if failure is not None else None,
+                "failure_occurrences": occurrence,
+                "why_split_wont_help": escalation["why_split_wont_help"],
+                "question": escalation["question"],
+                "options": list(escalation["options"]),
+                "default_option": escalation["default_option"],
+                "diagnosis": escalation["diagnosis"],
+            },
+            suffix="_escalation",
+        )
+        if self.logger:
+            self.logger.info(
+                "refiner_escalated_to_human",
+                (
+                    f"Task [{task.id}] was escalated to a human: the refiner "
+                    f"says decomposing it cannot fix the failure. The task "
+                    f"and its downstream are held until the question is "
+                    f"answered."
+                ),
+                task_id=task.id,
+                data={
+                    "decision_id": decision_id,
+                    "task_id": task.id,
+                    "why_split_wont_help": escalation["why_split_wont_help"][:500],
+                    "failure_kind": failure.kind if failure is not None else None,
+                },
+            )
+        return True
 
     #: ``task_group`` prefix marking tasks the refiner does not own.
     #:
