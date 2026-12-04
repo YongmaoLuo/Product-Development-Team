@@ -12,6 +12,21 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The refiner can stop and ask a human instead of splitting again
+  (`backend/agent.py`).** When the refiner concludes that decomposing
+  cannot fix the failure — the problem is in the test standard, in a
+  layer the task may not touch, or the requirement contradicts itself
+  — it now answers `{"verdict": "ESCALATE_TO_HUMAN", ...}` instead of a
+  task list. The executor turns that into a HITL decision bound to the
+  task (`source="executor_refiner"`), does **not** mark the task
+  failed, and the open decision holds the task and everything
+  downstream of it out of the schedule until a human answers;
+  answering releases them. An escalation that gives no reason (empty
+  `why_split_wont_help`), or whose decision cannot be created, falls
+  back to the old behaviour — the task fails — so the outcome is never
+  silent. Normal splitting is unchanged: if the task can be split, it
+  is split.
+
 - **The execution-phase split gate stops asking for two identical
   failures (`backend/agent.py`, `backend/failure_classification.py`).**
   A task that failed three *different* ways — a hard timeout, a failing
