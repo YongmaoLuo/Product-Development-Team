@@ -11,6 +11,21 @@
 
 ### 判定语义变更
 
+- **验证 worker 现在除 `backend/` 外也把仓库根放进 `sys.path`
+  （`backend/verification_worker.py`）。** 父进程以 `cwd=backend/` 加
+  `python -m verification_worker` 启动子进程，因此路径上只有 `backend/`，
+  而 `backend/` 下有十五个模块用绝对前缀 `backend.` 导入同级模块——其中
+  `backend/prompts.py` 是模块级导入。于是
+  `verification_worker` → `verification.orchestrator` → `prompts` 这条链
+  抛出
+  `ModuleNotFoundError: No module named 'backend'`，
+  子进程在轮次开始之前就退出：父进程只看到退出码，`verification_worker.log`
+  是空的。仓库
+  根以**最低优先级**追加在路径末尾，因此 `backend/` 仍然优先命中所有扁平
+  顶层名，路径上已有的任何模块都不会被遮蔽；从仓库根启动的
+  `python -m backend.verification_worker` 形式不受影响。此前该配置下子进程
+  根本无法跑出结论，因此本次改动改变了哪些轮次能产出结论。
+
 - **新增临时探针工作流，用于定位 `pull_request_target` 启动失败
   （`.github/workflows/prt-v1-min.yml`、
   `.github/workflows/prt-v2-types.yml`、

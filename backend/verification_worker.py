@@ -130,6 +130,51 @@ _BACKEND_DIR = Path(__file__).resolve().parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
+#: The repository root — ``backend/``'s parent.
+#:
+#: Why it is needed at all
+#: -----------------------
+#: The first form above (``python -m verification_worker`` with
+#: ``cwd=backend/``) puts **only** ``backend/`` on ``sys.path``.  Fifteen
+#: modules under ``backend/`` import their siblings with the *absolute*
+#: ``backend.`` prefix — ``backend/prompts.py`` does it at module level
+#: (``from backend.framework.prompts import ...``) and the rest do it
+#: lazily inside functions — so with ``backend/`` alone on the path the
+#: import raises ``ModuleNotFoundError: No module named 'backend'``.
+#: The parent's own command line reaches that line through
+#: ``verification_worker`` → ``verification.orchestrator`` → ``prompts``,
+#: so the worker died before the round started and its log stayed at zero
+#: lines; the parent saw only an exit code.
+#:
+#: Why it is **appended** and not inserted
+#: ---------------------------------------
+#: The two directories must both be reachable, but they must not be
+#: equally loud.  ``backend/`` is the worker's own flat namespace:
+#: ``executor_facts``, ``config_paths``, ``prompts``, ``verification``
+#: and the rest are imported as **top-level** names by this file and by
+#: everything it drives.  The repository root is added **last**, at the
+#: lowest precedence on the path, so:
+#:
+#: * every top-level name still resolves inside ``backend/`` first — no
+#:   module of the same name at the repository root (``scripts``,
+#:   ``tools``, ``tests``, …) can shadow one of the worker's own
+#:   modules, whichever way the worker was started;
+#: * ``import backend.x`` still works, because ``backend`` is a package
+#:   under the repository root and nothing earlier on the path answers to
+#:   that name;
+#: * nothing already on ``sys.path`` — the standard library, the venv's
+#:   site-packages — can be shadowed by a stray file at the repository
+#:   root, because they all come first.
+#:
+#: The guard ``not in sys.path`` keeps the second startup form
+#: (``python -m backend.verification_worker`` from the repository root,
+#: where the root is already ``sys.path[0]``) from growing a duplicate
+#: entry and from changing the order that form already had.
+_REPO_ROOT = _BACKEND_DIR.parent
+
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
 from executor_facts import FactEmitter  # noqa: E402 — after the path bootstrap
 from config_paths import resolve_plans_dir  # noqa: E402 — after the path bootstrap
 
