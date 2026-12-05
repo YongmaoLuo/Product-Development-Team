@@ -75,6 +75,21 @@ and this project adheres to
   that restores the correct trigger. No runtime or judgment behaviour
   changes.
 
+- **The five temporary `pull_request_target` probe workflows are removed
+  (`.github/workflows/prt-v1-min.yml`, `.github/workflows/prt-v2-types.yml`,
+  `.github/workflows/prt-v3-closed.yml`, `.github/workflows/prt-v4-perms.yml`,
+  `.github/workflows/prt-v5-original-shape.yml`).** They were diagnostic
+  scaffolding for exactly one question — why does no `pull_request_target`
+  workflow in this repository start? The question is answered: five
+  variants, 26 runs across three branches, and every single run ended in
+  `startup_failure`, including the smallest one (`run: echo`, no activity
+  types, no `permissions` block). So "no `pull_request_target` workflow in
+  this repository can start" is now a demonstrated fact rather than an
+  inference from one workflow, and the probes have no question left to
+  answer, so they are deleted. `.github/workflows/cla.yml` is not touched:
+  its trigger stays `pull_request` and its comment about the trigger stays
+  as it is. No runtime or judgment behaviour changes.
+
 - **The CLA Assistant workflow now triggers on `pull_request` instead of
   `pull_request_target` (`.github/workflows/cla.yml`).** Every
   `pull_request_target` workflow in this repository failed to start

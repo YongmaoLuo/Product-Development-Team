@@ -57,6 +57,18 @@
   诊断用的，将由随后恢复正确触发器的改动一并删除。不涉及运行时或判定
   行为变更。
 
+- **五个临时 `pull_request_target` 探针工作流已删除
+  （`.github/workflows/prt-v1-min.yml`、`.github/workflows/prt-v2-types.yml`、
+  `.github/workflows/prt-v3-closed.yml`、`.github/workflows/prt-v4-perms.yml`、
+  `.github/workflows/prt-v5-original-shape.yml`）。** 它们只为一个问题而存在：
+  本仓库为什么没有任何 `pull_request_target` 工作流能启动？结论已拿到：五个
+  变体、跨三个分支共 26 次运行，每一次都以 `startup_failure` 告终，连最小的
+  那个（`run: echo`、没有 activity types、没有 `permissions` 块）也一样。因此
+  「本仓库任何 `pull_request_target` 工作流都无法启动」现在是被证明的事实，
+  而不是从单个工作流推断出来的结论；探针已无问题可答，故予删除。
+  `.github/workflows/cla.yml` 未改动：触发器仍是 `pull_request`，关于该触发器
+  的注释保持原样。不涉及运行时或判定行为变更。
+
 - **CLA Assistant 工作流改用 `pull_request` 触发（原为
   `pull_request_target`）（`.github/workflows/cla.yml`）。** 本仓库任何
   `pull_request_target` 工作流都无法启动（`startup_failure`，连最小的
