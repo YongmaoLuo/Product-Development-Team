@@ -12,6 +12,21 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **Temporary probe workflows added to isolate the `pull_request_target`
+  startup failure (`.github/workflows/prt-v1-min.yml`,
+  `.github/workflows/prt-v2-types.yml`,
+  `.github/workflows/prt-v3-closed.yml`,
+  `.github/workflows/prt-v4-perms.yml`,
+  `.github/workflows/prt-v5-original-shape.yml`).** `pull_request_target`
+  loads its workflow from the repository's default branch, so the previous
+  claim that "every `pull_request_target` workflow fails to start" was never
+  actually tested — only the original `cla.yml` was. These five minimal
+  variants vary the activity types, the `permissions` block and the
+  `issue_comment` pairing one at a time so the offending element can be
+  identified. They are diagnostics and are removed by the follow-up change
+  that restores the correct trigger. No runtime or judgment behaviour
+  changes.
+
 - **The CLA Assistant workflow now triggers on `pull_request` instead of
   `pull_request_target` (`.github/workflows/cla.yml`).** Every
   `pull_request_target` workflow in this repository failed to start
