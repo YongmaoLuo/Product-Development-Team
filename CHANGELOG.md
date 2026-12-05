@@ -12,6 +12,16 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The CLA Assistant workflow now triggers on `pull_request` instead of
+  `pull_request_target` (`.github/workflows/cla.yml`).** Every
+  `pull_request_target` workflow in this repository failed to start
+  (`startup_failure`, even a minimal `run: echo` one), so the required
+  `cla-assistant` status check was never reported and blocked every pull
+  request — including the maintainer's own. `pull_request` and
+  `issue_comment` both start normally. The action version, the allowlist
+  and the signature branch are unchanged, so allowlisted accounts still
+  pass without signing. No runtime or judgment behaviour changes.
+
 - **CI asks external contributors to sign a CLA before merge
   (`.github/workflows/cla.yml`).** A new workflow runs the CLA
   Assistant action on every pull request: an unsigned contributor gets

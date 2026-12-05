@@ -11,6 +11,14 @@
 
 ### 判定语义变更
 
+- **CLA Assistant 工作流改用 `pull_request` 触发（原为
+  `pull_request_target`）（`.github/workflows/cla.yml`）。** 本仓库任何
+  `pull_request_target` 工作流都无法启动（`startup_failure`，连最小的
+  `run: echo` 版也一样），导致必需检查 `cla-assistant` 从未上报，拦住
+  了所有 PR——包括维护者自己的。`pull_request` 与 `issue_comment` 均正常
+  启动。action 版本、allowlist 与签名分支均未改动，被豁免的账号仍然无需
+  签署即可通过。不涉及运行时或判定行为变更。
+
 - **CI 新增外部贡献 CLA 签署检查（`.github/workflows/cla.yml`）。**
   新增 CLA Assistant 工作流：未签署的贡献者会收到失败的检查状态与
   签署指引，在 PR 中回复
