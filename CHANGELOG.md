@@ -12,6 +12,18 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **CI asks external contributors to sign a CLA before merge
+  (`.github/workflows/cla.yml`).** A new workflow runs the CLA
+  Assistant action on every pull request: an unsigned contributor gets
+  a failing status check and a comment with instructions, and signs by
+  posting the declaration
+  `I have read the CLA Document and I hereby sign the CLA`.
+  Signatures are committed to the `cla-signatures` branch at
+  `signatures/version1/cla.json`; the maintainer account and bots are
+  allowlisted. The agreement text lives in `CLA.md`, with a bilingual
+  signing guide in `CONTRIBUTING.md`. No runtime or judgment
+  behaviour changes.
+
 - **The refiner can stop and ask a human instead of splitting again
   (`backend/agent.py`).** When the refiner concludes that decomposing
   cannot fix the failure — the problem is in the test standard, in a
