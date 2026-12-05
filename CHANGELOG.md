@@ -151,6 +151,21 @@ and this project adheres to
   0.2.1 section below; it is named here as well, so this release's
   unreleased record still points at the commit it backfills.
 
+- **The comment above the `pull_request` trigger said something false and now
+  says what is true (`.github/workflows/cla.yml`).** The old sentence claimed
+  the repository was private and had no external forks. It is public and
+  allows forking, and the fork pull request approval policy is set to
+  `all_external_contributors`, so an external contributor's workflow run waits
+  for a maintainer's approval, and the diff is visible before that approval.
+  The trigger itself is unchanged: `pull_request_target` cannot start any
+  workflow in this repository — every attempt, the minimal variant included,
+  ends in `startup_failure` — so the trigger stays `pull_request`. The cost of
+  that choice is now stated as it is: `pull_request` runs the workflow from
+  the pull request's head branch, so a contributor could in principle put a
+  job with the same name in their own branch and turn the required check
+  green. The trigger, the permissions, the jobs and the action parameters are
+  untouched; only the comment text changes.
+
 ## [0.2.1] - 2026-12-02
 
 **PDT 0.2.1 — one writer for the state, a queue in front of the verification

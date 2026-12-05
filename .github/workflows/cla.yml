@@ -6,7 +6,10 @@ on:
   # 2026-12-05：原为 pull_request_target。实测本仓库**任何** pull_request_target
   # 工作流都 startup_failure（连最小 echo 版也一样），而 pull_request / issue_comment
   # 正常。为了让 cla-assistant 这个必需检查真的能上报，改用 pull_request。
-  # 代价：同仓 PR 用 head 分支的工作流（可写 token）；本仓私有、无外部 fork。
+  # 代价：pull_request 跑的是 PR head 分支里的工作流，提交 PR 的人理论上可以在自己的
+  # 分支里放一个同名 job，把必需检查骗绿。缓解措施（已生效）：本仓库是 public 且允许
+  # fork，因此 fork PR 工作流的审批策略已设为 all_external_contributors ——
+  # 外部贡献者的 PR 工作流需要维护者点批准才运行，批准前即可查看 diff。
   pull_request:
     types: [opened, closed, synchronize]
 
