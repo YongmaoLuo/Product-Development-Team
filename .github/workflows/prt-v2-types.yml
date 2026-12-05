@@ -1,0 +1,9 @@
+name: "prt-v2-types"
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+jobs:
+  v2:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "v2: pull_request_target + types opened/synchronize, no permissions"

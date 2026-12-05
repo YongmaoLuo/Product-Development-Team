@@ -1,0 +1,8 @@
+name: "prt-v1-min"
+on:
+  pull_request_target:
+jobs:
+  v1:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "v1: pull_request_target, no types, no permissions"
