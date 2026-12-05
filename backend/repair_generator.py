@@ -72,6 +72,7 @@ import json
 import re
 import os
 import sys
+import hashlib
 from pathlib import Path
 from typing import (
     Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple,
@@ -4274,6 +4275,28 @@ class _RepairContentGeneratorMixin:
         # ``/start`` in another process can re-open this conversation
         # instead of paying for the whole context again.
         persist_repair_content_session(self.plan_dir, session)
+        # 2026-12-05 — observability, before the parse. The raw reply is
+        # written FIRST and unconditionally: a parse that raises, or a
+        # reply that leaves nothing usable, is exactly the case the file
+        # has to exist for. Nothing below this line reads what these
+        # helpers return — the parse and the raise are untouched.
+        # The whole block is wrapped so an observability failure can
+        # never become a generation failure — that would make the
+        # instrument the cause of the thing it was added to diagnose.
+        try:
+            _persist_repair_raw_reply(self.plan_dir, round_number, response)
+            _log_repair_reply(
+                "pre", round_number,
+                {
+                    "failed_vp_ids": failed_vp_ids,
+                    **_repair_reply_fingerprint(response),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — observability only
+            print(
+                f"[Repair] repair_content_reply_pre_failed "
+                f"round={round_number}: {type(exc).__name__}: {exc}"
+            )
         contents = _parse_repair_contents_response(response, failed_vps)
         # One defect, one task.  The model is asked for one row per
         # failed verification point, and it usually answers that way —
@@ -4284,6 +4307,31 @@ class _RepairContentGeneratorMixin:
         # turns it into tasks, and a caller may hand it several rows
         # for one defect on purpose.
         contents = one_row_per_defect(contents, round_number)
+        # 2026-12-05 — observability, after the parse. ``drop_counts`` is
+        # a read-only mirror of the parser's rules (see
+        # :func:`_repair_reply_drop_counts`); ``deduped`` is the number
+        # :func:`one_row_per_defect` removed. Read-only: the raise below
+        # still fires on exactly the same condition.
+        try:
+            _drop_counts = _repair_reply_drop_counts(response, failed_vps)
+            _log_repair_reply(
+                "post", round_number,
+                {
+                    "failed_vp_ids": failed_vp_ids,
+                    "kept": len(contents),
+                    "kept_vp_ids": [
+                        str(c.get("failed_vp_id", "")) for c in contents
+                        if isinstance(c, dict)
+                    ],
+                    "deduped": _drop_counts["kept_by_parser"] - len(contents),
+                    "drop_counts": _drop_counts,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — observability only
+            print(
+                f"[Repair] repair_content_reply_post_failed "
+                f"round={round_number}: {type(exc).__name__}: {exc}"
+            )
         if not contents:
             # The model answered, but with nothing we can turn into a
             # task. With >=1 failed VP in hand that is a generation
@@ -4461,6 +4509,220 @@ def _parse_repair_contents_response(
             "intent_check": _normalise_intent_check(item.get("intent_check")),
         })
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# Repair-content reply observability (2026-12-05)
+# ---------------------------------------------------------------------------
+#
+# The 2026-12-05 02:28 incident: the model answered with a well-formed
+# envelope (2 ``tasks`` + 2 ``escalations``) and
+# :meth:`_RepairContentGeneratorMixin.generate_repair_contents` still
+# raised ``RepairGenerationError`` ("returned no usable task"). Nothing
+# in the run recorded what ``response`` actually was — not its type, not
+# its length, not its content — so the drop could not be attributed to
+# any step of the parse.
+#
+# The three helpers below exist ONLY to make that answer observable:
+#
+#   * :func:`_repair_reply_fingerprint` — what came back (type / len /
+#     sha256 / does it start with ``{`` / does ``json.loads`` accept it).
+#   * :func:`_repair_reply_drop_counts` — a READ-ONLY mirror of the drop
+#     rules in :func:`_parse_repair_contents_response`, so a log line can
+#     say WHY rows disappeared instead of only how many survived.
+#   * :func:`_persist_repair_raw_reply` — the raw reply on disk, so the
+#     next incident is a file read rather than a transcript hunt.
+#
+# HARD RULE: none of them may change a verdict. They are called around
+# the parse, never instead of it; they return nothing the parse uses;
+# and each one catches its own failures and reports them on stdout rather
+# than raising — an observability path that can throw would turn a
+# repairable round into a generation failure, which is exactly the
+# failure mode this was added to diagnose.
+#
+# The mirror in :func:`_repair_reply_drop_counts` duplicates the parser's
+# rules on purpose (the parser's return value is untouched). If the
+# parser's rules change and this mirror does not, the LOG numbers drift —
+# the parse result stays correct. That asymmetry is deliberate: a wrong
+# log line is recoverable, a wrong parse is not.
+
+#: Raw replies land in the plan directory under this prefix, one file per
+#: round: ``verification_repair_raw_round{round_number}.json``.
+REPAIR_RAW_REPLY_PREFIX = "verification_repair_raw_round"
+
+#: How many rounds of raw replies the plan directory keeps. Older rounds
+#: are deleted after each write.
+REPAIR_RAW_REPLY_KEEP_ROUNDS = 5
+
+_REPAIR_RAW_REPLY_ROUND_RE = re.compile(
+    rf"^{re.escape(REPAIR_RAW_REPLY_PREFIX)}(\d+)\.json$"
+)
+
+
+def _repair_reply_text(response: Any) -> str:
+    """A stable text form of ``response`` for hashing / prefix checks.
+
+    A ``str`` reply is its own text. Anything else is rendered with
+    ``json.dumps`` (falling back to ``repr``), so a dict reply still gets
+    a fingerprint. Never raises.
+    """
+    if isinstance(response, str):
+        return response
+    try:
+        return json.dumps(response, ensure_ascii=False, sort_keys=True)
+    except Exception:  # noqa: BLE001 — fingerprinting must not fail
+        return repr(response)
+
+
+def _repair_reply_fingerprint(response: Any) -> Dict[str, Any]:
+    """What the reply IS, before anything is parsed out of it.
+
+    Records the exception TYPE when ``json.loads`` refuses the reply —
+    a swallowed parse error is what made the incident un diagnosable.
+    Never raises.
+    """
+    text = _repair_reply_text(response)
+    fingerprint: Dict[str, Any] = {
+        "type": type(response).__name__,
+        "len": len(text),
+        "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+        # ``None`` for a non-string reply: "starts with ``{``" is a
+        # question about text, and a dict has no leading whitespace to
+        # strip.
+        "stripped_startswith_brace": (
+            response.strip().startswith("{") if isinstance(response, str)
+            else None
+        ),
+    }
+    try:
+        json.loads(response if isinstance(response, str) else text)
+        fingerprint["json_loads"] = "ok"
+    except Exception as exc:  # noqa: BLE001 — the type is the finding
+        fingerprint["json_loads"] = f"fail:{type(exc).__name__}"
+    return fingerprint
+
+
+def _repair_reply_drop_counts(
+    response: Any,
+    failed_vps: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Why rows would be dropped, counted without dropping anything.
+
+    Mirrors :func:`_parse_repair_contents_response`'s rules read-only.
+    ``empty_title`` / ``empty_description`` are NOT mutually exclusive:
+    a row with both empty increments both, because the parser's own
+    condition is a single ``not title or not description``.
+    """
+    counts: Dict[str, Any] = {
+        "response_is_dict": isinstance(response, dict),
+        "tasks_is_list": False,
+        "raw_task_rows": 0,
+        "non_dict_rows": 0,
+        "unknown_vp": 0,
+        "empty_title": 0,
+        "empty_description": 0,
+        "positional_fallback": 0,
+        "kept_by_parser": 0,
+    }
+    if not isinstance(response, dict):
+        return counts
+    raw_tasks = response.get("tasks")
+    if not isinstance(raw_tasks, list):
+        return counts
+    counts["tasks_is_list"] = True
+    counts["raw_task_rows"] = len(raw_tasks)
+    failed_by_id = {
+        str(vp.get("id", "")): vp for vp in failed_vps if vp.get("id")
+    }
+    for idx, item in enumerate(raw_tasks):
+        if not isinstance(item, dict):
+            counts["non_dict_rows"] += 1
+            continue
+        failed_vp_id = str(item.get("failed_vp_id", "") or "")
+        if not failed_vp_id and idx < len(failed_vps):
+            failed_vp_id = str(failed_vps[idx].get("id", ""))
+            counts["positional_fallback"] += 1
+        if not failed_vp_id or failed_vp_id not in failed_by_id:
+            counts["unknown_vp"] += 1
+            continue
+        title = str(item.get("title", "") or "").strip()
+        description = str(item.get("description", "") or "").strip()
+        if not title:
+            counts["empty_title"] += 1
+        if not description:
+            counts["empty_description"] += 1
+        if not title or not description:
+            continue
+        counts["kept_by_parser"] += 1
+    return counts
+
+
+def _persist_repair_raw_reply(
+    plan_dir: Path,
+    round_number: int,
+    response: Any,
+) -> Optional[Path]:
+    """Write the raw reply next to the plan; keep the last 5 rounds.
+
+    A ``str`` reply is written VERBATIM, so the file's content is the
+    reply byte-for-byte. Anything else is written as JSON. A reply that
+    cannot be serialised at all is written as a ``repr`` wrapper rather
+    than dropped — losing the evidence is the one outcome this must not
+    have. Never raises.
+    """
+    try:
+        target = plan_dir / f"{REPAIR_RAW_REPLY_PREFIX}{round_number}.json"
+        if isinstance(response, str):
+            payload = response
+        else:
+            try:
+                payload = json.dumps(response, ensure_ascii=False, indent=2)
+            except Exception:  # noqa: BLE001 — unserialisable, keep a trace
+                payload = json.dumps(
+                    {"unserialisable_repr": repr(response)},
+                    ensure_ascii=False, indent=2,
+                )
+        target.write_text(payload, encoding="utf-8")
+        # Retention: newest 5 rounds survive. Rounds are ordered by their
+        # own number, not by mtime — a re-run of an old round must not
+        # evict a newer one.
+        rounds: List[tuple] = []
+        for path in plan_dir.glob(f"{REPAIR_RAW_REPLY_PREFIX}*.json"):
+            match = _REPAIR_RAW_REPLY_ROUND_RE.match(path.name)
+            if match:
+                rounds.append((int(match.group(1)), path))
+        rounds.sort(key=lambda item: item[0])
+        for _round, path in rounds[:-REPAIR_RAW_REPLY_KEEP_ROUNDS]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return target
+    except Exception as exc:  # noqa: BLE001 — never break the round
+        print(
+            f"[Repair] repair_content_reply_persist_failed "
+            f"round={round_number}: {type(exc).__name__}: {exc}"
+        )
+        return None
+
+
+def _log_repair_reply(
+    stage: str,
+    round_number: int,
+    payload: Dict[str, Any],
+) -> None:
+    """One structured stdout line about the reply. Never raises."""
+    try:
+        print(
+            f"[Repair] repair_content_reply_{stage} "
+            f"round={round_number} "
+            + json.dumps(payload, ensure_ascii=False, default=str)
+        )
+    except Exception as exc:  # noqa: BLE001 — never break the round
+        print(
+            f"[Repair] repair_content_reply_{stage}_log_failed "
+            f"round={round_number}: {type(exc).__name__}: {exc}"
+        )
 
 
 # ---------------------------------------------------------------------------
