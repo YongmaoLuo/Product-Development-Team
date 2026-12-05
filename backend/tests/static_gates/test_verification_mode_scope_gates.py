@@ -2262,8 +2262,27 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # （仍是 `frontend/app.js` / `frontend/style.css` /
     # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
     # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-12-05（`fix/verification-hitl-exits`）：「验证阶段三处人工出口」落在
+    # ``verification_loop.py`` 上 —— 三个模块级提问函数
+    # （``_ask_human_about_unusable_repair`` /
+    # ``_ask_human_about_dead_end_without_repair`` /
+    # ``_ask_human_about_repair_budget_exhausted``），以及把它们接进自动循环的
+    # 三个调用点（repair 生成失败分支、``failures_without_repair_tasks`` 死路
+    # 分支、轮次预算耗尽的收尾）。本次改动已提交为 `7caa097`，账本因此新增一条
+    # （由 14 条增至 `共 15 条`，与本 gate 既定的「改动该文件的提交进账本」流程一致
+    # —— 上面 2026-11-28 那段记的就是由 13 条增至 14 条），最新一条按本 gate 的配对
+    # 写法记为 `7caa097 → 0bfbf3fbd7cb`，与现钉值一致。按本 gate 的既定流程把冻结
+    # 基线前移到本次提交态哈希 —— `shasum -a 256 backend/verification_loop.py` 的
+    # 实测输出（提交后工作树与 `git show HEAD:...` 的字节一致），也是本记录里最后
+    # 一个 sha256 —— 是
+    # `0bfbf3fbd7cb1e7ef0b8e5d63448ccba0002dc9bcb0fc4efeab3c2faf5027cdf`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/verification_loop.py": (
-        "04560ede04858ad2a569ca61498484d10ff4d9a84bee6545f816331d296abe2d"
+        "0bfbf3fbd7cb1e7ef0b8e5d63448ccba0002dc9bcb0fc4efeab3c2faf5027cdf"
     ),
 }
 
@@ -3261,6 +3280,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "7caa097",
     "e7639de",
     "ea05fa0",
     "e57237e",
