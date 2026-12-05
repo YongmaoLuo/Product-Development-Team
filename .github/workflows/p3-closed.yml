@@ -1,0 +1,9 @@
+name: "probe-p3-closed"
+on:
+  pull_request_target:
+    types: [opened, closed, synchronize]
+jobs:
+  p3:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "p3 pull_request_target + closed type, no permissions"

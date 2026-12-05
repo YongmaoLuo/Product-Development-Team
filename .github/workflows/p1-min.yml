@@ -1,0 +1,8 @@
+name: "probe-p1-min"
+on:
+  pull_request_target:
+jobs:
+  p1:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "p1 minimal pull_request_target, no permissions, no types"
