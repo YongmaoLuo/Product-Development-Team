@@ -29,6 +29,19 @@
   同时，repair 回复在解析前后都会被记录（类型、长度、sha256、原文落盘），让
   下一次发生时可查；这一部分行为中性，解析与抛错的触发条件一字未变。
 
+- **新增临时探针工作流，用于定位 `pull_request_target` 启动失败
+  （`.github/workflows/prt-v1-min.yml`、
+  `.github/workflows/prt-v2-types.yml`、
+  `.github/workflows/prt-v3-closed.yml`、
+  `.github/workflows/prt-v4-perms.yml`、
+  `.github/workflows/prt-v5-original-shape.yml`）。** `pull_request_target`
+  加载的是**默认分支**上的工作流，因此此前「任何 `pull_request_target`
+  工作流都无法启动」的结论其实从未被验证过——被验证的只有原来那份
+  `cla.yml`。这五个最小变体分别单独改变 activity types、`permissions`
+  块与 `issue_comment` 组合，以便定位到底是哪一项导致启动失败。它们是
+  诊断用的，将由随后恢复正确触发器的改动一并删除。不涉及运行时或判定
+  行为变更。
+
 - **CLA Assistant 工作流改用 `pull_request` 触发（原为
   `pull_request_target`）（`.github/workflows/cla.yml`）。** 本仓库任何
   `pull_request_target` 工作流都无法启动（`startup_failure`，连最小的
