@@ -1,0 +1,13 @@
+name: "prt-v4-perms"
+on:
+  pull_request_target:
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  statuses: write
+jobs:
+  v4:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "v4 - pull_request_target, no types, full permissions block"
