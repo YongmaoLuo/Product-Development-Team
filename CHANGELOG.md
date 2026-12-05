@@ -42,6 +42,24 @@ and this project adheres to
   behaviour-neutral, and the parse and its raise fire on exactly the
   same condition as before.
 
+- **The verification worker now puts the repository root on `sys.path`
+  as well as `backend/` (`backend/verification_worker.py`).** The parent
+  starts a round as a child process with `cwd=backend/` and
+  `python -m verification_worker`, so only `backend/` was on the path,
+  while fifteen modules under `backend/` import their siblings with the
+  absolute `backend.` prefix — `backend/prompts.py` does it at module
+  level. The chain `verification_worker` → `verification.orchestrator` →
+  `prompts` therefore raised
+  `ModuleNotFoundError: No module named 'backend'`,
+  and the child exited before the round began: the parent saw
+  an exit code and `verification_worker.log` stayed empty. The repository
+  root is appended at the lowest precedence, so `backend/` still wins
+  every flat top-level name and nothing already on the path can be
+  shadowed; the `python -m backend.verification_worker` form started
+  from the repository root is unchanged. The child could not reach a
+  verdict in this configuration at all, so this changes which rounds
+  produce one.
+
 - **Temporary probe workflows added to isolate the `pull_request_target`
   startup failure (`.github/workflows/prt-v1-min.yml`,
   `.github/workflows/prt-v2-types.yml`,
