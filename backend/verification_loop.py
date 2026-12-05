@@ -7622,6 +7622,214 @@ def _dead_end_terminal(
     )
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-05 — the two dead ends that used to ask nobody
+# ---------------------------------------------------------------------------
+#
+# Both branches below end a round with real failures and no repair work, and
+# both used to write a verdict and stop there: the operator was told the
+# plan stopped, but was never asked anything. The 4-VP incident ran the
+# whole way through — repair generation failed, the loop retried, the
+# subprocess died, the plan failed — without a single decision reaching
+# anybody.
+#
+# Both go through the orchestrator's ``_ask_a_human_about``, which is the
+# only writer of ``plan_decisions`` and the only path that pushes a
+# question out; no notification code is added here.
+
+
+def _ask_human_about_unusable_repair(
+    orch: Any, plan_dir: Path, round_num: int, result: Dict[str, Any],
+    report: Any = None,
+) -> str:
+    """Ask a human about a repair generation that ANSWERED with nothing usable.
+
+    2026-12-05. ``repair_generation_error_kind == "empty_parse"`` means the
+    model replied and the reply held no task the assembler could use — as
+    opposed to ``call_failed``, where the call itself broke and another
+    round may well succeed. Only the former asks: a retry re-asks the same
+    question and gets the same answer, so without a human the round budget
+    is spent on a loop that cannot converge.
+
+    Fail-open, like every other question in this module: a decision that
+    cannot be created is logged and the loop carries on with the behaviour
+    it had (retry the round). It is never silent, and it never takes the
+    round down.
+
+    Returns:
+        The decision id, or ``""`` when no question was asked.
+    """
+    from verification.orchestrator import (
+        REPAIR_UNUSABLE_DEFAULT_OPTION,
+        REPAIR_UNUSABLE_OPTIONS,
+    )
+
+    asker = getattr(orch, "_ask_a_human_about", None)
+    if not callable(asker):
+        _server.logger.warning(
+            "[repair-hitl] round %s: no _ask_a_human_about on the "
+            "orchestrator — the unusable-repair question was NOT asked",
+            round_num,
+        )
+        return ""
+
+    failed_ids = sorted(_round_failed_vp_ids(orch, report) or ())
+    detail = (
+        f"the failed verification points are {', '.join(failed_ids)}"
+        if failed_ids
+        else "the list of failed verification points could not be read"
+    )
+    # No raw-reply path is named: ``generate_repair_contents`` does not
+    # persist the model's reply anywhere, so there is no file to point the
+    # operator at. Naming one that does not exist would send them looking
+    # for evidence that was never written.
+    question = (
+        f"round {round_num}: repair-task generation returned a reply that "
+        f"could not be turned into any repair task, while failures were "
+        f"pending — {detail}. The model answered, so retrying asks it the "
+        f"same question and is unlikely to change the outcome. What should "
+        f"happen to this round?"
+    )
+    try:
+        return str(asker(
+            None,
+            None,
+            round_num,
+            question=question,
+            options=list(REPAIR_UNUSABLE_OPTIONS),
+            default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
+            vp_id=None,
+            check_open_question=False,
+            audit_event="verification_repair_unusable_decision_failed",
+        ) or "")
+    except Exception:  # noqa: BLE001 — a question is not a verdict
+        _server.logger.exception(
+            "[repair-hitl] round %s: could not ask about the unusable "
+            "repair generation — the round continues as before",
+            round_num,
+        )
+        return ""
+
+
+def _ask_human_about_dead_end_without_repair(
+    orch: Any, plan_dir: Path, round_num: int, failure_text: str,
+) -> str:
+    """Ask a human about a round that failed and produced no repair task.
+
+    2026-12-05. :data:`FAILURES_WITHOUT_REPAIR_TASKS_STOP_REASON` has
+    always documented this verdict as "handed to a human", but the branch
+    only wrote ``loop_stopped`` — the human was named in a docstring and
+    never asked. This asks.
+
+    Fail-open in the same way as
+    :func:`_ask_human_about_unusable_repair`: the terminal write that
+    follows is not disturbed by a question that could not be created.
+
+    Returns:
+        The decision id, or ``""`` when no question was asked.
+    """
+    from verification.orchestrator import (
+        REPAIR_UNUSABLE_DEFAULT_OPTION,
+        REPAIR_UNUSABLE_OPTIONS,
+    )
+
+    asker = getattr(orch, "_ask_a_human_about", None)
+    if not callable(asker):
+        _server.logger.warning(
+            "[repair-hitl] round %s: no _ask_a_human_about on the "
+            "orchestrator — the dead-end question was NOT asked",
+            round_num,
+        )
+        return ""
+
+    question = (
+        f"round {round_num}: this round has failed verification points but "
+        f"no repair task was produced for any of them ({failure_text}). "
+        f"Nothing will be repaired unless someone says what should happen. "
+        f"What should happen to this round?"
+    )
+    try:
+        return str(asker(
+            None,
+            None,
+            round_num,
+            question=question,
+            options=list(REPAIR_UNUSABLE_OPTIONS),
+            # The chain ends on this branch, so the default names the
+            # outcome the code actually produces when nobody replies:
+            # the plan stops and waits for an operator.
+            default_option="terminate_plan",
+            vp_id=None,
+            check_open_question=False,
+            audit_event="verification_dead_end_decision_failed",
+        ) or "")
+    except Exception:  # noqa: BLE001 — a question is not a verdict
+        _server.logger.exception(
+            "[repair-hitl] round %s: could not ask about the dead end — "
+            "the terminal write proceeds as before",
+            round_num,
+        )
+        return ""
+
+
+def _ask_human_about_repair_budget_exhausted(
+    plan_dir: Path, max_rounds: int, error: str, kind: Optional[str] = None,
+) -> str:
+    """Ask a human when the round budget ran out on a failing generator.
+
+    2026-12-05. The loop's tail is reached with no orchestrator in hand —
+    it belongs to a round that is over — so this calls
+    :func:`hitl.service.create_decision` directly. That is the same
+    function the orchestrator's ``_ask_a_human_about`` calls and the only
+    writer of ``plan_decisions``, so the question lands in the same table
+    and reaches the operator through the same outlet. No notification code
+    is added here.
+
+    Fail-open: a decision that cannot be created is logged and the
+    terminal write proceeds. It is never swallowed silently.
+
+    Returns:
+        The decision id, or ``""`` when no question was asked.
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+    from verification.orchestrator import (
+        REPAIR_UNUSABLE_DEFAULT_OPTION,
+        REPAIR_UNUSABLE_OPTIONS,
+        VERIFICATION_DECISION_SOURCE,
+    )
+
+    shape = (
+        "the model answered with a reply that could not be turned into a "
+        "repair task"
+        if kind == "empty_parse"
+        else "the repair-generation call itself failed"
+    )
+    question = (
+        f"the verification loop spent its whole round budget ({max_rounds} "
+        f"round(s)) retrying repair generation, and stopped without ever "
+        f"producing a repair task: {shape}. Last error: {error}. What "
+        f"should happen to this plan?"
+    )
+    request = DecisionRequest(
+        plan_id=Path(plan_dir).name,
+        source=VERIFICATION_DECISION_SOURCE,
+        question=question,
+        options=list(REPAIR_UNUSABLE_OPTIONS),
+        default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
+    )
+    try:
+        decision = create_decision(request, plan_dir)
+    except Exception:  # noqa: BLE001 — a question is not a verdict
+        _server.logger.exception(
+            "[repair-hitl] could not ask about the exhausted repair "
+            "budget for plan=%s — the terminal write proceeds as before",
+            Path(plan_dir).name,
+        )
+        return ""
+    return str(getattr(decision, "decision_id", "") or "")
+
+
 #: 2026-10-11 — independent protection counter for the undrained-repair
 #: stop. Deliberately separate from ``DEFAULT_MAX_VERIFICATION_ROUNDS``
 #: (which bounds verification rounds) and from
@@ -14032,6 +14240,14 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
             _record_terminal("failed", f"orchestrator_init_failed: {e}")
             return
 
+        # 2026-12-05 — why the LAST round's repair generation failed, when
+        # it did. Read at the budget-exhausted tail below: a plan that
+        # spent its whole round budget retrying a generator that kept
+        # answering with nothing usable must not stop without asking
+        # anybody, which is the shape the 4-VP incident ended in.
+        _last_repair_generation_error: Optional[str] = None
+        _last_repair_generation_kind: Optional[str] = None
+
         for round_num in range(start_round, max_rounds + 1):
             print(f"[Auto-Verification] Round {round_num}/{max_rounds}")
             # 2026-09-15: never start another round once the
@@ -14727,6 +14943,30 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                             _gen_state["stop_reason"] = "repair_generation_failed"
                             _gen_state["repair_generation_error"] = _gen_error
                             _gen_state["updated_at"] = datetime.now().isoformat()
+                        # 2026-12-05 — a generation failure that was an
+                        # ANSWER, not a fault, needs a human now. Retrying
+                        # asks the model the same question and gets the same
+                        # answer, so the round budget would be spent on a
+                        # loop that cannot converge — and the plan would end
+                        # without a single decision ever reaching anybody.
+                        #
+                        # Only ``empty_parse`` asks: a ``call_failed`` round
+                        # (timeout / outage / empty reply) is transient and
+                        # keeps today's behaviour exactly.
+                        #
+                        # Placed BEFORE ``_repair_generation_failed`` because
+                        # the statement after that call is pinned to
+                        # ``continue`` by
+                        # ``test_generation_failure_retries_instead_of_parking``.
+                        if result.get("repair_generation_error_kind") == "empty_parse":
+                            _ask_human_about_unusable_repair(
+                                orch, plan_dir, round_num, result, report,
+                            )
+                        # Remembered for the budget-exhausted tail below.
+                        _last_repair_generation_error = _gen_error
+                        _last_repair_generation_kind = result.get(
+                            "repair_generation_error_kind"
+                        )
                         _repair_generation_failed(plan_id, _gen_error)
                         # 2026-09-17: "生成失败也是要重试的，
                         # 给一个重试的机会，跟任何的任务一样". A generation
@@ -14771,6 +15011,15 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                             "：%s）",
                             round_num, _failure_text,
                             _own_reason or "（没有）",
+                        )
+                        # 2026-12-05 — the constant's docstring has always
+                        # said this verdict is handed to a human, but the
+                        # code only ever wrote ``loop_stopped`` and asked
+                        # nobody. This round has real failures and zero
+                        # repair tasks; the operator is the only one who can
+                        # say what happens to them, so ask.
+                        _ask_human_about_dead_end_without_repair(
+                            orch, plan_dir, round_num, _failure_text,
                         )
                         _dead_end_terminal(
                             plan_id,
@@ -15058,5 +15307,15 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
         "(start_round=%d max_rounds=%d) — stopping",
         plan_id, start_round, max_rounds,
     )
+    # 2026-12-05 — the budget ran out. If the rounds were spent retrying a
+    # repair generation that kept failing, the plan is about to stop
+    # without a single question having reached anybody — the exact end
+    # state of the 4-VP incident. Ask before the terminal write, so the
+    # operator is handed a decision rather than a closed plan.
+    if _last_repair_generation_error:
+        _ask_human_about_repair_budget_exhausted(
+            plan_dir, max_rounds,
+            _last_repair_generation_error, _last_repair_generation_kind,
+        )
     _record_terminal("loop_stopped", "max_rounds_reached")
 

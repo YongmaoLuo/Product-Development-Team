@@ -72,6 +72,7 @@ import json
 import re
 import os
 import sys
+import hashlib
 from pathlib import Path
 from typing import (
     Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple,
@@ -461,10 +462,28 @@ class RepairGenerationError(RuntimeError):
     """
 
     def __init__(self, message: str, *, round_number: int = 0,
-                 failed_vp_ids: Optional[List[str]] = None):
+                 failed_vp_ids: Optional[List[str]] = None,
+                 kind: str = "call_failed"):
         super().__init__(message)
         self.round_number = round_number
         self.failed_vp_ids = list(failed_vp_ids or [])
+        #: 2026-12-05 — *why* the generator produced nothing usable. The
+        #: two shapes used to be indistinguishable to the caller, and they
+        #: deserve opposite remedies:
+        #:
+        #:   * ``"call_failed"`` — the LLM call itself broke (provider
+        #:     outage, hard timeout, empty reply). Transient: another
+        #:     round may well succeed, so the auto-loop retries.
+        #:   * ``"empty_parse"`` — the call ANSWERED, and the answer held
+        #:     nothing the assembler can turn into a task. Structural:
+        #:     the model judged there was nothing it could repair (it
+        #:     returned ``escalations`` / an empty ``tasks`` list), so
+        #:     retrying asks the same question and gets the same answer.
+        #:     That round needs a HUMAN, not another attempt.
+        #:
+        #: The default is ``"call_failed"`` so every existing raise site
+        #: and every existing test keeps the retry semantics it had.
+        self.kind = str(kind or "call_failed")
 
 
 # ---------------------------------------------------------------------------
@@ -804,6 +823,18 @@ class RepairTaskGenerator:
         # an operator asks when a plan's verification failed and no
         # repair task appeared for one of the failures.
         self.filtered_vps: List[Dict[str, Any]] = []
+
+        # 2026-12-05 — everything in the model's most recent reply that did
+        # not become a usable repair task, each ``{"vp_id", "text",
+        # "kind"}``. Rewritten on every call for the same reason
+        # ``filtered_vps`` is: a generator does not outlive a round, so the
+        # attribute always describes the answer in hand. It is a *side
+        # channel* rather than a return value because
+        # ``generate_repair_contents`` returns the task content and this has
+        # to reach the orchestrator on the SUCCESS path too — a round can
+        # produce usable tasks AND carry content nobody could turn into one,
+        # which is exactly the 4-VP incident's shape.
+        self.last_unusable_content: List[Dict[str, Any]] = []
 
         # The failures the framework-fix guard refused to turn into repair
         # tasks, each with the fingerprint it matched on. Rewritten on
@@ -4162,6 +4193,11 @@ class _RepairContentGeneratorMixin:
                     silently ending the chain on rounds that had real
                     failures.
         """
+        # 2026-12-05 — cleared first, before every early return below
+        # (empty input, the framework-fix guard, the failure-class
+        # filter). A call that never reaches the LLM must not leave the
+        # PREVIOUS call's unusable content behind for the caller to read.
+        self.last_unusable_content = []
         if not failed_vps:
             return []
         # The framework-fix guard, before anything else. A defect the
@@ -4274,6 +4310,38 @@ class _RepairContentGeneratorMixin:
         # ``/start`` in another process can re-open this conversation
         # instead of paying for the whole context again.
         persist_repair_content_session(self.plan_dir, session)
+        # 2026-12-05 — observability, before the parse. The raw reply is
+        # written FIRST and unconditionally: a parse that raises, or a
+        # reply that leaves nothing usable, is exactly the case the file
+        # has to exist for. Nothing below this line reads what these
+        # helpers return — the parse and the raise are untouched.
+        # The whole block is wrapped so an observability failure can
+        # never become a generation failure — that would make the
+        # instrument the cause of the thing it was added to diagnose.
+        #
+        # It also runs before the unusable-content read below, so the raw
+        # reply is on disk even if that read ever went wrong.
+        try:
+            _persist_repair_raw_reply(self.plan_dir, round_number, response)
+            _log_repair_reply(
+                "pre", round_number,
+                {
+                    "failed_vp_ids": failed_vp_ids,
+                    **_repair_reply_fingerprint(response),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — observability only
+            print(
+                f"[Repair] repair_content_reply_pre_failed "
+                f"round={round_number}: {type(exc).__name__}: {exc}"
+            )
+        # 2026-12-05 — whatever the model returned that could not become a
+        # repair task. Read before the parse below, so an answer that
+        # yields NO usable task still carries that content to the caller:
+        # that round is exactly when the human is most needed.
+        self.last_unusable_content = _unusable_repair_content(
+            response, failed_vps,
+        )
         contents = _parse_repair_contents_response(response, failed_vps)
         # One defect, one task.  The model is asked for one row per
         # failed verification point, and it usually answers that way —
@@ -4284,6 +4352,31 @@ class _RepairContentGeneratorMixin:
         # turns it into tasks, and a caller may hand it several rows
         # for one defect on purpose.
         contents = one_row_per_defect(contents, round_number)
+        # 2026-12-05 — observability, after the parse. ``drop_counts`` is
+        # a read-only mirror of the parser's rules (see
+        # :func:`_repair_reply_drop_counts`); ``deduped`` is the number
+        # :func:`one_row_per_defect` removed. Read-only: the raise below
+        # still fires on exactly the same condition.
+        try:
+            _drop_counts = _repair_reply_drop_counts(response, failed_vps)
+            _log_repair_reply(
+                "post", round_number,
+                {
+                    "failed_vp_ids": failed_vp_ids,
+                    "kept": len(contents),
+                    "kept_vp_ids": [
+                        str(c.get("failed_vp_id", "")) for c in contents
+                        if isinstance(c, dict)
+                    ],
+                    "deduped": _drop_counts["kept_by_parser"] - len(contents),
+                    "drop_counts": _drop_counts,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — observability only
+            print(
+                f"[Repair] repair_content_reply_post_failed "
+                f"round={round_number}: {type(exc).__name__}: {exc}"
+            )
         if not contents:
             # The model answered, but with nothing we can turn into a
             # task. With >=1 failed VP in hand that is a generation
@@ -4301,6 +4394,11 @@ class _RepairContentGeneratorMixin:
                 f"in round {round_number}",
                 round_number=round_number,
                 failed_vp_ids=failed_vp_ids,
+                # 2026-12-05 — the call ANSWERED and the answer was
+                # unusable. That is structural, not transient: the same
+                # question next round gets the same answer, so the caller
+                # must ask a human rather than burn the round budget.
+                kind="empty_parse",
             )
         # Path B: a row that declared no edit scope gets one derived from
         # the failure by the shared rule, so the assembler's
@@ -4386,6 +4484,158 @@ def _normalise_intent_check(value: Any) -> Dict[str, Any]:
     }
 
 
+#: 2026-12-05 — the keys a piece of unusable content may name its
+#: verification point under. ``vp_id`` is what :class:`hitl.models.
+#: DecisionRequest` calls it; ``failed_vp_id`` is what
+#: :func:`_parse_repair_contents_response` calls it in ``tasks``. Both
+#: spellings already exist in this module for this exact concept, so both
+#: are read — and only these two. Naming a point any other way is not
+#: attribution, it is a guess.
+_VP_ID_KEYS = ("vp_id", "failed_vp_id")
+
+#: How much of the model's own words a question carries. A human has to be
+#: able to judge the content for themselves, so the text is carried rather
+#: than summarised — but a reply can be arbitrarily large, and a question
+#: nobody can read is not a question.
+MAX_UNUSABLE_CONTENT_CHARS = 2000
+
+
+def _content_as_text(value: Any) -> str:
+    """The model's own words for ``value``, as text.
+
+    Dicts / lists are dumped as JSON with non-ASCII left intact, because a
+    Chinese explanation rendered as backslash-u escapes is not the model's
+    own words any more. Anything else is ``str()``-ed, which is what a
+    reply that is not JSON at all looks like.
+    """
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001 — a repr is better than losing it
+        return repr(value)
+
+
+def _attribute_to_a_vp(
+    item: Any, text: str, known_ids: Sequence[str],
+) -> Optional[str]:
+    """Which failed VP this content is about, or ``None``.
+
+    Two ways to know, and only two:
+
+    * an explicit id field naming a VP this round actually failed — the
+      content says which point it is about;
+    * the text mentioning exactly **one** known failed VP id. Two ids is
+      ambiguous and zero is nothing, and both belong to a human, not to a
+      heuristic that picks one.
+    """
+    if isinstance(item, dict):
+        for key in _VP_ID_KEYS:
+            candidate = str(item.get(key, "") or "").strip()
+            if candidate and candidate in known_ids:
+                return candidate
+    mentioned = [vp_id for vp_id in known_ids if vp_id and vp_id in text]
+    if len(mentioned) == 1:
+        return mentioned[0]
+    return None
+
+
+def _rejected_task_items(
+    raw_tasks: Any, failed_vps: List[Dict[str, Any]],
+) -> List[Any]:
+    """The ``tasks`` rows :func:`_parse_repair_contents_response` refuses.
+
+    Read-only mirror of that parser's acceptance rule — it is NOT a second
+    parser and it changes nothing: the parser still drops exactly what it
+    dropped. This exists so the rows it drops can be shown to a human
+    instead of vanishing, which is the whole point of the 2026-12-05
+    ruling.
+    """
+    if not isinstance(raw_tasks, list):
+        return []
+    known = {
+        str(vp.get("id", "")) for vp in failed_vps if vp.get("id")
+    }
+    rejected: List[Any] = []
+    for idx, item in enumerate(raw_tasks):
+        if not isinstance(item, dict):
+            rejected.append(item)
+            continue
+        vp_id = str(item.get("failed_vp_id", "") or "")
+        if not vp_id and idx < len(failed_vps):
+            vp_id = str(failed_vps[idx].get("id", ""))
+        if not vp_id or vp_id not in known:
+            rejected.append(item)
+            continue
+        title = str(item.get("title", "") or "").strip()
+        description = str(item.get("description", "") or "").strip()
+        if not title or not description:
+            rejected.append(item)
+            continue
+    return rejected
+
+
+def _unusable_repair_content(
+    response: Any,
+    failed_vps: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Everything in the model's reply that did not become a repair task.
+
+    2026-12-05. The prompt's schema is ``{"tasks": [...]}`` and nothing
+    else — it is not changed to accommodate what models actually answer.
+    So a reply can carry content this framework has no word for: an
+    ``escalations`` list the model invented from rule 4's prose, an unknown
+    top-level key, a ``tasks`` row the parser refuses, or a reply that is
+    not JSON at all.
+
+    **None of it is dropped.** Every piece is returned so the caller can
+    put it to a human: content that names a failed VP becomes that VP's
+    question, content that names none becomes one plan-level question. A
+    silent drop is how the 4-VP incident ended with a failed plan and not
+    one decision having reached anybody.
+
+    Returns a list of ``{"vp_id", "text", "kind"}`` — ``vp_id`` is ``None``
+    when the content could not be attributed to one point. A reply that
+    turned entirely into usable tasks yields ``[]``.
+    """
+    known_ids = [
+        str(vp.get("id", "")) for vp in failed_vps if vp.get("id")
+    ]
+
+    def entry(item: Any, kind: str) -> Dict[str, Any]:
+        text = _content_as_text(item)
+        return {
+            "vp_id": _attribute_to_a_vp(item, text, known_ids),
+            "text": text,
+            "kind": kind,
+        }
+
+    if not isinstance(response, dict):
+        # Not JSON at all — a string, a list, ``None``. The whole reply is
+        # unusable and belongs to a human.
+        if response is None:
+            return []
+        return [entry(response, "non_dict_response")]
+
+    out: List[Dict[str, Any]] = []
+    for key, value in response.items():
+        if key == "tasks":
+            continue
+        # An unknown top-level key. A list is split per element so each
+        # element can be attributed to its own VP — that is what makes an
+        # invented ``escalations`` list produce one question per point
+        # rather than one blob about all of them.
+        if isinstance(value, list):
+            for item in value:
+                out.append(entry(item, f"unknown_key:{key}"))
+        else:
+            out.append(entry(value, f"unknown_key:{key}"))
+
+    for item in _rejected_task_items(response.get("tasks"), failed_vps):
+        out.append(entry(item, "rejected_task"))
+    return out
+
+
 def _parse_repair_contents_response(
     response: Any,
     failed_vps: List[Dict[str, Any]],
@@ -4461,6 +4711,220 @@ def _parse_repair_contents_response(
             "intent_check": _normalise_intent_check(item.get("intent_check")),
         })
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# Repair-content reply observability (2026-12-05)
+# ---------------------------------------------------------------------------
+#
+# The 2026-12-05 02:28 incident: the model answered with a well-formed
+# envelope (2 ``tasks`` + 2 ``escalations``) and
+# :meth:`_RepairContentGeneratorMixin.generate_repair_contents` still
+# raised ``RepairGenerationError`` ("returned no usable task"). Nothing
+# in the run recorded what ``response`` actually was — not its type, not
+# its length, not its content — so the drop could not be attributed to
+# any step of the parse.
+#
+# The three helpers below exist ONLY to make that answer observable:
+#
+#   * :func:`_repair_reply_fingerprint` — what came back (type / len /
+#     sha256 / does it start with ``{`` / does ``json.loads`` accept it).
+#   * :func:`_repair_reply_drop_counts` — a READ-ONLY mirror of the drop
+#     rules in :func:`_parse_repair_contents_response`, so a log line can
+#     say WHY rows disappeared instead of only how many survived.
+#   * :func:`_persist_repair_raw_reply` — the raw reply on disk, so the
+#     next incident is a file read rather than a transcript hunt.
+#
+# HARD RULE: none of them may change a verdict. They are called around
+# the parse, never instead of it; they return nothing the parse uses;
+# and each one catches its own failures and reports them on stdout rather
+# than raising — an observability path that can throw would turn a
+# repairable round into a generation failure, which is exactly the
+# failure mode this was added to diagnose.
+#
+# The mirror in :func:`_repair_reply_drop_counts` duplicates the parser's
+# rules on purpose (the parser's return value is untouched). If the
+# parser's rules change and this mirror does not, the LOG numbers drift —
+# the parse result stays correct. That asymmetry is deliberate: a wrong
+# log line is recoverable, a wrong parse is not.
+
+#: Raw replies land in the plan directory under this prefix, one file per
+#: round: ``verification_repair_raw_round{round_number}.json``.
+REPAIR_RAW_REPLY_PREFIX = "verification_repair_raw_round"
+
+#: How many rounds of raw replies the plan directory keeps. Older rounds
+#: are deleted after each write.
+REPAIR_RAW_REPLY_KEEP_ROUNDS = 5
+
+_REPAIR_RAW_REPLY_ROUND_RE = re.compile(
+    rf"^{re.escape(REPAIR_RAW_REPLY_PREFIX)}(\d+)\.json$"
+)
+
+
+def _repair_reply_text(response: Any) -> str:
+    """A stable text form of ``response`` for hashing / prefix checks.
+
+    A ``str`` reply is its own text. Anything else is rendered with
+    ``json.dumps`` (falling back to ``repr``), so a dict reply still gets
+    a fingerprint. Never raises.
+    """
+    if isinstance(response, str):
+        return response
+    try:
+        return json.dumps(response, ensure_ascii=False, sort_keys=True)
+    except Exception:  # noqa: BLE001 — fingerprinting must not fail
+        return repr(response)
+
+
+def _repair_reply_fingerprint(response: Any) -> Dict[str, Any]:
+    """What the reply IS, before anything is parsed out of it.
+
+    Records the exception TYPE when ``json.loads`` refuses the reply —
+    a swallowed parse error is what made the incident un diagnosable.
+    Never raises.
+    """
+    text = _repair_reply_text(response)
+    fingerprint: Dict[str, Any] = {
+        "type": type(response).__name__,
+        "len": len(text),
+        "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+        # ``None`` for a non-string reply: "starts with ``{``" is a
+        # question about text, and a dict has no leading whitespace to
+        # strip.
+        "stripped_startswith_brace": (
+            response.strip().startswith("{") if isinstance(response, str)
+            else None
+        ),
+    }
+    try:
+        json.loads(response if isinstance(response, str) else text)
+        fingerprint["json_loads"] = "ok"
+    except Exception as exc:  # noqa: BLE001 — the type is the finding
+        fingerprint["json_loads"] = f"fail:{type(exc).__name__}"
+    return fingerprint
+
+
+def _repair_reply_drop_counts(
+    response: Any,
+    failed_vps: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Why rows would be dropped, counted without dropping anything.
+
+    Mirrors :func:`_parse_repair_contents_response`'s rules read-only.
+    ``empty_title`` / ``empty_description`` are NOT mutually exclusive:
+    a row with both empty increments both, because the parser's own
+    condition is a single ``not title or not description``.
+    """
+    counts: Dict[str, Any] = {
+        "response_is_dict": isinstance(response, dict),
+        "tasks_is_list": False,
+        "raw_task_rows": 0,
+        "non_dict_rows": 0,
+        "unknown_vp": 0,
+        "empty_title": 0,
+        "empty_description": 0,
+        "positional_fallback": 0,
+        "kept_by_parser": 0,
+    }
+    if not isinstance(response, dict):
+        return counts
+    raw_tasks = response.get("tasks")
+    if not isinstance(raw_tasks, list):
+        return counts
+    counts["tasks_is_list"] = True
+    counts["raw_task_rows"] = len(raw_tasks)
+    failed_by_id = {
+        str(vp.get("id", "")): vp for vp in failed_vps if vp.get("id")
+    }
+    for idx, item in enumerate(raw_tasks):
+        if not isinstance(item, dict):
+            counts["non_dict_rows"] += 1
+            continue
+        failed_vp_id = str(item.get("failed_vp_id", "") or "")
+        if not failed_vp_id and idx < len(failed_vps):
+            failed_vp_id = str(failed_vps[idx].get("id", ""))
+            counts["positional_fallback"] += 1
+        if not failed_vp_id or failed_vp_id not in failed_by_id:
+            counts["unknown_vp"] += 1
+            continue
+        title = str(item.get("title", "") or "").strip()
+        description = str(item.get("description", "") or "").strip()
+        if not title:
+            counts["empty_title"] += 1
+        if not description:
+            counts["empty_description"] += 1
+        if not title or not description:
+            continue
+        counts["kept_by_parser"] += 1
+    return counts
+
+
+def _persist_repair_raw_reply(
+    plan_dir: Path,
+    round_number: int,
+    response: Any,
+) -> Optional[Path]:
+    """Write the raw reply next to the plan; keep the last 5 rounds.
+
+    A ``str`` reply is written VERBATIM, so the file's content is the
+    reply byte-for-byte. Anything else is written as JSON. A reply that
+    cannot be serialised at all is written as a ``repr`` wrapper rather
+    than dropped — losing the evidence is the one outcome this must not
+    have. Never raises.
+    """
+    try:
+        target = plan_dir / f"{REPAIR_RAW_REPLY_PREFIX}{round_number}.json"
+        if isinstance(response, str):
+            payload = response
+        else:
+            try:
+                payload = json.dumps(response, ensure_ascii=False, indent=2)
+            except Exception:  # noqa: BLE001 — unserialisable, keep a trace
+                payload = json.dumps(
+                    {"unserialisable_repr": repr(response)},
+                    ensure_ascii=False, indent=2,
+                )
+        target.write_text(payload, encoding="utf-8")
+        # Retention: newest 5 rounds survive. Rounds are ordered by their
+        # own number, not by mtime — a re-run of an old round must not
+        # evict a newer one.
+        rounds: List[tuple] = []
+        for path in plan_dir.glob(f"{REPAIR_RAW_REPLY_PREFIX}*.json"):
+            match = _REPAIR_RAW_REPLY_ROUND_RE.match(path.name)
+            if match:
+                rounds.append((int(match.group(1)), path))
+        rounds.sort(key=lambda item: item[0])
+        for _round, path in rounds[:-REPAIR_RAW_REPLY_KEEP_ROUNDS]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return target
+    except Exception as exc:  # noqa: BLE001 — never break the round
+        print(
+            f"[Repair] repair_content_reply_persist_failed "
+            f"round={round_number}: {type(exc).__name__}: {exc}"
+        )
+        return None
+
+
+def _log_repair_reply(
+    stage: str,
+    round_number: int,
+    payload: Dict[str, Any],
+) -> None:
+    """One structured stdout line about the reply. Never raises."""
+    try:
+        print(
+            f"[Repair] repair_content_reply_{stage} "
+            f"round={round_number} "
+            + json.dumps(payload, ensure_ascii=False, default=str)
+        )
+    except Exception as exc:  # noqa: BLE001 — never break the round
+        print(
+            f"[Repair] repair_content_reply_{stage}_log_failed "
+            f"round={round_number}: {type(exc).__name__}: {exc}"
+        )
 
 
 # ---------------------------------------------------------------------------

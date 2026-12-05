@@ -11,6 +11,24 @@
 
 ### 判定语义变更
 
+- **产出不了可用 repair 任务的验证轮次，现在会问人，而不是静默结束 plan
+  （`backend/verification_loop.py`、`backend/verification/orchestrator.py`、
+  `backend/repair_generator.py`）。** 失败项没有拿到 repair 任务的轮次，可能在
+  写下终止状态、耗尽轮次预算或 repair 生成失败时**一条人工决策都没建过**：
+  生成抛错、循环重试、plan 失败，而没有人被告知。现在有三条出口通过既有的
+  决策通道到达操作者：模型**答了**但内容不可用，与模型**调用**本身失败被区分
+  开来（前者是结构性的，立即问人；后者仍是瞬时的，保持今天「下一轮重试」的
+  行为）；有失败项却没有 repair 任务的死路，在写下终止状态之前先问；凡是没能
+  变成 repair 任务的模型内容——未知顶层键、解析器拒收的 `tasks` 行、
+  escalation 形状的条目、根本不是 JSON 的回复——一律交给人，而不是记个日志
+  就丢掉。能归属到某个失败验证点的内容变成该点的问题；指不到具体 VP 的内容
+  合并成**一条** plan 级问题，并写明这一点。每个问题都引用模型原话，超过
+  2000 字符截断并标注；原始回复文件只在它确实存在时才会被点名。回复 schema
+  未变（仍然只有 `{"tasks": [...]}`，不为模型实际会给的东西新增键），人工决策
+  的选项沿用既有词表、不另造一套；决策创建失败时保持既有的 fail-open 语义。
+  同时，repair 回复在解析前后都会被记录（类型、长度、sha256、原文落盘），让
+  下一次发生时可查；这一部分行为中性，解析与抛错的触发条件一字未变。
+
 - **验证 worker 现在除 `backend/` 外也把仓库根放进 `sys.path`
   （`backend/verification_worker.py`）。** 父进程以 `cwd=backend/` 加
   `python -m verification_worker` 启动子进程，因此路径上只有 `backend/`，
@@ -497,11 +515,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2553`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2572`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2628`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2647`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

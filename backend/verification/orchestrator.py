@@ -602,6 +602,41 @@ OUT_OF_SCOPE_OPTIONS = ("skip_the_check", "bring_it_into_scope")
 #: default is to leave the plan alone.
 OUT_OF_SCOPE_DEFAULT_OPTION = "skip_the_check"
 
+#: 2026-12-05 — the answers offered whenever repair generation left content
+#: behind that nobody could turn into a repair task, whether that content
+#: belongs to one verification point or to the plan as a whole.
+#:
+#: Deliberately ONE vocabulary for every such question. The human decision
+#: already has its words; inventing a second set for "the model said
+#: something we could not read" would make two questions that mean the same
+#: thing read differently, and an operator comparing them would have to
+#: learn which is which.
+#:
+#: The four answers are the four things that are actually different from
+#: each other: ask the model again, have a person write the repair tasks,
+#: accept that the verification point is mis-written (void it and add an
+#: equivalent one), or stop the plan. A round that reached any of these
+#: has real failures and no repair work, so "do nothing" is not on the
+#: table.
+REPAIR_UNUSABLE_OPTIONS = (
+    "retry_generation",
+    "human_supplies_repair_tasks",
+    "void_vps_and_add_equivalent",
+    "terminate_plan",
+)
+
+#: What an unusable-generation question falls back to when nobody replies.
+#:
+#: ``retry_generation`` — deliberately. The auto-loop's branch for this
+#: round ``continue``s into another round; the default answer has to name
+#: what the code actually does when the clock runs out, or an unanswered
+#: question would promise one thing while the loop did another. A
+#: structural failure does waste rounds, but it does so visibly (each
+#: round raises the question again, and the round budget bounds it)
+#; terminating a plan on an unanswered question is the one outcome that
+#: cannot be undone by replying later.
+REPAIR_UNUSABLE_DEFAULT_OPTION = "retry_generation"
+
 #: The answers a terminal question offers.
 #:
 #: The chain's terminal branch stopped — the repair path could not get
@@ -3428,6 +3463,157 @@ class VerificationOrchestrator:
             )
             return ""
         return str(getattr(decision, "decision_id", "") or "")
+
+    def _ask_human_about_unusable_repair_content(
+        self, items=None, round_number=0,
+    ) -> List[str]:
+        """Ask a human about model content that never became a repair task.
+
+        2026-12-05 (the 4-VP incident). The repair prompt asks for exactly
+        one thing — ``{"tasks": [...]}``. A model that answers with an
+        unknown top-level key, an escalation shape we do not recognise, or a
+        statement that names no verification point has said something we
+        cannot act on. Nothing read it, so a plan could fail with four
+        verification points and never ask anybody anything.
+
+        There is no "warn and skip" exit here. Content that did not become
+        a repair task is content a human has to see, because the alternative
+        is dropping it on the floor and letting the round fail in silence.
+        This is a rare event, and the whole point of the path is that the
+        rare event is handled rather than logged.
+
+        Grouping is by attribution, so a human gets the smallest number of
+        questions that still loses nothing:
+
+        * content that names exactly one known verification point becomes
+          one question **for that point** (``vp_id`` filled), so it lands
+          next to that point's other questions;
+        * everything that names no point, or names several and so cannot be
+          attributed to one of them, becomes **one** plan-level question
+          (``vp_id`` empty) — not one question per fragment, which would
+          bury the operator in noise about a single model response.
+
+        Each question carries the model's own words: a question rewritten in
+        ours would ask the human something the model did not say. Text
+        longer than :data:`repair_generator.MAX_UNUSABLE_CONTENT_CHARS` is
+        cut and says so, so a huge response cannot make an unreadable
+        question. The options are :data:`REPAIR_UNUSABLE_OPTIONS` — the
+        existing human-decision vocabulary, not a second one invented for
+        this path.
+
+        Everything goes through :meth:`_ask_a_human_about`: the same
+        writer, the same table, the same push as every other verification
+        question, and the same fail-open behaviour when a decision cannot
+        be created.
+
+        Parameters
+        ----------
+        items:
+            The ``{"vp_id", "text", "kind"}`` entries
+            :func:`repair_generator._unusable_repair_content` collected.
+            Anything else — ``None``, a non-list — yields no question.
+        round_number:
+            Which round of the verification loop raised it.
+
+        Returns:
+            The decision ids created, in order. Empty when there was
+            nothing to ask about, or when no decision could be created.
+        """
+        if not isinstance(items, (list, tuple)):
+            return []
+
+        by_vp: Dict[str, List[Dict[str, Any]]] = {}
+        unattributed: List[Dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            vp_id = str(item.get("vp_id") or "").strip()
+            (by_vp.setdefault(vp_id, []) if vp_id else unattributed).append(item)
+
+        created: List[str] = []
+        # One question per attributed verification point, then one for
+        # whatever is left. Attribution first, so the operator reads the
+        # point-specific questions before the plan-level one.
+        groups: List[tuple] = [(vp_id, group) for vp_id, group in sorted(by_vp.items())]
+        if unattributed:
+            groups.append(("", unattributed))
+
+        for vp_id, group in groups:
+            question = self._unusable_repair_content_question(
+                group, vp_id=vp_id, round_number=round_number,
+            )
+            decision_id = self._ask_a_human_about(
+                None,
+                DELIVERABLE_DEFECT,
+                round_number,
+                question=question,
+                options=list(REPAIR_UNUSABLE_OPTIONS),
+                default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
+                vp_id=vp_id or None,
+                audit_event="verification_repair_unusable_content_decision_failed",
+            )
+            if decision_id:
+                created.append(decision_id)
+        if created:
+            print(
+                f"[Repair] round {round_number}: "
+                f"repair_unusable_content_hitl_raised={created}"
+            )
+        return created
+
+    def _unusable_repair_content_question(
+        self, group, *, vp_id="", round_number=0,
+    ) -> str:
+        """Build the question for one group of unusable model content.
+
+        Split out from :meth:`_ask_human_about_unusable_repair_content` so
+        the wording can be asserted directly in a test, without standing
+        up a decision store.
+
+        The question says which point it is about (or says plainly that the
+        content could not be attributed to one), quotes the model's own
+        words, and — only when the file is really there — points at the
+        raw response the round wrote. A path that is printed when no such
+        file exists sends the operator looking for something that was never
+        written, so the check is for the file, not for the instrumentation
+        that may or may not have produced it.
+        """
+        from repair_generator import MAX_UNUSABLE_CONTENT_CHARS
+
+        if vp_id:
+            lead = (
+                f"the repair model returned content about {vp_id} that could "
+                f"not be turned into a repair task."
+            )
+        else:
+            lead = (
+                "模型返回了无法归属到具体 VP 的内容"
+                "（the repair model returned content that could not be "
+                "attributed to a specific verification point），"
+                "and none of it could be turned into a repair task."
+            )
+
+        quoted: List[str] = []
+        for item in group:
+            text = str(item.get("text") or "")
+            if len(text) > MAX_UNUSABLE_CONTENT_CHARS:
+                text = (
+                    text[:MAX_UNUSABLE_CONTENT_CHARS]
+                    + f"…（已截断，原文 {len(text)} 字符）"
+                )
+            kind = str(item.get("kind") or "")
+            quoted.append(f"  [{kind}] {text}" if kind else f"  {text}")
+
+        parts = [lead, "", "模型原文（the model's own words）：", *quoted]
+
+        raw_path = self.plan_dir / f"verification_repair_raw_round{round_number}.json"
+        try:
+            exists = raw_path.exists()
+        except OSError:
+            exists = False
+        if exists:
+            parts += ["", f"本轮原始响应（raw response）：{raw_path}"]
+        return "\n".join(parts)
 
     def _ask_human_about_missing_repair(
         self, vp=None, reason=None, round_number=0,
@@ -7372,6 +7558,11 @@ class VerificationOrchestrator:
         # the plan resumable instead of recording a terminal
         # ``no_repair_tasks`` verdict over real failures.
         repair_generation_error: Optional[str] = None
+        # 2026-12-05 — *why* generation failed, when it did. ``call_failed``
+        # (transient — retry) vs ``empty_parse`` (structural — ask a human).
+        # Defaults to the transient reading so an older generator that does
+        # not set the attribute keeps today's retry behaviour.
+        repair_generation_error_kind: Optional[str] = None
         repair_contents: List[Dict[str, Any]] = []
         # 2026-09-14: 上一轮为该 VP 生成的修复任务**执行后**是什么结果
         # (状态/命令/失败原因) 也要进 prompt —— 只看验证报告只能说
@@ -7457,11 +7648,26 @@ class VerificationOrchestrator:
                 raise
             except RepairGenerationError as gen_exc:
                 repair_generation_error = str(gen_exc)
+                repair_generation_error_kind = str(
+                    getattr(gen_exc, "kind", "call_failed") or "call_failed"
+                )
                 print(
                     f"[Repair] round {round_number}: repair-task generation "
                     f"FAILED ({len(repair_candidates)} failed VP(s) pending) — "
-                    f"{gen_exc}"
+                    f"{gen_exc} [kind={repair_generation_error_kind}]"
                 )
+            # 2026-12-05 — ask about model content that never became a
+            # repair task, on BOTH outcomes of the call above. The
+            # generator collects it off the raw reply before parsing, so
+            # an ``empty_parse`` round — the one where the model answered
+            # with something other than tasks — still carries it here;
+            # that is precisely the round where the human is most needed.
+            # On a ``call_failed`` round there was no reply, so the
+            # attribute is empty and this is a no-op.
+            self._ask_human_about_unusable_repair_content(
+                getattr(self.repair_generator, "last_unusable_content", None),
+                round_number,
+            )
         else:
             # Every failure was either routed to a split, retired by the
             # plan, or bought a different remedy — there is nothing for
@@ -7804,6 +8010,12 @@ class VerificationOrchestrator:
             # cases, but only the latter justifies a terminal
             # ``no_repair_tasks`` verdict.
             "repair_generation_error": repair_generation_error,
+            # 2026-12-05 — why generation failed, when it did.
+            # ``call_failed`` is transient and the auto-loop retries it;
+            # ``empty_parse`` means the model answered with nothing usable,
+            # which no retry fixes — that round needs a human. ``None``
+            # alongside a ``None`` error means generation did not fail.
+            "repair_generation_error_kind": repair_generation_error_kind,
             # 2026-09-14 — 本轮因"VP 过大"而被拆分的父 VP 记录。每条:
             # ``{vp_id, child_vp_ids, hint, reason, persisted}``。
             # 非空表示下一轮验证要跑子 VP（父 VP 已 superseded），

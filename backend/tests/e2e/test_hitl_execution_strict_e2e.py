@@ -845,11 +845,27 @@ def test_answer_releases(server):
     _start_execution(client, plan_id, plan_dir)
     progress = _wait_for_stop_reason(client, plan_id, STOP_REASON_SUCCESS)
 
-    # Only the failure review may remain pending: it holds no task.
+    # What may still be pending is decided by what a pending decision
+    # *holds*, not by who asked it.  The failure review was carved out
+    # here for exactly one reason — it holds no task — and since
+    # 2026-12-05 the verification loop's dead-end question (a round with
+    # failures and no repair task now asks a human instead of stopping
+    # in silence) is a second plan-level question with no task id, so it
+    # holds nothing either.  Filtering on ``source`` would have to be
+    # extended for every such question; asking the database what the
+    # decision actually binds does not.
+    #
+    # The property asserted is the gate's own: ``blocked_task_ids``
+    # blocks on ``decision.task_id`` and on nothing else, so a pending
+    # decision that carries one would still be holding the schedule
+    # after the answer.  The row is read straight out of SQLite rather
+    # than through the service, for the same reason the other row reads
+    # in this file are: the assertion is about the database the executor
+    # gates on, not about the code that wrote it.
     still_holding = [
         item
         for item in progress["pending_decisions"]["items"]
-        if item["source"] != "failure_review"
+        if (_decision_row(handle.state_db, item["decision_id"])["task_id"] or "")
     ]
     assert still_holding == [], progress
     assert _scheduled_task_ids(handle.state_db, plan_id) == ["A", "B", "C"], (
