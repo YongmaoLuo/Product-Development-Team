@@ -2339,12 +2339,12 @@
       "stage": "verification"
     },
     {
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:8459），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:8667），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "facts": [],
       "file": "backend/verification_loop.py",
       "id": "ver-repair",
       "label": "修复回流",
-      "line": 8459,
+      "line": 8667,
       "stage": "verification"
     }
   ],

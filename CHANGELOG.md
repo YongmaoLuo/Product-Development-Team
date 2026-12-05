@@ -12,6 +12,36 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification round that produced no usable repair task now asks a
+  human instead of ending the plan silently
+  (`backend/verification_loop.py`, `backend/verification/orchestrator.py`,
+  `backend/repair_generator.py`).** A round whose failures had no repair
+  task could reach its terminal stop, its round budget, or its
+  generation failure with **no human decision ever created**: the
+  generation raised, the loop retried, the plan failed, and nobody was
+  told. Three exits now reach the operator through the existing
+  decision channel: a generation that **answered** with nothing usable
+  is told apart from a generation whose **call** broke (the first is
+  structural and asks immediately, the second stays transient and keeps
+  today's retry behaviour); the dead end that has failures and no
+  repair tasks asks before it writes the terminal stop; and model
+  content that never became a repair task — an unknown top-level key, a
+  `tasks` row the parser refuses, an escalation-shaped entry, a reply
+  that is not JSON at all — is put to a human instead of being logged
+  and dropped. Content attributable to one failed verification point
+  becomes that point's question; content that names none becomes one
+  plan-level question that says so. Every question quotes the model's
+  own words, truncated past 2000 characters with a note, and names the
+  raw-response file only when that file really exists. The reply schema
+  is unchanged (exactly `{"tasks": [...]}` — no key is added for what
+  models actually answer), the human-decision options are the existing
+  ones rather than a second vocabulary, and a decision that cannot be
+  created keeps the existing fail-open behaviour. The repair reply is
+  also recorded before and after the parse (type, length, sha256, the
+  raw text on disk) so the next occurrence is answerable; that part is
+  behaviour-neutral, and the parse and its raise fire on exactly the
+  same condition as before.
+
 - **The CLA Assistant workflow now triggers on `pull_request` instead of
   `pull_request_target` (`.github/workflows/cla.yml`).** Every
   `pull_request_target` workflow in this repository failed to start
@@ -630,10 +660,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2553`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2572`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2628`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2647`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
