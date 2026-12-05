@@ -11,6 +11,15 @@
 
 ### 判定语义变更
 
+- **CI 新增外部贡献 CLA 签署检查（`.github/workflows/cla.yml`）。**
+  新增 CLA Assistant 工作流：未签署的贡献者会收到失败的检查状态与
+  签署指引，在 PR 中回复
+  `I have read the CLA Document and I hereby sign the CLA`
+  即可完成签署；签署记录提交到 `cla-signatures` 分支的
+  `signatures/version1/cla.json`；维护者账号与机器人在豁免名单中。
+  协议文本见 `CLA.md`，中英双语签署说明见 `CONTRIBUTING.md`。
+  运行时行为与判定语义不变。
+
 - **refiner 可以停下来问人，而不是继续拆（`backend/agent.py`）。** 当 refiner
   判断「拆解解决不了这个失败」—— 问题在测试标准里、在任务被禁止改动的层里、
   或需求本身自相矛盾 —— 它现在回
