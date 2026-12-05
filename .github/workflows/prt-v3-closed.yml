@@ -6,4 +6,4 @@ jobs:
   v3:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "v3: pull_request_target + types including closed, no permissions"
+      - run: echo "v3 - pull_request_target + types including closed, no permissions"

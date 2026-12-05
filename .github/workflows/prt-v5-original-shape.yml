@@ -13,4 +13,4 @@ jobs:
   v5:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "v5: exact original cla.yml event+permissions shape"
+      - run: echo "v5 - exact original cla.yml event+permissions shape"

@@ -5,4 +5,4 @@ jobs:
   v1:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "v1: pull_request_target, no types, no permissions"
+      - run: echo "v1 - pull_request_target, no types, no permissions"
