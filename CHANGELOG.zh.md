@@ -11,6 +11,31 @@
 
 ### 判定语义变更
 
+- **任务的终态现在从证据读出，而背后什么都没有的 `completed` 行会被重新派发，
+  不再被采信（`backend/agent.py`、`backend/retry_ledger.py`）。** 执行器是在
+  一次尝试收尾时写下完成状态的，因此一个在任务中途被杀的执行器已经把它写下
+  来了——`commit_sha` 为空，仓库里也没有任何 `[task-<id>]` 提交。之后每个读者
+  都照单全收，于是一个 repair 任务在提交前被杀掉的 plan，会得出「自己的修复
+  毫无进展」的结论。调度器现在会在每个 run 里、第一批 layer 派发之前，审计
+  plan 声称已完成的任务，读证据而不是读状态：崩溃记录上的 `death_class`
+  **只读、不重新推导**；而产出证据——`[task-<id>]` 提交、非空的
+  `commit_sha`、或一个不产出提交的任务的 deliverable——是唯一能让任务成为
+  `completed` 的东西。由此得到八类状态，每类一个动作：`completed` 继续；
+  `completed_empty` 与 `never_started` 重新派发；`stopped_expected` 静默挂起
+  等 resume，不重拉、不告警；`killed_unexpected` 与 `stalled` 重拉一次，stall
+  带更短的 timeout；`crashed` 与 `agent_aborted` 不重拉，问人。缺少
+  `task_started` 事实**永远不是**反对完成的证据——被预检 `test_command` 跳过
+  的任务本来就没有这条事实，而那次跳过是合法的——所以 `never_started` 绝不
+  由缺失的 `task_started` 判定。重拉由一个落盘的刹车管着，因为每个执行器都是
+  新进程：窗口从**第一次**被杀起算，而不是从重拉起算（从重拉起算的话，
+  「被杀→重拉→跑 40 分钟→又被杀」每次都会把计数重置），计数按同一个 task id
+  且要求连续（中间成功过一次就清零），另有连续三次的绝对上限，堵住「每次都
+  刚好超出窗口」的任务。刹车触发时打一条告警日志，并通过
+  `hitl.models.DecisionRequest` 与 `hitl.service.create_decision` 问人——不新增
+  任何通知通道——而被人回答过的问题会清零计数。重拉是续跑，不是重做：它不做
+  stash、不 checkout、不 reset，对工作区跑的唯一 git 命令是
+  `git status --porcelain`，用来记录本次重拉继承了多少个未提交改动。
+
 - **产出不了可用 repair 任务的验证轮次，现在会问人，而不是静默结束 plan
   （`backend/verification_loop.py`、`backend/verification/orchestrator.py`、
   `backend/repair_generator.py`）。** 失败项没有拿到 repair 任务的轮次，可能在
