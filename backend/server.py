@@ -7495,3 +7495,51 @@ if __name__ == "__main__":
             )
         )
         sys.exit(1)
+
+# --- the watchdog's stall kill declares itself ---------------------
+#
+# 2026-12-06.  ``verification_loop._handle_stuck_sub_agent`` -- the
+# sweep that judges a sub-agent stalled and kills it -- reaches the kill
+# through ``_server._kill_sub_agent_process``.  That makes this module
+# the one place a declaration can be put in front of that signal without
+# editing the verification loop itself.
+#
+# The wrapper declares the pid as a stall kill and then delegates.  A
+# declaration that cannot be written is a warning: the kill goes ahead
+# either way, and the death then reads as unexpected, which is the safe
+# side.
+#
+# It is appended at the very end of the module on purpose: the framework
+# map cites this file by line number, and an insertion above those
+# citations would invalidate the map for a change that has nothing to do
+# with it.
+_verification_kill_sub_agent_process = _kill_sub_agent_process
+
+
+def _kill_sub_agent_process(handle) -> None:  # noqa: F811 — the wrapper
+    """Declare the stall kill, then run the real one.
+
+    ``reason="stalled"`` is the classifier's word: a sub-agent the
+    watchdog killed for making no progress is not an operator's stop,
+    and its crash report has to be able to say which it was.
+    """
+    try:
+        import stop_intent
+
+        plan_id = getattr(handle, "plan_id", None)
+        pid = getattr(handle, "pid", None)
+        if plan_id and pid:
+            stop_intent.declare_stop_batch(
+                _plan_dir(str(plan_id)),
+                [int(pid)],
+                reason="stalled",
+                requested_by="watchdog",
+            )
+    except Exception:  # noqa: BLE001 — a declaration never blocks a kill
+        logger.warning(
+            "[verification_watchdog] could not declare the stall kill "
+            "plan=%s pid=%s",
+            getattr(handle, "plan_id", "?"), getattr(handle, "pid", "?"),
+            exc_info=True,
+        )
+    return _verification_kill_sub_agent_process(handle)

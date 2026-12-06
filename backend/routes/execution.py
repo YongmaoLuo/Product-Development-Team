@@ -6581,6 +6581,68 @@ def _park_plan_in_stopped_phase(
         return str(exc)
 
 
+#: The reason an operator's stop writes into the stop-intent ledger.
+OPERATOR_STOP_REASON = "operator_stop"
+
+#: Who an operator's stop says it is.  Named after the endpoint so a
+#: reader of a crash report can go straight to the code that signalled.
+OPERATOR_STOP_REQUESTED_BY = "api:/api/execution/{id}/stop"
+
+
+def _declare_operator_stop(plan_id: str, plan_dir: Path, proc: Any) -> None:
+    """Declare, before any signal, that this stop means to kill these pids.
+
+    The pids are the plan's whole live tree as the process ledger knows
+    it, plus the in-memory handle's own pid.  One stop takes down dozens
+    of processes, and every one of them has to find its own declaration
+    when it writes its crash report — so this is a batch, not a flag.
+
+    Nothing here may fail the stop: a ledger that cannot be written
+    leaves the deaths reading as unexpected, which is the safe side, and
+    the operator still gets the stop they asked for.
+    """
+    try:
+        import process_ledger
+        import stop_intent
+    except Exception:  # noqa: BLE001 — the stop proceeds without a ledger
+        _server.logger.warning(
+            "stop_execution: stop_intent unavailable plan=%s", plan_id,
+        )
+        return
+
+    pids: List[int] = []
+    try:
+        pids.extend(int(pid) for pid in process_ledger.live_records(plan_dir))
+    except Exception:  # noqa: BLE001 — the handle's pid still counts
+        _server.logger.warning(
+            "stop_execution: could not read the live process ledger "
+            "plan=%s", plan_id, exc_info=True,
+        )
+
+    try:
+        handle_pid = getattr(proc, "pid", None)
+        if handle_pid is not None:
+            pids.append(int(handle_pid))
+    except (TypeError, ValueError):
+        pass
+
+    if not pids:
+        return
+
+    try:
+        stop_intent.declare_stop_batch(
+            plan_dir,
+            pids,
+            reason=OPERATOR_STOP_REASON,
+            requested_by=OPERATOR_STOP_REQUESTED_BY,
+        )
+    except Exception:  # noqa: BLE001 — a declaration is never a blocker
+        _server.logger.warning(
+            "stop_execution: could not declare the stop intent plan=%s",
+            plan_id, exc_info=True,
+        )
+
+
 def _stop_sweep_from_ledger(
     plan_id: str, plan_dir: Path,
 ) -> Tuple[bool, List[int]]:
@@ -6854,6 +6916,15 @@ def _stop_running_execution(
     # in-memory handle is gone (a backend restart took the handle with
     # it).  The reaper kills children first and checks every identity
     # before it signals.
+    #
+    # 2026-12-06: the stop intent is declared **before** the first
+    # signal goes out, for every pid this stop is about to take down.
+    # Without it a crash report could say "SIGTERM" and nothing else:
+    # the framework had no way to tell this stop from a kill that
+    # arrived from outside it.  The declaration is best-effort — it must
+    # never stand between the operator and the stop they asked for.
+    _declare_operator_stop(plan_id, plan_dir, proc)
+
     sweep_clean, survivors = _stop_sweep_from_ledger(plan_id, plan_dir)
 
     # Then the handle's own process group: the fallback for whatever

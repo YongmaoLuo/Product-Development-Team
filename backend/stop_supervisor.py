@@ -56,6 +56,7 @@ import signal
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import stop_state
@@ -491,7 +492,7 @@ def _default_sweep(plan_id: str, survivors: List[Survivor]) -> None:
     ignores that gets a signal.
     """
     _cooperative_stop(plan_id)
-    _signal_survivors(survivors)
+    _signal_survivors(plan_id, survivors)
 
 
 def _cooperative_stop(plan_id: str) -> None:
@@ -521,15 +522,24 @@ def _cooperative_stop(plan_id: str) -> None:
         )
 
 
-def _signal_survivors(survivors: List[Survivor]) -> None:
+def _signal_survivors(plan_id: str, survivors: List[Survivor]) -> None:
     """SIGTERM what is still alive, then SIGKILL what ignores it.
 
     The escalation is the one the rest of the backend uses: a process
     that ignores the SIGTERM is not left running.
+
+    2026-12-06: the stop intent is declared before the first SIGTERM, so
+    a survivor that writes a crash report can say this escalation was
+    meant.  A signal sent with no declaration behind it reads as a kill
+    that arrived from outside the framework, which is exactly what the
+    declaration exists to prevent.  It is best-effort: the escalation
+    runs whether or not the ledger could be written.
     """
     signalled = [s.pid for s in survivors if _signalable(s.pid)]
     if not signalled:
         return
+
+    _declare_escalation(plan_id, signalled)
 
     for pid in signalled:
         _signal(pid, signal.SIGTERM)
@@ -543,6 +553,69 @@ def _signal_survivors(survivors: List[Survivor]) -> None:
     for pid in signalled:
         if _alive(pid):
             _signal(pid, signal.SIGKILL)
+
+
+#: The reason the escalated sweep writes into the stop-intent ledger.
+ESCALATION_REASON = "stop_supervisor_escalation"
+
+#: Who the escalated sweep says it is.
+ESCALATION_REQUESTED_BY = "stop_supervisor"
+
+
+def _plan_dir_for(plan_id: str) -> Optional[Path]:
+    """The plan's directory, or ``None`` when it cannot be resolved.
+
+    ``None`` means no declaration is written and the deaths read as
+    unexpected — the safe side.  A sweep that cannot name the plan's
+    directory must not guess at one.
+    """
+    try:
+        import server
+
+        resolver = getattr(server, "_plan_dir", None)
+        if resolver is not None:
+            return Path(resolver(str(plan_id)))
+    except Exception:  # noqa: BLE001 — fall through to the config resolver
+        logger.warning(
+            "[stop_supervisor] server._plan_dir unavailable plan=%s",
+            plan_id, exc_info=True,
+        )
+    try:
+        from config_paths import resolve_plans_dir
+
+        return Path(resolve_plans_dir()) / str(plan_id)
+    except Exception:  # noqa: BLE001 — no directory, no declaration
+        logger.warning(
+            "[stop_supervisor] could not resolve the plan dir plan=%s",
+            plan_id, exc_info=True,
+        )
+        return None
+
+
+def _declare_escalation(plan_id: str, pids: List[int]) -> None:
+    """Declare that this escalation is about to signal ``pids``.
+
+    Never raises: the sweep is on its way to killing processes, and a
+    ledger that cannot be written is a warning, not a reason to stand
+    down.
+    """
+    plan_dir = _plan_dir_for(plan_id)
+    if plan_dir is None:
+        return
+    try:
+        import stop_intent
+
+        stop_intent.declare_stop_batch(
+            plan_dir,
+            pids,
+            reason=ESCALATION_REASON,
+            requested_by=ESCALATION_REQUESTED_BY,
+        )
+    except Exception:  # noqa: BLE001 — a declaration never blocks a kill
+        logger.warning(
+            "[stop_supervisor] could not declare the stop intent plan=%s",
+            plan_id, exc_info=True,
+        )
 
 
 def _signalable(pid: int) -> bool:

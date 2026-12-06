@@ -29,7 +29,7 @@ The contract the tests pin
 * An exit code becomes a signal name when the process was killed, and
   the name is ``SIGKILL`` / ``SIGTERM`` / ``SIGINT`` rather than a
   number somebody has to look up.
-* The report carries exactly fifteen top-level keys.  A crash report is
+* The report carries exactly sixteen top-level keys.  A crash report is
   read by a human under pressure; every key that is not on the list is
   a key nobody knows the meaning of.
 * Writing is off-switchable, and when it is off nothing at all is
@@ -58,7 +58,7 @@ from crash_forensics import (
     write_crash_report,
 )
 
-#: The fifteen keys a crash report is allowed to carry.  Anything else
+#: The sixteen keys a crash report is allowed to carry.  Anything else
 #: in the document is a key whose meaning nobody has written down.
 REPORT_KEYS = {
     "exit_code",
@@ -76,6 +76,7 @@ REPORT_KEYS = {
     "faulthandler",
     "source",
     "plan_id",
+    "death_class",
 }
 
 
@@ -235,7 +236,7 @@ def test_derive_active_task_id_reads_last_task_line() -> None:
 
 
 def test_report_keys_are_whitelisted(tmp_path: Path) -> None:
-    """The report carries the fifteen whitelisted keys and nothing else."""
+    """The report carries the sixteen whitelisted keys and nothing else."""
     report = build_crash_report(plan_dir=tmp_path, source="parent", plan_id="p1")
 
     assert set(report) == REPORT_KEYS

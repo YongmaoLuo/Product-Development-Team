@@ -33,12 +33,20 @@ that crashed, and ``/proc`` describes the wrong process anyway).
 
 Three decisions worth naming
 ----------------------------
-**The report has a fixed set of keys.**  Fifteen of them, and no more:
+**The report has a fixed set of keys.**  Sixteen of them, and no more:
 :data:`REPORT_KEYS`.  A crash report is read by a person under
 pressure, minutes after the worst moment of their week; every key that
 is not on the list is a key whose meaning nobody has written down.
 :func:`build_crash_report` therefore *filters* what it is given -- a
 field that is not on the list does not become a key of its own.
+
+**``death_class`` answers "was this death meant?".**  Every other key
+describes *how* the process ended; none of them names a sender, and
+``source`` is not one -- it names who wrote the report, not who sent
+the signal.  ``death_class`` is derived from :mod:`stop_intent`, which
+is the only thing that can tell an expected stop from a kill that
+arrived from outside the framework.  It is derived, never asserted: a
+caller that has no plan directory gets ``None`` rather than a guess.
 
 **The events are raw.**  ``last_events`` is the tail of
 ``execution.log`` as it sits on disk: not parsed, not normalised, not
@@ -87,7 +95,7 @@ FORENSICS_ENV = "PDT_CRASH_FORENSICS"
 _DISABLED_VALUES = frozenset({"0", "false", "off"})
 
 #: The keys a crash report carries, in the order it carries them.  This
-#: is the whole contract: a report holds these fifteen keys and nothing
+#: is the whole contract: a report holds these sixteen keys and nothing
 #: else.
 REPORT_KEYS = (
     "exit_code",
@@ -105,6 +113,7 @@ REPORT_KEYS = (
     "faulthandler",
     "source",
     "plan_id",
+    "death_class",
 )
 
 #: How many events the tail of the execution log contributes by default.
@@ -292,29 +301,39 @@ def derive_active_task_id(last_events: Sequence[str]) -> Optional[str]:
 def build_crash_report(**fields: Any) -> Dict[str, Any]:
     """Build a crash report from the facts that are known.
 
-    The report holds exactly the fifteen keys of :data:`REPORT_KEYS`, in
+    The report holds exactly the sixteen keys of :data:`REPORT_KEYS`, in
     that order.  A field that was not given is ``None``; a field that is
     not on the list does not become a key of its own, whatever it was
     called.
 
-    Two of the fields can be worked out from the others when the caller
+    Three of the fields can be worked out from the others when the caller
     did not supply them:
 
     * ``last_events`` -- the tail of the plan's ``execution.log``, read
       from ``plan_dir`` (which is an input to this function, not a key
       of its report);
-    * ``active_task_id`` -- the task the newest of those events names.
+    * ``active_task_id`` -- the task the newest of those events names;
+    * ``death_class`` -- the kind of death, read from the plan's
+      stop-intent ledger (:mod:`stop_intent`) against the pid, the
+      signal, the exit code and the traceback this report already
+      carries.
 
     Everything else is the caller's to state, because everything else
     is a fact only the parent process knows: the pid, the argv, the
     moment the run started, how long it ran.
+
+    ``death_class`` stays ``None`` when there is no plan directory to
+    read a ledger from, or when the caller stated the field itself.  A
+    report that cannot say what kind of death it was must not invent
+    one.
     """
     report: Dict[str, Any] = {key: fields.get(key) for key in REPORT_KEYS}
+
+    plan_dir = fields.get("plan_dir")
 
     if "last_events" in fields:
         last_events = fields.get("last_events")
     else:
-        plan_dir = fields.get("plan_dir")
         last_events = tail_execution_events(plan_dir) if plan_dir is not None else []
     if not isinstance(last_events, list):
         last_events = []
@@ -323,7 +342,37 @@ def build_crash_report(**fields: Any) -> Dict[str, Any]:
     if "active_task_id" not in fields:
         report["active_task_id"] = derive_active_task_id(last_events)
 
+    if "death_class" not in fields and plan_dir is not None:
+        report["death_class"] = _derive_death_class(plan_dir, report)
+
     return report
+
+
+def _derive_death_class(plan_dir: Any, report: Dict[str, Any]) -> Optional[str]:
+    """The kind of death ``report`` describes, or ``None``.
+
+    :func:`stop_intent.classify_executor_death` is asked with the facts
+    the report already carries.  It answers ``None`` only when it cannot
+    be asked at all -- an import that fails on a machine that has no
+    stop-intent module -- and in that case the report says nothing
+    rather than something wrong.
+    """
+    try:
+        from stop_intent import classify_executor_death
+    except Exception:  # noqa: BLE001 — a missing module is not a crash
+        return None
+
+    try:
+        return classify_executor_death(
+            plan_dir,
+            report.get("pid"),
+            signal=report.get("signal"),
+            exit_code=report.get("exit_code"),
+            has_traceback=bool(report.get("traceback")),
+            killed_by=report.get("killed_by"),
+        )
+    except Exception:  # noqa: BLE001 — a report must still be written
+        return None
 
 
 def write_crash_report(plan_dir: Path, report: Dict[str, Any]) -> Optional[Path]:
