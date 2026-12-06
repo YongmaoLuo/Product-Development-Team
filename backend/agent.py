@@ -3404,6 +3404,23 @@ ESCALATE_VERDICT = "ESCALATE_TO_HUMAN"
 #: The ``source`` recorded on the HITL decision this outcome creates.
 REFINER_ESCALATION_SOURCE = "executor_refiner"
 
+#: The ``source`` recorded on the HITL decision a task's terminal state
+#: creates — the brake tripping on a re-launch, a crash, or a sub-agent
+#: that quit on its own error.
+#:
+#: The terminal-state audit asks a human through the one channel a
+#: decision is written down by (``hitl.models.DecisionRequest`` +
+#: ``hitl.service.create_decision``); this is the name that question is
+#: filed under, so an answered one can be found again and the task's
+#: kill count cleared.
+TERMINAL_STATE_DECISION_SOURCE = "executor_terminal_state"
+
+#: The timeout a re-launch after a stall gets when the run named no
+#: shorter one.  A stall is a task that stopped making progress inside
+#: its budget, so giving it the same budget again is how a stall becomes
+#: a second stall; the re-launch gets a smaller one.
+STALLED_RETRY_TIMEOUT_SECONDS = 900
+
 #: What ``_refine_after_failure`` returns when the refiner escalated the
 #: task to a human.
 #:
@@ -3870,6 +3887,12 @@ class AutonomousAgent:
         # in ``_run_async``) so unit tests can drive the handler
         # directly without spinning up the async main loop.
         self._dispatcher_blocked: set[str] = set()
+
+        # Per-task timeout overrides for a re-launch after a stall.  The
+        # terminal-state audit fills this in; :meth:`_dispatch_timeout_for`
+        # reads it at dispatch.  Held on the agent rather than on the task
+        # because ``SubTask`` declares no timeout field.
+        self._stalled_retry_timeouts: Dict[str, int] = {}
 
         # _leaf_tasks is the authoritative source for plan-failure
         # detection: the set of task ids that currently have no
@@ -5514,6 +5537,39 @@ class AutonomousAgent:
                              data={"total_tasks": total_tasks, "completed_tasks": completed_tasks,
                                    "max_tasks": max_tasks, "timeout": timeout})
 
+        # What actually happened to the tasks this plan claims are done.
+        #
+        # A ``completed`` row is written by the executor on its way out of
+        # an attempt, so an executor killed half way through a task has
+        # already written it — with ``commit_sha`` NULL and no
+        # ``[task-<id>]`` commit anywhere.  Every later reader then takes
+        # the row at its word, and a plan whose repair task was killed
+        # before it committed concludes that its own repair made no
+        # progress.  The audit runs once, here, before the first layer is
+        # dispatched: it reads the evidence and puts the tasks the claim
+        # does not hold for back in the schedule.
+        #
+        # It runs ONCE per run on purpose.  Re-dispatching is a decision
+        # about the attempt that died, not a loop; a task that keeps
+        # coming back is the brake's business, not the audit's.
+        try:
+            audit = self._audit_task_terminal_states()
+        except Exception:  # noqa: BLE001 — an audit must never crash a run
+            audit = {}
+        if self.logger and audit.get("audited"):
+            self.logger.info(
+                "task_terminal_state_audit",
+                (
+                    f"Audited {audit.get('audited', 0)} task(s) recorded "
+                    f"completed; {len(audit.get('actions') or {})} needed "
+                    f"an action"
+                ),
+                data={
+                    "audited": audit.get("audited", 0),
+                    "actions": audit.get("actions") or {},
+                },
+            )
+
         # 2026-11-23 — the executor's ONE framework-fix seam.
         #
         # PRD decision point 8 / architecture decision point 1: the
@@ -6906,7 +6962,7 @@ class AutonomousAgent:
                     return self._execute_task_with_retry(
                         task,
                         max_retries=self.config.max_retries,
-                        timeout=timeout,
+                        timeout=self._dispatch_timeout_for(task, timeout),
                     )
 
             loop = asyncio.get_event_loop()
@@ -7648,6 +7704,430 @@ class AutonomousAgent:
         if not plan_dir.is_dir():
             return None
         return plan_dir
+
+    # ------------------------------------------------------------------
+    # what actually happened to a task, and what to do about it
+    # ------------------------------------------------------------------
+    #
+    # A task's persisted status is not a statement about what happened to
+    # it.  ``status='completed'`` is written by the executor on its way
+    # out of an attempt, so an executor killed half way through a task
+    # has already written it — with ``commit_sha`` NULL, no
+    # ``[task-<id>]`` commit anywhere, and every later reader concluding
+    # the work was done.
+    #
+    # The three methods below read the evidence and act on it.  The
+    # eight states, the brake on re-launching, and the rule that a
+    # re-launch never touches the workspace all live in
+    # :mod:`retry_ledger`; what is here is the wiring: gathering the
+    # facts this agent already has, and carrying out the action.
+
+    def _task_terminal_evidence(self, task: SubTask, plan_dir: Path) -> Any:
+        """The facts :mod:`retry_ledger` decides a task's state from.
+
+        Three sources, all reads:
+
+        * the task's own row — ``commit_sha``, ``deliverable``,
+          ``report_path``, ``verification_only``;
+        * the repository — whether a ``[task-<id>]`` commit exists, and
+          whether a ``report`` deliverable is really on disk;
+        * the plan's fact file and crash reports — whether the task was
+          ever dispatched, and what kind of death ended the executor
+          that was running it.
+
+        **The absence of a ``task_started`` fact is never evidence
+        against output.**  A task the pre-flight ``test_command`` check
+        skipped never had one, and that skip is legitimate; so
+        ``ever_dispatched`` is true whenever *either* boundary fact
+        exists, and a task with a ``task_completed`` fact was processed
+        whatever else is missing.
+        """
+        from retry_ledger import TaskEvidence, death_class_for_task, task_commit_exists
+
+        task_id = str(getattr(task, "id", "") or "")
+        project_dir = getattr(task, "project_dir", None)
+
+        commit_sha = getattr(task, "commit_sha", None)
+        deliverable = str(getattr(task, "deliverable", "code") or "code")
+        report_path = getattr(task, "report_path", None)
+        report_exists = False
+        if report_path and project_dir:
+            try:
+                candidate = Path(str(report_path))
+                if not candidate.is_absolute():
+                    candidate = Path(str(project_dir)) / candidate
+                report_exists = candidate.is_file()
+            except (OSError, TypeError, ValueError):
+                report_exists = False
+
+        has_task_commit = False
+        if project_dir:
+            has_task_commit = task_commit_exists(project_dir, task_id)
+
+        ever_dispatched, preflight_skipped, records_available = (
+            self._task_dispatch_facts(plan_dir, task_id)
+        )
+
+        return TaskEvidence(
+            task_id=task_id,
+            commit_sha=commit_sha if isinstance(commit_sha, str) else None,
+            has_task_commit=has_task_commit,
+            deliverable=deliverable,
+            report_path=report_path if isinstance(report_path, str) else None,
+            report_exists=report_exists,
+            verification_only=bool(getattr(task, "verification_only", False)),
+            deliverable_present=report_exists,
+            death_class=death_class_for_task(plan_dir, task_id),
+            agent_aborted=False,
+            ever_dispatched=ever_dispatched,
+            preflight_skipped=preflight_skipped,
+            dispatch_records_available=records_available,
+        )
+
+    def _task_dispatch_facts(self, plan_dir: Path, task_id: str) -> tuple:
+        """``(ever_dispatched, preflight_skipped, records_available)``.
+
+        Read from the plan's fact file.  A task is "dispatched" when
+        *either* boundary fact names it — a ``task_completed`` with no
+        ``task_started`` is exactly the pre-flight skip, and it was
+        processed.
+
+        ``records_available`` says whether the plan's execution records
+        could be read **at all**.  It is ``False`` when the fact file is
+        missing, unreadable, or holds no fact whatsoever.  "We cannot
+        tell" is a distinct answer from "the records show nothing", and
+        the two must not be collapsed:
+
+        * ``ever_dispatched`` stays ``True`` when the records are
+          unavailable, because "we cannot tell" must never become "it
+          was never dispatched" — that would re-dispatch every task of a
+          plan on a missing file.
+        * ``records_available`` is ``False`` for the same reason in the
+          other direction: without a record of an attempt there is no
+          basis for concluding the attempt produced nothing, so the
+          classifier must not answer ``completed_empty`` and re-dispatch
+          a task the framework recorded as completed.
+
+        A fact file that exists and records facts about *other* tasks is
+        available: its silence about this task is meaningful, and means
+        the task was never dispatched.
+        """
+        try:
+            from executor_facts import facts_path, read_facts
+
+            try:
+                if not facts_path(plan_dir).is_file():
+                    return (True, False, False)
+            except (OSError, TypeError, ValueError):
+                return (True, False, False)
+
+            started = False
+            completed = False
+            saw_any_fact = False
+            for fact in read_facts(plan_dir):
+                if not isinstance(fact, dict):
+                    continue
+                saw_any_fact = True
+                if str(fact.get("task_id") or "") != task_id:
+                    continue
+                kind = fact.get("kind")
+                if kind == FACT_TASK_STARTED:
+                    started = True
+                elif kind == FACT_TASK_COMPLETED:
+                    completed = True
+            if not saw_any_fact:
+                # A file with no fact in it records nothing at all, so it
+                # proves nothing about this task either way.
+                return (True, False, False)
+            return (started or completed, completed and not started, True)
+        except Exception:  # noqa: BLE001 — an unreadable fact file is not a verdict
+            return (True, False, False)
+
+    def _clear_answered_terminal_state_decisions(self, plan_dir: Path) -> int:
+        """Clear the kill count of every task whose question was answered.
+
+        A human saying "go on" is not overridden by arithmetic: the
+        task's consecutive kill count starts again from zero.  The
+        decisions are read through the one channel they are written
+        down by, and only an ``answered`` one clears anything — a
+        question still waiting for a human holds its task.
+        """
+        try:
+            from retry_ledger import note_hitl_answered, read_task_entry
+
+            plan_id = getattr(self, "plan_id", None)
+            if not isinstance(plan_id, str) or not plan_id:
+                return 0
+            decisions = hitl_service.list_decisions(plan_id)
+        except Exception:  # noqa: BLE001 — a store that cannot be read clears nothing
+            return 0
+
+        cleared = 0
+        for decision in decisions:
+            try:
+                if str(getattr(decision, "source", "")) != TERMINAL_STATE_DECISION_SOURCE:
+                    continue
+                if str(getattr(decision, "status", "")) != "answered":
+                    continue
+                task_id = getattr(decision, "task_id", None)
+                if not isinstance(task_id, str) or not task_id:
+                    continue
+                entry = read_task_entry(plan_dir, task_id)
+                if int(entry.get("consecutive_kills") or 0) <= 0:
+                    continue
+                note_hitl_answered(
+                    plan_dir, task_id,
+                    decision_id=str(getattr(decision, "decision_id", "") or ""),
+                )
+                cleared += 1
+            except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
+                continue
+        return cleared
+
+    def _request_terminal_state_decision(
+        self, task: SubTask, verdict: Any, decision: Any,
+    ) -> Optional[str]:
+        """Ask a human what to do about a task, through the HITL channel.
+
+        The question is written down before anybody is told about it, and
+        the plan's outlet is told by the service itself — the same path
+        :meth:`_escalate_refiner_to_human` uses, and the only one a
+        decision is written down by.  No notification, card or push is
+        added here.
+
+        Returns the decision id, or ``None`` when the question could not
+        be asked.
+        """
+        plan_dir = self._plan_directory()
+        if plan_dir is None:
+            return None
+        plan_id = getattr(self, "plan_id", None)
+        if not isinstance(plan_id, str) or not plan_id:
+            return None
+
+        from hitl.models import DecisionRequest
+
+        state = str(getattr(verdict, "state", "") or "")
+        reason = str(getattr(decision, "reason", "") or getattr(verdict, "reason", ""))
+        question = (
+            f"Task [{task.id}] ended in state '{state}' and the framework "
+            f"will not re-launch it on its own. {reason} What should "
+            f"happen to it?"
+        )
+        try:
+            created = hitl_service.create_decision(
+                DecisionRequest(
+                    plan_id=plan_id,
+                    source=TERMINAL_STATE_DECISION_SOURCE,
+                    task_id=task.id,
+                    question=question,
+                    options=["relaunch", "skip", "abort_plan"],
+                    default_option="skip",
+                    failure_class=state,
+                ),
+                plan_dir,
+                # The question waits for a person, not for the clock: a
+                # re-launch decision is the one thing the plan cannot
+                # answer on its own behalf.
+                require_answer=True,
+                settle_unrouted=False,
+            )
+        except Exception as exc:  # noqa: BLE001 — a question that cannot be asked must not crash the run
+            if self.logger:
+                self.logger.warning(
+                    "terminal_state_decision_failed",
+                    (
+                        f"Task [{task.id}] ended in state '{state}' and the "
+                        f"question could not be asked ({type(exc).__name__}: "
+                        f"{exc}); the task is held out of the schedule."
+                    ),
+                    task_id=task.id,
+                    data={"state": state, "error": str(exc)[:500]},
+                )
+            return None
+        return str(getattr(created, "decision_id", "") or "")
+
+    def _audit_task_terminal_states(self) -> Dict[str, Any]:
+        """Classify every task the plan claims is ``completed``, and act.
+
+        The scope is the tasks whose status claims completion, because
+        that is the claim this audit exists to check: a ``completed`` row
+        with no output evidence behind it is the one that made a plan
+        conclude its own repair had made no progress.  A ``failed`` or
+        ``pending`` row is not making that claim, and the machinery that
+        put it there owns it.
+
+        For each such task, one of five things happens:
+
+        * ``completed`` — nothing.  The claim is true.
+        * ``completed_empty`` / ``never_started`` — the task goes back to
+          ``pending`` so the dispatcher schedules it again.
+        * ``killed_unexpected`` / ``stalled`` — the kill is recorded in
+          the plan's retry ledger and the brake decides: re-launch
+          (back to ``pending``, with a shorter timeout for a stall), or
+          an alert and a question for a human.
+        * ``stopped_expected`` — held out of the schedule, silently.  A
+          declared stop is not an incident.
+        * ``crashed`` / ``agent_aborted`` — no re-launch; a question for
+          a human.
+
+        **A re-launch never touches the workspace.**  The task's
+        half-finished work stays exactly where it is; the audit only
+        records how many uncommitted changes the re-launch inherited.
+
+        Returns a summary of what was decided, for the run's log.  Never
+        raises: an audit that throws would turn a classification
+        question into a second failure.
+        """
+        summary: Dict[str, Any] = {"audited": 0, "actions": {}}
+        try:
+            plan_dir = self._plan_directory()
+            if plan_dir is None:
+                return summary
+
+            from retry_ledger import (
+                ACTION_ALERT_AND_HITL,
+                ACTION_CONTINUE,
+                ACTION_HITL,
+                ACTION_HOLD_FOR_RESUME,
+                ACTION_REDISPATCH,
+                ACTION_RETRY_ONCE,
+                ACTION_RETRY_ONCE_SHORTER_TIMEOUT,
+                STATE_COMPLETED,
+                apply_retry_brake,
+                classify_terminal_state,
+                record_retry,
+            )
+
+            self._clear_answered_terminal_state_decisions(plan_dir)
+
+            for task in list(getattr(self.task_manager, "tasks", []) or []):
+                if getattr(task, "status", None) != "completed":
+                    continue
+                summary["audited"] += 1
+
+                evidence = self._task_terminal_evidence(task, plan_dir)
+                verdict = classify_terminal_state(evidence)
+                state = str(getattr(verdict, "state", "") or "")
+
+                if state == STATE_COMPLETED:
+                    # The claim is true; nothing to do and nothing to say.
+                    continue
+
+                decision = apply_retry_brake(plan_dir, verdict)
+                action = str(getattr(decision, "action", "") or "")
+
+                if action in (ACTION_REDISPATCH, ACTION_RETRY_ONCE,
+                              ACTION_RETRY_ONCE_SHORTER_TIMEOUT):
+                    project_dir = getattr(task, "project_dir", None)
+                    record_retry(
+                        plan_dir,
+                        task.id,
+                        state=state,
+                        action=action,
+                        project_dir=project_dir,
+                        brake=str(getattr(decision, "brake", "") or ""),
+                    )
+                    self.task_manager.update_task_status(task.id, "pending")
+                    self._session_task_completed_counts.pop(task.id, None)
+                    self._dispatcher_blocked.discard(task.id)
+                    if action == ACTION_RETRY_ONCE_SHORTER_TIMEOUT:
+                        # A stall is a task that stopped making progress
+                        # inside its budget; the same budget again is how
+                        # a stall becomes a second stall.  The override is
+                        # held on the agent, not on the task: ``SubTask``
+                        # declares no timeout field and assigning one would
+                        # raise under Pydantic's strict ``__setattr__``.
+                        try:
+                            self._stalled_retry_timeouts[task.id] = (
+                                STALLED_RETRY_TIMEOUT_SECONDS
+                            )
+                        except Exception:  # noqa: BLE001 — a missing map is not a failure
+                            pass
+                elif action == ACTION_HOLD_FOR_RESUME:
+                    # A declared stop: no re-launch, no alert, no
+                    # question.  The task waits for the run to resume.
+                    self._dispatcher_blocked.add(task.id)
+                elif action in (ACTION_HITL, ACTION_ALERT_AND_HITL):
+                    if action == ACTION_ALERT_AND_HITL and self.logger:
+                        self.logger.critical(
+                            "task_relaunch_brake_tripped",
+                            (
+                                f"Task [{task.id}] will not be re-launched: "
+                                f"{getattr(decision, 'reason', '')}"
+                            ),
+                            task_id=task.id,
+                            data={
+                                "state": state,
+                                "brake": getattr(decision, "brake", ""),
+                                "consecutive_kills": getattr(
+                                    decision, "consecutive_kills", 0
+                                ),
+                            },
+                        )
+                    decision_id = self._request_terminal_state_decision(
+                        task, verdict, decision
+                    )
+                    # Held out of the schedule whether or not the question
+                    # could be asked: the framework has decided not to
+                    # re-launch this task on its own.
+                    self._dispatcher_blocked.add(task.id)
+                    summary["actions"][task.id] = {
+                        "state": state,
+                        "action": action,
+                        "decision_id": decision_id,
+                    }
+                    continue
+
+                summary["actions"][task.id] = {"state": state, "action": action}
+
+                if self.logger:
+                    self.logger.info(
+                        "task_terminal_state",
+                        (
+                            f"Task [{task.id}] was recorded completed but "
+                            f"is in state '{state}'; action '{action}'"
+                        ),
+                        task_id=task.id,
+                        data={
+                            "state": state,
+                            "action": action,
+                            "brake": getattr(decision, "brake", ""),
+                        },
+                    )
+        except Exception:  # noqa: BLE001 — an audit must never crash a run
+            if self.logger:
+                self.logger.warning(
+                    "task_terminal_state_audit_failed",
+                    "The terminal-state audit could not finish; the run "
+                    "continues with the statuses it already had.",
+                    exc_info=True,
+                )
+        return summary
+
+    def _dispatch_timeout_for(
+        self, task: SubTask, timeout: Optional[int]
+    ) -> Optional[int]:
+        """The timeout this dispatch runs under.
+
+        A task the terminal-state audit re-launched after a **stall**
+        gets a smaller budget than the attempt that stalled: the same
+        budget again is how a stall becomes a second stall.  Every other
+        task runs under the timeout the caller named, untouched.
+        """
+        override = None
+        try:
+            override = self._stalled_retry_timeouts.get(task.id)
+        except Exception:  # noqa: BLE001 — a missing map means no override
+            return timeout
+        if override is None:
+            return timeout
+        if timeout is None:
+            return override
+        try:
+            return min(int(timeout), int(override))
+        except (TypeError, ValueError):
+            return timeout
 
     def _task_boundary_emitter(
         self, plan_dir: Path, position: Mapping[str, Any]

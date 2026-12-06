@@ -12,6 +12,44 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A task's terminal state is now read from the evidence, and a
+  `completed` row with nothing behind it is re-dispatched instead of
+  believed (`backend/agent.py`, `backend/retry_ledger.py`).** The
+  executor writes a completed status on its way out of an attempt, so an
+  executor killed half way through a task has already written it — with
+  `commit_sha` empty and no `[task-<id>]` commit anywhere. Every later
+  reader then takes the row at its word, and a plan whose repair task was
+  killed before it committed concludes that its own repair made no
+  progress. The dispatcher now audits the tasks a plan claims are done,
+  once per run, before the first layer is dispatched, and reads the
+  evidence instead of the status: `death_class` on the crash record is
+  **read, never re-derived**, and output evidence — a `[task-<id>]`
+  commit, a non-empty `commit_sha`, or the deliverable of a task that
+  produces no commit — is the only thing that makes a task `completed`.
+  Eight states follow, each with one action: `completed` carries on;
+  `completed_empty` and `never_started` are re-dispatched;
+  `stopped_expected` is held silently for a resume, with no re-launch and
+  no alert; `killed_unexpected` and `stalled` re-launch once, a stall
+  with a shorter timeout; `crashed` and `agent_aborted` do not re-launch
+  and ask a human. The absence of a `task_started` fact is never evidence
+  against completion — a task the pre-flight `test_command` check skipped
+  never had one, and that skip is legitimate — so `never_started` is never
+  decided from a missing `task_started`. Re-launching is governed by a
+  brake that lives on disk, because every executor is a new process: the
+  window is measured from the **first** kill of a run rather than from
+  the re-launch (measured from the re-launch, a kill followed by a
+  re-launch that ran for 40 minutes and was killed again would reset the
+  count every time), the count is per task id and consecutive (a success
+  in between clears it), and an absolute cap of three consecutive kills
+  stops a task that dies just outside the window every time. A brake that
+  trips logs an alert and asks a human through
+  `hitl.models.DecisionRequest` and `hitl.service.create_decision` — no
+  new notification channel — and an answered question clears the count. A
+  re-launch is a continuation, not a redo: it never stashes, checks out
+  or resets, and the only git command it runs against the working tree is
+  `git status --porcelain`, to record how many uncommitted changes the
+  re-launch inherited.
+
 - **A verification round that produced no usable repair task now asks a
   human instead of ending the plan silently
   (`backend/verification_loop.py`, `backend/verification/orchestrator.py`,
