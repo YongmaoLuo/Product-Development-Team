@@ -50,6 +50,41 @@ and this project adheres to
   `git status --porcelain`, to record how many uncommitted changes the
   re-launch inherited.
 
+- **A repair round now has to prove its own evidence before it is
+  believed (`backend/verification_persistence.py`,
+  `backend/verification/orchestrator.py`,
+  `backend/verification/evidence_gates.py`).** A repair task's
+  `test_command` passed and its target verification point stayed FAILED
+  in the next two rounds: the executor's pre-flight ran the command,
+  found it green, skipped the subagent, and wrote `status='completed'`
+  with no `commit_sha` and no commit anywhere in history — the repair
+  never ran. Three gates now close that shape of lie. **The negative
+  control**: a repair task's `test_command` is run on the pre-repair
+  tree before the task is dispatched; green means the command does not
+  cover the defect, so the task is marked `rejected_unverifiable`, not
+  dispatched, and handed back to the repair generator with the reason;
+  red dispatches as before; inconclusive (no command, no tree, a
+  timeout, an environment that could not start it) is neither and
+  dispatches anyway carrying `negative_control_inconclusive`, because an
+  environment problem is not a statement about the task. The pre-repair
+  tree is never stashed or cleaned — uncommitted work is recorded as a
+  count, not tidied away. **The termination gate's self-proof**: before
+  stopping on `same_failure_repeated_after_max_attempts` the round lists
+  the raw evidence behind the count (`round` / `vp_id` /
+  `repair_task_id` / `task_status` / `commit_sha` / `end_reason`) into
+  the terminal record and the return value, and refuses the stop when
+  any counted round was not a genuine repair — empty `commit_sha`, no
+  matching `[task-<id>]` commit, a pre-flight skip, or a crash record
+  naming it — re-judging it as "the repair never ran" and continuing the
+  normal repair loop. The stop's `repair_tasks: []` whole-round clear
+  is narrowed: only the points that reached the cap are frozen, every
+  other failure in the round gets repair tasks as usual. **The report's
+  contradiction label**: a repair record mirroring `status=completed`
+  next to an empty `commit_sha` gains `contradiction:
+  "completed_without_commit"` (the mirrored status is not rewritten),
+  and the contradiction is surfaced in the report's `summary` and its
+  `failure_class_counts` so it cannot be read past.
+
 - **A verification round that produced no usable repair task now asks a
   human instead of ending the plan silently
   (`backend/verification_loop.py`, `backend/verification/orchestrator.py`,

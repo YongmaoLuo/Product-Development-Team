@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Set, Tuple
@@ -2952,7 +2952,11 @@ class VerificationOrchestrator:
         return Path(self.plan_dir) / self._TRIAGE_VERDICT_FILENAME
 
     def _save_triage_verdict(
-        self, verdict: Mapping, round_number: int,
+        self,
+        verdict: Mapping,
+        round_number: int,
+        *,
+        stuck_evidence: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> None:
         """Write the triage's verdict to the plan's directory.
 
@@ -2960,10 +2964,16 @@ class VerificationOrchestrator:
         write failure must never abort a round that has already reached
         its verdict. The write is atomic (a temporary file next to the
         target, moved into place) so a reader never sees half a file.
+
+        2026-12-06: the verdict is written next to the **evidence** the
+        same-cause counter was counting.  A verdict that says "the same
+        failure repeated three times" without the three attempts beside
+        it is a sentence a reader cannot audit.
         """
         payload = {
             "round": int(round_number),
             "verdict": dict(verdict),
+            "stuck_evidence": [dict(item) for item in stuck_evidence or []],
         }
         path = self._triage_verdict_path()
         tmp = path.with_name(path.name + ".tmp")
@@ -3000,6 +3010,464 @@ class VerificationOrchestrator:
             for key in self._previous_failed_keys
             if self._same_failure_counts.get(_decision_key_str(key), 0) >= cap
         )
+
+    # ------------------------------------------------------------------
+    # 2026-12-06 — the termination gate's evidence
+    # ------------------------------------------------------------------
+
+    def _collect_stuck_evidence(
+        self, stuck_keys: Sequence[Tuple[str, str]],
+    ) -> List[Dict[str, Any]]:
+        """The raw evidence behind "this failure repeated N times".
+
+        The same-cause counter is a number.  This is what the number is
+        counting: for every point whose count reached the cap, one item
+        per round it failed in, carrying the repair task that round
+        wrote, that row's ``status`` and ``commit_sha``, and why the
+        round ended the way it did.
+
+        Three sources are read, all of them read-only:
+
+        * ``plan_tasks`` — the only place a repair task's ``status`` and
+          ``commit_sha`` are both recorded;
+        * the plan's executor logs — the line that says a passing
+          pre-flight skipped the subagent;
+        * the plan's crash reports — the task a crash names.
+
+        and one git query, for which tasks have a ``[task-<id>]`` commit
+        in history at all.
+
+        A source that cannot be read contributes nothing and never
+        raises.  A missing piece of evidence makes the round **not
+        genuine**, which refuses the termination — the safe direction,
+        since a loop that stops on evidence it does not have is the bug
+        this gate exists to close.
+        """
+        from verification import evidence_gates
+
+        vp_ids = sorted({str(vp_id) for vp_id, _ in stuck_keys or ()})
+        if not vp_ids:
+            return []
+
+        try:
+            from verification.failure_history import _load_plan_tasks
+
+            plan_tasks = _load_plan_tasks(
+                _state_db_path_for_orchestrator(), self.plan_dir.name,
+            )
+        except Exception as exc:  # noqa: BLE001 — no rows is not an error
+            print(
+                f"[Verification] stuck-evidence: plan_tasks could not be "
+                f"read ({type(exc).__name__}: {exc}) — the termination will "
+                f"not be allowed to rest on it"
+            )
+            plan_tasks = {}
+
+        rounds_by_vp: Dict[str, Set[int]] = {vp_id: set() for vp_id in vp_ids}
+        for vp_id in vp_ids:
+            for entry in self._failure_history.get(vp_id) or []:
+                if not isinstance(entry, Mapping):
+                    continue
+                try:
+                    rounds_by_vp[vp_id].add(int(entry.get("round") or 0))
+                except (TypeError, ValueError):
+                    continue
+            rounds_by_vp[vp_id].discard(0)
+        for row in plan_tasks.values():
+            if not isinstance(row, Mapping):
+                continue
+            vp_id = str(row.get("failed_vp_id") or row.get("vp_id") or "")
+            if vp_id not in rounds_by_vp:
+                continue
+            try:
+                round_number = int(row.get("round") or 0)
+            except (TypeError, ValueError):
+                continue
+            if round_number:
+                rounds_by_vp[vp_id].add(round_number)
+
+        preflight = evidence_gates.preflight_skipped_task_ids(self.plan_dir)
+        crashed = evidence_gates.crashed_task_ids(self.plan_dir)
+        committed = evidence_gates.committed_task_ids(
+            plan_tasks.keys(), self.project_dir,
+        )
+        return evidence_gates.build_stuck_evidence(
+            vp_ids,
+            plan_tasks,
+            rounds_by_vp,
+            preflight_skipped_task_ids=preflight,
+            crashed_task_ids=crashed,
+            committed_task_ids=committed,
+        )
+
+    @staticmethod
+    def _stuck_evidence_is_genuine(
+        evidence: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Whether every round the counter counted really spent a repair.
+
+        One round that did not is enough to refuse: the counter's
+        sentence is "we tried N times", and a round whose repair task was
+        completed by a pre-flight skip is not a try.
+        """
+        from verification import evidence_gates
+
+        return evidence_gates.stuck_evidence_is_genuine(evidence)
+
+    @staticmethod
+    def _stuck_refusal_reason(
+        evidence: Sequence[Mapping[str, Any]],
+    ) -> str:
+        """One sentence saying which round was not a genuine repair."""
+        offenders = [
+            item for item in evidence or ()
+            if isinstance(item, Mapping) and not item.get("genuine")
+        ]
+        if not offenders:
+            return (
+                "no round in the counter's evidence could be read, so the "
+                "count has nothing behind it"
+            )
+        first = offenders[0]
+        reasons = "; ".join(first.get("not_genuine_reasons") or [])
+        return (
+            f"round {first.get('round')} of {first.get('vp_id')} "
+            f"(task {first.get('repair_task_id') or '(none)'}, "
+            f"status={first.get('task_status') or '(none)'}, "
+            f"commit_sha={first.get('commit_sha') or '(empty)'}) — {reasons}"
+        )
+
+    # ------------------------------------------------------------------
+    # 2026-12-06 — the negative control before a repair task is dispatched
+    # ------------------------------------------------------------------
+
+    #: How long one negative control may run.  A command that needs
+    #: longer than this on the pre-repair tree is not a command this
+    #: gate can judge, so it is ``inconclusive`` rather than a guess.
+    _NEGATIVE_CONTROL_TIMEOUT_SEC = 120.0
+
+    def _negative_control_cwd(self, task: Mapping[str, Any]) -> Path:
+        """The tree a repair task's negative control runs in."""
+        stamped = str(task.get("project_dir") or "").strip()
+        return Path(stamped) if stamped else Path(self.project_dir)
+
+    def _apply_negative_control(
+        self,
+        repair_tasks: List[Dict[str, Any]],
+        round_number: int,
+        *,
+        repair_candidates: Optional[List[Dict[str, Any]]] = None,
+        failed_vps: Optional[List[Dict[str, Any]]] = None,
+        vp_test_commands: Optional[Dict[str, str]] = None,
+        plan_file: Any = None,
+        existing_repair_ids: Optional[Set[str]] = None,
+        generator_kwargs: Optional[Dict[str, Any]] = None,
+        plan_intent: Optional[List[str]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Run every repair task's ``test_command`` on the pre-repair tree.
+
+        The executor's pre-flight runs a task's ``test_command`` and
+        skips the subagent when it is green — so a task whose command is
+        already green before the repair can never verify the defect it
+        claims to fix.  It will be recorded ``completed`` with no commit,
+        the defect will still be there next round, and the loop will
+        eventually conclude "the same failure repeated three times" over
+        a repair that never ran.
+
+        So the command is run **now**, on the tree as it stands, before
+        anything is dispatched:
+
+        ``red``
+            The command fails on the pre-repair tree.  It reproduces the
+            failure the task claims to fix, so the task is credible and
+            is dispatched.
+        ``green``
+            The command already passes (or cannot report a failure at
+            all).  The task does not verify the defect, so it is marked
+            ``rejected_unverifiable``, is **not** dispatched, and is
+            handed back to the repair generator with the reason.
+        ``inconclusive``
+            The command never got to answer — no command, no tree, a
+            timeout, an environment that could not start it.  This is
+            neither red nor green: the task is dispatched anyway and
+            carries ``negative_control_inconclusive``, because an
+            environment problem is not a statement about the task.
+
+        Only repair tasks are judged — a row with no ``failed_vp_id`` is
+        not a repair and is left alone.
+
+        The tree is **never touched**: no stash, no checkout, no clean.
+        A half-finished repair left in the working directory is the
+        operator's to deal with, and tidying it up here would measure a
+        tree the repair round never sees.  How many uncommitted changes
+        were present is recorded on each record instead.
+
+        Returns
+        -------
+        ``(tasks_to_dispatch, records)``.  ``records`` has one entry per
+        task the gate ran, whatever its verdict.
+        """
+        from verification import evidence_gates
+
+        if not repair_tasks:
+            return [], []
+
+        kept: List[Dict[str, Any]] = []
+        records: List[Dict[str, Any]] = []
+        rejected: List[Dict[str, Any]] = []
+        for task in repair_tasks:
+            if not isinstance(task, dict):
+                kept.append(task)
+                continue
+            vp_id = str(task.get("failed_vp_id") or "").strip()
+            if not vp_id:
+                # Not a repair task — the negative control does not apply.
+                kept.append(task)
+                continue
+            task_id = str(task.get("id") or "")
+            command = str(task.get("test_command") or "")
+            cwd = self._negative_control_cwd(task)
+            result = evidence_gates.run_negative_control(
+                command, cwd,
+                timeout=self._NEGATIVE_CONTROL_TIMEOUT_SEC,
+            )
+            record = {
+                "task_id": task_id,
+                "vp_id": vp_id,
+                "verdict": result.verdict,
+                "exit_code": result.exit_code,
+                "reason": result.reason,
+                "test_command": command,
+                "cwd": str(cwd),
+                "uncommitted_changes": result.uncommitted_changes,
+                "round": int(round_number),
+            }
+            if result.verdict == evidence_gates.NEGATIVE_CONTROL_GREEN:
+                record["status"] = (
+                    evidence_gates.STATUS_REJECTED_UNVERIFIABLE
+                )
+                record["rejection_reason"] = (
+                    f"你的 test_command 在修复前就是绿的，它不验证 "
+                    f"{vp_id} 要修的那个失败（{result.reason}）"
+                )
+                rejected.append(task)
+                records.append(record)
+                print(
+                    f"[Repair] round {round_number}: negative control "
+                    f"REJECTED {task_id or '(unnamed)'} for {vp_id} — "
+                    f"{result.reason}. Not dispatched; handed back to the "
+                    f"repair generator."
+                )
+                self._log_audit(
+                    "repair_task_negative_control_rejected",
+                    f"the task's test_command was already green before the "
+                    f"repair, so it does not verify the failure it claims "
+                    f"to fix — not dispatched (round {round_number})",
+                    data={
+                        "plan_id": self.plan_dir.name,
+                        "round": round_number,
+                        **record,
+                    },
+                )
+                continue
+            if result.verdict == evidence_gates.NEGATIVE_CONTROL_INCONCLUSIVE:
+                # Dispatched anyway, with the marker: an environment that
+                # could not answer is not a statement about the task, and
+                # swallowing the task over it would be a worse bug than
+                # the one this gate closes.
+                task = dict(task)
+                task[evidence_gates.MARKER_NEGATIVE_CONTROL_INCONCLUSIVE] = True
+                record["marker"] = (
+                    evidence_gates.MARKER_NEGATIVE_CONTROL_INCONCLUSIVE
+                )
+                print(
+                    f"[Repair] round {round_number}: negative control "
+                    f"INCONCLUSIVE for {task_id or '(unnamed)'} ({vp_id}) — "
+                    f"{result.reason}. Dispatched anyway, marked."
+                )
+            else:
+                print(
+                    f"[Repair] round {round_number}: negative control red "
+                    f"for {task_id or '(unnamed)'} ({vp_id}) — the command "
+                    f"reproduces the failure; dispatching."
+                )
+            record["dispatched"] = True
+            records.append(record)
+            kept.append(task)
+
+        if rejected:
+            regenerated = self._regenerate_rejected_repair_tasks(
+                rejected,
+                round_number,
+                repair_candidates=repair_candidates or [],
+                failed_vps=failed_vps or [],
+                vp_test_commands=vp_test_commands or {},
+                plan_file=plan_file,
+                existing_repair_ids=existing_repair_ids or set(),
+                generator_kwargs=generator_kwargs or {},
+                plan_intent=plan_intent,
+                records=records,
+            )
+            kept.extend(regenerated)
+        return kept, records
+
+    def _regenerate_rejected_repair_tasks(
+        self,
+        rejected: List[Dict[str, Any]],
+        round_number: int,
+        *,
+        repair_candidates: List[Dict[str, Any]],
+        failed_vps: List[Dict[str, Any]],
+        vp_test_commands: Dict[str, str],
+        plan_file: Any,
+        existing_repair_ids: Set[str],
+        generator_kwargs: Dict[str, Any],
+        plan_intent: Optional[List[str]],
+        records: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Ask the repair generator again for the points the gate refused.
+
+        The rejection is handed back through the channel the generator
+        already reads — ``previous_failure_feedback`` — as a prior attempt
+        whose approach did not work.  That is exactly what it is: the
+        command the generator wrote did not reproduce the failure, so
+        writing the same command again would be repeating a failed
+        approach.
+
+        **One attempt, and the answer goes through the gate again.**  A
+        regenerated task that is still green is rejected too and is not
+        dispatched: an unbounded regeneration loop would turn one bad
+        task definition into an unbounded spend, and dispatching a task
+        the gate already refused would make the gate decorative.
+        """
+        from repair_generator import RepairTaskAssembler
+        from verification import evidence_gates
+
+        rejected_vp_ids = {
+            str(task.get("failed_vp_id") or "") for task in rejected
+        } - {""}
+        candidates = [
+            vp for vp in repair_candidates
+            if isinstance(vp, dict)
+            and str(vp.get("id") or vp.get("vp_id") or "") in rejected_vp_ids
+        ]
+        if not candidates:
+            candidates = [
+                vp for vp in failed_vps
+                if isinstance(vp, dict)
+                and str(vp.get("id") or vp.get("vp_id") or "") in rejected_vp_ids
+            ]
+        if not candidates:
+            return []
+
+        feedback: Dict[str, List[Dict[str, Any]]] = dict(
+            generator_kwargs.get("previous_failure_feedback") or {}
+        )
+        for record in records:
+            if record.get("verdict") != evidence_gates.NEGATIVE_CONTROL_GREEN:
+                continue
+            vp_id = str(record.get("vp_id") or "")
+            if not vp_id:
+                continue
+            feedback.setdefault(vp_id, []).append({
+                "round": int(round_number),
+                "actual_result": (
+                    f"上一轮为这个验证点生成的修复任务被负控拦下："
+                    f"{record.get('rejection_reason')}"
+                ),
+                "evidence": (
+                    f"test_command: {record.get('test_command')}\n"
+                    f"负控结论: {record.get('reason')}\n"
+                    f"重新生成时必须给出一个在修复前**就是红的** "
+                    f"test_command —— 它要能复现 {vp_id} 要修的那个失败。"
+                ),
+            })
+
+        kwargs = dict(generator_kwargs)
+        kwargs["previous_failure_feedback"] = feedback
+        try:
+            contents = self.repair_generator.generate_repair_contents(
+                candidates, round_number, **kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001 — the refusal stands
+            print(
+                f"[Repair] round {round_number}: regeneration for the "
+                f"rejected task(s) failed ({type(exc).__name__}: {exc}) — "
+                f"the points stay rejected this round"
+            )
+            return []
+
+        try:
+            tasks = RepairTaskAssembler(
+                round_number=round_number,
+                failed_vps=failed_vps,
+                vp_test_commands=vp_test_commands,
+                plan_path=str(plan_file) if plan_file else "",
+                seq_base=1,
+                existing_task_ids=set(existing_repair_ids) | {
+                    str(task.get("id") or "") for task in rejected
+                },
+            ).assemble(contents)
+        except Exception as exc:  # noqa: BLE001 — the refusal stands
+            print(
+                f"[Repair] round {round_number}: the regenerated rows could "
+                f"not be assembled ({type(exc).__name__}: {exc}) — the points "
+                f"stay rejected this round"
+            )
+            return []
+
+        kept: List[Dict[str, Any]] = []
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            vp_id = str(task.get("failed_vp_id") or "").strip()
+            if not vp_id:
+                continue
+            task_id = str(task.get("id") or "")
+            command = str(task.get("test_command") or "")
+            cwd = self._negative_control_cwd(task)
+            result = evidence_gates.run_negative_control(
+                command, cwd,
+                timeout=self._NEGATIVE_CONTROL_TIMEOUT_SEC,
+            )
+            record = {
+                "task_id": task_id,
+                "vp_id": vp_id,
+                "verdict": result.verdict,
+                "exit_code": result.exit_code,
+                "reason": result.reason,
+                "test_command": command,
+                "cwd": str(cwd),
+                "uncommitted_changes": result.uncommitted_changes,
+                "round": int(round_number),
+                "regenerated": True,
+            }
+            if result.verdict == evidence_gates.NEGATIVE_CONTROL_GREEN:
+                record["status"] = (
+                    evidence_gates.STATUS_REJECTED_UNVERIFIABLE
+                )
+                record["rejection_reason"] = (
+                    f"重新生成的 test_command 在修复前仍然是绿的，它不验证 "
+                    f"{vp_id} 要修的那个失败（{result.reason}）"
+                )
+                record["dispatched"] = False
+                records.append(record)
+                print(
+                    f"[Repair] round {round_number}: the regenerated task "
+                    f"{task_id or '(unnamed)'} for {vp_id} is still green "
+                    f"before the repair — not dispatched."
+                )
+                continue
+            if result.verdict == evidence_gates.NEGATIVE_CONTROL_INCONCLUSIVE:
+                task = dict(task)
+                task[evidence_gates.MARKER_NEGATIVE_CONTROL_INCONCLUSIVE] = True
+                record["marker"] = (
+                    evidence_gates.MARKER_NEGATIVE_CONTROL_INCONCLUSIVE
+                )
+            record["dispatched"] = True
+            records.append(record)
+            kept.append(task)
+        return kept
 
     def _triage_judge_for(self) -> Any:
         """The judge to ask — the injected one, or one built on first use.
@@ -5197,6 +5665,7 @@ class VerificationOrchestrator:
         round_number: int,
         failed_vp_ids: List[str],
         stop_reason: str = "repair_execution_failed",
+        stuck_evidence: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> Optional[Path]:
         """Write the terminal decision's session and analysis to the sidecar.
 
@@ -5278,6 +5747,13 @@ class VerificationOrchestrator:
             # "there was no analysis" is ``null``, not an empty context
             # that reads like "the analysis found nothing".
             record["analysis"] = analysis
+            # 2026-12-06: the termination's own evidence travels with the
+            # record.  ``build_record`` keeps a fixed key set, so the
+            # evidence is added here rather than by changing that
+            # module's contract.
+            record["stuck_evidence"] = [
+                dict(item) for item in stuck_evidence or []
+            ]
             return session_file.save(self.plan_dir, record)
         except Exception as exc:  # noqa: BLE001 — the decision stands
             print(
@@ -5301,6 +5777,7 @@ class VerificationOrchestrator:
         failed_point_details: Optional[List[Dict[str, str]]] = None,
         analysis_error: str = "",
         now: Optional[datetime] = None,
+        stuck_evidence: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> Optional[Path]:
         """Archive this round's terminal analysis — best effort.
 
@@ -5412,6 +5889,7 @@ class VerificationOrchestrator:
                 analysis_error=str(analysis_error or ""),
                 failed_point_details=failed_point_details,
                 now=now,
+                stuck_evidence=stuck_evidence,
             )
         except Exception as exc:  # noqa: BLE001 — the round stands
             self._log_audit(
@@ -7088,11 +7566,73 @@ class VerificationOrchestrator:
         # criterion was not replaced instead of finding no replacement
         # and no explanation.
         replacement_rejected_reason: Optional[str] = None
+        # 2026-12-06 — the termination gate must prove its own premise.
+        #
+        # The counter says "this failure has repeated for the cap's worth
+        # of rounds", and the round used to stop on that sentence alone.
+        # But a round whose repair task was completed by a passing
+        # pre-flight never repaired anything: the row is
+        # ``status='completed'`` with an empty ``commit_sha``, and no
+        # ``[task-<id>]`` commit exists.  Counting it as a spent attempt
+        # makes "we tried three times" false — and a loop that stops on a
+        # false premise stops on a defect that was never worked on.
+        #
+        # So the raw evidence is collected **before** the verdict, and the
+        # verdict is refused when any round in it was not a genuine
+        # repair.  ``stuck_evidence`` travels with the terminal record and
+        # the return payload either way, so a reader never has to take
+        # the counter's word for it.
+        stuck_evidence: List[Dict[str, Any]] = []
+        stuck_evidence_genuine = True
+        stuck_evidence_refusal_reason = ""
+        #: The points this round **freezes** instead of repairing.  Only
+        #: ever the ones whose same-cause count reached the cap — the
+        #: rest of the round's failures are repaired as usual, because
+        #: one stuck point says nothing about the points beside it.
+        frozen_vp_ids: Set[str] = set()
+        #: The terminal verdict, when the round stops.  Set here and
+        #: returned at the end, so the repair path below still runs for
+        #: the failures that are not frozen.
+        terminal_stop_payload: Optional[Dict[str, Any]] = None
         stuck_keys = self._stuck_failure_keys()
         if stuck_keys:
+            stuck_evidence = self._collect_stuck_evidence(stuck_keys)
+            stuck_evidence_genuine = self._stuck_evidence_is_genuine(
+                stuck_evidence,
+            )
+            if not stuck_evidence_genuine:
+                stuck_evidence_refusal_reason = self._stuck_refusal_reason(
+                    stuck_evidence,
+                )
+                print(
+                    f"[Verification] round {round_number}: the same-cause "
+                    f"counter reached its cap for "
+                    f"{', '.join(sorted({vp for vp, _ in stuck_keys}))}, but "
+                    f"the evidence does not show the repairs ran — "
+                    f"{stuck_evidence_refusal_reason}. Not stopping on "
+                    f"same_failure_repeated_after_max_attempts; the repair "
+                    f"loop continues."
+                )
+                self._log_audit(
+                    "verification_stuck_evidence_not_genuine",
+                    f"the cap was reached but at least one counted round "
+                    f"did not really repair anything — the termination is "
+                    f"refused and the repair loop continues "
+                    f"(round {round_number})",
+                    data={
+                        "plan_id": self.plan_dir.name,
+                        "round": round_number,
+                        "stuck_keys": [
+                            list(key) for key in stuck_keys
+                        ],
+                        "stuck_evidence": stuck_evidence,
+                        "refusal_reason": stuck_evidence_refusal_reason,
+                    },
+                )
+                stuck_keys = []
             decision = self.classify_cycle(
                 stuck_keys[0], report, round_number,
-            )
+            ) if stuck_keys else {}
             obsoleted_vp_ids = [
                 str(vp_id) for vp_id in decision.get("obsoleted_vp_ids") or []
             ]
@@ -7127,7 +7667,24 @@ class VerificationOrchestrator:
                     # triage that could not conclude — is the verdict
                     # the reason carries.
                     "stop_reason": "same_failure_repeated_after_max_attempts",
+                    # 2026-12-06: the verdict's own evidence.  The
+                    # counter reached the cap; these are the rounds it
+                    # counted, and what each of them actually did.  A
+                    # reader who has to act on "we tried three times"
+                    # gets the three attempts, not the sentence.
+                    "stuck_evidence": stuck_evidence,
+                    "stuck_evidence_genuine": stuck_evidence_genuine,
+                    # 2026-12-06: **only** the points whose count
+                    # reached the cap are frozen.  This used to be an
+                    # empty list, which cleared the whole round: one
+                    # stuck point took every other failure in the round
+                    # down with it — including points that had just
+                    # turned red for the first time.  The rest of the
+                    # round's failures are repaired below and land here.
                     "repair_tasks": [],
+                    "frozen_vp_ids": sorted(
+                        {vp_id for vp_id, _ in stuck_keys}
+                    ),
                     # 2026-10-23 — the gate never ran on this path.
                     "intent_conflicts": [],
                     "needs_operator_decision": False,
@@ -7168,6 +7725,7 @@ class VerificationOrchestrator:
                 )
                 self._save_triage_verdict(
                     decision.get("stop_reason") or {}, round_number,
+                    stuck_evidence=stuck_evidence,
                 )
                 # 2026-11-06 (the root-cause chain is gone): the round
                 # that stops **asks** what happens next.
@@ -7274,6 +7832,7 @@ class VerificationOrchestrator:
                         round_number=round_number,
                         failed_vp_ids=terminal_failed_ids,
                         stop_reason=stop_reason,
+                        stuck_evidence=stuck_evidence,
                     )
                 # 2026-11-06: the analysis is archived **whatever** the
                 # branch above did — a model call that already happened
@@ -7299,6 +7858,7 @@ class VerificationOrchestrator:
                     ),
                     analysis_error=terminal_question.get("analysis_error", ""),
                     now=archive_moment,
+                    stuck_evidence=stuck_evidence,
                 )
                 # The two flags the round carries are **read**, not
                 # asserted: a question that reached nobody (it may have
@@ -7309,7 +7869,18 @@ class VerificationOrchestrator:
                 )
                 stop_payload["waiting_for_user"] = waiting
                 stop_payload["blocked_on_user"] = waiting
-                return stop_payload
+                # 2026-12-06 — the round no longer returns here.
+                #
+                # ``repair_tasks: []`` used to clear the **whole** round:
+                # one point reaching the cap took every other failure
+                # down with it, including points that had just turned red
+                # for the first time and had never been repaired at all.
+                # The verdict stands for the capped points — they are
+                # frozen — and the rest of the round is repaired below,
+                # so the payload is finished at the end of the function
+                # with the repair tasks it actually produced.
+                terminal_stop_payload = stop_payload
+                frozen_vp_ids = {vp_id for vp_id, _ in stuck_keys}
             if decision.get("void_counter"):
                 # The triage decided what this failure is, so the
                 # same-cause counter starts over for it: the loop has
@@ -7372,7 +7943,13 @@ class VerificationOrchestrator:
         # no repair tasks and no split decision at all. Phase bookkeeping
         # must never be able to destroy the round's actual work, so it is
         # now best-effort with a force-set fallback.
-        self._safe_phase_call("verification_failed", "verification_failed")
+        # 2026-12-06: a round that already took its terminal verdict must
+        # not be walked back into a running phase by the repair path
+        # below.  The plan stays stopped; the auto-loop's
+        # ``ensure_verification_repairing`` re-opens it when it picks up
+        # the repair tasks this round wrote.
+        if terminal_stop_payload is None:
+            self._safe_phase_call("verification_failed", "verification_failed")
         # 2026-10-22 (v2): the recorded state is the round's decision
         # keys (point + failure class), not the bare point ids — those
         # were already set above, where the counts were computed.
@@ -7427,7 +8004,10 @@ class VerificationOrchestrator:
         # Phase bookkeeping only — see ``_safe_phase_call`` (2026-09-14:
         # a watchdog force-stamp must not be able to abort the repair /
         # split decision).
-        self._safe_phase_call("start_verification_repair", "verification_repairing")
+        # 2026-12-06: skipped when the round already stopped — see the
+        # note on the ``verification_failed`` call above.
+        if terminal_stop_payload is None:
+            self._safe_phase_call("start_verification_repair", "verification_repairing")
         # 2026-09-07: switch from the legacy three-step LLM chain
         # (``generate_verification_tasks`` →
         # ``understand_requirements`` + ``collect_failure_evidence`` +
@@ -7481,6 +8061,29 @@ class VerificationOrchestrator:
             failed_vps = [
                 vp for vp in failed_vps
                 if str(vp.get("id") or "") not in obsoleted_vp_ids
+            ]
+        # 2026-12-06 — freeze **only** the points whose same-cause count
+        # reached the cap.  The terminal verdict above names them; every
+        # other failure in the round is repaired exactly as it would have
+        # been on a round that never reached the cap.  Before, the whole
+        # round was cleared, so a point that had just turned red for the
+        # first time got no repair task at all because an unrelated point
+        # had repeated three times.
+        if frozen_vp_ids:
+            frozen_failed_vps = [
+                vp for vp in failed_vps
+                if str(vp.get("id") or "") in frozen_vp_ids
+            ]
+            if frozen_failed_vps:
+                print(
+                    f"[Repair] round {round_number}: "
+                    f"{len(frozen_failed_vps)} failed VP(s) reached the "
+                    f"same-failure cap and are frozen — "
+                    f"{', '.join(sorted(frozen_vp_ids))}"
+                )
+            failed_vps = [
+                vp for vp in failed_vps
+                if str(vp.get("id") or "") not in frozen_vp_ids
             ]
         # 2026-09-14 — repair vs split 判断.
         #
@@ -7891,6 +8494,60 @@ class VerificationOrchestrator:
             repair_generation_error=repair_generation_error,
             plan_intent=plan_intent,
         )
+        # 2026-12-06 — the freeze has to hold at the point the tasks
+        # exist, not only where the failures are filtered.  The generator
+        # answers from its own view of the round, and the coverage pass
+        # synthesises rows for anything it thinks is uncovered, so a
+        # frozen point can come back as a task after ``failed_vps`` was
+        # filtered.  A frozen point gets **no** repair task, whichever
+        # path produced it.
+        if frozen_vp_ids:
+            before = len(repair_tasks)
+            repair_tasks = [
+                task for task in repair_tasks
+                if str(task.get("failed_vp_id") or "") not in frozen_vp_ids
+            ]
+            dropped = before - len(repair_tasks)
+            if dropped:
+                print(
+                    f"[Repair] round {round_number}: dropped {dropped} repair "
+                    f"task(s) for frozen VP(s) — "
+                    f"{', '.join(sorted(frozen_vp_ids))}"
+                )
+        # 2026-12-06 — the negative control, **before** anything is
+        # dispatched.
+        #
+        # The executor's own pre-flight runs a task's ``test_command``
+        # and skips the subagent when it is green.  So a repair task
+        # whose command is already green on the pre-repair tree can
+        # never verify the defect it claims to fix: it will be "completed"
+        # with no commit, and the defect will still be there next round —
+        # which is exactly how a loop concludes "we tried three times"
+        # over a repair that never ran.
+        #
+        # The gate runs the command now, on the tree as it stands (the
+        # repair this task describes has not happened yet).  Red means
+        # the command reproduces the failure and the task is credible;
+        # green means the task definition is wrong and it is handed back
+        # to the generator; inconclusive means the environment could not
+        # answer, and the task is dispatched anyway with the marker.
+        #
+        # The tree is never touched — no stash, no checkout, no clean.
+        # A half-finished repair left in the working directory is the
+        # operator's to deal with, and tidying it up here would measure a
+        # tree the repair round never sees.  The control records how many
+        # uncommitted changes were present instead.
+        repair_tasks, negative_control_records = self._apply_negative_control(
+            repair_tasks,
+            round_number,
+            repair_candidates=repair_candidates,
+            failed_vps=failed_vps,
+            vp_test_commands=vp_test_commands,
+            plan_file=_plan_file,
+            existing_repair_ids=existing_repair_ids,
+            generator_kwargs=generator_kwargs,
+            plan_intent=plan_intent,
+        )
         self._current_repair_tasks = repair_tasks
 
         # 2026-10-11 (W5): retire earlier rounds' duplicate repair rows
@@ -7998,11 +8655,55 @@ class VerificationOrchestrator:
         # orchestrator's auto-confirm path will never raise.
         self._waiting_for_user = False
 
+        # 2026-12-06 — the round's own verdict, finished with the repair
+        # work it actually produced.  The terminal payload was built
+        # above and left open so the failures that are **not** frozen
+        # could be repaired; this is where it is closed.
+        if terminal_stop_payload is not None:
+            terminal_stop_payload["repair_tasks"] = repair_tasks
+            terminal_stop_payload["repair_generation_error"] = (
+                repair_generation_error
+            )
+            terminal_stop_payload["repair_generation_error_kind"] = (
+                repair_generation_error_kind
+            )
+            terminal_stop_payload["vp_splits"] = vp_splits
+            terminal_stop_payload["negative_control_records"] = (
+                negative_control_records
+            )
+            terminal_stop_payload["rejected_unverifiable_tasks"] = [
+                record for record in negative_control_records
+                if record.get("verdict") == "green"
+            ]
+            terminal_stop_payload["deferred_vps"] = deferred_vps
+            return terminal_stop_payload
+
         return {
             "should_continue": False,
             "should_stop": False,
             "stop_reason": None,
             "repair_tasks": repair_tasks,
+            # 2026-12-06 — the negative control's answers, one per repair
+            # task the gate ran.  ``verdict`` is ``red`` (the command
+            # reproduces the failure — credible), ``green`` (the command
+            # was already green before the repair, so the task does not
+            # verify the defect and was **not** dispatched) or
+            # ``inconclusive`` (the environment could not answer — the
+            # task was dispatched with the marker).
+            "negative_control_records": negative_control_records,
+            # 2026-12-06 — the tasks the gate refused to dispatch,
+            # handed back to the repair generator with the reason.
+            "rejected_unverifiable_tasks": [
+                record for record in negative_control_records
+                if record.get("verdict") == "green"
+            ],
+            # 2026-12-06 — the same-cause counter's evidence, so a
+            # reader can see the rounds the counter is counting even on
+            # a round that kept going.
+            "stuck_evidence": stuck_evidence,
+            "stuck_evidence_genuine": stuck_evidence_genuine,
+            "stuck_evidence_refusal_reason": stuck_evidence_refusal_reason,
+            "frozen_vp_ids": sorted(frozen_vp_ids),
             # 2026-09-14 — non-None when repair-task generation itself
             # failed (LLM error / unusable reply) with failures pending.
             # Consumers must treat this as "the generator broke", NOT as

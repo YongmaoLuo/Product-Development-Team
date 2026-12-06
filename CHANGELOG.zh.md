@@ -36,6 +36,29 @@
   stash、不 checkout、不 reset，对工作区跑的唯一 git 命令是
   `git status --porcelain`，用来记录本次重拉继承了多少个未提交改动。
 
+- **修复轮次现在必须先自证证据，才会被采信（`backend/verification_persistence.py`、
+  `backend/verification/orchestrator.py`、
+  `backend/verification/evidence_gates.py`）。** 某条修复任务的
+  `test_command` 通过了，而它要修的验证点在随后两轮里仍然 FAILED：执行器的
+  pre-flight 跑了这条命令，发现是绿的，于是跳过 subagent，写下
+  `status='completed'`，`commit_sha` 为空、历史里也没有任何对应提交——修复根本没
+  跑。现在有三道闸门堵住这种假证据。**负控**：修复任务派发之前，先在修复前的
+  树上跑它的 `test_command`；绿说明这条命令不覆盖要修的那个失败，任务被标为
+  `rejected_unverifiable`、不派发，并带着理由交回修复生成那一步重新生成；红则照常
+  派发；不确定（没有命令、没有目录、超时、环境起不来）两者都不是，照常派发并带上
+  `negative_control_inconclusive` 标记——环境问题不是对任务的判断。修复前的树永远
+  不会被 stash 或清理：未提交改动只记一个数量，不去动它。**终止闸门自证**：在以
+  `same_failure_repeated_after_max_attempts` 终止之前，本轮先把支撑这个计数的原始
+  证据（`round` / `vp_id` / `repair_task_id` / `task_status` / `commit_sha` /
+  `end_reason`）列进终止记录与返回值；只要有任何一轮被计数的证据不是「真的修完」
+  （`commit_sha` 为空、历史里没有对应的 `[task-<id>]` 提交、pre-flight 跳过、
+  或崩溃记录点名了它），就不许这样终止，而是改判为「修复从未运行」并继续正常的
+  修复循环。终止时 `repair_tasks: []` 那种整轮清空被收窄：只冻结命中上限的那几条，
+  本轮其余失败项照常拿到修复任务。**报告矛盾自检**：镜像了 `status=completed`
+  却 `commit_sha` 为空的修复记录会多一个 `contradiction:
+  "completed_without_commit"`（镜像出来的 status 不改写），并且这个矛盾会被写进
+  报告的 `summary` 和 `failure_class_counts`，不能被一眼读过去。
+
 - **产出不了可用 repair 任务的验证轮次，现在会问人，而不是静默结束 plan
   （`backend/verification_loop.py`、`backend/verification/orchestrator.py`、
   `backend/repair_generator.py`）。** 失败项没有拿到 repair 任务的轮次，可能在

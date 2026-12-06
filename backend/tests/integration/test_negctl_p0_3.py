@@ -131,11 +131,30 @@ POST_FIX_THRESHOLD = "self._MAX_CONSECUTIVE_SAME_FAILURE_ROUNDS = 3"
 #: The triage call, quoted from the current
 #: ``backend/verification/orchestrator.py``. The pre-fix source has no
 #: triage at all — it terminated at the cap without asking anyone.
+#:
+#: 2026-12-06 (F2): the cap now proves its own premise before it may
+#: stop — when the collected evidence shows a counted round was not a
+#: genuine repair, the stuck keys are cleared and the triage is not
+#: asked at all. The call therefore became conditional
+#: (``... if stuck_keys else {}``), which is still exactly one triage
+#: call, still bound to ``decision``, and still the only thing standing
+#: between the cap and the stop — so reverting it still yields the
+#: pre-fix baseline.
 TRIAGE_CALL = (
     "            decision = self.classify_cycle(\n"
     "                stuck_keys[0], report, round_number,\n"
-    "            )\n"
+    "            ) if stuck_keys else {}\n"
 )
+
+#: The terminal stop's return, quoted from the current
+#: ``backend/verification/orchestrator.py``.
+#:
+#: 2026-12-06 (F2): the payload the cap builds is no longer returned
+#: where it is built. Only the points that actually reached the cap are
+#: frozen now, so the round's other failures still take the repair path
+#: below and the terminal verdict is handed back at the end of the
+#: round — from ``terminal_stop_payload``.
+STOP_RETURN = "            return terminal_stop_payload\n"
 
 #: What the triage call is replaced with in the synthetic baseline: a
 #: verdict the branch can act on without asking anyone — the pre-fix
@@ -631,14 +650,14 @@ def test_negctl_p0_3_detects_an_unguarded_triage():
     # asking.
     after = source.replace(TRIAGE_CALL, '            decision = {"should_stop": True}\n')
     assert after != source
-    assert after.count("                return stop_payload\n") == 1, (
+    assert after.count(STOP_RETURN) == 1, (
         "the stop payload was not found in the current source — the "
         "mutation this test applies is not the one it means to apply"
     )
     after = after.replace(
-        "                return stop_payload\n",
-        "                return stop_payload\n"
-        "                self.classify_cycle(stuck_keys[0], report, round_number)\n",
+        STOP_RETURN,
+        STOP_RETURN
+        + "            self.classify_cycle(stuck_keys[0], report, round_number)\n",
     )
     after_facts = _analyse(after)
     assert after_facts["triage_dispatch"] == "1", (

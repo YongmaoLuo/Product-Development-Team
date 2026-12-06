@@ -371,24 +371,40 @@ def _triage_dispatch(tree):
     return False
 
 
-def _triage_result_names(tree):
-    """The names a triage verdict is bound to.
+def _binds_a_triage_verdict(value):
+    """True when ``value`` is the triage's verdict being bound.
 
     A verdict that is called and thrown away is not a verdict: only a
     binding can be consulted later, so only a binding counts as the
     triage having spoken.
+
+    The cap may bind the verdict conditionally
+    (``decision = self.classify_cycle(...) if stuck_keys else {}``) —
+    that is still one call, still bound to one name, and still what the
+    stop reads. The arms of an ``ast.IfExp`` are therefore unwrapped.
+
+    Nothing wider is accepted: a verdict wrapped in a call, a subscript
+    or a dict literal is not counted, because the stop would then be
+    reading something other than what the triage answered.
     """
+    if isinstance(value, ast.Call):
+        func = value.func
+        return isinstance(func, ast.Attribute) and func.attr == TRIAGE_METHOD
+    if isinstance(value, ast.IfExp):
+        return (
+            _binds_a_triage_verdict(value.body)
+            or _binds_a_triage_verdict(value.orelse)
+        )
+    return False
+
+
+def _triage_result_names(tree):
+    """The names a triage verdict is bound to."""
     names = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign):
             continue
-        call = node.value
-        if not isinstance(call, ast.Call):
-            continue
-        func = call.func
-        if not (
-            isinstance(func, ast.Attribute) and func.attr == TRIAGE_METHOD
-        ):
+        if not _binds_a_triage_verdict(node.value):
             continue
         for target in node.targets:
             if isinstance(target, ast.Name):
@@ -413,6 +429,23 @@ def _parent_map(tree):
     return parents
 
 
+def _stop_payload_assigns(tree):
+    """Every assignment that builds an empty ``repair_tasks`` payload.
+
+    The fixed source builds the terminal verdict only inside the branch
+    the triage's answer opened, and hands it back at the end of the
+    round — so the ``return`` is no longer where the decision is taken.
+    Where the payload is *built* is where the stop is decided, so the
+    guard question has to look there too. The pre-fix source, which
+    returns the payload inline, is unaffected.
+    """
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and _is_empty_repair_tasks_dict(node.value)
+    ]
+
+
 def _stop_guarded_by_triage(tree, stops):
     """True when the stop waits for a triage verdict.
 
@@ -426,7 +459,7 @@ def _stop_guarded_by_triage(tree, stops):
     if not names:
         return False
     parents = _parent_map(tree)
-    for stop in stops:
+    for stop in list(stops) + _stop_payload_assigns(tree):
         node = parents.get(stop)
         while node is not None:
             if isinstance(node, ast.If) and _mentions(node.test, names):

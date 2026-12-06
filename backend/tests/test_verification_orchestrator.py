@@ -338,6 +338,40 @@ class TestStateTransitions:
         not name the failure, so the chain stops with a structured
         reason. (A judge that *malfunctioned* must not stop it; that is
         pinned by ``tests/integration/test_same_failure_triage.py``.)
+
+        2026-12-06 (why the doubles changed): the termination gate now
+        proves its own premise and its scope is narrowed. Before it may
+        stop on ``same_failure_repeated_after_max_attempts`` it lists the
+        raw evidence behind the counter and refuses the stop if any
+        counted round was not a genuine repair; and it no longer clears
+        the **whole** round — only the points that actually reached the
+        cap are frozen, every other failure in the round is repaired as
+        usual.
+
+        Neither half changes this test's verdict — the stop still fires
+        here and ``stuck_evidence_genuine`` is True — but both exposed
+        that these doubles did not model the flow they stand in for:
+
+        * the report fixture fails **VP-001**, and VP-001 is the point
+          whose count reaches the cap, yet ``extract_failed_vps_with_paths``
+          was stubbed to return **VP-006**, a point that appears nowhere
+          in the report. Under the old whole-round clear that
+          inconsistency was invisible, because everything was cleared
+          regardless. Under the narrowed freeze VP-006 is not capped, so
+          it legitimately kept its repair task and ``repair_tasks == []``
+          failed.
+        * the assembler was stubbed to return a task with no
+          ``failed_vp_id``. The real ``RepairTaskAssembler.assemble``
+          stamps that field onto every task and *drops* any row whose
+          ``failed_vp_id`` is not among the failed points, so a task
+          without one cannot come out of it.
+
+        Both doubles now say what the real collaborators say: the
+        extractor returns the point the report actually failed, and the
+        assembled task names the point it repairs. The assertions below
+        are unchanged — the round still terminates, and the capped point
+        is frozen, so ``repair_tasks`` is still empty. This corrects the
+        doubles; it does not relax the contract.
         """
         _write_plan_state(temp_plan_dir, phase="executing",
                           verification_round=1, max_rounds=3)
@@ -355,11 +389,13 @@ class TestStateTransitions:
             orch.verification_agent.run_full_verification.return_value = report
             orch.repair_generator.generate_repair_contents.return_value = []
 
+            # The point the report actually failed, and the point the
+            # assembled task repairs — see the docstring.
             MockExtract.return_value = [
-                {"id": "VP-006", "title": "fail A", "priority": "high"},
+                {"id": "VP-001", "title": "fail A", "priority": "high"},
             ]
             MockAssembler.return_value.assemble.return_value = [
-                {"id": "RP-1", "title": "fix VP-006"},
+                {"id": "RP-1", "title": "fix VP-001", "failed_vp_id": "VP-001"},
             ]
 
             # First cycle: enters repair, sets _previous_failed_ids
@@ -462,6 +498,19 @@ class TestStateTransitions:
         injected here is the one that ran and could not name the
         failure, so the chain stops — and the reason says which point,
         which class and what the triage said.
+
+        2026-12-06 (why the double changed): the termination gate now
+        proves its own premise and freezes only the points that reached
+        the cap, instead of clearing the whole round. The stop still
+        fires here and the evidence is genuine, so the verdict is
+        unchanged — but the freeze is applied by ``failed_vp_id``, and
+        the assembler was stubbed to return a task that does not carry
+        one. The real ``RepairTaskAssembler.assemble`` stamps
+        ``failed_vp_id`` onto every task and drops any row whose value is
+        not among the failed points, so a task without it cannot come
+        out of the real assembler; the frozen point could not be matched
+        and its task survived the freeze. The double now names the point
+        it repairs. No assertion changed.
         """
         _write_plan_state(temp_plan_dir, phase="executing",
                           verification_round=0, max_rounds=3)
@@ -481,7 +530,7 @@ class TestStateTransitions:
                 {"id": "VP-006", "title": "permafail", "priority": "high"},
             ]
             MockAssembler.return_value.assemble.return_value = [
-                {"id": "RP-1", "title": "fix"},
+                {"id": "RP-1", "title": "fix", "failed_vp_id": "VP-006"},
             ]
 
             failed_report = {
