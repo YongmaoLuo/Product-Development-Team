@@ -332,6 +332,7 @@ def kill_round(
         tools = list(round_.tools)
 
     events: List[Dict[str, Any]] = []
+    targets: List[Any] = []
     for tool in tools:
         proc = _take_process(tool)
         if proc is None:
@@ -344,6 +345,16 @@ def kill_round(
         if not _is_alive(proc):
             # Already gone — no signal was sent, so no event.
             continue
+        targets.append((proc, pid))
+
+    # 2026-12-06: declare the intent **before** the first signal.  A
+    # round judged dead is a stall, and a process killed for a stall has
+    # to be able to say so in its crash report — otherwise the framework
+    # cannot tell this kill from one that arrived from outside it.  The
+    # declaration is best-effort and never blocks the kill.
+    _declare_stall_kill(plan_dir, [pid for _proc, pid in targets], reason, log)
+
+    for proc, pid in targets:
         events.append(_signal(proc, pid, signal.SIGTERM, token, reason))
         if _is_alive(proc):
             events.append(_signal(proc, pid, signal.SIGKILL, token, reason))
@@ -359,6 +370,50 @@ def kill_round(
         except Exception:  # pragma: no cover - a logger must not break a kill
             pass
     return events
+
+
+#: The reason a judged-dead round's kill writes into the stop-intent
+#: ledger.  ``"stalled"`` is what makes a death classify as a stall
+#: rather than as an ordinary expected stop.
+STALL_KILL_REASON = "stalled"
+
+#: Who a judged-dead round's kill says it is.
+STALL_KILL_REQUESTED_BY = "watchdog"
+
+
+def _declare_stall_kill(
+    plan_dir: Any, pids: List[int], reason: str, log: Any,
+) -> None:
+    """Declare that this round's kill is a stall kill, before signalling.
+
+    ``reason`` is the caller's own word for why the round was written
+    off; it is logged, and the ledger gets the classifier's word
+    (:data:`STALL_KILL_REASON`) because that is the field the crash
+    handler reads.
+
+    Never raises — the kill is on its way out, and a ledger that cannot
+    be written leaves the deaths reading as unexpected, which is the
+    safe side.
+    """
+    if not pids:
+        return
+    try:
+        import stop_intent
+
+        stop_intent.declare_stop_batch(
+            plan_dir,
+            pids,
+            reason=STALL_KILL_REASON,
+            requested_by=STALL_KILL_REQUESTED_BY,
+        )
+    except Exception:  # noqa: BLE001 — a declaration never blocks a kill
+        try:
+            log.warning(
+                "[round_process_ledger] could not declare the stall kill "
+                "reason=%s pids=%s", reason, pids,
+            )
+        except Exception:  # pragma: no cover - a logger must not break a kill
+            pass
 
 
 def _signal(
