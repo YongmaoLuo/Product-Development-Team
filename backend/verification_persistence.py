@@ -59,6 +59,20 @@ from verification_report_md import (
     render as render_markdown,
 )
 
+
+def _repair_record_contradiction(status: Any, commit_sha: Any) -> str:
+    """The contradiction a repair row carries, or ``""``.
+
+    The predicate lives in :mod:`verification.evidence_gates`; the import
+    is deferred because ``verification/__init__.py`` imports the
+    orchestrator, which imports ``verification_agent``, which imports
+    this module — so a load-time edge from here into the package would
+    close a cycle.
+    """
+    from verification.evidence_gates import repair_record_contradiction
+
+    return repair_record_contradiction(status, commit_sha)
+
 try:  # pragma: no cover - 两条路径等价，取先成功的那条
     from config_paths import resolve_state_db_path
 except ImportError:  # pragma: no cover
@@ -560,6 +574,7 @@ class VerificationPersistenceManager:
         if "final_verdict" not in report_data:
             report_data["final_verdict"] = self._derive_final_verdict(report_data)
         report_data["repair_records"] = self._build_repair_records(report_data)
+        self._surface_repair_contradictions(report_data)
 
         # Add metadata about referenced files
         report_data["_metadata"] = {
@@ -739,24 +754,105 @@ class VerificationPersistenceManager:
         return records
 
     @staticmethod
+    def _surface_repair_contradictions(report: Dict[str, Any]) -> None:
+        """Make a contradicted repair record impossible to read past.
+
+        A ``contradiction`` on one ``repair_records`` entry is a fact
+        about a row a reader will otherwise count as a repair.  Left on
+        the row alone it is invisible to anyone reading the report's
+        summary or its class counts — which is where a reader looks
+        first.
+
+        So the contradictions are also written as:
+
+        * ``repair_contradictions`` — the records themselves, so a
+          reader can see *which* rows;
+        * ``repair_contradiction_count`` — how many, always present
+          (including ``0``) so a reader never has to distinguish "none"
+          from "the report did not say";
+        * a ``repair_contradiction`` key in ``failure_class_counts`` —
+          **added only when there is at least one**, so a report with no
+          contradiction keeps exactly the four class keys it always
+          wrote and a reader's table does not change shape;
+        * a sentence appended to ``summary`` — the one field a reader
+          who reads nothing else will still read.
+        """
+        records = report.get("repair_records")
+        if not isinstance(records, (list, tuple)):
+            records = []
+        contradicted = [
+            record for record in records
+            if isinstance(record, dict) and record.get("contradiction")
+        ]
+        report["repair_contradictions"] = contradicted
+        report["repair_contradiction_count"] = len(contradicted)
+        if not contradicted:
+            return
+
+        counts = report.get("failure_class_counts")
+        if isinstance(counts, dict):
+            counts = dict(counts)
+            counts["repair_contradiction"] = len(contradicted)
+            report["failure_class_counts"] = counts
+
+        sentence = (
+            f"⚠ {len(contradicted)} repair record(s) are contradicted: "
+            f"status=completed with no commit_sha — the repair did not "
+            f"land. See repair_contradictions."
+        )
+        summary = report.get("summary")
+        if isinstance(summary, str):
+            report["summary"] = (
+                f"{summary.rstrip()}\n{sentence}" if summary.strip() else sentence
+            )
+        elif isinstance(summary, dict):
+            summary = dict(summary)
+            summary["repair_contradiction"] = sentence
+            report["summary"] = summary
+        else:
+            report["summary"] = sentence
+
+    @staticmethod
     def _repair_record(
         vp_id: str,
         task_id: str,
         task: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        """One repair record, as it lands in the report."""
+        """One repair record, as it lands in the report.
+
+        2026-12-06 — the record no longer only mirrors the database.
+
+        A row that says ``status='completed'`` next to an empty
+        ``commit_sha`` used to read exactly like a row that had really
+        shipped, and nothing in the report said otherwise.  It is the
+        shape an executor's passing pre-flight leaves behind: the task
+        was marked done without a subagent ever running, so nothing was
+        repaired — and a reader counting "repairs" from this report
+        counted it.
+
+        The contradiction is **labelled**, never repaired here: the
+        ``status`` and ``commit_sha`` stay verbatim, because the row's
+        own claim is the evidence.  Rewriting the status would hide the
+        very thing a reader has to see.
+        """
         task = task or {}
-        return {
+        status = str(task.get("status") or "")
+        commit_sha = str(task.get("commit_sha") or "")
+        record = {
             "vp_id": vp_id,
             "repair_task_id": task_id,
             # The same value under the name the Markdown renderer reads
             # (``_REPAIR_ID_KEYS``); ``repair_task_id`` is the name the
             # report's defect vocabulary uses.
             "task_id": task_id,
-            "commit_sha": str(task.get("commit_sha") or ""),
-            "status": str(task.get("status") or ""),
+            "commit_sha": commit_sha,
+            "status": status,
             "title": str(task.get("title") or ""),
         }
+        contradiction = _repair_record_contradiction(status, commit_sha)
+        if contradiction:
+            record["contradiction"] = contradiction
+        return record
 
     def _collect_plan_tasks(self) -> List[Dict[str, Any]]:
         """The plan's tasks, from wherever they can be read.

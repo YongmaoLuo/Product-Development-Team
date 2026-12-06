@@ -644,6 +644,7 @@ def save_round_archive(
     analysis_error: str = "",
     failed_point_details: Optional[Sequence[Mapping[str, Any]]] = None,
     now: Optional[datetime] = None,
+    stuck_evidence: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Optional[Path]:
     """Archive one terminal round's analysis; return the ``.md`` path.
 
@@ -781,6 +782,13 @@ def save_round_archive(
         reason = str(analysis_error or "").strip()
         if reason:
             payload["analysis_error"] = reason
+        # 2026-12-06: the termination's own evidence — the rounds the
+        # same-cause counter was counting, and what each of them really
+        # did.  **Added**, never substituted: a round with no evidence
+        # writes the keys it always wrote.
+        evidence = [dict(item) for item in stuck_evidence or [] if isinstance(item, Mapping)]
+        if evidence:
+            payload["stuck_evidence"] = evidence
         json_text = json.dumps(payload, ensure_ascii=False, indent=2)
 
         _write_archive_pair(md_target, md_text, json_target, json_text)
