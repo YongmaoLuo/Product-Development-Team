@@ -4637,10 +4637,32 @@ def _deferred_gate_ids(
     return deferred
 
 
+def _conclusion_ran_this_round(entry: Mapping[str, Any]) -> bool:
+    """账本里这条结论是不是**本轮真跑**出来的。
+
+    判据是 ``reused_from_round``，口径与
+    :meth:`Orchestrator._reused_from_round` 完全一致：缺这个字段、或者它是
+    ``None`` / 不是一个正整数，就是**本轮真跑** —— 复用是例外，而例外必须
+    说得出凭什么，凭什么就是来源轮次。
+
+    一条复用来的结论证明的是**上一轮**跑过：拿它当「本轮跑过」的证据，等于
+    让上一轮替这一轮说话，而那正是本层要治的病。
+
+    :param entry: 账本里的一条执行结果。
+    :return: ``True`` = 本轮真跑；``False`` = 从别的轮次复用来的。
+    """
+    raw = entry.get(REUSED_FROM_ROUND_FIELD)
+    if raw is None or isinstance(raw, bool):
+        return True
+    try:
+        return int(raw) <= 0
+    except (TypeError, ValueError):
+        return True
+
+
 def _restore_ran_gate_failures(
     report_data: Dict[str, Any],
     execution_results: Mapping[str, Any],
-    deferred_ids: Iterable[str],
 ) -> bool:
     """判定层把「真跑了并红了的关卡」写成 DEFERRED 时，按账本还原成 FAILED。
 
@@ -4652,10 +4674,20 @@ def _restore_ran_gate_failures(
     「真失败被洗成延后」比「延后被记成真失败」更贵：前者让修复环永远不收
     敛（真失败没人修），后者只是多买一条任务。
 
+    2026-12-07（VP-049 事故）：**判据从「不在延后名单里」改成「本轮到底有没有
+    真跑」**。原来的跳过条件 ``vid in deferred`` 把那份名单当成了「这一轮没
+    跑」的证据 —— 而它恰恰是本函数存在的那个场景的**唯一**入口：报告层正是
+    照着同一份名单把真失败写成 DEFERRED 的，于是这个负控对唯一需要它的情况
+    永远空转（真跑真红的 VP-049 被跳过，账本里那条 FAILED 永远还原不回来）。
+
+    那份名单是**投影层在派发之前**算出来的、并且**持久化**的答案（见
+    :meth:`Orchestrator._merge_dispatched_gate_results` 里对晚收口路径的
+    刷新）；它可以陈旧，账本不会。所以判据只认账本：账本里有一条**本轮真跑**
+    出来的 ``FAILED``（:func:`_conclusion_ran_this_round`），就还原。
+
     Returns:
         是否改动了任何一条。
     """
-    deferred = {str(vid) for vid in deferred_ids}
     ledger = {
         str(er.get("id")): er
         for er in (execution_results.get("execution_results") or [])
@@ -4666,10 +4698,14 @@ def _restore_ran_gate_failures(
         if not isinstance(vr, dict):
             continue
         vid = str(vr.get("id") or "")
-        if not vid or vid in deferred:
+        if not vid:
             continue
         entry = ledger.get(vid) or {}
         if str(entry.get("status")) != "FAILED":
+            continue
+        # 「本轮跑过」是这一层的全部判据：一条从别的轮次复用来的 FAILED
+        # 证明的是上一轮跑过，不得替这一轮说话。
+        if not _conclusion_ran_this_round(entry):
             continue
         if str(vr.get("status")) != "DEFERRED":
             continue
@@ -4679,6 +4715,57 @@ def _restore_ran_gate_failures(
             vr["actual_result"] = actual
         restored = True
     return restored
+
+
+def _confirmed_defects(report_data: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """本轮确认下来的缺陷 —— 报告自己说「这些是缺陷」的那份名单。
+
+    ``confirmed_defects`` 有生产读者：写边界的
+    :meth:`VerificationPersistenceManager._build_repair_records` 拿它的
+    ``vp_id`` / ``repair_task_id`` 去和计划任务的 commit 对账（修复记录说
+    「哪条修复任务修好了哪个缺陷」）。而判定层从来不写它 —— 写边界于是
+    把它补成 ``[]``（见 ``_REPORT_LIST_FIELDS``）。后果是：一份有真失败的
+    报告，在那个读者眼里和一份没有失败的报告**长得一模一样**，读者只能靠
+    计划任务那一侧把记录补回来。
+
+    判据取自框架自己的词表，不另造一份：
+
+      * 条目的**终态**是 ``FAILED`` —— 必须跑在每一层还原**之后**
+        （延后、复用、INCONCLUSIVE、UNKNOWN、环境阻塞排除）。跑完之后
+        仍然是 FAILED 的，才是这一轮真的判下来的失败；
+      * 分类**不是** :data:`verification.failure_history.SUPERSEDED_FAILURE_CLASSES`
+        （``infra`` / ``criterion_defect``）—— 这两类框架明说**不生成修复
+        任务**（该重试的是验证本身 / 该由人重新表达判据）。把它们算成缺陷，
+        等于给一份不会有人修的东西开一条修复记录。
+
+    ``repair_task_id`` 留空：本轮确认的缺陷**此刻还没有修复任务**（修复任务
+    在报告写完之后才生成）。读者明确支持这一种 —— 「一个修复任务还没写下来
+    的缺陷照样得到一条记录」，它会按 ``vp_id`` 去计划任务里找。
+
+    这是**确定性派生**，不是新事实：它只读条目，不改任何裁决。条目才是证据，
+    这份名单只是把条目已经说过的话按读者要的形状再说一遍。
+
+    :param report_data: 判定层的报告（只读）。
+    :return: ``[{"vp_id": ..., "repair_task_id": ""}, ...]``，按条目顺序。
+    """
+    from verification.failure_history import SUPERSEDED_FAILURE_CLASSES
+
+    defects: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for entry in report_data.get("verification_results") or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("status") or "").strip().upper() != "FAILED":
+            continue
+        vp_id = str(entry.get("id") or entry.get("vp_id") or "").strip()
+        if not vp_id or vp_id in seen:
+            continue
+        failure_class = str(entry.get("failure_class") or "").strip()
+        if failure_class in SUPERSEDED_FAILURE_CLASSES:
+            continue
+        seen.add(vp_id)
+        defects.append({"vp_id": vp_id, "repair_task_id": ""})
+    return defects
 
 
 def _inconclusive_ledger_ids(
@@ -10110,6 +10197,41 @@ class Orchestrator:
             if key in by_id and key not in replaced:
                 merged.append(by_id[key])
         execution_results["execution_results"] = merged
+
+        # 2026-12-07（VP-049 事故）：合并派发层的真结论时**必须同步刷新
+        # ``deferred_vp_ids``** —— 一个已经被真正派发并跑过的 VP 不再是 deferred。
+        #
+        # 那份名单是投影层在**派发之前**算出来的（信封的 ``executed_at`` 早于
+        # 被派发的那条关卡起跑的时刻），而晚收口是在那之后才把真结论合并回来的。
+        # 只动条目、不动名单，报告层就会照着这份陈旧名单（:func:`_deferred_gate_ids`
+        # 的第 3 条判据）把一条真跑出来的 FAILED 改回 ``DEFERRED``，连带把它的
+        # 需求偏离一起摘掉；``_derive_overall_status`` 于是算出 ``SKIPPED``，
+        # 编排器判「本轮什么都没判」→ ``loop_stopped`` → 修复生成分支根本没走到。
+        #
+        # 判据是「它被派发了**并且**合并进来的条目带着一条真结论」—— 只是出现在
+        # ``dispatched`` 里不够：一次崩溃的派发什么都没问出来，把这样的关卡报成
+        # 跑过，和把真失败洗成延后一样贵。状态是 ``DEFERRED`` 的条目同样不算
+        # 结论（那是「本轮没被问过」的记账，不是裁决）。
+        stale = execution_results.get("deferred_vp_ids")
+        if isinstance(stale, list) and stale:
+            concluded = set()
+            for entry in merged:
+                if not isinstance(entry, dict):
+                    continue
+                vp_id = entry.get("id", entry.get("vp_id"))
+                if vp_id is None:
+                    continue
+                key = str(vp_id)
+                if key not in wanted:
+                    continue
+                status = str(entry.get("status") or "").strip().upper()
+                if not status or status == "DEFERRED":
+                    continue
+                concluded.add(key)
+            if concluded:
+                execution_results["deferred_vp_ids"] = [
+                    vid for vid in stale if str(vid) not in concluded
+                ]
         return execution_results
 
     def _recheck_deferred_evidence(
@@ -14590,8 +14712,12 @@ class Orchestrator:
                 # 2026-11-09（负控）：判定层把一个**真跑了并红了的**关卡写成
                 # DEFERRED 时，按账本还原成 FAILED ——「本轮没被问过」只对没被
                 # 问过的关卡成立。真失败被洗成延后，修复环就不收敛。
+                #
+                # 2026-12-07（VP-049 事故）：不再传 ``deferred_ids`` —— 那份名单
+                # 是这份还原唯一需要它的场景的**入口**，拿它当跳过条件等于让负控
+                # 对唯一需要它的情况空转。判据换成「本轮到底有没有真跑」。
                 if _restore_ran_gate_failures(
-                    report_data, execution_results, deferred_ids,
+                    report_data, execution_results,
                 ):
                     report_data["overall_status"] = _derive_overall_status(
                         report_data.get("verification_results", [])
@@ -14778,6 +14904,11 @@ class Orchestrator:
                     execution_results,
                     vp_capacity=self._report_vp_capacity(),
                 ).build()
+
+                # 2026-12-07：写边界**读** ``confirmed_defects``（见
+                # :func:`_confirmed_defects`），而判定层从来不写它 —— 补上，
+                # 让那份名单和条目说同一件事。跑在所有还原之后。
+                report_data["confirmed_defects"] = _confirmed_defects(report_data)
 
                 # Save report using persistence manager
                 self.persistence.update_report(report_data)
@@ -15008,6 +15139,10 @@ class Orchestrator:
         into a crashed verification run.
         """
         report = self._generate_minimal_report(execution_results)
+
+        # 2026-12-07：同一条写边界契约（见 :func:`_confirmed_defects`）——
+        # 降级报告走的也是 ``update_report``，读者读的是同一份名单。
+        report["confirmed_defects"] = _confirmed_defects(report)
 
         # ``rounds`` is owned by ``snapshot_round_results``; a bare
         # overwrite would drop every earlier round's audit trail.
