@@ -12,6 +12,43 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A gate that the late round-close really dispatched, really ran and
+  really failed is no longer written back to `DEFERRED` by a stale
+  deferred list (`backend/verification_agent.py`).** The execution
+  envelope is built *before* the late close dispatches anything, so its
+  `deferred_vp_ids` is the answer from before the dispatch. Merging the
+  dispatch layer's real verdicts back in used to touch only the entries:
+  a gate that had really been dispatched and run stayed on the deferred
+  list, the report layer then rewrote its `status` to `DEFERRED` (and
+  dropped its requirement deviation along with it), and the negative
+  control written for exactly this case skipped it — because it read that
+  same list as evidence the gate had not run. With no `FAILED` entry
+  left, `_derive_overall_status` came out `SKIPPED`, the orchestrator
+  judged the round "nothing was judged" → `loop_stopped` with zero
+  repair tasks, so the next rounds were never attempted. The merge now
+  refreshes `deferred_vp_ids` in the same step — an id is dropped only
+  when it was dispatched **and** the merged entry carries a real
+  conclusion (a dispatched gate that produced no verdict, or one whose
+  status is `DEFERRED`, stays on the list) — and the negative control
+  `_restore_ran_gate_failures` now decides on whether the gate really
+  ran this round (a ledger `FAILED` that is not `reused_from_round`
+  another round) instead of on that list.
+
+- **A round's confirmed defects are now written into the report's
+  `confirmed_defects` (`backend/verification_agent.py`).** The write
+  boundary reads that list — `VerificationPersistenceManager._build_repair_records`
+  joins its `vp_id` and `repair_task_id` against the plan tasks' commits
+  — but the judgment layer never wrote it, so the boundary filled it in
+  as `[]`. A report carrying real failures and a report carrying none
+  looked identical to that reader. The list is now derived from the
+  entries themselves, after every verdict correction: an entry whose
+  final `status` is `FAILED` and whose `failure_class` is not one of
+  `verification.failure_history.SUPERSEDED_FAILURE_CLASSES` (`infra` and
+  `criterion_defect` — the two classes that buy no repair task). The
+  `repair_task_id` is left empty: this round's repair tasks do not exist
+  yet, and the reader already supports a defect whose repair task has not
+  been written by falling back to the `vp_id` join.
+
 - **A task's terminal state is now read from the evidence, and a
   `completed` row with nothing behind it is re-dispatched instead of
   believed (`backend/agent.py`, `backend/retry_ledger.py`).** The

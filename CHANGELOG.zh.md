@@ -11,6 +11,32 @@
 
 ### 判定语义变更
 
+- **被晚收口真正派发、真正跑过、真正红了的关卡，不再被一份陈旧的延后名单
+  改回 `DEFERRED`（`backend/verification_agent.py`）。** 执行信封是在晚收口
+  派发**之前**建好的，所以它的 `deferred_vp_ids` 是派发前算出来的答案。把派发
+  层的真结论合并回来时原先只动条目：一个真的被派发并跑过的关卡仍然留在延后
+  名单里，报告层随后把它的 `status` 改写成 `DEFERRED`（并顺手摘掉它的需求
+  偏离），而专为这种情况写的负控又把它跳过了——因为它拿同一份名单当「这一轮
+  没跑」的证据。账本里一条 `FAILED` 都不剩，`_derive_overall_status` 于是算出
+  `SKIPPED`，编排器判「本轮什么都没判」→ `loop_stopped`、零条修复任务，后面
+  几轮从未被尝试。合并现在同步刷新 `deferred_vp_ids`——只有「它被派发了**并且**
+  合并进来的条目带着一条真结论」才摘掉（派发了却没拿到任何裁决的、或状态本身
+  是 `DEFERRED` 的，仍然留在名单里）——而负控 `_restore_ran_gate_failures` 的
+  判据也从那份名单换成「这个关卡本轮到底有没有真跑」（账本里那条 `FAILED`
+  且不是从别的轮次复用来的，即没有 `reused_from_round`）。
+
+- **一轮确认下来的缺陷现在会写进报告的 `confirmed_defects`
+  （`backend/verification_agent.py`）。** 写边界**读**这份名单 ——
+  `VerificationPersistenceManager._build_repair_records` 拿它的 `vp_id` 和
+  `repair_task_id` 去和计划任务的 commit 对账 —— 而判定层从来不写它，于是
+  写边界把它补成 `[]`。一份带着真失败的报告和一份没有失败的报告，在那个
+  读者眼里长得一模一样。这份名单现在从条目自己派生，跑在每一层裁决还原
+  **之后**：终态 `status` 是 `FAILED`、且 `failure_class` 不属于
+  `verification.failure_history.SUPERSEDED_FAILURE_CLASSES`（`infra` 和
+  `criterion_defect` —— 这两类框架明说不买修复任务）。`repair_task_id`
+  留空：本轮的修复任务此刻还不存在，而读者本来就支持「修复任务还没写
+  下来的缺陷」——它会退回按 `vp_id` 去对账。
+
 - **任务的终态现在从证据读出，而背后什么都没有的 `completed` 行会被重新派发，
   不再被采信（`backend/agent.py`、`backend/retry_ledger.py`）。** 执行器是在
   一次尝试收尾时写下完成状态的，因此一个在任务中途被杀的执行器已经把它写下
