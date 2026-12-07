@@ -49,6 +49,36 @@ and this project adheres to
   yet, and the reader already supports a defect whose repair task has not
   been written by falling back to the `vp_id` join.
 
+- **A re-run that turns a verification point green now reaches the
+  verdict stream and the progress view, not only the report
+  (`backend/verification_agent.py`).** The round re-runs, once, the
+  points the environment blocked, and the re-dispatch goes through the
+  very closure the executor used — so it is graded by the same rules as
+  the first attempt. What the first attempt does with a verdict is
+  **two** things: fold it into the execution envelope the report is
+  built from, and record it — one entry in the verdict stream
+  (`verif_repo.append_verdict`) plus a refreshed progress view
+  (`verif_repo.update_progress_state`). The re-run did only the first
+  half, so a point that was blocked and then passed had a report saying
+  PASSED while its last recorded verdict still said BLOCKED, and the
+  progress view kept listing it as failed. `_merge_rerun_results` now
+  records the verdict of every point whose entry it actually replaced
+  and moves that point to the bucket its new status belongs to; which
+  bucket that is comes from `verification_buckets.bucket_for_status`,
+  the one rule the write side and the read side share, so a DEFERRED or
+  UNKNOWN re-run leaves the point out of all three terminal lists
+  exactly as the read side derives it. A point the re-run could not
+  reach keeps its original entry and records nothing at all, and the
+  envelope the report is built from is untouched — the recording is a
+  second write beside the merge, never a change to it. The recorded
+  entry also carries the provenance the first attempt's entry carries:
+  the verdict is stamped by the round's own executor through its own
+  stamping entry points, so the next round can tell which command,
+  which definition and which scope earned it. Without those stamps the
+  next round hydrates the entry, finds no fingerprint, calls it stale
+  and runs the point again — the very thing `command_fingerprint` was
+  introduced to prevent.
+
 - **A task's terminal state is now read from the evidence, and a
   `completed` row with nothing behind it is re-dispatched instead of
   believed (`backend/agent.py`, `backend/retry_ledger.py`).** The
