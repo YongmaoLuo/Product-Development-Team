@@ -76,7 +76,16 @@ from verification_executor import (
     # 门禁的语义（什么算通过）是执行器定的，记账层只是照着它判
     # 「这个关卡的前置是不是都好了」。这里写第二份，两边迟早漂。
     _TERMINAL_SUCCESS_STATUSES,
+    # 2026-12-07（重跑判定落库）：环境受阻重跑写下的那条裁决要带
+    # 「它是在哪份定义、哪条命令、哪一片范围下挣到的」—— 少了任何一项，
+    # 下一轮水合回来都会被判「出处失效」摘掉、该 VP 重新进 pending 再跑
+    # 一遍。字段名同样从执行侧借：这里写第二遍，漂一次就正好漂回那个病。
+    DEFINITION_FINGERPRINT_FIELD,
+    COVERS_PATHS_FIELD,
 )
+# 出处指纹（``command_fingerprint``）的盖章与判定都在这个模块里 ——
+# 写侧盖章、读侧判失效，用的必须是同一份。执行器就是这么引的。
+import verification_verdict_provenance as verdict_provenance
 # e2e 的两个子类与它们的字段名同样从执行侧借（``verification_ci_runner`` 是
 # 判定 e2e 能不能跑的那一层）。**同一份常量、不写第二遍**：字段名漂一次，
 # 生成器写的 ``e2e_kind`` 就再也认不出来。
@@ -105,7 +114,13 @@ from verification_subagent import (
     VerificationSubAgent,
     Verdict,
 )
-from verification_buckets import blocked_reason
+from verification_buckets import (
+    BUCKET_COMPLETED,
+    BUCKET_FAILED,
+    BUCKET_SKIPPED,
+    blocked_reason,
+    bucket_for_status,
+)
 # 2026-11-09（VP-049）：判定用的两个模块（子 agent / 执行器）与方法表必须
 # 来自**同一轮**解析出来的那一份 —— 也就是**被测树**里的那份，而不是这个
 # 长驻进程自己 import 到的副本。解析规则见 ``verification_harness_loader``
@@ -11710,6 +11725,11 @@ class Orchestrator:
 
         Returns the execution results the report must be built from —
         the same dict when there was nothing to re-run.
+
+        The verdicts this re-run records are stamped by the round's own
+        executor, which the round publishes on ``self`` (see
+        :meth:`_stamp_rerun_verdict`) — this method's signature is left
+        alone on purpose: it is a seam existing rounds replace.
         """
         # ``getattr`` and not a plain attribute: an orchestrator that was
         # built without ``__init__`` (the round tests build one that way)
@@ -11930,7 +11950,7 @@ class Orchestrator:
 
     def _merge_rerun_results(
         self, execution_results: dict, rerun: Dict[str, Dict[str, Any]],
-        blocked_ids: List[str],
+        blocked_ids: List[str], executor: Any = None,
     ) -> List[str]:
         """Fold the re-run's verdicts into the round's results.
 
@@ -11939,6 +11959,19 @@ class Orchestrator:
         happened, and a second refusal does not make it more true.
 
         Returns the ids of the points that are still blocked.
+
+        A point the re-run **did** reach is not finished by the envelope
+        alone: the first attempt went through the executor's recording
+        path, which writes the verdict into the verdict stream and
+        refreshes the progress view.  A re-run that only rewrote the
+        envelope would leave the point's last recorded verdict saying
+        the opposite of the report — so the same two writes are made
+        here, for the points whose entry was actually replaced.
+
+        ``executor`` is the round's own executor: the recorded verdict is
+        stamped by it (see :meth:`_stamp_rerun_verdict`), so the entry
+        the next round reads back carries the same provenance a first
+        attempt's entry carries.
         """
         results = execution_results.get("execution_results") or []
         positions = {
@@ -11962,6 +11995,7 @@ class Orchestrator:
             if index is None:
                 continue
             results[index] = new_result
+            self._record_rerun_verdict(vp_id, verdict, new_result, executor)
         if still_blocked:
             logger.warning(
                 "[verification] the re-run could still not reach the service "
@@ -11969,6 +12003,202 @@ class Orchestrator:
                 ", ".join(sorted(still_blocked)),
             )
         return sorted(still_blocked)
+
+    def _record_rerun_verdict(
+        self, vp_id: str, verdict: dict, new_result: Dict[str, Any],
+        executor: Any = None,
+    ) -> None:
+        """Put a re-run's verdict where the first attempt's verdicts live.
+
+        The re-run is graded by the same rules as the first attempt, so
+        its verdict has to be recorded the same way: one more entry in
+        the verdict stream (:meth:`append_verdict`) and a progress view
+        that has moved the point out of the bucket the first attempt put
+        it in (:meth:`update_progress_state`).  Without the first, the
+        point's last recorded verdict keeps saying the environment
+        blocked it while the report says it passed; without the second,
+        the progress view keeps listing it as failed.
+
+        "The same way" is also about **provenance**.  A recorded verdict
+        is read back by the next round, and a verdict that cannot say
+        which command / which definition / which scope earned it is
+        dropped there as stale (``verification_verdict_provenance``:
+        "no fingerprint = stale") — the point then goes back into
+        ``pending`` and is run again.  So the stamps are applied by the
+        executor that graded the point, through its own stamping entry
+        points; the field names and their meanings have exactly one
+        source and this method does not restate them.
+
+        The writes are best effort, in the same sense the executor's own
+        progress write is: a state store that refuses must not take the
+        round down, and the round says so in the log.  When the verdict
+        itself could not be appended the progress view is left alone —
+        moving a point in a view that is derived from a verdict stream
+        which does not carry the move would be two answers to one
+        question.
+
+        A point whose re-run stayed blocked never reaches here: nothing
+        was replaced, so nothing is recorded.
+        """
+        repo = getattr(self, "verif_repo", None)
+        plan_dir = getattr(self, "plan_dir", None)
+        plan_id = str(getattr(plan_dir, "name", "") or "")
+        if repo is None or not plan_id:
+            return
+
+        status = str(
+            new_result.get("status") or verdict.get("status") or "FAILED"
+        )
+        evidence = verdict.get("evidence")
+        if not isinstance(evidence, dict):
+            evidence = {} if evidence in (None, "") else {"detail": str(evidence)}
+        reasons = verdict.get("reasons") or []
+        if not isinstance(reasons, (list, tuple)):
+            reasons = [str(reasons)]
+        stamped, seq = self._stamp_rerun_verdict(
+            vp_id, verdict,
+            executor if executor is not None
+            else getattr(self, "_round_executor", None),
+        )
+        payload = {
+            "vp_id": str(vp_id),
+            "status": status,
+            "worker_id": "executor",
+            "reasons": [str(reason) for reason in reasons],
+            "evidence": dict(evidence),
+            # 出处 / 定义 / 范围 / 轮次 / 序号 —— 与首次尝试落库的是同一组
+            # 键（见 ``VerificationExecutor.record_verdict``）。少任何一项，
+            # 下一轮水合回来就认不出这条结论是哪条命令挣的。
+            verdict_provenance.FINGERPRINT_FIELD: stamped.get(
+                verdict_provenance.FINGERPRINT_FIELD, "",
+            ),
+            DEFINITION_FINGERPRINT_FIELD: stamped.get(
+                DEFINITION_FINGERPRINT_FIELD, "",
+            ),
+            # The round the verdict belongs to travels with it, exactly
+            # as it does on the first attempt's path — a verdict that
+            # cannot say which round produced it reads as a previous
+            # round's answer.
+            VERDICT_ROUND_FIELD: stamped.get(VERDICT_ROUND_FIELD, 0),
+            COVERS_PATHS_FIELD: list(stamped.get(COVERS_PATHS_FIELD) or []),
+        }
+        if seq is not None:
+            payload["seq"] = seq
+        try:
+            repo.append_verdict(plan_id, payload)
+        except Exception as exc:  # noqa: BLE001 — a refused write is logged
+            logger.warning(
+                "[verification] the re-run's verdict for %s could not be "
+                "recorded: %s", vp_id, exc,
+            )
+            return
+        self._move_vp_in_progress_view(repo, plan_id, str(vp_id), status)
+
+    def _stamp_rerun_verdict(
+        self, vp_id: str, verdict: dict, executor: Any,
+    ) -> tuple:
+        """The executor's own stamps, applied to the re-run's verdict.
+
+        Returns ``(stamped_verdict, seq)``.  ``seq`` is ``None`` when
+        there is no executor to take the next number from — an absent
+        sequence is the honest answer, a made-up one is not.
+
+        The order is the first attempt's order
+        (:meth:`VerificationExecutor.record_verdict`): command, then
+        definition, then round, then scope.  Every one of them is the
+        executor's own entry point, so what "the fingerprint of this
+        command" or "the scope of this point" means is decided in
+        exactly one place — the executor that graded the point.
+
+        With no executor there is nothing to stamp with, and the round
+        says so rather than inventing a second implementation of the
+        stamping: a verdict stamped by a copy of the rules is stamped by
+        whatever the copy last understood.
+        """
+        stamped = dict(verdict) if isinstance(verdict, dict) else {}
+        if executor is None:
+            logger.warning(
+                "[verification] the re-run's verdict for %s is recorded "
+                "without provenance: no executor is available to stamp "
+                "it, so the next round will not be able to tell which "
+                "command earned it", vp_id,
+            )
+            return stamped, None
+        stamped = verdict_provenance.stamp(
+            stamped, executor._current_command_for(vp_id),
+        )
+        stamped = executor._stamp_definition_fingerprint(vp_id, stamped)
+        stamped = executor._stamp_round(stamped)
+        stamped = executor._stamp_covers_paths(vp_id, stamped)
+        executor._verdict_seq += 1
+        return stamped, executor._verdict_seq
+
+    def _move_vp_in_progress_view(
+        self, repo: Any, plan_id: str, vp_id: str, status: str,
+    ) -> None:
+        """Take ``vp_id`` out of its old bucket and put it in its new one.
+
+        The stored view is read first and rewritten — the executor is
+        the single writer of the three lists, and this is the one place
+        the round amends them after the executor is done.  Which bucket
+        the point belongs in is **not** decided here: it comes from
+        :func:`verification_buckets.bucket_for_status`, the one rule the
+        write side and the read side share.  A status that belongs in no
+        terminal bucket (DEFERRED / UNKNOWN / an unreadable status) leaves
+        the point out of all three lists, which is what the read side
+        derives from the verdict table as well.
+
+        A store that cannot be read is left alone rather than
+        overwritten with an empty view.
+        """
+        stored: Optional[Dict[str, Any]] = None
+        for reader in ("summary", "current"):
+            method = getattr(repo, reader, None)
+            if method is None:
+                continue
+            try:
+                row = method(plan_id)
+            except Exception as exc:  # noqa: BLE001 — a read never aborts
+                logger.warning(
+                    "[verification] the progress view could not be read "
+                    "through %s: %s", reader, exc,
+                )
+                row = None
+            if isinstance(row, dict) and isinstance(
+                row.get("progress_state"), dict
+            ):
+                stored = row["progress_state"]
+                break
+        if stored is None:
+            logger.warning(
+                "[verification] the re-run of %s landed but there is no "
+                "progress view to move it in; the view is left as it is",
+                vp_id,
+            )
+            return
+
+        buckets: Dict[str, List[str]] = {}
+        for name in (BUCKET_COMPLETED, BUCKET_FAILED, BUCKET_SKIPPED):
+            buckets[name] = [
+                str(item) for item in (stored.get(name) or [])
+                if str(item) != vp_id
+            ]
+        bucket = bucket_for_status(status, vp_id=vp_id)
+        if bucket in buckets:
+            buckets[bucket].append(vp_id)
+        try:
+            repo.update_progress_state(
+                plan_id,
+                stored.get("current_vp"),
+                buckets[BUCKET_COMPLETED],
+                buckets[BUCKET_FAILED],
+                buckets[BUCKET_SKIPPED],
+            )
+        except Exception as exc:  # noqa: BLE001 — a refused write is logged
+            logger.warning(
+                "[verification] the re-run of %s could not be moved in the "
+                "progress view: %s", vp_id, exc,
+            )
 
     # -----------------------------------------------------------------------
     # The round's own evidence, checked against itself (2026-10-26)
@@ -15426,9 +15656,17 @@ class Orchestrator:
         # ``executor`` 在 try 之前先落成 ``None``：轮次尾巴上的晚收口要
         # 用它，而执行器**没建成**时那一段必须安静地跳过（不能让一个
         # 未绑定的名字把轮次自己的失败原因盖掉）。
+        #
+        # 2026-12-07（重跑判定落库）：同一个执行器也发布在 ``self`` 上 ——
+        # 环境受阻重跑记下的那条裁决要由**它**盖章（出处 / 定义 / 范围 /
+        # 轮次 / 序号），否则下一轮水合回来会把它当「出处失效」摘掉重跑。
+        # 发布在 ``self`` 而不是加一个形参：``_rerun_environment_blocked_vps``
+        # 是既有轮次会替换的接缝，签名不能动。
         executor = None
+        self._round_executor = None
         try:
             executor = self._build_verification_executor(plan_data)
+            self._round_executor = executor
             # No width, and no gate. How many verification points run at
             # once is decided per dispatch by the provider slot pool —
             # ``acquire_provider_with_dynamic_capacity`` hands out a slot
