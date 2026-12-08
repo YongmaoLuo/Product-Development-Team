@@ -21,6 +21,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Set,
     Tuple,
     Any,
 )
@@ -6828,6 +6829,252 @@ def _cas_verification_phase(
         return False
 
 
+# ---------------------------------------------------------------------------
+# The terminal checkpoint — what a plan that stopped with work unfinished
+# leaves behind
+# ---------------------------------------------------------------------------
+#
+# 2026-12-08.  Three of the four ways a plan stops leave a pause
+# checkpoint behind: the operator's ``stop``
+# (``routes.execution._stop_running_execution``), the server going down
+# (``shutdown_checkpoint.write_shutdown_checkpoints``) and a strict
+# HITL question running out of time
+# (``_write_hitl_pause_checkpoint``).  The fourth way — the
+# verification loop ENDING, with the plan routed to ``failed`` — left
+# nothing: a plan that stopped that way had a directory that said
+# nothing about where it stopped.  No round, no interrupted tasks, no
+# unfinished ones.  A plan that walked that path on 2026-12-08 had no
+# ``pause_state.json`` at all.
+#
+# This is that checkpoint.  It is the same document the other three
+# write — ``pause_state.write_pause_checkpoint`` owns the shape — and
+# it takes its two task lists from the same helper the operator's stop
+# uses (``routes.execution._stop_interruption``), so a resume reads the
+# same shape whatever stopped the plan.
+#
+# The reason is a word of its own:
+#
+# * ``server_shutdown``  — the server took this work away;
+# * ``hitl_strict_timeout`` — a human did not answer in time;
+# * ``user_requested``  — somebody pressed stop;
+# * ``verification_terminal`` — the verification loop ended and the
+#   plan's work is not done.
+#
+# A NEW word, on purpose.  ``shutdown_checkpoint.is_shutdown_interrupted``
+# tells "the server went down under this plan" from "the work died"
+# BY THE REASON, so a terminal that borrowed the shutdown word would
+# make a failed plan look like a crash — and the two want different
+# recoveries.  The predicate is one-sided: it says yes only to the
+# reason it can prove, and a word it does not know is a plan that
+# "died", which is the conservative direction.
+#
+# WHICH terminals get one is decided by
+# :func:`_terminal_needs_pause_checkpoint`: the ones where the plan
+# STOPPED with work unfinished.  A plan that PASSED gets none — there
+# is nothing left to resume, and a checkpoint there would send the
+# next start looking for a round to resume that is already finished.
+
+
+#: The reason a pause checkpoint carries when the verification loop
+#: ended with the plan's work unfinished.
+#:
+#: Its own word on purpose — see the section comment above.
+VERIFICATION_TERMINAL_STOP_REASON = "verification_terminal"
+
+#: The terminal statuses that mean "the plan stopped; the work is not
+#: done".  Both spellings of each word are listed, because the
+#: orchestrator names its failure ``verification_failed`` and the
+#: phase vocabulary names the stopped loop ``verification_loop_stopped``,
+#: while the column itself speaks ``failed`` / ``loop_stopped``.
+_TERMINAL_FAILURE_STATUSES = frozenset({
+    "failed",
+    "verification_failed",
+    "loop_stopped",
+    "verification_loop_stopped",
+})
+
+#: The terminal statuses that mean "the plan is done".  A checkpoint
+#: here would be a resume point for work nobody owes.
+_TERMINAL_SUCCESS_STATUSES = frozenset({
+    "passed",
+    "verification_passed",
+})
+
+#: The plans this process has already written a terminal checkpoint
+#: for.
+#:
+#: Module state on purpose, and the same shape as
+#: ``shutdown_checkpoint._WRITTEN_PLAN_IDS``: one plan is stamped once
+#: per process, so a second terminal write for the same plan cannot
+#: overwrite the first checkpoint's ``paused_at`` with a later one.
+_TERMINAL_CHECKPOINT_PLAN_IDS: Set[str] = set()
+
+
+def reset_terminal_checkpoint_state() -> None:
+    """Forget which plans this process has already stamped.
+
+    The seam that lets a test — or a process that genuinely wants to
+    stamp again — start from scratch.  The twin of
+    ``shutdown_checkpoint.reset_shutdown_checkpoint_state``.
+    """
+    _TERMINAL_CHECKPOINT_PLAN_IDS.clear()
+
+
+def _terminal_needs_pause_checkpoint(status: str, sqlite_status: str) -> bool:
+    """Does this terminal write leave a plan that still owes work?
+
+    The rule, stated once so the writer and the tests that pin it
+    cannot drift apart:
+
+    * a PASS (``passed`` / ``verification_passed``) owes nothing.  The
+      plan is done; a checkpoint there would send the next start
+      looking for a round to resume that is already finished.
+    * a FAILURE (``failed`` / ``verification_failed`` / ``loop_stopped``
+      / ``verification_loop_stopped``) owes work: the plan stopped
+      with the job half done, and that is exactly what the checkpoint
+      is for.
+    * a spelling nobody knows falls back to the column's own word
+      (``sqlite_status``) — the verdict the plan is actually routed
+      to.
+
+    The CHAIN is a separate question and is not asked here: a mid-loop
+    terminal (``chain_ending=False``) leaves the plan running, so the
+    caller must not even call this.
+    """
+    raw = (status or "").strip().lower()
+    if raw in _TERMINAL_SUCCESS_STATUSES:
+        return False
+    if raw in _TERMINAL_FAILURE_STATUSES:
+        return True
+    return (sqlite_status or "").strip().lower() in {"failed", "loop_stopped"}
+
+
+def _terminal_checkpoint_round(plan_id: str) -> Optional[int]:
+    """The round this terminal write belongs to, or ``None``.
+
+    Two sources, in this order:
+
+    * the durable row (``plan_verification.round``) — the authority the
+      resume path itself uses when it decides which round to pick up;
+    * the in-process round record — the legacy ladder's own number.
+
+    ``None`` when neither knows: an unknown round is written as
+    ``null``, never guessed.
+    """
+    try:
+        from state_machine.db.connection import open as open_db
+        from state_machine.db.schema import migrate
+        from state_machine.repositories.verification_repository import (
+            VerificationRepository,
+        )
+
+        conn = open_db(_server._state_db_path())
+        try:
+            migrate(conn)
+            record = VerificationRepository(conn).current(plan_id) or {}
+        finally:
+            conn.close()
+        value = record.get("round")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    except Exception:  # noqa: BLE001 — an unknown round is not a missing checkpoint
+        _server.logger.exception(
+            "[verification_terminal] the round of plan %s could not be read "
+            "from the state store", plan_id,
+        )
+    try:
+        record = _server._legacy_round_record(plan_id) or {}
+        value = record.get("verification_round")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    except Exception:  # noqa: BLE001 — same
+        _server.logger.exception(
+            "[verification_terminal] the round of plan %s could not be read "
+            "from the in-process record", plan_id,
+        )
+    return None
+
+
+def _write_terminal_pause_checkpoint(
+    plan_id: str, *, status: str, sqlite_status: str,
+) -> None:
+    """Leave the plan a record of where the verification loop stopped.
+
+    The document is the one ``pause_state.write_pause_checkpoint``
+    owns; this decides what goes into it:
+
+    * the kind (``verification`` — the half that ended is the
+      verification half);
+    * the reason (:data:`VERIFICATION_TERMINAL_STOP_REASON`);
+    * the round the terminal belongs to;
+    * the interrupted / unfinished tasks, from the same
+      ``routes.execution._stop_interruption`` the operator's stop uses,
+      so the two paths describe an interruption the same way.
+
+    The project directory is the one the plan really has:
+    ``_server._get_project_dir`` answers it, and a plan that has none
+    records ``null`` rather than an invented path.
+
+    **Never raises.**  This runs on the terminal path, where an
+    exception would cost the plan its verdict — the same rule
+    ``shutdown_checkpoint`` keeps for the same reason.  A failure here
+    is logged and the terminal write carries on.
+
+    **Once per plan per process.**  A second terminal write for the
+    same plan does not stamp a second checkpoint, so the first
+    checkpoint's ``paused_at`` cannot be overwritten by a later one.
+    """
+    if not _terminal_needs_pause_checkpoint(status, sqlite_status):
+        return
+    if plan_id in _TERMINAL_CHECKPOINT_PLAN_IDS:
+        return
+
+    try:
+        from pause_state import write_pause_checkpoint
+        # Imported lazily and on purpose, the same way
+        # ``shutdown_checkpoint`` imports it: ``routes.execution`` imports
+        # ``server``, and ``server`` is what imports THIS module — a
+        # module-level import would close the cycle and make the import
+        # order decide whether the backend starts at all.
+        from routes.execution import _stop_interruption
+
+        plan_dir = _server._plan_dir(plan_id)
+        # ``hard_killed=False`` is passed explicitly because the keyword
+        # is mandatory: this terminal did not kill a process tree, and
+        # the two are different resume strategies.
+        interrupted, unfinished = _stop_interruption(
+            plan_id, plan_dir, hard_killed=False,
+        )
+
+        project_dir: Optional[str] = None
+        try:
+            resolved = _server._get_project_dir(plan_id)
+            project_dir = str(resolved) if resolved else None
+        except Exception:  # noqa: BLE001 — a checkpoint without a dir is still one
+            _server.logger.exception(
+                "[verification_terminal] the project dir of plan %s could not "
+                "be resolved; the checkpoint records none", plan_id,
+            )
+
+        write_pause_checkpoint(
+            plan_dir,
+            kind="verification",
+            project_dir=project_dir,
+            reason=VERIFICATION_TERMINAL_STOP_REASON,
+            interrupted_tasks=list(interrupted or []),
+            unfinished_tasks=list(unfinished or []),
+            verification_round=_terminal_checkpoint_round(plan_id),
+        )
+    except Exception:  # noqa: BLE001 — the verdict must not die for a file
+        _server.logger.exception(
+            "[verification_terminal] the pause checkpoint of plan %s could not "
+            "be written", plan_id,
+        )
+        return
+
+    _TERMINAL_CHECKPOINT_PLAN_IDS.add(plan_id)
+
+
 def _persist_verification_terminal(
     plan_id: str,
     status: str,
@@ -7165,6 +7412,34 @@ def _persist_verification_terminal(
     _routing_target = phase_target or (
         "completed" if status == "passed" else "failed"
     )
+
+    # ----- The terminal checkpoint -----
+    #
+    # 2026-12-08: the plan stopped with work unfinished — leave it a
+    # record of where it stopped (the round, the tasks that were in
+    # flight, the tasks that never ran).  Before this, a plan that
+    # ended here had a directory that said nothing about it.
+    #
+    # WHERE this sits matters, and it is not a detail:
+    #
+    # * every refusal path returns BEFORE this point — a round the
+    #   watchdog declared dead, a round whose generation was
+    #   superseded, and the server-shutdown interruption.  So a
+    #   checkpoint is only ever written for a terminal the plan
+    #   actually accepted.  In particular the shutdown case never
+    #   reaches here: the server's own sweep already wrote that
+    #   checkpoint, and a terminal that overwrote it with a different
+    #   reason would make the plan look like it had failed rather than
+    #   been interrupted.
+    # * the chain-ending decision has been made by now, so a MID-LOOP
+    #   terminal (the executor subprocess is still in flight — the
+    #   plan has NOT stopped) writes nothing.
+    # * the write is best-effort: it cannot break the routing CAS
+    #   below, so a failed checkpoint costs a record and nothing else.
+    if _chain_ending:
+        _write_terminal_pause_checkpoint(
+            plan_id, status=status, sqlite_status=sqlite_status,
+        )
 
     # ----- 2) Transition ``plan_routing.stage`` out of "verification_*" -----
     try:

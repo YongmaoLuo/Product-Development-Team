@@ -2281,8 +2281,49 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # （仍是 `frontend/app.js` / `frontend/style.css` /
     # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
     # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-12-08（`fix/verification-terminal-checkpoint`）：「验证终止补写 pause 检查点」
+    # 落在 ``verification_loop.py`` 上 —— 新增终止检查点的写入器
+    # （``_write_terminal_pause_checkpoint``）、它问的那条判据
+    # （``_terminal_needs_pause_checkpoint``）、取轮次的那一步
+    # （``_terminal_checkpoint_round``），一个专用的 reason 常量
+    # （``VERIFICATION_TERMINAL_STOP_REASON``），以及
+    # ``_persist_verification_terminal`` 里那一次调用（链条结束且判为失败时才写；
+    # 通过不写，链路中途不写，被拒绝的终态根本走不到这里）。本次改动已提交为
+    # ``1193000``，账本因此新增一条（由 15 条增至 `共 16 条`，与本 gate 既定的
+    # 「改动该文件的提交进账本」流程一致 —— 上面 2026-12-05 那段记的就是由 14 条
+    # 增至 15 条），最新一条按本 gate 的配对写法记为 `1193000 → 6e322c3e267b`，
+    # 与现钉值一致。按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show HEAD:...` 的字节一致），也是本记录里最后一个 sha256 —— 是
+    # `6e322c3e267badf8207c723dce43ffbb1273fa09d01c4000d5da5a49aac48e61`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-12-08（`fix/verification-terminal-checkpoint`，同一分支的第二个提交
+    # `5342be4f`）：上一次前移之后，``verification_loop.py`` 又改了一次 —— 改的是
+    # 注释，不是行为：终止检查点那段注释里写的函数名 ``_stop_execution`` 在文件里
+    # 并不存在（操作员 stop 写检查点的地方是
+    # ``routes.execution._stop_running_execution``），名字被改正；顺带把
+    # ``routes.execution`` 的惰性导入写成「为什么必须惰性」（它 import
+    # ``server``，而 ``server`` import 的是本文件，模块级导入会闭环）。字节因此
+    # 再次变化，按本 gate 的既定流程把冻结基线前移到本次提交态哈希。账本因此再
+    # 新增一条（由 16 条增至 `共 17 条`，与本 gate 既定的「改动该文件的提交进账本」
+    # 流程一致 —— 上面 2026-12-08 那段记的就是由 15 条增至 16 条），最新一条按本
+    # gate 的配对写法记为 `5342be4f → 893abfa5859f`，与现钉值一致。前移的前后两端
+    # 都记在这里：基线由 `6e322c3e…`（上一次前移后的批准态）移到
+    # `893abfa5859f…`（本次提交态）。按本 gate 的既定流程把冻结基线前移到本次
+    # 提交态哈希 —— `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后
+    # 工作树与 `git show HEAD:...` 的字节一致），也是本记录里最后一个 sha256 —— 是
+    # `893abfa5859ff343c064ed320eabf0cc79ce8d3c7bd09df4f373646671c765a4`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/verification_loop.py": (
-        "0bfbf3fbd7cb1e7ef0b8e5d63448ccba0002dc9bcb0fc4efeab3c2faf5027cdf"
+        "893abfa5859ff343c064ed320eabf0cc79ce8d3c7bd09df4f373646671c765a4"
     ),
 }
 
@@ -3280,6 +3321,8 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "5342be4f",
+    "1193000",
     "7caa097",
     "e7639de",
     "ea05fa0",
