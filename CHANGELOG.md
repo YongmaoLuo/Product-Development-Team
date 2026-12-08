@@ -336,6 +336,23 @@ and this project adheres to
   green. The trigger, the permissions, the jobs and the action parameters are
   untouched; only the comment text changes.
 
+- **A task can no longer roll back a sibling task's committed work
+  (`backend/agent.py`).** The undeclared-write gate decides "is this
+  path another task's work?" by comparing *lineages*, and the lineage of
+  a task was the first segment of its id. Two independent repair tasks
+  — `repair-20` and `repair-21` — are named by the repair generator and
+  share that first segment, so a sibling's committed path was read as
+  this task's own write: the change set kept it, and the rollback that
+  followed undid work that had already been committed. The gate now
+  compares the *task family* instead, resolved against the plan's task
+  rows — a prefix joins the family only while a task with that id
+  exists. `repair-20` and `repair-21` are therefore two families, while
+  `3` and `3-2` (a refiner breakdown, whose children the refiner names
+  after the failed task) are still one. The new rule lives in
+  `_ownership_lineage_id`; the failure-counting lineage is untouched, so
+  `_note_failure` still counts repeats per family through `_lineage_id`,
+  which is the question it was written to answer.
+
 ## [0.2.1] - 2026-12-02
 
 **PDT 0.2.1 — one writer for the state, a queue in front of the verification
