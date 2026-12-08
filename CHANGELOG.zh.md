@@ -78,6 +78,23 @@
   `test_command`、审计型任务、没有 `project_dir`、命令报不了失败）仍然回答
   「不适用」而不是「已经做完了」。
 
+- **验证循环结束时现在也会留下一份 pause 检查点
+  （`backend/verification_loop.py`）。** 计划停下来有四条路，其中三条会留下
+  检查点——操作员按下的 `stop`、服务器关停（`backend/shutdown_checkpoint.py`）、
+  严格 HITL 问题等超时——唯独第四条（验证循环终止、计划被路由到 `failed`）
+  什么都留：一个「活没干完就停了」的计划，它的目录里没有任何关于它停在哪
+  一轮、哪些任务在飞、哪些根本没跑过的记录（2026-12-08 走通这条路的那个
+  计划，`pause_state.json` 根本不存在）。现在终止路径写下与另外三条相同
+  的文档，用同样那两份中断清单（`routes.execution._stop_interruption`
+  ——操作员 stop 用的那个 helper）、它所属的轮次，以及一个专用的 reason：
+  `verification_terminal`。reason 必须是新词：
+  `shutdown_checkpoint.is_shutdown_interrupted` 正是靠 reason 区分「服务器把它
+  带走了」和「活自己死了」，所以终止路径若借用关停那个词，一个失败的计划就会
+  看起来像一次崩溃——而这两种情况要的恢复方式并不一样。判定为通过的计划不写
+  检查点（没有轮次可续），链路中途的终止也不写（链子还在跑，计划并没有停下
+  来），写检查点永远坏不了它搭车的那次终止（写失败只丢记录，别的不丢），同一
+  进程里同一个计划只盖一次章。
+
 - **被晚收口真正派发、真正跑过、真正红了的关卡，不再被一份陈旧的延后名单
   改回 `DEFERRED`（`backend/verification_agent.py`）。** 执行信封是在晚收口
   派发**之前**建好的，所以它的 `deferred_vp_ids` 是派发前算出来的答案。把派发
@@ -707,11 +724,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2572`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2613`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2647`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2688`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

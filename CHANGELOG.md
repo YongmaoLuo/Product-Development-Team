@@ -108,6 +108,30 @@ and this project adheres to
   a command that cannot report failure) still answer "not applicable"
   instead of "already done".
 
+- **A verification loop that ENDED now leaves a pause checkpoint behind
+  (`backend/verification_loop.py`).** Three of the four ways a plan
+  stops left one — the operator's `stop`, the server going down
+  (`backend/shutdown_checkpoint.py`), a strict HITL question running
+  out of time — and the fourth, the verification loop terminating with
+  the plan routed to `failed`, left nothing at all: a plan that stopped
+  with work unfinished had a directory that said nothing about where it
+  stopped, which tasks were in flight, or which ones never ran (a plan
+  that walked that path on 2026-12-08 had no `pause_state.json` at
+  all). The terminal path now
+  writes the same document the other three write, with the same two
+  interruption lists (`routes.execution._stop_interruption` — the helper
+  the operator's stop uses), the round the terminal belongs to, and a
+  reason of its own: `verification_terminal`. The reason is a NEW word
+  on purpose — `shutdown_checkpoint.is_shutdown_interrupted` tells
+  "the server went down under this plan" from "the work died" BY THE
+  REASON, so a terminal that borrowed the shutdown word would make a
+  failed plan look like a crash, and the two want different
+  recoveries. A plan that PASSED gets no checkpoint (there is no round
+  left to resume), a mid-loop terminal gets none (the chain is still
+  going, so the plan has not stopped), the write can never break the
+  terminal it rides on (a failed write costs the record and nothing
+  else), and one plan is stamped once per process.
+
 - **A gate that the late round-close really dispatched, really ran and
   really failed is no longer written back to `DEFERRED` by a stale
   deferred list (`backend/verification_agent.py`).** The execution
@@ -976,10 +1000,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2572`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2613`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2647`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2688`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
