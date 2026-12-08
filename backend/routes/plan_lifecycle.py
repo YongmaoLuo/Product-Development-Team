@@ -2,7 +2,7 @@
 
 这个文件是**门面的门**：让「停这个计划」和「启动这个计划」成为两个**进程外
 可调用**的 URL。门面本身在 :mod:`plan_lifecycle_service`（按实时状态分派
-停执行还是停验证、按检查点的 kind 分派恢复执行还是恢复验证），这里只做
+停执行还是停验证、按实时状态与当前相位分派跑执行还是跑验证），这里只做
 三件事：解析请求、调门面、把结果序列化回去。
 
 为什么需要这一层
@@ -102,6 +102,8 @@ class StartPlanRequest(BaseModel):
     * ``sync_targets`` —— 下游通知落点（只对执行侧有意义）。取值是闭集，
       写错的那个在**这里**就被拒（422），不会等到派发出去才炸。
     * ``force`` —— 验证侧「已有报告也重跑」（只对验证侧有意义）。
+    * ``auto_fix`` —— 验证侧「这一轮要不要自己修」（只对验证侧有意义）。
+      ``None``（默认）= 调用方没说，用验证侧自己的默认。
     """
 
     project_dir: Optional[str] = None
@@ -109,6 +111,7 @@ class StartPlanRequest(BaseModel):
     max_rounds: Optional[int] = None
     sync_targets: Optional[List[Literal["feishu", "telegram"]]] = None
     force: bool = False
+    auto_fix: Optional[bool] = None
 
 
 def _not_found() -> HTTPException:
@@ -161,7 +164,7 @@ def start_plan(
     plan_id: str,
     req: Optional[StartPlanRequest] = None,
 ) -> dict:
-    """按检查点的 kind 启动这个计划（恢复执行或恢复验证）。
+    """启动这个计划（跑执行还是跑验证由门面按实时状态与当前相位决定）。
 
     :raises fastapi.HTTPException: 未知计划 404；处理器抛出的异常原样透传
         （缺 ``project_dir`` 那个 400 由执行侧说，门面不自己编）。
@@ -175,6 +178,7 @@ def start_plan(
         max_rounds=body.max_rounds,
         sync_targets=body.sync_targets,
         force=body.force,
+        auto_fix=body.auto_fix,
     )
     try:
         result = _SERVICE.start_plan(plan_id, spec)

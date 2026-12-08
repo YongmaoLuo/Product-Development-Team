@@ -13,6 +13,16 @@ from fastapi import APIRouter
 from typing import Dict, List, Optional, Tuple, Any
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
+
+# The deprecation marker for the two endpoints the lifecycle facade
+# replaces (see ``backend/deprecation.py``). The header rides on the
+# route class; this import brings the class and the log helper.
+from deprecation import (
+    DeprecatedAPIRoute,
+    LIFECYCLE_START_PATH,
+    LIFECYCLE_STOP_PATH,
+    log_deprecated_endpoint,
+)
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from datetime import datetime
 import json
@@ -68,7 +78,11 @@ from verification.convergence_metrics import summarize
 # 安全地模块级导入 —— 轮转副本的命名规则只有一份实现，读侧与写侧不可能漂移。
 from bounded_log import rotated_log_paths
 
-router = APIRouter()
+# The route class carries the deprecation marker on the wire: the routes
+# declared ``deprecated=True`` answer with a ``Deprecation: true`` header
+# (see ``backend/deprecation.py``). The other routes of this router are
+# untouched — they behave exactly as they did before.
+router = APIRouter(route_class=DeprecatedAPIRoute)
 
 
 # ---------------------------------------------------------------------------
@@ -692,9 +706,20 @@ def _read_verification_checkpoint(plan_dir: Path) -> Optional[dict]:
     A checkpoint of another kind — an interrupted *execution* — is not
     ours. It must survive untouched, or the execution resume would lose
     the trace it was written for.
+
+    **A checkpoint that names a TERMINATED round is not ours either.**
+    The kind says which side wrote it; the reason says whether the work
+    it names is still unfinished. A verification loop that ENDED with the
+    plan's work unfinished leaves a checkpoint too (its reason is
+    ``verification_terminal``), and reading that one as "an interrupted
+    round to resume" resumes a round that has already ended: the start
+    picks the dead round up again, the round number never advances, and
+    the plan is stuck on a round that is over. The distinction lives in
+    :func:`pause_state.is_resume_point` — one place, so the facade and
+    this reader cannot answer the question differently.
     """
     try:
-        from pause_state import read_pause_checkpoint
+        from pause_state import is_resume_point, read_pause_checkpoint
 
         checkpoint = read_pause_checkpoint(plan_dir)
     except Exception:  # noqa: BLE001 — an unreadable checkpoint is "no checkpoint"
@@ -702,6 +727,9 @@ def _read_verification_checkpoint(plan_dir: Path) -> Optional[dict]:
     if not isinstance(checkpoint, dict):
         return None
     if checkpoint.get("kind") != "verification":
+        return None
+    if not is_resume_point(checkpoint):
+        # Terminated, not interrupted: there is no round here to resume.
         return None
     return checkpoint
 
@@ -2145,9 +2173,33 @@ def _mint_legacy_round_generation(plan_id: str) -> Optional[int]:
     return int(handle.epoch)
 
 
-@router.post("/api/verification/{plan_id}/start")
-def start_verification(plan_id: str, req: _server.StartVerificationRequest = None):
-    """Start verification via the routing/verification repositories."""
+@router.post("/api/verification/{plan_id}/start", deprecated=True)
+def start_verification(
+    plan_id: str,
+    req: _server.StartVerificationRequest = None,
+):
+    """Start verification via the routing/verification repositories.
+
+    **DEPRECATED (2026-12-08) — use**
+    ``POST /api/plan/{plan_id}/lifecycle/start``.
+
+    This endpoint names the side in its URL, so a caller has to know
+    whether it wants the execution side or the verification side before
+    it can pick one. The facade says "start this plan" and the backend
+    decides — by who is running right now, and by the plan's current
+    phase. The endpoint keeps working (external callers still use it);
+    it carries a ``Deprecation: true`` header, an OpenAPI ``deprecated``
+    flag, and a warning in the log naming the successor.
+    """
+    # The deprecation warning goes on **first**: a caller that is told the
+    # endpoint is on its way out has to be told it even when the start is
+    # refused. (The ``Deprecation`` header rides on the route class, so
+    # it is on the answer whatever the answer is.)
+    log_deprecated_endpoint(
+        _server.logger, "POST /api/verification/{plan_id}/start",
+        LIFECYCLE_START_PATH, plan_id,
+    )
+
     plan_dir = _server._plan_dir(plan_id)
     if not plan_dir.exists():
         raise HTTPException(404, {"error": "Plan not found", "detail": "The requested plan does not exist."})
@@ -7903,9 +7955,20 @@ def _finalize_verification_stop(plan_id: str) -> None:
     stop_state.clear(plan_id)
 
 
-@router.post("/api/verification/{plan_id}/stop")
+@router.post("/api/verification/{plan_id}/stop", deprecated=True)
 def stop_verification(plan_id: str):
     """Ask for the plan's verification work to stop — and answer fast.
+
+    **DEPRECATED (2026-12-08) — use**
+    ``POST /api/plan/{plan_id}/lifecycle/stop``.
+
+    This endpoint names the side in its URL, so a caller has to know
+    whether it wants the execution side or the verification side before
+    it can pick one. The facade says "stop this plan" and the backend
+    decides — by who is running right now. The endpoint keeps working
+    (external callers still use it); it carries a ``Deprecation: true``
+    header, an OpenAPI ``deprecated`` flag, and a warning in the log
+    naming the successor.
 
     2026-11-20 — this endpoint used to do its killing on the request
     thread and then answer ``{"status": "stopped"}``: the routing row
@@ -7942,6 +8005,15 @@ def stop_verification(plan_id: str):
     returns, _write_verification_checkpoint records the round, those
     verdicts and the interrupted VPs in pause_state.json.
     """
+    # The deprecation warning goes on **first**: a caller that is told the
+    # endpoint is on its way out has to be told it even when the stop is
+    # refused. (The ``Deprecation`` header rides on the route class, so
+    # it is on the answer whatever the answer is.)
+    log_deprecated_endpoint(
+        _server.logger, "POST /api/verification/{plan_id}/stop",
+        LIFECYCLE_STOP_PATH, plan_id,
+    )
+
     plan_dir = _server._plan_dir(plan_id)
     if not plan_dir.exists():
         raise HTTPException(404, {"error": "Plan not found", "detail": "The requested plan does not exist."})

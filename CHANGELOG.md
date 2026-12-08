@@ -37,6 +37,47 @@ and this project adheres to
   either: the dispatcher builds its layers from the full task list, not
   from this view.
 
+- **"Start this plan" is dispatched by the live state and the current phase,
+  not by a checkpoint's `kind` (`backend/plan_lifecycle_service.py`).** The
+  facade's stop side has always dispatched by what is running right now; the
+  start side still dispatched by the `kind` of a checkpoint on disk, so a stale
+  file decided where a brand-new start went. The start side now uses the same
+  dispatch: the verification side while a verification round is in flight, the
+  execution side while an execution is, and otherwise the plan's current phase
+  — the verification sub-machine's phases go to the verification side, the rest
+  to the execution side; a plan in the shared `failed` phase (verification
+  failures and execution failures land on the same one) is asked which side's
+  own record says it ended with work unfinished. The checkpoint now decides
+  only **what** is resumed (which round, which tasks), not **who** is
+  dispatched.
+
+- **A terminated verification round is not a resume point
+  (`backend/pause_state.py`, `backend/routes/verification.py`).** A checkpoint
+  exists because the work was interrupted, and its `reason` says which
+  interruption it was. A verification loop that *ends* with the plan's work
+  unfinished leaves a checkpoint too, and says so in a word of its own
+  (`verification_terminal`) — but the reader only looked at `kind`, so the
+  next start picked up a round that had already ended, the round number never
+  advanced, and the plan sat on a round that was over.
+  `pause_state.is_resume_point` is now the single answer to "is this
+  checkpoint a resume point?", and the facade and the verification start read
+  that one function.
+
+- **The four side-specific start/stop endpoints are deprecated, and the
+  facade is the door for callers who mean "this plan"
+  (`backend/deprecation.py`, `backend/routes/execution.py`,
+  `backend/routes/verification.py`).** `/api/execution/{id}/start|stop`
+  and `/api/verification/{id}/start|stop` put the branch in the URL, so every
+  caller had to know the answer before it could pick an endpoint. They keep
+  working — external callers still use them — and each now carries a
+  `Deprecation: true` header, an OpenAPI `deprecated` flag, and a warning in
+  the log naming its successor: `/api/plan/{id}/lifecycle/start|stop`.
+  **The UI's per-side buttons keep calling the per-side endpoints**: a
+  button that says 「开始验证」 means *the verification round*, not "whatever
+  the phase says" — pointing it at the facade silently turned it into
+  「开始执行」 on a plan whose phase was `executing`. The facade is the door
+  for a caller who genuinely means "this plan".
+
 - **A green pre-flight is now a terminal state, not a reason to go
   looking for a commit (`backend/agent.py`, `backend/retry_ledger.py`).**
   The executor runs a task's own `test_command` against the current
