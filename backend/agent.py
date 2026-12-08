@@ -3864,14 +3864,22 @@ class AutonomousAgent:
         # filesystem.
         self._valid_workspace_roots: set = set()
 
-        # _active_tasks is the DAG entry point for the scheduler — the
-        # subset of self._all_tasks that is non-terminal and currently
-        # eligible for execution. It is initialised empty (no plan
-        # loaded yet) and refreshed by :meth:`_load_tasks` and
-        # :meth:`_breakdown_task`. The scheduler reads from this list
-        # via :func:`_build_layers` to compute parallel execution
-        # layers, so any mutation (e.g. appending child tasks during a
-        # breakdown) must keep the list in topological-friendly shape.
+        # _active_tasks is the scheduler's view of the tasks that are
+        # non-terminal and eligible for execution.  It is a DERIVED
+        # view: :meth:`_refresh_active_tasks` re-derives it from the
+        # authoritative task list every time the scheduler reads it, so
+        # a task that a finished-and-relaunched path put back to
+        # ``pending`` is in it.  It used to be frozen at load time (the
+        # subset that was non-terminal when ``tasks.json`` was read),
+        # and a task the terminal-state audit re-launched was therefore
+        # in NEITHER the "before" nor the "after" progress snapshot —
+        # the zero-progress gate could not see a layer that really
+        # completed it.
+        #
+        # The dispatcher itself builds its layers from
+        # ``self._all_tasks`` (see :func:`_build_layers`), so this list
+        # is the schedulable VIEW, not the source the executor draws
+        # from.
         self._active_tasks: list[SubTask] = []
         self._all_tasks: list[SubTask] = []
         # Tasks whose dispatcher-side loop was broken WITHOUT
@@ -6349,19 +6357,75 @@ class AutonomousAgent:
             )
             return set()
 
+    def _refresh_active_tasks(self) -> List[SubTask]:
+        """Re-derive the schedulable view from the authoritative task list.
+
+        The view used to be **frozen at load time**: ``_load_tasks``
+        assigned ``self._active_tasks`` to the subset of tasks that
+        were NON-TERMINAL when ``tasks.json`` was read, and nothing
+        re-derived it afterwards.  Two paths put a finished task back
+        into a schedulable state —
+
+          * the terminal-state audit
+            (:meth:`_audit_task_terminal_states`), which resets a task
+            whose "completed" claim the evidence does not support back
+            to ``pending`` so it runs again, and
+          * the inline-review block path, which reverts a task the
+            reviewer rejected back to ``pending``.
+
+        A task that came back that way was invisible to the
+        zero-progress detector for the rest of the run: it was in
+        NEITHER the "before" nor the "after" snapshot, so a layer that
+        really took it from ``pending`` to ``completed`` compared equal
+        to a layer that changed nothing, and the gate called a
+        productive layer quiet.
+
+        The view is derived here instead, from the list the status
+        writes actually touch (``self.task_manager.tasks`` — the same
+        ``SubTask`` objects ``update_task_status`` mutates), so a task
+        that is non-terminal NOW is in the view no matter which path
+        brought it back.
+
+        This does not weaken the zero-progress gate.  The gate still
+        asks whether the task list changed across a layer, and a task
+        that really went ``pending -> completed`` really did change it.
+        A layer that changes nothing still compares equal, and still
+        counts towards the limit.
+
+        ``self._all_tasks`` is the fallback for a caller that never
+        loaded a task list — the same legacy contract this read path
+        has always had.
+
+        Returns:
+            The freshly derived list of non-terminal tasks.  It is also
+            written back to ``self._active_tasks`` so every other
+            reader of that attribute sees the same truth.
+        """
+        source = self.task_manager.tasks or self._all_tasks
+        refreshed, _ = _filter_terminal_tasks(source)
+        self._active_tasks = list(refreshed)
+        return self._active_tasks
+
     def _get_active_tasks_for_scheduling(
         self, decision_blocked: Optional[Set[str]] = None
     ) -> List[SubTask]:
         """Return the list of tasks eligible for scheduling, filtered.
 
-        Prefers ``self._active_tasks`` when populated (the canonical
-        scheduler view, refreshed by :meth:`_load_tasks` and
-        :meth:`_breakdown_task`). Falls back to
-        ``self.task_manager.tasks`` so the legacy plan-then-run /
-        recover-then-run paths continue to work without an explicit
-        ``_load_tasks`` call.
+        The view is **derived on every read** by
+        :meth:`_refresh_active_tasks`, not read from the subset that
+        happened to be schedulable when the plan was loaded.  A task
+        that is non-terminal NOW is in the view, whichever path brought
+        it back (the terminal-state audit, the inline-review block
+        path); a view frozen at load time could not see such a task at
+        all, and the progress detector then could not see the work it
+        did.
 
-        In both cases the result excludes terminal-status tasks
+        ``self.task_manager.tasks`` is the source, with
+        ``self._all_tasks`` as the fallback, so the legacy
+        plan-then-run / recover-then-run paths continue to work
+        without an explicit ``_load_tasks`` call.
+
+        The result excludes terminal-status tasks
         (``completed`` / ``failed`` / ``skipped``) so a re-derivation
         after a layer completes does not re-schedule work that just
         finished.
@@ -6388,15 +6452,9 @@ class AutonomousAgent:
             if decision_blocked is None
             else set(decision_blocked)
         )
-        if self._active_tasks:
-            return [
-                t for t in self._active_tasks
-                if t.status not in _TERMINAL_TASK_STATUSES
-                and t.id not in self._dispatcher_blocked
-                and t.id not in blocked
-            ]
+        active = self._refresh_active_tasks()
         return [
-            t for t in self.task_manager.tasks
+            t for t in active
             if t.status not in _TERMINAL_TASK_STATUSES
             and t.id not in self._dispatcher_blocked
             and t.id not in blocked

@@ -12,6 +12,31 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The zero-progress detector now sees a layer that really completed a
+  task (`backend/agent.py`).** The detector compares two snapshots of the
+  *schedulable* view, and that view used to be the subset of tasks that
+  were non-terminal when the plan was loaded — a list frozen at load time
+  by `_filter_terminal_tasks` and never re-derived afterwards. Two paths
+  put a finished task back into a schedulable state: the terminal-state
+  audit, which resets a task whose "completed" claim the evidence does
+  not support back to `pending`, and the inline-review block path, which
+  reverts a task the reviewer rejected back to `pending`. Both write to
+  the same task object the scheduler reads, so the task really ran and
+  really reached `completed` — but it was in neither the "before" nor
+  the "after" snapshot, the two snapshots compared equal, and a layer
+  that did real work was counted as a quiet layer. The run then stopped
+  with the named reason `zero_progress`, which named the wrong thing: the
+  work had been done and recorded. The view is now derived on every read
+  — `_get_active_tasks_for_scheduling` re-derives `_active_tasks` from the
+  task list the status writes actually touch — so a task that is
+  non-terminal now is in the view whichever path brought it back. The gate
+  itself did not move: it still asks whether the task list changed across
+  a layer, a layer that changes nothing still compares equal and still
+  counts towards the limit, and a run that really changed nothing is
+  still stopped with `zero_progress`. Which tasks run did not change
+  either: the dispatcher builds its layers from the full task list, not
+  from this view.
+
 - **A green pre-flight is now a terminal state, not a reason to go
   looking for a commit (`backend/agent.py`, `backend/retry_ledger.py`).**
   The executor runs a task's own `test_command` against the current
