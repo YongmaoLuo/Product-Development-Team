@@ -12256,6 +12256,12 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         try:
             store = self._attempt_baseline_store(task)
             task_id = getattr(task, "id", "") or ""
+            # The first argument names the bucket the entry is filed
+            # under; the second is the key inside it, so the baseline
+            # stays per TASK even when several tasks share a bucket.
+            # The bucket is a grouping label for the document and
+            # nothing reads it, so it does not have to agree with the
+            # ownership lineage.
             recorded = store.put_if_absent(
                 self._lineage_id(task_id), task_id, head
             )
@@ -12340,6 +12346,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         Conservative: a path is returned only when every signal that
         mentions it points at another task. Untagged commits and mixed
         ownership keep the path in this task's change set.
+
+        The lineage root both signals compare is the *task family*, not
+        the first segment of the id — see
+        :meth:`_ownership_lineage_id` for why a shared name prefix is
+        not a family, and what the comparison protects.
         """
         if not baseline or not paths:
             return set()
@@ -12353,7 +12364,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             if norm:
                 wanted.setdefault(norm, raw)
 
-        my_lineage = self._lineage_id(getattr(task, "id", "") or "")
+        my_lineage = self._ownership_lineage_id(getattr(task, "id", "") or "")
 
         # -- signal 1: commit attribution -----------------------------
         commit_lineages: dict[str, set[str]] = {}
@@ -12387,7 +12398,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 continue
             subject = lines[0].strip()
             match = re.match(r"^\[task-([^\]]+)\]", subject)
-            lineage = self._lineage_id(match.group(1)) if match else None
+            lineage = (
+                self._ownership_lineage_id(match.group(1)) if match else None
+            )
             for raw in lines[1:]:
                 norm = _normalise_repo_path(raw.strip())
                 if not norm:
@@ -12410,7 +12423,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             except Exception:
                 holders = {}
             for tid, keys in (holders or {}).items():
-                lineage = self._lineage_id(tid)
+                lineage = self._ownership_lineage_id(tid)
                 for key in keys or []:
                     norm = _normalise_repo_path(key)
                     if norm and norm not in lock_owner:
@@ -12560,8 +12573,85 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         ``"3"`` -> ``"3"``, ``"3-2"`` -> ``"3"``. The refiner's
         children keep the parent's id as a prefix, so this is what
         makes the split gate see through a breakdown.
+
+        This is the **failure-counting** lineage. It answers "how many
+        times has this family of tasks seen this failure?", and it is
+        used for that question alone. The question "whose committed
+        paths may this task roll back?" is a different one, and it is
+        answered by :meth:`_ownership_lineage_id`. The two must not be
+        merged: the collapse above is only meaningful when the prefix
+        really is one task's family, and a name that merely looks like
+        one is not.
         """
         return (task_id or "").split("-", 1)[0]
+
+    def _known_task_ids(self) -> set[str]:
+        """The ids of the tasks this agent knows about.
+
+        Two sources, both read defensively. The agent's own full task
+        list keeps terminal tasks, so a superseded parent stays
+        visible; the task manager's list is the one the breakdown
+        writer updates when it installs children. Either may be absent
+        — the suite builds agents with ``__new__``, which bypasses
+        ``__init__`` — so an unreadable list is an empty set and never
+        an exception.
+        """
+        ids: set[str] = set()
+        sources = (
+            getattr(self, "_all_tasks", None),
+            getattr(getattr(self, "task_manager", None), "tasks", None),
+        )
+        for source in sources:
+            if not isinstance(source, (list, tuple)):
+                continue
+            for task in source:
+                tid = getattr(task, "id", None)
+                if isinstance(tid, str) and tid:
+                    ids.add(tid)
+        return ids
+
+    def _ownership_lineage_id(self, task_id: str) -> str:
+        """The task family whose committed paths a task may roll back.
+
+        The undeclared-write gate asks one question with this: "is this
+        path another task's work?" Two tasks are one family when one is
+        an ancestor of the other — a refiner breakdown writes
+        ``<parent id>-<n>`` children, and a family's commits are the
+        family's own work, not a neighbour's.
+
+        **A shared prefix is not a family.** ``repair-20`` and
+        ``repair-21`` are two independent repair tasks that happen to
+        share a name; there is no task called ``repair``. The string
+        shapes cannot tell the two apart on their own: ``repair-20``
+        (a task) and ``repair-20-1`` (its breakdown child) look
+        exactly like ``3`` (a task) and ``3-1`` (its child). So the
+        family is resolved against the plan's task rows and not against
+        the string: a prefix joins the family only while a task with
+        that id exists.
+
+        That is the same rule the breakdown-depth stamp already uses,
+        and it spells out why counting hyphens decides nothing — a
+        legacy ``repair-r1-01`` carries two and is a first-level repair
+        task, while ``12-6-4`` carries two and is a second-level
+        breakdown of a first-level one.
+
+        Degraded mode: when the plan's task list cannot be read, no
+        ancestor can be resolved and the task is its own family. That
+        is the safe direction — it never lets another task's commit be
+        read as this task's write, which is the thing the rollback
+        acts on.
+        """
+        task_id = (task_id or "").strip()
+        if not task_id:
+            return ""
+        known = self._known_task_ids()
+        root = task_id
+        while "-" in root:
+            prefix = root.rsplit("-", 1)[0]
+            if not prefix or prefix not in known:
+                break
+            root = prefix
+        return root
 
     def _note_failure(self, task: SubTask, error: str) -> tuple[Failure, int]:
         """Classify a failure and count it within its task lineage.
