@@ -12,6 +12,36 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A green pre-flight is now a terminal state, not a reason to go
+  looking for a commit (`backend/agent.py`, `backend/retry_ledger.py`).**
+  The executor runs a task's own `test_command` against the current
+  tree before it spawns a sub-agent. When that command exits 0 the work
+  the task was supposed to do is already on disk in a passing state, so
+  the task is completed **without** a sub-agent and **without** a commit
+  — there was nothing left to change. The terminal-state audit read that
+  shape the way it reads every other completed task: "completed, no
+  `commit_sha`, no `[task-<id>]` commit, no deliverable", which is
+  exactly the shape of an attempt that was cut off, so it re-dispatched
+  the task. The task was dispatched again, the pre-flight was green
+  again, the task was completed again with no commit again, and the
+  audit re-dispatched it again: a closed loop that never drained, and a
+  plan that ended `failed` with its tasks still pending. The pre-flight
+  now says **how** it completed the task, on the same fact row as the
+  completion itself (one atomic append, so the decision and its reason
+  can never come apart), and the audit reads that fact back as output
+  evidence: a task whose own acceptance gate passed against the tree it
+  was going to work in is `completed` and is **not** re-dispatched. The
+  flag is read from the record and never inferred from the shape of the
+  history, because the shape has two possible causes — the pre-flight
+  skip, and a `task_started` fact that failed to be written — and only
+  the first one is evidence that the work is on disk. Nothing else
+  moved: `completed_empty` still re-dispatches a task that ran and left
+  nothing behind, records that cannot be read are still
+  `completed_unverified` rather than a re-dispatch, and the pre-flight's
+  four gates (no `test_command`, an audit-shaped task, no `project_dir`,
+  a command that cannot report failure) still answer "not applicable"
+  instead of "already done".
+
 - **A gate that the late round-close really dispatched, really ran and
   really failed is no longer written back to `DEFERRED` by a stale
   deferred list (`backend/verification_agent.py`).** The execution

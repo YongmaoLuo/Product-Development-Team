@@ -35,14 +35,18 @@ The eight states
 ============================ =========================================
 
 **Output evidence is the only thing that makes a task ``completed``.**
-A ``[task-<id>]`` commit, or a non-empty ``commit_sha``; and for a task
-that does not produce a commit — an audit task, a ``verification_only``
-task, a ``report`` deliverable — the deliverable itself.  Nothing else
-counts.  In particular the absence of a ``task_started`` fact is **not**
-evidence against completion: a task skipped by the pre-flight
-``test_command`` check never had one, and that skip is legitimate.  So
-``never_started`` is never decided from a missing ``task_started``, and
-a pre-flight skip is never re-classified as one.
+A ``[task-<id>]`` commit, or a non-empty ``commit_sha``; a **green
+pre-flight** — the task's own ``test_command`` run against the current
+tree and exiting 0, which says the work is already there and already
+passing, so there is no commit because there was nothing to change; and
+for a task that does not produce a commit — an audit task, a
+``verification_only`` task, a ``report`` deliverable — the deliverable
+itself.  Nothing else counts.  In particular the absence of a
+``task_started`` fact is **not** evidence against completion: a task
+skipped by the pre-flight ``test_command`` check never had one, and that
+skip is legitimate.  So ``never_started`` is never decided from a
+missing ``task_started``, and a pre-flight skip is never re-classified
+as one.
 
 **"No output evidence found" is not "evidence of no output."**
 ``completed_empty`` re-dispatches, so it is only reached when the plan's
@@ -321,6 +325,21 @@ class TaskEvidence:
     preflight_skipped:
         Whether the pre-flight ``test_command`` check skipped the task.
         A skip is legitimate and must never read as ``never_started``.
+    preflight_passed:
+        Whether the pre-flight check **ran the task's own
+        ``test_command`` against the current tree and it exited 0** — the
+        gate's own verdict that the work the task was supposed to do is
+        already on disk in a passing state.  The task was therefore
+        completed without a sub-agent and without a commit, because
+        there was nothing left to change.
+
+        This is output evidence in its own right, not a hint: the
+        command that passed is the task's own acceptance gate, run
+        against the tree the task was going to work in.  A task that
+        reaches ``completed`` this way has nothing to re-dispatch, and
+        re-dispatching it is what produced the closed loop of
+        "pre-flight green → completed → judged empty → re-dispatched →
+        pre-flight green → …" that could never drain.
     dispatch_records_available:
         Whether the plan's own execution records (the fact file) could be
         read **at all**.  ``False`` means "we cannot tell what happened",
@@ -342,6 +361,7 @@ class TaskEvidence:
     agent_aborted: bool = False
     ever_dispatched: bool = True
     preflight_skipped: bool = False
+    preflight_passed: bool = False
     dispatch_records_available: bool = True
 
 
@@ -396,10 +416,19 @@ def _non_empty_text(value: Any) -> bool:
 def has_output_evidence(evidence: TaskEvidence) -> bool:
     """Whether ``evidence`` shows the task produced something.
 
-    This is the **whole** of the ``completed`` test.  Two shapes count:
+    This is the **whole** of the ``completed`` test.  Three shapes
+    count:
 
     * a commit — a non-empty ``commit_sha``, or a ``[task-<id>]``
       commit in the repository;
+    * a **green pre-flight** — the task's own ``test_command`` was run
+      against the current tree and exited 0, which is the gate saying
+      the work is already on disk in a passing state.  There is no
+      commit because there was nothing to change, and the absence of a
+      commit is not evidence of anything: the pre-flight *is* the
+      evidence.  This is what makes "the test gate is green" a
+      terminal state instead of a reason to look for a commit that will
+      never arrive;
     * for a task that does not produce a commit (an audit task, a
       ``verification_only`` task, a ``report`` deliverable) — the
       deliverable itself.
@@ -411,6 +440,8 @@ def has_output_evidence(evidence: TaskEvidence) -> bool:
     if _non_empty_text(evidence.commit_sha):
         return True
     if evidence.has_task_commit:
+        return True
+    if evidence.preflight_passed:
         return True
     audit_shaped = bool(evidence.verification_only) or evidence.deliverable == "report"
     if audit_shaped:
@@ -446,6 +477,7 @@ def _verdict(
             "agent_aborted": bool(evidence.agent_aborted),
             "ever_dispatched": bool(evidence.ever_dispatched),
             "preflight_skipped": bool(evidence.preflight_skipped),
+            "preflight_passed": bool(evidence.preflight_passed),
             "dispatch_records_available": bool(
                 getattr(evidence, "dispatch_records_available", True)
             ),
@@ -461,7 +493,10 @@ def classify_terminal_state(evidence: TaskEvidence) -> TerminalVerdict:
     1. **Output evidence** — a task that committed its work is
        ``completed`` whatever else happened to the executor afterwards.
        Re-launching it would redo committed work, and escalating it
-       would ask a human about a task that is already done.
+       would ask a human about a task that is already done.  A task
+       whose pre-flight ``test_command`` came back green is in the
+       same place: the work is on disk and its own acceptance gate
+       passes, so there is nothing to re-dispatch.
     2. **The crash record's ``death_class``** — read, never re-derived.
        ``stopped_expected`` holds, ``killed_unexpected`` and ``stalled``
        re-launch once, ``crashed`` asks a human.
