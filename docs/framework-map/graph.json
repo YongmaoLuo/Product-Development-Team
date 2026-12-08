@@ -2240,7 +2240,7 @@
       "stage": "execution"
     },
     {
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10068）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10129）。",
       "facts": [
         {
           "label": "权威判据",
@@ -2251,7 +2251,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 10548,
+      "line": 10609,
       "stage": "execution"
     },
     {

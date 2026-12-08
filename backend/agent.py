@@ -7732,7 +7732,8 @@ class AutonomousAgent:
         * the repository — whether a ``[task-<id>]`` commit exists, and
           whether a ``report`` deliverable is really on disk;
         * the plan's fact file and crash reports — whether the task was
-          ever dispatched, and what kind of death ended the executor
+          ever dispatched, whether its completion came through the
+          pre-flight gate, and what kind of death ended the executor
           that was running it.
 
         **The absence of a ``task_started`` fact is never evidence
@@ -7764,7 +7765,7 @@ class AutonomousAgent:
         if project_dir:
             has_task_commit = task_commit_exists(project_dir, task_id)
 
-        ever_dispatched, preflight_skipped, records_available = (
+        ever_dispatched, preflight_skipped, records_available, preflight_passed = (
             self._task_dispatch_facts(plan_dir, task_id)
         )
 
@@ -7781,16 +7782,28 @@ class AutonomousAgent:
             agent_aborted=False,
             ever_dispatched=ever_dispatched,
             preflight_skipped=preflight_skipped,
+            preflight_passed=preflight_passed,
             dispatch_records_available=records_available,
         )
 
     def _task_dispatch_facts(self, plan_dir: Path, task_id: str) -> tuple:
-        """``(ever_dispatched, preflight_skipped, records_available)``.
+        """``(ever_dispatched, preflight_skipped, records_available,
+        preflight_passed)``.
 
         Read from the plan's fact file.  A task is "dispatched" when
         *either* boundary fact names it — a ``task_completed`` with no
         ``task_started`` is exactly the pre-flight skip, and it was
         processed.
+
+        ``preflight_passed`` says that the completion was reached
+        **through the pre-flight gate**: the boundary fact that
+        completed the task carries the flag the gate wrote with it.  It
+        is read from the flag and never inferred from the shape of the
+        history, because the shape has two possible causes — the
+        pre-flight skip, and a ``task_started`` fact that failed to be
+        written — and only the first one is evidence that the task's
+        work is on disk.  The flag is written in the same atomic append
+        as the completion, so the two cannot come apart.
 
         ``records_available`` says whether the plan's execution records
         could be read **at all**.  It is ``False`` when the fact file is
@@ -7817,12 +7830,13 @@ class AutonomousAgent:
 
             try:
                 if not facts_path(plan_dir).is_file():
-                    return (True, False, False)
+                    return (True, False, False, False)
             except (OSError, TypeError, ValueError):
-                return (True, False, False)
+                return (True, False, False, False)
 
             started = False
             completed = False
+            preflight_passed = False
             saw_any_fact = False
             for fact in read_facts(plan_dir):
                 if not isinstance(fact, dict):
@@ -7835,13 +7849,20 @@ class AutonomousAgent:
                     started = True
                 elif kind == FACT_TASK_COMPLETED:
                     completed = True
+                    if fact.get("preflight_passed"):
+                        preflight_passed = True
             if not saw_any_fact:
                 # A file with no fact in it records nothing at all, so it
                 # proves nothing about this task either way.
-                return (True, False, False)
-            return (started or completed, completed and not started, True)
+                return (True, False, False, False)
+            return (
+                started or completed,
+                completed and not started,
+                True,
+                preflight_passed,
+            )
         except Exception:  # noqa: BLE001 — an unreadable fact file is not a verdict
-            return (True, False, False)
+            return (True, False, False, False)
 
     def _clear_answered_terminal_state_decisions(self, plan_dir: Path) -> int:
         """Clear the kill count of every task whose question was answered.
@@ -8182,13 +8203,28 @@ class AutonomousAgent:
         except Exception:  # noqa: BLE001 — logging must not break the run
             pass
 
-    def _record_task_boundary(self, kind: str, task: SubTask) -> Optional[Any]:
+    def _record_task_boundary(
+        self,
+        kind: str,
+        task: SubTask,
+        extra: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[Any]:
         """The task boundary: say what happened, then let the fact write it.
 
         The boundary is where a task starts and where it finishes.  It
         used to write the task's row itself; now it says what happened
         — one fact, appended to the plan's fact file — and the fact is
         what writes the row, through the one door.
+
+        ``extra`` carries the fields that say **how** the boundary was
+        reached, for the facts whose how matters to a later reader.  The
+        pre-flight skip is the one that does: "the task completed
+        because its own ``test_command`` came back green" is a
+        different fact from "the task completed", and only the first
+        one is evidence that there is nothing left to do.  The fields
+        ride on the same fact row as the boundary itself, so the
+        decision and its reason are written in one atomic append and
+        can never be separated by a crash in between.
 
         Nothing here asks whether a sibling is running, and nothing here
         compares the plan's version: the scheduler decides who may run
@@ -8210,13 +8246,20 @@ class AutonomousAgent:
         if plan_dir is None:
             return None
 
+        payload: Dict[str, Any] = {"kind": kind, "task_id": task.id}
+        if extra:
+            try:
+                payload.update(dict(extra))
+            except (TypeError, ValueError):
+                pass
+
         with _task_boundary_lock_for(self):
             position = _plan_routing_position(plan_id)
             if position is None:
                 return None
             try:
                 emitter = self._task_boundary_emitter(plan_dir, position)
-                seq = emitter.emit({"kind": kind, "task_id": task.id})
+                seq = emitter.emit(payload)
             except Exception as exc:  # noqa: BLE001 — an unwritable fact file is not fatal
                 self._log_task_boundary(
                     "task_boundary_fact_not_emitted", kind, task, str(exc)
@@ -8333,7 +8376,25 @@ class AutonomousAgent:
                 # is what writes the row — the write path does not
                 # decide anything about the tasks that run beside this
                 # one.
-                self._record_task_boundary(FACT_TASK_COMPLETED, task)
+                #
+                # 2026-12-08 — the fact says **how** the task was
+                # completed, and this is the fact that says it: the
+                # pre-flight ran the task's own ``test_command`` and it
+                # exited 0, so the work is on disk in a passing state
+                # and there was nothing to commit.  The flag rides on
+                # the same fact row as the completion, so a later
+                # reader sees the decision and its reason together.
+                #
+                # Without it the audit has only one way to read this
+                # task: "completed, no commit, no deliverable" — which
+                # is exactly the shape of an attempt that was cut off,
+                # so it re-dispatched the task.  The task then skipped
+                # again, and the loop never drained.
+                self._record_task_boundary(
+                    FACT_TASK_COMPLETED,
+                    task,
+                    extra={"preflight_passed": True},
+                )
                 return True
             # preflight failed — fall through to the normal subagent
             # path; the executor will run the test again after the
