@@ -114,20 +114,32 @@ requeue
 
 start
 -----
-恢复启动要回到**被打断的那一侧**：执行被打断就继续执行，验证被打断就
-继续验证。这件事由 pause 检查点的 ``kind`` 决定（``execution`` /
-``verification``；没有 ``kind`` 视为 ``execution`` —— 与
-``routes/execution.py`` 的既有语义一致）。
+启动要回到**此刻该跑的那一侧**：谁在跑就派给谁，都不在跑就按当前相位
+决定。这与 stop 用的是**同一套**判据 —— 门面存在的意义就是「外部只说
+『启动 p1』，不需要知道此刻跑的是执行还是验证」。
+
+检查点仍然参与，但只参与一件事：**恢复了什么**（恢复到哪一轮、哪些任务
+被打断/没做完）。它**不决定派给谁**：一份磁盘上的旧检查点说的是「上次
+停下来时在跑什么」，那不是「此刻该跑什么」。
 
 分派顺序
 --------
-1. ``kind == 'verification'`` → ``start_verification(plan_id, ...)``；
-2. 其它（``None`` / ``'execution'``）→ ``start_execution(plan_id, ...)``；
-3. 没有检查点 → 全新执行，而且必须带 ``project_dir``。
+1. **验证在飞** → ``start_verification(plan_id, ...)``；
+2. **执行在飞** → ``start_execution(plan_id, ...)``；
+3. **都不在飞** → 按当前相位：验证子机器的相位
+   （:data:`VERIFICATION_START_PHASES`）→ 验证侧，其余 → 执行侧；终态
+   ``failed`` 这一格两边共用（验证失败与执行失败落在同一个相位上），
+   问那一侧自己的记录；
+4. 纯验证分支的计划（目录里只有验证计划书）→ 验证侧。
 
-**绝不能把 verification 检查点交给 ``start_execution``**：执行侧只认
+**绝不能把验证的检查点交给 ``start_execution``**：执行侧只认
 ``execution`` 那一种 kind，拿到验证的检查点会当成「没有检查点」—— 恢复
 退化成全新执行，还会误判「缺 project_dir」（验证的恢复不需要它）。
+
+**恢复 ≠ 终止。** 一份 ``reason='verification_terminal'`` 的检查点说的
+是「验证这一轮**结束**了」，不是「这一轮被打断了」：下一次启动是**新的
+一轮**，不是把已经结束的那一轮捡起来继续跑。判据只有一处
+（``pause_state.is_resume_point``），门面与验证侧读的是同一个函数。
 
 三条边界：
 
@@ -231,6 +243,16 @@ import pause_state
 # checkpoint 只读回显，不消费（见模块 docstring）。
 from pause_state import read_pause_checkpoint
 
+# 「这一份检查点是不是**恢复点**」的判据只有一处（``pause_state``）：
+# 一份检查点说「工作被打断了」，一份说「工作到终态了」—— 后者不是可
+# 恢复的东西。门面与验证侧读的是同一个函数，两边不会给出不同的答案。
+from pause_state import is_resume_point
+
+# 相位的归一化：历史别名（``verification_rerunning`` 之类）在读路径上
+# 归到它现在的名字。门面读到的相位要跟状态机读到的是同一个相位，否则
+# 一次历史数据的读取就会把一条计划派给错误的一侧。
+from plan_state import normalize_phase
+
 logger = logging.getLogger(__name__)
 
 #: 冲突结果的 ``detail`` 取值：相位前提不成立，操作没有发生，相位原样
@@ -254,6 +276,42 @@ ORPHAN_STOP_DETAIL = "orphan_stop"
 #: 停它。它不是冲突 —— 相位前提是成立的，是磁盘不配合 —— 所以它有自己
 #: 的名字，而不是蹭 ``conflict`` 那一个。
 PAUSE_INTENT_WRITE_FAILED_DETAIL = "pause_intent_write_failed"
+
+#: 这些相位说明这条计划的活是**验证**的活 —— 下一轮该跑的是验证。
+#:
+#: 它们是验证子机器（``plan_state.VERIFICATION_PHASE_TRANSITIONS``）的那
+#: 几个相位，外加验证分支自己的计划书评审门：
+#:
+#: * ``verification`` —— 在等验证；
+#: * ``verification_running`` / ``verify_first_pass`` / ``verify_recheck``
+#:   —— 一轮验证正在跑；
+#: * ``verification_repairing``（历史别名 ``verification_rerunning``）——
+#:   修复轮在跑；
+#: * ``verification_plan_review`` —— 验证分支的计划书评审门；
+#: * ``verification_failed`` / ``verification_loop_stopped`` —— 验证到
+#:   终态、活没干完：欠的是**新的一轮验证**；
+#: * ``verification_passed`` —— 验证已经过了：这条相位属于验证子机器，
+#:   派给验证侧，验证侧自己的相位门禁会说了算。
+#:
+#: 其余相位（工作流相位、``queued``、``executing``、终态 ``failed`` /
+#: ``stopped`` / ``completed``）是**执行**的活。
+#:
+#: 注意 ``failed`` 这一格：验证失败与执行失败共用一个相位，所以相位在
+#: 这一格上**分不出**是哪一侧失败的。这一格问那一侧自己的记录
+#: （:meth:`PlanLifecycleService._verification_ended`）：验证自己的状态说
+#: 「我到终态了、活没干完」，欠的就是新的一轮验证；否则派给执行侧。
+VERIFICATION_START_PHASES = frozenset({
+    "verification",
+    "verification_running",
+    "verify_first_pass",
+    "verify_recheck",
+    "verification_repairing",
+    "verification_rerunning",
+    "verification_plan_review",
+    "verification_passed",
+    "verification_failed",
+    "verification_loop_stopped",
+})
 
 __all__ = [
     "CONFLICT_DETAIL",
@@ -281,6 +339,9 @@ class StartPlanSpec:
     * ``sync_targets`` —— 下游通知落点（只对执行侧有意义）。``None`` 是
       「用默认」，``[]`` 是「不推给任何落点」。
     * ``force`` —— 验证侧「已有报告也重跑」（只对验证侧有意义）。
+    * ``auto_fix`` —— 验证侧「这一轮要不要自己修」（只对验证侧有意义）。
+      门面带着它，是为了门面**不丢字段**：走门面的调用方能表达的，走了
+      历史端点的调用方也能表达。
     """
 
     project_dir: Optional[str] = None
@@ -288,6 +349,7 @@ class StartPlanSpec:
     max_rounds: Optional[int] = None
     sync_targets: Optional[List[str]] = None
     force: bool = False
+    auto_fix: Optional[bool] = None
 
 
 @dataclass
@@ -378,11 +440,13 @@ class PlanLifecycleService:
     两个方向：
 
     * ``stop_plan`` —— 按**实时状态**决定停执行还是停验证；
-    * ``start_plan`` —— 按**检查点的 kind** 决定恢复执行还是恢复验证。
+    * ``start_plan`` —— 按**实时状态**（谁在跑）加**当前相位**决定跑
+      执行还是跑验证。
 
     门面本身**不持有状态**：它每次调用都重新读一次进程内的实时状态
-    （stop）或磁盘上的检查点（start），所以「谁在跑」永远是调用那一刻
-    的答案，而不是缓存下来的旧答案。
+    （谁在跑）或磁盘上的当前相位，所以「谁在跑」永远是调用那一刻的
+    答案，而不是缓存下来的旧答案。检查点仍然参与 start，但它只决定
+    **恢复了什么**，不决定派给谁。
     """
 
     # ------------------------------------------------------------------
@@ -1054,16 +1118,40 @@ class PlanLifecycleService:
     def start_plan(
         self, plan_id: str, spec: Optional[StartPlanSpec] = None,
     ) -> LifecycleResult:
-        """按检查点的 kind 把「启动这个计划」派给验证或执行。
+        """按**实时状态**把「启动这个计划」派给验证或执行。
 
-        恢复启动要回到**被打断的那一侧**：执行被打断就继续执行，验证被打断
-        就继续验证。这件事由 pause 检查点的 ``kind`` 决定（``execution`` /
-        ``verification``；没有 ``kind`` 视为 ``execution`` —— 与
-        ``routes/execution.py`` 的既有语义一致）。
+        派给谁，由「此刻谁在跑、这条计划现在在哪个相位」决定 —— 与
+        :meth:`stop_plan` **同一套**判据。外部只需要说「启动 p1」，
+        不需要知道此刻跑的是执行还是验证。
 
-        ``kind`` 只有 ``'verification'`` 这一种走验证，其余一律走执行：
-        执行侧自己只认 ``'execution'``，别的 kind 在那边等于「没有检查
-        点」，所以门面也不该把它派给执行以外的任何一侧。
+        检查点仍然参与，但只参与一件事：**恢复了什么**（恢复到哪一轮、
+        哪些任务被打断/没做完）。它**不决定派给谁** —— 一份磁盘上的旧
+        检查点说的是「上次停下来时在跑什么」，那不是「此刻该跑什么」。
+        一条验证跑完、计划被路由到 ``failed`` 的计划，它的目录里躺着
+        一份 ``kind="verification"`` 的检查点；按那份检查点分派就会
+        把一次**全新**的启动变成「恢复一轮已经结束验证」—— 轮次永远
+        往前走不了。
+
+        分派顺序
+        --------
+        1. **验证在飞** → 验证侧（验证是外层循环，它不停就会在执行被
+           停之后又拉起新一轮）；
+        2. **执行在飞** → 执行侧；
+        3. **都不在飞** → 按当前相位：验证子机器的相位
+           （:data:`VERIFICATION_START_PHASES`）→ 验证侧，其余 → 执行侧；
+        4. 纯验证分支的计划（目录里只有验证计划书，没有开发任务清单）
+           → 验证侧：它压根没有开发任务可执行，它排的是验证轮次。这条
+           判据与调度器准入用的是同一个（``server._is_verification_branch_plan``）。
+
+        三条边界：
+
+        * **检查点在派发之前读** —— 被派发的那一侧启动成功后会把检查点
+          退休掉（验证 / 执行各自 retire 自己写的那份），派发之后再读就
+          只剩 ``None``。
+        * **门面不自己编错误** —— 缺 ``project_dir`` 那个 400 由
+          ``start_execution`` 说，门面原样透传。
+        * **拒绝也要说出来** —— start 侧的处理器对冲突（409 / 410）是**返回**一个
+          错误响应而不是抛异常；门面把它还原成异常，免得对外谎报「已派发」。
 
         :param plan_id: 目标计划。
         :param spec: 启动参数；``None`` 等价于一个全空的 :class:`StartPlanSpec`。
@@ -1081,11 +1169,17 @@ class PlanLifecycleService:
             raise PlanNotFoundError(plan_id)
 
         # 检查点必须在派发**之前**读：被派发的那一侧启动成功后会把检查点
-        # 退休掉（验证 / 执行各自 retire 自己写的那份），派发之后再读就        # 只剩 None，回显里也就没有「恢复了什么」。
+        # 退休掉（验证 / 执行各自 retire 自己写的那份），派发之后再读就
+        # 只剩 None，回显里也就没有「恢复了什么」。
         checkpoint = read_pause_checkpoint(plan_dir)
-        kind = (checkpoint or {}).get("kind")
 
-        if kind == "verification":
+        # --- 派给谁：实时状态 + 当前相位 -----------------------------
+        target = self._start_target(plan_id, plan_dir)
+
+        # --- 恢复了什么：检查点说的 ---------------------------------
+        resumed = self._resumes(checkpoint, target)
+
+        if target == "verification":
             self._start_verification(plan_id, spec)
             return LifecycleResult(
                 plan_id=plan_id,
@@ -1093,13 +1187,13 @@ class PlanLifecycleService:
                 berth_phase="verification",
                 final_phase="verification_running",
                 checkpoint=checkpoint,
-                detail="start_verification(resume)",
+                detail=(
+                    "start_verification(resume)"
+                    if resumed
+                    else "start_verification(fresh)"
+                ),
             )
 
-        # 执行侧：kind 为 None（老检查点没有 kind）或 'execution' 都会被它
-        # 认领；别的 kind 它不认（等同没有检查点），所以 detail 也说
-        # fresh —— 那里说的是**动作**，不是「有没有检查点文件」。
-        resumed = bool(checkpoint) and kind in (None, "execution")
         self._start_execution(plan_id, spec)
         return LifecycleResult(
             plan_id=plan_id,
@@ -1107,8 +1201,137 @@ class PlanLifecycleService:
             berth_phase="queued",
             final_phase="executing",
             checkpoint=checkpoint,
-            detail="start_execution(resume)" if resumed else "start_execution(fresh)",
+            detail=(
+                "start_execution(resume)" if resumed else "start_execution(fresh)"
+            ),
         )
+
+    def _start_target(self, plan_id: str, plan_dir) -> str:
+        """这一轮跑哪一侧：``'verification'`` 还是 ``'execution'``。
+
+        判据与 :meth:`stop_plan` **同一套** —— 谁在跑，然后相位。检查点
+        不在这里：一份磁盘上的旧检查点说的是「上次停下来时在跑什么」，
+        不是「此刻该跑什么」。
+
+        * **验证在飞 → 验证**：验证是外层循环，它不停就会在执行被停
+          之后又拉起新一轮。
+        * **执行在飞 → 执行**。
+        * **都不在飞 → 当前相位**：验证子机器的相位说明这条计划的活是
+          验证的活（:data:`VERIFICATION_START_PHASES`）；其余相位
+          （工作流相位、``queued``、``executing``、终态 ``stopped`` /
+          ``completed``）是执行的活。
+        * **终态 ``failed`` → 问那一侧自己的记录**：验证失败与执行失败
+          共用这一个相位（见 :meth:`_verification_ended`）。
+        * **纯验证分支 → 验证**：目录里只有验证计划书、没有开发任务
+          清单的计划，压根没有开发任务可执行 —— 它排的是验证轮次。
+          判据与调度器准入用的是同一个函数，不在这里重写一份。
+        """
+        if self._verification_alive(plan_id):
+            return "verification"
+        if self._execution_alive(plan_id):
+            return "execution"
+
+        phase = normalize_phase(self._current_phase(plan_dir))
+        if phase in VERIFICATION_START_PHASES:
+            return "verification"
+        if phase == "failed":
+            # ``failed`` 是**两边共用**的终态相位：一条验证跑砸了的计划
+            # 和一条执行跑砸了的计划都落在这儿，相位分不出是哪一边。
+            # 问那一侧自己的记录 —— 验证自己的状态说「我到终态了、活没
+            # 干完」，欠的就是**新的一轮验证**。
+            if self._verification_ended(plan_id):
+                return "verification"
+            return "execution"
+
+        if self._is_verification_branch_plan(plan_id):
+            return "verification"
+
+        return "execution"
+
+    @staticmethod
+    def _verification_ended(plan_id: str) -> bool:
+        """这条计划的验证是不是**到终态了、活没干完**。
+
+        问的是验证自己那一行的状态（``plan_verification``）：
+        ``failed`` / ``loop_stopped`` 说的是「这一轮结束在终态上，而
+        计划的活没干完」—— 欠的是**新的一轮验证**。其它状态（没有这一
+        行、``not_started``、``passed``）说的不是这件事。
+
+        读不出来时答 ``False``（按执行侧处理）：那是保守的方向 —— 派给
+        执行侧最多是让开发任务再跑一遍，派给验证侧却可能让一条没有验证
+        计划的计划去跑验证。
+        """
+        import server as _server
+
+        try:
+            from state_machine.db.connection import open as open_db
+            from state_machine.db.schema import migrate
+            from state_machine.repositories.verification_repository import (
+                VerificationRepository,
+            )
+
+            conn = open_db(_server._state_db_path())
+            try:
+                migrate(conn)
+                row = VerificationRepository(conn).current(plan_id) or {}
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 — 读不到 = 按执行侧处理
+            logger.warning(
+                "plan_lifecycle_verification_state_unreadable: plan=%s the "
+                "verification row could not be read; the plan is treated as "
+                "the execution side's",
+                plan_id,
+                exc_info=True,
+            )
+            return False
+
+        status = str(row.get("verification_status") or "").strip().lower()
+        return status in (
+            "failed",
+            "verification_failed",
+            "loop_stopped",
+            "verification_loop_stopped",
+        )
+
+    @staticmethod
+    def _is_verification_branch_plan(plan_id: str) -> bool:
+        """这条计划是不是**纯验证分支**（目录里只有验证计划书）。
+
+        判据来自 ``server._is_verification_branch_plan`` —— 调度器准入
+        用的就是它。复用那一个而不是在这里重写一份：两条路径对「这条
+        计划有没有开发任务」的判断必须一致，两份拷贝迟早会对不上。
+        """
+        import server as _server
+
+        try:
+            return bool(_server._is_verification_branch_plan(plan_id))
+        except Exception:  # noqa: BLE001 — 读不懂 = 按开发分支处理
+            return False
+
+    @staticmethod
+    def _resumes(checkpoint: Optional[dict], target: str) -> bool:
+        """这一轮是不是**恢复**（而不是全新开始）。
+
+        三件事都要成立：
+
+        * **检查点在** —— 没有检查点就没有可恢复的东西；
+        * **它是恢复点** —— 它说的是「工作被打断了」，不是「工作到终态
+          了」。一份 ``reason='verification_terminal'`` 的检查点说的是
+          后者：那一轮已经结束，下一次启动是**新的一轮**
+          （``pause_state.is_resume_point``）；
+        * **它是这一侧的那一份** —— 执行侧只认 ``execution``（以及没有
+          ``kind`` 的老检查点），验证侧只认 ``verification``。别的 kind
+          交给它等于「没有检查点」。
+        """
+        if not isinstance(checkpoint, dict):
+            return False
+        if not is_resume_point(checkpoint):
+            return False
+        kind = checkpoint.get("kind")
+        if target == "verification":
+            return kind == "verification"
+        return kind in (None, "execution")
 
     # ------------------------------------------------------------------
     # 实时状态探针
@@ -1229,11 +1452,18 @@ class PlanLifecycleService:
         import server as _server
         from routes import verification as _routes_verification
 
-        req = _server.StartVerificationRequest(
-            max_rounds=spec.max_rounds,
-            tool=spec.tool,
-            force=spec.force,
-        )
+        req_fields: Dict[str, Any] = {
+            "max_rounds": spec.max_rounds,
+            "tool": spec.tool,
+            "force": spec.force,
+        }
+        if spec.auto_fix is not None:
+            # Only when the caller said something: the request's own
+            # default (``True``) is the answer for "the caller said
+            # nothing", and passing ``None`` would replace it with a
+            # third thing.
+            req_fields["auto_fix"] = spec.auto_fix
+        req = _server.StartVerificationRequest(**req_fields)
         response = _routes_verification.start_verification(plan_id, req)
         PlanLifecycleService._raise_if_refused(response)
 

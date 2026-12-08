@@ -177,6 +177,105 @@ _DECISION_ID_FIELD = "decision_id"
 _SESSION_BOUND_EVENT = "task_session_bound"
 
 
+# ---------------------------------------------------------------------------
+# Interrupted ≠ terminated
+# ---------------------------------------------------------------------------
+#
+# A pause checkpoint is written because the work was **interrupted**: the
+# operator pressed stop, the server went down under the plan, a strict
+# HITL question ran out of time, a round parked for capacity. The
+# checkpoint's ``reason`` says WHICH of those it was.
+#
+# 2026-12-08. One writer breaks that rule. A verification loop that
+# **ENDS** with the plan's work unfinished also leaves a checkpoint — and
+# it says so in a word of its own (``verification_terminal``). The two are
+# different facts and they used to share one field: ``kind="verification"``
+# was read as "an interrupted verification round to resume", so the next
+# start resumed a round that had already ended, and the plan never
+# advanced to the round after it.
+#
+# **The reason is what tells the two apart**, and the rule is:
+#
+# * a reason that declares a **termination** is NOT a resume point;
+# * every other reason IS one.
+#
+# Why the second half is not an allowlist: a checkpoint exists *because*
+# the work was interrupted, and the reason only refines WHICH interruption
+# it was. A termination is the exception, so it has to **declare itself**
+# — which is exactly what the terminal writer does ("a NEW word, on
+# purpose"). Enumerating the interruptions instead would mean every
+# writer — and every checkpoint an older PDT left on disk — had to
+# re-declare itself from a closed vocabulary, and one word nobody
+# remembered would silently turn a resume into a fresh run.
+#
+# The set that has to be kept closed is the **termination** set: a new
+# terminal reason that nobody added to it would be read as an
+# interruption again. ``backend/tests/static_gates/`` pins that closed —
+# every reason the production code writes has to be classified by one of
+# the two sets below.
+
+#: The reasons a checkpoint carries when the work was **interrupted** —
+#: the round or the tasks it names are unfinished, and a start has to
+#: pick them up. Every word here is a reason some writer really
+#: produces.
+INTERRUPTION_REASONS: FrozenSet[str] = frozenset({
+    # The operator pressed stop (the execution side's stop).
+    "user_requested",
+    # The operator pressed stop (the verification side's stop).
+    "user_stopped",
+    # The lifecycle's own pause reason.
+    "user_pause",
+    # The server took this work away.
+    "server_shutdown",
+    # A human did not answer a strict HITL question in time.
+    "hitl_strict_timeout",
+    # The round parked: every provider was out of capacity.
+    "waiting_for_quota",
+})
+
+#: The reasons a checkpoint carries when the work reached a **terminal
+#: state** — the round it names is OVER, so there is nothing to resume
+#: and the next start begins a new one.
+#:
+#: **A new terminal reason has to be added here.** A reason that is in
+#: neither set is read as an interruption (see :func:`is_resume_point`),
+#: and the static gate that pins the vocabulary closed fails until the
+#: new word is classified.
+TERMINATION_REASONS: FrozenSet[str] = frozenset({
+    # The verification loop ended with the plan's work unfinished.
+    "verification_terminal",
+})
+
+
+def is_resume_point(checkpoint: Optional[Dict[str, Any]]) -> bool:
+    """Is this checkpoint a **resume point** — work that stopped mid-flight?
+
+    The question every resume path has to answer before it picks a round
+    up: "is the round this checkpoint names still unfinished?" A
+    checkpoint that names a **terminated** round answers no — that round
+    is over, and resuming it would run a round that already ended.
+
+    * a checkpoint that is not a dict → ``False`` (there is nothing to
+      resume);
+    * a checkpoint with **no** reason → ``True``. The checkpoint says
+      "the work was stopped" and nothing more; that is still an
+      interruption, and the verification writer stores a null reason
+      precisely because a guessed one is worse than none;
+    * a reason that declares a **termination**
+      (:data:`TERMINATION_REASONS`) → ``False``;
+    * every other reason → ``True``.
+
+    The reason is compared case-insensitively and after stripping, so a
+    word that differs only in case or padding is the same word.
+    """
+    if not isinstance(checkpoint, dict):
+        return False
+    reason = checkpoint.get("reason")
+    if reason is None:
+        return True
+    return str(reason).strip().lower() not in TERMINATION_REASONS
+
+
 def checkpoint_path(plan_dir: PathLike) -> Path:
     """Where ``plan_dir``'s checkpoint lives."""
     return Path(plan_dir) / PAUSE_CHECKPOINT_FILENAME

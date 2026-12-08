@@ -541,7 +541,38 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #: `GET /api/scheduler/finishing` 不在，上游带来的 `kind` 查询参数在
 #: `GET /api/scheduler/state` 上），快照文件规范形式的指纹 `23fc3cbf…`，与线上 app
 #: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "23fc3cbfea87a80ca6e58a3bd39996ca1239e7166f29d68c63ae1f6aee4910c0"
+#:
+#: 2026-12-08（plan 级门面的弃用标记 / 本分支）：本次变更给四条分侧的
+#: start/stop 端点带上弃用标记，并让门面按实时状态与当前相位分派，故对外 HTTP
+#: 契约的形状**有意**改变，按同一条规矩重取基线：删掉 `openapi_snapshot.json`
+#: 让本门禁由**线上 app**（独立子进程、调试路由关闭）重新生成一份落盘，再由该
+#: 快照的规范形式现算指纹，并与线上 app 实际发布的 schema（`openapi_snapshot()`）
+#: 交叉验证 —— 两者逐项零差异、指纹相同 —— 才把该值写进本常量。
+#: 判定强度不变：比对逻辑、负控与指纹比对的强度都未改动，移动的只是锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合零增零删** —— 91 条 → 91 条。门面的
+#:     `POST /api/plan/{plan_id}/lifecycle/start` **本来就在**基线里（门面这个
+#:     门早就存在，本次改的是它的分派与说明文字，不是新增端点）。
+#:   * **四条分侧端点**（`/api/execution/{plan_id}/start|stop`、
+#:     `/api/verification/{plan_id}/start|stop`）：各加一个
+#:     `deprecated: true`，并把一段弃用通知插进 `description`（插进去的那一段
+#:     去掉后，其余文字与上一版**逐字节相等**）。`requestBody` / `parameters` /
+#:     `responses` / `tags` / `summary` / `operationId` **逐项相等**。
+#:   * **门面端点**：`description` 改了（说明改成「按实时状态与当前相位决定」），
+#:     **不带** `deprecated`（门面是继任者，不是被弃用的那个），其余逐项相等。
+#:   * **`components`**：只有一个 schema 变了 —— `StartPlanRequest` 多了**一个**
+#:     属性 `auto_fix`（`Optional[bool]`、**无默认值**，语义是「调用方没说就
+#:     用验证侧自己的默认」），并多了一句说明它的 `description`。分侧的
+#:     `StartVerificationRequest` **本来就有** `auto_fix`（默认 `true`），
+#:     门面的请求体此前**没有**这个字段，所以经门面启动时无法表达「这一轮不要
+#:     自己修」；门面既然是「启动这个计划」的唯一入口，就得能把它说清楚。
+#:     其余 30 个 schema 逐项相等；`components` 里 `.schemas` 之外的部分相等。
+#:
+#: 实测（合并态）：91 条路径，快照文件规范形式的指纹 `156473b8…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "156473b83ba37f9f97a07823627759805ff04a16ef0e936689f5602bda829a83"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

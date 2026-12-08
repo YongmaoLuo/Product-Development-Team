@@ -9,6 +9,16 @@ from __future__ import annotations
 from utils.atomic_io import atomic_write_json
 from fastapi import APIRouter, HTTPException, Request
 
+# The deprecation marker for the two endpoints the lifecycle facade
+# replaces (see ``backend/deprecation.py``). The header rides on the
+# route class; this import brings the class and the log helper.
+from deprecation import (
+    DeprecatedAPIRoute,
+    LIFECYCLE_START_PATH,
+    LIFECYCLE_STOP_PATH,
+    log_deprecated_endpoint,
+)
+
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Any, Literal, Union
 from fastapi.responses import JSONResponse
 from pathlib import Path
@@ -143,7 +153,11 @@ from crash_forensics import (
     write_crash_report,
 )
 
-router = APIRouter()
+# The route class carries the deprecation marker on the wire: the routes
+# declared ``deprecated=True`` answer with a ``Deprecation: true`` header
+# (see ``backend/deprecation.py``). The other routes of this router are
+# untouched — they behave exactly as they did before.
+router = APIRouter(route_class=DeprecatedAPIRoute)
 
 
 # ---------------------------------------------------------------------------
@@ -4304,13 +4318,23 @@ def _write_execution_terminal(
     return True
 
 
-@router.post("/api/execution/{plan_id}/start")
+@router.post("/api/execution/{plan_id}/start", deprecated=True)
 def start_execution(
     plan_id: str,
     req: _server.StartExecutionRequest = _server.StartExecutionRequest(),
     force: bool = False,
 ):
     """Start autonomous task execution as a background subprocess.
+
+    **DEPRECATED (2026-12-08) — use** ``POST /api/plan/{plan_id}/lifecycle/start``.
+
+    This endpoint names the side in its URL, so a caller has to know
+    whether it wants the execution side or the verification side before
+    it can pick one. The facade says "start this plan" and the backend
+    decides — by who is running right now, and by the plan's current
+    phase. The endpoint keeps working (external callers still use it);
+    it carries a ``Deprecation: true`` header, an OpenAPI ``deprecated``
+    flag, and a warning in the log naming the successor.
 
     Refusal contract:
 
@@ -4372,6 +4396,15 @@ def start_execution(
     # only thing that may say whether this plan may start, and it says
     # it in a code the caller can branch on.
     import state_authority as _state_authority
+
+    # The deprecation warning goes on **first**: a caller that is told the
+    # endpoint is on its way out has to be told it even when the start is
+    # refused. (The ``Deprecation`` header rides on the route class, so
+    # it is on the answer whatever the answer is.)
+    log_deprecated_endpoint(
+        _server.logger, "POST /api/execution/{plan_id}/start",
+        LIFECYCLE_START_PATH, plan_id,
+    )
 
     plan_dir = _server._plan_dir(plan_id)
 
@@ -7730,9 +7763,19 @@ def _stop_execution_asynchronously(
     )
 
 
-@router.post("/api/execution/{plan_id}/stop")
+@router.post("/api/execution/{plan_id}/stop", deprecated=True)
 def stop_execution(plan_id: str, discard: bool = False):
     """Stop a running execution — and leave a resume point behind.
+
+    **DEPRECATED (2026-12-08) — use** ``POST /api/plan/{plan_id}/lifecycle/stop``.
+
+    This endpoint names the side in its URL, so a caller has to know
+    whether it wants the execution side or the verification side before
+    it can pick one. The facade says "stop this plan" and the backend
+    decides — by who is running right now. The endpoint keeps working
+    (external callers still use it); it carries a ``Deprecation: true``
+    header, an OpenAPI ``deprecated`` flag, and a warning in the log
+    naming the successor.
 
     A stop is a pause (core contract 1 / 2 / 6): the plan keeps
     whatever it had achieved, and the next start picks it up instead
@@ -7791,6 +7834,15 @@ def stop_execution(plan_id: str, discard: bool = False):
     stops looking.
     """
     from pause_state import read_pause_checkpoint
+
+    # The deprecation warning goes on **first**: a caller that is told the
+    # endpoint is on its way out has to be told it even when the stop is
+    # refused. (The ``Deprecation`` header rides on the route class, so
+    # it is on the answer whatever the answer is.)
+    log_deprecated_endpoint(
+        _server.logger, "POST /api/execution/{plan_id}/stop",
+        LIFECYCLE_STOP_PATH, plan_id,
+    )
 
     # VP-020: an archived plan is read-only — refuse before touching
     # ``_execution_state`` or any SQLite row. This endpoint had no
