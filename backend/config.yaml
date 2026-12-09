@@ -73,6 +73,47 @@ scheduler:
   tick_seconds: 5
   command_timeout_seconds: 30
 
+# The human-in-the-loop delivery target.
+#
+# Where a human-in-the-loop question goes when the plan-creation request
+# did not name a target of its own.  This is the *deployment's* answer,
+# and it lives in this file rather than in the code so that moving the
+# deployment means editing a file instead of editing a constant.
+#
+# Why this target
+# ---------------
+# The session below is a private one-to-one chat, and it is a chat with
+# no cron traffic of its own: the supervisor's periodic announcements
+# and the other scheduled chatter do not go there, so a decision
+# request that lands in it is the only thing in it.  A group chat that
+# also carries the scheduler's output buries the question in the noise,
+# and a question nobody notices is a question that is never answered.
+#
+# This is a *creation-time* default, not a read-time inheritance
+# ---------------------------------------------------------------
+# The two values are consulted exactly once: when a plan is created and
+# its hook binding is written down.  They are NOT consulted when a
+# plan's configuration is read.  A plan reads its own
+# ``hitl_config.json`` and nothing else — no inheritance from a sibling
+# plan, no environment variable, no fallback chain.  So changing this
+# section changes where *new* plans ask, and leaves every plan that
+# already exists asking exactly where it was told to.
+#
+# A request that names its own target still wins: the caller's value is
+# used exactly as given.  These two values are the answer for the
+# requests that name nothing.
+#
+#   hitl:
+#     default_destination: weixin-cc
+#     default_session_id: feishu:oc_...:ou_...
+#
+# A missing section, an empty value, or a file that cannot be read is
+# not an error: the plan then asks nobody, which is the degradation this
+# subsystem already knows how to be in.
+hitl:
+  default_destination: weixin-cc
+  default_session_id: feishu:oc_227e957da3721a18da29a2cf73be0fb7:ou_de96110c53ccaa582c6f13615724f48e
+
 # The framework-fix lane's settings.
 #
 # The section is optional: a file without it runs the lane on the

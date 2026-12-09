@@ -457,6 +457,69 @@ def _record_scheduler_intent(plan_dir: Path, priority: int) -> int:
     return int(priority)
 
 
+def _hitl_default_target() -> Tuple[str, str]:
+    """The deployment's default human-in-the-loop target.
+
+    Read from the ``hitl`` section of ``backend/config.yaml`` — the file
+    the operator edits — through ``backend.config.load_config()``, the
+    one loader that file has.  The answer is a ``(destination,
+    session_id)`` pair: the cc-connect project the question goes to, and
+    the cc-connect session key inside it.
+
+    **Why a deployment-level default exists.**  Without one, the target
+    of a HITL question is decided by whoever happened to create the
+    plan, so the questions scatter across every session that ever
+    created one and nobody can answer all of them in one place.  The
+    default is one private chat that the operator can point anywhere,
+    and it is a *file* setting rather than a constant so that moving the
+    deployment means editing a file.
+
+    **Every degradation lands on "ask nobody".**  A section that is
+    missing, a section that is not a mapping, a key that is absent, a
+    value that is not a string, and a configuration file that cannot be
+    read at all all produce the same answer: no default, and therefore
+    an empty hook list.  None of them raise — a plan whose target
+    cannot be decided is still a plan, and a plan with no hooks is a
+    state a plan already knows how to be in.
+    """
+    try:
+        from config import load_config
+    except ImportError:  # pragma: no cover - the two spellings are one file
+        from backend.config import load_config  # type: ignore
+
+    try:
+        config = load_config()
+    except Exception as exc:  # noqa: BLE001 - the plan must still be created
+        _server.logger.warning(
+            "hitl_default_unreadable: the default HITL target could not be "
+            "read (%s: %s); the plan asks nobody",
+            type(exc).__name__,
+            exc,
+        )
+        return ("", "")
+
+    section = config.get("hitl")
+    if not isinstance(section, dict):
+        return ("", "")
+    return (
+        _config_text(section.get("default_destination")),
+        _config_text(section.get("default_session_id")),
+    )
+
+
+def _config_text(value: Any) -> str:
+    """A configuration value as text; anything unusable is empty.
+
+    Only a string is a target.  A number, a mapping or a list in the
+    configuration file is a mistake, and a mistake that silently became
+    a destination would deliver the question somewhere nobody is
+    listening.
+    """
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
 def bind_hook_for_plan(
     plan_dir: Path,
     destination: Optional[str] = None,
@@ -486,8 +549,30 @@ def bind_hook_for_plan(
     the two values the command is given, and nothing else about the
     delivery is decided here.
 
-    A plan created without a session gets an **empty** hook list, not an
-    error: that is the documented degradation, and it is written down
+    **What happens when the caller names no target.**  A creation
+    request that names neither a destination nor a session gets the
+    deployment's default target from ``backend/config.yaml`` — the
+    ``hitl`` section, read through :func:`_hitl_default_target`.  That
+    default exists so that a plan created outside any session still has
+    one place to ask, instead of scattering the questions across
+    whichever sessions happened to create plans.
+
+    A caller that names a target of its own keeps it, **exactly as
+    given**: the value is not completed, not overridden and not
+    interpreted.  That includes a half-named target — a destination with
+    no session, or a session with no destination — which stays exactly
+    as incomplete as it was given, and a plan whose target is
+    incomplete has nobody to ask.  The default fills in a request that
+    names nothing; it never edits a request that named something.
+
+    The default is a **creation-time** default, not a read-time
+    inheritance: it is consulted here, once, while the plan's own file
+    is being written, and the plan reads its own file and nothing else
+    afterwards.  So changing the configuration changes where *new* plans
+    ask and leaves every existing plan asking where it was told to.
+
+    A plan whose target is still nobody gets an **empty** hook list, not
+    an error: that is the documented degradation, and it is written down
     rather than left implicit, so a later reader can tell "nobody was
     asked" from "nobody ever wrote this down".
 
@@ -499,13 +584,21 @@ def bind_hook_for_plan(
     does not exist.  The failure is therefore logged loudly and the
     creation continues.
     """
+    destination = (destination or "").strip()
+    session_id = (session_id or "").strip()
+    if not destination and not session_id:
+        # The caller named no target of its own, so the deployment's
+        # default answers.  A caller that named *something* keeps its
+        # own answer, verbatim — the default is a fallback, not an
+        # editor.
+        destination, session_id = _hitl_default_target()
     origin = {
         # An empty source is how ``hooks.config`` spells "this plan did
         # not come from a session"; a hook needs a session to have come
         # from as well as a place to be delivered to.
-        "source": "plan_creation" if (session_id or "").strip() else "",
-        "session_id": (session_id or "").strip(),
-        "destination": (destination or "").strip(),
+        "source": "plan_creation" if session_id else "",
+        "session_id": session_id,
+        "destination": destination,
     }
     try:
         return write_for_plan(plan_dir, origin)

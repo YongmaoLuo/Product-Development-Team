@@ -18,9 +18,9 @@ plan whose stored configuration and read-back configuration disagree —
 the kind of disagreement that is invisible until a decision is asked
 into the void.
 
-There is no inheritance and no global default
----------------------------------------------
-A plan's configuration is read from *its own* file or from nowhere.
+Two layers: what the plan stores, and what the deployment defaults to
+--------------------------------------------------------------------
+A plan's configuration is **read** from *its own* file or from nowhere.
 There is no plan-level default that another plan inherits from, no
 global ``hitl_config.json`` at the plans root, and — most importantly
 — no environment variable consulted at read time.  A stray
@@ -28,6 +28,23 @@ global ``hitl_config.json`` at the plans root, and — most importantly
 plan behaves: the environment is where configuration goes to be
 forgotten, and a plan's HITL behaviour is not something an ambient
 process environment gets to decide.
+
+A plan's configuration is **written** once, at creation, and that is
+where a default enters.  When the creation request names no target of
+its own, the deployment's default target — the ``hitl`` section of
+``backend/config.yaml`` — fills in, and what it fills in is written
+down into *this* plan's own file.  That default is a **creation-time**
+fallback, not a read-time inheritance: it decides where a *new* plan
+asks, and the plan answers that question from its own file ever after.
+A creation request that names a target of its own keeps it, exactly as
+given — the default fills in a request that names nothing, and never
+edits a request that named something.
+
+The two layers cannot be confused.  The file says what *this* plan
+does; the deployment's configuration says what a plan that says nothing
+does.  Only the first is ever read back, which is exactly why a
+default can be changed without changing a single plan that already
+exists.
 
 Degradation is the default, never an exception
 ----------------------------------------------

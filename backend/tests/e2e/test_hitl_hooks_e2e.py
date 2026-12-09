@@ -44,7 +44,8 @@ Three cases, one per fact the product owes a caller:
    request carries lands in that plan's ``hitl_config.json`` as the
    delivery command it is, the delivery reaches the transport that
    command is pointed at, and a creation request that carries no
-   session context lands as an empty hook list.
+   session context lands on the deployment's configured default
+   target — and the question reaches it there.
 
 Who plays the caller
 --------------------
@@ -158,7 +159,29 @@ PROJECT_ROOT = BACKEND_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from hooks.config import write_for_plan  # noqa: E402
 from hooks.dispatcher import dispatch  # noqa: E402
+
+
+def _deployment_default_target() -> List[str]:
+    """The deployment's configured default target, as the server reads it.
+
+    The server under test read ``backend/config.yaml``; this reads the
+    same file through the same loader, so the case asserts against the
+    deployment the server actually ran with rather than against a
+    hard-coded answer that would stop being true the moment somebody
+    moves the default.
+    """
+    from config import load_config
+
+    section = load_config().get("hitl")
+    assert isinstance(section, dict), (
+        f"the deployment's configuration has no hitl section: {section!r}"
+    )
+    return [
+        str(section.get("default_destination") or ""),
+        str(section.get("default_session_id") or ""),
+    ]
 
 # Prefer the checkout's own virtualenv; fall back to the interpreter
 # already running pytest when there is no ``backend/.venv`` (a fresh
@@ -962,8 +985,11 @@ def test_empty_hooks_unroutable(server):
     plan_id = "e2e-unroutable"
     plan_dir = workdir / "plans" / plan_id
 
-    # A plan created without a session context has no outlet: the
-    # creation request binds nothing, so the hook list is empty.
+    # The plan is created the ordinary way, and the ordinary way binds
+    # the deployment's default target — so the plan that comes out of it
+    # is not the plan this case is about.  This case is about a plan
+    # with no outlet, so the configuration is rewritten to name nobody,
+    # through the one writer of that file.
     status, body, _ = _post_json(
         base_url,
         "/api/interview/start",
@@ -981,9 +1007,10 @@ def test_empty_hooks_unroutable(server):
         "a plan created without a session context recorded no "
         "configuration; 'nobody was asked' has to be written down"
     )
+    write_for_plan(plan_dir, {})
     config = json.loads(config_path.read_text(encoding="utf-8"))
     assert config["hooks"] == [], (
-        f"a plan created without a session context has hooks: "
+        f"a plan whose configuration names nobody has hooks: "
         f"{config['hooks']!r}; it must ask nobody"
     )
 
@@ -1211,8 +1238,10 @@ def test_creation_binds_destination(server):
     assert row["answered_by"] is None
     assert row["answered_at"] is None
 
-    # A creation request that carries no session context binds
-    # nothing: the plan asks nobody.
+    # A creation request that carries no session context binds the
+    # deployment's default target.  That is what keeps the questions in
+    # one place: without it, every plan asks the session that happened
+    # to create it, and nobody can answer all of them at once.
     unbound_plan = "e2e-unbound"
     status, body, _ = _post_json(
         base_url,
@@ -1230,37 +1259,64 @@ def test_creation_binds_destination(server):
     unbound_path = workdir / "plans" / unbound_plan / CONFIG_FILENAME
     assert unbound_path.exists(), (
         "a plan created without a session context recorded no "
-        "configuration; 'nobody was asked' has to be written down"
+        "configuration; the target it asks has to be written down"
     )
     unbound = json.loads(unbound_path.read_text(encoding="utf-8"))
-    assert unbound["hooks"] == [], (
-        f"a plan created without a session context has hooks: "
-        f"{unbound['hooks']!r}; it must ask nobody"
+    default_destination, default_session = _deployment_default_target()
+    assert len(unbound["hooks"]) == 1, (
+        f"a plan created without a session context must ask the "
+        f"deployment's default target; it asks nobody: {unbound['hooks']!r}"
     )
-    assert unbound["source"] == "", (
-        f"a plan created outside a session records the source as "
+    unbound_argv = shlex.split(unbound["hooks"][0]["command"])
+    assert unbound_argv[3:] == [
+        "--project",
+        default_destination,
+        "--session",
+        default_session,
+    ], (
+        f"the plan did not ask the deployment's default target: "
+        f"{unbound['hooks'][0]['command']!r}"
+    )
+    assert unbound["source"] == "plan_creation", (
+        f"a plan bound to a session records the source as "
         f"{unbound['source']!r}"
     )
 
-    # And a question asked of that plan reaches nobody either.
+    # And a question asked of that plan is delivered to that target: the
+    # default is not a place on the form, it is where the question goes.
     status, body, _ = _post_json(
         base_url, f"/api/hitl/{unbound_plan}/decisions", QUESTION_BODY
     )
     assert status == 200, f"the creation call failed: {body}"
     unbound_decision = json.loads(body)
-    assert unbound_decision["status"] == "unroutable", (
-        "a question asked of a plan with no outlet is reported as "
-        f"{unbound_decision['status']!r}; it must be unroutable"
+    assert unbound_decision["status"] == "pending", (
+        "a question delivered to the deployment's default target is "
+        f"reported as {unbound_decision['status']!r}; it must be pending"
     )
-    unbound_audit = _read_jsonl(workdir / "plans" / unbound_plan / HOOK_AUDIT_FILENAME)
+    unbound_plan_dir = workdir / "plans" / unbound_plan
+    unbound_audit = _wait_for_delivery(unbound_plan_dir, capture)
     assert len(unbound_audit) == 1, (
         f"the dispatch wrote {len(unbound_audit)} audit lines for one event"
     )
-    assert unbound_audit[0]["delivered"] == 0, (
-        "a plan with no binding delivered the event anyway: "
-        f"{unbound_audit[0]!r}"
+    assert unbound_audit[0]["delivered"] == 1, (
+        "a plan bound to the deployment's default target did not deliver "
+        f"the event: {unbound_audit[0]!r}"
     )
-    assert unbound_audit[0]["entries"] == [], (
-        "a plan with no binding has a destination to skip: "
-        f"{unbound_audit[0]!r}"
+    assert len(unbound_audit[0]["entries"]) == 1, (
+        f"the plan was bound to exactly one target and delivered to "
+        f"{len(unbound_audit[0]['entries'])}: {unbound_audit[0]!r}"
+    )
+    assert unbound_audit[0]["entries"][0]["outcome"] == "delivered", (
+        "the delivery did not reach the transport: "
+        f"{unbound_audit[0]['entries'][0]!r}"
+    )
+    # And the transport was handed the default target itself.
+    unbound_recorded = capture.read_text(encoding="utf-8", errors="replace")
+    assert default_destination in unbound_recorded, (
+        f"the transport was not handed the default destination: "
+        f"{unbound_recorded!r}"
+    )
+    assert default_session in unbound_recorded, (
+        f"the transport was not handed the default session: "
+        f"{unbound_recorded!r}"
     )
