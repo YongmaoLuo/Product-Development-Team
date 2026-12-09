@@ -16,13 +16,14 @@ What this file pins:
 
 1. ``test_import_writes_hook`` — the fast lane records the origin it
    was given, and the file lands in the plan's own directory.
-2. ``test_import_without_origin_empty`` — a plan created without an
-   origin asks nobody: the hook list is empty, and the creation still
-   succeeds.
+2. ``test_import_without_origin_uses_the_configured_default`` — a plan
+   created without an origin asks the deployment's default target,
+   which is what keeps the questions in one place instead of letting
+   them scatter across the sessions that happened to create plans.
 3. ``test_interview_writes_hook`` — the interview entry point records
    it too.
-4. ``test_interview_without_origin_empty`` — and it degrades the same
-   way the fast lane does when there is no origin to record.
+4. ``test_interview_without_origin_uses_the_configured_default`` — and
+   it answers the same way the fast lane answers.
 5. ``test_hook_write_failure_does_not_fail_creation`` — a hook
    configuration that cannot be persisted is logged, not fatal: the
    plan is still created.
@@ -34,6 +35,13 @@ The assertions read the file back through ``hooks.config.load_for_plan``
 — the reader of record — and check the file's existence directly, so a
 writer that stored the hooks somewhere else fails here rather than in
 production.
+
+The default target is injected, never read from the machine: the tests
+point ``backend/config.py``'s ``DEFAULT_CONFIG_PATH`` at a file they
+own, so the same thing is asserted on every machine.  The fallback
+rules themselves — what the caller's own values do, and what happens
+when the default cannot be read — are pinned in
+``backend/tests/unit/test_hitl_default_target.py``.
 
 No model takes part in either route: the coding tool and the interviewer
 are replaced per test.
@@ -54,10 +62,35 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import server  # noqa: E402
+import config  # noqa: E402
 from hooks.config import HITL_CONFIG_FILENAME, load_for_plan  # noqa: E402
 
 
 client = TestClient(server.app)
+
+
+#: A configuration that names a default target, written the way an
+#: operator writes one.
+DEFAULT_CONFIG = (
+    "hitl:\n"
+    "  default_destination: grp-default\n"
+    "  default_session_id: sess-default\n"
+)
+
+
+@pytest.fixture
+def deployment_config(tmp_path, monkeypatch):
+    """Point the backend's own configuration at a file this test owns.
+
+    The configuration is read through ``backend.config.load_config``,
+    which resolves its default path from ``DEFAULT_CONFIG_PATH`` at call
+    time — so redirecting that one constant redirects every read, and
+    the machine's real ``config.yaml`` is never the thing under test.
+    """
+    path = tmp_path / "deployment-config.yaml"
+    path.write_text(DEFAULT_CONFIG, encoding="utf-8")
+    monkeypatch.setattr(config, "DEFAULT_CONFIG_PATH", path)
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -208,11 +241,19 @@ def test_import_writes_hook(isolated_plans_dir, checkout, monkeypatch):
     ]
 
 
-def test_import_without_origin_empty(isolated_plans_dir, checkout, monkeypatch):
-    """A plan created outside a session asks nobody — and is still a plan.
+def test_import_without_origin_uses_the_configured_default(
+    isolated_plans_dir, checkout, monkeypatch, deployment_config
+):
+    """A plan created outside a session asks the deployment's default.
 
-    No session and no destination is not an error: it is the answer for a
-    plan created by a bare ``curl``, and the plan is created all the same.
+    A creation request that names no target is not a plan that asks
+    nobody: it is a plan that asks where the deployment says to ask.
+    That is the whole point of the default — without it, the questions
+    scatter across whichever sessions happened to create plans, and a
+    question nobody notices is a question that is never answered.
+
+    The plan is still created either way; the assertion below is about
+    *where* it asks, not about whether it exists.
     """
     _install_coding_tool(monkeypatch, _tasks_payload())
 
@@ -233,7 +274,19 @@ def test_import_without_origin_empty(isolated_plans_dir, checkout, monkeypatch):
         f"the absence of an origin is written down, not left implicit: "
         f"{plan_dir!s}"
     )
-    assert load_for_plan(plan_dir)["hooks"] == []
+    hooks = load_for_plan(plan_dir)["hooks"]
+    assert len(hooks) == 1, (
+        f"a plan created without an origin must ask the deployment's "
+        f"default target; it asks nobody: {hooks!r}"
+    )
+    assert shlex.split(hooks[0]["command"])[3:] == [
+        "--project",
+        "grp-default",
+        "--session",
+        "sess-default",
+    ], (
+        f"the plan did not ask the configured default target: {hooks!r}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -282,13 +335,15 @@ def test_interview_writes_hook(isolated_plans_dir, interview):
     ]
 
 
-def test_interview_without_origin_empty(isolated_plans_dir, interview):
-    """The interview door degrades the way the fast lane degrades.
+def test_interview_without_origin_uses_the_configured_default(
+    isolated_plans_dir, interview, deployment_config
+):
+    """The interview door answers the way the fast lane answers.
 
-    A plan started outside a session asks nobody, and is still a plan.
-    The two doors must answer this the same way: a caller that omits the
-    two fields gets a plan whose hook list is empty, not an error and not
-    a plan that was never created.
+    Two doors into the same plan must answer the same question the same
+    way: a caller that omits the two fields gets a plan that asks the
+    deployment's default target, not an error and not a plan that was
+    never created.
     """
     response = client.post(
         "/api/interview/start",
@@ -303,7 +358,19 @@ def test_interview_without_origin_empty(isolated_plans_dir, interview):
         f"the absence of an origin is written down, not left implicit: "
         f"{plan_dir!s}"
     )
-    assert load_for_plan(plan_dir)["hooks"] == []
+    hooks = load_for_plan(plan_dir)["hooks"]
+    assert len(hooks) == 1, (
+        f"a plan created without an origin must ask the deployment's "
+        f"default target; it asks nobody: {hooks!r}"
+    )
+    assert shlex.split(hooks[0]["command"])[3:] == [
+        "--project",
+        "grp-default",
+        "--session",
+        "sess-default",
+    ], (
+        f"the plan did not ask the configured default target: {hooks!r}"
+    )
 
 
 # ---------------------------------------------------------------------------
