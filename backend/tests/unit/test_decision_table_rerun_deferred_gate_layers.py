@@ -232,9 +232,15 @@ class _LedgerOnlyBlockedExecutorStub(_ExecutorStub):
 
     The memory table is empty when the round close starts; the ledger still
     holds the deferral, so the discovery brings the layer back.  The
-    executor cannot see the blocking verdict ("尚未产生结论"), so the reason
-    already in the ledger ("结论为 BLOCKED") is more accurate than anything
-    the executor could recompute — it must be left alone.
+    executor cannot see the blocking verdict ("尚未产生结论"), so the
+    reason it recomputes says exactly that.
+
+    2026-12-09: the ledger's **old** reason ("结论为 BLOCKED") is not kept
+    as it is any more — it names a verdict that may long since have turned
+    green, and keeping it puts a lie into the report.  The reason is
+    rewritten to the current fact; the layer stays blocked and stays on the
+    deferred list (it is not dispatched, because the executor still cannot
+    see the blocker).
     """
 
     #: The reason a rebuilt executor computes when it cannot see the
@@ -318,7 +324,7 @@ CASES = [
         expected=[],
     ),
     Case(
-        id="ledger-only-layer-kept-with-its-ledger-reason",
+        id="ledger-only-layer-kept-with-the-current-reason",
         inputs=(_STUB_LEDGER_ONLY_BLOCKED, None),
         expected=[],
     ),
@@ -412,6 +418,45 @@ def test_a_blocked_layer_stays_deferred_with_the_current_reason() -> None:
     ], (
         "the deferral record has to name the current blocker and has to "
         "be refreshed, not left at the reason of an earlier round"
+    )
+
+
+def test_a_ledger_only_layer_stays_deferred_with_the_current_reason() -> None:
+    """Only the ledger knows the layer, and the executor cannot see the blocker.
+
+    The layer is still blocked — nothing is dispatched, and it stays on the
+    deferred list (it has not run; "not dispatched" is not the same as
+    "dropped").
+
+    The **reason**, though, is the current fact: the executor cannot see the
+    blocking verdict, so its reason says so.  Keeping the ledger's older
+    reason ("结论为 BLOCKED") would put a lie into the report — that verdict
+    may long since have turned green (2026-12-09).
+    """
+    stub = _LedgerOnlyBlockedExecutorStub()
+
+    dispatched = asyncio.run(
+        VerificationExecutor.rerun_deferred_gate_layers(stub)
+    )
+
+    assert dispatched == [], (
+        "a layer the executor still cannot unblock must not be dispatched"
+    )
+    assert stub.executed == [], (
+        "a layer the executor still cannot unblock must not run any of its items"
+    )
+    assert stub._deferred_gate_layers == [[{"id": "L1"}]], (
+        "the layer stays on the deferred list: it has not run yet"
+    )
+    assert stub.marked == [
+        {
+            "layer": [{"id": "L1"}],
+            "reason": f"Phase 2 关卡延后：{stub._BLIND_REASON}",
+            "refresh": True,
+        }
+    ], (
+        "the deferral record has to be rewritten to the current fact: the "
+        "reason in the ledger may name a blocker that has turned green"
     )
 
 
