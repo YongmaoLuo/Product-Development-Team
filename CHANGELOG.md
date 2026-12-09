@@ -29,6 +29,33 @@ and this project adheres to
   unattributable is counted in `sink_failure_count()` rather than
   disappearing: the dispatch is never affected, but a blind ledger now
   leaves a trace.
+- **A verdict the production path wrote now survives a reload, and a deferral
+  reason can no longer name a verdict the round has already superseded
+  (`backend/verification_executor.py`).** `VerificationExecutor._record_result`
+  is the path every verification point goes through when `BaseExecutor.run`
+  records it, and it stamped the definition fingerprint, the round and the
+  covered paths — but not the command fingerprint, which only the API path
+  (`record_verdict`) did. `is_stale` treats a verdict without a fingerprint as
+  invalid ("it cannot prove where it came from"), and
+  `_backfill_index_lists_from_verdicts` drops every invalid verdict from both
+  the verdict table and the round table — so a verdict the production path had
+  just written was dropped again the moment the executor was rebuilt. The
+  executor could then no longer see the conclusion it had just produced, and
+  the gate recheck could no longer see the blocker: the layer the gate had
+  deferred was neither dispatched nor given an honest reason.
+  `_record_result` now stamps the command fingerprint through the same entry
+  point `record_verdict` uses and carries it into the stored row, so a
+  verdict whose command has not changed stays valid across a reload. The
+  staleness rule itself did not move: a verdict without a fingerprint, or one
+  whose command has changed, is still invalid. Separately,
+  `rerun_deferred_gate_layers` used to keep the ledger's old reason whenever
+  the recomputed reason could not name a verdict — that reason names the
+  blocker as it was then, and the blocker may long since have turned green,
+  so the report said the round was blocked by a conclusion the same report
+  lists as passed. The reason is now always rewritten to the current fact,
+  and a dispatch that does not get there in time says the premise is gone
+  rather than naming a verdict that no longer holds. The gate did not move: a
+  layer whose blocker still fails is still deferred and still not dispatched.
 
 - **The zero-progress detector now sees a layer that really completed a
   task (`backend/agent.py`).** The detector compares two snapshots of the
