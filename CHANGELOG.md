@@ -12,6 +12,24 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The verification worker's LLM usage now reaches the plan's ledger
+  (`backend/verification_worker.py`).** A verification round runs in a
+  child process, and that process named its plan in the environment under
+  `PDT_VERIFICATION_PLAN_ID` / `PDT_EXECUTOR_PLAN_ID` — while the usage
+  registry resolves a plan only from the context variable or from
+  `PDT_PLAN_ID`. So inside the worker `current_plan_id()` resolved
+  nothing, `record_llm_call()` returned `False` before it wrote a row,
+  and every dispatch the round made was dropped on the floor: the tokens
+  were spent and the plan's `llm_sessions.jsonl` said nothing about it,
+  which is indistinguishable from a round that spent nothing. The plan is
+  now bound at the worker's own entry, with
+  `plan_usage_context(plan_id=config.plan_id)`, and the environment the
+  parent writes for the child carries `PDT_PLAN_ID` too, so the plan
+  still resolves where the context does not reach. A write that remains
+  unattributable is counted in `sink_failure_count()` rather than
+  disappearing: the dispatch is never affected, but a blind ledger now
+  leaves a trace.
+
 - **The zero-progress detector now sees a layer that really completed a
   task (`backend/agent.py`).** The detector compares two snapshots of the
   *schedulable* view, and that view used to be the subset of tasks that
