@@ -32,7 +32,23 @@ and this project adheres to
   shard that owns its own directory, or the serial lane for the
   `time_sensitive` cases. Deleting the nightly job now turns a test red
   instead of quietly dropping the coverage.
-
+- **The verification worker's LLM usage now reaches the plan's ledger
+  (`backend/verification_worker.py`).** A verification round runs in a
+  child process, and that process named its plan in the environment under
+  `PDT_VERIFICATION_PLAN_ID` / `PDT_EXECUTOR_PLAN_ID` — while the usage
+  registry resolves a plan only from the context variable or from
+  `PDT_PLAN_ID`. So inside the worker `current_plan_id()` resolved
+  nothing, and every dispatch the round made took `record_llm_call()`'s
+  `return False` path before a row was written: the tokens were spent and
+  the plan's `llm_sessions.jsonl` said nothing about it, which is
+  indistinguishable from a round that spent nothing. The plan is now
+  bound at the worker's own entry, with
+  `plan_usage_context(plan_id=config.plan_id)`, and the environment the
+  parent writes for the child carries `PDT_PLAN_ID` too, so the plan
+  still resolves where the context does not reach. A write that remains
+  unattributable is counted in `sink_failure_count()` rather than
+  disappearing: the dispatch is never affected, but a blind ledger now
+  leaves a trace.
 - **A verdict the production path wrote now survives a reload, and a deferral
   reason can no longer name a verdict the round has already superseded
   (`backend/verification_executor.py`).** `VerificationExecutor._record_result`

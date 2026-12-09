@@ -238,6 +238,18 @@ def sink_failure_count() -> int:
     than a loud one — every token it failed to record looks exactly
     like a token nobody spent — so the failures are counted, and this
     counter is how they stay visible.
+
+    **Two** kinds of swallow are counted (2026-12-09): the sink
+    failing, and the write being dropped before it ever reached the
+    sink because the call could not be attributed (no plan, no
+    session). The second kind is the one that mattered: from
+    2026-12-05 the verification worker ran as a subprocess whose
+    environment named the plan under a different variable, so
+    ``current_plan_id()`` resolved nothing and **every** verification
+    dispatch was dropped here — silently, for four days, with a ledger
+    that looked exactly like a plan that made fewer calls. A drop that
+    is counted is a drop an operator can see; a drop that is not is
+    indistinguishable from a plan that spent nothing.
     """
     with _sink_failures_lock:
         return _sink_failures
@@ -338,11 +350,18 @@ def record_llm_call(
 ) -> bool:
     """Append one JSON line to ``plans/<plan_id>/llm_sessions.jsonl``.
 
-    Returns ``True`` when a line was written. ``False`` (silent no-op)
-    when no plan can be resolved or the write fails — the registry must
-    never break a dispatch. A failed write is counted
+    Returns ``True`` when a line was written. ``False`` when no plan
+    can be resolved or the write fails — the registry must never break
+    a dispatch. A failed write is counted
     (:func:`sink_failure_count`) rather than dropped: the dispatch
     survives, and the blind spot stays visible.
+
+    The same holds for a call that cannot be attributed at all — no
+    plan, or no session. Those are swallowed too, and they are counted
+    too: the 2026-12-05..2026-12-09 verification worker wrote nothing
+    for four days because its plan could not be resolved, and a ledger
+    that stops writing without saying so is indistinguishable from a
+    plan that spent nothing.
 
     The line carries the two attribution coordinates (``vp_id`` /
     ``round``) next to the fields that were already there; both are
@@ -350,6 +369,11 @@ def record_llm_call(
     """
     plan_id = current_plan_id()
     if not plan_id or not session_id:
+        # A write that never reached the sink is a swallowed write, and
+        # it is counted like one.  Nothing raises and nothing is
+        # written — the dispatch survives — but the blind spot leaves a
+        # trace instead of looking like a plan that spent nothing.
+        _count_sink_failure()
         return False
     entry = {
         "ts": datetime.now(timezone.utc).isoformat(),
