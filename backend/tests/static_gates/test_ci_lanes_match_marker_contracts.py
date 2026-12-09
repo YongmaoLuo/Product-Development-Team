@@ -43,6 +43,7 @@ what the repo says about itself", not "CI passes".
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -664,10 +665,24 @@ def test_the_bisect_lane_runs_the_shape_it_bisects(flag: str) -> None:
 #:
 #: Both of these were main-only until 2026-10-02, on the reading that a
 #: merge is where the slow layers belong. Measured, that reading was
-#: wrong: e2e is 17 tests in 28 seconds and the time-sensitive lane is 30
-#: in 32. What they cost is not minutes, it is the fact that a main-only
-#: gate reports a broken pipeline *after* it is on main, where the fix is
-#: a revert.
+#: wrong — but the measurement has since expired, so the reason is
+#: recorded here in its CURRENT form.
+#:
+#: On 2026-10-03 the e2e lane was 17 tests in 28 seconds and the
+#: time-sensitive lane was 30 in 32, so the layers were cheap enough to
+#: gate the merge. The e2e lane then grew by selection: it picks its
+#: cases by MARKER over the whole tree, so every new file marked
+#: ``e2e`` joined it. Measured again on run 48218966324 it was **342
+#: tests in 17m18s** (301 passed, 40 skipped, 18888 deselected, 1
+#: xfailed) — and it sat in the merge gate's ``needs``, so every pull
+#: request paid ~18 minutes for it.
+#:
+#: So the e2e layer is split (2026-12-09): the PR gate runs a four-file
+#: SMOKE SUBSET (17 tests, ~28 seconds — the number above, still true
+#: of the four files) and the full layer runs in the ``nightly-e2e``
+#: job, off the pull-request path. The e2e lane stays on
+#: ``pull_request`` — it is a merge gate, and a gate that only reports
+#: after the merge is a report, not a gate — it simply got cheaper.
 #:
 #: ``e2e-keychain`` joined for the same reason and one more: it is the
 #: only lane that runs where a keychain exists, so every assertion that
@@ -723,16 +738,21 @@ def test_the_time_sensitive_lane_is_chained_after_the_shards() -> None:
 def test_the_pr_e2e_lane_excludes_the_time_sensitive_tests() -> None:
     """The e2e lane and the serial lane must not both collect the same test.
 
-    ``tests/e2e/`` holds 26 wall-clock tests alongside 17 that just walk
-    the pipeline. Both are marked ``e2e``, so ``-m "e2e"`` would collect
-    the wall-clock ones here too — on a job that runs beside the shards,
-    which is exactly the situation the serial lane exists to avoid. The
-    exclusion is what keeps the two lanes disjoint.
+    ``tests/e2e/`` holds a set of wall-clock tests alongside the ones that
+    just walk the pipeline. Both are marked ``e2e``, so ``-m "e2e"`` would
+    collect the wall-clock ones here too — on a job that runs beside the
+    shards, which is exactly the situation the serial lane exists to avoid.
+    The exclusion is what keeps the two lanes disjoint.
+
+    The counts are deliberately not in this docstring: they move with every
+    file added to ``tests/e2e/``, and a number that goes stale is a number
+    a reader stops believing. What is pinned is the EXPRESSION, which is
+    the part a refactor can change silently.
     """
     expression = _marker_expression("e2e-on-demand")
     assert "e2e" in expression and "not time_sensitive" in expression, (
         f"the e2e lane runs with `-m \"{expression}\"`. It needs to collect "
-        f"`e2e` and exclude `time_sensitive`: the 26 wall-clock tests that "
+        f"`e2e` and exclude `time_sensitive`: the wall-clock tests that "
         f"live in tests/e2e/ belong to the serial lane, which has the "
         f"runner to itself."
     )
@@ -742,4 +762,600 @@ def test_the_merge_gating_list_is_not_empty() -> None:
     assert _MERGE_GATING_JOBS, (
         "no merge-gating jobs declared — the checks above would pass "
         "vacuously"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Every file marked ``e2e`` must still be run by somebody
+# ---------------------------------------------------------------------------
+#
+# Why this gate exists
+# --------------------
+# On 2026-12-09 the e2e layer was split: the pull-request lane
+# (``e2e-on-demand``) went down to a four-file SMOKE SUBSET, and the full
+# layer moved to a new nightly job (``nightly-e2e``).
+#
+# A split like that has a failure mode that no other gate in this file
+# could see, because it is not a failure of a LANE — it is the loss of a
+# lane. The 342 cases the nightly was carrying were not "in" the PR lane
+# and were not "in" any other lane; they were in the full sweep that
+# the PR lane used to do by accident. Delete ``nightly-e2e`` from ci.yml
+# — a tidy-up, a merge conflict, a bad refactor — and every one of
+# those 342 cases stops being collected by anything, and **no test turns
+# red**. The PR gate stays green, the nightly stays green, and the
+# coverage is simply gone.
+#
+# That is the 2026-10-03 lesson again: a contract that only lives in the
+# workflow is not a contract, it is a description. This gate turns the
+# description into a check.
+#
+# What it asserts
+# ---------------
+# Every test file that carries ``pytest.mark.e2e`` must be run by one of
+# the lanes that own the e2e layer:
+#
+#   * the PR smoke subset (``e2e-on-demand``) — by an EXPLICIT file
+#     path, because that lane names its four files;
+#   * the nightly full layer (``nightly-e2e``) — by the whole-tree
+#     sweep, minus the directory the verification shard owns;
+#   * the verification shard (``e2e-verification``) — which owns
+#     ``tests/e2e/verification``;
+#   * the serial lane (``existing-test``) — for the cases marked
+#     ``time_sensitive``. Those are EXEMPT here by design: they assert
+#     on wall-clock time, they need the runner to themselves, and the
+#     serial lane is the one that gives it to them. This gate does not
+#     require the e2e layer to cover them; it requires the SERIAL lane
+#     to, and it checks that too, so the exemption is a hand-off rather
+#     than a hole.
+#
+# Why the enumeration reads SOURCE rather than ``pytest --collect-only``
+# ------------------------------------------------------------------------
+# Two ways to ask "which files carry the e2e marker", and the second one
+# is the obvious choice until you try to pay for it:
+#
+#   * ``pytest --collect-only -m e2e`` is authoritative — it is what
+#     pytest itself would run. But it imports every test module in the
+#     tree, which is exactly the I/O-heavy collection that
+#     actions/runner-images#13770 kills runners over, it needs the
+#     project venv and every dependency, and it takes minutes. This
+#     file runs inside the ``static-gates`` job, whose whole purpose is
+#     to be a fast contract check ahead of the lanes; making it collect
+#     the whole suite would spend the gate's entire budget on a
+#     question this file can answer by reading the tree.
+#
+#   * Reading the source is fast, deterministic, and needs no runner.
+#     The cost is that it has to know how a marker is spelled. It is
+#     parsed with ``ast`` rather than with a regex, because a regex
+#     would also match the words ``pytest.mark.e2e`` inside a
+#     docstring — and this repository's e2e modules talk about their
+#     own markers in prose constantly. An AST sees the decorator and
+#     nothing else.
+#
+# The source scan is not a guess about pytest's behaviour: no
+# ``conftest.py`` in this repository ADDS the ``e2e`` marker (the only
+# conftest hook that adds one adds ``unit``, by path, under
+# ``tests/unit/`` — see ``tests/unit/conftest.py``), and no module
+# aliases ``pytest.mark.e2e`` to a name before using it. Both are
+# checked by the tests at the bottom of this section, so the assumption
+# is stated as an assertion rather than as a footnote.
+#
+# Scope, stated honestly: this reads the workflow and the test tree. It
+# does not run the lanes, so it cannot tell whether the nightly's runner
+# is healthy or whether a case in it passes. It can tell that every
+# e2e-marked file has a lane that CLAIMS it — which is the part a
+# refactor can silently undo.
+
+#: The lane that runs the four-file smoke subset on every pull request.
+_SMOKE_LANE_JOB = "e2e-on-demand"
+
+#: The lane that runs the FULL e2e layer, off the pull-request path.
+#:
+#: It is the reason this gate exists: the full layer has to live
+#: somewhere, and "somewhere" has to be a named job — a named job can
+#: be deleted, and a deleted job can be noticed.
+_FULL_E2E_LANE_JOB = "nightly-e2e"
+
+#: The shard that owns ``tests/e2e/verification``.
+_VERIFICATION_E2E_JOB = "e2e-verification"
+
+#: The directory the verification shard owns. The full-layer sweep
+#: excludes it, so its files are covered by that shard and not by the
+#: nightly — a third clause, not an exemption.
+_VERIFICATION_E2E_DIR = "tests/e2e/verification"
+
+#: The serial lane that owns the ``time_sensitive`` cases.
+_SERIAL_LANE_JOB = "existing-test"
+
+#: pytest's own ``python_files`` patterns. A file outside them is not
+#: collected by pytest at all, so it is not this gate's business.
+_PYTHON_FILE_PATTERNS = ("test_*.py", "*_test.py")
+
+#: The backend test tree, relative to the repository root.
+_TESTS_DIR = _REPO_ROOT / "backend" / "tests"
+
+#: Memo for the tree scan. The scan reads and parses every file in the
+#: test tree, and more than one check below needs the answer.
+_SCAN_CACHE: dict[str, object] = {}
+
+
+def _marker_names(node: ast.AST) -> set[str]:
+    """The marker names an expression references.
+
+    ``pytest.mark.e2e`` yields ``{"e2e"}``; a bare ``pytest.mark`` (as
+    in ``pytest.mark.parametrize``) yields nothing, because the marker
+    is the ATTRIBUTE, not the namespace.
+
+    Walks the whole subtree, so a list form (``pytestmark = [pytest.mark.e2e,
+    pytest.mark.time_sensitive]``) is read the same way as a bare one.
+    """
+    names: set[str] = set()
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Attribute)
+            and isinstance(sub.value, ast.Attribute)
+            and sub.value.attr == "mark"
+            and isinstance(sub.value.value, ast.Name)
+            and sub.value.value.id == "pytest"
+        ):
+            names.add(sub.attr)
+    return names
+
+
+def _module_markers(tree: ast.Module) -> set[str]:
+    """The markers a module applies to EVERY test in it (``pytestmark``)."""
+    marks: set[str] = set()
+    for node in tree.body:
+        value = None
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            value, targets = node.value, node.targets
+        elif isinstance(node, ast.AnnAssign):
+            value, targets = node.value, [node.target]
+        if value is None:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "pytestmark":
+                marks |= _marker_names(value)
+    return marks
+
+
+def _test_function_markers(tree: ast.Module) -> dict[str, set[str]]:
+    """The markers on each TEST function, keyed by name.
+
+    Only functions pytest would collect (``test*``, pytest's default
+    ``python_functions``) are counted. A helper function that happens to
+    be decorated must not make a file look like it has a
+    ``time_sensitive`` case.
+    """
+    found: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test"):
+            continue
+        marks: set[str] = set()
+        for decorator in node.decorator_list:
+            marks |= _marker_names(decorator)
+        found[node.name] = marks
+    return found
+
+
+def _scan_test_tree() -> dict:
+    """One pass over the test tree; everything the checks below need.
+
+    Returns a mapping with two keys:
+
+    * ``e2e_files`` — every collectable file that carries the ``e2e``
+      marker, mapped to whether it holds at least one e2e case that is
+      NOT ``time_sensitive``. A file whose e2e cases are all
+      ``time_sensitive`` maps to ``False``: those belong to the serial
+      lane, which is checked separately.
+    * ``aliasing`` — the modules that bind the e2e marker to another
+      name, which would hide the marker from this scan.
+
+    Memoised, and pre-filtered on the literal ``e2e``: a marker is
+    spelled with its name in the source, so a file that never says
+    ``e2e`` cannot carry the marker, and parsing it would prove
+    nothing. The cache is per-process, and the tree does not change
+    while the suite runs.
+    """
+    cached = _SCAN_CACHE.get("tree")
+    if cached is not None:
+        return cached
+
+    e2e_files: dict[str, bool] = {}
+    aliasing: list[str] = []
+
+    for path in sorted(_TESTS_DIR.rglob("*.py")):
+        if not any(path.match(pattern) for pattern in _PYTHON_FILE_PATTERNS):
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "e2e" not in text:
+            continue
+        try:
+            tree = ast.parse(text, filename=str(path))
+        except SyntaxError:  # pragma: no cover - the suite must parse
+            continue
+
+        module_marks = _module_markers(tree)
+        function_marks = _test_function_markers(tree)
+
+        if "e2e" in module_marks:
+            if "time_sensitive" in module_marks:
+                # Every case in the file is both.
+                needs_full_layer = False
+            else:
+                # A case that does not itself carry ``time_sensitive``
+                # is collected by the non-time_sensitive selection.
+                needs_full_layer = any(
+                    "time_sensitive" not in marks for marks in function_marks.values()
+                )
+        elif any("e2e" in marks for marks in function_marks.values()):
+            needs_full_layer = any(
+                "e2e" in marks and "time_sensitive" not in marks
+                for marks in function_marks.values()
+            )
+        else:
+            needs_full_layer = None
+
+        if needs_full_layer is not None:
+            e2e_files[str(path.relative_to(_REPO_ROOT))] = needs_full_layer
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id == "pytestmark":
+                    continue
+                if "e2e" in _marker_names(node.value):
+                    aliasing.append(
+                        f"{path.relative_to(_REPO_ROOT)}: {target.id} = "
+                        f"{ast.unparse(node.value)}"
+                    )
+
+    result = {"e2e_files": e2e_files, "aliasing": aliasing}
+    _SCAN_CACHE["tree"] = result
+    return result
+
+
+def _e2e_marked_files() -> dict[str, bool]:
+    """Every collectable file that carries the ``e2e`` marker."""
+    return _scan_test_tree()["e2e_files"]
+
+
+def _pytest_run_block(job: dict) -> str:
+    """The ``run:`` text of the step in *job* that invokes pytest."""
+    for step in job.get("steps", []):
+        run = step.get("run")
+        if isinstance(run, str) and re.search(r"-m\s+pytest", run):
+            return run
+    return ""
+
+
+def _pytest_arguments(run: str) -> list[str]:
+    """The positional path arguments of the pytest invocation in *run*.
+
+    Everything after the ``pytest`` token that is not an option and
+    looks like a path under ``tests/``. The option forms (``-m``,
+    ``--tb=short``, ``--ignore=...``) are skipped, and the quoted
+    marker expression is skipped with them.
+    """
+    tokens = run.replace("\\\n", " ").split()
+    try:
+        start = next(
+            i for i, token in enumerate(tokens)
+            if token == "pytest" and i and tokens[i - 1] == "-m"
+        )
+    except StopIteration:
+        return []
+
+    arguments: list[str] = []
+    for token in tokens[start + 1:]:
+        token = token.strip("\"'")
+        if token.startswith("-"):
+            continue
+        if token.startswith("tests/"):
+            arguments.append(token)
+    return arguments
+
+
+def _pytest_ignored(run: str) -> set[str]:
+    """The paths the pytest invocation in *run* excludes."""
+    return set(re.findall(r"--ignore=(\S+)", run.replace("\\\n", " ")))
+
+
+def _covers(run: str, rel_path: str) -> bool:
+    """Does the pytest invocation in *run* collect *rel_path*?
+
+    ``rel_path`` is relative to ``backend/`` (e.g.
+    ``tests/e2e/test_happy_path.py``).
+
+    A path argument that is not a ``.py`` file is a DIRECTORY — pytest
+    collects everything under it. That is the distinction that makes
+    ``tests/`` and ``tests/e2e/verification`` behave as the sweeps they
+    are, rather than as file names that match nothing.
+    """
+    ignored = _pytest_ignored(run)
+    for ignored_path in ignored:
+        if rel_path == ignored_path or rel_path.startswith(ignored_path.rstrip("/") + "/"):
+            return False
+    for argument in _pytest_arguments(run):
+        if argument.endswith(".py"):
+            if rel_path == argument:
+                return True
+        elif rel_path == argument or rel_path.startswith(argument.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _lane_command(job_name: str) -> str:
+    """The pytest command of the named job, or ``""`` when it has none.
+
+    The lenient reader, for the checks that want to report WHICH files
+    lost their lane. A missing job and a job without a pytest step are
+    both ``""`` here, and both mean the same thing to the caller: that
+    lane collects nothing.
+    """
+    workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+    job = workflow["jobs"].get(job_name)
+    if not isinstance(job, dict):
+        return ""
+    return _pytest_run_block(job)
+
+
+def _lane_run_block(job_name: str) -> str:
+    """The pytest command of the named job, asserted present."""
+    run = _lane_command(job_name)
+    assert run, (
+        f"ci.yml has no job named {job_name!r}, or it has no step that "
+        "runs pytest. The e2e-layer contract below is written against "
+        "that job, so with it gone the contract cannot be checked — and a "
+        "contract whose subject disappeared checks nothing."
+    )
+    return run
+
+
+def test_the_full_e2e_layer_has_a_lane_of_its_own() -> None:
+    """The nightly lane must exist, and must sweep the whole tree.
+
+    Asserted before the per-file check so that DELETING the job fails
+    with a message that names the missing job, instead of a list of
+    seventy-five "uncovered" files that reads like a bug in the
+    enumeration.
+
+    The three properties below are the ones that make it the full
+    layer: the whole ``tests/`` tree, the verification directory left
+    to the shard that owns it, and the same marker expression the PR
+    lane uses — so the nightly is the SAME experiment the smoke subset
+    is a sample of, and a file that moves between them does not change
+    lane by accident.
+    """
+    run = _lane_run_block(_FULL_E2E_LANE_JOB)
+
+    assert "tests/" in _pytest_arguments(run), (
+        f"the {_FULL_E2E_LANE_JOB!r} job runs "
+        f"{_pytest_arguments(run)!r} instead of the whole ``tests/`` tree. "
+        "The full e2e layer is what this job exists to run; if it names "
+        "a subset, the rest of the layer has no lane at all."
+    )
+    assert _VERIFICATION_E2E_DIR in _pytest_ignored(run), (
+        f"the {_FULL_E2E_LANE_JOB!r} job does not exclude "
+        f"{_VERIFICATION_E2E_DIR!r} (it excludes "
+        f"{sorted(_pytest_ignored(run))!r}). That directory belongs to the "
+        f"{_VERIFICATION_E2E_JOB!r} shard; collecting it in two lanes means "
+        "paying for the same cases twice."
+    )
+    assert '-m "e2e and not time_sensitive"' in run, (
+        f"the {_FULL_E2E_LANE_JOB!r} job does not select the e2e layer the "
+        "same way the PR lane does (`-m \"e2e and not time_sensitive\"`). "
+        "A full layer that selects something else is not the layer the "
+        "smoke subset samples."
+    )
+
+
+def test_the_verification_shard_still_owns_its_directory() -> None:
+    """``tests/e2e/verification`` must still have an owner.
+
+    The full-layer sweep EXCLUDES this directory, so the shard is the
+    only thing standing between its four files and no coverage at all.
+    The exclusion above is therefore a hand-off, and this is the other
+    end of it.
+    """
+    run = _lane_run_block(_VERIFICATION_E2E_JOB)
+    assert _VERIFICATION_E2E_DIR in run, (
+        f"the {_VERIFICATION_E2E_JOB!r} job no longer runs "
+        f"{_VERIFICATION_E2E_DIR!r} (its command is {run!r}). The full e2e "
+        "sweep excludes that directory, so with the shard gone its files "
+        "are collected by nothing."
+    )
+
+
+def test_every_e2e_marked_file_is_run_by_a_lane() -> None:
+    """Every ``e2e``-marked file must be claimed by a lane that runs.
+
+    The load-bearing assertion of this section. It walks the tree,
+    finds every file that carries the ``e2e`` marker, and requires
+    each one to be claimed by one of the four owners below.
+
+    The negative control for this gate is deleting the
+    ``nightly-e2e`` job: the files it was carrying are then claimed by
+    nobody, and this test goes red with their names in the message.
+
+    The lanes are read LENIENTLY here, so that a lane which has gone
+    missing is reported as "these files lost their lane" rather than as
+    "this job is missing" — the first names the files that are now
+    uncovered, which is the thing a reader has to act on.
+    """
+    commands = {
+        job_name: _lane_command(job_name)
+        for job_name in (
+            _SMOKE_LANE_JOB,
+            _FULL_E2E_LANE_JOB,
+            _VERIFICATION_E2E_JOB,
+            _SERIAL_LANE_JOB,
+        )
+    }
+    missing = sorted(name for name, command in commands.items() if not command)
+
+    smoke_run = commands[_SMOKE_LANE_JOB]
+    full_run = commands[_FULL_E2E_LANE_JOB]
+    verification_run = commands[_VERIFICATION_E2E_JOB]
+    serial_run = commands[_SERIAL_LANE_JOB]
+
+    marked = _e2e_marked_files()
+    assert marked, (
+        "no file in backend/tests/ carries the ``e2e`` marker. The "
+        "enumeration this gate depends on just stopped finding anything, "
+        "so every check below would pass vacuously."
+    )
+
+    uncovered: list[str] = []
+    for rel_path, needs_full_layer in sorted(marked.items()):
+        backend_relative = rel_path[len("backend/"):]
+        if not needs_full_layer:
+            # Every e2e case in this file is ``time_sensitive``. It
+            # belongs to the serial lane, which runs the whole tree with
+            # `-m "time_sensitive or perf"`.
+            if not _covers(serial_run, backend_relative):
+                uncovered.append(
+                    f"{rel_path} (time_sensitive e2e case that the serial "
+                    f"lane {_SERIAL_LANE_JOB!r} does not collect)"
+                )
+            continue
+        if _covers(smoke_run, backend_relative):
+            continue
+        if _covers(verification_run, backend_relative):
+            continue
+        if _covers(full_run, backend_relative):
+            continue
+        uncovered.append(rel_path)
+
+    assert not uncovered, (
+        "these files carry the ``e2e`` marker but no lane collects them:\n  "
+        + "\n  ".join(uncovered)
+        + "\n\nThe e2e layer is split: the PR lane runs a four-file smoke "
+        f"subset and {_FULL_E2E_LANE_JOB!r} runs the full sweep. A file "
+        "outside the subset is covered by the full sweep — if the sweep "
+        "does not collect it, the file is collected by nothing and no "
+        "other test in the suite notices."
+        + (
+            f"\n\nThe lanes that should have collected them have no pytest "
+            f"step in ci.yml: {missing}."
+            if missing
+            else ""
+        )
+    )
+
+
+def test_the_full_e2e_lane_is_not_a_merge_gate() -> None:
+    """The nightly must not be in the merge gate, nor on the PR path.
+
+    A lane that runs on a pull request has to be in the merge gate's
+    ``needs`` — that is what
+    ``test_merge_gate_contract.py::test_needs_covers_every_pull_request_job``
+    checks. A lane that must NOT block a merge therefore cannot run on
+    a pull request at all, or every merge would wait on a scheduled job
+    nobody asked for.
+    """
+    workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+
+    job = workflow["jobs"].get(_FULL_E2E_LANE_JOB)
+    assert job is not None, (
+        f"ci.yml has no job named {_FULL_E2E_LANE_JOB!r}. The nightly full "
+        "e2e layer has no lane at all, so every file marked ``e2e`` outside "
+        "the PR smoke subset is collected by nothing."
+    )
+
+    condition = str(job.get("if", ""))
+    assert "pull_request" not in condition, (
+        f"the {_FULL_E2E_LANE_JOB!r} job runs on pull requests "
+        f"(if={condition!r}). It is a nightly: it runs for 17 minutes and "
+        "its verdict is a report, not a gate. A pull request must not wait "
+        "on it."
+    )
+
+    needs = workflow["jobs"]["merge-gate"].get("needs") or []
+    assert _FULL_E2E_LANE_JOB not in needs, (
+        f"the merge gate requires {_FULL_E2E_LANE_JOB!r}. A required check "
+        "that only reports on a schedule is a check that sits pending on "
+        "every pull request — which blocks every merge with no way to "
+        "satisfy it."
+    )
+
+
+def _adds_the_e2e_marker(tree: ast.Module) -> bool:
+    """Does this module ADD the ``e2e`` marker at collection time?
+
+    Precise, not textual: the question is whether an
+    ``item.add_marker(...)`` call passes the ``e2e`` marker, and the
+    answer is found by resolving what is passed — a literal
+    ``pytest.mark.e2e``, or a name bound to one.
+
+    The textual version of this question ("does the file mention
+    ``e2e`` and ``add_marker``") is useless: both of this repository's
+    conftests mention both words, because they are about lanes, and
+    neither one adds the ``e2e`` marker.
+    """
+    bindings: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bindings[target.id] = _marker_names(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            bindings[node.target.id] = _marker_names(node.value or ast.Constant(None))
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "add_marker"):
+            continue
+        if not node.args:
+            continue
+        argument = node.args[0]
+        if "e2e" in _marker_names(argument):
+            return True
+        if isinstance(argument, ast.Name) and "e2e" in bindings.get(argument.id, set()):
+            return True
+    return False
+
+
+def test_the_enumeration_does_not_miss_a_marker_spelling() -> None:
+    """The scan's assumptions, stated as assertions.
+
+    Two ways the source scan could silently stop seeing a file, both of
+    which would turn this gate into a no-op rather than into a failure:
+
+    * a conftest that ADDS the ``e2e`` marker at collection time — the
+      file would carry no marker in its source and would be invisible
+      here;
+    * a module that ALIASES ``pytest.mark.e2e`` to another name before
+      using it — the same problem, spelled differently.
+
+    The only conftest hook in this repository that adds a marker adds
+    ``unit``, by path, under ``tests/unit/``; and no module aliases the
+    e2e marker. Both are checked here, so if either changes the next
+    reader of this file finds out from a red test rather than from a
+    coverage hole.
+    """
+    aliasing = _scan_test_tree()["aliasing"]
+    assert not aliasing, (
+        "these modules alias the e2e marker to another name, so the "
+        "source scan would not see the files they mark:\n  "
+        + "\n  ".join(aliasing)
+    )
+
+    adding: list[str] = []
+    for path in sorted(_TESTS_DIR.rglob("conftest.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if _adds_the_e2e_marker(tree):
+            adding.append(str(path.relative_to(_REPO_ROOT)))
+    assert not adding, (
+        "these conftest files add the ``e2e`` marker at collection time: "
+        f"{adding}. The source scan cannot see a marker that is added "
+        "after the source is read, so every file they mark would be "
+        "invisible to this gate."
     )
