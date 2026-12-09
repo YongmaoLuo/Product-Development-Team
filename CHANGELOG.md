@@ -18,11 +18,11 @@ and this project adheres to
   `PDT_VERIFICATION_PLAN_ID` / `PDT_EXECUTOR_PLAN_ID` — while the usage
   registry resolves a plan only from the context variable or from
   `PDT_PLAN_ID`. So inside the worker `current_plan_id()` resolved
-  nothing, `record_llm_call()` returned `False` before it wrote a row,
-  and every dispatch the round made was dropped on the floor: the tokens
-  were spent and the plan's `llm_sessions.jsonl` said nothing about it,
-  which is indistinguishable from a round that spent nothing. The plan is
-  now bound at the worker's own entry, with
+  nothing, and every dispatch the round made took `record_llm_call()`'s
+  `return False` path before a row was written: the tokens were spent and
+  the plan's `llm_sessions.jsonl` said nothing about it, which is
+  indistinguishable from a round that spent nothing. The plan is now
+  bound at the worker's own entry, with
   `plan_usage_context(plan_id=config.plan_id)`, and the environment the
   parent writes for the child carries `PDT_PLAN_ID` too, so the plan
   still resolves where the context does not reach. A write that remains
