@@ -177,6 +177,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from executor_facts import FactEmitter  # noqa: E402 — after the path bootstrap
 from config_paths import resolve_plans_dir  # noqa: E402 — after the path bootstrap
+from usage_registry import plan_usage_context  # noqa: E402 — after the path bootstrap
 
 
 __all__ = [
@@ -1285,7 +1286,26 @@ def run_worker(config: WorkerConfig, runner: Optional[Runner] = None) -> int:
 
     A round that raises is a fact too — ``FACT_ROUND_FAILED`` — and the
     exit code says which of the two happened.
+
+    **The plan this round belongs to is bound HERE** (2026-12-09). The
+    worker is the only layer that knows which plan the round is for,
+    and it is the layer that owns the round's whole lifetime — so the
+    attribution is bound at its own entry, the way the server binds it
+    for its own background threads. Without this the worker's LLM
+    usage had nowhere to land: the round ran in a subprocess whose
+    environment named the plan under a variable the usage registry
+    does not read, so every verification dispatch was dropped by
+    ``record_llm_call`` and the plan's ledger looked like a plan that
+    spent nothing.
     """
+    with plan_usage_context(plan_id=config.plan_id):
+        return _run_round_and_report(config, runner)
+
+
+def _run_round_and_report(
+    config: WorkerConfig, runner: Optional[Runner] = None,
+) -> int:
+    """The round itself — see :func:`run_worker`."""
     emitter = FactEmitter(config.plan_dir, config.epoch, config.seq_start)
     context = WorkerContext(config=config, emitter=emitter)
 

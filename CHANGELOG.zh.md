@@ -11,6 +11,18 @@
 
 ### 判定语义变更
 
+- **验证 worker 自己的 LLM 用量现在进得了计划的台账
+  （`backend/verification_worker.py`）。** 验证轮次跑在一个子进程里，而那个
+  子进程在环境里用 `PDT_VERIFICATION_PLAN_ID` / `PDT_EXECUTOR_PLAN_ID` 写
+  计划的名字——用量台账却只从 ContextVar 或 `PDT_PLAN_ID` 解析计划。于是
+  worker 里的 `current_plan_id()` 解析不出东西，`record_llm_call()` 在写行
+  之前就 `return False`，这一轮派发的每一次分派都被丢掉了：token 花掉了，
+  而计划的 `llm_sessions.jsonl` 上什么都没有——那和一个「没花过钱」的轮次
+  长得一模一样。现在计划绑在 worker 自己的入口上，用
+  `plan_usage_context(plan_id=config.plan_id)` 绑；父进程给子进程写的那份
+  环境里也补上了 `PDT_PLAN_ID`，于是上下文到不了的地方计划照样解析得出。
+  仍然归不了因的写入现在计入 `sink_failure_count()`，不再无声消失：分派
+  本身不受影响，但一个瞎掉的台账至少留下痕迹。
 - **生产路径写下的结论现在能活过一次重建，而延后理由再也点不名一个本轮早已
   盖棺定论的结论（`backend/verification_executor.py`）。**
   `VerificationExecutor._record_result` 是 `BaseExecutor.run` 记录每一个验证点时

@@ -6647,6 +6647,16 @@ def _verification_worker_env(
 
     env: Dict[str, str] = {
         _worker.ENV_PLAN_ID: str(plan_id),
+        # 2026-12-09 — the usage registry resolves a plan from the
+        # ``PDT_PLAN_ID`` env var when no context says which plan the
+        # call belongs to (that is how the executor subprocess is
+        # attributed; see ``routes/execution.py``).  The worker is a
+        # subprocess too, so it needs the same variable: without it
+        # ``current_plan_id()`` resolved nothing inside the worker and
+        # every verification dispatch was dropped by
+        # ``record_llm_call`` — the plan's ledger stayed empty of
+        # verification rows while the tokens were spent.
+        "PDT_PLAN_ID": str(plan_id),
         _worker.ENV_EPOCH: str(int(epoch)),
         _worker.ENV_TOKEN: str(token),
         _worker.ENV_PLAN_DIR: str(plan_dir),
