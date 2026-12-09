@@ -62,7 +62,17 @@ GATE_DISPLAY_NAME = "Merge gate (all PR jobs green)"
 # non-pull-request trigger, so requiring it would wedge every merge on a
 # check that cannot report on a pull request — a blocker no one can ever
 # satisfy, which is its own kind of broken gate.
-DISPATCH_ONLY_JOBS = ("unit-staircase", "nightly-regression", "real-plan-migration")
+#
+# ``nightly-e2e`` joined that list on 2026-12-09: it runs the full e2e
+# layer (342 tests, ~17m18s) on the daily cron, off the pull-request
+# path. It is a report, and a required report is a pending required
+# check on every pull request.
+DISPATCH_ONLY_JOBS = (
+    "unit-staircase",
+    "nightly-regression",
+    "nightly-e2e",
+    "real-plan-migration",
+)
 
 
 @pytest.fixture(scope="module")

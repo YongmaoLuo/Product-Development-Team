@@ -11,6 +11,22 @@
 
 ### 判定语义变更
 
+- **e2e 这一层拆开了：PR 只跑四文件的冒烟子集，全量挪进 nightly
+  （`.github/workflows/ci.yml`）。** PR 那条 lane（`e2e-on-demand`）过去是在整棵
+  树上按 marker 选出所有标了 `e2e` 的文件，而当初把它放进合入门禁的那个数字
+  ——「17 条用例、28 秒」—— 只对当时存在的那四个文件成立。这条 lane 按 marker
+  选，所以每多一个标了 `e2e` 的文件它就多背一份；下次再量，它收的是 342 条
+  用例、跑 17m18s —— 而它在合入门禁的 `needs` 里，于是每个 PR 都要付这一份。
+  现在 PR 那条 lane 点名四个走完整链路的文件（其中一个驱动真的 Chromium，所以
+  Chromium 仍然要装、浏览器缺失仍然是**失败**而不是跳过），全量则交给一个新的
+  nightly job（`nightly-e2e`），它刻意不在合入门禁里，也绝不在 PR 上跑。
+  这样拆开，只有在两半合起来仍然盖住整层时才安全，所以
+  `tests/static_gates/test_ci_lanes_match_marker_contracts.py` 现在断言：每一个
+  标了 `pytest.mark.e2e` 的文件，都被拥有这一层的某条 lane 认领 —— 冒烟子集、
+  nightly 全量扫描、拥有自己那个目录的 verification 分片，或者是串行 lane
+  （`time_sensitive` 那批）。删掉那个 nightly job，现在会有一条测试变红，
+  而不是悄悄地把这层覆盖弄丢。
+
 - **生产路径写下的结论现在能活过一次重建，而延后理由再也点不名一个本轮早已
   盖棺定论的结论（`backend/verification_executor.py`）。**
   `VerificationExecutor._record_result` 是 `BaseExecutor.run` 记录每一个验证点时

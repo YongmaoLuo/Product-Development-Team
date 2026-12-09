@@ -12,6 +12,27 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The e2e layer is split: the pull request runs a four-file smoke subset and
+  the full layer moved to a nightly job (`.github/workflows/ci.yml`).** The PR
+  lane (`e2e-on-demand`) selected every file marked `e2e` over the whole tree,
+  and the figure that put it on the merge gate — "17 tests in 28 seconds" —
+  belonged to the four files that existed when it was taken. The lane selects
+  by MARKER, so every new file marked `e2e` joined it, and when it was next
+  measured it collected 342 tests and took 17m18s — paid by every pull
+  request, because the lane is in the merge gate's `needs`. The PR lane now
+  names the four files that walk the pipeline end to end (one of them drives
+  a real Chromium, so Chromium is still installed and a missing browser still
+  fails the lane instead of skipping), and the full layer runs in a new
+  nightly job (`nightly-e2e`) that is deliberately not in the merge gate and
+  never runs on a pull request. A split like that is only safe if the two
+  halves together still cover the whole layer, so
+  `tests/static_gates/test_ci_lanes_match_marker_contracts.py` now asserts
+  that every file carrying `pytest.mark.e2e` is claimed by a lane that owns
+  the layer — the smoke subset, the nightly full sweep, the verification
+  shard that owns its own directory, or the serial lane for the
+  `time_sensitive` cases. Deleting the nightly job now turns a test red
+  instead of quietly dropping the coverage.
+
 - **A verdict the production path wrote now survives a reload, and a deferral
   reason can no longer name a verdict the round has already superseded
   (`backend/verification_executor.py`).** `VerificationExecutor._record_result`

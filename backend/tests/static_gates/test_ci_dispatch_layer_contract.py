@@ -17,7 +17,10 @@ tidying:
 * **``layer=nightly`` must start the nightly and nothing else.** That
   dispatch exists to re-check the runner pool after an infrastructure
   failure; dragging the four merge-gate lanes along with it turns a
-  short check into a full-suite run.
+  short check into a full-suite run. Since 2026-12-09 the nightly is
+  TWO jobs — ``nightly-regression`` and ``nightly-e2e``, which carries
+  the full e2e layer off the pull-request path — so the contract names
+  both.
 * **The ``schedule`` event must still start the nightly, and a pull
   request must still start all four merge-gate lanes.** Narrowing the
   other way is the other failure: the repository loses its nightly
@@ -67,6 +70,20 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 #: The job the nightly half of the contract is about.
 NIGHTLY_JOB = "nightly-regression"
 
+#: Every job the ``nightly`` layer starts.
+#:
+#: Two of them since 2026-12-09. ``nightly-regression`` runs the
+#: non-e2e suite; ``nightly-e2e`` runs the FULL e2e layer, which the
+#: pull-request lane cannot afford to carry (342 tests, ~17m18s). They
+#: are separate jobs because one job that runs two suites reports one
+#: verdict, and a failure in the middle of the e2e layer would arrive
+#: attached to a job named "Nightly regression".
+#:
+#: Listed rather than derived, because the list is the thing a future
+#: edit has to update — a nightly job that is not named here is one
+#: whose trigger nobody re-checks.
+NIGHTLY_JOBS = (NIGHTLY_JOB, "nightly-e2e")
+
 #: The four lanes that feed the merge gate. A hand-run dispatch picks
 #: exactly one of them, or none.
 MERGE_GATE_JOBS = ("unit-tests", "integration-tests", "e2e-on-demand", "existing-test")
@@ -83,11 +100,18 @@ LAYER_NIGHTLY = "nightly"
 #: is that naming: it says which lane belongs to which layer, and the
 #: gate below checks the workflow agrees with it in both directions --
 #: the lane starts, and the other three do not.
+#:
+#: A layer can own MORE THAN ONE job — ``nightly`` owns both nightly
+#: jobs — so the values are tuples. That is why the tests below iterate
+#: over a layer's jobs rather than over a single name: a layer that
+#: silently grew a second job would otherwise be checked only on its
+#: first one.
 LAYER_JOBS = {
-    "unit": "unit-tests",
-    "integration": "integration-tests",
-    "e2e": "e2e-on-demand",
-    "time-sensitive": "existing-test",
+    "unit": ("unit-tests",),
+    "integration": ("integration-tests",),
+    "e2e": ("e2e-on-demand",),
+    "time-sensitive": ("existing-test",),
+    "nightly": NIGHTLY_JOBS,
 }
 
 
@@ -441,29 +465,37 @@ class TestTheNightlyIsNotPartOfAnOrdinaryDispatch:
     suite: it is the cron run, capped and scheduled, and pointing it at
     the runner pool from a hand-run is the failure the layer input was
     introduced to stop.
+
+    Since 2026-12-09 the nightly is TWO jobs — ``nightly-regression``
+    and ``nightly-e2e`` — so each of the three assertions below is made
+    about both. A contract that names only the first one would still be
+    green with the second one pulled out of the workflow.
     """
 
-    def test_layer_all_does_not_start_the_nightly(self, jobs: dict) -> None:
-        assert not _job_starts(jobs, NIGHTLY_JOB, "workflow_dispatch", LAYER_ALL), (
-            "a dispatch with layer=all still starts `nightly-regression` "
-            f"(if={_condition_text(jobs, NIGHTLY_JOB)!r}) — the ordinary "
+    @pytest.mark.parametrize("job_id", NIGHTLY_JOBS)
+    def test_layer_all_does_not_start_the_nightly(self, jobs: dict, job_id: str) -> None:
+        assert not _job_starts(jobs, job_id, "workflow_dispatch", LAYER_ALL), (
+            f"a dispatch with layer=all still starts `{job_id}` "
+            f"(if={_condition_text(jobs, job_id)!r}) — the ordinary "
             "full-suite dispatch would start the nightly job as well, so "
             "the nightly's runner-pool problem comes back with every "
             "hand-run"
         )
 
-    def test_layer_nightly_starts_the_nightly(self, jobs: dict) -> None:
-        assert _job_starts(jobs, NIGHTLY_JOB, "workflow_dispatch", LAYER_NIGHTLY), (
-            "a dispatch with layer=nightly does not start `nightly-regression` "
-            f"(if={_condition_text(jobs, NIGHTLY_JOB)!r}) — the manual "
+    @pytest.mark.parametrize("job_id", NIGHTLY_JOBS)
+    def test_layer_nightly_starts_the_nightly(self, jobs: dict, job_id: str) -> None:
+        assert _job_starts(jobs, job_id, "workflow_dispatch", LAYER_NIGHTLY), (
+            f"a dispatch with layer=nightly does not start `{job_id}` "
+            f"(if={_condition_text(jobs, job_id)!r}) — the manual "
             "nightly has no way to run, so the cron trigger is the only "
             "thing left that can check the runner pool"
         )
 
-    def test_the_schedule_still_starts_the_nightly(self, jobs: dict) -> None:
-        assert _job_starts(jobs, NIGHTLY_JOB, "schedule"), (
-            "the `schedule` event no longer starts `nightly-regression` "
-            f"(if={_condition_text(jobs, NIGHTLY_JOB)!r}) — the repository "
+    @pytest.mark.parametrize("job_id", NIGHTLY_JOBS)
+    def test_the_schedule_still_starts_the_nightly(self, jobs: dict, job_id: str) -> None:
+        assert _job_starts(jobs, job_id, "schedule"), (
+            f"the `schedule` event no longer starts `{job_id}` "
+            f"(if={_condition_text(jobs, job_id)!r}) — the repository "
             "has no nightly signal left, and the loss is invisible: a "
             "scheduled run that skips its job is a green run"
         )
@@ -499,29 +531,35 @@ class TestANamedLayerStartsExactlyItsOwnLane:
     ignores the layer and starts everything; checking only the second
     half would be satisfied by one that starts nothing.  Both halves
     together are what "exactly its own lane" means.
+
+    A layer may own more than one job — ``nightly`` owns both nightly
+    jobs — so "its own lane" is checked against EVERY job the layer
+    owns. A layer that grew a second job and started only the first
+    would otherwise pass.
     """
 
-    @pytest.mark.parametrize("layer,job_id", sorted(LAYER_JOBS.items()))
+    @pytest.mark.parametrize("layer,job_ids", sorted(LAYER_JOBS.items()))
     def test_the_named_layer_starts_its_own_lane(
-        self, jobs: dict, layer: str, job_id: str
+        self, jobs: dict, layer: str, job_ids: tuple
     ) -> None:
-        assert _job_starts(jobs, job_id, "workflow_dispatch", layer), (
-            f"a dispatch with layer={layer} does not start `{job_id}` "
-            f"(if={_condition_text(jobs, job_id)!r}) — the lane the layer "
-            "names is the lane that is supposed to run, so asking for it "
-            "by name runs nothing"
-        )
+        for job_id in job_ids:
+            assert _job_starts(jobs, job_id, "workflow_dispatch", layer), (
+                f"a dispatch with layer={layer} does not start `{job_id}` "
+                f"(if={_condition_text(jobs, job_id)!r}) — the lane the layer "
+                "names is the lane that is supposed to run, so asking for it "
+                "by name runs nothing"
+            )
 
-    @pytest.mark.parametrize("layer,job_id", sorted(LAYER_JOBS.items()))
+    @pytest.mark.parametrize("layer,job_ids", sorted(LAYER_JOBS.items()))
     def test_the_named_layer_starts_no_other_lane(
-        self, jobs: dict, layer: str, job_id: str
+        self, jobs: dict, layer: str, job_ids: tuple
     ) -> None:
         for other in MERGE_GATE_JOBS:
-            if other == job_id:
+            if other in job_ids:
                 continue
             assert not _job_starts(jobs, other, "workflow_dispatch", layer), (
                 f"a dispatch with layer={layer} starts `{other}` as well as "
-                f"`{job_id}` (if={_condition_text(jobs, other)!r}) — a "
+                f"`{job_ids[0]}` (if={_condition_text(jobs, other)!r}) — a "
                 "named layer is meant to select one lane, so the other "
                 "three start as well and the hand-run costs the whole "
                 "merge gate"

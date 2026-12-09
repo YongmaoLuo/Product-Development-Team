@@ -20,11 +20,12 @@ name: CI
 #
 # Slim CI pipeline — target total runtime ≤ 15 minutes.
 #   1. PR gate:       lint + unit (sharded, with coverage) + integration
-#                     + e2e + keychain E2E (macOS) + time-sensitive
+#                     + e2e SMOKE + keychain E2E (macOS) + time-sensitive
 #                     ← all of it gates the merge, and it is the ONLY
 #                     trigger that matters
-#   2. Nightly:       full automated regression suite (1482 tests),
-#                     not blocking the merge gate
+#   2. Nightly:       full automated regression suite (1482 tests)
+#                     + the FULL e2e layer (342 tests, ~17m18s),
+#                     neither blocking the merge gate
 #   3. Manual dispatch: maintainer-triggerable re-run of any layer
 #
 # There is no post-merge run. It was removed on 2026-10-05 — see the
@@ -37,12 +38,44 @@ name: CI
 # so all of them run on `pull_request`; a gate that only runs after the
 # merge is a report, not a gate. They were main-only until 2026-10-02 on
 # the reading that e2e and the time-sensitive set belonged to the
-# release — measured, e2e is 17 tests in 28 seconds and the
-# time-sensitive lane is 30 in 32, so the cost was a revert instead of a
-# red PR. The time-sensitive lane is chained after the unit shards
-# (`needs: unit-tests`) because it is the one layer whose assertions are
-# about wall-clock time and therefore only mean something on a runner
-# that is not already busy.
+# release — the 2026-10-03 figures were "e2e is 17 tests in 28
+# seconds" and "the time-sensitive lane is 30 in 32", so the cost was a
+# revert instead of a red PR. The time-sensitive lane is chained after
+# the unit shards (`needs: unit-tests`) because it is the one layer whose
+# assertions are about wall-clock time and therefore only mean something
+# on a runner that is not already busy.
+#
+# That measurement expired, and the comment above is the reason this
+# needs saying out loud. The e2e lane selects by MARKER over the whole
+# tree, so every new file marked ``e2e`` joined it — the 2026-10-03
+# figure of "17 tests in 28 seconds" was true of the four files that
+# existed then and stopped being true of the lane. Measured again on run
+# 48218966324, the same lane collected **342 tests** and took **17m18s**
+# (301 passed, 40 skipped, 18888 deselected, 1 xfailed) — and it sat in
+# the merge gate's ``needs``, so every pull request paid ~18 minutes for
+# it.
+#
+# So the e2e layer is split in two (2026-12-09):
+#
+#   * ``e2e-on-demand`` (PR gate) runs a SMOKE SUBSET — four files,
+#     17 tests, ~28 seconds. The four are the ones that walk the
+#     pipeline end to end, and one of them
+#     (``test_plan_lifecycle_ui_e2e.py``) drives a real Chromium, so
+#     Chromium is still installed and ``PDT_REQUIRE_PLAYWRIGHT=1`` is
+#     still set: a missing browser still FAILS the lane rather than
+#     skipping.
+#   * ``nightly-e2e`` (nightly only) runs the FULL e2e layer — the same
+#     marker selection over the whole tree, 342 tests, ~17m18s.
+#
+# These are not one gate split in half. The smoke subset is a CHOSEN set
+# of files; the nightly keeps every file the marker selects, so a new
+# ``e2e`` file is covered the day it is written. The contract that ties
+# the two together is a static gate —
+# ``backend/tests/static_gates/test_ci_lanes_match_marker_contracts.py``
+# asserts that every file marked ``pytest.mark.e2e`` is owned by one of
+# them (or by the serial ``time_sensitive`` lane) — so deleting
+# ``nightly-e2e`` turns a test red instead of silently dropping 342
+# cases of coverage on the floor.
 #
 # The unit lane is a MATRIX of three shards (2026-09-22). As a single
 # job it ran 4916 tests and died at ~49 minutes on a GitHub runner with
@@ -81,6 +114,7 @@ name: CI
 #   - keychain E2E failure (macOS)       -> PR is blocked
 #   - time-sensitive failure             -> PR is blocked
 #   - nightly-regression failure         -> reports only; never blocked a merge
+#   - nightly-e2e failure                -> reports only; never blocked a merge
 #   - Coverage report (unit)             -> uploaded as artifact on every PR
 #   - New code line coverage             -> gate ≥ 80% (--cov-fail-under=80,
 #                                           via coverage-gate on the combined
@@ -1987,10 +2021,24 @@ jobs:
     runs-on: ubuntu-latest
     # Per test-design decision point 7: e2e runs on PRs as well as on
     # main, so a broken pipeline is caught before the merge rather than
-    # after it. It was main-only while this layer cost ~30 minutes; it
-    # now costs 28 seconds for 17 tests, and a merge that turns main red
-    # is a revert, not a fix. Manual dispatch still force-runs it for
-    # flake investigation.
+    # after it. It was main-only while this layer cost ~30 minutes; a
+    # merge that turns main red is a revert, not a fix. Manual dispatch
+    # still force-runs it for flake investigation.
+    #
+    # 2026-12-09 — this lane is now a SMOKE SUBSET, and the reason is
+    # that the measurement that used to justify it had expired. It said
+    # "28 seconds for 17 tests"; by run 48218966324 the same lane
+    # collected 342 tests and took 17m18s, because it selects by MARKER
+    # over the whole tree and every new file marked ``e2e`` joined it.
+    # The PR gate was paying ~18 minutes per pull request.
+    #
+    # So the PR lane runs FOUR files — the ones that walk the pipeline
+    # end to end — and the FULL e2e layer moved to the ``nightly-e2e``
+    # job, where a 17-minute run is what a nightly is for. The four
+    # files are NAMED rather than selected by marker, because "the four
+    # files we mean" is a statement a reader can check against the
+    # tree. The contract that keeps every OTHER e2e file covered lives
+    # in ``backend/tests/static_gates/test_ci_lanes_match_marker_contracts.py``.
     #
     # ``not time_sensitive`` keeps out the 26 e2e tests that assert on
     # wall-clock time. They are in the same directory but a different
@@ -2096,13 +2144,26 @@ jobs:
       # nightly-regression job (which already runs once a day on a
       # cron and is not blocking).
       #
-      # ``--ignore=tests/e2e/verification`` moves the verification
-      # end-to-end cases into the ``e2e-verification`` shard, which is
-      # where they belong. They used to be swept up here, which meant a
-      # case that starts a real server stretched the lane that everything
-      # else in it also had to wait for, and a flaky one among them
-      # failed a job named after a hundred unrelated cases. A case runs
-      # in exactly one lane or the feedback time is paid twice.
+      # The four files below are the SMOKE SUBSET (2026-12-09): the
+      # ones that walk the pipeline end to end, including the browser
+      # replay that asserts on what the RENDERED page shows. They are
+      # named explicitly because this lane is the PR gate and a PR
+      # cannot wait 17 minutes — the full e2e layer runs in
+      # ``nightly-e2e`` instead.
+      #
+      # Naming them is only half the contract. A file named here is
+      # covered by the PR gate; a file NOT named here is covered by
+      # ``nightly-e2e``, which selects the same marker over the whole
+      # tree. ``backend/tests/static_gates/
+      # test_ci_lanes_match_marker_contracts.py`` asserts that every
+      # file marked ``pytest.mark.e2e`` lands in one of those two
+      # places, so neither lane can quietly lose the other half.
+      #
+      # The four are all OUTSIDE ``tests/e2e/verification``, which is
+      # owned by the ``e2e-verification`` shard (a case runs in exactly
+      # one lane or the feedback time is paid twice). That is why the
+      # old ``--ignore=tests/e2e/verification`` is gone: with the files
+      # named, there is nothing left to sweep up by accident.
       #
       # ``PDT_REQUIRE_PLAYWRIGHT`` asks the shared browser gate
       # (``backend/tests/e2e/plan_scheduler/_playwright_gate.py``) to
@@ -2125,7 +2186,14 @@ jobs:
         env:
           PDT_REQUIRE_PLAYWRIGHT: "1"
           PDT_E2E_ARTIFACTS_DIR: tests/e2e/artifacts/plan_scheduler
-        run: mkdir -p logs && ./.venv/bin/python3 -m pytest tests/ --ignore=tests/e2e/verification -m "e2e and not time_sensitive" --tb=short --timeout=600 --junitxml=logs/e2e-junit.xml -v
+        run: |
+          mkdir -p logs && ./.venv/bin/python3 -m pytest \
+            tests/e2e/test_happy_path.py \
+            tests/e2e/test_mock_plan_full_workflow.py \
+            tests/e2e/test_executor_handoff_to_verification_e2e.py \
+            tests/e2e/test_plan_lifecycle_ui_e2e.py \
+            -m "e2e and not time_sensitive" \
+            --tb=short --timeout=600 --junitxml=logs/e2e-junit.xml -v
 
       - name: Upload E2E logs
         if: always()
@@ -2857,6 +2925,189 @@ jobs:
             echo "Trigger: schedule (daily 02:00 UTC)"
             echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # NIGHTLY E2E — the FULL e2e layer, off the pull-request path
+  #
+  # The pull-request e2e lane (``e2e-on-demand``) runs a four-file
+  # SMOKE SUBSET. This job runs the layer in full: the same marker
+  # selection over the whole tree, 342 tests, ~17m18s as measured on run
+  # 48218966324.
+  #
+  # It is a SEPARATE job rather than a second step in
+  # ``nightly-regression`` for two reasons, both of them about what a
+  # red run can say:
+  #
+  #   * ``nightly-regression`` already takes 19m53s against a
+  #     ``timeout-minutes: 40`` cap. Folding 17 more minutes into it
+  #     leaves under three minutes of headroom for dependency install
+  #     and cache misses, so a run that is merely slow would be
+  #     reported as a timeout.
+  #   * one job that runs two suites reports ONE verdict. A failure in
+  #     the middle of the full e2e layer would arrive attached to a
+  #     job named "Nightly regression", and the first thing the reader
+  #     would do is look at the wrong log.
+  #
+  # The steps are the ``e2e-on-demand`` steps, copied verbatim, because
+  # the full layer has to be the SAME experiment the smoke subset is a
+  # sample of — same Chromium, same browser gate, same artifacts. The
+  # one difference is the pytest command: this one keeps the whole
+  # ``tests/`` tree.
+  #
+  # ``--ignore=tests/e2e/verification`` is the same carve-out the PR
+  # lane used to carry: that directory belongs to the
+  # ``e2e-verification`` shard, and a case runs in exactly one lane or
+  # the feedback time is paid twice.
+  #
+  # It is NOT in the merge gate's ``needs`` and it does NOT run on a
+  # pull request: a nightly that blocked a merge would be a gate that
+  # only reports after the fact, and it would make every merge wait on
+  # a scheduled job nobody asked for.
+  # ---------------------------------------------------------------------------
+  nightly-e2e:
+    name: Nightly E2E (full e2e layer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.layer == 'nightly')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/uv.lock
+
+      # uv's own cache is a *different directory* from the pip cache
+      # setup-python just restored above (~/.cache/uv vs ~/.cache/pip),
+      # so without this every job re-downloads every wheel and the sync
+      # runs cold — measured 2.0 s where the cached path is 0.19 s.
+      #
+      # Keyed on the lockfile hash, which this repository now pins, so
+      # the entry stays valid across ordinary dependency bumps instead of
+      # going stale like a requirements.txt hash would have.
+      #
+      # actions/cache is GitHub's own action, deliberately not
+      # astral-sh/setup-uv: an action that can write into the runner is a
+      # supply-chain surface, and this repository's gates are written
+      # against exactly one third-party action today.
+      - name: Restore the uv cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('backend/uv.lock') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      - name: Install backend dependencies
+        # `uv sync` installs backend/uv.lock *and* creates
+        # backend/.venv, so this one step is what the old
+        # "install requirements" + "bootstrap project venv" pair used
+        # to be together. Every lane below runs pytest through
+        # backend/.venv/bin/python3 and never the system interpreter.
+        #
+        # `--locked` is the load-bearing flag: without it uv silently
+        # re-resolves instead of installing the lock, which is the
+        # dependency drift ENTRY-040 exists to end. uv itself is pinned
+        # rather than floating so the resolver is reproducible too.
+        run: |
+          python -m pip install --upgrade pip
+          pip install uv==0.11.6
+          uv sync --project backend --locked
+
+      # Mitigate actions/runner-images#13770: the Ubuntu 24.04 runner image
+      # ships with a ``read_ahead_kb`` value that consumes too much page cache
+      # on I/O-heavy jobs (pytest collection, in particular, imports every
+      # test module which reads many files). Symptom: the runner dies silently
+      # right after ``Run nightly regression suite`` starts, with 0 bytes of
+      # pytest output and ``hosted runner lost communication with the server``
+      # ~46 minutes later. GitHub shipped a partial fix in image 20260513 that
+      # covers ``/dev/sd*`` (SCSI), but ``/dev/nvme*n*`` (NVMe namespaces,
+      # used on Azure v5/v6 VM series — which the standard runner-image
+      # targets) is NOT yet covered (see PR #13938 and follow-up in the
+      # issue thread). Until the upstream fix lands, we explicitly pin
+      # ``read_ahead_kb=128`` on every block device before pytest loads.
+      #
+      # This is the same step, and for the same reason, as the copy in
+      # ``nightly-regression``: an 18-minute job that imports 342 test
+      # modules is exactly the shape of workload the bug hits. The bug
+      # does not care which lane the load is in.
+      - name: Mitigate runner-images#13770 (read_ahead_kb)
+        run: |
+          sudo bash -c '
+            shopt -s nullglob
+            for dev in /sys/block/sd* /sys/block/nvme*n*; do
+              if [ -e "$dev/queue/read_ahead_kb" ]; then
+                echo "  $(basename $dev): $(cat $dev/queue/read_ahead_kb) -> 128"
+                echo 128 > "$dev/queue/read_ahead_kb"
+              fi
+            done
+            exit 0
+          '
+
+      # The browser replay in this lane drives a **real** Chromium:
+      # ``tests/e2e/test_plan_lifecycle_ui_e2e.py`` and
+      # ``tests/e2e/test_data_plane_identity_verdict_e2e.py`` assert on
+      # what the **rendered** page shows, so a test double of the page
+      # would prove nothing.
+      #
+      # The driver is the ``playwright`` package — declared in backend's
+      # dev group and installed by the step above — but the package does
+      # not carry the browser binaries: they are a separate download
+      # into Playwright's own cache.  Without this step the driver dies
+      # with "Executable doesn't exist", which reads as a product
+      # failure rather than as a missing instrument.
+      #
+      # ``--with-deps`` installs the system libraries Chromium needs
+      # (libnss3, libatk, …).  They are not on a bare runner image, and
+      # a Chromium that cannot start is the same missing-instrument
+      # failure wearing a different hat.
+      - name: Install the Chromium the browser replay drives
+        working-directory: backend
+        run: ./.venv/bin/playwright install --with-deps chromium
+
+      # The FULL e2e layer: the same marker selection the PR lane used
+      # to run over the whole tree, minus the ``time_sensitive`` cases
+      # (they belong to the serial ``existing-test`` lane, which has the
+      # runner to itself) and minus ``tests/e2e/verification`` (the
+      # ``e2e-verification`` shard owns that directory).
+      #
+      # ``PDT_REQUIRE_PLAYWRIGHT`` asks the shared browser gate to FAIL a
+      # case whose browser cannot be driven instead of skipping it — a
+      # nightly that collects skips and calls them evidence is a
+      # nightly that reports green over a panel nobody opened.
+      - name: Run E2E tests
+        working-directory: backend
+        env:
+          PDT_REQUIRE_PLAYWRIGHT: "1"
+          PDT_E2E_ARTIFACTS_DIR: tests/e2e/artifacts/plan_scheduler
+        run: |
+          mkdir -p logs && ./.venv/bin/python3 -m pytest tests/ --ignore=tests/e2e/verification \
+            -m "e2e and not time_sensitive" \
+            --tb=short --timeout=600 --junitxml=logs/e2e-junit.xml -v
+
+      - name: Upload E2E logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          # A different artifact name from the PR lane's
+          # ``e2e-logs-main-<sha>``: upload-artifact v4 refuses two
+          # uploads under one name in a single run, and the two lanes
+          # can run in the same run (a schedule run that also fires a
+          # dispatch, or the manual nightly).
+          name: e2e-logs-nightly-${{ github.sha }}
+          path: |
+            backend/logs/
+            backend/.pytest_cache/
+            backend/tests/e2e/artifacts/
+          # upload-artifact v4.4+ skips dot-prefixed path components
+          # unless told otherwise, and reports 'No files were found' —
+          # which reads as "the run produced nothing".
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
 
   # ---------------------------------------------------------------------------
   # REAL PLAN MIGRATION — explicit opt-in only
