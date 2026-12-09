@@ -1340,8 +1340,9 @@ class VerificationExecutor(BaseExecutor):
         * **派生索引** 在最后 —— 索引是从裁决表派生的，被移除的验证点不进
           任何桶。派生在执行**之前**完成：执行过程中的桶由
           ``_record_result`` 维护，而派生函数会把「出处过期」的结论摘掉 ——
-          刚写下的结论还没有出处指纹，执行之后再派生会把自己这一轮的结论
-          摘掉。
+          刚写下、还没盖出处指纹的结论（2026-12-09 起生产路径
+          ``_record_result`` 也盖了指纹，见该方法）执行之后再派生，
+          这一轮自己的结论会被当成过期的摘掉。
 
         Args:
             max_parallel: Fixed width for the gather, used only when no
@@ -1421,9 +1422,9 @@ class VerificationExecutor(BaseExecutor):
         # 5. 派生索引 —— 在移除**之后**派生，所以被移除的验证点不进任何桶。
         #
         #    派生放在执行**之前**是有原因的：``_backfill_index_lists_from_verdicts``
-        #    会把「出处过期」的结论摘掉，而刚写下的结论还没有出处指纹
-        #    （指纹由 ``record_verdict`` 盖，生产路径 ``_record_result`` 不盖）
-        #    —— 执行之后再派生，这一轮自己的结论会被当成过期的摘掉。执行
+        #    会把「出处过期」的结论摘掉。2026-12-09 起生产路径
+        #    （``_record_result``）与 API 路径（``record_verdict``）**都**盖
+        #    出处指纹了，所以刚写下的结论不会再被当成过期的摘掉。执行
         #    过程中的桶由 ``_record_result`` 维护。
         self._backfill_index_lists_from_verdicts()
         self._completed_items = list(self._completed_vps)
@@ -2642,6 +2643,24 @@ class VerificationExecutor(BaseExecutor):
         loop, which calls ``_record_result`` after every VP, must
         produce zero ``verification_*_state.json`` files.
         """
+        # 2026-12-09: 盖上"产生这份结论的那条命令"的指纹 —— 与
+        # :meth:`record_verdict` **同一份规则、同一个入口**
+        # （:func:`verification_verdict_provenance.stamp`），不在这里另写
+        # 一份指纹算法。
+        #
+        # 为什么生产路径必须盖：``is_stale`` 的规则是「**没有指纹 = 失效**」
+        # （无法证明出处）。只有 ``record_verdict``（API 路径）盖的话，
+        # ``BaseExecutor.run`` 真跑出来的每一条结论都**没有**指纹 ——
+        # 重建执行器时 :meth:`_backfill_index_lists_from_verdicts` 会把它们
+        # 从裁决表与轮次表里整条摘掉。于是：执行器看不见自己刚跑出来的
+        # PASSED，门禁重算于是「看不到阻塞者」，被延后的关卡层既不派发
+        # 又留着一条点名旧 BLOCKED 的理由（2026-12-09 生产事故）。
+        #
+        # 盖上之后**命令没变的结论必须仍然有效** —— 那正是跨轮复用的前提。
+        # 判据本身（``is_stale``）一个字都没改。
+        result = verdict_provenance.stamp(
+            result, self._current_command_for(item_id),
+        )
         # 2026-10-24: 盖上"产生这份结论的那份定义"的指纹。这是**生产路径**
         # （``BaseExecutor.run`` → ``_record_result``），所以指纹必须在这里
         # 也盖上 —— 只有 ``record_verdict`` 盖的话，resume 从磁盘/DB 读回
@@ -2722,6 +2741,13 @@ class VerificationExecutor(BaseExecutor):
                     "seq": self._verdict_seq,
                     "reasons": list(result.get("reasons", []) or []),
                     "evidence": dict(result.get("evidence", {}) or {}),
+                    # 出处指纹必须一起落库（理由与 ``record_verdict`` 一致）：
+                    # 不落库的话，从 DB 水合回来的结论是"没有指纹"的旧格式
+                    # 条目，``is_stale`` 一律判它失效 —— 生产路径真跑出来的
+                    # 结论在重启后全部作废。
+                    verdict_provenance.FINGERPRINT_FIELD: result.get(
+                        verdict_provenance.FINGERPRINT_FIELD, "",
+                    ),
                     # 2026-10-24: 定义指纹必须一起落库（理由同
                     # ``record_verdict``）：不落库的话，resume 从 DB 水合
                     # 回来的结论是"没有指纹"的旧格式条目，只能全部重跑。
@@ -4985,10 +5011,12 @@ class VerificationExecutor(BaseExecutor):
         只有两种说法：点名结论（「… 结论为 BLOCKED」），或者说**看不到**结论
         （「… 尚未产生结论」/「… 尚未执行」）。
 
-        后者意味着这个执行器**读不到**阻塞者的结论 —— 结论是生产路径
-        （:meth:`_record_result`）写下的，不盖出处指纹，执行器重建之后被
-        :mod:`verdict_provenance` 当成「出处过期」整条丢掉。这时候账本里
-        原来那条理由更准确，不该用一句更含糊的话把它覆盖掉。
+        后者意味着这个执行器**读不到**阻塞者的结论。
+
+        2026-12-09：这条判据现在只用来**记录**（日志里说清这一层是「读不到
+        阻塞者」还是「读到了」），不再用来决定「理由要不要刷新」—— 理由一律
+        按当前事实刷新。留着旧理由（「结论为 BLOCKED」）而阻塞者早已翻绿，
+        就是在撒谎。
         """
         return "尚未" not in reason
 
@@ -5018,9 +5046,10 @@ class VerificationExecutor(BaseExecutor):
         # 账本是真相：内存表丢了（执行器重建 / 换进程 / 重启）也要把
         # 「本轮还有一层没跑」这件事找回来，否则收口什么也派发不出去。
         #
-        # 先记下「**本进程自己**延后过的那些层」：它们的 DEFERRED 条目是本轮
-        # 自己写下的，理由重算正是目的（必须改口成当前的阻塞者）。只有账本
-        # 才知道的层（执行器重建后才发现的）另作处理 —— 见下面。
+        # 先记下「**本进程自己**延后过的那些层」：它们是本进程写下的
+        # DEFERRED 条目，理由重算正是目的（必须改口成当前的阻塞者）。
+        # 只有账本才知道的层（执行器重建后才发现的）同样要改口 ——
+        # 2026-12-09 起**一律**按当前事实刷新（理由不许撒谎）。
         known_layer_ids = {
             self._derive_item_id(layer[0])
             for layer in self._deferred_gate_layers
@@ -5045,24 +5074,39 @@ class VerificationExecutor(BaseExecutor):
                 # 还在被挡着：理由刷新（点名当前的阻塞者）。
                 # refresh=True —— 这条本轮 DEFERRED 是本方法自己写的，
                 # 重算它正是目的：理由必须改口成**当前**的阻塞者。
-                if layer_id in known_layer_ids or self._reason_names_a_verdict(reason):
-                    self._mark_layer_deferred(
-                        layer, f"Phase 2 关卡延后：{reason}", refresh=True,
-                    )
-                else:
-                    # 只有账本知道、而执行器又**看不到**阻塞者结论的那一层：
-                    # 账本里那条旧理由（「结论为 BLOCKED」）比新算出来的
-                    # 「本轮尚未产生结论」**更准确** —— 账本里确实有一条
-                    # BLOCKED 结论，只是这个执行器读不到它（生产路径写下的
-                    # 结论没有出处指纹，重建后被 :mod:`verdict_provenance`
-                    # 当成过期丢掉）。拿更含糊的理由覆盖更准确的理由，
-                    # 是在把账本写坏。
+                #
+                # 2026-12-09（缺陷：延后理由撒谎）：**两条分支现在都改口**。
+                #
+                # 以前只有「本进程自己延后过」或「重算得出的理由点名了一个
+                # 结论」时才刷新；只有账本知道、而执行器**读不到**阻塞者结论
+                # 的那一层，账本里的旧理由（「Phase 1 的 VP-042 结论为
+                # BLOCKED」）被原样留着。可那条旧理由说的是**当时**的阻塞者
+                # —— 它可能早已翻绿（本轮报告里同一个 VP 是 PASSED）。留着
+                # 它就是在撒谎：读报告的人会以为这一轮是被一个已经不成立
+                # 的结论挡住的。
+                #
+                # 改口成**当前事实**：执行器读不到阻塞者的结论（重算出来的
+                # 理由就是这么说的：「…尚未产生结论」）。这不是更含糊 ——
+                # 这正是执行器此刻掌握的事实，而且与「这一层没跑」一起落在
+                # 报告里（DEFERRED 的语义就是「这一轮还没跑」）。
+                #
+                # 前提是否已经消失由**本轮账本/信封**回答
+                # （:meth:`_terminal_status_of` 先查这两份）：那份账说
+                # PASSED 时重算根本不会给出理由，直接走下面的派发分支。
+                if not self._reason_names_a_verdict(reason):
                     logger.info(
                         "[verification_executor] the deferred gate layer %s is "
-                        "still blocked; keeping the ledger reason as it is "
-                        "(the executor cannot see the blocking verdict)",
+                        "still blocked, but this executor cannot see the "
+                        "blocking verdict (%s); its deferral reason now says "
+                        "that instead of naming a verdict it cannot see",
                         layer_id,
+                        "deferred in this process"
+                        if layer_id in known_layer_ids
+                        else "known to the ledger only",
                     )
+                self._mark_layer_deferred(
+                    layer, f"Phase 2 关卡延后：{reason}", refresh=True,
+                )
                 continue
             self._deferred_gate_layers.remove(layer)
             try:
@@ -5077,5 +5121,17 @@ class VerificationExecutor(BaseExecutor):
                     [self._derive_item_id(i) for i in layer],
                 )
             dispatched.append(self._derive_item_id(layer[0]))
+            # 2026-12-09：派发**没赶上**（轮次已收口 / 派发失败）时，账本里
+            # 那条 DEFERRED 的理由不许留在旧阻塞者身上 —— 前提已经消失了，
+            # 旧理由（「结论为 BLOCKED」）是在撒谎。改口成「前提已消失、
+            # 本轮未及派发」。
+            #
+            # ``_mark_layer_deferred`` 只在**本轮还没有真结论**时写入
+            # （它自己判重），所以派发成功的那一层不会被这条覆盖。
+            self._mark_layer_deferred(
+                layer,
+                "Phase 2 关卡延后：阻塞前提已消失，本轮未及派发",
+                refresh=True,
+            )
         return dispatched
 
