@@ -1130,6 +1130,8 @@ def _status_updated_at(plan_dir: Path, record: dict) -> Optional[str]:
 from verification_persistence import (  # noqa: E402 - the guard owns the words
     BLOCKED_ON_FRAMEWORK_FIX,
     FRAMEWORK_FIX_GUARD_UNAVAILABLE,
+    VerificationPersistenceManager,
+    normalize_result_verdict,
 )
 
 
@@ -7291,6 +7293,89 @@ def _round_end_seq(
     return sequence
 
 
+#: The stop reason a round gets when it exited cleanly but its report
+#: carries **no verdict at all**.
+#:
+#: 2026-12-09: this word exists because of a production incident.  A
+#: round whose report said ``FAILED`` — 89 verification points, 86
+#: PASSED / 1 FAILED / 2 deferred, with both ``overall_status`` and
+#: ``final_verdict`` reading ``FAILED`` — was judged **passed**, and the
+#: plan was closed as ``completed``.  The cause was this: the round
+#: runner sends only the report (the judgment is the parent's job), and
+#: the old code read "the child said nothing about the verdict" as
+#: "passed" whenever the child exited ``0``.  Five minutes later the
+#: repair that came to write the failure was refused with
+#: ``STALE_EPOCH`` — the generation had been retired by that very
+#: "passed".
+#:
+#: So the fallback is a **failure**.  A round that says nothing about
+#: the deliverable has not said the deliverable is good, and a verdict
+#: nobody wrote must never be the one that closes a plan.
+VERIFICATION_REPORT_WITHOUT_VERDICT = "verification_report_without_verdict"
+
+
+def _round_verdict_text(payload: Dict[str, Any]) -> str:
+    """The verdict the round's payload carries — its text, or ``""``.
+
+    Two envelopes wrap the report, and this function looks through
+    both.  The worker emits ``{"report": report}``
+    (:func:`verification_worker.round_runner`), and the fact row wraps
+    that once more, so the report body is found at
+    ``payload["report"]`` or at ``payload["report"]["report"]``.  A
+    payload with no report envelope at all **is** the report.
+
+    The verdict is read with the persistence layer's own rule —
+    :meth:`verification_persistence.VerificationPersistenceManager._derive_final_verdict`
+    — so the key order (``final_verdict`` → ``overall_status`` →
+    ``verdict`` → ``status``) and the "the verdict may be a dict" rule
+    are the framework's, not a second copy of them that can drift.
+    """
+    report = payload.get("report")
+    if not isinstance(report, dict):
+        # No report envelope: the payload itself is the report.
+        report = payload
+    candidates = [report]
+    nested = report.get("report")
+    if isinstance(nested, dict):
+        candidates.append(nested)
+    for candidate in candidates:
+        text = VerificationPersistenceManager._derive_final_verdict(candidate)
+        if text:
+            return text
+    return ""
+
+
+def _verdict_status(verdict_text: str) -> str:
+    """The round's status for a verdict text — fail-safe by construction.
+
+    ``normalize_result_verdict`` is the framework's own rule for "what
+    does this word mean" (``verification_persistence``): it maps the
+    spellings it knows onto ``passed`` / ``failed`` / ``skipped`` /
+    ``unknown``, and it **raises** for a spelling it does not know.
+
+    ``PARTIAL`` is the one word that needs a decision of its own: it is
+    not in that vocabulary, and it is **not** a pass — some of the
+    verification points failed.  It is recorded as ``failed`` (fail
+    safe): the round did not verify the deliverable, so the chain must
+    not close the plan as if it had.
+
+    So: only a verdict that resolves to ``passed`` is a pass.  Every
+    other word — ``failed``, ``partial``, ``skipped``, ``unknown``, a
+    spelling nobody knows — is a failure.  There is no third answer
+    here: this function turns "what the report said" into "the status
+    the plan may be closed with", and a status it cannot vouch for must
+    not be the one that closes a plan.
+    """
+    try:
+        resolved = normalize_result_verdict(verdict_text)
+    except ValueError:
+        # A spelling nobody knows is not a pass.
+        return "failed"
+    if resolved == "passed":
+        return "passed"
+    return "failed"
+
+
 def _judge_round(
     report: Optional[Dict[str, Any]], *, exit_code: Optional[int]
 ) -> Dict[str, Any]:
@@ -7303,6 +7388,13 @@ def _judge_round(
 
     A child that exited with anything but ``0`` has not reached a
     verdict — whatever it managed to say, the round failed.
+
+    A child that exited with ``0`` has said how the round **ended**,
+    not that the round **passed**.  The round runner sends no judgment
+    half at all (the judgment is the parent's job), so the verdict is
+    read from the report the child sent — and a report that carries no
+    verdict is a **failure** (see
+    :data:`VERIFICATION_REPORT_WITHOUT_VERDICT`), never a pass.
     """
     payload: Dict[str, Any] = dict(report or {})
     judgment = payload.get("judgment")
@@ -7324,7 +7416,22 @@ def _judge_round(
         else:
             stop_reason = stop_reason or "verification_worker_failed"
     else:
-        status = status or "passed"
+        # The child exited cleanly.  A clean exit says the round
+        # ENDED; it says nothing about the round PASSED.
+        #
+        # 2026-12-09: the old line here was ``status = status or
+        # "passed"``, and it closed a plan whose verification report
+        # said FAILED.  The verdict is read from the report instead,
+        # and a report with no verdict is a failure — never a pass.
+        if not status:
+            verdict_text = _round_verdict_text(payload)
+            if verdict_text:
+                status = _verdict_status(verdict_text)
+            else:
+                status = "failed"
+                stop_reason = (
+                    stop_reason or VERIFICATION_REPORT_WITHOUT_VERDICT
+                )
     outcome["status"] = status
     outcome["stop_reason"] = stop_reason
     outcome["exit_code"] = exit_code
