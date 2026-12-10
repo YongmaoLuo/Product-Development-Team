@@ -1,0 +1,286 @@
+{
+  "source_path": "plans/20261210-hitl-lifecycle-overhaul/agent_outputs/refiner_15.json",
+  "plan_id": "20261210-hitl-lifecycle-overhaul",
+  "captured_at": "2026-12-10T14:15:37.356406",
+  "source_sha256": "29897dd1ffd979432b1e3f28cf4356184f5d0b68c46953b768059dc1a5c14550",
+  "vendored_sha256": "9f2d6466b81643c55f03311c5c8917db12caff46b26be63ad2636676aa7c15f8",
+  "base_commit": "d5ab1972bc665b5f1e5068e9e8bb62c217b58328",
+  "serialized_patch": {
+    "7": [
+      "1"
+    ],
+    "8": [
+      "1",
+      "7"
+    ],
+    "9": [
+      "1",
+      "7",
+      "8"
+    ],
+    "18": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "14",
+      "15"
+    ],
+    "21": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "14",
+      "15"
+    ],
+    "22": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "14",
+      "15"
+    ],
+    "23": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "14",
+      "15"
+    ],
+    "24": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "23",
+      "14",
+      "15"
+    ],
+    "28": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "23",
+      "24",
+      "14",
+      "15",
+      "25",
+      "27"
+    ],
+    "29": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "23",
+      "24",
+      "28",
+      "14",
+      "15",
+      "25",
+      "27"
+    ],
+    "30": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "23",
+      "24",
+      "28",
+      "29",
+      "14",
+      "15",
+      "25",
+      "27"
+    ],
+    "39": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "23",
+      "24",
+      "28",
+      "29",
+      "30",
+      "14",
+      "15",
+      "25",
+      "27"
+    ],
+    "5": [
+      "2"
+    ],
+    "46": [
+      "2",
+      "5"
+    ],
+    "10": [
+      "4"
+    ],
+    "11": [
+      "4",
+      "10"
+    ],
+    "14": [
+      "1",
+      "7",
+      "8",
+      "9"
+    ],
+    "15": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "14"
+    ],
+    "25": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "23",
+      "24",
+      "14",
+      "15"
+    ],
+    "19": [
+      "16"
+    ],
+    "37": [
+      "16",
+      "19"
+    ],
+    "27": [
+      "1",
+      "7",
+      "8",
+      "9",
+      "18",
+      "21",
+      "22",
+      "23",
+      "24",
+      "14",
+      "15",
+      "25"
+    ],
+    "34": [
+      "33"
+    ],
+    "35": [
+      "33",
+      "34"
+    ],
+    "36": [
+      "33",
+      "34",
+      "35"
+    ]
+  },
+  "dangling_edges": [
+    [
+      "18",
+      "15"
+    ],
+    [
+      "21",
+      "15"
+    ],
+    [
+      "22",
+      "15"
+    ],
+    [
+      "23",
+      "15"
+    ],
+    [
+      "24",
+      "15"
+    ],
+    [
+      "25",
+      "15"
+    ],
+    [
+      "27",
+      "15"
+    ],
+    [
+      "28",
+      "15"
+    ],
+    [
+      "29",
+      "15"
+    ],
+    [
+      "30",
+      "15"
+    ],
+    [
+      "39",
+      "15"
+    ]
+  ],
+  "direct_dependents": [
+    "18",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "27",
+    "28",
+    "29",
+    "30",
+    "39"
+  ],
+  "capture_command": "python3 -c \"import pathlib,os; src=pathlib.Path(os.environ['PDT_PROJECT_DIR'])/'plans/20261210-hitl-lifecycle-overhaul/agent_outputs/refiner_15.json'; dst=pathlib.Path('backend/tests/fixtures/refiner_15/refiner_15.json'); dst.write_bytes(src.read_bytes().replace(b'/Users/'+os.environ['USER'].encode()+b'/', b'/Users/me/'))\"",
+  "sanitization": {
+    "applied": true,
+    "reason": "the account segment of the operator home-directory prefix was replaced by the placeholder this repository already uses in its own docstrings, because the home-path gate (static_gates/test_no_local_home_path_in_first_party.py) reads .json files under backend/ and forbids a first-party file from naming one developer machine",
+    "replaced": "the account segment of the operator home-directory prefix",
+    "replacement": "me",
+    "occurrences": 93,
+    "affected_fields": [
+      "failure_reason",
+      "project_dir",
+      "test_command",
+      "test_commands"
+    ],
+    "unchanged": "every other byte of the candidate list, including field order, task ids, titles, descriptions, depends_on edges and statuses"
+  }
+}

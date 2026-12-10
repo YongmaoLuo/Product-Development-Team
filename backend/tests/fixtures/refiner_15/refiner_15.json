@@ -1,0 +1,1674 @@
+{
+ "task_id": "15",
+ "persisted_at": "2026-12-10T14:15:37.356406",
+ "kind": "refiner_result",
+ "exit_code": 1,
+ "failure_kind": "empty_diff",
+ "failure_signature": "empty_diff:72824f37fde4",
+ "failure_detail": "",
+ "failure_occurrences": 2,
+ "last_result_preview": "[FAILURE CLASSIFICATION]\nkind: empty_diff\nsignature: empty_diff:72824f37fde4\nlabel: empty_diff: empty_diff_no_changes: task [15] produced no file modifications and no prior deliverable exists on disk. You\noccurrences_in_lineage: 2\nsplit_allowed: true\n\n[FAILURE HISTORY]\n- kind=empty_diff | label=empty_diff: empty_diff_no_changes: task [15] produced no file modifications and no prior deliverable exists on disk. You | fingerprint=empty_diff:72824f37fde4\n\n\n[REFINER OUTCOMES]\nThis round you have thre",
+ "coder_response_chars": 0,
+ "updated_tasks": [
+  {
+   "id": "1",
+   "title": "决策状态增加 archived 与消息/归档列迁移",
+   "description": "## 背景\n当前 `DecisionStatus` 只有 pending/answered/defaulted/paused/unroutable，`plan_decisions` 表没有消息与归档列，归档终态与 schema v1 消息无处落盘。前置：无。\n\n## 目标\n增加 archived 状态与五个可空列，迁移幂等。\n\n## 修改位置\n- `backend/hitl/models.py`：`DecisionStatus` 增加 ARCHIVED；`Decision` 增加 message/message_schema_version/archived_at/archived_by/archive_reason 并接入 to_row/from_row\n- `backend/hitl/store.py`：`_INSERT_SQL` 与行映射\n- `backend/state_machine/db/schema.py`：`_ensure_plan_decisions` 追加 presence-guarded ALTER TABLE\n\n## 输入示例\n```python\nDecisionStatus.ARCHIVED.value == 'archived'\n```\n\n## 输出示例\n```python\nPRAGMA table_info(plan_decisions)  # 含 message_json, message_schema_version, archived_at, archived_by, archive_reason\n```\n\n## 边界条件\n- 列已存在 → 跳过该条 ALTER，不报错\n- `message_json` 为 NULL → `Decision.message is None`\n- 未知 status 字符串 → `from_row` 抛 ValueError\n\n## TDD 规格\n- `test_columns_added_once`: 旧 schema 迁移两次 → 五列存在且既有行 sha256 不变（对应 `backend/tests/unit/test_hitl_schema_migration.py::test_columns_added_once`）\n- `test_archived_status_member`: 枚举含 archived（对应 `...::test_archived_status_member`）\n- `test_null_message_from_row`: NULL → None（对应 `...::test_null_message_from_row`）\n\n## 接口契约\n- Consumes: 无\n- Produces: `DecisionStatus.ARCHIVED='archived'`；`Decision.message: Optional[dict]`、`message_schema_version: Optional[int]`、`archived_at/archived_by/archive_reason: Optional[str]`\n\n## 对应上游决策点\n- arch 决策点 2：附加式 archived 状态与持久化列\n- test 决策点 2：迁移与 CAS 的持久层测试\n- test 决策点 11：真实 DB 与隔离数据根",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_hitl_schema_migration.py -v"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "2",
+   "title": "HitlMessageComposer 核心与失败矩阵",
+   "description": "## 背景\n各调用点各自拼 question，没有统一消息模型。前置：无，本任务只建独立模块，不接线。\n\n## 目标\n实现 compose(context, prebuilt_analysis=None) 产出 schema v1，失败返回 None。\n\n## 修改位置\n- 新建 `backend/hitl/message.py`：`HitlMessageContext`、`HitlMessage`、`HitlMessageComposer`、`MESSAGE_SCHEMA_VERSION=1`、`COMPOSE_TIMEOUT_SECONDS=30`\n\n## 输入示例\n```python\nctx = HitlMessageContext(plan_id='p1', task_id='1', source='failure_review', question='是否重试?', options=['retry','abort'], evidence=['pytest: 2 failed'])\n```\n\n## 输出示例\n```python\nHitlMessage(schema_version=1, headline='执行失败待决策', context='...', problem='...', evidence=['...'], action={'recommendation':'retry','rationale':'...'}, option_explanations=[{'option':'retry','explanation':'...'}], generated_by='model')\n```\n\n## 边界条件\n- 模型异常/超时/非法 JSON/缺必填字段 → 返回 None，不抛，`last_analysis_error` 有值\n- evidence 超过 10 条 → 保留前 10 条\n- options 为空 → `option_explanations=[]`\n\n## TDD 规格\n- `test_valid_json_returns_v1`: 合法六字段 → 字段齐全且 schema_version=1（对应 `backend/tests/unit/test_message_composer.py::test_valid_json_returns_v1`）\n- `test_invalid_json_returns_none`（对应 `...::test_invalid_json_returns_none`）\n- `test_timeout_returns_none`: 桩件延迟超上限 → None 且耗时 <= 上限+200ms（对应 `...::test_timeout_returns_none`）\n- `test_evidence_truncated`（对应 `...::test_evidence_truncated`）\n\n## 接口契约\n- Consumes: `verification.terminal_analysis.validate_analysis_with_reason` 的校验原语（只读复用，不改其签名）\n- Produces: `HitlMessageComposer(tool_factory=...).compose(context, prebuilt_analysis=None) -> Optional[HitlMessage]`\n\n## 对应上游决策点\n- arch 决策点 1：统一消息编排层与 schema v1\n- test 决策点 1：消息编排器失败矩阵",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_message_composer.py -v"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/hitl/message.py",
+    "backend/tests/unit/test_message_composer.py",
+    "backend/tests/unit/test_message_reuse.py"
+   ]
+  },
+  {
+   "id": "3",
+   "title": "计划生命周期分类单一真值",
+   "description": "## 背景\nphase 到活跃/终态的判据散落在 scheduler 与前端，没有单一真值。前置：无。\n\n## 目标\n新建 classify(phase) 返回 ACTIVE/TERMINAL，未知相位保守判终态。\n\n## 修改位置\n- 新建 `backend/plan_lifecycle.py`：`LifecycleClass`、`ACTIVE_PHASES`、`TERMINAL_PHASES`、`classify(phase)`、`is_active(phase)`\n\n## 输入示例\n```python\nclassify('executing'); classify('completed'); classify('verification_failed')\n```\n\n## 输出示例\n```python\nclassify('executing') == LifecycleClass.ACTIVE\nclassify('completed') == LifecycleClass.TERMINAL\nclassify('verification_failed') == LifecycleClass.ACTIVE\n```\n\n## 边界条件\n- 未知相位/空串/None → TERMINAL 并 logger.warning（保守，不把未知相位放进调度页）\n- 大小写与首尾空白 → strip 后小写匹配\n- `ready` 等历史别名 → 按 active 处理（仍在 `plan_state.VALID_PHASES` 中）\n\n## TDD 规格\n- `test_active_set` / `test_terminal_set`（对应 `backend/tests/unit/test_plan_lifecycle_classify.py`）\n- `test_phase_vocabulary_exhaustive`: 从 `plan_state.VALID_PHASES` 取全集参数化，缺显式映射即失败（对应 `...::test_phase_vocabulary_exhaustive`）\n- `test_unknown_is_terminal_with_warning`（对应 `...::test_unknown_is_terminal_with_warning`）\n\n## 接口契约\n- Consumes: `backend/plan_state.py::VALID_PHASES` 词表\n- Produces: `classify(phase: Optional[str]) -> LifecycleClass`、`is_active(phase) -> bool`\n\n## 对应上游决策点\n- arch 决策点 4：生命周期唯一真值\n- test 决策点 4：相位词表穷尽性",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_plan_lifecycle_classify.py -v"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/plan_lifecycle.py",
+    "backend/tests/unit/test_plan_lifecycle_classify.py"
+   ]
+  },
+  {
+   "id": "4",
+   "title": "PRD 决策点追加提示词改为单一 JSON 契约",
+   "description": "## 背景\n`PRDDecisionPointAdder` 继承 Markdown 版 `_build_prompt`，提示词要求 `### 决策点 N` Markdown，而 `_append` 只解析 JSON，导致追加接口 400。前置：无。\n\n## 目标\n覆写 `_build_prompt` 输出单一 JSON 契约。\n\n## 修改位置\n- `backend/decision_point_adder.py`：`PRDDecisionPointAdder._build_prompt` 新增覆写\n\n## 输入示例\n```python\nself._build_prompt(upstream='...', existing=[], requirement='补一条并发策略', count=1, skip_block='')\n```\n\n## 输出示例\n```python\n# 提示词含 Output exactly one JSON array，字段 title/context/problem/evidence/action/impact/alternatives/category\n```\n\n## 边界条件\n- upstream 文本含大括号 → 仍只声明一个 JSON 输出\n- existing 为空 → 仍输出完整 schema\n- count>1 → 声明数组最多 count 项\n\n## TDD 规格\n- `test_prompt_requires_single_json`: 含 JSON 数组指令且不含 `### 决策点`（对应 `backend/tests/unit/test_prd_adder_prompt_contract.py::test_prompt_requires_single_json`）\n- `test_schema_names_all_fields`（对应 `...::test_schema_names_all_fields`）\n- `test_no_markdown_output_instruction`（对应 `...::test_no_markdown_output_instruction`）\n\n## 接口契约\n- Consumes: `BaseDecisionPointAdder.add` 的既有调用顺序\n- Produces: `PRDDecisionPointAdder._build_prompt(*, upstream, existing, requirement, count, skip_block) -> str`\n\n## 对应上游决策点\n- arch 决策点 7：PRD 追加器契约对齐\n- test 决策点 8：提示词与解析同源",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_prd_adder_prompt_contract.py -v"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/decision_point_adder.py",
+    "backend/tests/unit/test_json_repair_parsing.py",
+    "backend/tests/unit/test_prd_adder_prompt_contract.py",
+    "backend/tests/unit/test_prd_adder_retry.py",
+    "backend/utils/json_repair.py"
+   ]
+  },
+  {
+   "id": "5",
+   "title": "compose 复用终局分析且零模型调用",
+   "description": "## 背景\n终局验证路径已经产出六字段 analysis，composer 若再次调用模型就是重复计费。前置：任务 2。\n\n## 目标\nprebuilt_analysis 走复用，不发起第二次模型调用。\n\n## 修改位置\n- `backend/hitl/message.py`：新增 `HitlMessageComposer._from_prebuilt` 并在 `compose` 顶部分支\n\n## 输入示例\n```python\nprebuilt = {'recommendation':'relaunch','recommendation_reason':'证据指向崩溃','context':'c','problem':'p','evidence':['log:12'],'uncertainty':''}\n```\n\n## 输出示例\n```python\nHitlMessage(..., generated_by='terminal_analysis', action={'recommendation':'relaunch','rationale':'证据指向崩溃'})\n```\n\n## 边界条件\n- prebuilt 缺 recommendation → 视为无 prebuilt，走模型\n- prebuilt 含多余字段 → 忽略\n- prebuilt 为空 dict/None → 走模型\n\n## TDD 规格\n- `test_prebuilt_zero_model_calls`: tool_factory 调用计数为 0（对应 `backend/tests/unit/test_message_reuse.py::test_prebuilt_zero_model_calls`）\n- `test_prebuilt_missing_field_falls_back`（对应 `...::test_prebuilt_missing_field_falls_back`）\n- `test_options_preserved`: 选项集合与默认项与终局渲染逐项相等（对应 `...::test_options_preserved`）\n\n## 接口契约\n- Consumes: 任务 2 的 `compose(context, prebuilt_analysis=None)`\n- Produces: `generated_by in {'model','terminal_analysis'}`\n\n## 对应上游决策点\n- arch 决策点 1：复用终局判定原语\n- test 决策点 1：prebuilt 零调用断言\n\n## 本轮写契约（执行器按 files_to_modify 判定越界写入）\n本任务声明三个文件；写这三条路径以外的任何文件都会被执行器按任务基线回滚，并让本任务判失败：\n- `backend/hitl/message.py` —— 实现已就位（`_from_prebuilt` + `compose` 顶部分支 + `GENERATED_BY_TERMINAL = \"terminal_analysis\"`），不要重写。\n- `backend/tests/unit/test_message_reuse.py` —— 三个 TDD 用例已就位，不要重写。\n- `backend/tests/unit/test_message_composer.py` —— 上一轮执行器把对它的越界写入按任务基线回滚，文件里三处 `assert message.generated_by == \"prebuilt\"` 退回成了旧值；它必须是 `\"terminal_analysis\"`，否则该文件的 3 个用例是红的。通常由前置任务 46 改好；你负责核对，若仍是 `\"prebuilt\"` 就改成 `\"terminal_analysis\"`（或 `git checkout HEAD -- backend/tests/unit/test_message_composer.py`，HEAD 里已是正确内容）。\n\n## 验收\n- `backend/.venv/bin/python -m pytest backend/tests/unit/test_message_reuse.py -q` → 9 passed, 0 failed\n- `backend/.venv/bin/python -m pytest backend/tests/unit/test_message_composer.py -q` → 15 passed, 0 failed\n\n## 运维提示\n同一个越界写入（`backend/tests/unit/test_message_composer.py`）已经失败两次，失败分类判定不可再拆细，本任务保持单条，不做拆分。请运维留意两点：其一，执行器读的是内存里的任务声明（`backend/agent.py` 的 `_declared_modification_files`），直接改 `tasks.json` 不生效，只有任务列表里的 `files_to_modify` 生效——上一轮就是声明只在磁盘上补登、内存里仍是旧的两条，所以再次被拒；其二，本任务的基线 commit 是 `60f5585`，该文件的历史里带着 `[task-5]` 的提交，因此归属过滤器不会把它当成别人的产出排除掉，它一旦与基线内容不同就会算进本任务的改动集，本任务必须继续声明它。",
+   "test_command": "",
+   "status": "failed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_message_reuse.py -v"
+   ],
+   "depends_on": [
+    "2",
+    "46"
+   ],
+   "updated_time": "2026-12-10T04:17:21.949351",
+   "failure_reason": "undeclared_write: backend/tests/unit/test_message_composer.py\nrollback_patch: /Users/me/Documents/GitHub/Local-PDT/product-development-team/plans/20261210-hitl-lifecycle-overhaul/.pdt/evidence/rollbacks/5/3.patch\nrollback_rolled_back: backend/tests/unit/test_message_composer.py\nrollback_failed: (none)",
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/hitl/message.py",
+    "backend/tests/unit/test_message_composer.py",
+    "backend/tests/unit/test_message_reuse.py"
+   ]
+  },
+  {
+   "id": "6",
+   "title": "provider_routing 增加 hitl_message 低档场景",
+   "description": "## 背景\n`.config/provider_routing.yaml` 的 scenes 没有 hitl_message，composer 无法按场景取低档。前置：任务 2。\n\n## 目标\n新增 hitl_message: low。\n\n## 修改位置\n- `.config/provider_routing.yaml`：`scenes` 下新增 `hitl_message: low`\n\n## 输入示例\n```yaml\nscenes:\n  summarizer: low\n  hitl_message: low\n```\n\n## 输出示例\n```python\nresolve_scene('hitl_message')  # low 档，MiniMax-M3.1-Flash, effort=low\n```\n\n## 边界条件\n- 场景缺失 → 回退 default_tier（既有行为，不变）\n- low 档无匹配 provider → 空链 + WARNING，不抛\n\n## TDD 规格\n- `test_scene_maps_to_low`: 解析真实配置文件（对应 `backend/tests/unit/test_hitl_message_routing.py::test_scene_maps_to_low`）\n- `test_low_tier_pins_flash_low_effort`（对应 `...::test_low_tier_pins_flash_low_effort`）\n- `test_missing_scene_uses_default_tier`（对应 `...::test_missing_scene_uses_default_tier`）\n\n## 接口契约\n- Consumes: 既有 scenes 解析器\n- Produces: scene key `hitl_message`，composer 以该场景构造工具\n\n## 对应上游决策点\n- arch 决策点 1：消息编排走低档模型\n- test 决策点 1：场景配置测试\n\n## 写契约修正（本轮）\n上一轮把 `config/provider_routing.yaml` 也写进了声明，但仓库里没有 `config/` 目录，真实文件是 `.config/provider_routing.yaml`；多出来的这条路径会让校验判「声明的文件不存在」而直接失败。本任务已把声明收敛为两个真实存在的文件：`.config/provider_routing.yaml` 与 `backend/tests/unit/test_hitl_message_routing.py`。本任务的产出（`hitl_message: low` 场景与三个用例）已经在 HEAD 里，不需要重做。",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_hitl_message_routing.py -v"
+   ],
+   "depends_on": [
+    "2"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    ".config/provider_routing.yaml",
+    "backend/tests/unit/test_hitl_message_routing.py"
+   ]
+  },
+  {
+   "id": "7",
+   "title": "决策存储归档 CAS 与身份查询",
+   "description": "## 背景\n`HitlStore` 只有回答/默认等状态 CAS，没有归档与幂等键查询。前置：任务 1。\n\n## 目标\n实现 archive_if_pending 与 find_by_identity。\n\n## 修改位置\n- `backend/hitl/store.py`：新增 `archive_if_pending`、`find_by_identity`\n\n## 输入示例\n```python\nstore.archive_if_pending('d1', archived_at='2026-12-10T00:00:00+00:00', archived_by='u1', archive_reason='stale')\n```\n\n## 输出示例\n```python\nTrue  # 行 status='archived'，archived_at/by/reason 已写，answer 列为空\nstore.find_by_identity('p1', 'repair-29', 'executor_terminal_state')  # Decision 或 None\n```\n\n## 边界条件\n- 未知 id → False 且不写\n- answered/defaulted/unroutable/archived → False 且行不变\n- 两个连接并发归档同一 pending → 恰好一个 True\n- find_by_identity 只返回 pending/paused 的最新一条\n\n## TDD 规格\n- `test_pending_and_paused_archive`（对应 `backend/tests/unit/test_hitl_archive_store.py::test_pending_and_paused_archive`）\n- `test_answered_returns_false`（对应 `...::test_answered_returns_false`）\n- `test_concurrent_archive_single_winner`: 50 轮并发，赢家数恒为 1（对应 `...::test_concurrent_archive_single_winner`）\n- `test_find_by_identity_open_only`（对应 `...::test_find_by_identity_open_only`）\n\n## 接口契约\n- Consumes: 任务 1 的 archived 列与状态\n- Produces: `HitlStore.archive_if_pending(decision_id, *, archived_at, archived_by, archive_reason) -> bool`；`HitlStore.find_by_identity(plan_id, task_id, source) -> Optional[Decision]`\n\n## 对应上游决策点\n- arch 决策点 2：archived 状态与 CAS\n- test 决策点 2：归档 CAS 与并发放行一次",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_hitl_archive_store.py -v"
+   ],
+   "depends_on": [
+    "1"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "8",
+   "title": "archive_decision 服务且不触发 resume",
+   "description": "## 背景\n服务层没有归档入口，归档必须只改状态、绝不执行答案动作。前置：任务 7。\n\n## 目标\n实现 archive_decision，归档不调用 _submit_resume。\n\n## 修改位置\n- `backend/hitl/service.py`：新增 `ArchiveResult` 与 `archive_decision`\n\n## 输入示例\n```python\narchive_decision('d1', by='u1', reason='stale', store=store)\n```\n\n## 输出示例\n```python\nArchiveResult(decision_id='d1', status='archived', archived_at='2026-12-10T00:00:00+00:00')\n```\n\n## 边界条件\n- 未知 id → DecisionNotFoundError\n- 非 pending/paused → DecisionConflictError，消息含当前状态\n- reason 为空或超过 500 字符 → ValueError\n- 归档不调用 submit_command/resume\n\n## TDD 规格\n- `test_archive_success_no_resume`: spy 断言 resume 调用 0 次（对应 `backend/tests/unit/test_hitl_archive_service.py::test_archive_success_no_resume`）\n- `test_archive_conflict_status_in_message`（对应 `...::test_archive_conflict_status_in_message`）\n- `test_archive_empty_reason_rejected`（对应 `...::test_archive_empty_reason_rejected`）\n\n## 接口契约\n- Consumes: 任务 7 的 `archive_if_pending`\n- Produces: `archive_decision(decision_id, *, by, reason, store=None, now=None) -> ArchiveResult`\n\n## 对应上游决策点\n- arch 决策点 2：归档与回答严格区分\n- test 决策点 2：归档不影响 answer 列\n- test 决策点 3：归档不触发 resume 的副作用断言",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_hitl_archive_service.py -v"
+   ],
+   "depends_on": [
+    "7",
+    "1"
+   ],
+   "updated_time": "2026-12-10T04:33:48.246508",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "9",
+   "title": "create_decision 接入消息编排",
+   "description": "## 背景\ncreate_decision 是统一写入口（postprocess 直插另计），目前不生成 message，事件载荷也不携带消息。前置：任务 1/2/6/8。\n\n## 目标\n落库前编排消息，失败仅告警，决策照常创建。\n\n## 修改位置\n- `backend/hitl/service.py`：`create_decision` 增加 `message_context=None`、`prebuilt_analysis=None` 关键字；落库前调用 composer\n- `backend/hitl/service.py`：`request_merge_approval` 构造 message_context 并透传\n- `backend/hitl/service.py`：`_event_payload` 增加 `message` 与 `message_schema_version`\n\n## 输入示例\n```python\ncreate_decision(DecisionRequest(plan_id='p1', task_id='1', source='failure_review', question='重试?', options=['retry','abort']), plan_dir, message_context=ctx)\n```\n\n## 输出示例\n```python\nDecision(message={'schema_version':1,'headline':'...','action':{'recommendation':'retry','rationale':'...'}}, ...)\n```\n\n## 边界条件\n- message_context 缺省 → 由 request.question 构造最小上下文\n- composer 抛异常/超时 → WARNING，决策仍 pending 且 message=None\n- message_json 序列化失败 → 置 None 并 WARNING\n- prebuilt_analysis 原样透传\n\n## TDD 规格\n- `test_persists_message_and_version`（对应 `backend/tests/unit/test_create_decision_message.py::test_persists_message_and_version`）\n- `test_composer_failure_still_creates`（对应 `...::test_composer_failure_still_creates`）\n- `test_event_payload_carries_message`（对应 `...::test_event_payload_carries_message`）\n\n## 接口契约\n- Consumes: 任务 2 的 composer、任务 6 的场景\n- Produces: `create_decision(request, plan_dir, *, message_context=None, prebuilt_analysis=None, ...) -> Decision`；`_event_payload` 新键 `message`\n\n## 对应上游决策点\n- arch 决策点 1：单一消息编织点\n- test 决策点 1：失败不阻塞创建\n- test 决策点 5：事件投影加法式扩展",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_create_decision_message.py -v"
+   ],
+   "depends_on": [
+    "1",
+    "2",
+    "6",
+    "8",
+    "7"
+   ],
+   "updated_time": "2026-12-10T04:57:48.334114",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "10",
+   "title": "PRD 解析委托公共 json_repair",
+   "description": "## 背景\n`PRDDecisionPointAdder._decode_json_objects` 自写解析，与 `utils/json_repair` 重复。前置：任务 4。\n\n## 目标\n解析委托全仓唯一实现，保留逐对象降级。\n\n## 修改位置\n- `backend/utils/json_repair.py`：新增 `parse_llm_json_list(text) -> Optional[list]`，包装 `parse_llm_json` 并归一化 dict/list\n- `backend/decision_point_adder.py`：`PRDDecisionPointAdder._decode_json_objects` 改为委托\n\n## 输入示例\n```python\nparse_llm_json_list('```json\\n[{\"title\":\"A\"}]\\n```')\n```\n\n## 输出示例\n```python\n[{'title': 'A'}]\n```\n\n## 边界条件\n- 前后散文 → 提取首个 JSON\n- 截断数组/空串 → None，由调用方转 []\n- 多对象拼接 → 逐对象降级解析\n- 非 dict 项 → 丢弃\n\n## TDD 规格\n- `test_fenced_array_parsed`（对应 `backend/tests/unit/test_json_repair_parsing.py::test_fenced_array_parsed`）\n- `test_prose_wrapped_parsed`（对应 `...::test_prose_wrapped_parsed`）\n- `test_truncated_returns_none`（对应 `...::test_truncated_returns_none`）\n- `test_no_local_json_decoder`: AST 断言 `_decode_json_objects` 调用公共解析器（对应 `...::test_no_local_json_decoder`）\n\n## 接口契约\n- Consumes: `backend/utils/json_repair.py::parse_llm_json`\n- Produces: `parse_llm_json_list(text) -> Optional[list]`；`_decode_json_objects(raw, expected_count) -> List[dict]`\n\n## 对应上游决策点\n- arch 决策点 7：解析契约同源\n- test 决策点 8：解析器复用断言",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_json_repair_parsing.py -v"
+   ],
+   "depends_on": [
+    "4"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/decision_point_adder.py",
+    "backend/tests/unit/test_json_repair_parsing.py",
+    "backend/tests/unit/test_prd_adder_prompt_contract.py",
+    "backend/tests/unit/test_prd_adder_retry.py",
+    "backend/utils/json_repair.py"
+   ]
+  },
+  {
+   "id": "11",
+   "title": "PRD 追加一次纠错重试与失败不落盘",
+   "description": "## 背景\n解析失败直接抛错导致 400，且没有把错误回贴模型纠错。前置：任务 10。\n\n## 目标\n首次解析失败后重试一次，二次失败不写盘。\n\n## 修改位置\n- `backend/decision_point_adder.py`：`PRDDecisionPointAdder.add` 覆写，捕获解析错误后发一次纠错查询\n\n## 输入示例\n```python\n# 第一次响应 'not json'；纠错提示后第二次响应合法 JSON 数组\n```\n\n## 输出示例\n```python\n{'added': [AddedDecisionPoint(...)], 'no_gap_reason': None, 'warnings': [], 'retried': True}\n```\n\n## 边界条件\n- 两次都失败 → 抛 ValueError（路由转 400），prd.json sha256 不变\n- 第一次即成功 → 不重试\n- 纠错提示包含截断原文与 JSONDecodeError 消息\n\n## TDD 规格\n- `test_retry_then_success`（对应 `backend/tests/unit/test_prd_adder_retry.py::test_retry_then_success`）\n- `test_second_failure_leaves_file_unchanged`: shasum 比较（对应 `...::test_second_failure_leaves_file_unchanged`）\n- `test_no_retry_on_first_success`（对应 `...::test_no_retry_on_first_success`）\n\n## 接口契约\n- Consumes: 任务 10 的 `_decode_json_objects`\n- Produces: `add(...)` 返回 dict 新增 `retried: bool`，其余键不变\n\n## 对应上游决策点\n- arch 决策点 7：失败不落盘与一次纠错\n- test 决策点 8：重试行为测试",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_prd_adder_retry.py -v"
+   ],
+   "depends_on": [
+    "10",
+    "4"
+   ],
+   "updated_time": "2026-12-10T04:38:00.928814",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/decision_point_adder.py",
+    "backend/tests/unit/test_json_repair_parsing.py",
+    "backend/tests/unit/test_prd_adder_prompt_contract.py",
+    "backend/tests/unit/test_prd_adder_retry.py",
+    "backend/utils/json_repair.py"
+   ]
+  },
+  {
+   "id": "12",
+   "title": "Hooks 投递渲染消费统一消息",
+   "description": "## 背景\n`format_message(event)` 只渲染 question，事件即将携带 message。前置：任务 9。\n\n## 目标\n有 message 时渲染 headline 与四段，无 message 回退原文。\n\n## 修改位置\n- `backend/hooks/session_send.py`：`format_message` 与 `_quote_question`\n\n## 输入示例\n```python\nevent = {'kind': 'failure_review', 'question': '原文', 'message': {'headline': 'H', 'context': 'C', 'problem': 'P', 'evidence': ['E'], 'action': {'recommendation': 'retry', 'rationale': 'R'}, 'option_explanations': [{'option': 'retry', 'explanation': 'X'}]}}\n```\n\n## 输出示例\n```text\nH\nContext: C\nProblem: P\nEvidence: E\nAction: retry (R)\n```\n\n## 边界条件\n- message=None → 回退 question 原文\n- message 缺某段 → 该段省略但 headline 保留\n- message 为损坏 dict → 回退 question，不抛\n\n## TDD 规格\n- `test_with_message_renders_four_sections`（对应 `backend/tests/unit/test_hitl_hook_rendering.py::test_with_message_renders_four_sections`）\n- `test_without_message_falls_back_to_question`（对应 `...::test_without_message_falls_back_to_question`）\n- `test_corrupt_message_falls_back`（对应 `...::test_corrupt_message_falls_back`）\n\n## 接口契约\n- Consumes: 任务 9 的 `_event_payload['message']`\n- Produces: `format_message(event) -> str`（签名不变）\n\n## 对应上游决策点\n- arch 决策点 1：投递侧消费统一消息\n- test 决策点 1：hooks 渲染契约",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_hitl_hook_rendering.py -v"
+   ],
+   "depends_on": [
+    "9"
+   ],
+   "updated_time": "2026-12-10T05:08:25.217306",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/hooks/session_send.py",
+    "backend/tests/unit/test_hitl_hook_rendering.py"
+   ]
+  },
+  {
+   "id": "13",
+   "title": "HITL 测试工厂与隔离夹具",
+   "description": "## 背景\n七类来源与存量五条场景需要统一夹具，现有测试手写 JSON。前置：任务 1/9。\n\n## 目标\n建立工厂、命名场景与临时数据根隔离。\n\n## 修改位置\n- 新建 `backend/tests/factories/__init__.py`\n- 新建 `backend/tests/factories/hitl.py`：`make_decision`、`make_message_context`、`make_plan_tasks`\n- 新建 `backend/tests/fixtures/scenarios.py`：`stale_five_decisions`、`repair_round_duplicate`、`terminal_conflict`\n- `backend/tests/conftest.py`：`hitl_tmp_root`（设置 `PDT_STATE_DB_PATH` 并断言落点）、`fake_clock`\n\n## 输入示例\n```python\nmake_message_context('executor_terminal_state', options=['relaunch', 'skip', 'abort_plan'])\n```\n\n## 输出示例\n```python\nHitlMessageContext(source='executor_terminal_state', task_id='repair-29', evidence=['crash:...'])\nstale_five_decisions()  # 5 条：1 failure_review + 4 executor_terminal_state\n```\n\n## 边界条件\n- 设置 `PDT_STATE_DB`（无 _PATH）→ fixture 直接失败并提示会写工作区\n- message=False → 决策 message 为 None\n- 同一用例两次调用 → task_id 不串\n\n## TDD 规格\n- `test_stale_five_shapes`（对应 `backend/tests/unit/test_hitl_fixture_isolation.py::test_stale_five_shapes`）\n- `test_tmp_root_db_lands_in_tmp_path`（对应 `...::test_tmp_root_db_lands_in_tmp_path`）\n- `test_pdt_state_db_without_path_rejected`（对应 `...::test_pdt_state_db_without_path_rejected`）\n\n## 接口契约\n- Consumes: 任务 1 的 Decision 字段、任务 9 的 message_context\n- Produces: 三个工厂与三个命名场景，供后续集成/E2E 任务复用\n\n## 对应上游决策点\n- test 决策点 11：七类来源夹具与真实 DB 隔离\n- test 决策点 3：终态场景夹具\n- test 决策点 6：E2E 数据根",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_hitl_fixture_isolation.py -v"
+   ],
+   "depends_on": [
+    "1",
+    "9"
+   ],
+   "updated_time": "2026-12-10T05:35:21.331796",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/factories/__init__.py",
+    "backend/tests/factories/hitl.py",
+    "backend/tests/fixtures/scenarios.py",
+    "backend/tests/conftest.py",
+    "backend/tests/unit/test_hitl_fixture_isolation.py"
+   ]
+  },
+  {
+   "id": "14",
+   "title": "调用点：executor 终态决策携带上下文",
+   "description": "## 背景\n`_request_terminal_state_decision` 创建决策时只有 question。前置：任务 9。\n\n## 目标\nexecutor_terminal_state 调用点构造完整 message_context。\n\n## 修改位置\n- `backend/agent.py`：`_request_terminal_state_decision` 构造 `HitlMessageContext` 并传给 create_decision\n\n## 输入示例\n```python\nverdict = 'crashed'; crash_path = '/plans/p/crash_20261208T133716.json'\n```\n\n## 输出示例\n```python\nHitlMessageContext(source='executor_terminal_state', task_id='repair-29', evidence=['crash_20261208T133716.json'], options=['relaunch','skip','abort_plan'])\n```\n\n## 边界条件\n- 崩溃记录缺失 → evidence 含 '崩溃记录缺失'，不抛\n- options 顺序与默认项保持不变\n\n## TDD 规格\n- `test_context_carries_crash_path`（对应 `backend/tests/unit/test_agent_terminal_message_context.py::test_context_carries_crash_path`）\n- `test_options_unchanged`（对应 `...::test_options_unchanged`）\n- `test_missing_crash_record_still_creates`（对应 `...::test_missing_crash_record_still_creates`）\n\n## 接口契约\n- Consumes: 任务 9 的 `create_decision(..., message_context=...)`\n- Produces: executor_terminal_state 决策的 message_context\n\n## 对应上游决策点\n- arch 决策点 1：全部调用点统一编排\n- arch 决策点 3：terminal source 语义\n- test 决策点 1：调用点静态覆盖",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_agent_terminal_message_context.py -v"
+   ],
+   "depends_on": [
+    "9",
+    "1",
+    "7",
+    "8"
+   ],
+   "updated_time": "2026-12-10T05:34:13.614117",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/routes/hitl.py",
+    "backend/state_machine/db/schema.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py"
+   ]
+  },
+  {
+   "id": "15-1",
+   "title": "refiner 升级裁决落地：让 _escalate_refiner_to_human 在生产路径上可达",
+   "description": "## 背景\n任务 15 的第二个调用点 `AutonomousAgent._escalate_refiner_to_human`（backend/agent.py:6456）已经把「连续失败次数」带成 evidence、把升级记录落盘，7 个单测全绿——但**生产路径上没有任何东西调用它**：`grep -rn \"_escalate_refiner_to_human\" backend/ --include='*.py'` 只返回定义本身和任务 15 的单测文件。本血缘的 `_refine_after_failure`（backend/agent.py:7524）从不检查 refiner 的回复，上游那套升级裁决机制整体缺席：`ESCALATE_VERDICT`、`_REFINER_OUTCOMES_BLOCK`、`_escalation_from_reply`、`_RefinerReplyProbe`、`_attach_refiner_probe` / `_detach_refiner_probe`、`REFINER_ESCALATED`。\n\n后果：任务 15 造出来的升级问题在真实运行里**永远不会被问到**。任务 20 的 AST 门禁照样会 PASS（create_decision 调用确实带了 message_context），所以这个洞只能在这里补上。\n\n## 要改什么（全在 backend/agent.py）\n1. **补齐上游的裁决契约**，名字与取值与上游一致：`ESCALATE_VERDICT = \"ESCALATE_TO_HUMAN\"`；三结局提示块 `_REFINER_OUTCOMES_BLOCK`（拆分 / 放弃 / 升级到人，并写明升级时只回一个 JSON 对象、不要 `tasks` 键）；`_escalation_from_reply(reply)`——只有当回复的 `verdict` 是 `ESCALATE_TO_HUMAN` **且**同时带非空 `why_split_wont_help`、非空 `question`、至少一个 option 时才返回裁决 dict；`default_option` 不在 options 里就丢弃；`diagnosis` 可选。\n2. **补齐回复探针**：`_RefinerReplyProbe` + `_attach_refiner_probe` + `_detach_refiner_probe`。探针在一次 `refine()` 调用期间包住 `refiner.coding_tool`，保留**第一条**带 `ESCALATE_TO_HUMAN` 的回复，其余原样转发。本血缘的 backend/refiner.py 是通过 `query_json_in_session(self.coding_tool, …)` → `tool.query_json(...)` 取回复的，所以包住工具即可截获。`_attach_refiner_probe` 在 refiner 没有可读工具时（测试替身）返回 None——那就不可能升级，退回旧行为。\n3. **在 `_refine_after_failure` 里接线**：把探针套在 `self.refiner.refine(...)` 外面并在 `finally` 里摘掉；把 `_REFINER_OUTCOMES_BLOCK` 前置进交给 refiner 的 `result_context`，让 refiner 知道有第三个结局；加升级分支，位置在 `old_tasks_repr != new_tasks_repr` **之前**（升级回复不带任务清单，没有这个分支就会被读成「refiner 没什么可说」）。分支行为：`_escalation_from_reply` 返回 None（问不出来的升级）→ 退回旧行为（任务失败）；能问出来 → 调既有的 `self._escalate_refiner_to_human(task, escalation=…, attempts=self._refinement_count)`，返回 `REFINER_ESCALATED` 哨兵，调用方据此**不写**失败。\n4. **四个 `_refine_after_failure` 调用点**（两条「max retries exhausted on hard timeout」路径、空 diff 路径、以及「all retries exhausted」路径）必须认这个哨兵：收到哨兵时任务保持原状态、**不**记失败——开着的决策会把该任务及其下游挡在调度之外，直到人工回答。\n\n## 必须守住的契约\n- `source=REFINER_ESCALATION_SOURCE`，取值 `\"executor_refiner\"`——上游 `origin/main:backend/agent.py:3405` 就是这个值，backend/tests/factories/hitl.py 登记的也是它。任务描述里的 `source='refiner_escalation'` 是文案上的松写法，**不要**照它改代码。\n- 决策用 `mode=\"strict\", timeout_sec=None`——本血缘的 `hitl.service.create_decision` 没有 `require_answer` / `settle_unrouted` 这两个 kwarg，「strict 且无 deadline」就是上游「等人回答、永不自动结算」的本地等价写法。\n- 裁决自带的 `options` / `default_option` 优先于 `REFINER_ESCALATION_OPTIONS` / `REFINER_ESCALATION_DEFAULT_OPTION`（既有的 `_escalate_refiner_to_human` 已经这样做了，不要改）。\n- 本血缘的 `_refine_after_failure` 作用域里**没有**失败分类对象，所以传 `failure=None`、`failure_class=None`；随问题走的次数是 `attempts=self._refinement_count`。\n\n## 边界\n- 不要碰 `backend/hitl/answer_consumers.py`、`backend/hitl/service.py`、`backend/hitl/store.py`、`backend/tests/integration/test_terminal_no_requestion.py`、`backend/tests/integration/test_terminal_state_bookmark.py`——任务 22/24/25 拥有它们。\n- 不要把 `origin/main` 合进来：两条血缘没有共同祖先，**按上游契约手工移植**。\n- 不要动 backend/failure_review.py（任务 15-2 拥有它）。\n\n## TDD 规格（新文件 backend/tests/unit/test_agent_refiner_escalation_verdict.py）\n- `test_escalation_verdict_is_recognised`\n- `test_escalation_without_a_reason_is_refused`\n- `test_escalation_default_outside_the_options_is_dropped`\n- `test_probe_keeps_the_first_escalation_reply`\n- `test_probe_forwards_everything_else_untouched`\n- `test_refine_after_failure_asks_a_human_when_the_refiner_escalates`\n- `test_refine_after_failure_does_not_write_the_failure_down_when_escalated`\n- `test_refine_after_failure_falls_back_when_the_escalation_cannot_be_asked`\n\n负控：把升级分支摘掉，上面两条可达性用例会转红。",
+   "test_command": "backend/.venv/bin/python -m pytest backend/tests/unit/test_agent_refiner_escalation_verdict.py backend/tests/unit/test_failure_review_message_context.py -v",
+   "status": "pending",
+   "model_type": "complex",
+   "updated_time": "2026-12-10T06:14:52Z",
+   "failure_reason": null,
+   "project_dir": null,
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/tests/unit/test_agent_refiner_escalation_verdict.py"
+   ],
+   "depends_on": [
+    "1",
+    "7",
+    "8",
+    "9",
+    "14"
+   ]
+  },
+  {
+   "id": "15-2",
+   "title": "失败复核公告入口：announce_failure 走统一编排",
+   "description": "## 背景\n任务 15 的第一个调用点 `ask_for_failure_review_decision`（backend/failure_review.py:119）已经把失败原因带成 evidence，单测全绿——但**生产路径上没有任何东西调用它**：`grep -rn \"ask_for_failure_review_decision\" backend/ --include='*.py'` 只返回定义本身和任务 15 的单测文件。\n\n上游是靠 `failure_review.announce_failure(...)`（origin/main:backend/failure_review.py:835）公告终局失败的，`origin/main:backend/routes/execution.py` 在 3382 / 4768 / 5204 / 5482 四处调用它。上游那个模块 993 行，本血缘的只有 206 行，装的是 context 构造器 + `create_decision` 包装器——**公告这件事本身没有**。\n\n## 要改什么（全在 backend/failure_review.py）\n1. 加公告入口 `announce_failure(plan_id, *, plan_dir=None, stop_reason=None, failed_tasks=None, round=None) -> Optional[str]`，**建在既有的 `ask_for_failure_review_decision` 之上**——不要把上游那 350 行抓取计划产物的逻辑整套搬过来：问题由调用方已经掌握的事实（停止原因、失败的任务）拼出来。\n2. 公告**永不抛异常**：所有错误记录日志并返回 None——计划已经失败了，报告失败失败本身不能变成第二次失败。\n3. **同一 (plan, round) 幂等**：创建前先在 store 里找该计划该轮已有的 `failure_review` 决策并复用，不新建第二行（对应上游的 `_existing_review_decision`；本血缘还有任务 21 的去重可以借力）。\n4. 建出来的决策保持上游契约：`source=FAILURE_REVIEW_SOURCE`（`\"failure_review\"`）、`options=[FAILURE_REVIEW_OPTION]`（`\"ack\"`）、`default_option=FAILURE_REVIEW_OPTION`、`task_id=None`（问题是关于整个计划的，带 task_id 会把整条调度压在它后面）、`mode=\"strict\"`、`timeout_sec=None`（上游的 `require_answer=True` / `settle_unrouted=False` 在本血缘的 `create_decision` 里没有对应 kwarg），以及——这才是整件事的目的——`message_context=failure_review_message_context(...)`，让失败自己的 `failure_reason` 作为证据随问题一起走。没有原因时贡献 `FAILURE_REVIEW_NO_REASON` 而不是空证据列表（已实现，保留）。\n5. 问题文本要说清「什么坏了、下一步怎么办」：停止原因、失败任务的 id/标题、以及「修好受影响的任务后重跑该轮」这个建议。\n\n## 边界\n- 不要碰 `backend/hitl/answer_consumers.py`、`backend/hitl/service.py`、`backend/hitl/store.py`（任务 22/24/25 拥有它们）——用 `hitl.service.create_decision` / `hitl.store.HitlStore` 的公开面，不要另开第二条写路径。\n- **不要写 `failure_review.json` sidecar**：上游的 sidecar 与它的只读消费方属于已经拥有读表面的那条线；在这里写一个同名文件会在合并时撞车。\n- 不要碰 backend/agent.py（任务 15-1 拥有它）。\n\n## TDD 规格（新文件 backend/tests/unit/test_failure_review_announcement.py）\n- `test_announce_asks_with_the_failure_reason_as_evidence`\n- `test_announce_without_a_reason_says_so`\n- `test_announce_is_idempotent_within_a_round`\n- `test_announce_never_raises`\n- `test_announce_returns_the_decision_id`\n\n负控：把 `message_context=` 从 create_decision 调用上摘掉，第一条用例会转红。",
+   "test_command": "backend/.venv/bin/python -m pytest backend/tests/unit/test_failure_review_announcement.py backend/tests/unit/test_failure_review_message_context.py -v",
+   "status": "pending",
+   "model_type": "medium",
+   "updated_time": "2026-12-10T06:14:52Z",
+   "failure_reason": null,
+   "project_dir": null,
+   "files_to_modify": [
+    "backend/failure_review.py",
+    "backend/tests/unit/test_failure_review_announcement.py"
+   ],
+   "depends_on": [
+    "1",
+    "7",
+    "8",
+    "9",
+    "14"
+   ]
+  },
+  {
+   "id": "15-3",
+   "title": "终局失败写点公告：执行路由写完终态后向人发问",
+   "description": "## 背景\n本血缘的执行路由在五处写终局失败：backend/routes/execution.py 的 543、822、895、900、922 行都是 `_server.PlanState(plan_dir).transition_to(\"failed\")`（配套 `state[\"status\"] = \"failed\"` 与 `state[\"stop_reason\"] = …`）。**没有一处向人公告失败**，所以就算任务 15-2 把公告入口补上，失败复核问题在生产里仍然不会被问出来。\n\n上游是在**终局写完之后**才公告的（origin/main:backend/routes/execution.py:3382、4768、5204、5482）——公告是旁路，既不能拖慢也不能改变那些终局写。\n\n## 要改什么（全在 backend/routes/execution.py）\n1. 每处终局失败写完之后调用任务 15-2 的公告入口：`failure_review.announce_failure(plan_id, plan_dir=plan_dir, stop_reason=state.get(\"stop_reason\") or …)`——停止原因路由自己已经知道（`process_died_unexpectedly`、`non_zero_exit` 等），不要另造一套判定。\n2. 公告是旁路：**永不抛异常、绝不改变路由的返回值**。路由现在的返回体（`{\"status\": …, \"pid\": None}` 之类）必须一字不变。\n3. 通过模块对象调用（`import failure_review` 后 `failure_review.announce_failure(...)`），与路由现有的取用方式一致——按值 import 会把对象冻住。\n\n## 边界\n- backend/routes/execution.py 在本计划里**没有别的任务声明**，改它是安全的。\n- **不要改 backend/verification_loop.py**：任务 16/19/37 拥有它。验证侧的 `_mark_failed_dead`（backend/verification_loop.py:930，由验证线程调用）因此不在本任务范围内——15-2 的公告入口是通用的，那几个任务可以直接复用，而本任务不抢它们的文件。\n- 不要碰 `backend/hitl/answer_consumers.py` / `backend/hitl/service.py` / `backend/hitl/store.py`（任务 22/24/25）。\n\n## TDD 规格（新文件 backend/tests/integration/test_failure_review_announced.py）\n- `test_terminal_failure_announces_the_review`\n- `test_the_announcement_does_not_change_the_route_response`\n- `test_repeated_terminal_failure_asks_only_once`\n\n负控：把公告调用摘掉，第一条用例会转红。",
+   "test_command": "backend/.venv/bin/python -m pytest backend/tests/integration/test_failure_review_announced.py -v",
+   "status": "pending",
+   "model_type": "medium",
+   "updated_time": "2026-12-10T06:14:52Z",
+   "failure_reason": null,
+   "project_dir": null,
+   "files_to_modify": [
+    "backend/routes/execution.py",
+    "backend/tests/integration/test_failure_review_announced.py"
+   ],
+   "depends_on": [
+    "1",
+    "7",
+    "8",
+    "9",
+    "14"
+   ]
+  },
+  {
+   "id": "15-4",
+   "title": "来源形态对齐：executor_refiner 的登记与生产调用点一致",
+   "description": "## 背景\nbackend/tests/factories/hitl.py 是本计划八类来源形态的规范登记表，夹具就是从它造决策的。它的 `executor_refiner` 条目登记的是 `mode=DecisionMode.AUTO.value, timeout_sec=1800`——**三十分钟的自动到期线**——而任务 15 加的生产调用点造的是同一个问题，用的是 `mode=\"strict\", timeout_sec=None`（backend/agent.py，`_escalate_refiner_to_human` 里的那次 `create_decision`）。\n\n理由就写在代码注释里：升级到人必须等人回答；做成 auto 带 deadline，到期清扫会在半小时后把它结算成「defaulted」，等于系统替人回答了一个本该人回答的问题。任务 14/15 引入的另外两个形态是对的（`failure_review` 与 `executor_terminal_state` 都是 STRICT、无 deadline），只有这一个漂了。\n\n登记表和它自己的调用点互相矛盾，是给任务 20 的门禁和所有从登记表造出来的夹具埋的雷——只有等到到期清扫真的跑起来才会炸。\n\n## 要改什么\n1. backend/tests/factories/hitl.py：`executor_refiner` 形态改成 `mode=DecisionMode.STRICT.value, timeout_sec=None`，与生产调用点实际使用的值一致。形态里其它字段一律不动：source 仍是 `\"executor_refiner\"`（上游规范值，`origin/main:backend/agent.py:3405`；任务描述里的 `source='refiner_escalation'` 是文案上的松写法），options 仍是 `(\"Rewrite the acceptance criterion\", \"Drop the task\")`，default 仍是 `\"Rewrite the acceptance criterion\"`。\n2. 新文件 backend/tests/unit/test_hitl_source_shapes_match_call_sites.py：一条测试同时读登记表和两个生产调用点（读源码的方式照其它静态门禁的做法，见 backend/tests/app_source.py），断言它们一致——refiner 升级与失败复核都是 strict 且无 deadline，登记表登记的 source 字符串就是代码传给 `create_decision` 的那个字符串。目的是让两者**不能再漂**：登记表说「auto、30 分钟」而代码说「strict、永不」，这种矛盾只有到期清扫跑起来才显形。\n\n## 边界\n- backend/tests/factories/hitl.py 是任务 13 的产物（已完结），就地改，保持双语文注释风格。\n- **不要碰 backend/tests/unit/test_failure_review_message_context.py**——任务 24/25 声明了它；新断言一律放进新文件。\n- 不要碰 backend/agent.py、backend/failure_review.py（任务 15-1 / 15-2 拥有它们）。\n\n## TDD 规格（新文件 backend/tests/unit/test_hitl_source_shapes_match_call_sites.py）\n- `test_the_refiner_escalation_shape_is_strict_with_no_deadline`\n- `test_the_failure_review_shape_is_strict_with_no_deadline`\n- `test_the_registered_sources_are_the_sources_the_code_uses`\n\n负控：把登记表的 mode 改回 AUTO，三条用例会转红。",
+   "test_command": "backend/.venv/bin/python -m pytest backend/tests/unit/test_hitl_source_shapes_match_call_sites.py backend/tests/unit/test_hitl_fixture_isolation.py -v",
+   "status": "pending",
+   "model_type": "medium",
+   "updated_time": "2026-12-10T06:14:52Z",
+   "failure_reason": null,
+   "project_dir": null,
+   "files_to_modify": [
+    "backend/tests/factories/hitl.py",
+    "backend/tests/unit/test_hitl_source_shapes_match_call_sites.py"
+   ],
+   "depends_on": [
+    "1",
+    "7",
+    "8",
+    "9",
+    "14"
+   ]
+  },
+  {
+   "id": "16",
+   "title": "调用点：repair-unusable 双路径",
+   "description": "## 背景\nverification_loop 与 orchestrator 各有一处 repair-unusable 决策。前置：任务 9。\n\n## 目标\n两处调用点携带 VP 与尝试次数证据。\n\n## 修改位置\n- `backend/verification_loop.py`：create_decision 调用处构造 message_context\n- `backend/verification/orchestrator.py`：repair-unusable 分支构造 message_context\n\n## 输入示例\n```python\nvp_id = 'VP-003'; attempt = 3; max_attempts = 3\n```\n\n## 输出示例\n```python\nHitlMessageContext(source='repair_unusable', evidence=['VP-003', 'attempt 3/3'])\n```\n\n## 边界条件\n- VP 报告路径不存在 → evidence 保留 VP id 与 '报告缺失'\n- options 与既有定义一致，不改语义\n\n## TDD 规格\n- `test_loop_context_evidence`（对应 `backend/tests/unit/test_repair_unusable_message_context.py::test_loop_context_evidence`）\n- `test_orchestrator_context_evidence`（对应 `...::test_orchestrator_context_evidence`）\n\n## 接口契约\n- Consumes: 任务 9 的 create_decision\n- Produces: 两处调用带 message_context\n\n## 对应上游决策点\n- arch 决策点 1：调用点统一编排\n- test 决策点 1：调用点覆盖",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_repair_unusable_message_context.py -v"
+   ],
+   "depends_on": [
+    "9"
+   ],
+   "updated_time": "2026-12-10T05:28:43.819068",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/unit/test_repair_revive_round_dedup.py",
+    "backend/tests/unit/test_repair_unusable_message_context.py",
+    "backend/tests/unit/test_terminal_prebuilt_message.py",
+    "backend/verification/orchestrator.py",
+    "backend/verification_loop.py"
+   ]
+  },
+  {
+   "id": "17",
+   "title": "调用点：deadlock 与 framework_fix",
+   "description": "## 背景\ndeadlock 与 framework_fix 两处调用点只有 question。前置：任务 9。\n\n## 目标\n两处调用点携带等待任务列表或 lane 错误摘要。\n\n## 修改位置\n- `backend/plan_scheduler/engine.py`：deadlock create_decision 调用处构造 message_context\n- `backend/framework_fix/lifecycle.py`：framework_fix 决策调用处构造 message_context\n\n## 输入示例\n```python\nwaiting_tasks = ['3', '4']; lane = 'framework-fix'; error = 'pytest collection failed'\n```\n\n## 输出示例\n```python\nHitlMessageContext(source='deadlock', evidence=['等待任务: 3, 4'])\nHitlMessageContext(source='framework_fix', evidence=['lane=framework-fix', 'pytest collection failed'])\n```\n\n## 边界条件\n- 等待任务为空 → evidence 用 '无等待任务'\n- framework_fix 无错误 → evidence 用 lane 名\n\n## TDD 规格\n- `test_deadlock_context_evidence`（对应 `backend/tests/unit/test_deadlock_framework_fix_message_context.py::test_deadlock_context_evidence`）\n- `test_framework_fix_context_evidence`（对应 `...::test_framework_fix_context_evidence`）\n\n## 接口契约\n- Consumes: 任务 9 的 create_decision\n- Produces: 两处调用带 message_context\n\n## 对应上游决策点\n- arch 决策点 1：调用点统一编排\n- test 决策点 1：调用点覆盖",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_deadlock_framework_fix_message_context.py -v"
+   ],
+   "depends_on": [
+    "9"
+   ],
+   "updated_time": "2026-12-10T05:24:23.005076",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/plan_scheduler/engine.py",
+    "backend/framework_fix/lifecycle.py",
+    "backend/tests/unit/test_deadlock_framework_fix_message_context.py"
+   ]
+  },
+  {
+   "id": "18",
+   "title": "调用点：HTTP 创建与 postprocess 直插",
+   "description": "## 背景\nHITL HTTP 创建端点与 postprocess 直插是两条生产创建路径；后者绕过 create_decision。前置：任务 9。\n\n## 目标\n两条路径都产出统一消息。\n\n## 修改位置\n- `backend/routes/hitl.py`：创建端点构造 message_context 并传给 create_decision\n- `backend/postprocess/waits.py`：直插路径先调用 composer，再 `store.insert`\n\n## 输入示例\n```python\nPOST /api/hitl/decisions {'plan_id':'p1','source':'failure_review','question':'继续?','options':['yes','no']}\n```\n\n## 输出示例\n```python\n# 两路径落库行 message_json 非空（模型成功时）；postprocess 仍不触发 resume\n```\n\n## 边界条件\n- 请求未带 evidence → message_context.evidence=[]\n- composer 失败 → message None，决策仍创建\n- postprocess 每次只插入一条，不改变既有等待语义\n\n## TDD 规格\n- `test_http_create_has_message`（对应 `backend/tests/unit/test_http_postprocess_message_context.py::test_http_create_has_message`）\n- `test_postprocess_wait_has_message`（对应 `...::test_postprocess_wait_has_message`）\n- `test_postprocess_still_no_resume`（对应 `...::test_postprocess_still_no_resume`）\n\n## 接口契约\n- Consumes: 任务 2 的 composer、任务 9 的 create_decision\n- Produces: 两条路径写入 message_json；postprocess 保持单条插入\n\n## 对应上游决策点\n- arch 决策点 1：消息编排覆盖所有生产创建路径\n- arch 决策点 3：直插路径不得绕过答案语义\n- test 决策点 1：调用点覆盖\n- test 决策点 3：resume 顺序",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_http_postprocess_message_context.py -v"
+   ],
+   "depends_on": [
+    "9",
+    "1",
+    "7",
+    "8",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "15"
+   ],
+   "updated_time": "2026-12-10T05:42:06.860613",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "19",
+   "title": "终局验证路径传入 prebuilt_analysis",
+   "description": "## 背景\n终局验证已产出六字段 analysis，需透传避免第二次模型调用。前置：任务 9/16。\n\n## 目标\n终局决策创建传 prebuilt_analysis，无分析时才走模型。\n\n## 修改位置\n- `backend/verification/orchestrator.py`：终局决策创建处（约 5035 行 `_terminal_analysis` 之后）传 `prebuilt_analysis=analysis`\n\n## 输入示例\n```python\nanalysis = {'recommendation': 'relaunch', 'context': 'c', 'problem': 'p', 'evidence': ['e'], 'recommendation_reason': 'r', 'uncertainty': ''}\n```\n\n## 输出示例\n```python\ndecision.message['generated_by'] == 'terminal_analysis'\n```\n\n## 边界条件\n- analysis 为 None → 不传 prebuilt，走模型\n- analysis 校验失败 → 不传 prebuilt，不抛\n\n## TDD 规格\n- `test_terminal_path_passes_prebuilt`（对应 `backend/tests/unit/test_terminal_prebuilt_message.py::test_terminal_path_passes_prebuilt`）\n- `test_no_analysis_falls_back_to_model`（对应 `...::test_no_analysis_falls_back_to_model`）\n- `test_invalid_analysis_not_passed`（对应 `...::test_invalid_analysis_not_passed`）\n\n## 接口契约\n- Consumes: 任务 9 的 `create_decision(..., prebuilt_analysis=...)`\n- Produces: 终局决策 message 的 `generated_by='terminal_analysis'`\n\n## 对应上游决策点\n- arch 决策点 1：prebuilt 复用\n- test 决策点 1：零模型调用",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_terminal_prebuilt_message.py -v"
+   ],
+   "depends_on": [
+    "9",
+    "16"
+   ],
+   "updated_time": "2026-12-10T05:56:56.647815",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/unit/test_repair_revive_round_dedup.py",
+    "backend/tests/unit/test_repair_unusable_message_context.py",
+    "backend/tests/unit/test_terminal_prebuilt_message.py",
+    "backend/verification/orchestrator.py",
+    "backend/verification_loop.py"
+   ]
+  },
+  {
+   "id": "20",
+   "title": "静态门禁：消息编排单一真源与全调用点覆盖",
+   "description": "## 背景\n架构硬约束是「不得出现第二套消息生成器」，且所有创建点必须携带 message_context。前置：任务 14/15/16/17/18/19。\n\n## 目标\n用 AST 门禁钉死单一编排入口与调用点覆盖。\n\n## 修改位置\n- 新建 `backend/tests/static_gates/test_hitl_message_single_source.py`\n\n## 输入示例\n```python\n# 扫描 backend 下 create_decision( 与 store.insert( 调用\n```\n\n## 输出示例\n```text\nPASS: 9 个 create_decision 调用点均含 message_context；postprocess 直插调用 composer；compose 仅定义于 hitl/message.py\n```\n\n## 边界条件\n- 测试文件内调用 → 排除\n- 动态调用 `getattr(mod, 'create_decision')` → 命中并失败\n- 注释/字符串中出现字样 → 不误报\n\n## TDD 规格\n- `test_every_production_create_decision_passes_message_context`（对应 `backend/tests/static_gates/test_hitl_message_single_source.py::test_every_production_create_decision_passes_message_context`）\n- `test_postprocess_direct_insert_composes`（对应 `...::test_postprocess_direct_insert_composes`）\n- `test_single_compose_definition`（对应 `...::test_single_compose_definition`）\n- `test_dynamic_call_not_exempt`（对应 `...::test_dynamic_call_not_exempt`）\n\n## 接口契约\n- Consumes: 任务 14-19 的调用点改造\n- Produces: CI gate lane 自动收集的静态门禁\n\n## 对应上游决策点\n- arch 决策点 1：单一消息编排层\n- test 决策点 1：静态覆盖全部调用点\n- test 决策点 12：静态门禁进 gate",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/static_gates/test_hitl_message_single_source.py -v"
+   ],
+   "depends_on": [
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "16",
+    "17",
+    "18",
+    "19"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/static_gates/test_hitl_message_single_source.py"
+   ]
+  },
+  {
+   "id": "21",
+   "title": "创建幂等：同身份 open 决策去重",
+   "description": "## 背景\nrepair-29 四次执行器启动各建一条相同 pending 决策。前置：任务 9。\n\n## 目标\nterminal source 按 (plan_id, task_id, source) 幂等。\n\n## 修改位置\n- `backend/hitl/service.py`：`create_decision` 落库前查询 `find_by_identity` 并按状态复用或跳过\n- `backend/hitl/store.py`：必要时补充事务序列化封装（不改表结构）\n\n## 输入示例\n```python\nfor _ in range(4): create_decision(req, plan_dir)  # 同 plan/task/source\n```\n\n## 输出示例\n```python\n# 第 1 次新建；后 3 次返回同一 decision_id；日志 hitl_decision_deduped hit='pending'\n```\n\n## 边界条件\n- 已 answered/archived → 返回既有决策，不新建（hit='settled'）\n- 非 terminal source → 不去重，照常新建\n- 不同 task_id → 不命中\n- 并发两次 → 最多一条 open 决策\n\n## TDD 规格\n- `test_four_audits_one_pending`（对应 `backend/tests/unit/test_decision_dedup.py::test_four_audits_one_pending`）\n- `test_answered_skip_no_new`（对应 `...::test_answered_skip_no_new`）\n- `test_other_source_not_deduped`（对应 `...::test_other_source_not_deduped`）\n- `test_concurrent_dedup`（对应 `...::test_concurrent_dedup`）\n\n## 接口契约\n- Consumes: 任务 7 的 `find_by_identity`\n- Produces: 幂等 create_decision；日志字段 decision_id/task_id/source/hit\n\n## 对应上游决策点\n- arch 决策点 3：创建幂等键\n- test 决策点 3：四次审计只产生一条 pending",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_decision_dedup.py -v"
+   ],
+   "depends_on": [
+    "9",
+    "1",
+    "7",
+    "8",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "18",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "22",
+   "title": "答案消费者注册表与 resume 顺序",
+   "description": "## 背景\n`_after_answer` 只有终局 sidecar 分支与 resume，没有按 source 分派消费者。前置：任务 13/21。\n\n## 目标\n落库之后、resume 之前按 source 分派，异常不阻断 resume。\n\n## 修改位置\n- 新建 `backend/hitl/answer_consumers.py`：`register_consumer`、`dispatch_consumers`、`ANSWER_CONSUMERS`\n- `backend/hitl/service.py`：`_after_answer` 顶部调用 dispatch_consumers\n\n## 输入示例\n```python\ndispatch_consumers(decision, option='skip', plan_dir=tmp_path, engine=fake_engine)\n```\n\n## 输出示例\n```python\n# spy 顺序：answer 已落库 → consumer 执行 → _submit_resume\n```\n\n## 边界条件\n- 无 consumer 的 source → 走既有 terminal/普通分支\n- consumer 抛异常 → 记 hitl_answer_consumer_failed，answer 返回不变，resume 继续\n- engine=None → 普通路径按既有 NO_ENGINE 语义\n\n## TDD 规格\n- `test_dispatch_before_resume`（对应 `backend/tests/integration/test_answer_consumers.py::test_dispatch_before_resume`）\n- `test_consumer_exception_does_not_block_resume`（对应 `...::test_consumer_exception_does_not_block_resume`）\n- `test_unregistered_source_unchanged`（对应 `...::test_unregistered_source_unchanged`）\n\n## 接口契约\n- Consumes: 任务 13 的夹具、任务 21 的幂等创建\n- Produces: `register_consumer(source, handler)`、`dispatch_consumers(decision, option, *, plan_dir, engine=None) -> None`；handler 签名 `(decision, option, *, plan_dir, engine) -> None`\n\n## 对应上游决策点\n- arch 决策点 3：消费者分派顺序\n- test 决策点 3：落库 → 消费者 → resume",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/integration/test_answer_consumers.py -v"
+   ],
+   "depends_on": [
+    "13",
+    "21",
+    "1",
+    "7",
+    "8",
+    "9",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "18",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "23",
+   "title": "plan_tasks 终态书签列与仓储读写",
+   "description": "## 背景\n终态消费者需要持久化书签做幂等，`plan_tasks` 没有该列。前置：任务 1。\n\n## 目标\n增加 resolved_terminal_state 列与仓储读写方法。\n\n## 修改位置\n- `backend/state_machine/db/schema.py`：扩展 `_PLAN_TASK_DELIVERABLE_COLUMNS` 同款 additive 列表，新增 `resolved_terminal_state TEXT`\n- `backend/state_machine/repositories/plan_task_repository.py`：SELECT/INSERT 列清单与 `get_resolved_terminal_state`/`set_resolved_terminal_state`\n\n## 输入示例\n```python\nrepo.set_resolved_terminal_state('p1', 'repair-29', 'accepted_completed')\n```\n\n## 输出示例\n```python\nrepo.get_resolved_terminal_state('p1', 'repair-29') == 'accepted_completed'\n```\n\n## 边界条件\n- 未知 task → set 返回 False，get 返回 None\n- 值超过 200 字符 → ValueError\n- 旧库缺列 → 迁移补齐后读写正常，二次迁移不重复加列\n\n## TDD 规格\n- `test_column_added_once`（对应 `backend/tests/unit/test_plan_task_terminal_bookmark.py::test_column_added_once`）\n- `test_set_get_roundtrip`（对应 `...::test_set_get_roundtrip`）\n- `test_unknown_task_returns_none`（对应 `...::test_unknown_task_returns_none`）\n\n## 接口契约\n- Consumes: 任务 1 的 additive 迁移模式\n- Produces: `PlanTaskRepository.get_resolved_terminal_state(plan_id, task_id) -> Optional[str]`、`set_resolved_terminal_state(plan_id, task_id, value) -> bool`\n\n## 对应上游决策点\n- arch 决策点 3：终态书签幂等\n- test 决策点 3：书签写入一次",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_plan_task_terminal_bookmark.py -v"
+   ],
+   "depends_on": [
+    "1",
+    "7",
+    "21",
+    "8",
+    "9",
+    "22",
+    "18",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "24",
+   "title": "终态消费者：relaunch/skip/abort 与书签",
+   "description": "## 背景\n三个终态选项只有定义，全仓没有消费方。前置：任务 15/22/23。\n\n## 目标\n实现三个真实副作用并以书签幂等。\n\n## 修改位置\n- `backend/hitl/answer_consumers.py`：注册 `executor_terminal_state` 消费者\n- `backend/agent.py`：复用既有任务重置与停止路径，供消费者调用\n\n## 输入示例\n```python\ndispatch_consumers(decision(source='executor_terminal_state', task_id='repair-29'), option='skip', plan_dir=p, engine=engine)\n```\n\n## 输出示例\n```text\nskip → plan_tasks.resolved_terminal_state='accepted_completed'，status 仍为 completed\nrelaunch → status='pending'、end_ts 清空、书签='relaunched'\nabort_plan → engine.submit_command('stop', plan_id) 被调用、书签='aborted'\n```\n\n## 边界条件\n- 书签已存在 → 直接返回，不二次变更\n- abort_plan 且 engine=None → 不写书签、记录待对账，不阻断 resume\n- 重复消费 → plan_tasks 只变更一次\n\n## TDD 规格\n- `test_skip_writes_bookmark_and_keeps_completed`（对应 `backend/tests/integration/test_terminal_state_bookmark.py::test_skip_writes_bookmark_and_keeps_completed`）\n- `test_relaunch_resets_task`（对应 `...::test_relaunch_resets_task`）\n- `test_abort_calls_stop`（对应 `...::test_abort_calls_stop`）\n- `test_bookmark_makes_idempotent`（对应 `...::test_bookmark_makes_idempotent`）\n\n## 接口契约\n- Consumes: 任务 22 的注册表、任务 23 的书签方法\n- Produces: 三个 consumer 行为与书签值 accepted_completed/relaunched/aborted\n\n## 对应上游决策点\n- arch 决策点 3：答案消费契约\n- test 决策点 3：副作用与幂等",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/integration/test_terminal_state_bookmark.py -v"
+   ],
+   "depends_on": [
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "22",
+    "23",
+    "1",
+    "7",
+    "21",
+    "8",
+    "9",
+    "14",
+    "18",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "25",
+   "title": "终态矛盾收口与不再重问",
+   "description": "## 背景\n终态审计每次启动都无条件新建决策，completed/crashed 矛盾从不写回。前置：任务 13/23/24。\n\n## 目标\n审计写裁定书签，终态书签存在时不再提问。\n\n## 修改位置\n- `backend/agent.py`：`_audit_task_terminal_states` 与 `_request_terminal_state_decision` 创建前查书签；无书签时写 `conflict_detected`（含证据路径与时间）\n\n## 输入示例\n```python\nplan_tasks: repair-29 status='completed'；crash record death_class='crashed'；bookmark=None\n```\n\n## 输出示例\n```python\n# 首次：书签='conflict_detected'，创建 1 条决策\n# skip 后：书签='accepted_completed'，再审计 0 条新决策\n```\n\n## 边界条件\n- 书签为终值 accepted_completed/relaunched/aborted → 不提问\n- 书签 conflict_detected 且已有 open 决策 → 由去重复用，不新建\n- 无崩溃记录 → 不写书签\n\n## TDD 规格\n- `test_conflict_writes_detected_once`（对应 `backend/tests/integration/test_terminal_no_requestion.py::test_conflict_writes_detected_once`）\n- `test_terminal_bookmark_skips_creation`（对应 `...::test_terminal_bookmark_skips_creation`）\n- `test_second_audit_no_write`（对应 `...::test_second_audit_no_write`）\n\n## 接口契约\n- Consumes: 任务 23 的书签、任务 21 的去重\n- Produces: `TERMINAL_RESOLUTIONS = {'accepted_completed','relaunched','aborted'}` 与审计行为\n\n## 对应上游决策点\n- arch 决策点 3：矛盾收口\n- test 决策点 3：二次审计不再写、不再提问",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/integration/test_terminal_no_requestion.py -v"
+   ],
+   "depends_on": [
+    "13",
+    "23",
+    "24",
+    "21",
+    "8",
+    "9",
+    "22",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "1",
+    "7",
+    "18",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/routes/hitl.py",
+    "backend/state_machine/db/schema.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py"
+   ]
+  },
+  {
+   "id": "26",
+   "title": "超时默认语义回归",
+   "description": "## 背景\n30 分钟超时必须落 defaulted 并执行默认项副作用，strict 决策不受影响。前置：任务 8/13。\n\n## 目标\n用可注入时钟钉住过期语义。\n\n## 修改位置\n- 新建 `backend/tests/integration/test_expire_due_defaulted.py`\n\n## 输入示例\n```python\nexpire_due(now=deadline + 1 分钟)  # auto 决策；strict 决策无 deadline\n```\n\n## 输出示例\n```python\nstatus == 'defaulted'；open 集合不含该条；默认项副作用调用 1 次\n```\n\n## 边界条件\n- deadline 恰好等于 now → 到期\n- 重复 expire_due → 副作用只执行一次\n- paused 决策到期 → defaulted\n- 无 deadline 的 strict 决策 → 状态不变\n\n## TDD 规格\n- `test_auto_expires_to_defaulted`（对应 `backend/tests/integration/test_expire_due_defaulted.py::test_auto_expires_to_defaulted`）\n- `test_strict_unaffected`（对应 `...::test_strict_unaffected`）\n- `test_expire_due_idempotent`（对应 `...::test_expire_due_idempotent`）\n\n## 接口契约\n- Consumes: 任务 8 的归档/状态服务、任务 13 的 fake clock\n- Produces: 过期语义回归证据\n\n## 对应上游决策点\n- arch 决策点 2：30 分钟超时按既有 auto 语义\n- test 决策点 3：超时默认化用例",
+   "test_command": "",
+   "status": "in_progress",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/integration/test_expire_due_defaulted.py -v"
+   ],
+   "depends_on": [
+    "8",
+    "13"
+   ],
+   "updated_time": "2026-12-10T05:42:06.870281",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/integration/test_expire_due_defaulted.py"
+   ]
+  },
+  {
+   "id": "27",
+   "title": "调度读模型只下发活跃计划",
+   "description": "## 背景\n`/api/scheduler/state` 实测返回 169 个计划，含 139 completed、24 archived。前置：任务 3/13。\n\n## 目标\nplans 只含 active，聚合计数保留全量。\n\n## 修改位置\n- `backend/routes/scheduler.py`：`get_scheduler_state` 用 `plan_lifecycle.is_active` 过滤 plans，每行加 lifecycle\n\n## 输入示例\n```python\nfixture: 139 completed + 24 archived + 2 import_failed + 3 active\n```\n\n## 输出示例\n```python\nlen(state['plans']) == 3；每条 lifecycle == 'active'；state['counts']['total'] == 168\n```\n\n## 边界条件\n- phase=None → classify TERMINAL，不进 plans\n- 未知相位 → 不进 plans，计数保留\n- review queue 本任务不动\n\n## TDD 规格\n- `test_plans_active_only`（对应 `backend/tests/integration/test_scheduler_read_model.py::test_plans_active_only`）\n- `test_counts_keep_all`（对应 `...::test_counts_keep_all`）\n- `test_unknown_phase_excluded`（对应 `...::test_unknown_phase_excluded`）\n\n## 接口契约\n- Consumes: 任务 3 的 `classify`、任务 13 的夹具\n- Produces: `/api/scheduler/state` 的 plans 行新增 `lifecycle` 字段\n\n## 对应上游决策点\n- arch 决策点 4：调度 read model active-only\n- test 决策点 4：读表面分区\n- test 决策点 5：read model 契约",
+   "test_command": "",
+   "status": "in_progress",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/integration/test_scheduler_read_model.py -v"
+   ],
+   "depends_on": [
+    "3",
+    "13",
+    "1",
+    "7",
+    "8",
+    "9",
+    "18",
+    "21",
+    "22",
+    "23",
+    "24",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "25",
+    "15"
+   ],
+   "updated_time": "2026-12-10T05:56:45.889751",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "28",
+   "title": "review queue 生命周期过滤与终态归档",
+   "description": "## 背景\nreview queue 只按决策状态过滤，终态计划的遗留 open 决策仍被当成待办。前置：任务 3/8/13/27。\n\n## 目标\nopen 决策交 active 计划，终态迁移归档遗留决策。\n\n## 修改位置\n- `backend/plan_scheduler/review_queue.py`：`build_review_queue` 增加 lifecycle 过滤\n- `backend/routes/scheduler.py`：`_review_queue` 使用过滤结果\n- `backend/routes/plans.py`：`POST /api/plan/{plan_id}/state` 在相位进入 terminal 时对 open 决策调用 archive_decision(reason='plan_terminal')\n\n## 输入示例\n```python\nopen 决策 × completed 计划；open 决策 × executing 计划；state 更新到 completed\n```\n\n## 输出示例\n```python\ncompleted 计划的决策不入列；executing 计划入列；状态更新后该计划 open 决策变 archived 且 answer 为空\n```\n\n## 边界条件\n- 归档失败 → WARNING，不阻断状态更新\n- 读取侧对 terminal 计划再做防御性排除\n- 未知计划相位 → classify TERMINAL，不入列\n\n## TDD 规格\n- `test_open_on_terminal_excluded`（对应 `backend/tests/integration/test_review_queue_lifecycle_filter.py::test_open_on_terminal_excluded`）\n- `test_open_on_active_included`（对应 `...::test_open_on_active_included`）\n- `test_terminal_transition_archives`（对应 `...::test_terminal_transition_archives`）\n- `test_read_side_defense_keeps_out`（对应 `...::test_read_side_defense_keeps_out`）\n\n## 接口契约\n- Consumes: 任务 3 的 classify、任务 8 的 archive_decision\n- Produces: review queue 入列矩阵与终态迁移归档副作用\n\n## 对应上游决策点\n- arch 决策点 4：open 交 active 计划\n- arch 决策点 2：终态迁移归档\n- test 决策点 4：review queue 矩阵",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/integration/test_review_queue_lifecycle_filter.py -v"
+   ],
+   "depends_on": [
+    "3",
+    "8",
+    "13",
+    "27",
+    "1",
+    "7",
+    "21",
+    "18",
+    "9",
+    "22",
+    "23",
+    "24",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "25",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "29",
+   "title": "决策投影 message 与归档元数据",
+   "description": "## 背景\n决策投影没有 message 与归档元数据，详情与历史无法消费。前置：任务 8/9/18/28。\n\n## 目标\n投影加法式增加 message 与归档字段，pending_decisions 保持 pending-only。\n\n## 修改位置\n- `backend/routes/hitl.py`：决策序列化函数（列表与按计划全量）\n- `backend/routes/plans.py`：`_pending_decisions_block` 保持 pending-only\n\n## 输入示例\n```python\n一条 archived 决策带 message_json；一条 pending 无 message\n```\n\n## 输出示例\n```python\n{'message': {...} | None, 'message_schema_version': 1 | None, 'archived_at': '...', 'archived_by': 'u1', 'archive_reason': 'stale'}\n```\n\n## 边界条件\n- message_json 非法 → message=null，question 原文仍在\n- 旧行无列值 → null\n- archived 决策仍出现在按计划全量列表\n- pending_decisions 不含 archived/answered\n\n## TDD 规格\n- `test_projection_message_object_or_null`（对应 `backend/tests/unit/test_plans_projection.py::test_projection_message_object_or_null`）\n- `test_archive_metadata_present`（对应 `...::test_archive_metadata_present`）\n- `test_pending_decisions_pending_only`（对应 `...::test_pending_decisions_pending_only`）\n\n## 接口契约\n- Consumes: 任务 8 的归档状态、任务 9 的 message 持久化\n- Produces: 决策投影新增可空字段 message/message_schema_version/archived_at/archived_by/archive_reason\n\n## 对应上游决策点\n- arch 决策点 2：归档元数据投影\n- test 决策点 4：pending_decisions 语义不变\n- test 决策点 5：投影加法式扩展",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_plans_projection.py -v"
+   ],
+   "depends_on": [
+    "8",
+    "9",
+    "18",
+    "28",
+    "1",
+    "7",
+    "21",
+    "23",
+    "22",
+    "27",
+    "24",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "25",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "30",
+   "title": "归档 HTTP 端点与输入校验",
+   "description": "## 背景\nHITL HTTP API 没有归档入口。前置：任务 8/29。\n\n## 目标\n新增归档端点，错误语义与已回答可区分。\n\n## 修改位置\n- `backend/routes/hitl.py`：`POST /api/hitl/decisions/{decision_id}/archive`，body `{reason}`，调用 archive_decision\n\n## 输入示例\n```python\nPOST /api/hitl/decisions/d1/archive {'reason': 'stale for 7 days'}\n```\n\n## 输出示例\n```python\n200 {'decision_id': 'd1', 'status': 'archived', 'archived_at': '...', 'archived_by': None, 'archive_reason': 'stale for 7 days'}\n```\n\n## 边界条件\n- 未知 id → 404\n- 已 answered/archived → 409，响应含现状\n- reason 空/超 500/非字符串 → 422\n- 畸形 JSON → 4xx 且无 500\n\n## TDD 规格\n- `test_archive_200_and_db_state`: 归档后 answer 列为空（对应 `backend/tests/api/test_hitl_archive_api.py::test_archive_200_and_db_state`）\n- `test_unknown_404`（对应 `...::test_unknown_404`）\n- `test_conflict_409`（对应 `...::test_conflict_409`）\n- `test_invalid_reason_422`（对应 `...::test_invalid_reason_422`）\n\n## 接口契约\n- Consumes: 任务 8 的 archive_decision、任务 29 的投影\n- Produces: `POST /api/hitl/decisions/{decision_id}/archive`\n\n## 对应上游决策点\n- arch 决策点 2：归档写入口\n- test 决策点 5：归档端点契约\n- test 决策点 10：归档输入校验",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/api/test_hitl_archive_api.py -v"
+   ],
+   "depends_on": [
+    "8",
+    "29",
+    "1",
+    "7",
+    "21",
+    "23",
+    "9",
+    "22",
+    "18",
+    "27",
+    "28",
+    "24",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "25",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "31",
+   "title": "API 契约与 OpenAPI 附加式基线",
+   "description": "## 背景\n归档端点与投影字段让 OpenAPI 快照过期，既有契约测试在任务开工时应当失败。前置：任务 29/30。\n\n## 目标\n钉住旧契约并更新 OpenAPI 快照与指纹。\n\n## 修改位置\n- 新建 `backend/tests/api/test_hitl_api_contract.py`\n- `backend/tests/api/openapi_snapshot.json`：更新为含归档端点与可空字段的新基线\n- `backend/tests/api/test_openapi_unchanged.py`：同步更新 BASELINE_FINGERPRINT\n\n## 输入示例\n```python\nanswer 成功/409/404；list 新旧字段；message 为对象或 null\n```\n\n## 输出示例\n```python\n旧字段逐字节保留；新字段可空；OpenAPI diff 只含新增端点与可空字段\n```\n\n## 边界条件\n- 删除字段或 required 收紧 → 门禁失败\n- 快照未更新 → fingerprint 失败\n- 快照与指纹必须在同一提交更新\n\n## TDD 规格\n- `test_answer_contract_unchanged`（对应 `backend/tests/api/test_hitl_api_contract.py::test_answer_contract_unchanged`）\n- `test_list_additive_fields`（对应 `...::test_list_additive_fields`）\n- `test_openapi_diff_is_additive`（对应 `...::test_openapi_diff_is_additive`）\n- `test_openapi_unchanged.py::test_snapshot_fingerprint` 在更新后转绿\n\n## 接口契约\n- Consumes: 任务 29 的投影、任务 30 的端点\n- Produces: 更新后的 OpenAPI 快照与指纹\n\n## 对应上游决策点\n- arch 决策点 2：加法式 API 扩展\n- test 决策点 5：契约与 OpenAPI 加法式门禁\n- test 决策点 10：错误形状不泄漏堆栈",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/api/test_hitl_api_contract.py -v",
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/api/test_openapi_unchanged.py -v"
+   ],
+   "depends_on": [
+    "29",
+    "30"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/api/test_hitl_api_contract.py",
+    "backend/tests/api/openapi_snapshot.json",
+    "backend/tests/api/test_openapi_unchanged.py"
+   ]
+  },
+  {
+   "id": "32",
+   "title": "前端决策锚点容器与卡片样式",
+   "description": "## 背景\n待决策区由 JS 动态创建，tasks-view 没有稳定锚点，样式表没有决策卡片规则。前置：无。\n\n## 目标\n增加 #pending-decisions 锚点与卡片/详情样式。\n\n## 修改位置\n- `frontend/index.html`：tasks-view 的 h2 之后新增 `<section id='pending-decisions'>`\n- `frontend/style.css`：新增 `.decision-card`、`.decision-anchor-target`、`.decision-detail` 与移动端单列规则，字体沿用 body 栈\n\n## 输入示例\n```html\n<section id='pending-decisions' class='decision-list'></section>\n```\n\n## 输出示例\n```css\n.decision-card { border: 1px solid var(--border); border-radius: 8px; }\n```\n\n## 边界条件\n- 重复 id → 静态门禁失败\n- 引入新字体 family → 门禁失败\n- 宽度 <600px → 卡片单列\n\n## TDD 规格\n- `test_anchor_section_exists`（对应 `backend/tests/static_gates/test_frontend_decision_containers.py::test_anchor_section_exists`）\n- `test_css_classes_defined`（对应 `...::test_css_classes_defined`）\n- `test_no_new_font_family`（对应 `...::test_no_new_font_family`）\n\n## 接口契约\n- Consumes: 既有 tasks-view 结构\n- Produces: `#pending-decisions` 锚点与三个 CSS 类\n\n## 对应上游决策点\n- arch 决策点 5：卡片与锚点架构\n- test 决策点 6：真实浏览器导航目标",
+   "test_command": "",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/static_gates/test_frontend_decision_containers.py -v"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "frontend/index.html",
+    "frontend/style.css",
+    "backend/tests/static_gates/test_frontend_decision_containers.py"
+   ]
+  },
+  {
+   "id": "33",
+   "title": "前端决策卡片渲染",
+   "description": "## 背景\n`pendingDecisionsHost` 只写一行 textContent，信息不可读。前置：任务 29/32。\n\n## 目标\n卡片展示来源、headline、时间与选项徽章。\n\n## 修改位置\n- `frontend/app.js`：`pendingDecisionsHost` 改为 `renderDecisionCards(decisions)`，全部 createElement + textContent\n\n## 输入示例\n```javascript\n[{decision_id: 'd1', source: 'failure_review', question: '重试?', message: {headline: 'H'}, options: ['retry', 'abort'], created_at: '2026-12-10T00:00:00Z'}]\n```\n\n## 输出示例\n```html\n<div class='decision-card' data-decision-id='d1'><span class='decision-source'>failure_review</span><h3>H</h3><span>2026-12-10</span><span class='decision-option'>retry</span>...</div>\n```\n\n## 边界条件\n- decisions 为空 → 显示「暂无待决策」\n- message=null → 用 question\n- created_at 缺失 → 不渲染时间行\n\n## TDD 规格\n- `test_card_renders_source_headline_time_options`（对应 `backend/tests/unit/test_frontend_decision_cards.py::test_card_renders_source_headline_time_options`）\n- `test_empty_state`（对应 `...::test_empty_state`）\n- `test_null_message_falls_back`（对应 `...::test_null_message_falls_back`）\n\n## 接口契约\n- Consumes: 任务 29 的投影、任务 32 的容器\n- Produces: `renderDecisionCards(decisions)` 与卡片 DOM 结构\n\n## 对应上游决策点\n- arch 决策点 5：卡片列表\n- test 决策点 6：E1 卡片场景",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_frontend_decision_cards.py -v"
+   ],
+   "depends_on": [
+    "29",
+    "32"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/static_gates/test_frontend_lifecycle_single_source.py",
+    "backend/tests/unit/test_frontend_decision_cards.py",
+    "backend/tests/unit/test_frontend_decision_detail.py",
+    "backend/tests/unit/test_frontend_decision_navigation.py",
+    "frontend/app.js"
+   ]
+  },
+  {
+   "id": "34",
+   "title": "前端详情四模块与历史区",
+   "description": "## 背景\n详情页没有 CPEA 模块与历史区。前置：任务 30/33。\n\n## 目标\n详情按 Context/Problem/Evidence/Action 渲染，历史可展开。\n\n## 修改位置\n- `frontend/app.js`：新增 `renderDecisionDetail(decision)` 与 `renderDecisionHistory(decisions)`，消费按计划全量列表\n\n## 输入示例\n```javascript\n{status: 'archived', message: {context: 'C', problem: 'P', evidence: ['E'], action: {recommendation: 'retry', rationale: 'R'}, option_explanations: [{option: 'retry', explanation: 'X'}]}, options: ['retry'], default_option: 'retry', archive_reason: 'stale'}\n```\n\n## 输出示例\n```html\n<section class='decision-detail'><h4>Context</h4><p>C</p><h4>Problem</h4><p>P</p><h4>Evidence</h4><p>E</p><h4>Action</h4><p>retry (R)</p></section>\n```\n\n## 边界条件\n- message=null → 四模块显示 question 原文与空 evidence\n- history 为空 → 显示「暂无历史」\n- evidence 含 URL/路径 → 文本原样，不转链接\n\n## TDD 规格\n- `test_detail_four_sections`（对应 `backend/tests/unit/test_frontend_decision_detail.py::test_detail_four_sections`）\n- `test_history_lists_archived_with_reason`（对应 `...::test_history_lists_archived_with_reason`）\n- `test_null_message_detail_fallback`（对应 `...::test_null_message_detail_fallback`）\n\n## 接口契约\n- Consumes: 任务 30 的归档端点、任务 33 的卡片\n- Produces: `renderDecisionDetail`、`renderDecisionHistory`\n\n## 对应上游决策点\n- arch 决策点 5：四模块详情与历史\n- test 决策点 6：E3 场景",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_frontend_decision_detail.py -v"
+   ],
+   "depends_on": [
+    "30",
+    "33"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/static_gates/test_frontend_lifecycle_single_source.py",
+    "backend/tests/unit/test_frontend_decision_cards.py",
+    "backend/tests/unit/test_frontend_decision_detail.py",
+    "backend/tests/unit/test_frontend_decision_navigation.py",
+    "frontend/app.js"
+   ]
+  },
+  {
+   "id": "35",
+   "title": "前端锚点导航与审核行跳转",
+   "description": "## 背景\n点击审核行跳到执行面板，而决策区在页面顶部。前置：任务 27/33/34。\n\n## 目标\n审核行点击精准滚动到决策锚点，并用负控证明不是执行面板。\n\n## 修改位置\n- `frontend/app.js`：`resumePlan`/`showTasksView` 后调用 `scrollToDecisionAnchor(decisionId)`；`renderReviewQueue` HITL 行携带 decision_id\n\n## 输入示例\n```javascript\n// 点击 review queue 行 {kind: 'hitl', decision_id: 'd1'}\n```\n\n## 输出示例\n```text\n#pending-decisions 矩形与视口相交；目标卡片有 decision-anchor-target class；execution-panel 不在视口\n```\n\n## 边界条件\n- 目标卡片不存在 → 不滚动，显示可见提示「该决策已不在待处理列表」\n- 锚点元素缺失 → 不抛\n\n## TDD 规格\n- `test_review_row_scrolls_to_anchor`（对应 `backend/tests/unit/test_frontend_decision_navigation.py::test_review_row_scrolls_to_anchor`）\n- `test_missing_card_shows_notice_no_scroll`（对应 `...::test_missing_card_shows_notice_no_scroll`）\n- `test_execution_panel_not_target`（对应 `...::test_execution_panel_not_target`）\n\n## 接口契约\n- Consumes: 任务 33 的 `renderDecisionCards`、任务 27 的 read model\n- Produces: `scrollToDecisionAnchor(decisionId)`\n\n## 对应上游决策点\n- arch 决策点 5：锚点一致导航\n- test 决策点 6：E2 与负控",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_frontend_decision_navigation.py -v"
+   ],
+   "depends_on": [
+    "27",
+    "33",
+    "34"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/static_gates/test_frontend_lifecycle_single_source.py",
+    "backend/tests/unit/test_frontend_decision_cards.py",
+    "backend/tests/unit/test_frontend_decision_detail.py",
+    "backend/tests/unit/test_frontend_decision_navigation.py",
+    "frontend/app.js"
+   ]
+  },
+  {
+   "id": "36",
+   "title": "前端调度页消费服务端生命周期",
+   "description": "## 背景\n`renderSchedulerCards` 全量渲染并可能维护第二张 phase 展示表。前置：任务 27/35。\n\n## 目标\n调度页只渲染服务端 plans，删除本地相位映射。\n\n## 修改位置\n- `frontend/app.js`：`renderSchedulerCards` 只消费 `plans` 与 `counts`；删除本地 phase→label 表\n\n## 输入示例\n```javascript\n{plans: [{plan_id: 'p1', phase_label: '执行中', lifecycle: 'active'}], counts: {total: 168}}\n```\n\n## 输出示例\n```text\n卡片数 == plans.length；app.js 无第二张 phase→展示映射\n```\n\n## 边界条件\n- plans 为空 → 空态\n- 服务端缺 phase_label → 显示原始 phase，不查本地表\n- counts 与 plans 不一致 → 计数照常显示\n\n## TDD 规格\n- `test_renders_only_server_plans`（对应 `backend/tests/static_gates/test_frontend_lifecycle_single_source.py::test_renders_only_server_plans`）\n- `test_no_local_phase_table`（对应 `...::test_no_local_phase_table`）\n- `test_missing_label_shows_raw_phase`（对应 `...::test_missing_label_shows_raw_phase`）\n\n## 接口契约\n- Consumes: 任务 27 的 read model 形状\n- Produces: 调度页单源渲染\n\n## 对应上游决策点\n- arch 决策点 4：前端不再维护第二张相位表\n- arch 决策点 5：只渲染服务端返回值\n- test 决策点 4：前端消费断言",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/static_gates/test_frontend_lifecycle_single_source.py -v"
+   ],
+   "depends_on": [
+    "27",
+    "35",
+    "33",
+    "34"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/static_gates/test_frontend_lifecycle_single_source.py",
+    "backend/tests/unit/test_frontend_decision_cards.py",
+    "backend/tests/unit/test_frontend_decision_detail.py",
+    "backend/tests/unit/test_frontend_decision_navigation.py",
+    "frontend/app.js"
+   ]
+  },
+  {
+   "id": "37",
+   "title": "修复任务复活轮次去重",
+   "description": "## 背景\n同轮同 failed_vp_id 的新修复任务与复活任务会产生两个写者。前置：任务 16（verification_loop 串行）。\n\n## 目标\n复活判定增加第四条排除并保留新任务。\n\n## 修改位置\n- `backend/verification_loop.py`：`_revive_failed_repair_task`/`_get_pending_repair_tasks` 构建本轮 `{failed_vp_id: 新任务 id}` 索引并跳过复活\n\n## 输入示例\n```python\nnew_pending = {'id': 'repair-30', 'failed_vp_id': 'VP-003'}\nold_failed = {'id': 'repair-29', 'failed_vp_id': 'VP-003'}\n```\n\n## 输出示例\n```python\n# 跳过复活，保留 repair-30；日志 repair_revive_skipped_for_round_duplicate 含 old_task_id/failed_vp_id/kept_task_id/round\n```\n\n## 边界条件\n- 不同 VP → 正常复活\n- 跨轮无新 pending → 照旧复活\n- attempt 上限/拆分父任务/状态重置三条排除优先级不变\n\n## TDD 规格\n- `test_same_round_same_vp_skips`（对应 `backend/tests/unit/test_repair_revive_round_dedup.py::test_same_round_same_vp_skips`）\n- `test_same_round_other_vp_revives`（对应 `...::test_same_round_other_vp_revives`）\n- `test_cross_round_revives`（对应 `...::test_cross_round_revives`）\n- `test_three_existing_exclusions_unchanged`（对应 `...::test_three_existing_exclusions_unchanged`）\n\n## 接口契约\n- Consumes: 本轮修复生成结果集合与 plan_tasks 状态\n- Produces: 复活判定第四条排除与结构化日志\n\n## 对应上游决策点\n- arch 决策点 6：修复队列唯一写者\n- test 决策点 7：同轮同 VP 矩阵",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_repair_revive_round_dedup.py -v"
+   ],
+   "depends_on": [
+    "16",
+    "19"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/unit/test_repair_revive_round_dedup.py",
+    "backend/tests/unit/test_repair_unusable_message_context.py",
+    "backend/tests/unit/test_terminal_prebuilt_message.py",
+    "backend/verification/orchestrator.py",
+    "backend/verification_loop.py"
+   ]
+  },
+  {
+   "id": "38",
+   "title": "安全静态门禁：决策渲染禁用危险 API",
+   "description": "## 背景\nheadline/CPEA/证据均来自 LLM，渲染路径若用 innerHTML 会形成存储型 XSS。前置：任务 33/34。\n\n## 目标\n静态门禁钉住决策渲染只用 textContent/createElement。\n\n## 修改位置\n- 新建 `backend/tests/static_gates/test_no_innerhtml_in_decision_render.py`\n\n## 输入示例\n```javascript\n// 扫描 renderDecisionCards/renderDecisionDetail/renderDecisionHistory 函数体\n```\n\n## 输出示例\n```text\nPASS: 0 处 innerHTML/insertAdjacentHTML/outerHTML\n```\n\n## 边界条件\n- 成员前缀 `el.innerHTML =` 与 `el['innerHTML']` 均命中\n- 注释中的字符串不误报\n- 非决策渲染函数不受限\n\n## TDD 规格\n- `test_decision_renderers_avoid_dangerous_apis`（对应 `backend/tests/static_gates/test_no_innerhtml_in_decision_render.py::test_decision_renderers_avoid_dangerous_apis`）\n- `test_member_prefixed_form_detected`: 变异探针证明断言负载（对应 `...::test_member_prefixed_form_detected`）\n\n## 接口契约\n- Consumes: 任务 33/34 的函数名\n- Produces: 安全静态门禁\n\n## 对应上游决策点\n- arch 决策点 5：渲染安全边界\n- test 决策点 10：静态扫描危险 API",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/static_gates/test_no_innerhtml_in_decision_render.py -v"
+   ],
+   "depends_on": [
+    "33",
+    "34"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/static_gates/test_no_innerhtml_in_decision_render.py"
+   ]
+  },
+  {
+   "id": "39",
+   "title": "损坏 message_json 与归档输入边界",
+   "description": "## 背景\nmessage_json 可能损坏或写入未知版本；归档 reason 可能含控制字符。前置：任务 1/21/30。\n\n## 目标\n损坏数据回退 message=null，归档输入不产生伪造日志。\n\n## 修改位置\n- `backend/hitl/store.py`：行解码容错（非法 JSON/未知版本/超大值 → message=None）\n- `backend/routes/hitl.py`：归档 reason 校验（拒绝换行与控制字符）\n\n## 输入示例\n```python\nmessage_json='{not json'; message_schema_version=999\n{'reason': 'line1\\nfake log line'}\n```\n\n## 输出示例\n```python\n读取投影 message=None，HTTP 200；含换行 reason → 422\n```\n\n## 边界条件\n- 超大 message_json（>1MB）→ 不解析，message=None\n- 未知 schema 版本 → message=None\n- reason 含换行/控制字符 → 422，不写日志\n\n## TDD 规格\n- `test_corrupt_json_reads_as_null`（对应 `backend/tests/unit/test_message_json_corrupt_read.py::test_corrupt_json_reads_as_null`）\n- `test_unknown_version_reads_as_null`（对应 `...::test_unknown_version_reads_as_null`）\n- `test_reason_control_chars_rejected`（对应 `backend/tests/api/test_archive_input_validation.py::test_reason_control_chars_rejected`）\n\n## 接口契约\n- Consumes: 任务 30 的归档端点、任务 29 的投影\n- Produces: 读取容错与输入校验\n\n## 对应上游决策点\n- arch 决策点 2：损坏数据按无消息回退\n- arch 决策点 5：历史区二次渲染安全\n- test 决策点 10：损坏数据与日志注入",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_message_json_corrupt_read.py backend/tests/api/test_archive_input_validation.py -v"
+   ],
+   "depends_on": [
+    "1",
+    "21",
+    "30",
+    "7",
+    "23",
+    "8",
+    "9",
+    "22",
+    "24",
+    "18",
+    "29",
+    "27",
+    "28",
+    "14",
+    "15-1",
+    "15-2",
+    "15-3",
+    "15-4",
+    "25",
+    "15"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/agent.py",
+    "backend/failure_review.py",
+    "backend/hitl/answer_consumers.py",
+    "backend/hitl/models.py",
+    "backend/hitl/service.py",
+    "backend/hitl/store.py",
+    "backend/plan_scheduler/review_queue.py",
+    "backend/postprocess/waits.py",
+    "backend/routes/hitl.py",
+    "backend/routes/plans.py",
+    "backend/routes/scheduler.py",
+    "backend/state_machine/db/schema.py",
+    "backend/state_machine/repositories/plan_task_repository.py",
+    "backend/tests/api/test_archive_input_validation.py",
+    "backend/tests/api/test_hitl_archive_api.py",
+    "backend/tests/integration/test_answer_consumers.py",
+    "backend/tests/integration/test_review_queue_lifecycle_filter.py",
+    "backend/tests/integration/test_scheduler_read_model.py",
+    "backend/tests/integration/test_terminal_no_requestion.py",
+    "backend/tests/integration/test_terminal_state_bookmark.py",
+    "backend/tests/unit/test_agent_terminal_message_context.py",
+    "backend/tests/unit/test_create_decision_message.py",
+    "backend/tests/unit/test_decision_dedup.py",
+    "backend/tests/unit/test_failure_review_message_context.py",
+    "backend/tests/unit/test_hitl_archive_service.py",
+    "backend/tests/unit/test_hitl_archive_store.py",
+    "backend/tests/unit/test_hitl_schema_migration.py",
+    "backend/tests/unit/test_http_postprocess_message_context.py",
+    "backend/tests/unit/test_message_json_corrupt_read.py",
+    "backend/tests/unit/test_plan_task_terminal_bookmark.py",
+    "backend/tests/unit/test_plans_projection.py"
+   ]
+  },
+  {
+   "id": "40",
+   "title": "存储型 XSS 浏览器用例",
+   "description": "## 背景\nLLM 消息落库后会在卡片与历史区反复渲染，需要真实浏览器验证。前置：任务 33/34/38。\n\n## 目标\n注入三类载荷，断言不执行且以字面文本呈现。\n\n## 修改位置\n- 新建 `backend/tests/e2e/test_hitl_xss.py`（pytestmark = pytest.mark.e2e）\n\n## 输入示例\n```python\npayloads = ['<img src=x onerror=window.__xss=1>', '\"><script>window.__xss=1</script>', 'javascript:window.__xss=1']\n```\n\n## 输出示例\n```python\npage.evaluate('window.__xss') is None；无 pageerror/unhandledrejection；卡片文本含载荷原文\n```\n\n## 边界条件\n- 历史区展开后重复断言（存储型 XSS 二次渲染）\n- message=null 时 question 载荷同样安全\n- 不依赖 CSP\n\n## TDD 规格\n- `test_payload_not_executed`（对应 `backend/tests/e2e/test_hitl_xss.py::test_payload_not_executed`）\n- `test_payload_rendered_literally`（对应 `...::test_payload_rendered_literally`）\n- `test_history_rerender_safe`（对应 `...::test_history_rerender_safe`）\n\n## 接口契约\n- Consumes: 任务 33/34 的渲染、真实 server 与浏览器驱动\n- Produces: nightly e2e 安全证据\n\n## 对应上游决策点\n- arch 决策点 5：渲染安全\n- test 决策点 10：浏览器运行时双证据",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/e2e/test_hitl_xss.py -v --timeout=1800"
+   ],
+   "depends_on": [
+    "33",
+    "34",
+    "38"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/e2e/test_hitl_xss.py"
+   ]
+  },
+  {
+   "id": "41",
+   "title": "性能预算：消息创建与调度读模型",
+   "description": "## 背景\n每次创建多一次有界 LLM 调用，调度读模型过滤后仍需承载全量聚合。前置：任务 6/27。\n\n## 目标\n钉住创建 P95、超时有界与调度 P95 预算。\n\n## 修改位置\n- 新建 `backend/tests/perf/test_hitl_perf.py`\n- 新建 `backend/tests/perf/test_scheduler_active_filter_perf.py`\n\n## 输入示例\n```python\n延迟桩件 0ms / 阈值内 / 超时；200 计划 + 50 open 决策\n```\n\n## 输出示例\n```text\n创建 P95 <= 1.5s；超时路径 <= 配置上限+200ms 且 message=None；scheduler P95 <= 800ms\n```\n\n## 边界条件\n- `load1 > 0.5*cpu_count` → skip 并记录「因负载推迟」\n- 未设 `PDT_LOAD_TEST=1` → skip\n- 结果写入 job summary\n\n## TDD 规格\n- `test_create_p95_budget`（对应 `backend/tests/perf/test_hitl_perf.py::test_create_p95_budget`）\n- `test_timeout_bounded`（对应 `...::test_timeout_bounded`）\n- `test_scheduler_p95_budget`（对应 `backend/tests/perf/test_scheduler_active_filter_perf.py::test_scheduler_p95_budget`）\n\n## 接口契约\n- Consumes: 任务 6 的 scene、任务 27 的 scheduler read model\n- Produces: 两个 perf 标记文件，随串行 lane 运行\n\n## 对应上游决策点\n- arch 决策点 1：有界模型调用\n- arch 决策点 4：读模型性能\n- test 决策点 9：性能预算与判闲",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "PDT_LOAD_TEST=1 /Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/perf/test_hitl_perf.py backend/tests/perf/test_scheduler_active_filter_perf.py -v --timeout=1800"
+   ],
+   "depends_on": [
+    "6",
+    "27"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/perf/test_hitl_perf.py",
+    "backend/tests/perf/test_scheduler_active_filter_perf.py"
+   ]
+  },
+  {
+   "id": "42",
+   "title": "存量五条过期决策归档脚本",
+   "description": "## 背景\n存量 1 条 failure_review + 4 条 repair-29 需要一次性归档关闭。前置：任务 8/13。\n\n## 目标\n提供 dry-run 默认、可重复执行且不覆盖 answer 的运维脚本。\n\n## 修改位置\n- 新建 `backend/scripts/archive_stale_hitl_decisions.py`（默认 dry-run，`--apply` 才写）\n\n## 输入示例\n```bash\nbackend/.venv/bin/python backend/scripts/archive_stale_hitl_decisions.py --db /tmp/state.db\n```\n\n## 输出示例\n```text\ndry-run: 5 stale decisions, 0 written\napply: 5 archived, 0 skipped\n```\n\n## 边界条件\n- 非 stale 的 open 决策不动\n- 未知 plan → 跳过并报告\n- 已被回答的决策 → 计入 skipped，不覆盖 answer\n- 第二次 apply → 0 条\n\n## TDD 规格\n- `test_dry_run_writes_nothing`（对应 `backend/tests/unit/test_archive_stale_hitl_decisions_script.py::test_dry_run_writes_nothing`）\n- `test_apply_archives_five`（对应 `...::test_apply_archives_five`）\n- `test_rerun_noop`（对应 `...::test_rerun_noop`）\n\n## 接口契约\n- Consumes: 任务 8 的 archive_decision、任务 13 的 stale_five_decisions 场景\n- Produces: `archive_stale_hitl_decisions.py` 运维入口\n\n## 对应上游决策点\n- arch 决策点 2：存量归档关闭\n- arch 决策点 3：去重后不再新建\n- test 决策点 3：存量场景复演\n- test 决策点 11：stale_five_decisions 夹具",
+   "test_command": "",
+   "status": "in_progress",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_archive_stale_hitl_decisions_script.py -v"
+   ],
+   "depends_on": [
+    "8",
+    "13"
+   ],
+   "updated_time": "2026-12-10T05:51:55.254654",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/scripts/archive_stale_hitl_decisions.py",
+    "backend/tests/unit/test_archive_stale_hitl_decisions_script.py"
+   ]
+  },
+  {
+   "id": "43",
+   "title": "CI 编排门禁：e2e 标记与 PR 清单冻结",
+   "description": "## 背景\ne2e 标记与 PR e2e 显式清单是两套机制，漏标记会落进 gate unit lane。前置：任务 40。\n\n## 目标\n静态门禁钉住标记与清单形状。\n\n## 修改位置\n- 新建 `backend/tests/static_gates/test_hitl_ci_arrangement.py`\n\n## 输入示例\n```python\n# 扫描 .github/workflows/ci.yml 的 PR e2e 清单与 nightly 收集命令\n```\n\n## 输出示例\n```text\nPR e2e 清单 == 存量 4 文件；nightly 为整树 -m 'e2e and not time_sensitive'；新增 e2e 文件均带 e2e 标记\n```\n\n## 边界条件\n- 新 e2e 文件漏标记 → 失败\n- PR 清单被追加 → 失败（本次决策不改清单）\n- marker 拼写错误 → strict-markers 已失败\n\n## TDD 规格\n- `test_pr_e2e_allowlist_frozen`（对应 `backend/tests/static_gates/test_hitl_ci_arrangement.py::test_pr_e2e_allowlist_frozen`）\n- `test_nightly_collects_whole_tree`（对应 `...::test_nightly_collects_whole_tree`）\n- `test_new_e2e_files_marked`（对应 `...::test_new_e2e_files_marked`）\n\n## 接口契约\n- Consumes: 任务 40 的 e2e 文件与 `.github/workflows/ci.yml`\n- Produces: 编排静态门禁\n\n## 对应上游决策点\n- test 决策点 12：标记与清单两套机制",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/static_gates/test_hitl_ci_arrangement.py -v"
+   ],
+   "depends_on": [
+    "40"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/static_gates/test_hitl_ci_arrangement.py"
+   ]
+  },
+  {
+   "id": "44",
+   "title": "E2E 基建与卡片/锚点/四模块场景",
+   "description": "## 背景\n需要在真实 server、真实 SQLite、真实浏览器上验证卡片、锚点与详情。前置：任务 27/32/33/34/35。\n\n## 目标\n搭 E2E 支撑模块并实现 E1-E3。\n\n## 修改位置\n- 新建 `backend/tests/e2e/hitl_lifecycle_support.py`：真实 server 起停、桩件 provider、DB 断言助手、Playwright 驱动\n- 新建 `backend/tests/e2e/test_hitl_lifecycle_e2e.py`：E1-E3，pytestmark = pytest.mark.e2e\n\n## 输入示例\n```bash\nPDT_HOST=127.0.0.1 PDT_PORT=<free> PDT_STATE_DB_PATH=$TMP/state.db PDT_PLANS_DIR=$TMP/plans PDT_LLM_MODE=scripted backend/.venv/bin/python -m backend.server\n```\n\n## 输出示例\n```text\nE1 卡片含来源/headline/时间/选项；E2 锚点与视口相交且执行面板不是目标；E3 四模块与证据可见\n```\n\n## 边界条件\n- 浏览器不可用 → skip 并给原因\n- 桩件支持合法/非法 JSON/超时/500 四模式\n- 等待一律有界轮询，无固定 sleep\n- 可见性用 checkVisibility + elementFromPoint + 矩形相交\n\n## TDD 规格\n- `test_e1_cards_render`（对应 `backend/tests/e2e/test_hitl_lifecycle_e2e.py::test_e1_cards_render`）\n- `test_e2_anchor_navigation_with_negative_control`（对应 `...::test_e2_anchor_navigation_with_negative_control`）\n- `test_e3_detail_four_modules`（对应 `...::test_e3_detail_four_modules`）\n\n## 接口契约\n- Consumes: 任务 35 的锚点、任务 33/34 的渲染\n- Produces: `hitl_lifecycle_support.py` 供最终验收任务复用\n\n## 对应上游决策点\n- arch 决策点 5：卡片/锚点/详情\n- test 决策点 6：E1-E3",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/e2e/test_hitl_lifecycle_e2e.py -v --timeout=1800"
+   ],
+   "depends_on": [
+    "27",
+    "32",
+    "33",
+    "34",
+    "35"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/e2e/hitl_lifecycle_support.py",
+    "backend/tests/e2e/test_hitl_lifecycle_e2e.py"
+   ]
+  },
+  {
+   "id": "45",
+   "title": "端到端验收：回答/归档/历史/重启持久化",
+   "description": "## 背景\n最后一条用户链路需要端到端验收：创建、卡片、锚点、回答或归档、历史、重启持久化。前置：任务 19/24/25/30/31/36/39/41/44。\n\n## 目标\n用真实进程 + 真实 SQLite + 真实 HTTP + 真实浏览器完成 E4-E7 验收。\n\n## 修改位置\n- 新建 `backend/tests/e2e/test_hitl_lifecycle_acceptance_e2e.py`（pytestmark = pytest.mark.e2e，导入任务 44 的 support）\n\n## 输入示例\n```bash\nPDT_HOST=127.0.0.1 PDT_PORT=<free> PDT_STATE_DB_PATH=$TMP/state.db PDT_PLANS_DIR=$TMP/plans PDT_LLM_MODE=scripted backend/.venv/bin/python -m backend.server\n```\n\n模拟用户输入：在回答框输入备注并点击「回答」；点击「归档」并在二次确认框输入 reason 后确认。\n\n## 输出示例\n```text\nE4 回答 → DB status='answered'、相位推进、卡片移出 open 进入历史\nE5 归档 → archived_at/by/reason 已写、answer 为空、相位与 plan_tasks 不变、调度页不再出现\nE6 非法 JSON → 页面显示 question 原文且决策可回答\nE7 kill 重启同库 → 历史与归档信息完整\n```\n\n## 边界条件\n- 「可见」用 checkVisibility + elementFromPoint + 矩形相交，不用 innerText\n- 「无 JS 异常」用 pageerror/unhandledrejection 计数，不数 console 404\n- 失败保留 server.log、Playwright 截图与 DB 快照路径\n\n## TDD 规格\n- `test_e4_answer_via_ui`（对应 `backend/tests/e2e/test_hitl_lifecycle_acceptance_e2e.py::test_e4_answer_via_ui`）\n- `test_e5_archive_via_ui_with_db_negative_control`（对应 `...::test_e5_archive_via_ui_with_db_negative_control`）\n- `test_e6_invalid_json_falls_back_to_question`（对应 `...::test_e6_invalid_json_falls_back_to_question`）\n- `test_e7_restart_persists_history`（对应 `...::test_e7_restart_persists_history`）\n\n## 接口契约\n- Consumes: 任务 44 的 support、任务 30 的归档端点、任务 24/25 的答案消费\n- Produces: 端到端验收证据（DB 断言、Playwright 截图、server.log）\n\n## 对应上游决策点\n- arch 决策点 2：归档终态\n- arch 决策点 3：答案消费者\n- arch 决策点 4：读表面分区\n- arch 决策点 5：前端链路\n- test 决策点 3：答案与归档副作用\n- test 决策点 5：HTTP 契约冒烟\n- test 决策点 6：E4-E7\n- test 决策点 10：XSS 与历史二次渲染",
+   "test_command": "",
+   "status": "pending",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/e2e/test_hitl_lifecycle_acceptance_e2e.py -v --timeout=1800"
+   ],
+   "depends_on": [
+    "19",
+    "24",
+    "25",
+    "30",
+    "31",
+    "36",
+    "39",
+    "41",
+    "44"
+   ],
+   "updated_time": null,
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/tests/e2e/test_hitl_lifecycle_acceptance_e2e.py"
+   ]
+  },
+  {
+   "id": "46",
+   "title": "对齐 composer 测试的终局分析 provenance 断言",
+   "description": "## 背景\n任务 5 把 composer 复用路径的 provenance 标签定为 `terminal_analysis`（`backend/hitl/message.py` 的 `GENERATED_BY_TERMINAL`），而任务 2 写在 `backend/tests/unit/test_message_composer.py` 里的三处断言还写着旧值 `prebuilt`。执行器上一轮把对这个文件的越界写入按任务基线回滚，于是那三处断言现在停在 `prebuilt`，与 `message.py` 的实际产出对不上：`backend/.venv/bin/python -m pytest backend/tests/unit/test_message_composer.py -q` 当前 3 failed / 12 passed。\n\n## 目标\n只动这一个文件，把三处 provenance 断言对齐到 composer 的实际产出。\n\n## 修改位置\n- `backend/tests/unit/test_message_composer.py`：\n  - `test_prebuilt_analysis_makes_no_model_call`（第 317 行）\n  - `test_prebuilt_terminal_analysis_becomes_a_message`（第 355 行）\n  - `test_prebuilt_analysis_uses_the_terminal_validator`（第 410 行）\n  三处 `assert message.generated_by == \"prebuilt\"` 改为 `assert message.generated_by == \"terminal_analysis\"`\n\n## 具体改法\n把这三行断言的期望值改成 `\"terminal_analysis\"` 即可；也可以直接 `git checkout HEAD -- backend/tests/unit/test_message_composer.py`（HEAD 里已经是这三个值）。不要动这两个测试的其它断言，不要动 `backend/hitl/message.py`，不要动任何其它文件——写本任务声明之外的路径会被执行器按基线回滚，并让本任务判失败。\n\n## 验收\n- `backend/.venv/bin/python -m pytest backend/tests/unit/test_message_composer.py -q` → 15 passed, 0 failed\n- 回归：`backend/.venv/bin/python -m pytest backend/tests/unit/test_message_reuse.py -q` → 9 passed, 0 failed\n\n## 位置说明\n本任务是任务 5 写契约失败（undeclared_write）后按失败分类补的定向任务：被拒路径正是 `backend/tests/unit/test_message_composer.py`，所以由本任务单独持有该路径。任务 5 先跑本任务再复核，顺序由依赖边保证。",
+   "test_command": "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_message_composer.py -v",
+   "status": "completed",
+   "model_type": "medium",
+   "test_commands": [
+    "/Users/me/Documents/GitHub/Local-PDT/product-development-team/backend/.venv/bin/python -m pytest backend/tests/unit/test_message_composer.py -v"
+   ],
+   "depends_on": [
+    "2",
+    "5"
+   ],
+   "updated_time": "2026-12-10T04:26:44.326663",
+   "failure_reason": null,
+   "project_dir": "/Users/me/Documents/GitHub/Local-PDT/product-development-team-dev",
+   "files_to_modify": [
+    "backend/hitl/message.py",
+    "backend/tests/unit/test_message_composer.py",
+    "backend/tests/unit/test_message_reuse.py"
+   ]
+  }
+ ]
+}
