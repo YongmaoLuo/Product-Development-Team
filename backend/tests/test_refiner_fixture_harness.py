@@ -37,6 +37,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Set
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -44,6 +45,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from tests.fixtures.refiner_15 import harness as harness_module  # noqa: E402
 from tests.fixtures.refiner_15.harness import (  # noqa: E402
     load_fixture,
     load_provenance,
@@ -271,6 +273,69 @@ def test_replay_refine_writes_only_under_project_dir(
     payload = json.loads(written.read_text(encoding="utf-8"))
     assert [task["id"] for task in payload] == [
         task["id"] for task in refined
+    ]
+
+
+@pytest.mark.unit
+def test_replay_refine_uses_a_mock_model_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model boundary is a mock, and the reply is the one we handed in.
+
+    A replay must not reach a provider -- and it must not reach a
+    hand-written merge either.  The boundary is a ``MagicMock`` whose
+    ``query_json`` answers ``{"tasks": reply}``, so the task list that
+    comes out is the list the model was given, which is what makes a
+    replay a replay and not a second implementation.
+
+    The mock is recorded here rather than taken on trust: the harness
+    builds its model boundary out of ``harness.MagicMock``, and the
+    recorded instance shows what the refiner was actually handed.
+    """
+    base = load_fixture()
+    reply = [dict(task, title=f"REPLAYED::{task['title']}") for task in base]
+    recorded = []
+
+    class _RecordingMock(MagicMock):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            recorded.append(self)
+
+    monkeypatch.setattr(harness_module, "MagicMock", _RecordingMock)
+
+    refined = replay_refine(base, tmp_path / "proj", reply_tasks=reply)
+
+    # The recorded list grows while it is inspected -- reading an
+    # attribute off a mock can build a child mock, and every child is
+    # recorded too -- so it is snapshotted before it is walked.
+    candidates = list(recorded)
+    boundaries = [
+        mock
+        for mock in candidates
+        if isinstance(mock.query_json.return_value, dict)
+        and "tasks" in mock.query_json.return_value
+    ]
+    assert boundaries, "the replay must drive the model through a MagicMock"
+
+    boundary = boundaries[0]
+    assert boundary.query_json.called, "the replay must ask the model"
+
+    # The boundary answers the caller's reply.  The comparison is on
+    # ids and titles rather than on the whole rows: the merge rewrites
+    # ``depends_on`` on the model's own copy of the rows, so the rows
+    # the mock still holds are not byte-identical to the ones the caller
+    # passed -- but they are the ones the caller passed, and the
+    # caller's own reply is untouched.
+    answered = boundary.query_json.return_value["tasks"]
+    assert [task["id"] for task in answered] == [task["id"] for task in reply]
+    assert [task["title"] for task in answered] == [
+        task["title"] for task in reply
+    ]
+
+    # And the reply is what came out: the merge carried the model's
+    # titles, not the candidates' own.
+    assert [task["title"] for task in refined] == [
+        task["title"] for task in reply
     ]
 
 

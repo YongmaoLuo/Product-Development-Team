@@ -65,6 +65,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from unittest.mock import MagicMock
 
 #: The backend package directory.  ``refiner`` and its siblings are
 #: imported as top-level modules, which is how the backend runs.
@@ -376,8 +377,6 @@ def replay_refine(
     Returns:
         The refined task list.
     """
-    from unittest.mock import MagicMock
-
     from refiner import TaskRefiner
 
     candidates = [copy.deepcopy(dict(task)) for task in tasks]
