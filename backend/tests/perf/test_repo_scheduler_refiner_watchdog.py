@@ -24,14 +24,14 @@ executor relies on between verification rounds:
    in-degree map linearly per iteration (rather than per layer)
    would push the wall time past 2s on the 500-item workload.
 
-3. ``test_refiner_rewrite_split_depends_on_wall_time_under_1s`` —
-   the refiner's static helper
-   :func:`TaskRefiner._rewrite_split_depends_on` mutates a 200-task
-   list with 40 stale ``depends_on`` references in < 1s. The
-   refiner is on the hot path of every retry round; the rewrite
-   step is what fixed the 2026-07-16 production dead loop, so its
-   perf budget has to stay tight enough that adding more stale
-   refs in a future plan does not regress into a per-second tail.
+3. ``test_refiner_resolver_wall_time_under_1s`` — the canonical
+   resolver :func:`framework.task_graph.resolve` expands 40 parent
+   references over a 200-task plan in < 1s. The resolver is the one
+   place that reads a ``depends_on`` edge (architecture decision
+   point 1: dependencies are resolved, never rewritten), and every
+   scheduling round resolves every edge of every task, so its budget
+   has to stay tight enough that a future plan with more parent
+   references does not regress into a per-second tail.
 
 4. ``test_watchdog_compute_progress_token_wall_time_under_1s`` —
    :func:`compute_progress_token` digests a 1000-row snapshot in
@@ -95,7 +95,7 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from base_executor import _build_layers  # noqa: E402
-from refiner import TaskRefiner  # noqa: E402
+from framework import task_graph  # noqa: E402
 from task_repository import TaskRepository  # noqa: E402
 from tests import _host_load  # noqa: E402
 from watchdog import compute_progress_token  # noqa: E402
@@ -351,96 +351,126 @@ def test_scheduler_build_layers_wall_time_under_2s():
 
 
 # =============================================================================
-# 3. refiner._rewrite_split_depends_on — wall time < 1s for 200 rows
+# 3. framework.task_graph.resolve — wall time < 1s for 200 tasks / 40 parent refs
 # =============================================================================
 
 
-def test_refiner_rewrite_split_depends_on_wall_time_under_1s():
-    """200-task list with 40 stale ``depends_on`` references must
-    finish the rewrite step in < 1s.
+def test_refiner_resolver_wall_time_under_1s():
+    """The canonical resolver expands 40 parent references over a
+    200-task plan in < 1s.
 
-    The refiner is on the hot path of every retry round; the
-    rewrite step is what fixed the 2026-07-16 production dead
-    loop, so its perf budget has to stay tight enough that adding
-    more stale refs in a future plan does not regress into a
-    per-second tail.
+    The resolver is the one place that reads a ``depends_on`` edge:
+    architecture decision point 1 says dependencies are resolved,
+    never rewritten, so the parent/child id equivalence lives in
+    exactly one function. Every scheduling round resolves every edge
+    of every task, so the resolver sits on the hot path of every
+    round; its budget has to stay tight enough that a future plan
+    with more parent references does not regress into a per-second
+    tail.
 
     Test fixture shape (no real LLM call):
 
-      * 200 surviving tasks, ids ``s0..0`` through ``s0..199``.
-      * 5 fake split parents (``P1`` … ``P5``) and 40 child tasks
-        that replace them; the children carry hierarchical ids
-        (``P1-1`` … ``P5-8``).
-      * 40 of the surviving tasks carry ``depends_on: ["Pi"]``
-        for some ``Pi`` — those are the stale refs the rewrite
-        must fix.
+      * a 200-task plan: 40 breakdown children (5 split parents x 8
+        children each) plus 160 surviving tasks with ids ``s0..0``
+        through ``s0..159``;
+      * the 5 split parents (``P1`` … ``P5``) are rows that were
+        replaced by their children, so they are **not** ids of the
+        plan any more;
+      * 40 of the surviving tasks carry ``depends_on: ["Pi"]`` —
+        the parent references the resolver has to expand to the
+        parent's children.
     """
 
     _skip_if_host_too_busy()
 
-    n_surviving = 200
-    n_stale_refs = 40
-    n_splits = 5
-    children_per_split = 8
+    n_tasks = 200
+    n_parents = 5
+    children_per_parent = 8
+    n_parent_refs = 40
 
-    # Surviving tasks with id ``s0..i``.
-    new_tasks: list[dict] = [
-        {"id": f"s0..{i}", "depends_on": [], "title": f"s {i}"}
-        for i in range(n_surviving)
-    ]
-    # Add the split children (hierarchical ids).
+    # The breakdown children that replaced the split parents.
     children_by_parent: dict[str, list[str]] = {}
-    for split_idx in range(n_splits):
-        parent_id = f"P{split_idx + 1}"
-        children_by_parent[parent_id] = []
-        for child_idx in range(children_per_split):
-            child_id = f"{parent_id}-{child_idx + 1}"
-            new_tasks.append(
-                {"id": child_id, "depends_on": [], "title": child_id}
-            )
-            children_by_parent[parent_id].append(child_id)
-    # Inject ``n_stale_refs`` stale refs onto the surviving tasks.
-    # We cycle through the parents so each stale ref points at a
-    # real (rewritten) parent.
+    child_ids: list[str] = []
+    for parent_idx in range(n_parents):
+        parent_id = f"P{parent_idx + 1}"
+        children_by_parent[parent_id] = [
+            f"{parent_id}-{child_idx + 1}"
+            for child_idx in range(children_per_parent)
+        ]
+        child_ids.extend(children_by_parent[parent_id])
+
+    # The surviving tasks fill the rest of the plan.
+    surviving_ids = [
+        f"s0..{i}" for i in range(n_tasks - len(child_ids))
+    ]
+
+    # 40 of the surviving tasks still name a split parent. We cycle
+    # through the parents so each parent is named 8 times.
     parent_ids = list(children_by_parent.keys())
-    for i in range(n_stale_refs):
-        stale_parent = parent_ids[i % len(parent_ids)]
-        new_tasks[i]["depends_on"] = [stale_parent]
+    depends_on_by_task: dict[str, list[str]] = {}
+    for i in range(n_parent_refs):
+        depends_on_by_task[surviving_ids[i]] = [
+            parent_ids[i % len(parent_ids)]
+        ]
+    # The parent references the plan still carries, in task order.
+    parent_refs: list[str] = [
+        deps[0] for deps in depends_on_by_task.values()
+    ]
 
-    # The rewrite itself: the static helper is what the perf
-    # contract pins. It walks ``new_tasks`` once to build the
-    # children-by-parent map, then walks ``new_tasks`` again to
-    # rewrite stale deps.
-    start = time.monotonic()
-    rewrites = TaskRefiner._rewrite_split_depends_on(new_tasks, existing_tasks_map={})
-    wall_time = time.monotonic() - start
+    # Every id of the plan — the parents are gone, only their
+    # children decide their work.
+    ids = frozenset(child_ids) | frozenset(surviving_ids)
 
-    # 1. The rewrite count matches the number of stale refs we
-    #    injected.
-    assert rewrites == n_stale_refs, (
-        f"expected {n_stale_refs} rewrites, got {rewrites}"
+    # 0. The fixture is the shape the budget is about: a 200-task
+    #    plan carrying 40 parent references.
+    assert len(ids) == n_tasks, (
+        f"expected a {n_tasks}-task plan, got {len(ids)} ids"
+    )
+    assert len(depends_on_by_task) == n_parent_refs, (
+        f"expected {n_parent_refs} parent references, got "
+        f"{len(depends_on_by_task)}"
     )
 
-    # 2. Every stale ref was replaced by its children.
-    for i in range(n_stale_refs):
-        stale_parent = parent_ids[i % len(parent_ids)]
-        deps = new_tasks[i]["depends_on"]
-        assert stale_parent not in deps, (
-            f"task s0..{i} still depends on the stale parent {stale_parent}; "
-            f"expected the rewrite to replace it with the parent's children"
+    # The resolver itself: one call per parent reference.
+    start = time.perf_counter()
+    resolved = [task_graph.resolve(p, ids, set()) for p in parent_refs]
+    wall_time = time.perf_counter() - start
+
+    # 1. Every parent reference resolved to the parent's children.
+    #    Without this the budget would be measuring nothing: a
+    #    resolver that answered "dangling" for every reference would
+    #    be fast and green.
+    for parent_id, outcome in zip(parent_refs, resolved):
+        assert not isinstance(outcome, task_graph.Dangling), (
+            f"parent reference {parent_id} did not resolve: {outcome!r}"
         )
-        # Every child of ``stale_parent`` should be present.
-        for child in children_by_parent[stale_parent]:
-            assert child in deps, (
-                f"task s0..{i} should depend on child {child} of "
-                f"{stale_parent} after rewrite, but it doesn't"
-            )
+        assert outcome.outcome == "ok", (
+            f"parent reference {parent_id} resolved to outcome "
+            f"{outcome.outcome!r}, expected 'ok'"
+        )
+        assert outcome.existing_ids == frozenset(children_by_parent[parent_id]), (
+            f"parent reference {parent_id} resolved to "
+            f"{sorted(outcome.existing_ids)}, expected exactly its breakdown "
+            f"children {sorted(children_by_parent[parent_id])}"
+        )
+        assert parent_id not in outcome.existing_ids, (
+            f"parent reference {parent_id} resolved to itself; the parent row "
+            f"was replaced by its children"
+        )
+
+    # 2. No resolved id is outside the plan — the resolver never
+    #    invents an id.
+    decided = frozenset().union(*(r.existing_ids for r in resolved))
+    assert decided <= ids, (
+        f"resolver returned ids that are not in the plan: "
+        f"{sorted(decided - ids)}"
+    )
 
     # 3. Wall time is the perf smoke budget.
     assert wall_time < 1.0, (
-        f"expected _rewrite_split_depends_on(200 tasks, 40 stale refs) "
-        f"to finish in < 1s, got {wall_time:.2f}s — the rewrite is "
-        f"doing O(n²) work (should be O(n) per pass)"
+        f"expected task_graph.resolve(200 tasks, 40 parent refs) "
+        f"to finish in < 1s, got {wall_time:.2f}s — the resolver is "
+        f"doing O(n²) work (should be O(ids + children) per call)"
     )
 
 
