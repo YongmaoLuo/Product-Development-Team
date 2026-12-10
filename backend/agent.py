@@ -147,6 +147,13 @@ from plan_sessions import (
 from plan_state import DEFAULT_PLAN_KIND, PlanState
 from hitl import service as hitl_service
 from utils.atomic_io import atomic_write_json
+# The resolver is imported as a MODULE, not as a function, so the call
+# site below looks it up on the module at call time.  That keeps the
+# executor on the very same function object the validator side uses —
+# and it keeps the call surface observable (``tests/
+# test_agent_resolve_wiring.py`` counts the calls), so a second
+# implementation of the parent/child rule cannot creep back in here.
+from framework import task_graph
 from framework.task_graph import DanglingTaskDependency, find_dangling_references
 from framework.prompts import INLINE_SPEC_CODE_REVIEW_PROMPT
 from framework.ids import find_plan_ids, scrub_plan_ids
@@ -616,30 +623,21 @@ def strip_framework_result_trailer(text: str) -> str:
     return "\n".join(lines).rstrip()
 
 
-def _breakdown_children(task_id: str, by_id: dict) -> list:
-    """Tasks that are breakdown children of ``task_id``.
-
-    The one definition of "``X`` was split" in this codebase:
-    ``refiner.py:436`` (``superseded = {oid for oid in old_ids -
-    returned_ids if any(cid.startswith(f"{oid}-") for ...)}``) and
-    ``refiner_structure.py:383`` both use the ``<parent>-`` prefix test,
-    so this uses it too — a criterion that disagreed with the writers
-    would stamp depth onto rows the writers consider something else.
-
-    Returns them in ``by_id`` order so the resolver's reason token is
-    stable across runs (the dispatcher logs it verbatim).
-    """
-    prefix = task_id + "-"
-    return [t for tid, t in by_id.items() if tid.startswith(prefix)]
-
-
 def _resolve_upstream_candidates(upstream_id: str, by_id: dict) -> tuple:
     """Resolve one ``depends_on`` entry to the candidates that must pass.
 
+    The rule itself lives in :func:`framework.task_graph.resolve` — one
+    function owns the parent/child id equivalence, so the executor and
+    the validator cannot read the same dependency edge two different
+    ways.  This function only turns the resolver's answer back into task
+    objects.
+
     Returns ``(candidates, outcome)`` where ``outcome`` is one of:
 
-      * ``"ok"`` — ``candidates`` is the non-empty list of tasks whose
-        status decides this dependency;
+      * ``"ok"`` — ``candidates`` are the tasks whose status decides
+        this dependency.  The list may be **empty**: a superseded
+        upstream with no children is an inert pointer that blocks
+        nothing;
       * ``"missing"`` — neither a row nor any child carries this id.
 
     Why ``superseded`` expands (2026-10-16)
@@ -657,7 +655,9 @@ def _resolve_upstream_candidates(upstream_id: str, by_id: dict) -> tuple:
 
     The expansion is **recursive** because a child can itself have been
     split (``12-1`` → ``12-1-1``/``12-1-2``); stopping at one level would
-    just move the deadlock one level down.
+    just move the deadlock one level down.  The recursion lives in the
+    resolver, which is also where the "a child that was itself split
+    contributes its own leaves, never itself" rule lives.
 
     A ``superseded`` upstream with **no** children resolves to no
     candidates at all, which is deliberately *not* routed to the
@@ -668,34 +668,26 @@ def _resolve_upstream_candidates(upstream_id: str, by_id: dict) -> tuple:
     ``upstream_superseded_no_children`` so an operator can see it. This
     is the "no status may be a silent fallback" rule applied: an inert
     ``superseded`` row blocks nothing and says so out loud.
+
+    The candidates come back in ``by_id`` insertion order: the resolver
+    answers with a *set* of ids, and the dispatcher logs the candidates
+    verbatim, so the order has to be pinned by the caller — a log that
+    reorders itself between runs is a log nobody can diff.
     """
-    upstream = by_id.get(upstream_id)
-    if upstream is not None and getattr(upstream, "status", None) != "superseded":
-        return [upstream], "ok"
-    # Either absent (split parents can be pruned) or explicitly
-    # superseded — both mean "the answer lives in the children".
-    children = _breakdown_children(upstream_id, by_id)
-    if not children:
-        return ([], "ok") if upstream is not None else ([], "missing")
-    resolved: list = []
-    for child in children:
-        # A child that was itself split contributes its own children,
-        # never itself — it is a pointer row for the same reason its
-        # parent is. A child that was NOT split contributes itself.
-        #
-        # No cycle guard is needed and adding one would hide a real
-        # defect: every step takes a child whose id starts with
-        # ``<this id>-``, so the id strictly grows and the recursion is
-        # bounded by the longest id in the plan. A loop is not
-        # constructible here, which is why this is a note rather than a
-        # ``seen`` set.
-        sub, outcome = _resolve_upstream_candidates(child.id, by_id)
-        if outcome == "missing":
-            continue
-        for c in sub:
-            if not any(r.id == c.id for r in resolved):
-                resolved.append(c)
-    return resolved, "ok"
+    superseded = {
+        task_id
+        for task_id, task in by_id.items()
+        if getattr(task, "status", None) == "superseded"
+    }
+    resolved = task_graph.resolve(upstream_id, by_id.keys(), superseded)
+    if isinstance(resolved, task_graph.Dangling):
+        return [], "missing"
+    candidates = [
+        task
+        for task_id, task in by_id.items()
+        if task_id in resolved.existing_ids
+    ]
+    return candidates, "ok"
 
 
 def is_dependency_ready(task, all_tasks) -> tuple[bool, str]:
@@ -787,22 +779,13 @@ def is_dependency_ready(task, all_tasks) -> tuple[bool, str]:
         if upstream_id == task.id:
             return False, f"missing_upstream:{upstream_id}"
 
-        # Prefix-aware resolver: if the
-        # ``upstream_id`` is not present as a literal task id, the
-        # refiner may have split the original parent task into a
-        # ``<upstream_id>-N`` hierarchy. Expand the dep to cover
-        # every child whose id starts with ``upstream_id + "-"``.
-        # If the parent id IS present, we still require it to be
-        # in a success terminal status — the dep is logically
-        # satisfied by the parent running and completing.
-        candidates: list = []
-        outcome = "ok"
-        # Resolve through ``superseded`` pointers: a ``superseded``
-        # upstream is replaced by its breakdown children (recursively).
-        # A plain non-superseded upstream resolves to itself. The
-        # children list is built dynamically — the plan can shrink or
-        # grow between dispatcher passes and we want the match to
-        # reflect the current plan state.
+        # The expansion of a dependency id is the resolver's job, not
+        # this gate's: ``_resolve_upstream_candidates`` asks
+        # ``framework.task_graph.resolve`` which tasks decide this
+        # dependency — the breakdown children when the parent was
+        # split or superseded, the parent itself when it is still
+        # there.  The plan can shrink or grow between dispatcher
+        # passes, and the match reflects the current plan state.
         candidates, outcome = _resolve_upstream_candidates(
             upstream_id, by_id,
         )
