@@ -964,10 +964,8 @@ class TaskRefiner:
         kept — losing a task to an incomplete answer is worse than
         keeping one the model would have removed.
 
-        Preserved rows are deep-copied. ``_finalize_candidate`` →
-        ``mutate_structure`` rewrites ``depends_on``/``description`` in
-        place, and without the copy those writes would land on the
-        caller's own ``current_tasks`` dicts — which
+        Preserved rows are deep-copied, so the returned list never
+        aliases the caller's own ``current_tasks`` dicts — which
         ``plan_refiner_structure`` reads as the PRE-refinement list.
         """
         if not returned:
@@ -1089,19 +1087,20 @@ class TaskRefiner:
                 if existing_task.get("status") == "completed":
                     new_task["status"] = "completed"
 
-        # depends_on rewrite (PRD DP-7 hardening, audit 2026-07-16):
+        # No depends_on rewrite here any more.
         #
-        # When the LLM splits a parent task into children
-        # (``"2"`` → ``["2-1", "2-2", "2-3", "2-4"]``), any other
-        # task that previously depended on the old parent still
-        # has ``depends_on: ["2"]``. Without rewrite, downstream
-        # tasks block forever on a parent that no longer exists
-        # (or has been marked ``breakdown_in_progress``); the
-        # scheduler treats this as a DAG validation error
-        # ("Task 3 depends on missing task 2"); and the executor
-        # enters the ``same_id_loop_detected`` infinite loop that
-        # produced 6690+ identical events on 2026-07-16 before
-        # the Telegram daemon saw stale state.
+        # The rewrite that used to stand here (PRD DP-7 hardening, audit
+        # 2026-07-16) replaced a downstream task's ``depends_on: ["2"]``
+        # with the children ``2-1..2-4`` after a split, so the
+        # scheduler's strict dependency check would not report "Task 3
+        # depends on missing task 2".
+        #
+        # It was the wrong repair, twice over: the parent reference is
+        # legal — the one prefix-aware resolver reads it as "decided by
+        # the children" — and the rewrite destroyed the record of what
+        # the plan actually said.  The dependency structure is read,
+        # never written, and ``mutate_structure`` is the identity for
+        # exactly that reason.
         return self.mutate_structure(new_tasks, task_id=last_task_id)
 
     def _write_exhausted_signal(
@@ -1132,337 +1131,42 @@ class TaskRefiner:
         """
         Apply structural mutations to a task list.
 
-        This is the single gateway for refiner-side structural changes
-        (currently the ``depends_on`` rewrite after a parent task is
-        split into children). All structural mutations must flow through
-        this method; direct writes to ``tasks.json`` are forbidden here
-        because persistence is the caller's responsibility.
+        The gateway is the identity: the refiner does not write the
+        dependency graph.
+
+        This used to be the refiner's own copy of the parent→child
+        rewrite — when a task was split into children, every surviving
+        task that still waited for the parent had its ``depends_on``
+        rewritten to the children, and every description that named the
+        parent had the parent id replaced by the children too.  That
+        rule was wrong twice over:
+
+        * the parent reference is **legal** — the one prefix-aware
+          resolver (:func:`framework.task_graph.resolve`) reads
+          ``18 -> 15`` as "decided by ``15-1..15-4``", so nothing about
+          such a plan is dangling;
+        * the rewrite **destroys** information — it replaces the parent
+          id with the child ids, so a plan that recorded both loses the
+          parent.
+
+        It also made the refiner a *second* writer of the dependency
+        graph: the loader had one (now gone) and the resolver defines
+        what the structure *means*.  Two writers that disagree produce a
+        graph nobody can audit.
+
+        So the list comes back as it went in — the same list, the same
+        dicts, unchanged.  Dependencies are **parsed**, never rewritten;
+        the remaining write points for the dependency graph are
+        ``_fold_serialization`` and ``_inherit_split_dependencies``.
+
+        ``task_id`` names the task that was being refined.  It is part
+        of the gateway's signature and is kept for the callers that
+        pass it.
+
+        Persistence remains the caller's responsibility — the refiner
+        never writes ``tasks.json`` itself.
         """
-        if not tasks:
-            return tasks
-
-        existing_tasks_map = {task.get("id"): task for task in tasks}
-        rewrites = TaskRefiner._rewrite_split_depends_on(
-            tasks, existing_tasks_map, logger=self.logger,
-        )
-        if rewrites and self.logger:
-            try:
-                self.logger.info(
-                    "depends_on_fixup",
-                    f"Refiner split parents; rewrote {rewrites} "
-                    "stale depends_on references in surviving tasks",
-                    task_id=task_id,
-                    data={
-                        "rewrites": rewrites,
-                        "new_task_count": len(tasks),
-                    },
-                )
-            except Exception:
-                pass
-
-        # Description consistency rewrite:
-        # when the depends_on rewrite above fires it also rewrites
-        # ``depends_on`` entries on downstream tasks but leaves the
-        # corresponding ``description`` field untouched. The
-        # framework's ``validate_desc_consistency`` then rejects the
-        # plan with "Task 2-1 desc 提到前置条件 1 但 depends_on 是
-        # ['1-1', '1-2', '1-3', '1-4']" — the description still
-        # names the now-removed parent id. Rewriting the
-        # description in lockstep with the depends_on rewrite closes
-        # the same-id-loop source path entirely.
-        desc_rewrites = TaskRefiner._rewrite_split_descriptions(
-            tasks, existing_tasks_map, logger=self.logger,
-        )
-        if desc_rewrites and self.logger:
-            try:
-                self.logger.info(
-                    "description_fixup",
-                    f"Refiner split parents; rewrote {desc_rewrites} "
-                    "stale parent-id references in task descriptions",
-                    task_id=task_id,
-                    data={
-                        "rewrites": desc_rewrites,
-                        "new_task_count": len(tasks),
-                    },
-                )
-            except Exception:
-                pass
         return tasks
-
-    @staticmethod
-    def _rewrite_split_descriptions(
-        new_tasks,
-        existing_tasks_map,
-        logger=None,
-    ):
-        """Rewrite stale parent-id references in the description field.
-
-        Mirrors ``_rewrite_split_depends_on`` but operates on
-        ``description``: when a refiner split replaces a parent task
-        with hierarchical children (e.g. ``"1"`` → ``"1-1", "1-2", ...``),
-        any description that mentions the removed parent id would
-        later be rejected by ``validate_desc_consistency`` ("Task
-        2-1 desc 提到前置条件 1 但 depends_on 是 ['1-1', ...]").
-        We rewrite those references so the description matches the
-        newly-extended depends_on list.
-
-        Token replacement is intentionally narrow: we only rewrite a
-        parent-id token when it appears in a context that names the
-        task as a dependency (e.g. "前置条件：1", "depends on
-        task 1", "after 1 完成"). Bare numeric tokens that happen to
-        match a parent id are left alone (they could mean anything).
-
-        Args:
-            new_tasks: The list returned by the LLM, mutated in
-                place. Each entry is a task dict.
-            existing_tasks_map: Same map passed to
-                ``_rewrite_split_depends_on``. Currently unused
-                (the rewrite only needs the new list to identify
-                children), kept for symmetry with the deps
-                rewrite.
-            logger: Optional execution logger for diagnostics.
-
-        Returns:
-            ``int`` — total rewritten references across all
-            descriptions. ``0`` if no rewrite was needed.
-        """
-        _ = existing_tasks_map  # symmetry with depends_on rewrite
-        if not new_tasks:
-            return 0
-
-        # Build parent -> children map by hierarchical-id matching.
-        # Same rule as the depends_on rewrite: parent = id with the
-        # trailing "-<digit>" segment stripped.
-        children_by_parent: Dict[str, List[str]] = {}
-        for nt in new_tasks:
-            nt_id = nt.get("id") or ""
-            if not isinstance(nt_id, str) or "-" not in nt_id:
-                continue
-            parent_id, _, suffix = nt_id.rpartition("-")
-            if not suffix.isdigit() or not parent_id:
-                continue
-            children_by_parent.setdefault(parent_id, []).append(nt_id)
-
-        if not children_by_parent:
-            return 0
-
-        # Patterns we rewrite. Each entry is a compiled regex and
-        # a replacement callable. Keep this list narrow on purpose:
-        # rewriting arbitrary numbers risks clobbering unrelated
-        # tokens. The patterns below match concrete phrasings the
-        # planner emits today.
-        #
-        # 1. 前置条件：N (with optional trailing 已完成 / punctuation)
-        # 2. depends on task N
-        # 3. depends on N
-        # 4. after N 完成
-        import re
-        def _replace(parent_children, m):
-            token = m.group(2)
-            if token in parent_children:
-                # Comma-separated list of children replaces the
-                # single parent id, matching the depends_on rewrite
-                # convention.
-                return m.group(1) + ", ".join(parent_children[token])
-            return m.group(0)
-
-        patterns = [
-            re.compile(
-                r"(前置条件[：:]\s*)([^\s\n,，。；;;]+)"
-            ),
-            re.compile(
-                r"((?:depends on|depends_on|after)\s+(?:task\s+)?)([^\s\n,，。；;;]+)"
-            ),
-        ]
-
-        rewrites = 0
-        for nt in new_tasks:
-            desc = nt.get("description")
-            if not isinstance(desc, str) or not desc:
-                continue
-            new_desc = desc
-            for pattern in patterns:
-                new_desc = pattern.sub(
-                    lambda m, _pc=children_by_parent: _replace(_pc, m),
-                    new_desc,
-                )
-            if new_desc != desc:
-                nt["description"] = new_desc
-                rewrites += 1
-        return rewrites
-
-    @staticmethod
-    def _rewrite_split_depends_on(
-        new_tasks,
-        existing_tasks_map,
-        logger=None,
-    ):
-        """Rewrite stale ``depends_on`` references after a refiner split.
-
-        In-place: mutates ``new_tasks[i].depends_on`` entries. For
-        every surviving task whose ``depends_on`` references a task
-        id that has been **replaced by hierarchical children**
-        (``"{parent_id}-<digit>"``), the dep is rewritten to point at
-        **all** of the parent's children (preserving the original
-        AND partial-ordering semantic — downstream was waiting for
-        the parent to fully complete, so it now waits for the full
-        set of children to reach terminal state).
-
-        Two flavours of "stale parent" are handled:
-          1. **Removed parent** — the parent id was in the
-             ``existing_tasks_map`` but is not in ``new_tasks``.
-          2. **Never-existed parent** — the parent id is not in
-             ``new_tasks`` *or* in ``existing_tasks_map`` (a pure
-             stale ref). Example: a ``tasks.json`` written by an
-             older version of the refiner that split ``"2"`` but
-             never persisted the rewrite, and was committed
-             directly to git. The downstream task ``"3"`` still
-             points at ``"2"`` even though the file's task set
-             only contains ``"2-1"``, ``"2-2"``, ...
-
-        Both flavours produce the same rewrite outcome. We
-        intentionally do **not** restrict to ``removed_ids`` (case
-        1) so case 2 — the audit 2026-07-16 production failure —
-        is also covered.
-
-        Safe for tasks that don't reference any split parent: no
-        change. Safe for parents that were removed without
-        producing children (LLM dropped the task entirely rather
-        than split): silently leaves the dangling ref to surface
-        in the validator as a real error.
-
-        Returns the number of dependency references rewritten, so
-        callers / tests can assert on the no-op vs rewrite path.
-
-        Args:
-            new_tasks: The list returned by the LLM, mutated in
-                place. Each entry is a task dict.
-            existing_tasks_map: Pre-refiner ``{task_id: task_dict}``
-                from ``tasks.json`` at refine time. The rewrite
-                itself uses ``new_tasks`` as the live source of
-                truth (case 2 above isn't visible in the old map).
-            logger: Optional execution logger for diagnostics.
-
-        Returns:
-            ``int`` — total rewritten references across all
-            surviving tasks. ``0`` if no rewrite was needed.
-        """
-        if not new_tasks:
-            return 0
-        # Build parent → children map by hierarchical-id matching.
-        # Invert: walk each child id and extract the parent by
-        # stripping a trailing ``-<digit>`` segment. The parent
-        # id does NOT need to be present in the new list — by
-        # definition the parent was split away and replaced by the
-        # children. We also don't require the parent to be in
-        # ``removed_ids`` (the original implementation did) because
-        # a pure stale ref — a parent id that was never in the
-        # file at all — also needs the rewrite to fire (audit
-        # 2026-07-16 production failure).
-        children_by_parent: Dict[str, List[str]] = {}
-        for nt in new_tasks:
-            nt_id = nt.get("id") or ""
-            if not isinstance(nt_id, str) or "-" not in nt_id:
-                continue
-            parent_id, _, suffix = nt_id.rpartition("-")
-            if not suffix.isdigit() or not parent_id:
-                continue
-            children_by_parent.setdefault(parent_id, []).append(nt_id)
-        if not children_by_parent:
-            return 0
-        # Build a transitive ``descendants_by_id`` map. Whereas
-        # ``children_by_parent`` only links a parent to its DIRECT
-        # children, ``descendants_by_id`` walks up the full
-        # hierarchical chain and registers every ancestor as a key
-        # pointing at the leaf id. This handles the
-        # ``4 -> 4-2 -> 4-2-1/4-2-2/4-2-3`` case where the
-        # intermediate parent (``4-2``) is itself absent from the
-        # task list but a task still depends on the grandparent
-        # (``4``).
-        #
-        # Example: tasks ``[4-2-1, 4-2-2, 4-2-3]`` produce
-        #   descendants_by_id = {
-        #     "4-2":   ["4-2-1", "4-2-2", "4-2-3"],   # direct parent
-        #     "4":     ["4-2-1", "4-2-2", "4-2-3"],   # grand-parent
-        #   }
-        # (Note: we do NOT register ``nt_id`` under itself — a task
-        # should never depend on itself, so the rewriter must not
-        # emit a self-loop.)
-        descendants_by_id = {}
-        for nt in new_tasks:
-            nt_id = nt.get("id") or ""
-            if not isinstance(nt_id, str):
-                continue
-            cur = nt_id
-            # Walk up the ``-<digit>`` chain and register ``nt_id``
-            # as a descendant of every ancestor. Skip the leaf
-            # itself — see comment above.
-            while "-" in cur:
-                parent_id, _, suffix = cur.rpartition("-")
-                if not suffix.isdigit() or not parent_id:
-                    break
-                descendants_by_id.setdefault(parent_id, []).append(nt_id)
-                cur = parent_id
-        # Rewrite stale refs in every surviving task's deps.
-        rewrites = 0
-        for nt in new_tasks:
-            deps = nt.get("depends_on")
-            if not isinstance(deps, list) or not deps:
-                continue
-            # Tasks must never depend on themselves — filter out the
-            # current task's own id from any rewritten dep list.
-            # Otherwise a transitive rewrite (e.g. "4" →
-            # ["4-2-1", "4-2-2", "4-2-3"] applied to task 4-2-2)
-            # would leave the task depending on itself, which the
-            # validator rejects with "Task X cannot depend on itself".
-            own_id = nt.get("id")
-            new_deps = []
-            touched = False
-            for d in deps:
-                if not isinstance(d, str):
-                    new_deps.append(d)
-                    continue
-                # Prefer direct children match when available (smaller
-                # replacement set = preserves the original partial-
-                # ordering semantic). Fall back to transitive
-                # descendants if no direct children exist (deeply-
-                # split case, e.g. "4" -> "4-2-1/4-2-2/4-2-3").
-                if d in children_by_parent:
-                    replaced = children_by_parent[d]
-                elif d in descendants_by_id:
-                    replaced = descendants_by_id[d]
-                else:
-                    new_deps.append(d)
-                    continue
-                # Strip the current task's own id from the
-                # replacement set (defensive — should not be present
-                # in the descendants map because we walk ancestors
-                # only, but the dedup pass below would surface it).
-                replaced = [r for r in replaced if r != own_id]
-                if not replaced:
-                    # The rewrite collapsed entirely to self-refs;
-                    # drop the stale dep entirely so we don't leave
-                    # the task with no dependency where one used to
-                    # exist. The validator will catch any other
-                    # issues, but losing the dep is preferable to
-                    # reintroducing a self-loop.
-                    rewrites += 1
-                    touched = True
-                    continue
-                new_deps.extend(replaced)
-                rewrites += 1
-                touched = True
-            if touched:
-                # De-duplicate while preserving order (LLMs sometimes
-                # emit duplicates when asked to rewrite).
-                seen = set()
-                deduped = []
-                for d in new_deps:
-                    if d not in seen:
-                        seen.add(d)
-                        deduped.append(d)
-                nt["depends_on"] = deduped
-        return rewrites
 
 
 # ---------------------------------------------------------------------------
