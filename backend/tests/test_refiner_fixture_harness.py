@@ -168,6 +168,24 @@ def test_make_variant_applies_each_op() -> None:
         assert variant is not base
         assert variant[0] is not base[0]
 
+    # The base fixture survives every operation -- including its nested
+    # dependency lists, which a shallow copy would share.
+    base_by_id = {task["id"]: task for task in base}
+    assert "15" in base_by_id["18"]["depends_on"], (
+        "the variant must not edit the base fixture's dependency lists"
+    )
+    assert "18" not in base_by_id["18"]["depends_on"]
+    assert "17" not in base_by_id["16"]["depends_on"]
+
+    # And a variant shares no nested list with the base: a test that
+    # edits a variant's dependency list in place must not edit the
+    # base's.  The row picked here is one no operation touched, so
+    # nothing has rebound its list on the way.
+    dropped_by_id["34"]["depends_on"].append("edited-in-the-variant")
+    assert "edited-in-the-variant" not in base_by_id["34"]["depends_on"], (
+        "the variant must not share the base fixture's dependency lists"
+    )
+
 
 @pytest.mark.unit
 def test_precreate_declared_files_creates_each_path(tmp_path: Path) -> None:
