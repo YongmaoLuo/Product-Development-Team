@@ -42,7 +42,7 @@ can be tested directly (see ``tests/unit/test_refiner_structure.py``).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: ``task_group`` prefix marking tasks the refiner does not own. Matched
 #: with ``startswith`` so it covers both the legacy ``RP-*`` ids
@@ -56,15 +56,36 @@ DEFAULT_PROTECTED_TASK_GROUP_PREFIX = "repair"
 #: protected task. Runtime fields (``status``, ``failure_reason``, …)
 #: are deliberately excluded: the LLM echoes stale copies of them and a
 #: difference there is not an edit worth reverting.
+#:
+#: ``depends_on`` is excluded as well (2026-12-10). The dependency
+#: structure is not the refiner's to write, so a difference there is not
+#: an edit worth reverting either — and it must not be *reported* as
+#: one, or every repair task whose dependencies ``depends_on_fixup``
+#: had rewritten would show up as "the refiner tried to edit it".
 _PROTECTED_COMPARE_FIELDS: Tuple[str, ...] = (
     "title",
     "description",
     "test_command",
     "test_commands",
     "files_to_modify",
-    "depends_on",
     "model_type",
     "project_dir",
+)
+
+#: The fields that make up a protected task's **content** — the values
+#: the protection freezes. The refiner may not rewrite what a repair
+#: round decided; it may refine everything else (its dependency
+#: structure, the keys it adds).
+#:
+#: Deliberately narrower than ``_PROTECTED_COMPARE_FIELDS``: the
+#: comparison asks "did the refiner touch this task at all?", the freeze
+#: asks "which of its values are the repair round's to decide?".
+_PROTECTED_CONTENT_FIELDS: Tuple[str, ...] = (
+    "title",
+    "description",
+    "test_command",
+    "test_commands",
+    "files_to_modify",
 )
 
 #: The fields that make up a task's **judging command** — the objective
@@ -111,12 +132,61 @@ def is_protected(
     return isinstance(group, str) and bool(group) and group.startswith(prefix)
 
 
-def _content_of(task: Any) -> Dict[str, Any]:
-    """The comparable static content of a task dict (see compare fields)."""
+def _content_of(
+    task: Any,
+    keys: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """The comparable static content of a task dict (see compare fields).
+
+    ``keys`` narrows the view to a subset of fields — the content fields
+    the protection freezes, as opposed to the full compare set.
+    """
+    fields = _PROTECTED_COMPARE_FIELDS if keys is None else tuple(keys)
     try:
-        return {f: task.get(f) for f in _PROTECTED_COMPARE_FIELDS}
+        return {f: task.get(f) for f in fields}
     except AttributeError:
         return {}
+
+
+def _restore_protected(
+    original: Dict[str, Any],
+    replacement: Any,
+) -> Dict[str, Any]:
+    """The protected task as the merge of its old and its refined dict.
+
+    The content fields come from ``original`` — the refiner does not get
+    to rewrite what a repair round decided — and everything else comes
+    from ``replacement``, the refiner's own version.
+
+    That is a **field-level** merge, not a whole-dict replacement, and
+    the difference is the whole point (2026-12-10). The restore used to
+    write the old dict over the refiner's entry, which froze the
+    content *and* the dependency structure: ``depends_on_fixup`` had
+    already pointed a downstream task at the children its parent was
+    split into, and the restore put the old parent id back. The
+    protection had become a third writer of the dependency graph — the
+    2026-10-14 (``repair-r3-08-1``) and 2026-10-29 (``repair-r1-01-2``)
+    incidents are what that cost.
+
+    A key only one of the two dicts has survives: the old dict's keys
+    are the base, and the refiner's keys are copied over it. A content
+    field the old dict never carried is not introduced — there is no old
+    value to restore, and the refiner's value must not sneak in through
+    the gap.
+    """
+    restored = dict(original)
+    content = _content_of(original, keys=_PROTECTED_CONTENT_FIELDS)
+    for field in content:
+        if field in original:
+            restored[field] = content[field]
+        else:
+            restored.pop(field, None)
+    if isinstance(replacement, dict):
+        for key, value in replacement.items():
+            if key in _PROTECTED_CONTENT_FIELDS:
+                continue  # the content is the old dict's to decide
+            restored[key] = value
+    return restored
 
 
 def inherit_failed_vp(
@@ -313,9 +383,17 @@ def plan_refiner_structure(
     Notes
     -----
     A protected task present in :attr:`RefinerStructurePlan.effective`
-    is always the **pre-refinement** dict, never the refiner's version.
-    Letting the refiner edit a repair task would let it rewrite a task
-    whose id is bound to a verification round it never saw.
+    keeps its **pre-refinement content** — its title, its description,
+    its judging command, the files it touches — field by field. Letting
+    the refiner edit those would let it rewrite a task whose id is
+    bound to a verification round it never saw.
+
+    Everything else the refiner wrote is kept: the dependency structure
+    in particular. The protection is not a licence to roll the
+    dependency graph back — ``depends_on_fixup`` may already have
+    pointed a task at the children its parent was split into, and
+    putting the parent id back is how the 2026-10-14 and 2026-10-29
+    incidents happened (2026-12-10).
     """
     current_by_id: Dict[str, Dict[str, Any]] = {}
     for task in current_tasks or []:
@@ -403,8 +481,12 @@ def plan_refiner_structure(
             reinstated.append(tid)
         elif _content_of(replacement) != _content_of(original):
             reverted.append(tid)
-        # Protected: the pre-refinement dict wins unconditionally.
-        effective_by_id[tid] = original
+        # Protected: the pre-refinement CONTENT wins — field by field,
+        # not dict by dict. The dependency structure and the keys the
+        # refiner added are the refiner's to keep: rolling ``depends_on``
+        # back to the parent id is what turned the protection into a
+        # third writer of the dependency graph (2026-10-14, 2026-10-29).
+        effective_by_id[tid] = _restore_protected(original, replacement)
 
     # The judging command is write-once for EVERY task that already
     # exists, not just the protected ones.
@@ -420,7 +502,7 @@ def plan_refiner_structure(
     judge_rewritten: List[str] = []
     for tid, original in current_by_id.items():
         if is_protected(original, protected_prefix):
-            continue  # handled above: the whole original dict already won
+            continue  # handled above: the original content already won
         replacement = effective_by_id.get(tid)
         if not isinstance(replacement, dict):
             continue
