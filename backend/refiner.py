@@ -7,7 +7,7 @@ Analyzes task execution results and refines the task list.
 
 import copy
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from coding_tool import CodingTool, JsonSession, query_json_in_session
 from config import AgentConfig
@@ -1099,9 +1099,174 @@ class TaskRefiner:
         # legal — the one prefix-aware resolver reads it as "decided by
         # the children" — and the rewrite destroyed the record of what
         # the plan actually said.  The dependency structure is read,
-        # never written, and ``mutate_structure`` is the identity for
+        # never rewritten, and ``mutate_structure`` is the identity for
         # exactly that reason.
+        #
+        # The one write that remains is the *first* write on a row this
+        # round created: the children of a split carry the dependencies
+        # of the task they were split out of.  That is not a rewrite —
+        # no row that was already in the plan is touched, and the
+        # downstream tasks that wait for the split parent keep naming
+        # it.
+        split_children = TaskRefiner._split_children(old_tasks, new_tasks)
+        self._inherit_split_dependencies(old_tasks, new_tasks)
+        if split_children and self.logger:
+            try:
+                self.logger.info(
+                    "split_dependency_inherited",
+                    f"Refiner split {len(split_children)} task(s); the "
+                    f"children inherited the parent's dependencies",
+                    task_id=last_task_id,
+                    data={
+                        "parents": [parent.get("id") for parent, _ in split_children],
+                        "children": [child.get("id") for _, child in split_children],
+                    },
+                )
+            except Exception:
+                pass
+
         return self.mutate_structure(new_tasks, task_id=last_task_id)
+
+    @staticmethod
+    def _split_children(
+        old_tasks: List[Dict],
+        new_tasks: List[Dict],
+    ) -> List[Tuple[Dict, Dict]]:
+        """The ``(parent, child)`` pairs of a split.
+
+        A row is a child of a split when all three of these hold:
+
+        * it is a **new** id — it was not in the plan before this
+          refinement.  An id that already existed is a task of its own,
+          not a child of anything;
+        * its parent was in the plan before and is **gone** from the
+          candidate list now.  A parent that survived was not split, so
+          there is nothing to inherit;
+        * the suffix is a number.  ``15-1`` is a child of ``15``;
+          ``15-a`` is not.
+
+        The pairs are read off the two lists, so the same input always
+        gives the same answer.
+
+        Args:
+            old_tasks: The plan before the refinement.
+            new_tasks: The candidate list.
+
+        Returns:
+            The pairs, in the order the children appear in the candidate
+            list.
+        """
+        old_by_id: Dict[str, Dict] = {}
+        for task in old_tasks or ():
+            if not isinstance(task, dict):
+                continue
+            task_id = task.get("id")
+            if isinstance(task_id, str) and task_id:
+                old_by_id[task_id] = task
+
+        new_ids: Set[str] = set()
+        for task in new_tasks or ():
+            if not isinstance(task, dict):
+                continue
+            task_id = task.get("id")
+            if isinstance(task_id, str) and task_id:
+                new_ids.add(task_id)
+
+        pairs: List[Tuple[Dict, Dict]] = []
+        for child in new_tasks or ():
+            if not isinstance(child, dict):
+                continue
+            child_id = child.get("id")
+            if not isinstance(child_id, str) or not child_id:
+                continue
+            if child_id in old_by_id:
+                continue  # it was in the plan before — not born here
+            parent = TaskRefiner._split_parent(old_by_id, new_ids, child_id)
+            if parent is None:
+                continue
+            pairs.append((parent, child))
+        return pairs
+
+    @staticmethod
+    def _split_parent(
+        old_by_id: Dict[str, Dict],
+        new_ids: Set[str],
+        child_id: str,
+    ) -> Optional[Dict]:
+        """The row a child was split out of, or ``None``.
+
+        The parent of ``15-1`` is ``15``.  When that parent was never in
+        the plan — a split two levels deep in one round (``15`` ->
+        ``15-1`` -> ``15-1-1``) — the search walks up the id and takes
+        the longest prefix that names a task of the old plan and is gone
+        from the candidate list.  Every segment between the two has to
+        be a number, so ``15-a`` and ``15-a-1`` are the children of
+        nothing.
+
+        Args:
+            old_by_id: The plan before the refinement, by id.
+            new_ids: The ids of the candidate list.
+            child_id: The id of the row that may be a child.
+
+        Returns:
+            The parent's row, or ``None`` when the row is not a child
+            of a split.
+        """
+        parts = child_id.split("-")
+        for cut in range(len(parts) - 1, 0, -1):
+            suffix = parts[cut:]
+            if not all(part.isdigit() for part in suffix):
+                continue
+            parent_id = "-".join(parts[:cut])
+            parent = old_by_id.get(parent_id)
+            if parent is None:
+                continue
+            if parent_id in new_ids:
+                # The parent is still there: it was not split, so
+                # nothing is inherited.  The search does not walk past
+                # it to a grandparent.
+                return None
+            return parent
+        return None
+
+    @staticmethod
+    def _inherit_split_dependencies(
+        old_tasks: List[Dict],
+        new_tasks: List[Dict],
+    ) -> None:
+        """Give every split child the dependencies of the task it came from.
+
+        When the refiner splits ``15`` into ``15-1``/``15-2``, the
+        children do the parent's work — so they wait for what the parent
+        waited for.  The parent's dependencies are copied onto each child,
+        in front of the dependencies the child declares itself, without
+        duplicates.
+
+        This is a **first write**, not a rewrite: it only ever writes on
+        a row this round created.  No row that was already in the plan is
+        touched, and the downstream tasks that wait for the split parent
+        keep naming it — the prefix-aware resolver reads that reference
+        as "decided by the children", so rewriting it would destroy the
+        record of what the plan said.
+
+        The candidate list is mutated in place: it is the list the
+        refiner is about to return, and the caller owns it.
+
+        Args:
+            old_tasks: The plan before the refinement.
+            new_tasks: The candidate list, mutated in place.
+        """
+        for parent, child in TaskRefiner._split_children(old_tasks, new_tasks):
+            parent_deps = parent.get("depends_on")
+            if not isinstance(parent_deps, (list, tuple)) or not parent_deps:
+                continue  # the parent waited for nothing — nothing to hand over
+            child_deps = child.get("depends_on")
+            if not isinstance(child_deps, (list, tuple)):
+                child_deps = []
+            child["depends_on"] = TaskRefiner._merged_depends_on(
+                parent_deps,
+                child_deps,
+            )
 
     def _write_exhausted_signal(
         self,
