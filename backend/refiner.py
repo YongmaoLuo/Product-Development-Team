@@ -386,11 +386,12 @@ class TaskRefiner:
 
                 # The ids this round's reply carried.  The audit's
                 # serialization patch is folded onto exactly these rows
-                # at the end of the round: they are the rows whose
-                # ``depends_on`` came from the model, and the model
-                # knows nothing about the collision the audit found.
-                # A row the round did not touch keeps the dependencies
-                # the audit gave it before the model was asked.
+                # once the reply has been merged and inherited: they are
+                # the rows whose ``depends_on`` came from the model, and
+                # the model knows nothing about the collision the audit
+                # found.  A row the round did not touch keeps the
+                # dependencies the audit gave it before the model was
+                # asked.
                 folded_ids = {
                     tid
                     for tid in (self._task_id_of(t) for t in new_tasks)
@@ -401,12 +402,25 @@ class TaskRefiner:
 
                 new_tasks = self._finalize_candidate(tasks, new_tasks, last_task_id)
 
+                # The audit's serialization patch is folded onto the
+                # final list **here**, before the validator looks at it.
+                #
+                # The fold is a write on the list the plan ends up with,
+                # so the check has to come after it: a validator that
+                # ran before the fold graded a list that was not the
+                # one that came back, and the edge the audit decided
+                # (two tasks writing the same bytes may not run at the
+                # same time) was invisible to that check.
+                #
+                # Once, and only here: the list the validator sees is
+                # the list that is returned, so nothing may write on it
+                # afterwards.
+                new_tasks = self._fold_serialization(
+                    new_tasks, necessity, folded_ids
+                )
+
                 if validator is None:
-                    return self._refined(
-                        self._fold_serialization(new_tasks, necessity, folded_ids),
-                        necessity,
-                        last_task_id,
-                    )
+                    return self._refined(new_tasks, necessity, last_task_id)
 
                 snapshot = [SubTask(**t) for t in new_tasks]
                 fixed_snapshot = validator.auto_fix(snapshot)
@@ -414,11 +428,7 @@ class TaskRefiner:
 
                 if final_report.status == "passed":
                     return self._refined(
-                        self._fold_serialization(
-                            [t.model_dump() for t in fixed_snapshot],
-                            necessity,
-                            folded_ids,
-                        ),
+                        [t.model_dump() for t in fixed_snapshot],
                         necessity,
                         last_task_id,
                     )
