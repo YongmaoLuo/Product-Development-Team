@@ -27,6 +27,11 @@ How the replay is kept honest
 * The module that was actually imported is recorded in the report, by its
   path relative to the baseline root.  A report that cannot name the file
   it exercised is not evidence about that file.
+* The commit the checkout sat on is read back with ``git rev-parse`` and
+  compared with the commit the provenance names, and the report states
+  whether the two agree.  The report's ``base_commit`` line is copied out
+  of the provenance, so on its own it says only what the runner was told;
+  the agreement line says what the runner *saw*.
 * The runner exits ``0`` only when the pre-fix code raised
   ``DanglingTaskDependency`` with exactly eleven pairs and ``18 -> 15``
   among them.  Any other outcome -- a different exception, a different
@@ -391,6 +396,15 @@ def render_report(observation: Dict[str, Any], fixture_path: Path) -> str:
     lines.append(f"- fixture sha256: `{observation.get('fixture_sha256', '')}`")
     lines.append(f"- base_commit: `{base_commit}`")
     lines.append(f"- baseline checkout HEAD: `{observation.get('baseline_head') or 'unknown'}`")
+    # The commit the fixture was captured against is copied out of the
+    # provenance; the commit the replay actually ran against is read off
+    # the checkout.  The report says whether those two are the same, so
+    # a reader does not have to eyeball two lines to find out, and a
+    # replay against the wrong tree cannot pass for the right one.
+    lines.append(
+        "- baseline matches the captured commit: "
+        + ("yes" if observation.get("baseline_matches_captured_commit") else "no")
+    )
     lines.append(
         f"- baseline module under test: `{observation.get('baseline_module') or 'unknown'}`"
     )
@@ -653,6 +667,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     observation: Dict[str, Any] = {
         "base_commit": "",
         "baseline_head": None,
+        "baseline_matches_captured_commit": False,
         "baseline_module": None,
         "exception": None,
         "exception_module": None,
@@ -670,6 +685,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         observation["task_count"] = len(rows)
         observation["fixture_sha256"] = sha256_of(fixture_path)
         observation["baseline_head"] = baseline_head(baseline_root)
+        observation["baseline_matches_captured_commit"] = bool(
+            observation["baseline_head"]
+        ) and observation["baseline_head"] == observation["base_commit"]
         observation.update(replay(baseline_root, rows))
     except BaselineError as exc:
         observation["error"] = str(exc)

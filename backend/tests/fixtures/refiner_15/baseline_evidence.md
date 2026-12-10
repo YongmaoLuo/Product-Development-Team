@@ -40,6 +40,7 @@ where the report is written -- `tests/fixtures/refiner_15/baseline_evidence.md` 
 - fixture sha256: `9f2d6466b81643c55f03311c5c8917db12caff46b26be63ad2636676aa7c15f8`
 - base_commit: `d5ab1972bc665b5f1e5068e9e8bb62c217b58328`
 - baseline checkout HEAD: `d5ab1972bc665b5f1e5068e9e8bb62c217b58328`
+- baseline matches the captured commit: yes
 - baseline module under test: `backend/task_manager.py`
 - tasks replayed: 49
 - exception: `DanglingTaskDependency` (raised in `framework.task_graph`)

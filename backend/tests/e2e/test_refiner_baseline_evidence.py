@@ -111,6 +111,29 @@ from tests.fixtures.refiner_15.baseline_runner import (  # noqa: E402
 )
 
 
+#: The report line that states whether the replay ran against the commit
+#: the fixture was captured against.
+MATCHES_LINE = "- baseline matches the captured commit: yes"
+
+
+def _reported_baseline_head(report: str) -> str:
+    """Return the commit the report says the baseline checkout sat on.
+
+    The report carries two commit-ish lines: one the runner copied out of
+    the provenance, and one it read off the checkout with ``git rev-parse``.
+    This reads the second one -- the *observed* one -- because a report
+    that quotes the input back at itself proves nothing.
+    """
+    for line in report.splitlines():
+        if line.startswith("- baseline checkout HEAD:"):
+            parts = line.split("`")
+            if len(parts) >= 2:
+                return parts[1]
+    raise AssertionError(
+        "the report does not carry a '- baseline checkout HEAD:' line"
+    )
+
+
 def _run_runner(fixture: Path, baseline_root: Path, out: Path, provenance=None):
     """Run the baseline replay in its own process.
 
@@ -214,6 +237,21 @@ def test_baseline_rejection_is_recorded() -> None:
         "captured against"
     )
 
+    # The commit the replay *ran against* is the one the report read off
+    # the checkout; the commit the fixture was *captured against* is the
+    # one the provenance names.  Pinning the two together is the point:
+    # a report that quotes the provenance back at itself would satisfy
+    # the two assertions above even if the replay had run against some
+    # other tree entirely.
+    assert _reported_baseline_head(committed) == base_commit, (
+        "the report says the baseline checkout sat on a different commit "
+        "than the one the fixture was captured against"
+    )
+    assert MATCHES_LINE in committed, (
+        "the report does not state that the replay ran against the commit "
+        "the fixture was captured against"
+    )
+
 
 @pytest.mark.e2e
 def test_evidence_names_all_eleven_edges() -> None:
@@ -260,6 +298,14 @@ def test_the_replay_agrees_with_the_committed_report(baseline_replay) -> None:
     )
     assert base_commit in baseline_replay.report, (
         "the replay did not run against the commit the committed report names"
+    )
+    assert _reported_baseline_head(baseline_replay.report) == base_commit, (
+        "the replay ran against a different commit than the one the fixture "
+        "was captured against"
+    )
+    assert MATCHES_LINE in baseline_replay.report, (
+        "the replay's report does not state that it ran against the commit "
+        "the fixture was captured against"
     )
     for task, dependency in EXPECTED_PAIRS:
         edge = f"{task} -> {dependency}"
