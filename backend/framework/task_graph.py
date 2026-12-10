@@ -46,13 +46,18 @@ blocks nothing, and it says so with ``upstream_superseded_no_children``.
 
 Two surfaces consume the rule.  The validator side,
 :func:`find_dangling_references`, takes its dangling verdict from
-:func:`resolve`.  The scheduler side (``agent._resolve_upstream_candidates``)
-expands a dependency into the candidate tasks that have to succeed; it
-still carries its own expansion of the same rule, and the change that owns
-``backend/agent.py`` hands it over to :func:`resolve`.  Until that
-handover lands, ``backend/tests/test_task_graph_resolve.py`` holds both
-implementations to one truth table, so the handover cannot change the
-meaning of either.
+:func:`resolve`.  The cycle side (:func:`find_self_loops` and
+:func:`find_cycle_groups`) reads every dependency edge through
+:func:`resolve` as well, so the graph it scans is the graph the plan
+actually means: a parent reference such as ``18 -> 15`` becomes the edges
+to ``15-1``/``15-2``, and the cycles that resolution creates are the
+cycles that get reported.  The scheduler side
+(``agent._resolve_upstream_candidates``) expands a dependency into the
+candidate tasks that have to succeed; it still carries its own expansion
+of the same rule, and the change that owns ``backend/agent.py`` hands it
+over to :func:`resolve`.  Until that handover lands,
+``backend/tests/test_task_graph_resolve.py`` holds both implementations to
+one truth table, so the handover cannot change the meaning of either.
 """
 
 from __future__ import annotations
@@ -239,6 +244,57 @@ def resolve(
     return Resolved(existing_ids=frozenset(decided), outcome="ok", reason="")
 
 
+def _superseded_ids(tasks: Iterable) -> Set[str]:
+    """The ids of the rows that were split.
+
+    ``superseded`` is a pointer, not a verdict: it says the row's work was
+    handed to breakdown children.  One definition, read by every surface
+    that needs it, so the resolver never sees two different notions of
+    "superseded".
+
+    Args:
+        tasks: The rows of the plan.
+
+    Returns:
+        The ids whose ``status`` is ``"superseded"``.
+    """
+    return {t.id for t in tasks if getattr(t, "status", None) == "superseded"}
+
+
+def _resolved_dependencies(tasks: Iterable) -> Dict[str, Set[str]]:
+    """The ids that decide each task, after prefix resolution.
+
+    The cycle side reads a dependency edge through the same resolver the
+    validator does, so the two cannot disagree about what an edge means.
+    Two kinds of edge do not enter the graph:
+
+    * a **dangling** dependency -- the id names nothing at all.  That is
+      :func:`find_dangling_references`' verdict, reported first; letting
+      such an edge into the graph would re-create the 2026-09-21 bug,
+      where one missing id turned a whole downstream cone into a "cycle";
+    * an **inert** dependency -- a superseded row with no children.  It
+      decides nobody, so it blocks nobody and edges nobody.
+
+    Args:
+        tasks: The rows of the plan.
+
+    Returns:
+        A mapping from task id to the ids that decide it.  Every id in the
+        mapping is a row in the plan -- a removed parent is never named.
+    """
+    tasks = list(tasks)
+    ids = {t.id for t in tasks}
+    superseded = _superseded_ids(tasks)
+    decided: Dict[str, Set[str]] = {t.id: set() for t in tasks}
+    for task in tasks:
+        for dep in _deps_of(task):
+            resolved = resolve(dep, ids, superseded)
+            if isinstance(resolved, Dangling):
+                continue
+            decided[task.id].update(resolved.existing_ids)
+    return decided
+
+
 def find_dangling_references(
     tasks: Iterable,
 ) -> List[Tuple[str, str]]:
@@ -255,9 +311,7 @@ def find_dangling_references(
     """
     tasks = list(tasks)
     ids = {t.id for t in tasks}
-    superseded = {
-        t.id for t in tasks if getattr(t, "status", None) == "superseded"
-    }
+    superseded = _superseded_ids(tasks)
     out: List[Tuple[str, str]] = []
     for task in tasks:
         for dep in _deps_of(task):
@@ -267,8 +321,28 @@ def find_dangling_references(
 
 
 def find_self_loops(tasks: Iterable) -> List[str]:
-    """Return the ids of tasks that list themselves in ``depends_on``."""
-    return [t.id for t in tasks if t.id in _deps_of(t)]
+    """Return the ids of tasks that depend on themselves.
+
+    A task is a self-loop when the ids that *decide* it include the task
+    itself.  Both readings of the question are covered:
+
+    * the literal one -- ``7`` names ``7``;
+    * the resolved one -- ``15-1`` names ``15``, and ``15`` was split into
+      the single child ``15-1``, so the edge it really means is
+      ``15-1 -> 15-1``.
+
+    The literal reading is kept on its own as well: a task that names
+    itself is a cycle whatever the resolver says about that edge, and the
+    gate that rejects self-dependencies must never be relaxed.
+    """
+    tasks = list(tasks)
+    decided = _resolved_dependencies(tasks)
+    return [
+        task.id
+        for task in tasks
+        if task.id in decided.get(task.id, set())
+        or task.id in _deps_of(task)
+    ]
 
 
 def _strongly_connected(
@@ -336,6 +410,14 @@ def _strongly_connected(
 def find_cycle_groups(tasks: Iterable) -> List[List[str]]:
     """Return the ids that are genuinely inside a cycle, grouped.
 
+    The graph is built from the **resolved** edges: every dependency id is
+    read through :func:`resolve`, so a parent reference (``18 -> 15``
+    after ``15`` was split into ``15-1..15-4``) becomes the edges it
+    really means.  Reading the ids literally would miss the cycles the
+    resolution creates -- ``15-1 -> 18`` and ``18 -> 15`` are a cycle once
+    ``15`` resolves to ``15-1`` -- and would keep reporting the ones the
+    resolution dissolves.
+
     A group is a strongly-connected component of size ≥ 2, or a single
     node that depends on itself. Nodes merely *downstream* of a cycle are
     NOT included — they are blocked, not cyclic, and conflating the two is
@@ -349,9 +431,10 @@ def find_cycle_groups(tasks: Iterable) -> List[List[str]]:
         return []
 
     ids = {t.id for t in tasks}
+    decided = _resolved_dependencies(tasks)
     adjacency: Dict[str, List[str]] = {t.id: [] for t in tasks}
     for task in tasks:
-        for dep in _deps_of(task):
+        for dep in sorted(decided[task.id]):
             if dep in ids:
                 adjacency[dep].append(task.id)
 
