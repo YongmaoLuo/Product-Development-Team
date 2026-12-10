@@ -29,11 +29,36 @@ So the three questions are now asked separately and precisely:
 * :func:`find_cycle_groups` — which nodes are *actually* in a cycle
   (strongly-connected components of size ≥ 2, plus self-loops);
 * everything else is simply "blocked", and callers report it as such.
+
+Prefix resolution (2026-12-10)
+------------------------------
+The 2026-09-21 fix above settled *what* to ask; it did not settle *how*
+a dependency id is matched.  On 2026-12-10 task ``15`` was split into
+``15-1..15-4`` and the downstream references to ``15`` were reported as
+dangling, because the ids were compared literally.  :func:`resolve` is
+the answer: one pure function that knows the parent/child equivalence, so
+the surfaces that read a dependency edge cannot read it two ways.
+
+``superseded`` is a pointer, not a verdict — it says the row's work was
+handed to breakdown children.  A superseded row therefore decides through
+its children, and a superseded row with no children at all is inert: it
+blocks nothing, and it says so with ``upstream_superseded_no_children``.
+
+Two surfaces consume the rule.  The validator side,
+:func:`find_dangling_references`, takes its dangling verdict from
+:func:`resolve`.  The scheduler side (``agent._resolve_upstream_candidates``)
+expands a dependency into the candidate tasks that have to succeed; it
+still carries its own expansion of the same rule, and the change that owns
+``backend/agent.py`` hands it over to :func:`resolve`.  Until that
+handover lands, ``backend/tests/test_task_graph_resolve.py`` holds both
+implementations to one truth table, so the handover cannot change the
+meaning of either.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Dict, FrozenSet, Iterable, List, Sequence, Set, Tuple
 
 
 class DanglingTaskDependency(ValueError):
@@ -69,20 +94,174 @@ def _deps_of(task) -> List[str]:
     return [d for d in deps if isinstance(d, str)]
 
 
+@dataclass(frozen=True)
+class Resolved:
+    """A dependency that names something: the ids that decide it.
+
+    ``existing_ids`` is the set of tasks whose outcome decides the
+    dependent task.  It is **allowed to be empty** — a superseded row
+    with no breakdown children is inert, it blocks nothing, and it says
+    so through ``reason``.  The empty set is therefore not the verdict;
+    ``outcome`` is.
+
+    Attributes:
+        existing_ids: The ids that decide the dependency.
+        outcome: Always ``"ok"`` — a resolved dependency is not missing.
+        reason: Empty for an ordinary resolution; the
+            ``upstream_superseded_no_children`` token for an inert row.
+    """
+
+    existing_ids: frozenset[str]
+    outcome: str = "ok"
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Dangling:
+    """A dependency that names neither a task nor any breakdown child.
+
+    Attributes:
+        dep_id: The id that could not be resolved.
+        outcome: Always ``"missing"``.
+    """
+
+    dep_id: str
+    outcome: str = "missing"
+
+
+def _breakdown_children(node_id: str, ids: FrozenSet[str]) -> List[str]:
+    """The breakdown children of ``node_id``.
+
+    The one definition of "``X`` was split" in this module: the literal
+    ``<parent>-`` prefix test, the same shape ``agent._breakdown_children``
+    and the refiner's writers use.  It is literal on purpose — ``"1"`` is
+    not the parent of ``"10-1"``, and ``"15"`` is not the parent of
+    ``"150-1"``.
+
+    Args:
+        node_id: The parent id to look under.
+        ids: Every id in the plan.
+
+    Returns:
+        The ids that start with ``node_id + "-"``.
+    """
+    return [tid for tid in ids if tid.startswith(node_id + "-")]
+
+
+def _deciding_ids(
+    node_id: str, ids: FrozenSet[str], superseded: FrozenSet[str]
+) -> Set[str]:
+    """The ids that decide ``node_id`` — itself, or the leaves it became.
+
+    A row that was not superseded decides itself.  A superseded row is a
+    pointer to the breakdown children that took over its work, so it
+    contributes those children instead of itself; a child that was itself
+    split contributes its own children.  The recursion needs no cycle
+    guard: every step takes an id that is strictly longer than the one it
+    came from, so it is bounded by the longest id in the plan.
+
+    Args:
+        node_id: The id to expand.
+        ids: Every id in the plan.
+        superseded: The ids of the rows that were split.
+
+    Returns:
+        The ids that decide ``node_id`` — possibly none, when the whole
+        subtree is inert.
+    """
+    if node_id not in superseded:
+        return {node_id}
+    decided: Set[str] = set()
+    for child in _breakdown_children(node_id, ids):
+        decided |= _deciding_ids(child, ids, superseded)
+    return decided
+
+
+def resolve(
+    dep_id: str,
+    task_ids: Iterable[str],
+    superseded_ids: Iterable[str] = (),
+) -> Resolved | Dangling:
+    """Resolve one ``depends_on`` entry to the ids that decide it.
+
+    Pure: it reads no disk and no state, it takes no task object, and it
+    does not modify its arguments.  The same input always gives the same
+    output.
+
+    The rules, in the order they are applied:
+
+    1. the id exists and was not superseded — it decides itself, even
+       when it also has children (``15`` with a child ``15-1`` is still
+       decided by ``15``);
+    2. the id does not exist — its breakdown children decide, and a child
+       that was itself split is followed to its leaves;
+    3. the id exists, was superseded, and has no children — an inert
+       pointer: :class:`Resolved` with no ids and the reason
+       ``upstream_superseded_no_children``, which blocks nothing;
+    4. the id does not exist and has no breakdown child — dangling.
+
+    Args:
+        dep_id: The id the dependency names.
+        task_ids: Every task id in the plan.
+        superseded_ids: The ids of the rows that were split.
+
+    Returns:
+        :class:`Resolved` when the dependency names something,
+        :class:`Dangling` when it names nothing at all.
+    """
+    ids = frozenset(task_ids)
+    superseded = frozenset(superseded_ids)
+    if dep_id in ids and dep_id not in superseded:
+        return Resolved(existing_ids=frozenset({dep_id}), outcome="ok", reason="")
+    children = _breakdown_children(dep_id, ids)
+    if not children:
+        if dep_id in ids:
+            # The row exists, it was superseded, and nothing took over its
+            # work: an inert pointer.  It blocks nothing, so it is "ok"
+            # with no candidates — not a dangling reference.
+            return Resolved(
+                existing_ids=frozenset(),
+                outcome="ok",
+                reason="upstream_superseded_no_children",
+            )
+        return Dangling(dep_id=dep_id)
+    decided: Set[str] = set()
+    for child in children:
+        decided |= _deciding_ids(child, ids, superseded)
+    if not decided:
+        # Every child is an inert pointer as well, so the whole subtree
+        # decides nothing.  Still "ok": the premise never went missing.
+        return Resolved(
+            existing_ids=frozenset(),
+            outcome="ok",
+            reason="upstream_superseded_no_children",
+        )
+    return Resolved(existing_ids=frozenset(decided), outcome="ok", reason="")
+
+
 def find_dangling_references(
     tasks: Iterable,
 ) -> List[Tuple[str, str]]:
     """Return ``[(task_id, missing_dep_id), ...]`` in input order.
+
+    The dangling verdict comes from :func:`resolve` — the one place that
+    knows the parent/child id equivalence.  A dependency on a task that
+    was split (``18 -> 15`` when ``15`` became ``15-1..15-4``) resolves
+    to the children and is therefore **not** dangling; a dependency on an
+    id that is neither a row nor a breakdown parent still is.
 
     Empty when every ``depends_on`` entry resolves. Never raises — a task
     without a usable ``depends_on`` simply contributes nothing.
     """
     tasks = list(tasks)
     ids = {t.id for t in tasks}
+    superseded = {
+        t.id for t in tasks if getattr(t, "status", None) == "superseded"
+    }
     out: List[Tuple[str, str]] = []
     for task in tasks:
         for dep in _deps_of(task):
-            if dep not in ids:
+            if isinstance(resolve(dep, ids, superseded), Dangling):
                 out.append((task.id, dep))
     return out
 
