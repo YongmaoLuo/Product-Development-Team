@@ -384,13 +384,26 @@ class TaskRefiner:
                         data={"new_task_count": len(new_tasks), "round": round_idx + 1},
                     )
 
+                # The ids this round's reply carried.  The audit's
+                # serialization patch is folded onto exactly these rows
+                # at the end of the round: they are the rows whose
+                # ``depends_on`` came from the model, and the model
+                # knows nothing about the collision the audit found.
+                # A row the round did not touch keeps the dependencies
+                # the audit gave it before the model was asked.
+                folded_ids = {
+                    tid
+                    for tid in (self._task_id_of(t) for t in new_tasks)
+                    if tid is not None
+                }
+
                 new_tasks = self._merge_refiner_delta(tasks, new_tasks, last_task_id)
 
                 new_tasks = self._finalize_candidate(tasks, new_tasks, last_task_id)
 
                 if validator is None:
                     return self._refined(
-                        self._reapply_serialization(new_tasks, necessity),
+                        self._fold_serialization(new_tasks, necessity, folded_ids),
                         necessity,
                         last_task_id,
                     )
@@ -401,8 +414,10 @@ class TaskRefiner:
 
                 if final_report.status == "passed":
                     return self._refined(
-                        self._reapply_serialization(
-                            [t.model_dump() for t in fixed_snapshot], necessity
+                        self._fold_serialization(
+                            [t.model_dump() for t in fixed_snapshot],
+                            necessity,
+                            folded_ids,
                         ),
                         necessity,
                         last_task_id,
@@ -702,12 +717,13 @@ class TaskRefiner:
                 return "block"
         return None
 
-    def _reapply_serialization(
-        self,
+    @staticmethod
+    def _fold_serialization(
         tasks: List[Dict],
         necessity: Dict[str, Any],
+        folded_ids: Set[str],
     ) -> List[Dict]:
-        """Put the serialization back after the split.
+        """Put the serialization back, once, on this round's entries.
 
         The model's reply replaces the task list, and it knows nothing
         about the collision the audit found: its answer carries the
@@ -717,34 +733,42 @@ class TaskRefiner:
         same time — so the edge is put back here, where the final list
         is known.
 
-        A task that was split into children has no id of its own
-        anymore; its children inherit the wait, because they are the
-        same work.
+        **Once, and only on this round's rows.**  ``folded_ids`` names
+        the ids the round returned or added — the rows whose
+        ``depends_on`` came from the model and may have lost the edge.
+        A row the round did not touch keeps the one the audit gave it
+        before the model was asked, so it is not written again.
+
+        **No parent→child propagation.**  A task that was split has no
+        id of its own any more; the children carry its work and its
+        wait, and that is the inheritance's business
+        (:meth:`_inherit_split_dependencies`), read by the one
+        prefix-aware resolver.  Spreading a parent's patch over its
+        children here would make the refiner a second writer of the
+        dependency graph.
+
+        The caller's rows are never written to: a row that is written
+        is deep-copied first.
         """
         serialized = necessity.get("serialized") or {}
         if not serialized:
             return tasks
-        result: List[Dict] = []
-        for task in tasks or []:
-            task_id = self._task_id_of(task)
-            deps: List[str] = []
-            if task_id is not None:
-                deps = list(serialized.get(task_id) or [])
-                if not deps:
-                    for parent_id, parent_deps in serialized.items():
-                        if not parent_deps or not isinstance(task_id, str):
-                            continue
-                        if task_id.startswith(f"{parent_id}-"):
-                            deps.extend(parent_deps)
-            if not deps or not isinstance(task, dict):
-                result.append(task)
+        result: Optional[List[Dict]] = None
+        for index, task in enumerate(tasks or []):
+            task_id = TaskRefiner._task_id_of(task)
+            if task_id is None or task_id not in folded_ids:
+                continue
+            deps = serialized.get(task_id)
+            if not deps:
                 continue
             updated = copy.deepcopy(task)
-            updated["depends_on"] = self._merged_depends_on(
+            updated["depends_on"] = TaskRefiner._merged_depends_on(
                 updated.get("depends_on"), deps
             )
-            result.append(updated)
-        return result
+            if result is None:
+                result = list(tasks)
+            result[index] = updated
+        return tasks if result is None else result
 
     def _refined(
         self,
