@@ -146,7 +146,6 @@ from plan_sessions import (
 # cycle risk.
 from plan_state import DEFAULT_PLAN_KIND, PlanState
 from hitl import service as hitl_service
-from utils.atomic_io import atomic_write_json
 # The resolver is imported as a MODULE, not as a function, so the call
 # site below looks it up on the module at call time.  That keeps the
 # executor on the very same function object the validator side uses —
@@ -4112,7 +4111,7 @@ class AutonomousAgent:
         # ``requirement`` / ``stop_reason`` / ``reason_detail`` /
         # ``tasks`` as a single document.
         document = self.task_repository.load_all()
-        data = document  # local alias for the self-heal block below
+        data = document  # local alias — the envelope fields are read below
         raw_tasks: list[dict] = list(document["tasks"])
 
         _TASK_FIELDS = {
@@ -4178,60 +4177,31 @@ class AutonomousAgent:
                     task_dict.update(contract)
             return SubTask(**task_dict)
 
-        # Self-heal pass (audit 2026-07-16):
+        # NO self-heal rewrite here (2026-12-11).
         #
-        # If ``tasks.json`` carries a stale ``depends_on`` ref to a
-        # task id that was later split into ``"{id}-N"`` children by
-        # an earlier refiner/breakdown run, the validator below
-        # raises ``"Task X depends on missing task Y"`` and the
-        # executor's same_id_loop_recovery enters a permanent loop.
-        # Run the same rewrite pass the refiner uses so a one-shot
-        # cleanup makes the file consistent again — and persist the
-        # cleaned data back to disk so subsequent ``save_tasks()``
-        # calls don't clobber the fix.
-        existing_ids = {t.get("id") for t in raw_tasks if t.get("id")}
-        rewrites = TaskRefiner._rewrite_split_depends_on(
-            raw_tasks,
-            existing_tasks_map={tid: {} for tid in existing_ids},
-        )
-        if rewrites:
-            # Persist the fix to disk so the next save_tasks doesn't
-            # overwrite it with the broken in-memory state.
-            if isinstance(data, dict):
-                data["tasks"] = raw_tasks
-            else:
-                data = raw_tasks
-            try:
-                # Unique temp name — a fixed one races any
-                # concurrent writer of the same file.
-                atomic_write_json(tasks_file, data, indent=2, reraise=True)
-            except Exception as exc:
-                # Persistence failure is non-fatal here — the in-memory
-                # list is already cleaned, validation will pass, and
-                # ``save_tasks()`` (called on first status change)
-                # will re-persist correctly.
-                if self.logger is not None:
-                    try:
-                        self.logger.warning(
-                            "load_self_heal_persist_failed",
-                            f"Could not write cleaned tasks.json back to "
-                            f"disk ({type(exc).__name__}: {exc}); "
-                            f"in-memory cleanup still applied",
-                            data={"rewrites": rewrites},
-                        )
-                    except Exception:
-                        pass
-            if self.logger is not None:
-                try:
-                    self.logger.info(
-                        "load_self_heal",
-                        f"Rewrote {rewrites} stale depends_on refs "
-                        f"at load time (refiner split, downstream "
-                        f"still pointed at parent)",
-                        data={"rewrites": rewrites},
-                    )
-                except Exception:
-                    pass
+        # This block used to run ``TaskRefiner._rewrite_split_depends_on``
+        # over the rows and persist the result back to ``tasks.json``:
+        # a **third** parent→child rewrite, after the refiner had
+        # already rewritten the refs when it split a task.  It was
+        # written for the era when a dependency on a split parent was a
+        # *dangling* reference that had to be healed into its children.
+        # It is now the wrong operation twice over:
+        #
+        #   * the parent reference is **legal** — the resolver in
+        #     ``framework.task_graph`` reads ``18 -> 15`` as "decided by
+        #     ``15-1..15-4``", so the validator below never rejects it;
+        #   * the rewrite **destroys** information — it replaces the
+        #     parent id with the child ids, so a plan that recorded both
+        #     loses the parent, and the file is rewritten under the
+        #     reader's feet.
+        #
+        # The loader therefore keeps the structure it read, byte for
+        # byte, and lets the one resolver define what the structure
+        # *means*.  A reference that names neither a row nor a breakdown
+        # parent is still repaired — but on the ``DanglingTaskDependency``
+        # path below, which strips exactly that edge and reports it.
+        #
+        # Pinned by ``tests/test_load_tasks_no_rewrite.py``.
 
         tasks = [_make_task(t) for t in raw_tasks]
 
