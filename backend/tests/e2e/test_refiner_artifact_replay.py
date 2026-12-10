@@ -77,6 +77,24 @@ the projected list: readiness is a question about statuses, and the
 product's one back-edge joins rows ``5`` and ``46`` — neither of which
 is anywhere near the 15 chain.  The projection only matters to the
 acceptance above, which asks whether the guarded writer takes the list.
+
+The negative controls
+---------------------
+Accepting the product is only half of the contract; the other half is
+that the change did not relax the executor's last correctness gate.
+Two permanent negative controls sit at the end of this file, and both
+go through the **real** pipeline before the gate is asked — the defect
+has to survive the refiner's own post-processing for the refusal to
+mean anything:
+
+* **E2** — a breakdown child that was deleted outright (the
+  2026-11-26 ``34-2`` shape) is still a dangling edge.  The resolver
+  answers a dependency that names a missing *parent* by that parent's
+  breakdown children; an id that left no children behind has nothing to
+  answer with, and the guard has to name the edge instead.
+* **E3** — a cycle injected into the product is still a cycle.  The
+  resolver reads every dependency edge, so it could launder the loop
+  the way it launders a parent reference.  It does not.
 """
 
 from __future__ import annotations
@@ -98,6 +116,7 @@ if str(BACKEND_DIR) not in sys.path:
 from agent import is_dependency_ready  # noqa: E402
 from framework.task_graph import (  # noqa: E402
     Dangling,
+    DanglingTaskDependency,
     find_cycle_groups,
     find_dangling_references,
     resolve,
@@ -567,3 +586,231 @@ def test_e4_kept_parent_without_children_still_resolves(tmp_path):
     manager.set_tasks([dict(row) for row in variant])
     assert len(manager.tasks) == len(variant)
     assert PARENT_ID in {str(task.id) for task in manager.tasks}
+
+
+# ---------------------------------------------------------------------------
+# The negative controls: E2 (真悬空) and E3 (环)
+# ---------------------------------------------------------------------------
+
+#: The breakdown child the 2026-11-26 accident removed outright: the
+#: row was deleted and nothing took over its work, so it left no child
+#: behind and nothing can stand in for it.
+INCIDENT_REMOVED_CHILD = "34-2"
+
+#: The sibling that survived that removal.
+INCIDENT_SURVIVING_SIBLING = "34-1"
+
+#: The row the incident's child was split out of.
+INCIDENT_SPLIT_PARENT = "34"
+
+#: The child the vendored product carries itself: ``15-4``, one of the
+#: four children task ``15`` was split into.
+PRODUCT_REMOVED_CHILD = "15-4"
+
+
+def _split_parent_into(
+    rows: Iterable[Dict[str, Any]],
+    parent_id: str,
+    children: Sequence[str],
+) -> List[Dict[str, Any]]:
+    """The row ``parent_id`` becomes breakdown children.
+
+    The rows that used to name the parent go on naming the parent
+    *and* the children -- the shape the vendored product itself
+    carries for task ``15``, where eleven downstream rows name the
+    removed parent and its four children alike.
+    """
+    split: List[Dict[str, Any]] = []
+    for row in rows:
+        row = copy.deepcopy(dict(row))
+        if row.get("id") == parent_id:
+            for child in children:
+                child_row = copy.deepcopy(row)
+                child_row["id"] = child
+                child_row["title"] = f"{row.get('title', '')} ({child})"
+                split.append(child_row)
+            continue
+        deps = list(row.get("depends_on") or [])
+        if parent_id in deps:
+            row["depends_on"] = deps + list(children)
+        split.append(row)
+    return split
+
+
+def _assert_removed_child_dangles(
+    base: List[Dict[str, Any]],
+    removed_id: str,
+    case_dir: Path,
+) -> None:
+    """The removed id is refused -- by name -- after the real replay.
+
+    ``base`` is the candidate list the removal is derived from; the
+    removal is the case, so it is applied here.
+
+    Everything written stays under ``case_dir``: the project tree the
+    replay writes into, and the plan directory the guarded writer would
+    have written.
+    """
+    snapshot = copy.deepcopy(base)
+    variant = make_variant(base, [("remove", removed_id)])
+
+    # The harness copies before it mutates: the fixture is untouched.
+    assert base == snapshot, "deriving a variant must not edit the fixture"
+
+    ids = {str(row["id"]) for row in variant}
+    assert removed_id not in ids, "the removed id must be gone"
+    assert not any(
+        task_id.startswith(removed_id + "-") for task_id in ids
+    ), "the removed id must have left no child behind"
+
+    dependents = [
+        str(row["id"]) for row in variant
+        if removed_id in _depends_on(row)
+    ]
+    assert dependents, "the derived list must still name the removed id"
+
+    root = case_dir / "proj"
+
+    # The control: the very same list, with the id still in it, is
+    # accepted.  Without it the rejection could have been caused by
+    # anything else in the list.
+    control = _task_manager(root, case_dir / "control")
+    control.set_tasks([dict(row) for row in base])
+    assert len(control.tasks) == len(base)
+
+    # The real pipeline does not launder the defect: the replayed list
+    # still names the removed id.
+    replayed = _replay(variant, root)
+    assert len(replayed) == len(variant)
+    assert {
+        str(row["id"]) for row in replayed if removed_id in _depends_on(row)
+    } == set(dependents), "the replay must not have dropped the dangling edge"
+
+    manager = _task_manager(root, case_dir)
+    with pytest.raises(DanglingTaskDependency) as excinfo:
+        manager.set_tasks([dict(row) for row in replayed])
+
+    message = str(excinfo.value)
+    first = dependents[0]
+    assert f"{first} -> {removed_id}" in message, (
+        "the rejection must name the offending (task, dep) pair"
+    )
+    pairs = excinfo.value.pairs
+    assert (first, removed_id) in pairs
+    assert {pair[1] for pair in pairs} == {removed_id}, (
+        "every dangling edge must blame the removed id -- and nothing else"
+    )
+    assert {pair[0] for pair in pairs} == set(dependents)
+
+    # A rejected list is not persisted.
+    assert not (case_dir / "plans" / PLAN_DIRNAME / "tasks.json").exists()
+
+
+def test_e2_removed_id_without_children_is_rejected(tmp_path):
+    """A removed id that left no child behind is still a dangling edge.
+
+    The prefix resolver answers a dependency that names a missing
+    *parent* by the parent's breakdown children -- that is the fix the
+    2026-12-10 accident needed, and it is also the rule that could
+    have relaxed the guard it now sits next to.  An id that was
+    deleted outright and left no children behind has nothing to answer
+    with, so the guard has to say so, naming the edge.
+
+    The 2026-11-26 shape is the reference: the breakdown child
+    ``34-2`` was removed, its sibling ``34-1`` stayed, and the rows
+    that used to name ``34`` went on naming the parent and both
+    children.  The vendored product has no ``34-2`` row -- its own
+    split parent is ``15`` -- so the shape is modelled on the
+    fixture's ``34``, exactly the way the integration negative control
+    models it.
+
+    The product carries the same shape on its own: ``15-4`` is one of
+    the four children ``15`` was split into, twelve downstream rows
+    name it, its three siblings survive, and the parent reference
+    (``-> 15``) still resolves to them.  Only the reference to the
+    child that is gone is wrong -- so both instances are asked here.
+
+    Everything else about the list is the product's, and the list is
+    replayed through the **real** pipeline before the guard is asked:
+    the defect has to survive the refiner's own post-processing for
+    the refusal to mean anything.
+    """
+    incident_base = _split_parent_into(
+        _projected_product(_product()),
+        INCIDENT_SPLIT_PARENT,
+        (INCIDENT_SURVIVING_SIBLING, INCIDENT_REMOVED_CHILD),
+    )
+    _assert_removed_child_dangles(
+        incident_base,
+        INCIDENT_REMOVED_CHILD,
+        tmp_path / "incident",
+    )
+
+    product_base = _projected_product(_product())
+    _assert_removed_child_dangles(
+        product_base,
+        PRODUCT_REMOVED_CHILD,
+        tmp_path / "product",
+    )
+
+
+def test_e3_injected_cycle_is_rejected(tmp_path):
+    """A cycle injected into the product is still a cycle.
+
+    The resolver reads every dependency edge, so it could launder a
+    cycle the way it launders a parent reference.  It does not: the
+    guard still finds the injected cycle and rejects the list.
+
+    The product's own two-node cycle is cut out first -- that is the
+    projection ``_projected_product`` performs -- so the members the
+    guard reports belong to the injected cycle alone.  Otherwise this
+    case would pass on a cycle that was already there and would prove
+    nothing about the edge it injected.
+    """
+    base = _projected_product(_product())
+    snapshot = copy.deepcopy(base)
+
+    # The projection did its job: what is left of the product is a
+    # clean list, so the cycle below can only be the injected one.
+    assert find_cycle_groups(_subtasks(base)) == []
+    assert find_dangling_references(_subtasks(base)) == []
+
+    variant = make_variant(base, [("inject_cycle", "18", "23")])
+
+    # The harness copies before it mutates: the fixture is untouched.
+    assert base == snapshot, "deriving a variant must not edit the fixture"
+
+    by_id = {str(row["id"]): row for row in variant}
+    assert "23" in _depends_on(by_id["18"]), "the injected edge must be there"
+    assert "18" in _depends_on(by_id["23"]), "the injected edge must be there"
+
+    root = tmp_path / "proj"
+
+    # The control: the very same list without the injected edge is
+    # accepted, so the refusal below can only be about the injection.
+    control = _task_manager(root, tmp_path / "control")
+    control.set_tasks([dict(row) for row in base])
+    assert len(control.tasks) == len(base)
+
+    # The real pipeline does not launder the cycle.
+    replayed = _replay(variant, root)
+    assert len(replayed) == len(variant)
+    assert find_dangling_references(_subtasks(replayed)) == []
+    assert find_cycle_groups(_subtasks(replayed)), (
+        "the injected cycle must survive the replay"
+    )
+
+    manager = _task_manager(root, tmp_path)
+    with pytest.raises(CycleInTaskGraph) as excinfo:
+        manager.set_tasks([dict(row) for row in replayed])
+
+    members = set(excinfo.value.members)
+    assert {"18", "23"} <= members, "the injected cycle must be reported"
+    assert not members & set(CYCLE_MEMBERS), (
+        "the only cycle in the picture must be the injected one"
+    )
+    message = str(excinfo.value)
+    assert "18" in message and "23" in message
+
+    # A rejected list is not persisted.
+    assert not (tmp_path / "plans" / PLAN_DIRNAME / "tasks.json").exists()
