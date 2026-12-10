@@ -95,6 +95,24 @@ mean anything:
 * **E3** — a cycle injected into the product is still a cycle.  The
   resolver reads every dependency edge, so it could launder the loop
   the way it launders a parent reference.  It does not.
+
+The recorded patch, replayed
+---------------------------
+The product is the *aftermath* of a round: the candidate list a plan
+carried once task ``15`` had been split into ``15-1``..``15-4`` while
+eleven downstream rows went on naming the removed parent.  The patch
+that round decided on is recorded beside the product — ``provenance.json``'s
+``serialized_patch`` — so the round can be replayed.
+
+E6 replays it.  The recorded edges are taken back out of the product,
+the archived patch is folded onto what is left by the **real** pipeline,
+and the list that comes out has to be the product's again — task for
+task, dependency for dependency.  The patch is injected through the
+necessity audit (``_audit_necessity`` is wrapped, its real verdict is
+kept, and only its ``serialized`` plan is replaced by the archived one),
+so the round is still the real round: the audit still runs, still
+returns its own findings, and the archived plan is the only plan that
+is folded.
 """
 
 from __future__ import annotations
@@ -814,3 +832,206 @@ def test_e3_injected_cycle_is_rejected(tmp_path):
 
     # A rejected list is not persisted.
     assert not (tmp_path / "plans" / PLAN_DIRNAME / "tasks.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# E6 — the recorded patch, replayed on the pre-fold list
+# ---------------------------------------------------------------------------
+
+
+def _recorded_patch() -> Dict[str, Any]:
+    """The serialization plan the incident's round recorded.
+
+    It travels with the product: ``provenance.json`` keeps the plan the
+    audit decided on that round, so the round can be replayed instead of
+    being re-derived from a directory that no longer exists.
+    """
+    return dict(load_provenance()["serialized_patch"])
+
+
+def _recorded_stale_edges() -> List[Tuple[str, str]]:
+    """The edges the incident recorded, as ``(task, dependency)`` pairs."""
+    return [
+        (str(task_id), str(dep_id))
+        for task_id, dep_id in load_provenance()["dangling_edges"]
+    ]
+
+
+def _pre_fold_list(product: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The product with the recorded edges taken back out.
+
+    The archived patch is folded onto *this* list: it names the edge
+    ``18 -> 15``, so the list the fold runs on must not carry that edge
+    yet, or the fold would have nothing to restore.  Which rows are
+    touched is read off the provenance, not written into the test: the
+    plan that produced the product is gone, and the provenance is what
+    it left behind.
+    """
+    direct = [str(task_id) for task_id in load_provenance()["direct_dependents"]]
+    return make_variant(
+        product,
+        [("drop_dep", task_id, PARENT_ID) for task_id in direct],
+    )
+
+
+def _by_id(rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """The rows of a list, keyed by id."""
+    return {str(row["id"]): row for row in rows}
+
+
+def _added_edges(
+    before: Iterable[Dict[str, Any]],
+    after: Iterable[Dict[str, Any]],
+) -> Set[Tuple[str, str]]:
+    """The dependency edges ``after`` carries but ``before`` did not."""
+    before_deps = {str(row["id"]): set(_depends_on(row)) for row in before}
+    added: Set[Tuple[str, str]] = set()
+    for row in after:
+        task_id = str(row["id"])
+        for dep in _depends_on(row):
+            if dep not in before_deps.get(task_id, set()):
+                added.add((task_id, dep))
+    return added
+
+
+def _dependency_map(rows: Iterable[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """The dependency list of every row, keyed by id."""
+    return {str(row["id"]): _depends_on(row) for row in rows}
+
+
+def test_e6_recorded_serialized_patch_is_folded_once(tmp_path):
+    """The recorded patch is folded once, and it restores what it names.
+
+    Four statements, each of them about the **real** pipeline:
+
+    * **before** — the eleven edges the incident recorded are missing
+      from the list the round starts from, and a round *without* the
+      archived patch leaves them missing: the patch is what puts them
+      back, not something else in the pipeline;
+    * **after** — every one of them is in the list the round returns,
+      and each exactly once;
+    * **once** — the edges the fold added are exactly the recorded
+      ones.  The round's own plan (the one the control round folds) is
+      not folded alongside the archived one, so the archived plan never
+      becomes a second graph; and folding the patch a second time
+      changes nothing, so the fold is one write and not an accumulating
+      one;
+    * **the rest is untouched** — the override moved the dependency
+      lists and nothing else: every other field of every row is the
+      one the real audit's round produced.
+    """
+    patch = _recorded_patch()
+    recorded = _recorded_stale_edges()
+    direct = [str(task_id) for task_id in load_provenance()["direct_dependents"]]
+
+    product = _product()
+    pre = _pre_fold_list(product)
+    pre_by_id = _by_id(pre)
+
+    # The provenance's two views of the same round agree: the edges it
+    # recorded as stale are the ones the eleven downstream rows carry.
+    assert {task_id for task_id, _ in recorded} == set(EXPECTED_DIRECT_DEPENDENTS)
+    assert {task_id for task_id, _ in recorded} <= set(direct)
+    for _, dep_id in recorded:
+        assert dep_id == PARENT_ID
+
+    # -- before: the recorded edges are missing -------------------------
+    for task_id, dep_id in recorded:
+        assert dep_id not in _depends_on(pre_by_id[task_id]), (
+            f"{task_id} must not name {dep_id} before the fold"
+        )
+
+    root = tmp_path / "proj"
+    precreate_declared_files(root, product)
+
+    # The control: the same list, the same round, without the archived
+    # patch.  Without it, the edges below could have been restored by
+    # anything else in the pipeline.
+    control = _replay(pre, root)
+    control_by_id = _by_id(control)
+    for task_id, dep_id in recorded:
+        assert dep_id not in _depends_on(control_by_id[task_id]), (
+            f"the round's own plan must not restore {task_id} -> {dep_id}"
+        )
+
+    # -- after: the recorded edges are back -----------------------------
+    result = replay_refine(
+        pre,
+        project_dir=root,
+        necessity_patch={"serialized": patch},
+    )
+    result_by_id = _by_id(result)
+    for task_id, dep_id in recorded:
+        assert _depends_on(result_by_id[task_id]).count(dep_id) == 1, (
+            f"{task_id} -> {dep_id} must be in the list exactly once"
+        )
+
+    # -- once: the fold added exactly the recorded edges ----------------
+    added = _added_edges(pre, result)
+    assert added == set(recorded)
+
+    # The round's own plan is not empty -- otherwise the assertion
+    # below would hold for the wrong reason -- and none of it is folded
+    # alongside the archived plan.
+    control_added = _added_edges(pre, control)
+    assert control_added
+    assert not (control_added & added)
+
+    # Folding the patch again changes nothing: the fold is a single
+    # write, not one that accumulates.
+    folded_again = replay_refine(
+        result,
+        project_dir=root,
+        necessity_patch={"serialized": patch},
+    )
+    assert _dependency_map(folded_again) == _dependency_map(result)
+
+    # -- the rest is untouched -------------------------------------------
+    for task_id, row in result_by_id.items():
+        assert {k: v for k, v in row.items() if k != "depends_on"} == {
+            k: v for k, v in control_by_id[task_id].items() if k != "depends_on"
+        }, task_id
+
+
+def test_e6_every_task_matches_the_fixture(tmp_path):
+    """After the fold, every task's dependencies are the fixture's.
+
+    The fixture is the acceptance baseline: the candidate list the plan
+    ended up with.  The replay starts from the product with the recorded
+    edges removed and folds the archived patch back onto it, so the list
+    that comes out has to be the product's -- task for task, dependency
+    for dependency, and the same graph.
+    """
+    patch = _recorded_patch()
+
+    product = _product()
+    pre = _pre_fold_list(product)
+
+    root = tmp_path / "proj"
+    precreate_declared_files(root, product)
+
+    result = replay_refine(
+        pre,
+        project_dir=root,
+        necessity_patch={"serialized": patch},
+    )
+
+    product_by_id = _by_id(product)
+    result_by_id = _by_id(result)
+
+    assert len(result) == len(product) == PRODUCT_ROWS
+    assert set(result_by_id) == set(product_by_id)
+
+    for task_id, row in product_by_id.items():
+        assert set(_depends_on(result_by_id[task_id])) == set(_depends_on(row)), (
+            f"{task_id}'s dependencies must be the fixture's"
+        )
+        assert _depends_on(result_by_id[task_id]) == _depends_on(row), (
+            f"{task_id}'s dependencies must be the fixture's, one by one"
+        )
+
+    # The graph is the fixture's graph -- the same cycles, so the same
+    # rows wait for each other.
+    assert find_cycle_groups(_subtasks(result)) == find_cycle_groups(
+        _subtasks(product)
+    )
