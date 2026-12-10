@@ -2192,6 +2192,7 @@ jobs:
             tests/e2e/test_mock_plan_full_workflow.py \
             tests/e2e/test_executor_handoff_to_verification_e2e.py \
             tests/e2e/test_plan_lifecycle_ui_e2e.py \
+            tests/e2e/test_refiner_artifact_replay.py \
             -m "e2e and not time_sensitive" \
             --tb=short --timeout=600 --junitxml=logs/e2e-junit.xml -v
 
