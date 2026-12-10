@@ -120,6 +120,7 @@ from __future__ import annotations
 import copy
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Sequence, Set, Tuple
 
@@ -845,8 +846,76 @@ def _recorded_patch() -> Dict[str, Any]:
     It travels with the product: ``provenance.json`` keeps the plan the
     audit decided on that round, so the round can be replayed instead of
     being re-derived from a directory that no longer exists.
+
+    A provenance that carries no plan at all yields an empty patch
+    instead of a ``KeyError``: the guard that reads the patch is the
+    thing that has to say the incident was not reproduced, so the path
+    into it must not fail first.
     """
-    return dict(load_provenance()["serialized_patch"])
+    recorded = load_provenance().get("serialized_patch")
+    if not isinstance(recorded, Mapping):
+        return {}
+    return dict(recorded)
+
+
+#: What a guard failure says.  The words are the specification's: a
+#: patch that no longer carries the incident's edges is not a broken
+#: replay, it is a replay of something that never happened, and the
+#: failure has to say which of the two it is.
+INCIDENT_NOT_REPRODUCED = "折叠现场未被复现"
+
+
+def _assert_archived_patch_carries_the_incident_edges(patch: Any) -> None:
+    """The archived patch must still carry the incident's own edges.
+
+    The fold is the incident's replay only if the archived patch still
+    names the eleven edges the incident recorded.  A patch that lost
+    one of them -- or that carries an extra edge to the removed parent
+    -- is a different round's plan, and folding it would say nothing
+    about the 2026-12-10 product while looking as though it said
+    something.
+
+    So the guard reads the patch's **own** edges -- never the
+    provenance's derived views of the round -- and requires that the
+    edges naming the removed parent are exactly the eleven the
+    incident recorded: none missing, none extra.  The expected set is
+    the one this module already pins
+    (:data:`EXPECTED_DIRECT_DEPENDENTS`), so nothing new is written
+    into the test.
+
+    The guard only reads: it never writes the patch, never touches the
+    task list, and never folds anything.  A patch that is missing,
+    empty, or not shaped like a patch at all fails the same way --
+    never with a ``KeyError``, and never by skipping the check.
+    """
+    expected = {(task_id, PARENT_ID) for task_id in EXPECTED_DIRECT_DEPENDENTS}
+
+    if not isinstance(patch, Mapping) or not patch:
+        raise AssertionError(
+            f"{INCIDENT_NOT_REPRODUCED}: the archived patch is missing, "
+            f"empty, or not a patch at all ({patch!r}); there is no "
+            "incident here to replay"
+        )
+
+    edges: Set[Tuple[str, str]] = set()
+    for task_id, deps in patch.items():
+        if not isinstance(deps, (list, tuple)):
+            raise AssertionError(
+                f"{INCIDENT_NOT_REPRODUCED}: the archived patch's entry "
+                f"for {task_id!r} is not a dependency list ({deps!r}); "
+                "the archived patch is not the shape the incident recorded"
+            )
+        for dep in deps:
+            if dep == PARENT_ID:
+                edges.add((str(task_id), PARENT_ID))
+
+    missing = sorted(expected - edges)
+    extra = sorted(edges - expected)
+    assert not missing and not extra, (
+        f"{INCIDENT_NOT_REPRODUCED}: the archived patch does not carry the "
+        f"incident's edges -- missing {missing}, unexpected {extra}; the "
+        f"edges naming {PARENT_ID} have to be exactly {sorted(expected)}"
+    )
 
 
 def _recorded_stale_edges() -> List[Tuple[str, str]]:
@@ -902,8 +971,14 @@ def _dependency_map(rows: Iterable[Dict[str, Any]]) -> Dict[str, List[str]]:
 def test_e6_recorded_serialized_patch_is_folded_once(tmp_path):
     """The recorded patch is folded once, and it restores what it names.
 
-    Four statements, each of them about the **real** pipeline:
+    Five statements, each of them about the **real** pipeline:
 
+    * **the archived patch is the incident's** — before anything is
+      folded onto anything, the patch's own edges have to name the
+      removed parent exactly eleven times.  A patch that lost one of
+      them, or that carries an extra one, is refused with the
+      mandated prompt: the fold would then replay a round that never
+      happened, and would look all the same like a replay;
     * **before** — the eleven edges the incident recorded are missing
       from the list the round starts from, and a round *without* the
       archived patch leaves them missing: the patch is what puts them
@@ -921,6 +996,16 @@ def test_e6_recorded_serialized_patch_is_folded_once(tmp_path):
       one the real audit's round produced.
     """
     patch = _recorded_patch()
+
+    # -- before the fold: the archived patch is the incident's ---------
+    # The patch's OWN edges have to name the removed parent exactly
+    # eleven times, for the eleven rows the incident recorded.  Without
+    # this the fold below would prove nothing: a patch that lost
+    # ``18 -> 15`` would still be folded, and the round would still
+    # fail -- but it would fail as "the edge is missing", not as "the
+    # incident was not reproduced".
+    _assert_archived_patch_carries_the_incident_edges(patch)
+
     recorded = _recorded_stale_edges()
     direct = [str(task_id) for task_id in load_provenance()["direct_dependents"]]
 
@@ -1004,6 +1089,12 @@ def test_e6_every_task_matches_the_fixture(tmp_path):
     """
     patch = _recorded_patch()
 
+    # The archived patch has to be the incident's before it is folded
+    # onto anything: the fold below restores what the patch names, so a
+    # patch that no longer names the incident's edges restores nothing
+    # and proves nothing.
+    _assert_archived_patch_carries_the_incident_edges(patch)
+
     product = _product()
     pre = _pre_fold_list(product)
 
@@ -1035,3 +1126,60 @@ def test_e6_every_task_matches_the_fixture(tmp_path):
     assert find_cycle_groups(_subtasks(result)) == find_cycle_groups(
         _subtasks(product)
     )
+
+
+def test_e6_the_guard_refuses_a_patch_without_the_incident_edges(monkeypatch):
+    """The pre-fold guard has teeth.
+
+    The guard is what makes the fold mean anything: it requires the
+    archived patch to carry the incident's own eleven edges.  A patch
+    that lost one of them -- or that carries an extra edge to the
+    removed parent -- is not the incident's patch, and folding it would
+    replay a different round while looking like a replay.
+
+    The refusal has to say so in the mandated words, because that is
+    the difference between "the replay broke" and "the incident was
+    not reproduced".
+    """
+    # The archived patch itself passes the guard.
+    _assert_archived_patch_carries_the_incident_edges(_recorded_patch())
+
+    # A patch that lost the incident's ``18 -> 15`` edge is refused.
+    without = copy.deepcopy(_recorded_patch())
+    without[DOWNSTREAM_ID] = [
+        dep for dep in without[DOWNSTREAM_ID] if dep != PARENT_ID
+    ]
+    with pytest.raises(AssertionError, match=INCIDENT_NOT_REPRODUCED):
+        _assert_archived_patch_carries_the_incident_edges(without)
+
+    # A patch that carries an extra edge to the removed parent is
+    # refused too: the eleven edges are the incident's, and an
+    # eleventh-and-a-half is somebody else's round.
+    extra = copy.deepcopy(_recorded_patch())
+    extra["19"] = list(extra["19"]) + [PARENT_ID]
+    with pytest.raises(AssertionError, match=INCIDENT_NOT_REPRODUCED):
+        _assert_archived_patch_carries_the_incident_edges(extra)
+
+    # A patch that is not a patch at all is refused the same way --
+    # never with a KeyError, and never by skipping the guard.
+    with pytest.raises(AssertionError, match=INCIDENT_NOT_REPRODUCED):
+        _assert_archived_patch_carries_the_incident_edges({})
+    with pytest.raises(AssertionError, match=INCIDENT_NOT_REPRODUCED):
+        _assert_archived_patch_carries_the_incident_edges(None)
+
+    # A provenance that carries no plan at all is refused the same way
+    # too: the way into the guard must not fail first with a
+    # ``KeyError``, or the mandated prompt would never be reached.
+    original = load_provenance
+
+    def _without_a_plan(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return {
+            key: value
+            for key, value in original(*args, **kwargs).items()
+            if key != "serialized_patch"
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "load_provenance", _without_a_plan)
+    assert _recorded_patch() == {}
+    with pytest.raises(AssertionError, match=INCIDENT_NOT_REPRODUCED):
+        _assert_archived_patch_carries_the_incident_edges(_recorded_patch())
