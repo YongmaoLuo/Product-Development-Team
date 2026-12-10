@@ -93,9 +93,10 @@ def _make_plan(n: int = N_TASKS) -> list:
     No task depends on task 20 on purpose: that lets the "untouched
     tasks are byte-identical" assertion in
     :func:`test_delta_reply_preserves_every_unrelated_task` be a plain
-    equality check, with the ``depends_on`` rewrite that a split DOES
-    legitimately cause covered on its own in
-    :func:`test_split_still_rewrites_stale_depends_on`.
+    equality check.  Nothing rewrites a ``depends_on`` entry any more,
+    so a dependant of the split parent is the only thing that could
+    break it -- and that case is covered on its own in
+    :func:`test_split_keeps_stale_depends_on`.
     """
     tasks = [_make_task(str(i)) for i in range(1, n + 1)]
     for i in range(1, 20):
@@ -310,12 +311,17 @@ def test_delta_reply_edits_a_task_in_place():
     assert next(t for t in result if t["id"] == "6")["title"] == edited["title"]
 
 
-def test_split_still_rewrites_stale_depends_on():
+def test_split_keeps_stale_depends_on():
     """Splitting must keep working: the parent's dependants must follow.
 
-    This is behaviour ``mutate_structure`` already provided; the delta
-    merge must not cut it off -- it runs after the merge, on the
-    assembled list.
+    The parent's id is legal, so it is kept: the downstream task still
+    says ``["20"]`` and the one prefix-aware resolver reads that as
+    "decided by 20-1 and 20-2".  The refiner does not write the
+    dependency graph -- rewriting the id here would be the second
+    writer, and it would destroy what the plan actually said.
+
+    This is a deliberate behaviour change (PRD decision point 1): the
+    old contract rewrote the downstream to ``["20-1", "20-2"]``.
     """
     tasks = _make_plan()
     tasks[20]["depends_on"] = [FAILED_TASK_ID]
@@ -330,8 +336,24 @@ def test_split_still_rewrites_stale_depends_on():
     )
 
     dependant = next(t for t in result if t["id"] == "21")
-    assert dependant["depends_on"] == ["20-1", "20-2"], (
-        f"task 21 still points at the removed parent: {dependant['depends_on']}"
+    assert dependant["depends_on"] == ["20"], (
+        f"task 21 no longer points at the parent it was waiting for: "
+        f"{dependant['depends_on']}"
+    )
+
+    # The kept id must still MEAN the children -- that is what makes it
+    # legal rather than dangling.  The one resolver owns that rule, so
+    # the same function the scheduler and the validator use decides it.
+    from framework.task_graph import resolve
+
+    ids = {t["id"] for t in result}
+    resolved = resolve(dependant["depends_on"][0], ids, set())
+    assert resolved.outcome == "ok", (
+        f"the kept parent id does not resolve: {resolved.outcome}"
+    )
+    assert resolved.existing_ids == frozenset({"20-1", "20-2"}), (
+        f"the kept parent id resolves to the wrong set: "
+        f"{sorted(resolved.existing_ids)}"
     )
 
 
