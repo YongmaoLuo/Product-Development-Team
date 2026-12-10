@@ -56,14 +56,36 @@ removed, and the file pins both halves of that statement:
 Everything the incident was about is asserted on the projected list,
 because that is the list the executor would have had if the refinement
 had not introduced a back-edge of its own.
+
+The readiness half
+------------------
+Accepting the list is only half of what the incident was about.  The
+other half is what happens *after* the acceptance: the eleven rows that
+still named the removed parent must become schedulable once the four
+children that took its work over are done.  That question is asked of
+the executor's own gate — ``agent.is_dependency_ready`` — because that
+is the function that decides whether a row may be scheduled, and a
+re-implementation of it in a test would prove nothing about the
+executor.
+
+E4 is the boundary control for the other direction: a dependency that
+names an id that *is* there must never be read as missing, even when
+that id has no breakdown children at all.
+
+The readiness questions are asked on the product **as vendored**, not on
+the projected list: readiness is a question about statuses, and the
+product's one back-edge joins rows ``5`` and ``46`` — neither of which
+is anywhere near the 15 chain.  The projection only matters to the
+acceptance above, which asks whether the guarded writer takes the list.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Sequence, Set, Tuple
 
 import pytest
 
@@ -73,7 +95,9 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from agent import is_dependency_ready  # noqa: E402
 from framework.task_graph import (  # noqa: E402
+    Dangling,
     find_cycle_groups,
     find_dangling_references,
     resolve,
@@ -279,3 +303,267 @@ def test_e1_replay_is_persisted(tmp_path):
     for task_id, dep_id in stale_pairs:
         assert dep_id in list(by_id[task_id].get("depends_on") or [])
         assert resolve(dep_id, frozenset(by_id), frozenset()).existing_ids == CHILD_IDS
+
+
+# ---------------------------------------------------------------------------
+# The readiness half, and the E4 boundary control
+# ---------------------------------------------------------------------------
+
+#: The rows of the product that still name the removed parent.  This is
+#: a *set*, never a count: the incident record counted the blocked
+#: downstream rows as 22 and the snapshot's own graph says 23 — the two
+#: numbers measure different things (the incident counted what its
+#: scheduler saw, this counts what the graph says), and the difference
+#: is one row the incident's scheduler could not see through.  Pinning
+#: the set pins the graph; pinning a number would only pin a number.
+EXPECTED_DIRECT_DEPENDENTS = frozenset({
+    "18", "21", "22", "23", "24", "25", "27", "28", "29", "30", "39",
+})
+
+#: The rows that depend on the 15 subtree — directly or through other
+#: rows.  This is the whole cone the removed parent used to hold up.
+EXPECTED_CLOSURE = frozenset({
+    "18", "20", "21", "22", "23", "24", "25", "27", "28", "29", "30",
+    "31", "33", "34", "35", "36", "38", "39", "40", "41", "43", "44", "45",
+})
+
+
+def _depends_on(row: Dict[str, Any]) -> List[str]:
+    """The dependency list of a task row, as a list of strings."""
+    return [dep for dep in (row.get("depends_on") or []) if isinstance(dep, str)]
+
+
+def _direct_dependents(rows: Iterable[Dict[str, Any]]) -> Set[str]:
+    """The rows that still name the removed parent."""
+    return {
+        str(row["id"]) for row in rows
+        if PARENT_ID in _depends_on(row)
+    }
+
+
+def _closure(rows: Iterable[Dict[str, Any]]) -> Set[str]:
+    """The rows that depend on the 15 subtree, directly or through others.
+
+    The cone is computed from the product's own edges: it starts at the
+    four children and walks the reverse edges.  Nothing about the cone
+    is written into the test — the test compares the computed cone with
+    the expected set, so a product whose shape changed is noticed.
+    """
+    reverse: Dict[str, List[str]] = {}
+    for row in rows:
+        for dep in _depends_on(row):
+            reverse.setdefault(dep, []).append(str(row["id"]))
+
+    closure: Set[str] = set()
+    frontier = list(CHILD_IDS)
+    while frontier:
+        current = frontier.pop()
+        for downstream in reverse.get(current, []):
+            if downstream not in closure:
+                closure.add(downstream)
+                frontier.append(downstream)
+    return closure
+
+
+def _superseded_ids(subtasks: Iterable[SubTask]) -> FrozenSet[str]:
+    """The rows that were split — the resolver's ``superseded`` input."""
+    return frozenset(
+        str(task.id) for task in subtasks
+        if getattr(task, "status", None) == "superseded"
+    )
+
+
+def _resolved_upstreams(task: SubTask, subtasks: Sequence[SubTask]) -> Set[str]:
+    """The ids that decide ``task`` — the resolver's answer, per edge.
+
+    The ids are read through :func:`framework.task_graph.resolve`, the
+    one function that owns the parent/child equivalence, so this helper
+    cannot drift away from the runtime gate it is meant to model.
+    """
+    ids = [str(row.id) for row in subtasks]
+    superseded = _superseded_ids(subtasks)
+    decided: Set[str] = set()
+    for dep in task.depends_on:
+        resolved = resolve(dep, ids, superseded)
+        assert not isinstance(resolved, Dangling), (task.id, dep)
+        decided |= set(resolved.existing_ids)
+    return decided
+
+
+def _with_completed(
+    subtasks: Iterable[SubTask],
+    completed: Iterable[str],
+) -> List[SubTask]:
+    """The plan with the named rows in a success terminal state."""
+    done = {str(task_id) for task_id in completed}
+    return [
+        task.model_copy(update={"status": "completed"})
+        if str(task.id) in done else task
+        for task in subtasks
+    ]
+
+
+def _e4_variant(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The product with the parent kept and its breakdown children gone.
+
+    The kept parent is the first child's own content re-keyed: the
+    product carries no row for ``15`` at all — the split removed it —
+    and a row invented from scratch would test an invented row rather
+    than the resolver.  Every edge that named a child is dropped, so the
+    variant says "there is a task 15, and it has no children".
+    """
+    source = list(rows)
+    kept_parent = copy.deepcopy(
+        next(row for row in source if row["id"] == min(CHILD_IDS))
+    )
+    kept_parent["id"] = PARENT_ID
+
+    without_children = make_variant(source, [("remove_subtree", PARENT_ID)])
+    child_edges = [
+        ("drop_dep", str(row["id"]), dep)
+        for row in without_children
+        for dep in _depends_on(row)
+        if dep in CHILD_IDS
+    ]
+    variant = make_variant(without_children, child_edges)
+    variant.append(kept_parent)
+    return variant
+
+
+def test_e1_downstream_direct_dependents_become_ready():
+    """Every row that names the removed parent waits for its children.
+
+    The question is asked of the executor's own gate,
+    ``agent.is_dependency_ready`` — the function that decides whether a
+    row may be scheduled.  A re-implementation of it inside the test
+    would prove nothing about the executor.
+
+    Three states are checked for each of the rows that still name the
+    removed parent:
+
+    * the product's own snapshot — the children are pending, so the row
+      is not schedulable;
+    * everything *except* the children completed — the row is still not
+      schedulable, and the block it reports is one of the children, so
+      the block is pinned to the 15 chain and to nothing else;
+    * the children completed as well — the row is schedulable.
+    """
+    rows = _product()
+    subtasks = _subtasks(rows)
+    by_id = {str(task.id): task for task in subtasks}
+
+    direct = _direct_dependents(rows)
+    assert direct == EXPECTED_DIRECT_DEPENDENTS
+
+    everything_but_the_children = {str(task.id) for task in subtasks} - CHILD_IDS
+    child_reasons = {f"upstream_pending:{child}" for child in CHILD_IDS}
+
+    for task_id in sorted(direct):
+        task = by_id[task_id]
+
+        # The edge to the removed parent is decided by the four children
+        # that took its work over.
+        assert CHILD_IDS <= _resolved_upstreams(task, subtasks)
+
+        # The snapshot blocks the row: the children are still pending.
+        ready, reason = is_dependency_ready(task, subtasks)
+        assert ready is False
+
+        # Isolate the chain — everything else is done, the children are
+        # not — and the block is the chain itself.
+        chain_pending = _with_completed(subtasks, everything_but_the_children)
+        ready, reason = is_dependency_ready(task, chain_pending)
+        assert ready is False
+        assert reason in child_reasons, reason
+
+        # The children finishing releases the row: with its own resolved
+        # upstreams done, and with the whole plan done.
+        per_task = _with_completed(subtasks, _resolved_upstreams(task, subtasks))
+        whole_plan = _with_completed(
+            subtasks, everything_but_the_children | CHILD_IDS
+        )
+        for scenario in (per_task, whole_plan):
+            ready, reason = is_dependency_ready(task, scenario)
+            assert ready is True, reason
+
+
+def test_e1_transitive_closure_is_not_stranded():
+    """The whole cone the removed parent held up is resolvable and ready.
+
+    The eleven rows that name the removed parent are the first ring of
+    the cone; the rows behind them — ``20``, ``31``, ``33`` … ``45`` —
+    are held up by those, and were never written down anywhere.  Each of
+    them is checked twice: no edge of the cone is dangling, and the row
+    becomes schedulable once its own resolved upstreams have succeeded.
+    """
+    rows = _product()
+    subtasks = _subtasks(rows)
+    by_id = {str(task.id): task for task in subtasks}
+
+    closure = _closure(rows)
+    assert closure == EXPECTED_CLOSURE
+
+    # The snapshot's own statuses partition the cone.  The buckets are
+    # read off the fixture and asserted as sets: a count would say how
+    # many rows moved without saying which ones.
+    statuses = {str(task.id): task.status for task in subtasks}
+    finished = {i for i in closure if statuses[i] in ("completed", "skipped")}
+    running = {i for i in closure if statuses[i] == "in_progress"}
+    still_pending = {i for i in closure if statuses[i] == "pending"}
+    assert finished | running | still_pending == closure
+    assert finished == {"18", "23"}
+    assert running == {"27"}
+
+    ids = [str(task.id) for task in subtasks]
+    superseded = _superseded_ids(subtasks)
+    for task_id in sorted(closure):
+        task = by_id[task_id]
+
+        # No edge of the cone is dangling: the reference to the removed
+        # parent resolves to the children that took its work over.
+        for dep in task.depends_on:
+            resolved = resolve(dep, ids, superseded)
+            assert not isinstance(resolved, Dangling), (task_id, dep)
+
+        # And the row becomes schedulable once its resolved upstreams
+        # are in a success terminal state.
+        released = _with_completed(subtasks, _resolved_upstreams(task, subtasks))
+        ready, reason = is_dependency_ready(task, released)
+        assert ready is True, (task_id, reason)
+
+
+def test_e4_kept_parent_without_children_still_resolves(tmp_path):
+    """A parent that is still there and has no children decides itself.
+
+    The boundary the resolver must not cross: a dependency that names
+    an id that *exists* is never missing, even when that id has no
+    breakdown children at all.  A resolver that expanded every id to its
+    children and, finding none, called the dependency missing would
+    refuse a perfectly legal plan — and the refusal would look exactly
+    like the bug this work fixed.
+    """
+    variant = _e4_variant(_projected_product(_product()))
+
+    ids = frozenset(str(row["id"]) for row in variant)
+    assert PARENT_ID in ids
+    assert not (CHILD_IDS & ids)
+
+    resolved = resolve(PARENT_ID, ids, frozenset())
+    assert resolved.outcome == "ok"
+    assert resolved.existing_ids == frozenset({PARENT_ID})
+    assert resolved.reason == ""
+
+    # The row that waits for the parent is decided by the parent itself,
+    # not by children that are not there.
+    subtasks = _subtasks(variant)
+    by_id = {str(task.id): task for task in subtasks}
+    upstreams = _resolved_upstreams(by_id[DOWNSTREAM_ID], subtasks)
+    assert PARENT_ID in upstreams
+    assert not (CHILD_IDS & upstreams)
+
+    # And the candidate is still accepted by the guarded writer.
+    root = tmp_path / "proj"
+    manager = _task_manager(root, tmp_path)
+    manager.set_tasks([dict(row) for row in variant])
+    assert len(manager.tasks) == len(variant)
+    assert PARENT_ID in {str(task.id) for task in manager.tasks}
