@@ -308,14 +308,33 @@ def test_downstream_runs_after_parent_split(project_dir):
 
 
 def test_downstream_runs_after_a_numeric_split(project_dir):
-    """The everyday shape: numeric children, so the load-time self-heal
-    rewrites the downstream's dep onto them.
+    """The everyday shape: numeric children (``1-1``/``1-2``).
 
-    Kept as its own test because it exercises a different writer
-    (``_rewrite_split_depends_on``) than the headline case, and because a
-    regression there would be invisible to the headline test -- which uses
-    non-numeric ids precisely to bypass it. Together they cover both ways
-    a split leaves a downstream referencing the parent.
+    The sibling test above covers the same ground with non-numeric child
+    ids; this one pins the *numeric* shape, which is what a real split
+    produces.
+
+    What the contract is now
+    ------------------------
+    A split does NOT rewrite the downstream's dependency.  There used to
+    be a writer (``_rewrite_split_depends_on``) that rewired a downstream
+    still naming the parent onto the parent's children; it is gone, and
+    ``TaskRefiner.mutate_structure`` is the identity.  The dependency
+    graph is **parsed**, never written: the downstream keeps naming the
+    parent, and the prefix resolver
+    (:func:`framework.task_graph.resolve`) is what decides that edge --
+    ``"1"`` means "decided by ``1-1``/``1-2``".
+
+    So this test pins both halves of that contract:
+
+      * the dep is **unchanged** -- it still reads ``["1"]``, and
+      * the downstream is **still schedulable** -- once the children are
+        done, the resolver expands the parent reference to them.
+
+    Asserting only the second would be satisfied by any dep the
+    downstream happened to carry; asserting only the first would pass on
+    a plan whose downstream can never run.  Both, together, are the
+    contract.
     """
     from agent import is_dependency_ready
 
@@ -329,18 +348,44 @@ def test_downstream_runs_after_a_numeric_split(project_dir):
     agent._execute_task_with_retry(task, max_retries=2)
 
     parent = next(t for t in manager.tasks if t.id == "1")
-    assert parent.status == "superseded"
+    assert parent.status == "superseded", (
+        f"a split parent must be superseded, got {parent.status!r}"
+    )
+
+    # The children exist -- the split really happened.
+    ids = {t.id for t in manager.tasks}
+    assert {"1-1", "1-2"} <= ids, f"refiner must have split task 1, got {sorted(ids)}"
 
     downstream = next(t for t in manager.tasks if t.id == "2")
-    # The self-heal did its job: the dep now names the children.
-    assert set(downstream.depends_on) == {"1-1", "1-2"}, (
-        f"the numeric-children self-heal should have rewired the dep, got "
+
+    # (1) NOT REWRITTEN: the downstream still names the parent.  The
+    # dependency graph is read, never written.
+    assert list(downstream.depends_on) == ["1"], (
+        f"a split must not rewrite the downstream's dependency, got "
         f"{list(downstream.depends_on)!r}"
     )
-    for cid in ("1-1", "1-2"):
-        next(t for t in manager.tasks if t.id == cid).status = "completed"
+
+    # The dep is still LIVE, not merely inert: while a child is
+    # unfinished it blocks, and the reason names the CHILD -- which is
+    # only reachable if the resolver followed the parent reference down
+    # to the children.  One child is completed first so that exactly one
+    # candidate is unfinished, and the assertion does not depend on the
+    # order the candidates come back in.
+    next(t for t in manager.tasks if t.id == "1-1").status = "completed"
     ready, reason = is_dependency_ready(downstream, manager.tasks)
-    assert ready, f"blocked by {reason!r}"
+    assert ready is False, "an unfinished child must block the downstream"
+    assert reason == "upstream_pending:1-2", (
+        f"the block must name the unfinished child, got {reason!r}"
+    )
+
+    # (2) STILL SCHEDULABLE: once the children are done, the parent
+    # reference resolves to them and the downstream is free to run.
+    next(t for t in manager.tasks if t.id == "1-2").status = "completed"
+    ready, reason = is_dependency_ready(downstream, manager.tasks)
+    assert ready is True, (
+        f"downstream of a numerically-split parent must be schedulable "
+        f"once its children are done -- got blocked by {reason!r}"
+    )
 
 
 def test_downstream_still_blocked_while_a_child_is_pending(project_dir):
