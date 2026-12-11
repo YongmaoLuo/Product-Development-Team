@@ -121,7 +121,7 @@
       "stage": "execution",
       "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2232）。",
       "file": "backend/agent.py",
-      "line": 1263,
+      "line": 1245,
       "anchor": "def _build_layers"
     },
     "exec-micro": {
@@ -129,7 +129,7 @@
       "stage": "execution",
       "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:1984），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:1979），因此哨兵任务之间不冲突，可以并行。",
       "file": "backend/agent.py",
-      "line": 1927,
+      "line": 1909,
       "anchor": "def _build_micro_layers"
     },
     "exec-agents": {
@@ -145,7 +145,7 @@
       "stage": "execution",
       "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10187）。",
       "file": "backend/agent.py",
-      "line": 10667,
+      "line": 10620,
       "anchor": "def _cross_verify_test_result"
     },
     "exec-split": {
@@ -153,8 +153,8 @@
       "stage": "execution",
       "desc": "执行期把一个过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105），`_load_tasks` 再把它们 reconcile 进 DAG，所以它们能进任务图参与依赖分层（backend/agent.py:1092）。修复期另有一套拆分：过大的验证点被拆成子 VP，在下一轮验证里跑（backend/vp_split.py:65）。",
       "file": "backend/refiner.py",
-      "line": 1094,
-      "anchor": "splits a parent task into children"
+      "line": 1165,
+      "anchor": "def _split_children"
     },
     "ver-round": {
       "label": "验证轮次",
