@@ -30,6 +30,16 @@ Five things are pinned here:
   shown as the paragraphs it has always been, so a backend that has
   not been updated yet does not blank the card.
 
+And two things about the **call sites**, because a renderer nothing
+calls is a renderer the operator never sees:
+
+* the open card's reader asks the **detail** endpoint and draws the
+  card's sections — the plan's status is a flattened sentence, and it
+  throws the plan's structure away;
+* the four renderers that draw what the operator sees — the sidebar,
+  the card's detail, the card's sections and the progress view — each
+  have a call outside their own definition.
+
 The elapsed time has a renderer of its own: a runtime the panel does
 not know is said as 「—」, a runtime under a minute in seconds, and a
 longer one in minutes and seconds.
@@ -90,6 +100,24 @@ _EMPTY_DETAIL = "这个计划还没有进度信息"
 #: The answer for a runtime the panel does not know.
 _UNKNOWN_DURATION = "—"
 
+#: The function that asks the open plan how it is doing.  It is the one
+#: reader of the plan's detail, and what it draws with is pinned here.
+_REFRESH_FUNCTION = "refreshExpandedPlan"
+
+#: The four renderers that draw what the operator sees.  Each of them
+#: must be called from somewhere: a renderer nobody calls is a fact the
+#: operator never sees, and the code still reads as if it were there.
+_VISIBILITY_RENDERERS = (
+    "renderSidebar",
+    "schedulerCardDetailHtml",
+    "schedulerSectionHtml",
+    "renderProgressView",
+)
+
+#: The renderer that draws the progress view.  It is the plan page's
+#: own renderer — the card draws the detail's sections.
+_PROGRESS_VIEW_FUNCTION = "renderProgressView"
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -133,6 +161,199 @@ def _function_body(source: str, name: str) -> str:
             return "\n".join(collected)
         collected.append(line)
     raise AssertionError(f"unterminated function {name}()")
+
+
+def _blanked(source: str, start: int, end: int) -> str:
+    """Return ``source[start:end]`` with everything but its newlines blanked.
+
+    The length is kept, so an offset into the blanked text is an offset
+    into the original — and a line number is still a line number.
+    """
+    return "".join(
+        char if char == "\n" else " " for char in source[start:end]
+    )
+
+
+def _quoted_end(source: str, start: int, quote: str) -> int:
+    """Return the offset just past the quoted string at *start*.
+
+    A backslash escapes the next character, so an escaped quote does
+    not end the string.
+    """
+    index = start + 1
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return index + 1
+        index += 1
+    return length
+
+
+def _interpolation_end(source: str, start: int) -> int:
+    """Return the offset just past the ``{…}`` at *start*.
+
+    The braces are counted, and a string inside the interpolation is
+    skipped whole — so a ``}`` that belongs to a string does not close
+    the interpolation.
+    """
+    depth = 0
+    index = start
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char in "'\"":
+            index = _quoted_end(source, index, char)
+            continue
+        if char == "`":
+            index = _template_end(source, index)
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return length
+
+
+def _template_end(source: str, start: int) -> int:
+    """Return the offset just past the template literal at *start*.
+
+    A template literal ends at the next unescaped backtick; the
+    ``${…}`` interpolations inside it are skipped, because a backtick
+    inside one does not end the template.
+    """
+    index = start + 1
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "`":
+            return index + 1
+        if char == "$" and index + 1 < length and source[index + 1] == "{":
+            index = _interpolation_end(source, index + 1)
+            continue
+        index += 1
+    return length
+
+
+def _emit_template(source: str, start: int, out: list[str]) -> int:
+    """Append the code of the template literal at *start* to *out*.
+
+    The text of the template is a string and is blanked; the ``${…}``
+    interpolations are code and are kept.  So a renderer called inside
+    an interpolation still counts as a call, and a renderer named in
+    the markup does not.
+    """
+    length = len(source)
+    index = start + 1
+    text_start = index
+    while index < length:
+        char = source[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "`":
+            out.append(_blanked(source, text_start, index))
+            out.append("`")
+            return index + 1
+        if char == "$" and index + 1 < length and source[index + 1] == "{":
+            out.append(_blanked(source, text_start, index))
+            end = _interpolation_end(source, index + 1)
+            out.append(source[index + 1 : end])
+            index = end
+            text_start = index
+            continue
+        index += 1
+    out.append(_blanked(source, text_start, length))
+    return length
+
+
+def _code_only(source: str) -> str:
+    """Return *source* with its comments and its strings blanked.
+
+    A renderer's name inside a comment or inside a string is a **word**,
+    not a call: the HTML a card carries is markup, and a name written
+    in it is not the renderer being drawn.  So the call sites are
+    counted on the code alone, and the strings are whitelisted out of
+    it.
+
+    The scanner walks the source a character at a time, because the
+    cheaper readings get it wrong: an apostrophe in a comment opens a
+    "string" that swallows real code, and a ``//`` inside a URL string
+    looks like the start of a comment.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        following = source[index + 1] if index + 1 < length else ""
+        if char == "/" and following == "/":
+            end = source.find("\n", index)
+            end = length if end == -1 else end
+            out.append(_blanked(source, index, end))
+            index = end
+            continue
+        if char == "/" and following == "*":
+            end = source.find("*/", index + 2)
+            end = length if end == -1 else end + 2
+            out.append(_blanked(source, index, end))
+            index = end
+            continue
+        if char in "'\"":
+            end = _quoted_end(source, index, char)
+            out.append(_blanked(source, index, end))
+            index = end
+            continue
+        if char == "`":
+            index = _emit_template(source, index, out)
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _call_sites(code: str, name: str) -> list[int]:
+    """Return the offsets at which *name* is called in *code*.
+
+    The definition is not a call: ``function name(…)`` is where the
+    renderer is written down, not where it is used.  So the one match
+    the word ``function`` introduces is left out — and only that one,
+    so a property called ``function`` does not hide a call.
+    """
+    pattern = re.compile(r"(?<![\w$.])" + re.escape(name) + r"\s*\(")
+    sites: list[int] = []
+    for match in pattern.finditer(code):
+        before = code[: match.start()]
+        if re.search(r"(?<![\w$.])function\s*$", before):
+            continue
+        sites.append(match.start())
+    return sites
+
+
+def _visibility_call_site_violations(source: str) -> list[str]:
+    """Return the visibility renderers that nothing calls.
+
+    A renderer with no call site is a renderer the operator never sees:
+    the panel still has it, the code still reads as if the plan's
+    progress were on the screen, and nothing says otherwise.  So each
+    of the four is asked for a call outside its own definition, and the
+    ones that have none are named.
+    """
+    code = _code_only(source)
+    return [
+        name
+        for name in _VISIBILITY_RENDERERS
+        if not _call_sites(code, name)
+    ]
 
 
 def _interpolations(body: str) -> list[str]:
@@ -513,3 +734,108 @@ def test_the_unknown_kind_fallback_gate_has_teeth() -> None:
 
     with pytest.raises(AssertionError):
         check_unknown_kind_has_a_fallback(broken)
+
+
+def test_refresh_expanded_plan_renders_detail_sections() -> None:
+    """The open card must be drawn from the detail endpoint's sections.
+
+    The card is where the plan's state is read at a glance, and the
+    detail endpoint answers with the plan's **structure** — a status
+    header with a colour and an elapsed time, a phase banner, a
+    progress bar, the running tasks.  A reader that asks the plan's
+    status instead throws that structure away and prints a flattened
+    sentence in its place: the panel draws less than the answer
+    carries, and the plan's progress bar, its running tasks and its
+    elapsed time never reach the operator.
+
+    So the reader asks the **detail** endpoint and draws its sections
+    through the card's own renderer.
+    """
+    body = _function_body(_source(_APP_JS), _REFRESH_FUNCTION)
+
+    assert f"{_DETAIL_HTML_FUNCTION}(" in body, (
+        f"{_REFRESH_FUNCTION}() does not draw the card's detail through "
+        f"{_DETAIL_HTML_FUNCTION}(). The answer carries the plan's "
+        "structure, and the card is what draws it."
+    )
+
+    assert "/scheduler/plan/" in body, (
+        f"{_REFRESH_FUNCTION}() does not ask the scheduler's detail "
+        "endpoint. The plan's status is a flattened sentence; the detail "
+        "is the plan's sections."
+    )
+
+    assert "/detail" in body, (
+        f"{_REFRESH_FUNCTION}() does not ask for the detail. The sections "
+        "come from the detail endpoint and from nowhere else."
+    )
+
+    assert f"{_PROGRESS_VIEW_FUNCTION}(" not in body, (
+        f"{_REFRESH_FUNCTION}() still draws the progress view. The card "
+        "is the plan's sections; the progress view is the plan page's "
+        "own renderer, and it lays out a different answer."
+    )
+
+
+def test_visibility_renderers_have_call_sites() -> None:
+    """Every visibility renderer must be called from somewhere.
+
+    A renderer nobody calls is a fact the operator never sees.  The
+    panel still has it, the code still reads as if the plan's progress
+    were on the screen, and nothing says otherwise — the gap is only
+    visible to somebody who goes looking for it, which is exactly how
+    the card's own renderer ended up as dead code while the plan's
+    sections were quietly missing.
+
+    So each of the four renderers must have a call outside its own
+    definition.  A name inside a comment or inside a string is a word,
+    not a call, and does not count.
+    """
+    violations = _visibility_call_site_violations(_source(_APP_JS))
+
+    assert violations == [], (
+        "these visibility renderers have no call site: "
+        + ", ".join(violations)
+        + ". A renderer nobody calls is a renderer the operator never "
+        "sees."
+    )
+
+
+def test_liveness_gate_rejects_a_renderer_without_call_sites() -> None:
+    """Negative control: a renderer nobody calls must be named.
+
+    The fixture is the source with one renderer's **call** cut out and
+    its definition left alone — so a scan that counted the definition
+    as a call would accept it, and the gate would prove nothing.
+
+    The fixture is a string in memory: the file on disk is not
+    touched.
+    """
+    source = _source(_APP_JS)
+
+    pattern = re.compile(
+        r"(?<!function\s)" + re.escape(_DETAIL_HTML_FUNCTION) + r"\("
+    )
+    assert pattern.search(source), (
+        "the fixture no longer finds a call of "
+        f"{_DETAIL_HTML_FUNCTION}(), so the negative control would prove "
+        "nothing."
+    )
+
+    broken = pattern.sub("cut(", source)
+
+    assert f"{_DETAIL_HTML_FUNCTION}(" in broken, (
+        "the fixture cut the definition as well, so the negative control "
+        "would prove nothing."
+    )
+
+    violations = _visibility_call_site_violations(broken)
+
+    assert violations, (
+        "a renderer with no call site was not named, so the liveness gate "
+        "cannot fail."
+    )
+    assert _DETAIL_HTML_FUNCTION in violations, (
+        f"{_DETAIL_HTML_FUNCTION}() has no call site in the fixture, but "
+        f"the scan named {violations!r} instead."
+    )

@@ -118,6 +118,14 @@ def redact_span(matched: str | None) -> str:
 SCAN_ROOTS: tuple[Path, ...] = (
     Path("backend"),
     Path("frontend"),
+    # ``frontend-dom/`` is the npm project that carries the jsdom DOM
+    # contract tests.  It is a tracked top-level directory, so the rule
+    # the docstring above states — this list is meant to be *every*
+    # tracked top-level directory — puts it here.  Its files are read
+    # like any other source: ``node_modules/`` is excluded by the
+    # ``node_modules`` entry in :data:`EXCLUDED_DIRS`, so what is read
+    # is the manifest, the lockfile and the three contracts.
+    Path("frontend-dom"),
     Path("scripts"),
     Path("example"),
     Path("tools"),

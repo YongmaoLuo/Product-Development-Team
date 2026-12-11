@@ -12,6 +12,21 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The DOM contract layer and the decision-change marker now run on every
+  pull request (`.github/workflows/ci.yml`).** The three frontend renderers
+  whose contract is the markup they produce — the sidebar, the plan detail
+  card and the progress strip — were only ever checked by hand, so a change
+  that broke "render exactly the rows you are given" could land green. A new
+  `frontend-dom-tests` job runs `frontend-dom/tests/dom/*.test.mjs` through
+  `npm ci && npm test` on Node 22; it is a job of its own because the
+  frontend's toolchain (npm, its own lockfile) has no business in the Python
+  lanes. A second job, `decision-change-marker`, runs
+  `scripts/check_decision_change_marker.py` over the pull request's diff: a
+  change to a golden snapshot or to `backend/plan_visibility.py` without a
+  `decision-change: <id>` marker in the commit range or the pull request
+  body now fails CI, where before the requirement existed only as a sentence
+  in a document. Both jobs are in the merge gate's `needs`, so the merge gate
+  cannot go green while either of them is red.
 - **The e2e layer is split: the pull request runs a four-file smoke subset and
   the full layer moved to a nightly job (`.github/workflows/ci.yml`).** The PR
   lane (`e2e-on-demand`) selected every file marked `e2e` over the whole tree,
@@ -1065,10 +1080,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2613`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2688`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

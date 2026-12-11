@@ -94,7 +94,7 @@ _SYNC_FUNCTION = "schedulerSyncCards"
 
 #: The detail endpoint.  The path is matched loosely because the plan
 #: id is interpolated into it.
-_DETAIL_PATH = re.compile(r"/plan/\$\{[^}]*\}/status")
+_DETAIL_PATH = re.compile(r"/scheduler/plan/\$\{[^}]*\}/detail")
 
 
 # ---------------------------------------------------------------------------

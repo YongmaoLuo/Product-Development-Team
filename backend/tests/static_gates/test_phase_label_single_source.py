@@ -90,7 +90,6 @@ _DISPLAY_FUNCTIONS = (
     ("renderSidebar", "侧边栏的相位条"),
     ("loadPlans", "计划列表的卡片"),
     ("schedulerCard", "调度页的卡片"),
-    ("renderSchedulerTerminalPlans", "调度页的终态行"),
     ("renderProgressView", "计划详情的进度条"),
     ("schedulerSectionHtml", "计划详情的状态段"),
 )

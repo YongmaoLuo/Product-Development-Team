@@ -13,10 +13,11 @@ this guards against is a route that answers with something else
 entirely: the frontend catch-all is a GET too, and a path that reaches
 it is answered with a file rather than with the read model.
 
-1. **The card row's key set is closed.**  Exactly the seven the
+1. **The card row's key set is closed.**  Exactly the eight the
    contract declares — the plan's name, its phase and the label beside
-   it, the group it is drawn in, the runtime and the capacity
-   occupancy.  One key more is a decision, not an accident.
+   it, the group it is drawn in, the runtime, the capacity occupancy
+   and the plan's lifecycle.  One key more is a decision, not an
+   accident.
 2. **The leftovers are not on the page.**  The rows the scheduler's
    scope drops out do not come back as cards, and the plans that did
    something do — the task-bearing one included, because a plan that
@@ -70,6 +71,7 @@ CARD_ROW_KEYS = {
     "label",
     "runtime",
     "capacity",
+    "lifecycle",
 }
 
 

@@ -22,6 +22,9 @@ Each test below pins one property of that split:
 * the ledger stops claiming a process that is gone;
 * the operator's opt-out survives the sweep, and stays in the ledger;
 * one broken plan does not stop the sweep for the others.
+
+And one property of the way the fixtures talk to the test: an
+announcement is read only once it is whole.
 """
 
 from __future__ import annotations
@@ -47,6 +50,35 @@ import service_manager as sm  # noqa: E402
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+#: How a fixture publishes a value for the test to read.
+#:
+#: The value is written to a temporary file beside the announcement and
+#: renamed into place, so the announcement path never exists without its
+#: content: a reader that waits for the path can never read half of it.
+#:
+#: The chunked write is what a slow writer looks like — the value is
+#: written in two halves with a pause in between. The rename is what
+#: keeps that window away from the path the reader watches, and the
+#: test below pins exactly that.
+_PUBLISH_SNIPPET = """
+import os
+import time
+
+
+def publish(path, text, chunk_delay=0.0):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        if chunk_delay:
+            fh.write(text[:1])
+            fh.flush()
+            time.sleep(chunk_delay)
+            fh.write(text[1:])
+        else:
+            fh.write(text)
+    os.replace(tmp, path)
+"""
+
 
 def _spawn(argv, cwd=None):
     """Start a real child process in its own session.
@@ -80,19 +112,34 @@ def _cleanup(*procs):
             pass
 
 
-def _wait_for(path, timeout=10.0):
-    """Wait until ``path`` exists.
+def _read_port(path):
+    """The port in ``path``, or ``None`` while it is not there yet."""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _wait_for_port(path, timeout=10.0):
+    """Wait until ``path`` holds a complete port number.
 
     The fixtures announce themselves through a file rather than through a
     sleep: a sleep is a race with the interpreter's start-up, and a race
     is a flake that shows up on someone else's machine.
+
+    The terminal condition is a *readable* port and not an existing
+    path. A file that has been created but not yet filled is an
+    announcement that has not arrived yet, and a reader that stops at
+    the path's existence reads a value that is not there.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if path.exists():
-            return True
+        port = _read_port(path)
+        if port is not None:
+            return port
         time.sleep(0.02)
-    return path.exists()
+    return None
 
 
 def _free_port() -> int:
@@ -260,18 +307,19 @@ def test_foreign_port_holder_is_reported_not_killed(tmp_path):
     portfile = tmp_path / "port"
     listener_code = (
         "import socket, time\n"
-        "s = socket.socket()\n"
+        + _PUBLISH_SNIPPET
+        + "s = socket.socket()\n"
         "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
         "s.bind(('127.0.0.1', 0))\n"
         "s.listen(1)\n"
-        "open({portfile!r}, 'w').write(str(s.getsockname()[1]))\n"
+        "publish({portfile!r}, str(s.getsockname()[1]))\n"
         "time.sleep(60)\n"
     ).format(portfile=str(portfile))
     listener = _spawn([sys.executable, "-c", listener_code], cwd=tmp_path)
     service = _spawn(["sleep", "30"], cwd=tmp_path)
     try:
-        assert _wait_for(portfile), "the fixture never reported its port"
-        port = int(portfile.read_text().strip())
+        port = _wait_for_port(portfile)
+        assert port is not None, "the fixture never reported its port"
         _record_service(tmp_path, service, name="web", port=port)
 
         report = sm.reap_services(
@@ -286,6 +334,68 @@ def test_foreign_port_holder_is_reported_not_killed(tmp_path):
         assert not report.clean
     finally:
         _cleanup(listener, service)
+
+
+# ---------------------------------------------------------------------------
+# how an announcement is read
+# ---------------------------------------------------------------------------
+
+def test_the_port_announcement_appears_whole(tmp_path):
+    """The announcement path never exists without its value.
+
+    The publisher writes the port in two halves with a pause in between
+    and renames the finished file into place, so the path the parent
+    watches appears with the whole port already in it. A publisher that
+    created the path and filled it afterwards would show up here as an
+    announcement carrying half a port.
+    """
+    portfile = tmp_path / "port"
+    code = (
+        "import time\n"
+        + _PUBLISH_SNIPPET
+        + "publish({portfile!r}, '4242', chunk_delay=0.2)\n"
+        "time.sleep(30)\n"
+    ).format(portfile=str(portfile))
+    child = _spawn([sys.executable, "-c", code], cwd=tmp_path)
+    try:
+        seen = None
+        deadline = time.monotonic() + 10.0
+        while seen is None and time.monotonic() < deadline:
+            if portfile.exists():
+                seen = portfile.read_text(encoding="utf-8").strip()
+            else:
+                time.sleep(0.01)
+        assert seen is not None, "the fixture never published its port"
+        assert seen == "4242", (
+            "the announcement path existed before its value was in it"
+        )
+    finally:
+        _cleanup(child)
+
+
+def test_a_reader_waits_for_the_port_and_not_for_the_path(tmp_path):
+    """An announcement that has not arrived yet is not an announcement.
+
+    The publisher here creates the file and fills it a moment later —
+    the shape a writer that does not rename into place has. The reader
+    has to keep waiting until the value is there: a reader that stops
+    at the path's existence reads an empty file and calls it a port.
+    """
+    portfile = tmp_path / "port"
+    code = (
+        "import time\n"
+        "open({portfile!r}, 'w').close()\n"
+        "time.sleep(0.3)\n"
+        "open({portfile!r}, 'w').write('4242')\n"
+        "time.sleep(30)\n"
+    ).format(portfile=str(portfile))
+    child = _spawn([sys.executable, "-c", code], cwd=tmp_path)
+    try:
+        assert _wait_for_port(portfile) == 4242, (
+            "the reader stopped before the announced port was there"
+        )
+    finally:
+        _cleanup(child)
 
 
 # ---------------------------------------------------------------------------

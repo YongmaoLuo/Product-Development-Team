@@ -60,9 +60,16 @@ def _idle_server(monkeypatch):
     The HITL expiry sweep is stubbed out: it writes to the state
     database, and the sweep under test here is the *resume* sweep.  A
     case that wants to observe the expiry sweep stubs it itself.
+
+    The **legacy** verification registry is reset with the other two:
+    ``_check_once``'s early exit asks all four registries, and a test
+    earlier in the same pytest process that wrote
+    ``server._verification_legacy_state[plan_id]`` by hand leaves the
+    dict populated — the file then passes alone and fails inside a shard.
     """
     monkeypatch.setattr(server, "_execution_state", {})
     monkeypatch.setattr(server, "_verification_state", {})
+    monkeypatch.setattr(server, "_verification_legacy_state", {})
     for plan_id in list(server.sub_agent_registry._by_plan.keys()):
         server.sub_agent_registry.cleanup_for_plan(plan_id)
     monkeypatch.setattr(server, "expire_due", Mock(return_value=0))
@@ -185,11 +192,14 @@ def test_tick_isolates_sweep_failure(monkeypatch, caplog):
 
 
 def test_check_once_early_exit_unchanged(monkeypatch):
-    """With all three registries empty, ``_check_once`` walks no plan.
+    """With all four registries empty, ``_check_once`` walks no plan.
 
     The early exit is a deliberate cost optimisation — an idle server
     must not take three registry locks every thirty seconds — and
-    mounting the resume sweep next to it must not weaken it.
+    mounting the resume sweep next to it must not weaken it.  The
+    guard reads four registries, so all four are pinned here: the
+    legacy verification dict used to be left out, and a shard neighbour
+    that wrote to it by hand made this file fail only inside CI.
     """
     execution_check = Mock()
     verification_check = Mock()
@@ -200,6 +210,7 @@ def test_check_once_early_exit_unchanged(monkeypatch):
 
     assert server._execution_state == {}
     assert server._verification_state == {}
+    assert server._verification_legacy_state == {}
     assert server.sub_agent_registry._by_plan == {}
 
     _monitor()._check_once()

@@ -1,0 +1,8 @@
+{
+  "sections": [
+    "status",
+    "phase",
+    "task_progress",
+    "in_progress"
+  ]
+}

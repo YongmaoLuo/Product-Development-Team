@@ -86,8 +86,9 @@ _SERVER_PHASE_WORDS = (
 )
 
 #: The groups the panel draws, in the order the operator reads them:
-#: what runs, what waits, what is over.
-_SPANS = ("running", "queued", "terminal")
+#: what runs, what waits.  They are the two the server sends; a plan
+#: that is over is not drawn in a third group.
+_SPANS = ("running", "queued")
 
 #: The attribute that carries the group a card belongs to.
 _SPAN_ATTRIBUTE = "data-span"
@@ -290,13 +291,13 @@ def test_card_does_not_request_status() -> None:
 
 
 def test_cards_are_drawn_in_span_order() -> None:
-    """The cards must be drawn grouped: what runs, what waits, what is over.
+    """The cards must be drawn grouped: what runs, what waits.
 
     The panel's one list holds every plan the scheduler knows about,
     and the group a card belongs to is the card's own attribute
-    (``data-span``) — the stylesheet tells the three groups apart by
-    that very attribute.  A card that does not say which group it
-    belongs to is a card the panel cannot draw.
+    (``data-span``) — the stylesheet tells the groups apart by that very
+    attribute.  A card that does not say which group it belongs to is a
+    card the panel cannot draw.
 
     And the groups come in the order the operator reads them: a plan
     that is waiting is read after the plan that is working, not before
@@ -310,7 +311,7 @@ def test_cards_are_drawn_in_span_order() -> None:
     assert _SPAN_ATTRIBUTE in card, (
         f"{_CARD}() writes no {_SPAN_ATTRIBUTE!r}. The group a card "
         "belongs to is the card's own attribute, and the stylesheet "
-        "tells the three groups apart by it."
+        "tells the groups apart by it."
     )
 
     order = re.search(
@@ -325,7 +326,8 @@ def test_cards_are_drawn_in_span_order() -> None:
     spans = tuple(re.findall(r"\"([^\"]*)\"", order.group(1)))
     assert spans == _SPANS, (
         f"SCHEDULER_SPAN_ORDER holds {spans!r}, not {_SPANS!r}. The "
-        "panel draws what runs, then what waits, then what is over."
+        "panel draws what runs, then what waits — and nothing else, "
+        "because the server sends nothing else."
     )
 
     assert "SCHEDULER_SPAN_ORDER" in renderer, (

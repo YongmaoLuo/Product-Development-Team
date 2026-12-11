@@ -11,6 +11,18 @@
 
 ### 判定语义变更
 
+- **DOM 合同层与 decision-change 标记现在在每个 PR 上跑
+  （`.github/workflows/ci.yml`）。** 前端有三个渲染器，它们的契约就是产出的
+  标记本身 —— 侧栏、计划详情卡、进度条 —— 过去只能靠手工检查，于是改坏
+  「给什么行就画什么行」也能绿着合入。新增的 `frontend-dom-tests` job 用
+  `npm ci && npm test` 在 Node 22 上跑 `frontend-dom/tests/dom/*.test.mjs`；
+  它单独成一个 job，是因为前端的工具链（npm、自己的 lockfile）不该出现在
+  Python 的 lane 里。第二个 job `decision-change-marker` 对 PR 的 diff 跑
+  `scripts/check_decision_change_marker.py`：改了 golden 快照或
+  `backend/plan_visibility.py`，而提交区间或 PR 正文里没有
+  `decision-change: <id>` 标记的，现在 CI 直接失败 —— 在此之前，这条要求
+  只是文档里的一句话。两个 job 都进了合入门禁的 `needs`，任一为红时合入
+  门禁不可能变绿。
 - **e2e 这一层拆开了：PR 只跑四文件的冒烟子集，全量挪进 nightly
   （`.github/workflows/ci.yml`）。** PR 那条 lane（`e2e-on-demand`）过去是在整棵
   树上按 marker 选出所有标了 `e2e` 的文件，而当初把它放进合入门禁的那个数字
@@ -769,11 +781,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2613`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2688`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

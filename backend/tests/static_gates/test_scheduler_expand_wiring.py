@@ -103,9 +103,9 @@ _PANEL_FUNCTIONS = (
     "schedulerCard",
 )
 
-#: The plan's own status.  The plan id is interpolated into the path,
+#: The plan's own detail.  The plan id is interpolated into the path,
 #: so the path is matched with the interpolation in it.
-_STATUS_PATH = re.compile(r"/plan/\$\{[^}]*\}/status")
+_STATUS_PATH = re.compile(r"/scheduler/plan/\$\{[^}]*\}/detail")
 
 #: A write: the way this codebase asks for something to be changed.
 _WRITE_METHOD = re.compile(r"""method\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["']""")

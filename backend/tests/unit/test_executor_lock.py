@@ -31,6 +31,9 @@ The four behaviours the guard is bought for: one holder at a time,
 across processes; a loser that finds out immediately; a lock that dies
 with its holder; and a lock file that records *who* held it so a log
 reader can attribute a stuck plan without guessing.
+
+And one property of the way the holder talks to the test: an
+announcement is read only once it is whole.
 """
 
 from __future__ import annotations
@@ -59,6 +62,35 @@ pytestmark = pytest.mark.skipif(
     reason="flock is POSIX-only; the guard has no Windows implementation",
 )
 
+#: How a fixture publishes a value for the test to read.
+#:
+#: The value is written to a temporary file beside the announcement and
+#: renamed into place, so the announcement path never exists without its
+#: content: a reader that waits for the path can never read half of it.
+#:
+#: The chunked write is what a slow writer looks like — the value is
+#: written in two halves with a pause in between. The rename is what
+#: keeps that window away from the path the reader watches, and the
+#: test below pins exactly that.
+_PUBLISH_SNIPPET = """
+import os
+import time
+
+
+def publish(path, text, chunk_delay=0.0):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        if chunk_delay:
+            fh.write(text[:1])
+            fh.flush()
+            time.sleep(chunk_delay)
+            fh.write(text[1:])
+        else:
+            fh.write(text)
+    os.replace(tmp, path)
+"""
+
+
 #: Runs in a child process: take the lock, announce it by creating the
 #: marker file, then stay alive until the parent kills us. The lock
 #: lives in this process, so the parent's own attempts are the probe.
@@ -78,13 +110,13 @@ if lock is None:
     sys.stderr.write("holder failed to acquire the lock\\n")
     sys.exit(3)
 
-with open(marker, "w", encoding="utf-8") as fh:
-    fh.write(str(os.getpid()))
+{publish}
+publish(marker, str(os.getpid()))
 
 # Stay alive: the guard is only meaningful while this process runs.
 while True:
     time.sleep(3600)
-"""
+""".format(publish=_PUBLISH_SNIPPET)
 
 
 def _spawn_holder(plan_dir: Path, marker: Path) -> subprocess.Popen:
@@ -109,14 +141,30 @@ def _spawn_holder(plan_dir: Path, marker: Path) -> subprocess.Popen:
     )
 
 
-def _wait_for(marker: Path, timeout: float = 30.0) -> bool:
-    """Wait until the marker file appears (the child holds the lock)."""
+def _read_pid(path: Path) -> int | None:
+    """The pid in ``path``, or ``None`` while it is not there yet."""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _wait_for_pid(marker: Path, timeout: float = 30.0) -> int | None:
+    """Wait until the marker holds the holder's pid.
+
+    The terminal condition is a *readable* pid and not an existing
+    path. A marker that has been created but not yet filled is an
+    announcement that has not arrived yet, and a reader that stops at
+    the path's existence reads a value that is not there.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if marker.exists():
-            return True
+        pid = _read_pid(marker)
+        if pid is not None:
+            return pid
         time.sleep(0.05)
-    return False
+    return None
 
 
 def _reap(proc: subprocess.Popen) -> None:
@@ -180,8 +228,8 @@ def test_lock_is_held_across_processes(tmp_path):
 
     proc = _spawn_holder(plan_dir, marker)
     try:
-        assert _wait_for(marker), "child never took the lock"
-        assert marker.read_text(encoding="utf-8").strip() == str(proc.pid)
+        holder_pid = _wait_for_pid(marker)
+        assert holder_pid == proc.pid, "child never took the lock"
 
         # The parent is a different process: the kernel refuses it, at
         # once, without any waiting.
@@ -209,7 +257,7 @@ def test_lock_released_when_holder_dies(tmp_path):
 
     proc = _spawn_holder(plan_dir, marker)
     try:
-        assert _wait_for(marker), "child never took the lock"
+        assert _wait_for_pid(marker) == proc.pid, "child never took the lock"
         assert acquire(plan_dir) is None
 
         proc.kill()
@@ -255,3 +303,75 @@ def test_release_is_idempotent(tmp_path):
     again = acquire(plan_dir)
     assert again is not None
     again.release()
+
+
+# ---------------------------------------------------------------------------
+# how an announcement is read
+# ---------------------------------------------------------------------------
+
+def _spawn_publisher(code: str) -> subprocess.Popen:
+    """Start a child process that publishes an announcement."""
+    return subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def test_the_holder_announcement_appears_whole(tmp_path):
+    """The announcement path never exists without its value.
+
+    The publisher writes the pid in two halves with a pause in between
+    and renames the finished file into place, so the path the test
+    watches appears with the whole pid already in it. A publisher that
+    created the path and filled it afterwards would show up here as an
+    announcement carrying half a pid.
+    """
+    marker = tmp_path / "holder.pid"
+    code = (
+        "import time\n"
+        + _PUBLISH_SNIPPET
+        + "publish({marker!r}, '4242', chunk_delay=0.2)\n"
+        "time.sleep(30)\n"
+    ).format(marker=str(marker))
+    child = _spawn_publisher(code)
+    try:
+        seen = None
+        deadline = time.monotonic() + 10.0
+        while seen is None and time.monotonic() < deadline:
+            if marker.exists():
+                seen = marker.read_text(encoding="utf-8").strip()
+            else:
+                time.sleep(0.01)
+        assert seen is not None, "the fixture never published its pid"
+        assert seen == "4242", (
+            "the announcement path existed before its value was in it"
+        )
+    finally:
+        _reap(child)
+
+
+def test_a_reader_waits_for_the_pid_and_not_for_the_path(tmp_path):
+    """An announcement that has not arrived yet is not an announcement.
+
+    The publisher here creates the file and fills it a moment later —
+    the shape a writer that does not rename into place has. The reader
+    has to keep waiting until the value is there: a reader that stops
+    at the path's existence reads an empty file and calls it a pid.
+    """
+    marker = tmp_path / "holder.pid"
+    code = (
+        "import time\n"
+        "open({marker!r}, 'w').close()\n"
+        "time.sleep(0.3)\n"
+        "open({marker!r}, 'w').write('4242')\n"
+        "time.sleep(30)\n"
+    ).format(marker=str(marker))
+    child = _spawn_publisher(code)
+    try:
+        assert _wait_for_pid(marker) == 4242, (
+            "the reader stopped before the announced pid was there"
+        )
+    finally:
+        _reap(child)

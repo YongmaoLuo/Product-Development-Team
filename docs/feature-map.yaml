@@ -1,0 +1,167 @@
+# The feature map — the decisions behind the visible surfaces.
+#
+# Four surfaces answer one question: "is this plan still in play?"  The
+# sidebar, the scheduler cards, the plan detail card and the progress
+# strip used to answer it in four places, and each answer was defensible
+# on its own.  Together they were wrong in ways a reader could not see,
+# because the disagreement was not between two rules but between two
+# questions.
+#
+# This file is the answer, written down where a machine can check it.
+# Every decision says what a surface does, why it does it that way, and
+# — the part that keeps the rest honest — which test enforces it.
+#
+# `backend/tests/static_gates/test_feature_map_integrity.py` is what
+# checks this file.  It reads the map and asks five questions of it:
+#
+#   * does every critical decision name an enforcement?
+#   * is every path named here a real file that is not skipped?
+#   * does a CI lane really run every enforcement?
+#   * does every surface named here exist in frontend/app.js?
+#   * is every surface the frontend is required to have covered here?
+#
+# The skill that explains how to add a decision is
+# `.claude/skills/frontend-feature-map/SKILL.md`.
+
+schema_version: 1
+
+# The files this registry is made of.  They are named here so that a
+# rename of either one is a failure of this file rather than a broken
+# link nobody notices.
+artifacts:
+  skill: .claude/skills/frontend-feature-map/SKILL.md
+  map: docs/feature-map.yaml
+
+features:
+  # -------------------------------------------------------------------------
+  # The sidebar — the list of plans on the left of every page.
+  # -------------------------------------------------------------------------
+  - id: sidebar-visibility
+    surface: renderSidebar
+    decisions:
+      - id: archived-and-import-failed-are-hidden
+        surface: renderSidebar
+        statement: "archived 与 import_failed 的计划永不出现在默认侧栏，即使它带着 verification 行或 archived 标志。"
+        rationale: "归档与导入失败都是终态：把收起来的计划重新摆回待办列表，是把历史当成在手。verification 循环也不会把一个不在进行中的计划带回进行中——所以这条判断排在读 verification 行之前。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/test_plan_listing_visibility.py
+          - backend/tests/contract/test_plan_visibility_matrix.py
+        golden:
+          - backend/tests/golden/sidebar.json
+
+      - id: evicted-plan-stays-listed
+        surface: renderSidebar
+        statement: "被抢占（evicted）之后回到队列的计划仍然出现在侧栏里——它只是让出了机器，不是结束。"
+        rationale: "抢占是让位而不是结束。把它读成结束，会让正在排队的计划从待办里凭空消失，而它其实还在等下一轮。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/test_plan_listing_visibility.py
+          - backend/tests/contract/test_plan_visibility_matrix.py
+        golden: []
+
+      - id: verification-row-outranks-a-dead-run
+        surface: renderSidebar
+        statement: "带着 verification 行的计划由工作流相位单独裁决：上一轮运行死了，也不把它从侧栏里抹掉。"
+        rationale: "验证循环是另一段独立的工作，它的可见性不该由上一轮运行的失败裁决决定。崩溃的运行留下的 failed 说的是那次运行，不是这个计划。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/test_plan_visibility.py
+          - backend/tests/contract/test_plan_visibility_matrix.py
+        golden: []
+
+  # -------------------------------------------------------------------------
+  # The scheduler cards — what is running and what is waiting.
+  # -------------------------------------------------------------------------
+  - id: scheduler-card-visibility
+    surface: renderSchedulerCards
+    decisions:
+      - id: only-active-plans-get-a-card
+        surface: renderSchedulerCards
+        statement: "调度页只画还在进行中的计划：span 只有 running 与 queued 两种，没有第三种「已结束」。"
+        rationale: "旧的第三组是个洞——计划结束了仍留着执行行，会把它放回进行中的那一组，操作者就分不出哪个还在跑。结束的计划不是画在别处，是不画。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/plan_scheduler/test_scheduler_span_visibility.py
+          - backend/tests/unit/plan_scheduler/test_snapshot_cards.py
+          - backend/tests/static_gates/test_frontend_scheduler_terminal_only.py
+        golden:
+          - backend/tests/golden/scheduler_card.json
+
+      - id: a-refused-import-is-not-a-running-card
+        surface: renderSchedulerCards
+        statement: "import_failed 的计划不会被画成 running 的卡片。"
+        rationale: "快速通道导入失败意味着这个计划从来没有跑起来。把它画成「正在跑」，是在说一件没有发生的事。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/plan_scheduler/test_scheduler_span_visibility.py
+        golden: []
+
+      - id: counts-cover-the-whole-population
+        surface: renderSchedulerCards
+        statement: "调度读模型的 counts 覆盖全部计划，而不是当前视图里画出来的那几张卡。"
+        rationale: "卡片说的是「什么还在进行中」，计数说的是「一共有多少计划」。两个数混成一个，数字会在什么都没发生的时候自己掉下去，操作者分不出系统安静和系统刚丢了工作。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/plan_scheduler/test_scheduler_counts_keep_all.py
+        golden:
+          - backend/tests/golden/scheduler_card.json
+
+  # -------------------------------------------------------------------------
+  # The detail card — what an expanded scheduler card says about one plan.
+  # -------------------------------------------------------------------------
+  - id: plan-detail-sections
+    surface: schedulerCardDetailHtml
+    decisions:
+      - id: detail-card-reads-the-detail-endpoint
+        surface: schedulerCardDetailHtml
+        statement: "展开的调度卡片从 detail 接口读回服务端给的分区，按服务端的顺序渲染，前端不自己拼一套。"
+        rationale: "分区是服务端对「进度长什么样」的回答。前端再排一套，就等于有了第二个答案，而两个答案迟早会不一样。"
+        critical: true
+        enforced_by:
+          - backend/tests/static_gates/test_scheduler_card_sections_render.py
+          - frontend-dom/tests/dom/render-contract.test.mjs
+        golden:
+          - backend/tests/golden/detail.json
+
+      - id: detail-text-is-escaped
+        surface: schedulerCardDetailHtml
+        statement: "分区里的文字先经过 escapeHtml，再写进 HTML。"
+        rationale: "进度文字里有计划自己的名字。不转义就是把别人的文本当标记解析，页面上会长出计划作者写进去的标签。"
+        critical: true
+        enforced_by:
+          - backend/tests/static_gates/test_scheduler_card_sections_render.py
+        golden: []
+
+      - id: an-unknown-section-kind-falls-back
+        surface: schedulerCardDetailHtml
+        statement: "服务端送来没有对应渲染器的分区种类时，落到通用的分区渲染器上，而不是抛异常或渲染成空白。"
+        rationale: "服务端加一种新分区时，旧的前端不该让整张卡片消失。退一步渲染出内容，好过什么都不显示。"
+        critical: false
+        enforced_by:
+          - backend/tests/static_gates/test_scheduler_card_sections_render.py
+        golden: []
+
+  # -------------------------------------------------------------------------
+  # The progress strip — the counts and the phase under a plan's title.
+  # -------------------------------------------------------------------------
+  - id: progress-strip
+    surface: renderProgressView
+    decisions:
+      - id: progress-strip-reads-formatted-fields-only
+        surface: renderProgressView
+        statement: "进度条只读服务端已经格式化好的字段——摘要文案、运行时文案与相位——自己不推算任何数字。"
+        rationale: "相位与计数各有一张表。前端再算一次，就会出现一个和它们说不一样的话的数字，而用户分不出哪个是真的。"
+        critical: true
+        enforced_by:
+          - frontend-dom/tests/dom/render-contract.test.mjs
+        golden: []
+
+      - id: an-empty-progress-strip-is-empty
+        surface: renderProgressView
+        statement: "没有摘要、没有运行时、也没有相位时，进度条渲染成空字符串，不画占位。"
+        rationale: "空状态是一个事实，不是一个「缺了什么但先画个框」的提示。画出来的框会被读成「正在准备」。"
+        critical: false
+        enforced_by:
+          - frontend-dom/tests/dom/render-contract.test.mjs
+        golden: []
