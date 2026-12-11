@@ -13,16 +13,30 @@ suite that puts a real product through the real pipeline.
 
 Those two surfaces are why the rule is worth having, and the rule is
 worth nothing if it can be deleted without anything going red.  So it
-gets **mutation probes**, one per surface:
+gets **mutation probes**, one per direction the test design names
+(``test-design.md``, decision point 8):
 
-* **M1** -- ``resolve`` is changed back to reading dependency ids
-  literally.  The resolver's truth table
-  (``tests/test_task_graph_resolve.py``) and the replay suite
-  (``tests/e2e/test_refiner_artifact_replay.py``) have to go red.
-* **M2** -- ``find_dangling_references`` is changed back to the literal
+* **M1** -- ``resolve`` always succeeds: it answers ``Resolved`` with
+  every id in the plan, so nothing is ever missing.  The negative
+  controls have to go red -- the truly-dangling cases of the truth
+  table (``tests/test_task_graph_resolve.py``), the dangling suite
+  (``tests/test_task_graph_dangling_prefix.py``), the negative family
+  (``tests/integration/test_refiner_dependency_graph_negative.py``)
+  and the replay (``tests/e2e/test_refiner_artifact_replay.py``).
+* **M2** -- ``resolve`` reads the ids literally again: a dependency on
+  a split parent names nothing that exists, so it is missing again.
+  The parent-reference *positive* cases have to go red -- the truth
+  table's expansion cases, the dangling suite's parent-reference case
+  and the replay.
+* **V1** -- ``find_dangling_references`` is changed back to the literal
   ``dep not in ids`` check it replaced.  The dangling suite
   (``tests/test_task_graph_dangling_prefix.py``) and the replay suite
   have to go red.
+
+V1 is not one of the test design's four directions: it guards the
+validator's own call site, which the resolver is supposed to replace,
+and it is kept because a validator that keeps its own literal check
+would pass every suite that only exercises the resolver.
 
 The change left three more writes behind that a suite has to notice:
 
@@ -48,14 +62,21 @@ A probe never touches the tree it was launched from.  It:
    and the other heavy parts behind -- a copy that followed the
    virtualenv would move hundreds of megabytes, and the interpreter's
    site-packages with them;
-2. rewrites **one function** in the copy, located with :mod:`ast` so
+2. runs the target suites **on that copy, unmutated**, and requires
+   the run to be green -- exit code exactly ``0``.  This is the
+   control run, and it is what tells the two failures apart: without
+   it "the case did not go red" and "the probe's environment is
+   broken" look the same, because both leave the suite green.
+   pytest's ``4`` (a usage error) and ``5`` (an empty collection) are
+   not green either -- they mean the tests never ran;
+3. rewrites **one function** in the copy, located with :mod:`ast` so
    the probe knows which function it is mutating.  A mutation that
    changes nothing is a failure and not a no-op: a probe that silently
    did nothing would read as a table without weight;
-3. runs the target suites in a subprocess whose ``cwd`` is the copy's
+4. runs the target suites in a subprocess whose ``cwd`` is the copy's
    ``backend/`` and whose ``PYTHONPATH`` carries the copy, so the
    mutated module is the module under test;
-4. requires the run to have gone red **in the named cases** -- not
+5. requires the run to have gone red **in the named cases** -- not
    merely to have exited non-zero.  A run that failed to collect, or
    that died for some other reason, is not a red.
 
@@ -112,62 +133,134 @@ NO_TESTS_RAN = frozenset({4, 5})
 
 
 # ---------------------------------------------------------------------------
-# M1 -- the resolver reads the ids literally again
+# M1 -- the resolver always succeeds
 # ---------------------------------------------------------------------------
 
 #: The function M1 mutates.
 M1_FUNCTION = "resolve"
 
-#: The line M1 replaces: the resolver's expansion of a dependency id
+#: The line M1 replaces: the resolver's snapshot of the plan's ids.
+M1_ANCHOR = "    ids = frozenset(task_ids)\n"
+
+#: What replaces it.  The resolver now resolves *everything*: every
+#: dependency points at every id in the plan, and nothing can ever be
+#: missing.  This is the direction the negative controls exist for --
+#: the assertions that say "this id names nothing at all" have to
+#: notice when the resolver stops being able to say so.
+M1_REPLACEMENT = (
+    "    ids = frozenset(task_ids)\n"
+    '    return Resolved(existing_ids=frozenset(ids), outcome="ok", reason="")'
+    "  # M1 mutant: the resolver always succeeds\n"
+)
+
+#: The suites M1 has to turn red: the resolver's truth table, the
+#: dangling suite, the negative family and the replay of the real
+#: product.  Each of the four has to carry a failure -- a mutation
+#: that only silences one suite leaves the other three as the only
+#: witness.
+M1_TARGETS = (
+    "tests/test_task_graph_resolve.py",
+    "tests/test_task_graph_dangling_prefix.py",
+    "tests/integration/test_refiner_dependency_graph_negative.py",
+    "tests/e2e/test_refiner_artifact_replay.py",
+)
+
+#: The cases M1 has to turn red -- the truly-dangling ones, spread over
+#: the four suites.  These are the negative controls: each of them
+#: says "this dependency names nothing at all", and a resolver that
+#: answers "resolved" for everything takes that away.
+#:
+#: The cycle-detection cases are deliberately not in this list: the
+#: test design says so (``test-design.md`` line 335) and the reason
+#: holds here -- the mutant changes the shape of the resolved edge
+#: set, so the cycle is still rejected but not necessarily along the
+#: same path.  The probe asks for the negative controls to go red, not
+#: for the cycle cases to stay green.
+M1_CASES = (
+    "test_r4_missing_leaf_is_dangling",
+    "test_r8_absent_id_without_children_is_dangling",
+    "test_r6_superseded_without_children_is_ok_empty",
+    "test_truly_missing_is_still_reported",
+    "test_i4_removed_leaf_still_dangles",
+    "test_i5_removed_parent_with_children_is_accepted",
+    "test_e2_removed_id_without_children_is_rejected",
+)
+
+
+# ---------------------------------------------------------------------------
+# M2 -- the resolver reads the ids literally again
+# ---------------------------------------------------------------------------
+
+#: The function M2 mutates -- the same resolver M1 mutates, in the
+#: other direction.
+M2_FUNCTION = "resolve"
+
+#: The line M2 replaces: the resolver's expansion of a dependency id
 #: to the breakdown children it was split into.
-M1_ANCHOR = "    children = _breakdown_children(dep_id, ids)\n"
+M2_ANCHOR = "    children = _breakdown_children(dep_id, ids)\n"
 
 #: What replaces it.  With no expansion, a dependency on a split parent
 #: names nothing that exists -- which is exactly the pre-2026-12-10
 #: behaviour, and exactly the incident: task ``15`` was split into
 #: ``15-1..15-4`` and eleven downstream rows still named the parent.
-M1_REPLACEMENT = "    children = []  # M1 mutant: the ids are read literally\n"
+M2_REPLACEMENT = "    children = []  # M2 mutant: the ids are read literally\n"
 
-#: The suites M1 has to turn red: the resolver's truth table and the
-#: replay of the real product.
-M1_TARGETS = (
+#: The suites M2 has to turn red: the resolver's truth table, the
+#: dangling suite and the replay of the real product.
+M2_TARGETS = (
     "tests/test_task_graph_resolve.py",
+    "tests/test_task_graph_dangling_prefix.py",
     "tests/e2e/test_refiner_artifact_replay.py",
 )
 
-#: The cases M1 has to turn red -- one per suite, so neither suite can
-#: stay green while the other one carries the failure.
-M1_CASES = (
+#: The cases M2 has to turn red -- the parent-reference *positive*
+#: cases: the ones that say "this dependency does name something".
+M2_CASES = (
     "test_r2_missing_parent_expands_to_children",
+    "test_r3_four_children_all_expand",
+    "test_parent_ref_resolves_to_children",
     "test_e1_replay_accepts_all_49",
 )
 
+# A known deviation from the test design, written down here instead of
+# being dropped quietly.  ``test-design.md`` line 336 puts ``I8``
+# (``test_i8_protected_content_kept_depends_on_not_reverted``) in M2's
+# expected-red set.  ``I8`` does not react to this mutation: the
+# vendored replay fixture runs no output validator -- its harness says
+# so at ``tests/fixtures/refiner_15/harness.py`` ("No output
+# validator") -- so the replayed round goes through the refiner and the
+# structure restore and never through ``resolve()``.  Measured on the
+# tree under review: under this mutation ``I8`` stays green while the
+# protected family's own dependency case (``I7``) goes red.  The
+# expected-red list is therefore the reachable set, and the deviation is
+# a fact about the fixture rather than a relaxation of the probe.
+
 
 # ---------------------------------------------------------------------------
-# M2 -- the dangling verdict is the literal check again
+# V1 -- the validator's own literal check
 # ---------------------------------------------------------------------------
 
-#: The function M2 mutates.
-M2_FUNCTION = "find_dangling_references"
+#: The function V1 mutates.
+V1_FUNCTION = "find_dangling_references"
 
-#: The line M2 replaces: the validator's verdict, taken from the
+#: The line V1 replaces: the validator's verdict, taken from the
 #: resolver.
-M2_ANCHOR = "            if isinstance(resolve(dep, ids, superseded), Dangling):\n"
+V1_ANCHOR = "            if isinstance(resolve(dep, ids, superseded), Dangling):\n"
 
 #: What replaces it: the literal membership test the validator used
 #: before the resolver existed.  A split parent is not a row any more,
 #: so the literal test calls every one of the eleven stale references
 #: missing.
-M2_REPLACEMENT = "            if dep not in ids:  # M2 mutant: the literal check\n"
+V1_REPLACEMENT = "            if dep not in ids:  # V1 mutant: the literal check\n"
 
-#: The suites M2 has to turn red: the dangling suite and the replay.
-M2_TARGETS = (
+#: The suites V1 has to turn red: the dangling suite and the replay.
+V1_TARGETS = (
     "tests/test_task_graph_dangling_prefix.py",
     "tests/e2e/test_refiner_artifact_replay.py",
 )
 
-#: The cases M2 has to turn red -- one per suite.
-M2_CASES = (
+#: The cases V1 has to turn red -- one per suite.
+V1_CASES = (
     "test_parent_ref_resolves_to_children",
     "test_e1_replay_accepts_all_49",
 )
@@ -472,6 +565,41 @@ def _failed_lines(output: str) -> List[str]:
     ]
 
 
+def _assert_control_green(
+    run: ProbeRun,
+    targets: Sequence[str],
+) -> None:
+    """The unmutated control run has to be green -- and only green.
+
+    The control run is the probe's own baseline: the same suites, in
+    the same copy, *before* the mutation is written.  Without it the
+    probe cannot tell two failures apart -- "the case did not go red"
+    and "the probe's environment is broken" both read as a suite that
+    stayed green, so a broken probe passes as a probe with teeth.
+
+    The exit code has to be exactly ``0``.  pytest's ``4`` (a usage
+    error) and ``5`` (an empty collection) are not green either: they
+    mean the tests never ran, and a run that never ran says nothing
+    about the assertions.
+
+    Args:
+        run: What the unmutated subprocess reported.
+        targets: The test files the control run was supposed to run.
+    """
+    assert not run.timed_out, (
+        f"the unmutated control run over {list(targets)} did not finish "
+        f"within {PROBE_TIMEOUT} seconds; a run that never answered says "
+        "nothing about the assertions"
+    )
+    assert run.returncode == 0, (
+        f"the unmutated control run over {list(targets)} exited "
+        f"{run.returncode}, not 0.  The probe cannot tell 'the case did "
+        "not go red' from 'the probe environment is broken' unless the "
+        "unmutated run is green to begin with.\n"
+        f"{run.output}"
+    )
+
+
 def _assert_went_red(
     run: ProbeRun,
     cases: Sequence[str],
@@ -525,14 +653,24 @@ def _digest(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_m1_literal_resolve_turns_tests_red(tmp_path):
-    """M1: a literal resolver makes the truth table and the replay red.
+def test_m1_always_resolving_turns_the_negative_controls_red(tmp_path):
+    """M1: a resolver that always succeeds makes the negative controls red.
 
-    The resolver is changed back to reading dependency ids literally:
-    a dependency on a split parent names nothing that exists, so it is
-    dangling again.  Two suites have to notice -- the resolver's truth
-    table, which states the rule as fifteen cases, and the replay of
-    the real product, which is the incident itself.
+    The resolver is changed so that it answers ``Resolved`` with every
+    id in the plan, whatever the dependency names: nothing can ever be
+    missing any more.  This is the direction the negative controls
+    exist for -- the cases that say "this id names nothing at all" have
+    to notice when the resolver stops being able to say so.
+
+    Four suites have to notice, and each of them has to carry a
+    failure: the resolver's truth table, the dangling suite, the
+    negative family and the replay of the real product.  One green
+    suite among them would be enough to carry the probe, so all four
+    are asked for.
+
+    The control run comes first: the same four suites, in the same
+    copy, before the mutation.  Without it the probe could not tell
+    "the case did not go red" from "the probe's environment is broken".
 
     The tree under review is digested before and after, so a probe that
     left its mutant behind fails here rather than in the next run.
@@ -541,6 +679,10 @@ def test_m1_literal_resolve_turns_tests_red(tmp_path):
     before = _digest(production)
 
     copy_root = _copy_tree(tmp_path / "repo")
+
+    control = _run_suite(copy_root, M1_TARGETS)
+    _assert_control_green(control, M1_TARGETS)
+
     module = copy_root / "backend" / TASK_GRAPH
     source = module.read_text(encoding="utf-8")
     module.write_text(
@@ -565,14 +707,22 @@ def test_m1_literal_resolve_turns_tests_red(tmp_path):
     )
 
 
-def test_m2_literal_dangling_turns_tests_red(tmp_path):
-    """M2: the literal dangling check makes the dangling suite and the replay red.
+def test_m2_literal_resolve_turns_the_parent_ref_cases_red(tmp_path):
+    """M2: a literal resolver makes the parent-reference cases red.
 
-    The validator is changed back to the ``dep not in ids`` test it
-    replaced: a split parent is not a row any more, so the eleven stale
-    references are called missing again.  The dangling suite and the
-    replay have to notice -- the first states the rule, the second is
-    the accident it was written for.
+    The resolver is changed back to reading dependency ids literally:
+    a dependency on a split parent names nothing that exists, so it is
+    missing again.  This is the other direction of the same function
+    -- M1 makes the resolver too generous, M2 makes it too strict --
+    and the cases that have to notice are the *positive* ones: the
+    ones that say "this dependency does name something".
+
+    Three suites have to notice: the resolver's truth table, the
+    dangling suite and the replay of the real product.
+
+    The control run comes first: the same three suites, in the same
+    copy, before the mutation.  Without it the probe could not tell
+    "the case did not go red" from "the probe's environment is broken".
 
     The tree under review is digested before and after, so a probe that
     left its mutant behind fails here rather than in the next run.
@@ -581,6 +731,10 @@ def test_m2_literal_dangling_turns_tests_red(tmp_path):
     before = _digest(production)
 
     copy_root = _copy_tree(tmp_path / "repo")
+
+    control = _run_suite(copy_root, M2_TARGETS)
+    _assert_control_green(control, M2_TARGETS)
+
     module = copy_root / "backend" / TASK_GRAPH
     source = module.read_text(encoding="utf-8")
     module.write_text(
@@ -597,6 +751,58 @@ def test_m2_literal_dangling_turns_tests_red(tmp_path):
 
     run = _run_suite(copy_root, M2_TARGETS)
     _assert_went_red(run, M2_CASES, M2_TARGETS)
+
+    assert _digest(production) == before, (
+        "the probe changed the module in the tree it was launched from; a "
+        "probe that leaves a mutant behind has changed the thing it was "
+        "measuring"
+    )
+
+
+def test_v1_literal_dangling_check_turns_the_dangling_suite_red(tmp_path):
+    """V1: the validator's literal check makes the dangling suite and the replay red.
+
+    The validator is changed back to the ``dep not in ids`` test it
+    replaced: a split parent is not a row any more, so the eleven stale
+    references are called missing again.  The dangling suite and the
+    replay have to notice -- the first states the rule, the second is
+    the accident it was written for.
+
+    This is the validator's own call site, not the resolver's: the
+    resolver may be perfect and the validator may still be reading the
+    ids literally behind its back.
+
+    The control run comes first: the same two suites, in the same copy,
+    before the mutation.  Without it the probe could not tell "the case
+    did not go red" from "the probe's environment is broken".
+
+    The tree under review is digested before and after, so a probe that
+    left its mutant behind fails here rather than in the next run.
+    """
+    production = BACKEND_DIR / TASK_GRAPH
+    before = _digest(production)
+
+    copy_root = _copy_tree(tmp_path / "repo")
+
+    control = _run_suite(copy_root, V1_TARGETS)
+    _assert_control_green(control, V1_TARGETS)
+
+    module = copy_root / "backend" / TASK_GRAPH
+    source = module.read_text(encoding="utf-8")
+    module.write_text(
+        _mutate(source, V1_FUNCTION, V1_ANCHOR, V1_REPLACEMENT),
+        encoding="utf-8",
+    )
+
+    origin = _imported_module_path(copy_root)
+    assert origin.is_relative_to((copy_root / "backend").resolve()), (
+        f"the probe's subprocess imported framework.task_graph from "
+        f"{origin} instead of from the copy at {copy_root}; the mutation "
+        "would not have been the thing under test"
+    )
+
+    run = _run_suite(copy_root, V1_TARGETS)
+    _assert_went_red(run, V1_CASES, V1_TARGETS)
 
     assert _digest(production) == before, (
         "the probe changed the module in the tree it was launched from; a "
@@ -720,9 +926,14 @@ M4_TARGETS = (
     "tests/integration/test_refiner_dependency_graph_protected.py",
 )
 
-#: The cases M4 has to turn red -- one per suite.
+#: The cases M4 has to turn red -- one per suite.  The first two are
+#: the two halves of the restore's boundary: the dependency is not
+#: rolled back (``S2``), and the restore is a field-level overlay
+#: rather than a whole-dict replacement (``S3``).  A whole-dict
+#: overwrite breaks both, so both have to go red.
 M4_CASES = (
     "test_protected_restore_keeps_new_depends_on",
+    "test_protected_restore_keeps_unknown_new_keys",
     "test_i8_protected_content_kept_depends_on_not_reverted",
 )
 
@@ -748,6 +959,10 @@ def test_m3_skipping_the_fold_makes_the_replay_tests_red(tmp_path):
     itself: a collision that is not serialized is a collision that
     runs.
 
+    The control run comes first: the same two suites, in the same copy,
+    before the mutation.  Without it the probe could not tell "the case
+    did not go red" from "the probe's environment is broken".
+
     The tree under review is digested before and after, so a probe that
     left its mutant behind fails here rather than in the next run.
     """
@@ -755,6 +970,10 @@ def test_m3_skipping_the_fold_makes_the_replay_tests_red(tmp_path):
     before = _digest(production)
 
     copy_root = _copy_tree(tmp_path / "repo")
+
+    control = _run_suite(copy_root, M3A_TARGETS)
+    _assert_control_green(control, M3A_TARGETS)
+
     module = copy_root / "backend" / REFINER
     source = module.read_text(encoding="utf-8")
     module.write_text(
@@ -800,6 +1019,10 @@ def test_m3_skipping_split_inheritance_makes_them_red(tmp_path):
     a repair task that was split, and asserts that the children carry
     the upstream task the parent was waiting for.
 
+    The control run comes first: the same two suites, in the same copy,
+    before the mutation.  Without it the probe could not tell "the case
+    did not go red" from "the probe's environment is broken".
+
     The tree under review is digested before and after, so a probe that
     left its mutant behind fails here rather than in the next run.
     """
@@ -807,6 +1030,10 @@ def test_m3_skipping_split_inheritance_makes_them_red(tmp_path):
     before = _digest(production)
 
     copy_root = _copy_tree(tmp_path / "repo")
+
+    control = _run_suite(copy_root, M3B_TARGETS)
+    _assert_control_green(control, M3B_TARGETS)
+
     module = copy_root / "backend" / REFINER
     source = module.read_text(encoding="utf-8")
     module.write_text(
@@ -856,6 +1083,10 @@ def test_m4_reverting_depends_on_in_the_protected_repair_makes_them_red(tmp_path
     real round and asserts that the dependency the refiner wrote
     survived the protection.
 
+    The control run comes first: the same two suites, in the same copy,
+    before the mutation.  Without it the probe could not tell "the case
+    did not go red" from "the probe's environment is broken".
+
     The tree under review is digested before and after, so a probe that
     left its mutant behind fails here rather than in the next run.
     """
@@ -863,6 +1094,10 @@ def test_m4_reverting_depends_on_in_the_protected_repair_makes_them_red(tmp_path
     before = _digest(production)
 
     copy_root = _copy_tree(tmp_path / "repo")
+
+    control = _run_suite(copy_root, M4_TARGETS)
+    _assert_control_green(control, M4_TARGETS)
+
     module = copy_root / "backend" / REFINER_STRUCTURE
     source = module.read_text(encoding="utf-8")
     module.write_text(
