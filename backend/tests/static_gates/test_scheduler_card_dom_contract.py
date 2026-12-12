@@ -13,7 +13,7 @@ what the scheduler was doing.
 
 The panel is now **one ordered list** (``#scheduler-plan-list``), and
 the group a card belongs to is the card's own attribute:
-``data-span``.  Three groups, one list, one card template.
+``data-span``.  Two groups, one list, one card template.
 
 The one-list rule is about the panel's **plans**.  The waiting panel
 (``table#scheduler-waiting-table``) is a fixed part of the panel's
@@ -76,9 +76,10 @@ _REMOVED_PLAN_CONTAINER_IDS = (
     "scheduler-queue-cards",
 )
 
-#: The three groups, in the order the operator reads them: what runs,
-#: what waits, what is over.
-_SPANS = ("running", "queued", "terminal")
+#: The two groups, in the order the operator reads them: what runs,
+#: what waits.  They are the two the server sends — a plan that is over
+#: is not drawn in a third group, it is not drawn at all.
+_SPANS = ("running", "queued")
 
 #: The attribute that carries a card's group.
 _SPAN_ATTRIBUTE = "data-span"
@@ -307,14 +308,14 @@ def test_span_grouping_present() -> None:
     """The group a card belongs to must be the card's own attribute.
 
     The list holds every plan the scheduler knows about, and the group
-    it belongs to — running, queued or terminal — is said by the card
-    itself (``data-span``).  A group that is a second container instead
-    is the three tables all over again.
+    it belongs to — running or queued — is said by the card itself
+    (``data-span``).  A group that is a second container instead is the
+    three tables all over again.
 
     The list says which groups it holds and in what order, and the
-    stylesheet tells the three groups apart through that very
-    attribute: a card that does not say which group it belongs to is a
-    card the panel cannot draw.
+    stylesheet tells the groups apart through that very attribute: a
+    card that does not say which group it belongs to is a card the
+    panel cannot draw.
     """
     view = _section_html(_source(_INDEX_HTML), "scheduler-view")
     css = _source(_STYLE_CSS)
@@ -328,15 +329,15 @@ def test_span_grouping_present() -> None:
     )
     assert tuple(order.split()) == _SPANS, (
         f"#{_PLAN_LIST_ID} holds the groups {tuple(order.split())}, not "
-        f"{_SPANS}. The panel draws what runs, then what waits, then "
-        "what is over."
+        f"{_SPANS}. The panel draws what runs, then what waits — and "
+        "nothing else, because the server sends nothing else."
     )
 
     for span in _SPANS:
         selector = f'[{_SPAN_ATTRIBUTE}="{span}"]'
         assert selector in css, (
-            f"style.css has no rule that selects {selector}. The three "
-            "groups are told apart by the card's own attribute, and the "
+            f"style.css has no rule that selects {selector}. The groups "
+            "are told apart by the card's own attribute, and the "
             "stylesheet is what tells them apart."
         )
         assert f".{_CARD_CLASS}" in css, (

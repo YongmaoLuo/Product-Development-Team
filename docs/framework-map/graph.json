@@ -835,7 +835,7 @@
             "value": 1
           }
         ],
-        "note": "账本把执行侧与验证侧并集计数：一个计划占一个槽，不是两个。这四个数都是默认：backend/config.yaml 的 scheduler.capacity 能改全局容量（backend/plan_scheduler/config.py:45、203），运行时的 capacity_override 设置优先（backend/plan_scheduler/engine.py:5683-5760；backend/routes/scheduler.py:1234-1236 写入/删除）；框架修复车道的三个数同理由 backend/config.yaml 的 framework_fix 段（backend/config.py:136）改，运行时的 framework_fix.max_active / .max_per_repo / .oversubscribe 设置优先（backend/plan_scheduler/capacity.py:274-293、873-905）。",
+        "note": "账本把执行侧与验证侧并集计数：一个计划占一个槽，不是两个。这四个数都是默认：backend/config.yaml 的 scheduler.capacity 能改全局容量（backend/plan_scheduler/config.py:45、203），运行时的 capacity_override 设置优先（backend/plan_scheduler/engine.py:5683-5760；backend/routes/scheduler.py:1307-1309 写入/删除）；框架修复车道的三个数同理由 backend/config.yaml 的 framework_fix 段（backend/config.py:136）改，运行时的 framework_fix.max_active / .max_per_repo / .oversubscribe 设置优先（backend/plan_scheduler/capacity.py:274-293、873-905）。",
         "scope": "调度"
       },
       {
@@ -895,7 +895,7 @@
             "value": 4
           }
         ],
-        "note": "一轮 = first_pass + 至多一次 recheck；core 层全绿才进 final gate。失败生成修复任务（repair-r{N}-/RP-*），交回执行轮；验证侧只生成、不执行修复（backend/agent.py:2759、2782）。",
+        "note": "一轮 = first_pass + 至多一次 recheck；core 层全绿才进 final gate。失败生成修复任务（repair-r{N}-/RP-*），交回执行轮；验证侧只生成、不执行修复（backend/agent.py:2831、2854）。",
         "scope": "每计划 · 验证"
       },
       {
@@ -938,7 +938,7 @@
       "exec-completion": [
         {
           "label": "权威判据",
-          "source": "backend/agent.py:9761",
+          "source": "backend/agent.py:9804",
           "value": "pytest 退出码"
         }
       ],
@@ -2147,13 +2147,13 @@
       "target": "exec-completion"
     },
     {
-      "desc": "执行期把过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105）。",
+      "desc": "执行期把过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1124），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1162）。",
       "label": "拆分",
       "source": "executing",
       "target": "exec-split"
     },
     {
-      "desc": "拆出的子任务回到任务图：refiner 拆出的子任务写进 tasks.json（backend/refiner.py:130），由 `_load_tasks` reconcile 进 DAG 后参与依赖分层（backend/agent.py:1092）。",
+      "desc": "拆出的子任务回到任务图：refiner 拆出的子任务写进 tasks.json（backend/refiner.py:130），由 `_load_tasks` reconcile 进 DAG 后参与依赖分层（backend/agent.py:1074）。",
       "label": "入图",
       "source": "exec-split",
       "target": "exec-taskgraph"
@@ -2197,7 +2197,7 @@
   ],
   "structural_nodes": [
     {
-      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2232）。",
+      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2304）。",
       "facts": [],
       "file": "backend/agent.py",
       "id": "exec-taskgraph",
@@ -2206,12 +2206,12 @@
       "stage": "execution"
     },
     {
-      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:1984），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:1979），因此哨兵任务之间不冲突，可以并行。",
+      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2056），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2051），因此哨兵任务之间不冲突，可以并行。",
       "facts": [],
       "file": "backend/agent.py",
       "id": "exec-micro",
       "label": "文件冲突微层",
-      "line": 1909,
+      "line": 1999,
       "stage": "execution"
     },
     {
@@ -2240,22 +2240,22 @@
       "stage": "execution"
     },
     {
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10187）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10230）。",
       "facts": [
         {
           "label": "权威判据",
-          "source": "backend/agent.py:9761",
+          "source": "backend/agent.py:9804",
           "value": "pytest 退出码"
         }
       ],
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 10620,
+      "line": 10710,
       "stage": "execution"
     },
     {
-      "desc": "执行期把一个过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105），`_load_tasks` 再把它们 reconcile 进 DAG，所以它们能进任务图参与依赖分层（backend/agent.py:1092）。修复期另有一套拆分：过大的验证点被拆成子 VP，在下一轮验证里跑（backend/vp_split.py:65）。",
+      "desc": "执行期把一个过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1124），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1162），`_load_tasks` 再把它们 reconcile 进 DAG，所以它们能进任务图参与依赖分层（backend/agent.py:1074）。修复期另有一套拆分：过大的验证点被拆成子 VP，在下一轮验证里跑（backend/vp_split.py:65）。",
       "facts": [
         {
           "label": "修复期每轮最多拆分 VP",

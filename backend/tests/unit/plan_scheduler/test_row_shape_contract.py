@@ -39,9 +39,10 @@ assertion would still pass when a field was added, and adding a field
 is precisely the thing that has to be a decision.
 
 The document's own keys are asserted too, and they are asserted as
-**ten** — a sub-phase is a field on a *row*, and it did not turn the
-document into a document with a key of its own.  Four keys were added
-beside the original six, and none took the place of one of them.
+**thirteen** — a sub-phase is a field on a *row*, and it did not turn the
+document into a document with a key of its own.  Every key was added
+**beside** the ones that were there before it, and none took the place
+of one of them.
 
 The seventh key is ``waiting``: the finishing stage's waits, which
 ``plan_scheduler.snapshot.build`` puts in the document and
@@ -63,6 +64,16 @@ before it is stopped.
 The tenth key is ``framework_fixes``: the framework-fix lane's own
 plans, which are in no ordinary line either.  It was added beside the
 others on the same terms.
+
+The thirteenth key is ``counts``: the population the cards are a view
+of.  The cards say *what is in play*; the counts say *how many plans
+are there* — the total, how many of them are still in play, and how
+many sit in each phase — counted off the **whole** set of plan facts,
+before the view that draws the cards filters anything out, so the
+count does not fall every time a plan finishes.  ``active`` is decided
+by ``plan_lifecycle.is_active``, the one place a phase is classified,
+so the count and the card cannot disagree about whether a plan is
+still in play.
 """
 
 from __future__ import annotations
@@ -115,7 +126,7 @@ RUNNING_ROW_KEYS = {
 
 #: The keys the **document** carries — and no others.
 #:
-#: Ten.  The phase was a field on a *row* and did not turn the
+#: Thirteen.  The phase was a field on a *row* and did not turn the
 #: document into a seventh-key document; the seventh key is
 #: ``waiting`` — the finishing stage's waits, a list of the panel's
 #: waiting block, put there by ``plan_scheduler.snapshot.build`` and
@@ -127,7 +138,14 @@ RUNNING_ROW_KEYS = {
 #: answered yet, so a plan that is on its way to a stop is visible
 #: before it is stopped.  The tenth key is ``framework_fixes`` — the
 #: framework-fix lane's own plans, which are in no ordinary line
-#: either.  All four were added beside
+#: either.  The thirteenth key is ``counts`` — the population the
+#: cards are a view of: how many plans there are, how many of them are
+#: still in play and how many sit in each phase, counted off the whole
+#: set of plan facts before the view that draws the cards filters
+#: anything out.  Its ``active`` count is decided by
+#: ``plan_lifecycle.is_active`` — the one place a phase is classified —
+#: so the count and the card cannot disagree about whether a plan is
+#: still in play.  Every one of them was added beside
 #: the original six and not instead of one of them: the keys keep their
 #: names, their types and their meanings.
 TOP_LEVEL_KEYS = {
@@ -143,6 +161,7 @@ TOP_LEVEL_KEYS = {
     "stopping",
     "framework_fixes",
     "generated_at",
+    "counts",
 }
 
 
@@ -238,7 +257,7 @@ def test_running_row_keys_include_phase() -> None:
 
 
 def test_top_level_keys_unchanged() -> None:
-    """The document still carries exactly its ten keys.
+    """The document still carries exactly its thirteen keys.
 
     The phase was added to the **rows**, and the document is not a row:
     a reader that finds a key the top level does not name is reading a
@@ -263,6 +282,17 @@ def test_top_level_keys_unchanged() -> None:
     plans — they are in no ordinary line either, so the read model is
     the only place that can name them.  It was written down here for
     the same reason.
+
+    The thirteenth key, ``counts``, is the population the cards are a
+    view of: how many plans there are, how many of them are still in
+    play and how many sit in each phase.  It is counted off the whole
+    set of plan facts, before the view that draws the cards filters
+    anything out — so the count says how many plans there are, and the
+    cards say which of them are in play.  ``active`` is decided by
+    ``plan_lifecycle.is_active``, the one place a phase is classified,
+    so the count and the card cannot disagree about whether a plan is
+    still in play.  It was written down here for the same reason as the
+    others.
     """
     result = build(_state([_queue_row("p1", 1)], [_running_row("r1", 400.0)]))
 

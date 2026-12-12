@@ -48,14 +48,21 @@ phase existed is a normal thing to read, and answering "I don't know"
 is the right answer to it — raising here would take the whole read
 model down over a field that is allowed to be absent.
 
-The cards are one list with a group
------------------------------------
+The cards are one list of the plans that are in play
+---------------------------------------------------
 The scheduler page used to be three tables: the plans that are
 running, the ones that are waiting, and the ones that are over.  The
 cards are **one** list — ``plans`` — with a group field, ``span``, on
-every row: the three groups are still what the operator sees, but
-there is one list, one row shape and one card template, and one read
-behind all of them.
+every row: there is one list, one row shape and one card template, and
+one read behind all of them.
+
+The list holds the plans that are **still in play**, and the group each
+of them is drawn in comes from the visibility control point
+(:func:`plan_visibility.scheduler_span`) — the same place the sidebar
+and the detail page ask.  A plan that is over is not drawn in a group
+of its own: it is not drawn.  Every row also carries the plan's
+``lifecycle``, so a consumer can tell which side of the workflow the
+plan is on without deriving it a second time.
 
 A folded card shows four things — the plan's name, what the plan is
 doing, how long it has been running, and whether it occupies capacity
@@ -97,14 +104,23 @@ place, so that the question has one answer wherever it is asked.
 
 The shape is closed
 -------------------
-The document has exactly twelve keys: ``capacity``, ``queue_length``,
-``over_capacity``, ``queue``, ``running``, ``plans``, ``fleet``,
-``waiting``, ``parked``, ``framework_fixes``, ``stopping`` and
-``generated_at``.  A field that appears without being declared is a
+The document has exactly thirteen keys: ``capacity``, ``queue_length``,
+``over_capacity``, ``queue``, ``running``, ``plans``, ``counts``,
+``fleet``, ``waiting``, ``parked``, ``framework_fixes``, ``stopping``
+and ``generated_at``.  A field that appears without being declared is a
 field the panel cannot render and the LUI cannot rely on, so adding one
 is a decision and not an accident.  The seven lists are always lists —
 an empty scheduler produces seven empty lists, never seven ``null``s,
 because ``null`` would be a second answer to "how many are waiting".
+
+The counts are the population
+-----------------------------
+The ``counts`` block says how many plans there are: the total, how
+many of them are still in play, how many are over, and how many sit
+in each phase.  It is read off the **whole** set of plan facts,
+before the view that draws the cards filters anything out, so it does
+not move when a plan ends — the cards say what is in play, and this
+says how many plans are there.
 
 The fleet is handed on, not counted here
 ----------------------------------------
@@ -338,7 +354,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from plan_state import CREATION_PHASES, TERMINAL_PHASES, phase_label
+from plan_state import CREATION_PHASES, phase_label
+
+# The visibility control point, and the phase classification it asks
+# about.
+#
+# The card read model used to answer "is this plan still in play?" on
+# its own, with a phase table of its own.  It does not any more:
+# ``plan_visibility`` is where that question is answered now, and
+# ``plan_lifecycle`` is where a phase is classified — so the scheduler
+# page, the sidebar and the detail page cannot drift apart.
+try:  # pragma: no cover - 两条路径等价，取先成功的那条
+    from plan_lifecycle import classify, is_active
+except ImportError:  # pragma: no cover
+    from backend.plan_lifecycle import classify, is_active  # type: ignore
+
+try:  # pragma: no cover - 两条路径等价，取先成功的那条
+    from plan_visibility import PlanFacts, scheduler_span
+except ImportError:  # pragma: no cover
+    from backend.plan_visibility import PlanFacts, scheduler_span  # type: ignore
 
 # The runtime and the capacity words are the progress view's own: the
 # card and the detail panel describe the same plan, so they must say
@@ -377,7 +411,6 @@ except ImportError:  # pragma: no cover
     )
 
 from .config import DEFAULT_CAPACITY, DEFAULT_MIN_RUNTIME_SECONDS
-from .facts import VERIFICATION_PHASES
 from .fleet import build_fleet_metrics
 from .policy import REASONS
 from .queue import FRAMEWORK_FIX_KIND, queue_key
@@ -430,21 +463,16 @@ SPAN_QUEUED = "queued"
 #: The group a card is drawn in: the plans that are over.
 SPAN_TERMINAL = "terminal"
 
-#: The order the groups come out in — working first, waiting second,
-#: over last.  It is the order the operator reads them in, and it is
-#: written down here so that the list and the page cannot disagree
-#: about it.
-SPAN_ORDER: Tuple[str, ...] = (SPAN_RUNNING, SPAN_QUEUED, SPAN_TERMINAL)
-
-#: The phases in which a plan is working on something right now.
+#: The order the groups come out in — working first, waiting second.
+#: It is the order the operator reads them in, and it is written down
+#: here so that the list and the page cannot disagree about it.
 #:
-#: ``executing`` is the execution side, and the verification phases are
-#: the scheduler's own statement of the plans a verification round is
-#: working on — they hold compute even though no execution subprocess
-#: exists.  The set is taken from the module that owns it rather than
-#: written out here, so a phase added to the verification vocabulary
-#: makes a plan that is working without a second list to keep in step.
-_ACTIVE_PHASES = frozenset({"executing"}) | VERIFICATION_PHASES
+#: The third group is the one the card read model used to have: the
+#: plans that are over.  The order still names it, because the page
+#: still knows the word — but no card is drawn in it any more: a plan
+#: that is over is not in play, and a plan that is not in play has no
+#: group.  The control point decides that, not this module.
+SPAN_ORDER: Tuple[str, ...] = (SPAN_RUNNING, SPAN_QUEUED, SPAN_TERMINAL)
 
 #: The waiting row's eleven keys — the shape the panel draws.  A row
 #: that carried a twelfth key would be a field the panel cannot render,
@@ -917,24 +945,48 @@ def _holds_side(row: Any) -> bool:
     )
 
 
+def _visibility_facts(row: Any, phase: str) -> PlanFacts:
+    """Return the plan's facts, as the visibility control point reads them.
+
+    The facts are gathered here — out of the row the reader wrote, and
+    out of the phase the card shows — and handed to
+    :func:`plan_visibility.scheduler_span` as a **value**.  The control
+    point reads nothing else: no clock, no database, no plan name, so
+    the answer cannot depend on when it was asked.
+
+    Only the facts this read model actually has are gathered: the
+    phase, the two sides a plan may hold, and the archived flag when
+    the row carries one.  A field that is not there reads as absent —
+    which is what the control point already treats as "not known".
+    """
+    return PlanFacts(
+        phase=phase,
+        has_verification=bool(_field(row, "has_verification", False)),
+        has_execution=bool(_field(row, "has_execution", False)),
+        archived_flag=bool(_field(row, "archived_flag", False)),
+    )
+
+
 def _card_span(row: Any, phase: str) -> str:
     """Return the group the card is drawn in.
 
-    Three groups, and they are the three tables the scheduler page
-    used to have: the plans that are working, the plans that are
-    waiting, and the plans that are over.
+    The group comes from the **visibility control point** — the one
+    place that answers "is this plan still in play, and if it is, is it
+    working or waiting?" — and this function only names that answer in
+    the vocabulary the scheduler page draws in.
 
-    A plan that is over is over, whatever else it says: a finished
-    plan keeps its execution row, and a row that outlives the run must
-    not put the card back into the working group.  A plan that holds a
-    side, or whose phase says it is executing or verifying, is working.
-    Everything else is waiting.
+    The control point has two groups: the plans that are working (the
+    ones that hold a side, or whose phase says they are executing) and
+    the plans that are waiting.  It has no third group: a plan that is
+    over gets **no** card, and it is not drawn in a group of its own
+    either.
+
+    The answer is still a **string** here, because that is the contract
+    this function has always had: a caller that asks about a plan that
+    is not in play reads ``terminal`` rather than ``None``, and the card
+    list drops those plans before a card is ever built for them.
     """
-    if phase in TERMINAL_PHASES:
-        return SPAN_TERMINAL
-    if phase in _ACTIVE_PHASES or _holds_side(row):
-        return SPAN_RUNNING
-    return SPAN_QUEUED
+    return scheduler_span(_visibility_facts(row, phase)) or SPAN_TERMINAL
 
 
 def _plan_clock_start(value: Any) -> Optional[float]:
@@ -1028,7 +1080,12 @@ def _card_row(
     Every one of them comes out of the same read, so the card cannot
     show two moments at once.
 
-    The keys are the seven the contract declares.  A field that appears
+    The **eighth** key is the plan's lifecycle — ``active`` or
+    ``terminal`` — taken from the classification the control point
+    already used.  It is on the row so that a consumer does not have to
+    derive it a second time, and derive it differently.
+
+    The keys are the eight the contract declares.  A field that appears
     without being declared is a field the panel cannot render, and a
     field that is declared and never filled is a field every consumer
     has to special-case.
@@ -1044,6 +1101,7 @@ def _card_row(
         "label": phase_label(phase),
         "runtime": _card_runtime(row, plan_id, now, plan_starts),
         "capacity": _card_capacity(row),
+        "lifecycle": classify(phase).value,
     }
 
 
@@ -1072,28 +1130,100 @@ def _plans_view(state: Any, now: float) -> List[Dict[str, Any]]:
     model.  A state that carries no facts carries no cards: an idle
     scheduler is a normal thing to look at, not an error.
 
-    Only the plans the scheduler's **scope** keeps become cards — the
-    leftovers of finished work drop out of the page, and the plans that
-    did something stay.  The scope is the one named criterion, read
-    from the facts themselves; nothing here knows a plan by its name.
+    Two filters decide what becomes a card, and they answer two
+    different questions:
+
+    * the scheduler's **scope** — the leftovers of finished work drop
+      out of the page, and the plans that did something stay.  The
+      scope is the one named criterion, read from the facts
+      themselves; nothing here knows a plan by its name;
+    * the **span** — a plan that is not in play is not drawn.  A plan
+      that is over keeps its execution row, and a plan the fast lane
+      refused to import keeps one too, so the row alone would keep
+      both of them on the page: a finished plan drawn beside the
+      working ones, and a plan that will never run drawn as work in
+      progress.  The control point says which plans are in play, and
+      the ones it does not name are not drawn.
 
     The filter decides the cards and nothing else: the fleet reading
     and the count beside it are the same before the filter and after
     it, because neither of them is computed here.
 
-    The list comes out grouped — working first, waiting second, over
-    last — and the order inside a group is the order the facts were
-    read in, which is the plan id order.  The grouping is a **stable**
-    sort, so the plans of one group keep the order they came in.
+    The list comes out grouped — working first, waiting second — and
+    the order inside a group is the order the facts were read in,
+    which is the plan id order.  The grouping is a **stable** sort, so
+    the plans of one group keep the order they came in.
     """
     plan_starts = _plan_starts(state)
     rows = [
         _card_row(row, now, plan_starts)
         for row in _entries(state, "plan_facts")
         if in_scheduler_scope(row)
+        and scheduler_span(_visibility_facts(row, _card_phase(row))) is not None
     ]
     rows.sort(key=lambda card: SPAN_ORDER.index(card["span"]))
     return rows
+
+
+def _counts_view(state: Any) -> Dict[str, Any]:
+    """Return the population the cards are a view of.
+
+    The cards are a **projection**: the plans that are in play, and
+    only those.  A reader that asked "how many plans are there" of the
+    cards would be asking the wrong question of the right answer — the
+    number of plans in play is not the number of plans, and it falls
+    every time a plan finishes, without anything having happened.
+
+    So the population is counted here, off the **whole** facts, before
+    any filter runs: every plan the facts carry is counted, the ones
+    that are over and the ones that never did anything included.  The
+    cards and the counts are then two readings of the same facts, and
+    they cannot disagree about how many plans exist — only about which
+    of them are drawn.
+
+    ``active`` is decided by :func:`plan_lifecycle.is_active`, the one
+    place a phase is classified, so the count and the card cannot
+    disagree about whether a plan is still in play.  ``terminal`` is
+    what is left over — the total minus the active ones — because a
+    plan that is neither in play nor over is a plan that is over.
+
+    ``by_phase`` files the plans under the phase they name.  A plan
+    that names none — no phase at all, or a phase that is not a word —
+    is still a plan and is still counted in the total, but there is no
+    phase to file it under, so it is not in ``by_phase``.
+
+    The classifier is asked once per **distinct** phase rather than
+    once per plan: the warning it writes for a word nobody knows is a
+    reminder, and a reminder repeated for every plan that carries the
+    word is noise.
+    """
+    entries = _entries(state, "plan_facts")
+
+    by_phase: Dict[str, int] = {}
+    judged: Dict[Optional[str], bool] = {}
+    active = 0
+
+    for entry in entries:
+        raw = _field(entry, "phase", None)
+        # A phase that is not a word is not a phase; it is read as the
+        # absence of one, which is what the lifecycle reads too.
+        phase = raw if isinstance(raw, str) else None
+
+        if phase is not None and phase.strip():
+            by_phase[phase] = by_phase.get(phase, 0) + 1
+
+        if phase not in judged:
+            judged[phase] = is_active(phase)
+        if judged[phase]:
+            active += 1
+
+    total = len(entries)
+    return {
+        "total": total,
+        "active": active,
+        "terminal": total - active,
+        "by_phase": by_phase,
+    }
 
 
 def _state_used(state: Any) -> int:
@@ -1694,8 +1824,8 @@ def build(state: Any) -> Dict[str, Any]:
     Returns:
         The document the panel renders and the LUI reports.  Its keys
         are exactly ``capacity``, ``queue_length``, ``over_capacity``,
-        ``queue``, ``running``, ``plans``, ``fleet``, ``waiting``,
-        ``parked``, ``framework_fixes``, ``stopping`` and
+        ``queue``, ``running``, ``plans``, ``counts``, ``fleet``,
+        ``waiting``, ``parked``, ``framework_fixes``, ``stopping`` and
         ``generated_at``.  The capacity block carries the number, its
         source and the number of plans waiting — ``total``, ``used``,
         ``source`` and ``queue``; the waiting list carries one row per
@@ -1703,6 +1833,11 @@ def build(state: Any) -> Dict[str, Any]:
         carries the plans stopped for want of provider capacity, and the
         stopping list carries the commands that were accepted and have
         not been answered yet.
+
+        The ``counts`` block carries the population the cards are a
+        view of: every plan the facts carry, counted before the view
+        filters anything out — ``total``, ``active``, ``terminal`` and
+        ``by_phase``.
 
         The framework-fix lane's own plans are in their own column and
         in **no** other one: a repair plan is either in the
@@ -1796,6 +1931,10 @@ def build(state: Any) -> Dict[str, Any]:
             for row in _plans_view(state, now)
             if row["plan_id"] not in fix_ids
         ],
+        # The population the cards above are a view of — every plan,
+        # counted before the view dropped anything.  It does not move
+        # with the cards: a plan that ended is still a plan.
+        "counts": _counts_view(state),
         # The fleet's reading, handed on value by value.
         "fleet": fleet,
         # The finishing stage's waits — one row per wait, with the

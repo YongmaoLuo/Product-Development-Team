@@ -1172,6 +1172,10 @@ def test_regression_workspace_block_is_reported(tmp_path, monkeypatch):
         "stopping",
         "framework_fixes",
         "generated_at",
+        # 2026-12-11: the counts block rides on this same document too
+        # (PRD 验收标准 A2 —— 卡片是视图，counts 说的是一共有多少个计划，
+        # 所以它在卡片过滤之前数）。它是键集的一员，按全等比较。
+        "counts",
         "review_queue",
         # 2026-11-27 (VP-027): the finishing plans ride on this same
         # document (the panel reads one read model), so the key is part

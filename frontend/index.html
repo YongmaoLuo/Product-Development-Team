@@ -189,20 +189,20 @@
 
                 <!-- The review queue (待你审核): what is waiting for the
                      operator's answer — a pull request to merge, a HITL
-                     decision, and an approval.  All three groups are in
-                     the markup from the start; the ones with nothing in
-                     them are hidden, so an empty group is never a
-                     heading with nothing under it.
+                     decision, and an approval.  All three kinds of
+                     waiting item are in the markup from the start; the
+                     ones with nothing in them are hidden, so an empty
+                     group is never a heading with nothing under it.
 
                      A div, and not a nested section: the panel's layout
                      gates scan the scheduler view as the raw markup
                      between its opening tag and the first closing
                      section tag, so a nested one would cut the scan
                      short.  The heading wears an extra class for the
-                     same reason the waiting and terminal blocks wear
-                     theirs: the panel's scan counts the headings whose
-                     class is exactly "scheduler-subtitle", and this
-                     block is not one of them.
+                     same reason the waiting block wears its own: the
+                     panel's scan counts the headings whose class is
+                     exactly "scheduler-subtitle", and this block is not
+                     one of them.
 
                      It sits below the three states and above the plan
                      list: the states say whether the reading can be
@@ -224,12 +224,14 @@
 
 <!-- The panel's one list.  Every plan the scheduler knows
                      about is one card in it, and the card says which group
-                     it belongs to — running, queued or terminal — through
-                     its own data-span attribute.  The groups are drawn in
-                     the order the operator reads them: what runs, what
-                     waits, what is over. -->
+                     it belongs to — running or queued — through its own
+                     data-span attribute.  The groups are drawn in the
+                     order the operator reads them: what runs, what waits.
+                     A plan that is over is not drawn in a third group:
+                     it is not drawn at all, and that is the server's
+                     answer. -->
                 <ul id="scheduler-plan-list" class="scheduler-plan-list"
-                    data-span-order="running queued terminal"></ul>
+                    data-span-order="running queued"></ul>
 
                 <!-- The finishing stage: the plans that are being
                      finished.  They hold no slot and wait for no

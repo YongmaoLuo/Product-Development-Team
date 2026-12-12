@@ -12,7 +12,7 @@ with a 404 (``{"detail": "Not found"}``) instead of the snapshot.
    the guard header is refused by the middleware before it reaches a
    handler, so a 403 here would mean the route sits outside the
    guarded surface; a 404 would mean the catch-all swallowed it.
-2. **The key set is closed.**  The document has exactly fourteen keys.  A
+2. **The key set is closed.**  The document has exactly fifteen keys.  A
    field that appears without being declared is a field the panel
    cannot render and the LUI cannot rely on.  The sixth and the
    seventh keys are ``plans`` and ``fleet`` — the cards the panel
@@ -32,7 +32,11 @@ with a 404 (``{"detail": "Not found"}``) instead of the snapshot.
    is ``review_queue`` — the rows the panel's review block draws,
    added by the route that answers.  The fourteenth key is
    ``finishing_plans`` — the plans in the finishing stage, which ride
-   on this same document rather than on a route of their own.
+   on this same document rather than on a route of their own.  The
+   fifteenth key is ``counts`` — the population the cards are a view
+   of: how many plans there are, how many of them are still in play
+   and how many sit in each phase, counted before the view that draws
+   the cards filters anything out.
 3. **The queue is in the production order.**  The rows come back
    sorted by ``plan_scheduler.queue.queue_key`` — the comparator the
    admission check uses — and the position of each row counts from
@@ -58,11 +62,14 @@ The read model and the report
 Four places carry the shape this file pins, and they are named here so
 that a reader of a failure knows where the truth lives:
 
-* ``plan_scheduler.snapshot.build`` — the **twelve-key** document:
+* ``plan_scheduler.snapshot.build`` — the **thirteen-key** document:
   ``capacity``, ``queue_length``, ``over_capacity``, ``queue``,
   ``running``, ``plans``, ``fleet``, ``waiting``, ``parked``,
-  ``framework_fixes``, ``stopping`` and ``generated_at``.
+  ``framework_fixes``, ``stopping``, ``generated_at`` and ``counts``.
   ``stopping`` and ``generated_at``.
+  ``counts`` is the population the cards are a view of — it is counted
+  off the whole set of plan facts, before the view that draws the
+  cards filters anything out.
 * ``plan_scheduler.snapshot.WAITING_KEYS`` — the **eleven-key** waiting
   row: ``plan_id``, ``item_id``, ``wait_type``, ``question``,
   ``deadline``, ``remaining_seconds``, ``extendable``,
@@ -158,7 +165,7 @@ STATE_PATH = "/api/scheduler/state"
 #: is a route that was registered too late.
 CATCH_ALL_PATH = "/{path:path}"
 
-#: The fourteen keys the answer carries — and no others.
+#: The fifteen keys the answer carries — and no others.
 #:
 #: The sixth and the seventh are ``plans`` and ``fleet``: the cards the
 #: panel draws, and the fleet's reading handed on value by value.  They
@@ -190,6 +197,14 @@ CATCH_ALL_PATH = "/{path:path}"
 #: The fourteenth is ``finishing_plans``: the plans in the finishing
 #: stage.  They ride on this same document rather than on a route of
 #: their own, so it is a list here too.
+#:
+#: The fifteenth is ``counts``: the population the cards are a view of.
+#: It is counted off the whole set of plan facts, before the view that
+#: draws the cards filters anything out, so it says how many plans
+#: there are while the cards say which of them are in play.  Its
+#: ``active`` count is decided by ``plan_lifecycle.is_active`` — the
+#: one place a phase is classified — so the count and the card cannot
+#: disagree about whether a plan is still in play.
 EXPECTED_KEYS = {
     "capacity",
     "queue_length",
@@ -205,6 +220,7 @@ EXPECTED_KEYS = {
     "generated_at",
     "review_queue",
     "finishing_plans",
+    "counts",
 }
 
 
@@ -316,7 +332,7 @@ def test_state_returns_200_not_catchall(install_engine):
 
 
 def test_state_key_set_closed(install_engine):
-    """The document has exactly fourteen keys.
+    """The document has exactly fifteen keys.
 
     A field that appears without being declared is a field the panel
     cannot render and the LUI cannot rely on, so the set is asserted
@@ -343,7 +359,8 @@ def test_state_key_set_closed(install_engine):
     The thirteenth key is ``review_queue`` — the rows the panel's
     review block draws, added by the route that answers.  The
     fourteenth key is ``finishing_plans`` — the plans in the finishing
-    stage, which ride on this same document.
+    stage, which ride on this same document.  The fifteenth key is
+    ``counts`` — the population the cards are a view of.
 
     The rows carry two more fields than the document does: the
     ``phase`` — the routing layer's own word for what the plan is
@@ -374,6 +391,22 @@ def test_state_key_set_closed(install_engine):
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body) == EXPECTED_KEYS, sorted(body)
+    # The counts block is the population the cards are a view of, and
+    # its own key set is closed too: the total, how many are still in
+    # play, how many are over, and how many sit in each phase.
+    assert isinstance(body["counts"], dict), body["counts"]
+    assert set(body["counts"]) == {
+        "total",
+        "active",
+        "terminal",
+        "by_phase",
+    }, body["counts"]
+    # The total is the active ones plus the terminal ones — a plan
+    # that is neither in play nor over is a plan that is over, so the
+    # two must add up to the total.
+    assert body["counts"]["total"] == (
+        body["counts"]["active"] + body["counts"]["terminal"]
+    ), body["counts"]
     assert set(body["queue"][0]) == {
         "position",
         "plan_id",
@@ -399,16 +432,16 @@ def test_state_key_set_closed(install_engine):
     }, sorted(body["running"][0])
 
 
-def test_state_key_set_is_the_fourteen_key_contract(install_engine):
-    """The live document carries the fourteen names — written out here.
+def test_state_key_set_is_the_fifteen_key_contract(install_engine):
+    """The live document carries the fifteen names — written out here.
 
     ``EXPECTED_KEYS`` is the constant the other cases compare against,
     and a constant can be edited in the same commit as the code that
     produced it: when the two drift together, the comparison still
     passes and the contract has quietly changed.  So this case writes
-    the fourteen names out **literally** and does not read
+    the fifteen names out **literally** and does not read
     ``EXPECTED_KEYS`` at all — the contract itself is pinned here, and
-    a change to any of the fourteen names has to be a decision somebody
+    a change to any of the fifteen names has to be a decision somebody
     made on purpose.
 
     The sixth and the seventh names are ``plans`` and ``fleet``: the
@@ -438,6 +471,15 @@ def test_state_key_set_is_the_fourteen_key_contract(install_engine):
     the plans in the finishing stage.  They ride on this same document
     rather than on a route of their own — a second aggregate read would
     be a second answer to the same question — so it is a list here too.
+
+    The fifteenth name is ``counts`` (2026-12-11): the population the
+    cards are a view of.  It is counted off the whole set of plan
+    facts, before the view that draws the cards filters anything out,
+    so it says how many plans there are while the cards say which of
+    them are in play.  Its ``active`` count is decided by
+    ``plan_lifecycle.is_active`` — the one place a phase is classified
+    — so the count and the card cannot disagree about whether a plan is
+    still in play.
     """
     install_engine({"capacity": 4, "used": 0, "queue": [], "running": []})
 
@@ -460,6 +502,7 @@ def test_state_key_set_is_the_fourteen_key_contract(install_engine):
         "generated_at",
         "review_queue",
         "finishing_plans",
+        "counts",
     }, sorted(body)
     assert isinstance(body["waiting"], list), body["waiting"]
     assert isinstance(body["parked"], list), body["parked"]
@@ -467,6 +510,16 @@ def test_state_key_set_is_the_fourteen_key_contract(install_engine):
     assert isinstance(body["stopping"], list), body["stopping"]
     assert isinstance(body["review_queue"], dict), body["review_queue"]
     assert isinstance(body["finishing_plans"], list), body["finishing_plans"]
+    assert isinstance(body["counts"], dict), body["counts"]
+    assert set(body["counts"]) == {
+        "total",
+        "active",
+        "terminal",
+        "by_phase",
+    }, body["counts"]
+    assert body["counts"]["total"] == (
+        body["counts"]["active"] + body["counts"]["terminal"]
+    ), body["counts"]
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +625,7 @@ def test_state_broken_engine_answers_empty_not_500(monkeypatch):
 def test_state_non_document_snapshot_answers_empty_not_500(monkeypatch):
     """An engine that answers with something that is not a document.
 
-    The read model is a document with fourteen keys, and the panel reads
+    The read model is a document with fifteen keys, and the panel reads
     those keys by name.  An engine that hands back something else —
     ``None`` today, a list tomorrow — has not answered the question,
     and a document that is not the read model would leave the panel

@@ -1769,8 +1769,8 @@ main#app > .loading {
 .scheduler-plan-card[data-expanded="true"] .scheduler-plan-detail { display: block; }
 
 /* The scheduler panel's ONE list.  Every plan the scheduler knows about
-   is one card in it, and the group a card belongs to — running, queued
-   or terminal — is the card's own attribute (data-span), not a second
+   is one card in it, and the group a card belongs to — running or
+   queued — is the card's own attribute (data-span), not a second
    list.  The list is where the panel's plans are drawn, and it is the
    only place they are drawn. */
 .scheduler-plan-list {
@@ -1782,19 +1782,14 @@ main#app > .loading {
     list-style: none;
 }
 
-/* The three groups are told apart by that attribute.  A running plan
-   wears the info colour, a waiting one the warning colour, and a
-   finished one stays neutral: a finished plan is not a failure. */
+/* The two groups are told apart by that attribute.  A running plan
+   wears the info colour and a waiting one the warning colour. */
 .scheduler-plan-list > .scheduler-plan-card[data-span="running"] {
     border-left: 3px solid var(--info);
 }
 
 .scheduler-plan-list > .scheduler-plan-card[data-span="queued"] {
     border-left: 3px solid var(--warning);
-}
-
-.scheduler-plan-list > .scheduler-plan-card[data-span="terminal"] {
-    border-left: 3px solid var(--text-dim);
 }
 
 /* The panel's three states.  They are three elements, each with a class

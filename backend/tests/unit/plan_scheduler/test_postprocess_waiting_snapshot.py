@@ -146,12 +146,12 @@ def _write_report(plans_dir: Path, plan_id: str = "p1") -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. The shape is closed — twelve keys, and the waiting row's eleven
+# 1. The shape is closed — thirteen keys, and the waiting row's eleven
 # ---------------------------------------------------------------------------
 
 
-def test_snapshot_has_twelve_keys() -> None:
-    """The read model carries exactly twelve keys.
+def test_snapshot_has_thirteen_keys() -> None:
+    """The read model carries exactly thirteen keys.
 
     The keys that came after the first six were each added on purpose:
     ``waiting`` — because the panel could not show what the operator was
@@ -163,7 +163,9 @@ def test_snapshot_has_twelve_keys() -> None:
     in no ordinary line either.
 
     ``plans`` and ``fleet`` are among the keys as well — the cards the
-    panel draws and the fleet's reading, handed on value by value.
+    panel draws and the fleet's reading, handed on value by value — and
+    so is ``counts``: the population the cards are a view of, counted
+    before the view filters anything out.
 
     The set is compared exactly and not as a subset: a subset assertion
     would let the next key in without anybody deciding to add it.
@@ -177,6 +179,7 @@ def test_snapshot_has_twelve_keys() -> None:
         "queue",
         "running",
         "plans",
+        "counts",
         "fleet",
         "waiting",
         "parked",

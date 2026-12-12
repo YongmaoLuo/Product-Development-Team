@@ -317,10 +317,10 @@ def test_failed_labels_are_distinct() -> None:
         "reaches the button."
     )
 
-    plans = _normalized(_function_body(source, "renderSchedulerTerminalPlans"))
-    assert "schedulerActionButtons(planId,actions,phase)" in plans, (
-        "renderSchedulerTerminalPlans() does not pass the plan's phase to "
-        "schedulerActionButtons(), so every plan row would be labelled "
+    cards = _normalized(_function_body(source, "renderSchedulerCards"))
+    assert "schedulerActionButtons(planId,actions,item.phase)" in cards, (
+        "renderSchedulerCards() does not pass the plan's phase to "
+        "schedulerActionButtons(), so every plan card would be labelled "
         "as if it had no phase."
     )
 

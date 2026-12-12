@@ -748,7 +748,7 @@ def build_facts(
                     "这四个数都是默认：backend/config.yaml 的 scheduler.capacity 能改全局容量"
                     "（backend/plan_scheduler/config.py:45、203），运行时的 capacity_override "
                     "设置优先（backend/plan_scheduler/engine.py:5683-5760；"
-                    "backend/routes/scheduler.py:1234-1236 写入/删除）；框架修复车道的三个数"
+                    "backend/routes/scheduler.py:1307-1309 写入/删除）；框架修复车道的三个数"
                     "同理由 backend/config.yaml 的 framework_fix 段（backend/config.py:136）改，"
                     "运行时的 framework_fix.max_active / .max_per_repo / .oversubscribe "
                     "设置优先（backend/plan_scheduler/capacity.py:274-293、873-905）。"
@@ -831,7 +831,7 @@ def build_facts(
                 "note": (
                     "一轮 = first_pass + 至多一次 recheck；core 层全绿才进 final gate。"
                     "失败生成修复任务（repair-r{N}-/RP-*），交回执行轮；"
-                    "验证侧只生成、不执行修复（backend/agent.py:2759、2782）。"
+                    "验证侧只生成、不执行修复（backend/agent.py:2831、2854）。"
                 ),
             }
         )
@@ -882,7 +882,7 @@ def build_facts(
             },
         ],
         "exec-completion": [
-            {"label": "权威判据", "value": "pytest 退出码", "source": "backend/agent.py:9761"},
+            {"label": "权威判据", "value": "pytest 退出码", "source": "backend/agent.py:9804"},
         ],
         "exec-split": [
             {"label": "修复期每轮最多拆分 VP", "value": split_rounds, "source": "backend/vp_split.py:65"},

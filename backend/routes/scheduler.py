@@ -335,6 +335,19 @@ from postprocess.waits import (
 # book the stage would refuse must not be written back.
 from postprocess.spec import SPEC_FILENAME, Spec, SpecError, freeze, load_spec
 
+# The single control point for "is this plan still in play?".  The detail
+# endpoint answers with **which contract** the plan's progress is drawn
+# under — live while the plan is in play, history once it is not, none
+# when there is no plan to speak of — and that answer comes from the
+# module that owns the rule.  A second table of the phases here would be
+# exactly the drift that module exists to end.
+#
+# The **module** is imported rather than the function: the attribute is
+# looked up when the contract is computed, so a rule that is replaced is
+# seen here.
+import plan_visibility
+from plan_visibility import PlanFacts
+
 # Late binding into the application module: ``server`` owns the shared
 # helpers (notably ``_plan_dir``, the one place a request-supplied plan id
 # is allowed to become a path).  The suite monkeypatches them as
@@ -1000,6 +1013,39 @@ def _failure_review_section(review: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _detail_contract_facts(
+    payload: Mapping[str, Any],
+    phase: str,
+) -> PlanFacts:
+    """The facts the detail page's **contract** is decided from.
+
+    The facts are read out of the answer this route already assembes — the
+    status payload's own phase, the verification row's status, and the
+    execution section's verdict and stop reason — so the contract cannot
+    disagree with the progress it is drawn next to.  A field the answer
+    does not carry takes :class:`plan_visibility.PlanFacts`'s own default:
+    a fact nobody knows is a fact nobody has a reason to act on.
+
+    The facts are **handed over** as they are.  The control point
+    normalises them (a missing verdict is no verdict, and a phase that is
+    not a string is not a phase), so this door does not have to.
+    """
+    execution = payload.get("execution")
+    execution = execution if isinstance(execution, Mapping) else {}
+    return PlanFacts(
+        phase=phase,
+        has_verification=bool(payload.get("verification_status")),
+        exec_status=str(execution.get("execution_status") or ""),
+        stop_reason=str(
+            execution.get("stop_reason")
+            or execution.get("execution_stop_reason")
+            or ""
+        ),
+        archived_flag=bool(payload.get("archived")),
+        has_execution=bool(execution),
+    )
+
+
 @router.get("/api/scheduler/plan/{plan_id}/detail")
 def get_scheduler_plan_detail(plan_id: str) -> Any:
     """Answer with one plan's progress — the card's own wording.
@@ -1020,6 +1066,15 @@ def get_scheduler_plan_detail(plan_id: str) -> Any:
     It is a **read**, and it reads one thing only: the routing row's
     phase is the same before the call and after it.  A detail endpoint
     that stamped a phase would be a second writer of the plan's state.
+
+    The answer carries the plan's **detail contract** as well:
+    ``detail_contract`` is ``live`` while the plan is in play,
+    ``history`` once it is not, and ``none`` when there is no plan to
+    speak of.  It is the one control point's answer
+    (``plan_visibility.detail_contract``), taken over the facts this
+    response already carries — so the panel that draws the progress and
+    the listing that decides what is in play cannot disagree about the
+    same plan.
 
     Two refusals, and they are told apart:
 
@@ -1077,12 +1132,26 @@ def get_scheduler_plan_detail(plan_id: str) -> Any:
     # section of its own, **first**, because it is the one thing the
     # operator has to act on.  The sections that were there are still
     # there, in the card's own order, below it.
+    #
+    # The **detail contract** is the other one: the answer says **which
+    # contract** the plan's progress is drawn under — ``live`` while the
+    # plan is in play, ``history`` once it is not, and ``none`` when there
+    # is no plan to speak of.  It is decided by the one control point that
+    # owns the rule (``plan_visibility.detail_contract``), over the facts
+    # this answer already carries, so the panel and the listing cannot
+    # disagree about whether a plan is still in play.  A panel that drew
+    # a finished plan as if it were running would be showing a plan that
+    # is over as a plan that is not.
     sections = _cards.build_progress_sections(
         payload, running_sec, phase_label,
     )
     failure_review = _failure_review_payload(plan_id)
     if failure_review is not None:
         sections = [_failure_review_section(failure_review), *sections]
+
+    detail_contract = plan_visibility.detail_contract(
+        _detail_contract_facts(payload, phase),
+    )
 
     return {
         "plan_id": plan_id,
@@ -1095,6 +1164,10 @@ def get_scheduler_plan_detail(plan_id: str) -> Any:
         # always there, so a caller never has to guess between "no such
         # key" and "no review for this plan".
         "failure_review": failure_review,
+        # The contract the progress above is drawn under: ``live``,
+        # ``history`` or ``none``.  The key is always there, and the
+        # value comes from the control point that owns the rule.
+        "detail_contract": detail_contract,
     }
 
 
