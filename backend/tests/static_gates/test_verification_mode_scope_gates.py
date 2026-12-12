@@ -2328,8 +2328,27 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # （仍是 `frontend/app.js` / `frontend/style.css` /
     # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
     # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-12-12（`fix/quota-wait-unify`）：「配额耗尽的验证轮次停驻，而不是崩掉」落在
+    # ``verification_loop.py`` 上 —— 验证侧的 LLM 错误路径改为抛出类型化的配额耗尽信号
+    # （``capacity_wait.QuotaWaitExhausted``），本模块的兜底 except 在写
+    # ``post_repair_verification_crashed`` 之前先问「这是不是配额耗尽」：是的话按执行侧
+    # 同一个词（``plan_status.QUOTA_WAIT_PHASE``）停驻本轮，轮次号与已判 verdict 原样
+    # 保留，恢复时在原轮次上续跑。改动该文件的提交清单因此新增一条（由 17 条增至
+    # `共 18 条`，与本 gate 既定的「改动该文件的提交进账本」流程一致 —— 上面
+    # 2026-12-08 那段记的就是由 16 条增至 17 条），最新一条按本 gate 的配对写法记为
+    # `890b7b08 → fdcc23e454cd`，与现钉值一致。前移的前后两端都记在这里：基线由
+    # `893abfa5859f`（上一次前移后的批准态）移到 `fdcc23e454cd`（本次提交态）。按本
+    # gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show HEAD:...` 的字节一致），也是本记录里最后一个 sha256 —— 是
+    # `fdcc23e454cd03f6bd5477688e0c1ba7a26706d16fa03fda89c82f5e2c80c167`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/verification_loop.py": (
-        "893abfa5859ff343c064ed320eabf0cc79ce8d3c7bd09df4f373646671c765a4"
+        "fdcc23e454cd03f6bd5477688e0c1ba7a26706d16fa03fda89c82f5e2c80c167"
     ),
 }
 
@@ -3326,6 +3345,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "890b7b08",
     "5342be4f",
     "1193000",
     "7caa097",
