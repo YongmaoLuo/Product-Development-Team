@@ -16,6 +16,9 @@ write endpoints the spec scopes for VP-020:
   * ``POST /api/verification/{plan_id}/reset`` - hard-resets verification
   * ``POST /api/plan/{plan_id}/state``       - mutates plan phase
   * ``POST /api/plan/{plan_id}/phase``       - mutates plan phase
+  * ``POST /api/verification/{plan_id}/postprocess/start`` - starts the
+    finishing stage (added 2026-12-12: it moves the phase and starts
+    a stage whose requirement book may carry a push or a pull request)
 
 For each endpoint we:
 
@@ -226,6 +229,7 @@ _WRITE_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("verification_reset", "post_verification_reset"),
     ("plan_state", "post_plan_state"),
     ("plan_phase", "post_plan_phase"),
+    ("postprocess_start", "post_postprocess_start"),
 )
 
 
@@ -282,6 +286,17 @@ def _post_plan_phase(client: TestClient, plan_id: str):
     )
 
 
+def _post_postprocess_start(client: TestClient, plan_id: str):
+    """POST /api/verification/{plan_id}/postprocess/start.
+
+    Added 2026-12-12 with the endpoint: it moves the phase into the
+    finishing stage and starts it, so it is squarely inside the
+    VP-020 write set — and its requirement book may carry a push or a
+    pull request, which is the last thing an archived plan may do.
+    """
+    return client.post(f"/api/verification/{plan_id}/postprocess/start")
+
+
 _DISPATCH: dict[str, callable] = {
     "post_execution_start": _post_execution_start,
     "post_execution_stop": _post_execution_stop,
@@ -290,6 +305,7 @@ _DISPATCH: dict[str, callable] = {
     "post_verification_reset": _post_verification_reset,
     "post_plan_state": _post_plan_state,
     "post_plan_phase": _post_plan_phase,
+    "post_postprocess_start": _post_postprocess_start,
 }
 
 
@@ -411,6 +427,7 @@ def test_archived_plan_direct_select_does_not_contain_archived_row(
         "post_verification_stop",
         "post_plan_state",
         "post_plan_phase",
+        "post_postprocess_start",
     ):
         # Each uses a slightly different body shape; the dispatcher
         # handles the per-call payload.
@@ -434,6 +451,10 @@ def test_archived_plan_direct_select_does_not_contain_archived_row(
             response = client.post(
                 f"/api/plan/{plan_id}/phase",
                 json={"current_phase": "executing"},
+            )
+        elif callable_name == "post_postprocess_start":
+            response = client.post(
+                f"/api/verification/{plan_id}/postprocess/start",
             )
         else:
             raise AssertionError(f"unhandled callable {callable_name!r}")

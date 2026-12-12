@@ -9388,7 +9388,10 @@ def _get_pending_repair_tasks(
     return pending
 
 
-def _start_postprocess(plan_id: str) -> None:
+def _start_postprocess(
+    plan_id: str,
+    on_failure: Optional[Callable[[BaseException], None]] = None,
+) -> None:
     """Hand the plan over to the finishing stage (收尾阶段).
 
     2026-11-14: the ONE entry point the gate branch calls (architecture
@@ -9408,10 +9411,205 @@ def _start_postprocess(plan_id: str) -> None:
     background threads here have (daemon + plan context binding), and
     the stage's own progress file is what a later run resumes from.
 
+    ``on_failure`` is the seam for a caller that has **claimed** the plan
+    for this stage and needs the claim back if the stage never got off
+    the ground.  The failure it reports is the one that happens in the
+    stage's own thread — the lazy imports, ``load_spec`` / ``freeze``,
+    the orchestrator's construction — and it happens **after** this
+    function has returned: the thread body is where the finishing
+    subsystem is touched, and a broken subsystem must not rewrite the
+    verification round's verdict.  So a caller that took a claim cannot
+    see that failure from its own ``try``/``except`` around this call;
+    without a callback the failure is logged and nothing else happens.
+
+    The callback is **optional** and the default is ``None``: with no
+    callback this function behaves exactly as it did before it took one
+    (the gate branch below calls it with one argument, and that path is
+    unchanged).  The callback is called **after** the crash is logged and
+    it is called with the exception itself; a callback that raises is
+    logged and swallowed, because the crash it is reporting is the fact
+    that matters and a broken give-back must not hide it.
+
+    2026-12-13 (eighth review round): the callback is called **only**
+    when the stage never took the plan over.  A stage that had already
+    taken over and then crashed has its own truth — the settle wrote the
+    phase the report says, and a give-back would undo it — so the
+    callback is not called there at all.  The thread body itself is
+    shared with the resume path: see
+    :func:`_spawn_postprocess_thread`.
+
     Args:
         plan_id: The plan the stage runs for.
+        on_failure: Called with the exception when the stage's thread
+            dies **before** the stage took the plan over.  ``None`` (the
+            default) means "nobody is holding a claim": the failure is
+            logged and the stage's own exit is the only thing that
+            happens.
     """
+    _spawn_postprocess_thread(plan_id, resume=False, on_failure=on_failure)
+
+
+def resume_postprocess(
+    plan_id: str,
+    on_failure: Optional[Callable[[BaseException], None]] = None,
+) -> None:
+    """Continue the finishing stage (收尾阶段) for a parked plan.
+
+    The shape of this function is the shape of :func:`_start_postprocess`
+    — the same imports, the same orchestrator, the same background
+    thread, the same terminal exit.  There is exactly ONE difference:
+    ``orchestrator.resume()`` instead of ``orchestrator.start()``.
+
+    Why the difference matters, in one sentence: ``resume()`` repeats
+    only the items the progress file records as **unfinished or failed**
+    — an item whose outward action already succeeded is not done again,
+    because doing it again would repeat that action — while ``start()``
+    recomputes the **first round** from scratch.
+
+    The stage runs on a **daemon thread** for the same reason it does
+    in ``_start_postprocess``: it performs outward actions (open a PR,
+    push) and may have to wait for a human, so it must not block the
+    caller (the verification chain's thread, or an HTTP request thread).
+
+    Nothing here triggers a resume on its own: the only caller is the
+    route a human calls explicitly.  A5 forbids repeating an action
+    behind a human's back.
+
+    2026-12-13 (eighth review round): ``on_failure`` is the same seam
+    :func:`_start_postprocess` has, and the thread body is the **same**
+    one (see :func:`_spawn_postprocess_thread`): a stage that dies
+    before it took the plan over tells the caller, and the caller — the
+    resume route — parks the plan again and records the failed attempt
+    against the retry budget.
+
+    Args:
+        plan_id: The plan the stage continues for.
+        on_failure: Called with the exception when the stage's thread
+            dies **before** the stage took the plan over.
+    """
+    _spawn_postprocess_thread(plan_id, resume=True, on_failure=on_failure)
+
+
+#: The synthetic verification-point id the finishing stage's own audit
+#: records carry.  The events are about the **plan**, not about one
+#: verification point — the audit writer's own contract says a
+#: plan-level event uses a synthetic id (see
+#: ``verification_persistence.write_audit_event``).
+_POSTPROCESS_AUDIT_VP_ID = "plan-postprocess-stage"
+
+
+def _write_postprocess_crash_audit(
+    plan_dir: Any,
+    plan_id: str,
+    error: BaseException,
+    *,
+    settle_error: Optional[BaseException] = None,
+    took_over: bool = False,
+) -> bool:
+    """Write the stage's own crash into the plan's durable audit trail.
+
+    The crash is a fact about the plan, and the trail is where the plan
+    keeps its facts.  It says **which** failure happened — the stage's
+    own, never the settle's — and, when the settle failed too, it says
+    so as well: the settle's failure is a **second** fact, and it must
+    not replace the first one.
+
+    Args:
+        plan_dir: The plan's own directory — where the trail lives.
+        plan_id: The plan the stage ran for.
+        error: The stage's own failure.
+        settle_error: The failure of the settle that followed it, when
+            the settle failed too.
+        took_over: Whether the stage had taken the plan over when it
+            crashed.  A stage that crashed before it took over never
+            ran an item; a stage that crashed after it did may have
+            done outward work already, and the trail must not read as
+            though nothing happened.
+
+    Returns:
+        ``True`` when the record reached the disk.
+    """
+    from verification_persistence import write_audit_event
+
+    payload: Dict[str, Any] = {
+        "plan_id": plan_id,
+        "error": str(error),
+        "error_type": type(error).__name__,
+        "took_the_plan_over": bool(took_over),
+    }
+    if settle_error is not None:
+        payload["settle_error"] = str(settle_error)
+        payload["settle_error_type"] = type(settle_error).__name__
+    try:
+        written = write_audit_event(
+            plan_dir,
+            _POSTPROCESS_AUDIT_VP_ID,
+            "postprocess_stage_crashed",
+            payload,
+        )
+    except Exception:  # noqa: BLE001 — an unwritable trail is not a crash
+        _server.logger.exception(
+            "[postprocess] plan=%s could not write the crash record",
+            plan_id,
+        )
+        return False
+    if not written:
+        _server.logger.error(
+            "[postprocess] plan=%s could not write the crash record", plan_id,
+        )
+    return bool(written)
+
+
+def _spawn_postprocess_thread(
+    plan_id: str,
+    *,
+    resume: bool,
+    on_failure: Optional[Callable[[BaseException], None]] = None,
+) -> None:
+    """The finishing stage's thread — a start or a resume — with ONE seam.
+
+    2026-12-13 (eighth review round): the start and the resume paths
+    have the **same** thread body.  They always did; what was missing
+    was the **failure** seam, and it was missing from both: a thread
+    body that dies early leaves the plan parked at ``post_processing``
+    with nothing running behind it, and a plan in that state has no way
+    back — every retry is a 409 that says "it is already running", and
+    the resume route refuses it too.
+
+    The seam is one callback, and it is called under one condition:
+    **the stage never took the plan over**.  From the moment the
+    orchestrator is built and the round is about to run, the stage has
+    the plan: it may already have done outward work (a push, a pull
+    request), and a give-back would be a lie — the plan would go back to
+    a phase that says "nothing outward happened", and the next run would
+    repeat the outward actions.  So a failure from there on is the
+    **stage's** failure: the settle writes the phase the report says,
+    the plan is parked if the report says nothing, and the crash is
+    written into the plan's own audit trail.
+
+    A failure **before** that point — a lazy import that failed, a
+    requirement book that cannot be loaded, an orchestrator that cannot
+    be built — is the caller's business: the caller may be holding a
+    claim, and the claim has to go back.
+
+    The settle never replaces the stage's own failure.  It runs in its
+    own ``try``/``except``: a settle that fails is a **second** fact,
+    and the crash it was settling after is the first one.  The crash is
+    what propagates, what is logged, and what the audit trail carries;
+    the settle's failure is carried beside it.
+
+    Args:
+        plan_id: The plan the stage runs for.
+        resume: ``True`` for the resume path (``orchestrator.resume()``),
+            ``False`` for the start path (``orchestrator.start()``).
+        on_failure: Called with the stage's own failure when the stage
+            never took the plan over.  ``None`` means "nobody is holding
+            a claim": the failure is logged and nothing else happens.
+    """
+
     def _run() -> None:
+        plan_dir: Any = None
+        took_over = False
         try:
             # The imports live here, not in the function body: a broken
             # finishing subsystem must not rewrite the verification
@@ -9444,102 +9642,95 @@ def _start_postprocess(plan_id: str) -> None:
                 ),
                 sink=_postprocess_notification_sink(plan_dir),
             )
-            result = None
-            try:
-                result = orchestrator.start()
-            finally:
-                # The stage owns the terminal exit: whatever it
-                # decided, the plan's phase follows the report
-                # it wrote — even when its failure notification
-                # could not be delivered, which is a failure of
-                # the delivery and not of the stage's verdict.
-                _settle_postprocess_phase(plan_id, plan_dir, result)
-        except Exception:  # noqa: BLE001 — the stage's own failure
-            _server.logger.exception(
-                "[postprocess] the finishing stage crashed plan=%s", plan_id
-            )
-
-    threading.Thread(
-        target=_server._run_in_plan_ctx, args=(plan_id, _run), daemon=True
-    ).start()
-
-
-def resume_postprocess(plan_id: str) -> None:
-    """Continue the finishing stage (收尾阶段) for a parked plan.
-
-    The shape of this function is the shape of :func:`_start_postprocess`
-    — the same imports, the same orchestrator, the same background
-    thread, the same terminal exit.  There is exactly ONE difference:
-    ``orchestrator.resume()`` instead of ``orchestrator.start()``.
-
-    Why the difference matters, in one sentence: ``resume()`` repeats
-    only the items the progress file records as **unfinished or failed**
-    — an item whose outward action already succeeded is not done again,
-    because doing it again would repeat that action — while ``start()``
-    recomputes the **first round** from scratch.
-
-    The stage runs on a **daemon thread** for the same reason it does
-    in ``_start_postprocess``: it performs outward actions (open a PR,
-    push) and may have to wait for a human, so it must not block the
-    caller (the verification chain's thread, or an HTTP request thread).
-
-    Nothing here triggers a resume on its own: the only caller is the
-    route a human calls explicitly.  A5 forbids repeating an action
-    behind a human's back.
-
-    Args:
-        plan_id: The plan the stage continues for.
-    """
-    def _run() -> None:
-        try:
-            # The imports live here, not in the function body: a broken
-            # finishing subsystem must not rewrite the plan's phase.
-            from postprocess.conflict_resolve import MergeConflictResolver
-            from postprocess.executor import CommandRunner
-            from postprocess.orchestrator import PostProcessOrchestrator
-            from postprocess.spec import freeze, load_spec
-
-            plan_dir = _server._plan_dir(plan_id)
-            frozen = freeze(load_spec(plan_dir))
-            # The commands of the book run in the plan's project — the
-            # repository the plan was executed in.  A plan that has no
-            # project has no repository to act on; the plan directory is
-            # then the workspace, and the command says so itself.
-            workspace = _server._get_project_dir(plan_id) or plan_dir
-            orchestrator = PostProcessOrchestrator(
-                plan_id,
-                plan_dir=plan_dir,
-                executor=CommandRunner(
-                    frozen,
-                    workspace=workspace,
-                    # A real conflict on the upstream merge is resolved in
-                    # place, under a bounded brief, and verified against
-                    # git's own state before the item may pass.
-                    conflict_resolver=MergeConflictResolver(
-                        plan_id=plan_id, plan_dir=plan_dir
-                    ),
-                ),
-                sink=_postprocess_notification_sink(plan_dir),
-            )
-            result = None
+            # From here the stage HAS the plan: the book is loaded, the
+            # executor is built, the round is about to run.  A failure
+            # from here on is the stage's own failure, and it must never
+            # be reported as "the stage never started".
+            took_over = True
             try:
                 # ``resume()`` continues what the files on disk say is
                 # unfinished (or failed); ``start()`` would recompute
                 # the first round.
-                result = orchestrator.resume()
-            finally:
-                # The stage owns the terminal exit here too: whatever it
-                # decided, the plan's phase follows the report it wrote.
-                _settle_postprocess_phase(plan_id, plan_dir, result)
-        except Exception:  # noqa: BLE001 — the stage's own failure
+                result = (
+                    orchestrator.resume() if resume else orchestrator.start()
+                )
+            except BaseException as exc:
+                # The stage crashed.  The settle still runs — the plan's
+                # phase follows the report — and it must not replace
+                # the crash: the crash is the fact, the settle's own
+                # failure is a second one.
+                settle_error = _settle_postprocess_phase_quietly(
+                    plan_id, plan_dir, None, crashed=exc,
+                )
+                _write_postprocess_crash_audit(
+                    plan_dir, plan_id, exc,
+                    settle_error=settle_error,
+                    took_over=True,
+                )
+                raise
+            # The stage owns the terminal exit: whatever it decided, the
+            # plan's phase follows the report it wrote — even when its
+            # failure notification could not be delivered, which is a
+            # failure of the delivery and not of the stage's verdict.
+            _settle_postprocess_phase_quietly(plan_id, plan_dir, result)
+        except Exception as exc:  # noqa: BLE001 — the stage's own failure
             _server.logger.exception(
-                "[postprocess] the finishing stage resume crashed plan=%s",
-                plan_id,
+                "[postprocess] the finishing stage crashed plan=%s", plan_id
             )
+            if took_over:
+                # The stage had the plan.  The claim is NOT given back:
+                # the plan may have done outward work already, and the
+                # phase the settle wrote is the truth about it.  The
+                # crash is on the record (the audit trail above).
+                return
+            if on_failure is not None:
+                # Somebody is holding a claim for this stage and has to be
+                # told that the stage never started.  The callback is
+                # called **after** the crash is on the record, and a
+                # callback that raises is logged and swallowed: the crash
+                # is the fact that matters, and a broken give-back must
+                # not hide it.
+                try:
+                    on_failure(exc)
+                except Exception:  # noqa: BLE001 — a failed give-back is not the crash
+                    _server.logger.exception(
+                        "[postprocess] plan=%s could not hand the finishing "
+                        "stage's failure back to the caller",
+                        plan_id,
+                    )
 
     threading.Thread(
         target=_server._run_in_plan_ctx, args=(plan_id, _run), daemon=True
     ).start()
+
+
+def _settle_postprocess_phase_quietly(
+    plan_id: str,
+    plan_dir: Any,
+    run_result: Any = None,
+    *,
+    crashed: Optional[BaseException] = None,
+) -> Optional[BaseException]:
+    """Settle the plan's phase — and never let the settle hide the crash.
+
+    The settle is the stage's own terminal exit.  It runs **after** the
+    stage crashed, and a settle that fails in turn (a database that
+    cannot be written, a report that cannot be read) must not replace
+    the crash: the crash is the fact the caller has to hear about, and
+    the settle's failure is a second fact that travels beside it.
+
+    Returns:
+        The settle's own failure when it failed, ``None`` otherwise.
+    """
+    try:
+        _settle_postprocess_phase(plan_id, plan_dir, run_result, crashed=crashed)
+    except Exception as exc:  # noqa: BLE001 — handed to the caller
+        _server.logger.exception(
+            "[postprocess] plan=%s could not settle its phase", plan_id,
+        )
+        return exc
+    return None
+
 
 
 def _postprocess_notification_sink(plan_dir: Any) -> Any:
@@ -9582,6 +9773,8 @@ def _settle_postprocess_phase(
     plan_id: str,
     plan_dir: Any,
     run_result: Any = None,
+    *,
+    crashed: Optional[BaseException] = None,
 ) -> None:
     """The finishing stage's terminal exit — the plan's phase follows the report.
 
@@ -9609,12 +9802,25 @@ def _settle_postprocess_phase(
     in it means "the stage is suspended, waiting for a human" — nothing
     at all is written in that case, not even a failure.
 
+    ``crashed`` says the stage **crashed** — it is the stage's own
+    failure, and it is not a suspension: a stage that is waiting for a
+    human is still running, while a stage that crashed is not.  So a
+    crash that leaves the report saying nothing parks the plan
+    (``postprocess_failed``) instead of leaving it at
+    ``post_processing``: a plan parked there with nothing running
+    behind it has no way back — every retry is a 409 that says "it is
+    already running", and the resume route refuses it too.  A parked
+    plan, on the other hand, waits for a human, and the resume route
+    reconciles the progress file against the report and repeats only
+    what is unfinished.
+
     Args:
         plan_id: The plan the stage ran for.
         plan_dir: The plan's directory — where the report lives.
         run_result: The mapping the stage returned, when there is one.
             ``None`` means "read the report from disk", which is the
             path taken when the stage crashed before it could return.
+        crashed: The stage's own failure, when the stage crashed.
     """
     from postprocess.report import (
         TERMINAL_STATUS_COMPLETED,
@@ -9631,13 +9837,25 @@ def _settle_postprocess_phase(
             _server.logger.exception(
                 "[postprocess] cannot read the report of plan=%s", plan_id,
             )
-            return
+            if crashed is None:
+                return
+            report = None
         terminal = (report or {}).get("terminal_status")
     if terminal == TERMINAL_STATUS_COMPLETED:
         _server._record_verification_terminal(plan_id, "passed", None)
         return
     if terminal != TERMINAL_STATUS_FAILED:
-        return
+        if crashed is None:
+            # The stage is suspended, waiting for a human: it is still
+            # running, and the phase stays where a stage that has not
+            # finished belongs.
+            return
+        # The stage CRASHED and the report says nothing.  A plan left
+        # at ``post_processing`` with nothing running behind it has no
+        # way back, so the crash parks it — a human decides what to do
+        # with it, and the resume route reconciles the progress file
+        # against the report and repeats only what is unfinished.
+        terminal = TERMINAL_STATUS_FAILED
     _server._record_verification_terminal(
         plan_id,
         "failed",
@@ -9666,6 +9884,108 @@ def _settle_postprocess_phase(
             "[postprocess] plan=%s could not publish the phase change to %s",
             plan_id, POSTPROCESS_FAILED, exc_info=True,
         )
+
+
+def _give_back_postprocess_phase(plan_id: str, target_phase: str) -> bool:
+    """Put the plan's phase back — the finishing stage never took it over.
+
+    The finishing stage's thread died before it took the plan over (a
+    lazy import that failed, a requirement book that cannot be loaded).
+    The plan is parked at ``post_processing`` with nothing running
+    behind it, and that is a dead end: every retry is a 409 that says
+    "it is already running", and the resume route refuses it too.
+
+    So the phase goes back to where it came from.  The write is a
+    compare-and-set: it moves the plan only while the row still says
+    ``post_processing``, so a plan whose phase the stage itself has
+    already settled (``postprocess_failed``) is left alone — the
+    stage's own conclusion is the truth about it.
+
+    The phase **history** is not touched: the plan did not really go
+    anywhere, and a transient phase recorded as "a phase the plan has
+    been through" is a lie the card would tell the operator (「✅ 收尾
+    成功」 on a plan whose finishing stage never ran).
+
+    Args:
+        plan_id: The plan the phase belongs to.
+        target_phase: The phase the plan goes back to.
+
+    Returns:
+        ``True`` when the phase really went back.
+    """
+    from postprocess.state import POST_PROCESSING
+    from state_machine.db.connection import open as _open_db
+    from state_machine.db.schema import migrate as _migrate
+    from state_machine.repositories.routing_repository import RoutingRepository
+
+    try:
+        conn = _open_db(_server._state_db_path())
+    except Exception:  # noqa: BLE001 — no state, no give-back
+        _server.logger.exception(
+            "[postprocess] plan=%s could not open the state database to "
+            "give the finishing stage's phase back",
+            plan_id,
+        )
+        return False
+    try:
+        _migrate(conn)
+        moved = RoutingRepository(conn).try_mark_phase(
+            plan_id,
+            (POST_PROCESSING,),
+            target_phase,
+            # The plan did not really go anywhere — the history stays.
+            keep_history=True,
+        )
+    except Exception:  # noqa: BLE001 — a refused give-back is not a crash
+        _server.logger.exception(
+            "[postprocess] plan=%s could not give the finishing stage's "
+            "phase back",
+            plan_id,
+        )
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — a closed handle is not a failure
+            pass
+    return bool(moved)
+
+
+def _postprocess_gate_give_back(plan_id: str) -> Callable[[BaseException], None]:
+    """The verification gate's own failure seam, bound to one plan.
+
+    The gate hands the plan to the finishing stage, and the stage's
+    thread can die before it takes the plan over (a lazy import that
+    failed, a requirement book that cannot be loaded).  Then the plan
+    would stay parked at ``post_processing`` with nothing running
+    behind it — a dead end every retry and the resume route refuse.
+
+    So the phase goes back to the terminal state the round earned: the
+    verification PASSED, and the finishing stage is optional — a plan
+    whose book was written later can be started through the operator's
+    own route.
+
+    The phase **history** is not touched: the plan did not really go
+    anywhere, and a transient phase recorded as "a phase the plan has
+    been through" is a lie the card would tell the operator.
+
+    Args:
+        plan_id: The plan the gate handed over.
+
+    Returns:
+        The callback the stage's thread calls when it dies.
+    """
+
+    def _give_back(exc: BaseException) -> None:
+        moved = _give_back_postprocess_phase(plan_id, "completed")
+        _server.logger.error(
+            "[postprocess] plan=%s the finishing stage died before it "
+            "started (%s); the phase was %s",
+            plan_id, exc,
+            "given back" if moved else "NOT given back",
+        )
+
+    return _give_back
 
 
 def _handle_passed_round(
@@ -9899,7 +10219,20 @@ def _handle_passed_round(
                     "[postprocess] plan=%s enters the finishing stage (phase=%s)",
                     plan_id, POST_PROCESSING,
                 )
-                _start_postprocess(plan_id)
+                # 2026-12-13 (eighth review round): the gate's own failure
+                # seam.  The stage's thread can die before it takes the plan
+                # over (a lazy import that failed, a requirement book that
+                # cannot be loaded), and then the plan would stay parked at
+                # ``post_processing`` with nothing running behind it — a dead
+                # end every retry and the resume route refuse.  So the phase
+                # goes back to the terminal state the round earned: the
+                # verification PASSED, and the finishing stage is optional —
+                # a plan whose book was written later can be started through
+                # the operator's own route.
+                _start_postprocess(
+                    plan_id,
+                    on_failure=_postprocess_gate_give_back(plan_id),
+                )
                 # The finishing stage owns the terminal exit from here —
                 # the round is over, and it is NOT a hand-off: the stage
                 # is a stage of its own and it does not use the round's

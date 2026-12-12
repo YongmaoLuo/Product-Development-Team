@@ -111,7 +111,10 @@ def wired(monkeypatch, tmp_path):
     monkeypatch.setattr(
         verification_loop,
         "_settle_postprocess_phase",
-        lambda plan_id, plan_dir, run_result=None: settled.append(
+        # ``**kwargs`` because the settle takes the stage's own crash as a
+        # keyword (``crashed=``, 2026-12-13): the stand-in records the
+        # settle, it does not re-implement its signature.
+        lambda plan_id, plan_dir, run_result=None, **kwargs: settled.append(
             (plan_id, plan_dir)
         ),
     )

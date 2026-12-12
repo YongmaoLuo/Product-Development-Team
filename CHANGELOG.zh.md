@@ -801,6 +801,145 @@
   没有动，`_note_failure` 仍然通过 `_lineage_id` 按家族统计重复次数——那正是它
   被写出来时要回答的问题。
 
+- **验证已通过的计划，补写要求书后可以直接启动收尾阶段
+  （`backend/routes/verification.py`）。** 收尾阶段一直只有一个入口 ——
+  `verification_loop._handle_passed_round` 里的验证出口 —— 而那个出口问的是
+  「计划**此刻**有没有声明要求书」。当时没有要求书的计划径直走到 `completed`，
+  收尾阶段从未运行过，之后也没有任何东西会再运行它。于是「要求书写在判决之后」
+  的计划被搁浅了：它验证通过了，工作流认为它已经结束，而那本没人读过的要求书
+  就摆在那里。新增的 `POST /api/verification/{plan_id}/postprocess/start` 正是
+  这种计划缺的那条出口，而且它**什么都不重跑** —— 不重跑验证轮次、不碰验证报告、
+  不碰修复队列、不消耗轮次预算；判决是被**读**出来的，不是被**产**出来的。
+  凡是不能担保的事，它一律在写入与启动之前就拒绝：相位必须是 `completed` 或
+  `verification_passed`（`postprocess_failed` 有自己的门
+  `/postprocess/resume`，答复里指向它），`plan_verification.verification_status`
+  必须恰好是 `passed` —— 因此没有验证行的旧 `completed` 计划会被拒绝，因为
+  `completed` 也是执行结束时的落点 —— 而且 `plans/{id}/postprocess.json` 必须
+  存在且是一本合法的要求书。
+
+  「这个计划进入收尾阶段」这个认领是**一次原子的 CAS**
+  （`RoutingRepository.try_mark_phase`）：同时到达的两个调用只有一个赢家，另一个
+  被 409 拒绝 —— 相位的那次写**就是**闸门本身，因此不存在「两个调用都过了闸门」
+  的窗口。端点答复的相位，是那次 CAS **确实写进去**的相位：并发落败的一方被 409
+  `phase_mismatch` 拒绝，答复里报的是行上**现在**的相位，绝不会答复一个并不存在的
+  `post_processing`；而认领本身写不下去（写抛了异常，或还回去也没成功）才是 500。
+  若认领之后收尾阶段起不来，这个认领会被**还给**计划 —— 相位退回原处，
+  端点答复 5xx —— 于是计划不会被留在
+  「停在 `post_processing`、背后什么都没有、也回不去」的状态。另加两道闸门，
+  两道都是拒绝：**落后于基准**的分支被 409 拒绝，而这道检查是**只读**的
+  （`git merge-base --is-ancestor`）—— 它既不合基准也不重新验证，因为这个端点
+  按契约什么都不重跑；已经带着终态 `postprocess_report.json` 的计划被 409
+  拒绝，因为 `start()` 会把整本要求书从头重算一遍，把已经跑过的条目的对外动作
+  （push、提 PR）再执行一次。
+
+  第二轮评审又堵上了同一个端点上的五个口子（`backend/routes/verification.py`）。
+  基准对齐闸门原来把**任何** git 失败都当成「这里没有树」而放行 ——
+  `detected dubious ownership` 的仓库、缺失的 git、超时、消失的目录，全都会把
+  这道闸门**静默关掉**。现在只有 git 自己说的「not a git repository」才算
+  「这里没有树」；其它失败都是「问不出答案」，而问不出答案就**拒绝**（409
+  `base_alignment_unknown`），而不是放行。两次只读 git 调用也带上了自己的短预算
+  （10 秒）：这是同步请求线程，不是后台验证线程，挂死的目录不能占住请求线程两
+  分钟。有目录但**没有 routing 行**的计划现在答 404 —— 工作流不认识这个计划 ——
+  而不是答一个关于同样不存在的相位的 409。`verification_loop` 的 import 挪进了
+  启动阶段那个 `try` 里面，于是 import 失败与启动失败走同一条路：把认领还给
+  计划。而相位变化现在只**播报一次**：认领用的那次 CAS 自己就会播报它，路由自己
+  那次多余的播报（一次相位变化发两条同义事件）已经删掉。
+
+  第三轮评审又堵上了同一个端点上的四个口子（`backend/routes/verification.py`、
+  `backend/postprocess/report.py`）。基准对齐闸门还剩两类 fail-open：仓库元数据
+  **坏了**的目录（`.git/HEAD` 被删、`.git` 指向一个不存在的 gitdir）与「从来就不是
+  仓库」的目录拿到的是 git 同一句「not a git repository」；而 **bare** 仓库 —— 或者
+  把 `.git` 目录本身当成项目目录 —— 的 `rev-parse --is-inside-work-tree` 回答
+  `false` 且退出码是 0。这两类原来都被放行。现在只有**根本没有** `.git` 的目录才算
+  「这里没有树」；坏掉的仓库与没有工作树的仓库一律 409 `base_alignment_unknown`，
+  答复里说清是哪一种。项目目录**读不出来**（状态库读不出）也不再被当成「这个计划
+  没有项目目录」：前者是「问不出答案」（拒绝），后者是「没有树」（阶段照跑）。不是
+  UTF-8 的终态报告原来会从读取器里逃出去变成 500（`UnicodeDecodeError` 是
+  `ValueError`，不是 `OSError`），现在与「不是 JSON 的报告」一样被报成 409
+  `postprocess_report_unreadable`。而把计划带进收尾阶段的那次认领，现在是一次
+  **版本** CAS：闸门读到的那个版本随写一起走，而路由行的每一次写都会动它，所以
+  认领成立就证明「读过之后没有任何人写过这行」—— 这正是回滚精确的前提：相位退回
+  的是**认领出发时**的相位，而不是并发写者留下的相位。在读与认领之间被写过的计划
+  现在被拒绝（409 `phase_mismatch`），而不是从一个没人读过的相位上认领。
+
+  第四轮评审又堵上了同一个端点上的三个口子（`backend/routes/verification.py`）。
+  基准对齐闸门原来问的是「**这里**有没有 `.git`」，并把「没有」读成「这里没有
+  仓库」—— 但 clone 的元数据可能在树的**祖先**目录里，而 git 对「坏掉的 clone 的
+  子目录」和对「从来就不是仓库的目录」说的是同一句话。现在闸门改问 base-drift
+  模块自己的判定（`base_drift._belongs_to_repository`，正常进入收尾阶段用的就是
+  它）：它向上遍历祖先，问有没有哪个目录带着仓库的标记 —— 于是坏掉的 clone 被
+  拒绝（409 `base_alignment_unknown`），而不是被当成「没有仓库」。那条「项目目录
+  读不出来」的拒绝分支在生产里**根本不可达**：它用的共享助手把状态库的失败吞掉、
+  一律回答 `None`，而那与「这个计划没有项目目录」是同一个答案。于是路由自己解析
+  项目目录，把两者分开 —— 执行行读不出来、状态库打不开，现在一律 409
+  `base_alignment_unknown`；而真的没有项目目录的计划仍然照跑。审计轨迹现在也说得
+  清是**谁**推进了相位：权威自己的审计行记录了「有一次强制相位迁移、迁到了哪里」，
+  但它的 actor 是那次 CAS 本身，说不出「是**操作者**经本端点把一个已终态的计划
+  推进了收尾阶段」—— 路由于是往计划自己的持久审计轨迹
+  （`plans/{id}/logs/audit_events.jsonl`）里写一条记录：启动一条、回滚一条，写明
+  端点、计划出发的相位与到达的相位。
+
+  第五轮评审（约定的最后一轮）又堵上了同一个端点上的四个口子
+  （`backend/routes/verification.py`）。**归档**计划（目录名在归档截止日之前）是
+  只读的：所有写它的端点一律答 410，四张 `plan_*` 表不动 —— 而本端点原本不在那个
+  集合里，于是归档计划可以被启动：相位被推进，一个要求书里可能带着 push 或提 PR
+  的收尾阶段开始跑。现在它在写入任何东西之前答 410（并且在相位闸门之前，于是归档
+  计划不会被读成一次普通的相位错误），并且加入了
+  `backend/tests/integration/api/test_archived_plan_write_returns_410.py` 的参数化
+  矩阵。基准对齐闸门不再读 git 的**措辞**：它找的是英文的「not a git repository」，
+  而一个说别的语言的 git 会让闸门拒绝它本该放行的那一类 —— 一个**不属于任何仓库**
+  的目录（那里没有分支也没有基准）。现在这个判断由 git 的退出码与文件系统（就是
+  base-drift 模块自己的那个判定）决定，所以 git 说什么语言不影响结论。端点
+  docstring 现在与实现一致；审计轨迹也把**被拒绝的**回滚叫成它本来的样子 —— 一条
+  把被拒绝的回滚说成回滚的事件，与操作者正在读的 500 答复是矛盾的。
+  第七轮评审又堵上了同一个端点上的三个口子（`backend/routes/verification.py`、
+  `backend/verification_loop.py`、
+  `backend/state_machine/repositories/routing_repository.py`）。**收尾阶段自己的线程
+  里**出的错（惰性 import 失败、要求书读不出来、编排器建不起来）发生在请求已经答复
+  200 之后，所以请求自己那个 `try`/`except` 看不见它，认领也就永远没有还回去 ——
+  计划停在 `post_processing`、背后什么都没有、报告永远不写、每次重试都是 409，
+  `/postprocess/resume` 也一样拒绝。现在收尾阶段多了一个**可选的**失败回调
+  （`_start_postprocess(plan_id, on_failure=...)`），路由传进去的那个回调会把认领
+  还回去、用与同步归还同样的两个事件名把它记进审计轨迹、并记日志；验证闸门自己
+  那条调用路径不传回调，行为逐字节不变。关于**写**的冲突不再被当成关于**行**的
+  冲突来答复：`ConflictError` 现在带着权威自己的 reason code，于是认领写不下去
+  （锁没抢到、迁移被权威拒绝）就是 500 `postprocess_claim_failed`，答复里说的是
+  「这一次写没有落库」，而不是一个谎称「相位被改了」的 409 `phase_mismatch`。树
+  的判定也有了自己的预算：它是**文件系统**问题（base-drift 模块从目录往上走），
+  挂死的挂载点让 `stat` 永远不答，而路由那 10 秒的 git 预算并不覆盖这段遍历 ——
+  于是判定改在一个工作线程上跑、带着同样短的预算，预算内没答完就是**说不清**
+  （409 `base_alignment_unknown`），而不是让请求线程被挂死的挂载点一直占住。
+
+  第八轮评审又堵上了同一个端点上的十四个口子（`backend/routes/verification.py`、
+  `backend/verification_loop.py`、`backend/postprocess/retry_budget.py`、
+  `backend/state_machine/repositories/routing_repository.py`）。**归还认领**的那次写
+  把相位账本也写了：账本是「计划**离开**过的相位」，而卡片靠它分辨「✅ 收尾成功」
+  （收尾阶段关掉了这个计划）与「✅ 已完成」（从验证直接走到完）—— 于是收尾阶段根本没
+  跑起来的计划，被报成了跑过的那个。现在**认领与归还都不再碰账本**
+  （`keep_history=True`）：计划并没有真的离开它来的那个相位。「已经跑完」那道闸门
+  只看报告，于是**只有进度文件、没有报告**的计划（阶段跑了一半就停了）还能再启动
+  —— 而启动会从头重算第一轮：要求书改过就对不上任何旧判定，于是每一项都重跑一遍，
+  连对外的 push/PR 也在内。现在它被拒绝（409 `postprocess_unfinished`），并说清
+  该走哪扇门。失败回调**太宽**：任何异常都会触发它，于是已经自己结算了相位的阶段
+  被归还、写下了一条假审计，而跑到一半崩掉的阶段被说成「压根没起来」。它现在**只在
+  阶段还没接管计划时**才触发；已经接管了的阶段保留自己的结论，崩溃被写进计划自己的
+  审计轨迹（`postprocess_stage_crashed`），**错误**是阶段自己的那个 —— 结算在自己的
+  `try`/`except` 里跑，所以结算自己再失败也换不掉它要结算的那个崩溃。崩了却什么
+  都没说出来的阶段会把计划**停放**下来，而不是把它留在 `post_processing`（那里它没
+  有回路）。验证闸门与续跑端点**根本没有**失败接缝，阶段在接管计划之前死掉时，计划
+  就被搁浅在 `post_processing`；现在两者共用同一个线程体与同一条接缝 —— 闸门把相位
+  还回这一轮挣到的终态，续跑把计划重新停放、并把这次失败的尝试记进续跑额度。审计
+  轨迹写在**起线程之前**，于是它按事情发生的顺序读。500 答复里报的相位改成**行上现
+  在**的相位，而不是这次请求读到的那一个。项目目录**已经不在**时会被判成「不属于
+  任何仓库」而放行，可要交付的那棵树其实没了 —— 现在是 409
+  `base_alignment_unknown`。同时在跑的目录判定**有上限**，对着挂死的挂载点重试不再
+  多留一个线程。路由冲突现在按它**带着的码**分类（`ConflictError.code`），不再按
+  消息的措辞：关于**写**的冲突（锁没抢到）是带着那个码的 500，关于**行**的是 409。
+  **写着但写坏了**的要求书不再被答成「没有要求书，请去写文件」：加载器点名是哪一项
+  不对，答复把它带上（409 `postprocess_spec_invalid`）。路由只**开一次**状态库 ——
+  项目目录也是用同一条连接读的 —— 而基准对齐闸门里画那条线的规则只写一遍，在实现它
+  的那个 helper 里。
+
 ## [0.2.1] - 2026-12-02
 
 **PDT 0.2.1 —— 状态只有一个写者，验证轮次前面有一道队列，框架有一张地图。**
@@ -1216,11 +1355,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2828`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2938`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2911`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3021`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

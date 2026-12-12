@@ -1023,6 +1023,78 @@ def _dirty_refusal_paths(complaint: str) -> Optional[List[str]]:
     return paths
 
 
+WORK_TREE_ALIGNED = "aligned"
+"""The directory is inside a git work tree — there is a tree here."""
+
+WORK_TREE_BROKEN = "broken"
+"""The directory is **not** a work tree (a bare repository, or ``.git``)."""
+
+WORK_TREE_NO_REPOSITORY = "no_repository"
+"""The directory belongs to no repository at all — there is no tree here."""
+
+WORK_TREE_UNKNOWN = "unknown"
+"""git could not answer, and the directory does belong to a repository."""
+
+
+def classify_work_tree(
+    project_dir: Any,
+    inside: Optional[subprocess.CompletedProcess] = None,
+    timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+    git_runner: Any = None,
+) -> str:
+    """What kind of tree is this directory?  One answer, one meaning.
+
+    This is the **single** place that decides it.  The base-drift check
+    and every caller that has to answer the same question use this
+    function, so there is exactly one rule in the codebase and not one
+    rule per caller.
+
+    Four answers:
+
+    * ``aligned`` — git answered and the directory **is** inside a work
+      tree;
+    * ``broken`` — git answered and the directory is **not** a work
+      tree (a bare repository, or the ``.git`` directory itself);
+    * ``no_repository`` — git could not answer **and** the directory
+      belongs to no repository at all: neither itself nor any ancestor
+      of it carries the markers of one.  There is no branch and no
+      base here, so there is nothing to be stale;
+    * ``unknown`` — git could not answer and the directory **does**
+      belong to a repository (a missing git binary, a timeout, a
+      refused repository, broken metadata).  The tree is a git tree (or
+      should be) and nothing proves it is aligned.
+
+    The decision is made from git's **exit code** and from the
+    filesystem, never from git's own wording: a git that speaks
+    another language says "not a git repository" in that language, and
+    a gate that reads English would refuse the very case it is
+    supposed to let through.
+
+    ``inside`` is the completed ``git rev-parse --is-inside-work-tree``
+    process, when the caller already has one — the caller may run git
+    with a budget of its own.  When it is ``None``, git is run here.
+    """
+    if inside is None:
+        runner = run_git if git_runner is None else git_runner
+        inside = runner(
+            project_dir, ["rev-parse", "--is-inside-work-tree"], timeout_sec
+        )
+    if inside.returncode == 0:
+        # git answered.  The answer is "you are inside a work tree" or
+        # "you are not" (a bare repository, or the ``.git`` directory
+        # itself) — and the second one is a tree that is not there.
+        if (inside.stdout or "").strip() == "true":
+            return WORK_TREE_ALIGNED
+        return WORK_TREE_BROKEN
+    if _belongs_to_repository(project_dir):
+        # git could not answer, and there *is* a repository here: the
+        # git call failed.
+        return WORK_TREE_UNKNOWN
+    # No repository anywhere up the tree: there is no tree here, and
+    # that is a fact about the directory rather than a failure.
+    return WORK_TREE_NO_REPOSITORY
+
+
 def _work_tree_report(
     project_dir: Any,
     inside: subprocess.CompletedProcess,
@@ -1045,32 +1117,24 @@ def _work_tree_report(
     said "nothing to do" where the truth was "the check could not
     run".
 
+    The classification itself belongs to :func:`classify_work_tree` —
+    this function only turns that answer into a report.
+
     ``None`` means "this *is* a work tree — carry on".
     """
-    if inside.returncode == 0:
-        # git answered, and the answer was "not a work tree".  git
-        # knows the directory — it says the directory is not a work
-        # tree (a bare repository, for instance).  That is not "there
-        # is nothing to check": the check merges a base *into a work
-        # tree*, and there is none here.
+    state = classify_work_tree(project_dir, inside)
+    if state == WORK_TREE_NO_REPOSITORY:
+        # No repository anywhere up the tree: there is nothing to check
+        # here, and that is a fact about the directory rather than a
+        # failure.  The round continues.
         return BaseDriftReport(
-            status=STATUS_FAILED,
+            status=STATUS_SKIPPED,
             base_ref=resolved,
             mode=mode,
-            stderr_excerpt=(
-                _excerpt(inside.stderr)
-                or (
-                    "git rev-parse --is-inside-work-tree reported "
-                    f"'{inside_stdout}' instead of 'true'"
-                )
-            ),
-            detail=(
-                "git rev-parse --is-inside-work-tree did not report a "
-                f"work tree for {project_dir}"
-            ),
+            detail=f"{project_dir} is not a git work tree",
         )
 
-    if _belongs_to_repository(project_dir):
+    if state == WORK_TREE_UNKNOWN:
         # git could not answer, and there *is* a repository here: the
         # git call failed.  A missing binary, a timeout and a broken
         # ``.git`` all end up here — and all of them used to be
@@ -1095,14 +1159,31 @@ def _work_tree_report(
             ),
         )
 
-    # No repository anywhere up the tree: there is nothing to check
-    # here, and that is a fact about the directory rather than a
-    # failure.  The round continues.
+    # git answered, and the answer was "not a work tree".  git knows the
+    # directory — it says the directory is not a work tree (a bare
+    # repository, for instance).  That is not "there is nothing to
+    # check": the check merges a base *into a work tree*, and there is
+    # none here.
+    #
+    # ``WORK_TREE_ALIGNED`` cannot reach this branch — the one caller
+    # of this function only calls it when git did **not** say "true" —
+    # and it is folded in here anyway, because "git answered" is what
+    # this report is about.
     return BaseDriftReport(
-        status=STATUS_SKIPPED,
+        status=STATUS_FAILED,
         base_ref=resolved,
         mode=mode,
-        detail=f"{project_dir} is not a git work tree",
+        stderr_excerpt=(
+            _excerpt(inside.stderr)
+            or (
+                "git rev-parse --is-inside-work-tree reported "
+                f"'{inside_stdout}' instead of 'true'"
+            )
+        ),
+        detail=(
+            "git rev-parse --is-inside-work-tree did not report a "
+            f"work tree for {project_dir}"
+        ),
     )
 
 

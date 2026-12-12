@@ -29,6 +29,7 @@ plan's directory and the state database are both temporary — the real
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -78,7 +79,7 @@ def resumes(monkeypatch):
     """Record the resumes instead of running the finishing stage."""
     calls = []
 
-    def _fake(plan_id):
+    def _fake(plan_id, on_failure=None):
         calls.append(plan_id)
 
     monkeypatch.setattr(verification_loop, "resume_postprocess", _fake)
@@ -218,3 +219,65 @@ def test_an_unknown_plan_is_a_404(env, client, resumes):
     assert response.status_code == 404
     assert "没有这个 plan" in response.json()["detail"]
     assert resumes == []
+
+
+# ---------------------------------------------------------------------------
+# The eighth review round (2026-12-13): a resumed stage that dies before it
+# takes the plan over must not strand it.
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_phase(db_path: Path, phase: str, timeout: float = 15.0) -> str:
+    """Wait for the plan's phase to become ``phase``; return what it is."""
+    deadline = time.monotonic() + timeout
+    current = _read_phase(db_path)
+    while current != phase and time.monotonic() < deadline:
+        time.sleep(0.05)
+        current = _read_phase(db_path)
+    return current
+
+
+def test_a_resumed_stage_that_dies_early_parks_the_plan_again(
+    env, client, monkeypatch,
+):
+    """The resume's own seam: the plan is parked again, not stranded.
+
+    The resume moves the plan off ``postprocess_failed`` and then the
+    stage's thread dies before it takes the plan over (a lazy import
+    that failed, a requirement book that cannot be loaded).  The plan
+    would then stay at ``post_processing`` with nothing running behind
+    it — and that phase is a dead end: the start route refuses it, and
+    the resume route refuses it too.
+
+    So the plan goes back to the parking phase it came from, and the
+    budget says what happened: the unit was spent (it is spent before
+    the stage starts), and this attempt did not even get the stage off
+    the ground.
+    """
+    import postprocess.spec
+
+    plans_dir, db_path = env
+    plan_dir = _seed_plan(plans_dir, db_path, phase="postprocess_failed")
+
+    def _cannot_freeze(*args, **kwargs):
+        raise RuntimeError("the requirement book cannot be frozen")
+
+    monkeypatch.setattr(postprocess.spec, "freeze", _cannot_freeze)
+
+    # The real resume — the stage's own thread, not a stub.
+    response = client.post(f"/api/verification/{PLAN_ID}/postprocess/resume")
+
+    assert response.status_code == 200
+    # The plan is parked again — not stranded at post_processing.
+    assert _wait_for_phase(db_path, "postprocess_failed") == (
+        "postprocess_failed"
+    )
+    # The budget says the attempt was spent and it failed.
+    budget = json.loads(
+        (plan_dir / "postprocess_retries.json").read_text(encoding="utf-8")
+    )
+    assert budget["retries_used"] == 1
+    outcomes = [
+        entry.get("outcome") for entry in budget.get("history") or []
+    ]
+    assert "failed" in outcomes, budget
