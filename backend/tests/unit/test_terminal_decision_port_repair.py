@@ -191,6 +191,14 @@ def test_failed_vps_from_record_maps_fields():
             "evidence": [],
             "expected_result": "返回 200",
             "failure_class": "deliverable_defect",
+            # 2026-12-13: the deviation marker travels with the point.
+            # A record that names no deviation says so — the marker is
+            # present and ``False``, so a reader never has to guess
+            # whether the key was forgotten.
+            "requirement_deviation": False,
+            "requirement_deviation_only": False,
+            "deviation_type": "",
+            "deviation_severity": "",
         }
     ]
 
@@ -220,6 +228,10 @@ def test_failed_vps_from_record_defaults_missing_fields():
             "evidence": [],
             "expected_result": "",
             "failure_class": "deliverable_defect",
+            "requirement_deviation": False,
+            "requirement_deviation_only": False,
+            "deviation_type": "",
+            "deviation_severity": "",
         }
     ]
 

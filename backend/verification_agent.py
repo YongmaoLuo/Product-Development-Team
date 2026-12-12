@@ -3289,7 +3289,7 @@ def _entry_is_infrastructure_unresolved(entry: Any) -> bool:
 STATUS_INCONCLUSIVE = "INCONCLUSIVE"
 
 
-def _derive_overall_status(entries: Any) -> str:
+def _derive_overall_status(entries: Any, deviations: Any = None) -> str:
     """The round's verdict, derived from the round's entries.
 
     **One** derivation, two call sites: where the report is built, and
@@ -3305,6 +3305,7 @@ def _derive_overall_status(entries: Any) -> str:
 
       * a FAILED entry          -> ``FAILED``
       * a PARTIAL entry         -> ``PARTIAL``
+      * a requirement deviation -> ``PARTIAL``
       * a DEFERRED entry, an
         UNKNOWN entry, an
         environment-blocked one, an infra-unresolved one, or an
@@ -3341,10 +3342,28 @@ def _derive_overall_status(entries: Any) -> str:
     round did not judge that point.  A round that says ``PASSED``
     about a gate that could not decide is a verdict nobody earned.
 
+    2026-12-12 (second review): a **requirement deviation** joins the
+    ``PARTIAL`` tier.  A deviation says "this point does not do what
+    the requirement asked" — it is a failure of the deliverable, and
+    the orchestrator's own failure set has counted it as one since
+    2026-09-08.  The derivation did not read them, so a round whose
+    points all **passed** and which nevertheless deviated from the
+    requirement came back as ``PASSED``: the report said the round was
+    fine, and the repair path — which reads the same report — never
+    ran.  The verdict is now the **one** truth about the round: a round
+    with a deviation is not a passed round.
+
     A round with no entry at all stays ``PASSED``: a round with no
     verification point has no verdict to give, and that behaviour is
     out of scope here.  An entry that is not a dict, or that carries
     no status, takes part in no tier at all.
+
+    Args:
+        entries: The round's result entries.
+        deviations: The round's requirement deviations (the report's
+            ``requirement_deviations`` list).  ``None`` means "the
+            caller knows of none" — the behaviour every caller had
+            before this parameter existed.
     """
     if not isinstance(entries, (list, tuple)):
         return "PASSED"
@@ -3369,6 +3388,8 @@ def _derive_overall_status(entries: Any) -> str:
         return "FAILED"
     if any(status == "PARTIAL" for status in statuses):
         return "PARTIAL"
+    if _has_requirement_deviations(deviations):
+        return "PARTIAL"
     if unjudged:
         return "SKIPPED"
     if statuses and not any(status == "PASSED" for status in statuses):
@@ -3377,6 +3398,23 @@ def _derive_overall_status(entries: Any) -> str:
         # same reason DEFERRED does not make one.
         return "SKIPPED"
     return "PASSED"
+
+
+def _has_requirement_deviations(deviations: Any) -> bool:
+    """Does this list hold a requirement deviation?
+
+    2026-12-12 (second review).  A deviation the report names with no
+    point is not a deviation of anything, so it does not make the round
+    partial; a deviation that names a point does.
+    """
+    if not isinstance(deviations, (list, tuple)):
+        return False
+    for deviation in deviations:
+        if not isinstance(deviation, dict):
+            continue
+        if str(deviation.get("verification_point_id") or "").strip():
+            return True
+    return False
 
 
 def _mark_infrastructure_unresolved(
@@ -3455,7 +3493,9 @@ def _mark_infrastructure_unresolved(
         entry["failure_class"] = INFRA_FAILURE_CLASS
         entry["failure_class_source"] = DETERMINISTIC_FAILURE_CLASS_SOURCE
 
-    report_data["overall_status"] = _derive_overall_status(entries)
+    report_data["overall_status"] = _derive_overall_status(
+        entries, report_data.get("requirement_deviations"),
+    )
     return report_data
 
 
@@ -4859,7 +4899,33 @@ def _restore_ran_gate_failures(
     return restored
 
 
-def _confirmed_defects(report_data: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def _deviation_failure_class(
+    deviation: Mapping[str, Any],
+    defined_vp_ids: Optional[Any] = None,
+) -> str:
+    """The failure class of one requirement deviation.
+
+    2026-12-13（第三轮）：**读者自己的那一条规则**，不另造一份 ——
+    :func:`verification.verification_report_reader.deviation_failure_class`
+    决定它（判据本身坏了 → ``criterion_defect``；否则
+    ``deliverable_defect``）。报告写入端和修复路径读的那份候选清单因此
+    不可能对同一条偏离给出两个答案。
+
+    导入是**延迟**的：``verification_agent`` 被 ``verification.orchestrator``
+    在模块层导入，而 ``verification`` 包又导入编排器 —— 模块层互相导入会成环。
+    """
+    from verification.verification_report_reader import deviation_failure_class
+
+    failure_class, _reason = deviation_failure_class(
+        deviation, defined_vp_ids,
+    )
+    return failure_class
+
+
+def _confirmed_defects(
+    report_data: Mapping[str, Any],
+    defined_vp_ids: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
     """本轮确认下来的缺陷 —— 报告自己说「这些是缺陷」的那份名单。
 
     ``confirmed_defects`` 有生产读者：写边界的
@@ -4884,25 +4950,55 @@ def _confirmed_defects(report_data: Mapping[str, Any]) -> List[Dict[str, Any]]:
     在报告写完之后才生成）。读者明确支持这一种 —— 「一个修复任务还没写下来
     的缺陷照样得到一条记录」，它会按 ``vp_id`` 去计划任务里找。
 
-    这是**确定性派生**，不是新事实：它只读条目，不改任何裁决。条目才是证据，
+    2026-12-13（第三轮）：**需求偏离**也算本轮确认下来的缺陷。
+
+    偏离说「这个点没有做到要求说的那件事」—— 它是关于交付物的判决，而这份
+    名单此前只读条目，于是**只有偏离**的报告写出来的 ``confirmed_defects``
+    是空的：读者眼里，一份有真失败的报告和一份没有失败的报告长得一模一样。
+
+    分类用**读者自己的那一条规则**
+    （:func:`verification.verification_report_reader.deviation_failure_class`），
+    不另造一份：判据本身坏了的偏离（``criterion_defect``）照旧不算缺陷 ——
+    它买的是一条修复记录，而不是一次返工。
+
+    这是**确定性派生**，不是新事实：它只读条目和偏离，不改任何裁决。条目才是证据，
     这份名单只是把条目已经说过的话按读者要的形状再说一遍。
 
     :param report_data: 判定层的报告（只读）。
+    :param defined_vp_ids: 计划里定义着的验证点 id（``None`` = 计划未知，
+        未知对「这个点定义了吗」这个问题没有发言权）。
     :return: ``[{"vp_id": ..., "repair_task_id": ""}, ...]``，按条目顺序。
     """
     from verification.failure_history import SUPERSEDED_FAILURE_CLASSES
 
     defects: List[Dict[str, Any]] = []
     seen: Set[str] = set()
+    failed_entry_ids: Set[str] = set()
     for entry in report_data.get("verification_results") or []:
         if not isinstance(entry, dict):
             continue
         if str(entry.get("status") or "").strip().upper() != "FAILED":
             continue
         vp_id = str(entry.get("id") or entry.get("vp_id") or "").strip()
-        if not vp_id or vp_id in seen:
+        if not vp_id:
+            continue
+        failed_entry_ids.add(vp_id)
+        if vp_id in seen:
             continue
         failure_class = str(entry.get("failure_class") or "").strip()
+        if failure_class in SUPERSEDED_FAILURE_CLASSES:
+            continue
+        seen.add(vp_id)
+        defects.append({"vp_id": vp_id, "repair_task_id": ""})
+    # 2026-12-13（第三轮）：偏离也是缺陷。一个点**既** FAILED **又**偏离
+    # 仍然只是一条缺陷 —— 条目已经代表了这个点的失败。
+    for deviation in report_data.get("requirement_deviations") or []:
+        if not isinstance(deviation, dict):
+            continue
+        vp_id = str(deviation.get("verification_point_id") or "").strip()
+        if not vp_id or vp_id in seen or vp_id in failed_entry_ids:
+            continue
+        failure_class = _deviation_failure_class(deviation, defined_vp_ids)
         if failure_class in SUPERSEDED_FAILURE_CLASSES:
             continue
         seen.add(vp_id)
@@ -5008,7 +5104,9 @@ def _restore_inconclusive_verdicts(
     ]
     # 轮次的结论由**同一份**派生算出来（:func:`_derive_overall_status`），
     # 不由判定层那句摘要算 —— 条目才是证据。
-    report_data["overall_status"] = _derive_overall_status(report_results)
+    report_data["overall_status"] = _derive_overall_status(
+        report_results, report_data.get("requirement_deviations"),
+    )
     return True
 
 
@@ -5375,7 +5473,9 @@ def _restore_no_conclusion_verdicts(
     ]
     # 轮次的结论由**同一份**派生算出来（:func:`_derive_overall_status），
     # 不由判定层那句摘要算 —— 条目才是证据。
-    report_data["overall_status"] = _derive_overall_status(report_results)
+    report_data["overall_status"] = _derive_overall_status(
+        report_results, report_data.get("requirement_deviations"),
+    )
     return True
 
 
@@ -11526,7 +11626,10 @@ class Orchestrator:
     _mark_infrastructure_unresolved = staticmethod(_mark_infrastructure_unresolved)
 
     @staticmethod
-    def _failure_class_counts(report_data: Dict[str, Any]) -> Dict[str, int]:
+    def _failure_class_counts(
+        report_data: Dict[str, Any],
+        defined_vp_ids: Optional[Any] = None,
+    ) -> Dict[str, int]:
         """How many failures of each class the report carries.
 
         The report says **what** happened to every point; this says **how
@@ -11563,6 +11666,9 @@ class Orchestrator:
 
         Args:
             report_data: The verification report.  Read only.
+            defined_vp_ids: The ids the plan defines (``None`` = the plan
+                is unknown, and an unknown plan has no say in the question
+                "is this point defined?").
 
         Returns:
             The four counts, in the order ``infra`` /
@@ -11590,19 +11696,47 @@ class Orchestrator:
             return counts
         entries = report_data.get("verification_results")
         if not isinstance(entries, list):
-            return counts
+            entries = []
 
+        # 2026-12-13 (third review): a point whose own verdict is **not**
+        # a failure (it passed, or it was never judged) and which carries
+        # a requirement deviation **is** a failure — the deviation is
+        # the point's failure.  The table used to read the entries only,
+        # so a report whose failures were all deviations counted zero
+        # defects of any class.
+        counted_entry_ids: set = set()
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
             status = str(entry.get("status") or "").strip().upper()
             if status == "PASSED":
                 continue
+            vp_id = str(entry.get("id") or entry.get("vp_id") or "").strip()
+            if vp_id:
+                counted_entry_ids.add(vp_id)
             failure_class = str(entry.get("failure_class") or "").strip()
             if failure_class not in counts:
                 # Unstated or unrecognised: the default is what the
                 # consumer applies to an unclassified failure, and an
                 # unrecognised class must not make the failure vanish.
+                failure_class = (
+                    DEFAULT_FAILURE_CLASS
+                    if DEFAULT_FAILURE_CLASS in counts
+                    else DELIVERABLE_DEFECT
+                )
+            counts[failure_class] += 1
+        for deviation in report_data.get("requirement_deviations") or []:
+            if not isinstance(deviation, dict):
+                continue
+            vp_id = str(deviation.get("verification_point_id") or "").strip()
+            if not vp_id or vp_id in counted_entry_ids:
+                # The point's own entry already speaks for it — one
+                # failure, counted once.
+                continue
+            failure_class = _deviation_failure_class(
+                deviation, defined_vp_ids,
+            )
+            if failure_class not in counts:
                 failure_class = (
                     DEFAULT_FAILURE_CLASS
                     if DEFAULT_FAILURE_CLASS in counts
@@ -11718,7 +11852,32 @@ class Orchestrator:
         # are not in them.  The round's verdict comes from the same
         # derivation the report itself uses (:func:`_derive_overall_status`)
         # — one derivation, one answer.
-        report_data["overall_status"] = _derive_overall_status(report_results)
+        #
+        # 2026-12-13 (third review): the **deviations** of those points
+        # leave the failure statistics with them.
+        #
+        # A deviation is a statement about the deliverable — but a point
+        # the environment took out of the round was **never judged**, so
+        # any deviation the report carries about it is about a point
+        # nobody looked at.  The other two restore paths already took
+        # their points' deviations out (:func:`_restore_inconclusive_verdicts`
+        # and the UNKNOWN restore); this one did not, so an
+        # environment-blocked point with a deviation upgraded the round
+        # from ``SKIPPED`` to ``PARTIAL`` — the round claimed a partial
+        # verdict about a point it never asked.
+        excluded_ids = {
+            str(vp_id).strip()
+            for vp_id in list(blocked.keys()) + list(invalid_env.keys())
+        }
+        if excluded_ids:
+            report_data["requirement_deviations"] = [
+                d for d in (report_data.get("requirement_deviations") or [])
+                if str(d.get("verification_point_id") or "").strip()
+                not in excluded_ids
+            ]
+        report_data["overall_status"] = _derive_overall_status(
+            report_results, report_data.get("requirement_deviations"),
+        )
 
         if blocked:
             report_data["environment_blocked"] = True
@@ -15063,7 +15222,8 @@ class Orchestrator:
                     # entries, never from the judgment LLM's own
                     # summary: the entries are the evidence.)
                     report_data["overall_status"] = _derive_overall_status(
-                        report_data.get("verification_results", [])
+                        report_data.get("verification_results", []),
+                        report_data.get("requirement_deviations"),
                     )
 
                 # 2026-11-09（负控）：判定层把一个**真跑了并红了的**关卡写成
@@ -15077,7 +15237,8 @@ class Orchestrator:
                     report_data, execution_results,
                 ):
                     report_data["overall_status"] = _derive_overall_status(
-                        report_data.get("verification_results", [])
+                        report_data.get("verification_results", []),
+                        report_data.get("requirement_deviations"),
                     )
 
                 # 2026-11-10（VP-013）：门禁预算用尽时写下的是
@@ -15117,7 +15278,8 @@ class Orchestrator:
                     # Re-derive overall_status from the corrected list,
                     # by the same derivation the accounting layer uses.
                     report_data["overall_status"] = _derive_overall_status(
-                        report_data.get("verification_results", [])
+                        report_data.get("verification_results", []),
+                        report_data.get("requirement_deviations"),
                     )
 
                 # 2026-11-12 (VP-014): an api_test point is graded by the
@@ -15149,7 +15311,8 @@ class Orchestrator:
                     # it is re-derived from the corrected list — by the
                     # same derivation the accounting layer uses.
                     report_data["overall_status"] = _derive_overall_status(
-                        report_data.get("verification_results", [])
+                        report_data.get("verification_results", []),
+                        report_data.get("requirement_deviations"),
                     )
                     for restored_id in restored_api_vps:
                         # The audit line is best-effort: a report that
@@ -15221,7 +15384,7 @@ class Orchestrator:
                     report_data, self._exhausted_infra_vp_ids(),
                 )
                 report_data["failure_class_counts"] = self._failure_class_counts(
-                    report_data,
+                    report_data, self._defined_vp_ids(),
                 )
 
                 # 2026-10-25 (repair-r1-32): the accounting of the
@@ -15234,6 +15397,39 @@ class Orchestrator:
                 report_data = self._exclude_environment_blocked_from_failures(
                     report_data, execution_results,
                 )
+
+                # 2026-12-12 (second review): the round's verdict is
+                # **derived**, and the derivation knows about requirement
+                # deviations.
+                #
+                # The judgment LLM writes ``overall_status`` itself, and
+                # it says PASSED whenever every point's own check
+                # passed — which is exactly what happens in a round that
+                # deviates from the requirement.  The report then
+                # claimed the round was fine while the very same report
+                # listed the deviations, and the repair path (which
+                # reads that report) never ran: the plan was published
+                # as passed with the deviations in it.
+                #
+                # So the verdict is re-derived here — after every
+                # restoration above has run, so the deviations that
+                # remain are the ones that survived — and it is
+                # written back only when the two disagree about
+                # "passed".  Everything else the judgment layer said is
+                # left alone: this is not a second verdict, it is the
+                # one verdict that refuses to call a deviating round
+                # passed.
+                if (
+                    str(report_data.get("overall_status") or "").upper()
+                    == "PASSED"
+                    and _has_requirement_deviations(
+                        report_data.get("requirement_deviations"),
+                    )
+                ):
+                    report_data["overall_status"] = _derive_overall_status(
+                        report_data.get("verification_results", []),
+                        report_data.get("requirement_deviations"),
+                    )
 
                 # Add metadata
                 report_data["generated_at"] = datetime.now().isoformat()
@@ -15265,7 +15461,9 @@ class Orchestrator:
                 # 2026-12-07：写边界**读** ``confirmed_defects``（见
                 # :func:`_confirmed_defects`），而判定层从来不写它 —— 补上，
                 # 让那份名单和条目说同一件事。跑在所有还原之后。
-                report_data["confirmed_defects"] = _confirmed_defects(report_data)
+                report_data["confirmed_defects"] = _confirmed_defects(
+                    report_data, self._defined_vp_ids(),
+                )
 
                 # Save report using persistence manager
                 self.persistence.update_report(report_data)
@@ -15499,7 +15697,9 @@ class Orchestrator:
 
         # 2026-12-07：同一条写边界契约（见 :func:`_confirmed_defects`）——
         # 降级报告走的也是 ``update_report``，读者读的是同一份名单。
-        report["confirmed_defects"] = _confirmed_defects(report)
+        report["confirmed_defects"] = _confirmed_defects(
+            report, self._defined_vp_ids(),
+        )
 
         # ``rounds`` is owned by ``snapshot_round_results``; a bare
         # overwrite would drop every earlier round's audit trail.
@@ -15991,6 +16191,19 @@ class Orchestrator:
             for vp in points
             if isinstance(vp, dict)
         }
+
+    def _defined_vp_ids(self) -> Optional[Set[str]]:
+        """The ids the plan defines — ``None`` when the plan says nothing.
+
+        2026-12-13 (third review).  A plan that cannot be read, or that
+        declares no point, has **no say** in the question "is this point
+        defined?" — the same rule the reader applies.  ``None`` says
+        exactly that; a set says what the plan defines.
+        """
+        definitions = self._plan_vp_definitions()
+        if not definitions:
+            return None
+        return set(definitions)
 
     def _build_vp_definition_blocked_verdict(
         self, vp_id: str, gaps: List[str],

@@ -113,6 +113,168 @@ and this project adheres to
   and is now counted as such; three consecutive empty repair rounds stop the
   plan (`base_drift_never_progressed`) and open a human exit instead of
   starting another round.
+- **A requirement deviation now means the same thing on EVERY exit
+  (`backend/verification/orchestrator.py`,
+  `backend/verification/verification_report_reader.py`,
+  `backend/verification_agent.py`,
+  `backend/hitl/terminal_decision_port.py`).** The previous entry gave the
+  deviation one definition on the reader and the judgement path, but a
+  dozen exits still asked their own question — "did this round fail?" —
+  and each of them read the FAILED entries only. One report therefore had
+  a different answer per exit, and the exits that swallow a deviation
+  swallow it **silently**: the round stops, no repair task is built, and
+  the requirement is still unmet with nobody told. Thirteen consequences
+  are fixed here:
+
+  * **A round with a deviation is never a round that "judged nothing".**
+    `DEFERRED` / `INCONCLUSIVE` / `UNKNOWN` / environment-blocked entries
+    say "this point was not asked"; a deviation says the opposite — the
+    round **did** reach a verdict about the deliverable, and the verdict
+    is "this point does not do what the requirement asked". The
+    judged-nothing exit (`loop_stopped`, `environment_blocked`) and the
+    all-infra exit (`infrastructure_unresolved`) now count the
+    **counted** deviations, so a deviation keeps its repair path. The
+    infra terminals are still put to a human — the environment ate some
+    points, and that is the operator's business either way.
+  * **The terminal fallback card and the CPEA archive show the
+    deviation, not the point's own `PASSED` / `ok`.** A deviating point
+    is in the failed list, so the card that names it must not say it
+    passed. The deviation's own type, description and severity are
+    written instead, from the same source the terminal analysis reads.
+  * **The HITL terminal path keeps the deviation marker.** The
+    conversion from the terminal record to failed-VP records copied only
+    the id, the title, the priority, the verdict and the class, so the
+    assembler could not tell a deviating point from an ordinary one,
+    fell back to the point's **own** command — the check the point
+    **passed**, which is what a deviation is — and the executor's
+    pre-flight read that green command and skipped the sub-agent. That
+    path writes `plan_tasks` directly, so no negative control stood
+    between it and the executor.
+  * **An environment-blocked point's deviation is not a verdict about the
+    deliverable.** The point was never asked; the other two restore paths
+    (INCONCLUSIVE / UNKNOWN) already dropped such deviations, this one
+    did not, and a round with nothing but a blocked point was upgraded
+    from `SKIPPED` to `PARTIAL` — a partial verdict about a point nobody
+    looked at.
+  * **A deviation that says the CRITERION is broken is a
+    `criterion_defect`, and buys no repair task.** The rule is
+    deterministic and reads the deviation's own description: it names one
+    of the plan's fields (`ci_entry` / `evidence_command` /
+    `test_command` / `expected_result` / `verification_method`) or says
+    the criterion itself is wrong → `criterion_defect` → the repair gate
+    refuses it (as it refuses the same point's FAILED verdict) and the
+    operator is asked instead. Otherwise it stays a
+    `deliverable_defect` and keeps its repair task. The rule is
+    deliberately **narrow**: a deviation the rule cannot place is still
+    a deliverable defect, because silently dropping a deviation costs
+    the whole requirement while a mis-classified one costs one repair
+    round. The real report `plans/20261101-80` says exactly this about
+    its VP-022 ("`ci_entry` is an absolute path outside the repository …
+    this one is a criterion/command defect").
+  * **The deviation's label is not empty.** The label read a `type` key
+    the export's records do not carry (they carry `deviation_type`), so
+    the evidence line the repair prompt reads said nothing at all.
+  * **The terminal failed list drops a deviation about a point the plan
+    never defined.** The FAILED side of that list subtracted the voided
+    points; the deviation side did not, so `VP-999` came back into the
+    list of what a human has to decide about.
+  * **Both readers say the same thing.** The inlining reader stamped the
+    point's green command onto a deviation record while the path-based
+    sibling never carried a runnable command for one — the hole the
+    negative control needs reopened the moment the framework went back
+    to the inlining reader.
+  * **The triage payload carries EVERY deviation of a point**, not the
+    first one. A point can carry several deviations, each naming a
+    different thing the deliverable got wrong, and the judge was asked
+    to classify a failure it could only read half of.
+  * **The verification plan is parsed once per round.** It was re-read
+    on every question — the triage asks once per point, the failure-set
+    builders ask again, the deviation export asks once more.
+  * **`confirmed_defects` and `failure_class_counts` count the
+    deviations.** A report whose failures were all deviations wrote
+    `confirmed_defects: []` and a table of zeros, so a reader could not
+    tell it apart from a report with no failures at all.
+  * The orchestrator no longer imports `SOURCE_DETERMINISTIC` — the
+    failure class is decided by the reader's one export, and an unused
+    import made it look as if the orchestrator decided it too.
+
+- **There is now ONE definition of "this round failed"
+  (`backend/verification/verification_report_reader.py`,
+  `backend/verification/orchestrator.py`,
+  `backend/verification_agent.py`,
+  `backend/repair_generator.py`).** The previous entry made a requirement
+  deviation reach the **repair candidates**; the judgement, the terminal
+  list, the fingerprint, the negative-control gate and the triage payload
+  each still had a failure set of their own, and one report therefore had
+  five answers. Five consequences are fixed here:
+
+  * **A round with deviations is not a passed round.** `_derive_overall_status`
+    now reads the report's `requirement_deviations`: a round whose points
+    all passed but which deviates from the requirement is `PARTIAL`, not
+    `PASSED`. Before, the report said `PASSED`, the orchestrator's
+    `PASSED` branch short-circuited on it, and the repair path never ran.
+    The report's own `overall_status` is re-derived from the same
+    function, so the file cannot claim a round was fine while the same
+    file lists the deviations.
+  * **The negative control no longer refuses a deviation's repair.** The
+    point's own check **passed** — that is what a deviation is — so its
+    command is green on the pre-repair tree by construction. The gate read
+    that green as "this task does not verify the defect", refused the task
+    (`rejected_unverifiable`), and handed it back to a generator that could
+    only produce the same green command again: the deviation bought **no**
+    repair task and the round parked on `failures_without_repair_tasks`.
+    A deviation's failure is proved by the verification report, so the
+    gate now **skips** such a task and records
+    `negative_control_skipped_requirement_deviation` — neither green nor
+    red. The repair task for a deviation no longer carries the point's own
+    (green) command, so the executor's pre-flight cannot skip the repair
+    either. A point that **FAILED** *and* deviated keeps its command and
+    its gate unchanged.
+  * **A deviation about a point the plan never defines is not a repair
+    candidate.** `definition_missing` is computed by the same rule the
+    FAILED path uses, so the deviation is judged `criterion_defect` and
+    refused by the repair gate, exactly like the same point's FAILED
+    verdict.
+  * **The terminal list and the triage payload see the deviation.** A
+    point whose own check passed but which deviates is named in the
+    terminal "failed points" list (it used to be filtered out because its
+    newest entry said `PASSED`), with the deviation's description
+    attached; and the triage payload carries the deviation's description,
+    type and severity as this round's failure evidence instead of
+    `status: PASSED, actual_result: ok`.
+  * **A deviation has a fingerprint, so the same-fingerprint cap reaches
+    it.** A deviation repeated across rounds now hits
+    `_MAX_SAME_FINGERPRINT_REPAIRS` and is escalated to a human, instead of
+    being repaired for ever.
+
+  All of them read the deviations through one export —
+  `verification.verification_report_reader.requirement_deviation_entries` —
+  so the reader, the failure history, the fingerprint builder, the terminal
+  list and the triage payload cannot disagree about which points failed.
+
+- **A requirement deviation now enters the repair path like a failure
+  (`backend/verification/verification_report_reader.py`,
+  `backend/verification/orchestrator.py`).** The verdict surface has
+  counted `requirement_deviations` as failures for a long time —
+  `_extract_failed_ids` reads them — but the **repair candidates** were
+  collected only from `verification_results`, so a round whose failures
+  were all deviations produced **no** candidate at all. The round then
+  reported that there was nothing to repair, and the auto-loop wrote the
+  terminal `failures_without_repair_tasks` verdict: the plan was handed
+  to a human over failures the framework could see but would not act on.
+  `extract_failed_vps_with_paths` and its inlining sibling
+  `extract_failed_vps_from_report` now read the deviations as failure
+  candidates — a deviation is a `deliverable_defect`, it carries its
+  description as the failure text and its report pointer as the evidence
+  path — and `_extract_failed_vps_with_evidence` carries the deviation
+  into the failure history that the next round's repair prompt reads. A
+  point that is both FAILED and deviant stays **one** failure, not two.
+  `_judge_and_split` no longer splits a deviation: splitting asks "is
+  this point too big to check in one piece", while a deviation says "the
+  point checks out, but the deliverable does not do what the requirement
+  asked" — the criterion is fine and the product is wrong, so the point
+  is reworked whole. The round now says out loud which deviations it
+  treated as failures.
 - **A parent task that depends on its own sibling subtask no longer spins the
   scheduler (`backend/agent.py`).** `_build_layers` holds a sibling subtask back
   until its parent has been scheduled, while the parent's in-degree only

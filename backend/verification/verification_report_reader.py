@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 def _entry_is_infrastructure_unresolved(entry: Any) -> bool:
@@ -110,11 +110,360 @@ def _vp_runnable_command(vp_plan: Dict[str, Any]) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-13 (third review) — is the deviation a broken deliverable, or a
+# broken criterion?
+# ---------------------------------------------------------------------------
+
+#: The verification plan's own fields and mechanisms.  A deviation that
+#: names one of them **as the thing that is wrong** is talking about the
+#: criterion, not about the deliverable — so it buys no repair task.
+_PLAN_FIELD_MARKERS: Sequence[str] = (
+    "ci_entry",
+    "evidence_command",
+    "test_command",
+    "expected_result",
+    "verification_method",
+)
+
+#: Phrases that say, in the report's own words, that the criterion or the
+#: command is what is broken.  This is the **explicit** self-declaration:
+#: the report itself names the defect as one of the criterion's.
+_CRITERION_DEFECT_PHRASES: Sequence[str] = (
+    "判据缺陷",
+    "命令缺陷",
+    "判据/命令缺陷",
+    "验证点定义",
+    "验证计划本身",
+    "判定标准本身",
+    "criterion defect",
+    "command defect",
+)
+
+#: Markers that tie a named plan field to the criterion itself: they say
+#: the field **should be** something else, or that it **was written**
+#: wrong.  A field name alone is not enough — "the implementation does
+#: not match ``expected_result``" is a broken deliverable that merely
+#: quotes the criterion.
+_CRITERION_SELF_REFERENCE_MARKERS: Sequence[str] = (
+    "必须是",
+    "应为",
+    "写成",
+    "改成",
+    "配置",
+    "字段",
+    "入口",
+    "绝对路径",
+    "相对路径",
+)
+
+#: "判据" / "判定标准" — the word for the criterion itself.  It only
+#: counts when the description also says the criterion is **broken**;
+#: "the deliverable does not meet the criterion" is the opposite.
+_CRITERION_TERM_MARKERS: Sequence[str] = ("判据", "判定标准")
+
+#: …and the words that say it is broken.
+_CRITERION_TERM_DEFECT_MARKERS: Sequence[str] = (
+    "缺陷",
+    "错误",
+    "写错",
+    "有问题",
+    "本身",
+    "不合理",
+    "不成立",
+    "需要重写",
+    "需要修正",
+    "须重写",
+    "应重写",
+    "有误",
+)
+
+
+def deviation_is_criterion_defect(description: Any) -> Tuple[bool, str]:
+    """Does this deviation say the **criterion** is what is broken?
+
+    2026-12-13 (third review).  A requirement deviation was read as a
+    broken deliverable, always: the report said "this point deviates from
+    the requirement" and the framework handed it to the repair model as a
+    deliverable to rework.  But some deviations are not about the
+    deliverable at all — they are about the **criterion**: the plan's own
+    ``ci_entry`` points outside the repository, the plan's command is not
+    runnable, the plan defines the point in a way nothing can satisfy.
+
+    The real report of plan ``20261101-80`` says exactly that about
+    VP-022, in the report's own words::
+
+        「VP-022 的 ci_entry 被写成仓库外绝对路径 … 本条是判据/命令缺陷，
+        不是交付物「有缺陷」的认定。」
+
+    Rewriting the deliverable cannot fix a criterion that was written
+    wrong; the framework's own answer for that is
+    ``criterion_defect`` — the class that buys **no** repair task and
+    goes to the operator instead.
+
+    The rule is **deterministic** and reads only the deviation's own
+    description.  It fires when either:
+
+    * the description **declares** it — it names the criterion/command
+      defect outright (``判据缺陷`` / ``命令缺陷`` / ``criterion
+      defect`` / …); or
+    * the description names one of the plan's **own fields**
+      (``ci_entry`` / ``evidence_command`` / ``test_command`` /
+      ``expected_result`` / ``verification_method``) **and** says the
+      field itself is what is wrong (``必须是`` / ``被写成`` / ``入口`` /
+      ``绝对路径`` / …); or
+    * the description says the criterion itself is broken (``判据`` /
+      ``判定标准`` together with a word that says it is broken).
+
+    The rule is deliberately **narrow**, and its bias is fixed: a
+    deviation the rule cannot place stays a ``deliverable_defect`` and
+    keeps its repair task.  Silently dropping a deviation because the
+    wording was unusual would be the far more expensive mistake — the
+    plan would be published as fixed while the requirement is still not
+    met.  A mis-classified deviation costs one extra repair round; a
+    dropped one costs the whole requirement.
+
+    Args:
+        description: The deviation's own ``description`` text.
+
+    Returns:
+        ``(is_criterion_defect, reason)``.  The reason says **which**
+        marker fired, so the classification can be explained to whoever
+        reads the record — it is empty when the deviation is not a
+        criterion defect.
+    """
+    text = str(description or "").strip()
+    if not text:
+        return False, ""
+    lowered = text.lower()
+    for phrase in _CRITERION_DEFECT_PHRASES:
+        if phrase.lower() in lowered:
+            return True, (
+                f"the deviation declares the criterion itself broken "
+                f"({phrase!r})"
+            )
+    named = [field for field in _PLAN_FIELD_MARKERS if field in lowered]
+    if named:
+        refs = [marker for marker in _CRITERION_SELF_REFERENCE_MARKERS
+                if marker in text]
+        if refs:
+            return True, (
+                f"the deviation names the plan's own field(s) "
+                f"{', '.join(named)} as what is wrong"
+            )
+    for term in _CRITERION_TERM_MARKERS:
+        if term in text:
+            broken = [marker for marker in _CRITERION_TERM_DEFECT_MARKERS
+                      if marker in text]
+            if broken:
+                return True, (
+                    f"the deviation says the criterion itself is broken "
+                    f"({term!r} + {broken[0]!r})"
+                )
+    return False, ""
+
+
+def deviation_failure_class(
+    deviation: Mapping[str, Any],
+    defined_vp_ids: Optional[Any] = None,
+) -> Tuple[str, str]:
+    """The failure class of one deviation — ``(class, reason)``.
+
+    2026-12-13 (third review).  Two facts decide it, and both are
+    decided **here** so the reader, the orchestrator and the report
+    writer cannot disagree:
+
+    * the point the deviation names is not in the plan (``defined_vp_ids``
+      is a set of the plan's ids) → ``criterion_defect``: the criterion
+      was never written down, so nothing a rework could do would satisfy
+      it.  ``None`` means "the plan is unknown" — an unknown plan has no
+      say in the question;
+    * the deviation's own description says the criterion is what is
+      broken (:func:`deviation_is_criterion_defect`) →
+      ``criterion_defect``.
+
+    Anything else is a ``deliverable_defect`` — a failure of the
+    deliverable, and the only class that buys a repair task.
+    """
+    from verification.failure_triage import (
+        CRITERION_DEFECT,
+        DELIVERABLE_DEFECT,
+    )
+
+    vp_id = str(deviation.get("verification_point_id") or "").strip()
+    if defined_vp_ids is not None and vp_id and vp_id not in defined_vp_ids:
+        return CRITERION_DEFECT, (
+            f"the plan does not define {vp_id} — the criterion was never "
+            f"written down"
+        )
+    is_criterion, reason = deviation_is_criterion_defect(
+        deviation.get("description"),
+    )
+    if is_criterion:
+        return CRITERION_DEFECT, reason
+    return DELIVERABLE_DEFECT, ""
+
+
+def requirement_deviation_entries(
+    report: Any,
+    plan: Optional[Mapping[str, Any]] = None,
+    *,
+    plan_known: Optional[bool] = None,
+    report_path: Optional[Any] = None,
+    log_paths: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """The report's requirement deviations — **the one** failure-set export.
+
+    2026-12-12 (second review).  A requirement deviation says "this
+    point does not do what the requirement asked".  It is a failure of
+    the deliverable, and the orchestrator's own failure set has counted
+    it as one since 2026-09-08.  But every consumer grew its own copy of
+    "what counts as a failure": the reader walked
+    ``requirement_deviations`` itself, the history builder walked it
+    again, the fingerprint builder walked the *results* only, the
+    terminal list walked the results, and the triage payload read
+    whatever the results said.  Five readings of one report, four
+    answers.
+
+    This function is the single reading.  Every consumer asks it what
+    the report's deviations are, and gets the same records: the point,
+    the description, the report's own words about it (``type`` /
+    ``severity``), its evidence, where in the report it lives, and
+    whether the plan still defines the point.
+
+    Two facts are decided **here** and nowhere else:
+
+    * ``definition_missing`` — computed by the same rule the FAILED
+      path uses (:func:`verification.failure_history.failure_class_of`
+      with the plan's ids), so a deviation naming a point the plan
+      never defined is judged exactly like a FAILED verdict naming it:
+      a broken *criterion*, not a broken deliverable, and therefore no
+      repair task.
+    * ``failure_class`` — a deviation is a broken deliverable
+      (``deliverable_defect``, ``deterministic``) — unless the point
+      is undefined **or the deviation's own description says the
+      criterion is what is broken** (2026-12-13, third review), in
+      which case the class is ``criterion_defect``, the same class
+      the FAILED path gives it.  The rule lives in
+      :func:`deviation_failure_class`, so the reader, the orchestrator
+      and the report writer cannot drift apart over it.
+
+    Args:
+        report: The parsed ``verification_report.json``.
+        plan: The plan's points, by id.  ``None`` when the plan is
+            unknown.
+        plan_known: Whether the plan is authoritative about which
+            points exist.  A plan that cannot be read, or that declares
+            no point at all, says nothing about "is this point
+            defined?" — so ``definition_missing`` stays ``False`` and
+            the record keeps the class the report earned.  ``None``
+            means "derive it from ``plan``": authoritative iff ``plan``
+            is non-empty.
+        report_path: The report's own path, used to build the JSON
+            pointer that locates each deviation in the file.
+        log_paths: Extra evidence paths (the plan's ``logs/*.log``).
+
+    Returns:
+        One record per deviation, in the report's order.  Each record
+        carries ``vp_id`` / ``id``, ``description``, ``deviation_type``,
+        ``severity``, ``evidence``, ``index``, ``pointer``,
+        ``evidence_pointer``, ``definition_missing``, ``failure_class``,
+        ``failure_class_source`` and ``requirement_deviation`` (always
+        ``True``).
+    """
+    from verification.failure_triage import (
+        CRITERION_DEFECT,
+        SOURCE_DETERMINISTIC,
+    )
+
+    if not isinstance(report, Mapping):
+        return []
+    deviations = report.get("requirement_deviations") or []
+    if not isinstance(deviations, list):
+        return []
+
+    defined: Dict[str, Any] = dict(plan or {})
+    if plan_known is None:
+        plan_known = bool(defined)
+    # The plan's ids, as the classifier reads them: ``None`` when the plan
+    # is unknown, because an unknown plan has no say in the question
+    # "is this point defined?".
+    defined_ids = set(defined) if plan_known else None
+
+    report_abs = ""
+    if report_path is not None:
+        try:
+            report_abs = str(Path(report_path).resolve())
+        except (OSError, TypeError, ValueError):
+            report_abs = str(report_path)
+
+    out: List[Dict[str, Any]] = []
+    for idx, dev in enumerate(deviations):
+        if not isinstance(dev, Mapping):
+            continue
+        vp_id = str(dev.get("verification_point_id") or "").strip()
+        if not vp_id:
+            continue
+        # 2026-12-12 (second review): the same rule the FAILED path
+        # uses, on the same inputs — a point the plan does not define
+        # is a broken *criterion*, not a broken deliverable.
+        definition_missing = bool(plan_known and vp_id not in defined)
+        # 2026-12-13 (third review): the class is **one** decision, made
+        # in one place — :func:`deviation_failure_class`.  It reads the
+        # same two facts the FAILED path reads (is the point still
+        # defined? and what does the record itself say is wrong?), and
+        # adds the third one this round found: a deviation whose own
+        # description says the criterion is what is broken is a broken
+        # criterion, not a broken deliverable.
+        failure_class, class_reason = deviation_failure_class(
+            dev, defined_ids,
+        )
+        entry: Dict[str, Any] = {
+            "vp_id": vp_id,
+            "id": vp_id,
+            "index": idx,
+            "description": str(dev.get("description") or ""),
+            "deviation_type": str(dev.get("type") or ""),
+            "severity": str(dev.get("severity") or ""),
+            "evidence": str(dev.get("evidence") or ""),
+            "pointer": (
+                f"{report_abs}#/requirement_deviations/{idx}/description"
+                if report_abs
+                else f"#/requirement_deviations/{idx}/description"
+            ),
+            "evidence_pointer": (
+                f"{report_abs}#/requirement_deviations/{idx}/evidence"
+                if report_abs
+                else f"#/requirement_deviations/{idx}/evidence"
+            ),
+            "definition_missing": definition_missing,
+            "failure_class": failure_class,
+            "failure_class_source": SOURCE_DETERMINISTIC,
+            # 2026-12-13 (third review): the class and **why** it is that
+            # class, said out loud — a record that carries the class
+            # without its reason cannot be argued with.
+            "criterion_defect": failure_class == CRITERION_DEFECT,
+            "criterion_defect_reason": class_reason,
+            "requirement_deviation": True,
+        }
+        out.append(entry)
+    return out
+
+
 def extract_failed_vps_from_report(
     report_path: Path,
     plan_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Read ``verification_report.json`` and return all FAILED VPs.
+    """Read ``verification_report.json`` and return all failed VPs.
+
+    2026-12-12: a **requirement deviation** counts as a failure. The
+    report's ``requirement_deviations`` list says "this point does not
+    do what the requirement asked", and the orchestrator's own failure
+    set has counted those points as failures since 2026-09-08 — but this
+    reader walked only ``verification_results``, so the repair path saw
+    a round whose failures were all deviations as a round with **no**
+    failures. The two readers now answer the same question the same
+    way.
 
     Args:
         report_path: Path to ``verification_report.json`` written by
@@ -138,15 +487,19 @@ def extract_failed_vps_from_report(
         * ``actual_result`` — what the verification observed.
         * ``evidence`` — concrete evidence the verdict was based on
           (test output, screenshot path, etc.).
+        * ``requirement_deviation`` — present and ``True`` when the
+          point was selected because of a requirement deviation (and
+          the record also carries the deviation's description in
+          ``actual_result``).
         * ``test_command`` — only present when ``plan_path`` is given
           and the plan has it.
         * ``expected_result`` — only present when ``plan_path`` is
           given and the plan has it.
 
         Returns an empty list when the report is missing, unreadable,
-        or contains no FAILED entries. Callers MUST handle the empty
-        case explicitly (e.g. abort the repair round with a clear log
-        line, not crash).
+        or contains no FAILED entries and no requirement deviations.
+        Callers MUST handle the empty case explicitly (e.g. abort the
+        repair round with a clear log line, not crash).
 
     Note:
         ``verification_report.json`` uses ``verification_results`` as
@@ -179,6 +532,12 @@ def extract_failed_vps_from_report(
             # Plan overlay is best-effort; an unreadable plan still
             # produces a usable report-derived list.
             plan = {}
+    # 2026-12-12 (second review): a plan is authoritative about which
+    # points exist only when it **defines** some — the same rule the
+    # path-based reader applies (2026-10-25, VP-031).  A plan that
+    # cannot be read, or that declares no point, has no say in the
+    # question "is this point defined?".
+    plan_known = bool(plan)
 
     # Build the union of result lists: top-level field + last round
     # snapshot. The list of failed-VP entries is appended with a
@@ -244,6 +603,107 @@ def extract_failed_vps_from_report(
                     entry["expected_result"] = str(vp_plan["expected_result"])
             failed.append(entry)
 
+    # The records already collected, by point id — the map the
+    # deviation pass folds into, so a point that is both FAILED and
+    # deviant stays ONE failure.
+    by_id: Dict[str, Dict[str, Any]] = {
+        str(f.get("id") or ""): f for f in failed
+    }
+
+    # 2026-12-12 — a requirement deviation is a failure like any other.
+    #
+    # The report's ``requirement_deviations`` list says "this point does
+    # not do what the requirement asked".  This reader walked only
+    # ``verification_results``, so a round whose failures were all
+    # deviations produced an **empty** list — while the orchestrator's
+    # own failure set (``_extract_failed_ids``) already counted the same
+    # deviations.  The two readers disagreed about the same report, and
+    # the repair path followed the one that saw nothing.
+    #
+    # 2026-12-12 (second review): the deviations are read through the
+    # **one** export — :func:`requirement_deviation_entries` — so this
+    # reader, the path-based sibling, the history builder, the
+    # fingerprint builder, the terminal list and the triage payload all
+    # answer "what failed" the same way.
+    #
+    # The lists are now read as one.  A deviation buys a repair task
+    # exactly like a FAILED verdict does; a point that is both FAILED
+    # and deviant is ONE failure, not two.
+    for dev in requirement_deviation_entries(
+        report, plan, plan_known=plan_known, report_path=report_path,
+    ):
+        vp_id = str(dev.get("vp_id") or "")
+        description = str(dev.get("description") or "")
+        dev_evidence = str(dev.get("evidence") or "")
+        existing = by_id.get(vp_id)
+        if existing is not None:
+            # Already a failure (a FAILED verdict, or an earlier
+            # deviation) — fold the description into that record
+            # instead of counting the point twice.
+            _fold_deviation_into(existing, "actual_result", description)
+            _fold_deviation_into(existing, "evidence", dev_evidence)
+            existing["requirement_deviation"] = True
+            if not existing.get("evidence_path"):
+                existing["evidence_path"] = dev.get("evidence_pointer")
+            continue
+        vp_plan = plan.get(vp_id, {})
+        entry = {
+            "id": vp_id,
+            "title": str(vp_plan.get("title", "") or ""),
+            "priority": str(vp_plan.get("priority", "medium") or "medium"),
+            "actual_result": description,
+            # 2026-12-12 (second review): the deviation's **own**
+            # evidence — the failure output the split sub-point carried.
+            # It used to be dropped, so the repair prompt read a
+            # deviation with no output to work from.
+            "evidence": dev_evidence,
+            # Where in the report the evidence lives, so a reader that
+            # wants the full text can open exactly that place.
+            "evidence_path": dev.get("evidence_pointer"),
+            # The point may have no definition in the plan — the same
+            # fact the FAILED path computes, from the same rule.  A
+            # deviation about a point nobody defined is a broken
+            # criterion, not a broken deliverable, and buys no repair
+            # task.
+            "definition_missing": bool(dev.get("definition_missing")),
+            "failure_class": str(dev.get("failure_class") or ""),
+            "failure_class_source": str(dev.get("failure_class_source") or ""),
+            # The marker the split judge reads to know that this
+            # point must not be split.
+            "requirement_deviation": True,
+            # 2026-12-12 (second review): the deviation is the **only**
+            # reason this point is a failure — its own verdict was not
+            # a failure (it passed, or it was never judged).  The
+            # negative control has to be able to tell this from a point
+            # that both FAILED and deviated: the latter's failure is
+            # proved by the verdict and its command is red, so its gate
+            # stays exactly as it was.
+            "requirement_deviation_only": True,
+        }
+        if vp_plan:
+            # 2026-12-13 (third review): a **deviation-only** record
+            # carries no runnable command.
+            #
+            # The VP's command is the check the point **passed** — that is
+            # what a deviation *is*.  Stamping it on the record handed
+            # the repair path a green command: the orchestrator's negative
+            # control read it as green and refused the task, and the
+            # executor's pre-flight read it as green and skipped the
+            # sub-agent.  The path-based sibling
+            # (:func:`extract_failed_vps_with_paths`) never carried a
+            # runnable command for a deviation either — it carried a
+            # *pointer* to the plan's own field, which is evidence and not
+            # an acceptance criterion — so this reader was the odd one
+            # out, and the hole reopened the moment the framework went
+            # back to it.
+            #
+            # ``expected_result`` stays: it is the criterion, not a
+            # command, and the repair prompt reads it.
+            if vp_plan.get("expected_result"):
+                entry["expected_result"] = str(vp_plan["expected_result"])
+        failed.append(entry)
+        by_id[vp_id] = entry
+
     return failed
 
 
@@ -266,6 +726,62 @@ def _summarize(text: Any, limit: int = _SUMMARY_LIMIT) -> str:
     if len(collapsed) <= limit:
         return collapsed
     return collapsed[: limit - 1].rstrip() + "…"
+
+
+def _deviation_label(deviation: Dict[str, Any]) -> str:
+    """``"<type>: <severity>"`` for a requirement deviation.
+
+    ``""`` when the record names neither field — the deviation still
+    counts as a failure, it just has no one-line label to show.
+
+    2026-12-12. The type and the severity are the report's own words
+    about the deviation; the label is what the repair prompt reads as
+    the failure's evidence line.
+
+    2026-12-13 (third review): the field is read as ``deviation_type``,
+    with ``type`` as the compatibility fallback.  The record this is
+    called with comes from
+    :func:`requirement_deviation_entries`, which names the field
+    ``deviation_type`` — the old code read ``type``, a key that record
+    does not carry, so the label was **always** the empty string and the
+    evidence line said nothing at all.
+    """
+    dev_type = str(
+        deviation.get("deviation_type") or deviation.get("type") or ""
+    ).strip()
+    severity = str(deviation.get("severity") or "").strip()
+    if not dev_type or not severity:
+        return ""
+    return f"{dev_type}: {severity}"
+
+
+def _fold_deviation_into(
+    entry: Dict[str, Any], field: str, description: str,
+) -> None:
+    """Fold a deviation's description into a record that is already a failure.
+
+    A point that both FAILED **and** carries a deviation is not two
+    failures — it is one failure seen from two angles, and the repair
+    task may only be counted once. So the description is **appended** to
+    what the record already says rather than replacing it, and the
+    append is idempotent: a description that is already in the record
+    is not added a second time.
+
+    2026-12-12.
+    """
+    if not description:
+        return
+    summary = _summarize(description)
+    if not summary:
+        return
+    current = str(entry.get(field) or "")
+    if summary in current:
+        return
+    entry[field] = (
+        f"{current} | requirement deviation: {summary}"
+        if current
+        else summary
+    )
 
 
 def _collect_log_paths(plan_dir: Path) -> List[str]:
@@ -393,8 +909,23 @@ def extract_failed_vps_with_paths(
     ``environment_blocked`` entry is blocked too, and it has a
     round-level path of its own.
 
+    **What is selected** (2026-12-12): the FAILED verdicts, the
+    infra-terminal entries, **and the requirement deviations**. A
+    deviation says "this point does not do what the requirement asked";
+    it is a failure of the deliverable, and the orchestrator's own
+    failure set has counted it as one since 2026-09-08. Selecting it
+    here is what makes the round repair it instead of parking on
+    ``failures_without_repair_tasks`` with nothing to show for it. The
+    entries carry ``requirement_deviation: True``, the deviation's
+    description in ``actual_result_summary``, and the report pointer
+    ``<report>#/requirement_deviations/<idx>/description`` in
+    ``evidence_paths``. A point that is both FAILED and deviant is ONE
+    failure: the description is folded into the record that already
+    exists, never counted twice.
+
     Returns an empty list when the report is missing, unreadable, or
-    contains neither a FAILED entry nor an infra-terminal entry.
+    contains neither a FAILED entry, nor an infra-terminal entry, nor a
+    requirement deviation.
     """
     # The class rule lives in ``verification.failure_history`` — the
     # module the history records and the repair gate read it from — so
@@ -590,6 +1121,116 @@ def extract_failed_vps_with_paths(
                         vp_plan["expected_result"]
                     )
             failed.append(entry)
+
+    # The records already collected, by point id — the map the
+    # deviation pass folds into, so a point that is both FAILED and
+    # deviant stays ONE failure.
+    by_id: Dict[str, Dict[str, Any]] = {
+        str(f.get("id") or ""): f for f in failed
+    }
+
+    # 2026-12-12 — a requirement deviation is a failure like any other.
+    #
+    # This reader is the one the repair path reads, and until now it
+    # walked only ``verification_results``: a round whose failures were
+    # all deviations produced an **empty** candidate list, so
+    # ``check_cycle_conditions`` took the "no candidates" branch, logged
+    # "all 0 failed VP(s) routed to split — no repair tasks generated",
+    # and the plan parked on ``failures_without_repair_tasks`` — while
+    # ``_extract_failed_ids`` had already counted the very same
+    # deviations as failures for the terminal verdict.  One report, two
+    # readers, two different answers.
+    #
+    # 2026-12-12 (second review): the deviations are read through the
+    # **one** export — :func:`requirement_deviation_entries` — so this
+    # reader, the inlining sibling, the history builder, the fingerprint
+    # builder, the terminal list and the triage payload all answer
+    # "what failed" the same way.
+    #
+    # The lists are now read as one.  A deviation buys a repair task
+    # exactly like a FAILED verdict does; a point that is both FAILED
+    # and deviant is ONE failure, not two.
+    for dev in requirement_deviation_entries(
+        report, plan, plan_known=plan_known, report_path=report_path,
+    ):
+        vp_id = str(dev.get("vp_id") or "")
+        description = str(dev.get("description") or "")
+        dev_evidence = str(dev.get("evidence") or "")
+        pointer = str(dev.get("pointer") or "")
+        evidence_pointer = str(dev.get("evidence_pointer") or "")
+        existing = by_id.get(vp_id)
+        if existing is not None:
+            # Already a failure (a FAILED verdict, an infra terminal,
+            # or an earlier deviation) — fold the description into
+            # that record instead of counting the point twice.
+            _fold_deviation_into(
+                existing, "actual_result_summary", description,
+            )
+            paths = existing.setdefault("evidence_paths", [])
+            for _pointer in (pointer, evidence_pointer):
+                if _pointer and _pointer not in paths:
+                    paths.append(_pointer)
+            existing["requirement_deviation"] = True
+            continue
+        vp_plan = plan.get(vp_id, {})
+        # 2026-12-12 (second review): the deviation's **own** evidence
+        # is the failure output.  It used to be dropped in favour of a
+        # ``type: severity`` label, so the repair prompt read a
+        # deviation with no output to work from.
+        evidence_text = dev_evidence or _deviation_label(dev)
+        entry = {
+            "id": vp_id,
+            "title": str(vp_plan.get("title", "") or ""),
+            "priority": str(vp_plan.get("priority", "medium") or "medium"),
+            "actual_result_summary": _summarize(description),
+            "evidence_summary": _summarize(evidence_text),
+            "evidence_paths": (
+                [p for p in (pointer, evidence_pointer) if p] + list(log_paths)
+            ),
+            # A deviation says the deliverable does not do what was
+            # asked — that is a broken deliverable, and it is the
+            # only class that buys a repair task. The class is
+            # stated (not assumed) and the source says where it came
+            # from, so the repair gate reads it exactly as it reads
+            # a verdict's own class.
+            #
+            # 2026-12-12 (second review): the class comes from the one
+            # export, which judges it against the plan the same way the
+            # FAILED path does — a point the plan never defines is a
+            # broken *criterion*, and buys no repair task.
+            "failure_class": str(dev.get("failure_class") or ""),
+            "failure_class_source": str(dev.get("failure_class_source") or ""),
+            # The fact the class was derived from, said out loud: a
+            # record that carries no class can still carry this one.
+            "definition_missing": bool(dev.get("definition_missing")),
+            # The marker the split judge reads to know that this
+            # point must not be split.
+            "requirement_deviation": True,
+            # 2026-12-12 (second review): the deviation is the **only**
+            # reason this point is a failure — its own verdict was not
+            # a failure (it passed, or it was never judged).  The
+            # negative control has to be able to tell this from a point
+            # that both FAILED and deviated: the latter's failure is
+            # proved by the verdict and its command is red, so its gate
+            # stays exactly as it was.
+            "requirement_deviation_only": True,
+        }
+        if vp_plan:
+            for _cmd_key in ("evidence_command", "test_command"):
+                _raw_cmd = vp_plan.get(_cmd_key)
+                if isinstance(_raw_cmd, str) and _raw_cmd.strip():
+                    entry["test_command_path"] = (
+                        f"{plan_abs}#/{vp_id}/{_cmd_key}"
+                    )
+                    entry["test_command_summary"] = _summarize(_raw_cmd)
+                    break
+            if vp_plan.get("expected_result"):
+                entry["expected_result_summary"] = _summarize(
+                    vp_plan["expected_result"]
+                )
+        failed.append(entry)
+        by_id[vp_id] = entry
+        seen_ids.add(vp_id)
 
     return failed
 
