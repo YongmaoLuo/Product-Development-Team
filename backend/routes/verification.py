@@ -78,6 +78,21 @@ from verification.convergence_metrics import summarize
 # 安全地模块级导入 —— 轮转副本的命名规则只有一份实现，读侧与写侧不可能漂移。
 from bounded_log import rotated_log_paths
 
+# 2026-12-12: the typed "the provider chain ran out of budget" signal.
+# The single-round path has to recognise it BEFORE the generic
+# ``except Exception`` arm writes the round's terminal status — see
+# ``start_verification``'s catch chain.
+from capacity_wait import QuotaWaitExhausted
+
+# 2026-12-13（复审第三轮 finding 6）：计划翻译那条路上的两种「不是翻译失败」
+# 的失败 —— 配额耗尽与场景门拒绝。翻译器把它们**原样抛出**（见
+# :mod:`verification_plan_translator`），这里负责给它们**等待**的答案。
+#
+# ``SceneProviderUnavailable`` 与 ``quota_exhaustion_signal_for_tool`` 住在
+# ``coding_tool`` 里，而 ``coding_tool`` 不 import ``server`` —— 所以这里
+# 模块级导入不会闭环。
+from coding_tool import SceneProviderUnavailable, quota_exhaustion_signal_for_tool
+
 # The route class carries the deprecation marker on the wire: the routes
 # declared ``deprecated=True`` answer with a ``Deprecation: true`` header
 # (see ``backend/deprecation.py``). The other routes of this router are
@@ -1861,7 +1876,82 @@ def _machine_plan_for(
                 "plan_id": plan_id,
             },
         )
+    except (QuotaWaitExhausted, SceneProviderUnavailable) as exc:
+        # 2026-12-13（复审第三轮 finding 6）：配额耗尽不是「翻译失败」。
+        # 422 说的是「这份计划书翻译不了」—— 一句关于**文档**的永久判断，
+        # 把操作员引去查一份人审过、其实没毛病的计划书；而真相是「现在没有
+        # provider 能接这个活」。所以这里给的是**等待**的答案：计划停驻在
+        # ``waiting_for_quota``，调用方被告知稍后再来。
+        return None, _quota_wait_translation_response(plan_id, exc, tool)
     return _with_evidence_refs(parsed, translated), None
+
+
+def _quota_wait_translation_response(
+    plan_id: str,
+    exc: BaseException,
+    tool: Any,
+) -> JSONResponse:
+    """翻译这一步撞上配额时的答案：**等**，不是 422。
+
+    2026-12-13（复审第三轮 finding 6）。
+
+    判断「这是不是配额」的不是这里 —— 是那**唯一**的分类器
+    (:func:`coding_tool.quota_exhaustion_signal`),它读这条 scene 的 provider
+    链与它们的实时读数。这里只问它一次，然后照它的答案走：
+
+    * 是容量耗尽 → 计划停驻在 ``waiting_for_quota``，答 503「稍后再来」；
+    * 不是（``no_tier_match`` / ``chain_unresolved`` 这类配置错误）→ 仍然答
+      422「翻译失败」：配置错了，等是等不出来的。
+
+    停驻写的是**计划自己的 routing 相位**：验证轮次此刻还没起
+    （``init_round`` 在本函数之后才发生），所以没有轮次行可停驻 —— 而
+    ``waiting_for_quota`` 这个相位是启动闸认得的（``start_verification``
+    的相位闸把它列进可启动的来源相位），所以计划之后还能被启动。
+    """
+    signal = quota_exhaustion_signal_for_tool(exc, tool)
+    if signal is None:
+        # 不是容量耗尽：路由配置错了，等是等不出来的。
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "verification_plan_translation_failed",
+                "detail": str(exc),
+                "plan_id": plan_id,
+            },
+        )
+    try:
+        import verification_loop
+
+        verification_loop._move_plan_to_quota_wait(plan_id)
+    except Exception:  # noqa: BLE001 — 停驻写不下去也不能把 503 变成 500
+        _server.logger.exception(
+            "[verification_quota_wait] the plan could not be parked in "
+            "waiting_for_quota after the translation hit the quota wall "
+            "plan=%s", plan_id,
+        )
+    _server.logger.warning(
+        "[verification_quota_wait] the plan translation hit the provider "
+        "quota wall — the plan waits instead of being told it cannot be "
+        "translated plan=%s kind=%s wait_sec=%s providers=%s",
+        plan_id,
+        getattr(signal, "kind", "unknown"),
+        getattr(signal, "wait_sec", 0.0),
+        list(getattr(signal, "providers", None) or []),
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "verification_waiting_for_quota",
+            "detail": (
+                "provider 侧现在没有位子，这份审核过的验证计划书没有被翻译，"
+                "验证轮次也没有开始。窗口回来之后重新启动即可。"
+            ),
+            "plan_id": plan_id,
+            "kind": getattr(signal, "kind", "unknown"),
+            "wait_sec": getattr(signal, "wait_sec", 0.0),
+            "retry_after": 60,
+        },
+    )
 
 
 def _repo_facts(plan_dir: Path) -> Dict[str, Any]:
@@ -2196,6 +2286,33 @@ def _mint_legacy_round_generation(plan_id: str) -> Optional[int]:
     if handle is None:
         return None
     return int(handle.epoch)
+
+
+def _park_verification_round_for_quota(
+    plan_id: str, round_n: int, exc: BaseException,
+) -> None:
+    """Park the verification round that ran out of provider quota.
+
+    2026-12-12.  The route's own answer to "the providers ran dry" —
+    and it is the SAME answer the auto-loop gives
+    (:func:`verification_loop._park_round_for_quota_exhaustion`): the
+    round is parked under ``waiting_for_quota``, its round number and
+    the verdicts it already collected stay, and no terminal verdict is
+    written.
+
+    A second implementation would be a second answer to the same
+    question, and the two would disagree about what a parked round
+    looks like — the row, the side-channel snapshot and the in-memory
+    facts are three places that have to say the same thing.
+
+    The import is lazy: ``verification_loop`` reaches back into this
+    module, and a module-level import in both directions is a cycle.
+    """
+    import verification_loop
+
+    verification_loop._park_round_for_quota_exhaustion(
+        plan_id, round_n, exc,
+    )
 
 
 @router.post("/api/verification/{plan_id}/start", deprecated=True)
@@ -3599,6 +3716,22 @@ def start_verification(
             state = _server._legacy_round_record(plan_id)
             if state:
                 state.update({"verification_status": "failed", "stop_reason": f"value_error: {exc}", "updated_at": datetime.now().isoformat()})
+        except QuotaWaitExhausted as exc:
+            # 2026-12-12: a provider chain that ran out of budget is NOT
+            # a crashed round.  The arm below would write
+            # ``verification_status='failed'`` — a terminal verdict on a
+            # round that never said anything about the product, because
+            # the provider had no room to say anything.
+            #
+            # The round is PARKED instead, under the same word the
+            # execution side parks under and the same word the auto-loop
+            # parks under: the round number and the verdicts it already
+            # collected stay, and ``quota_resume.resume_verification``
+            # continues that round in place once the window reopens.
+            #
+            # THIS ARM HAS TO COME BEFORE the generic one: the generic
+            # arm is the one that would write the terminal status.
+            _park_verification_round_for_quota(plan_id, next_round, exc)
         except Exception as exc:
             _server.logger.exception("Verification worker crashed for %s", plan_id)
             state = _server._legacy_round_record(plan_id)
@@ -6875,6 +7008,61 @@ def wait_verification_worker(
         time.sleep(0.05)
 
 
+def _quota_exhaustion_fact(plan_dir: Any) -> Optional[Dict[str, Any]]:
+    """The quota-exhaustion fact the child wrote — or ``None``.
+
+    2026-12-12.  The kind of the wait and how long the window says is
+    coming cross the process boundary on the child's own fact.  The
+    parent parks the round with the child's answer and not with a
+    guess, so this reads the fact rather than deriving one.
+
+    The LAST such fact wins: a plan's facts accumulate, and the most
+    recent exhaustion is the one the round stopped on.
+
+    ``None`` when the child wrote no such fact — a crash, a plan whose
+    facts cannot be read, or a round that ended some other way.
+    """
+    import executor_facts
+    import verification_worker as _worker
+
+    try:
+        rows = list(executor_facts.read_facts(plan_dir))
+    except Exception:  # noqa: BLE001 — an unreadable fact file is no fact
+        return None
+    found: Optional[Dict[str, Any]] = None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("kind") or "") != _worker.FACT_ROUND_QUOTA_EXHAUSTED:
+            continue
+        found = row
+    if found is None:
+        return None
+    return {
+        key: value for key, value in found.items()
+        if key not in ("epoch", "seq", "kind")
+    }
+
+
+def _quota_exhaustion_signal_from_fact(
+    payload: Optional[Dict[str, Any]],
+) -> QuotaWaitExhausted:
+    """The typed signal the child's quota fact describes.
+
+    The child cannot raise an exception in the parent, so it says so
+    with a fact; this rebuilds the signal from that fact, so the parent
+    parks with the child's OWN answer — the kind of the wait and how
+    long the window says is coming — and not with a guess.
+    """
+    data = payload if isinstance(payload, dict) else {}
+    return QuotaWaitExhausted(
+        providers=list(data.get("providers") or []),
+        waited_sec=float(data.get("waited_sec") or 0.0),
+        kind=str(data.get("wait_kind") or "") or None,
+        wait_sec=float(data.get("wait_sec") or 0.0),
+    )
+
+
 def pump_verification_facts(
     plan_id: str,
     plan_dir: Any,
@@ -7205,8 +7393,32 @@ def run_verification_round_in_child(
         report = payload.get("report") if isinstance(payload, dict) else None
 
         status = "round_finished"
+        quota_exhaustion: Optional[Dict[str, Any]] = None
         if exit_code != 0:
-            status = "failed"
+            if exit_code == verification_worker.EXIT_QUOTA_WAIT:
+                # 2026-12-12: the child stopped because the provider
+                # chain ran out of budget.  It is NOT a failed round:
+                # the round never concluded anything about the product,
+                # it just stopped and comes back.  The generic
+                # ``"failed"`` below would be read as a crash by the
+                # caller, and the caller answers a crash by writing
+                # ``post_repair_verification_crashed`` — a terminal
+                # verdict on a round that only ran out of budget.
+                #
+                # So the status says what happened, and the fact the
+                # child wrote carries the kind of the wait and how
+                # long the window says is coming.
+                status = "quota_exhausted"
+                quota_exhaustion = _quota_exhaustion_fact(plan_dir)
+                _server.logger.warning(
+                    "[verification] the round ran out of provider quota "
+                    "plan=%s round=%s kind=%s wait_sec=%s",
+                    plan_id, round_number,
+                    (quota_exhaustion or {}).get("wait_kind"),
+                    (quota_exhaustion or {}).get("wait_sec"),
+                )
+            else:
+                status = "failed"
             if exit_code < 0 and _round_was_cancelled(plan_id):
                 # The operator stopped the plan while the round was
                 # running: the round was interrupted, not failed.  A
@@ -7229,6 +7441,7 @@ def run_verification_round_in_child(
             "exit_code": exit_code,
             "facts_applied": applied,
             "last_seq": last_seq,
+            "quota_exhaustion": quota_exhaustion,
         }
     finally:
         _server._release_verification_round(plan_id)
@@ -7457,13 +7670,24 @@ def _judge_round(
         # concluded about the round.
         status = status or "running"
     elif exit_code != 0:
-        status = "failed"
-        if exit_code < 0:
-            # ``Popen`` reports a signalled child as a negative
-            # signal number.
-            stop_reason = stop_reason or "verification_worker_killed"
+        import verification_worker as _worker
+
+        if exit_code == _worker.EXIT_QUOTA_WAIT:
+            # 2026-12-12: the child stopped because the provider chain
+            # ran out of budget.  That is not a failed round: the round
+            # never concluded anything about the product, it stopped
+            # and comes back.  The status says so, so the caller parks
+            # the round instead of writing a terminal verdict on it.
+            status = "quota_exhausted"
+            stop_reason = stop_reason or "waiting_for_quota"
         else:
-            stop_reason = stop_reason or "verification_worker_failed"
+            status = "failed"
+            if exit_code < 0:
+                # ``Popen`` reports a signalled child as a negative
+                # signal number.
+                stop_reason = stop_reason or "verification_worker_killed"
+            else:
+                stop_reason = stop_reason or "verification_worker_failed"
     else:
         # The child exited cleanly.  A clean exit says the round
         # ENDED; it says nothing about the round PASSED.
@@ -7560,6 +7784,43 @@ def reap_verification_round(
 
     status = str(outcome.get("status") or "")
     stop_reason = str(outcome.get("stop_reason") or "")
+    if status == "quota_exhausted":
+        # 2026-12-12: the delegated round stopped because the provider
+        # chain ran out of budget.  The round is PARKED, not concluded:
+        # no terminal verdict is written, the round number and the
+        # verdicts it already collected stay, and the resume picks the
+        # round up in place.
+        #
+        # The terminal write below must NOT run for this status: it
+        # would close the plan on a round that only ran out of budget.
+        _park_verification_round_for_quota(
+            plan_id, 0, _quota_exhaustion_signal_from_fact(
+                _quota_exhaustion_fact(plan_dir)
+            ),
+        )
+        outcome["status"] = status
+        outcome["stop_reason"] = stop_reason
+        # 2026-12-12 (review round 2, finding 3): the round's handle and
+        # its connection go away here too, exactly as they do on every
+        # other exit path below.  This branch used to return BEFORE the
+        # cleanup, and the two things it left behind were not harmless:
+        #
+        # * the handle — the watchdog tips every 30 seconds, and a handle
+        #   whose child process is gone made it enter the reap AGAIN.
+        #   The second reap pumped the facts from the START (the handle
+        #   carries the sequence number its own round started from), so
+        #   the round's verdicts were applied a second and a third time
+        #   and the verdict count grew with every tick;
+        # * the connection — the plan's long-lived state.db connection
+        #   was never released on this path, and every parked round
+        #   leaked one.
+        #
+        # The round is parked, not running: the child is gone, so nobody
+        # may read a process that is not there as if it were still
+        # running, and the resume opens its own connection.
+        _server._clear_verification_handle(plan_id)
+        _release_verification_connection(plan_id)
+        return outcome
     # 2026-11-20 (VP-013): the round's own token.  It names the round
     # this ending belongs to, and the zombie check needs it: a round the
     # watchdog declared dead has been written off already, and whatever

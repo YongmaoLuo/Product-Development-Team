@@ -157,6 +157,16 @@ MIN_CAPACITY_WAIT_POLL_SEC: float = 1.0
 #: is asked about it.
 DEFAULT_TOPUP_PARK_SEC: float = 3600.0
 
+#: The conservative cooldown for a provider whose quota reading cannot be
+#: read at all.
+#:
+#: An unreadable reading is not a verdict.  It does not say the budget is
+#: gone and it does not say the budget is there — it says the meter could
+#: not be read, and the only honest length for that is the standard wait.
+#: The number is a CONSTANT and not a magic number scattered over the
+#: callers: the callers that need it ask for it by name.
+DEFAULT_QUOTA_UNREADABLE_COOLDOWN_SEC: float = DEFAULT_CAPACITY_WAIT_SEC
+
 #: The shortest top-up park. Shorter than this and the same person is
 #: asked again before they could possibly have topped anything up.
 MIN_TOPUP_PARK_SEC: float = 60.0
@@ -170,6 +180,10 @@ ENV_WAIT_POLL_SEC = "PDT_CAPACITY_WAIT_POLL_SEC"
 
 #: How long a provider that needs a top-up is parked.
 ENV_QUOTA_TOPUP_PARK_SEC = "PDT_QUOTA_TOPUP_PARK_SEC"
+
+#: The knob for the conservative cooldown a provider whose reading is
+#: unreadable gets.
+ENV_QUOTA_UNREADABLE_COOLDOWN_SEC = "PDT_QUOTA_UNREADABLE_COOLDOWN_SEC"
 
 
 @dataclass(frozen=True)
@@ -221,6 +235,12 @@ class QuotaWaitExhausted(RuntimeError):
             answer in one word, and it is the *same* answer the marker
             and the log event carry, so nobody downstream has to
             derive it from the two numbers and get it wrong.
+        wait_sec: How long the wait WOULD have been — the time left on
+            the window the reading names, or the conservative default
+            when the reading cannot say.  This is a DIFFERENT fact from
+            :attr:`waited_sec`: ``waited_sec`` is what happened, this is
+            what the window says is coming.  It is ``0.0`` when nobody
+            asked, and it is never negative.
     """
 
     def __init__(
@@ -229,9 +249,14 @@ class QuotaWaitExhausted(RuntimeError):
         needs_manual_topup: bool = False,
         waited_sec: float = 0.0,
         kind: Optional[str] = None,
+        wait_sec: float = 0.0,
     ) -> None:
         self.providers: List[str] = list(providers or [])
         self.waited_sec = float(waited_sec)
+        try:
+            self.wait_sec = max(0.0, float(wait_sec or 0.0))
+        except (TypeError, ValueError):
+            self.wait_sec = 0.0
         if kind is None:
             # No label was given: the two facts this exception already
             # carries decide it, in one place (see
@@ -324,6 +349,31 @@ def topup_park_sec() -> float:
     if value is None or value < 0:
         return DEFAULT_TOPUP_PARK_SEC
     return max(float(value), MIN_TOPUP_PARK_SEC)
+
+
+def quota_unreadable_cooldown_sec() -> float:
+    """The conservative cooldown for a provider whose reading is unreadable.
+
+    An unreadable reading is not a verdict about the budget: it says the
+    meter could not be read, and nothing more.  So the wait is the
+    standard one — the same answer this module gives a refusal it cannot
+    pin down — and its DEFAULT is
+    :func:`capacity_wait_budget_sec`, so an operator who has already set
+    ``PDT_CAPACITY_WAIT_MAX_SEC`` keeps being obeyed here too.
+
+    The dedicated knob wins when it is set, because "how long do we wait
+    for a provider we cannot read" is a question an operator may want to
+    answer on its own.
+
+    Reads the environment on every call, so lowering it mid-run is obeyed
+    without a restart.  A negative or unreadable value falls back to the
+    budget's answer: a negative wait is a mistake, not "wait a very long
+    time".
+    """
+    value = _env_float(ENV_QUOTA_UNREADABLE_COOLDOWN_SEC)
+    if value is None or value < 0:
+        return capacity_wait_budget_sec()
+    return float(value)
 
 
 def _as_seconds(value: Any) -> float:
@@ -527,7 +577,10 @@ def _exhausted_wait(quota: Optional[ProviderQuota]) -> QuotaWait:
         # No reading at all: the generic budget, not a hard cap.
         return _unknown(capacity_wait_budget_sec())
     if quota.unreadable or quota.shape == SHAPE_UNREADABLE:
-        return _unknown(capacity_wait_budget_sec())
+        # The meter could not be read.  That is not a verdict, so it gets
+        # the CONSERVATIVE cooldown — the standard wait — and it does not
+        # claim that a person has to act.
+        return _unknown(quota_unreadable_cooldown_sec())
     if not quota.exhausted:
         # The refusal says the budget is gone; the meter says it is
         # not. The meter wins, but it does not name a window to wait
@@ -628,8 +681,10 @@ def resolve_quota_wait(
 __all__ = [
     "DEFAULT_CAPACITY_WAIT_POLL_SEC",
     "DEFAULT_CAPACITY_WAIT_SEC",
+    "DEFAULT_QUOTA_UNREADABLE_COOLDOWN_SEC",
     "DEFAULT_TOPUP_PARK_SEC",
     "ENV_QUOTA_TOPUP_PARK_SEC",
+    "ENV_QUOTA_UNREADABLE_COOLDOWN_SEC",
     "ENV_WAIT_MAX_SEC",
     "ENV_WAIT_POLL_SEC",
     "MIN_CAPACITY_WAIT_POLL_SEC",
@@ -645,6 +700,7 @@ __all__ = [
     "QuotaWaitExhausted",
     "capacity_wait_budget_sec",
     "capacity_wait_poll_sec",
+    "quota_unreadable_cooldown_sec",
     "quota_wait_event_data",
     "quota_wait_kind",
     "resolve_quota_wait",

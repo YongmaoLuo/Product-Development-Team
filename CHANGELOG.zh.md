@@ -11,6 +11,143 @@
 
 ### 判定语义变更
 
+- **配额停驻现在能穿过「provider → 停驻臂」之间的最后六条支路
+  （`backend/verification_agent.py`、`backend/verification_subagent.py`、
+  `backend/verification_executor.py`、`backend/verification_loop.py`、
+  `backend/verification_plan_translator.py`、`backend/coding_tool.py`、
+  `backend/routes/verification.py`）。** 上面那条停驻要成立，provider 的拒绝
+  必须**原样**穿过中间每一层。有六条支路没让它过去，而每一条都把「等一会儿再
+  来」变成了关于产品的一句判决：
+
+  * 受阻验证点的**重跑**把所有异常都包成了一条 `FAILED` 信封 —— 类型化信号
+    也不例外。那条信封会进轮次的结果表（`_merge_rerun_results` /
+    `_record_rerun_verdict`），于是轮次读起来像**已下结论**，停驻臂根本没
+    机会开火。现在信号原样离开重跑，重跑不给它压根没走到的验证点产出任何判决
+    （`_dispatch_vps_again`）；
+  * 场景门的拒绝（`SceneProviderUnavailable` —— 没有任何 HTTP 请求回答过它，
+    所以它不是 `ApiError`）**根本没有被分类**：计划生成把它变成一份最小计划、
+    报告生成把它变成一份兜底报告、验证点自己的派发把它变成一条 `FAILED`
+    判决。两个容量理由（`all_candidates_skipped` / `no_capacity`）现在在验证侧
+    问那**唯一**的分类器（`quota_exhaustion_signal`）的地方都并入类型化信号；
+    两个配置理由（`no_tier_match` / `chain_unresolved`）不是等待，保持原来的
+    处理。分类器的上下文解析（这条 scene 路由到哪些 provider、它们的实时读数
+    怎么说）搬到了分类器自己旁边（`quota_exhaustion_signal_for_tool`），不再由
+    每个调用方各抄一遍；
+  * 延后关卡层的**重跑**用 `return_exceptions=True` 收集，而且从不看结果表，
+    于是配额被丢在那里，而这一层照样被记成「已派发」—— 报告里出现一条**根本没
+    跑过**的 `DEFERRED` 层。现在信号离开那次派发，这一层保持「还没跑」
+    （`rerun_deferred_gate_layers`）；
+  * 停驻把计划自己的 routing 相位搬进 `waiting_for_quota`，**哪怕仓库拒绝了这次
+    停驻** —— `mark_parked` 对终态行（操作员自己的 `loop_stopped`）是静默拒绝
+    的，只在日志里留一句 `verification_park_refused`。于是行说「已停止」、相位说
+    「等配额」，而恢复路径只读**已停驻的行**（`select_parked_plans` 把终态行过滤
+    掉），这样的计划永远恢复不了。现在停驻先写行、**再把行读回来**，行真的停在
+    那里才搬相位；**被拒的**停驻什么都不写，并且把这件事说出来
+    （`_park_verification_round_for_quota`、`_move_plan_to_quota_wait`）；
+  * **记不下来**的停驻 —— 没有可停驻的验证行，或者数据库根本读写不了 —— 以前也
+    什么都不写，于是这一轮的事实继续说「还在跑」：内存态与旁路快照要等行真的停在
+    那里才被停驻。一个真的因为配额停下来的轮次于是被当成活着的轮次，而死亡闸门
+    把它写成死轮次（2026-11-15 那次）。这两样事实是**本进程自己的文件**，不是
+    数据库的，所以记不下来的停驻照样停驻它们；routing 相位仍然留在原处 ——
+    承诺一次行撑不起来的恢复，就是承诺一次不会来的恢复
+    （`_park_verification_round_for_quota`）；
+  * 硬超时后的拆分把所有异常都当成「不拆」，而调用方把「不拆」记成一条
+    `timeout` 判决 —— 一句关于验证点的话，由一个连说话都没位子的 provider 说出来
+    （`_llm_split_vp_on_hard_timeout`）；
+  * 计划翻译把拒绝包成 `TranslationError`，路由于是答
+    `422 verification_plan_translation_failed` —— 一句关于**人审过的文档**的永久
+    判决，而 provider 只是暂时没位子。现在拒绝原样离开翻译器（`_call_tool`），
+    路由答「等」：计划停驻在 `waiting_for_quota`，调用方被告知稍后再来
+    （`verification_waiting_for_quota`）。
+
+- **停驻的验证轮次终于能被恢复，Phase 2 的配额耗尽也不再被写成失败判决
+  （`backend/verification_loop.py`、`backend/verification_agent.py`、
+  `backend/routes/verification.py`、`backend/coding_tool.py`、
+  `backend/verification_executor.py`）。** 上面那条停驻把闭环留在半开状态，
+  七处地方没能合上，其中两处让停驻**根本到不了**：
+
+  * 停驻写了 `plan_verification` 行与旁路快照，但计划**自己的** routing 相位
+    还停在 `verification_running` —— 而 `routes/verification.start_verification`
+    只放行 routing 相位为 `waiting_for_quota` 的计划，其余一律拒绝
+    （`verification_running` 只有在「那一轮可证已死」时才被放行）。于是每次
+    恢复调用都得到 `409 STATE_NOT_ALLOWED`，连窗口都没轮到被问；重启也没用 ——
+    相位在盘上。现在停驻把 routing 相位一起迁过去，走状态机、走执行器自己
+    停驻用的同一条路（`routes/execution._enter_quota_wait`：先
+    `PlanState.transition_to`，相位没有声明边时改用强制写）；
+  * `run_full_verification` 把类型化配额信号
+    （`capacity_wait.QuotaWaitExhausted`）接住后转成了一个 FAILED 信封 ——
+    每个验证点被写成 FAILED，信封落进 `plan_verification.execution_results`。
+    轮次随后照常走进 Phase 3，报出 `overall_status = FAILED` —— 一句供应商
+    根本没说出口的、关于产品的断言；而且因为轮次看起来**已经结案**，
+    orchestrator 的停驻臂根本到不了。现在信号以它自己的样子离开轮次。
+
+  另外五处：收尸的配额分支没清 handle、没放连接，watchdog 于是每 30 秒把同一轮
+  再收一次、把 verdict 从头重放；`_chain_quota_wait` 对「有一个成员读数缺失」
+  的链给了 `manual_topup`，而执行器自己的规则要求**每个**成员都是硬顶 ——
+  两侧现在对同一条链给出同一个答案；`verification_executor._run_single_vp`
+  的配额臂是死代码（生产分派走的是 `_item_runner` 闭包），已删除，指向它的
+  注释改为点名真正承重的臂（`verification_agent._run_single_vp_async` 与
+  `base_executor` 的单项层与 gather）；停驻的轮次现在按**终态**收口，它起的
+  服务被收掉，而不是在整段配额窗口里常驻。
+
+- **验证轮次遇到配额耗尽，现在改成停驻，不再当成失败
+  （`backend/verification_agent.py`、`backend/verification_loop.py`、
+  `backend/coding_tool.py`、`backend/capacity_wait.py`、
+  `backend/agent.py`）。** 执行器对「供应商额度用完」一直有一套完整的答案：
+  等窗口过去、写 `waiting_for_quota` 标记、**不**把任务判失败，计划之后
+  在同一轮次上续跑（`backend/agent.py` 的 `_stop_reason_for_quota_wait`）。
+  验证侧一直没有这套答案：它的两条 LLM 错误路径重试三次后抛一个普通的
+  `coding_tool.ApiError`，再被验证回路的兜底 except 记成
+  `post_repair_verification_crashed` —— 一个**终态失败**。于是五个小时的
+  配额窗口在操作员眼里变成了「你的计划坏了」。现在验证侧抛的是执行器
+  等的那个**同一种类型化信号**（`capacity_wait.QuotaWaitExhausted`，由
+  唯一的共享分类器 `coding_tool.quota_exhaustion_signal` 产出），验证回路
+  把轮次停驻在执行侧同一个词上（`plan_status.QUOTA_WAIT_PHASE`）：轮次
+  号与已判 verdict 原样保留，恢复（`quota_resume.resume_verification`）
+  在原轮次上续跑。等待的**类别**以**实时配额读数**为准，绝不信厂商文案 ——
+  拒绝原文写着「402 insufficient balance」，但读数说
+  `exhausted_tier='five_hour'` 且带 `resets_at`，那它就是五小时窗口，
+  等待长度就是窗口上剩下的时间；读数读不出来时用保守默认冷却
+  （`PDT_QUOTA_UNREADABLE_COOLDOWN_SEC`，默认值与配额机制自身的默认一致），
+  而且**不**宣称需要人工充值。决定「整队都在硬上限时能不能升级」的场景闸门
+  现在也把验证场景列了进去（`coding_tool.QUOTA_PARK_SCENES`）—— 验证场景
+  有能把它捡起来继续跑的读侧，这正是「停驻」在那儿才安全的原因；PRD、
+  架构与 refine 仍然没有这样的读侧，行为不变。算作容量类拒绝的理由集合现在
+  只有一份（`coding_tool.CAPACITY_WAIT_REASONS`），执行器与验证侧读的是同一份。
+
+- **配额停驻现在在生产路径上**真的到得了**
+  （`backend/verification/orchestrator.py`、`backend/verification_worker.py`、
+  `backend/verification_subagent.py`、`backend/verification_executor.py`、
+  `backend/base_executor.py`、`backend/routes/verification.py`、
+  `backend/provider_routing.py`）。** 上一条让配额耗尽的验证轮次改成停驻 ——
+  但有五处在「负责停驻的那一层」看到之前就把类型化信号换成了别的东西，所以
+  在生产路径上停驻根本到不了，轮次仍然读作失败：
+
+  * orchestrator 的兜底 except **先**把轮次写成终态
+    （`verification_status='failed'`），而仓储层的非终态写入**拒绝**已经到达
+    终态的行（「先到的结局算数」）—— 于是紧接着的停驻写不进去，
+    `quota_resume.select_parked_plans` 又把终态行滤掉，轮次永远不会被恢复；
+  * 默认的生产执行器是**子进程**，信号死在子进程里：worker 记成
+    `FACT_ROUND_FAILED` 并以 `1` 退出，父进程读成 `status='failed'` 并抛一个
+    普通的 `RuntimeError`，那些负责停驻的分支永远匹配不上。现在这个结局以
+    **自己的退出码**（`verification_worker.EXIT_QUOTA_WAIT`）与**自己的事实**
+    （`verification_worker.FACT_ROUND_QUOTA_EXHAUSTED`）跨过进程边界，事实里
+    带着等待的类别与窗口给出的长度，父进程于是用子进程自己的答案来停驻；
+  * per-VP 的子代理把信号变成了 `Verdict(FAILED, infra)` —— 那是关于
+    **被测物**的断言，而作出这句话的供应商根本没有额度说话；执行器自己的
+    几层也把它算成失败项。现在信号原样穿过 VP 层、执行器层与那一层 gather；
+  * 手动单轮启动（`POST /api/verification/{id}/start` 带 `auto_fix=false`）
+    之前写的是 `failed`，现在走**同一个**停驻 helper（与自动回路同一个）；
+  * 分类只看**一个**供应商的读数 —— `current_call_provider` 在拒绝来自场景
+    闸门时是 `None`，在拒绝点名的是套餐时是一个没人计量的标签 —— 于是答案是
+    保守的 `WAIT_UNKNOWN`，而执行器的链式解析能给出 `manual_topup` 或指出
+    真正的窗口。现在等待的类别按**整条场景链**判定，链由执行器用的那一个
+    共享解析器解析（`provider_routing.provider_chain_for_scene`），两侧对同一次
+    拒绝给出同一个答案。
+
+  轮次自身的判定语义一个字没改：配额耗尽的轮次仍然没有对被测物作出任何
+  断言，它已经收集到的 verdict 仍然原样保留。
+
 - **失败复核在权威自己的相位写上退役，也在回退上退役
   （`backend/routes/execution.py`、`backend/plan_state.py`）。**
   权威在自己的事务里写相位（`state_authority.start_stage`），而 legacy 镜像
@@ -966,7 +1103,7 @@
   未恢复的；挨着它的*门禁*则可能因为本分支的合同在合并中胜出而转绿、或者
   冻结基线被前移。那边的门禁转绿并不等于元素回来了。**
 
-  - *本分支侧 ——* `backend/verification_loop.py:1708`
+  - *本分支侧 ——* `backend/verification_loop.py:1715`
     （`_update_plan_state_to_terminal`）不在合并后的树里。它把轮次的终态判决
     写在状态权威之外的 `plan_routing.verification` 上。**不恢复**：恢复它等于
     在 `state_authority.apply` / `bootstrap_plan` 之外写 `plan_routing.verification`，
@@ -1005,7 +1142,7 @@
     `backend/state_machine/repositories/routing_repository.py:862` 与 `:909`。
   - *上游侧 ——* `backend/routes/verification.py` 里 2026-11-04 那十行理由（解释
     相位重置为什么不能清 `verification` 列）没有以原文形态进树。**不逐字恢复**：
-    合并后的注记（`backend/routes/verification.py:421-430`）陈述的是同一条规则
+    合并后的注记（`backend/routes/verification.py:424-433`）陈述的是同一条规则
     —— 这一列装的是冻结基线，而相位重置并不作废它 —— 但想找上游那句话的读者
     找不到它。**元素仍未恢复**：树里没有上游那句原文，只有陈述同一条规则的
     合并后注记。
@@ -1079,11 +1216,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2719`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2828`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2802`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2911`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

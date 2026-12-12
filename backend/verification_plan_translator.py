@@ -62,6 +62,19 @@ from typing import Any, Dict, List, Mapping, Sequence, Set, Tuple
 
 from verification_plan_doc import ParsedPlan, PlanItem
 
+# 2026-12-13（复审第三轮 finding 6）：「配额耗尽」与「场景门拒绝」这两种失败
+# **原样抛出**，不包成 :class:`TranslationError`。
+#
+# 包进去之后，调用方（``routes/verification.py`` 的机器计划来源）只能答 422
+# ``verification_plan_translation_failed`` —— 那句话说的是「这份计划书翻译不了」，
+# 是一句关于**文档**的永久判断，把操作员引去查一份人审过、其实没毛病的计划书。
+# 真相是「现在没有 provider 能接这个活」：计划该等，不该被判失败。
+#
+# 判断「这是不是配额」的不是本模块 —— 是那个唯一的分类器
+# (:func:`coding_tool.quota_exhaustion_signal`)。本模块只负责**不把它藏起来**。
+from capacity_wait import QuotaWaitExhausted
+from coding_tool import SceneProviderUnavailable
+
 logger = logging.getLogger(__name__)
 
 
@@ -200,6 +213,23 @@ def _call_tool(tool: Any, prompt: str, system_instruction: str) -> Any:
         raise TranslationError(f"模型工具不可用：{type(tool).__name__}")
     except TranslationError:
         raise
+    except QuotaWaitExhausted:
+        # 2026-12-13（复审第三轮 finding 6）：配额耗尽**原样抛出**。
+        # 它不是「翻译失败」—— 包成 TranslationError 之后，调用方只能答 422
+        # 「这份计划书翻译不了」，那是关于文档的永久判断，而真相是「现在没有
+        # provider 能接这个活」。计划该等，不该被判失败。
+        raise
+    except SceneProviderUnavailable:
+        # 场景门说「这条 scene 认可的 provider 都不在了」—— 这是**路由拒绝**，
+        # 不是翻译失败。它的两个容量理由（``all_candidates_skipped`` /
+        # ``no_capacity``）与容量型 ApiError 说的是同一件事：provider 侧现在
+        # 没有位子；另两个理由（``no_tier_match`` / ``chain_unresolved``）是配置
+        # 错误，等不出来。
+        #
+        # 两种都**原样抛出**：本模块不判断「这是不是配额」—— 那是唯一分类器的
+        # 活（:func:`coding_tool.quota_exhaustion_signal`），它住在有 provider
+        # 上下文的那一侧。
+        raise
     except Exception as exc:  # noqa: BLE001 — 模型的任何失败都归到翻译失败
         raise TranslationError(f"调用模型失败：{exc}") from exc
 
@@ -313,6 +343,10 @@ def translate(
     Raises:
         TranslationError: 验证点集合漂移、身份被改、模型的回应不是一份计划，或
             模型调用失败。**不落盘**：本函数不写任何文件。
+        QuotaWaitExhausted: provider 链配额耗尽（2026-12-13）。**原样抛出** ——
+            它不是翻译失败，调用方要按「等一会儿再来」处理，不是按 422。
+        SceneProviderUnavailable: 场景门拒绝（2026-12-13）。**原样抛出** —— 路由
+            拒绝不是翻译失败；它是不是「配额」由唯一分类器在那一边判断。
     """
     if not isinstance(parsed, ParsedPlan):
         raise TranslationError(f"parsed 不是 ParsedPlan：{type(parsed).__name__}")

@@ -41,6 +41,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from utils.atomic_io import atomic_write_json
+# 2026-12-12: the typed "the provider chain ran out of budget" signal.
+# It is a SIGNAL, not a verdict: a provider with no room says nothing
+# about the item, so it must not become a FAILED result.  It travels
+# out of the round instead — the round above parks.
+from capacity_wait import QuotaWaitExhausted
 
 
 def _now_iso() -> str:
@@ -584,7 +589,17 @@ class BaseExecutor(ABC):
                 self._execute_one_item(it, gate)
                 for it in layer
             ]
-            await asyncio.gather(*coros, return_exceptions=True)
+            # 2026-12-12: the gather's RESULT is read, not discarded.
+            # ``return_exceptions=True`` keeps one item's failure from
+            # taking the layer down, and that is right for every other
+            # exception — but it would also swallow the typed quota
+            # signal, and a swallowed signal is a round that reports a
+            # failure nobody saw happen.  So the outcome is inspected
+            # and the quota signal leaves the run.
+            gathered = await asyncio.gather(*coros, return_exceptions=True)
+            for outcome in gathered:
+                if isinstance(outcome, QuotaWaitExhausted):
+                    raise outcome
 
             if self.logger:
                 self.logger.info(
@@ -632,6 +647,18 @@ class BaseExecutor(ABC):
                     result = self.item_runner(item)
                     if inspect.isawaitable(result):
                         result = await result
+                except QuotaWaitExhausted:
+                    # 2026-12-12: the typed quota signal is NOT a
+                    # failed item.  The arm below would turn it into a
+                    # FAILED result — a statement about the deliverable,
+                    # made by a provider that had no room to say
+                    # anything about it — and the round would carry on
+                    # and report a failure the product never had.
+                    #
+                    # So it leaves the item layer unchanged and leaves
+                    # the round through :meth:`run`'s gather, which
+                    # re-raises it.  The round above parks on it.
+                    raise
                 except Exception as exc:
                     result = self._make_error_result(exc)
 

@@ -37,6 +37,7 @@ from coding_tool import (
     HardTimeoutError,
     JsonSession,
     SceneProviderUnavailable,
+    CAPACITY_WAIT_REASONS,
     is_capacity_error,
     query_in_session,
 )
@@ -7390,10 +7391,13 @@ class AutonomousAgent:
     #: than an immediate failure that strands everything downstream of
     #: the task, and the reason travels in the log so an operator can
     #: tell the two apart.
-    _CAPACITY_WAIT_REASONS = frozenset({
-        "all_candidates_skipped",
-        "no_capacity",
-    })
+    #:
+    #: 2026-12-12: the SET is no longer spelled here.  It is
+    #: :data:`coding_tool.CAPACITY_WAIT_REASONS`, because the
+    #: verification side waits on the same two reasons and a second
+    #: spelling of the same set is a second answer to "which refusals
+    #: are capacity refusals".
+    _CAPACITY_WAIT_REASONS = CAPACITY_WAIT_REASONS
 
     #: The log event that says the wait budget ran out while the chain
     #: still had somebody on it.  It is written down because the two
@@ -7440,26 +7444,15 @@ class AutonomousAgent:
         effective_scene = scene or getattr(
             getattr(self, "coding_tool", None), "scene", None,
         )
-        if not effective_scene:
-            return []
-        try:
-            from provider_routing import resolve_provider_chain
+        # 2026-12-12: the chain is resolved by the SHARED resolver
+        # (:func:`provider_routing.provider_chain_for_scene`), and the
+        # verification side calls the same one.  Two resolvers would be
+        # two answers to "which providers could have served this call",
+        # and the two would disagree the first time the routing table
+        # changed under one of them.
+        from provider_routing import provider_chain_for_scene
 
-            resolved = resolve_provider_chain(effective_scene)
-        except Exception:
-            # An unreadable routing table is not a chain of zero
-            # providers — it is a question nobody answered. The caller
-            # owns the policy for an unknown chain; here it is simply
-            # not known.
-            return []
-        chain: List[str] = []
-        for name in list(resolved or []):
-            if not isinstance(name, str):
-                continue
-            name = name.strip()
-            if name and name not in chain:
-                chain.append(name)
-        return chain
+        return provider_chain_for_scene(effective_scene)
 
     def _capacity_wait_quota_map(self) -> Dict[str, Any]:
         """The live quota reading, keyed by provider name.

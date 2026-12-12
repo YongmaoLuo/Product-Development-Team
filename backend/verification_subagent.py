@@ -62,7 +62,17 @@ from coding_tool import (
     ProviderSlotWaitExpired,
     WorkClock,
     query_json_in_session,
+    # 2026-12-13（复审第三轮 finding 2）：同一个分类器 + 同一份上下文解析。
+    # 场景门抛的 ``SceneProviderUnavailable`` 说的是同一件事（provider 侧
+    # 现在没有位子），但它**不是** ``QuotaWaitExhausted`` —— 下面两条臂只按
+    # 类型认，于是它掉进了「失败」那一侧。
+    quota_exhaustion_signal_for_tool,
 )
+# 2026-12-12: the typed "the provider chain ran out of budget" signal.
+# The per-VP attempt below must NOT turn it into a FAILED(infra)
+# verdict — a verdict is a statement about the deliverable, and a
+# provider with no room says nothing about the deliverable at all.
+from capacity_wait import QuotaWaitExhausted
 from utils.secret_files import private_dir, write_private_json
 # 2026-11-09（VP-023）：浏览器方法的证据产物文件名与
 # ``verification_evidence`` 读的是同一个常量 —— 同一个定义，不复制字符串。
@@ -2092,6 +2102,32 @@ class VerificationSubAgent:
                 # loop again. Don't burn more rounds on this VP.
                 return summarizer_verdict
             except Exception as e:
+                # 2026-12-12: the typed quota signal is NOT an attempt
+                # that failed.  Retrying it spends the attempt budget
+                # on a prompt nobody can serve, and — when the budget
+                # runs out — the loop synthesises a FAILED verdict for
+                # a provider that had no room to say anything about the
+                # deliverable.  So the signal leaves the VP layer
+                # unchanged, and the round above parks the round.
+                if isinstance(e, QuotaWaitExhausted):
+                    raise
+                # 2026-12-13 (review round 3, finding 2): this arm does NOT
+                # ask the classifier, and that is deliberate.
+                #
+                # The scene gate's refusal is turned into the typed signal
+                # ONE layer below, in ``_execute_attempt``'s own arm — the
+                # layer that actually makes the call.  The try block here
+                # wraps nothing but that call, so the only exception that
+                # can reach this arm IS the typed signal, and the
+                # ``except QuotaWaitExhausted`` arm above re-raises it.
+                #
+                # Asking the classifier here would be a call that can never
+                # change the answer — and an arm that cannot change the
+                # answer is not a safety net, it is a comment that lies
+                # about where the safety is.  The negative control is what
+                # proved it: reverting this call alone turned nothing red,
+                # because the layer below had already converted the
+                # refusal.
                 # Coding tool call itself raised (not a verdict-parse
                 # failure, but a transport / API error). Record the
                 # failure and continue to the next attempt, unless
@@ -2781,6 +2817,31 @@ class VerificationSubAgent:
                 stuck_error.killed = killed
                 raise stuck_error
             except Exception as e:
+                # 2026-12-12: a provider chain that ran out of budget is
+                # NOT a verdict.  The scene gate raises the typed signal
+                # when every provider the scene could have served the VP
+                # with is at a hard cap — and the arms below would turn
+                # that into ``Verdict(FAILED, infra)``: a statement about
+                # the DELIVERABLE, made by a provider that had no room
+                # to say anything at all.  The round-level park
+                # (``verification_loop._park_round_for_quota_exhaustion``)
+                # never sees it, so the round "failed" for a five-hour
+                # window.
+                #
+                # So the signal travels UP, unchanged, out of the VP
+                # layer: the round above it is the layer that owns the
+                # round's ending, and the round's ending is a park, not
+                # a verdict.
+                if isinstance(e, QuotaWaitExhausted):
+                    raise
+                # 2026-12-13 (review round 3, finding 2): the SCENE GATE's
+                # refusal is the same fact and not the typed signal — the
+                # classifier knows which refusals mean "the provider side
+                # has no room right now", and it passes the typed signal
+                # through unchanged, so asking it covers both shapes.
+                _quota_exhausted = quota_exhaustion_signal_for_tool(e, coding_tool)
+                if _quota_exhausted is not None:
+                    raise _quota_exhausted from e
                 # 2026-09-07: distinguish watchdog kills from
                 # genuine coding-tool failures. Read the per-handle
                 # kill counter under the registry lock so we don't

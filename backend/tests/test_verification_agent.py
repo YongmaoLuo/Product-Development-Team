@@ -334,10 +334,20 @@ class TestFlowControl:
         """Test that LLM call failures are retried and eventually succeed."""
         from coding_tool import ApiError
 
+        # 2026-12-12: the refusal here is a NON-capacity one (status=500).
+        #
+        # A capacity refusal (402/429/503/529) no longer travels this path at
+        # all — it is turned into the typed ``capacity_wait.QuotaWaitExhausted``
+        # signal on the FIRST attempt and the round is parked (the contract is
+        # pinned by ``test_plan_generation_capacity_error_parking_the_round``
+        # below).  This test's subject is the OTHER branch — "a failure that
+        # is not about the provider's budget is retried, and the retry can
+        # still succeed" — so it has to use a failure of that kind.
+        #
         # 2 failures then success (retry_llm=3 means up to 3 attempts)
         mock_coding_tool.query_json.side_effect = [
-            ApiError("Rate limit", status=429),
-            ApiError("Rate limit", status=429),
+            ApiError("Server error", status=500),
+            ApiError("Server error", status=500),
             {
                 "verification_points": [
                     {
@@ -359,6 +369,83 @@ class TestFlowControl:
         assert mock_coding_tool.query_json.call_count == 3
         assert "verification_points" in plan
         assert len(plan["verification_points"]) == 1
+
+    def test_plan_generation_capacity_error_parking_the_round(
+        self, verification_agent, mock_coding_tool
+    ):
+        """2026-12-12: a CAPACITY refusal parks the round — it is not retried.
+
+        The contract this pins: a provider that says it has no room
+        (402/429/503/529) is not a prompt worth re-asking.  The agent
+        turns that refusal into the typed
+        ``capacity_wait.QuotaWaitExhausted`` signal on the FIRST attempt
+        and the round is parked under ``waiting_for_quota`` instead of
+        being retried into a plain ``ApiError`` (which the caller used to
+        read as "the plan is broken").
+
+        Two things are asserted, and both are load-bearing:
+
+        * the SIGNAL — a plain ``ApiError`` here would mean the round is
+          crashed rather than parked, and the park would not happen;
+        * the CALL COUNT — a chain that is out of budget must not spend
+          the retry budget on a prompt nobody can serve.
+
+        The sibling test ``test_llm_call_failure_retries_then_succeeds``
+        above pins the OTHER branch: a failure that is NOT about the
+        provider's budget is still retried.
+        """
+        from capacity_wait import QuotaWaitExhausted
+
+        mock_coding_tool.query_json.side_effect = ApiError(
+            "Rate limit", status=429,
+        )
+
+        with pytest.raises(QuotaWaitExhausted):
+            verification_agent.generate_verification_plan(retry_llm=3)
+
+        assert mock_coding_tool.query_json.call_count == 1, (
+            "a chain that is out of budget must not spend the retry budget "
+            f"on a prompt nobody can serve "
+            f"(calls={mock_coding_tool.query_json.call_count})"
+        )
+
+    def test_report_generation_capacity_error_parking_the_round(
+        self, verification_agent, mock_coding_tool
+    ):
+        """2026-12-12: the REPORT path parks on a capacity refusal too.
+
+        Same contract as the plan path above, on the judgment call: a
+        capacity refusal (503 here) becomes the typed
+        ``capacity_wait.QuotaWaitExhausted`` signal instead of a plain
+        ``ApiError``, and the retry budget is NOT spent on it.
+
+        The 402 flavour of the same contract is pinned by
+        ``backend/tests/unit/test_verification_quota_wait_unify.py``
+        (``test_agent_raises_the_typed_signal_instead_of_retrying``); this
+        one pins the 503 flavour on the report path.
+        """
+        from capacity_wait import QuotaWaitExhausted
+
+        mock_coding_tool.query_json.side_effect = ApiError(
+            "Service unavailable", status=503,
+        )
+        verification_agent.start_verification_round(1)
+        execution_results = {
+            "verification_points": [],
+            "execution_results": [],
+            "executed_at": datetime.now().isoformat(),
+        }
+
+        with pytest.raises(QuotaWaitExhausted):
+            verification_agent.generate_verification_report(
+                execution_results, retry_llm=2,
+            )
+
+        assert mock_coding_tool.query_json.call_count == 1, (
+            "a chain that is out of budget must not spend the retry budget "
+            f"on a prompt nobody can serve "
+            f"(calls={mock_coding_tool.query_json.call_count})"
+        )
 
     def test_llm_api_error_raises_after_all_retries(self, verification_agent, mock_coding_tool):
         """Test that ApiError is raised after all retries exhausted."""
@@ -2994,8 +3081,20 @@ class TestCoverage:
         assert result["status"] == "FAILED"
 
     def test_plan_generation_api_error_reraises(self, verification_agent, mock_coding_tool):
-        """Cover line 620-622: ApiError re-raised in report generation."""
-        mock_coding_tool.query_json.side_effect = ApiError("Service unavailable", status=503)
+        """Cover line 620-622: ApiError re-raised in report generation.
+
+        2026-12-12: the refusal here is a NON-capacity one (status=500).
+
+        A capacity refusal (402/429/503/529) does not come back as a plain
+        ``ApiError`` any more — it becomes the typed
+        ``capacity_wait.QuotaWaitExhausted`` signal so the round is parked
+        rather than recorded as a crash (pinned by
+        ``test_report_generation_capacity_error_parking_the_round`` above).
+        This test's subject is the OTHER branch: a failure that is not
+        about the provider's budget keeps its own handling and is re-raised
+        as the plain ``ApiError`` the caller already knows.
+        """
+        mock_coding_tool.query_json.side_effect = ApiError("Server error", status=500)
         verification_agent.start_verification_round(1)
         execution_results = {
             "verification_points": [],

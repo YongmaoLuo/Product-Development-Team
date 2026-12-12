@@ -124,6 +124,114 @@ def _return_lines(func: object) -> dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
+# A row that expects a raise
+# ---------------------------------------------------------------------------
+
+
+def test_a_row_can_expect_a_raise() -> None:
+    """A function that refuses its input is pinned by the refusal itself.
+
+    A judgment function that raises is making a judgment — "this input
+    is refused" — and the table has to be able to say so.  Without this,
+    a function with a raising branch could only be pinned by making it
+    swallow the refusal, which would change the very thing the table
+    is supposed to describe.
+    """
+    def f(x: int) -> bool:
+        if x < 0:
+            raise ValueError("negative input")
+        return x > 0
+
+    cases = [
+        Case(id="positive-is-true", inputs=(1,), expected=True),
+        Case(
+            id="negative-input-is-refused", inputs=(-1,),
+            raises=ValueError,
+        ),
+    ]
+
+    assert_decision_table(f, cases)
+
+
+def test_a_raise_that_does_not_happen_names_the_case_id() -> None:
+    """A row that expects a raise and gets a value is a failed row.
+
+    The failure has to name the row, the same way a wrong value does:
+    the reader has to be sent to the row that stated the expectation.
+    """
+    def f(x: int) -> bool:
+        return x > 0
+
+    cases = [
+        Case(id="negative-input-is-refused", inputs=(-1,), raises=ValueError),
+    ]
+
+    with pytest.raises(AssertionError) as excinfo:
+        assert_decision_table(f, cases)
+
+    message = str(excinfo.value)
+    assert "negative-input-is-refused" in message
+    assert "ValueError" in message
+
+
+def test_the_wrong_exception_is_a_failed_row() -> None:
+    """The refusal has to be the refusal the row named.
+
+    A row that says "this input raises ValueError" and a function that
+    raises TypeError are not the same judgment, and a table that cannot
+    tell the difference green-lights a refusal nobody asked for.
+    """
+    def f(x: int) -> bool:
+        raise TypeError("the wrong refusal")
+
+    cases = [Case(id="negative-input-is-refused", inputs=(-1,), raises=ValueError)]
+
+    with pytest.raises(AssertionError) as excinfo:
+        assert_decision_table(f, cases)
+
+    message = str(excinfo.value)
+    assert "negative-input-is-refused" in message
+    assert "ValueError" in message
+    assert "TypeError" in message
+
+
+def test_a_row_that_states_nothing_is_refused() -> None:
+    """A row with neither an expected value nor an expected raise is refused.
+
+    It asserts nothing, so it cannot fail, and a table that carries it
+    looks like it covers something it does not.
+    """
+    def f(x: int) -> bool:
+        return x > 0
+
+    cases = [Case(id="says-nothing", inputs=(1,))]
+
+    with pytest.raises(AssertionError) as excinfo:
+        assert_decision_table(f, cases)
+
+    assert "says-nothing" in str(excinfo.value)
+
+
+def test_a_row_that_states_both_is_refused() -> None:
+    """A row cannot state a value AND a raise: a row says one thing.
+
+    A row that named both would be a row that could pass on either
+    outcome, which is the shape of a row that cannot fail.
+    """
+    def f(x: int) -> bool:
+        return x > 0
+
+    cases = [
+        Case(id="says-both", inputs=(1,), expected=True, raises=ValueError),
+    ]
+
+    with pytest.raises(AssertionError) as excinfo:
+        assert_decision_table(f, cases)
+
+    assert "says-both" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
 # The four cases the material names
 # ---------------------------------------------------------------------------
 
