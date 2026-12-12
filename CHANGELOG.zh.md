@@ -11,6 +11,111 @@
 
 ### 判定语义变更
 
+- **失败复核在权威自己的相位写上退役，也在回退上退役
+  （`backend/routes/execution.py`、`backend/plan_state.py`）。**
+  权威在自己的事务里写相位（`state_authority.start_stage`），而 legacy 镜像
+  是**读回来**的：于是镜像的迁移是空操作（`current == phase`），挂在迁移上的
+  退役根本不跑 —— 一条从失败相位被重新启动的计划
+  （`POST /api/execution/{id}/start`、`POST /api/plan/{id}/lifecycle/start`）
+  那条复核一直 pending，而 pending 正是调度准入读的东西，计划一直停在
+  `hitl_pending`。`PlanState.reset_to`（regenerate 那条路：
+  `POST /api/prd/{id}/regenerate` 与 arch / test 的同族）也是一次相位写，
+  过去同样不退役。两条路现在都在**写落库之后**调那一条共享规则
+  （`failure_review.retire_failure_reviews_on_phase_change`）。
+- **两个面板给**同一份**失败复核集合，而指向别的计划的决策不再是一行
+  （`backend/routes/scheduler.py`、`backend/failure_review.py`、
+  `backend/routes/failure_review.py`）。**
+  「等待中」只列旁路记录指名的决策（一个计划一条），「待你审核」列全部 open
+  的失败复核决策 —— 于是有两条 pending 复核的计划，在一个面板上一行、在另一个
+  面板上两行，而那条**孤儿**（更老的问题，它还挡着计划的调度）只出现在其中一个
+  面板上。现在选择集每次请求只算一次，两个面板拿同一份。属于**别的**计划的
+  决策是事实而不是疑虑，所以它答 `foreign` 而不是 `unknown`：被复制的旁路
+  记录不再在别的计划的面板上留下一行 —— 那一行既答不了，也永远不会陈旧。
+- **四个读侧对「已经不是问题的复核」说法一致
+  （`backend/failure_review.py`、`backend/routes/failure_review.py`、
+  `backend/routes/scheduler.py`）。**
+  旁路记录指向库里**不存在**的那一行（`missing`）时，两个面板把它藏起来，
+  而详情页与只读端点照样把它连同 `decision_id` 交出去 —— 操作员手里拿着一个
+  按下去是 404 的按钮。现在四个读侧说的是同一句话，而它们判据所用的词表是
+  **导出的**（`failure_review.__all__`），调度器路由模块也不再 import 用不上的
+  名字。
+- **终态提问的答案会结算同一任务的其它问题，而状态是问题身份的一部分
+  （`backend/agent.py`）。**
+  重复项过去只在审计的 `hitl` 分支上结算 —— 可答案一旦落地，刹车读到的就是那个
+  答案，动作是「等恢复」，那条分支根本不走：操作员答过了，剩下两条仍然 pending，
+  任务永远被挡着（`hitl.service.blocked_task_ids`）。结算现在住在**答案落地**那条
+  路上。而且问题由它问的那个状态标识：一条 `agent_aborted` 的 pending 问题不再被
+  `crashed` 的事件复用 —— 答案是记在状态上的，刹车也按状态读答案，复用等于把答案
+  记到错的状态上，同一份证据被一遍一遍地问。
+
+- **失败复核由一条规则退役，走每一条相位写入路径，而且只在写落库之后
+  （`backend/failure_review.py`、`backend/plan_state.py`、
+  `backend/routes/verification.py`、`backend/plan_scheduler/engine.py`）。**
+  退役过去只挂在状态机的迁移上，于是
+  从**强制写**（`PlanState.force_set_phase` —— 崩溃恢复与修复分派）或从路由
+  仓储的 CAS（`POST /api/verification/{id}/start`、调度器的重新接管）离开失败
+  相位的计划，那条复核一直 pending —— 而 pending 正是调度准入读的东西，于是
+  计划一直停在 `hitl_pending`，直到有人碰巧打开面板。现在规则只有一份
+  （`failure_review.retire_failure_reviews_on_phase_change`），每一条相位写入
+  都在**写落库之后**调它：写被吞掉时（数据库忙、CAS 被拒）库里还停在旧相位，
+  而那时退役等于把一条「计划仍然在失败里」的问题藏起来。规则比较的两侧都走
+  `is_failure_terminal_phase`，于是带空白的相位也算它本来的那个失败相位；计划
+  的身份是它的**目录**，而不是 legacy `plan_state.json` 里可能写着的那个
+  `plan_id` —— 按那个 id 退役，退役的是别的计划的问题。
+- **退役的失败复核是**结算**，不是暂停：它不可回答，也不再被显示
+  （`backend/failure_review.py`、`backend/routes/scheduler.py`、
+  `backend/routes/failure_review.py`、`backend/routes/hitl.py`）。** 退役过去
+  settle 成 `paused`，而那是**open** 的状态：它挡着调度闸门
+  （`hitl.service.BLOCKING_STATUSES`），`answer_decision` 也接受对它的回答 ——
+  而那个回答会走 `_submit_resume` 把计划恢复，于是通知里的旧按钮、旧 tab 就能
+  把一个早已离开失败相位的计划重新排队。现在它结算成 `unroutable`：问题不再被
+  问，不再挡调度，回答它是 `409`，`GET /api/hitl/{plan}/decisions` 不再列它，
+  详情页不再渲染它，`GET /api/plan/{id}/failure-review` 也不再交出它。计划已经
+  离开失败相位的复核**只有结算成功之后才被藏起来**：结算失败（数据库忙、磁盘
+  满）时决策仍然 pending，而 pending 的问题**仍然是个问题** —— 藏起来藏掉的正是
+  操作员还得处理的那个问题，而计划也不再被任何闸门挡着。
+- **终态提问的答案被消费掉（`backend/retry_ledger.py`、`backend/agent.py`）。**
+  框架问「这个任务该怎么办」的那条问题，答案过去**没有人读**：它躺在决策表里，
+  `skip` 与 `relaunch` 的效果完全一样（都没有），同一份崩溃证据被一遍一遍地问。
+  现在答案被记进任务的重拉账本条目里、记在它被给出的那个状态上，刹车从那里读
+  它（`retry_ledger.apply_retry_brake`）：`skip`（以及 `abort_plan`）把任务
+  **结掉** —— 不再重拉，也不再问人；`relaunch` 放行**恰好一次**额外尝试，而
+  那次尝试给出之后答案就作废了，任务同样被结掉。于是同一份崩溃证据只被问一次。
+- **失败复核的通告、显示与退役走同一条规则（`backend/failure_review.py`、
+  `backend/routes/scheduler.py`、`backend/plan_state.py`）。** 通告的闸门与读侧
+  过去用的是两份词表：通告在每一个终态相位上都发（`completed` 与
+  `archived` 也在内），而读侧只在失败类相位上保留复核 —— 于是一次失败可能
+  被通告出来，又被第一次读到它的轮询退役：操作员收到了失败通知，面板上却
+  找不到任何可读的东西。现在两侧共用一份具名单（`FAILURE_TERMINAL_PHASES`），
+  相位在判断之前先归一（`plan_state.normalize_phase` 加上 `plan_lifecycle`
+  的旧相位别名），所以仍写着 `terminal_failed` 的行会按它当年的相位判。已退役
+  （`unroutable`）的复核不再被同一轮的下一次通告复用 —— 新的失败拿到**新**的问题
+  —— 也不再出现在「待你审核」队列里，于是两个面板给出的是同一批。退役现在也
+  发生在**相位写入**上（`backend/plan_state.py`）：计划离开失败相位的那一刻
+  就把自己的复核退役了，而不只是等谁打开面板 —— 于是计划不会再被一个没人回答
+  的问题挡在调度之外。不属于这个计划的决策永远不会被退役，已经结掉的决策也
+  不会被写第二次。
+- **终态提问的历史重复项被结算掉，审计也只读一次决策表
+  （`backend/agent.py`）。** 去重只挡住了**新的**重复项，而旧版本留下的那些行
+  还在：同一个任务三条 pending，全都把这个任务挡在调度之外，于是回答其中一条
+  什么也不会变。现在审计把同一个任务的其它 pending 问题结算成 `unroutable`
+  —— 那些问题从来没有人被问过，而结掉的问题不再挡住调度（`paused` 挡：
+  paused 也算 open）。审计把计划的决策读一次就往下传，而不是每个任务读一遍
+  整张表；「哪些决策还 open」用的也是服务自己的词表
+  （`hitl.service.OPEN_STATUSES`），不是它的第二份拷贝。
+- **失败复核只在计划仍处于失败终态时才算等待中，同一个任务也只问一次
+  （`backend/agent.py`）。** 失败复核问的是一个**失败**了的计划，但读模型过去
+  只看那条决策是不是 `pending`，从不问计划后来到了哪儿 —— 于是重启过、做完了、
+  进了收尾的计划，面板上照样挂着一行，「待你审核」里照样躺着一条关于一个它
+  **已经不在的状态**的问题。现在算数的是相位的一份具名单
+  （`backend/failure_review.py` 的 `FAILURE_TERMINAL_PHASES` ——
+  `failed`、`stopped`、`verification_loop_stopped`），两个面板都按它过滤、
+  并且走的是同一个调用，所以它们不可能对同一个问题给出不同的判断；计划已经
+  离开这些相位的复核被 settle 成 `unroutable` —— 这个问题不再被问，不再挡住
+  调度，也不再能被回答。另外，终态审计过去每次都无条件提问，于是一个反复崩溃
+  的任务每崩一次就在面板上多一条一模一样的问题；现在同一个任务上还没结掉的
+  问题会被复用，而**问题的答案被消费掉**，不再是一句没人读的话（见下面那条
+  终态答案的条目）。
 - **干净合并后的重新验证是同步跑的，只有「派出去还没回来」才算交出去
   （`backend/verification_loop.py`）。** 收口闸门是在**当前这一轮里**把
   下一轮起起来的（树变了，所以刚通过的那一轮说的不是将被交付的那棵树），

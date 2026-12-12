@@ -41,6 +41,8 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import server  # noqa: E402
+from config_paths import resolve_state_db_path  # noqa: E402
+from failure_review import FAILURE_REVIEW_SOURCE  # noqa: E402
 from routes.failure_review import get_failure_review  # noqa: E402
 
 
@@ -86,14 +88,49 @@ def _plan_dir(plan_id: str = PLAN_ID) -> Path:
 
 
 def _seed_review(plan_id: str = PLAN_ID, payload: dict = None) -> Path:
-    """Write a failure-review sidecar for the plan, and return its directory."""
+    """Write a failure-review sidecar for the plan, and return its directory.
+
+    The sidecar names a decision, and **that decision has to exist**:
+    the read side only hands out a review that is still a question of
+    this plan — a ``decision_id`` nobody can answer is not handed out
+    (see :func:`failure_review.failure_review_state`).  So the row is
+    written here, with the id the record names, the way the workflow's
+    announcement writes it.
+    """
     directory = _plan_dir(plan_id)
     directory.mkdir(parents=True, exist_ok=True)
+    record = dict(SIDECAR if payload is None else payload)
+    _open_decision(plan_id, str(record.get("decision_id") or ""))
     (directory / "failure_review.json").write_text(
-        json.dumps(SIDECAR if payload is None else payload, ensure_ascii=False),
+        json.dumps(record, ensure_ascii=False),
         encoding="utf-8",
     )
     return directory
+
+
+def _open_decision(plan_id: str, decision_id: str) -> str:
+    """Write the pending failure-review decision the record names."""
+    if not decision_id:
+        return decision_id
+    from hitl.models import Decision
+    from hitl.store import HitlStore
+
+    with HitlStore(resolve_state_db_path()) as store:
+        store.insert(
+            Decision(
+                decision_id=decision_id,
+                plan_id=plan_id,
+                source=FAILURE_REVIEW_SOURCE,
+                task_id=None,
+                question="[failure_review] 验证失败：登录接口 500",
+                options=["ack"],
+                default_option="ack",
+                status="pending",
+                created_at="2026-11-19T12:00:00+00:00",
+                updated_at="2026-11-19T12:00:00+00:00",
+            )
+        )
+    return decision_id
 
 
 # ---------------------------------------------------------------------------

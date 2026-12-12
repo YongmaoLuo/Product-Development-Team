@@ -1803,7 +1803,7 @@ class PlanState:
         completed_phases_mode: str = "merge",
         *,
         epoch: Optional[int] = None,
-    ):
+    ) -> bool:
         # task #3.7: persist to ``plan_routing`` instead of writing
         # the legacy ``plan_state.json`` file. Falls back to no-op
         # when SQLite is unavailable (the legacy file is preserved
@@ -1824,8 +1824,15 @@ class PlanState:
         # retreats, the version does not move, and the attempt is
         # audited.  ``None`` (the default) is the unguarded write every
         # metadata setter has always made.
+        #
+        # **The return value says whether the write landed.**  A write
+        # that was swallowed — the database was busy, the CAS was
+        # refused — leaves the row saying the old phase, and a caller
+        # that acts on the new phase anyway acts on a phase that never
+        # happened.  The phase machinery uses that answer to decide
+        # whether the move really happened.
         self._state["last_updated"] = datetime.utcnow().isoformat() + "Z"
-        self._save_state_to_sqlite(
+        return self._save_state_to_sqlite(
             self._state,
             completed_phases_mode=completed_phases_mode,
             epoch=epoch,
@@ -1837,8 +1844,16 @@ class PlanState:
         completed_phases_mode: str = "merge",
         *,
         epoch: Optional[int] = None,
-    ) -> None:
+    ) -> bool:
         """Write the plan-state fields into ``plan_routing``.
+
+        **The return value says whether the write landed.**  ``True``
+        means the row now carries what this instance holds; ``False``
+        means the write was swallowed — the database was unavailable,
+        the CAS was refused, or the write raised — and the row still
+        carries the old phase.  A caller that moves a plan has to know
+        which of the two happened: the failure review about the old
+        phase may only be retired once the move is a fact.
 
         Delegates the column ownership to
         :meth:`RoutingRepository.write_plan_state`, which touches ONLY
@@ -1916,11 +1931,11 @@ class PlanState:
                 RoutingRepository,
             )
         except ImportError:
-            return
+            return False
         try:
             conn = _open_db(_state_db_path())
         except Exception:  # noqa: BLE001
-            return
+            return False
         current_phase = state.get("current_phase", "interview")
         try:
             _migrate(conn)
@@ -1988,6 +2003,9 @@ class PlanState:
             # terminal state.
             if getattr(exc, "reason_code", None) == _STALE_EPOCH_CODE:
                 raise
+            # The write was refused: the row still carries the old
+            # phase, so nothing landed.  The caller is told.
+            return False
         except ValueError:
             # A ValueError from the authority is a PROGRAMMER error:
             # the write asked for something that cannot be true (an
@@ -2000,9 +2018,12 @@ class PlanState:
             # and ``_transition_to`` rolls the in-memory phase back.
             raise
         except Exception:  # noqa: BLE001
-            pass
+            # The write failed: the row still carries the old phase, so
+            # nothing landed.  The caller is told.
+            return False
         finally:
             conn.close()
+        return True
 
     def _write_guarded_by_epoch(
         self,
@@ -2363,6 +2384,15 @@ class PlanState:
 
         The write belongs to :attr:`executor_epoch` when the caller set
         one; see :meth:`transition_to`.
+
+        **This is a phase write like any other**, so it retires the
+        plan's failure review on the same terms as the transition
+        machinery does: when the write really landed, and the plan left
+        a failure phase.  A forced write is how the crash recovery and
+        the repair dispatch move a plan out of
+        ``verification_loop_stopped`` — a phase the failure review is
+        about — and a review that was not retired there stayed pending
+        and kept the plan's schedule shut behind it.
         """
         if phase not in VALID_PHASES:
             raise ValueError(f"Invalid phase: {phase}. Must be one of {VALID_PHASES}")
@@ -2372,13 +2402,16 @@ class PlanState:
             if current and current not in self._state["completed_phases"]:
                 self._state["completed_phases"].append(current)
             self._state["current_phase"] = phase
-            self._save_state(epoch=self.executor_epoch)
+            landed = self._save_state(epoch=self.executor_epoch)
         except Exception:
             # The write was refused: the in-memory state has to go back
             # to what it was, or the plan would read as if the move had
             # happened.
             self._restore_state(snapshot)
             raise
+
+        if landed:
+            self._retire_failure_reviews(current, phase)
 
     def transition_to(self, phase: str):
         """Move the plan to ``phase``.
@@ -2561,7 +2594,7 @@ class PlanState:
                 # store must not break the phase machine.
                 self._write_verification_state(status=verification_status)
 
-            self._save_state(epoch=epoch)
+            landed = self._save_state(epoch=epoch)
         except Exception:
             # The write was refused.  The in-memory state has to go back
             # to what it was: a refused write must not leave the plan
@@ -2570,13 +2603,92 @@ class PlanState:
             self._restore_state(snapshot)
             raise
 
+        # The phase moved, so the failure review about the **old** phase
+        # may have moved out of date with it.  The retirement happens
+        # here — on the write path — and not only in the panel's read
+        # path: the scheduler's admission reads the pending decisions,
+        # so a plan whose failure review is still pending stays
+        # ``hitl_pending`` for as long as the question is open, and a
+        # plan that is started again must not stay parked because
+        # nobody happened to poll the panel.
+        #
+        # **Only when the write landed.**  The write above can be
+        # swallowed — the database was busy, the CAS was refused — and
+        # then the row still carries the old phase.  Retiring the review
+        # anyway would hide a question about a failure the plan is still
+        # in, and the plan would not even be held behind it any more.
+        if landed:
+            self._retire_failure_reviews(current, phase)
+
+    def _retire_failure_reviews(self, previous: str, phase: str) -> None:
+        """Retire the plan's failure review when the plan leaves a failure.
+
+        A failure review asks "what went wrong, and what should happen
+        next?" — a question about a plan that **failed**.  Once the plan
+        has left the failure phases, the question is about a state the
+        plan is no longer in, and it must not keep the plan's schedule
+        shut behind it.
+
+        The retirement is **not** the phase write's business to fail
+        over: it happens after the write has landed, it never raises,
+        and a failure review that cannot be retired is left pending —
+        which is the safe direction (the question stays answerable).
+
+        The **rule** lives in
+        :func:`failure_review.retire_failure_reviews_on_phase_change` —
+        the same rule the routing repository's compare-and-set uses, so
+        a plan whose phase was moved by either path is treated the same
+        way.
+
+        The **identity** of the plan is its directory
+        (:attr:`plan_dir`), not the ``plan_id`` a legacy
+        ``plan_state.json`` happens to carry: a legacy file may name
+        another plan, and retiring *that* plan's questions would settle
+        a question somebody else is waiting for.
+
+        The import is inside the function on purpose: ``failure_review``
+        imports this module, and a module-level import would be a
+        cycle.
+        """
+        try:
+            from failure_review import retire_failure_reviews_on_phase_change
+        except Exception:  # noqa: BLE001 - the phase write must not fail over this.
+            logger.warning(
+                "[plan_state] the failure review vocabulary could not be "
+                "imported; the failure review of plan %s was left alone",
+                self.plan_dir.name,
+                exc_info=True,
+            )
+            return
+        plan_id = str(self.plan_dir.name or "")
+        if not plan_id:
+            return
+        try:
+            retire_failure_reviews_on_phase_change(plan_id, previous, phase)
+        except Exception:  # noqa: BLE001 - a review that cannot be retired is not a failure.
+            logger.warning(
+                "[plan_state] the failure reviews of plan %s could not be "
+                "retired",
+                plan_id,
+                exc_info=True,
+            )
+
     def mark_phase_complete(self, phase: str):
         if phase not in self._state["completed_phases"]:
             self._state["completed_phases"].append(phase)
         self._save_state()
 
     def reset_to(self, phase: str):
-        """Reset state backward to a given phase, removing all subsequent progress."""
+        """Reset state backward to a given phase, removing all subsequent progress.
+
+        **A rewind is a phase write like any other**, so it retires the
+        plan's failure review on the same terms the transition
+        machinery does: when the write really landed, and the plan left
+        a failure phase.  A plan that failed and is rewound to
+        ``prd_generation`` (the regenerate paths) is not asking about
+        that failure any more — the question would sit pending and hold
+        the plan's schedule shut behind it (``hitl_pending``).
+        """
         if phase not in VALID_PHASES:
             raise ValueError(f"Invalid phase: {phase}")
 
@@ -2591,6 +2703,11 @@ class PlanState:
         ]
         phase_idx = phase_order.index(phase)
 
+        # The phase the plan is in **before** the rewind — the failure
+        # review is about the phase the plan was in, and the rewind is
+        # what replaces it.
+        previous = self._state.get("current_phase", "")
+
         # Keep only completed phases up to (not including) the target
         self._state["completed_phases"] = [
             p for p in self._state["completed_phases"]
@@ -2601,7 +2718,16 @@ class PlanState:
         # ``replace`` — rewinding the plan is the ONE operation whose
         # purpose is to forget the history after the target phase.
         # Every other write merges (see ``_save_state_to_sqlite``).
-        self._save_state(completed_phases_mode="replace")
+        landed = self._save_state(completed_phases_mode="replace")
+
+        # The rewind landed → the plan has left the phase the failure
+        # review was asked about → the review is retired, on the same
+        # shared rule the transition machinery uses.  Only when the
+        # write landed: a write that did not land leaves the row
+        # carrying the old phase, and retiring then would throw away a
+        # question about a failure the plan is still in.
+        if landed:
+            self._retire_failure_reviews(previous, phase)
 
     # --- Review Rounds ---
 

@@ -8,15 +8,23 @@ What it reads
 -------------
 The announcement leaves a **sidecar** behind —
 ``<plan_dir>/failure_review.json`` — and this endpoint reads that file
-(:func:`failure_review.read_review`).  It does not query the decision
-store: the store is the decision's own, writable home, and a read-only
-consumer that went there would be a second reader of a table that the
-decision service also writes.  The sidecar is a snapshot of what was
-announced, which is exactly what a reader wants to show.
+(:func:`failure_review.read_review`).  The sidecar says **what** was
+announced; the decision store says **whether it is still a question**.
+A review that was retired — the plan left the failure phases, so the
+question is no longer asked — is settled, and the endpoint answers 404
+for it: handing it out would give the caller a ``decision_id`` to
+answer and a question about a failure the plan has already left behind.
+
+The store is read through the module that owns it
+(:func:`failure_review.failure_review_state`), and **only** read: the
+endpoint writes no decision, settles nothing, and does not create or
+change a file.  The decision store is the decision's own, writable
+home, and a read-only consumer that went there would be a second reader
+of a table that the decision service also writes.
 
 What it writes
 --------------
-Nothing.  The endpoint resolves a path and reads one file; it creates no
+Nothing.  The endpoint resolves a path and reads; it creates no
 file, stamps no phase, and settles no decision.  A read that also wrote
 would be a second writer of the plan's state.
 
@@ -91,12 +99,44 @@ def get_failure_review(plan_id: str) -> Dict[str, Any]:
     HTTPException: 404 when the plan has no review to show — no
         sidecar, a sidecar that does not parse, or one missing a field.
     """
+    # NOTE: this docstring is part of the **published contract** —
+    # FastAPI puts it into the OpenAPI schema, and the schema is
+    # frozen by ``tests/api/test_openapi_unchanged.py``.  It therefore
+    # does **not** mention the retired-review rule below; the rule is
+    # stated here instead, and in the module docstring.
+    #
+    # A retired review is settled: the plan has left the failure phases,
+    # the question is no longer asked, and it is not answerable.  Handing
+    # it out anyway would give the caller a ``decision_id`` to answer and
+    # a question about a failure the plan has already left behind — and
+    # answering it would resume a plan that is not the one that failed.
+    #
+    # The judgement is the **same** one the two panels and the detail
+    # view make (:func:`failure_review.failure_review_state`), so the
+    # four readers cannot disagree about one question.
+    #
+    # A sidecar that names a row the store does not hold (``missing``)
+    # and a sidecar that names another plan's row (``foreign``) answer
+    # 404 as well: handing either out would give the caller a
+    # ``decision_id`` that cannot be answered — there is no question
+    # there, or the question is somebody else's.
     plan_dir = _server._plan_dir(plan_id)
 
     review = _core.read_review(plan_dir)
 
     if review is None:
         raise HTTPException(404, REVIEW_NOT_FOUND_DETAIL)
+
+    decision_id = str(review.get("decision_id") or "")
+    if decision_id:
+        state = _core.failure_review_state(plan_id, decision_id)
+        if state in (
+            _core.REVIEW_SETTLED,
+            _core.REVIEW_STALE,
+            _core.REVIEW_MISSING,
+            _core.REVIEW_FOREIGN,
+        ):
+            raise HTTPException(404, REVIEW_NOT_FOUND_DETAIL)
 
     # ``read_review`` only answers with a record that carries all four
     # fields, so the reads below cannot fail on a missing key.

@@ -162,9 +162,15 @@ def test_detail_includes_failure_review_section(stub_status, plan_dir: Path) -> 
     详情视图要显示**同一段** problem + suggestion（R5）—— 通告写了什么，
     这里就显示什么，不是另写一遍。段落放在**首位**：它是操作员唯一要动
     的东西，应该先看见。已有的段落一个不少、一段不改，只是排在它后面。
+
+    旁路记录指向的是**真的**那条决策（:func:`announce_failure` 建的）:
+    读侧只把**还问着**的复核交给操作员 —— 一条不存在的决策没有按钮可按，
+    四个读侧对它的说法因此是同一句。
     """
     stub_status({"current_phase": "failed"})
-    record = _seed_sidecar(plan_dir)
+    decision_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
+    assert decision_id, "the failure must be announced as a decision"
+    record = _seed_sidecar(plan_dir, decision_id=decision_id)
 
     response = _detail()
 

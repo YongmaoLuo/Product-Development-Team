@@ -262,7 +262,17 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterator, List, Literal, Optional, Tuple
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Tuple,
+)
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -277,7 +287,20 @@ from config_paths import resolve_plans_dir, resolve_state_db_path
 # says **whether it is still waiting**.  The sidecar is read through
 # the module that wrote it, so the row the panel draws and the record
 # the announcement left behind cannot tell two different stories.
-from failure_review import build_question, read_review
+from failure_review import (
+    FAILURE_REVIEW_SOURCE,
+    RETIRED_FAILURE_REVIEW_NOTE,
+    REVIEW_FOREIGN,
+    REVIEW_MISSING,
+    REVIEW_SETTLED,
+    REVIEW_STALE,
+    build_question,
+    failure_review_phases,
+    failure_review_stale_plans,
+    failure_review_state,
+    read_review,
+    retire_failure_review,
+)
 from file_lock_protocol import locks_dir_for_plan
 
 # The human-in-the-loop service — the **module** is imported rather than
@@ -286,7 +309,6 @@ from file_lock_protocol import locks_dir_for_plan
 # a source that answers empty rather than an endpoint that answers
 # nothing.
 from hitl import service as _hitl_service
-from hitl.models import DecisionStatus
 from hitl.store import HitlStore
 from plan_scheduler.commands import (
     APPLIED,
@@ -621,8 +643,14 @@ def get_scheduler_state(
     operator with a broken panel and no way to tell an idle scheduler
     from a broken one.
     """
-    document = _scheduler_read_model(request, kind)
-    document["review_queue"] = _review_queue()
+    hitl_rows = _read_open_decisions()
+    failure_reviews = _failure_review_context(hitl_rows)
+    document = _scheduler_read_model(request, kind, failure_reviews)
+    # The **same** selection both panels use: the queue and the waiting
+    # rows are two views of one question, so they are handed one answer.
+    document["review_queue"] = _review_queue(
+        hitl_rows, failure_reviews.phases, failure_reviews.selection,
+    )
     # The finishing plans ride on this document rather than on a route
     # of their own: a second aggregate read would be a second answer
     # to the same question, and the panel would have two documents
@@ -631,8 +659,65 @@ def get_scheduler_state(
     return document
 
 
+class _FailureReviewContext(NamedTuple):
+    """What both panels judge a failure review by — read **once** per request.
+
+    ``announced``
+        The announced reviews, as ``(plan_id, review)`` pairs, read from
+        the sidecars.
+    ``phases``
+        The phase of every plan either panel has to judge.
+    ``selection``
+        The failure-review questions the two panels show: the
+        ``(plan_id, decision_id)`` pairs that are still questions, with
+        the text and the stamp of each.
+
+    The two panels are two views of **one** question, so they are given
+    one set of facts.  Reading the phases twice would let the two
+    panels see two different phases of the same plan (the plan moved in
+    between), and filtering twice would let the two panels answer two
+    different questions about one decision.
+    """
+
+    announced: List[Tuple[str, Dict[str, Any]]]
+    phases: Dict[str, Optional[str]]
+    selection: Dict[Tuple[str, str], Dict[str, str]]
+
+
+def _failure_review_context(
+    hitl_rows: List[Dict[str, Any]],
+) -> _FailureReviewContext:
+    """The announced failure reviews, the phases and the selection.
+
+    The two panels are two views of one question, so they are given one
+    set of facts: the announced reviews (read from the sidecars), the
+    phases of every plan either panel has to judge — the plans that
+    announced a review, plus the plans of the failure-review decisions
+    that are in the queue — and **the selection** the two panels share.
+
+    The phases are read **once** here, so the two panels cannot see two
+    different phases of the same plan, and the database is opened once
+    per request rather than once per panel.
+    """
+    announced = _announced_failure_reviews()
+    plan_ids = [plan_id for plan_id, _ in announced]
+    for row in hitl_rows:
+        if str(row.get("kind") or "") != FAILURE_REVIEW_SOURCE:
+            continue
+        plan_id = str(row.get("plan_id") or "")
+        if plan_id:
+            plan_ids.append(plan_id)
+    phases = failure_review_phases(plan_ids)
+    selection = _failure_review_selection(announced, hitl_rows, phases)
+    return _FailureReviewContext(
+        announced=announced, phases=phases, selection=selection,
+    )
+
+
 def _scheduler_read_model(
-    request: Request, kind: str = KIND_ALL
+    request: Request,
+    kind: str = KIND_ALL,
+    failure_reviews: Optional[_FailureReviewContext] = None,
 ) -> Dict[str, Any]:
     """The engine's read model, with the finishing stage's waits in it.
 
@@ -648,7 +733,8 @@ def _scheduler_read_model(
 
     if engine is None:
         return _state_with_waiting(
-            _with_phase_labels(_apply_kind(_empty_snapshot(), kind))
+            _with_phase_labels(_apply_kind(_empty_snapshot(), kind)),
+            failure_reviews,
         )
 
     try:
@@ -659,7 +745,8 @@ def _scheduler_read_model(
         # answering.  The failure is logged rather than swallowed.
         logger.exception("the scheduler's snapshot could not be read")
         return _state_with_waiting(
-            _with_phase_labels(_apply_kind(_empty_snapshot(), kind))
+            _with_phase_labels(_apply_kind(_empty_snapshot(), kind)),
+            failure_reviews,
         )
 
     if not isinstance(snapshot, Mapping):
@@ -674,11 +761,13 @@ def _scheduler_read_model(
             type(snapshot).__name__,
         )
         return _state_with_waiting(
-            _with_phase_labels(_apply_kind(_empty_snapshot(), kind))
+            _with_phase_labels(_apply_kind(_empty_snapshot(), kind)),
+            failure_reviews,
         )
 
     return _state_with_waiting(
-        _with_phase_labels(_apply_kind(dict(snapshot), kind))
+        _with_phase_labels(_apply_kind(dict(snapshot), kind)),
+        failure_reviews,
     )
 
 
@@ -969,8 +1058,17 @@ def _failure_review_payload(plan_id: str) -> Optional[Dict[str, Any]]:
     about the same failure.
 
     ``None`` means "there is nothing to show": no sidecar, a sidecar
-    that does not parse, or one missing a field.  Nothing here raises
-    — a broken record must not take the whole detail down with it.
+    that does not parse, one missing a field — or a review that is
+    **not a question any more**.  A retired review is settled, so it is
+    not asked and not answerable; showing it on the detail page would
+    hand the operator a ``decision_id`` they can answer and a question
+    about a failure the plan has already left behind.  The judgement is
+    the **same** one the two panels make
+    (:func:`failure_review.failure_review_state`), so the detail view
+    and the panels cannot disagree about one question.
+
+    Nothing here raises — a broken record must not take the whole
+    detail down with it.
     """
     try:
         plan_dir = _server._plan_dir(plan_id)
@@ -985,6 +1083,22 @@ def _failure_review_payload(plan_id: str) -> Optional[Dict[str, Any]]:
 
     if review is None:
         return None
+
+    decision_id = str(review.get("decision_id") or "")
+    if decision_id:
+        state = failure_review_state(plan_id, decision_id)
+        if state in (
+            REVIEW_SETTLED,
+            REVIEW_STALE,
+            REVIEW_MISSING,
+            REVIEW_FOREIGN,
+        ):
+            # The question is not asked any more (settled), or it is
+            # about a state the plan has left (stale), or there is no
+            # such question (missing), or it is somebody else's question
+            # (foreign).  Either way it must not be handed out as
+            # something to answer.
+            return None
 
     # ``read_review`` only answers with a record that carries all four
     # fields, so the reads below cannot fail on a missing key.  A field
@@ -2205,28 +2319,15 @@ def _failure_review_question(review: Mapping[str, Any]) -> str:
     )
 
 
-def _failure_review_waiting_rows() -> List[Dict[str, Any]]:
-    """The announced failures that are still waiting for a human.
+def _announced_failure_reviews() -> List[Tuple[str, Dict[str, Any]]]:
+    """The announced failure reviews, as ``(plan_id, review)`` pairs.
 
-    A plan that failed at the end was announced as a **decision**
-    (:func:`failure_review.announce_failure`): the announcement left a
-    sidecar behind, and the decision sits in the store waiting for an
-    answer.  This turns the two into the read model's waiting rows, so
-    the panel finds the question the same way it finds every other
-    waiting item.
-
-    Only the decisions that are still **pending** are listed.  A
-    decision that has been answered is not waiting any more, and a row
-    for it would say "this is waiting" about something that is over.
-
-    The row is not a countdown: a failure review has no deadline to
-    push out, so the row carries none and says it is not extendable
-    rather than inviting the operator to try.
-
-    Nothing here raises.  The panel polls this endpoint every few
-    seconds, so a plans root that is not there, a sidecar that cannot
-    be read and a store that cannot be opened are all answered with
-    "nothing is waiting" rather than with an error.
+    The sidecar is what :func:`failure_review.announce_failure` leaves
+    behind.  A plans root that is not there, a directory that is not a
+    plan and a sidecar that cannot be read are all "nothing is
+    announced" rather than an error: the panel polls this endpoint
+    every few seconds, and a source that fails is a source that
+    answers empty.
     """
     root = resolve_plans_dir()
     if not root.is_dir():
@@ -2253,48 +2354,277 @@ def _failure_review_waiting_rows() -> List[Dict[str, Any]]:
         if review is None:
             continue
         announced.append((entry.name, review))
+    return announced
 
-    if not announced:
-        return []
 
-    rows: List[Dict[str, Any]] = []
+def _settle_stale_failure_review(
+    store: Any, decision_id: str, plan_id: str
+) -> bool:
+    """Retire one failure-review question whose plan left the failure phases.
+
+    The retirement is **pending-only** and it checks that the decision
+    belongs to ``plan_id`` — both rules live in
+    :func:`failure_review.retire_failure_review`, so the two panels
+    cannot retire a question differently.
+
+    Two things are therefore **not** written on a steady-state poll:
+    a question that was already retired or answered is left alone, and
+    a question that belongs to another plan is left alone.  The write
+    lock is only taken when there is something to settle.
+
+    **The answer says whether the question was settled.**  A settlement
+    that failed — the database was busy, the disk was full — leaves the
+    question pending, and a pending question is still a question: the
+    caller must keep showing it, because hiding it would hide the very
+    problem the operator still has to see.  The failure is logged, and
+    the row stays.
+    """
+    retired = retire_failure_review(
+        decision_id, plan_id=plan_id, store=store,
+        # The note is the **one** note a retired failure review is
+        # settled with.  There used to be a second copy of it in this
+        # module: two copies of the same sentence are two answers to
+        # "why was this question retired", and only one of them was
+        # the one the module that writes the settlement uses.
+        note=RETIRED_FAILURE_REVIEW_NOTE,
+    )
+    if retired:
+        logger.info(
+            "the stale failure-review decision %s of plan %s was retired",
+            decision_id,
+            plan_id,
+        )
+        return True
+    logger.warning(
+        "the stale failure-review decision %s of plan %s could not be "
+        "settled; it stays pending and stays visible",
+        decision_id,
+        plan_id,
+    )
+    return False
+
+
+def _failure_review_selection(
+    announced: List[Tuple[str, Dict[str, Any]]],
+    hitl_rows: List[Dict[str, Any]],
+    phases: Dict[str, Optional[str]],
+) -> Dict[Tuple[str, str], Dict[str, str]]:
+    """The failure-review questions the two panels show — **one** set.
+
+    「等待中」 and 「待你审核」 are two views of **one** question, so they
+    must show **the same** questions.  They used to pick them from two
+    different places: the waiting rows came from the **sidecars** (one
+    decision per plan — the one the announcement named) and the review
+    queue came from **every open failure-review decision**.  A plan with
+    two pending failure reviews therefore had one on one panel and two
+    on the other: a question the operator sees in one place and not in
+    the other is a question nobody can rely on.
+
+    So the selection is computed **once**, here, and both panels take
+    it.  The candidates are the **union** of the two sources:
+
+    * the decisions the sidecars name — the announcement's own record;
+    * the open failure-review decisions — the questions a plan actually
+      asked.
+
+    The union, and not the intersection, because the orphan is a real
+    question: a plan that failed twice (two rounds, two decisions)
+    leaves the older decision pending, and it holds the plan's schedule
+    shut behind it (``hitl_pending``).  Hiding it from both panels would
+    leave a question nobody can see and nobody can answer.
+
+    A candidate is **kept** when it is still a question of this plan:
+
+    * ``waiting`` — the question is pending and the plan is still in a
+      failure phase: it is shown;
+    * ``unknown`` — the state could not be read: the doubt resolves
+      towards keeping the question;
+    * ``stale`` — the plan has left the failure phases: the question is
+      retired on the way out, and it is shown only if the retirement
+      failed (a pending question is still a question).
+
+    A candidate is **dropped** when it is not a question of this plan:
+    it is settled (answered, retired, defaulted), it is **missing** (the
+    sidecar names a row the store does not hold — there is no question
+    to show), or it is **foreign** (the decision belongs to another
+    plan — a copied sidecar must not put a row on this plan's panel,
+    and the row could never be answered from here).
+
+    Parameters
+    ----------
+    announced:
+        The announced reviews, as ``(plan_id, review)`` pairs.
+    hitl_rows:
+        The open HITL decisions, as the queue reads them.
+    phases:
+        The phases of the plans, already read for this request.
+
+    Returns
+    -------
+    dict
+        ``(plan_id, decision_id)`` → the row's own fields (``question``
+        and ``created_at``).
+    """
+    candidates: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for row in hitl_rows:
+        if str(row.get("kind") or "") != FAILURE_REVIEW_SOURCE:
+            continue
+        plan_id = str(row.get("plan_id") or "")
+        decision_id = str(row.get("decision_id") or "")
+        if not plan_id or not decision_id:
+            continue
+        candidates[(plan_id, decision_id)] = {
+            "question": str(row.get("question") or ""),
+            "created_at": str(row.get("created_at") or ""),
+        }
+    for plan_id, review in announced:
+        decision_id = str(review.get("decision_id") or "")
+        if not plan_id or not decision_id:
+            continue
+        candidates.setdefault(
+            (plan_id, decision_id),
+            {
+                "question": _failure_review_question(review),
+                "created_at": str(review.get("created_at") or ""),
+            },
+        )
+    if not candidates:
+        return {}
+
+    plan_ids = sorted({plan_id for plan_id, _ in candidates})
+    stale = failure_review_stale_plans(plan_ids, phases=phases)
+
+    selected: Dict[Tuple[str, str], Dict[str, str]] = {}
     with _hitl_store() as store:
         if store is None:
-            return []
-        for plan_id, review in announced:
-            decision_id = str(review.get("decision_id") or "")
-            if not decision_id:
-                continue
-            try:
-                decision = store.get(decision_id)
-            except Exception:  # noqa: BLE001 — an unreadable row is not a failure.
-                logger.warning(
-                    "the failure-review decision %s could not be read",
-                    decision_id,
-                    exc_info=True,
-                )
-                continue
-            if decision is None:
-                continue
-            if getattr(decision, "status", None) != DecisionStatus.PENDING.value:
-                continue
-            rows.append(
-                {
-                    "plan_id": plan_id,
-                    "item_id": decision_id,
-                    "wait_type": _FAILURE_REVIEW_WAIT_TYPE,
-                    "question": _failure_review_question(review),
-                    "created_at": str(review.get("created_at") or ""),
-                    "deadline": None,
-                    "remaining_seconds": None,
-                    "extendable": False,
-                    "extensions_count": 0,
-                }
+            # The store could not be opened, so the state of every
+            # question is unknown.  Unknown is not a reason to hide a
+            # question: the doubt resolves towards keeping them all.
+            return dict(candidates)
+        for (plan_id, decision_id), fields in candidates.items():
+            state = failure_review_state(
+                plan_id, decision_id, stale=stale, store=store,
             )
+            if state in (REVIEW_MISSING, REVIEW_FOREIGN, REVIEW_SETTLED):
+                # No question, somebody else's question, or a question
+                # that is not asked any more: none of them is a row.
+                continue
+            if state == REVIEW_STALE:
+                # The plan has left the failure phases: the question is
+                # about a state the plan is no longer in.  Retire it and
+                # do not list it — but only if the retirement worked.
+                if _settle_stale_failure_review(store, decision_id, plan_id):
+                    continue
+            selected[(plan_id, decision_id)] = fields
+    return selected
+
+
+def _failure_review_waiting_rows(
+    announced: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
+    phases: Optional[Dict[str, Optional[str]]] = None,
+    selection: Optional[Dict[Tuple[str, str], Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
+    """The failures that are still waiting for a human.
+
+    A plan that failed at the end was announced as a **decision**
+    (:func:`failure_review.announce_failure`): the announcement left a
+    sidecar behind, and the decision sits in the store waiting for an
+    answer.  This turns the two into the read model's waiting rows, so
+    the panel finds the question the same way it finds every other
+    waiting item.
+
+    **The rows are the shared selection.**  「等待中」 and 「待你审核」
+    are two views of one question, so they show **the same** questions:
+    the selection is computed once (:func:`_failure_review_selection`)
+    and handed to both.  The waiting rows used to come from the
+    sidecars alone — one decision per plan — while the review queue
+    came from every open failure-review decision; a plan with two
+    pending failure reviews therefore had one row on one panel and two
+    on the other.
+
+    Only the decisions that are still **pending** are listed.  A
+    decision that has been answered is not waiting any more, and a row
+    for it would say "this is waiting" about something that is over.
+
+    **A failure review counts only while the plan is still in a
+    failure.**  The question is about a plan that failed; once the plan
+    has left the failure-shaped terminal phases — it is running again,
+    it finished, it is in the finishing stage — the question is about a
+    state the plan is no longer in, and it must not keep a row on the
+    panel.  The phases that count are
+    :data:`failure_review.FAILURE_TERMINAL_PHASES`, and the judgement
+    is made by :func:`failure_review.failure_review_stale_plans` —
+    the **same** judgement the 「待你审核」 queue makes, so the two
+    panels cannot disagree about one question.
+
+    A stale question is **retired** on the way out: it is settled, which
+    says the question is no longer asked and nobody waits for it any
+    more.
+
+    **A question is hidden only once it is settled.**  When the
+    settlement fails — the database is busy, the disk is full — the
+    question is still pending, and a pending question is still a
+    question: hiding it would hide the very problem the operator still
+    has to see, and the plan would not even be held behind it any more.
+    So a settlement that failed keeps the row.
+
+    The row is not a countdown: a failure review has no deadline to
+    push out, so the row carries none and says it is not extendable
+    rather than inviting the operator to try.
+
+    Nothing here raises.  The panel polls this endpoint every few
+    seconds, so a plans root that is not there, a sidecar that cannot
+    be read and a store that cannot be opened are all answered with
+    "nothing is waiting" rather than with an error.
+
+    Parameters
+    ----------
+    announced:
+        The announced reviews, when the caller has already read them.
+        ``None`` means "read them here".
+    phases:
+        The phases of the plans, when the caller has already read them.
+        ``None`` means "read them here" — the panel reads them **once**
+        per request and hands the same map to both readers, so the two
+        panels cannot see two different phases of the same plan.
+    selection:
+        The questions the two panels share, when the caller has already
+        computed them.  ``None`` means "compute them here" — and then
+        this panel and the review queue would each compute their own,
+        so a caller that wants the two panels to agree must hand the
+        same selection to both.
+    """
+    if announced is None:
+        announced = _announced_failure_reviews()
+    if phases is None:
+        phases = failure_review_phases([plan_id for plan_id, _ in announced])
+    if selection is None:
+        selection = _failure_review_selection(
+            announced, _read_open_decisions(), phases,
+        )
+
+    rows: List[Dict[str, Any]] = []
+    for (plan_id, decision_id), fields in sorted(selection.items()):
+        rows.append(
+            {
+                "plan_id": plan_id,
+                "item_id": decision_id,
+                "wait_type": _FAILURE_REVIEW_WAIT_TYPE,
+                "question": fields.get("question", ""),
+                "created_at": fields.get("created_at", ""),
+                "deadline": None,
+                "remaining_seconds": None,
+                "extendable": False,
+                "extensions_count": 0,
+            }
+        )
     return rows
 
 
-def _state_with_waiting(snapshot: Mapping[str, Any]) -> Dict[str, Any]:
+def _state_with_waiting(
+    snapshot: Mapping[str, Any],
+    failure_reviews: Optional[_FailureReviewContext] = None,
+) -> Dict[str, Any]:
     """The read model with the finishing stage's waits in it.
 
     The rows the engine already carries are kept: they are the same
@@ -2308,6 +2638,19 @@ def _state_with_waiting(snapshot: Mapping[str, Any]) -> Dict[str, Any]:
     the panel polls this endpoint every few seconds: a source that
     fails is a source that answers empty, so the endpoint keeps
     answering and the operator keeps a panel to look at.
+
+    Parameters
+    ----------
+    snapshot:
+        The engine's own read model.
+    failure_reviews:
+        The announced failure reviews, the phases of the plans both
+        panels judge and the selection they share, when the caller has
+        already read them.  The panel reads them **once** per request
+        and hands the same map to both readers, so the two panels cannot
+        see two different phases of the same plan, cannot show two
+        different sets of questions — and the database is opened once,
+        not twice.
     """
     document = dict(snapshot)
     rows: List[Dict[str, Any]] = [
@@ -2333,7 +2676,12 @@ def _state_with_waiting(snapshot: Mapping[str, Any]) -> Dict[str, Any]:
     # The failure reviews are merged the same way: a question that is
     # already on the panel is one question, however many records
     # mention it.
-    for row in _failure_review_waiting_rows():
+    announced = phases = selection = None
+    if failure_reviews is not None:
+        announced = failure_reviews.announced
+        phases = failure_reviews.phases
+        selection = failure_reviews.selection
+    for row in _failure_review_waiting_rows(announced, phases, selection):
         key = (str(row.get("plan_id")), str(row.get("item_id")))
         if key in known:
             continue
@@ -2375,7 +2723,105 @@ def _approval_wait_rows() -> List[Dict[str, Any]]:
     ]
 
 
-def _review_queue() -> Dict[str, List[Dict[str, Any]]]:
+def _drop_stale_failure_reviews(
+    hitl_rows: List[Dict[str, Any]],
+    phases: Optional[Dict[str, Optional[str]]] = None,
+    selection: Optional[Dict[Tuple[str, str], Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
+    """The rows the 「待你审核」 queue keeps.
+
+    The waiting rows and this list are two views of **one** question,
+    so they are filtered by **one** rule — and by one **selection**:
+    the set :func:`_failure_review_selection` computes.  Two panels that
+    judged the questions separately would drift, and the operator would
+    see the same review on one panel and not on the other — which is
+    worse than seeing it on neither.
+
+    **Only a pending failure review is in the queue.**  A retired one is
+    not waiting for anybody: a retired failure review is one whose plan
+    has left the failure phases, so the question is no longer asked.  A
+    retired question that stayed in the queue would show the operator a
+    question about a failure that is not the current one — and answering
+    it would resume a plan that is not the one that failed.  The two
+    panels therefore share **one** selection set: the same pending-only
+    rule, and the same staleness rule.
+
+    A stale question is retired on the way out — it is settled, which
+    says the question is no longer asked and nobody waits for it any
+    more.  The transition is pending-only, so the second panel to reach
+    it finds it settled and writes nothing.
+
+    **A question is dropped only once it is settled.**  When the
+    settlement fails, the question is still pending, and a pending
+    question is still a question: dropping it would hide the very
+    problem the operator still has to see, and the plan would not even
+    be held behind it any more.  So a settlement that failed keeps the
+    row.
+
+    Parameters
+    ----------
+    hitl_rows:
+        The open HITL decisions, as the queue reads them.
+    phases:
+        The phases of the plans, when the caller has already read them.
+        ``None`` means "read them here".
+    selection:
+        The questions the two panels share, when the caller has already
+        computed them.  ``None`` means "compute them here".
+
+    Returns
+    -------
+    list of dict
+        The rows the queue keeps: every row that is not a failure
+        review, plus the failure reviews that are in the shared
+        selection — the ones that are still **pending** and whose plan is
+        still in a failure.
+    """
+    candidates = [
+        row
+        for row in hitl_rows
+        if str(row.get("kind") or "") == FAILURE_REVIEW_SOURCE
+    ]
+    if not candidates:
+        return hitl_rows
+
+    if selection is None:
+        context = _failure_review_context(hitl_rows)
+        selection = _failure_review_selection(
+            context.announced,
+            hitl_rows,
+            phases if phases is not None else context.phases,
+        )
+
+    keep = set(selection)
+    return [
+        row
+        for row in hitl_rows
+        if str(row.get("kind") or "") != FAILURE_REVIEW_SOURCE
+        or (str(row.get("plan_id") or ""), str(row.get("decision_id") or "")) in keep
+    ]
+
+
+def _read_open_decisions() -> List[Dict[str, Any]]:
+    """The open HITL decisions, or an empty list.
+
+    **A source that cannot be read is an empty source.**  The panel
+    polls this endpoint every five seconds: a decision store that is
+    momentarily unreadable must cost the operator the *decisions*, not
+    the panel.  The failure is logged rather than swallowed.
+    """
+    try:
+        return list(_hitl_service.list_open_decisions() or [])
+    except Exception:
+        logger.exception("the open HITL decisions could not be read")
+        return []
+
+
+def _review_queue(
+    hitl_rows: Optional[List[Dict[str, Any]]] = None,
+    phases: Optional[Dict[str, Optional[str]]] = None,
+    selection: Optional[Dict[Tuple[str, str], Dict[str, str]]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
     """The 「待你审核」 queue: what is waiting for the operator's answer.
 
     Two sources, folded into one document with three fixed groups by
@@ -2393,13 +2839,24 @@ def _review_queue() -> Dict[str, List[Dict[str, Any]]]:
     momentarily unreadable must cost the operator the *decisions*, not
     the panel.  The failure is logged rather than swallowed, the failed
     source answers empty, and the other source carries on.
+
+    Parameters
+    ----------
+    hitl_rows:
+        The open HITL decisions, when the caller has already read them.
+        ``None`` means "read them here".
+    phases:
+        The phases of the plans, when the caller has already read them.
+        ``None`` means "read them here" — the panel reads the phases
+        **once** per request and hands the same map to both readers, so
+        the two panels cannot disagree about one question.
+    selection:
+        The questions the two panels share, when the caller has already
+        computed them.  ``None`` means "compute them here".
     """
-    hitl_rows: List[Dict[str, Any]] = []
-    try:
-        hitl_rows = list(_hitl_service.list_open_decisions() or [])
-    except Exception:
-        logger.exception("the open HITL decisions could not be read")
-        hitl_rows = []
+    if hitl_rows is None:
+        hitl_rows = _read_open_decisions()
+    hitl_rows = _drop_stale_failure_reviews(hitl_rows, phases, selection)
 
     wait_rows: List[Dict[str, Any]] = []
     try:

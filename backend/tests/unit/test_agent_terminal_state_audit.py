@@ -368,7 +368,7 @@ def test_an_answered_question_clears_the_kill_count(plan_dir, monkeypatch):
     )
 
     agent = _agent(plan_dir, [], monkeypatch)
-    assert agent._clear_answered_terminal_state_decisions(plan_dir) == 1
+    assert agent._consume_answered_terminal_state_decisions(plan_dir) == 1
     assert retry_ledger.read_task_entry(plan_dir, "t1")["consecutive_kills"] == 0
 
 
@@ -388,7 +388,7 @@ def test_a_pending_question_clears_nothing(plan_dir, monkeypatch):
     )
 
     agent = _agent(plan_dir, [], monkeypatch)
-    assert agent._clear_answered_terminal_state_decisions(plan_dir) == 0
+    assert agent._consume_answered_terminal_state_decisions(plan_dir) == 0
     assert retry_ledger.read_task_entry(plan_dir, "t1")["consecutive_kills"] == 1
 
 
@@ -408,7 +408,7 @@ def test_a_question_from_another_source_clears_nothing(plan_dir, monkeypatch):
     )
 
     agent = _agent(plan_dir, [], monkeypatch)
-    assert agent._clear_answered_terminal_state_decisions(plan_dir) == 0
+    assert agent._consume_answered_terminal_state_decisions(plan_dir) == 0
     assert retry_ledger.read_task_entry(plan_dir, "t1")["consecutive_kills"] == 1
 
 

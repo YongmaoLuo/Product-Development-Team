@@ -2230,6 +2230,16 @@ class PlanSchedulerEngine:
         # again.  A failure here is not fatal: the execution row is
         # what the facts read, and the phase is what the plan's own
         # lifecycle reads.
+        #
+        # The phase the plan is in **now** is read before the write: the
+        # rule the retirement follows asks where the plan was, and the
+        # row only says that until the write lands.
+        previous_phase: Optional[str] = None
+        try:
+            row = RoutingRepository(self._conn).current(plan_id)
+            previous_phase = (row or {}).get("current_phase")
+        except Exception:  # noqa: BLE001 — 读不到就不知道从哪儿来
+            previous_phase = None
         try:
             RoutingRepository(self._conn).try_mark_phase(
                 plan_id,
@@ -2245,7 +2255,52 @@ class PlanSchedulerEngine:
                 type(exc).__name__,
                 exc,
             )
+        else:
+            # The phase really moved → the plan may have left a failure
+            # phase (``stopped`` is one), and the failure review about
+            # that failure is stale from this moment on.  The retirement
+            # is **the same rule** the plan-state layer uses
+            # (:func:`failure_review.retire_failure_reviews_on_phase_change`),
+            # and it happens after the write landed.
+            self._retire_failure_reviews_after_phase_change(
+                plan_id, previous_phase, EXECUTING_PHASE,
+            )
         return True
+
+    def _retire_failure_reviews_after_phase_change(
+        self,
+        plan_id: str,
+        previous_phase: Optional[str],
+        new_phase: str,
+    ) -> None:
+        """Retire the plan's failure review after a phase write landed.
+
+        A failure review is a question about a plan that **failed**.  Once
+        the plan has left the failure phases, the question is about a
+        state the plan is no longer in — and a pending question holds the
+        plan's schedule shut behind it.
+
+        The retirement is **the same rule** the plan-state layer uses
+        (:func:`failure_review.retire_failure_reviews_on_phase_change`),
+        and it happens after the write landed.
+
+        Never raises: a question that cannot be retired is left pending,
+        which is the safe direction.
+        """
+        try:
+            from failure_review import retire_failure_reviews_on_phase_change
+
+            retire_failure_reviews_on_phase_change(
+                plan_id, previous_phase, new_phase,
+            )
+        except Exception:  # noqa: BLE001 — 一个问题退役不了不是失败。
+            log.warning(
+                "[scheduler] the failure reviews of plan %s could not be "
+                "retired after the phase moved to %s",
+                plan_id,
+                new_phase,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------
     # The commands

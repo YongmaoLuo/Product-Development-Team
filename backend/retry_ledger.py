@@ -137,6 +137,11 @@ __all__ = [
     "BRAKE_FIRST_KILL",
     "BRAKE_WINDOW",
     "BRAKE_ABSOLUTE_CAP",
+    "BRAKE_HUMAN_DECISION",
+    "TERMINAL_ANSWER_SKIP",
+    "TERMINAL_ANSWER_RELAUNCH",
+    "TERMINAL_ANSWER_ABORT_PLAN",
+    "TERMINAL_SETTLING_ANSWERS",
     "RETRY_WINDOW_SECONDS",
     "RETRY_ABSOLUTE_CAP",
     "RETRY_LEDGER_FILENAME",
@@ -154,6 +159,7 @@ __all__ = [
     "record_executor_kill",
     "note_task_success",
     "note_hitl_answered",
+    "note_terminal_state_answer",
     "apply_retry_brake",
     "count_uncommitted_changes",
     "task_commit_exists",
@@ -253,6 +259,30 @@ BRAKE_ABSOLUTE_CAP = "absolute_cap"
 
 #: The state is not one the brake governs.
 BRAKE_NOT_APPLICABLE = "not_applicable"
+
+#: The brake did not trip: a **human** already decided about this task.
+#:
+#: The brake is the framework's own arithmetic — how many times a task
+#: was killed, inside which window.  A human's answer is not
+#: arithmetic, and it outranks it: the answer says what happens to the
+#: task, and the brake reads it before it counts anything.
+BRAKE_HUMAN_DECISION = "human_decision"
+
+#: The answer that says "this task does not run again".
+TERMINAL_ANSWER_SKIP = "skip"
+
+#: The answer that says "run this task one more time".
+TERMINAL_ANSWER_RELAUNCH = "relaunch"
+
+#: The answer that says "give the plan up".
+TERMINAL_ANSWER_ABORT_PLAN = "abort_plan"
+
+#: The answers that say the task is **settled**: it is not re-launched
+#: and nobody is asked about it again.
+TERMINAL_SETTLING_ANSWERS = frozenset({
+    TERMINAL_ANSWER_SKIP,
+    TERMINAL_ANSWER_ABORT_PLAN,
+})
 
 #: How long after the **first** kill of a consecutive run a second kill
 #: counts as the same incident.  Measured from the first kill, never
@@ -817,6 +847,32 @@ def _normalise_entry(entry: Any) -> Dict[str, Any]:
             if _non_empty_text(entry.get("hitl_decision_id"))
             else None
         ),
+        "terminal_state_answer": _normalise_terminal_state_answer(
+            entry.get("terminal_state_answer")
+        ),
+    }
+
+
+def _normalise_terminal_state_answer(answer: Any) -> Optional[Dict[str, Any]]:
+    """The recorded human answer, or ``None``.
+
+    The answer is only usable when it names an **option** and the
+    **state** it was given for: an answer about a crash says nothing
+    about a stall, and the brake compares the two before it acts on it.
+    """
+    if not isinstance(answer, dict):
+        return None
+    option = str(answer.get("option") or "").strip()
+    state = str(answer.get("state") or "").strip()
+    if not option or not state:
+        return None
+    decision_id = str(answer.get("decision_id") or "").strip()
+    return {
+        "option": option,
+        "state": state,
+        "decision_id": decision_id or None,
+        "at": _coerce_seconds(answer.get("at")),
+        "granted": bool(answer.get("granted")),
     }
 
 
@@ -996,24 +1052,46 @@ def apply_retry_brake(
     aborted sub-agent, a re-dispatch and a completion all have their own
     answer and none of them is "re-launch the executor".
 
+    **A human's answer comes first.**  The brake is the framework's own
+    arithmetic — how many times a task was killed, inside which window
+    — and a human's answer to *"what should happen to this task?"* is
+    not arithmetic.  When the task's ledger carries that answer for
+    this state, it decides:
+
+    * ``skip`` / ``abort_plan`` — the task is **settled**: it is not
+      re-launched, nobody is asked about it again, and the standing
+      answer stays in force;
+    * ``relaunch`` — the task gets **exactly one** more attempt.  The
+      attempt is granted once; when it has been granted, the answer is
+      spent, and the task is settled the same way ``skip`` settles it.
+
+    So the same crash evidence is never asked about twice: the answer
+    that settled it is still in the ledger, and the brake reads it.
+
     **Never raises.**
     """
     try:
+        task_id = str(getattr(verdict, "task_id", "") or "")
+        state = str(getattr(verdict, "state", "") or "")
+        decided = _apply_terminal_state_answer(plan_dir, task_id, state)
+        if decided is not None:
+            return decided
         if not getattr(verdict, "retry_subject_to_brake", False):
-            task_id = str(getattr(verdict, "task_id", "") or "")
-            action = str(getattr(verdict, "action", ACTION_HITL) or ACTION_HITL)
             entry = read_task_entry(plan_dir, task_id)
             return BrakeDecision(
                 task_id=task_id,
-                state=str(getattr(verdict, "state", "") or ""),
+                state=state,
                 retry=False,
                 brake=BRAKE_NOT_APPLICABLE,
-                action=action,
+                action=str(getattr(verdict, "action", ACTION_HITL) or ACTION_HITL),
                 consecutive_kills=_coerce_count(entry.get("consecutive_kills")),
                 first_killed_at=_coerce_seconds(entry.get("first_killed_at")),
                 last_killed_at=_coerce_seconds(entry.get("last_killed_at")),
                 alert=False,
-                hitl_required=action == ACTION_HITL,
+                hitl_required=(
+                    str(getattr(verdict, "action", ACTION_HITL) or ACTION_HITL)
+                    == ACTION_HITL
+                ),
                 shorter_timeout=bool(getattr(verdict, "shorter_timeout", False)),
                 reason=str(getattr(verdict, "reason", "") or ""),
             )
@@ -1044,6 +1122,92 @@ def apply_retry_brake(
             reason="the brake could not be read; asking a human is the "
                    "safe side",
         )
+
+
+def _apply_terminal_state_answer(
+    plan_dir: Any, task_id: str, state: str,
+) -> Optional[BrakeDecision]:
+    """What the human's answer to the terminal-state question says now.
+
+    ``None`` means "the answer does not apply": there is none, it was
+    given for another state, or the one attempt it authorised has
+    already been granted.
+    """
+    if not task_id or not state:
+        return None
+    entry = read_task_entry(plan_dir, task_id)
+    answer = entry.get("terminal_state_answer")
+    if not isinstance(answer, dict):
+        return None
+    if str(answer.get("state") or "") != state:
+        return None
+    option = str(answer.get("option") or "")
+    granted = bool(answer.get("granted"))
+
+    def _settled(reason: str) -> BrakeDecision:
+        return BrakeDecision(
+            task_id=task_id,
+            state=state,
+            retry=False,
+            brake=BRAKE_HUMAN_DECISION,
+            action=ACTION_HOLD_FOR_RESUME,
+            consecutive_kills=_coerce_count(entry.get("consecutive_kills")),
+            first_killed_at=_coerce_seconds(entry.get("first_killed_at")),
+            last_killed_at=_coerce_seconds(entry.get("last_killed_at")),
+            alert=False,
+            hitl_required=False,
+            shorter_timeout=False,
+            reason=reason,
+        )
+
+    if option in TERMINAL_SETTLING_ANSWERS:
+        return _settled(
+            "the human answered the terminal-state question with "
+            f"{option!r}: this task is not re-launched and is not asked "
+            "about again"
+        )
+
+    if option != TERMINAL_ANSWER_RELAUNCH:
+        return None
+
+    if granted:
+        # The one attempt this answer authorised has been given.  The
+        # answer is spent, and the task is settled: it is not
+        # re-launched again and nobody is asked about it again.
+        return _settled(
+            "the human authorised one more attempt with "
+            f"{option!r}, and that attempt has been given; this task is "
+            "not re-launched and is not asked about again"
+        )
+
+    # The answer authorises exactly one more attempt.  It is marked as
+    # granted here, so the next brake read does not grant a second one.
+    def _grant(entry_to_update: Dict[str, Any]) -> Dict[str, Any]:
+        recorded = entry_to_update.get("terminal_state_answer")
+        if isinstance(recorded, dict):
+            recorded = dict(recorded)
+            recorded["granted"] = True
+            entry_to_update["terminal_state_answer"] = recorded
+        return entry_to_update
+
+    _mutate_entry(plan_dir, task_id, _grant)
+    return BrakeDecision(
+        task_id=task_id,
+        state=state,
+        retry=True,
+        brake=BRAKE_HUMAN_DECISION,
+        action=ACTION_RETRY_ONCE,
+        consecutive_kills=_coerce_count(entry.get("consecutive_kills")),
+        first_killed_at=_coerce_seconds(entry.get("first_killed_at")),
+        last_killed_at=_coerce_seconds(entry.get("last_killed_at")),
+        alert=False,
+        hitl_required=False,
+        shorter_timeout=False,
+        reason=(
+            "the human answered the terminal-state question with "
+            f"{option!r}: one more attempt is granted"
+        ),
+    )
 
 
 def note_task_success(plan_dir: Any, task_id: Any) -> bool:
@@ -1086,6 +1250,67 @@ def note_hitl_answered(
         entry["last_killed_at"] = None
         if _non_empty_text(decision_id):
             entry["hitl_decision_id"] = str(decision_id)
+        return entry
+
+    _mutate_entry(plan_dir, wanted, _mutate)
+    return True
+
+
+def note_terminal_state_answer(
+    plan_dir: Any,
+    task_id: Any,
+    *,
+    option: Any,
+    state: Any,
+    decision_id: Optional[str] = None,
+) -> bool:
+    """Record what a human answered to the terminal-state question.
+
+    The question the framework asks a human about a task that died is
+    *"what should happen to it?"* — and the answer is **the only** thing
+    that says what happens to it.  Without this record the answer sat
+    in the decision table and nothing ever read it: the same crash was
+    asked again and again, and ``skip`` and ``relaunch`` had exactly
+    the same effect, which was none.
+
+    The answer is recorded **against the state it was given for**: an
+    answer about a crash says nothing about a stall, and the brake
+    compares the two before it acts.
+
+    **An answer is recorded once.**  The same decision is written again
+    by every audit that reads it, and a re-write must not undo what the
+    first write settled — in particular it must not hand back a
+    re-launch that was already granted.  So an answer that is already
+    there, under the same decision, is left exactly as it is.
+
+    Never raises.
+    """
+    wanted = str(task_id) if _non_empty_text(task_id) else ""
+    if not wanted:
+        return False
+    chosen = str(option or "").strip()
+    answered_state = str(state or "").strip()
+    if not chosen or not answered_state:
+        return False
+    asked = str(decision_id or "").strip() or None
+
+    def _mutate(entry: Dict[str, Any]) -> Dict[str, Any]:
+        recorded = entry.get("terminal_state_answer")
+        if isinstance(recorded, dict):
+            same_decision = (
+                asked is not None
+                and str(recorded.get("decision_id") or "") == asked
+            )
+            if same_decision:
+                # Already recorded — leave the grant alone.
+                return entry
+        entry["terminal_state_answer"] = {
+            "option": chosen,
+            "state": answered_state,
+            "decision_id": asked,
+            "at": time.time(),
+            "granted": False,
+        }
         return entry
 
     _mutate_entry(plan_dir, wanted, _mutate)

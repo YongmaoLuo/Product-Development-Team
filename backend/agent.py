@@ -3469,6 +3469,58 @@ REFINER_ESCALATION_SOURCE = "executor_refiner"
 #: kill count cleared.
 TERMINAL_STATE_DECISION_SOURCE = "executor_terminal_state"
 
+
+def _is_same_terminal_state_question(
+    decision: Any, task_id: Any, failure_class: Optional[str],
+) -> bool:
+    """Whether this decision is **the same question** as the one being asked.
+
+    A terminal-state question is identified by what the decision itself
+    carries: the plan it belongs to (the decisions handed down are the
+    plan's own), the source it was filed under, the task it is about —
+    and **the state it is about**.
+
+    **The state is part of the identity** because the answer is
+    recorded against it.  The question asked about a task that was
+    ``agent_aborted`` and the question asked about a task that
+    ``crashed`` are about two different things: the human's answer says
+    what should happen to *that* failure.  Reusing the first question
+    for the second event would file the answer against the wrong state,
+    and the brake — which reads the answer **by state**
+    (:func:`retry_ledger.apply_retry_brake`) — would never see it.  The
+    crash would then be asked about again and again, and the answer the
+    operator gave would sit in the ledger doing nothing.
+
+    The query (which open question is reused) and the settlement (which
+    open questions are duplicates of it) both go through **this**
+    function, so the two cannot drift apart: a question that is not
+    reused is not settled either, and the question that is settled is
+    the one that was reused.
+    """
+    if str(getattr(decision, "source", "")) != TERMINAL_STATE_DECISION_SOURCE:
+        return False
+    if str(getattr(decision, "task_id", "") or "") != str(task_id or ""):
+        return False
+    return str(getattr(decision, "failure_class", "") or "") == str(
+        failure_class or ""
+    )
+
+#: The decision states that are still **open** — the question may still
+#: be answered.  ``pending`` is waiting for an answer and ``paused`` is
+#: waiting for a human who may still come; the settled states
+#: (``answered`` / ``defaulted`` / ``unroutable``) are questions nobody
+#: is waiting for any more.
+#:
+#: The vocabulary itself is **not** written out here: it is
+#: :data:`hitl.service.OPEN_STATUSES` — the one the service and the
+#: store settle against.  A second copy of it would be a second answer
+#: to "which questions are still open", and the two would drift the
+#: moment the service's own list changes.
+#:
+#: The terminal-state question asks "is this question still open?"
+#: before it asks a new one — see
+#: :meth:`AutonomousAgent._open_terminal_state_decision`.
+
 #: The timeout a re-launch after a stall gets when the run named no
 #: shorter one.  A stall is a task that stopped making progress inside
 #: its budget, so giving it the same budget again is how a stall becomes
@@ -7976,22 +8028,54 @@ class AutonomousAgent:
         except Exception:  # noqa: BLE001 — an unreadable fact file is not a verdict
             return (True, False, False, False)
 
-    def _clear_answered_terminal_state_decisions(self, plan_dir: Path) -> int:
-        """Clear the kill count of every task whose question was answered.
+    def _consume_answered_terminal_state_decisions(
+        self,
+        plan_dir: Path,
+        decisions: Optional[List[Any]] = None,
+    ) -> int:
+        """Take the human's answer to every terminal-state question.
 
         A human saying "go on" is not overridden by arithmetic: the
         task's consecutive kill count starts again from zero.  The
         decisions are read through the one channel they are written
         down by, and only an ``answered`` one clears anything — a
         question still waiting for a human holds its task.
+
+        **The answer itself is recorded, not just its side effect.**
+        The question the framework asks about a task that died is *"what
+        should happen to it?"* — and until now nothing read the answer:
+        it sat in the decision table, ``skip`` and ``relaunch`` had
+        exactly the same effect (none), and the same crash evidence was
+        asked again and again.  So the answer is written into the task's
+        ledger entry, against the state it was given for, and the brake
+        reads it from there
+        (:func:`retry_ledger.apply_retry_brake`).
+
+        The decisions are read **once** by the audit and handed down
+        here, so a plan with twenty tasks does not read the whole
+        decision table twenty times.
+
+        **The answer also settles the duplicates.**  A task that kept
+        crashing can carry several pending copies of the same question
+        (the rows an older version of the de-duplication rule left
+        behind).  The operator answered one of them; the others would
+        keep the task blocked, because the scheduling gate holds a task
+        back while **any** question about it is open.  So the answer's
+        own path settles them — not the asking path, which the answer
+        may never reach.
         """
         try:
-            from retry_ledger import note_hitl_answered, read_task_entry
+            from retry_ledger import (
+                note_hitl_answered,
+                note_terminal_state_answer,
+                read_task_entry,
+            )
 
             plan_id = getattr(self, "plan_id", None)
             if not isinstance(plan_id, str) or not plan_id:
                 return 0
-            decisions = hitl_service.list_decisions(plan_id)
+            if decisions is None:
+                decisions = hitl_service.list_decisions(plan_id)
         except Exception:  # noqa: BLE001 — a store that cannot be read clears nothing
             return 0
 
@@ -8005,17 +8089,118 @@ class AutonomousAgent:
                 task_id = getattr(decision, "task_id", None)
                 if not isinstance(task_id, str) or not task_id:
                     continue
+                decision_id = str(getattr(decision, "decision_id", "") or "")
+                # **The answer is recorded first**, and it is recorded
+                # whatever the kill count is: the count is arithmetic and
+                # the answer is not.  The brake reads the recorded
+                # answer, and without it the answer had no effect at all.
+                note_terminal_state_answer(
+                    plan_dir, task_id,
+                    option=getattr(decision, "answer", None),
+                    state=getattr(decision, "failure_class", None),
+                    decision_id=decision_id,
+                )
+                # **The answer settles the other questions about this
+                # task.**  A task that kept crashing can carry several
+                # pending copies of the same question — the rows a
+                # previous version of the de-duplication rule left
+                # behind.  The operator answered **one** of them, and the
+                # scheduling gate holds a task back while **any**
+                # question about it is open: the other two would keep
+                # the task blocked forever, with the operator's answer
+                # already given.
+                #
+                # The settlement lives here — in the **answer's** path —
+                # and not in the asking path: the answer may land on a
+                # task whose brake never reaches the asking branch
+                # (the brake reads the answer and holds the task for
+                # resume), and in that case the duplicates would stay
+                # pending and the task would stay blocked.
+                self._settle_superseded_terminal_state_decisions(
+                    plan_id, task_id, decision_id, decisions,
+                    failure_class=getattr(decision, "failure_class", None),
+                )
                 entry = read_task_entry(plan_dir, task_id)
                 if int(entry.get("consecutive_kills") or 0) <= 0:
                     continue
                 note_hitl_answered(
                     plan_dir, task_id,
-                    decision_id=str(getattr(decision, "decision_id", "") or ""),
+                    decision_id=decision_id,
                 )
                 cleared += 1
             except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
                 continue
         return cleared
+
+    def _open_terminal_state_decision(
+        self,
+        plan_id: str,
+        task_id: str,
+        decisions: Optional[List[Any]] = None,
+        failure_class: Optional[str] = None,
+    ) -> Optional[str]:
+        """The open question already asked about this task, if there is one.
+
+        A task that keeps crashing is asked about **once**.  The brake
+        trips again on the next crash, the audit runs again, and the
+        question would be asked again — and the panel would show the
+        same question nine times, which is nine times the operator has
+        to read it and once the information they need.
+
+        The question is identified by the quadruple the decision itself
+        carries: the plan, the source it was filed under, the task it
+        is about, and **the state it is about**.  A question about
+        *another* task, another kind of question about this task, or
+        another state of this task is a different question — see
+        :func:`_is_same_terminal_state_question`, which is the one
+        definition of that identity.
+
+        **Open means open.**  A question that is still ``pending`` or
+        ``paused`` is a question somebody may still answer, so the new
+        event reuses it instead of asking again.  A question that was
+        ``answered``, ``defaulted`` or marked ``unroutable`` is
+        settled, and a new terminal event is allowed to ask again — a
+        task that crashed once and was answered is a task that may
+        crash again, and the human who answered it should get to
+        answer the next one too.
+
+        A store that cannot be read answers **"no open question"**:
+        asking again is the safe direction — the worst case is one
+        duplicate row, and the best case is that the operator sees a
+        question that would otherwise have gone unasked.
+
+        Parameters
+        ----------
+        plan_id:
+            The plan the question belongs to.
+        task_id:
+            The task the question is about.
+        decisions:
+            The plan's decisions, when the caller has already read
+            them.  The audit reads them **once** for the whole plan and
+            hands them down — a plan with twenty tasks must not read the
+            whole decision table twenty times.
+        failure_class:
+            The state the question is about.  It is part of the
+            question's identity: a question asked about another state is
+            another question.
+        """
+        if decisions is None:
+            try:
+                decisions = hitl_service.list_decisions(plan_id)
+            except Exception:  # noqa: BLE001 — a store that cannot be read asks again
+                return None
+        for decision in decisions:
+            if not _is_same_terminal_state_question(
+                decision, task_id, failure_class,
+            ):
+                continue
+            if str(getattr(decision, "status", "")) not in hitl_service.OPEN_STATUSES:
+                continue
+            decision_id = str(getattr(decision, "decision_id", "") or "")
+            if decision_id:
+                return decision_id
+        return None
 
     def _request_terminal_state_decision(
         self, task: SubTask, verdict: Any, decision: Any,
@@ -8027,6 +8212,37 @@ class AutonomousAgent:
         :meth:`_escalate_refiner_to_human` uses, and the only one a
         decision is written down by.  No notification, card or push is
         added here.
+
+        **The same question is asked once.**  A task that crashes
+        repeatedly trips the brake again and again, and each trip used
+        to put another identical question on the panel.  An open
+        question about the same task is reused instead — the operator
+        reads one question, and the human who answers it answers the
+        task, not the ninth copy of the question about it.
+
+        **The duplicates that are already there are settled.**  The
+        reuse above stops a *new* duplicate from being asked, but the
+        rows that a previous version of this rule left behind are still
+        there: three pending questions about the same task, all of them
+        blocking the task (the scheduling gate holds a task back while
+        **any** question about it is open).  Answering one of them would
+        leave the task blocked by the other two — the operator answered,
+        and nothing moved.  So the audit settles the other pending
+        questions about the same task as ``unroutable``: the question
+        was never put to anybody (the operator was asked the one that
+        is kept), and a settled question does not hold the schedule
+        shut.  ``paused`` would be the wrong word here — a paused
+        question still holds the scheduling gate shut, so the task would
+        stay blocked.
+
+        Parameters
+        ----------
+        task:
+            The task the question is about.
+        verdict:
+            The audit's verdict about the task.
+        decision:
+            The brake's decision about the task.
 
         Returns the decision id, or ``None`` when the question could not
         be asked.
@@ -8040,7 +8256,34 @@ class AutonomousAgent:
 
         from hitl.models import DecisionRequest
 
+        # The plan's decisions are read **once** by the audit and handed
+        # down through the agent: the audit walks the plan's tasks, and a
+        # plan with twenty tasks must not read the whole decision table
+        # twenty times.  A call that is not part of an audit reads them
+        # itself.
+        plan_decisions = getattr(self, "_audit_terminal_state_decisions", None)
+        if plan_decisions is None:
+            try:
+                plan_decisions = hitl_service.list_decisions(plan_id)
+            except Exception:  # noqa: BLE001 — a store that cannot be read asks again
+                plan_decisions = []
+
+        # The state the question is about.  It is part of the question's
+        # identity, so it is settled before the question is looked up.
         state = str(getattr(verdict, "state", "") or "")
+
+        existing = self._open_terminal_state_decision(
+            plan_id, task.id, plan_decisions, failure_class=state,
+        )
+        if existing:
+            # The duplicates that are already there are settled here, so
+            # that answering this one really does unblock the task.
+            self._settle_superseded_terminal_state_decisions(
+                plan_id, task.id, existing, plan_decisions,
+                failure_class=state,
+            )
+            return existing
+
         reason = str(getattr(decision, "reason", "") or getattr(verdict, "reason", ""))
         question = (
             f"Task [{task.id}] ended in state '{state}' and the framework "
@@ -8079,6 +8322,95 @@ class AutonomousAgent:
                 )
             return None
         return str(getattr(created, "decision_id", "") or "")
+
+    def _settle_superseded_terminal_state_decisions(
+        self,
+        plan_id: str,
+        task_id: str,
+        keep_decision_id: str,
+        decisions: Optional[List[Any]] = None,
+        failure_class: Optional[str] = None,
+    ) -> List[str]:
+        """Settle the pending questions about this task that are duplicates.
+
+        The question that is kept is the one the operator is asked.  The
+        other pending questions about the same ``(plan, source, task,
+        state)`` are **superseded** by it: nobody was ever asked those,
+        because the operator was asked the one that is kept.
+
+        The identity is the one :func:`_is_same_terminal_state_question`
+        defines — the **state** is part of it, because the answer is
+        recorded against the state.  A question about another state of
+        the same task is another question: it is not a duplicate of this
+        one, and settling it here would throw away a question nobody
+        answered.
+
+        They are settled as ``unroutable`` — the store's own word for a
+        question nobody was asked — and **not** as ``paused``: a paused
+        question still holds the scheduling gate shut
+        (:data:`hitl.service.BLOCKING_STATUSES`), so the task would stay
+        blocked and answering the kept question would change nothing.
+
+        Returns the ids of the decisions this call settled.
+        """
+        settled: List[str] = []
+        if decisions is None:
+            try:
+                decisions = hitl_service.list_decisions(plan_id)
+            except Exception:  # noqa: BLE001 — a store that cannot be read settles nothing
+                return settled
+        duplicates = [
+            str(getattr(decision, "decision_id", "") or "")
+            for decision in decisions
+            if _is_same_terminal_state_question(
+                decision, task_id, failure_class,
+            )
+            and str(getattr(decision, "status", "")) == "pending"
+            and str(getattr(decision, "decision_id", "") or "") != keep_decision_id
+        ]
+        if not duplicates:
+            return settled
+        try:
+            from hitl.store import HitlStore
+            from config_paths import resolve_state_db_path
+
+            with HitlStore(resolve_state_db_path()) as store:
+                for decision_id in duplicates:
+                    try:
+                        done = store.mark_unroutable(
+                            decision_id,
+                            note=(
+                                "superseded by the question {0}: the same "
+                                "question about this task was asked again"
+                            ).format(keep_decision_id),
+                        )
+                    except Exception:  # noqa: BLE001 — one bad row is not a failure.
+                        continue
+                    if done:
+                        settled.append(decision_id)
+        except Exception:  # noqa: BLE001 — a duplicate that cannot be settled is not a failure.
+            if self.logger:
+                self.logger.warning(
+                    "terminal_state_duplicate_settle_failed",
+                    (
+                        f"The duplicate questions about task [{task_id}] could "
+                        f"not be settled; the task stays blocked until they "
+                        f"are answered."
+                    ),
+                    task_id=task_id,
+                )
+            return settled
+        if settled and self.logger:
+            self.logger.info(
+                "terminal_state_duplicates_settled",
+                (
+                    f"{len(settled)} duplicate question(s) about task "
+                    f"[{task_id}] were superseded by {keep_decision_id}."
+                ),
+                task_id=task_id,
+                data={"settled": settled},
+            )
+        return settled
 
     def _audit_task_terminal_states(self) -> Dict[str, Any]:
         """Classify every task the plan claims is ``completed``, and act.
@@ -8132,7 +8464,25 @@ class AutonomousAgent:
                 record_retry,
             )
 
-            self._clear_answered_terminal_state_decisions(plan_dir)
+            # The plan's decisions are read **once** here and handed
+            # down to every task: the audit walks the plan's tasks, and
+            # a plan with twenty tasks must not read the whole decision
+            # table twenty times.
+            plan_id = getattr(self, "plan_id", None)
+            plan_decisions: Optional[List[Any]] = None
+            if isinstance(plan_id, str) and plan_id:
+                try:
+                    plan_decisions = hitl_service.list_decisions(plan_id)
+                except Exception:  # noqa: BLE001 — a store that cannot be read asks again
+                    plan_decisions = []
+
+            # The decisions are handed down to the asking method through
+            # the agent, so the method's own signature stays the three
+            # arguments it has always had.
+            self._audit_terminal_state_decisions = plan_decisions
+            self._consume_answered_terminal_state_decisions(
+                plan_dir, plan_decisions,
+            )
 
             for task in list(getattr(self.task_manager, "tasks", []) or []):
                 if getattr(task, "status", None) != "completed":
@@ -8236,6 +8586,10 @@ class AutonomousAgent:
                     "continues with the statuses it already had.",
                     exc_info=True,
                 )
+        finally:
+            # The decisions belong to this audit; a later call reads its
+            # own.
+            self._audit_terminal_state_decisions = None
         return summary
 
     def _dispatch_timeout_for(
