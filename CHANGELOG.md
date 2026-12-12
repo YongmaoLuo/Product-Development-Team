@@ -533,6 +533,127 @@ and this project adheres to
   `_note_failure` still counts repeats per family through `_lineage_id`,
   which is the question it was written to answer.
 
+- **A plan whose verification already passed can now start the finishing
+  stage once its requirement book is written
+  (`backend/routes/verification.py`).** The finishing stage was entered
+  from exactly one place — the verification gate in
+  `verification_loop._handle_passed_round` — and that gate asked whether
+  the plan declares a requirement book *at the moment the round passed*.
+  A plan that had no book then went straight to `completed`, the
+  finishing stage never ran, and nothing would run it later. A plan
+  whose book is written after the verdict was therefore stranded: it
+  passed, the workflow considered it over, and the book nobody ever read.
+  The new `POST /api/verification/{plan_id}/postprocess/start` is the
+  missing exit for that case, and it **re-runs nothing** — no
+  verification round, no verification report, no repair queue, no round
+  budget; the verdict is read, not produced. It refuses anything it
+  cannot vouch for, before anything is written or started: the phase
+  must be `completed` or `verification_passed` (`postprocess_failed`
+  has its own door, `/postprocess/resume`, and the answer points there),
+  `plan_verification.verification_status` must be exactly `passed` — so
+  a legacy `completed` plan with no verification row is refused, since
+  `completed` is also where a plan lands when its *execution* finished —
+  and `plans/{id}/postprocess.json` must exist and be a legal
+  requirement book.
+
+  The claim that the plan enters the finishing stage is **one atomic
+  compare-and-set** (`RoutingRepository.try_mark_phase`): of two calls
+  arriving at the same time exactly one wins and the other is refused
+  with a 409 — the phase write *is* the gate, so there is no window in
+  which two calls both pass it. The phase the route answers with is the
+  phase the compare-and-set actually wrote: a write that did not land
+  is a 500, never a `post_processing` that does not exist. If the stage
+  cannot be started after the claim was taken, the claim is given back —
+  the phase returns to where it came from and the route answers 5xx — so
+  a plan is never parked at `post_processing` with nothing running
+  behind it and no way back. Two more gates were added, and both of them
+  are refusals: a branch that is **behind its base** is refused with a
+  409, and that check is **read-only** (`git merge-base --is-ancestor`) —
+  it neither merges the base nor verifies again, because this route
+  re-runs nothing by contract; and a plan that already carries a
+  terminal `postprocess_report.json` is refused with a 409, because
+  `start()` recomputes the whole book from scratch and would repeat the
+  outward actions (a push, a pull request) of items that already ran.
+
+  A second review round closed five holes in that same route
+  (`backend/routes/verification.py`). The base-alignment gate used to
+  treat **every** git failure as "there is no tree here" and let the
+  start through — a `detected dubious ownership` repository, a missing
+  git, a timeout, a gone directory all silently switched the gate off.
+  Only git's own "not a git repository" answer means that now; every
+  other failure is a question that could not be answered, and a
+  question that could not be answered is refused (409
+  `base_alignment_unknown`) rather than allowed. The two read-only git
+  calls also carry their own short budget (10 s): this is a synchronous
+  request handler, not the background verification thread, and a hung
+  directory may not hold a request thread for two minutes. A plan with
+  a directory but **no routing row** is now answered 404 — the workflow
+  does not know that plan — instead of a 409 about a phase that does
+  not exist either. The import of `verification_loop` moved inside the
+  `try` that starts the stage, so an import that fails takes the same
+  road as a start that fails and gives the claim back. And the phase
+  change is announced **once**: the compare-and-set that took the claim
+  already publishes it, so the route's own second announcement — which
+  fired the same event twice for one phase change — is gone.
+
+  A third review round closed four more holes in the same route
+  (`backend/routes/verification.py`, `backend/postprocess/report.py`).
+  The base-alignment gate still failed open twice: a directory whose
+  repository metadata is **broken** (a deleted `.git/HEAD`, a `.git`
+  that points at a gitdir which is not there) gets git's "not a git
+  repository" answer just like a directory that never was a repository,
+  and a **bare** repository — or the `.git` directory itself — answers
+  `rev-parse --is-inside-work-tree` with `false` and a zero exit code.
+  Both were let through. Now only a directory that has **no** `.git` in
+  it at all may pass as "there is no tree here"; a broken repository and
+  a repository without a work tree are refused (409
+  `base_alignment_unknown`), and the answer says which of the two it
+  was. A plan whose project directory cannot be read out of the state
+  database is no longer treated as a plan that has no project directory:
+  the first is a question that could not be answered (refused), the
+  second is a plan with no tree (the stage goes on). A terminal report
+  that is **not UTF-8** used to escape the reader as an unclassified
+  crash and answer 500 — `UnicodeDecodeError` is a `ValueError`, not an
+  `OSError` — so it is now reported the same way a report that is not
+  JSON has always been reported: 409 `postprocess_report_unreadable`.
+  And the claim that takes the plan into the finishing stage is now a
+  **version** compare-and-set: the version the gates read travels with
+  the write, and every write to the routing row moves it, so a claim
+  that lands proves that nothing was written since the read — which is
+  what makes the give-back exact, putting the phase back where the
+  claim came from rather than where a concurrent writer left it. A plan
+  that was written between the read and the claim is refused (409
+  `phase_mismatch`) instead of being claimed from a phase nobody read.
+
+  A fourth review round closed three more holes in the same route
+  (`backend/routes/verification.py`). The base-alignment gate asked
+  "is there a `.git` **here**?" and read the absence of one as "there
+  is no repository here" — but a clone's metadata may live in an
+  **ancestor** of the tree, and git answers "not a git repository" for
+  a subdirectory of a broken clone exactly as it does for a directory
+  that never was one. The gate now asks the base-drift module's own
+  predicate (`base_drift._belongs_to_repository`, the one the normal
+  entry into the stage uses): it walks up the ancestors and asks
+  whether any of them carries the markers of a repository, so a broken
+  clone is refused (409 `base_alignment_unknown`) instead of being
+  mistaken for the absence of one. The "the project directory could
+  not be read" refusal was, in production, **unreachable**: the
+  shared helper it used swallows the state database's failures and
+  answers `None` for them, which is the same answer it gives for "this
+  plan has no project directory". The route therefore resolves the
+  project directory itself and keeps the two apart — an execution row
+  that cannot be read, or a state database that cannot be opened, is
+  now refused (409 `base_alignment_unknown`), while a plan that
+  really has no project directory still goes on. And the audit trail
+  now says **who** forced the phase: the authority's own audit row
+  records that a forced phase move happened and what it moved, but
+  its actor is the compare-and-set, so it cannot say that an
+  *operator* forced a terminal plan into the finishing stage through
+  this endpoint — the route writes its own record into the plan's
+  durable audit trail (`plans/{id}/logs/audit_events.jsonl`), one per
+  start and one per give-back, naming the endpoint, the phase the
+  plan came from and the phase it went to.
+
 ## [0.2.1] - 2026-12-02
 
 **PDT 0.2.1 — one writer for the state, a queue in front of the verification
