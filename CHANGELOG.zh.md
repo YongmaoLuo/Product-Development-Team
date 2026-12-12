@@ -11,6 +11,80 @@
 
 ### 判定语义变更
 
+- **干净合并后的重新验证是同步跑的，只有「派出去还没回来」才算交出去
+  （`backend/verification_loop.py`）。** 收口闸门是在**当前这一轮里**把
+  下一轮起起来的（树变了，所以刚通过的那一轮说的不是将被交付的那棵树），
+  而闸门从前把这一路的每一种结局都当成「交出去」。于是已经跑完的那一轮
+  把计划的服务留在原地、相位永远停在 `executing`：没人收服务，相位也没
+  人落定。现在被重新进入的那一轮会报告自己是哪一种结局 —— 它派了活出去，
+  还是它自己结束了 —— 而那两条「没有判决就结束」的早退（这一轮的服务不
+  可用；服务所有权被拒）现在把这一轮当成终态收尾，而不是把服务留给 nobody。
+  kill 没落地的暂停也不再被读成「操作员停掉了这一轮」：执行器已经回到
+  running，这一轮跑过了，它那次空转照旧计数。「连续空修复」的计数现在跟
+  着**每一个**结束这段 base-drift episode 的出口一起清零 —— 工作树不干净、
+  合并失败、冲突没变成任务、以及守卫自己那句「连续 3 次」—— 于是下一段
+  episode 从它自己的头几次机会开始，而不是继承上一段的旧数。写不进去的
+  计数现在会说出口（连计划、验证点与第几次尝试），不再是静悄悄地失败；
+  本来就是 0 的计数也不再重复写一次；而「冲突变成一条任务」现在只有一份
+  实现，不再有两个名字。
+
+- **验证通过的出口现在会说清自己是哪一种出口，收口闸门的派发也和另外两处
+  一样被计数，操作员停掉的轮次不再被算成一次空转
+  （`backend/verification_loop.py`、`backend/task_status.py`、
+  `backend/server.py`、`backend/routes/execution.py`、
+  `backend/routes/plans.py`）。** 一轮验证通过之后离开验证回路只有三种
+  可能：它结束了、它被拒绝了、或者它把活交出去了 —— 而从前从外面看，
+  这三种长得一模一样。于是修复回调即使在收口闸门刚刚派发了合并执行器
+  之后，也照样把这一轮标成终态，它的 `finally` 就会收掉计划的服务：
+  合并正要用的恰恰是那些被从底下收走的服务 —— 正是本 PR 已经在
+  auto-loop 路径上修掉的同一个缺陷。现在通过出口会返回自己是哪一种出口，
+  回调据此决定终态标志。收口闸门的 base-drift 派发现在也和另外两处
+  base-drift 派发一样被零进展守卫包住，所以「连续 3 次空派单就停」
+  在这条入口上同样成立。操作员**暂停或停掉**的那一轮不再被算成一次空
+  转：暂停不写验证状态，守卫因此以为这一轮还在跑，三次暂停就足以把
+  计划停掉并去问一个人 —— 问的还是操作员自己杀掉的合并。
+  「连续空转」的计数数的是**连续**的空转，所以它现在跟着它所属的那一段
+  一起结束：基准重新对齐、或者计划通过，都把这段计数清零 —— 否则下一段
+  的第一次空转就会落在 3 上并把计划停掉。而「这一行还会不会再跑」这份
+  词表现在只有一个出处：终态任务状态在所有曾经又抄了一遍的地方都改成
+  从 `backend/task_status.py` 读，其中一份多带的 `obsolete` 也去掉了 ——
+  `obsolete` 是操作员的那个 delta 动作，不是任何一行能带的态。
+
+- **base-drift 的零进展守卫现在数的是它真能读到的数，收口闸门的合并派发也
+  变成了「交出去」（`backend/verification_loop.py`、
+  `backend/verification_agent.py`、`backend/agent.py`、
+  `backend/task_status.py`、
+  `backend/state_machine/repositories/verification_repository.py`、
+  `backend/state_machine/repositories/plan_task_repository.py`）。**
+  「连续空转」的计数原先写在轮次行的 `plan_verification.results` 信封里，而
+  `init_round` 每轮都会清掉那个信封 —— 于是每一轮读回来的计数都是 0，
+  「连续 3 次」的界永远到不了，这个守卫只是个名字。现在计数住在计划的
+  `executor_state` 那一个跨轮次不清的列里，写入走同一个「在事务里合并」的
+  写者（`merge_executor_state`），因此不会踩掉别人的键。**因配额而停放**的
+  那一轮不再被算成一次空转，它的停驻理由也不再被改写成
+  `base_drift_conflicts`；`voided` / `superseded` 的合并任务（执行器根本不会
+  跑）也不再被当成进展。收口闸门的 base-drift 派发现在把 loop 的 `outcome`
+  一起交出去，于是它是「交出去」而不是「到此为止」：合并正要用的服务不再被
+  从底下收掉，相位也不再在合并执行器还在跑的时候被盖成 `completed`。合并任务
+  的写回检查现在读的是**执行器自己**的终态集合（单一真值源在
+  `backend/task_status.py`），于是执行器永远不会再跑的那一行（`failed`、
+  `superseded`）不会被当成任务交出去。base-drift 的人工问答换上自己的选项，
+  默认项是代码在没人回复时真正会做的事 —— 计划停着等人 —— 而不是三轮之前就
+  已经不再做的「重新生成」。另外，问题建不出来或提问本身抛异常时，终态判决
+  现在照样会写下去：一个停住却没有判决的计划，是没人会捡起来的计划。
+
+- **base-drift 的合并任务现在由父进程写入，没有进展的修复轮次现在会被计数
+  （`backend/verification_loop.py`）。** 验证 worker 是子进程：它拿到的是一份
+  状态库的临时拷贝，于是它写下的 base-drift 合并任务落在沙箱里，从来没有落在
+  修复执行器读的那份库里 —— 执行器看不到 open 任务，退出 0，计划就这样转圈。
+  现在由父进程自己写这条合并任务，走的是同一份「冲突变成任务」的实现
+  （`backend/verification_agent.py`），写完把那一行读回来才交出任务 id：
+  `persist_conflict_repair_task` 在读不回那一行、或那一行已是终态时返回
+  `False`，而 `_persist_base_drift_repair_task` 在这种情况下根本不交出 id，
+  于是「任务写进去了」和「执行器会捡起来它」不再长得一模一样。修复执行器返回
+  时合并任务仍是 `pending` 的那一轮，说明执行器什么都没捡起来 —— 这一轮没有
+  进展，现在会被计入；连续三次空转的修复轮次会让计划停下
+  （`base_drift_never_progressed`）并开出人工出口，而不是再开下一轮。
 - **父任务依赖自己的 sibling 子任务时，调度器不再空转（`backend/agent.py`）。**
   `_build_layers` 会把 sibling 子任务压到父任务被调度之后，而父任务的入度只有
   在该 sibling 被发射之后才归零 —— 于是当父任务把自己的 sibling 写进
@@ -692,7 +766,7 @@
     另一侧的语义落在轮次收尾那次对权威 `plan_verification` 行的写入上：
     `backend/verification_loop.py` 里的 `_persist_verification_terminal`
     把这个判决交给
-    `backend/state_machine/repositories/verification_repository.py:471`
+    `backend/state_machine/repositories/verification_repository.py:522`
     （`complete_round`）—— 轮次终态就是在那里记到那一行上的，而那个文件的
     字节被下面的 pin 表逐字节冻结
     （`backend/tests/static_gates/test_verification_mode_scope_gates.py`），
@@ -786,13 +860,13 @@
     内容本身就是上面那条已知遗留 —— 本分支侧的镜像写机器没有进合并树 ——
     而如今被钉住的字节正是没有它的那些。
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
-    （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
+    （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2719`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2802`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

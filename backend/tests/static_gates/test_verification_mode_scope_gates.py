@@ -2328,8 +2328,102 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # （仍是 `frontend/app.js` / `frontend/style.css` /
     # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
     # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-12（本次前移）：「base-drift 合并任务必须真正落到执行器」落在
+    # `verification_loop.py` 上 —— 父进程自己写那条合并任务（写进**执行器读得
+    # 到的那一份库**，而不是验证 worker 的沙箱拷贝）、派活前校验读得到、以及
+    # 「修复执行器空转」连续 3 次就停下并问人。改动该文件的提交清单因此新增
+    # 一条（由 17 条增至 `共 18 条`），最新一条按本 gate 的配对写法记为
+    # `35d9fbb0 → cec6b8ac758a`，与现钉值一致。前移的前后两端都记在这里：基线
+    # 由 `893abfa5859f`（上一次前移后的批准态）移到 `cec6b8ac758a`（本次提交态）。
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show HEAD:...` 的字节一致），也是本记录里最后一个 sha256 —— 是
+    # `cec6b8ac758a4c0f5cbba229ef6436e73e6078f1815a5a36e05b5b832334e797`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-12（本次前移，PR #276 的评审修复）：「PR #276 的 8 条评审意见」
+    # 落在 `verification_loop.py` 上 —— 零进展计数搬出每轮都被清空的 `results`
+    # （改写 `executor_state`，`init_round` 不清那一列）、收口闸门的 base-drift
+    # 派发把 loop 的 `outcome` 一起交出去（是交出去，不是终止）、守卫在配额
+    # 停驻时不再计数也不再改停驻理由、`voided`/`superseded` 不再被当成进展、
+    # 以及 base-drift 的人工问答换上自己的选项与默认值。改动该文件的提交清单
+    # 因此新增一条（由 18 条增至 `共 19 条`），最新一条按本 gate 的配对写法记为
+    # `4585c20c → 4bae3265a076`，与现钉值一致。前移的前后两端都记在这里：基线
+    # 由 `cec6b8ac758a`（上一次前移后的批准态）移到 `4bae3265a076`（本次提交态）。
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show HEAD:...` 的字节一致），也是本记录里最后一个 sha256 —— 是
+    # `4bae3265a076f300fa58e031dfddaa0c22649c370c25f389e5d5cba4d10b118f`。
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 与 `35d9fbb0` →
+    # `cec6b8ac758a` 是同一件事的同一种写法：写下记录的那一刻算不出自己
+    # 的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在
+    # 它所记的那个提交之后；随后的 amend 若不改该文件的字节，钉值与账本
+    # 都不动（`35d9fbb0` 与 `8cbc5139` 的该文件字节相同，账本仍记前者）。
+    # 本次 amend 改的是本门禁文件与 CHANGELOG，不改 `verification_loop.py`，
+    # 所以 HEAD 与它所记的 `4585c20c` 在该文件上逐字节相同 ——
+    # `git show HEAD:backend/verification_loop.py | shasum -a 256` 与
+    # `git show 4585c20c:backend/verification_loop.py | shasum -a 256` 同为上面那个
+    # `4bae3265a076…`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-12-12（第二轮前移，PR #276 的第二轮评审修复）：第二轮评审又提了
+    # 5 条意见，其中 3 条落在 `verification_loop.py` 上 —— 通过出口现在返回
+    # 「自己是哪一种出口」（交出去 / 结束 / 被拒绝），修复回调据此决定要不要
+    # 收服务；收口闸门的合并派发和另外两处一样被零进展守卫包住；操作员暂停
+    # 或停掉的那一轮不再被算成一次空转；「连续空修复」的计数跟着它所属的那
+    # 一段一起结束（基准重新对齐、或计划通过，都清零）。改动该文件的提交清单
+    # 因此新增两条（由 19 条增至 `共 21 条`）：`8dae6b4b → 9ed64dfc50f7` 是这
+    # 3 条功能改动落地的那一次 amend，`443af777 → 1a07915c15c5` 是其后一次
+    # 只改注释文案的 amend —— 字节同样不同，同样要记一笔。最新一条按本 gate
+    # 的配对写法记为 `443af777 → 1a07915c15c5`，与现钉值一致。前移的前后两端
+    # 都记在这里：基线由 `4bae3265a076`（上一次前移后的批准态）先移到
+    # `9ed64dfc50f7`（第二轮评审改动落地的那一次 amend），再移到
+    # `1a07915c15c5`（本次提交态）。按本 gate 的既定流程把冻结基线前移到本次
+    # 提交态哈希 —— `shasum -a 256 backend/verification_loop.py` 的实测输出
+    # （提交后工作树与 `git show HEAD:...` 的字节一致），也是本记录里最后一个
+    # sha256 —— 是
+    # `1a07915c15c543d2e13677ace9edf83fe9c7a42332f44bda14805300ec8cb7ad`。
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻
+    # 算不出自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录
+    # 只能写在它所记的那个提交之后；随后的 amend 若不改该文件的字节，钉值与
+    # 账本都不动。本次 amend 改的是 `backend/routes/execution.py`（回退一行
+    # docstring：它会改写已发布的 OpenAPI 描述，与已批准的 HTTP 契约快照
+    # 相撞）、本门禁文件与 CHANGELOG（中英两版的 ledger 引用行号），不改
+    # `verification_loop.py`，所以 HEAD 与账本最新一条所记的 `443af777` 在该
+    # 文件上逐字节相同。
+    # 2026-12-13（第三轮前移，PR #276 的第三轮评审修复）：第三轮评审又提了
+    # 6 条意见，全部落在 `verification_loop.py` 上 —— 干净合并的 re-verify 是
+    # **同步**跑完的，只有「派出去还没回来」才算 hand-off（下一轮自己报告它是
+    # 哪一种；两条没有判决的早退 —— 服务不可用、服务所有权被拒 —— 改成终态
+    # 收尾）；`pause_kill_incomplete` 不再被当成操作员停止（判定以执行器终态
+    # 为准，cancel 标志只作辅助，kill 没落地照旧计一次空修复）；每一个结束
+    # base-drift episode 的出口都清零（dirty tree / failed / 冲突没变成任务 /
+    # 守卫自己停链）；写不进计数时打一条带 plan / vp / attempt 的 warning；
+    # 本来就是 0 的计数不再重复写；「冲突变成任务」只剩一个实现，旧名
+    # （`_persist_close_base_drift_repair_task`）删掉。改动该文件的提交清单
+    # 因此新增一条（由 21 条增至 `共 22 条`），最新一条按本 gate 的配对写法记为
+    # `e33b71cc → 23d8ad0fd6fd`，与现钉值一致。前移的前后两端都记在这里：基线
+    # 由 `1a07915c15c5`（上一次前移后的批准态）移到 `23d8ad0fd6fd`（本次提交态）。
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show HEAD:...` 的字节一致），也是本记录里最后一个 sha256 —— 是
+    # `23d8ad0fd6fdf3a838005e2c45cb7766b59f4681e9caffc4b37d5e205fa87e2e`。
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算
+    # 不出自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能
+    # 写在它所记的那个提交之后；随后的 amend 若不改该文件的字节，钉值与账本
+    # 都不动。本次 amend 改的是本门禁文件，不改 `backend/verification_loop.py`，
+    # 所以 HEAD 与它所记的 `e33b71cc` 在该文件上逐字节相同。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/verification_loop.py": (
-        "893abfa5859ff343c064ed320eabf0cc79ce8d3c7bd09df4f373646671c765a4"
+        "23d8ad0fd6fdf3a838005e2c45cb7766b59f4681e9caffc4b37d5e205fa87e2e"
     ),
 }
 
@@ -2614,8 +2708,15 @@ FROZEN_WRITE_PATH_SURFACE_SHA256: dict[str, str] = {
     # 返回 `bool`。这仍然是「移动冻结，而不是放松门禁」：断言算子一个字没动
     # （仍是 `mismatched == []` 与 sha256 逐字节比对），被钉文件的范围不变，
     # 该文件此后仍被逐字节钉住，任何再编辑照样红；不新增任何豁免。
+    # 2026-12-12（PR #276 的评审修复）：新增 `merge_executor_state`（把一个键
+    # 合并进 `executor_state` 那个 blob，写在事务里，因此不会踩掉别人的键）——
+    # 零进展计数需要跨轮次存活，而 `init_round` 会清掉 `results`。文件字节因此
+    # 变化，按本 gate 的既定流程把冻结基线前移到**当前实测值**
+    # `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e"
+        "1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca"
     ),
     "backend/verification_api_runner.py": (
         "bd5c49c7cfd4e8abfa3da40dd289619a672c8e4ceb1dda3728ee42e95f3c1751"
@@ -2689,8 +2790,16 @@ FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # `mismatched == []` 与 sha256 逐字节比对），被钉文件的范围不变，
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红；
     # 不新增任何豁免。
+    # 2026-12-12（PR #276 的评审修复）：新增 `merge_executor_state`（把一个键
+    # 合并进 `executor_state` 那个 blob，读与写都在同一个事务里，因此不会踩掉
+    # `released_rounds` / `orphaned_vp_ids` 这些别人写的键）—— 零进展计数需要跨
+    # 轮次存活，而 `init_round` 会清掉 `results`。文件字节因此变化，按本 gate
+    # 的既定流程把冻结基线前移到**当前实测值**
+    # `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e"
+        "1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca"
     ),
 }
 
@@ -3326,6 +3435,11 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "e33b71cc",
+    "443af777",
+    "8dae6b4b",
+    "4585c20c",
+    "35d9fbb0",
     "5342be4f",
     "1193000",
     "7caa097",

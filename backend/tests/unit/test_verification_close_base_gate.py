@@ -215,11 +215,14 @@ def armed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
         repairs.append((plan_id, plan_dir, project_dir, round_number, report))
         return "repair-r3-01"
 
-    # ``raising=False``: 这个名字是本次改动新加的 —— 生产代码里还没有它
+    # 2026-12-13（第三轮评审）：旧名（``_persist_close_base_drift_repair_task``）
+    # 已被删掉 —— 收口闸门直接调 :func:`_ensure_base_drift_repair_task`，同一件事
+    # 不该有两个名字。这里 monkeypatch 的就是那一个实现。
+    # ``raising=False``：这个名字是本次改动新加的 —— 生产代码里还没有它
     # 的时候（负控：把改动撤掉），这一处照样能装上，测试于是**断言**红，
     # 而不是停在装夹具那一步。
     monkeypatch.setattr(
-        vl, "_persist_close_base_drift_repair_task", _fake_repair_task,
+        vl, "_ensure_base_drift_repair_task", _fake_repair_task,
         raising=False,
     )
 

@@ -274,6 +274,57 @@ class VerificationRepository:
             max_rounds=max_rounds,
         )
 
+    def merge_executor_state(
+        self, plan_id: str, key: str, value: Any,
+    ) -> bool:
+        """Merge ONE key into the row's ``executor_state`` blob.
+
+        2026-12-12 (the zero-progress guard).  A counter that has to
+        survive a round boundary cannot live in ``results``:
+        :meth:`init_round` clears that column on every round, so a
+        counter written there reads back as zero every time and the
+        bound it feeds can never be reached.  ``executor_state`` is the
+        column that survives a round boundary — the released-round
+        ledger lives there too — so a counter that counts across rounds
+        belongs there.
+
+        The write is a **merge**, and it happens inside the transaction
+        that reads the blob.  The column is free-form and more than one
+        writer owns keys in it (``released_rounds`` here,
+        ``orphaned_vp_ids`` in the verification executor), so a
+        read-then-replace outside the transaction could drop another
+        writer's key.
+
+        Contract:
+
+          * ``True`` when the merge landed;
+          * ``False`` when the plan has no verification row — a plan
+            without a row is not created here, and a counter that cannot
+            be persisted is a counter that is not written;
+          * a blob that is not a JSON object is rebuilt as an empty
+            object rather than raising into the caller.
+
+        Args:
+            plan_id: The plan whose blob is merged into.
+            key: The key to write.
+            value: The value to write under it.
+        """
+        with self._txn() as conn:
+            row = conn.execute(
+                "SELECT executor_state FROM plan_verification WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            blob = self._decode_executor_state(row[0])
+            blob[key] = value
+            conn.execute(
+                "UPDATE plan_verification SET executor_state = ?, updated_at = ? "
+                "WHERE plan_id = ?",
+                (json.dumps(blob, ensure_ascii=False), _now_iso(), plan_id),
+            )
+        return True
+
     def release_round(self, plan_id: str, round_n: int, reason: str) -> bool:
         """Hand a round number BACK — the round never really happened.
 

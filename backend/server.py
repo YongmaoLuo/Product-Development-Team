@@ -116,6 +116,7 @@ from prd_review import PRDReviewer
 from prd_refiner import PRDRefiner
 from plan_state import PlanState
 from phase_migration import migrate_ready_to_queued
+from task_status import EXECUTOR_TERMINAL_TASK_STATUSES
 from arch_generator import ArchGenerator, ArchHardGateError
 from self_review import SelfReviewUnavailableError
 from arch_reviewer import ArchReviewer
@@ -4548,9 +4549,8 @@ _STATUS_TASK_KEYS = ("completed", "failed", "in_progress", "pending", "skipped")
 #: It is NOT in ``_STATUS_TASK_KEYS`` above — voiding is not a phase the
 #: plan passes through, so giving it a bucket would make the status object
 #: claim the plan spent a phase it never spent.
-_TERMINAL_TASK_STATUSES = frozenset(
-    {"completed", "failed", "skipped", "superseded", "voided"}
-)
+#: 2026-12-12: the set itself now comes from :mod:`task_status` — one truth.
+_TERMINAL_TASK_STATUSES = EXECUTOR_TERMINAL_TASK_STATUSES
 
 
 

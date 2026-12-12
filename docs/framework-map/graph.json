@@ -889,7 +889,7 @@
             "source": {
               "anchor": "DEFAULT_MAX_VERIFICATION_ROUNDS =",
               "file": "backend/server.py",
-              "line": 834
+              "line": 835
             },
             "unit": "轮",
             "value": 4
@@ -969,7 +969,7 @@
       "ver-round": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
-          "source": "backend/server.py:834",
+          "source": "backend/server.py:835",
           "value": 4
         }
       ],
@@ -2197,21 +2197,21 @@
   ],
   "structural_nodes": [
     {
-      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2322）。",
+      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2286）。",
       "facts": [],
       "file": "backend/agent.py",
       "id": "exec-taskgraph",
       "label": "任务图分层",
-      "line": 1263,
+      "line": 1227,
       "stage": "execution"
     },
     {
-      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2074），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2069），因此哨兵任务之间不冲突，可以并行。",
+      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2038），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2033），因此哨兵任务之间不冲突，可以并行。",
       "facts": [],
       "file": "backend/agent.py",
       "id": "exec-micro",
       "label": "文件冲突微层",
-      "line": 2017,
+      "line": 1981,
       "stage": "execution"
     },
     {
@@ -2240,7 +2240,7 @@
       "stage": "execution"
     },
     {
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10277）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10241）。",
       "facts": [
         {
           "label": "权威判据",
@@ -2251,7 +2251,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 10757,
+      "line": 10721,
       "stage": "execution"
     },
     {
@@ -2279,7 +2279,7 @@
       "facts": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
-          "source": "backend/server.py:834",
+          "source": "backend/server.py:835",
           "value": 4
         }
       ],
@@ -2310,12 +2310,12 @@
       "stage": "verification"
     },
     {
-      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:15678）。",
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:15805）。",
       "facts": [],
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 15678,
+      "line": 15805,
       "stage": "verification"
     },
     {
@@ -2339,12 +2339,12 @@
       "stage": "verification"
     },
     {
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:8942），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:8944），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "facts": [],
       "file": "backend/verification_loop.py",
       "id": "ver-repair",
       "label": "修复回流",
-      "line": 8942,
+      "line": 8944,
       "stage": "verification"
     }
   ],

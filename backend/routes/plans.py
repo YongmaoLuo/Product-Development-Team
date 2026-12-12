@@ -108,6 +108,11 @@ from plan_visibility import (  # noqa: E402
 from plan_scheduler.fleet import ACTIVE_ENTRIES_LABEL  # noqa: E402
 from plan_scheduler.live_plans import live_plan_ids  # noqa: E402
 
+# The executor's own answer to "will this row ever run again?".  A leaf
+# module, imported here so the summary's orphan accounting and the
+# dispatcher's scheduler cannot drift apart (2026-12-12).
+from task_status import EXECUTOR_TERMINAL_TASK_STATUSES  # noqa: E402
+
 router = APIRouter()
 
 #: The plan-doc review phase — the verification branch's human review gate
@@ -3908,7 +3913,7 @@ def _get_plan_summary_body(
                     # orphan reconcile; mirror that here so the
                     # summary endpoint doesn't lie about progress.
                     disk_ids = {t.get("id") for t in tasks if isinstance(t, dict)}
-                    _TERMINAL = {"completed", "failed", "skipped", "superseded", "voided"}
+                    _TERMINAL = EXECUTOR_TERMINAL_TASK_STATUSES
                     for tid, rt in runtime.items():
                         if tid in disk_ids:
                             continue

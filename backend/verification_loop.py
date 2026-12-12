@@ -6212,7 +6212,9 @@ def _run_repair_execution_async(
                             # stays where it is.  The reason says why — a
                             # pause was requested and the pause did not take.
                             _pause_kill_incomplete = True
-                            state["stop_reason"] = "pause_kill_incomplete"
+                            state["stop_reason"] = (
+                                BASE_DRIFT_PAUSE_KILL_INCOMPLETE_REASON
+                            )
                             _server.logger.warning(
                                 "pause_kill_incomplete plan=%s pids=%s",
                                 plan_id, _surviving,
@@ -9362,7 +9364,8 @@ def _handle_passed_round(
     ps: Any,
     *,
     round_token: Optional[str] = None,
-) -> None:
+    outcome: "Optional[_VerificationLoopOutcome]" = None,
+) -> bool:
     """Handle the PASSED branch of the auto-verification loop.
 
     2026-09-12: extracted from the inline
@@ -9410,6 +9413,58 @@ def _handle_passed_round(
     touch the tree) and before the routing CAS (the CAS says "this round
     is over"; the gate has to ask its question before that is written
     down).
+
+    2026-12-12: ``outcome`` is the loop's hand-off record, and the gate
+    needs it: the base-alignment gate can dispatch a merge executor, and
+    a dispatch that nobody told the loop about is a **terminal** exit
+    wearing a hand-off's clothes — the services the merge is about to
+    use were reaped underneath it, and the plan's phase was stamped
+    ``completed`` while the merge was still running.  The repair
+    callback's own copy of this function has no loop outcome to hand
+    over (that round already returned), so the parameter is optional.
+
+    2026-12-12 (second review round): the function now says WHICH KIND
+    of exit it was, and it says it by RETURNING it.
+
+    A round that passed leaves here in one of three ways, and the
+    caller has to tell them apart:
+
+    * **done** — the plan is ``completed``, or it entered the finishing
+      stage, which owns the terminal exit from here on;
+    * **refused** — the round was declared dead, so it may not write
+      anything at all;
+    * **handed off** — the base-alignment gate dispatched a merge
+      executor, or it started the next round (the tree changed, so the
+      verdict was about a tree nobody is going to deliver).
+
+    The third one is why this function has a return value.  The repair
+    callback ended its round instance as terminal whenever it returned,
+    and a close-gate dispatch is a hand-off: the merge was still going
+    to run when the plan's services were taken away from underneath it.
+    That is the very defect this PR fixed on the auto-loop path —
+    "services reaped underneath the merge" — and the repair callback's
+    copy of the gate was the one that still had it.
+
+    So the answer is returned, and the caller derives its terminal flag
+    from it: ``_instance_terminal = not handed_off``.
+
+    The finishing stage is NOT a hand-off, and that is deliberate: the
+    verification workflow ends there, the finishing stage is a stage of
+    its own with its own lifecycle, and it never uses the round's
+    services — it runs the requirement book's commands in the plan's
+    project.  Reaping there is what both exits have always done, and a
+    service the round started must not outlive the workflow that
+    started it.
+
+    2026-12-13 (third review round): the "handed off" exit now says
+    WHICH KIND it was, and the gate's own answer comes from the round it
+    started rather than from a guess.  The close gate starts the next
+    round SYNCHRONOUSLY (the tree changed, so the round that just passed
+    says nothing about the tree that is about to be delivered), and when
+    that round comes back it is either over or it dispatched work of its
+    own.  The old code called both of those a hand-off, so a round that
+    had already ended left the plan's services running and its phase
+    stuck at ``executing``.
     """
     if _round_is_invalidated(plan_id, round_token):
         _server.logger.warning(
@@ -9418,13 +9473,19 @@ def _handle_passed_round(
             "the plan to 'completed'",
             plan_id, round_token,
         )
-        return
+        return False
     # 2026-12-01: the plan's directory is resolved before ANY write —
     # the alignment gate below has to run before the routing CAS.
     try:
         plan_dir = _server._plan_dir(plan_id)
     except Exception:  # noqa: BLE001 — a bad id names no requirement book
         plan_dir = None
+    # 2026-12-12 (second review round): the hand-off record this gate
+    # writes its verdict into.  The auto-loop's copy has the loop's own
+    # outcome in scope; the repair callback's copy has none (that round
+    # already returned), so a local one stands in — the gate's dispatch
+    # writes ITS hand-off into it, and this function reports it back.
+    handoff = outcome if outcome is not None else _VerificationLoopOutcome()
     # 2026-12-01: 「这个计划有没有收尾阶段」只问**一次** —— 基准对齐闸门
     # 与收尾阶段是同一个答案（闸门只对有要求书的计划存在），所以这一次
     # 提问的结果两处都用它。
@@ -9447,8 +9508,16 @@ def _handle_passed_round(
         if _close_base_alignment_gate(
             plan_id, plan_dir, project_dir, round_num,
             tool=tool, round_token=round_token,
+            outcome=handoff,
         ):
-            return
+            # The gate decided this round's fate.  Did it hand the work
+            # over — a merge executor, or the next round — or did it write
+            # the round's own terminal (a dirty tree, a failed merge)?
+            return bool(handoff.handed_off)
+    # The round is about to write its OWN terminal: the plan is done, or
+    # it enters the finishing stage.  The base-drift episode this plan
+    # was in is over, so the streak of empty repairs ends with it.
+    _reset_base_drift_empty_repair_streak(plan_id)
     # 2026-11-13: the promotion carries the round's GENERATION, not
     # only the phase predicate.  A round that was overtaken leaves the
     # plan in the verification family, so the predicate alone would let
@@ -9521,7 +9590,11 @@ def _handle_passed_round(
                     plan_id, POST_PROCESSING,
                 )
                 _start_postprocess(plan_id)
-                return
+                # The finishing stage owns the terminal exit from here —
+                # the round is over, and it is NOT a hand-off: the stage
+                # is a stage of its own and it does not use the round's
+                # services.
+                return False
             ps.transition_to("completed")
         except ValueError:
             ps.force_set_phase("completed")
@@ -9540,6 +9613,7 @@ def _handle_passed_round(
         plan_id, "passed", None, round_token=round_token,
     )
     print(f"[Auto-Verification] Round {round_num}: PASSED")
+    return False
 
 
 def _record_verification_terminal(
@@ -11984,6 +12058,558 @@ BASE_DRIFT_ROUND_BLOCKED_STATUS = "base_drift_blocked"
 #: terminal verdict — a blocked round is re-run, not healed.
 BASE_DRIFT_ROUND_BLOCK_RECORDER = "_base_drift_round_block"
 
+#: The key the consecutive-empty-repair counter lives under, inside the
+#: plan's ``executor_state`` blob.
+#:
+#: It is in ``executor_state`` rather than in a column of its own because
+#: that column is the one that survives a round boundary: the released-round
+#: ledger (``released_rounds``) lives there, and so does this counter.
+#:
+#: 2026-12-12 (the empty-dispatch incident, second pass): the counter used
+#: to live in the blocked-round envelope (``plan_verification.results``),
+#: and :meth:`VerificationRepository.init_round` clears **that** column on
+#: every round.  So every round read the counter back as zero, the bound
+#: was never reached, and the guard was a guard in name only.  The counter
+#: now lives where ``init_round`` does not reach.
+BASE_DRIFT_EMPTY_REPAIRS_KEY = "base_drift_empty_repairs"
+
+#: The verification status a round carries while it is RUNNING.
+#:
+#: It is the only status the zero-progress guard may count an empty repair
+#: in: a round that is parked (the providers ran out of quota) or that
+#: already reached a verdict is not a round that ran, so an empty repair
+#: is not something it did — and its row is not the guard's to write.
+BASE_DRIFT_RUNNING_STATUS = "running"
+
+#: How many consecutive base-drift repairs may drain nothing before the
+#: plan is stopped and a human is asked.
+#:
+#: 2026-12-12 (the empty-dispatch incident): the round was blocked by a
+#: base-drift conflict, a merge task was handed to the executor, the
+#: executor found an empty queue, reported "All tasks completed!", and
+#: exited successfully — ten times over, in a loop, while the plan made
+#: no progress at all.  Nothing in the chain could see that, because
+#: every individual round looked like a success.
+#:
+#: Three is enough to tell "the base moved once and the merge needed a
+#: second attempt" from "nobody is ever going to merge this": the first
+#: two still get a chance, and the third asks a human instead of burning
+#: the rest of the budget.
+MAX_BASE_DRIFT_EMPTY_REPAIRS = 3
+
+#: The ``stop_reason`` a plan that never got its base merged carries.
+#:
+#: It is its own word rather than ``base_drift_conflicts`` because the
+#: two say different things: ``base_drift_conflicts`` says "the branch
+#: is in conflict and there was nothing to repair it with", while this
+#: one says "there WAS something to repair it with, and the repair
+#: executor never touched it, three times in a row".
+BASE_DRIFT_NEVER_PROGRESSED_STOP_REASON = "base_drift_never_progressed"
+
+#: The ``stop_reason`` a pause leaves behind when its kill did NOT land.
+#:
+#: 2026-12-13 (third review round): the pause sets the cooperative cancel
+#: flag FIRST and kills afterwards.  When the kill does not land, the
+#: executor goes back to running and the record says so — the plan is
+#: STILL running, the work did not stop.  The flag alone would make the
+#: guard read that as "the operator stopped this round" and skip the
+#: count; the round did run, so its empty repair IS something the round
+#: did.  This is the one reason that means "the pause did not take".
+BASE_DRIFT_PAUSE_KILL_INCOMPLETE_REASON = "pause_kill_incomplete"
+
+
+def _base_drift_empty_repair_count(plan_id: str) -> int:
+    """How many consecutive base-drift repairs this plan has seen do nothing.
+
+    The count is read out of the plan's ``executor_state`` blob — the
+    column that survives a round boundary, so the counter is still there
+    when the next round asks.  (It used to live in the blocked-round
+    envelope, and ``init_round`` clears that envelope on every round:
+    every round read the counter back as zero and the bound it feeds was
+    never reached.  See :data:`BASE_DRIFT_EMPTY_REPAIRS_KEY`.)
+
+    A count that cannot be read is ``0``: the guard then behaves as if
+    this is the first empty repair, which is the safe direction (a
+    missing counter must not be read as "already gave up").
+    """
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            row = verif.current(plan_id) or {}
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a lost counter is not a block
+        return 0
+    state = row.get("executor_state")
+    if not isinstance(state, Mapping):
+        return 0
+    try:
+        return max(0, int(state.get(BASE_DRIFT_EMPTY_REPAIRS_KEY) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_base_drift_empty_repair(plan_id: str, count: int) -> None:
+    """Write the consecutive-empty-repair counter into ``executor_state``.
+
+    The write touches ONE key of ONE column.  The round's status, its
+    stop reason and its envelope are not this counter's business — and
+    they used to be: the counter was written through ``mark_round_blocked``,
+    which also rewrote the stop reason, so a round parked for quota had
+    its park reason rewritten into ``base_drift_conflicts`` by a repair
+    that never even ran.
+
+    Best-effort, like every other state write in this module: a counter
+    that cannot be written is logged, never raised into the round.
+
+    2026-12-13 (third review round): the write itself answers whether it
+    landed (:meth:`VerificationRepository.merge_executor_state` returns
+    ``False`` when the plan has no verification row), and that answer was
+    thrown away — so a counter that could not be written was a silence:
+    the count stayed at zero, the guard never reached its bound, and
+    nothing said why.  A ``False`` is now a warning that names the plan,
+    the verification point the merge belongs to and the attempt, and it
+    still does not block the round.
+    """
+    landed = False
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            landed = bool(verif.merge_executor_state(
+                plan_id, BASE_DRIFT_EMPTY_REPAIRS_KEY, int(count),
+            ))
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a lost counter never blocks
+        _server.logger.exception(
+            "[base_drift] the empty-repair counter could not be written "
+            "plan=%s", plan_id,
+        )
+        return
+    if not landed:
+        _server.logger.warning(
+            "[base_drift] the empty-repair counter could not be written "
+            "(plan=%s, vp=%s, attempt=%s) — the plan has no verification "
+            "row, so the count stays where it was and the empty repair "
+            "is not counted",
+            plan_id, base_drift.BASE_DRIFT_VP_ID, int(count),
+        )
+
+
+def _reset_base_drift_empty_repair_streak(plan_id: str) -> None:
+    """End the streak of empty repairs: the base-drift episode is over.
+
+    2026-12-12 (second review round).  The counter counts CONSECUTIVE
+    empty repairs, but only the guard's own "the merge was observed to
+    advance" reset used to clear it.  A streak that outlived the episode
+    it belonged to was a stale number: two empty repairs, then the base
+    was aligned by hand (or the plan passed and drifted again later) —
+    the next episode's FIRST empty repair landed on three and stopped
+    the plan, although the docstring promises the first two chances.
+
+    The streak ends with the episode, and the episode ends in several
+    places:
+
+    * the close gate finds the branch in sync with its base — the
+      conflict is gone, so there is nothing left to repair;
+    * the plan reaches its own terminal (it completed, or it entered
+      the finishing stage) — the plan is not in a base-drift episode at
+      all any more;
+    * the close gate ends the round without a repair (a dirty tree, a
+      failed merge, a conflict that became no task) — the episode is
+      over, whatever ended it;
+    * the guard itself gave up (three empty repairs in a row) — the
+      chain stops here, and a plan that is resumed starts a NEW episode.
+
+    2026-12-13 (third review round): only the first two of those ended
+    the streak, so a streak could outlive the episode it belonged to and
+    the next episode's FIRST empty repair landed on the bound and
+    stopped the plan.  Every exit that ends the episode now ends the
+    streak with it.
+
+    Both hooks live in this module and both use the counter's own
+    storage, so no new cross-module state is introduced.  A streak that
+    is already zero is left alone: the write costs a row update and
+    there is nothing to clear.
+    """
+    if _base_drift_empty_repair_count(plan_id) <= 0:
+        return
+    _record_base_drift_empty_repair(plan_id, 0)
+
+
+def _base_drift_round_may_be_counted(plan_id: str) -> bool:
+    """May this round's empty repair be counted at all?
+
+    The guard asks this question BEFORE it counts, because two of the
+    statuses a round can be in are not "a round that ran":
+
+    * ``waiting_for_quota`` — the round parked because every provider
+      ran out of quota.  Nothing about the merge was even attempted, so
+      an empty repair is not something this round did; and the counter's
+      write would land on a row that is not the guard's to change — the
+      park reason says why the round stopped, and a counter must not
+      rewrite it.
+    * a terminal status (``passed`` / ``failed`` / ``loop_stopped``) — the
+      round already reached a verdict, and a verdict is not a round that
+      may be counted against.
+
+    So: only a ``running`` round may be counted.  Everything else is
+    skipped, and the row is not touched.
+    """
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            row = verif.current(plan_id) or {}
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a row that cannot be read is not counted
+        return False
+    status = str(row.get("verification_status") or "")
+    if status != BASE_DRIFT_RUNNING_STATUS:
+        _server.logger.warning(
+            "[base_drift] the round is not running (plan=%s, status=%s) — the "
+            "empty repair is not counted and the row is left alone",
+            plan_id, status or "<no row>",
+        )
+        return False
+    if _base_drift_operator_interrupted(plan_id):
+        _server.logger.warning(
+            "[base_drift] the operator stopped or paused the round "
+            "(plan=%s) — an empty repair is not something this round did, "
+            "and the row is left alone",
+            plan_id,
+        )
+        return False
+    return True
+
+
+#: The ``stop_reason`` values the OPERATOR's own hands leave on the
+#: execution record.
+#:
+#: ``paused`` / ``pausing`` / ``user_requested`` are the pause and the
+#: stop: the work was halted on purpose, and it halted.  The
+#: shutdown's own reason is deliberately NOT here — a server that went
+#: down is not a person's decision about this plan, and the round it
+#: interrupted is a round that ran.  ``pause_kill_incomplete`` is not
+#: here either: that pause did not land, so the plan is still running.
+_BASE_DRIFT_OPERATOR_STOP_REASONS = frozenset({
+    "paused",
+    "pausing",
+    "user_requested",
+})
+
+
+def _base_drift_operator_interrupted(plan_id: str) -> bool:
+    """Did the operator stop or pause this round?
+
+    2026-12-12 (second review round).  A pause is the operator's own
+    stop, and it left the round's row saying ``running`` — the pause
+    writes no verification status.  The guard read that as "a round that
+    ran" and counted an empty repair for it, so three pauses and
+    resumes were enough to stop the plan and ask a human about a merge
+    the operator had killed on purpose.
+
+    Two witnesses are asked, and both of them have to be checked because
+    they answer different halves of the question:
+
+    * the cooperative cancel flag — the verification ``/stop`` path
+      flips it and ``/start`` clears it, so it is fresh per round;
+    * the execution record's own ``status`` / ``stop_reason`` — the
+      pause path writes ``stopped`` / ``paused`` on it.
+
+    The record is reseeded by every repair dispatch BEFORE the executor
+    is spawned (``status="running"``, ``stop_reason=None``), so what it
+    says here is this round's, and not a previous round's.
+
+    2026-12-13 (third review round).  The EXECUTOR's own terminal state
+    decides, and the cancel flag is only the auxiliary witness.  The
+    order matters, because the pause path sets the flag FIRST and kills
+    afterwards: when the kill does not land, the flag says "stopped"
+    while the executor went back to running and the plan is still going.
+    The old order believed the flag, so that round was read as "the
+    operator stopped it" and its empty repair was NOT counted — the
+    guard could not count a round that was still running.
+
+    So the record is read first, and it answers in this order:
+
+    * ``pause_kill_incomplete`` — the pause did not take: the work is
+      still running, this round DID run, and an empty repair is
+      something this round did.  It is counted;
+    * ``stopped`` / ``paused`` with one of the operator's own reasons —
+      the work was halted on purpose and it halted: not counted;
+    * no terminal state of its own — the cooperative cancel flag answers.
+    """
+    status = ""
+    reason = ""
+    try:
+        with _server._execution_state_lock:
+            state = _server._execution_state.get(plan_id) or {}
+            status = str(state.get("status") or "")
+            reason = str(state.get("stop_reason") or "")
+    except Exception:  # noqa: BLE001 — an unreadable record is not a stop
+        status = ""
+        reason = ""
+    if reason == BASE_DRIFT_PAUSE_KILL_INCOMPLETE_REASON:
+        # The kill did not land: the plan is still running, so this round
+        # ran, and an empty repair is something this round did.
+        return False
+    if (
+        status in ("stopped", "paused")
+        and reason in _BASE_DRIFT_OPERATOR_STOP_REASONS
+    ):
+        return True
+    # The executor has no terminal state of its own — the cooperative
+    # cancel flag is the auxiliary witness.
+    try:
+        import verification_cancel as _vc
+        return bool(_vc.is_cancelled(plan_id))
+    except Exception:  # noqa: BLE001 — no flag means no flag
+        return False
+
+
+#: The task statuses that mean the executor TOOK the merge task.
+#:
+#: 2026-12-12: the test used to be "the status is not ``pending``", which
+#: counted ``voided`` and ``superseded`` as progress — and the executor
+#: never runs those two (their premise was revoked), so a revoked row
+#: looked like a merge that happened and cleared the streak.
+#:
+#: The set below is the statuses that mean "the executor picked this task
+#: up": it is running it, it ran it, it lost it, or it decided against it.
+#: Everything else means the merge did NOT happen:
+#:
+#: * ``pending`` — queued, never picked up (the empty dispatch);
+#: * ``voided`` / ``superseded`` / ``obsolete`` — the premise was revoked;
+#:   the executor will never schedule them again.
+_BASE_DRIFT_TASK_TAKEN_STATUSES = frozenset({
+    "in_progress",
+    "running",
+    "breakdown_in_progress",
+    "completed",
+    "failed",
+    "skipped",
+})
+
+
+def _base_drift_merge_progressed(plan_id: str, repair_task_id: str) -> bool:
+    """Did the repair executor actually take the base-drift merge task?
+
+    The signal is the **task's own status** after the executor exited,
+    not the executor's exit code: an executor that found an empty queue
+    exits 0, exactly like one that merged the base and ran the probe.
+
+    * ``pending`` — the task was **never picked up**.  This is the empty
+      dispatch.
+    * the row is gone, or unreadable — the executor could not see it at
+      all.  Same thing.
+    * a revoked row (``voided`` / ``superseded`` / ``obsolete``) — the
+      executor will never run it, so the merge did not happen either.
+    * ``in_progress`` / ``completed`` / ``failed`` / ``skipped`` — the
+      executor touched it.  That is progress, whatever its outcome: a
+      merge that failed is a merge that ran, and the retry bound is what
+      governs it.
+    """
+    try:
+        from verification_agent import base_drift_merge_task_status
+    except Exception:  # noqa: BLE001 — no reader means no claim
+        return False
+    try:
+        status = base_drift_merge_task_status(plan_id, repair_task_id)
+    except Exception:  # noqa: BLE001 — a failed read is not a claim
+        return False
+    if status is None:
+        return False
+    return status in _BASE_DRIFT_TASK_TAKEN_STATUSES
+
+
+def _base_drift_zero_progress_guard(
+    plan_id: str,
+    repair_task_id: str,
+    on_complete: Callable[[int], None],
+    *,
+    stop: Callable[[], None],
+) -> Callable[[int], None]:
+    """Wrap the repair callback: an empty merge must not open the next round.
+
+    2026-12-12 (the empty-dispatch incident).  A round blocked by a
+    base-drift conflict hands the plan to the executor; the executor
+    drains the queue; the callback re-enters verification; the next round
+    finds the same conflict and hands the plan to the executor again.
+    Nothing in that chain asks whether the merge **happened** — and the
+    answer was "no", every single time, while every round looked like a
+    success.
+
+    So the counter lives here: a repair that drained nothing is counted,
+    and :data:`MAX_BASE_DRIFT_EMPTY_REPAIRS` of them in a row stop the
+    plan (``stop``) instead of opening yet another round.
+
+    A repair that DID drain something resets the count: the counter
+    counts *consecutive* empty repairs, not empty repairs in total.
+
+    The guard never swallows the callback it wraps — unless it stops the
+    plan, which is the whole point.
+
+    The count is taken over a round that was RUNNING.  A round that
+    parked for quota did not run at all, so it is not counted, and the
+    row is not written (see :func:`_base_drift_round_may_be_counted`).
+    """
+    def _guarded(returncode: int) -> None:
+        if not _base_drift_round_may_be_counted(plan_id):
+            # The round is not running — it is parked, or it already
+            # reached a verdict.  An empty repair is not something this
+            # round did, and the counter's write would land on a row
+            # that is not the guard's to change.  The chain continues
+            # exactly as it would have without the guard.
+            on_complete(returncode)
+            return
+        progressed = _base_drift_merge_progressed(plan_id, repair_task_id)
+        if progressed:
+            # 2026-12-13 (third review round): the streak ends here — but
+            # only if there IS one.  Writing the zero unconditionally took
+            # a BEGIN IMMEDIATE and moved ``updated_at`` on every round
+            # that made progress, for a counter that was already zero.
+            # :func:`_reset_base_drift_empty_repair_streak` reads first
+            # and writes only when there is something to clear.
+            _reset_base_drift_empty_repair_streak(plan_id)
+            on_complete(returncode)
+            return
+        count = _base_drift_empty_repair_count(plan_id) + 1
+        _record_base_drift_empty_repair(plan_id, count)
+        if count >= MAX_BASE_DRIFT_EMPTY_REPAIRS:
+            _server.logger.error(
+                "[base_drift] the merge task %r was not picked up %d times "
+                "in a row (plan=%s) — the base is not going to be merged by "
+                "retrying; stopping",
+                repair_task_id, count, plan_id,
+            )
+            stop()
+            return
+        _server.logger.warning(
+            "[base_drift] the merge task %r was not picked up (plan=%s, "
+            "attempt %d of %d) — the round continues",
+            repair_task_id, plan_id, count, MAX_BASE_DRIFT_EMPTY_REPAIRS,
+        )
+        on_complete(returncode)
+
+    return _guarded
+
+
+def _ask_human_about_base_drift_never_progressed(
+    plan_dir: Path, plan_id: str, count: int, repair_task_id: str,
+) -> str:
+    """Ask a human about a base-drift merge that never ran.
+
+    The plan's branch is in conflict with its base, the merge task was
+    written, and the repair executor did not pick it up — three times in
+    a row.  Retrying is not going to merge anything: something outside
+    this loop has to decide what happens next.
+
+    The answers are this scenario's own (:data:`BASE_DRIFT_NEVER_PROGRESSED_OPTIONS`),
+    not the unusable-repair ones: the repair was never generated here, the
+    merge task was written and nobody took it, so "retry the generation" is
+    not on the table — and offering it made the recorded answer of an
+    expired question a lie about what the code does.
+
+    Fail-open in the same way as the other two HITL exits in this
+    module: the terminal write that follows is not disturbed by a
+    question that could not be created.  The imports live INSIDE the
+    try for the same reason — a module that cannot be imported must not
+    take the verdict down with it.
+
+    Returns:
+        The decision id, or ``""`` when no question was asked.
+    """
+    question = (
+        f"the branch is in conflict with its base and the merge task "
+        f"({repair_task_id}) was never picked up by the repair executor — "
+        f"{count} times in a row. Retrying has stopped; the base has to be "
+        f"reconciled by hand. What should happen to this plan?"
+    )
+    try:
+        from hitl.models import DecisionRequest
+        from hitl.service import create_decision
+        from verification.orchestrator import (
+            BASE_DRIFT_NEVER_PROGRESSED_DEFAULT_OPTION,
+            BASE_DRIFT_NEVER_PROGRESSED_OPTIONS,
+            VERIFICATION_DECISION_SOURCE,
+        )
+
+        request = DecisionRequest(
+            plan_id=str(plan_id),
+            source=VERIFICATION_DECISION_SOURCE,
+            question=question,
+            options=list(BASE_DRIFT_NEVER_PROGRESSED_OPTIONS),
+            default_option=BASE_DRIFT_NEVER_PROGRESSED_DEFAULT_OPTION,
+        )
+        decision = create_decision(request, plan_dir)
+        return str(getattr(decision, "decision_id", "") or "")
+    except Exception:  # noqa: BLE001 — a question is not a verdict
+        _server.logger.exception(
+            "[base_drift] could not ask about the base-drift merge that "
+            "never ran (plan=%s) — the terminal write proceeds as before",
+            plan_id,
+        )
+        return ""
+
+
+def _stop_base_drift_never_progressed(
+    plan_id: str,
+    plan_dir: Any,
+    repair_task_id: str,
+    round_token: Any = None,
+) -> None:
+    """Stop a plan whose base-drift merge never ran — and say why.
+
+    The two writes are independent, and both are best-effort: the
+    question goes to a human, and the verdict goes to the plan's state.
+    A question that could not be created must not swallow the verdict,
+    and a verdict that could not be written must not swallow the
+    question.
+
+    Each of the two is in its OWN try, for the same reason: the ask
+    reaches into three other modules, and any of them may raise on a
+    broken installation.  A raise there must not cost the plan its
+    verdict — a plan that stopped without a verdict is a plan parked in
+    ``blocked`` with nobody to pick it up.
+
+    2026-12-13 (third review round): the streak of empty repairs ends
+    HERE, before the chain stops.  The counter counts CONSECUTIVE empty
+    repairs, and this is where the episode ends: a plan that is asked
+    about and then resumed starts a NEW episode, which is owed the same
+    first chances as any other.  Leaving the counter at the bound meant
+    the resumed plan's FIRST empty repair stopped it again — the plan
+    could never make progress even after a human had reconciled the
+    base.
+    """
+    # The count is read BEFORE the streak is cleared: it is the number
+    # the human is asked about ("... N times in a row"), and clearing
+    # first would ask about zero.
+    count = _base_drift_empty_repair_count(plan_id)
+    _reset_base_drift_empty_repair_streak(plan_id)
+    try:
+        _ask_human_about_base_drift_never_progressed(
+            plan_dir, plan_id, count, repair_task_id,
+        )
+    except Exception:  # noqa: BLE001 — a question is not a verdict
+        _server.logger.exception(
+            "[base_drift] the question about the merge that never ran "
+            "could not be asked (plan=%s) — the terminal write proceeds",
+            plan_id,
+        )
+    try:
+        _record_verification_terminal(
+            plan_id, "loop_stopped", BASE_DRIFT_NEVER_PROGRESSED_STOP_REASON,
+            round_token=_round_token_of(round_token) or None,
+        )
+    except Exception:  # noqa: BLE001 — a lost verdict never raises back
+        _server.logger.exception(
+            "[base_drift] the terminal write for the merge that never ran "
+            "failed (plan=%s)", plan_id,
+        )
+
 
 def _record_base_drift_round_block(
     plan_id: str,
@@ -12237,27 +12863,52 @@ def _verification_round_budget(plan_id: str) -> int:
     return int(_server.DEFAULT_MAX_VERIFICATION_ROUNDS)
 
 
-def _persist_close_base_drift_repair_task(
+def _ensure_base_drift_repair_task(
     plan_id: str,
     plan_dir: Any,
     project_dir: Any,
     round_number: int,
     report: Any,
 ) -> str:
-    """把冲突变成一条修复任务 —— 走验证 agent 自己的那一条路。
+    """把冲突变成一条**执行器读得到**的修复任务。
 
-    2026-12-01：收口闸门跑在验证 agent **之外**（它跑在一轮通过之后），
-    所以这里用一个只带三份属性的替身去调 agent 自己的
-    ``_persist_base_drift_repair_task``。「冲突变成任务」只有一份实现
-    （连同它那份收敛守卫），收口闸门与轮前预检说的是同一件事。
+    2026-12-12（base-drift 空派单事故）：这条路的父进程是**权威库**的持有者
+    —— 执行器读的就是它（``config_paths.resolve_state_db_path()`` 解析到的
+    那一份）。而验证 worker 跑在自己的**沙箱拷贝**里
+    （``routes/verification.py`` 的 ``_worker_sandbox_db``）：它写进去的那条
+    合并任务落在 ``/var/folders/…/pdt-verification-worker-*/worker-scratch.db``，
+    随 worker 一起被丢掉。父进程再拿那条 id 去派执行器，执行器读到的只有
+    ``tasks.json`` 里那几十条终态任务，于是「Filtered N terminal tasks」
+    「All tasks completed!」退出 0 —— 一轮看起来修过东西、其实什么都没修，
+    下一轮再来一次，永远不停。
+
+    所以这条任务由**父进程**写：写进执行器读的那一份库，写完**读回来**确认
+    读得到（读不到就不算有任务），把那个 id 交出去。冲突变成任务仍然只有
+    一份实现（``verification_agent`` 那一份，连同它的收敛守卫）—— 这里只是
+    把它放在有权威库的那一侧调用。
+
+    Returns:
+        那条任务的 id；写不进去、或写进去读不回来时是 ``""``。
     """
     try:
         from verification_agent import Orchestrator as _AgentOrchestrator
     except Exception:  # noqa: BLE001 — 拿不到 agent 就先不生成任务
+        _server.logger.warning(
+            "[base_drift] the verification agent could not be loaded — no "
+            "conflict repair task is written (plan=%s)", plan_id,
+        )
         return ""
 
-    class _CloseGateStub:
-        """agent 的那个方法要读的三份属性，仅此而已。"""
+    class _BaseDriftStub:
+        """agent 的那个方法要读的属性，仅此而已。
+
+        ``_base_drift_field`` 是 ``Orchestrator`` 上的一个 **staticmethod**，
+        替身没有它 —— 少了这一条，agent 走到读任务 id 那一步就抛
+        ``AttributeError``，整条路静悄悄地退化成「没有任务」。收口闸门原来
+        的替身就少了它（2026-12-12 发现）。
+        """
+
+        _base_drift_field = staticmethod(_AgentOrchestrator._base_drift_field)
 
         def __init__(self) -> None:
             self.plan_dir = Path(plan_dir)
@@ -12266,12 +12917,12 @@ def _persist_close_base_drift_repair_task(
 
     try:
         task_id = _AgentOrchestrator._persist_base_drift_repair_task(
-            _CloseGateStub(), report,
+            _BaseDriftStub(), report,
         )
     except Exception as exc:  # noqa: BLE001 — 丢一条任务不许把轮次带下去
         _server.logger.warning(
-            "[base_drift] the close gate could not write the conflict "
-            "repair task (plan=%s): %s", plan_id, exc,
+            "[base_drift] the conflict repair task could not be written "
+            "(plan=%s): %s", plan_id, exc,
         )
         return ""
     return str(task_id or "")
@@ -12285,6 +12936,7 @@ def _start_base_drift_reverify_round(
     *,
     tool: Optional[str] = None,
     round_token: Any = None,
+    outcome: "Optional[_VerificationLoopOutcome]" = None,
 ) -> Optional[str]:
     """树变了（上游合进来了）—— 下一轮验证从这里开始。
 
@@ -12298,6 +12950,21 @@ def _start_base_drift_reverify_round(
 
     这一轮占**正常**的轮次预算：轮次是 ``round + 1``，预算用完了就按现有
     的语义结束（返回停止原因，由调用方写下终态）。
+
+    2026-12-13（第三轮评审）：这一轮是**同步**跑完的 —— ``on_complete(0)``
+    在这条路上就是把下一轮从头跑到它的出口为止。跑完之后只有两种结局：
+    下一轮**派了活出去**（合并执行器还在跑 → 这一轮是交出去，不是结束），
+    或者下一轮**自己结束了**（它写下终态 → 这一轮真的结束了，该收服务、
+    该把相位落定）。
+
+    以前这两种结局在调用方看来是一样的（都被标成 hand-off），于是同步跑完
+    的那一支：服务没人收、相位停在 ``executing``。现在下一轮**自己**报告它
+    是哪一种（见 :func:`_make_repair_on_complete` 的 ``outcome`` 参数），
+    调用方照它说的办。
+
+    Args:
+        outcome: 这一轮结束时写「交出去还是结束」的记录。传 ``None`` 的
+            调用方拿不到这个信息 —— 它只能知道「下一轮起过了」。
 
     Returns:
         ``None`` —— 下一轮已经起了；或者一个停止原因（预算用完了）。
@@ -12331,8 +12998,11 @@ def _start_base_drift_reverify_round(
     except Exception:  # noqa: BLE001 — 写不上就按现有的行算
         pass
 
+    # 2026-12-13（第三轮评审）：``outcome`` 交给下一轮自己填 —— 它跑完
+    # 之后只有两种结局（派了活出去 / 自己结束了），由它自己知道，调用方
+    # 只照它写的办。
     on_complete = _make_repair_on_complete(
-        plan_id, project_dir, tool, round_token=round_token,
+        plan_id, project_dir, tool, round_token=round_token, outcome=outcome,
     )
     on_complete(0)
     return None
@@ -12347,6 +13017,7 @@ def _handle_close_base_drift_conflicts(
     *,
     tool: Optional[str] = None,
     round_token: Any = None,
+    outcome: "Optional[_VerificationLoopOutcome]" = None,
 ) -> None:
     """冲突：走现有的 base-drift 阻塞轮那条路。
 
@@ -12354,6 +13025,11 @@ def _handle_close_base_drift_conflicts(
     测的那棵树」。它被写成一条**被阻塞的轮次**（行 + 审计事件），冲突变成
     一条修复任务交给执行器，执行器修完以后再验证一轮 —— 与轮前预检撞上
     冲突时走的是同一条路。
+
+    2026-12-12：``outcome`` 必须一起交出去。这一条路**真的会写任务、真的
+    会起执行器**，而调用方（收口闸门）拿着循环的 hand-off 记录：派活的那一
+    刻要把 ``handed_off`` 标上，否则外层 finally 会把服务收掉（合并正要
+    用那些服务），相位也会被盖成 ``completed`` —— 而合并执行器还在跑。
     """
     def _record_terminal(
         status: str, reason: str, token: Any = None,
@@ -12365,7 +13041,10 @@ def _handle_close_base_drift_conflicts(
         )
 
     payload = _base_drift_payload(report)
-    task_id = _persist_close_base_drift_repair_task(
+    # 2026-12-13（第三轮评审）：收口闸门直接调那一个写任务的实现 ——
+    # 旧名（``_persist_close_base_drift_repair_task``）只是它的一层包装，
+    # 同一件事有两个名字，读代码的人得先查包装才知道底下是谁。
+    task_id = _ensure_base_drift_repair_task(
         plan_id, plan_dir, project_dir, round_num, report,
     )
     # 这一轮的报告 —— 与既有那两处 hand-off 同一个形状：冲突的证据、
@@ -12388,11 +13067,32 @@ def _handle_close_base_drift_conflicts(
         )
         _server._run_repair_execution_async(
             plan_id, project_dir, tool=tool,
-            on_complete=on_complete,
+            # 2026-12-12 (second review round): the guard belongs here
+            # too.  The other two base-drift dispatch sites wrap their
+            # callback in it; this one did not, so the close gate's empty
+            # dispatch was not counted — and the promise "three empty
+            # dispatches in a row stop the plan" did not hold on this
+            # entry point.  The count is taken over a round that was
+            # RUNNING, and a round the operator stopped or paused is not
+            # counted (see :func:`_base_drift_round_may_be_counted`).
+            on_complete=_base_drift_zero_progress_guard(
+                plan_id, task_id, on_complete,
+                stop=lambda: _stop_base_drift_never_progressed(
+                    plan_id, plan_dir, task_id,
+                    round_token,
+                ),
+            ),
+            # 2026-12-12: 派活就是交出去 —— 循环的 hand-off 记录必须知道
+            # 这一次是「交给执行器」而不是「到此为止」，否则外层会把服务收
+            # 掉、把相位盖成 completed，而合并执行器还在跑。
+            outcome=outcome,
             scene=base_drift.BASE_DRIFT_MERGE_SCENE,
         )
         return
     # 冲突没有变成任务：没有东西可修，这一轮到此为止，并说清为什么。
+    # 2026-12-13（第三轮评审）：这一段 base-drift episode 到此结束 ——
+    # 连续空修复的计数跟着它一起清零，下一段 episode 从头开始。
+    _reset_base_drift_empty_repair_streak(plan_id)
     _server.logger.warning(
         "[base_drift] the close gate found a conflict, but the "
         "conflict became no repair task — stopping plan=%s", plan_id,
@@ -12411,6 +13111,7 @@ def _close_base_alignment_gate(
     *,
     tool: Optional[str] = None,
     round_token: Any = None,
+    outcome: "Optional[_VerificationLoopOutcome]" = None,
 ) -> bool:
     """验证收口的基准对齐闸门。
 
@@ -12454,15 +13155,30 @@ def _close_base_alignment_gate(
 
     status = str(getattr(report, "status", "") or "")
     if status == base_drift.STATUS_NONE:
+        # 2026-12-12 (second review round): the branch is in sync with
+        # its base, so the conflict that opened this episode is gone —
+        # the streak of empty repairs ends with the episode.
+        _reset_base_drift_empty_repair_streak(plan_id)
         return False
 
     if status == base_drift.STATUS_MERGED:
         _record_base_drift_close_merge(
             plan_id, plan_dir, report, round_token,
         )
+        # 2026-12-13（第三轮评审）：下一轮是**同步**跑完的，所以这一段
+        # 结束时只有两种结局，由下一轮自己报告（``outcome`` 交给它）：
+        #
+        # * 它派了活出去（合并执行器还在跑）→ 交出去：外层不能收服务，
+        #   相位也不能盖成 completed；
+        # * 它自己结束了 → 这一轮真的结束了：服务该收、相位该落定。
+        #
+        # 以前这里无条件地标 ``handed_off = True``，于是同步跑完的那一支
+        # 也被当成「还在跑」：服务没人收，executing 的相位永远落不下来。
+        # 下一轮自己的报告才是这个事实的来源 —— 它比外层更清楚自己
+        # 派了活没有。
         stop_reason = _start_base_drift_reverify_round(
             plan_id, plan_dir, project_dir, round_num,
-            tool=tool, round_token=round_token,
+            tool=tool, round_token=round_token, outcome=outcome,
         )
         if stop_reason:
             _server._record_verification_terminal(
@@ -12474,10 +13190,14 @@ def _close_base_alignment_gate(
         _handle_close_base_drift_conflicts(
             plan_id, plan_dir, project_dir, round_num, report,
             tool=tool, round_token=round_token,
+            outcome=outcome,
         )
         return True
 
     if status == base_drift.STATUS_DIRTY_TREE:
+        # 2026-12-13（第三轮评审）：这一段 base-drift episode 到此结束 ——
+        # 计数跟着它一起清零，下一段 episode 从头开始。
+        _reset_base_drift_empty_repair_streak(plan_id)
         _server.logger.warning(
             "[base_drift] the close gate could not align the base: the "
             "working tree is dirty (plan=%s)", plan_id,
@@ -12489,6 +13209,8 @@ def _close_base_alignment_gate(
         return True
 
     if status == base_drift.STATUS_FAILED:
+        # 2026-12-13（第三轮评审）：同上一支 —— episode 结束，计数清零。
+        _reset_base_drift_empty_repair_streak(plan_id)
         _server.logger.warning(
             "[base_drift] the close gate could not align the base "
             "(plan=%s)", plan_id,
@@ -13316,6 +14038,7 @@ def _make_repair_on_complete(
     project_dir: Path,
     tool: Optional[str] = None,
     round_token: str = "",
+    outcome: "Optional[_VerificationLoopOutcome]" = None,
 ) -> Callable[[int], None]:
     """Build the callback that re-enters verification after a repair.
 
@@ -13363,6 +14086,20 @@ def _make_repair_on_complete(
     scope -> stamp the state -> preflight / dispatch.  Claiming
     after the preflight would put the preflight's services back
     into the ownerless state this whole change exists to remove.
+
+    2026-12-13 (third review round): ``outcome`` is the hand-off
+    record of the round that is about to be RE-ENTERED.  The re-entered
+    round knows one thing the caller cannot know from the outside: whether
+    it ENDED (it wrote a verdict) or HANDED OVER (it dispatched a repair
+    executor of its own and returned).  The close gate starts this round
+    SYNCHRONOUSLY, so the caller's exit happens right after it — and
+    before this change the caller had to guess, and guessed "handed over"
+    every time: the services of a round that had already ended were never
+    reaped and the plan's phase stayed ``executing`` for ever.
+
+    So the round reports its own ending into ``outcome``.  It is optional:
+    a caller with no hand-off record to fill (the ``/start`` resume
+    path) keeps the old behaviour.
     """
 
     def _record_terminal(
@@ -13681,10 +14418,19 @@ def _make_repair_on_complete(
                 )
                 # This round started no service, so it reaps nothing;
                 # the finally below still releases its name.
+                #
+                # 2026-12-13 (third review round): the round IS over —
+                # the verdict says so — so it ends as terminal.  It did
+                # not before: the flag stayed False, the ``finally``
+                # below treated the round as a hand-off, and nobody
+                # reaped anything.  A plan that could not claim its
+                # service-owner role kept its services up for ever and
+                # its phase stuck at ``executing``.
                 _record_terminal(
                     "failed", SERVICE_OWNER_CLAIM_REFUSED_STOP_REASON,
                     token=_instance_token,
                 )
+                _instance_terminal = True
                 return
             _open_round_in_ledger(plan_dir, _instance_token)
             try:
@@ -13802,7 +14548,17 @@ def _make_repair_on_complete(
                 # looked at, round after round, until the budget ran
                 # out.  The chain ends here; the refusal was written
                 # down by the dispatch.
+                #
+                # 2026-12-13 (third review round): the round IS over —
+                # the chain ends here and the dispatch wrote the refusal
+                # down — so it ends as terminal.  It did not before: the
+                # flag stayed False, the ``finally`` below read the
+                # round as a hand-off, and nobody reaped the services it
+                # had brought up.  A plan whose services could not be
+                # used kept them running and its phase stuck at
+                # ``executing``.
                 if _service_preflight_blocked_report(_report) is not None:
+                    _instance_terminal = True
                     return
                 # 2026-11-01: the round was blocked by the
                 # binary-freshness preflight — the working tree was not
@@ -13836,7 +14592,19 @@ def _make_repair_on_complete(
                 # treatment here.
                 _base_drift_blocked = _base_drift_blocked_report(_report)
                 if _base_drift_blocked is not None:
-                    if _base_drift_round_action(_report) == "repair":
+                    # 2026-12-12（base-drift 空派单）：这一轮自己写的那条
+                    # 任务可能写在 worker 的**沙箱**里 —— 执行器读的是权威库，
+                    # 读不到它。权威库在父进程手里，所以父进程自己写一条，
+                    # 并且只有写完**读得到**才派活。
+                    _repair_task_id = _ensure_base_drift_repair_task(
+                        plan_id, plan_dir, project_dir, _next_round,
+                        _base_drift_blocked,
+                    )
+                    _base_drift_report = dict(_report)
+                    _base_drift_report["base_drift_repair_task_id"] = (
+                        _repair_task_id
+                    )
+                    if _base_drift_round_action(_base_drift_report) == "repair":
                         # The conflict went through the repair channel
                         # that already exists, so the round hands the
                         # plan to the executor the way every other
@@ -13858,13 +14626,18 @@ def _make_repair_on_complete(
                             plan_id,
                             round_token,
                             _base_drift_blocked,
-                            repair_task_id=str(
-                                _report.get("base_drift_repair_task_id") or ""
-                            ),
+                            repair_task_id=_repair_task_id,
                         )
                         _server._run_repair_execution_async(
                             plan_id, project_dir, tool=tool,
-                            on_complete=_on_repair_complete,
+                            on_complete=_base_drift_zero_progress_guard(
+                                plan_id, _repair_task_id,
+                                _on_repair_complete,
+                                stop=lambda: _stop_base_drift_never_progressed(
+                                    plan_id, plan_dir, _repair_task_id,
+                                    _instance_token,
+                                ),
+                            ),
                             scene=base_drift.BASE_DRIFT_MERGE_SCENE,
                         )
                         return
@@ -14035,13 +14808,21 @@ def _make_repair_on_complete(
                     # never started.  The passed exit now goes through the
                     # ONE decision point (:func:`_handle_passed_round`),
                     # so both exits from a passed round agree.
-                    _handle_passed_round(
+                    _handed_off = _handle_passed_round(
                         plan_id,
                         _next_round,
                         _server.PlanState(_server._plan_dir(plan_id)),
                         round_token=_instance_token,
                     )
-                    _instance_terminal = True
+                    # 2026-12-12 (second review round): the gate says
+                    # whether the work went somewhere else.  A close-gate
+                    # dispatch IS a hand-off — the merge executor is still
+                    # going to run — and this callback's ``finally`` reaps
+                    # the plan's services when the round ends as
+                    # terminal.  That is the "services reaped underneath
+                    # the merge" defect, on this path: the merge was
+                    # about to use the very services the reap took away.
+                    _instance_terminal = not _handed_off
                 elif _result.get("status") == "loop_stopped":
                     _record_terminal(
                         "loop_stopped",
@@ -14176,6 +14957,17 @@ def _make_repair_on_complete(
             # (the repair executor is still in flight) and an
             # exception leave the services running: the workflow has
             # not exited, and the next round is about to use them.
+            #
+            # 2026-12-13 (third review round): the same fact is
+            # reported to the caller, because the caller is about to
+            # make the very decision this flag makes — reap or not,
+            # settle the phase or not.  A round that ended says so
+            # (``handed_off`` stays False); a round that dispatched
+            # work of its own says so too (the flag is raised).
+            # Only ever RAISED here: a hand-off that already happened
+            # is not withdrawn by a later exit.
+            if outcome is not None and not _instance_terminal:
+                outcome.handed_off = True
             if _instance_token and _instance_plan_dir is not None:
                 _end_round_instance(
                     plan_id, _instance_plan_dir, _instance_token,
@@ -14667,7 +15459,19 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 # ever looked at.
                 _base_drift_blocked = _base_drift_blocked_report(report)
                 if _base_drift_blocked is not None:
-                    if _base_drift_round_action(report) == "repair":
+                    # 2026-12-12（base-drift 空派单）：这一轮自己写的那条
+                    # 任务可能写在 worker 的**沙箱**里 —— 执行器读的是权威库，
+                    # 读不到它。权威库在父进程手里，所以父进程自己写一条，
+                    # 并且只有写完**读得到**才派活。
+                    _repair_task_id = _ensure_base_drift_repair_task(
+                        plan_id, plan_dir, project_dir, round_num,
+                        _base_drift_blocked,
+                    )
+                    _base_drift_report = dict(report)
+                    _base_drift_report["base_drift_repair_task_id"] = (
+                        _repair_task_id
+                    )
+                    if _base_drift_round_action(_base_drift_report) == "repair":
                         # The conflict went through the repair channel that
                         # already exists, so the round hands the plan to the
                         # executor the way every other repair round does.
@@ -14688,9 +15492,7 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                             plan_id,
                             round_token,
                             _base_drift_blocked,
-                            repair_task_id=str(
-                                report.get("base_drift_repair_task_id") or ""
-                            ),
+                            repair_task_id=_repair_task_id,
                         )
                         # 2026-11-15: the round dispatched nothing, so its
                         # number goes back.  The release lands AFTER the
@@ -14709,7 +15511,14 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                         )
                         _server._run_repair_execution_async(
                             plan_id, project_dir, tool=tool,
-                            on_complete=_base_drift_on_complete,
+                            on_complete=_base_drift_zero_progress_guard(
+                                plan_id, _repair_task_id,
+                                _base_drift_on_complete,
+                                stop=lambda: _stop_base_drift_never_progressed(
+                                    plan_id, plan_dir, _repair_task_id,
+                                    round_token,
+                                ),
+                            ),
                             outcome=outcome,
                             scene=base_drift.BASE_DRIFT_MERGE_SCENE,
                         )
@@ -14718,7 +15527,8 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                     # to repair with, so the round ends here and says why.
                     _server.logger.warning(
                         "[Auto-Verification] Round %d blocked by base drift "
-                        "— no repair task to run; stopping plan=%s",
+                        "— no repair task the executor could read; stopping "
+                        "plan=%s",
                         round_num, plan_id,
                     )
                     _record_terminal(
@@ -15016,6 +15826,7 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                         # via the helper (transition + record terminal).
                         _handle_passed_round(
                             plan_id, round_num, ps, round_token=round_token,
+                            outcome=outcome,
                         )
                         return
 
