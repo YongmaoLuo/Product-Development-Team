@@ -2202,7 +2202,7 @@
       "file": "backend/agent.py",
       "id": "exec-taskgraph",
       "label": "任务图分层",
-      "line": 1227,
+      "line": 1228,
       "stage": "execution"
     },
     {
@@ -2211,7 +2211,7 @@
       "file": "backend/agent.py",
       "id": "exec-micro",
       "label": "文件冲突微层",
-      "line": 1981,
+      "line": 1982,
       "stage": "execution"
     },
     {
@@ -2240,7 +2240,7 @@
       "stage": "execution"
     },
     {
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:11111）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10584）。",
       "facts": [
         {
           "label": "权威判据",
@@ -2251,7 +2251,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 11075,
+      "line": 11068,
       "stage": "execution"
     },
     {
@@ -2290,7 +2290,7 @@
       "stage": "verification"
     },
     {
-      "desc": "验证点分两层：PHASE_CORE(1) 是子任务级验证，PHASE_FINAL_GATE(2) 是全量关卡（backend/verification_phases.py:71、:73）。只有 Phase 1 全绿才放行 Phase 2（backend/verification_executor.py:4569）。",
+      "desc": "验证点分两层：PHASE_CORE(1) 是子任务级验证，PHASE_FINAL_GATE(2) 是全量关卡（backend/verification_phases.py:71、:73）。只有 Phase 1 全绿才放行 Phase 2（backend/verification_executor.py:4584）。",
       "facts": [
         {
           "label": "core 层",
@@ -2310,16 +2310,16 @@
       "stage": "verification"
     },
     {
-      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:16005）。",
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:16191）。",
       "facts": [],
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 16005,
+      "line": 16198,
       "stage": "verification"
     },
     {
-      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:187）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
+      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:202）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
       "facts": [
         {
           "label": "裁决闭集大小",
@@ -2335,16 +2335,16 @@
       "file": "backend/verification_executor.py",
       "id": "ver-verdicts",
       "label": "裁决闭集",
-      "line": 187,
+      "line": 217,
       "stage": "verification"
     },
     {
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:8942），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9254），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "facts": [],
       "file": "backend/verification_loop.py",
       "id": "ver-repair",
       "label": "修复回流",
-      "line": 8944,
+      "line": 9254,
       "stage": "verification"
     }
   ],

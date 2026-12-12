@@ -11,7 +11,8 @@ is written against.
 
 This module is the machinery that gives a table the power to fail:
 
-* :class:`Case` — one row: an id, the arguments, the expected value;
+* :class:`Case` — one row: an id, the arguments, and the value the row
+  expects (a returned value, or the type the function has to raise);
 * :func:`assert_decision_table` — run the table, assert every row's
   value, and assert the table reaches every branch of the function;
 * :func:`assert_full_branch_coverage` — the coverage half on its own.
@@ -23,6 +24,9 @@ The three rules it enforces are §4.4's first three:
    ``False`` and ``1`` does not satisfy ``True``.  There is no way to
    write "the result is not None" here: a row states the value it
    expects, and a value that is not stated is a row that cannot fail.
+   A row that expects a **raise** states the type of the refusal
+   instead — a function that refuses its input is making a judgment,
+   and that judgment is a value the table has to be able to pin.
 2. **An id that says something.**  Every row carries an id, the ids
    are unique, and an id that is only a counter (``case1`` / ``情况2``)
    is rejected — a row whose name says nothing is a row nobody reads.
@@ -70,7 +74,7 @@ import sys
 import textwrap
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 __all__ = [
     "Case",
@@ -83,6 +87,13 @@ __all__ = [
 #: names are refused rather than merely discouraged.
 _PLACEHOLDER_ID = re.compile(r"^(case|情况)\d+$")
 
+#: "This row states no value at all."  A row that names neither an
+#: expected value nor an expected raise asserts nothing, so the two
+#: ways of saying something are told apart by this marker rather than
+#: by a value that could itself be the answer (``None`` is a value a
+#: function can return).
+_UNSET = object()
+
 
 @dataclass(frozen=True)
 class Case:
@@ -94,14 +105,23 @@ class Case:
     called with; ``expected`` is the value it has to return, compared
     by type *and* by value.
 
-    Both ``inputs`` and ``expected`` are required: a row that leaves
-    the expected value out is a row that asserts nothing, which is
+    Both ``inputs`` and one of ``expected`` / ``raises`` are required:
+    a row that states neither is a row that asserts nothing, which is
     the shape §4.4 forbids.
+    A row that RAISES is a row too, and it is pinned the same way: the
+    row names the type the function has to raise (``raises``), and the
+    raise is that row's value.  A judgment function that refuses its
+    input is making a judgment — "this input is refused, and this is
+    the refusal" — so a table that could not say so would leave that
+    branch unpinned, or force the function to swallow its own refusal
+    just so that the table could be written at all.  ``expected`` and
+    ``raises`` are mutually exclusive.
     """
 
     id: str
     inputs: tuple[Any, ...]
-    expected: Any
+    expected: Any = _UNSET
+    raises: Optional[type] = None
 
     def __post_init__(self) -> None:
         """Accept any sequence of arguments and keep it as a tuple."""
@@ -164,6 +184,25 @@ def _validate_cases(func: Callable[..., Any], cases: Sequence[Case]) -> None:
             )
         else:
             seen[case.id] = index
+        if case.raises is not None:
+            if not (isinstance(case.raises, type)
+                    and issubclass(case.raises, BaseException)):
+                problems.append(
+                    f"row #{index} ({case.id!r}) names {case.raises!r} as the "
+                    "exception it expects, and that is not an exception class"
+                )
+            if case.expected is not _UNSET:
+                problems.append(
+                    f"row #{index} ({case.id!r}) states both an expected value "
+                    f"({case.expected!r}) and an expected raise "
+                    f"({case.raises.__name__}): a row says one thing"
+                )
+        elif case.expected is _UNSET:
+            problems.append(
+                f"row #{index} ({case.id!r}) states neither an expected value "
+                "nor an expected raise: a row that asserts nothing is not "
+                "a row"
+            )
 
     if problems:
         raise AssertionError(
@@ -196,6 +235,21 @@ def _assert_values_match(
     """Every row's value is the value the row expects."""
     problems: list[str] = []
     for case, actual in zip(cases, actuals):
+        if case.raises is not None:
+            # A row that expects a raise: the value of the row is the
+            # refusal itself, and it has to be the refusal the row named.
+            if not isinstance(actual, BaseException):
+                problems.append(
+                    f"case {case.id!r}: expected {case.raises.__name__} to be "
+                    f"raised, got {actual!r} "
+                    f"(type {type(actual).__name__})"
+                )
+            elif not isinstance(actual, case.raises):
+                problems.append(
+                    f"case {case.id!r}: expected {case.raises.__name__} to be "
+                    f"raised, got {type(actual).__name__}"
+                )
+            continue
         if not _same_value(actual, case.expected):
             problems.append(
                 f"case {case.id!r}: expected {case.expected!r} "
@@ -286,6 +340,13 @@ def _execute(
     An async ``func`` may be driven in another thread (see
     :func:`_drive`), and a trace function belongs to the thread that
     installed it, so the tracer is carried across with the coroutine.
+
+    A row that expects a RAISE gets the exception as its value: the
+    refusal is what the row pinned, and the lines the function walked
+    on its way to refusing it are part of what the table measured.  A
+    row that expects no raise still lets the exception out — a function
+    that raises where the table says it returns is a broken table, and
+    the trace has to say so rather than hide it behind a value.
     """
     code = getattr(func, "__code__", None)
     if code is None:
@@ -303,10 +364,22 @@ def _execute(
             return _tracer
         return None
 
+    actuals: list[Any] = []
     previous = sys.gettrace()
     sys.settrace(_tracer)
     try:
-        actuals = [_call(func, tuple(case.inputs)) for case in cases]
+        for case in cases:
+            try:
+                actuals.append(_call(func, tuple(case.inputs)))
+            except (KeyboardInterrupt, SystemExit):
+                # An interrupt is not a refusal the row asked for — it is
+                # the person who wants the run to stop.  It is never
+                # turned into a row's value.
+                raise
+            except BaseException as exc:  # the refusal the row asked for
+                if case.raises is None:
+                    raise
+                actuals.append(exc)
     finally:
         sys.settrace(previous)
     return reached, actuals

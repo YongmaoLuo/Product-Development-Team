@@ -23,7 +23,7 @@ import uuid
 import contextvars
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 # 2026-10-26 (merge): 本分支删掉了这一行 —— 它原来只服务于
 # ``_quota_reset_seconds_for``，而那个函数被本分支删了。main 那边保留了它，
@@ -2761,6 +2761,334 @@ def is_capacity_error(exc: BaseException) -> bool:
     return looks_like_quota_exhaustion(str(exc))
 
 
+#: The scenes whose quota exhaustion is PARKED — waited out and resumed —
+#: rather than failed.
+#:
+#: ``execution`` parks into the plan's ``tasks.json`` under
+#: ``stop_reason="waiting_for_quota"``; the ``verification`` scene parks
+#: into the plan's verification row under the same word.  Both scenes
+#: have a reader that can pick the work up again, so both may answer
+#: "the providers ran dry" with "stop here and come back".
+#:
+#: PRD, architecture and refine have NO such reader.  A park they cannot
+#: resume is an unhandled exception wearing a park's coat, so their hard
+#: caps stay visible through the
+#: ``provider_quota_manual_topup_required`` log line instead.
+#:
+#: One list, read by the one gate that decides whether a fleet at a hard
+#: cap may escalate (:func:`_raise_if_all_blocked_are_manual_topup`).
+#: A second list would be a second answer to "who can be parked".
+QUOTA_PARK_SCENES = frozenset({"execution", "verification"})
+
+#: The reasons a scene can be unable to dispatch to that mean "the
+#: provider side has no room right now" rather than "the routing
+#: configuration is wrong".
+#:
+#: ``all_candidates_skipped`` is deliberately treated as a wait even
+#: though it can also mean "the rules excluded every candidate": a wait
+#: that ends in a recoverable ``waiting_for_quota`` is safer than an
+#: immediate failure that strands everything downstream of the task, and
+#: the reason travels in the log so an operator can tell the two apart.
+#:
+#: ``no_tier_match`` and ``chain_unresolved`` are NOT in here: they are
+#: configuration errors, and waiting cannot fix a tier table that
+#: approves nobody.
+CAPACITY_WAIT_REASONS = frozenset({
+    "all_candidates_skipped",
+    "no_capacity",
+})
+
+
+def _is_capacity_chain_exhausted(exc: BaseException) -> bool:
+    """Does ``exc`` say the provider chain ran out of budget?
+
+    Two shapes, and they are the executor's own two shapes — the same
+    pair :meth:`agent.AutonomousAgent._query_with_capacity_wait` waits
+    on:
+
+    * an :class:`ApiError` the capacity predicate recognises — the
+      provider answered and said it had no room.  A capacity ApiError
+      only ESCAPES a dispatch once the chain has nobody left to rotate
+      to, so an escaping one IS the exhausted chain: the tool rotates
+      through the chain first and only lets the refusal out at the end.
+    * a :class:`SceneProviderUnavailable` whose reason is one of
+      :data:`CAPACITY_WAIT_REASONS` — every provider the scene approves
+      is parked or out of width.  The configuration reasons are not
+      waits.
+
+    Everything else is not a quota exhaustion, and the caller's own
+    handling of it stands.
+    """
+    if isinstance(exc, SceneProviderUnavailable):
+        return exc.reason in CAPACITY_WAIT_REASONS
+    if isinstance(exc, ApiError):
+        return is_capacity_error(exc)
+    return False
+
+
+def _quota_row_for(
+    names: List[str],
+    quota_map: Optional[Mapping[str, Any]],
+):
+    """The live reading for the first provider that HAS one.
+
+    The first provider with a row, not the first provider: a chain
+    member that CC Switch cannot meter must not hide the row of a
+    member it can.  ``None`` when nobody has a reading, and the wait
+    resolver answers that with the conservative default.
+    """
+    if not quota_map:
+        return None
+    for name in names:
+        try:
+            row = quota_map.get(name)
+        except Exception:
+            row = None
+        if row is not None:
+            return row
+    return None
+
+
+def quota_exhaustion_signal(
+    exc: BaseException,
+    *,
+    providers: Optional[Iterable[str]] = None,
+    quota_map: Optional[Mapping[str, Any]] = None,
+) -> Optional[QuotaWaitExhausted]:
+    """The typed "the provider chain ran out of budget" answer for ``exc``.
+
+    ``None`` means "this is not a quota exhaustion" — the caller keeps
+    its own handling of the failure.
+
+    This is the ONE place a provider refusal becomes the typed
+    exhaustion signal, and it is shared: the executor waits on the same
+    signal (:meth:`agent.AutonomousAgent._query_with_capacity_wait`
+    raises it) and the verification side parks on it
+    (:func:`verification_loop._park_verification_round_for_quota`).  A
+    second place that decided "this is a quota problem" would be a
+    second answer to the same question, and the two would disagree the
+    first time a provider said something new.
+
+    The KIND and the LENGTH are read from the live quota reading and
+    from nowhere else — never from the vendor's own wording.  A refusal
+    that says "insufficient balance" is not a hard cap: the reading says
+    which window ran out (and when it comes back), and a reading that
+    cannot be read gets the conservative default and does NOT claim that
+    a person has to act.  See :func:`capacity_wait.resolve_quota_wait`
+    for the one classifier that decides it.
+
+    Args:
+        exc: The failure the dispatch raised.
+        providers: The providers the chain is made of, when the caller
+            knows them.  They are the names the reading is looked up
+            under, and they are what the signal carries.
+        quota_map: The live reading, provider name → quota row.  Passed
+            in rather than fetched here, so this function does no I/O.
+
+    Returns:
+        The signal, or ``None`` when ``exc`` is not a quota exhaustion.
+    """
+    if isinstance(exc, QuotaWaitExhausted):
+        # Already the typed answer.  It is passed through unchanged so
+        # there is exactly ONE signal type in the product.
+        return exc
+    if not _is_capacity_chain_exhausted(exc):
+        return None
+
+    names: List[str] = []
+    for name in providers or ():
+        text = str(name).strip()
+        if text and text not in names:
+            names.append(text)
+
+    wait = _chain_quota_wait(names, quota_map, exc)
+    # ``waited_sec`` stays 0: this signal says the chain is out, it does
+    # not claim that anything was waited out.  ``kind`` is the authority
+    # (the class derives the top-up flag from it), and ``wait_sec``
+    # carries how long the window says is coming.
+    return QuotaWaitExhausted(
+        providers=names,
+        waited_sec=0.0,
+        kind=wait.kind,
+        wait_sec=wait.seconds,
+    )
+
+
+def quota_exhaustion_signal_for_tool(
+    exc: BaseException,
+    tool: Any,
+) -> Optional[QuotaWaitExhausted]:
+    """The typed exhaustion signal for ``exc``, read against ``tool``.
+
+    2026-12-13 (review round 3, finding 6).  The classifier above is the
+    ONE decision ("is this the chain running dry?"); this is the CONTEXT
+    that decision needs to answer well — which providers the scene routes
+    to, and what the live reading says about them.
+
+    That context used to be resolved separately by every caller, and a
+    second copy of a resolution is a second answer to "which providers
+    does this scene route to".  So the resolution lives HERE, next to the
+    classifier, and the callers ask this function instead.
+
+    Args:
+        exc: The failure the dispatch raised.
+        tool: The model tool the call went through.  ``None`` is allowed
+            and means "no context" — the answer is then the conservative
+            one ("we cannot tell how long"), which is the honest answer
+            when the scene cannot be read.
+
+    Returns:
+        The signal, or ``None`` when ``exc`` is not a quota exhaustion.
+    """
+    scene = ""
+    try:
+        scene = getattr(tool, "scene", "") or ""
+    except Exception:  # noqa: BLE001 — a broken tool names no scene
+        scene = ""
+    if not isinstance(scene, str):
+        scene = ""
+    provider = ""
+    try:
+        provider = str(getattr(tool, "current_call_provider", "") or "")
+    except Exception:  # noqa: BLE001 — a broken tool names no provider
+        provider = ""
+    # The chain: the SHARED resolver, the one the executor uses.
+    names: List[str] = []
+    try:
+        from provider_routing import provider_chain_for_scene
+
+        for name in provider_chain_for_scene(scene):
+            if name not in names:
+                names.append(name)
+    except Exception:  # noqa: BLE001 — no chain is not a verdict
+        names = []
+    # The provider that refused is part of the chain even when the
+    # routing table could not be read: it says where the refusal came
+    # from, and the classifier is the one that decides what that is
+    # worth.
+    if provider and provider not in names:
+        names.append(provider)
+    quota_map: Mapping[str, Any] = {}
+    try:
+        from provider_order import load_provider_quota_map
+
+        quota_map = load_provider_quota_map() or {}
+    except Exception:  # noqa: BLE001 — no reading is not a verdict
+        quota_map = {}
+    try:
+        return quota_exhaustion_signal(
+            exc,
+            providers=names,
+            quota_map=quota_map,
+        )
+    except Exception:  # noqa: BLE001 — a broken answer is no answer
+        return None
+
+
+def _chain_quota_wait(
+    names: List[str],
+    quota_map: Optional[Mapping[str, Any]],
+    exc: BaseException,
+):
+    """The wait for the WHOLE chain — one answer for the chain.
+
+    2026-12-12.  The kind and the length of the wait are read from the
+    LIVE quota reading, and the reading has to be read for the CHAIN:
+    one provider's reading cannot say whether the fleet is at a hard
+    cap, and it cannot say which window is coming when the provider
+    that refused is a label nobody meters.
+
+    The rule is the executor's own
+    (:func:`_raise_if_all_blocked_are_manual_topup`):
+
+    * EVERY member of the chain at a hard cap → the fleet is out of
+      budget and a person has to put it back.  One member short of
+      that — on a window, on a rate limit, or on a reading nobody could
+      take — keeps the answer off "somebody has to act", because a
+      window comes back by itself;
+    * otherwise the answer is the chain's REAL window: the first
+      member whose reading names one, with the time left on it.  A
+      rate limit is a real answer too, and it comes after the window
+      because a window is the longer truth;
+    * nothing the chain can pin down → the conservative default, and
+      the answer is an UNKNOWN: a member whose reading is missing is an
+      unknown, not a hard cap, so the chain must not answer "somebody
+      has to act" on a reading it does not have.  The member that HAS a
+      reading is the one that gets to say so (a member nobody can meter
+      must not hide the reading of a member it can) — but only as an
+      unknown.
+
+    Args:
+        names: The chain — the provider names the scene routes to.
+        quota_map: The live reading, provider name → quota row.
+        exc: The refusal that was classified.
+
+    Returns:
+        The wait answer for the chain.  Never raises.
+    """
+    text = str(exc)
+    status = str(getattr(exc, "status", "") or "")
+    if not names:
+        return resolve_quota_wait("", text, status, None)
+
+    waits = []
+    for name in names:
+        row = None
+        if quota_map:
+            try:
+                row = quota_map.get(name)
+            except Exception:  # noqa: BLE001 — an unreadable row is no row
+                row = None
+        waits.append(resolve_quota_wait(name, text, status, row))
+
+    if all(wait.kind == WAIT_MANUAL_TOPUP for wait in waits):
+        return waits[0]
+    for wait in waits:
+        if wait.kind == WAIT_WINDOW:
+            return wait
+    for wait in waits:
+        if wait.kind == WAIT_RATE_LIMITED:
+            return wait
+    # 2026-12-12 (review round 2, finding 4): the chain is NOT all hard
+    # caps — that case answered above — so at least one member is an
+    # UNKNOWN: a member whose reading is missing, unreadable, or names
+    # nothing.  An unknown is NOT a hard cap, and the chain must not
+    # answer "somebody has to top up" while one member's reading is
+    # missing: "we cannot tell" is not "somebody has to act", and a
+    # verdict that claimed a top-up on a missing reading pages somebody
+    # for a rate limit.
+    #
+    # This is the executor's own rule, and the two sides must not
+    # disagree about the same chain:
+    # :func:`_raise_if_all_blocked_are_manual_topup` requires EVERY
+    # member to be a hard cap before it claims one — so a chain the
+    # executor refuses to escalate must not carry a manual-topup verdict
+    # here either.  Before this, the fallback below returned the FIRST
+    # member that HAD a reading, which for ``[A hardcap, B no reading]``
+    # was A's manual_topup — the exact disagreement the rule forbids.
+    #
+    # The member that HAS a reading is still the one that gets to say so
+    # (a member nobody can meter must not hide the reading of a member it
+    # can), but its answer is now bounded by the unknown: the chain stays
+    # off the hard-cap verdict and says what it can actually pin down.
+    unknown_with_reading = None
+    unknown_any = None
+    for name, wait in zip(names, waits):
+        if wait.kind != WAIT_UNKNOWN:
+            continue
+        if unknown_any is None:
+            unknown_any = wait
+        if unknown_with_reading is None and _quota_row_for(
+            [name], quota_map
+        ) is not None:
+            unknown_with_reading = wait
+    if unknown_with_reading is not None:
+        return unknown_with_reading
+    if unknown_any is not None:
+        return unknown_any
+    return waits[0]
+
+
 #: The local system errors that mean "this machine cannot run the call
 #: at all": the working directory the dispatch was going to run in is
 #: gone, is not a directory, or cannot be entered. They are answers
@@ -3625,11 +3953,14 @@ def _raise_if_all_blocked_are_manual_topup(
       "somebody has to act", and a verdict that claimed a top-up on a
       missing reading would page somebody for a rate limit.
 
-    Only the execution scene escalates. PRD, architecture and refine
+    Only the scenes that can PARK escalate. PRD, architecture and refine
     have nobody to receive a ``waiting_for_quota`` marker, so raising
     there turns a parked plan into an unhandled exception; their hard
     caps stay visible through the
-    ``provider_quota_manual_topup_required`` log line instead.
+    ``provider_quota_manual_topup_required`` log line instead. The
+    execution scene parks into ``tasks.json`` and the verification
+    scene parks into the plan's verification row — see
+    :data:`QUOTA_PARK_SCENES` for the one list of them.
 
     Args:
         blocked: The providers the dispatch is blocked on. An empty
@@ -3642,7 +3973,7 @@ def _raise_if_all_blocked_are_manual_topup(
     Raises:
         QuotaWaitExhausted: Every blocked provider is a hard cap.
     """
-    if scene != "execution":
+    if scene not in QUOTA_PARK_SCENES:
         # Nobody in this scene can receive the marker; see above.
         return
     names = [str(name) for name in (blocked or []) if str(name).strip()]

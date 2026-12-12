@@ -24,11 +24,20 @@ Two things have to hold for that to be right:
     with a fresh session and the whole prompt re-sent — a second
     dispatch, to a provider that had already said it has no budget.
 
-And one thing has to hold *only* in the execution scene: the other
-phases (PRD, architecture, refine) have nobody to receive a
-``waiting_for_quota`` marker, so raising there turns a parked plan into
-an unhandled exception. Their hard caps stay visible through the
+And one thing has to hold *only* in the scenes that can PARK: the
+execution scene and the verification scene both have somebody to receive a
+``waiting_for_quota`` marker — the first writes it into the plan's
+``tasks.json``, the second into the plan's verification row — so both may
+escalate. The other phases (PRD, architecture, refine) have nobody to
+receive one, so raising there turns a parked plan into an unhandled
+exception. Their hard caps stay visible through the
 ``provider_quota_manual_topup_required`` log line instead.
+
+2026-12-12: the verification scene joined the execution scene. The
+verification side now parks a quota-starved round under the same word
+(``plan_status.QUOTA_WAIT_PHASE``) and resumes it in place, so it has the
+reader the escalation needs — and a scene with no reader still keeps
+waiting, exactly as before.
 
 No test here reaches the network: the readings are the shapes the parser
 is documented against, and the reader that fetches them is stubbed.
@@ -325,25 +334,54 @@ def test_an_execution_dispatch_on_a_hard_capped_fleet_escalates(
     )
 
 
-def test_a_non_execution_dispatch_on_a_hard_capped_fleet_keeps_waiting(
+def test_a_verification_dispatch_on_a_hard_capped_fleet_escalates(
     monkeypatch, scene,
 ):
-    """The other scenes wait: nobody there receives the marker.
+    """The verification scene escalates too — it has a reader now.
 
-    The wait is entered exactly as it was before this change — the
-    difference is only that the execution scene does not enter it when
-    the whole fleet is at a cap.
+    2026-12-12.  The verification side parks a quota-starved round under
+    the same word the execution side parks under, and resumes it in
+    place.  A scene that can be picked up again may therefore escalate:
+    the escalation is what stops the unbounded probe and hands the round
+    to the park.
     """
     _fleet_at_hard_cap(monkeypatch)
     sleeps = _sleep_only_once(monkeypatch)
 
     tool = _tool("verification")
+    with pytest.raises(QuotaWaitExhausted) as caught:
+        tool._run_claude_interactive(
+            "hi", idle_timeout=30, total_timeout=30,
+        )
+
+    assert caught.value.needs_manual_topup is True
+    assert set(caught.value.providers) == set(CHAIN), caught.value.providers
+    assert sleeps == [], (
+        f"a hard cap must not be waited on at all (slept {sleeps})"
+    )
+
+
+def test_a_scene_without_a_reader_keeps_waiting(
+    monkeypatch, scene,
+):
+    """The scenes with nobody to receive the marker still wait.
+
+    The wait is entered exactly as it was before this change — the
+    difference is only that the scenes which can be parked do not enter
+    it when the whole fleet is at a cap.  PRD, architecture and refine
+    have no reader, so an escalation there would be an unhandled
+    exception wearing a park's coat.
+    """
+    _fleet_at_hard_cap(monkeypatch)
+    sleeps = _sleep_only_once(monkeypatch)
+
+    tool = _tool("prd")
     with pytest.raises(_StopWaiting):
         tool._run_claude_interactive(
             "hi", idle_timeout=30, total_timeout=30,
         )
 
-    assert sleeps, "the non-execution scene must still enter the wait"
+    assert sleeps, "a scene with no reader must still enter the wait"
 
 
 def test_the_escalation_reaches_the_caller_of_query(monkeypatch, scene):

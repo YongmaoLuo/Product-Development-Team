@@ -81,6 +81,36 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, 
 
 from base_executor import BaseExecutor, _build_layers, _now_iso, stable_fingerprint
 from utils.atomic_io import atomic_write_json
+# 2026-12-12 (review round 2, finding 5): the typed "the provider chain ran
+# out of budget" signal is NOT imported here any more, because the arm that
+# used to catch it was DEAD CODE: the production path never came through
+# this module's ``_run_single_vp``.
+#
+# The production path is:
+#
+#   ``BaseExecutor.run`` → ``_execute_one_item`` → the ``_item_runner``
+#   closure in :meth:`VerificationExecutor.__init__` → the sub-agent
+#   runner → ``verification_agent._run_single_vp_async`` — and THAT is
+#   where the load-bearing quota arm lives (it re-raises the signal), with
+#   ``base_executor``'s item layer and gather re-raising it as well.
+#
+# An arm that cannot be reached is not a safety net; it is a comment that
+# lies about where the safety is.
+#
+# 2026-12-13 (review round 3, finding 3): the signal is imported AGAIN,
+# for a DIFFERENT and LIVE reason.  ``_run_single_vp``'s arm is still
+# dead and stays dead — this module's own ``_run_single_vp`` is not on
+# the production path and no arm was added there.  What IS on the
+# production path is :meth:`rerun_deferred_gate_layers`, which this
+# module calls from :meth:`_run_round` right after ``super().run()``:
+# it re-dispatches the gate layers that were deferred, and it dispatches
+# them through ``BaseExecutor._execute_one_item`` — the very method that
+# re-raises the signal (``base_executor.py``).  So the gather there
+# really does receive a quota exhaustion, and it used to DROP it.
+#
+# The import is here because the arm below is reachable, not because the
+# old dead one came back.
+from capacity_wait import QuotaWaitExhausted
 # 2026-11-18（计划级 mode · 成本门分流）：成本门按**计划**的 mode 分流 ——
 # ``production`` 下成本门不生效，``test`` 下维持从前的行为。mode 的解析只有
 # 这一份（``plan_mode`` 模块），免得成本门与子进程各解析一次、解析出两个
@@ -1461,13 +1491,21 @@ class VerificationExecutor(BaseExecutor):
     async def _run_single_vp(self, vp: Dict[str, Any]) -> Dict[str, Any]:
         """Execute one VP through the runner and coerce the verdict.
 
-        Used by the ``item_runner`` closure in :meth:`__init__` so
-        BaseExecutor's :meth:`_execute_one_item` can drive the
-        per-VP execution through the same lifecycle.  Runner
-        exceptions are caught and converted to a FAILED verdict so
-        a single VP crash does not abort the whole run; verdict
-        schema errors are likewise converted to FAILED so the
-        judgment phase can still mark the VP as terminal.
+        2026-12-12 (review round 2, finding 5): this method is **NOT** on
+        the production path.  The production path is the ``_item_runner``
+        closure in :meth:`__init__` (it calls the sub-agent runner
+        directly), and the quota arm that used to live here was therefore
+        dead code — a reader who trusted it would believe the quota signal
+        was handled at this layer, and it was not.  The load-bearing arm is
+        ``verification_agent._run_single_vp_async``'s, with
+        ``base_executor``'s item layer and gather re-raising the signal on
+        the way out.
+
+        What is left here is the verdict lifecycle: runner exceptions are
+        caught and converted to a FAILED verdict so a single VP crash does
+        not abort the whole run; verdict schema errors are likewise
+        converted to FAILED so the judgment phase can still mark the VP as
+        terminal.  The tests use it as the executor's per-VP entry point.
 
         2026-09-15: an operator ``/stop`` cancels the
         round. VPs that have not started are SKIPPED without invoking
@@ -5110,7 +5148,7 @@ class VerificationExecutor(BaseExecutor):
                 continue
             self._deferred_gate_layers.remove(layer)
             try:
-                await asyncio.gather(
+                _gathered = await asyncio.gather(
                     *[self._execute_one_item(item, gate) for item in layer],
                     return_exceptions=True,
                 )
@@ -5120,6 +5158,22 @@ class VerificationExecutor(BaseExecutor):
                     "layer %s failed",
                     [self._derive_item_id(i) for i in layer],
                 )
+                _gathered = []
+            # 2026-12-13（复审第三轮 finding 3）：``return_exceptions=True``
+            # 把每个异常**收进结果表**而不是抛出来 —— 于是这一层派发时撞上
+            # 的配额耗尽被丢在这里，下面照旧 ``dispatched.append``、照旧
+            # ``_mark_layer_deferred``，这一层就被记成「已派发」：报告里出现
+            # 一条**根本没跑过**的 DEFERRED 层，而轮次判了 FAILED。
+            #
+            # 配额信号必须往上走（轮次停驻），而这一层保持「还没跑」——
+            # 所以它回到延后名单里，而**不是**被记成已派发。
+            #
+            # 这个检查在 ``try`` **外面**：在 ``try`` 里面 ``raise`` 会被下面
+            # 那条 ``except Exception`` 接住，又被吞一次。
+            for _outcome in _gathered:
+                if isinstance(_outcome, QuotaWaitExhausted):
+                    self._deferred_gate_layers.append(layer)
+                    raise _outcome
             dispatched.append(self._derive_item_id(layer[0]))
             # 2026-12-09：派发**没赶上**（轮次已收口 / 派发失败）时，账本里
             # 那条 DEFERRED 的理由不许留在旧阻塞者身上 —— 前提已经消失了，

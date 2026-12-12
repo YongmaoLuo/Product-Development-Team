@@ -128,6 +128,13 @@ from project_dir_guard import ProjectDirInvalidError, validate_project_dir
 # stdlib-only with no import-time side effects, so a top-level import
 # carries no cycle risk.
 from plan_status import QUOTA_WAIT_PHASE
+# 2026-12-12: the typed quota-exhaustion signal.  Imported from its own
+# home (``capacity_wait``) rather than through ``coding_tool``'s
+# re-exports, so the type this module catches is provably the type the
+# wait raises.  ``capacity_wait`` is a leaf module (stdlib +
+# ``dynamic_provider_concurrency`` + ``provider_order``) and imports
+# nothing from here, so a top-level import carries no cycle risk.
+from capacity_wait import QuotaWaitExhausted
 # 2026-11-14: the optional finishing stage (收尾阶段).  The gate that
 # decides whether a passed plan enters it is ONE predicate
 # (``has_postprocess_spec``), and the phase it writes is owned by the
@@ -6400,12 +6407,23 @@ def _run_repair_execution_async(
             if cb is not None and not interrupted_by_shutdown:
                 try:
                     cb(process.returncode)
-                except Exception:
-                    _server.logger.exception(
-                        "[repair_async] on_complete callback crashed plan=%s rc=%d",
-                        plan_id,
-                        process.returncode,
-                    )
+                except Exception as _cb_exc:
+                    # 2026-12-12 — the same rule as everywhere else: a
+                    # quota exhaustion parks the round, it is not a
+                    # crash.  The callback handles it itself in the
+                    # normal case, so reaching this arm means the signal
+                    # came from somewhere the callback did not own —
+                    # and the answer is still the park, not a log line.
+                    if isinstance(_cb_exc, QuotaWaitExhausted):
+                        _park_round_for_quota_exhaustion(
+                            plan_id, 0, _cb_exc,
+                        )
+                    else:
+                        _server.logger.exception(
+                            "[repair_async] on_complete callback crashed plan=%s rc=%d",
+                            plan_id,
+                            process.returncode,
+                        )
                 finally:
                     # 2026-09-15: the callback runs the whole next
                     # verification round synchronously on THIS thread and
@@ -6438,11 +6456,18 @@ def _run_repair_execution_async(
             if cb is not None and not interrupted_by_shutdown:
                 try:
                     cb(-1)
-                except Exception:
-                    _server.logger.exception(
-                        "[repair_async] on_complete(-1) crashed plan=%s",
-                        plan_id,
-                    )
+                except Exception as _cb_exc:
+                    # 2026-12-12 — the same rule as the arm above: a
+                    # quota exhaustion parks the round, it is not a crash.
+                    if isinstance(_cb_exc, QuotaWaitExhausted):
+                        _park_round_for_quota_exhaustion(
+                            plan_id, 0, _cb_exc,
+                        )
+                    else:
+                        _server.logger.exception(
+                            "[repair_async] on_complete(-1) crashed plan=%s",
+                            plan_id,
+                        )
         finally:
             # The exit for a round that died before or during the wait:
             # the pid is not live any more, so the ledger must not say
@@ -8309,6 +8334,67 @@ def _repair_parked_for_quota(tasks_file: Path) -> bool:
         return False
 
 
+def _move_plan_to_quota_wait(plan_id: str) -> bool:
+    """Move the plan's routing phase to ``waiting_for_quota``.
+
+    2026-12-12 (review round 2, finding 1 — BLOCKING).  The park's third
+    fact: the plan's OWN phase row.  Without it the parked round is a
+    round nobody can resume — the whole argument is at the call site
+    (:func:`_park_verification_round_for_quota`).
+
+    The move is the state machine's, not this module's:
+
+    * ``PlanState.transition_to`` walks a declared edge.  The executor's
+      own park sits on ``executing``, which HAS an edge into
+      ``waiting_for_quota``, so it needs nothing else;
+    * the verification half has no such edge out of
+      ``verification_running`` / ``verification`` /
+      ``verification_repairing``, so the walk raises and the phase is
+      FORCED — the same fallback the executor's own park uses when the
+      edge is missing (``routes/execution._enter_quota_wait``), and the
+      same one :meth:`plan_state.PlanState.force_set_phase` exists for.
+
+    Best-effort: a phase that cannot be written is logged and stepped
+    over.  The park's other two facts (the row and the snapshot) still
+    land, and the row is what the sweep reads.
+
+    Returns:
+        Whether the phase now says ``waiting_for_quota``.
+    """
+    try:
+        plan_dir = _server._plan_dir(plan_id)
+    except Exception:  # noqa: BLE001 — a plan without a directory has no row
+        return False
+    if plan_dir is None or not plan_dir.exists():
+        return False
+    try:
+        _server.PlanState(plan_dir).transition_to(QUOTA_WAIT_PHASE)
+        return True
+    except ValueError:
+        # No declared edge into the wait phase from where this plan is.
+        # The force is what makes the road exist — and it is said out
+        # loud, because it bypasses the transition table.
+        try:
+            _server.PlanState(plan_dir).force_set_phase(QUOTA_WAIT_PHASE)
+        except Exception:  # noqa: BLE001 — the status row is the truth
+            _server.logger.exception(
+                "[verification_park] the routing phase could not be moved "
+                "into %s plan=%s", QUOTA_WAIT_PHASE, plan_id,
+            )
+            return False
+        _server.logger.warning(
+            "[verification_park] the plan had no legal edge into %s — the "
+            "routing phase was forced plan=%s", QUOTA_WAIT_PHASE, plan_id,
+        )
+        return True
+    except Exception:  # noqa: BLE001 — the status row is the truth
+        _server.logger.exception(
+            "[verification_park] the routing phase could not be moved into "
+            "%s plan=%s", QUOTA_WAIT_PHASE, plan_id,
+        )
+        return False
+
+
 def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
     """Park the verification round that ran out of provider quota.
 
@@ -8341,7 +8427,55 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
         reporting a live round that is not running.  Those facts live in
         the FACT container (``server._verification_legacy_state``) — the
         handle table (``server._verification_state``) holds handle
-        records and nothing else.
+        records and nothing else;
+      * the plan's OWN routing phase moves to ``waiting_for_quota``
+        (2026-12-12, review round 2 finding 1).  This is what makes the
+        round resumable: ``routes/verification.start_verification`` admits
+        a plan whose routing phase is ``waiting_for_quota`` and refuses
+        everything else, so a row that says "parked" while the phase still
+        says ``verification_running`` is a round every resume answers 409
+        ``STATE_NOT_ALLOWED`` to — before the window is even consulted,
+        and a restart does not help, because the phase is on disk.
+
+    2026-12-13 (review round 3, finding 4).  **The phase move is
+    conditional on the park having HAPPENED.**  The row is written first
+    and then READ BACK, because ``mark_parked`` refuses silently — a row
+    that already reached a terminal status keeps it (the operator's own
+    ``loop_stopped``), and a missing row raises.  When the row is not
+    parked, the routing phase stays where it is.
+
+    2026-12-13 (review round 4 — CI 红修复).  **A park that was
+    REFUSED and a park that could not be RECORDED are two different
+    things, and only the first one writes nothing.**
+
+    * REFUSED — the row was read and it kept a terminal status (the
+      operator's own ``loop_stopped``).  The operator stopped the round;
+      the round is not waiting for quota, and every trace of it has to
+      say so: the row, the phase, the in-memory state and the snapshot
+      are all left exactly as they are.
+    * NOT RECORDED — there is no row to park (``KeyError``) or the
+      database could not be read or written at all.  The round DID stop
+      because the providers ran dry, and that is a fact this process can
+      still carry: the in-memory record and the side-channel snapshot are
+      this process's own files, not the database's.  So they are written
+      (best-effort, as they have always been — see "Best-effort
+      throughout" below), and the durable row stays as it is.
+
+    What stays conditional either way is the PHASE: a phase that says
+    ``waiting_for_quota`` is a promise of a resume, and the resume path
+    only reads rows that are parked
+    (``quota_resume.select_parked_plans``).  A phase that promises a
+    resume the row cannot back is a promise that cannot be kept, so the
+    phase moves only when the row really stopped there.
+
+    Why that matters: the phase is on disk, the row is on disk, and the
+    resume path only looks at rows that are parked
+    (``quota_resume.select_parked_plans``).  A plan whose phase says
+    ``waiting_for_quota`` while its row says ``loop_stopped`` promises a
+    resume that can never come — the sweep skips it every tick and the
+    plan is stuck for good, in a phase that reads like a wait.  Keeping
+    the operator's terminal state everywhere is the honest answer: the
+    round was stopped, and stopping is not waiting.
 
     The round number: the plan's own row is the authority on which
     round the plan is on, so the snapshot mirrors the row.  The caller
@@ -8372,6 +8506,41 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
     # round is ALREADY parked (in which case it is not written again).
     row_round: Optional[int] = None
     row_parked = False
+    # 2026-12-13 (review round 3, finding 4).  The park is a FACT, and the
+    # fact has to be READ BACK after the write — ``mark_parked`` returns
+    # nothing and refuses SILENTLY.  It refuses in two ways, and neither
+    # raises:
+    #
+    #   * the row already reached a terminal status (``loop_stopped`` —
+    #     the operator's own stop) is not overwritten; the attempt is
+    #     only logged (``verification_park_refused``);
+    #   * ``_update`` refuses a write from a superseded generation and
+    #     returns ``False``, which ``mark_parked`` does not look at.
+    #
+    # A missing row DOES raise (``KeyError``), and the outer arm below
+    # steps over it.
+    #
+    # So "the call did not raise" is NOT "the row is parked".  The only
+    # thing that knows is the row itself, read back after the write.
+    parked = False
+    # 2026-12-13 (review round 4 — CI 红修复).  A park that was REFUSED
+    # and a park that could not be RECORDED are two different things, and
+    # the difference decides what this function writes:
+    #
+    #   * REFUSED — the row was read and it kept a terminal status (the
+    #     operator's own ``loop_stopped``).  The operator stopped the
+    #     round, so nothing is written: not the phase, not the in-memory
+    #     state, not the snapshot.  The round is not waiting for quota.
+    #   * NOT RECORDED — there is no row to park (``KeyError``) or the
+    #     database could not be read or written at all.  The round DID
+    #     stop because the providers ran dry, and the in-memory record
+    #     and the side-channel snapshot are this process's own files, not
+    #     the database's: they still carry that fact, and they are what
+    #     keeps the death latch from writing a parked round off (a park
+    #     is not a death — 2026-11-15).
+    #
+    # The PHASE moves only when the park HAPPENED either way (below).
+    refused = False
     try:
         from state_machine.db.connection import open as open_db
         from state_machine.db.schema import migrate
@@ -8388,8 +8557,36 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
                 row_parked = row.get("verification_status") == QUOTA_WAIT_PHASE
                 if isinstance(row.get("round"), int):
                     row_round = row["round"]
-            if not row_parked:
-                repo.mark_parked(plan_id, reason=QUOTA_WAIT_PHASE)
+            if row_parked:
+                # Already parked: the row IS the park fact, and the phase
+                # move below is what makes the parked round resumable.
+                parked = True
+            else:
+                try:
+                    repo.mark_parked(plan_id, reason=QUOTA_WAIT_PHASE)
+                except KeyError:
+                    _server.logger.warning(
+                        "[verification_park] the plan has no verification row "
+                        "— there is nothing to park plan=%s round=%s",
+                        plan_id, caller_round,
+                    )
+                else:
+                    # The fact, read back.
+                    after = repo.current(plan_id)
+                    parked = (
+                        isinstance(after, dict)
+                        and after.get("verification_status") == QUOTA_WAIT_PHASE
+                    )
+                    if not parked:
+                        refused = True
+                        _server.logger.warning(
+                            "[verification_park] the verification row "
+                            "refused the park (it already reached a terminal "
+                            "status) — the round keeps that status plan=%s "
+                            "round=%s status=%s",
+                            plan_id, caller_round,
+                            (after or {}).get("verification_status"),
+                        )
         finally:
             conn.close()
     except Exception:
@@ -8399,12 +8596,81 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
             plan_id, caller_round,
         )
 
+    if refused:
+        # 2026-12-13 (review round 3, finding 4).  The row was REFUSED the
+        # park — the operator's stop won.  Then NOTHING else is written
+        # either: moving the routing phase into ``waiting_for_quota`` would
+        # make the plan say two things at once (the row says "stopped", the
+        # phase says "waiting for quota"), and the resume path filters
+        # terminal rows out (``quota_resume.select_parked_plans``), so such
+        # a plan is never resumed — it is parked forever, in a phase that
+        # promises a resume that cannot come.
+        #
+        # So the terminal status already on the row is left exactly as it
+        # is — row, phase, in-memory state and snapshot — and the log says
+        # why nothing was parked.
+        _server.logger.warning(
+            "[verification_park] the verification round was NOT parked — "
+            "its terminal status is kept and the routing phase is left "
+            "where it is plan=%s round=%s",
+            plan_id, caller_round,
+        )
+        return
+
+    if not parked:
+        # 2026-12-13 (review round 4 — CI 红修复).  The park could not be
+        # RECORDED — there is no row to park (``KeyError``) or the database
+        # could not be read or written.  The round still stopped because the
+        # providers ran dry, and that fact is carried by this process's own
+        # files (the in-memory record and the side-channel snapshot), so
+        # those are still written below — best-effort, as they always were.
+        #
+        # The PHASE is not moved: it is a promise of a resume, and the
+        # resume path only reads rows that are parked.  A phase that
+        # promises a resume the row cannot back is a promise that cannot
+        # be kept, so it stays where it is.
+        _server.logger.warning(
+            "[verification_park] the park could not be RECORDED — the "
+            "routing phase is left where it is, and the round's facts are "
+            "parked in memory and in the side-channel snapshot plan=%s "
+            "round=%s",
+            plan_id, caller_round,
+        )
+
     # The round the plan is on: the row first (it is the authority and
     # it is left untouched by the park), the caller second, and 0 for
     # "nobody said" — never a number invented out of thin air.
     effective_round = row_round if row_round is not None else caller_round
 
-    # --- 2. the in-memory state and the side-channel snapshot -------------
+    # --- 2. the routing phase ------------------------------------------
+    # 2026-12-12 (review round 2, finding 1 — BLOCKING).  The row says
+    # "parked", but the plan's OWN phase row is what the resume path
+    # reads: ``routes/verification.start_verification`` admits a plan
+    # whose routing phase is ``waiting_for_quota`` and refuses
+    # everything else, and ``verification_running`` is admitted only
+    # when the round that owned it is PROVABLY gone.
+    #
+    # So a parked round whose routing row still said ``verification_running``
+    # was a round nobody could resume: every resume answered 409
+    # ``STATE_NOT_ALLOWED`` — before the window was even consulted — and
+    # a restart did not help, because the phase is on disk.  The plan was
+    # stuck for good, and the sweep turned every tick into a no-op.
+    #
+    # The move goes through the STATE MACHINE, on the same path the
+    # executor's own park takes (``routes/execution._enter_quota_wait``):
+    # ``PlanState.transition_to`` first and the forced write when the
+    # phase has no declared edge into the wait phase — which is the case
+    # for the verification half (``executing`` has one, ``verification_*``
+    # does not).  No hand-written SQL: the routing row is the routing
+    # repository's to write, and its writer owns the version.
+    #
+    # 2026-12-13 (review round 3, finding 4): the move is CONDITIONAL on
+    # the park having happened — a row that did not stop at
+    # ``waiting_for_quota`` cannot back the resume the phase promises.
+    if parked:
+        _move_plan_to_quota_wait(plan_id)
+
+    # --- 3. the in-memory state and the side-channel snapshot -------------
     now = datetime.now().isoformat()
     lock = _server._verification_locks.setdefault(plan_id, threading.Lock())
     with lock:
@@ -8478,6 +8744,50 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
         "[verification_park] the verification round is parked plan=%s "
         "round=%s status=%s",
         plan_id, caller_round, QUOTA_WAIT_PHASE,
+    )
+
+
+def _park_round_for_quota_exhaustion(
+    plan_id: str, round_n: int, exc: BaseException,
+) -> None:
+    """Park the verification round that ran out of provider quota.
+
+    2026-12-12.  ONE rule, ONE implementation.
+
+    A provider chain that ran out of budget is not a crash and not a
+    failed round: it is a round that stops here and comes back.  The
+    executor's own answer to the same refusal is the ``waiting_for_quota``
+    marker (see ``agent._stop_reason_for_quota_wait``); the verification
+    side's answer is the same word, written into the verification row by
+    :func:`_park_verification_round_for_quota`.  The round and the
+    verdicts it already collected are left exactly as they are, so the
+    resume picks the round up in place
+    (:func:`quota_resume.resume_verification`).
+
+    Every place that would otherwise write a CRASH verdict asks this
+    question first.  A crash verdict is a statement about the round, and
+    a round that stopped because the providers ran dry has produced no
+    statement about the product at all — writing one is what turned a
+    five-hour window into a failed plan.
+
+    Args:
+        plan_id: The plan whose round parked.
+        round_n: The round that parked.  ``0`` means "nobody said" — the
+            plan's own row is the authority and supplies the real number.
+        exc: The typed exhaustion signal.  It carries the kind of the
+            wait and how long the window says is coming, and both are
+            written down here so an operator can tell "waited five
+            minutes" from "waited until the window rolls".
+    """
+    _park_verification_round_for_quota(plan_id, round_n)
+    _server.logger.warning(
+        "[verification_quota_wait] the verification round is parked for "
+        "quota plan=%s round=%s kind=%s wait_sec=%s providers=%s",
+        plan_id,
+        round_n,
+        getattr(exc, "kind", "unknown"),
+        getattr(exc, "wait_sec", 0.0),
+        list(getattr(exc, "providers", None) or []),
     )
 
 
@@ -10835,6 +11145,7 @@ def _dispatch_round_in_child(
     project_dir: Optional[Path],
     tool_type: Optional[str],
     round_token: str,
+    runner: Optional[str] = None,
 ) -> Any:
     """Run the round in a **child process** and wait for its exit fact.
 
@@ -10848,6 +11159,13 @@ def _dispatch_round_in_child(
     written off as a failure.  That is what ``VerificationCancelled``
     says, and the chain already knows it — it ends the round without a
     terminal record.
+
+    ``runner`` names the runner the child drives the round with.  It is
+    ``None`` in production — the child's own round runner — and it is
+    the seam that lets the delegated path be driven with a REAL child
+    process whose round says exactly what the test needs it to say (see
+    :func:`verification_worker.resolve_runner`'s
+    ``"package.module:callable"`` shape).
     """
     from routes import verification as routes_verification
 
@@ -10866,6 +11184,7 @@ def _dispatch_round_in_child(
         resumed=resume,
         token=token,
         epoch=epoch,
+        runner=runner,
     ) or {}
     status = str(outcome.get("status") or "")
     exit_code = outcome.get("exit_code")
@@ -10876,6 +11195,24 @@ def _dispatch_round_in_child(
         raise VerificationCancelled(
             f"the verification round of plan {plan_id} was interrupted by "
             f"the operator stop (worker exit code {exit_code})"
+        )
+    if status == "quota_exhausted":
+        # 2026-12-12: the child stopped because the provider chain ran
+        # out of budget.  The typed signal has to CROSS the process
+        # boundary as itself — the child cannot raise an exception in
+        # the parent, so it says so with its exit code and its fact,
+        # and the parent rebuilds the signal here.
+        #
+        # Without this the child's exit was read as "failed", the
+        # ``RuntimeError`` below was raised, and the ``isinstance``
+        # arms that park the round never matched: a five-hour quota
+        # window read as a crashed round.
+        _quota = outcome.get("quota_exhaustion") or {}
+        raise QuotaWaitExhausted(
+            providers=list(_quota.get("providers") or []),
+            waited_sec=float(_quota.get("waited_sec") or 0.0),
+            kind=str(_quota.get("wait_kind") or "") or None,
+            wait_sec=float(_quota.get("wait_sec") or 0.0),
         )
     if status == "failed":
         raise RuntimeError(
@@ -14514,6 +14851,12 @@ def _make_repair_on_complete(
         _instance_token = ""
         _instance_plan_dir: Optional[Path] = None
         _instance_terminal = False
+        # 2026-12-12: the round this callback is working on.  It is read
+        # by the quota arm below, which parks the round, so it has to
+        # exist even when the failure happened BEFORE the round number
+        # was computed — ``0`` means "nobody said", and the plan's own
+        # row is the authority for the round the park keeps.
+        _next_round = 0
 
         # 2026-11-27: a round the watchdog declared dead must not wake
         # up and start work — the zombie-round contract in
@@ -15253,7 +15596,36 @@ def _make_repair_on_complete(
                             plan_id, project_dir, tool=tool,
                             on_complete=_on_repair_complete,
                         )
-            except Exception:
+            except Exception as _exc:
+                # 2026-12-12 — a provider chain that ran out of budget is
+                # NOT a crash.  It is the round stopping and coming back,
+                # and the round is parked under the SAME word the
+                # execution side parks under.  Recording
+                # ``post_repair_verification_crashed`` here is what
+                # turned a five-hour quota window into a failed plan:
+                # the crash verdict says something about the round, and
+                # this round never said anything about the product.
+                #
+                # A round number of 0 means "nobody said" — the plan's
+                # own row is the authority for the round the park keeps.
+                if isinstance(_exc, QuotaWaitExhausted):
+                    _park_round_for_quota_exhaustion(
+                        plan_id, _next_round, _exc,
+                    )
+                    # 2026-12-12 (review round 2, finding 6): a parked
+                    # round is a round that ENDED — it is waiting for the
+                    # window, not working.  The instance's exit below
+                    # reaps the services only when the round really
+                    # ended, and a park is such an end: the services
+                    # this instance started have no user for the whole
+                    # quota window, and the resume brings its own.
+                    #
+                    # Without this the instance released its name but
+                    # kept its services, and the plan's dev servers sat
+                    # there for the whole window — the "services stay
+                    # resident" half of the finding.
+                    _instance_terminal = True
+                    return
                 _server.logger.exception(
                     "[repair_async] post-repair verification "
                     "crashed plan=%s",
@@ -15263,7 +15635,17 @@ def _make_repair_on_complete(
                     "failed", "post_repair_verification_crashed",
                     token=_instance_token,
                 )
-        except Exception:
+        except Exception as _outer_exc:
+            # 2026-12-12 — the same rule at the outer arm: a quota
+            # exhaustion parks the round, it does not record a crash.
+            if isinstance(_outer_exc, QuotaWaitExhausted):
+                _park_round_for_quota_exhaustion(
+                    plan_id, _next_round, _outer_exc,
+                )
+                # 2026-12-12 (review round 2, finding 6): the park ends
+                # the round — see the arm above for the whole argument.
+                _instance_terminal = True
+                return
             _server.logger.exception(
                 "[repair_async] _on_repair_complete crashed "
                 "plan=%s",
@@ -16691,6 +17073,35 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 )
                 return
             except Exception as e:
+                # 2026-12-12 — the same rule as the post-repair arm: a
+                # provider chain that ran out of budget parks the round
+                # and comes back to it.  It is not a failed round, and
+                # ``_record_terminal("failed", ...)`` says the round
+                # produced a verdict about the product — which this one
+                # never did.
+                if isinstance(e, QuotaWaitExhausted):
+                    _park_round_for_quota_exhaustion(
+                        plan_id, round_num, e,
+                    )
+                    # 2026-12-12 (review round 2, finding 6): a parked
+                    # round is a round that ENDED — it is waiting for the
+                    # window, not working — so its services are reaped
+                    # here, at the park, instead of depending on what the
+                    # loop's outcome happens to say when the wrapper's
+                    # ``finally`` gets there.
+                    #
+                    # The wrapper's reap is the backstop; this is the
+                    # statement of intent, and it is what keeps the
+                    # services from staying resident for the whole quota
+                    # window when the outcome says "handed off" (a
+                    # repair dispatch that set ``handed_off`` before it
+                    # raised).  The resume brings its own services.
+                    _end_round_instance(
+                        plan_id, plan_dir, round_token,
+                        terminal=True,
+                        reason="verification_quota_park",
+                    )
+                    return
                 print(f"[Auto-Verification] Round {round_num}: Exception - {e}")
                 import traceback
                 traceback.print_exc()

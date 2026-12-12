@@ -34,7 +34,11 @@ What it pins
 4. a caller that does not know the round does not invent one;
 5. a database that cannot be written does not break the repair exit —
    the failure is logged and the snapshot is still written;
-6. the parked plan is not closed: its routing phase stays where it was.
+6. the parked plan is not closed: its routing phase is the resumable
+   ``waiting_for_quota`` and not a phase that closes the plan (2026-12-12,
+   review round 2 finding 1 — the phase used to stay at
+   ``verification_running``, which made the parked round impossible to
+   resume).
 
 Hermeticity
 ------------
@@ -289,18 +293,42 @@ def test_park_keeps_the_round_intact(plan_env):
 
 
 def test_park_does_not_close_the_plan(plan_env):
-    """A parked plan is not a closed plan.
+    """A parked plan is parked, not closed — and it can be started again.
 
-    Parking is not a verdict: the routing phase stays where it was, so
-    the plan is still the plan's own business and can be started again
+    Parking is not a verdict: the plan does not reach a terminal phase,
+    so the plan is still the plan's own business and can be started again
     once the capacity is back.
+
+    2026-12-12 (review round 2, finding 1 — BLOCKING).  This test used to
+    pin the routing phase to ``verification_running`` — "the phase stays
+    where it was".  That was the park's contract on 2026-11-15, and it
+    was the defect the review found: ``routes/verification.start_verification``
+    admits a plan whose routing phase is ``waiting_for_quota`` and refuses
+    everything else, and ``verification_running`` is admitted only when the
+    round that owned it is PROVABLY gone.  So the parked round could never
+    be resumed — every resume answered 409 ``STATE_NOT_ALLOWED``, before
+    the window was even consulted, and a restart did not help because the
+    phase is on disk.
+
+    The test's own stated intent — "the plan … can be started again once
+    the capacity is back" — is now what the assertion checks: the phase
+    is the resumable one, and it is not a phase that closes the plan.
     """
     _park_verification_round_for_quota(PLAN_ID, ROUND_N)
 
     row = _routing_row(plan_env["db_path"], PLAN_ID)
-    assert row["current_phase"] == "verification_running", (
-        "the park must not move the plan out of verification — the round "
-        "resumes there"
+    assert row["current_phase"] == PARKED_STATUS, (
+        "a parked round has to be parked in the phase the resume admits — "
+        "the routing phase is what the start path reads, and a phase that "
+        "is not ``waiting_for_quota`` is a plan nobody can start again "
+        f"(got {row['current_phase']!r})"
+    )
+    assert row["current_phase"] not in (
+        "completed", "failed", "terminal_done", "terminal_failed",
+        "archived", "stopped",
+    ), (
+        "the park must not close the plan — a parked round is not over "
+        f"(got {row['current_phase']!r})"
     )
 
 

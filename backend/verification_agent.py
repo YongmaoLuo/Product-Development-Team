@@ -40,10 +40,23 @@ from coding_tool import (
     HardTimeoutError,
     ProviderSlotWaitExpired,
     is_deterministic_local_error,
+    # 2026-12-12: the ONE place a provider refusal becomes the typed
+    # quota-exhaustion signal.  The verification side parks on it; the
+    # executor waits on the same type.
+    #
+    # 2026-12-13（复审第三轮 finding 6）：同一个分类器 + 同一份上下文解析。
+    # 上下文（这条 scene 路由到哪些 provider、它们的实时读数）原先在每个调用
+    # 处各写一遍 —— 同一件事的第二份抄写就是同一个问题的第二个答案。现在它
+    # 与分类器住在同一个文件里，调用方只问这一份。
+    quota_exhaustion_signal_for_tool,
     # 2026-11-02: the heartbeat for a dispatch that waits on a provider
     # (task 9).  Reused as-is — this module does not build a second one.
     _QueryProgressReporter,
 )
+# 2026-12-12: the exhaustion signal is imported from its own home rather
+# than through ``coding_tool``'s re-exports, so the type this module
+# catches is provably the type the wait raises.
+from capacity_wait import QuotaWaitExhausted
 from config_paths import resolve_plans_dir, resolve_state_db_path
 # 2026-12-12: the statuses the executor will never run again.  Read from
 # the same leaf module the dispatcher reads (:mod:`task_status`), because
@@ -6821,6 +6834,61 @@ class Orchestrator:
         with open(self.verification_plan_file, "w", encoding="utf-8") as f:
             json.dump(plan_data, f, indent=2, ensure_ascii=False)
 
+    def _quota_exhaustion_signal(
+        self, exc: BaseException,
+    ) -> Optional[QuotaWaitExhausted]:
+        """The typed quota-exhaustion signal for ``exc`` — or ``None``.
+
+        2026-12-12.  One rule, asked in one place: "did the provider
+        chain run out of budget, and for how long?".
+
+        The decision is made by the shared classifier
+        (:func:`coding_tool.quota_exhaustion_signal`), which reads the
+        LIVE quota reading for the kind and the length of the wait.  The
+        vendor's own wording never decides it: a refusal that says
+        "insufficient balance" is not a hard cap when the reading says a
+        five-hour window is what ran out, and a reading that cannot be
+        read gets the conservative default without claiming that a
+        person has to act.
+
+        ``None`` means "not a quota exhaustion" — the caller keeps its
+        own handling.
+
+        The reading is fetched here (and not inside the classifier) so
+        the classifier itself does no I/O and can be asked the same
+        question in a test without a provider endpoint.
+
+        2026-12-13 (review round 3, finding 6): the context resolution
+        (the chain + the reading) moved NEXT to the classifier, into
+        :func:`coding_tool.quota_exhaustion_signal_for_tool`.  It used
+        to be written out here AND in the route that translates a
+        reviewed plan document, and two copies of a resolution are two
+        answers to "which providers does this scene route to".  The
+        behaviour is unchanged — this method is now the thin door onto
+        the shared one.
+
+        **The chain, not one provider** (2026-12-12).  The kind and
+        the length of the wait are read from the reading of the WHOLE
+        scene chain — the same chain the executor resolves
+        (:func:`provider_routing.provider_chain_for_scene`), so the two
+        sides answer the same question with the same answer.
+
+        One provider name cannot do that job.  ``current_call_provider``
+        is ``None`` when the refusal came from the scene gate, it is a
+        label nobody meters when the refusal named a plan rather than a
+        provider, and in both cases the reading of that one name is
+        ``None`` — which the classifier answers with the conservative
+        ``WAIT_UNKNOWN``.  So a fleet that was entirely at a hard cap
+        read as "we cannot tell", and a chain that was on a real window
+        read as "we cannot tell" too.  The chain is what says which of
+        the two it was.
+        """
+        try:
+            tool = self.coding_tool
+        except Exception:  # noqa: BLE001 — no tool is no context
+            tool = None
+        return quota_exhaustion_signal_for_tool(exc, tool)
+
     def generate_verification_plan(self, retry_llm: int = 3) -> dict:
         """
         Phase 1: Generate verification plan from PRD/arch/test documents.
@@ -7359,6 +7427,21 @@ class Orchestrator:
                 return plan_data
 
             except ApiError as e:
+                # 2026-12-12 — a provider chain that ran out of budget is
+                # NOT a reason to spend three attempts on a prompt nobody
+                # can serve.  The executor's own answer to the same
+                # refusal is to wait and come back, and the verification
+                # side now parks on the SAME typed signal instead of
+                # wearing a plain ApiError's clothes all the way to a
+                # ``post_repair_verification_crashed`` verdict.
+                #
+                # The kind and the length of the wait are read from the
+                # live quota reading by the one shared classifier
+                # (:func:`coding_tool.quota_exhaustion_signal`), never
+                # from the vendor's wording.
+                _quota_exhausted = self._quota_exhaustion_signal(e)
+                if _quota_exhausted is not None:
+                    raise _quota_exhausted from e
                 print(f"[Verification] LLM API error (attempt {attempt + 1}/{retry_llm}): {e}")
                 if attempt == retry_llm - 1:
                     raise
@@ -7372,6 +7455,33 @@ class Orchestrator:
                 # refuses to ship an unjudgeable plan).
                 raise
             except Exception as e:
+                # The typed quota signal is NOT "something went wrong
+                # generating the plan".  It is the chain running dry, and
+                # it has to reach the caller as itself so the round is
+                # PARKED — a minimal plan that says nothing about why
+                # would turn "come back later" into "we checked and there
+                # is nothing to check".
+                #
+                # 2026-12-13 (review round 3, finding 2).  The classifier
+                # is asked about EVERY exception here, not only about the
+                # ``ApiError`` the arm above handles.  The scene gate
+                # refuses with ``SceneProviderUnavailable`` — "every
+                # provider this scene approves is parked or out of width"
+                # — and that refusal is made by no HTTP request at all,
+                # so it is not an ``ApiError`` and used to land here.
+                #
+                # The two CAPACITY reasons (``all_candidates_skipped`` /
+                # ``no_capacity``) say the same fact as a capacity
+                # ``ApiError`` does: the provider side has no room right
+                # now.  The configuration reasons (``no_tier_match`` /
+                # ``chain_unresolved``) are a different fact — a tier
+                # table that approves nobody cannot be healed by waiting
+                # — and they keep their old handling.
+                if isinstance(e, QuotaWaitExhausted):
+                    raise
+                _quota_exhausted = self._quota_exhaustion_signal(e)
+                if _quota_exhausted is not None:
+                    raise _quota_exhausted from e
                 print(f"[Verification] Error generating plan (attempt {attempt + 1}/{retry_llm}): {e}")
                 if attempt == retry_llm - 1:
                     # Return minimal plan on total failure
@@ -12208,6 +12318,23 @@ class Orchestrator:
                     raise
                 except Exception as exc:  # noqa: BLE001 — one point's
                     # failure must not take the re-run down
+                    # 2026-12-13 (review round 3, finding 1).  "One
+                    # point's failure must not take the re-run down" is
+                    # true of a point that FAILED — and a provider chain
+                    # that ran out of budget is not a point that failed.
+                    # The envelope below says "this verification point did
+                    # not pass", and it travels into the round's results
+                    # table (``_merge_rerun_results`` /
+                    # ``_record_rerun_verdict``), so the round reads as
+                    # CONCLUDED and the park arm never fires: a five-hour
+                    # window became a FAILED verdict.
+                    #
+                    # So the typed signal goes UP, out of the re-run, and
+                    # the round above parks on it.  The re-run produces no
+                    # verdict for a point it never reached.
+                    _quota_exhausted = self._quota_exhaustion_signal(exc)
+                    if _quota_exhausted is not None:
+                        raise _quota_exhausted from exc
                     logger.warning(
                         "[verification] the re-run of %s raised: %s",
                         vp_id, exc,
@@ -13982,9 +14109,33 @@ class Orchestrator:
                 # the gate wrapper, which hands the capacity gates back and
                 # puts the point on the queue again.
                 raise
+            except QuotaWaitExhausted:
+                # 2026-12-12: the typed quota signal is NOT a result.
+                # The arm below records a FAILED — a claim about the
+                # verification point that nothing observed, made by a
+                # provider that had no room to say anything.  The
+                # round-level park cannot see a verdict it has to
+                # recognise, so the round "failed" for a five-hour
+                # window.
+                #
+                # So the signal travels up, out of the VP layer, and
+                # the round above parks on it.
+                raise
             except Exception as e:
                 # Defensive catch — surface as FAILED so a buggy
                 # method doesn't take the whole batch down.
+                #
+                # 2026-12-13 (review round 3, finding 2): this arm does
+                # NOT ask the classifier, and that is deliberate.  The
+                # scene gate's refusal is turned into the typed signal
+                # ONE layer below, in the sub-agent's own arms
+                # (:mod:`verification_subagent`) — the layer that
+                # actually makes the call.  So by the time an exception
+                # reaches here it is already the typed signal, and the
+                # ``except QuotaWaitExhausted`` arm above re-raises it.
+                # A classifier call here would be an arm no production
+                # path reaches: a comment that lies about where the
+                # safety is.
                 self.persistence.write_verification_point_log(
                     vp_id,
                     "vp_exception",
@@ -15009,6 +15160,20 @@ class Orchestrator:
                 )
             return None
         except Exception as exc:
+            # 2026-12-13 (review round 3, finding 5).  "The LLM call
+            # failed" and "the provider chain ran out of budget" are two
+            # different facts, and this arm used to fold the second into
+            # the first: returning ``None`` makes the caller record a
+            # ``status="timeout"`` verdict — a statement about the
+            # verification point, made by a provider that had no room to
+            # say anything — and the round carries on.
+            #
+            # The typed signal goes up instead, and the round above parks
+            # on it.  "Do not split" is only the right answer when the
+            # model was reachable and declined.
+            _quota_exhausted = self._quota_exhaustion_signal(exc)
+            if _quota_exhausted is not None:
+                raise _quota_exhausted from exc
             if self.logger:
                 self.logger.warning(
                     "vp_hard_timeout_llm_split_failed",
@@ -15472,10 +15637,38 @@ class Orchestrator:
                 return report_data
 
             except ApiError as e:
+                # 2026-12-12 — the same rule as the plan generation above:
+                # a provider chain that ran out of budget is not a reason
+                # to spend the retry budget on a prompt nobody can serve.
+                # The typed signal goes up so the caller PARKS the round
+                # and comes back to it, instead of recording a report
+                # that says "we looked and there was nothing to look
+                # at".
+                _quota_exhausted = self._quota_exhaustion_signal(e)
+                if _quota_exhausted is not None:
+                    raise _quota_exhausted from e
                 print(f"[Verification] LLM API error (attempt {attempt + 1}/{retry_llm}): {e}")
                 if attempt == retry_llm - 1:
                     raise
             except Exception as e:
+                # The typed quota signal is not "the report could not be
+                # written".  It is the chain running dry, and it has to
+                # reach the caller as itself so the round is parked.
+                #
+                # 2026-12-13 (review round 3, finding 2): the classifier
+                # is asked about EVERY exception here, not only about the
+                # ``ApiError`` the arm above handles.  The scene gate's
+                # ``SceneProviderUnavailable`` is not an ``ApiError`` —
+                # no HTTP request ever answered it — so its two capacity
+                # reasons used to reach this arm and fall through to the
+                # fallback report: "we looked and there was nothing to
+                # look at", said by a provider that had no room to say
+                # anything.
+                if isinstance(e, QuotaWaitExhausted):
+                    raise
+                _quota_exhausted = self._quota_exhaustion_signal(e)
+                if _quota_exhausted is not None:
+                    raise _quota_exhausted from e
                 print(f"[Verification] Error generating report (attempt {attempt + 1}/{retry_llm}): {e}")
                 # 2026-10-23 (incident A, second retry chain): a
                 # DETERMINISTIC local error — the dispatch's working
@@ -16099,6 +16292,30 @@ class Orchestrator:
             execution_results = self._build_execution_results_from_executor(
                 plan_data, executor
             )
+        except QuotaWaitExhausted:
+            # 2026-12-12 (review round 2, finding 2 — BLOCKING).  The typed
+            # quota signal is NOT a verdict, and the arm below turns it into
+            # one: every verification point is written FAILED and the
+            # envelope is persisted as ``FACT_EXECUTION_RESULTS``.  Then the
+            # round carries on into Phase 3 and reports ``overall_status =
+            # FAILED`` — a statement about the product that the providers
+            # never had room to make.
+            #
+            # The consequence was worse than a wrong report: the round
+            # looked CONCLUDED, so the orchestrator's park arm
+            # (``verification/orchestrator.py``) never fired, and a plan
+            # that was only waiting for a five-hour window was reported as
+            # broken.  If the window happened to reopen before the report
+            # was read, the FAILED verdict was accepted as the round's
+            # result — a failure the product never had.
+            #
+            # So the signal leaves this method as itself.  The arm above
+            # it (:meth:`_run_single_vp_async`) already re-raises it, and
+            # ``BaseExecutor.run``'s gather already re-raises it; the only
+            # place that turned it into a verdict was here.  The caller
+            # (:meth:`VerificationOrchestrator.start_verification_cycle`)
+            # parks the round on it.
+            raise
         except Exception as exc:
             execution_results = self._build_failure_execution_results(
                 plan_data, exc

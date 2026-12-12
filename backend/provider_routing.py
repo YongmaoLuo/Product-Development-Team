@@ -684,7 +684,52 @@ __all__ = [
     "EFFORT_LEVELS",
     "ProviderRoutingError",
     "clear_routing_cache",
+    "provider_chain_for_scene",
     "resolve_provider_chain",
     "resolve_provider_overrides",
     "resolve_scene_tier",
 ]
+
+
+def provider_chain_for_scene(scene: object) -> List[str]:
+    """Every provider the scene could have routed a call to.
+
+    2026-12-12.  ONE chain resolver, shared by the executor
+    (:meth:`agent.AutonomousAgent._capacity_wait_chain`) and the
+    verification side
+    (:meth:`verification_agent.VerificationAgent._quota_exhaustion_signal`).
+
+    The two sides have to answer the same question — "which providers
+    COULD have served this call" — with the same answer.  A single
+    provider name cannot: one name says "the last call happened to go
+    there", and a chain says "the scene ran out of providers", and only
+    the second one can say whether the fleet is at a hard cap.
+
+    A chain nobody could resolve is an EMPTY chain, never a guess: an
+    unreadable routing table is a question nobody answered, and a
+    guessed chain would make the quota verdict say things the routing
+    table never said.
+
+    Args:
+        scene: The scene to resolve the chain for.  A non-string (or a
+            blank) scene has no chain.
+
+    Returns:
+        The provider names in the resolver's order, each name listed
+        once.  Empty when there is no scene, when the scene routes to
+        nobody, or when the resolver fails.
+    """
+    if not isinstance(scene, str) or not scene.strip():
+        return []
+    try:
+        resolved = resolve_provider_chain(scene)
+    except Exception:  # noqa: BLE001 — an unreadable table is not a chain
+        return []
+    chain: List[str] = []
+    for name in list(resolved or []):
+        if not isinstance(name, str):
+            continue
+        name = name.strip()
+        if name and name not in chain:
+            chain.append(name)
+    return chain

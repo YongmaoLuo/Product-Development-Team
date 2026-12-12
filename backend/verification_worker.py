@@ -178,6 +178,10 @@ if str(_REPO_ROOT) not in sys.path:
 from executor_facts import FactEmitter  # noqa: E402 — after the path bootstrap
 from config_paths import resolve_plans_dir  # noqa: E402 — after the path bootstrap
 from usage_registry import plan_usage_context  # noqa: E402 — after the path bootstrap
+# 2026-12-12: the typed "the provider chain ran out of budget" signal.
+# It is a leaf module (typing + provider_order), and the worker needs
+# it to tell a quota exhaustion from a crash on the way out.
+from capacity_wait import QuotaWaitExhausted  # noqa: E402 — after the path bootstrap
 
 
 __all__ = [
@@ -199,12 +203,14 @@ __all__ = [
     "ENV_TOOL",
     "EXIT_CONFIG_ERROR",
     "EPOCH_UNRESOLVED_ERROR_KIND",
+    "EXIT_QUOTA_WAIT",
     "EXIT_ROUND_ERROR",
     "EXIT_ROUND_FINISHED",
     "FACT_EXECUTION_RESULTS",
     "FACT_PROGRESS_UPDATED",
     "FACT_ROUND_FAILED",
     "FACT_ROUND_FINISHED",
+    "FACT_ROUND_QUOTA_EXHAUSTED",
     "FACT_ROUND_REPORT",
     "FACT_ROUND_STARTED",
     "FACT_VERDICT_APPENDED",
@@ -316,6 +322,16 @@ FACT_EXECUTION_RESULTS = "verification_execution_results"
 #: database, so the verdict that lands on the plan is the parent's.
 FACT_ROUND_REPORT = "verification_round_report"
 
+#: The round stopped because the provider chain ran out of budget.
+#:
+#: 2026-12-12.  A round that ran out of budget did not crash, and it
+#: did not conclude anything about the product — so it is neither
+#: ``FACT_ROUND_FINISHED`` nor ``FACT_ROUND_FAILED``.  It is its own
+#: fact, and it carries the kind of the wait and how long the window
+#: says is coming, so the parent can park the round with the same
+#: answer the child had.
+FACT_ROUND_QUOTA_EXHAUSTED = "verification_round_quota_exhausted"
+
 
 # ---------------------------------------------------------------------------
 # The exit codes
@@ -330,6 +346,21 @@ EXIT_ROUND_ERROR = 1
 #: The worker could not be configured; nothing ran and nothing was
 #: written.
 EXIT_CONFIG_ERROR = 2
+
+#: The round stopped because the provider chain ran out of budget.
+#:
+#: 2026-12-12.  This is a **dedicated** exit code, and it has to be
+#: one: the round's ending crosses a process boundary here, and the
+#: only thing the parent gets by default is the exit status.  With
+#: the generic ``EXIT_ROUND_ERROR`` the parent cannot tell "the round
+#: crashed" from "the providers ran dry" — and it answers the second
+#: one by writing a crash verdict, which is what turned a five-hour
+#: quota window into a failed plan.
+#:
+#: The kind of the wait and its length ride along on the fact
+#: (:data:`FACT_ROUND_QUOTA_EXHAUSTED`); this code says THAT it was a
+#: quota exhaustion.
+EXIT_QUOTA_WAIT = 3
 
 
 #: The runner that drives the round with the repository's own engine.
@@ -1323,6 +1354,35 @@ def _run_round_and_report(
         if runner is None:
             runner = resolve_runner(config.runner)
         outcome = runner(context)
+    except QuotaWaitExhausted as exc:
+        # 2026-12-12: the provider chain ran out of budget.  This is
+        # NOT a crash and it is NOT a verdict about the product — it is
+        # the round stopping and coming back, and the parent has to be
+        # able to TELL it apart from a crash.  With the generic
+        # ``EXIT_ROUND_ERROR`` the parent cannot: it sees a failed
+        # child, writes ``post_repair_verification_crashed``, and a
+        # five-hour window reads as a broken plan.
+        #
+        # So the ending crosses the process boundary as its own fact
+        # and its own exit code.  The kind of the wait and how long
+        # the window says is coming travel with it, so the parent parks
+        # the round with the child's own answer and not with a guess.
+        context.emit(
+            FACT_ROUND_QUOTA_EXHAUSTED,
+            plan_id=config.plan_id,
+            round=config.round,
+            # ``wait_kind`` and not ``kind``: ``kind`` is the fact's own
+            # name, and a field of the same name would collide with it.
+            wait_kind=str(getattr(exc, "kind", "") or ""),
+            wait_sec=float(getattr(exc, "wait_sec", 0.0) or 0.0),
+            waited_sec=float(getattr(exc, "waited_sec", 0.0) or 0.0),
+            needs_manual_topup=bool(
+                getattr(exc, "needs_manual_topup", False)
+            ),
+            providers=list(getattr(exc, "providers", None) or []),
+            error=str(exc),
+        )
+        return EXIT_QUOTA_WAIT
     except BaseException as exc:  # noqa: BLE001 — the failure is a fact
         context.emit(
             FACT_ROUND_FAILED,

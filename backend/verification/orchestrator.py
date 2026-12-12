@@ -25,6 +25,10 @@ from typing import Optional, List, Dict, Any, Set, Tuple
 
 from coding_tool import CodingTool, ClaudeCodingTool
 from config_paths import resolve_state_db_path
+# 2026-12-12: the typed "the provider chain ran out of budget" signal.
+# The orchestrator has to recognise it BEFORE it writes the round's
+# terminal status — see ``start_verification_cycle``'s catch arm.
+from capacity_wait import QuotaWaitExhausted
 from plan_state import PlanState
 from verification_agent import (
     VerificationAgent,
@@ -7620,6 +7624,29 @@ class VerificationOrchestrator:
                 round_number, resume=resume
             )
             return report
+        except QuotaWaitExhausted:
+            # 2026-12-12 — a provider chain that ran out of budget is
+            # NOT a failed round.  The round is stopping and coming
+            # back, and the answer to that is the park
+            # (``verification_loop._park_round_for_quota_exhaustion``),
+            # not a verdict.
+            #
+            # THIS ARM HAS TO COME FIRST, and it has to come before
+            # ``plan_state.verification_failed()``: that call writes
+            # ``plan_verification.verification_status = 'failed'``, and
+            # ``failed`` is a TERMINAL status.  The repository's
+            # non-terminal write (``mark_parked``) refuses a row that
+            # already reached a terminal status — "the first ending
+            # wins" — so a terminal write here makes the park that
+            # follows a no-op.  The row would keep saying ``failed``,
+            # ``quota_resume.select_parked_plans`` filters terminal rows
+            # out, and the round would never be resumed: the five-hour
+            # window would come and go and the plan would stay broken.
+            #
+            # So the quota signal travels UP unchanged, and the row is
+            # left exactly as it was — non-terminal — for the park to
+            # write.
+            raise
         except Exception:
             self.plan_state.verification_failed()
             raise

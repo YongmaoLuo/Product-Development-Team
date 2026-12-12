@@ -50,12 +50,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import pytest
+
 #: The backend package root — this file lives at ``backend/tests/unit/``.
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from verification_buckets import STATUS_UNKNOWN  # noqa: E402
+from capacity_wait import WAIT_WINDOW, QuotaWaitExhausted  # noqa: E402
 from verification_executor import VerificationExecutor  # noqa: E402
 from tests.judgment_tables import Case, assert_decision_table  # noqa: E402
 
@@ -265,6 +268,26 @@ class _UnstartableExecutorStub(_ExecutorStub):
         return None
 
 
+class _QuotaExecutorStub(_ExecutorStub):
+    """A stand-in whose dispatch runs out of provider quota.
+
+    2026-12-13 (review round 3, finding 3): ``asyncio.gather`` is called
+    with ``return_exceptions=True``, so the quota signal that the
+    dispatch raised is collected into the result list instead of being
+    raised.  The method has to look at that list and let the signal out
+    — a layer that ran out of quota has NOT run, and a round that keeps
+    going after the providers ran dry is a round that ends in a verdict
+    nobody asked for.
+    """
+
+    async def _execute_one_item(self, item: Dict[str, Any], gate: Any) -> None:
+        self.executed.append(str(item["id"]))
+        raise QuotaWaitExhausted(
+            providers=["quota-provider"], waited_sec=0.0,
+            kind=WAIT_WINDOW, wait_sec=900.0,
+        )
+
+
 class _UnknownBlockingExecutorStub(_ExecutorStub):
     """A stand-in whose upstream reached no verdict at all.
 
@@ -298,6 +321,9 @@ _STUB_EMPTY_LAYER = _ExecutorStub("", [_LAYER_EMPTY])
 #: The layer is known to the ledger only, and is still blocked by a verdict
 #: this executor cannot see.
 _STUB_LEDGER_ONLY_BLOCKED = _LedgerOnlyBlockedExecutorStub()
+#: The dispatch runs out of provider quota — the signal has to leave the
+#: method instead of being collected by ``gather``.
+_STUB_QUOTA = _QuotaExecutorStub("", [_LAYER_ONE])
 
 
 #: The table itself (§4.2).  Every row names a judgment value, and the
@@ -327,6 +353,18 @@ CASES = [
         id="ledger-only-layer-kept-with-the-current-reason",
         inputs=(_STUB_LEDGER_ONLY_BLOCKED, None),
         expected=[],
+    ),
+    Case(
+        # 2026-12-13 (review round 3, finding 3).  The refusal is this
+        # row's VALUE: the method does not return a list of dispatched
+        # layers, it hands the quota signal back to the caller so that
+        # the round parks.  A row that expects a raise is a row that
+        # pins a refusal — the branch it walks is the branch the round-3
+        # fix added, and a table that could not say so would leave that
+        # branch unpinned.
+        id="quota-in-the-dispatch-is-handed-back-to-the-caller",
+        inputs=(_STUB_QUOTA, None),
+        raises=QuotaWaitExhausted,
     ),
 ]
 
@@ -557,6 +595,39 @@ def test_an_item_that_fails_does_not_break_the_round(caplog) -> None:
     assert _dispatch_failures(caplog) == [], (
         "a failing item is that item's own failure, not a failure of the "
         "dispatch: the executor's dispatch-error handler must not run"
+    )
+
+
+def test_a_layer_that_runs_out_of_quota_is_handed_back_and_stays_deferred() -> None:
+    """A dispatch that ran out of quota is NOT a dispatch that ran.
+
+    2026-12-13 (review round 3, finding 3).  The gather is called with
+    ``return_exceptions=True``, so the quota signal the dispatch raised
+    arrives as one of the RESULTS instead of being raised.  The method
+    has to look at them: a layer whose dispatch ran out of quota has
+    NOT run, and recording it as dispatched puts a DEFERRED layer in
+    the report that never ran — while the round goes on to produce a
+    verdict nobody asked for.
+
+    So the signal leaves the method (the round parks) and the layer
+    stays on the deferred list (it still has to be asked later).
+    """
+    stub = _QuotaExecutorStub("", [[{"id": "L1"}]])
+
+    with pytest.raises(QuotaWaitExhausted):
+        asyncio.run(VerificationExecutor.rerun_deferred_gate_layers(stub))
+
+    assert stub._deferred_gate_layers == [[{"id": "L1"}]], (
+        "a layer whose dispatch ran out of quota has NOT run — it stays "
+        "on the deferred list, because it still has to be asked later"
+    )
+    assert stub.marked == [], (
+        "a layer that ran out of quota must not be written a deferral "
+        "record either: it is not blocked, it is waiting"
+    )
+    assert stub.unknown_marked == [], (
+        "a layer that ran out of quota is not unavailable either — the "
+        "upstream is not unknown, the providers are out of room"
     )
 
 

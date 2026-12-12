@@ -12,6 +12,200 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The quota park now survives the last six branches between the
+  provider and the park arm (`backend/verification_agent.py`,
+  `backend/verification_subagent.py`, `backend/verification_executor.py`,
+  `backend/verification_loop.py`, `backend/verification_plan_translator.py`,
+  `backend/coding_tool.py`, `backend/routes/verification.py`).** The park
+  above is reached only if the provider's refusal survives every layer
+  between it and the round's park arm AS ITSELF. Six branches did not let
+  it, and each turned "come back later" into a verdict about the product:
+
+  * the re-dispatch of a blocked verification point caught every exception
+    and built a `FAILED` envelope from it — the typed signal included. That
+    envelope travelled into the round's results table
+    (`_merge_rerun_results` / `_record_rerun_verdict`), so the round read
+    as CONCLUDED and the park arm never fired. The signal now leaves the
+    re-run as itself, and the re-run produces no verdict for a point it
+    never reached (`_dispatch_vps_again`);
+  * the scene gate's refusal (`SceneProviderUnavailable` — no HTTP request
+    ever answered it, so it is not an `ApiError`) was not classified at
+    all: the plan generation turned it into a minimal plan, the report
+    generation into a fallback report, and the verification point's own
+    dispatch into a `FAILED` verdict. The two capacity reasons
+    (`all_candidates_skipped` / `no_capacity`) now join the typed signal
+    everywhere the verification side asks the one shared classifier
+    (`quota_exhaustion_signal`); the configuration reasons
+    (`no_tier_match` / `chain_unresolved`) are not waits and keep their
+    old handling. The classifier's context resolution (which providers
+    the scene routes to, and what the live reading says about them) moved
+    next to the classifier itself (`quota_exhaustion_signal_for_tool`), so
+    it is no longer written out again per caller;
+  * the re-dispatch of a deferred gate layer gathered with
+    `return_exceptions=True` and never looked at the result list, so the
+    quota was dropped there and the layer was still recorded as dispatched
+    — a `DEFERRED` layer in the report that had never run. The signal now
+    leaves the dispatch, and the layer stays "not run"
+    (`rerun_deferred_gate_layers`);
+  * the park moved the plan's routing phase into `waiting_for_quota` even
+    when the repository REFUSED the park — `mark_parked` refuses a
+    terminal row (the operator's own `loop_stopped`) silently, logging
+    only `verification_park_refused`. The row then said "stopped" while
+    the phase said "waiting for quota", and the resume path only reads
+    rows that are parked (`select_parked_plans` filters the terminal ones
+    out), so such a plan could never be resumed. The park now writes the
+    row, READS IT BACK, and moves the phase only when the row really
+    stopped there; a REFUSED park writes nothing at all and says so
+    (`_park_verification_round_for_quota`, `_move_plan_to_quota_wait`);
+  * a park that could not be RECORDED — no verification row to park, or a
+    database that could not be read or written — used to write nothing
+    either, so the round's own facts went on saying "running": the
+    in-memory record and the side-channel snapshot were parked only after
+    the row had stopped there. A round that had really stopped for quota
+    was then read as a live one, and the death latch wrote it off as a
+    dead round (the 2026-11-15 failure). Those two facts are this
+    process's own files, not the database's, so a park that could not be
+    recorded parks them anyway; the routing phase still stays where it
+    is, because a phase that promises a resume the row cannot back
+    promises one that cannot come (`_park_verification_round_for_quota`);
+  * the hard-timeout split caught every exception and answered "do not
+    split", which the caller records as a `timeout` verdict — a statement
+    about the verification point, made by a provider that had no room to
+    say anything (`_llm_split_vp_on_hard_timeout`);
+  * the plan translation wrapped the refusal in `TranslationError`, and
+    the route answered `422 verification_plan_translation_failed` — a
+    permanent judgement about a human-reviewed document, for a provider
+    that was merely out of room. The refusal now leaves the translator as
+    itself (`_call_tool`) and the route answers "wait": the plan is
+    parked in `waiting_for_quota` and the caller is told to come back
+    (`verification_waiting_for_quota`).
+
+- **A parked verification round can be resumed again, and a quota
+  exhaustion in Phase 2 is no longer turned into a failed verdict
+  (`backend/verification_loop.py`, `backend/verification_agent.py`,
+  `backend/routes/verification.py`, `backend/coding_tool.py`,
+  `backend/verification_executor.py`).** The quota park described above
+  left the closed loop open in seven places; two of them made the park
+  unreachable in the first place:
+
+  * the park wrote the `plan_verification` row and the side-channel
+    snapshot, but the plan's OWN routing phase stayed
+    `verification_running` — and `routes/verification.start_verification`
+    admits a plan whose routing phase is `waiting_for_quota` and refuses
+    everything else (`verification_running` is admitted only when the
+    round that owned it is provably dead). So every resume answered
+    `409 STATE_NOT_ALLOWED`, before the window was even consulted, and a
+    restart did not help because the phase is on disk. The park now moves
+    the routing phase too, through the state machine and on the same path
+    the executor's own park takes (`routes/execution._enter_quota_wait`:
+    `PlanState.transition_to` first, the forced write when the phase has
+    no declared edge into the wait phase);
+  * `run_full_verification` caught the typed quota signal
+    (`capacity_wait.QuotaWaitExhausted`) and turned it into a FAILED
+    envelope — every verification point written FAILED and the envelope
+    persisted as `plan_verification.execution_results`. The round then
+    carried on into Phase 3 and reported `overall_status = FAILED`, a
+    statement about the product that the providers never had room to make;
+    and because the round looked CONCLUDED, the orchestrator's park arm
+    never fired. The signal now leaves the round as itself, so the round
+    above parks on it.
+
+  The other five: the reap's quota branch left the round's handle and its
+  long-lived SQLite connection behind, so the watchdog reaped the same
+  round every 30 seconds and replayed its verdicts from the start;
+  `_chain_quota_wait` answered `manual_topup` for a chain with one member
+  whose reading is missing, while the executor's own rule requires EVERY
+  member to be a hard cap — the two sides now agree about the same chain;
+  `verification_executor._run_single_vp`'s quota arm was dead code (the
+  production dispatch goes through the `_item_runner` closure), so it is
+  gone and the comment that pointed at it now names the arms that actually
+  carry the signal (`verification_agent._run_single_vp_async` and
+  `base_executor`'s item layer and gather); and a parked round now ends
+  TERMINAL, so the services it started are reaped instead of staying
+  resident for the whole quota window.
+
+- **A verification round that runs out of provider quota is now parked, not
+  failed (`backend/verification_agent.py`, `backend/verification_loop.py`,
+  `backend/coding_tool.py`, `backend/capacity_wait.py`,
+  `backend/agent.py`).** The executor has always had a complete answer for
+  "the provider ran out of budget": it waits the window out, writes a
+  `waiting_for_quota` marker, does **not** fail the task, and the plan is
+  resumed later under the same round (`backend/agent.py`'s
+  `_stop_reason_for_quota_wait`). The verification side had no such answer:
+  its two LLM error paths retried three times and then raised a plain
+  `coding_tool.ApiError`, which the verification loop's catch-all recorded as
+  `post_repair_verification_crashed` — a TERMINAL failure. A five-hour quota
+  window therefore read to the operator as "your plan is broken". The
+  verification side now raises the **same typed signal** the executor waits
+  on (`capacity_wait.QuotaWaitExhausted`, built by the one shared classifier
+  `coding_tool.quota_exhaustion_signal`), and the verification loop parks
+  the round under the same word the execution side parks under
+  (`plan_status.QUOTA_WAIT_PHASE`): the round number and the verdicts it
+  already collected are kept, and the resume
+  (`quota_resume.resume_verification`) continues that round in place. The
+  KIND of the wait is read from the **live quota reading** and never from
+  the vendor's wording — a refusal that says "402 insufficient balance" is
+  a five-hour window when the reading says `exhausted_tier='five_hour'` with
+  a `resets_at`, and the wait length is the time left on that window; a
+  reading that cannot be read gets the conservative default cooldown
+  (`PDT_QUOTA_UNREADABLE_COOLDOWN_SEC`, defaulting to the capacity
+  machinery's own default) and never claims that a person has to top
+  anything up. The scene gate that decides whether a fleet at a hard cap may
+  escalate now names the verification scene as well
+  (`coding_tool.QUOTA_PARK_SCENES`) — that scene has a reader that can pick
+  the work up again, which is what makes parking it safe; PRD, architecture
+  and refine still have no such reader and keep their old behaviour. The
+  set of refusal reasons that count as capacity refusals now lives in one
+  place (`coding_tool.CAPACITY_WAIT_REASONS`) and both the executor and the
+  verification side read it.
+
+- **The quota park is now REACHABLE in production
+  (`backend/verification/orchestrator.py`, `backend/verification_worker.py`,
+  `backend/verification_subagent.py`, `backend/verification_executor.py`,
+  `backend/base_executor.py`, `backend/routes/verification.py`,
+  `backend/provider_routing.py`).** The entry above made a quota-starved
+  verification round park — and five places turned the typed signal into
+  something else BEFORE the layer that parks ever saw it, so on the
+  production paths the park was unreachable and the round still read as
+  a failure:
+
+  * the orchestrator's catch arm wrote the round's TERMINAL status
+    (`verification_status='failed'`) first, and the repository's
+    non-terminal write refuses a row that already reached a terminal
+    status ("the first ending wins") — so the park that followed was a
+    no-op, `quota_resume.select_parked_plans` filtered the row out, and
+    the round was never resumed;
+  * the default production executor is a CHILD PROCESS, and the signal
+    died in it: the worker reported `FACT_ROUND_FAILED` and exited `1`,
+    the parent read that as `status='failed'` and raised a plain
+    `RuntimeError`, and the arms that park the round never matched. The
+    ending now crosses the boundary as its own exit code
+    (`verification_worker.EXIT_QUOTA_WAIT`) and its own fact
+    (`verification_worker.FACT_ROUND_QUOTA_EXHAUSTED`), carrying the kind
+    of the wait and how long the window says is coming, so the parent
+    parks with the child's own answer;
+  * the per-VP sub-agent turned the signal into `Verdict(FAILED, infra)`
+    — a statement about the DELIVERABLE, made by a provider that had no
+    room to say anything about it — and the executor's own layers turned
+    it into a failed item. The signal now travels up through the VP
+    layer, the executor layer and the layer gather, unchanged;
+  * the manual single-round start (`POST /api/verification/{id}/start`
+    with `auto_fix=false`) wrote `failed` instead of parking, and now
+    parks through the SAME helper the auto-loop parks with;
+  * the classification read ONE provider's reading —
+    `current_call_provider`, which is `None` when the refusal came from
+    the scene gate and a label nobody meters when it named a plan — so
+    the answer was the conservative `WAIT_UNKNOWN` while the executor's
+    chain resolution could say `manual_topup` or name the real window.
+    The wait is now classified from the WHOLE scene chain, resolved by
+    the ONE shared resolver (`provider_routing.provider_chain_for_scene`)
+    the executor uses, so the two sides answer the same refusal the same
+    way.
+
+  Nothing about the round's own judgement changed: a round that ran out
+  of budget still produces no statement about the product, and the
+  verdicts it already collected are still kept.
+
 - **The failure review is retired by the authority's own phase write, and by a
   rewind (`backend/routes/execution.py`, `backend/plan_state.py`).** The
   authority writes the phase inside its own transaction
@@ -1592,7 +1786,7 @@ half the readers never see.*
   forward, because this branch's contract won the merge. A green gate there
   is not the element coming back.**
 
-  - *This branch's side —* `backend/verification_loop.py:1708`
+  - *This branch's side —* `backend/verification_loop.py:1715`
     (`_update_plan_state_to_terminal`) is not in the merged tree. It wrote the
     round's terminal verdict into `plan_routing.verification` outside the state
     authority. **Not restored**: restoring it would write
@@ -1642,7 +1836,7 @@ half the readers never see.*
     `backend/routes/verification.py`, which explains why a phase reset must not
     clear the `verification` column, is not in the merged tree in its original
     wording. **Not restored verbatim**: the merged note
-    (`backend/routes/verification.py:421-430`) states the same rule — the
+    (`backend/routes/verification.py:424-433`) states the same rule — the
     column holds the frozen baseline, and a phase reset does not invalidate it
     — but a reader looking for the upstream sentence will not find it.
     **The element is still unrestored**: the upstream wording is not in the
@@ -1736,10 +1930,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2807`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2938`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2890`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3021`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
