@@ -1322,6 +1322,11 @@ def _build_layers(tasks: list) -> list:
         no upstream constraints (the field is opt-in).
       * When the input forms a cycle, the cycle members never reach
         in-degree 0 and are absent from every emitted layer.
+      * A parent task that depends on its own sibling subtask (directly
+        or transitively) can never be scheduled before that sibling.
+        Such a sibling is scheduled as an ordinary task instead of being
+        deferred, and a zero-progress guard makes the outer loop always
+        terminate — even when the graph contains a cycle among siblings.
 
     Args:
         tasks: List of ``SubTask`` objects. Each may carry
@@ -1377,6 +1382,49 @@ def _build_layers(tasks: list) -> list:
             return False
         return all(dep in sibling_group.get(parent, set()) for dep in deps)
 
+    # Forward ``depends_on`` adjacency, used to answer "does this parent
+    # depend on that sibling?".  Only edges pointing at a task that is
+    # actually part of the input are traversed: a dangling dependency
+    # can never be satisfied, so it describes no ordering constraint
+    # between two real tasks.
+    deps_map: dict = {
+        task.id: list(getattr(task, "depends_on", None) or [])
+        for task in tasks
+    }
+
+    _reachable_cache: dict = {}
+
+    def _reachable_from(start: str) -> set:
+        """Ids reachable from ``start`` by following ``depends_on`` edges."""
+        cached = _reachable_cache.get(start)
+        if cached is not None:
+            return cached
+        seen: set = set()
+        stack: list = [d for d in deps_map.get(start, []) if d in by_id]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for dep in deps_map.get(cur, []):
+                if dep in by_id and dep not in seen:
+                    stack.append(dep)
+        _reachable_cache[start] = seen
+        return seen
+
+    def _parent_depends_on_sibling(parent: str, sibling: str) -> bool:
+        """True when ``parent`` depends on ``sibling`` (directly or via a chain).
+
+        Such a parent can never be scheduled *before* its own sibling:
+        the parent's in-degree only reaches zero once the sibling has
+        been emitted.  The sibling-deferral rule ("hold the sibling back
+        until the parent has been scheduled") is therefore unsatisfiable
+        — the parent waits for the sibling to be scheduled, the sibling
+        waits for the parent — and the outer loop below would spin at
+        100% CPU forever.
+        """
+        return sibling in _reachable_from(parent)
+
     # Kahn outer-layer construction with sibling-merge tail attachment.
     outer_layers: list[list] = []
     current: list = [tid for tid, deg in in_degree.items() if deg == 0]
@@ -1417,6 +1465,18 @@ def _build_layers(tasks: list) -> list:
             # outer layer — before its parent — and the merge tail
             # would pull in the entire group prematurely.
             if parent is not None and parent not in scheduled:
+                if _parent_depends_on_sibling(parent, tid):
+                    # Deadlock shape: the parent depends on this very
+                    # sibling, so the parent can never be scheduled
+                    # first.  Deferring here would make the two wait
+                    # for each other forever (the parent waits for the
+                    # sibling to be scheduled, the sibling waits for
+                    # the parent).  Schedule the sibling as an ordinary
+                    # task instead — without the merge tail, which
+                    # assumes the parent comes first.
+                    layer_tids.append(tid)
+                    scheduled.add(tid)
+                    continue
                 next_deferred.append(tid)
                 continue
             layer_tids.append(tid)
@@ -1449,6 +1509,13 @@ def _build_layers(tasks: list) -> list:
                 continue
             parent = sibling_parent.get(tid)
             if parent is not None and parent not in scheduled:
+                if _parent_depends_on_sibling(parent, tid):
+                    # Same deadlock shape as in the ``current`` loop
+                    # above: the parent depends on this sibling, so
+                    # waiting for the parent is futile.
+                    layer_tids.append(tid)
+                    scheduled.add(tid)
+                    continue
                 next_deferred.append(tid)
                 continue
             layer_tids.append(tid)
@@ -1465,6 +1532,29 @@ def _build_layers(tasks: list) -> list:
                 for sid in mergeable:
                     layer_tids.append(sid)
                     scheduled.add(sid)
+
+        # Zero-progress guard.  The deferral rule above holds a sibling
+        # back until its parent has been scheduled.  When the parent
+        # itself depends on that sibling the two conditions are mutually
+        # unsatisfiable: the parent waits for the sibling, the sibling
+        # waits for the parent.  ``_parent_depends_on_sibling`` breaks
+        # the common shape of that cycle, but a genuine cycle (or a
+        # shape that only closes after several rounds) would still
+        # leave this loop with an unchanged ``deferred`` set and an
+        # empty ``layer_tids`` — spinning at 100% CPU forever, with no
+        # ``task_started`` event ever emitted.  When that happens we
+        # converge deterministically: every task still waiting in
+        # ``deferred`` has in-degree 0 (a task only enters ``deferred``
+        # after reaching in-degree 0, so its real ``depends_on`` are
+        # all satisfied), hence scheduling it as an ordinary task
+        # cannot violate a data dependency.  It only abandons the
+        # sibling-merge ordering heuristic, which is a scheduling nicety
+        # rather than a correctness requirement.
+        if not layer_tids and set(next_deferred) == set(deferred):
+            for tid in sorted(tid for tid in next_deferred if tid not in scheduled):
+                layer_tids.append(tid)
+                scheduled.add(tid)
+            next_deferred = []
 
         if layer_tids:
             outer_layers.append(_build_micro_layers([by_id[tid] for tid in layer_tids]))
