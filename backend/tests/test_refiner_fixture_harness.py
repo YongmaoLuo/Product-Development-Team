@@ -36,7 +36,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Set
+from typing import Callable, Optional, Set
 from unittest.mock import MagicMock
 
 import pytest
@@ -67,22 +67,67 @@ _NOISE_DIRS = frozenset({
     ".pdt",
     ".ruff_cache",
     ".mypy_cache",
+    # The HTML report of a coverage run -- the directory form of the
+    # same artifact ``_is_coverage_artifact`` names by file.
+    "htmlcov",
 })
 
 
-def _tree(root: Path) -> Set[str]:
+#: The coverage data files a coverage run drops into the working tree.
+#:
+#: The repository root's ``.gitignore`` already classifies them as
+#: artifacts -- ``.coverage``, ``.coverage.*``, ``coverage.json`` and
+#: ``coverage.xml`` -- and the CI shard step points ``COVERAGE_FILE`` at
+#: ``.coverage.<shard>``.  Under ``pytest-cov`` with ``xdist`` every
+#: worker therefore writes its own
+#: ``backend/.coverage.<host>.pid<pid>.<rand>`` into the very tree the
+#: repository snapshot below walks, at whatever moment that worker
+#: finishes -- which is *inside* another worker's snapshot window.
+#:
+#: Those files belong to the tool, not to the replay, so the snapshot
+#: has to be blind to them.  To them and to nothing else: the rule is
+#: scoped by name rather than by "untracked" or "ignored", because a
+#: rule that hid every untracked file would also hide a replay that
+#: escaped into the repository -- which is the one thing this snapshot
+#: exists to catch.
+def _is_coverage_artifact(relative_path: str) -> bool:
+    """True for the coverage artifacts the repository's ignore file names.
+
+    Scoped by file name on purpose.  ``.coverage.*`` is the shape
+    coverage.py uses for its parallel data files, and it is matched
+    *with* the trailing dot so that the tracked ``.coveragerc`` -- whose
+    name starts with ".coverage" -- is never mistaken for one.
+    """
+    name = os.path.basename(relative_path)
+    return (
+        name == ".coverage"
+        or name.startswith(".coverage.")
+        or name in ("coverage.json", "coverage.xml")
+    )
+
+
+def _tree(root: Path, ignore: Optional[Callable[[str], bool]] = None) -> Set[str]:
     """Every file under ``root``, as a path relative to ``root``.
 
     The snapshot is what makes "nothing was written outside the
     project directory" a checkable claim rather than a hope: the
     before-set and the after-set are compared, and a file that
     appeared in between is a write that escaped.
+
+    ``ignore`` is an optional predicate on the relative path; a path it
+    accepts is left out of the snapshot.  It exists for the repository
+    tree, where the coverage plugin's own artifacts appear mid-run --
+    not for the temporary tree, where every file is a fact about the
+    replay.
     """
     found: Set[str] = set()
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _NOISE_DIRS]
         for name in filenames:
-            found.add(os.path.relpath(os.path.join(dirpath, name), root))
+            relative = os.path.relpath(os.path.join(dirpath, name), root)
+            if ignore is not None and ignore(relative):
+                continue
+            found.add(relative)
     return found
 
 
@@ -241,7 +286,7 @@ def test_replay_refine_writes_only_under_project_dir(
     monkeypatch.chdir(outside)
 
     before_tmp = _tree(tmp_path)
-    before_repo = _tree(REPO_ROOT)
+    before_repo = _tree(REPO_ROOT, ignore=_is_coverage_artifact)
 
     refined = replay_refine(base, project_dir, reply_tasks=base)
 
@@ -263,7 +308,7 @@ def test_replay_refine_writes_only_under_project_dir(
     )
 
     # -- the repository did not change ---------------------------------
-    assert _tree(REPO_ROOT) - before_repo == set(), (
+    assert _tree(REPO_ROOT, ignore=_is_coverage_artifact) - before_repo == set(), (
         "the replay wrote into the repository"
     )
 
@@ -274,6 +319,57 @@ def test_replay_refine_writes_only_under_project_dir(
     assert [task["id"] for task in payload] == [
         task["id"] for task in refined
     ]
+
+    # -- negative control: a real write is still caught -----------------
+    #
+    # The coverage exclusion above is what lets this test pass under
+    # ``pytest-cov``; it is also the easiest way to make the test pass
+    # for the wrong reason.  A snapshot that stopped reporting *any*
+    # new file would let a replay that escaped into the repository look
+    # exactly like one that did not.  So the detection is exercised
+    # here, against a real file written into the real repository inside
+    # the snapshot window -- and the control lives in THIS test on
+    # purpose: a control that ran beside it in another xdist worker
+    # would drop its file into this test's own window.
+    stray = BACKEND_DIR / f"negative-control-stray-{os.getpid()}.txt"
+    stray.unlink(missing_ok=True)  # a stale copy from a killed run
+    before_control = _tree(REPO_ROOT, ignore=_is_coverage_artifact)
+    try:
+        stray.write_text(
+            "a real write, not a coverage artifact\n", encoding="utf-8"
+        )
+        caught = _tree(REPO_ROOT, ignore=_is_coverage_artifact) - before_control
+    finally:
+        stray.unlink(missing_ok=True)
+
+    assert os.path.relpath(stray, REPO_ROOT) in caught, (
+        "the repository snapshot stopped reporting real writes -- the "
+        "coverage exclusion is too broad"
+    )
+
+    # -- and the exclusion is narrow in the other direction too ---------
+    #
+    # The tracked ``.coveragerc`` starts with ".coverage" and is still
+    # part of the snapshot: a prefix rule of ".coverage*" would have
+    # dropped it, and with it any future file whose name merely starts
+    # like a coverage artifact.
+    assert ".coveragerc" in before_repo, (
+        "the tracked .coveragerc must be part of the repository snapshot"
+    )
+
+    # The same rule, end to end, on a tree of our own: a coverage
+    # artifact is invisible to the snapshot, a real file is not.
+    fake_repo = tmp_path / "fake-repo"
+    fake_repo.mkdir()
+    (fake_repo / ".coverage.host.pid123.rand").write_text("x", encoding="utf-8")
+    (fake_repo / "tasks.json").write_text("{}", encoding="utf-8")
+    fake_snapshot = _tree(fake_repo, ignore=_is_coverage_artifact)
+    assert ".coverage.host.pid123.rand" not in fake_snapshot, (
+        "a coverage artifact must be invisible to the repository snapshot"
+    )
+    assert "tasks.json" in fake_snapshot, (
+        "a real file must be visible to the repository snapshot"
+    )
 
 
 @pytest.mark.unit
