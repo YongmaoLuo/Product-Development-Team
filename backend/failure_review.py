@@ -137,7 +137,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 # 计划相位快照的文件名。**不**在本模块里再写一遍字面量：仓库里已经有一处
 # 规范定义（``plan_state.PLAN_STATE_FILENAME``），而
@@ -164,6 +164,7 @@ __all__ = [
     "FAILURE_REVIEW_FILENAME",
     "FAILURE_REVIEW_OPTION",
     "FAILURE_REVIEW_SOURCE",
+    "FAILURE_TERMINAL_PHASES",
     "FALLBACK_PROBLEM",
     "FALLBACK_SUGGESTION",
     "FailureSources",
@@ -176,6 +177,8 @@ __all__ = [
     "build_question",
     "extract_problem",
     "extract_suggestion",
+    "failure_review_stale_plans",
+    "is_failure_terminal_phase",
     "is_terminal_failure",
     "load_sources",
     "read_review",
@@ -217,6 +220,29 @@ COMPLETED_REPAIR_STATUSES = frozenset({"completed", "done", "skipped"})
 PARKED_STOP_REASONS = frozenset({
     "hitl_decision_pending",
     "waiting_for_quota",
+})
+
+#: **失败类**终态相位 —— 计划「因为失败而停住」的那几个相位。
+#:
+#: 这**不是** :data:`plan_state.TERMINAL_PHASES`。那个集合回答的是
+#: 「计划停住了吗」，``completed`` 也在里面；这一个回答的是一个更窄的问题：
+#: 「计划是不是**失败**地停在那儿」。做完的计划不是失败 —— 一条关于
+#: 已完成计划的失败复核，是关于一个计划**已经不在的状态**的问题。
+#:
+#: 三个词都是工作流用来表示「这个计划以失败告终」的词：
+#:
+#: * ``failed`` —— 这一轮失败，或验证链失败；
+#: * ``stopped`` —— 计划被停下（操作员点的，或刹车踩的）；
+#: * ``verification_loop_stopped`` —— 验证循环自己放弃了（轮次用尽）。
+#:   它的兄弟 ``verification_failed`` **故意不在**这里：验证轮次失败会
+#:   排修复任务，而修复任务**还有活要干**。
+#:
+#: ``postprocess_failed`` 也**故意不在**这里：收尾阶段失败由收尾子系统
+#: 自己的问题负责，失败复核不该替它说话。
+FAILURE_TERMINAL_PHASES = frozenset({
+    "failed",
+    "stopped",
+    "verification_loop_stopped",
 })
 
 #: 失败通告的**旁路记录** —— 写在 ``<plan_dir>/`` 下，供只读端点与等待行
@@ -761,6 +787,29 @@ def _plan_phase(plan_id: str) -> Optional[str]:
     ``config_paths`` / ``hitl`` / ``utils``, and the import boundary is
     part of the module's contract (see the module docstring).
     """
+    return _routing_phases([plan_id]).get(plan_id)
+
+
+def _routing_phases(plan_ids: Sequence[str]) -> Dict[str, Optional[str]]:
+    """The plans' current phases, read in one pass.
+
+    Every plan's phase is ``None`` when it cannot be read — the row is
+    not there, or the database cannot be opened.  ``None`` means
+    **unknown**, and unknown is not the same as "not terminal".
+
+    The state-machine imports are inside the function on purpose: this
+    module's top level imports nothing but ``plan_state`` /
+    ``config_paths`` / ``hitl`` / ``utils``, and the import boundary is
+    part of the module's contract (see the module docstring).
+
+    One pass, one connection: the panel polls the read model every few
+    seconds, and a tree with a dozen announced failures must not turn
+    one poll into a dozen database opens.
+    """
+    wanted = [plan_id for plan_id in plan_ids if plan_id]
+    phases: Dict[str, Optional[str]] = {plan_id: None for plan_id in wanted}
+    if not wanted:
+        return phases
     try:
         from state_machine.db.connection import open as open_db
         from state_machine.db.schema import migrate
@@ -771,21 +820,68 @@ def _plan_phase(plan_id: str) -> Optional[str]:
         conn = open_db(resolve_state_db_path())
         try:
             migrate(conn)
-            row = RoutingRepository(conn).current(plan_id)
+            routing = RoutingRepository(conn)
+            for plan_id in wanted:
+                row = routing.current(plan_id)
+                if not row:
+                    continue
+                phase = row.get("current_phase")
+                if not phase:
+                    continue
+                phases[plan_id] = str(phase)
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - the phase is a fact, not a verdict.
         logger.warning(
-            "failure_review: reading the phase of plan %s failed", plan_id,
+            "failure_review: reading the phases of %s failed",
+            ", ".join(wanted),
             exc_info=True,
         )
-        return None
-    if not row:
-        return None
-    phase = row.get("current_phase")
+        return {plan_id: None for plan_id in wanted}
+    return phases
+
+
+def is_failure_terminal_phase(phase: Optional[str]) -> bool:
+    """Whether the phase is one of the failure-shaped terminal phases.
+
+    The one definition of "this plan is sitting in a failure":
+    :data:`FAILURE_TERMINAL_PHASES`.  A phase that is not there (or not
+    readable) is not a failure phase.
+    """
     if not phase:
-        return None
-    return str(phase)
+        return False
+    return str(phase).strip() in FAILURE_TERMINAL_PHASES
+
+
+def failure_review_stale_plans(plan_ids: Sequence[str]) -> Dict[str, bool]:
+    """Which of these plans have left the failure-shaped terminal phases.
+
+    A failure review is a question about a plan that **failed**.  Once
+    the plan has left the failure phases — it is running again, it
+    finished, it is in the finishing stage — the question is about a
+    state the plan is no longer in, and it must not keep a row on the
+    operator's panel.
+
+    **A phase that cannot be read is not a veto.**  Unknown means the
+    routing row is not there or the database cannot be opened, and the
+    doubt resolves towards **keeping** the question: a review nobody
+    needed is one row on a panel, while a review that was thrown away
+    because the database was busy is a failure nobody was told about.
+    The same rule :func:`is_terminal_failure` applies on the other
+    side of the same question.
+
+    Returns
+    -------
+    dict
+        ``plan_id`` → whether that plan's failure review has gone
+        stale.  A plan that is not in the argument is not in the
+        answer.
+    """
+    phases = _routing_phases(list(plan_ids))
+    return {
+        plan_id: (phase is not None and not is_failure_terminal_phase(phase))
+        for plan_id, phase in phases.items()
+    }
 
 
 def is_terminal_failure(

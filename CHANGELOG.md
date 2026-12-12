@@ -12,6 +12,24 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A failure review waits only while the plan is still in a failure, and one
+  task is asked about only once (`backend/agent.py`).** A failure review is a
+  question about a plan that **failed**, but the read model listed every
+  announced failure whose decision was still `pending` without ever asking
+  where the plan had got to — so a plan that had since been restarted, had
+  finished, or had entered the finishing stage kept a row on the panel and a
+  question in the 「待你审核」 queue about a state it was no longer in. The
+  phases that count are now one named set (`backend/failure_review.py`:
+  `FAILURE_TERMINAL_PHASES` — `failed`, `stopped`,
+  `verification_loop_stopped`), and both panels filter by it through the same
+  call, so they cannot disagree about one question; a review whose plan has
+  left those phases is retired as `paused` — the asker no longer waits, and
+  the question was not answered. Separately, the terminal-state audit asked
+  its question unconditionally, so a task that crashed repeatedly put an
+  identical question on the panel once per crash; it now reuses an open
+  question about the same task, while a question that has been `answered`,
+  `defaulted` or marked `unroutable` stays settled and a new terminal event
+  may ask again.
 - **A parent task that depends on its own sibling subtask no longer spins the
   scheduler (`backend/agent.py`).** `_build_layers` holds a sibling subtask back
   until its parent has been scheduled, while the parent's in-degree only
