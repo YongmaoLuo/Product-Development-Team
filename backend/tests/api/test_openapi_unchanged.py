@@ -572,7 +572,34 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（合并态）：91 条路径，快照文件规范形式的指纹 `156473b8…`，与线上 app
 #: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "156473b83ba37f9f97a07823627759805ff04a16ef0e936689f5602bda829a83"
+#:
+#: 2026-12-11（VP-005 修复，提交 `c211693`）：详情接口
+#: `GET /api/scheduler/plan/{plan_id}/detail` 的 docstring 扩写了「答案里带着
+#: detail_contract」那一段，于是该端点的 `description` 变了 —— 对外 HTTP 契约
+#: 的**文字**有意改变，而形状（路径、方法、请求体、响应）没有变。按同一条规矩
+#: 重取基线：删掉 `openapi_snapshot.json` 让本门禁由**线上 app**（独立子进程、
+#: 调试路由关闭）重新生成一份落盘，再由该快照的规范形式现算指纹
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），并与线上 app 实际
+#: 发布的 schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异、指纹相同
+#: —— 才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度都未
+#: 改动，移动的只是锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合零增零删** —— 91 条 → 91 条。本次没有新增端点，也没有删除
+#:     端点；变的只是其中一条端点的说明文字。
+#:   * **`info`** 与 **`components`**：逐项相等 —— 没有改标题、版本、描述，
+#:     也没有动任何一个 schema（请求模型、响应模型一律未变）。
+#:   * **唯一差异**：`/api/scheduler/plan/{plan_id}/detail` 的
+#:     `get.description` 多出了 detail_contract 那一段（``detail_contract`` 是
+#:     ``live`` / ``history`` / ``none``，取自 ``plan_visibility.detail_contract``
+#:     —— 那一个控制点的答案）。把这一段**去掉**后，其余文字与上一版逐字节
+#:     相等；`summary` / `operationId` / `parameters` / `responses` / `tags`
+#:     **逐项相等**。
+#:
+#: 实测（本次）：91 条路径，快照文件规范形式的指纹 `8b709940…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "8b709940a7d1099616d5d2e8bce26e08c7ac698b7d78a2baf1d694edd78e6869"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

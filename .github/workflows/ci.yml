@@ -3757,6 +3757,140 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
+  # FRONTEND DOM CONTRACT TESTS
+  # ---------------------------------------------------------------------------
+  #
+  # The frontend has three render functions whose contracts are about the
+  # DOM they produce and about nothing else: the sidebar, the plan detail
+  # card and the progress strip.  They are pure — data in, markup out — so
+  # they can be tested in a browser-less DOM (jsdom) in milliseconds, with
+  # no browser to install and no server to stand up.
+  #
+  # This lane is separate from the Python ones on purpose.  The frontend has
+  # its own toolchain — npm, its own lockfile — and the backend lanes
+  # install `backend/.venv` and run pytest.  Folding a Node install into
+  # them would put a toolchain in front of every lane that does not need
+  # one.
+  #
+  # The three contracts live in frontend-dom/tests/dom and are run by the
+  # frontend's own `npm test`.  That script spells the test directory as a
+  # glob (`tests/dom/*.test.mjs`) rather than as the bare directory
+  # (`tests/dom/`): Node 22.6 turned `node --test`'s positional arguments
+  # from paths into glob patterns, and under the new rule a bare directory
+  # is matched as a FILE — the run then dies with MODULE_NOT_FOUND before
+  # a single test has run.  The glob form is the one that works on every
+  # Node from 18 to 24.
+  #
+  # The npm project lives in `frontend-dom/`, not in `frontend/`: the panel
+  # under `frontend/` is served as it is written and must stay four
+  # hand-written files, so the manifest, the lockfile and `node_modules/`
+  # cannot sit inside it.  The contracts still test the real panel — the
+  # harness reads `frontend/index.html` and `frontend/app.js` from the
+  # tree.
+
+  frontend-dom-tests:
+    name: Frontend DOM contract tests (jsdom)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend-dom/package-lock.json
+
+      # The contracts are frontend-dom/tests/dom/render-contract.test.mjs.
+      # `npm ci` installs exactly what frontend-dom/package-lock.json pins,
+      # so a dependency that drifts away from the lock fails here instead of
+      # quietly changing what the tests ran against.
+      - name: Run the DOM contract tests (frontend-dom/tests/dom)
+        working-directory: frontend-dom
+        run: npm ci && npm test
+
+  # ---------------------------------------------------------------------------
+  # DECISION-CHANGE MARKER
+  # ---------------------------------------------------------------------------
+  #
+  # `backend/tests/golden/` holds the snapshots of what the user actually
+  # sees, and `backend/plan_visibility.py` is the one place that decides
+  # which plans are visible at all.  A change to either of them changes
+  # what the product *says*, so the material asks such a change to carry
+  # `decision-change: <id>` — the id of the decision it answers — and a
+  # reader of the history can tell which decision moved.
+  #
+  # Nothing enforced that, so the requirement was a sentence in a
+  # document: an unmarked change to a golden could land and CI was
+  # green.  `scripts/check_decision_change_marker.py` is the rule, and
+  # this job is the thing that runs it on every pull request.
+  #
+  # It is a job of its own rather than a step inside an existing lane
+  # for the same reason the other gates are: the merge gate aggregates
+  # *jobs*, and a step that fails inside a lane whose name says nothing
+  # about the marker is a failure nobody looks for.  A job named
+  # `decision-change-marker` is a check that appears in the pull
+  # request's own list of checks, so a red one is visible before the
+  # merge gate even aggregates it.
+  #
+  # Pull requests only, and that is the whole scope: the gate compares
+  # the pull request's diff against its base, and a dispatch or a
+  # schedule has no pull request to compare.
+  #
+  # The checkout is deep (fetch-depth: 0) because the gate reads the
+  # base commit and the commit range out of the repository's history,
+  # and actions/checkout's default (1) is a shallow clone in which
+  # neither exists.
+  #
+  # The pull request body is handed to the gate as well as the commit
+  # messages: the decision an author is answering is often written in
+  # the description rather than in the message of a commit that has been
+  # amended three times since.  The body goes through a file, not the
+  # command line, because a quote in it would otherwise become part of
+  # the command.
+  # ---------------------------------------------------------------------------
+  decision-change-marker:
+    name: Decision-change marker (golden / plan_visibility changes carry an id)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    # The gate is one git diff and a few greps over commit messages —
+    # seconds. The cap is here so that a wedged git operation cannot
+    # hold a runner for the hour GitHub would otherwise allow while the
+    # merge gate waits.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The gate diffs the pull request against its base and reads
+          # the commit range out of the history, so the clone has to
+          # hold both. A depth-1 clone does not.
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Stdlib-only, so it runs on the interpreter setup-python
+      # installed rather than through the project venv — the same shape
+      # as the changelog gate and the judgment-points census.
+      - name: Run the decision-change marker gate
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          body_file="$(mktemp)"
+          printf '%s' "$PR_BODY" > "$body_file"
+          python scripts/check_decision_change_marker.py \
+            --base ${{ github.event.pull_request.base.sha }} \
+            --head ${{ github.sha }} \
+            --body-file "$body_file"
+
+  # ---------------------------------------------------------------------------
   # STAGE 5 — MERGE GATE
   #
   # The single job branch protection requires. Everything above it can be
@@ -3826,6 +3960,8 @@ jobs:
       - changelog-gate
       - judgment-surface-consistency
       - pr-commit-cap
+      - frontend-dom-tests
+      - decision-change-marker
       - unit-tests
       - coverage-gate
       - integration-tests

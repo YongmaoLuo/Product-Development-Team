@@ -28,6 +28,9 @@ the outcome with the methods that were tried; it is not killed on the
 strength of a heuristic.
 
 Each test below pins one of those.
+
+And one property of the way the fixtures talk to the test: an
+announcement is read only once it is whole.
 """
 
 from __future__ import annotations
@@ -53,6 +56,35 @@ import process_reaper as reaper  # noqa: E402
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+#: How a fixture publishes a value for the test to read.
+#:
+#: The value is written to a temporary file beside the announcement and
+#: renamed into place, so the announcement path never exists without its
+#: content: a reader that waits for the path can never read half of it.
+#:
+#: The chunked write is what a slow writer looks like — the value is
+#: written in two halves with a pause in between. The rename is what
+#: keeps that window away from the path the reader watches, and the
+#: test below pins exactly that.
+_PUBLISH_SNIPPET = """
+import os
+import time
+
+
+def publish(path, text, chunk_delay=0.0):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        if chunk_delay:
+            fh.write(text[:1])
+            fh.flush()
+            time.sleep(chunk_delay)
+            fh.write(text[1:])
+        else:
+            fh.write(text)
+    os.replace(tmp, path)
+"""
+
 
 def _spawn(argv, cwd=None, new_session=True):
     """Start a real child process and return the ``Popen`` handle.
@@ -93,6 +125,12 @@ def _wait_for(path, timeout=10.0):
     The fixtures announce themselves through a file rather than through
     a sleep: a sleep is a race with the interpreter's start-up, and a
     race is a flake that shows up on someone else's machine.
+
+    This is the right wait for a file whose *content* is never read —
+    the ``ready`` files, where the existence is the whole message: the
+    child has installed its signal handler before it creates the file,
+    so the path's appearance is the terminal condition. A file whose
+    content is parsed wants :func:`_wait_for_pid` instead.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -100,6 +138,32 @@ def _wait_for(path, timeout=10.0):
             return True
         time.sleep(0.02)
     return path.exists()
+
+
+def _read_pid(path):
+    """The pid in ``path``, or ``None`` while it is not there yet."""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _wait_for_pid(path, timeout=10.0):
+    """Wait until ``path`` holds a complete pid.
+
+    The terminal condition is a *readable* pid and not an existing
+    path. A file that has been created but not yet filled is an
+    announcement that has not arrived yet, and a reader that stops at
+    the path's existence reads a value that is not there.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pid = _read_pid(path)
+        if pid is not None:
+            return pid
+        time.sleep(0.02)
+    return None
 
 
 def _stable_identity(pid, tries=40, delay=0.05):
@@ -702,16 +766,18 @@ def test_escaped_grandchild_is_reported_not_killed(tmp_path):
         "child = subprocess.Popen([sys.executable, '-c', {code!r}])\n"
         "while not os.path.exists({ready!r}):\n"
         "    time.sleep(0.02)\n"
-        "open({pidfile!r}, 'w').write(str(child.pid))\n"
+        + _PUBLISH_SNIPPET
+        + "publish({pidfile!r}, str(child.pid))\n"
         "time.sleep(30)\n"
     ).format(code=grandchild_code, ready=str(ready), pidfile=str(pidfile))
 
     parent = _spawn([sys.executable, "-c", parent_code], cwd=tmp_path)
     grandchild_pid = None
     try:
-        _wait_for(pidfile)
-        assert pidfile.exists(), "the fixture never reported its grandchild"
-        grandchild_pid = int(pidfile.read_text().strip())
+        grandchild_pid = _wait_for_pid(pidfile)
+        assert grandchild_pid is not None, (
+            "the fixture never reported its grandchild"
+        )
 
         _record(tmp_path, "subagent", parent)
 
@@ -734,6 +800,68 @@ def test_escaped_grandchild_is_reported_not_killed(tmp_path):
                 os.kill(grandchild_pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# how an announcement is read
+# ---------------------------------------------------------------------------
+
+def test_the_pid_announcement_appears_whole(tmp_path):
+    """The announcement path never exists without its value.
+
+    The publisher writes the pid in two halves with a pause in between
+    and renames the finished file into place, so the path the test
+    watches appears with the whole pid already in it. A publisher that
+    created the path and filled it afterwards would show up here as an
+    announcement carrying half a pid.
+    """
+    pidfile = tmp_path / "grandchild.pid"
+    code = (
+        "import time\n"
+        + _PUBLISH_SNIPPET
+        + "publish({pidfile!r}, '4242', chunk_delay=0.2)\n"
+        "time.sleep(30)\n"
+    ).format(pidfile=str(pidfile))
+    child = _spawn([sys.executable, "-c", code], cwd=tmp_path)
+    try:
+        seen = None
+        deadline = time.monotonic() + 10.0
+        while seen is None and time.monotonic() < deadline:
+            if pidfile.exists():
+                seen = pidfile.read_text(encoding="utf-8").strip()
+            else:
+                time.sleep(0.01)
+        assert seen is not None, "the fixture never published its pid"
+        assert seen == "4242", (
+            "the announcement path existed before its value was in it"
+        )
+    finally:
+        _cleanup(child)
+
+
+def test_a_reader_waits_for_the_pid_and_not_for_the_path(tmp_path):
+    """An announcement that has not arrived yet is not an announcement.
+
+    The publisher here creates the file and fills it a moment later —
+    the shape a writer that does not rename into place has. The reader
+    has to keep waiting until the value is there: a reader that stops
+    at the path's existence reads an empty file and calls it a pid.
+    """
+    pidfile = tmp_path / "grandchild.pid"
+    code = (
+        "import time\n"
+        "open({pidfile!r}, 'w').close()\n"
+        "time.sleep(0.3)\n"
+        "open({pidfile!r}, 'w').write('4242')\n"
+        "time.sleep(30)\n"
+    ).format(pidfile=str(pidfile))
+    child = _spawn([sys.executable, "-c", code], cwd=tmp_path)
+    try:
+        assert _wait_for_pid(pidfile) == 4242, (
+            "the reader stopped before the announced pid was there"
+        )
+    finally:
+        _cleanup(child)
 
 
 def _sleeper(cwd):

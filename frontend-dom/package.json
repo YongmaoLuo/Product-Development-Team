@@ -1,0 +1,16 @@
+{
+  "name": "pdt-frontend",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The jsdom DOM contract tests for the PDT panel. The panel itself is served from frontend/ and must stay four hand-written files, so the npm project that these contracts need lives here.",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test tests/dom/*.test.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^25.0.0"
+  }
+}

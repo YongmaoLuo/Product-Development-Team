@@ -13,7 +13,7 @@ on the page would say so.
 
 What this file holds down:
 
-1. **The row's shape is closed.**  The keys are exactly the seven the
+1. **The row's shape is closed.**  The keys are exactly the eight the
    contract declares — one more key is a decision, not an accident.
 2. **The runtime is the plan clock.**  The slot clock restarts from
    zero whenever the scheduler restarts; a card that showed it would
@@ -23,7 +23,7 @@ What this file holds down:
    not the number zero — zero is a legal reading of "started less than
    a second ago".
 4. **The groups come out in their order.**  Running first, waiting
-   second, over last.
+   second — and a plan that is over is not on the page at all.
 """
 
 from __future__ import annotations
@@ -96,7 +96,7 @@ def _cards(plan_facts, running=None):
 
 
 def test_card_row_keys_exact() -> None:
-    """A card row carries exactly the seven keys the contract declares.
+    """A card row carries exactly the eight keys the contract declares.
 
     A field that appears without being declared is a field the panel
     cannot render; a field that is declared and never filled is a
@@ -115,6 +115,7 @@ def test_card_row_keys_exact() -> None:
         "label",
         "runtime",
         "capacity",
+        "lifecycle",
     }, sorted(cards[0])
     # The two blocks are the shared view's own: the runtime is the
     # plan clock's three fields, the capacity is the two words the
@@ -131,10 +132,12 @@ def test_card_carries_the_phase_and_its_label() -> None:
     table, so the card and the detail panel cannot call the same phase
     two different things.
 
-    A phase nobody knows keeps its own value and reads as the fallback
-    label: the vocabulary may grow a word this reader has not heard of,
-    and a card that hid the value would leave the operator with nothing
-    to quote.
+    A phase nobody knows is **not** on the page: the vocabulary may
+    grow a word this reader has not heard of, and a word nobody
+    classified is classified as terminal — so the plan is not in play
+    and gets no card.  The label that word would have read as is the
+    fallback of the one label table, and that table is tested on its
+    own.
     """
     cards = _cards(
         [
@@ -148,8 +151,7 @@ def test_card_carries_the_phase_and_its_label() -> None:
 
     assert by_id["known"]["phase"] == "verification_running"
     assert by_id["known"]["label"] == "验证中"
-    assert by_id["unknown"]["phase"] == "a_phase_nobody_knows"
-    assert by_id["unknown"]["label"] == "未知阶段"
+    assert "unknown" not in by_id, sorted(by_id)
 
 
 def test_card_name_falls_back_to_the_plan_id() -> None:
@@ -281,13 +283,13 @@ def test_runtime_of_a_plan_that_just_started_is_zero() -> None:
 
 
 def test_span_grouping_and_order() -> None:
-    """The cards come out grouped: working first, waiting second, over last.
+    """The cards come out grouped: working first, waiting second.
 
-    The three tables the page used to have are three groups of **one**
+    The three tables the page used to have are two groups of **one**
     list now, and the order is the order the operator reads them in.  A
-    plan that is over is not working, whatever its history says: a
-    finished plan keeps its execution row, and a row that outlives the
-    run must not put the card back into the working group.
+    plan that is over is not drawn at all: a finished plan keeps its
+    execution row, and a row that outlives the run must not put the
+    card back into the working group — nor give it a group of its own.
     """
     cards = _cards(
         [
@@ -300,25 +302,30 @@ def test_span_grouping_and_order() -> None:
     assert [card["span"] for card in cards] == [
         "running",
         "queued",
-        "terminal",
     ]
     assert [card["plan_id"] for card in cards] == [
         "working",
         "waiting",
-        "over",
     ]
 
 
 def test_span_of_a_plan_is_read_from_its_phase() -> None:
-    """Each group says what it is: working, waiting or over.
+    """Each group says what it is: working or waiting.
 
-    A plan in an executing or verifying phase is working; a plan in a
-    terminal phase is over; everything else is waiting.
+    A plan that holds a side — an execution row or a verification row —
+    is working, and so is a plan whose phase says it is executing.  A
+    plan that holds nothing is waiting.  A plan that is over is not a
+    card at all: the page has two groups, and a finished plan is in
+    neither of them.
     """
     cards = _cards(
         [
             _fact("executes", phase="executing"),
-            _fact("verifies", phase="verification_running"),
+            _fact(
+                "verifies",
+                phase="verification_running",
+                has_verification=True,
+            ),
             _fact("waits", phase="queued"),
             _fact("is_over", phase="failed"),
         ]
@@ -328,7 +335,7 @@ def test_span_of_a_plan_is_read_from_its_phase() -> None:
     assert spans["executes"] == "running"
     assert spans["verifies"] == "running"
     assert spans["waits"] == "queued"
-    assert spans["is_over"] == "terminal"
+    assert "is_over" not in spans, sorted(spans)
 
 
 def test_capacity_says_whether_the_plan_holds_a_slot() -> None:

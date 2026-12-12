@@ -22,9 +22,11 @@ list, and whose two buttons (「启动」 / 「重跑验证」) have nowhere els
 to live.
 
 The panel is now **one list** (2026-11-16): ``#scheduler-plan-list``
-holds every plan, and the group a plan belongs to — running, queued or
-terminal — is the card's own ``data-span`` attribute.  The three blocks
-are the three ends of the same list.
+holds every plan, and the group a plan belongs to — running or queued —
+is the card's own ``data-span`` attribute.  There is no third group: a
+plan that is over is not drawn in a group of its own, it is simply not
+drawn, and that is the server's answer
+(``backend/plan_visibility.py``, ``scheduler_span``).
 
 These are properties of the *markup*, invisible in a browser and loud
 in a source scan, so they are pinned here rather than at runtime.
@@ -34,8 +36,8 @@ The rule
 * ``frontend/index.html``: the panel draws its three **states** — a
   failed refresh, a failed read, an empty list — and then its **one
   list of cards**, and the list holds the groups in the order the
-  operator reads them: 在跑 (running), 队列 (queued), 终态计划
-  (terminal).
+  operator reads them: 在跑 (running), 队列 (queued).  Those two, and
+  no third.
 * The 「可操作的计划」 block is gone — its heading and its three element
   ids.
 * The three tables are gone: their bodies, their tables and their two
@@ -54,10 +56,11 @@ The three-block order this gate used to pin is gone with the three
 blocks, so the two cases that pinned it were **rewritten** rather than
 dropped: the case that said 「在跑 comes before 队列」 now says the
 *groups* come in that order inside the one list, and the case that said
-the 终态计划 block is whole and third now says the terminal group is
-whole and third.  The cases that pin something the panel still has — the
-deleted 「可操作的计划」 block, the dangling script calls, the queue's
-提升 fact — are untouched.
+the 终态计划 block is whole and third now says there is **no third
+group** — the list holds the server's two, and nothing else.  The cases
+that pin something the panel still has — the deleted 「可操作的计划」
+block, the dangling script calls, the queue's 提升 fact — are
+untouched.
 
 Scan target
 -----------
@@ -90,9 +93,10 @@ _WAITING_TABLE_ID = "scheduler-waiting-table"
 #: draws them in.
 _SPAN_ORDER_ATTRIBUTE = "data-span-order"
 
-#: The three groups, in the order the operator reads them: what runs,
-#: what waits, what is over.
-_SPANS = ("running", "queued", "terminal")
+#: The two groups, in the order the operator reads them: what runs,
+#: what waits.  They are the two the server sends — a plan that is over
+#: is not drawn in a third group, it is not drawn at all.
+_SPANS = ("running", "queued")
 
 #: The panel's three states, each its own element: a refresh that
 #: failed, a read that failed, and a list with nothing in it.
@@ -323,7 +327,8 @@ def test_running_cards_before_queue_cards() -> None:
 
     assert groups == _SPANS, (
         f"the plan list must hold the groups {_SPANS}; found {groups}. "
-        "The panel draws what runs, then what waits, then what is over."
+        "The panel draws what runs, then what waits — and nothing else, "
+        "because the server sends nothing else."
     )
 
     running_at = groups.index("running")
@@ -430,48 +435,43 @@ def test_queue_cards_keep_the_promotion_fact() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The terminal group
+# There is no third group
 # ---------------------------------------------------------------------------
 
-#: The group the failed plans are drawn in.  It used to be a block of
-#: its own, with a heading, an empty state and a table.
+#: The group the failed plans used to be drawn in.  It used to be a
+#: block of its own, with a heading, an empty state and a table, and
+#: then the third group of the one list.
 _TERMINAL_SPAN = "terminal"
 
 
-def test_terminal_block_is_whole_and_third() -> None:
-    """The terminal group must be there, whole, and third.
+def test_there_is_no_third_terminal_group() -> None:
+    """The plan list must hold the server's two groups and no third.
 
-    It came back on 2026-10-31 (upstream commit 26e7c921 removed the
-    *other* third block, the 「可操作的计划」 one, and the same series
-    of changes put 终态计划 back on the panel).  A failed plan is in
-    neither the queue nor the running list, and its two buttons
-    (「启动」 / 「重跑验证」) have nowhere else to live.
+    The terminal group used to be there: the failed plans were drawn in
+    it, below the queue.  It is gone now, and the reason is a contract
+    rather than a preference — **the server says a plan that is over
+    has no group at all, it is simply not drawn**
+    (``backend/plan_visibility.py``, ``scheduler_span``).  A third
+    group in the markup is the page answering the same question a
+    second time, and the two answers were never the same: the server
+    stopped drawing the finished plans, and the page kept a place to
+    draw them.
 
-    The panel is one list now, so the terminal plans are the third group
-    of that list rather than a block of their own: the group is named
-    by the card's own ``data-span`` attribute, and it comes last —
-    after the running group and after the queued group.
-
-    Nothing else pins this group down.  The one-list scan in the case
-    above cannot see it — it names the groups, not their cards — and
-    the case that pins the order names the first two.  The rest of the
-    group would go missing without a single test going red — and the
-    browser is the only place that notices, which is exactly what the
-    end-to-end checkpoint is for.  So the shape of the group is pinned
-    here, in the source.
+    So this case now says the opposite of what it used to say, in the
+    same direction: the group is **not** there, and the list holds
+    exactly the groups the server sends.
     """
     view = _section_html(_source(_INDEX_HTML), "scheduler-view")
 
     groups = _span_groups(view)
 
-    assert _TERMINAL_SPAN in groups, (
-        f"the plan list has no {_TERMINAL_SPAN!r} group. A failed plan is "
-        "in neither the queue nor the running list, so without that group "
-        "the panel says nothing about a plan that failed."
+    assert _TERMINAL_SPAN not in groups, (
+        f"the plan list still holds a {_TERMINAL_SPAN!r} group; the groups "
+        f"are {groups}. A plan that is over is not drawn in a group of its "
+        "own — it is not drawn at all, and that is the server's answer."
     )
 
-    assert groups.index(_TERMINAL_SPAN) == len(groups) - 1, (
-        f"the {_TERMINAL_SPAN!r} group is not the last one; the groups are "
-        f"{groups}. The failed plans belong below the queue: the queue is "
-        "what the operator reads for the plans that are waiting."
+    assert groups == _SPANS, (
+        f"the plan list holds the groups {groups}, not {_SPANS}. The list "
+        "holds the groups the server sends, and the server sends two."
     )

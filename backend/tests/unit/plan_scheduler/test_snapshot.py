@@ -33,6 +33,7 @@ clock moved, and the clock moves all the time — the contract is the
 from __future__ import annotations
 
 import ast
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -133,6 +134,11 @@ def _state(**overrides) -> dict:
 #: The route module that hands the panel the document the builder writes.
 _ROUTE_MODULE = Path(__file__).resolve().parents[3] / "routes" / "scheduler.py"
 
+#: The module that writes the read model down — where the key set lives.
+_SNAPSHOT_MODULE = (
+    Path(__file__).resolve().parents[3] / "plan_scheduler" / "snapshot.py"
+)
+
 
 def _route_module_docstring() -> str:
     """The route module's own docstring, read from its source.
@@ -144,6 +150,38 @@ def _route_module_docstring() -> str:
     """
     tree = ast.parse(_ROUTE_MODULE.read_text(encoding="utf-8"))
     return ast.get_docstring(tree) or ""
+
+
+def _snapshot_module_docstring() -> str:
+    """The read model's own module docstring, read from its source.
+
+    Read from the source for the same reason the route module's is read
+    from the source: the question is about the **words** the module
+    says, not about its behaviour.
+    """
+    tree = ast.parse(_SNAPSHOT_MODULE.read_text(encoding="utf-8"))
+    return ast.get_docstring(tree) or ""
+
+
+#: The route module keeps a copy of the key list in its own words.  The
+#: copy is read as the paragraph it is, because the copy is **frozen**
+#: — the published OpenAPI description is pinned by a baseline
+#: fingerprint, so the wording cannot move with the model.
+_ROUTE_KEY_SECTION = re.compile(
+    r"^The \w+ keys\n-+\n(.*?)(?:\n[ \t]*\n|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _route_module_keys() -> set:
+    """The keys the route module's own copy of the list names."""
+    match = _ROUTE_KEY_SECTION.search(_route_module_docstring())
+
+    assert match is not None, (
+        "the scheduler route module no longer names the read model's keys"
+    )
+
+    return set(re.findall(r"``([a-z_]+)``", match.group(1)))
 
 
 # ---------------------------------------------------------------------------
@@ -314,9 +352,11 @@ def test_key_set_is_closed() -> None:
     cannot render and the LUI cannot rely on; the key set is closed so
     that adding one is a decision rather than an accident.
 
-    The document carries **twelve** keys now: the six it always carried,
+    The document carries **thirteen** keys now: the six it always carried,
     the ``plans`` — one card row per plan the scheduler's scope keeps —
-    the ``fleet`` — the reading the panel draws its numbers from — the
+    the ``counts`` — the population those cards are a view of, counted
+    before the view filters anything out — the ``fleet`` — the reading
+    the panel draws its numbers from — the
     ``waiting`` — the finishing stage's waits, one row per wait, with
     the question and the time left on it — the ``parked`` — the
     plans stopped for want of provider capacity, which hold no slot and
@@ -328,7 +368,7 @@ def test_key_set_is_closed() -> None:
 
     The phase is one of the row's keys — what the plan is doing, in the
     routing layer's own words — and it is a key of **both** rows and of
-    neither of the document's twelve keys.
+    neither of the document's thirteen keys.
 
     Each of the keys that came after the first six was added on
     purpose: a plan parked for quota holds no slot and is in no line, a
@@ -347,6 +387,7 @@ def test_key_set_is_closed() -> None:
         "queue",
         "running",
         "plans",
+        "counts",
         "fleet",
         "waiting",
         "parked",
@@ -379,25 +420,35 @@ def test_key_set_is_closed() -> None:
 
 
 def test_route_module_names_the_keys_the_read_model_carries() -> None:
-    """The route module's own key list is the read model's key list.
+    """The keys the read model carries are named where it is written down.
 
-    The route hands the panel the document the builder assembles, so
-    the two have to agree on what that document carries: a key the
-    builder emits and the module does not name is a key the module
-    cannot be read to have promised, and a key the module names and
-    the builder does not emit is a promise the panel would keep and
-    the document would break.
+    The read model's own module is where the key set is written down —
+    the route module says so itself ("the list lives in
+    :func:`plan_scheduler.snapshot.build`") — so that is the list this
+    test reads: a key the builder emits and that module does not name
+    is a key the model cannot be read to have promised.
 
-    The list is read out of the module's own source, because a copy
-    kept here is exactly the second thing that has to be kept in step.
+    The route module keeps a copy of the list in its own words, and
+    that copy is **frozen**: the published OpenAPI description is
+    pinned by a baseline fingerprint, so the wording cannot move with
+    the model.  The copy may therefore lag behind the model — it does,
+    by the key the model has gained since — but it may not contradict
+    it: a key the copy names and the model has stopped carrying is a
+    promise the panel would keep and the document would break.
     """
-    document = _route_module_docstring()
+    model = _snapshot_module_docstring()
 
-    missing = [key for key in build(_state()) if f"``{key}``" not in document]
+    missing = [key for key in build(_state()) if f"``{key}``" not in model]
 
     assert missing == [], (
-        "the scheduler route module does not name these read-model keys: "
-        + ", ".join(missing)
+        "the read model does not name these keys: " + ", ".join(missing)
+    )
+
+    stale = [key for key in _route_module_keys() if key not in build(_state())]
+
+    assert stale == [], (
+        "the scheduler route module names keys the read model does not "
+        "carry: " + ", ".join(sorted(stale))
     )
 
 
@@ -469,6 +520,12 @@ def test_a_state_with_nothing_in_it_still_builds() -> None:
     # And the framework-fix lane has nothing of its own, for the same
     # reason: an empty list, not a missing key.
     assert result["framework_fixes"] == []
+    assert result["counts"] == {
+        "total": 0,
+        "active": 0,
+        "terminal": 0,
+        "by_phase": {},
+    }
     assert set(result) == {
         "capacity",
         "queue_length",
@@ -476,6 +533,7 @@ def test_a_state_with_nothing_in_it_still_builds() -> None:
         "queue",
         "running",
         "plans",
+        "counts",
         "fleet",
         "waiting",
         "parked",

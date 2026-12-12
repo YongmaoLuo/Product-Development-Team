@@ -2431,23 +2431,6 @@ const SCHEDULER_ACTIONS_BY_PHASE = {
     verification_failed: ["rerun-verification"],
 };
 
-/** The phases a *terminal* plan can be in — the ones that have come to
-    a stop and can only be acted on again by an operator.  A terminal
-    plan is in neither the queue nor the running list, so the terminal
-    block is the only place it can be drawn.
-
-    The phases of the queue and of the running list are deliberately
-    **not** here: ``queued`` and ``executing`` are alive, and they are
-    drawn in their own lists (with their own buttons — the running row's
-    「暂停」 comes from the action matrix, not from this set).  Listing
-    them here would draw a running plan in the terminal table a second
-    time, next to a pause button that reads as if the plan were already
-    stopped. */
-const SCHEDULER_TERMINAL_PHASES = new Set([
-    "stopped", "failed", "waiting_for_quota",
-    "verification_loop_stopped", "verification_failed",
-]);
-
 /** The text one action's button carries.  The phase-specific label wins
     when there is one; otherwise the action's own label; and an action
     nobody labelled falls back to its own name, so a button never reads
@@ -2855,9 +2838,9 @@ function schedulerCard(row) {
     // it carries none.  The id stays on the card as its identity: it
     // is what the buttons act on and what a detail is asked for.
     const planName = item.plan_name ? String(item.plan_name) : planId;
-    // The group the card is drawn in — running, queued or terminal.
-    // It is the card's own attribute, and the stylesheet tells the
-    // three groups apart by it.
+    // The group the card is drawn in — running or queued.  It is the
+    // card's own attribute, and the stylesheet tells the two groups
+    // apart by it.
     const span = item.span ? String(item.span) : "";
     // The scheduler's rows name the label ``phase_label`` and the
     // plans listing names it ``label``; both are the server's word for
@@ -3369,11 +3352,12 @@ function schedulerWriteCardDetail(detail) {
     purpose — the plan's own progress is not in the read model, and the
     panel does not go and build it out of the model's fields.
 
-    The wording is the server's: the status carries a ``progress_view``
-    the backend has already formatted (the counts as a sentence, the
-    duration as a label), and ``renderProgressView`` only lays it out.
-    A front end that re-derived "3/8" from raw numbers would be a
-    second dialect of the same facts, and the two would drift.
+    The wording is the server's: the detail endpoint answers with the
+    plan's progress as **sections** — a status header with a colour and
+    an elapsed time, a phase banner, a progress bar, the running tasks
+    — and the card's own renderer draws them one by one.  A front end
+    that re-derived "3/8" from raw numbers would be a second dialect
+    of the same facts, and the two would drift.
 
     At most one card is open, so this is at most one request per tick.
     A panel whose cards are all folded spends the read model alone —
@@ -3386,9 +3370,20 @@ async function refreshExpandedPlan() {
     const planId = _expandedPlanId;
     if (!planId) return null;
     try {
-        const payload = await api(`/plan/${encodeURIComponent(planId)}/status`);
-        const html = renderProgressView(payload && payload.progress_view);
-        return { planId: planId, html: html || "<p>这个计划还没有进度信息</p>" };
+        const payload = await api(`/scheduler/plan/${encodeURIComponent(planId)}/detail`);
+        // The answer says **which contract** the plan's progress is drawn
+        // under: ``live`` while the plan is in play, ``history`` once it
+        // is not, and ``none`` when there is no plan to speak of.
+        //
+        // A ``none`` means there is nothing to draw: the card says so in
+        // its own words instead of showing a plan that is not there.  Any
+        // other contract — and an answer from a backend that does not
+        // carry the key at all — keeps the card's own renderer.
+        const contract = payload && payload.detail_contract;
+        if (contract === "none") {
+            return { planId: planId, html: "<p>这个计划还没有进度信息</p>" };
+        }
+        return { planId: planId, html: schedulerCardDetailHtml(payload) };
     } catch (err) {
         // The failure belongs to this card: say what went wrong here
         // rather than leaving the list blank.
@@ -3465,10 +3460,14 @@ function schedulerRestoreExpandedCard() {
     card.dataset.expanded = "true";
 }
 
-/** The order the cards are drawn in: what runs, what waits, what is
-    over.  The list says the same order in its own attribute; this is
-    the copy the script draws by. */
-const SCHEDULER_SPAN_ORDER = ["running", "queued", "terminal"];
+/** The order the cards are drawn in: what runs, what waits.  The list
+    says the same order in its own attribute; this is the copy the
+    script draws by.
+
+    These are the two spans the server sends, and they are the only
+    two.  A plan that is over is not drawn in a third group — it is
+    simply not drawn, and that is the server's answer, not the page's. */
+const SCHEDULER_SPAN_ORDER = ["running", "queued"];
 
 /** The label of one of a card's own measurements, or the dash.
 
@@ -3667,10 +3666,10 @@ function renderSchedulerCards(state) {
     }
 
     // The groups come in the order the operator reads them: what runs,
-    // what waits, what is over.  The sort is a **stable** one, so the
-    // plans of one group keep the order the read model gave them, and
-    // a group the order does not name goes last rather than not at
-    // all: a plan in a group nobody knows about is still a plan.
+    // what waits.  The sort is a **stable** one, so the plans of one
+    // group keep the order the read model gave them, and a group the
+    // order does not name goes last rather than not at all: a plan in
+    // a group nobody knows about is still a plan.
     const spanRank = (span) => {
         const index = SCHEDULER_SPAN_ORDER.indexOf(String(span || ""));
         return index === -1 ? SCHEDULER_SPAN_ORDER.length : index;
@@ -4305,22 +4304,15 @@ async function loadSchedulerFinishing(plans) {
     }
 }
 
-/** The phase a plan is in: the routing phase when the listing carries
-    one, and the listing's own bucket otherwise. */
-function schedulerPlanPhase(plan) {
-    if (!plan) return "";
-    return String(plan.current_phase || plan.status || "");
-}
-
 /** The review queue (待你审核): what is waiting for the operator's
     answer.
 
-    The three groups are always in the markup — a pull request to
-    merge, a HITL decision, and an approval — so "empty" and "missing"
-    are two different things: an empty group is hidden, and a group
-    with rows is shown.  The panel is repainted every five seconds, so
-    the rows of the last paint go before the new ones go in; a row
-    that outlived its paint would stack under itself.
+    The three kinds of waiting item are always in the markup — a pull
+    request to merge, a HITL decision, and an approval — so "empty"
+    and "missing" are two different things: an empty group is hidden,
+    and a group with rows is shown.  The panel is repainted every five
+    seconds, so the rows of the last paint go before the new ones go
+    in; a row that outlived its paint would stack under itself.
 
     A row that names a link is that link: the pull request is the
     thing the operator has to act on, and the browser takes them
@@ -4363,9 +4355,9 @@ function renderReviewQueue(queue) {
             box.insertAdjacentHTML("beforeend", html);
         });
 
-        // An empty group is hidden: the three groups are always in the
-        // markup, and the operator must not be shown a heading with
-        // nothing under it.
+        // An empty group is hidden: the three kinds of waiting item
+        // are always in the markup, and the operator must not be shown
+        // a heading with nothing under it.
         if (rows.length) {
             box.style.display = "";
         } else {
@@ -4374,56 +4366,6 @@ function renderReviewQueue(queue) {
     });
 }
 
-/** The plans an operator can act on, with the actions their phase
-    allows.  The order is the listing's own — the panel does not sort
-    the plans either.
-
-    This block is the one a **failed** plan is drawn in: a failed plan
-    is in neither the queue nor the running list, so the two blocks
-    above cannot show it. */
-function renderSchedulerTerminalPlans(plans) {
-    const rows = Array.isArray(plans) ? plans : [];
-    const body = $("#scheduler-terminal-list");
-    if (!body) return;
-
-    const actionable = rows.filter((plan) => {
-        const phase = schedulerPlanPhase(plan);
-        return (
-            SCHEDULER_TERMINAL_PHASES.has(phase) &&
-            (SCHEDULER_ACTIONS_BY_PHASE[phase] || []).length > 0
-        );
-    });
-
-    if (!actionable.length) {
-        body.innerHTML = "";
-        schedulerToggle($("#scheduler-terminal-table"), false);
-        schedulerToggle($("#scheduler-terminal-empty"), true);
-        return;
-    }
-
-    body.innerHTML = actionable
-        .map((plan) => {
-            const planId = plan && plan.id ? String(plan.id) : "";
-            const phase = schedulerPlanPhase(plan);
-            const actions = SCHEDULER_ACTIONS_BY_PHASE[phase] || [];
-            // The row's text is the phase and the label the server sent;
-            // the phase that decides which buttons the row offers stays
-            // the raw one.
-            const phaseText = formatPhase({
-                phase: plan.phase || phase,
-                label: plan.label,
-            });
-            return `<tr>
-                <td>${escapeHtml(planId)}</td>
-                <td>${escapeHtml(phaseText)}</td>
-                <td class="scheduler-row-actions">${schedulerActionButtons(planId, actions, phase)}</td>
-            </tr>`;
-        })
-        .join("");
-
-    schedulerToggle($("#scheduler-terminal-table"), true);
-    schedulerToggle($("#scheduler-terminal-empty"), false);
-}
 /** Render the scheduler's read model.  The panel draws what it is
     given: the order of the queue, the numbers of the capacity and the
     words on the reasons are all the server's. */
@@ -4888,20 +4830,20 @@ async function loadSchedulerState(options = {}) {
         // One read, one moment: the cards are drawn from the rows this
         // very read carried, so the phase on a card and the duration
         // beside it are two readings of the same instant.  A second
-        // read for the terminal plans would put another moment on the
-        // page — and the terminal plans are in ``plans`` as well, in
-        // their own group.
+        // read would put another moment on the page — and this one
+        // already carries every card.
         //
-        // The two other reads base's panel rode along with this refresh
-        // are answered by the very snapshot this function already has:
+        // Everything base's panel used to read alongside this refresh
+        // is answered by the very snapshot this function already has:
         //
         // * the parallel-agent count — the snapshot's own fleet block
         //   carries it, and renderFleetStrip() draws it into the same
         //   element base's own reader wrote to
         //   (``#scheduler-view-agent-count``);
-        // * the terminal plans — they are the ``terminal`` group of
+        // * the plan list — the cards in it all come out of
         //   ``snapshot.plans``, and the one list draws them with the
-        //   buttons their phase allows.
+        //   buttons their phase allows.  A plan that is over is not
+        //   drawn at all.
         //
         // The finishing block reads its rows out of this very
         // document: the plans that are being finished are in no queue
@@ -4929,22 +4871,6 @@ async function loadSchedulerState(options = {}) {
         // banner, and it never throws the frame away.
         renderSchedulerErrorOrStale(err);
         return null;
-    }
-}
-
-/** Read the plans the operator can act on.  The terminal plans are
-    included on purpose: a stopped plan is the one that can be
-    resumed, and a failed plan is the one that carries the two
-    buttons. */
-async function loadSchedulerTerminalPlans() {
-    try {
-        const data = await api("/plans?include_terminal=true");
-        const plans = Array.isArray(data) ? data : (data.plans || []);
-        renderSchedulerTerminalPlans(plans);
-        return plans;
-    } catch {
-        renderSchedulerTerminalPlans([]);
-        return [];
     }
 }
 
@@ -5850,10 +5776,20 @@ function init() {
     // loadInBackground): a refused read must not become an uncaught
     // exception on a page nobody is looking at yet.
     //
-    // The page opens on the plan list, which owns no steps.  The
-    // switch is `show()`, so the step indicator is hidden by the same
-    // call that opens the view.
-    show("plans-view");
+    // The **address** decides the first view: an address that names
+    // the scheduler panel opens the panel, and every other address
+    // opens the plan list, which owns no steps.  The switch is
+    // `show()`, so the step indicator is hidden by the same call that
+    // opens the view.
+    //
+    // The address is read **before** the first `show()`: `show()` puts
+    // the address in step with the view it opens (see
+    // `schedulerSyncUrl`), and a `show("plans-view")` would take the
+    // scheduler hash off the address — so a deep link would be erased
+    // before the page had a chance to read it, and the panel would
+    // never come back on a refresh.
+    const wantsScheduler = window.location.hash === SCHEDULER_HASH;
+    show(wantsScheduler ? "scheduler-view" : "plans-view");
     renderSteps(false, false);
     loadInBackground(loadPlans, "plans");
     loadInBackground(loadSidebar, "sidebar");
@@ -5865,10 +5801,11 @@ function init() {
 
     // The scheduler view is the one view with an address of its own,
     // so a refresh on it must come back to it.  The view is opened
-    // here — before the first read is answered — so the panel is what
-    // the operator sees, and the poll runs on it from the start.
-    if (window.location.hash === SCHEDULER_HASH) {
-        show("scheduler-view");
+    // above — before the first read is answered — so the panel is what
+    // the operator sees.  The poll starts **after** the view is open:
+    // a poll that starts while the panel is still hidden finds nothing
+    // on screen and never runs at all.
+    if (wantsScheduler) {
         startSchedulerPolling();
     }
 }

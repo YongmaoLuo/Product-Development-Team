@@ -1,0 +1,470 @@
+"""Plan visibility — the single control point for "does this plan appear?".
+
+Why this module exists
+======================
+
+Three surfaces answer the same question — *is this plan still in play?*
+— and they used to answer it in three places:
+
+* the plan listing asked ``routes/plans.py``'s ``_plan_is_terminal``;
+* the scheduler's card read model asked ``plan_scheduler/snapshot.py``'s
+  ``_card_span``;
+* the frontend kept a table of its own and decided for itself which
+  plans were worth showing.
+
+Each answer was defensible on its own. Together they were wrong in ways
+that a reader could not see, because the disagreement was not between
+two rules but between two *questions*:
+
+* a plan that had been **archived** but still carried a verification row
+  was hidden by the scheduler and shown by the sidebar — the
+  verification row was read as "still interesting", the archived phase
+  was read as "put away", and each surface picked one of the two;
+* a plan the fast lane had **failed to import** was given a card,
+  because the card read model saw an execution row and drew the plan;
+* a plan the scheduler had **evicted** — stopped, and put back in the
+  queue to wait for its next turn — was hidden from the sidebar, because
+  the listing read the run's verdict (``stopped``) without reading why
+  the run ended.
+
+This module is the answer, and it is one answer. The three surfaces ask
+here, and the rules that used to be spread across three files live in
+one place, in one order, with the reason for each step written next to
+it.
+
+What this module is
+===================
+
+A **value** and four **pure functions**.
+
+The value is :class:`PlanFacts` — the facts a surface has about a plan,
+gathered once and passed in. The functions are
+:func:`sidebar_visible`, :func:`workflow_phase_is_terminal`,
+:func:`scheduler_span` and :func:`detail_contract`. None of them reads
+a database, a clock or the environment, so the three surfaces cannot
+answer differently because they asked at different moments: they differ
+only if the *facts* differ.
+
+Two vocabularies, and they must not be mixed
+=============================================
+
+* the **phase** — the workflow's own answer, a word out of a closed
+  vocabulary.  The phase classification (active / terminal) is
+  ``plan_lifecycle``'s answer, and this module asks it rather than
+  keeping a third table of its own;
+* the **execution verdict** — the run's own answer: ``failed`` or
+  ``stopped``, written on the execution row by whoever ran the plan.
+
+A run that died leaves the phase behind wherever the workflow had
+reached, so the two can contradict each other.  Which of them wins is
+a decision, and each decision below says which one it is making.
+
+Normalising the facts
+=====================
+
+The facts arrive from a database column, a query string and a card
+renderer, and those three do not agree on capitalisation or on what is
+there at all.  So:
+
+* the **phase** is stripped, lower-cased and resolved through the
+  historical spellings ``plan_lifecycle`` knows — the same treatment
+  that module gives it, so the two halves of this module cannot classify
+  the same word differently;
+* the **execution verdict** and the **stop reason** are stripped, and a
+  non-string is the empty word.  A verdict that is not a verdict is not
+  a verdict: it says nothing, and it must not be compared as if it did.
+
+The rules
+=========
+
+``sidebar_visible``
+    Is this plan listed at all?
+
+    1. A plan that was **put away** — ``archived`` or ``import_failed``
+       — or that carries the archived flag, is hidden.  Unconditionally,
+       and **before** the verification row is looked at: a verification
+       loop does not resurrect a plan that is not in play.
+    2. A plan that **carries a verification row** is judged by the
+       workflow alone (:data:`WORKFLOW_TERMINAL_PHASES`).  Its run may
+       well have died — that is exactly what the recovery scan writes —
+       but the verification loop is a separate piece of work, and the
+       panel has to be able to show it.
+    3. Otherwise the phase decides: a phase that ends the plan for the
+       listing (:data:`LISTING_TERMINAL_PHASES`) hides it.
+    4. Otherwise the run's verdict decides: a run that failed or was
+       stopped ends the plan — *unless* the run was **evicted**, in
+       which case the plan gave way to another plan and is waiting for
+       its next turn, so it stays.  The exception is narrow on purpose:
+       it needs the phase to be ``queued``, the run to have been
+       stopped rather than failed, and the reason to say ``evicted:``.
+
+``scheduler_span``
+    Which group of the scheduler page is this card drawn in?  ``None``
+    means *no card at all* — a plan that is over is not drawn in a
+    third group, it is not drawn.  (The card read model used to have
+    such a group, and a row that outlived its run could put a finished
+    plan back into the working one.)
+
+``workflow_phase_is_terminal``
+    Does the **phase alone** end this plan?  This is the half of the
+    listing's verdict that does not look at the run, and it is asked
+    twice by the listing: once for the plan as it is, and once for the
+    phase that is left after the runtime claim was refuted.  Both
+    questions have to be answered with the same vocabulary, or the
+    listing filters a plan out and then renders it.
+
+``detail_contract``
+    Which contract the detail page renders under: ``live`` while the
+    plan is in play, ``history`` once it is not, and ``none`` when
+    there is no plan to speak of.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Optional
+
+try:  # pragma: no cover - the two paths are the same module
+    from plan_lifecycle import (
+        ACTIVE_PHASES,
+        TERMINAL_PHASES,
+        LifecycleClass,
+        is_active,
+    )
+    # The historical spellings live in a private table of
+    # ``plan_lifecycle``.  They are read here rather than copied: a
+    # second table of the same spellings is exactly the drift this
+    # module exists to remove, and the table is the one place that
+    # knows which words the workflow used to write.
+    from plan_lifecycle import _PHASE_ALIASES as _LIFECYCLE_PHASE_ALIASES
+except ImportError:  # pragma: no cover
+    from backend.plan_lifecycle import (  # type: ignore
+        ACTIVE_PHASES,
+        TERMINAL_PHASES,
+        LifecycleClass,
+        is_active,
+    )
+    from backend.plan_lifecycle import (  # type: ignore
+        _PHASE_ALIASES as _LIFECYCLE_PHASE_ALIASES,
+    )
+
+
+__all__ = [
+    "ACTIVE_PHASES",
+    "TERMINAL_PHASES",
+    "LifecycleClass",
+    "PlanFacts",
+    "LISTING_TERMINAL_PHASES",
+    "WORKFLOW_TERMINAL_PHASES",
+    "TERMINAL_EXEC_STATUSES",
+    "HIDDEN_PHASES",
+    "EVICTED_STOP_REASON_PREFIX",
+    "STOPPED_EXEC_STATUS",
+    "SPAN_RUNNING",
+    "SPAN_QUEUED",
+    "DETAIL_LIVE",
+    "DETAIL_HISTORY",
+    "DETAIL_NONE",
+    "sidebar_visible",
+    "workflow_phase_is_terminal",
+    "scheduler_span",
+    "detail_contract",
+]
+
+
+# ---------------------------------------------------------------------------
+# The vocabularies
+# ---------------------------------------------------------------------------
+
+#: The phases that end a plan for the **listing**.
+#:
+#: This is the listing's own table, and it is deliberately *not* the
+#: same set as :data:`plan_lifecycle.TERMINAL_PHASES`: a plan whose
+#: verification failed is over for the listing (the round is done, and
+#: the repair it schedules is a new plan's work) while the lifecycle
+#: still counts it as active (repair work is still to come).  The two
+#: answer two different questions, and a reader that asked one of them
+#: and then acted on the other would be wrong.
+#:
+#: ``import_failed`` is **not** in this set: it is in
+#: :data:`HIDDEN_PHASES`, which is stronger — it hides a plan that
+#: carries a verification row too, and this set does not reach that far.
+LISTING_TERMINAL_PHASES = frozenset({
+    "completed",
+    "failed",
+    "stopped",
+    "verification_passed",
+    "verification_failed",
+    "postprocess_failed",
+    "archived",
+})
+
+#: The phases that end a plan's **workflow** — the plan's own answer, as
+#: opposed to the run's answer (:data:`TERMINAL_EXEC_STATUSES`).
+#:
+#: A plan that carries a verification row is judged by this set alone.
+#: ``failed`` / ``stopped`` are the words the *run* uses, and a run that
+#: died says nothing about a verification loop that is still going.
+WORKFLOW_TERMINAL_PHASES = frozenset({
+    "completed",
+    "verification_passed",
+    "verification_failed",
+})
+
+#: The execution verdicts that end a plan even when the phase does not
+#: say so.  A run that failed or was stopped is over, whatever the
+#: phase says — and the phase is exactly what stays behind when a
+#: process dies: the crash path persists the verdict on the execution
+#: row and the routing row never catches up.
+TERMINAL_EXEC_STATUSES = frozenset({"failed", "stopped"})
+
+#: The phases that put a plan away.
+#:
+#: ``archived`` is the deliberate shelving of a plan ("keep it, never
+#: run it again").  ``import_failed`` is the fast lane's refusal to
+#: turn the material into a runnable plan at all.
+#:
+#: Both hide the plan **before** anything else is looked at, because a
+#: plan that is not in play is not in play whatever else is recorded
+#: about it.
+HIDDEN_PHASES = frozenset({"archived", "import_failed"})
+
+#: The prefix of the stop reason an eviction writes: ``evicted:<who>``
+#: — the run was stopped because another plan needed the capacity, and
+#: the victim was put back in the queue to wait for its next turn.
+EVICTED_STOP_REASON_PREFIX = "evicted:"
+
+#: The execution verdict an eviction writes: the run is over, the
+#: executor process is gone, the plan itself is not.
+STOPPED_EXEC_STATUS = "stopped"
+
+#: The phase an evicted plan is put back into.
+QUEUED_PHASE = "queued"
+
+#: The phase that says the plan is doing the work right now.
+EXECUTING_PHASE = "executing"
+
+#: The scheduler groups a plan can be drawn in.  There is no third
+#: group: a plan that is over gets no card (see :func:`scheduler_span`).
+SPAN_RUNNING = "running"
+SPAN_QUEUED = "queued"
+
+#: The contracts the detail page renders under.
+DETAIL_LIVE = "live"
+DETAIL_HISTORY = "history"
+DETAIL_NONE = "none"
+
+
+# ---------------------------------------------------------------------------
+# The facts
+# ---------------------------------------------------------------------------
+
+
+def _text(value: Any) -> str:
+    """Return ``value`` as a stripped word; a non-string is the empty word.
+
+    The facts arrive from a database column that may hold anything.  A
+    value that is not a string is not a word — comparing it as one
+    would either raise or, worse, compare ``None`` against a set of
+    words and answer a question nobody asked.
+    """
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
+def _canonical_phase(phase: Any) -> str:
+    """Return the phase as the workflow spells it.
+
+    Stripped and lower-cased first, then the historical spellings are
+    resolved to the phase that replaced them — the same treatment
+    ``plan_lifecycle`` gives the word, so a phase written before the
+    v5 backfill is classified the same way by both halves of this
+    module.
+    """
+    normalized = _text(phase).lower()
+    if not normalized:
+        return ""
+    return _LIFECYCLE_PHASE_ALIASES.get(normalized, normalized)
+
+
+@dataclass(frozen=True)
+class PlanFacts:
+    """What is known about one plan, for the visibility decisions.
+
+    The facts are gathered once and passed in, so the answer does not
+    depend on when it was asked.  Every field has a default: a plan
+    nobody knows anything about is a plan nobody has a reason to show.
+
+    ``phase``
+        The routing phase — the workflow's own answer.
+    ``has_verification``
+        The plan carries a ``plan_verification`` row: it is in, or has
+        been in, a verification loop.
+    ``exec_status``
+        The last execution's verdict (``failed`` / ``stopped`` / ...).
+    ``stop_reason``
+        Why that execution ended — the word that tells an *evicted* run
+        (the plan is waiting) from a *stopped* one (the plan is over).
+    ``archived_flag``
+        The plan is filed away, whatever its phase says.
+    ``has_execution``
+        The plan holds an execution row — a side, whether or not the
+        side is running.
+    """
+
+    phase: str = ""
+    has_verification: bool = False
+    exec_status: str = ""
+    stop_reason: str = ""
+    archived_flag: bool = False
+    has_execution: bool = False
+
+    def __post_init__(self) -> None:
+        """Normalise the facts, once, so no reader has to.
+
+        The dataclass is frozen — the facts of a plan do not change
+        while a decision is being made — so the normalisation writes
+        through ``object.__setattr__``.
+        """
+        object.__setattr__(self, "phase", _canonical_phase(self.phase))
+        object.__setattr__(self, "exec_status", _text(self.exec_status))
+        object.__setattr__(self, "stop_reason", _text(self.stop_reason))
+
+
+# ---------------------------------------------------------------------------
+# The decisions
+# ---------------------------------------------------------------------------
+
+
+def sidebar_visible(facts: PlanFacts) -> bool:
+    """Is this plan listed in the sidebar and in the plan listing?
+
+    The order of the rules is the answer, so it is spelled out here
+    rather than left to the reader of the code:
+
+    1. a plan that is **put away** — ``archived`` or ``import_failed``,
+       or carrying the archived flag — is hidden.  This comes first,
+       before the verification row is looked at, because a verification
+       loop does not bring a plan that is not in play back into play;
+    2. a plan that **carries a verification row** is judged by the
+       workflow alone: it is listed unless its phase is one of
+       :data:`WORKFLOW_TERMINAL_PHASES`.  Its run may well have died —
+       that is what the recovery scan writes — but the verification loop
+       is a separate piece of work and has to stay visible;
+    3. otherwise the **phase** decides: a listing-terminal phase hides
+       the plan;
+    4. otherwise the **run's verdict** decides: a run that failed or was
+       stopped ends the plan — unless the run was *evicted*, which
+       means the plan gave way to another plan and is waiting for its
+       next turn.
+    """
+    phase = facts.phase
+
+    if phase in HIDDEN_PHASES or facts.archived_flag:
+        return False
+
+    if facts.has_verification:
+        return phase not in WORKFLOW_TERMINAL_PHASES
+
+    if phase in LISTING_TERMINAL_PHASES:
+        return False
+
+    if facts.exec_status not in TERMINAL_EXEC_STATUSES:
+        return True
+
+    # The one exception to the run's verdict, and it is deliberately
+    # narrow: it needs the phase to be ``queued`` (a plan whose phase
+    # is ``stopped`` — the requeue that failed — is over whatever the
+    # reason says), the run to have been *stopped* rather than failed
+    # (the crash path writes ``failed``, and a crashed run leaves no
+    # plan to wait), and the reason to say ``evicted:`` (a run that was
+    # stopped on purpose is over).
+    if (
+        phase == QUEUED_PHASE
+        and facts.exec_status == STOPPED_EXEC_STATUS
+        and facts.stop_reason.startswith(EVICTED_STOP_REASON_PREFIX)
+    ):
+        return True
+
+    return False
+
+
+def workflow_phase_is_terminal(
+    phase: Optional[str],
+    has_verification: bool = False,
+) -> bool:
+    """Does the **phase alone** end this plan?
+
+    The listing asks two questions of a plan's phase, and both of them
+    have to be answered with one vocabulary:
+
+    * is the plan over, all told?  — that is :func:`sidebar_visible`, and
+      it also reads the run's verdict;
+    * is the **phase** over?  — that is this function, and it reads
+      nothing else.  The listing asks it a second time after the runtime
+      claim was refuted, because a plan that was claimed to be running
+      and cannot be is a different plan than one that was never running.
+
+    The answer follows :func:`sidebar_visible` for a plan whose only
+    fact is its phase:
+
+    1. a phase that puts the plan away — ``archived`` or
+       ``import_failed`` — ends it, **before** the verification row is
+       looked at.  A verification loop does not resurrect a plan that is
+       not in play;
+    2. a plan that carries a verification row is judged by the
+       workflow alone (:data:`WORKFLOW_TERMINAL_PHASES`);
+    3. otherwise the phase decides: a listing-terminal phase
+       (:data:`LISTING_TERMINAL_PHASES`) ends the plan.
+
+    ``phase`` is normalised the way every fact is: stripped, lower-cased
+    and resolved through the historical spellings.  A phase that is not
+    a string is the empty word, and the empty word ends nothing.
+    """
+    facts = PlanFacts(phase=phase, has_verification=bool(has_verification))
+    return not sidebar_visible(facts)
+
+
+def scheduler_span(facts: PlanFacts) -> Optional[str]:
+    """Which group of the scheduler page is this card drawn in?
+
+    ``None`` means **no card at all**.  The card read model used to
+    have a third group for the plans that were over, and that group was
+    a hole: a finished plan keeps its execution row, and a row that
+    outlives its run put the card back into the working group.  A plan
+    that is over now has no group — it is simply not drawn.
+
+    A plan that is in play is drawn in the working group when it holds
+    a side (an execution row, a verification row) or when its phase
+    says it is executing, and in the waiting group otherwise — a plan
+    in ``ready`` is waiting for a start, and a plan that holds no side
+    is waiting too.
+    """
+    if facts.archived_flag or not is_active(facts.phase):
+        return None
+
+    if facts.has_execution or facts.has_verification or facts.phase == EXECUTING_PHASE:
+        return SPAN_RUNNING
+
+    return SPAN_QUEUED
+
+
+def detail_contract(facts: PlanFacts) -> str:
+    """Which contract the detail page renders this plan under.
+
+    ``live`` while the plan is in play, ``history`` once it is not, and
+    ``none`` when there is no plan to speak of — an empty phase means
+    there was nothing to read, not that there is a plan to remember.
+
+    The contract follows the span, rather than being decided again
+    here: the detail page and the scheduler page must not disagree
+    about whether a plan is still in play.
+    """
+    if not facts.phase:
+        return DETAIL_NONE
+
+    if scheduler_span(facts) is not None:
+        return DETAIL_LIVE
+
+    return DETAIL_HISTORY

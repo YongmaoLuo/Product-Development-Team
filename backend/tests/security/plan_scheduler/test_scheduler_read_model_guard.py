@@ -847,7 +847,7 @@ SCHEDULER_RENDERERS: Tuple[str, ...] = (
     "schedulerActionButtons",
     "renderSchedulerQueue",
     "renderSchedulerRunning",
-    "renderSchedulerTerminalPlans",
+    "renderSchedulerCards",
     "renderSchedulerCapacity",
 )
 

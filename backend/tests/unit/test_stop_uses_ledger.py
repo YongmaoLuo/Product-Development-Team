@@ -79,6 +79,12 @@ QUIET_SECONDS = 0.2
 # ---------------------------------------------------------------------------
 
 
+#: The command line the test child is spawned with.  It is the argv of
+#: the spawn, which is what the spawn path falls back to when the live
+#: reading comes back empty (see ``executor_runtime``).
+_CHILD_ARGV = (sys.executable, "-c", "import time; time.sleep(300)")
+
+
 def _spawn_child():
     """A real, detached child process — one process of this plan.
 
@@ -88,7 +94,7 @@ def _spawn_child():
     signalled at all has to detach — exactly like the real tree.
     """
     return subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(300)"],
+        list(_CHILD_ARGV),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -131,6 +137,42 @@ def _stable_identity(pid, tries=40, delay=0.05):
     return previous
 
 
+def _stable_identity_with_cmdline(pid, tries=40, delay=0.05):
+    """Probe ``pid`` until two consecutive readings agree on a command
+    line that is **not empty**.
+
+    The criterion is the one :func:`_stable_identity` uses — two
+    readings that agree are a settled reading — with one more condition
+    on top of it.  Agreement alone does not prove the process has
+    exec-ed: between the fork and the exec the kernel reports an
+    **empty** command line, and two empty readings agree with each
+    other exactly as well as two real ones do.  A reading taken in that
+    window therefore looks settled and carries nothing, and every
+    comparison built on it says "not a match" about everything — the
+    ruler measures nothing at all.
+
+    The window is narrow on an idle machine and wide under load, which
+    is why a hosted CI run hit it where a local run did not.
+
+    Returns the settled identity.  When no reading ever agreed the
+    answer is the last identity read — which may well carry an empty
+    command line, and the caller then has to say what to record.
+    """
+    previous = None
+    for _ in range(tries):
+        ident = process_identity.probe(pid)
+        if ident is not None:
+            if (
+                ident.cmdline
+                and previous is not None
+                and ident.cmdline == previous.cmdline
+            ):
+                return ident
+            previous = ident
+        time.sleep(delay)
+    return previous
+
+
 def _record_in_ledger(plan_dir: Path, proc, *, role: str = "executor",
                       plan_id: str = PLAN_ID):
     """Write a spawn record for ``proc`` into the plan's ledger."""
@@ -159,7 +201,7 @@ def _seed_plan(plans_dir: Path, db_path: Path, *, plan_id: str = PLAN_ID,
     plan_dir.mkdir(parents=True, exist_ok=True)
     (plan_dir / "logs").mkdir(exist_ok=True)
     project_dir = plan_dir / "project"
-    project_dir.mkdir(exist_ok=True)
+    project_dir.mkdir(parents=True, exist_ok=True)
 
     (plan_dir / "tasks.json").write_text(
         json.dumps({"tasks": [{"id": "1", "title": "first task"}]}),
@@ -227,8 +269,8 @@ def _the_process_refuses_to_die(monkeypatch):
     """Make the reaper see the process as still alive after SIGKILL.
 
     Nothing survives SIGKILL for real, so the sweep is told the
-    process is still there.  That is what a survivor looks like to the
-    reaper: it escalated and the process did not go away.
+    process is still there.  That is what a survivor looks like to
+    the reaper: it escalated and the process did not go away.
     """
     monkeypatch.setattr(process_reaper, "_alive", lambda pid: True)
     monkeypatch.setattr(process_reaper, "_KILL_GRACE_SECONDS", 0.05)
@@ -600,12 +642,21 @@ def _spawned_child_identity(pid: int):
     launcher has rewritten ``argv[0]``.  So the recorded spelling is
     the interpreter's own path, and the live spelling is the framework
     binary — two spellings of one program.
+
+    The reading is waited out until it is settled **and** carries a
+    command line: the kernel reports an empty command line for a
+    process that exists but has not exec-ed yet, and the spawn path
+    falls back to the argv it was asked to run in that case (that is
+    what ``executor_runtime`` does).  A recording made from an empty
+    reading has nothing to compare against, so every comparison built
+    on it says "not a match" about everything — the control would pass
+    because the ruler could not read anything, not because the two
+    programs differ.
     """
-    live = process_identity.probe(pid)
+    live = _stable_identity_with_cmdline(pid)
     assert live is not None, "the test child has no readable identity"
-    recorded = list(live.cmdline)
-    if recorded:
-        recorded[0] = sys.executable
+    recorded = list(live.cmdline) if live.cmdline else list(_CHILD_ARGV)
+    recorded[0] = sys.executable
     return live, recorded
 
 
@@ -648,11 +699,23 @@ def test_a_recycled_pid_is_not_recognised_as_the_recorded_process():
     inherited the number of a recorded process has a different start
     time, and the check has to say so even when the command line is
     word for word the same.
+
+    The control needs a ruler that works.  The recorded process has to
+    be recognised first, so that the mismatch of the start time is
+    what the second half measures — a control that ran against a ruler
+    which could not read the live side would say "not a match" about
+    every process, and the start time would never have been consulted.
     """
     proc = _spawn_child()
     try:
         live, recorded = _spawned_child_identity(proc.pid)
         assert live.create_time is not None
+        assert live.matches(
+            create_time=live.create_time, cmdline=recorded,
+        ), (
+            f"the identity check does not recognise the process it "
+            f"spawned: recorded={recorded!r} live={list(live.cmdline)!r}"
+        )
 
         recycled = process_identity.ProcessIdentity(
             pid=proc.pid,
@@ -676,11 +739,37 @@ def test_a_different_program_is_not_recognised_as_the_recorded_process():
     The executable's identity is compared, so a shell is not a python
     — the relaxation of the path comparison did not become a relaxation
     of the program comparison.
+
+    The control has to have something to measure.  The live side of
+    the ruler has to carry a command line, the recorded side has to
+    carry one to rewrite, and the same ruler has to recognise the
+    recorded process — otherwise "not a match" would be the answer of a
+    ruler that could read neither side, and the program comparison
+    would never have been consulted.
     """
     proc = _spawn_child()
     try:
         live, recorded = _spawned_child_identity(proc.pid)
         assert live.create_time is not None
+        assert live.cmdline, (
+            "the live command line is empty, so this control has nothing "
+            "to measure: the child exists but has not exec-ed yet"
+        )
+        assert recorded, (
+            "the recorded command line is empty, so this control has "
+            "nothing to rewrite"
+        )
+
+        # The same ruler, on the process it was recorded for: it has to
+        # say yes.  Without this the assertion below could be true for
+        # the wrong reason — a ruler that cannot read the live side
+        # says "not a match" about everything.
+        assert live.matches(
+            create_time=live.create_time, cmdline=recorded,
+        ), (
+            f"the identity check does not recognise the process it "
+            f"spawned: recorded={recorded!r} live={list(live.cmdline)!r}"
+        )
 
         other = list(recorded)
         other[0] = "/bin/sh"

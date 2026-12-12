@@ -75,6 +75,27 @@ from phase_vocabulary import (  # noqa: E402
     normalize_waiting_phase,
 )
 
+# The single control point for "is this plan still in play?".
+#
+# The three vocabularies this module used to own — the phases that end a
+# plan (:data:`TERMINAL_PHASES`), the phases that end a plan's *workflow*
+# (:data:`WORKFLOW_TERMINAL_PHASES`) and the run verdicts that end it
+# anyway (:data:`TERMINAL_EXEC_STATUSES`) — live in ``plan_visibility``,
+# next to the rules that use them.  They are bound to that module's
+# tables below, under the names this module has always exported, because
+# ``plan_lifecycle_service`` and the existing tests reach for them by
+# those names.
+#
+# They are re-exported, NOT re-implemented: a second copy of a
+# vocabulary is exactly the drift the control point exists to end, and
+# the listing's two terminal gates must answer with the same words.
+import plan_visibility  # noqa: E402
+from plan_visibility import (  # noqa: E402
+    PlanFacts,
+    sidebar_visible,
+    workflow_phase_is_terminal,
+)
+
 # The fleet's one read model.  ``fleet`` is the projection the scheduler's
 # snapshot carries and the scheduler state endpoint hands on unchanged, and
 # ``live_plans`` is the one function that knows how a plan is counted (a
@@ -420,43 +441,32 @@ LIST_PLANS_DIR_HEADERS = (
 #: them: a plan parked for capacity is alive, and it resumes when the
 #: quota window opens.
 #:
-#: 2026-11-09: ``archived`` is one of them — an archived plan is
-#: shelved for good, so the default listing (which drops terminal
-#: plans) must drop it too.  It is a *phase*, not the ``archived``
-#: flag this module derives for directory-archived plans: that flag
-#: says "this plan's directory was moved out of the tree", this phase
-#: says "we archived this plan and it never runs again".
+#: The set itself is not written here any more: it is
+#: :data:`plan_visibility.LISTING_TERMINAL_PHASES`, bound to this name
+#: below.  What the set MEANS is written out there, next to the rule
+#: that uses it.
 #:
-#: 2026-11-30: ``postprocess_failed`` joined the set.  The finishing
-#: stage failed and the chat never said so — the card still read
-#: 「🧹 收尾中」 because the phase event was throttled away and this
-#: phase was not terminal, so nothing rotated the card.  The set is
-#: also the notifier's set (the two must stay equal — see
-#: ``backend/tests/unit/notifications/test_card_new_message_on_terminal.py``),
-#: and a card that rotates on one set of phases and a listing that
-#: filters on another would disagree about which plans are over.
+#: What is worth repeating here is the coupling:
 #:
-#: The listing is NOT affected: a plan can only reach
-#: ``postprocess_failed`` through ``post_processing``, which is only
-#: reachable from ``verification_passed`` — so the plan carries a
-#: ``plan_verification`` row, and a plan with a verification row is
-#: judged by :data:`WORKFLOW_TERMINAL_PHASES` (which does NOT name
-#: ``postprocess_failed``) and not by this set.  See
-#: :func:`_workflow_phase_is_terminal`.
-TERMINAL_PHASES = frozenset({
-    "completed", "failed", "stopped",
-    "verification_passed",
-    "verification_failed",
-    "postprocess_failed",
-    "archived",
-})
+#: * the notification layer keeps its own copy of the terminal phases
+#:   and the two must stay equal — see
+#:   ``backend/tests/unit/notifications/test_card_new_message_on_terminal.py``.
+#:   A card that rotates on one set of phases and a listing that
+#:   filters on another would disagree about which plans are over;
+#: * a plan that carries a verification row is judged by
+#:   :data:`WORKFLOW_TERMINAL_PHASES` alone, and that set does NOT name
+#:   ``postprocess_failed`` — the phase is *parked*, not over, and the
+#:   plan has to stay findable.  See :func:`_workflow_phase_is_terminal`.
+TERMINAL_PHASES = plan_visibility.LISTING_TERMINAL_PHASES
 
 #: The execution verdicts that end a plan even when the routing phase
 #: does not say so.  A run that failed or was stopped is over, whatever
 #: the workflow phase says — and the workflow phase is exactly what
 #: stays behind when a process dies: the crash path persists the
 #: verdict on the execution row and the routing row never catches up.
-TERMINAL_EXEC_STATUSES = frozenset({"failed", "stopped"})
+#:
+#: (The set itself is :data:`plan_visibility.TERMINAL_EXEC_STATUSES`.)
+TERMINAL_EXEC_STATUSES = plan_visibility.TERMINAL_EXEC_STATUSES
 
 #: The phases that end a plan's **workflow** — the plan's own answer,
 #: as opposed to the run's answer (:data:`TERMINAL_EXEC_STATUSES`).
@@ -466,9 +476,9 @@ TERMINAL_EXEC_STATUSES = frozenset({"failed", "stopped"})
 #: verification loop that is still going.  A plan that carries a
 #: verification row is therefore judged by this set alone — see
 #: :func:`_workflow_phase_is_terminal`.
-WORKFLOW_TERMINAL_PHASES = frozenset({
-    "completed", "verification_passed", "verification_failed",
-})
+#:
+#: (The set itself is :data:`plan_visibility.WORKFLOW_TERMINAL_PHASES`.)
+WORKFLOW_TERMINAL_PHASES = plan_visibility.WORKFLOW_TERMINAL_PHASES
 
 
 #: The prefix of the stop reason an eviction writes on the victim's
@@ -479,11 +489,16 @@ WORKFLOW_TERMINAL_PHASES = frozenset({
 #: The reason is what tells the terminal verdict (see
 #: :func:`_plan_is_terminal`) that a stopped run does not always mean a
 #: dead plan.
-EVICTED_STOP_REASON_PREFIX = "evicted:"
+#:
+#: (The constant itself is ``plan_visibility.EVICTED_STOP_REASON_PREFIX``
+#: — the rule that reads it is the control point's now.)
+EVICTED_STOP_REASON_PREFIX = plan_visibility.EVICTED_STOP_REASON_PREFIX
 
 #: The execution verdict an eviction writes: the run is over, the
 #: executor process is gone, the plan itself is not.
-STOPPED_EXEC_STATUS = "stopped"
+#:
+#: (The constant itself is ``plan_visibility.STOPPED_EXEC_STATUS``.)
+STOPPED_EXEC_STATUS = plan_visibility.STOPPED_EXEC_STATUS
 
 #: The provenance of the last rendered listing, per view.  The rendered
 #: rows carry the same two values, so this is only needed for an EMPTY
@@ -623,11 +638,14 @@ def _workflow_phase_is_terminal(
     Without a verification row nothing changes: the phase vocabulary is
     the full :data:`TERMINAL_PHASES` set, and the run's verdict hides
     the plan on its own (see :func:`_plan_is_terminal`).
+
+    The rule itself lives in ``plan_visibility`` — this function is the
+    listing's door onto it, so the listing's two terminal gates cannot
+    answer with different vocabularies.
     """
-    phase = str(current_phase or "").strip()
-    if has_verification:
-        return phase in WORKFLOW_TERMINAL_PHASES
-    return phase in TERMINAL_PHASES
+    return workflow_phase_is_terminal(
+        current_phase, has_verification=has_verification,
+    )
 
 
 def _persisted_stop_reason(exec_row: Any) -> Optional[str]:
@@ -696,26 +714,21 @@ def _plan_is_terminal(
     workflow's verdict alone decides: the run's verdict is about a
     *process*, and a dead process says nothing about a verification
     loop that is still going.  See :func:`_workflow_phase_is_terminal`.
+
+    The rule itself lives in ``plan_visibility`` — this function is the
+    listing's door onto it, so the listing, the scheduler's card read
+    model and the detail page cannot answer differently about one plan.
+    The facts are handed over as they are; the control point
+    normalises them (a missing verdict is no verdict, and a phase that
+    is not a string is not a phase).
     """
-    if _workflow_phase_is_terminal(
-        current_phase, has_verification=has_verification
-    ):
-        return True
-    if has_verification:
-        # The run's verdict is not this plan's verdict: the verification
-        # loop is a separate piece of work, and it is still visible.
-        return False
-    phase = str(current_phase or "").strip()
-    status = str(exec_status or "").strip()
-    if status not in TERMINAL_EXEC_STATUSES:
-        return False
-    if status == STOPPED_EXEC_STATUS and phase == QUEUED:
-        reason = str(stop_reason or "").strip()
-        if reason.startswith(EVICTED_STOP_REASON_PREFIX):
-            # The run is over, the plan is not: it gave way to another
-            # plan and is waiting for its next turn.
-            return False
-    return True
+    facts = PlanFacts(
+        phase=current_phase,
+        has_verification=bool(has_verification),
+        exec_status=exec_status,
+        stop_reason=stop_reason,
+    )
+    return not sidebar_visible(facts)
 
 
 def _mark_listing_provenance(

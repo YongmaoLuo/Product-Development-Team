@@ -118,6 +118,16 @@ BASE_EPOCH = 1_700_000_000.0
 #: with, and the unit-side pins of the same document already carry ten
 #: keys (``test_row_shape_contract.py``, ``test_snapshot.py``,
 #: ``test_postprocess_waiting_snapshot.py``).
+#:
+#: The thirteenth key is ``counts`` — the population the cards are a
+#: view of: how many plans there are, how many of them are still in
+#: play and how many sit in each phase.  It is counted off the **whole**
+#: set of plan facts, before the view that draws the cards filters
+#: anything out, so it does not move when a plan ends — the cards say
+#: what is in play, and this says how many plans are there.  Its
+#: ``active`` count is decided by ``plan_lifecycle.is_active``, the one
+#: place a phase is classified, so the count and the card cannot
+#: disagree about whether a plan is still in play.
 SNAPSHOT_KEYS = {
     "capacity",
     "queue_length",
@@ -131,6 +141,7 @@ SNAPSHOT_KEYS = {
     "stopping",
     "framework_fixes",
     "generated_at",
+    "counts",
 }
 
 
@@ -588,9 +599,9 @@ def test_snapshot_is_the_read_model(db_factory, plan_factory) -> None:
 
     snapshot = engine.snapshot()
     assert isinstance(snapshot, dict), "the snapshot is not a document"
-    # 读模型是十一键：六键之外还有 plans（面板画的卡片）、fleet（车队读数）、
-    # waiting（收尾阶段的等待条目）、parked（停放等配额的计划）与 stopping
-    # （已接受、尚未被回答的在飞命令）。
+    # 读模型是十三键：六键之外还有 plans（面板画的卡片）、fleet（车队读数）、
+    # waiting（收尾阶段的等待条目）、parked（停放等配额的计划）、stopping
+    # （已接受、尚未被回答的在飞命令）与 counts（计划总数，在卡片过滤之前数）。
     # 形状仍按全等比较，多一个键或少一个键都打红。
     assert set(snapshot) == SNAPSHOT_KEYS, (
         "the snapshot has another shape: {0!r}".format(sorted(snapshot))
@@ -617,6 +628,26 @@ def test_snapshot_is_the_read_model(db_factory, plan_factory) -> None:
             snapshot["stopping"]
         )
     )
+
+    # 2026-12-11：读模型多了 counts 计数块（PRD 验收标准 A2「counts 保留全量」——
+    # 面板的卡片是**视图**，counts 说的是「一共有多少个计划」，所以它在卡片过滤
+    # 之前数）。按本 gate 的既定流程把它纳入断言集合；形状仍按全等比较，多一个
+    # 键或少一个键都打红。
+    assert isinstance(snapshot["counts"], dict), (
+        "the counts block is {0!r}".format(snapshot["counts"])
+    )
+    # 计数块自己的键集也是封闭的：总数、在场数、终态数与各相位的分布。
+    assert set(snapshot["counts"]) == {
+        "total",
+        "active",
+        "terminal",
+        "by_phase",
+    }, snapshot["counts"]
+    # 总数 = 还在场的 + 已经终态的 —— 两个数加起来必须等于总数，少算一个就
+    # 说明这张卡片和这份计数说的是两件事。
+    assert snapshot["counts"]["total"] == (
+        snapshot["counts"]["active"] + snapshot["counts"]["terminal"]
+    ), snapshot["counts"]
 
     # 2026-10-30：快照的 capacity 增加了 source 字段（容量来自配置文件还是运行期
     # 覆盖），按本 gate 的既定流程把该字段纳入断言；形状仍按全等比较，多一个键或
