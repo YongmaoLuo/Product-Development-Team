@@ -160,6 +160,43 @@ def claim_retry(plan_dir: Any, *, reason: str) -> int:
     return new_used
 
 
+def record_failed_resume(plan_dir: Any, *, reason: str) -> int:
+    """记下这次续跑**失败了** —— 额度已经用掉了，而这次尝试什么也没跑成。
+
+    额度是在续跑**开始之前**就记上的（:func:`claim_retry`），所以这次
+    失败不改变 ``retries_used``：它已经用掉了。  它要记的是**另一件事**
+    —— 账本的 history 里多一条，说清楚这次尝试白费了、为什么白费。
+    人看账本时看到的是「两次续跑，其中一次连阶段都没起来」，而不是
+    「两次续跑」这么一句没头没尾的话。
+
+    顺序是「先读，再写」：写盘是原子的（临时文件 + ``os.replace``），
+    半写的账本会被读成「没用过额度」，于是下一次续跑会再放行一次 ——
+    额度就会被绕过。
+
+    Args:
+        plan_dir: 计划自己的目录。
+        reason: 这次失败的原因（写进 history，供人看）。
+
+    Returns:
+        账本上的 ``retries_used``（这次失败没有改变它）。
+    """
+    budget = read_budget(plan_dir)
+    retries_used = int(budget["retries_used"])
+    history: List[Mapping[str, Any]] = list(budget["history"])
+    history.append({
+        "at": datetime.now(timezone.utc).isoformat(),
+        "reason": str(reason),
+        "outcome": "failed",
+    })
+    document = {
+        "plan_id": Path(plan_dir).name,
+        "retries_used": retries_used,
+        "history": history,
+    }
+    _write_budget(budget_path(plan_dir), document)
+    return retries_used
+
+
 def _write_budget(path: Path, document: Mapping[str, Any]) -> None:
     """把账本原子地写到盘上。
 

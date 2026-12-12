@@ -379,6 +379,29 @@ def test_report_rejects_a_corrupt_file(tmp_path):
         read_report("p1", plans_dir=plans)
 
 
+def test_report_rejects_a_file_that_is_not_utf8(tmp_path):
+    """Bytes that are not text are an error too — not an unclassified crash.
+
+    ``UnicodeDecodeError`` is a ``ValueError``, not an ``OSError``, so
+    it used to escape the reader: the caller got an exception it had
+    never heard of, and every caller that catches ``ReportError`` (the
+    reader's own contract for "the report is there and cannot be read")
+    let it through.  A report that is not JSON has always been
+    reported this way; a report that is not UTF-8 is the same fact.
+    """
+    plans = _plans(tmp_path)
+    path = report_path("p1", plans)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe\x00\x80 not utf-8 at all")
+
+    with pytest.raises(ReportError) as excinfo:
+        read_report("p1", plans_dir=plans)
+
+    assert "utf-8" in str(excinfo.value).lower(), (
+        "the error must say that the bytes are not text"
+    )
+
+
 @pytest.mark.parametrize("umask", [0o022, 0o077])
 def test_report_file_is_0600(tmp_path, umask):
     """The report is 0600 — under either umask, on the first write and the rewrite."""

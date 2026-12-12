@@ -207,9 +207,10 @@ class ReportError(ValueError):
 
     Raised for an illegal ``terminal_status``, a malformed item or
     audit triple, a frozen spec without a fingerprint, and a report
-    file on disk that cannot be parsed.  It is a :class:`ValueError`
-    because every case it covers is "a value that cannot be right" —
-    the same category the state machine uses for an invalid phase.
+    file on disk that cannot be read or parsed.  It is a
+    :class:`ValueError` because every case it covers is "a value that
+    cannot be right" — the same category the state machine uses for
+    an invalid phase.
     """
 
 
@@ -327,11 +328,11 @@ def read_report(
 
     Raises:
         ReportError: A report exists but cannot be read — truncated
-            JSON, or a document that is not the report.  A corrupt
-            report must never be read as "no report": the difference
-            between "the stage never ran" and "the stage's answer was
-            destroyed" is the difference between a clean retry and a
-            silent one.
+            JSON, a document that is not the report, or bytes that are
+            not UTF-8.  A corrupt report must never be read as "no
+            report": the difference between "the stage never ran" and
+            "the stage's answer was destroyed" is the difference
+            between a clean retry and a silent one.
     """
     path = report_path(plan_id, plans_dir)
 
@@ -339,6 +340,19 @@ def read_report(
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except UnicodeDecodeError as exc:
+        # The file is there, but it is not text: the report was
+        # written by something that is not this writer, or the bytes
+        # on disk are damaged.  ``UnicodeDecodeError`` is a
+        # ``ValueError``, not an ``OSError``, so it would escape the
+        # ``OSError`` arm below and reach the caller as an
+        # unclassified crash — while a report that is **not JSON**
+        # has always been reported as a ``ReportError``.  The two are
+        # the same fact ("the answer is destroyed"), so they are
+        # reported the same way.
+        raise ReportError(
+            f"the report of {plan_id!r} is not valid UTF-8: {exc}"
+        ) from exc
     except OSError as exc:
         raise ReportError(
             f"cannot read the report of {plan_id!r}: {exc}"

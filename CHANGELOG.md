@@ -950,6 +950,235 @@ and this project adheres to
   `_note_failure` still counts repeats per family through `_lineage_id`,
   which is the question it was written to answer.
 
+- **A plan whose verification already passed can now start the finishing
+  stage once its requirement book is written
+  (`backend/routes/verification.py`).** The finishing stage was entered
+  from exactly one place — the verification gate in
+  `verification_loop._handle_passed_round` — and that gate asked whether
+  the plan declares a requirement book *at the moment the round passed*.
+  A plan that had no book then went straight to `completed`, the
+  finishing stage never ran, and nothing would run it later. A plan
+  whose book is written after the verdict was therefore stranded: it
+  passed, the workflow considered it over, and the book nobody ever read.
+  The new `POST /api/verification/{plan_id}/postprocess/start` is the
+  missing exit for that case, and it **re-runs nothing** — no
+  verification round, no verification report, no repair queue, no round
+  budget; the verdict is read, not produced. It refuses anything it
+  cannot vouch for, before anything is written or started: the phase
+  must be `completed` or `verification_passed` (`postprocess_failed`
+  has its own door, `/postprocess/resume`, and the answer points there),
+  `plan_verification.verification_status` must be exactly `passed` — so
+  a legacy `completed` plan with no verification row is refused, since
+  `completed` is also where a plan lands when its *execution* finished —
+  and `plans/{id}/postprocess.json` must exist and be a legal
+  requirement book.
+
+  The claim that the plan enters the finishing stage is **one atomic
+  compare-and-set** (`RoutingRepository.try_mark_phase`): of two calls
+  arriving at the same time exactly one wins and the other is refused
+  with a 409 — the phase write *is* the gate, so there is no window in
+  which two calls both pass it. The phase the route answers with is the
+  phase the compare-and-set actually wrote: the loser of that race is
+  refused with a 409 `phase_mismatch` naming the phase that is on the
+  row now, never a `post_processing` that does not exist; a claim that
+  could not be written at all — the write threw, or the give-back
+  failed too — is a 500. If the stage cannot be started after the claim
+  was taken, the claim is given back — the phase returns to where it
+  came from and the route answers 5xx — so a plan is never parked at
+  `post_processing` with nothing running behind it and no way back.
+  Two more gates were added, and both of them are refusals: a branch
+  that is **behind its base** is refused with a 409, and that check is
+  **read-only** (`git merge-base --is-ancestor`) — it neither merges
+  the base nor verifies again, because this route
+  re-runs nothing by contract; and a plan that already carries a
+  terminal `postprocess_report.json` is refused with a 409, because
+  `start()` recomputes the whole book from scratch and would repeat the
+  outward actions (a push, a pull request) of items that already ran.
+
+  A second review round closed five holes in that same route
+  (`backend/routes/verification.py`). The base-alignment gate used to
+  treat **every** git failure as "there is no tree here" and let the
+  start through — a `detected dubious ownership` repository, a missing
+  git, a timeout, a gone directory all silently switched the gate off.
+  Only git's own "not a git repository" answer means that now; every
+  other failure is a question that could not be answered, and a
+  question that could not be answered is refused (409
+  `base_alignment_unknown`) rather than allowed. The two read-only git
+  calls also carry their own short budget (10 s): this is a synchronous
+  request handler, not the background verification thread, and a hung
+  directory may not hold a request thread for two minutes. A plan with
+  a directory but **no routing row** is now answered 404 — the workflow
+  does not know that plan — instead of a 409 about a phase that does
+  not exist either. The import of `verification_loop` moved inside the
+  `try` that starts the stage, so an import that fails takes the same
+  road as a start that fails and gives the claim back. And the phase
+  change is announced **once**: the compare-and-set that took the claim
+  already publishes it, so the route's own second announcement — which
+  fired the same event twice for one phase change — is gone.
+
+  A third review round closed four more holes in the same route
+  (`backend/routes/verification.py`, `backend/postprocess/report.py`).
+  The base-alignment gate still failed open twice: a directory whose
+  repository metadata is **broken** (a deleted `.git/HEAD`, a `.git`
+  that points at a gitdir which is not there) gets git's "not a git
+  repository" answer just like a directory that never was a repository,
+  and a **bare** repository — or the `.git` directory itself — answers
+  `rev-parse --is-inside-work-tree` with `false` and a zero exit code.
+  Both were let through. Now only a directory that has **no** `.git` in
+  it at all may pass as "there is no tree here"; a broken repository and
+  a repository without a work tree are refused (409
+  `base_alignment_unknown`), and the answer says which of the two it
+  was. A plan whose project directory cannot be read out of the state
+  database is no longer treated as a plan that has no project directory:
+  the first is a question that could not be answered (refused), the
+  second is a plan with no tree (the stage goes on). A terminal report
+  that is **not UTF-8** used to escape the reader as an unclassified
+  crash and answer 500 — `UnicodeDecodeError` is a `ValueError`, not an
+  `OSError` — so it is now reported the same way a report that is not
+  JSON has always been reported: 409 `postprocess_report_unreadable`.
+  And the claim that takes the plan into the finishing stage is now a
+  **version** compare-and-set: the version the gates read travels with
+  the write, and every write to the routing row moves it, so a claim
+  that lands proves that nothing was written since the read — which is
+  what makes the give-back exact, putting the phase back where the
+  claim came from rather than where a concurrent writer left it. A plan
+  that was written between the read and the claim is refused (409
+  `phase_mismatch`) instead of being claimed from a phase nobody read.
+
+  A fourth review round closed three more holes in the same route
+  (`backend/routes/verification.py`). The base-alignment gate asked
+  "is there a `.git` **here**?" and read the absence of one as "there
+  is no repository here" — but a clone's metadata may live in an
+  **ancestor** of the tree, and git answers "not a git repository" for
+  a subdirectory of a broken clone exactly as it does for a directory
+  that never was one. The gate now asks the base-drift module's own
+  predicate (`base_drift._belongs_to_repository`, the one the normal
+  entry into the stage uses): it walks up the ancestors and asks
+  whether any of them carries the markers of a repository, so a broken
+  clone is refused (409 `base_alignment_unknown`) instead of being
+  mistaken for the absence of one. The "the project directory could
+  not be read" refusal was, in production, **unreachable**: the
+  shared helper it used swallows the state database's failures and
+  answers `None` for them, which is the same answer it gives for "this
+  plan has no project directory". The route therefore resolves the
+  project directory itself and keeps the two apart — an execution row
+  that cannot be read, or a state database that cannot be opened, is
+  now refused (409 `base_alignment_unknown`), while a plan that
+  really has no project directory still goes on. And the audit trail
+  now says **who** forced the phase: the authority's own audit row
+  records that a forced phase move happened and what it moved, but
+  its actor is the compare-and-set, so it cannot say that an
+  *operator* forced a terminal plan into the finishing stage through
+  this endpoint — the route writes its own record into the plan's
+  durable audit trail (`plans/{id}/logs/audit_events.jsonl`), one per
+  start and one per give-back, naming the endpoint, the phase the
+  plan came from and the phase it went to.
+
+  A fifth review round — the last one — closed four more holes in the
+  same route (`backend/routes/verification.py`). An **archived** plan
+  (a directory name at or before the archive cutoff) is read-only:
+  every write endpoint that targets one answers 410 and leaves the
+  four `plan_*` tables untouched. This endpoint was not in that set,
+  so an archived plan could be started — the phase moved and a stage
+  whose requirement book may carry a push or a pull request began to
+  run. It now answers 410 before anything is written (and before the
+  phase gate, so an archived plan does not read as an ordinary phase
+  error), and it joins the parametrised VP-020 matrix in
+  `backend/tests/integration/api/test_archived_plan_write_returns_410.py`.
+  The base-alignment gate no longer reads git's **wording**: it said
+  "not a git repository" in English, and a git that speaks another
+  language would make the gate refuse the very case it is supposed to
+  let through — a directory that belongs to no repository at all,
+  where there is no branch and no base. The decision is now made from
+  git's exit code and from the filesystem (the base-drift module's own
+  predicate), so the language git speaks does not change the answer.
+  The endpoint's docstring now says what the code does, and the audit
+  trail names a give-back that was **refused** as such: an event that
+  called a refused give-back a give-back contradicted the 500 the
+  operator was reading.
+
+  A seventh review round closed three more holes in the same route
+  (`backend/routes/verification.py`, `backend/verification_loop.py`,
+  `backend/state_machine/repositories/routing_repository.py`). A failure
+  **inside the stage's own thread** — a lazy import that fails, a
+  requirement book that cannot be loaded, an orchestrator that cannot
+  be built — happened long after the request had answered 200, so the
+  request's own `try`/`except` around the call could not see it and the
+  claim was never given back: the plan stayed at `post_processing` with
+  nothing running behind it, no report was ever written, every retry was
+  refused with a 409, and `/postprocess/resume` refused it too. The stage
+  now takes an **optional** failure callback
+  (`_start_postprocess(plan_id, on_failure=...)`) and the route passes
+  one that gives the claim back, audits it under the same two names as
+  the synchronous give-back, and logs it; the verification gate's own
+  call path passes no callback and behaves exactly as before. A conflict
+  about the **write** is no longer answered as a conflict about the
+  **row**: `ConflictError` now carries the authority's own reason code,
+  so a claim that could not be written — a lock that was not taken in
+  time, a refused move — is a 500 `postprocess_claim_failed` whose
+  detail says that the write did not land, instead of a 409
+  `phase_mismatch` that claimed the phase had been changed. And the tree
+  classification has a budget of its own: it is a **filesystem**
+  question (the base-drift module walks up from the directory), a hung
+  mount answers `stat` never, and the route's git budget did not cover
+  that walk — so the classification now runs on a worker thread with the
+  same short budget, and a classification that did not finish inside it
+  is refused (409 `base_alignment_unknown`) rather than holding the
+  request thread for as long as the mount hangs.
+
+  An eighth review round closed fourteen more holes in the same route
+  (`backend/routes/verification.py`, `backend/verification_loop.py`,
+  `backend/postprocess/retry_budget.py`,
+  `backend/state_machine/repositories/routing_repository.py`). The
+  give-back wrote the phase history on its way back: the history is
+  "every phase the plan has LEFT", and the card reads it to tell
+  「✅ 收尾成功」 (the finishing stage closed this plan) from 「✅ 已完成」
+  (the plan went straight from verification to done) — so a plan whose
+  stage never ran was reported as one whose stage did. Neither the
+  claim nor the give-back touches the history any more
+  (`keep_history=True`): the plan did not really leave the phase it
+  came from. The "already finished" gate only looked at the report, so
+  a plan with a **progress file** and no report — the stage ran and
+  stopped half way — could be started again, and a start recomputes the
+  first round from scratch: an edited book matches no settled verdict,
+  so every item ran again, the outward ones (a push, a pull request)
+  included. It is now refused (409 `postprocess_unfinished`) with the
+  door to use instead. The failure callback was **too wide**: it fired
+  for every exception, so a stage that had already settled its own
+  phase was given back and wrote a false audit record, and a stage that
+  had crashed mid-round was reported as one that never started. It now
+  fires only while the stage has **not** taken the plan over; a stage
+  that had taken over keeps its own verdict, and the crash is written
+  into the plan's own audit trail (`postprocess_stage_crashed`) with the
+  stage's own failure as the error — the settle runs in its own
+  `try`/`except`, so a settle that fails in turn can no longer replace
+  the crash it was settling after. A stage that crashed with nothing to
+  say parks the plan instead of leaving it at `post_processing`, where
+  it has no way back. The verification gate and the resume route had
+  **no** failure seam at all, so a stage that died before it took the
+  plan over stranded it at `post_processing`; both now use the same
+  thread body and the same seam — the gate gives the phase back to the
+  terminal state the round earned, the resume parks the plan again and
+  records the failed attempt in the retry budget. The audit trail is
+  written **before** the stage starts, so it reads in the order the
+  things happened. A 500 that reports the phase now reports the phase
+  that is on the row now, not the one this request read. A project
+  directory that is **gone** was classified as "belongs to no
+  repository" and let through, while the tree the stage would deliver
+  is missing — it is now a 409 `base_alignment_unknown`. The number of
+  tree classifications in flight is **bounded**, so a retry against a
+  hung mount no longer leaves another thread behind. A routing conflict
+  is now classified by the code it **carries** (`ConflictError.code`),
+  not by the shape of its message: a conflict about the write (the lock
+  was not taken in time) is a 500 with that code, a conflict about the
+  row is a 409. A requirement book that is **there but illegal** is no
+  longer answered as "there is no requirement book — write the file":
+  the loader names the entry that is wrong, and the answer carries it
+  (409 `postprocess_spec_invalid`). The route opens the state database
+  **once** — the project directory is read through the same
+  connection — and the rule that draws the line in the base-alignment
+  gate is written down once, in the helper that implements it.
+
 ## [0.2.1] - 2026-12-02
 
 **PDT 0.2.1 — one writer for the state, a queue in front of the verification
@@ -1507,10 +1736,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2719`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2807`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2802`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2890`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
