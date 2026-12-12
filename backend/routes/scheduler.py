@@ -277,7 +277,12 @@ from config_paths import resolve_plans_dir, resolve_state_db_path
 # says **whether it is still waiting**.  The sidecar is read through
 # the module that wrote it, so the row the panel draws and the record
 # the announcement left behind cannot tell two different stories.
-from failure_review import build_question, read_review
+from failure_review import (
+    FAILURE_REVIEW_SOURCE,
+    build_question,
+    failure_review_stale_plans,
+    read_review,
+)
 from file_lock_protocol import locks_dir_for_plan
 
 # The human-in-the-loop service — the **module** is imported rather than
@@ -2205,28 +2210,15 @@ def _failure_review_question(review: Mapping[str, Any]) -> str:
     )
 
 
-def _failure_review_waiting_rows() -> List[Dict[str, Any]]:
-    """The announced failures that are still waiting for a human.
+def _announced_failure_reviews() -> List[Tuple[str, Dict[str, Any]]]:
+    """The announced failure reviews, as ``(plan_id, review)`` pairs.
 
-    A plan that failed at the end was announced as a **decision**
-    (:func:`failure_review.announce_failure`): the announcement left a
-    sidecar behind, and the decision sits in the store waiting for an
-    answer.  This turns the two into the read model's waiting rows, so
-    the panel finds the question the same way it finds every other
-    waiting item.
-
-    Only the decisions that are still **pending** are listed.  A
-    decision that has been answered is not waiting any more, and a row
-    for it would say "this is waiting" about something that is over.
-
-    The row is not a countdown: a failure review has no deadline to
-    push out, so the row carries none and says it is not extendable
-    rather than inviting the operator to try.
-
-    Nothing here raises.  The panel polls this endpoint every few
-    seconds, so a plans root that is not there, a sidecar that cannot
-    be read and a store that cannot be opened are all answered with
-    "nothing is waiting" rather than with an error.
+    The sidecar is what :func:`failure_review.announce_failure` leaves
+    behind.  A plans root that is not there, a directory that is not a
+    plan and a sidecar that cannot be read are all "nothing is
+    announced" rather than an error: the panel polls this endpoint
+    every few seconds, and a source that fails is a source that
+    answers empty.
     """
     root = resolve_plans_dir()
     if not root.is_dir():
@@ -2253,9 +2245,95 @@ def _failure_review_waiting_rows() -> List[Dict[str, Any]]:
         if review is None:
             continue
         announced.append((entry.name, review))
+    return announced
 
+
+#: The note a stale failure review is settled with.
+#:
+#: ``paused`` says what it says: the asker no longer waits, and the
+#: question was not answered.  The note says **why**, so an audit
+#: reader knows the question was retired because the plan left the
+#: failure phases — not because somebody answered it.
+_STALE_FAILURE_REVIEW_NOTE = (
+    "failure review retired: the plan has left the failure terminal "
+    "phases, so the question is no longer asked"
+)
+
+
+def _settle_stale_failure_review(
+    store: Any, decision_id: str, plan_id: str
+) -> None:
+    """Retire one failure-review question whose plan left the failure phases.
+
+    The transition is ``pending``-only, so calling this twice settles
+    once: the second call finds the row settled and writes nothing.  A
+    question that was already answered is left exactly as it is — it was
+    answered, and this is not its story to tell.
+    """
+    try:
+        settled = store.mark_paused(
+            decision_id, note=_STALE_FAILURE_REVIEW_NOTE
+        )
+    except Exception:  # noqa: BLE001 — a question that cannot be retired is not a failure.
+        logger.warning(
+            "the stale failure-review decision %s could not be settled",
+            decision_id,
+            exc_info=True,
+        )
+        return
+    if settled:
+        logger.info(
+            "the stale failure-review decision %s of plan %s was retired",
+            decision_id,
+            plan_id,
+        )
+
+
+def _failure_review_waiting_rows() -> List[Dict[str, Any]]:
+    """The announced failures that are still waiting for a human.
+
+    A plan that failed at the end was announced as a **decision**
+    (:func:`failure_review.announce_failure`): the announcement left a
+    sidecar behind, and the decision sits in the store waiting for an
+    answer.  This turns the two into the read model's waiting rows, so
+    the panel finds the question the same way it finds every other
+    waiting item.
+
+    Only the decisions that are still **pending** are listed.  A
+    decision that has been answered is not waiting any more, and a row
+    for it would say "this is waiting" about something that is over.
+
+    **A failure review counts only while the plan is still in a
+    failure.**  The question is about a plan that failed; once the plan
+    has left the failure-shaped terminal phases — it is running again,
+    it finished, it is in the finishing stage — the question is about a
+    state the plan is no longer in, and it must not keep a row on the
+    panel.  The phases that count are
+    :data:`failure_review.FAILURE_TERMINAL_PHASES`, and the judgement
+    is made by :func:`failure_review.failure_review_stale_plans` —
+    the **same** judgement the 「待你审核」 queue makes, so the two
+    panels cannot disagree about one question.
+
+    A stale question is **retired** on the way out: it is settled as
+    ``paused``, which says the asker no longer waits and the question
+    was not answered.
+
+    The row is not a countdown: a failure review has no deadline to
+    push out, so the row carries none and says it is not extendable
+    rather than inviting the operator to try.
+
+    Nothing here raises.  The panel polls this endpoint every few
+    seconds, so a plans root that is not there, a sidecar that cannot
+    be read and a store that cannot be opened are all answered with
+    "nothing is waiting" rather than with an error.
+    """
+    announced = _announced_failure_reviews()
     if not announced:
         return []
+
+    stale = failure_review_stale_plans(
+        [plan_id for plan_id, _ in announced]
+    )
 
     rows: List[Dict[str, Any]] = []
     with _hitl_store() as store:
@@ -2275,6 +2353,12 @@ def _failure_review_waiting_rows() -> List[Dict[str, Any]]:
                 )
                 continue
             if decision is None:
+                continue
+            if stale.get(plan_id):
+                # The plan has left the failure phases: the question is
+                # about a state the plan is no longer in.  Retire it and
+                # do not list it.
+                _settle_stale_failure_review(store, decision_id, plan_id)
                 continue
             if getattr(decision, "status", None) != DecisionStatus.PENDING.value:
                 continue
@@ -2375,6 +2459,53 @@ def _approval_wait_rows() -> List[Dict[str, Any]]:
     ]
 
 
+def _drop_stale_failure_reviews(
+    hitl_rows: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """The failure-review decisions whose plan left the failure phases.
+
+    The waiting rows and this list are two views of **one** question,
+    so they are filtered by **one** rule: the same
+    :func:`failure_review.failure_review_stale_plans` the waiting rows
+    use.  Two panels that judged the staleness separately would drift,
+    and the operator would see the same review on one panel and not on
+    the other — which is worse than seeing it on neither.
+
+    A stale question is retired on the way out — it is settled as
+    ``paused``, which says the asker no longer waits and the question
+    was not answered.  The transition is pending-only, so the second
+    panel to reach it finds it settled and writes nothing.
+    """
+    candidates = [
+        row
+        for row in hitl_rows
+        if str(row.get("kind") or "") == FAILURE_REVIEW_SOURCE
+    ]
+    if not candidates:
+        return hitl_rows
+
+    stale = failure_review_stale_plans(
+        [str(row.get("plan_id") or "") for row in candidates]
+    )
+    stale_plans = {
+        str(row.get("decision_id") or ""): str(row.get("plan_id") or "")
+        for row in candidates
+        if stale.get(str(row.get("plan_id") or ""))
+    }
+    if not stale_plans:
+        return hitl_rows
+
+    with _hitl_store() as store:
+        if store is not None:
+            for decision_id, plan_id in stale_plans.items():
+                _settle_stale_failure_review(store, decision_id, plan_id)
+    return [
+        row
+        for row in hitl_rows
+        if str(row.get("decision_id") or "") not in stale_plans
+    ]
+
+
 def _review_queue() -> Dict[str, List[Dict[str, Any]]]:
     """The 「待你审核」 queue: what is waiting for the operator's answer.
 
@@ -2400,6 +2531,7 @@ def _review_queue() -> Dict[str, List[Dict[str, Any]]]:
     except Exception:
         logger.exception("the open HITL decisions could not be read")
         hitl_rows = []
+    hitl_rows = _drop_stale_failure_reviews(hitl_rows)
 
     wait_rows: List[Dict[str, Any]] = []
     try:

@@ -3505,6 +3505,18 @@ REFINER_ESCALATION_SOURCE = "executor_refiner"
 #: kill count cleared.
 TERMINAL_STATE_DECISION_SOURCE = "executor_terminal_state"
 
+#: The decision states that are still **open** — the question may still
+#: be answered.  ``pending`` is waiting for an answer and ``paused`` is
+#: waiting for a human who may still come; the settled states
+#: (``answered`` / ``defaulted`` / ``unroutable``) are questions nobody
+#: is waiting for any more.
+#:
+#: This is the same vocabulary :mod:`hitl.store` settles against, and it
+#: is written out here because the terminal-state question asks "is this
+#: question still open?" before it asks a new one — see
+#: :meth:`AutonomousAgent._open_terminal_state_decision`.
+_OPEN_DECISION_STATUSES = frozenset({"pending", "paused"})
+
 #: The timeout a re-launch after a stall gets when the run named no
 #: shorter one.  A stall is a task that stopped making progress inside
 #: its budget, so giving it the same budget again is how a stall becomes
@@ -8053,6 +8065,52 @@ class AutonomousAgent:
                 continue
         return cleared
 
+    def _open_terminal_state_decision(
+        self, plan_id: str, task_id: str
+    ) -> Optional[str]:
+        """The open question already asked about this task, if there is one.
+
+        A task that keeps crashing is asked about **once**.  The brake
+        trips again on the next crash, the audit runs again, and the
+        question would be asked again — and the panel would show the
+        same question nine times, which is nine times the operator has
+        to read it and once the information they need.
+
+        The question is identified by the triple the decision itself
+        carries: the plan, the source it was filed under, and the task
+        it is about.  A question about *another* task, or another kind
+        of question about this task, is a different question.
+
+        **Open means open.**  A question that is still ``pending`` or
+        ``paused`` is a question somebody may still answer, so the new
+        event reuses it instead of asking again.  A question that was
+        ``answered``, ``defaulted`` or marked ``unroutable`` is
+        settled, and a new terminal event is allowed to ask again — a
+        task that crashed once and was answered is a task that may
+        crash again, and the human who answered it should get to
+        answer the next one too.
+
+        A store that cannot be read answers **"no open question"**:
+        asking again is the safe direction — the worst case is one
+        duplicate row, and the best case is that the operator sees a
+        question that would otherwise have gone unasked.
+        """
+        try:
+            decisions = hitl_service.list_decisions(plan_id)
+        except Exception:  # noqa: BLE001 — a store that cannot be read asks again
+            return None
+        for decision in decisions:
+            if str(getattr(decision, "source", "")) != TERMINAL_STATE_DECISION_SOURCE:
+                continue
+            if str(getattr(decision, "task_id", "") or "") != task_id:
+                continue
+            if str(getattr(decision, "status", "")) not in _OPEN_DECISION_STATUSES:
+                continue
+            decision_id = str(getattr(decision, "decision_id", "") or "")
+            if decision_id:
+                return decision_id
+        return None
+
     def _request_terminal_state_decision(
         self, task: SubTask, verdict: Any, decision: Any,
     ) -> Optional[str]:
@@ -8063,6 +8121,13 @@ class AutonomousAgent:
         :meth:`_escalate_refiner_to_human` uses, and the only one a
         decision is written down by.  No notification, card or push is
         added here.
+
+        **The same question is asked once.**  A task that crashes
+        repeatedly trips the brake again and again, and each trip used
+        to put another identical question on the panel.  An open
+        question about the same task is reused instead — the operator
+        reads one question, and the human who answers it answers the
+        task, not the ninth copy of the question about it.
 
         Returns the decision id, or ``None`` when the question could not
         be asked.
@@ -8075,6 +8140,10 @@ class AutonomousAgent:
             return None
 
         from hitl.models import DecisionRequest
+
+        existing = self._open_terminal_state_decision(plan_id, task.id)
+        if existing:
+            return existing
 
         state = str(getattr(verdict, "state", "") or "")
         reason = str(getattr(decision, "reason", "") or getattr(verdict, "reason", ""))

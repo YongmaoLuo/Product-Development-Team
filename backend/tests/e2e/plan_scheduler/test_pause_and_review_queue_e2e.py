@@ -128,7 +128,17 @@ APPROVAL_ITEM_ID: str = "approval-item-1"
 #: The kind of decision the HITL plan asked under.  It is not the
 #: approval source — the approval stands on its wait, and a decision
 #: that claimed to be one would be counted twice.
-HITL_KIND: str = "failure_review"
+#:
+#: It is **not** the failure-review source either, and that is a rule
+#: rather than a preference (2026-12-12): a failure review is a
+#: question about a plan that **failed**, so it is only counted while
+#: the plan is still in a failure terminal phase — the same judgement
+#: the 「等待中」 table makes, so the two panels cannot disagree.  The
+#: plan in this world is ``queued`` (it is waiting to be run), so a
+#: failure review filed against it is a question about a state it has
+#: never been in.  This test is about the panel drawing the three
+#: groups, so the decision it files is an ordinary one.
+HITL_KIND: str = "execution"
 
 #: The question the pending decision asks.
 HITL_QUESTION: str = "这一步要重跑吗？"
