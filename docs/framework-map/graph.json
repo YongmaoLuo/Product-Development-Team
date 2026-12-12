@@ -889,7 +889,7 @@
             "source": {
               "anchor": "DEFAULT_MAX_VERIFICATION_ROUNDS =",
               "file": "backend/server.py",
-              "line": 834
+              "line": 835
             },
             "unit": "轮",
             "value": 4
@@ -969,7 +969,7 @@
       "ver-round": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
-          "source": "backend/server.py:834",
+          "source": "backend/server.py:835",
           "value": 4
         }
       ],
@@ -2202,7 +2202,7 @@
       "file": "backend/agent.py",
       "id": "exec-taskgraph",
       "label": "任务图分层",
-      "line": 1263,
+      "line": 1227,
       "stage": "execution"
     },
     {
@@ -2211,7 +2211,7 @@
       "file": "backend/agent.py",
       "id": "exec-micro",
       "label": "文件冲突微层",
-      "line": 2017,
+      "line": 1981,
       "stage": "execution"
     },
     {
@@ -2251,7 +2251,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 11111,
+      "line": 11075,
       "stage": "execution"
     },
     {
@@ -2279,7 +2279,7 @@
       "facts": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
-          "source": "backend/server.py:834",
+          "source": "backend/server.py:835",
           "value": 4
         }
       ],
@@ -2310,12 +2310,12 @@
       "stage": "verification"
     },
     {
-      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:15888）。",
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:16005）。",
       "facts": [],
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 15888,
+      "line": 16005,
       "stage": "verification"
     },
     {
@@ -2344,7 +2344,7 @@
       "file": "backend/verification_loop.py",
       "id": "ver-repair",
       "label": "修复回流",
-      "line": 8942,
+      "line": 8944,
       "stage": "verification"
     }
   ],

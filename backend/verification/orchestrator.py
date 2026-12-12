@@ -643,6 +643,36 @@ REPAIR_UNUSABLE_OPTIONS = (
 #: cannot be undone by replying later.
 REPAIR_UNUSABLE_DEFAULT_OPTION = "retry_generation"
 
+#: 2026-12-12 — the answers offered when the base-drift merge task was
+#: never picked up and the plan has stopped.
+#:
+#: This question is NOT the unusable-repair question, and the two must not
+#: be confused.  There the model said something nobody could turn into a
+#: repair task, and "ask the model again" was a real answer.  Here the
+#: merge task was written, the executor never took it, and the chain has
+#: already stopped (``loop_stopped`` / ``base_drift_never_progressed``) —
+#: nothing is retried, so offering ``retry_generation`` was a lie about
+#: what the code does.  An expired ``auto`` question recorded that lie as
+#: the answer.
+#:
+#: The three answers are the three things that are actually different from
+#: each other, and the default is the one the code really performs when
+#: nobody replies: the plan stays stopped, waiting for a human to
+#: reconcile the base by hand.
+BASE_DRIFT_NEVER_PROGRESSED_OPTIONS = (
+    "reconcile_base_by_hand",
+    "stop_waiting_for_human",
+    "terminate_plan",
+)
+
+#: What the base-drift question falls back to when nobody replies.
+#:
+#: The chain has already stopped on this branch: the plan is
+#: ``loop_stopped`` with ``base_drift_never_progressed`` and no further
+#: round is opened.  So the default has to name THAT — the plan waits for
+#: a human and does nothing on its own.
+BASE_DRIFT_NEVER_PROGRESSED_DEFAULT_OPTION = "stop_waiting_for_human"
+
 #: The answers a terminal question offers.
 #:
 #: The chain's terminal branch stopped — the repair path could not get
