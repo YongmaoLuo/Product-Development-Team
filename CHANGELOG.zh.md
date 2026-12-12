@@ -11,6 +11,13 @@
 
 ### 判定语义变更
 
+- **父任务依赖自己的 sibling 子任务时，调度器不再空转（`backend/agent.py`）。**
+  `_build_layers` 会把 sibling 子任务压到父任务被调度之后，而父任务的入度只有
+  在该 sibling 被发射之后才归零 —— 于是当父任务把自己的 sibling 写进
+  `depends_on` 时，两个条件永远无法同时成立，图构建器 100% CPU 自旋：执行器
+  起得来，却一个 `task_started` 都不发，永远推不动。现在这样的 sibling 按普通
+  任务调度；零进展守卫也让 sibling 之间成环的图收敛而不是自旋。不含这种形状
+  的任务图输出不变。
 - **DOM 合同层与 decision-change 标记现在在每个 PR 上跑
   （`.github/workflows/ci.yml`）。** 前端有三个渲染器，它们的契约就是产出的
   标记本身 —— 侧栏、计划详情卡、进度条 —— 过去只能靠手工检查，于是改坏

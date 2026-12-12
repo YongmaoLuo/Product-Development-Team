@@ -12,6 +12,16 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A parent task that depends on its own sibling subtask no longer spins the
+  scheduler (`backend/agent.py`).** `_build_layers` holds a sibling subtask back
+  until its parent has been scheduled, while the parent's in-degree only
+  reaches zero once the sibling has been emitted — so a parent that declared
+  its own sibling in `depends_on` made both conditions unsatisfiable and the
+  builder spun at 100% CPU forever: the executor came up, emitted no
+  `task_started` event and never advanced. Such a sibling is now scheduled as
+  an ordinary task, and a zero-progress guard makes the builder converge on a
+  cycle among siblings instead of spinning. Task graphs without that shape
+  keep byte-identical layers.
 - **The DOM contract layer and the decision-change marker now run on every
   pull request (`.github/workflows/ci.yml`).** The three frontend renderers
   whose contract is the markup they produce — the sidebar, the plan detail

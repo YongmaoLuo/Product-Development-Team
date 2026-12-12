@@ -119,7 +119,7 @@
     "exec-taskgraph": {
       "label": "任务图分层",
       "stage": "execution",
-      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2232）。",
+      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2322）。",
       "file": "backend/agent.py",
       "line": 1263,
       "anchor": "def _build_layers"
@@ -127,9 +127,9 @@
     "exec-micro": {
       "label": "文件冲突微层",
       "stage": "execution",
-      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:1984），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:1979），因此哨兵任务之间不冲突，可以并行。",
+      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2074），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2069），因此哨兵任务之间不冲突，可以并行。",
       "file": "backend/agent.py",
-      "line": 1927,
+      "line": 2017,
       "anchor": "def _build_micro_layers"
     },
     "exec-agents": {
@@ -143,9 +143,9 @@
     "exec-completion": {
       "label": "完成判据",
       "stage": "execution",
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10187）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10277）。",
       "file": "backend/agent.py",
-      "line": 10667,
+      "line": 10757,
       "anchor": "def _cross_verify_test_result"
     },
     "exec-split": {
