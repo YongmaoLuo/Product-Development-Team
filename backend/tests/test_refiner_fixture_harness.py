@@ -67,29 +67,28 @@ _NOISE_DIRS = frozenset({
     ".pdt",
     ".ruff_cache",
     ".mypy_cache",
-    # The HTML report of a coverage run -- the directory form of the
-    # same artifact ``_is_coverage_artifact`` names by file.
-    "htmlcov",
 })
 
 
-#: The coverage data files a coverage run drops into the working tree.
+#: The coverage artifacts a coverage run drops into the working tree.
 #:
 #: The repository root's ``.gitignore`` already classifies them as
-#: artifacts -- ``.coverage``, ``.coverage.*``, ``coverage.json`` and
-#: ``coverage.xml`` -- and the CI shard step points ``COVERAGE_FILE`` at
-#: ``.coverage.<shard>``.  Under ``pytest-cov`` with ``xdist`` every
-#: worker therefore writes its own
+#: artifacts -- ``.coverage``, ``.coverage.*``, ``coverage.json``,
+#: ``coverage.xml`` and the ``htmlcov/`` directory -- and the CI shard
+#: step points ``COVERAGE_FILE`` at ``.coverage.<shard>``.  Under
+#: ``pytest-cov`` with ``xdist`` every worker therefore writes its own
 #: ``backend/.coverage.<host>.pid<pid>.<rand>`` into the very tree the
 #: repository snapshot below walks, at whatever moment that worker
 #: finishes -- which is *inside* another worker's snapshot window.
 #:
 #: Those files belong to the tool, not to the replay, so the snapshot
 #: has to be blind to them.  To them and to nothing else: the rule is
-#: scoped by name rather than by "untracked" or "ignored", because a
+#: scoped by name rather than by "untracked" or by "ignored", because a
 #: rule that hid every untracked file would also hide a replay that
 #: escaped into the repository -- which is the one thing this snapshot
-#: exists to catch.
+#: exists to catch.  And it is applied to the repository snapshot only:
+#: the temporary tree keeps every file, because there every file is a
+#: fact about the replay.
 def _is_coverage_artifact(relative_path: str) -> bool:
     """True for the coverage artifacts the repository's ignore file names.
 
@@ -99,11 +98,15 @@ def _is_coverage_artifact(relative_path: str) -> bool:
     name starts with ".coverage" -- is never mistaken for one.
     """
     name = os.path.basename(relative_path)
-    return (
+    if (
         name == ".coverage"
         or name.startswith(".coverage.")
         or name in ("coverage.json", "coverage.xml")
-    )
+    ):
+        return True
+    # The directory form: the HTML report of a coverage run.
+    parts = Path(relative_path).parts
+    return bool(parts) and parts[0] == "htmlcov"
 
 
 def _tree(root: Path, ignore: Optional[Callable[[str], bool]] = None) -> Set[str]:
@@ -362,10 +365,16 @@ def test_replay_refine_writes_only_under_project_dir(
     fake_repo = tmp_path / "fake-repo"
     fake_repo.mkdir()
     (fake_repo / ".coverage.host.pid123.rand").write_text("x", encoding="utf-8")
+    (fake_repo / "htmlcov").mkdir()
+    (fake_repo / "htmlcov" / "index.html").write_text("<html>", encoding="utf-8")
     (fake_repo / "tasks.json").write_text("{}", encoding="utf-8")
     fake_snapshot = _tree(fake_repo, ignore=_is_coverage_artifact)
     assert ".coverage.host.pid123.rand" not in fake_snapshot, (
         "a coverage artifact must be invisible to the repository snapshot"
+    )
+    assert "htmlcov/index.html" not in fake_snapshot, (
+        "a coverage report directory must be invisible to the repository "
+        "snapshot"
     )
     assert "tasks.json" in fake_snapshot, (
         "a real file must be visible to the repository snapshot"
