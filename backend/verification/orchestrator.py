@@ -82,6 +82,12 @@ from verification.failure_fingerprint import (
     failure_fingerprint,
     fingerprint_rule,
 )
+
+#: 2026-12-13 (third review) — the sentinel that says "the verification
+#: plan has not been parsed yet".  It is **not** ``None``: a missing
+#: plan file caches as "no points", and that cache must be
+#: distinguishable from "nothing has been read yet".
+_PLAN_CACHE_UNSET = object()
 # 2026-11-17: the wording, the options and the default for the question
 # asked about a failed point that got no repair task — and for the
 # question asked about a point the environment never let the round judge
@@ -1050,7 +1056,9 @@ STATUS_INCONCLUSIVE = "INCONCLUSIVE"
 STOP_REASON_VERDICT_UNAVAILABLE = "verdict_unavailable"
 
 
-def _round_judged_nothing(report: Mapping, failed_count: int) -> bool:
+def _round_judged_nothing(
+    report: Mapping, failed_count: int, deviation_count: int = 0,
+) -> bool:
     """Did this round judge anything at all?
 
     A round that could not judge what it set out to judge is **not** a
@@ -1083,15 +1091,37 @@ def _round_judged_nothing(report: Mapping, failed_count: int) -> bool:
     the environment-blocked exit only ever applies to a round with
     nothing to repair.
 
+    2026-12-13 (third review): a **requirement deviation** is a real
+    failure, and it wins over this exit too.
+
+    The round that produced it *did* reach a verdict about the
+    deliverable — the verdict it reached is "this point does not do what
+    the requirement asked".  The predicate used to read the round's
+    *statuses* only, so a round whose points were all ``DEFERRED`` (or
+    ``INCONCLUSIVE``, or ``UNKNOWN``, or taken out by the environment)
+    was declared "judged nothing" **even when the same report carried a
+    deviation** — and the deviation was dropped on the floor: the round
+    stopped with ``loop_stopped``, no repair task was built, and the
+    plan parked with the requirement unmet and nobody told.
+
     Args:
         report: The round's report.
         failed_count: The round's failure count (already net of the
             points the plan voided).
+        deviation_count: The round's **counted** deviation count — the
+            deviations about points the plan still asks for (already net
+            of the voided points, so the two counts speak about the same
+            set of criteria).
 
     Returns:
         ``True`` when the round judged nothing.
     """
     if failed_count:
+        return False
+    if deviation_count:
+        # The round reached a verdict about the deliverable — a
+        # deviation **is** that verdict.  It is not a round that judged
+        # nothing, so the repair path is the one that applies.
         return False
     if report.get("environment_blocked") is True:
         return True
@@ -1290,7 +1320,9 @@ def _judged_nothing_cycle_result(report: Mapping) -> dict:
     }
 
 
-def _all_failed_are_exhausted_infra(report: Any) -> bool:
+def _all_failed_are_exhausted_infra(
+    report: Any, deviation_count: int = 0,
+) -> bool:
     """Did the environment swallow **every** failure of this round?
 
     The infra terminal (2026-11-03) says a point was **never asked**:
@@ -1318,8 +1350,17 @@ def _all_failed_are_exhausted_infra(report: Any) -> bool:
     ``verification_results``, is read as "no infra terminal" — the exit
     is the rare thing, and the rare thing has to be *proved*.
 
+    2026-12-13 (third review): a **requirement deviation** is a real
+    defect as well, so it wins over this exit the same way a ``FAILED``
+    verdict does.  The predicate read the round's entries only, so a
+    round whose deviations were its only failures was swallowed by the
+    infra exit: the chain stopped with ``infrastructure_unresolved``
+    and the deviation was never repaired.
+
     Args:
         report: The round's report.
+        deviation_count: The round's **counted** deviation count — the
+            deviations about points the plan still asks for.
 
     Returns:
         ``True`` when the round's failures are all exhausted infra
@@ -1341,6 +1382,18 @@ def _all_failed_are_exhausted_infra(report: Any) -> bool:
             # A real defect: the chain has something to work on, so it
             # keeps its repair path.
             return False
+    if deviation_count:
+        # 2026-12-13 (third review): a **requirement deviation** is a
+        # real defect too, and the predicate used to look at the round's
+        # FAILED entries only.
+        #
+        # So a round that carried a deviation *and* an exhausted infra
+        # terminal was declared "all failures are infra" — the
+        # deviation was swallowed by the infra exit, the chain stopped
+        # with ``infrastructure_unresolved``, and the requirement was
+        # never met.  The environment ate some points; it did not
+        # exonerate the ones it did not eat.
+        return False
     return has_infra_terminal
 
 
@@ -1875,6 +1928,22 @@ class VerificationOrchestrator:
             self._load_failure_history()
         )
         self._failure_history_seeded = False
+        # 2026-12-13 (third review) — the verification plan is read
+        # **once per plan state**, not once per question.
+        #
+        # The plan file was re-read on every call to
+        # ``_verification_point_definitions``: the triage asks for the
+        # definitions once per verification point, the failure-set
+        # builders ask again, and the deviation export asks once more —
+        # so a plan with eighty points was parsed dozens of times per
+        # round, on a file that can be a megabyte.
+        #
+        # The cache is keyed on the plan file's own identity (its size and
+        # its modification time in nanoseconds), so a plan that **changes**
+        # is read again: the cache never serves a stale plan, it only
+        # stops the same plan from being parsed again and again.
+        self._plan_definitions_cache: Dict[str, Dict[str, Any]] = {}
+        self._plan_definitions_cache_key: Any = _PLAN_CACHE_UNSET
         # 2026-09-19: the same-failure tracking used to live ONLY in this
         # instance's memory — precisely the hole the paragraph above
         # describes for the failure history, and it was never closed for
@@ -2669,7 +2738,7 @@ class VerificationOrchestrator:
 
     def _round_fingerprint_records(
         self, report: Dict[str, Any],
-    ) -> Dict[str, Dict[str, str]]:
+    ) -> Dict[str, Dict[str, Any]]:
         """The fingerprint **and the rule** of every point that failed.
 
         One record per point — the point is the unit the payload
@@ -2688,8 +2757,25 @@ class VerificationOrchestrator:
         legacy rule give the same failure two different values, and
         comparing those reads a change of instrument as a change of
         defect.
+
+        2026-12-12 (second review): a **requirement deviation** is a
+        failure like any other, so it gets a fingerprint like any other.
+        Before this it had none — the same-fingerprint cap
+        (:data:`_MAX_SAME_FINGERPRINT_REPAIRS`) could therefore never
+        reach a deviating point, and a deviation the repair model kept
+        failing to fix was repaired for ever.
+
+        The deviation's fingerprint is built from its **structured
+        identity** — the report's own ``type`` / ``severity`` — and from
+        its description only when the report carries neither.  The
+        description is prose the judgment layer rewrites from round to
+        round, and a fingerprint that tracks the wording is the exact
+        bug the identity rule was written to fix (2026-10-27): "the root
+        cause moved" would mean "the report was worded differently".
+        The deviation's full text still travels on the record
+        (``deviation``) and in the failure history.
         """
-        out: Dict[str, Dict[str, str]] = {}
+        out: Dict[str, Dict[str, Any]] = {}
         for entry in self._report_failure_entries(report):
             if not isinstance(entry, dict):
                 continue
@@ -2713,6 +2799,37 @@ class VerificationOrchestrator:
                     failed_cases=case_ids,
                 ),
                 "rule": fingerprint_rule(failed_cases=case_ids),
+            }
+        # 2026-12-12 (second review): the deviations, through the one
+        # export (:meth:`_deviation_entries`).  A point that is both
+        # FAILED and deviant keeps the verdict's fingerprint — the
+        # verdict is the fresher reading, exactly as in the loop above.
+        for dev in self._deviation_entries(report):
+            vp_id = str(dev.get("vp_id") or "").strip()
+            if not vp_id or vp_id in out:
+                continue
+            label = ": ".join(
+                part for part in (
+                    str(dev.get("deviation_type") or "").strip(),
+                    str(dev.get("severity") or "").strip(),
+                ) if part
+            )
+            description = str(dev.get("description") or "")
+            out[vp_id] = {
+                "fingerprint": failure_fingerprint(
+                    vp_id=vp_id,
+                    failure_class=str(dev.get("failure_class") or ""),
+                    failed_assertions=None,
+                    command=None,
+                    first_error_line=label or description or None,
+                    failed_cases=None,
+                ),
+                "rule": fingerprint_rule(failed_cases=None),
+                # The marker and the deviation's own words travel with
+                # the record, so a reader can see *what* deviated
+                # without opening the report.
+                "requirement_deviation": True,
+                "deviation": description,
             }
         return out
 
@@ -3193,6 +3310,28 @@ class VerificationOrchestrator:
             carries ``negative_control_inconclusive``, because an
             environment problem is not a statement about the task.
 
+        2026-12-12 (second review): a **requirement deviation** is
+        neither red nor green, and it is not judged at all.  A
+        deviation says "this point does not do what the requirement
+        asked" — the point's own check **passed**, which is what makes
+        it a deviation.  So the VP's command is green on the pre-repair
+        tree by construction, and the gate read that green as "this
+        task does not verify the defect it claims to fix": the task was
+        refused (``rejected_unverifiable``), handed back to the
+        generator, which could only produce the same green command
+        again — so the deviation bought **no** repair task, and the
+        round parked on ``failures_without_repair_tasks`` with the
+        deviation still there.
+
+        The deviation's failure is proved by the verification report —
+        the deviation itself — so the gate skips such a task and says
+        so (``negative_control_skipped_requirement_deviation``).  It is
+        neither a green nor a red: the command was never run, and no
+        verdict about the task was reached.  The repair task for a
+        deviation does not carry the VP's own (green) command at all —
+        see ``repair_generator.RepairTaskAssembler._resolve_test_command``
+        — so nothing here is left unverified.
+
         Only repair tasks are judged — a row with no ``failed_vp_id`` is
         not a repair and is left alone.
 
@@ -3215,6 +3354,22 @@ class VerificationOrchestrator:
         kept: List[Dict[str, Any]] = []
         records: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
+        # 2026-12-12 (second review): the points whose failure is a
+        # **requirement deviation** and nothing else.  Read from the
+        # round's own candidates, so a task the assembler built for one
+        # of them is recognised even when the task dict itself carries
+        # no marker.
+        #
+        # A point that both FAILED *and* deviated is **not** in this
+        # set: its failure is proved by the verdict, its command is red,
+        # and its gate stays exactly as it was.  Only a point whose own
+        # check passed (or was never judged) is skipped — there the
+        # command is green by construction and proves nothing.
+        deviation_only_vp_ids = {
+            str(vp.get("id") or "").strip()
+            for vp in (failed_vps or [])
+            if isinstance(vp, dict) and vp.get("requirement_deviation_only")
+        }
         for task in repair_tasks:
             if not isinstance(task, dict):
                 kept.append(task)
@@ -3225,6 +3380,61 @@ class VerificationOrchestrator:
                 kept.append(task)
                 continue
             task_id = str(task.get("id") or "")
+            if task.get("requirement_deviation_only") or (
+                vp_id in deviation_only_vp_ids
+            ):
+                # 2026-12-12 (second review): a deviation's failure is
+                # proved by the verification report, not by a command
+                # that has to be red first.  The point's own check
+                # passed — that is what a deviation *is* — so the command
+                # the task would carry is green by construction, and
+                # judging it green refused the repair (and the
+                # regeneration could only produce the same green
+                # command again, so the deviation bought no task at
+                # all).
+                #
+                # The gate is skipped, and the skip is **recorded**: it
+                # is neither green nor red, and an operator reading the
+                # round has to be able to tell "this task was not
+                # judged" from "this task was judged and passed".
+                record = {
+                    "task_id": task_id,
+                    "vp_id": vp_id,
+                    "verdict": "skipped",
+                    "exit_code": None,
+                    "reason": (
+                        "the failure is a requirement deviation — it is "
+                        "proved by the verification report, not by a "
+                        "command that has to be red before the repair"
+                    ),
+                    "test_command": str(task.get("test_command") or ""),
+                    "cwd": str(self._negative_control_cwd(task)),
+                    "uncommitted_changes": None,
+                    "round": int(round_number),
+                    "status": "negative_control_skipped_requirement_deviation",
+                    "dispatched": True,
+                }
+                records.append(record)
+                kept.append(task)
+                print(
+                    f"[Repair] round {round_number}: negative control "
+                    f"SKIPPED {task_id or '(unnamed)'} for {vp_id} — the "
+                    f"failure is a requirement deviation, so the report "
+                    f"proves it and no pre-red command can. Dispatching."
+                )
+                self._log_audit(
+                    "repair_task_negative_control_skipped_requirement_deviation",
+                    f"the task repairs a requirement deviation, whose "
+                    f"failure is proved by the verification report — the "
+                    f"negative control does not judge it (round "
+                    f"{round_number})",
+                    data={
+                        "plan_id": self.plan_dir.name,
+                        "round": round_number,
+                        **record,
+                    },
+                )
+                continue
             command = str(task.get("test_command") or "")
             cwd = self._negative_control_cwd(task)
             result = evidence_gates.run_negative_control(
@@ -3478,6 +3688,79 @@ class VerificationOrchestrator:
         if self._triage_judge is None:
             self._triage_judge = VPTriageJudge(coding_tool=self.coding_tool)
         return self._triage_judge
+
+    def _deviation_entries(
+        self, report: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """The report's requirement deviations — through the **one** export.
+
+        2026-12-12 (second review).  "What failed" used to be computed
+        five times over: the reader walked ``requirement_deviations``,
+        the history builder walked it again, the fingerprint builder
+        walked the *results* only, the terminal list walked the results,
+        and the triage payload read whatever the results said.  Five
+        readings of one report, four answers — and the round that
+        mattered (a point that passed its check but deviates from the
+        requirement) was invisible to three of them.
+
+        :func:`verification.verification_report_reader.requirement_deviation_entries`
+        is the single reading.  This method is the orchestrator's way
+        of asking it: it hands over the plan's own points so the export
+        can answer "is this point still defined?" by the same rule the
+        FAILED path uses, and it points the export at the plan's report
+        file so every record carries the JSON pointer that locates the
+        deviation in it.
+        """
+        from verification.verification_report_reader import (
+            requirement_deviation_entries,
+        )
+
+        # Defensive by contract: an orchestrator that was built without
+        # a plan directory knows nothing about which points are defined,
+        # and an unknown plan has no say in that question.
+        plan_dir = getattr(self, "plan_dir", None)
+        definitions: Dict[str, Dict[str, Any]] = {}
+        report_path = None
+        if plan_dir is not None:
+            definitions = self._verification_point_definitions()
+            report_path = Path(plan_dir) / "verification_report.json"
+        return requirement_deviation_entries(
+            report, definitions,
+            plan_known=bool(definitions),
+            report_path=report_path,
+        )
+
+    def _counted_deviation_entries(
+        self, report: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """The deviations that count as failures of **this** round.
+
+        2026-12-13 (third review).  A deviation is a failure of the
+        deliverable — but not of a criterion the plan no longer asks
+        for.  The FAILED path already took the voided points out of its
+        failure set (the plan retired them, or never defined them); the
+        deviation path did not, so a deviation about ``VP-999`` — a point
+        no plan ever wrote down — landed in the terminal card's list of
+        failed points and in the round's failure count.
+
+        This is the **one** place that answers "which deviations count",
+        so the round's failure count, the terminal list and the judged-
+        nothing exit cannot disagree about it.
+
+        Args:
+            report: The round's report.
+
+        Returns:
+            The counted deviations, in the report's order.
+        """
+        deviations = self._deviation_entries(report)
+        void = self._obsolete_vp_ids() | self._undefined_vp_ids(report)
+        if not void:
+            return list(deviations)
+        return [
+            dev for dev in deviations
+            if str(dev.get("vp_id") or "").strip() not in void
+        ]
 
     def _report_failure_entries(self, report: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Every result entry of the report, the freshest first.
@@ -5142,6 +5425,21 @@ class VerificationOrchestrator:
             return []
         entries = self._terminal_entries_by_id(report)
         definitions = self._verification_point_definitions()
+        # 2026-12-13 (third review): a deviating point's own entry says
+        # ``PASSED`` and carries ``actual_result: ok`` — so the card and
+        # the CPEA archive read "VP-022 PASSED … ok" for a point that is
+        # in the **failure** list.  The list was right (the deviation is
+        # a failure) and the text was wrong.
+        #
+        # So the deviation's own words are used for a deviating point —
+        # its type as the status, its description (and severity) as the
+        # result — from the same source
+        # (:meth:`_terminal_failed_points` reads the same records).
+        deviations: Dict[str, List[Dict[str, Any]]] = {}
+        for dev in self._deviation_entries(report):
+            vp_id = str(dev.get("vp_id") or "").strip()
+            if vp_id:
+                deviations.setdefault(vp_id, []).append(dev)
         points: List[Dict[str, str]] = []
         for raw_id in failed_vp_ids:
             vp_id = str(raw_id or "").strip()
@@ -5149,15 +5447,29 @@ class VerificationOrchestrator:
                 continue
             entry = entries.get(vp_id) or {}
             definition = definitions.get(vp_id) or {}
+            devs = deviations.get(vp_id) or []
+            status = self._terminal_entry_status(entry)
+            actual_result = entry.get("actual_result")
+            if devs:
+                deviation_type = str(devs[0].get("deviation_type") or "").strip()
+                if deviation_type:
+                    status = deviation_type.upper()
+                severity = str(devs[0].get("severity") or "").strip()
+                description = " | ".join(
+                    str(dev.get("description") or "").strip()
+                    for dev in devs
+                    if str(dev.get("description") or "").strip()
+                )
+                actual_result = (
+                    f"{severity}: {description}" if severity else description
+                )
             points.append({
                 "id": vp_id,
-                "status": self._terminal_entry_status(entry),
+                "status": status,
                 "title": self._terminal_fallback_text(
                     definition.get("title") or entry.get("title"),
                 ),
-                "actual_result": self._terminal_fallback_text(
-                    entry.get("actual_result"),
-                ),
+                "actual_result": self._terminal_fallback_text(actual_result),
             })
         return points
 
@@ -5282,6 +5594,27 @@ class VerificationOrchestrator:
                 vp_id = str(raw_id or "").strip()
                 if vp_id:
                     merged.add(vp_id)
+        # 2026-12-12 (second review): the terminal list and the
+        # orchestrator's own failure set must be the **same** set, so the
+        # deviations are read through the one export
+        # (:meth:`_deviation_entries`) and added here as well.  A
+        # deviation is a failure of the deliverable even when the point's
+        # own check passed — and a list that says "nothing failed" while
+        # the round parked the plan is exactly the dead end this closes.
+        #
+        # 2026-12-13 (third review): the **counted** deviations
+        # (:meth:`_counted_deviation_entries`) — a deviation about a
+        # point the plan retired, or never defined, is not a failure of
+        # the deliverable.  The FAILED side of this list already
+        # subtracted the voided points; the deviation side did not, so
+        # ``VP-999`` (a point no plan ever wrote down) landed in the
+        # terminal card's list of failed points.
+        deviation_ids: Set[str] = set()
+        for dev in self._counted_deviation_entries(report):
+            vp_id = str(dev.get("vp_id") or "").strip()
+            if vp_id:
+                deviation_ids.add(vp_id)
+                merged.add(vp_id)
         if not merged:
             return []
         entries = (
@@ -5294,6 +5627,16 @@ class VerificationOrchestrator:
             if entry is None:
                 # The report says nothing about this point: there is no
                 # evidence that it passed, so it stays in the list.
+                failed.append(vp_id)
+                continue
+            if vp_id in deviation_ids:
+                # 2026-12-12 (second review): the point's newest entry
+                # says PASSED, but the round found a requirement
+                # deviation on it — so it IS a failure of the
+                # deliverable, and the list must name it.  Filtering it
+                # out here is what made the terminal question ask about
+                # "no failed points" while the plan was parked for a
+                # deviation.
                 failed.append(vp_id)
                 continue
             if self._terminal_entry_status(entry) in (
@@ -5395,7 +5738,11 @@ class VerificationOrchestrator:
         One record per failed point, carrying exactly six keys: what the
         point **asked for** (``title`` / ``expected_result``), how it
         **failed** (``failure_class`` / ``verdict``) and how long the
-        same failure has been **repeating** (``consecutive_rounds``).
+        same failure has been **repeating** (``consecutive_rounds``) —
+        plus, since 2026-12-13, the **deviation marker**
+        (``requirement_deviation`` / ``requirement_deviation_only`` /
+        ``deviation_type`` / ``deviation_severity``), which the HITL
+        terminal path reads back to build the repair tasks.
 
         The plan file wins over the report for the two fields that say
         what the point asked for: the plan is where the criterion was
@@ -5413,6 +5760,15 @@ class VerificationOrchestrator:
         entries = self._terminal_entries_by_id(report)
         definitions = self._verification_point_definitions()
         counts = self._terminal_repeat_counts(report, failed_vp_ids)
+        # 2026-12-12 (second review): a deviating point's verdict text
+        # is its **deviation**.  Its own entry says PASSED and carries
+        # "ok", so the terminal analysis was told the point passed while
+        # the plan was parked for it.
+        deviations: Dict[str, Dict[str, Any]] = {}
+        for dev in self._deviation_entries(report):
+            vp_id = str(dev.get("vp_id") or "").strip()
+            if vp_id and vp_id not in deviations:
+                deviations[vp_id] = dev
         points: List[Dict[str, Any]] = []
         for raw_id in failed_vp_ids:
             vp_id = str(raw_id).strip()
@@ -5420,6 +5776,25 @@ class VerificationOrchestrator:
                 continue
             entry = entries.get(vp_id) or {}
             definition = definitions.get(vp_id) or {}
+            verdict = self._terminal_reason_text(entry)
+            dev = deviations.get(vp_id)
+            if dev is not None:
+                description = str(dev.get("description") or "")
+                if description and description not in verdict:
+                    verdict = (
+                        f"{verdict} | requirement deviation: {description}"
+                        if verdict
+                        else description
+                    )
+            # The entry's **own** class wins: a point the environment
+            # gave up on is an ``infra`` failure even when it also
+            # deviated.  Only when the entry names no class does the
+            # deviation's class (deliverable_defect — or
+            # criterion_defect for a point the plan never defined) take
+            # over.
+            failure_class = self._failure_class_of_entry(vp_id, entry)
+            if dev is not None and not str(entry.get("failure_class") or ""):
+                failure_class = str(dev.get("failure_class") or failure_class)
             points.append({
                 "id": vp_id,
                 "title": str(
@@ -5430,9 +5805,37 @@ class VerificationOrchestrator:
                     or entry.get("expected_result")
                     or ""
                 ),
-                "failure_class": self._failure_class_of_entry(vp_id, entry),
+                "failure_class": failure_class,
                 "consecutive_rounds": counts.get(vp_id, 0),
-                "verdict": self._terminal_reason_text(entry),
+                "verdict": verdict,
+                # 2026-12-13 (third review): the deviation **marker**
+                # travels with the point.
+                #
+                # This record is what the terminal decision writes to
+                # disk, and the HITL terminal path reads it back to
+                # build the repair tasks
+                # (:func:`hitl.terminal_decision_port.failed_vps_from_record`).
+                # The conversion used to copy only the id, the title,
+                # the priority, the verdict and the class — so the
+                # assembler could not tell a deviating point from an
+                # ordinary one, fell back to the point's **own** (green)
+                # command, and the task was skipped by the executor's
+                # pre-flight: the deviation was never repaired.
+                "requirement_deviation": dev is not None,
+                # The deviation is the **only** reason this point is a
+                # failure when its own verdict says so (a point whose
+                # entry says FAILED failed on its own account — its
+                # command is red and its gate stays exactly as it was).
+                "requirement_deviation_only": (
+                    dev is not None
+                    and self._terminal_entry_status(entry) != "FAILED"
+                ),
+                "deviation_type": (
+                    str(dev.get("deviation_type") or "") if dev is not None else ""
+                ),
+                "deviation_severity": (
+                    str(dev.get("severity") or "") if dev is not None else ""
+                ),
             })
         return points
 
@@ -5948,11 +6351,44 @@ class VerificationOrchestrator:
         The plan is the only place that knows what a point *asked for*
         (its title, expected result, verification method and test
         command) — the report only knows how it went.
+
+        2026-12-13 (third review): the plan is parsed **once per plan
+        state**.  The file was re-read on every call — the triage asks
+        once per verification point, the failure-set builders ask again,
+        the deviation export asks once more — so a big plan was parsed
+        dozens of times per round.
+
+        The cache key is the plan file's own identity (size + mtime in
+        nanoseconds), so a plan that changes is read again.  A missing or
+        unreadable plan caches as "no points", and is re-read when the
+        file appears.
         """
+        key = self._verification_plan_cache_key()
+        # ``getattr`` with the sentinel: an orchestrator that was built
+        # without ``__init__`` (the tests do that) has no cache yet, and
+        # must not be asked for one.
+        if key == getattr(self, "_plan_definitions_cache_key", _PLAN_CACHE_UNSET):
+            return dict(getattr(self, "_plan_definitions_cache", {}))
         payload = self._read_verification_plan()
-        if payload is None:
-            return {}
-        return self._verification_points_of(payload)
+        definitions = (
+            {} if payload is None else self._verification_points_of(payload)
+        )
+        self._plan_definitions_cache = definitions
+        self._plan_definitions_cache_key = key
+        return dict(definitions)
+
+    def _verification_plan_cache_key(self) -> Any:
+        """The plan file's identity — what makes the parsed plan stale.
+
+        ``None`` when the file cannot be stat'ed at all (no plan yet):
+        the caller then re-reads every time, which is correct — there is
+        nothing to be stale about.
+        """
+        try:
+            stat = (Path(self.plan_dir) / "verification_plan.json").stat()
+        except (OSError, TypeError, ValueError):
+            return None
+        return (stat.st_size, stat.st_mtime_ns)
 
     def _verification_points_of(
         self, payload: Dict[str, Any],
@@ -6037,13 +6473,14 @@ class VerificationOrchestrator:
         guard (:func:`verification_agent.vp_dispatch_gaps`) and the repair
         gate use.
         """
-        payload = self._read_verification_plan()
-        if payload is None:
-            # The plan could not be read: nothing is voided.
-            return set()
-        definitions = self._verification_points_of(payload)
+        # 2026-12-13 (third review): the plan is read through the **cached**
+        # accessor, so the round reads it once and not once per question.
+        # The two answers are the same by construction: an unreadable
+        # plan and a plan that declares no point both void nothing.
+        definitions = self._verification_point_definitions()
         if not definitions:
-            # The plan declares no point at all: nothing is voided.
+            # The plan could not be read, or it declares no point at
+            # all: nothing is voided.
             return set()
         failed_ids = self._extract_failed_ids(report)
         # The ids are compared as the plan spells them (``str`` + stripped)
@@ -6055,6 +6492,46 @@ class VerificationOrchestrator:
             if str(vp_id).strip() and str(vp_id).strip() not in definitions
         }
 
+    def _deviations_for(
+        self, vp_id: str, report: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """**Every** requirement deviation of this point in this round.
+
+        2026-12-12 (second review).  The one export's per-point view:
+        :meth:`_deviation_entries` reads the report, this picks the
+        point's deviations out of it.
+
+        2026-12-13 (third review): **all** of them, not the first one.
+        The per-point view used to stop at the first match, so a point
+        with two deviations was classified on one of them: the triage
+        judge was handed the first deviation's text and nothing about
+        the second, and the failure history recorded one failure where
+        the report held two.  A point can carry several deviations —
+        the report says "this point deviates from the requirement" once
+        per deviation, and each one names a different thing the
+        deliverable got wrong.
+        """
+        target = str(vp_id or "").strip()
+        if not target:
+            return []
+        return [
+            dev for dev in self._deviation_entries(report)
+            if str(dev.get("vp_id") or "").strip() == target
+        ]
+
+    def _deviation_for(
+        self, vp_id: str, report: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """This point's **first** requirement deviation — or ``None``.
+
+        Kept for the callers that want one record (the class of the
+        point's failure).  The triage payload and the failure history
+        read :meth:`_deviations_for` instead, because they must see
+        every deviation of the point.
+        """
+        deviations = self._deviations_for(vp_id, report)
+        return deviations[0] if deviations else None
+
     def _triage_vp_payload(self, vp_id: str, report: Dict[str, Any]) -> Dict[str, Any]:
         """The verification point as the judge should see it.
 
@@ -6064,6 +6541,20 @@ class VerificationOrchestrator:
         definition comes from ``verification_plan.json`` and the
         recorded failure from the report — the two halves of what the
         judge is allowed to know.
+
+        2026-12-12 (second review): a **requirement deviation** is the
+        recorded failure of a point whose own check passed, so the
+        payload has to carry it.  Before this, the judge was handed
+        ``status: PASSED, actual_result: ok`` — the point's own passing
+        verdict — and the deviation's text nowhere at all.  The judge
+        was asked to classify a failure it could not read, and every
+        quote it produced had to come from the word "ok".
+
+        So for a deviating point the payload says so explicitly:
+        ``requirement_deviation`` is ``True``, the deviation's
+        ``description`` / ``type`` / ``severity`` travel under their own
+        names, and the description is folded into ``actual_result`` —
+        the field the judge is allowed to quote from.
         """
         payload: Dict[str, Any] = {"id": vp_id}
         definition = self._verification_point_definitions().get(vp_id)
@@ -6074,6 +6565,54 @@ class VerificationOrchestrator:
                 continue
             payload.update(entry)
             break
+        devs = self._deviations_for(vp_id, report)
+        if not devs:
+            return payload
+        descriptions = [
+            str(dev.get("description") or "").strip() for dev in devs
+        ]
+        descriptions = [text for text in descriptions if text]
+        evidences = [
+            str(dev.get("evidence") or "").strip() for dev in devs
+        ]
+        evidences = [text for text in evidences if text]
+        payload["requirement_deviation"] = True
+        # 2026-12-13 (third review): **every** deviation of the point
+        # travels in the payload.  The per-point view used to stop at
+        # the first one, so the judge was asked to classify a failure
+        # it could only read half of.
+        payload["deviation"] = " | ".join(descriptions)
+        payload["deviation_type"] = " | ".join(
+            str(dev.get("deviation_type") or "").strip() for dev in devs
+        )
+        payload["deviation_severity"] = " | ".join(
+            str(dev.get("severity") or "").strip() for dev in devs
+        )
+        payload["deviation_evidence"] = " | ".join(evidences)
+        for description in descriptions:
+            current = str(payload.get("actual_result") or "")
+            if description not in current:
+                payload["actual_result"] = (
+                    f"{current} | requirement deviation: {description}"
+                    if current
+                    else description
+                )
+        for deviation_evidence in evidences:
+            current_evidence = str(payload.get("evidence") or "")
+            if deviation_evidence not in current_evidence:
+                payload["evidence"] = (
+                    f"{current_evidence} | requirement deviation: "
+                    f"{deviation_evidence}"
+                    if current_evidence
+                    else deviation_evidence
+                )
+        failure_class = str(devs[0].get("failure_class") or "")
+        if failure_class and not str(payload.get("failure_class") or ""):
+            # The entry's **own** class wins: a point the environment
+            # gave up on is an ``infra`` failure even when it also
+            # deviated.  Only when the entry names no class does the
+            # deviation's class take over.
+            payload["failure_class"] = failure_class
         return payload
 
     def _triage_failure_history(
@@ -6085,21 +6624,59 @@ class VerificationOrchestrator:
         entries are merged further down, after the loop-control
         decision), so the current round's record is appended here: the
         judge has to see the failure it is asked to classify.
+
+        2026-12-12 (second review): a deviating point's recorded
+        failure is the **deviation**.  Its own entry says ``PASSED``
+        and carries ``actual_result: ok``, so appending that verbatim
+        gave the judge a "failure" whose whole text was the word "ok" —
+        and the judge's quote had to be copied from it.  The deviation's
+        description (and its evidence) is therefore the text that goes
+        in, for a point that deviated.
         """
         history: List[Dict[str, Any]] = [
             dict(entry)
             for entry in (self._failure_history.get(vp_id) or [])
             if isinstance(entry, dict)
         ]
+        devs = self._deviations_for(vp_id, report)
         for entry in self._report_failure_entries(report):
             if str(entry.get("id") or "").strip() != vp_id:
                 continue
-            history.append({
+            record = {
                 "round": round_number,
                 "actual_result": str(entry.get("actual_result", "") or ""),
                 "evidence": str(entry.get("evidence", "") or ""),
                 "failure_class": str(entry.get("failure_class", "") or ""),
-            })
+            }
+            # 2026-12-13 (third review): **every** deviation of the point
+            # goes in, not only the first one — the history is what the
+            # next round's judge reads about this point's failures.
+            for dev in devs:
+                description = str(dev.get("description") or "")
+                deviation_evidence = str(dev.get("evidence") or "")
+                if description and description not in record["actual_result"]:
+                    record["actual_result"] = (
+                        f"{record['actual_result']} | requirement deviation: "
+                        f"{description}"
+                        if record["actual_result"]
+                        else description
+                    )
+                if deviation_evidence and (
+                    deviation_evidence not in record["evidence"]
+                ):
+                    record["evidence"] = (
+                        f"{record['evidence']} | requirement deviation: "
+                        f"{deviation_evidence}"
+                        if record["evidence"]
+                        else deviation_evidence
+                    )
+            if devs:
+                failure_class = str(devs[0].get("failure_class") or "")
+                if failure_class and not record["failure_class"]:
+                    # The entry's own class wins (see
+                    # :meth:`_triage_vp_payload`).
+                    record["failure_class"] = failure_class
+            history.append(record)
             break
         return history
 
@@ -7254,7 +7831,17 @@ class VerificationOrchestrator:
             if r.get("status") == "FAILED"
             and str(r.get("id") or "").strip() not in void_vp_ids
         )
-        deviation_count = len(report.get("requirement_deviations", []))
+        # 2026-12-12 (second review): the round's deviations are read
+        # through the one export (:meth:`_deviation_entries`), so this
+        # count and the reader's candidate list cannot disagree.
+        #
+        # 2026-12-13 (third review): the count is the **counted** one
+        # (:meth:`_counted_deviation_entries`) — the deviations about
+        # points the plan still asks for.  A deviation about a point the
+        # plan retired (or never defined) is not a failure of the
+        # deliverable, exactly as a FAILED verdict about that point is
+        # not; the two counts have to speak about the same criteria.
+        deviation_count = len(self._counted_deviation_entries(report))
 
         # 2026-10-27 (R5): a round that judged **nothing** is not a
         # failure of the deliverable.
@@ -7290,7 +7877,7 @@ class VerificationOrchestrator:
         # verdict: a round with no entry at all (``PASSED`` + an empty
         # ``verification_results``) has no verdict to give and must keep
         # passing.
-        if _round_judged_nothing(report, failed_count):
+        if _round_judged_nothing(report, failed_count, deviation_count):
             # This round recorded no failure, so it must not leave the
             # same-cause counter pointing at the previous round's
             # failures — same bookkeeping as a passing round.
@@ -7380,7 +7967,7 @@ class VerificationOrchestrator:
         # ``status`` and the flag beside it.  A real defect still wins:
         # the predicate is false while any failure without the terminal
         # is left, so a mixed round keeps its repair path.
-        if _all_failed_are_exhausted_infra(report):
+        if _all_failed_are_exhausted_infra(report, deviation_count):
             # This round recorded no verdict, so it must not leave the
             # same-cause counter pointing at the previous round's
             # failures — same bookkeeping as a passing round.
@@ -7409,7 +7996,26 @@ class VerificationOrchestrator:
             return _infrastructure_unresolved_cycle_result(report)
 
         # PASSED or PARTIAL with no real failures → treat as passed
-        if overall_status == "PASSED" or (overall_status == "PARTIAL" and failed_count == 0 and deviation_count == 0):
+        #
+        # 2026-12-12 (second review): a round that carries **requirement
+        # deviations** is not a passed round.  A deviation says "this
+        # point does not do what the requirement asked" — it is a
+        # failure of the deliverable, and the orchestrator's own failure
+        # set has counted it as one since 2026-09-08.  The old condition
+        # looked at the deviations only on its second disjunct, so a
+        # report whose ``overall_status`` said PASSED short-circuited
+        # here and the repair path never ran at all.
+        #
+        # The report's own verdict now agrees: the derivation
+        # (:func:`verification_agent._derive_overall_status`) reads the
+        # deviations and calls such a round PARTIAL.  The check below
+        # stands on its own as well, so a report written before that
+        # change — or by hand — cannot buy its way past the repair path
+        # on its ``overall_status`` alone.
+        if deviation_count == 0 and (
+            overall_status == "PASSED"
+            or (overall_status == "PARTIAL" and failed_count == 0)
+        ):
             self._previous_failed_ids = None
             self._consecutive_same_failure_rounds = 0
             self._last_round = round_number
@@ -7461,6 +8067,20 @@ class VerificationOrchestrator:
             }
 
         # --- Failure path ---
+        # 2026-12-13 (third review): the round reached this path with a
+        # **requirement deviation** in it.  The environment may have
+        # eaten some of the round's points as well — those are still the
+        # operator's business, and the question about them used to be
+        # raised by the infra exit, which this round does not take (a
+        # deviation is a real failure, so the chain keeps going).
+        #
+        # So the question is raised **here**: the infra terminals are
+        # asked about exactly as the infra exit asks about them, and the
+        # deviation keeps its repair path.  Neither half is lost.
+        if deviation_count:
+            self._ask_humans_about_infra_terminals(
+                self._report_failure_entries(report), round_number,
+            )
         # 2026-10-22 (retired criteria): a point the plan retired is
         # not a failure any more. The report still lists it — the round
         # that retired it is the round that saw it fail — so the
@@ -8130,6 +8750,28 @@ class VerificationOrchestrator:
         repair_candidates, vp_splits = self._apply_vp_split_decisions(
             repair_candidates, round_number,
         )
+        # 2026-12-12 (second review): the round says out loud which
+        # requirement deviations it is treating as failures — and it
+        # says it **after** the routing, so the line names the points
+        # that are actually going to be worked on.
+        #
+        # Before, the line was printed before the routing and counted
+        # every deviant point in the candidate set: a point whose
+        # environment had already given up (an infra terminal) was
+        # announced as "treated as failures" and then deferred a few
+        # lines later, so the log said two different things about the
+        # same point.
+        deviation_vp_ids = [
+            str(vp.get("id") or "")
+            for vp in repair_candidates
+            if vp.get("requirement_deviation")
+        ]
+        if deviation_vp_ids:
+            print(
+                f"[Repair] round {round_number}: "
+                f"{len(deviation_vp_ids)} requirement deviation(s) "
+                f"treated as failures: {', '.join(deviation_vp_ids)}"
+            )
 
         # 2026-11-01 — 谁认领了这个失败文件？
         #
@@ -8990,6 +9632,20 @@ class VerificationOrchestrator:
         vp_splits: List[Dict[str, Any]] = []
         for candidate in candidates:
             vp_id = str(candidate.get("id"))
+            # 2026-12-12 — a requirement deviation is never split.
+            #
+            # Splitting answers "this verification point is too big to
+            # check in one piece". A deviation answers a different
+            # question: "this point checks out, but the deliverable does
+            # not do what the requirement asked". There is nothing to
+            # break down — the criterion is fine, the product is wrong
+            # — so the point goes to the repair path whole.
+            #
+            # The check comes before the judge's answer is read, so a
+            # judge that says "split" cannot split it.
+            if candidate.get("requirement_deviation"):
+                repair_candidates.append(originals[vp_id])
+                continue
             decision = decisions.get(vp_id) or {}
             if decision.get("action") != ACTION_SPLIT:
                 repair_candidates.append(originals[vp_id])
@@ -9159,8 +9815,12 @@ class VerificationOrchestrator:
                     vp_id = r.get("id", "")
                     if vp_id:
                         failed_ids.add(vp_id)
-        for d in report.get("requirement_deviations", []):
-            failed_ids.add(d.get("verification_point_id", ""))
+        # 2026-12-12 (second review): the deviations are read through
+        # the one export (:meth:`_deviation_entries`), so this set and
+        # the reader's candidate list cannot disagree about which
+        # points deviated.
+        for dev in self._deviation_entries(report):
+            failed_ids.add(str(dev.get("vp_id") or ""))
         return {fid for fid in failed_ids if fid}
 
     def _extract_failed_keys(self, report: dict) -> set:
@@ -9218,13 +9878,11 @@ class VerificationOrchestrator:
                 if failure_class:
                     classes[vp_id] = failure_class
 
-        for d in report.get("requirement_deviations", []) or []:
-            if not isinstance(d, dict):
-                continue
-            vp_id = str(d.get("verification_point_id") or "").strip()
+        for dev in self._deviation_entries(report):
+            vp_id = str(dev.get("vp_id") or "").strip()
             if not vp_id or vp_id in classes:
                 continue
-            failure_class = _class_of(vp_id, d)
+            failure_class = str(dev.get("failure_class") or "")
             if failure_class:
                 classes[vp_id] = failure_class
 
@@ -9282,4 +9940,61 @@ class VerificationOrchestrator:
                         r.get("failure_class_source", "") or ""
                     ),
                 }
+
+        # 2026-12-12 — a requirement deviation is a failure like any
+        # other, so it belongs in the failure history too.
+        #
+        # The history is what the next round's repair prompt reads as
+        # "上次方案完全无效": it shows the model what the previous
+        # attempt said. A deviation that never reached the history was
+        # invisible to that prompt — the model was asked to fix a
+        # deviation it could not read.
+        #
+        # 2026-12-12 (second review): the deviations are read through
+        # the one export (:meth:`_deviation_entries`), and the
+        # deviation's **own evidence** travels with the record — the
+        # failure output the split sub-point carried used to be dropped
+        # on the way in, so the next round's prompt had the description
+        # but not the output.
+        #
+        # A point that is both FAILED and deviant is ONE failure: the
+        # description is appended to the record that already exists
+        # (first occurrence wins, same rule as the result lists above),
+        # and a point that is only deviant gets a record of its own.
+        for dev in self._deviation_entries(report):
+            vp_id = str(dev.get("vp_id") or "").strip()
+            if not vp_id:
+                continue
+            description = str(dev.get("description") or "")
+            dev_evidence = str(dev.get("evidence") or "")
+            existing = out.get(vp_id)
+            if existing is not None:
+                current = str(existing.get("actual_result") or "")
+                if description and description not in current:
+                    existing["actual_result"] = (
+                        f"{current} | requirement deviation: {description}"
+                        if current
+                        else description
+                    )
+                current_evidence = str(existing.get("evidence") or "")
+                if dev_evidence and dev_evidence not in current_evidence:
+                    existing["evidence"] = (
+                        f"{current_evidence} | requirement deviation: "
+                        f"{dev_evidence}"
+                        if current_evidence
+                        else dev_evidence
+                    )
+                existing["requirement_deviation"] = True
+                continue
+            out[vp_id] = {
+                "actual_result": description,
+                "evidence": dev_evidence,
+                # A deviation says the deliverable does not do what was
+                # asked — a broken deliverable, stated (not assumed).
+                "failure_class": str(dev.get("failure_class") or ""),
+                "failure_class_source": str(
+                    dev.get("failure_class_source") or ""
+                ),
+                "requirement_deviation": True,
+            }
         return out

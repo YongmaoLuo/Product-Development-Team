@@ -3036,6 +3036,23 @@ class RepairTaskAssembler:
                 "round": self.round,
                 "status": "pending",
             }
+            # 2026-12-12 (second review): the marker travels onto the
+            # task.  The negative control has to be able to tell a
+            # deviation's repair from an ordinary failure's repair: a
+            # deviation's "failure" is proved by the verification report
+            # (the deviation itself), not by a command that has to be
+            # red before the repair — the point's own check is green,
+            # which is exactly what a deviation means.
+            #
+            # The key is **not** one of
+            # :data:`ALLOWED_STATIC_TASK_FIELDS`, so the row written to
+            # ``state.db`` does not carry it (the orchestrator narrows
+            # the payload to the allow-list before the write).  The
+            # marker is for the gate in this process, not for the table.
+            if self._vp_is_requirement_deviation(failed_vp_id):
+                task["requirement_deviation"] = True
+                if self._vp_failure_is_deviation_only(failed_vp_id):
+                    task["requirement_deviation_only"] = True
             # Where the repair runs.  The plan's registered workspace —
             # the verification worktree — so the fix lands in the tree
             # the verification branch owns and not in the pull request
@@ -3236,6 +3253,39 @@ class RepairTaskAssembler:
     # guidance already in ``REPAIR_CONTENT_SYSTEM_PROMPT`` rule 4 and in
     # the legacy deterministic builder.
 
+    def _vp_is_requirement_deviation(self, failed_vp_id: str) -> bool:
+        """Is this point's failure a **requirement deviation**?
+
+        2026-12-12 (second review).  The marker travels from the
+        verification report's deviation list through the reader's
+        candidate record into the assembler, so the assembler can tell a
+        deviation from an ordinary FAILED verdict — and the two want
+        different treatment (see :meth:`_resolve_test_command`).
+        """
+        record = self.failed_vps.get(str(failed_vp_id)) or {}
+        return bool(record.get("requirement_deviation"))
+
+    def _vp_failure_is_deviation_only(self, failed_vp_id: str) -> bool:
+        """Is the **deviation** the only reason this point is a failure?
+
+        2026-12-12 (second review).  Two different facts share the
+        ``requirement_deviation`` marker:
+
+        * the point **deviated** and nothing else — its own check
+          passed (or was never judged), so the deviation is the whole
+          failure;
+        * the point **FAILED** *and* deviated — the failure is proved
+          twice over, and the verdict's own command is red.
+
+        The second one keeps its command and its negative control: the
+        gate is not relaxed for a point that really failed.  Only the
+        first one — where a pre-red command does not exist, because the
+        point's check is green by construction — is treated
+        differently.
+        """
+        record = self.failed_vps.get(str(failed_vp_id)) or {}
+        return bool(record.get("requirement_deviation_only"))
+
     def _resolve_test_command(
         self, failed_vp_id: str, content: Dict[str, Any],
     ) -> Tuple[str, str]:
@@ -3287,6 +3337,42 @@ class RepairTaskAssembler:
             if source not in self.ASSEMBLER_TEST_COMMAND_SOURCES:
                 source = "llm"
             return declared, source
+
+        # 2026-12-12 (second review): a **requirement deviation** whose
+        # point did not fail its own check does not get the VP's own
+        # command.
+        #
+        # The VP's command is the check the point **passed** — that is
+        # what a deviation is: the point's check passed and the
+        # deliverable still does not do what the requirement asked.  So
+        # the command is green on the pre-repair tree, and stamping it
+        # on the repair task has two consequences, both fatal:
+        #
+        #   * the orchestrator's negative control reads it as GREEN and
+        #     refuses the task (``rejected_unverifiable``) — the
+        #     deviation buys no repair at all;
+        #   * the executor's own pre-flight reads it as GREEN and skips
+        #     the sub-agent — the task is "completed" with no commit
+        #     and the deviation is still there next round.
+        #
+        # The deviation's failure is proved by the verification report
+        # (the deviation itself), not by a command that has to be red
+        # first.  The model's own command (case 1, above) is kept: it
+        # was written for the deviation, not for the point's check.
+        #
+        # A point that **FAILED** *and* deviated is a different thing:
+        # its command is red, it is the verdict that proves the failure,
+        # and its gate stays exactly as it was.
+        if self._vp_failure_is_deviation_only(failed_vp_id):
+            print(
+                f"[Repair] Not reusing the VP's own command for "
+                f"{failed_vp_id} — the point passed its check and "
+                f"deviated from the requirement, so its command is green "
+                f"and cannot be the repair's acceptance criterion"
+            )
+            if self._is_audit_style_repair(failed_vp_id):
+                return "", "audit_style"
+            return "", "missing"
 
         command = (self.vp_test_commands.get(failed_vp_id) or "").strip()
         if command:

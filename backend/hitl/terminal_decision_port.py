@@ -301,6 +301,19 @@ def failed_vps_from_record(record: Any) -> List[Dict[str, Any]]:
     ``failure_class``
         the point's failure class, or ``"deliverable_defect"`` — see
         :data:`_DEFAULT_FAILURE_CLASS`.
+    ``requirement_deviation`` / ``requirement_deviation_only``
+        the **deviation marker** the record carries, copied verbatim.
+        2026-12-13: the conversion used to copy only the id, the title,
+        the priority, the verdict and the class — so the assembler could
+        not tell a deviating point from an ordinary one, fell back to
+        the point's **own** command (the check the point **passed** — that
+        is what a deviation is), and the executor's pre-flight read it as
+        green and skipped the sub-agent.  The deviation was never
+        repaired, and the path that writes these rows does not go through
+        the orchestrator's negative control, so nothing else caught it.
+    ``deviation_type`` / ``deviation_severity``
+        the report's own words about the deviation, copied verbatim when
+        the record carries them.
 
     A record that is not there, or that names no failed points, maps to
     an empty list.  Nothing here raises: a record that cannot be read
@@ -337,6 +350,18 @@ def failed_vps_from_record(record: Any) -> List[Dict[str, Any]]:
                 "evidence": [],
                 "expected_result": str(point.get("expected_result", "") or ""),
                 "failure_class": failure_class,
+                # 2026-12-13 (third review): the deviation marker
+                # travels with the point — see the docstring above.
+                "requirement_deviation": bool(
+                    point.get("requirement_deviation")
+                ),
+                "requirement_deviation_only": bool(
+                    point.get("requirement_deviation_only")
+                ),
+                "deviation_type": str(point.get("deviation_type", "") or ""),
+                "deviation_severity": str(
+                    point.get("deviation_severity", "") or ""
+                ),
             }
         )
     return failed_vps

@@ -11,6 +11,118 @@
 
 ### 判定语义变更
 
+- **要求偏离现在在**所有**出口上是同一件事
+  （`backend/verification/orchestrator.py`、
+  `backend/verification/verification_report_reader.py`、
+  `backend/verification_agent.py`、
+  `backend/hitl/terminal_decision_port.py`）。** 上一条改动让偏离在 reader 和
+  判定主路径上有了统一定义，但仍有十来个出口各问各的 —— 「这一轮失败了
+  吗？」—— 而且它们**只**读 FAILED 条目。于是同一份报告在每个出口上答案
+  不同，而那些会吞掉偏离的出口是**静默**吞掉的：这一轮停下，修复任务没
+  生成，要求仍然没被满足，而没有人被告知。这一轮收掉十三个后果：
+
+  * **有偏离的轮次永远不是「本轮什么都没判」的轮次。**
+    `DEFERRED` / `INCONCLUSIVE` / `UNKNOWN` / 环境阻塞说的都是「这个点没被
+    问过」；偏离说的正相反 —— 这一轮**确实**对交付物下了结论，结论是
+    「这个点没有做到要求说的那件事」。于是「没判定」出口
+    （`loop_stopped` / `environment_blocked`）和「环境吞掉全部失败」出口
+    （`infrastructure_unresolved`）现在都把**计入的**偏离算进去，偏离因此
+    保住它的修复路径。infra 终态**仍然**要问人 —— 环境吃掉了一些点，那是
+    操作者的事，与偏离无关。
+  * **终局兜底卡和 CPEA 归档写的是偏离，不是该点自己的 `PASSED` / `ok`。**
+    一个偏离点既然在失败清单里，写着它「通过了」的卡片就不能那么写。改成写
+    偏离自己的类型、描述和严重级别，与终局分析读的是同一份来源。
+  * **HITL 终局那条路保住偏离标记。** 终端记录 → failed-VP 记录的转换此前
+    只拷 id、标题、优先级、verdict 和分类，装配器因此分不出「偏离的点」和
+    「普通的点」，回退到该点**自己**的命令 —— 那个点**通过**的那条检查，
+    而这正是偏离的定义 —— 执行侧的 pre-flight 读到这个绿命令，跳过了子
+    agent。这条路直接写 `plan_tasks`，中间没有负控挡着。
+  * **环境阻塞的点的偏离不是关于交付物的判决。** 这个点根本没被判过；其余
+    两个还原路径（INCONCLUSIVE / UNKNOWN）早已把这类偏离一起摘掉，只有这一
+    条没摘，于是只有阻塞点的一轮从 `SKIPPED` 升级成 `PARTIAL` —— 对一个没人
+    问过的点声称有部分结论。
+  * **说「判据本身坏了」的偏离是 `criterion_defect`，不生成修复任务。**
+    规则是确定性的，只读偏离自己的描述：它点名了计划自己的字段
+    （`ci_entry` / `evidence_command` / `test_command` / `expected_result` /
+    `verification_method`），或说判据本身就是错的 → `criterion_defect` →
+    修复闸门拒掉它（和同一个点的 FAILED 判决一样），改问人。否则它仍然是
+    `deliverable_defect`，仍然有修复任务。规则刻意**窄**：规则分不出来的偏离
+    仍然是交付物缺陷 —— 静默丢掉一条偏离的代价是整个要求，而分错类的代价是
+    多修一轮。真实报告 `plans/20261101-80` 正是这么说的（VP-022：「ci_entry
+    是仓库外绝对路径 … 本条是判据/命令缺陷」）。
+  * **偏离的标签不再是空的。** 标签读的是导出记录上并不存在的 `type` 字段
+    （它们带的是 `deviation_type`），于是修复 prompt 读的那一行失败证据什么
+    也没说。
+  * **终局失败清单不再回加「计划没定义」的点上的偏离。** 清单的 FAILED 那
+    一侧减掉了作废的点，偏离那一侧没有，于是 `VP-999` 又回到了「要人来决
+    定的失败点」清单里。
+  * **两个 reader 说的是同一件事。** 内联 reader 给偏离记录盖上该点的绿命
+    令，而 path 版的同类记录从不带可运行的命令 —— 负控要挡的那个洞，框架
+    一旦切回内联 reader 就重新打开。
+  * **triage payload 带上该点的**每一条**偏离**，不只是第一条。** 一个点可以
+    有多条偏离，每条点名一件不同的事，而分诊被要求去分类一条它只读得见一
+    半的失败。
+  * **验证计划一轮只解析一次。** 此前每个问题都重读一遍 —— 分诊每个点问一
+    次，失败集的问法又问一次，偏离导出再问一次。
+  * **`confirmed_defects` 和 `failure_class_counts` 把偏离算进去。** 失败全是
+    偏离的报告写出 `confirmed_defects: []` 和一张全零的表，读者分不出它和
+    一份没有失败的报告。
+  * 编排器不再导入 `SOURCE_DETERMINISTIC` —— 失败分类由 reader 的那一个导
+    出决定，而一个没人用的导入让人以为编排器也在决定它。
+
+- **「这一轮失败了」现在只有**一个**定义
+  （`backend/verification/verification_report_reader.py`、
+  `backend/verification/orchestrator.py`、`backend/verification_agent.py`、
+  `backend/repair_generator.py`）。** 上一条改动让要求偏离进得了**修复候选**，
+  但判定、终局清单、指纹、负控闸门、triage payload 各自还有自己的一份「什么
+  算失败」，同一份报告于是有五个答案。这一轮收掉五个后果：
+
+  * **有偏离的轮次不是通过的轮次。** `_derive_overall_status` 现在读报告里的
+    `requirement_deviations`：所有点都过了检查、却偏离了要求的那一轮是
+    `PARTIAL`，不是 `PASSED`。之前报告写着 `PASSED`，编排器的 PASSED 分支
+    直接短路，修复路径根本不跑。报告落盘的 `overall_status` 也由同一份派生
+    重算，所以文件不会再一边说「这轮没问题」、一边列着偏离。
+  * **负控闸门不再拒掉偏离的修复任务。** 这个点自己的检查是**通过**的 ——
+    这正是「偏离」的定义 —— 所以它的命令在修复前本来就是绿的。闸门把这个绿读
+    成「这条任务不验证它要修的失败」，拒掉它（`rejected_unverifiable`），
+    交回生成器，而生成器只能再拿出同一条绿命令：偏离**拿不到**修复任务，
+    这一轮照样停在 `failures_without_repair_tasks`。偏离的失败由验证报告
+    证明，所以闸门现在对这类任务**跳过**，并记下
+    `negative_control_skipped_requirement_deviation` —— 既不算绿也不算红。
+    偏离的修复任务也不再盖该 VP 自己的（绿的）命令，执行侧的 pre-flight 因此
+    也不会把修复跳过。既 FAILED 又偏离的点：命令照旧、闸门照旧。
+  * **计划没定义的点上的偏离不是修复候选。** `definition_missing` 与 FAILED
+    路径同规则计算，于是这条偏离被判 `criterion_defect`、被修复闸门拒掉 ——
+    和同一个点的 FAILED 判决一模一样。
+  * **终局清单和 triage 看得见偏离。** 自己的检查过了却偏离的点会被写进终局
+    的「失败点」清单（之前它因为最新条目写着 PASSED 被滤掉），并附上偏离的
+    描述；triage payload 带上偏离的描述、类型和严重级别当本轮失败证据，而不
+    再是 `status: PASSED, actual_result: ok`。
+  * **偏离有指纹，所以同指纹上限碰得到它。** 同一个偏离跨轮重复时，现在会
+    撞上 `_MAX_SAME_FINGERPRINT_REPAIRS` 并升级给人，而不是被无限返工。
+
+  所有这些都通过**同一个**导出读偏离 ——
+  `verification.verification_report_reader.requirement_deviation_entries` ——
+  于是 reader、失败历史、指纹、终局清单、triage payload 不会再对「哪些点失败
+  了」各说各话。
+
+- **要求偏离现在和失败一样进修复路径
+  （`backend/verification/verification_report_reader.py`、
+  `backend/verification/orchestrator.py`）。** 判定面早就把
+  `requirement_deviations` 算作失败了 —— `_extract_failed_ids` 一直读它 ——
+  但**修复候选**只从 `verification_results` 里收，于是「失败全是偏离」的
+  一轮**一个候选都没有**。那一轮报告说没什么可修的，自动循环写下终局判决
+  `failures_without_repair_tasks`：框架看得见这些失败，却不去动它们，计划
+  被交给人工。
+  `extract_failed_vps_with_paths` 与它的内联兄弟
+  `extract_failed_vps_from_report` 现在把偏离读成失败候选 —— 偏离就是
+  `deliverable_defect`，它带着自己的描述当失败原文、带着报告指针当证据
+  路径 —— `_extract_failed_vps_with_evidence` 也把偏离带进失败历史，
+  下一轮的修复 prompt 读的就是它。既 FAILED 又偏离的点仍然只是**一个**
+  失败，不是两个。`_judge_and_split` 不再拆偏离：拆分问的是「这个点是不是
+  太大了一次查不完」，偏离说的是「这个点查过了，但交付物没有做到要求说的
+  那件事」—— 判据是好的、产物是坏的，所以整个点被返工，而不是被拆开。
+  这一轮现在会把它当成失败处理过的偏离点出来。
 - **父任务依赖自己的 sibling 子任务时，调度器不再空转（`backend/agent.py`）。**
   `_build_layers` 会把 sibling 子任务压到父任务被调度之后，而父任务的入度只有
   在该 sibling 被发射之后才归零 —— 于是当父任务把自己的 sibling 写进
