@@ -11,6 +11,18 @@
 
 ### 判定语义变更
 
+- **base-drift 的合并任务现在由父进程写入，没有进展的修复轮次现在会被计数
+  （`backend/verification_loop.py`）。** 验证 worker 是子进程：它拿到的是一份
+  状态库的临时拷贝，于是它写下的 base-drift 合并任务落在沙箱里，从来没有落在
+  修复执行器读的那份库里 —— 执行器看不到 open 任务，退出 0，计划就这样转圈。
+  现在由父进程自己写这条合并任务，走的是同一份「冲突变成任务」的实现
+  （`backend/verification_agent.py`），写完把那一行读回来才交出任务 id：
+  `persist_conflict_repair_task` 在读不回那一行、或那一行已是终态时返回
+  `False`，而 `_persist_base_drift_repair_task` 在这种情况下根本不交出 id，
+  于是「任务写进去了」和「执行器会捡起来它」不再长得一模一样。修复执行器返回
+  时合并任务仍是 `pending` 的那一轮，说明执行器什么都没捡起来 —— 这一轮没有
+  进展，现在会被计入；连续三次空转的修复轮次会让计划停下
+  （`base_drift_never_progressed`）并开出人工出口，而不是再开下一轮。
 - **父任务依赖自己的 sibling 子任务时，调度器不再空转（`backend/agent.py`）。**
   `_build_layers` 会把 sibling 子任务压到父任务被调度之后，而父任务的入度只有
   在该 sibling 被发射之后才归零 —— 于是当父任务把自己的 sibling 写进
@@ -788,11 +800,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2633`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2708`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

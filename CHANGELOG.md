@@ -12,6 +12,24 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The base-drift merge task is now written by the parent process, and a
+  repair round that made no progress is now counted
+  (`backend/verification_loop.py`).** The verification worker is a child
+  process: it was handed a temporary copy of the state database, so the
+  base-drift merge task it wrote landed in that sandbox and never in the
+  database the repair executor reads — the executor found no open task,
+  exited 0, and the plan looped. The parent process now writes the merge
+  task itself, through the same "a conflict becomes a task" implementation
+  (`backend/verification_agent.py`), and reads the row back before it hands
+  out a task id: `persist_conflict_repair_task` returns `False` when the
+  row cannot be read back or is already terminal, and
+  `_persist_base_drift_repair_task` hands back no id at all in that case, so
+  "the task was written" and "the executor will pick it up" can no longer
+  look alike. A repair round whose merge task is still `pending` when the
+  executor returns has made no progress — the executor picked up nothing —
+  and is now counted as such; three consecutive empty repair rounds stop the
+  plan (`base_drift_never_progressed`) and open a human exit instead of
+  starting another round.
 - **A parent task that depends on its own sibling subtask no longer spins the
   scheduler (`backend/agent.py`).** `_build_layers` holds a sibling subtask back
   until its parent has been scheduled, while the parent's in-degree only
@@ -1090,10 +1108,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2633`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2708`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
