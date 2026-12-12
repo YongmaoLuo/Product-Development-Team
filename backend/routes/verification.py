@@ -8889,3 +8889,946 @@ def resume_postprocess_route(plan_id: str):
         "retries_left": MAX_RETRIES - retry_index,
         "phase": POST_PROCESSING,
     }
+
+
+#: The phases a plan may be in when the finishing stage is started by
+#: hand.  Both say "the verification is over"; the verdict itself is
+#: read separately (``plan_verification.verification_status``), because
+#: ``completed`` is also where a plan lands when its *execution*
+#: finished.
+_POSTPROCESS_STARTABLE_PHASES = ("completed", "verification_passed")
+
+#: The budget this route gives its two read-only git calls.
+#:
+#: The base-drift module's own default is 120 seconds, which is right
+#: for the background verification thread — that thread may wait.  This
+#: route is a **synchronous request handler**: two git calls with that
+#: budget would hold a request thread for up to four minutes on a
+#: hung directory.  The check here is a yes/no question about one ref,
+#: so it gets a short budget; the operator's own, shorter, timeout is
+#: kept (the effective budget is the smaller of the two).
+_POSTPROCESS_BASE_CHECK_TIMEOUT_SEC = 10
+
+
+def _postprocess_refusal_body(
+    refusal: dict,
+    plan_id: str,
+    current_phase: Optional[str],
+) -> dict:
+    """Add the plan's own facts to a refusal body.
+
+    Every 409 this route answers carries the same three keys — the
+    machine-readable ``error``, the plan it is about, and the phase the
+    plan is in — so a caller can act on the answer without parsing the
+    prose.
+    """
+    body = dict(refusal)
+    body.setdefault("plan_id", plan_id)
+    body.setdefault("current_phase", current_phase)
+    return body
+
+
+#: The synthetic verification-point id the audit events of this route
+#: carry.  The event is about the **plan**, not about one verification
+#: point — the audit writer's own contract says a plan-level event
+#: uses a synthetic id (see ``verification_persistence.write_audit_event``).
+_POSTPROCESS_AUDIT_VP_ID = "plan-postprocess-start"
+
+
+def _write_postprocess_audit(
+    plan_dir: Path,
+    plan_id: str,
+    event_type: str,
+    previous_phase: Optional[str],
+    new_phase: str,
+    **extra: Any,
+) -> bool:
+    """Write this route's decision into the plan's durable audit trail.
+
+    The authority's own audit row says **that** a forced phase move
+    happened and **what** it moved: its actor is the compare-and-set
+    itself (``Actor(role="routing_repository")``) and its reason is
+    the CAS's generic one.  It cannot say that an *operator* forced a
+    terminal plan into the finishing stage through this endpoint —
+    the authority does not know who asked.  This record is the one
+    that says so: it names the endpoint, the phase the plan came from
+    and the phase it went to.
+
+    Returns:
+        ``True`` when the record reached the disk.
+
+    A record that could **not** be written is logged, not raised: the
+    phase has already moved and the stage is already running, so
+    failing the request here would answer "could not start" about a
+    stage that did start, and would leave the plan in a state the
+    operator cannot retry from.
+    """
+    payload: Dict[str, Any] = {
+        "plan_id": plan_id,
+        "endpoint": "POST /api/verification/{plan_id}/postprocess/start",
+        "previous_phase": previous_phase,
+        "new_phase": new_phase,
+    }
+    payload.update(extra)
+    try:
+        from verification_persistence import write_audit_event
+
+        written = write_audit_event(
+            plan_dir, _POSTPROCESS_AUDIT_VP_ID, event_type, payload,
+        )
+    except Exception as exc:  # noqa: BLE001 — an unwritable trail is not a failed start
+        _server.logger.error(
+            "[postprocess] plan=%s could not write the audit record "
+            "(%s): %s",
+            plan_id, event_type, exc,
+        )
+        return False
+    if not written:
+        _server.logger.error(
+            "[postprocess] plan=%s could not write the audit record (%s)",
+            plan_id, event_type,
+        )
+    return bool(written)
+
+
+def _postprocess_finished_refusal(plan_id: str, plan_dir: Path):
+    """Has the finishing stage already finished this plan?
+
+    The terminal report (``plans/{id}/postprocess_report.json``) is the
+    stage's own answer: it is written once, at the end, and it says what
+    the stage concluded.  A plan that has one has **run** the stage, and
+    running it again is not a start — it is a repeat.
+
+    The repeat is not harmless.  ``PostProcessOrchestrator.start()``
+    recomputes the **first round** from scratch, and a progress file
+    whose fingerprint no longer matches the requirement book's means
+    **nothing** is settled any more: every item runs again, the outward
+    ones (a push, a pull request) included.  So a plan whose book was
+    edited after the stage finished would push again and open a second
+    pull request for work that was already delivered.
+
+    This gate therefore refuses a plan that already carries a terminal
+    report.  The way to run the stage again is the one the stage itself
+    offers: a parked plan (``postprocess_failed``) is continued through
+    ``POST /api/verification/{id}/postprocess/resume``, which reconciles
+    the progress file against the report and repeats only what is
+    unfinished.  A plan that wants a clean re-run has to clear the
+    progress file and the report first — deliberately, by a human.
+
+    Returns ``None`` when the stage has not finished, and the refusal
+    body when it has.  A report that cannot be read is **not** read as
+    "no report": the difference between "the stage never ran" and "the
+    stage's answer was destroyed" is the difference between a clean
+    start and a silent repeat.
+    """
+    from postprocess.report import ReportError, read_report
+
+    try:
+        report = read_report(plan_id, plans_dir=Path(plan_dir).parent)
+    except ReportError as exc:
+        return {
+            "error": "postprocess_report_unreadable",
+            "detail": (
+                f"这个计划的收尾报告读不出来（{exc}）——报告坏了不等于收尾"
+                f"没跑过，先查清报告再启动收尾阶段。"
+            ),
+        }
+    if report is None:
+        return None
+
+    terminal_status = report.get("terminal_status")
+    return {
+        "error": "already_finished",
+        "detail": (
+            f"这个计划的收尾阶段已经跑过了（postprocess_report.json 的 "
+            f"terminal_status={terminal_status!r}），再启动一次会把要求书"
+            f"从头重跑一遍（包括 external 的 push/PR）。"
+            f"要重跑请先清理 plans/{plan_id}/postprocess_progress.json 与 "
+            f"postprocess_report.json；停在 postprocess_failed 的计划请用 "
+            f"POST /api/verification/{plan_id}/postprocess/resume 续跑。"
+        ),
+    }
+
+
+class _ProjectDirUnreadable(RuntimeError):
+    """The plan's project directory could not be read out of the state DB.
+
+    Not the same fact as "this plan has no project directory": the
+    first is a question that could not be answered, the second is an
+    answer.  The base-alignment gate treats them differently — the
+    plan with no tree goes on, the unreadable one is refused — so the
+    two are kept apart on purpose (see :func:`_resolve_project_dir`).
+    """
+
+
+def _resolve_project_dir(plan_id: str) -> Optional[Path]:
+    """The plan's project directory — or ``None`` when it has none.
+
+    This route does not use ``server._get_project_dir``: that helper
+    swallows the state database's failures (``execution_repo.summary``
+    raises → ``None``; the database cannot be opened → ``None``) and
+    answers ``None`` for all of them, which is the same answer it gives
+    for "this plan has no project directory".  The two are not the same
+    fact, and the gate below treats them differently, so the resolver
+    keeps them apart.
+
+    The cache is consulted first (``server._execution_state``), exactly
+    as the shared helper does, and the state database is only opened
+    when the cache has nothing to say.
+
+    Returns:
+        The project directory, or ``None`` when the plan really has
+        none.
+
+    Raises:
+        _ProjectDirUnreadable: The state database could not be opened,
+            or the plan's execution row could not be read.  The reason
+            travels with the exception — the answer says which of the
+            two it was.
+    """
+    cached = _server._execution_state.get(plan_id)
+    if cached and cached.get("project_dir"):
+        return Path(cached["project_dir"])
+
+    try:
+        sm = _server._open_state_machine()
+    except Exception as exc:  # noqa: BLE001 — an unreadable database is not an absent plan
+        raise _ProjectDirUnreadable(f"打不开状态库（{exc}）") from exc
+
+    try:
+        if sm is None:
+            # The state-machine layer could not be opened (the file is
+            # unreadable, the schema did not migrate, the layer is not
+            # importable).  The plan's routing row was read a moment
+            # ago from the same database, so it *is* there — it just
+            # cannot be opened now.
+            raise _ProjectDirUnreadable(
+                "打不开状态库（state.db 不可读，或状态机层不可导入）"
+            )
+        _conn, _routing, execution_repo, _verification, _artifact = sm
+        try:
+            row = execution_repo.summary(plan_id)
+        except Exception as exc:  # noqa: BLE001 — a failing read is not an absent plan
+            raise _ProjectDirUnreadable(
+                f"读不出计划的执行行（{exc}）"
+            ) from exc
+        if isinstance(row, dict) and row.get("project_dir"):
+            return Path(row["project_dir"])
+        return None
+    finally:
+        _server._close_state_machine(sm)
+
+
+def _postprocess_base_alignment_refusal(plan_id: str, plan_dir: Path):
+    """Read-only: is the plan's branch still on top of its base?
+
+    The finishing stage delivers **the tree that is in the working
+    directory when it runs**.  A tree that is behind the upstream base
+    is a tree nobody verified: the round that passed judged a tree that
+    is not the one about to be delivered, because the base moved under
+    it.
+
+    The normal entry into the finishing stage
+    (``verification_loop._close_base_alignment_gate``) answers that by
+    **merging** the base in and **starting another verification round**
+    — the merged tree is a tree nobody has verified yet.  This route
+    re-runs nothing by contract, so it cannot merge and cannot verify
+    again: it asks the question **read-only** and refuses the start
+    when the answer is "the branch is behind".  Aligning the base is
+    the operator's next step, and that step ends in a verification round
+    of its own — which is exactly what this route must not spend.
+
+    The question is asked with ``git merge-base --is-ancestor <base>
+    HEAD``: the base is an ancestor of ``HEAD`` exactly when the branch
+    carries it.  The base ref is the one the base-drift configuration
+    names (``origin/main`` by default, overridable per plan through
+    ``base_drift.json`` and per deployment through ``PDT_BASE_DRIFT_BASE``),
+    and the check is made against the **locally known** ref: this route
+    fetches nothing, so a stale local ref can under-report the drift.
+
+    The answers, and what each of them does:
+
+    * **aligned** — the base is an ancestor of ``HEAD``: the stage may
+      start;
+    * **behind** — the base is *not* an ancestor of ``HEAD``: the tree
+      is stale, and the start is refused with a 409 that says to align
+      the base first;
+    * **no tree** — the plan has no project directory at all, or git
+      says the directory is not a git repository **and** no ancestor
+      of it carries the markers of a repository (the base-drift
+      module's own predicate, ``base_drift._belongs_to_repository``):
+      there is no branch and no base, so there is nothing to be stale.
+      The stage goes on, and a warning says the question was not
+      answered;
+    * **cannot tell** — everything else: the base ref does not resolve
+      (it was never fetched, or it is named differently), git refused
+      the repository (``detected dubious ownership``), git is not
+      there, the call timed out, the project directory is gone, the
+      project directory could not be read out of the state database at
+      all, the directory **belongs to** a repository that git
+      nevertheless calls "not a git repository" (a broken repository —
+      its ``.git`` may sit in an ancestor directory, and it may be a
+      bare repository whose ``HEAD`` is damaged), or the directory is
+      not a work tree at all (a bare repository, or the ``.git``
+      directory itself).  The tree *is* a git tree (or should be) and
+      nothing proves it is aligned, so the start is refused rather
+      than guessed at.
+
+    The distinction between the last two is the one that matters: only
+    git's own "not a git repository" answer **on a directory that
+    belongs to no repository at all** means "there is no tree here".
+    Every other failure means the question could not be answered, and
+    answering it by *allowing* the start would turn a broken check
+    into a silently disabled gate — which is exactly what the normal
+    entry into the stage refuses to do (``STATUS_FAILED`` there ends
+    the round; see ``backend/verification_loop.py``'s
+    ``_close_base_alignment_gate``).
+    """
+    import base_drift
+
+    try:
+        config = base_drift.BaseDriftConfig.from_plan_dir(plan_dir)
+    except Exception:  # noqa: BLE001 — a broken config is not a broken gate
+        config = base_drift.BaseDriftConfig()
+    if not config.enabled:
+        # The operator switched the check off (environment or the
+        # plan's own base_drift.json).  An explicit off-switch is an
+        # explicit decision, and this route does not overrule it.
+        return None
+
+    try:
+        project_dir = _resolve_project_dir(plan_id)
+    except _ProjectDirUnreadable as exc:
+        # The project directory could not be read out of the state
+        # database.  That is **not** "this plan has no project
+        # directory" — it is "the question could not be answered" —
+        # and the contract of this gate is that an unanswerable
+        # question refuses the start instead of switching the gate
+        # off.
+        _server.logger.error(
+            "[postprocess] plan=%s has no readable project directory: %s",
+            plan_id, exc,
+        )
+        return {
+            "error": "base_alignment_unknown",
+            "detail": (
+                f"这个计划的项目目录读不出来（{exc}），因此无法确认分支是否对齐"
+                f"基准；先修好状态库（state.db 可读、plan_execution 行读得出），"
+                f"再启动收尾阶段。"
+            ),
+        }
+    if not project_dir:
+        _server.logger.warning(
+            "[postprocess] plan=%s has no project directory — the base "
+            "alignment could not be checked; the finishing stage goes on",
+            plan_id,
+        )
+        return None
+
+    base_ref = base_drift.resolve_base_ref(config.base_ref)
+    # The two git calls below run on a **request thread**: this route is
+    # a synchronous HTTP handler, and a hung git would hold that thread
+    # for the whole budget.  The background verification thread may
+    # afford the base-drift module's own (much longer) timeout; a
+    # request thread may not — hence this route's own, short one.
+    timeout_sec = min(config.timeout_sec, _POSTPROCESS_BASE_CHECK_TIMEOUT_SEC)
+    inside = base_drift.run_git(
+        project_dir,
+        ["rev-parse", "--is-inside-work-tree"],
+        timeout_sec,
+    )
+    if inside.returncode != 0:
+        stderr = (inside.stderr or "").strip()
+        # The truth source is the base-drift module's own predicate: the
+        # normal entry into the stage asks the same question with it
+        # (``base_drift``'s own check, see its ``_belongs_to_repository``
+        # call site).  It walks **up** from the directory and asks
+        # whether the directory — or any ancestor of it — carries the
+        # markers of a repository (a ``.git`` directory, a ``.git``
+        # file, a bare repository's ``HEAD``/``objects``/``refs``), and
+        # it counts a broken symlink as a marker (``lexists``).
+        #
+        # A route-local "is there a .git right here" check would answer
+        # "no repository" for a **subdirectory of a clone** whose
+        # metadata is broken — the clone's ``.git`` lives in the
+        # parent, and git still says "not a git repository" for the
+        # subdirectory.  That is a broken tree, not the absence of one.
+        belongs = base_drift._belongs_to_repository(project_dir)
+        if "not a git repository" in stderr.lower() and not belongs:
+            # git's own answer **and** no repository anywhere up the
+            # tree: there is no repository here, so there is no branch
+            # and no base — nothing to be stale.
+            _server.logger.warning(
+                "[postprocess] plan=%s is not in a git repository (%s) — "
+                "there is no base to be behind; the finishing stage goes on",
+                plan_id, project_dir,
+            )
+            return None
+        # Everything else — a timeout, ``detected dubious ownership``,
+        # a git binary that is not there, a directory that is gone, a
+        # repository whose metadata is broken — is a question that
+        # could not be answered.  Answering it by allowing the start
+        # would silently switch the gate off.
+        if belongs:
+            detail = (
+                f"这个计划的项目目录（{project_dir}）在一个 git 仓库里"
+                f"（仓库元数据在它自己或某个祖先目录里），但 git 没能把它"
+                f"当成一个工作树（git 说：{stderr or '没有更多说明'}）—— "
+                f"仓库的元数据坏了，或者它根本不是工作树；"
+                f"因此无法确认分支是否对齐基准；先修好这个目录"
+                f"（git fsck，或者重新 clone），再启动收尾阶段。"
+            )
+        else:
+            detail = (
+                f"这个计划的项目目录（{project_dir}）问不出基准对齐的答案"
+                f"（git 说：{stderr or '没有更多说明'}），因此无法确认分支是否"
+                f"对齐基准；先修好这个目录的 git 访问（fetch 基准、或改 "
+                f"base_drift.json / PDT_BASE_DRIFT_BASE 指到正确的基准），"
+                f"再启动收尾阶段。"
+            )
+        return {
+            "error": "base_alignment_unknown",
+            "detail": detail,
+        }
+    if (inside.stdout or "").strip() != "true":
+        # git answered, and the answer is "you are not inside a work
+        # tree": the directory is a **bare** repository, or it is the
+        # ``.git`` directory itself.  There is no working tree here at
+        # all, so there is no branch whose relation to its base could
+        # be asked about — and a tree that is not there is not a tree
+        # that is aligned.  Refused, not waved through.
+        return {
+            "error": "base_alignment_unknown",
+            "detail": (
+                f"这个计划的项目目录（{project_dir}）不是 git 工作树"
+                f"（git 说：{(inside.stdout or '').strip() or '没有更多说明'}）"
+                f"—— 可能是 bare 仓库，或者把 .git 目录本身当成了项目目录；"
+                f"因此无法确认分支是否对齐基准；先把项目目录指到工作树"
+                f"（git rev-parse --is-inside-work-tree 应当回答 true），"
+                f"再启动收尾阶段。"
+            ),
+        }
+
+    probe = base_drift.run_git(
+        project_dir,
+        ["merge-base", "--is-ancestor", base_ref, "HEAD"],
+        timeout_sec,
+    )
+    if probe.returncode == 0:
+        return None
+    if probe.returncode == 1:
+        return {
+            "error": "base_drift",
+            "detail": (
+                f"这个计划的分支落后于基准 {base_ref}（HEAD 不是 {base_ref} "
+                f"的后代），要在落后的树上执行要求书，先把基准对齐"
+                f"（合并 {base_ref} 并重新验证）再启动收尾阶段。"
+            ),
+        }
+    return {
+        "error": "base_alignment_unknown",
+        "detail": (
+            f"这个计划的项目目录在 git 仓库里，但基准 {base_ref} 解析不了"
+            f"（git 说：{(probe.stderr or '').strip() or '没有更多说明'}），"
+            f"因此无法确认分支是否对齐基准；先 fetch 基准或改 "
+            f"base_drift.json / PDT_BASE_DRIFT_BASE 指到正确的基准，再启动收尾阶段。"
+        ),
+    }
+
+
+def _rollback_postprocess_phase(
+    plan_id: str,
+    routing: Any,
+    previous_phase: str,
+) -> bool:
+    """Put the phase back where it was when the stage could not start.
+
+    The claim is taken **before** the stage is started, so a start that
+    throws would otherwise leave the plan parked at ``post_processing``
+    with nothing running behind it — and every retry would then be
+    refused with a 409 that says "it is already running".  A plan in
+    that state has no way back.
+
+    So the claim is given back: the same CAS that took it moves it back
+    to the phase it came from.  A rollback that is itself refused is
+    reported and the caller still answers 5xx — the original failure is
+    the one the operator has to hear about.
+    """
+    from state_machine.repositories.routing_repository import ConflictError
+    from postprocess.state import POST_PROCESSING
+
+    try:
+        routing.try_mark_phase(plan_id, (POST_PROCESSING,), previous_phase)
+        return True
+    except ConflictError as exc:
+        _server.logger.error(
+            "[postprocess] plan=%s could not be given its phase back "
+            "(%s) — the plan may stay at %s",
+            plan_id, exc, POST_PROCESSING,
+        )
+    except Exception:
+        _server.logger.exception(
+            "[postprocess] plan=%s could not be given its phase back",
+            plan_id,
+        )
+    return False
+
+
+@router.post("/api/verification/{plan_id}/postprocess/start")
+def start_postprocess_route(plan_id: str):
+    """Start the finishing stage (收尾阶段) for a plan that already passed.
+
+    The gap this route fills
+    ------------------------
+    The finishing stage is entered from **one** place: the verification
+    gate in ``verification_loop._handle_passed_round``.  That gate asks
+    whether the plan declares a requirement book
+    (``postprocess.spec.has_postprocess_spec``) **at the moment the round
+    passes**, and a plan that had no book then went straight to
+    ``completed`` — the finishing stage never ran, and nothing would run
+    it later.  A plan whose book is written *after* the verdict is
+    therefore stranded: it passed, it is over as far as the workflow is
+    concerned, and the book nobody ever read.
+
+    This route is the missing exit for that case: the operator writes
+    the book and then says so explicitly.  It **re-runs nothing** — no
+    verification round, no verification report, no repair queue, no round
+    budget.  The verdict is read, not produced.
+
+    The gates
+    ---------
+    The route refuses anything it cannot vouch for, and it refuses it
+    **before** anything is written or started:
+
+    1. **the phase** — only ``completed`` and ``verification_passed``
+       may start.  Both are "the verification is over" phases;
+       ``postprocess_failed`` is a *parking* phase and has its own
+       route (``/postprocess/resume``, which spends a retry budget);
+       anything else (``verification_running``, ``executing``, ``failed``,
+       ``stopped``) is a plan that has not finished verifying, so
+       starting its finishing stage would judge it against a book while
+       the verdict is still being written;
+    2. **the verdict** — ``plan_verification.verification_status`` must
+       be exactly ``passed``.  A plan at phase ``completed`` whose
+       verification row says anything else (or that has no row at all)
+       is refused: ``completed`` is also where a plan lands when the
+       *execution* finished, so the phase alone does not say the
+       verification passed.  Legacy ``completed`` plans — the ones that
+       predate the verification row — are therefore refused too, which
+       is deliberate: this route runs a judgement, and a judgement needs
+       a verdict to judge from;
+    3. **the book** — ``plans/{id}/postprocess.json`` must exist *and*
+       be a legal requirement book (``has_postprocess_spec``).  A
+       malformed book is not a book, and a stage started with one would
+       run with empty criteria;
+    4. **the stage has not already finished** — a plan that already
+       carries a terminal report (``postprocess_report.json``) has run
+       the stage, and ``start()`` would recompute the whole book from
+       scratch (an edited book matches no settled verdict, so every
+       item runs again — the outward ones included).  The report is
+       refused here; the reconciliation path for a parked plan is
+       ``/postprocess/resume``, and a clean re-run is a deliberate act
+       of clearing the progress file and the report;
+    5. **the base is aligned** — the finishing stage delivers the tree
+       that is in the working directory, and a tree that is behind the
+       upstream base is a tree nobody verified.  The check is
+       **read-only** (``git merge-base --is-ancestor <base> HEAD``) and
+       a branch that is behind its base is refused with a 409 that says
+       to align the base first.  It does **not** merge and it does
+       **not** verify again: this route re-runs nothing by contract,
+       and the normal entry into the stage
+       (``verification_loop._close_base_alignment_gate``) owns the
+       merge-and-verify road.  The base ref is the one the base-drift
+       configuration names (``origin/main`` by default).  Only git's
+       own "not a git repository" answer **on a directory that has no
+       ``.git`` in it** means "there is no tree here"; every other
+       failure — a base ref that does not resolve, a refused repository
+       (``detected dubious ownership``), a git that is not there, a
+       timeout, a project directory that could not be read out of the
+       state database, a repository whose metadata is broken, a bare
+       repository — is a question that could not be answered, and a
+       question that could not be answered is refused (409
+       ``base_alignment_unknown``) rather than allowed.  The two
+       git calls run with a short timeout of their own: this is a
+       synchronous request handler, not the background verification
+       thread.
+
+    Concurrency: the phase move **is** the mutual exclusion, and it is
+    one atomic compare-and-set.  ``RoutingRepository.try_mark_phase``
+    moves the row from ``completed`` / ``verification_passed`` to
+    ``post_processing`` only while the row still says so **and** still
+    carries the version this request read, inside the transaction that
+    performs the write — so of two calls arriving at the same time,
+    exactly one wins and the other is refused with a 409
+    ``phase_mismatch``.  There is no read-then-write window in
+    which two calls both pass the gate: the gate *is* the write.
+
+    The version is not decoration: every write to the routing row moves
+    it, so a version that still matches proves that **nothing** was
+    written since this request read the row — and therefore that the
+    phase this request read is the phase the claim starts from.  That
+    is what makes the give-back exact.
+
+    The phase this route answers with is the phase the CAS actually
+    wrote: a write that did not land is not reported as a phase.  If
+    the stage cannot be started after the claim was taken, the claim is
+    given back (the phase returns to where it came from) and the route
+    answers 5xx — a plan parked at ``post_processing`` with nothing
+    running behind it would have no way back at all.
+
+    The audit trail: the authority's own audit row records **that** a
+    forced phase move happened and **what** it moved, but its actor is
+    the compare-and-set itself, so it cannot say **that an operator**
+    forced a terminal plan into the finishing stage through this
+    endpoint.  This route therefore writes its own record into the
+    plan's durable audit trail (``plans/{id}/logs/audit_events.jsonl``)
+    — one entry per start and one per give-back — naming the
+    endpoint, the phase the plan came from and the phase it went to.
+
+    Answers:
+      * 404 — there is no such plan (no directory, or no routing row:
+        the workflow does not know it);
+      * 409 — the plan is not in a phase that may start the stage, the
+        verification did not pass, the plan declares no requirement
+        book, the stage has already finished, the branch is behind its
+        base (or its alignment could not be established), or the plan
+        was written between the read and the claim;
+      * 500 — the claim could not be written, or the stage could not be
+        started (the phase is given back first);
+      * 200 — the stage was started (in the background).
+    """
+    _server._validated_plan_id(plan_id)   # uniform contract
+
+    plan_dir = _server._plan_dir(plan_id)
+    if not plan_dir.exists():
+        raise HTTPException(
+            404,
+            {
+                "error": "Plan not found",
+                "plan_id": plan_id,
+                "detail": "没有这个 plan：磁盘上没有这个计划的目录。",
+            },
+        )
+
+    from postprocess.spec import has_postprocess_spec
+    from postprocess.state import POSTPROCESS_FAILED, POST_PROCESSING
+    from state_machine.repositories.routing_repository import (
+        ConflictError,
+        PlanNotFoundError,
+    )
+
+    # --- one connection, one snapshot --------------------------------
+    # The phase and the verdict come from the same connection and the
+    # same read pass: the phase says the verification is over, the
+    # verdict says it passed, and a plan is judged on both at once.
+    conn, routing, verification = _server._open_verification_state()
+    try:
+        row = routing.current(plan_id)
+        if row is None:
+            # No routing row: there is no plan in the state machine, so
+            # there is no phase to read and no verdict to vouch for.
+            # The plan's *directory* may well exist (an imported plan, a
+            # half-created one) — but the workflow does not know this
+            # plan, and the answer for that is 404, not a 409 that
+            # talks about a phase that does not exist either.
+            raise HTTPException(
+                404,
+                {
+                    "error": "Plan not found",
+                    "plan_id": plan_id,
+                    "detail": (
+                        f"没有这个 plan：状态库里没有这个计划的行"
+                        f"（目录在，但工作流不认识它）。"
+                    ),
+                },
+            )
+        current_phase = row.get("current_phase")
+        # The version comes from the **same row, in the same read**.
+        # The claim is made against this snapshot, so a row that was
+        # written between this read and the claim is refused rather
+        # than claimed from a phase nobody read.
+        snapshot_version = row.get("version")
+        verification_status = (
+            verification.current(plan_id) or {}
+        ).get("verification_status")
+
+        # --- 1. the phase --------------------------------------------
+        # ``verification_passed`` is the verification family's own
+        # terminal phase; ``completed`` is the workflow's.  Both say
+        # "the verdict is in", and the verdict itself is read in step 2.
+        if current_phase not in _POSTPROCESS_STARTABLE_PHASES:
+            if current_phase == POSTPROCESS_FAILED:
+                # A parked plan has its own door: the resume route,
+                # which spends a retry budget and answers with the
+                # numbers.
+                detail = (
+                    f"这个计划停在 postprocess_failed，要续跑收尾阶段请用 "
+                    f"POST /api/verification/{plan_id}/postprocess/resume；"
+                    f"current_phase={current_phase!r}。"
+                )
+            else:
+                detail = (
+                    f"只有 completed 或 verification_passed 才能启动收尾阶段；"
+                    f"current_phase={current_phase!r}。"
+                )
+            raise HTTPException(
+                409,
+                {
+                    "error": "phase_mismatch",
+                    "plan_id": plan_id,
+                    "current_phase": current_phase,
+                    "detail": detail,
+                },
+            )
+
+        # --- 2. the verdict: it must really have passed --------------
+        # ``completed`` is also where a plan lands when its *execution*
+        # finished, so the phase alone does not say the verification
+        # passed.  The authoritative answer is the ``plan_verification``
+        # row.
+        if verification_status != "passed":
+            raise HTTPException(
+                409,
+                {
+                    "error": "verification_not_passed",
+                    "plan_id": plan_id,
+                    "current_phase": current_phase,
+                    "verification_status": verification_status,
+                    "detail": (
+                        f"只有验证通过了才能启动收尾阶段；"
+                        f"verification_status="
+                        f"{verification_status!r}。"
+                    ),
+                },
+            )
+
+        # --- 3. the requirement book: it must exist and be legal -----
+        if not has_postprocess_spec(plan_dir):
+            raise HTTPException(
+                409,
+                {
+                    "error": "no_postprocess_spec",
+                    "plan_id": plan_id,
+                    "current_phase": current_phase,
+                    "detail": (
+                        f"这个计划没有收尾要求书：先写 "
+                        f"plans/{plan_id}/postprocess.json 再启动收尾阶段。"
+                    ),
+                },
+            )
+
+        # --- 4. the stage has not already finished --------------------
+        refusal = _postprocess_finished_refusal(plan_id, plan_dir)
+        if refusal is not None:
+            raise HTTPException(
+                409,
+                _postprocess_refusal_body(refusal, plan_id, current_phase),
+            )
+
+        # --- 5. the base is aligned (read-only) ------------------------
+        refusal = _postprocess_base_alignment_refusal(plan_id, plan_dir)
+        if refusal is not None:
+            raise HTTPException(
+                409,
+                _postprocess_refusal_body(refusal, plan_id, current_phase),
+            )
+
+        # --- 6. the claim: ONE atomic compare-and-set -----------------
+        # The write IS the gate: it moves the row only while the row
+        # still says ``completed`` / ``verification_passed`` **and**
+        # still carries the version this request read, and it does
+        # that inside the transaction that performs it.  Two calls
+        # arriving together therefore have exactly one winner, and the
+        # loser never saw a phase it could both pass.
+        #
+        # The write is a **force** in the phase graph's terms:
+        # ``completed → post_processing`` and ``verification_passed →
+        # post_processing`` are both illegal edges (the first is
+        # terminal, the second is a security boundary), so this is not
+        # a step of the workflow — it is the operator's decision, and
+        # the CAS writes it without consulting the frozen edge tables.
+        #
+        # What the authority's audit row records: the actor role is
+        # ``routing_repository`` (the compare-and-set is its own actor
+        # — the authority does not know who asked), the reason is the
+        # CAS's generic one, and the expectation carries the phase and
+        # the version the write was made against.  So that row says
+        # **that** a forced phase move happened and **what** it moved
+        # — but it cannot say **that an operator forced it through
+        # this endpoint**.  The record that says that is this route's
+        # own: the plan's durable audit trail gets one entry per
+        # start (and one per give-back), naming the endpoint, the
+        # phase the plan came from and the phase it went to — see
+        # ``_write_postprocess_audit``.
+        #
+        # Why the **version** and not only the phase: the phase
+        # predicate alone cannot tell "the plan is still where the
+        # gate found it" from "the plan went somewhere else and came
+        # back".  The version is the authority's own counter, and
+        # every write that goes through it moves it — so a version
+        # that still matches proves that **nothing** was written to
+        # the row since this request read it, and therefore that the
+        # phase this request read is the phase the claim starts from.
+        # That is what makes the give-back (below) correct: it puts
+        # the phase back where the claim came from, not where a
+        # concurrent writer happened to leave it.
+        try:
+            claimed = routing.try_mark_phase(
+                plan_id,
+                _POSTPROCESS_STARTABLE_PHASES,
+                POST_PROCESSING,
+                expected_version=snapshot_version,
+            )
+        except ConflictError as exc:
+            # Somebody else took the claim (or the plan moved) between
+            # the read above and this write.  The row is untouched, so
+            # the loser answers the same way the phase gate does.
+            raise HTTPException(
+                409,
+                {
+                    "error": "phase_mismatch",
+                    "plan_id": plan_id,
+                    "current_phase": exc.current_phase or current_phase,
+                    "detail": (
+                        f"另一个请求已经抢先启动了收尾阶段"
+                        f"（current_phase="
+                        f"{exc.current_phase or current_phase!r}）。"
+                    ),
+                },
+            )
+        except PlanNotFoundError:
+            raise HTTPException(
+                404,
+                {
+                    "error": "Plan not found",
+                    "plan_id": plan_id,
+                    "detail": "没有这个 plan：状态库里没有这个计划的行。",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — the claim is the truth
+            _server.logger.exception(
+                "[postprocess] plan=%s could not claim the finishing stage",
+                plan_id,
+            )
+            raise HTTPException(
+                500,
+                {
+                    "error": "postprocess_claim_failed",
+                    "plan_id": plan_id,
+                    "current_phase": current_phase,
+                    "detail": f"启动收尾阶段失败：{exc}",
+                },
+            )
+        if not claimed:
+            # The version this request read is no longer the version on
+            # the row: somebody wrote the plan between the read and the
+            # claim.  The row was left exactly as it was, so the answer
+            # is the one the phase gate gives — and the phase it
+            # reports is the phase that is **there now**, read again,
+            # not the one this request read.
+            fresh = routing.current(plan_id) or {}
+            raise HTTPException(
+                409,
+                {
+                    "error": "phase_mismatch",
+                    "plan_id": plan_id,
+                    "current_phase": fresh.get("current_phase"),
+                    "detail": (
+                        f"这个计划在闸门读过之后又被写了一次"
+                        f"（current_phase="
+                        f"{fresh.get('current_phase')!r}），"
+                        f"因此收尾阶段没有启动；重新发起一次请求即可。"
+                    ),
+                },
+            )
+
+        # --- 7. start the stage (in the background) -------------------
+        # The import is inside the function: ``verification_loop`` reaches
+        # back into ``server``, so a module-level edge would close a
+        # cycle.  It is inside the ``try`` as well: an import that
+        # fails is a stage that did not start, and a stage that did not
+        # start must give the claim back — a plan parked at
+        # ``post_processing`` with nothing running behind it could never
+        # be started again (every retry would be a 409).
+        #
+        # The phase change is **not** announced here: the compare-and-set
+        # that took the claim announces it (the authority's Transition
+        # carries the event, and the authority publishes it after the
+        # commit).  Publishing it a second time would fire the same
+        # event twice for one phase change.
+        try:
+            import verification_loop as _verification_loop
+
+            _verification_loop._start_postprocess(plan_id)
+        except Exception as exc:  # noqa: BLE001 — the stage did not start
+            # The claim is given back: a plan parked at
+            # ``post_processing`` with nothing running behind it could
+            # not be started again (every retry would be a 409).
+            #
+            # The phase it goes back to is ``current_phase`` — the
+            # phase the gate read.  It is also the phase the claim
+            # came **from**: the claim was made against the version
+            # this request read, and every write to the row moves that
+            # version, so a claim that landed proves that nothing was
+            # written in between.  Giving the phase back is therefore
+            # putting the plan where the claim actually started, not
+            # where a concurrent writer happened to leave it.
+            given_back = _rollback_postprocess_phase(
+                plan_id, routing, current_phase,
+            )
+            _write_postprocess_audit(
+                plan_dir,
+                plan_id,
+                "postprocess_start_failed_and_rolled_back",
+                current_phase,
+                POST_PROCESSING,
+                rolled_back=given_back,
+                error=str(exc),
+            )
+            _server.logger.exception(
+                "[postprocess] plan=%s could not start the finishing stage",
+                plan_id,
+            )
+            raise HTTPException(
+                500,
+                {
+                    "error": "postprocess_start_failed",
+                    "plan_id": plan_id,
+                    "current_phase": current_phase,
+                    "detail": (
+                        f"收尾阶段没能启动（{exc}）；"
+                        + (
+                            f"相位已经退回 {current_phase!r}，可以重试。"
+                            if given_back
+                            else f"相位没能退回，计划可能停在 "
+                                 f"{POST_PROCESSING!r}，请人工检查。"
+                        )
+                    ),
+                },
+            )
+    finally:
+        conn.close()
+
+    # The plan's own durable audit trail gets the record the authority's
+    # audit row cannot: **that an operator** forced a terminal plan into
+    # the finishing stage, from where, and to where.
+    audit_written = _write_postprocess_audit(
+        plan_dir,
+        plan_id,
+        "postprocess_started_by_operator",
+        current_phase,
+        POST_PROCESSING,
+    )
+
+    _server.logger.info(
+        "[postprocess] plan=%s enters the finishing stage (phase=%s, "
+        "started by the operator; previous_phase=%s; audit=%s)",
+        plan_id, POST_PROCESSING, current_phase,
+        "written" if audit_written else "NOT written",
+    )
+
+    return {
+        "plan_id": plan_id,
+        "started": True,
+        "phase": POST_PROCESSING,
+    }
