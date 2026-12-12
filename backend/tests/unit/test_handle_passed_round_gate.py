@@ -116,7 +116,8 @@ def armed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
 
     started: List[str] = []
     monkeypatch.setattr(
-        vl, "_start_postprocess", lambda plan_id: started.append(plan_id)
+        vl, "_start_postprocess",
+        lambda plan_id, on_failure=None: started.append(plan_id),
     )
 
     plan_dir = plans_root / PLAN_ID
@@ -234,4 +235,39 @@ def test_repair_passed_exit_calls_the_one_gate():
     assert len(gate_calls) == 1, (
         "the repair callback's passed exit must call "
         "_handle_passed_round exactly once"
+    )
+
+
+def test_the_gate_hands_the_phase_back_when_the_stage_never_started():
+    """验证闸门自己也有失败接缝 —— 阶段没起来，相位不能搁浅。
+
+    收尾阶段的线程体可能在**接管计划之前**就死掉（懒导入失败、要求书
+    加载不了）。 那一刻计划停在 ``post_processing``，而身后什么也没有跑 ——
+    每次重试都是一句「已经在跑了」的 409，续跑端点也拒绝这个相位：死胡同。
+
+    所以闸门把相位还回去（验证已经通过，收尾阶段是可选的 —— 要求书后来
+    才写的计划可以走操作员自己的端点）。  这条静态合同钉住的是**接线**：
+    闸门必须把那个回调传下去，否则这条接缝在生产里是死的。
+    """
+    source = (_BACKEND_DIR / "verification_loop.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    gate = _function_named(tree, "_handle_passed_round")
+
+    calls = [
+        node
+        for node in ast.walk(gate)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_start_postprocess"
+    ]
+    assert len(calls) == 1, (
+        f"the gate must start the finishing stage exactly once; got {calls}"
+    )
+    call = calls[0]
+    keywords = {keyword.arg for keyword in call.keywords}
+    assert "on_failure" in keywords, (
+        "the gate must hand the finishing stage a failure callback — "
+        "without it a stage that dies before it took the plan over strands "
+        "the plan at 'post_processing'"
     )

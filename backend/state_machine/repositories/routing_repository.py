@@ -229,16 +229,28 @@ def _next_completed_phases(
 class ConflictError(Exception):
     """Raised by :meth:`RoutingRepository.try_mark_phase` on CAS failure.
 
-    The two failure modes that produce this:
+    The failure modes that produce this:
 
       * The current ``current_phase`` is not in ``expected_phases``
         (predicate mismatch).
       * The current ``version`` differs from the version the row
         carried when the caller computed ``expected_phases``
         (lost-update race).
+      * The write itself was refused — the authority did not allow the
+        move, the lock was not taken in time, the database said no.
 
-    Both leave the row untouched.  The caller is expected to
-    surface a 409 to the API consumer.
+    All of them leave the row untouched.  They are not the same fact
+    though, and the caller answers them differently: a conflict about
+    the row's **state** means somebody else wrote the row (read it
+    again — a 409), a conflict about the **write** means this write did
+    not land and the row is where it was (a 500).
+
+    ``code`` says which one it is.  It carries the authority's own
+    ``ReasonCode`` (a string enum, so it compares equal to its own
+    value) when the authority named one — the write-failure modes —
+    and it is ``None`` when the conflict is about the row's state: the
+    phase is not the one the caller expected, or the row kept moving
+    under the CAS.
     """
 
     def __init__(
@@ -247,14 +259,17 @@ class ConflictError(Exception):
         reason: str,
         current_phase: Optional[str] = None,
         current_version: Optional[int] = None,
+        code: Optional[str] = None,
     ) -> None:
         self.plan_id = plan_id
         self.reason = reason
         self.current_phase = current_phase
         self.current_version = current_version
+        self.code = code
         super().__init__(
             f"ConflictError(plan_id={plan_id!r}, reason={reason!r}, "
-            f"current_phase={current_phase!r}, current_version={current_version!r})"
+            f"current_phase={current_phase!r}, current_version={current_version!r}, "
+            f"code={code!r})"
         )
 
 
@@ -620,6 +635,7 @@ class RoutingRepository:
                 ),
                 current_phase=result.phase,
                 current_version=result.version,
+                code=result.code,
             )
 
     def insert_if_missing(self, plan_id: str, phase: str) -> bool:
@@ -678,6 +694,7 @@ class RoutingRepository:
             ),
             current_phase=created.phase,
             current_version=created.version,
+            code=created.code,
         )
 
     def write_plan_state(
@@ -825,6 +842,7 @@ class RoutingRepository:
                     ),
                     current_phase=created.phase,
                     current_version=created.version,
+                    code=created.code,
                 )
 
             current_phase, current_version = row[0], int(row[1])
@@ -864,6 +882,7 @@ class RoutingRepository:
                 ),
                 current_phase=result.phase,
                 current_version=result.version,
+                code=result.code,
             )
 
         raise ConflictError(
@@ -951,6 +970,7 @@ class RoutingRepository:
                     ),
                     current_phase=created.phase,
                     current_version=created.version,
+                    code=created.code,
                 )
 
             current_phase, current_version = row[0], int(row[1])
@@ -987,6 +1007,7 @@ class RoutingRepository:
                 ),
                 current_phase=result.phase,
                 current_version=result.version,
+                code=result.code,
             )
 
         raise ConflictError(
@@ -1037,6 +1058,7 @@ class RoutingRepository:
         substage: Optional[str] = None,
         *,
         expected_version: Optional[int] = None,
+        keep_history: bool = False,
     ) -> bool:
         """CAS the row's phase; return True on success, raise on failure.
 
@@ -1063,6 +1085,18 @@ class RoutingRepository:
         phase column, the version and the phase history — so "the
         phase moved" and "the history was recorded" land in one
         transaction, and a failed CAS writes nothing at all.
+
+        ``keep_history`` says which of the two rules the **phase
+        history** is under during this write.  The default (``False``)
+        is the workflow's own rule: the history is derived from the
+        edge — the phase the plan is leaving is a phase the plan has
+        been through, and so it is recorded.  A caller that moves a
+        plan into a phase it may just as well leave again — the
+        operator forcing a plan into the finishing stage, and the
+        give-back that undoes it — says ``keep_history=True``: the
+        history stays **exactly** as it is, because the plan did not
+        really go anywhere.  The column is the authority's either way;
+        the caller only says which rule the write is under.
 
         The CAS is a read followed by a write, and the write carries
         the reading it was made against: the authority re-checks the
@@ -1127,6 +1161,7 @@ class RoutingRepository:
                 new_phase,
                 substage,
                 expected_version,
+                keep_history=keep_history,
             )
 
         from notifications.state_events import KIND_PLAN_PHASE_CHANGED
@@ -1169,6 +1204,12 @@ class RoutingRepository:
                     # consulted, because this write is not the
                     # workflow taking a step.
                     enforce_transition=False,
+                    # An empty list says "leave the history alone": the
+                    # authority merges nothing into it, so the column
+                    # keeps the entries it already carries.  ``None``
+                    # is the workflow's own rule — the history is
+                    # derived from the edge this write makes.
+                    completed_phases=[] if keep_history else None,
                     event={
                         "kind": KIND_PLAN_PHASE_CHANGED,
                         "phase": new_phase,
@@ -1223,6 +1264,7 @@ class RoutingRepository:
                     ),
                     current_phase=fresh[0],
                     current_version=int(fresh[1]),
+                    code=ReasonCode.STATE_NOT_ALLOWED,
                 )
 
             raise ConflictError(
@@ -1233,6 +1275,7 @@ class RoutingRepository:
                 ),
                 current_phase=result.phase,
                 current_version=result.version,
+                code=result.code,
             )
 
         raise ConflictError(
@@ -1253,6 +1296,8 @@ class RoutingRepository:
         new_phase: str,
         substage: Optional[str],
         expected_version: int,
+        *,
+        keep_history: bool = False,
     ) -> bool:
         """Move the phase if the row is still at the version the caller read.
 
@@ -1310,6 +1355,9 @@ class RoutingRepository:
                 # consulted, because this write is not the workflow
                 # taking a step.
                 enforce_transition=False,
+                # An empty list says "leave the history alone" — see
+                # :meth:`try_mark_phase`.
+                completed_phases=[] if keep_history else None,
                 event={
                     "kind": KIND_PLAN_PHASE_CHANGED,
                     "phase": new_phase,
@@ -1339,6 +1387,7 @@ class RoutingRepository:
                 ),
                 current_phase=result.phase,
                 current_version=result.version,
+                code=ReasonCode.STATE_NOT_ALLOWED,
             )
 
         raise ConflictError(
@@ -1349,6 +1398,7 @@ class RoutingRepository:
             ),
             current_phase=result.phase,
             current_version=result.version,
+            code=result.code,
         )
 
     def reset_phase(self, plan_id: str, new_phase: str) -> bool:

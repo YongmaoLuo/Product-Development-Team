@@ -599,7 +599,147 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（本次）：91 条路径，快照文件规范形式的指纹 `8b709940…`，与线上 app
 #: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "8b709940a7d1099616d5d2e8bce26e08c7ac698b7d78a2baf1d694edd78e6869"
+#:
+#: 2026-12-12（本分支「验证已通过 → 补写要求书 → 直接启动收尾阶段」）：本次变更给
+#: 对外 HTTP 契约**新增一个端点** ——
+#: `POST /api/verification/{plan_id}/postprocess/start`（验证已通过、且计划已补写
+#: 要求书的计划，由操作员显式启动收尾阶段；相位不对 409、验证没真通过 409、没有
+#: 要求书 409、成功 200）。故按同一条规矩重取基线：删掉 `openapi_snapshot.json`
+#: 让本门禁由**线上 app**（独立子进程、调试路由关闭）重新生成一份落盘，再由该
+#: 快照的规范形式现算指纹（`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），
+#: 并与线上 app 实际发布的 schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零
+#: 差异、指纹相同 —— 才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对
+#: 的强度都未改动，移动的只是锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合只增不删** —— 91 条 → 92 条。新增 1 条
+#:     （`/api/verification/{plan_id}/postprocess/start`），删除 0 条，其余 91 条
+#:     路径**逐项相等**（方法、请求体、响应、说明文字一律未动）。
+#:   * **`info`** 与 **`components`**：逐项相等 —— 没有改标题、版本、描述，
+#:     也没有动任何一个 schema（请求模型、响应模型一律未变）。
+#:
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `2e9ef65c…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+#:
+#: 2026-12-12（本分支的评审修复：并发下的重复启动、写了没落库的相位、落后基准的树、
+#: 已经跑过的收尾阶段、启动失败后的相位回滚）：本次变更**没有改动对外 HTTP 契约的
+#: 形状** —— 端点还是同一个端点，请求与响应模型一字未改；变的是它**说明文字**里
+#: 承诺的那几道闸门（相位 CAS、基准对齐只读检查、终态报告 409、启动失败回滚 5xx），
+#: 而那段说明文字是端点 docstring，会被 FastAPI 原样写进 `description`。
+#:
+#: 故按同一条规矩重取基线：删掉 `openapi_snapshot.json` 让本门禁由**线上 app**
+#: （独立子进程、调试路由关闭）重新生成一份落盘，再由该快照的规范形式现算指纹
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），并与线上 app 实际发布的
+#: schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异、指纹相同 —— 才把该值
+#: 写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度都未改动，移动的只是锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合不变** —— 仍是 92 条，增 0 删 0，路径名与每一条的方法**逐项相等**。
+#:   * **`info`** 与 **`components`**：逐项相等 —— 没有改标题、版本、描述，
+#:     也没有动任何一个 schema（请求模型、响应模型一律未变）。
+#:   * **唯一差异**：`/api/verification/{plan_id}/postprocess/start` 的
+#:     `post.description` —— 即该端点 docstring 本身（闸门从三道变五道、并发语义
+#:     从「相位移动即互斥」改成「相位 CAS 即互斥」、答案里多出 500）。该路径的
+#:     `summary` / `operationId` / `parameters` / `responses` **逐项相等**。
+#:
+#: 2026-12-12（本分支第二轮评审修复：闸门 fail-open、相位事件重复发布、没有 routing
+#: 行却答 409、import 失败不回滚、短 git 超时）：本次变更**仍未改动对外 HTTP 契约的
+#: 形状** —— 请求与响应模型一字未改；变的是端点 docstring 里承诺的那几件事（基准
+#: 闸门「问不出答案就拒绝」、没有 routing 行答 404、git 调用有自己的短超时），而
+#: 那段说明文字是 docstring，会被 FastAPI 原样写进 `description`。
+#:
+#: 差异经**逐条**核对：路径集合不变（仍是 92 条，增 0 删 0），`info` 与
+#: `components` 逐项相等，**唯一差异**仍是
+#: `/api/verification/{plan_id}/postprocess/start` 的 `post.description`
+#: （即该端点 docstring 本身）—— 该路径的 `summary` / `operationId` /
+#: `parameters` / `responses` **逐项相等**。
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `134887e0…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+#: 2026-12-12（本分支第三轮评审修复：基准闸门仍有两类 fail-open、坏编码报告
+#: 答 500、回滚恢复的相位不是 CAS 认领的相位、读不出项目目录被当成没有项目
+#: 目录）：本次变更**仍未改动对外 HTTP 契约的形状** —— 请求与响应模型一字未改；
+#: 变的是端点 docstring 里承诺的那几件事（基准闸门只有在「真的没有仓库」时才
+#: 放行、项目目录读不出来就拒绝、认领是版本 CAS、坏编码的报告答 409），而那段
+#: 说明文字是 docstring，会被 FastAPI 原样写进 `description`。
+#:
+#: 差异经**逐条**核对：路径集合不变（仍是 92 条，增 0 删 0），`info` 与
+#: `components` 逐项相等，**唯一差异**仍是
+#: `/api/verification/{plan_id}/postprocess/start` 的 `post.description`
+#: （即该端点 docstring 本身）—— 该路径的 `summary` / `operationId` /
+#: `parameters` / `responses` **逐项相等**。
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `6ca5b7be…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+#: 2026-12-12（本分支第四轮评审修复：仓库判定的真值源、项目目录读不出来时
+#: 的拒绝分支、审计归因）：本次变更**仍未改动对外 HTTP 契约的形状** ——
+#: 请求与响应模型一字未改；变的是端点 docstring 里承诺的那几件事（基准闸门用
+#: base-drift 模块自己的仓库判定、项目目录读不出来就拒绝、启动与回滚各留一条
+#: 审计记录），而那段说明文字是 docstring，会被 FastAPI 原样写进 `description`。
+#:
+#: 差异经**逐条**核对：路径集合不变（仍是 92 条，增 0 删 0），`info` 与
+#: `components` 逐项相等，**唯一差异**仍是
+#: `/api/verification/{plan_id}/postprocess/start` 的 `post.description`
+#: （即该端点 docstring 本身）—— 该路径的 `summary` / `operationId` /
+#: `parameters` / `responses` **逐项相等**。
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `a18aa79e…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+#: 2026-12-12（本分支第五轮评审修复：归档计划闸门、基准闸门不读 git 的英文、
+#: docstring 与实现一致、回滚审计事件名）：本次变更**仍未改动对外 HTTP 契约的
+#: 形状** —— 请求与响应模型一字未改；变的是端点 docstring 里承诺的那几件事（归档
+#: 计划答 410、基准闸门只认退出码与文件系统、答案里多出 410），而那段说明文字是
+#: docstring，会被 FastAPI 原样写进 `description`。
+#:
+#: 差异经**逐条**核对：路径集合不变（仍是 92 条，增 0 删 0），`info` 与
+#: `components` 逐项相等，**唯一差异**仍是
+#: `/api/verification/{plan_id}/postprocess/start` 的 `post.description`
+#: （即该端点 docstring 本身）—— 该路径的 `summary` / `operationId` /
+#: `parameters` / `responses` **逐项相等**。
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `3f5082d7…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+#: 2026-12-12（本分支第六轮评审修复：端点 docstring 与实现逐字一致、认领冲突的
+#: 409 文案中性化、基准闸门改用 base_drift 的公开判定函数）：本次变更**仍未改动
+#: 对外 HTTP 契约的形状** —— 请求与响应模型一字未改；变的是端点 docstring 里那段
+#: 承诺的文字（基准闸门的放行/拒绝规则改为与实现逐字一致：目录不属于任何仓库时
+#: 放行——**哪怕 git 缺失或超时**；属于仓库时任何说不清都是 409），而那段说明文字
+#: 是 docstring，会被 FastAPI 原样写进 `description`。
+#:
+#: 差异经**逐条**核对：路径集合不变（仍是 92 条，增 0 删 0），`info` 与
+#: `components` 逐项相等，**唯一差异**仍是
+#: `/api/verification/{plan_id}/postprocess/start` 的 `post.description`
+#: （即该端点 docstring 本身）—— 该路径的 `summary` / `operationId` /
+#: `parameters` / `responses` **逐项相等**。
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `aff18f10…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+#: 2026-12-12（本分支第七轮评审修复：线程体失败要归还认领、认领写失败不答
+#: phase_mismatch、树判定也要有预算）：本次变更**仍未改动对外 HTTP 契约的形状**
+#: —— 请求与响应模型一字未改；变的是端点 docstring 里承诺的三件事（线程体里的失败
+#: 也把认领还回去、认领的冲突按「行」与「写」分流、树判定在预算内答不出来就是
+#: 409 base_alignment_unknown），而那段说明文字是 docstring，会被 FastAPI 原样写进
+#: `description`。
+#:
+#: 差异经**逐条**核对：路径集合不变（仍是 92 条，增 0 删 0），`info` 与
+#: `components` 逐项相等，**唯一差异**仍是
+#: `/api/verification/{plan_id}/postprocess/start` 的 `post.description`
+#: （即该端点 docstring 本身）—— 该路径的 `summary` / `operationId` /
+#: `parameters` / `responses` **逐项相等**。
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `e5b0cec3…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+#: 2026-12-13（本分支第八轮评审修复：回滚不记相位账本、坏要求书与没有要求书分开、
+#: 状态库只开一次、冲突按权威的码分流）：本次变更**仍未改动对外 HTTP 契约的形状**
+#: —— 请求与响应模型一字未改；变的是端点 docstring 里承诺的四件事（坏要求书与没有
+#: 要求书是两种答案、只剩进度文件没有报告也算跑过、状态库打不开就是
+#: 409 base_alignment_unknown、认领与归还都不记相位账本），而那段说明文字是
+#: docstring，会被 FastAPI 原样写进 `description`。
+#:
+#: 差异经**逐条**核对：路径集合不变（仍是 92 条，增 0 删 0），`info` 与
+#: `components` 逐项相等，**唯一差异**仍是
+#: `/api/verification/{plan_id}/postprocess/start` 的 `post.description`
+#: （即该端点 docstring 本身）—— 该路径的 `summary` / `operationId` /
+#: `parameters` / `responses` **逐项相等**。
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `1e9739e6…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "1e9739e63b9c582a4413bd963c1206bae53f3b7e27754a546138676f2a2122d2"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from
@@ -914,6 +1054,7 @@ _LEGACY_ENDPOINTS: Dict[str, Set[str]] = {
     "/api/verification/{plan_id}/status": {"get"},
     "/api/verification/{plan_id}/reset": {"post"},
     "/api/verification/{plan_id}/postprocess/resume": {"post"},
+    "/api/verification/{plan_id}/postprocess/start": {"post"},
 }
 
 #: The request/response models the contract carried before, with the

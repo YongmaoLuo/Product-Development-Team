@@ -212,7 +212,8 @@ def armed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
 
     started: List[str] = []
     monkeypatch.setattr(
-        vl, "_start_postprocess", lambda plan_id: started.append(plan_id)
+        vl, "_start_postprocess",
+        lambda plan_id, on_failure=None: started.append(plan_id),
     )
 
     plan_dir = plans_root / PLAN_ID

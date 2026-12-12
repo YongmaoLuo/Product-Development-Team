@@ -1234,7 +1234,7 @@ def test_a_passed_round_that_ended_is_not_a_handoff(tmp_path, monkeypatch):
     started: List[str] = []
     monkeypatch.setattr(
         verification_loop, "_start_postprocess",
-        lambda plan_id: started.append(plan_id),
+        lambda plan_id, on_failure=None: started.append(plan_id),
     )
 
     handed_off = verification_loop._handle_passed_round(
@@ -1277,7 +1277,7 @@ def passed_round(monkeypatch, tmp_path):
     started: List[str] = []
     monkeypatch.setattr(
         verification_loop, "_start_postprocess",
-        lambda plan_id: started.append(plan_id),
+        lambda plan_id, on_failure=None: started.append(plan_id),
     )
 
     # The re-entered round runs in-process here and answers "passed".
@@ -1623,7 +1623,7 @@ def test_the_streak_ends_when_the_base_is_aligned(tmp_path, monkeypatch):
     started: List[str] = []
     monkeypatch.setattr(
         verification_loop, "_start_postprocess",
-        lambda plan_id: started.append(plan_id),
+        lambda plan_id, on_failure=None: started.append(plan_id),
     )
 
     guard, _stopped, _re_entered = _guard()
