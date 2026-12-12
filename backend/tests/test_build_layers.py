@@ -14,6 +14,8 @@ task, while preserving real cross-parent data dependencies as
 serial cross-layer edges.
 """
 
+import threading
+
 from agent import _build_layers
 from task import SubTask
 
@@ -358,3 +360,179 @@ def test_sentinel_does_not_conflict_with_concrete_file_task():
         f"batch into 1 parallel micro layer; got {len(micro_layers)}"
     )
     assert sorted(t.id for t in micro_layers[0]) == ["a", "b"]
+
+
+# ---------------------------------------------------------------------------
+# Regression: a parent task that depends on its OWN sibling subtask must not
+# deadlock the layer builder.  (2026-12-12)
+#
+# A production plan shipped a ``tasks.json`` where task ``10`` declared
+# ``depends_on`` containing ``10-1`` — and ``10-1`` is a *sibling* of ``10``
+# (its id prefix ``10`` is itself a task id).  The sibling-deferral rule
+# holds a sibling back until its parent has been scheduled, while the
+# parent's in-degree only reaches zero once the sibling has been emitted.
+# Both conditions were unsatisfiable at the same time, so
+# ``while current or deferred:`` spun at 100% CPU forever and the executor
+# never emitted a single ``task_started`` event.
+#
+# The plan id is deliberately not quoted here: the repository treats a
+# plan's date and name as private (see the commit-message and
+# non-test-source plan-id gates).  The graph below is reproduced verbatim
+# by id and dependency, which is what a regression test needs.
+# ---------------------------------------------------------------------------
+
+#: The 17-task graph of that plan (ids and ``depends_on`` verbatim).  Task
+#: ``10`` depends on its own sibling ``10-1``; every other edge points
+#: "backwards" so the graph is acyclic.
+_PLAN_SHAPED_GRAPH = [
+    ("1", []),
+    ("2", []),
+    ("3", ["1"]),
+    ("4", []),
+    ("5", ["1", "3", "4", "2"]),
+    ("6", ["1", "3", "4", "5", "2"]),
+    ("7", ["1", "2", "3", "6", "5"]),
+    ("8", ["7", "2", "5", "6", "3"]),
+    ("9", ["8", "2", "5", "6", "7", "3"]),
+    ("10", ["10-1", "9", "2", "5", "6", "7", "3", "8"]),
+    ("11", ["8", "9", "2", "5", "6", "7", "3", "10-1"]),
+    ("12", ["11"]),
+    ("13", ["10-1", "11", "2", "5", "6", "7", "3", "8", "9"]),
+    ("14", []),
+    ("15", ["14"]),
+    (
+        "16",
+        [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9",
+            "10-1", "11", "12", "13", "14", "15",
+        ],
+    ),
+    ("10-1", ["9", "2", "5", "6", "7", "3", "8"]),
+]
+
+
+def _build_layers_within(tasks, timeout_s=10.0):
+    """Call ``_build_layers`` under a watchdog and fail if it does not return.
+
+    The pre-fix implementation spins at 100% CPU inside
+    ``while current or deferred:`` for the deadlock shape, so the call
+    has to be bounded by an explicit watchdog rather than by the
+    suite-wide pytest timeout (which tears the whole session down).
+    The worker is a daemon thread, so a regression fails the test
+    instead of wedging the run.
+    """
+    box = {}
+
+    def runner():
+        try:
+            box["layers"] = _build_layers(tasks)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            box["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    assert not thread.is_alive(), (
+        f"_build_layers did not return within {timeout_s}s — the "
+        f"parent-depends-on-own-sibling deadlock is back"
+    )
+    assert "error" not in box, f"_build_layers raised: {box.get('error')!r}"
+    return box["layers"]
+
+
+def _layer_index_map(layers):
+    """Map task id -> index of the outer layer it was emitted in."""
+    index = {}
+    for outer_idx, outer in enumerate(layers):
+        for micro in outer:
+            for task in micro:
+                index[task.id] = outer_idx
+    return index
+
+
+def test_parent_depends_on_own_sibling_does_not_hang():
+    """The plan-shaped graph returns and every task is scheduled exactly once.
+
+    Pre-fix this call never returned: the executor spun at 100% CPU with
+    no ``task_started`` event ever emitted.
+    """
+    tasks = [_st(tid, deps=deps) for tid, deps in _PLAN_SHAPED_GRAPH]
+
+    layers = _build_layers_within(tasks)
+
+    emitted = [t.id for outer in layers for micro in outer for t in micro]
+    assert len(emitted) == 17, (
+        f"all 17 tasks must be emitted, got {len(emitted)}: {emitted}"
+    )
+    assert sorted(emitted) == sorted(tid for tid, _ in _PLAN_SHAPED_GRAPH)
+    for tid, _ in _PLAN_SHAPED_GRAPH:
+        assert emitted.count(tid) == 1, (
+            f"task {tid!r} must be emitted exactly once, "
+            f"got {emitted.count(tid)}"
+        )
+
+
+def test_parent_depends_on_own_sibling_respects_dependency_order():
+    """Every task still lands strictly after the tasks it depends on.
+
+    The deadlock is broken by scheduling the sibling as an ordinary
+    task; that must not reorder any real data dependency.
+    """
+    tasks = [_st(tid, deps=deps) for tid, deps in _PLAN_SHAPED_GRAPH]
+
+    layers = _build_layers_within(tasks)
+    index = _layer_index_map(layers)
+
+    for tid, deps in _PLAN_SHAPED_GRAPH:
+        for dep in deps:
+            assert dep in index, f"dependency {dep!r} of {tid!r} was never emitted"
+            assert index[dep] < index[tid], (
+                f"dependency {dep!r} of {tid!r} must land in an earlier "
+                f"layer ({index[dep]} vs {index[tid]})"
+            )
+
+    # The sibling that the parent depends on must run BEFORE its parent.
+    assert index["10-1"] < index["10"], (
+        f"10-1 (sibling of 10) must be scheduled before 10; got {index}"
+    )
+
+
+def test_parent_depends_on_own_sibling_is_deterministic():
+    """The same input yields the same layers on every call."""
+    tasks = [_st(tid, deps=deps) for tid, deps in _PLAN_SHAPED_GRAPH]
+
+    first = _build_layers_within(tasks)
+    second = _build_layers_within(tasks)
+
+    assert [_flatten_outer(outer) for outer in first] == [
+        _flatten_outer(outer) for outer in second
+    ]
+    assert [
+        [[t.id for t in micro] for micro in outer] for outer in first
+    ] == [
+        [[t.id for t in micro] for micro in outer] for outer in second
+    ]
+
+
+def test_sibling_deadlock_shape_converges_instead_of_spinning():
+    """A sibling whose parent can never be scheduled still terminates.
+
+    ``1`` and ``2`` depend on each other (a genuine cycle) and ``1-1`` is
+    a sibling of ``1``.  ``1-1`` can never see its parent scheduled, so
+    the deferral set never drains — pre-fix this spun at 100% CPU
+    forever.  The zero-progress guard must converge instead: ``1-1`` is
+    emitted (its own ``depends_on`` are satisfied), and the cycle
+    members stay absent, exactly as the documented cycle contract says.
+    """
+    tasks = [
+        _st("1", deps=["2"]),
+        _st("2", deps=["1"]),
+        _st("1-1"),
+    ]
+
+    layers = _build_layers_within(tasks)
+
+    emitted = [t.id for outer in layers for micro in outer for t in micro]
+    assert emitted == ["1-1"], (
+        f"only the schedulable sibling must be emitted; got {emitted}"
+    )
