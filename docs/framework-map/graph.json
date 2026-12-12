@@ -2202,7 +2202,7 @@
       "file": "backend/agent.py",
       "id": "exec-taskgraph",
       "label": "任务图分层",
-      "line": 1263,
+      "line": 1264,
       "stage": "execution"
     },
     {
@@ -2211,7 +2211,7 @@
       "file": "backend/agent.py",
       "id": "exec-micro",
       "label": "文件冲突微层",
-      "line": 2017,
+      "line": 2018,
       "stage": "execution"
     },
     {
@@ -2251,7 +2251,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 10757,
+      "line": 10761,
       "stage": "execution"
     },
     {
@@ -2315,7 +2315,7 @@
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 15678,
+      "line": 15771,
       "stage": "verification"
     },
     {
@@ -2344,7 +2344,7 @@
       "file": "backend/verification_loop.py",
       "id": "ver-repair",
       "label": "修复回流",
-      "line": 8942,
+      "line": 9011,
       "stage": "verification"
     }
   ],

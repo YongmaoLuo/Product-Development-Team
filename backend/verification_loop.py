@@ -128,6 +128,13 @@ from project_dir_guard import ProjectDirInvalidError, validate_project_dir
 # stdlib-only with no import-time side effects, so a top-level import
 # carries no cycle risk.
 from plan_status import QUOTA_WAIT_PHASE
+# 2026-12-12: the typed quota-exhaustion signal.  Imported from its own
+# home (``capacity_wait``) rather than through ``coding_tool``'s
+# re-exports, so the type this module catches is provably the type the
+# wait raises.  ``capacity_wait`` is a leaf module (stdlib +
+# ``dynamic_provider_concurrency`` + ``provider_order``) and imports
+# nothing from here, so a top-level import carries no cycle risk.
+from capacity_wait import QuotaWaitExhausted
 # 2026-11-14: the optional finishing stage (收尾阶段).  The gate that
 # decides whether a passed plan enters it is ONE predicate
 # (``has_postprocess_spec``), and the phase it writes is owned by the
@@ -6398,12 +6405,23 @@ def _run_repair_execution_async(
             if cb is not None and not interrupted_by_shutdown:
                 try:
                     cb(process.returncode)
-                except Exception:
-                    _server.logger.exception(
-                        "[repair_async] on_complete callback crashed plan=%s rc=%d",
-                        plan_id,
-                        process.returncode,
-                    )
+                except Exception as _cb_exc:
+                    # 2026-12-12 — the same rule as everywhere else: a
+                    # quota exhaustion parks the round, it is not a
+                    # crash.  The callback handles it itself in the
+                    # normal case, so reaching this arm means the signal
+                    # came from somewhere the callback did not own —
+                    # and the answer is still the park, not a log line.
+                    if isinstance(_cb_exc, QuotaWaitExhausted):
+                        _park_round_for_quota_exhaustion(
+                            plan_id, 0, _cb_exc,
+                        )
+                    else:
+                        _server.logger.exception(
+                            "[repair_async] on_complete callback crashed plan=%s rc=%d",
+                            plan_id,
+                            process.returncode,
+                        )
                 finally:
                     # 2026-09-15: the callback runs the whole next
                     # verification round synchronously on THIS thread and
@@ -6436,11 +6454,18 @@ def _run_repair_execution_async(
             if cb is not None and not interrupted_by_shutdown:
                 try:
                     cb(-1)
-                except Exception:
-                    _server.logger.exception(
-                        "[repair_async] on_complete(-1) crashed plan=%s",
-                        plan_id,
-                    )
+                except Exception as _cb_exc:
+                    # 2026-12-12 — the same rule as the arm above: a
+                    # quota exhaustion parks the round, it is not a crash.
+                    if isinstance(_cb_exc, QuotaWaitExhausted):
+                        _park_round_for_quota_exhaustion(
+                            plan_id, 0, _cb_exc,
+                        )
+                    else:
+                        _server.logger.exception(
+                            "[repair_async] on_complete(-1) crashed plan=%s",
+                            plan_id,
+                        )
         finally:
             # The exit for a round that died before or during the wait:
             # the pid is not live any more, so the ledger must not say
@@ -8476,6 +8501,50 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
         "[verification_park] the verification round is parked plan=%s "
         "round=%s status=%s",
         plan_id, caller_round, QUOTA_WAIT_PHASE,
+    )
+
+
+def _park_round_for_quota_exhaustion(
+    plan_id: str, round_n: int, exc: BaseException,
+) -> None:
+    """Park the verification round that ran out of provider quota.
+
+    2026-12-12.  ONE rule, ONE implementation.
+
+    A provider chain that ran out of budget is not a crash and not a
+    failed round: it is a round that stops here and comes back.  The
+    executor's own answer to the same refusal is the ``waiting_for_quota``
+    marker (see ``agent._stop_reason_for_quota_wait``); the verification
+    side's answer is the same word, written into the verification row by
+    :func:`_park_verification_round_for_quota`.  The round and the
+    verdicts it already collected are left exactly as they are, so the
+    resume picks the round up in place
+    (:func:`quota_resume.resume_verification`).
+
+    Every place that would otherwise write a CRASH verdict asks this
+    question first.  A crash verdict is a statement about the round, and
+    a round that stopped because the providers ran dry has produced no
+    statement about the product at all — writing one is what turned a
+    five-hour window into a failed plan.
+
+    Args:
+        plan_id: The plan whose round parked.
+        round_n: The round that parked.  ``0`` means "nobody said" — the
+            plan's own row is the authority and supplies the real number.
+        exc: The typed exhaustion signal.  It carries the kind of the
+            wait and how long the window says is coming, and both are
+            written down here so an operator can tell "waited five
+            minutes" from "waited until the window rolls".
+    """
+    _park_verification_round_for_quota(plan_id, round_n)
+    _server.logger.warning(
+        "[verification_quota_wait] the verification round is parked for "
+        "quota plan=%s round=%s kind=%s wait_sec=%s providers=%s",
+        plan_id,
+        round_n,
+        getattr(exc, "kind", "unknown"),
+        getattr(exc, "wait_sec", 0.0),
+        list(getattr(exc, "providers", None) or []),
     )
 
 
@@ -13444,6 +13513,12 @@ def _make_repair_on_complete(
         _instance_token = ""
         _instance_plan_dir: Optional[Path] = None
         _instance_terminal = False
+        # 2026-12-12: the round this callback is working on.  It is read
+        # by the quota arm below, which parks the round, so it has to
+        # exist even when the failure happened BEFORE the round number
+        # was computed — ``0`` means "nobody said", and the plan's own
+        # row is the authority for the round the park keeps.
+        _next_round = 0
 
         # 2026-11-27: a round the watchdog declared dead must not wake
         # up and start work — the zombie-round contract in
@@ -14139,7 +14214,23 @@ def _make_repair_on_complete(
                             plan_id, project_dir, tool=tool,
                             on_complete=_on_repair_complete,
                         )
-            except Exception:
+            except Exception as _exc:
+                # 2026-12-12 — a provider chain that ran out of budget is
+                # NOT a crash.  It is the round stopping and coming back,
+                # and the round is parked under the SAME word the
+                # execution side parks under.  Recording
+                # ``post_repair_verification_crashed`` here is what
+                # turned a five-hour quota window into a failed plan:
+                # the crash verdict says something about the round, and
+                # this round never said anything about the product.
+                #
+                # A round number of 0 means "nobody said" — the plan's
+                # own row is the authority for the round the park keeps.
+                if isinstance(_exc, QuotaWaitExhausted):
+                    _park_round_for_quota_exhaustion(
+                        plan_id, _next_round, _exc,
+                    )
+                    return
                 _server.logger.exception(
                     "[repair_async] post-repair verification "
                     "crashed plan=%s",
@@ -14149,7 +14240,14 @@ def _make_repair_on_complete(
                     "failed", "post_repair_verification_crashed",
                     token=_instance_token,
                 )
-        except Exception:
+        except Exception as _outer_exc:
+            # 2026-12-12 — the same rule at the outer arm: a quota
+            # exhaustion parks the round, it does not record a crash.
+            if isinstance(_outer_exc, QuotaWaitExhausted):
+                _park_round_for_quota_exhaustion(
+                    plan_id, _next_round, _outer_exc,
+                )
+                return
             _server.logger.exception(
                 "[repair_async] _on_repair_complete crashed "
                 "plan=%s",
@@ -15547,6 +15645,17 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 )
                 return
             except Exception as e:
+                # 2026-12-12 — the same rule as the post-repair arm: a
+                # provider chain that ran out of budget parks the round
+                # and comes back to it.  It is not a failed round, and
+                # ``_record_terminal("failed", ...)`` says the round
+                # produced a verdict about the product — which this one
+                # never did.
+                if isinstance(e, QuotaWaitExhausted):
+                    _park_round_for_quota_exhaustion(
+                        plan_id, round_num, e,
+                    )
+                    return
                 print(f"[Auto-Verification] Round {round_num}: Exception - {e}")
                 import traceback
                 traceback.print_exc()

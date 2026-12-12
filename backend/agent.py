@@ -37,6 +37,7 @@ from coding_tool import (
     HardTimeoutError,
     JsonSession,
     SceneProviderUnavailable,
+    CAPACITY_WAIT_REASONS,
     is_capacity_error,
     query_in_session,
 )
@@ -7374,10 +7375,13 @@ class AutonomousAgent:
     #: than an immediate failure that strands everything downstream of
     #: the task, and the reason travels in the log so an operator can
     #: tell the two apart.
-    _CAPACITY_WAIT_REASONS = frozenset({
-        "all_candidates_skipped",
-        "no_capacity",
-    })
+    #:
+    #: 2026-12-12: the SET is no longer spelled here.  It is
+    #: :data:`coding_tool.CAPACITY_WAIT_REASONS`, because the
+    #: verification side waits on the same two reasons and a second
+    #: spelling of the same set is a second answer to "which refusals
+    #: are capacity refusals".
+    _CAPACITY_WAIT_REASONS = CAPACITY_WAIT_REASONS
 
     #: The log event that says the wait budget ran out while the chain
     #: still had somebody on it.  It is written down because the two
