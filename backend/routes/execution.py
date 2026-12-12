@@ -4254,6 +4254,51 @@ def _mirror_executing_phase(plan_dir: Path) -> None:
             raise
 
 
+def _retire_failure_reviews_after_phase_change(
+    plan_id: str,
+    previous_phase: Optional[str],
+    new_phase: Optional[str],
+) -> None:
+    """Retire the plan's failure review after its phase write landed.
+
+    The **rule** is not this module's: it lives in
+    :func:`failure_review.retire_failure_reviews_on_phase_change` — the
+    same rule the plan state's transition machinery, its forced writes
+    and the routing repository's compare-and-set all go through.  This
+    function is only the wiring for the one path those three cannot
+    see: the authority's own phase write.
+
+    **Why the authority's write needs its own wiring.**  The authority
+    writes the new phase inside its own transaction, and the legacy
+    mirror (:func:`_mirror_executing_phase`) reads the phase **back**:
+    by the time the mirror runs, the row already carries the new phase,
+    so the mirror's transition is a no-op (``current == phase``) and
+    the retirement that rides on the transition never happens.  The
+    question about the failure the plan just re-entered would stay
+    pending — and a pending question holds the plan's schedule shut
+    behind it (``hitl_pending``), so the plan that was just started
+    could not be scheduled again.
+
+    So the phase the plan was in is read **before** the write, and the
+    retirement runs **after** the write landed.  Same rule, same
+    judgement, one more call site.
+
+    The retirement must never fail this start over: a review that
+    cannot be retired is a question that stays pending, which is the
+    safe direction.
+    """
+    try:
+        failure_review.retire_failure_reviews_on_phase_change(
+            plan_id, previous_phase, new_phase,
+        )
+    except Exception:  # noqa: BLE001 — a review that cannot be retired is not a failure.
+        _server.logger.warning(
+            "[execution] the failure reviews of plan %s could not be retired",
+            plan_id,
+            exc_info=True,
+        )
+
+
 # ---------------------------------------------------------------------------
 # The generation this turn owns the plan with
 # ---------------------------------------------------------------------------
@@ -4605,6 +4650,23 @@ def start_execution(
     # is executing" cannot be allowed to disagree.
     backend_dir = _server._BACKEND_DIR
     execution_epoch: Optional[int] = None
+    # The phase the plan is in **before** the authority's write.  The
+    # authority writes the new phase inside its own transaction and the
+    # mirror below reads the phase back, so the phase the plan is
+    # leaving is only knowable here — and the failure review is about
+    # the phase the plan was **in**.
+    #
+    # It is read through the failure-review module's own reader
+    # (:func:`failure_review.failure_review_phases`), which is the same
+    # reader the retirement rule's vocabulary comes from: the phase
+    # that is compared is the phase that was read.  It is deliberately
+    # **not** read through ``server.PlanState`` — the start path's
+    # only use of that class is the mirror's transition, and widening
+    # the contract every stand-in for it has to model would be a change
+    # to the callers, not to the rule.
+    previous_phase = failure_review.failure_review_phases(
+        [plan_id]
+    ).get(plan_id)
     try:
         _handle = _state_authority.start_stage(
             plan_id,
@@ -4656,6 +4718,15 @@ def start_execution(
         # The state-machine row is the source of truth; the JSON mirror
         # keeps the legacy consumers happy.
         _mirror_executing_phase(plan_dir)
+        # The authority's write already moved the phase, so the mirror
+        # above had nothing to transition **from** — its transition is
+        # a no-op, and the retirement that rides on a transition never
+        # runs.  The failure review about the failure this start
+        # re-entered is settled here instead, on the same shared rule
+        # every other phase write uses.
+        _retire_failure_reviews_after_phase_change(
+            plan_id, previous_phase, "executing",
+        )
 
     # Kill any existing execution for this plan.
     #

@@ -583,6 +583,29 @@ def _reset_routing_phase_to_verification(conn, plan_id: str) -> bool:
             db_path=state_authority.db_path_of(conn),
         )
         if result.ok:
+            # 相位真的动了 → 它可能离开了失败相位，那条失败复核就在这一刻
+            # 过期了。退役是**同一条规则**（``failure_review`` 模块里的那个
+            # 钩子），写在写落库之后；写没落库就不退役。
+            #
+            # 这一步是「所有相位变更路径都退役」里的第四条：前三条是状态机
+            # 的迁移、它的强制写、路由仓储的 CAS，而重置轮次是操作者直接把
+            # 相位拨回 ``verification`` —— 它同样能让一条失败的计划离开失败
+            # 相位。
+            try:
+                from failure_review import (
+                    retire_failure_reviews_on_phase_change,
+                )
+
+                retire_failure_reviews_on_phase_change(
+                    plan_id, row.get("current_phase"), "verification",
+                )
+            except Exception:  # noqa: BLE001 — 一个问题退役不了不是失败。
+                _server.logger.warning(
+                    "[verification] the failure reviews of plan %s could "
+                    "not be retired after the phase reset",
+                    plan_id,
+                    exc_info=True,
+                )
             return True
     # 权威拒了三次：相位还在原地（多半是 ``verification_repairing``），而
     # 计划因此留在一个「重置不了」的相位上。这件事必须留痕 —— 一次静默的
@@ -2937,6 +2960,14 @@ def start_verification(
         # its own, so it can never hold a plan hostage.
         _server._claim_verification_start(plan_id)
         _start_claimed = True
+        # 上一相位在**写之前**读：CAS 的源集合是一**组**相位，而规则问的是
+        # 「计划刚才在哪儿」—— 集合里有失败相位不等于计划当时就在失败相位上。
+        try:
+            _previous_phase = (routing.current(plan_id) or {}).get(
+                "current_phase"
+            )
+        except Exception:  # noqa: BLE001 — 读不到就不知道从哪儿来
+            _previous_phase = None
         routing.try_mark_phase(
             plan_id,
             # The source set is the one the admission above was given —
@@ -3049,6 +3080,24 @@ def start_verification(
             ),
             "verification_running",
         )
+        # 相位真的动了 → 它可能离开了失败相位（``failed`` / ``stopped`` 都在
+        # 源相位集合里），那条失败复核就在这一刻过期了。退役是**同一条规则**
+        # （``failure_review`` 模块里的那个钩子），写在写落库之后。
+        try:
+            from failure_review import (
+                retire_failure_reviews_on_phase_change,
+            )
+
+            retire_failure_reviews_on_phase_change(
+                plan_id, _previous_phase, "verification_running",
+            )
+        except Exception:  # noqa: BLE001 — 一个问题退役不了不是失败。
+            _server.logger.warning(
+                "[verification] the failure reviews of plan %s could not be "
+                "retired after the verification start",
+                plan_id,
+                exc_info=True,
+            )
         verification.init_round(plan_id, round_n=next_round, max_rounds=max_rounds)
         if resumed:
             # 2026-10-20: the interrupted round's work is in the DB

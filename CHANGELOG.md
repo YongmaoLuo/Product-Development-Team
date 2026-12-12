@@ -12,6 +12,160 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The failure review is retired by the authority's own phase write, and by a
+  rewind (`backend/routes/execution.py`, `backend/plan_state.py`).** The
+  authority writes the phase inside its own transaction
+  (`state_authority.start_stage`) and the legacy mirror reads it back, so the
+  mirror's transition is a no-op (`current == phase`) and the retirement that
+  rides on a transition never ran: a plan started again from a failure phase
+  (`POST /api/execution/{id}/start`, `POST /api/plan/{id}/lifecycle/start`)
+  kept its review pending — and a pending review is what the scheduler's
+  admission reads, so the plan stayed at `hitl_pending`.
+  `PlanState.reset_to` — the regenerate paths (`POST /api/prd/{id}/regenerate`
+  and its arch / test siblings) — is a phase write too, and did not retire
+  either. Both now call the one shared rule
+  (`failure_review.retire_failure_reviews_on_phase_change`) **after** the
+  write landed.
+- **The two panels show one set of failure reviews, and a sidecar that names
+  another plan's decision is not a row at all
+  (`backend/routes/scheduler.py`, `backend/failure_review.py`,
+  `backend/routes/failure_review.py`).** 「等待中」 listed the decisions the
+  sidecars named (one per plan) while 「待你审核」 listed every open
+  failure-review decision: a plan with two pending reviews therefore had one
+  row on one panel and two on the other, and the orphan — the older question
+  that still holds the plan's schedule shut — was only on one of them. The
+  selection is now computed once per request and both panels take it. A
+  decision that belongs to **another** plan is a fact, not a doubt, so it
+  answers `foreign` instead of `unknown`: a copied sidecar no longer puts a
+  row on the other plan's panel, where it could never be answered and never
+  go stale.
+- **The four readers agree about a review that is not a question any more
+  (`backend/failure_review.py`, `backend/routes/failure_review.py`,
+  `backend/routes/scheduler.py`).** A sidecar that named a row the store does
+  not hold (`missing`) was hidden by the two panels and handed out — with its
+  `decision_id` — by the detail view and the read-only endpoint, so the
+  operator held a button that answered with a 404. All four now say the same
+  thing, and the vocabulary they judge by is exported
+  (`failure_review.__all__`), while the scheduler route no longer imports
+  names it does not use.
+- **The answer to a terminal-state question settles the other questions about
+  the same task, and the state is part of the question's identity
+  (`backend/agent.py`).** The duplicates were settled only on the `hitl`
+  branch of the audit — but an answer that has landed makes the brake hold
+  the task for resume, so that branch is never taken: the operator answered,
+  the two remaining questions stayed pending, and the task stayed blocked
+  (`hitl.service.blocked_task_ids`) for good. The settlement now lives in the
+  **answer's** path. And the question is identified by the state it is about:
+  a pending `agent_aborted` question is no longer reused for a `crashed`
+  event — the answer is filed against the state, and the brake reads the
+  answer by state, so reusing one would file the answer against the wrong
+  state and the same evidence would be asked about again and again.
+
+- **The failure review is retired by one rule, on every phase write, and only
+  once the write landed (`backend/failure_review.py`,
+  `backend/plan_state.py`,
+  `backend/routes/verification.py`,
+  `backend/plan_scheduler/engine.py`).** The retirement used to hang on the
+  plan state's transition machinery alone, so a plan that left a failure
+  phase by a **forced** write (`PlanState.force_set_phase` — the crash
+  recovery and the repair dispatch) or by the routing repository's
+  compare-and-set (`POST /api/verification/{id}/start`, the scheduler's
+  re-adoption) kept a pending review — and a pending review is what the
+  scheduler's admission reads, so the plan stayed at `hitl_pending` until
+  somebody happened to poll the panel. The rule now lives in one place
+  (`failure_review.retire_failure_reviews_on_phase_change`) and every
+  phase write calls it, **after** the write landed: a write that was
+  swallowed — the database was busy, the CAS was refused — leaves the row
+  on the old phase, and a review retired anyway would hide a question
+  about a failure the plan is still in. The rule also judges both sides
+  of the comparison by `is_failure_terminal_phase`, so a phase carrying
+  stray whitespace counts as the failure phase it is, and the plan's
+  identity is its **directory** rather than the `plan_id` a legacy
+  `plan_state.json` may name — retiring by that id retired another
+  plan's question.
+- **A retired failure review is settled, not paused: it cannot be answered
+  and it is not shown any more (`backend/failure_review.py`,
+  `backend/routes/scheduler.py`, `backend/routes/failure_review.py`,
+  `backend/routes/hitl.py`).** A retired review was settled as `paused`,
+  which is an **open** state: it holds the scheduling gate shut
+  (`hitl.service.BLOCKING_STATUSES`) and `answer_decision` accepts an
+  answer to it — and that answer resumed the plan through
+  `_submit_resume`, so an old notification or an old tab could queue a
+  plan that had already left the failure phases. It is now settled as
+  `unroutable`: the question is not asked, it does not hold the schedule
+  shut, answering it is a `409`, and it is no longer listed by
+  `GET /api/hitl/{plan}/decisions`, rendered in the detail view or handed
+  out by `GET /api/plan/{id}/failure-review`. A review whose plan left
+  the failure phases is also **only hidden once it has been settled**: a
+  settlement that failed (the database was busy, the disk was full)
+  leaves the question pending, and a pending question is still a
+  question — hiding it would hide the problem the operator still has to
+  see, and the plan would not be held behind it any more either.
+- **The answer to a terminal-state question is consumed
+  (`backend/retry_ledger.py`, `backend/agent.py`).** The question the
+  framework asks about a task that died is *"what should happen to it?"*
+  — and nothing read the answer: it sat in the decision table, `skip`
+  and `relaunch` had exactly the same effect (none), and the same crash
+  evidence was asked again and again. The answer is now recorded in the
+  task's retry-ledger entry, against the state it was given for, and the
+  brake reads it from there (`retry_ledger.apply_retry_brake`): `skip`
+  (and `abort_plan`) settles the task — it is not re-launched and nobody
+  is asked about it again — while `relaunch` grants exactly one more
+  attempt, and when that attempt has been given the answer is spent and
+  the task is settled the same way. The same crash evidence is therefore
+  asked about once.
+- **A failure review is asked, shown and retired by one rule
+  (`backend/failure_review.py`, `backend/routes/scheduler.py`,
+  `backend/plan_state.py`).** The announcement gate and the read side used
+  two different vocabularies: the announcement fired in every terminal
+  phase (`completed` and `archived` among them) while the read side only
+  kept a review in the failure-shaped ones — so a failure could be
+  announced and then retired by the first poll that read it, and the
+  operator was told about a failure and could find nothing to read. The
+  two sides now share one named set (`FAILURE_TERMINAL_PHASES`), and the
+  phase is normalized before it is judged (`plan_state.normalize_phase`
+  plus the `plan_lifecycle` stage aliases), so a row that still carries
+  `terminal_failed` is judged as the phase it stood for. A retired
+  (`unroutable`) review is no longer reused by a later announcement of the
+  same round — the new failure gets a new question — and it is no longer
+  listed in the 「待你审核」 queue, so the two panels show one set. The
+  retirement now also happens on the **phase write**
+  (`backend/plan_state.py`): a plan that leaves the failure phase retires
+  its review there instead of only when somebody polls the panel, so a
+  plan is no longer kept out of the schedule by a question nobody has
+  answered yet. A decision that does not belong to the plan is never
+  retired, and a settled one is never written a second time.
+- **The historical duplicates of a terminal-state question are settled, and
+  the audit reads the decision table once (`backend/agent.py`).** The
+  de-duplication stopped a *new* duplicate from being asked, but the rows
+  an earlier version left behind were still there: three pending questions
+  about the same task, all of them holding the task out of the schedule, so
+  answering one of them changed nothing. The audit now settles the other
+  pending questions about the same task as `unroutable` — the question was
+  never put to anybody, and a settled question does not hold the schedule
+  shut (`paused` would: a paused question still blocks). The audit reads
+  the plan's decisions once and hands them down, instead of reading the
+  whole table once per task, and the vocabulary of the open decisions is
+  the service's (`hitl.service.OPEN_STATUSES`) rather than a second copy
+  of it.
+- **A failure review waits only while the plan is still in a failure, and one
+  task is asked about only once (`backend/agent.py`).** A failure review is a
+  question about a plan that **failed**, but the read model listed every
+  announced failure whose decision was still `pending` without ever asking
+  where the plan had got to — so a plan that had since been restarted, had
+  finished, or had entered the finishing stage kept a row on the panel and a
+  question in the 「待你审核」 queue about a state it was no longer in. The
+  phases that count are now one named set (`backend/failure_review.py`:
+  `FAILURE_TERMINAL_PHASES` — `failed`, `stopped`,
+  `verification_loop_stopped`), and both panels filter by it through the same
+  call, so they cannot disagree about one question; a review whose plan has
+  left those phases is retired as `unroutable` — the question is no longer
+  asked, it no longer holds the schedule shut, and it can no longer be
+  answered. Separately, the terminal-state audit asked its question
+  unconditionally, so a task that crashed repeatedly put an identical
+  question on the panel once per crash; it now reuses an open question about
+  the same task, and the answer to a question is consumed rather than
+  ignored — see the entry on the terminal-state answer below.
 - **A parent task that depends on its own sibling subtask no longer spins the
   scheduler (`backend/agent.py`).** `_build_layers` holds a sibling subtask back
   until its parent has been scheduled, while the parent's in-degree only

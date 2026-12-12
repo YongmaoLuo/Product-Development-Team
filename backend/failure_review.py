@@ -98,9 +98,13 @@ suggestion 提炼
    主流程已经到终态了，通告失败绝不能把终态写入变成一次崩溃。出错时
    记一条 ``warning``（带 ``exc_info``），返回 ``None``。
 2. **同 plan 同轮只建一条。** 幂等键是 ``(plan_id, round)``：已经有一
-   条 ``source='failure_review'`` 且轮次相同的决策时，直接复用它的
-   ``decision_id``，不再建第二条 —— 失败通告会被重复触发（重试、收尾
-   的第二次扫描），重复触发只能复用同一条决策。
+   条 ``source='failure_review'``、轮次相同**且仍是 pending** 的决策时，
+   直接复用它的 ``decision_id``，不再建第二条 —— 失败通告会被重复触发
+   （重试、收尾的第二次扫描），重复触发只能复用同一条决策。
+   **已退役（``paused``）或已回答的决策不复用**：那不是这次通告的决策，
+   复用它等于把旁路记录重新指向一个没人再等的问题 —— 新的失败就没有
+   自己的问题了，而面板上关于它的行会凭空消失。已经退役的那条是历史，
+   新的失败建**新**决策，旁路记录重新指向它。
 3. **旁路记录。** 通告同时把结论写进
    ``<plan_dir>/failure_review.json``（原子写），供只读端点与等待行
    读取 —— 它们读的是文件，不查库。写失败只记日志：决策已经建好了，
@@ -112,11 +116,32 @@ suggestion 提炼
      问题」，问的是没有答案的问题。调用方给的理由与 executor 自己写进
      ``tasks.json`` 的理由**都**要看：调用方从外面看这一轮，executor 从
      里面看。
-   * **相位**还没到终态（``post_processing`` / ``executing``），那计划
-     还没停下来 —— 通告说的是一个它马上就要离开的状态。
+   * **相位**还没到失败类终态（``post_processing`` / ``executing``），那
+     计划还没停下来 —— 通告说的是一个它马上就要离开的状态。可通告的相位
+     与可等待的相位是**同一份**词表（:data:`FAILURE_TERMINAL_PHASES`）：
+     两边曾经不是一份，通告在 ``completed`` / ``archived`` 上也发，而读侧
+     只在失败类相位上保留，于是操作员收到一条失败通知，面板上却找不到
+     任何可读的东西。
    * 相位**读不到**时不否决：读不到意味着这个计划还没进状态机（老计划、
      没有 routing 行），这种时候宁可靠通告那一侧 —— 没人要的复盘只是
      面板上多一行，没人被告知的失败是一个悄悄死掉的计划。
+
+退役
+----
+失败复核问的是「这个失败怎么办」。计划**离开失败相位**之后，这个问题问的
+是一个它已经不在的状态 —— 它必须退役，否则它会把计划的调度一直挡在
+``hitl_pending`` 后面。
+
+退役有**一条规则**、**一个地方**：:func:`retire_failure_reviews_on_phase_change`。
+相位有三个写入路径（状态机的迁移、它的强制写、路由仓储的 CAS），三个都要
+走这一条规则 —— 只挂在一个上面的规则，只在计划恰好那样动的时候成立。
+
+退役的前提是**相位写确实落库了**：写没落库就退役，库里还停在 failed，
+读侧却把问题藏起来，问题凭空消失，而且没有闸门挡着计划。
+
+退役结算成的状态是 ``unroutable``，**不是** ``paused``：``paused`` 是
+**open** 的（它挡调度闸门，而且可以被回答、回答之后还会恢复计划），
+退役的问题必须两样都不是。
 
 用法
 ----
@@ -129,7 +154,6 @@ suggestion 提炼
     print(extract_problem(sources))
     print(announce_failure(plan_id, plan_dir=plan_dir))
 """
-
 from __future__ import annotations
 
 import json
@@ -137,7 +161,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
 # 计划相位快照的文件名。**不**在本模块里再写一遍字面量：仓库里已经有一处
 # 规范定义（``plan_state.PLAN_STATE_FILENAME``），而
@@ -146,12 +170,12 @@ from typing import Any, Dict, List, Optional, Set
 # 噪音，也会让「文件名只有一个定义」这件事失去意义。
 #
 # 终态相位的集合也取自同一处 —— 「什么是终态」只有一个定义。
-from plan_state import PLAN_STATE_FILENAME, TERMINAL_PHASES
+from plan_state import PLAN_STATE_FILENAME, normalize_phase
 
 # 计划根目录与状态库路径 —— 各自在仓库里只有一个解析器。
 from config_paths import resolve_plans_dir, resolve_state_db_path
 # 决策的模型 / 落库路径 / 存储。
-from hitl.models import DecisionRequest
+from hitl.models import DecisionRequest, DecisionStatus
 from hitl.service import create_decision
 from hitl.store import HitlStore
 # 旁路记录的原子写。
@@ -164,6 +188,7 @@ __all__ = [
     "FAILURE_REVIEW_FILENAME",
     "FAILURE_REVIEW_OPTION",
     "FAILURE_REVIEW_SOURCE",
+    "FAILURE_TERMINAL_PHASES",
     "FALLBACK_PROBLEM",
     "FALLBACK_SUGGESTION",
     "FailureSources",
@@ -172,13 +197,28 @@ __all__ = [
     "MAX_SUGGESTION_CHARS",
     "MAX_SUGGESTION_ITEMS",
     "PARKED_STOP_REASONS",
+    "REVIEW_FOREIGN",
+    "REVIEW_MISSING",
+    "REVIEW_SETTLED",
+    "REVIEW_STALE",
+    "REVIEW_UNKNOWN",
+    "REVIEW_WAITING",
+    "RETIRED_FAILURE_REVIEW_NOTE",
     "announce_failure",
     "build_question",
     "extract_problem",
     "extract_suggestion",
+    "failure_review_phases",
+    "failure_review_stale_plans",
+    "failure_review_state",
+    "is_failure_terminal_phase",
     "is_terminal_failure",
     "load_sources",
+    "normalized_phase",
     "read_review",
+    "retire_failure_review",
+    "retire_failure_reviews_on_phase_change",
+    "retire_plan_failure_reviews",
 ]
 
 #: 验证结论报告 —— summary / defects / verdict 都在这里。
@@ -217,6 +257,29 @@ COMPLETED_REPAIR_STATUSES = frozenset({"completed", "done", "skipped"})
 PARKED_STOP_REASONS = frozenset({
     "hitl_decision_pending",
     "waiting_for_quota",
+})
+
+#: **失败类**终态相位 —— 计划「因为失败而停住」的那几个相位。
+#:
+#: 这**不是** :data:`plan_state.TERMINAL_PHASES`。那个集合回答的是
+#: 「计划停住了吗」，``completed`` 也在里面；这一个回答的是一个更窄的问题：
+#: 「计划是不是**失败**地停在那儿」。做完的计划不是失败 —— 一条关于
+#: 已完成计划的失败复核，是关于一个计划**已经不在的状态**的问题。
+#:
+#: 三个词都是工作流用来表示「这个计划以失败告终」的词：
+#:
+#: * ``failed`` —— 这一轮失败，或验证链失败；
+#: * ``stopped`` —— 计划被停下（操作员点的，或刹车踩的）；
+#: * ``verification_loop_stopped`` —— 验证循环自己放弃了（轮次用尽）。
+#:   它的兄弟 ``verification_failed`` **故意不在**这里：验证轮次失败会
+#:   排修复任务，而修复任务**还有活要干**。
+#:
+#: ``postprocess_failed`` 也**故意不在**这里：收尾阶段失败由收尾子系统
+#: 自己的问题负责，失败复核不该替它说话。
+FAILURE_TERMINAL_PHASES = frozenset({
+    "failed",
+    "stopped",
+    "verification_loop_stopped",
 })
 
 #: 失败通告的**旁路记录** —— 写在 ``<plan_dir>/`` 下，供只读端点与等待行
@@ -684,17 +747,27 @@ def _decision_round(decision: Any) -> int:
 def _existing_review_decision(
     store: HitlStore, plan_id: str, round_number: int
 ) -> Optional[Any]:
-    """The plan's failure-review decision for this round, or ``None``.
+    """The plan's **pending** failure-review decision for this round.
 
     The idempotence key is ``(plan_id, round)``: a decision asked with
     the same ``source`` **and** the same round is the one this
     announcement would have created, so it is reused instead of asked
     again.
+
+    **Only a pending decision is reused.**  A decision that was retired
+    (``paused``) or answered is **not** this announcement's decision:
+    reusing it would point the sidecar at a question nobody waits for
+    any more, and the new failure would have **no** question of its
+    own — the plan failed again, and the panel would show nothing about
+    it.  A retired decision is history; the new failure gets a new
+    decision, and the sidecar is re-pointed at it.
     """
     for decision in store.list_by_plan(plan_id):
         if getattr(decision, "source", None) != FAILURE_REVIEW_SOURCE:
             continue
         if _decision_round(decision) != round_number:
+            continue
+        if getattr(decision, "status", None) != DecisionStatus.PENDING.value:
             continue
         return decision
     return None
@@ -761,6 +834,37 @@ def _plan_phase(plan_id: str) -> Optional[str]:
     ``config_paths`` / ``hitl`` / ``utils``, and the import boundary is
     part of the module's contract (see the module docstring).
     """
+    return _routing_phases([plan_id]).get(plan_id)
+
+
+def _routing_phases(plan_ids: Sequence[str]) -> Dict[str, Optional[str]]:
+    """The plans' current phases, read in one pass.
+
+    Every plan's phase is ``None`` when it cannot be read — the row is
+    not there, or the database cannot be opened.  ``None`` means
+    **unknown**, and unknown is not the same as "not terminal".
+
+    The state-machine imports are inside the function on purpose: this
+    module's top level imports nothing but ``plan_state`` /
+    ``config_paths`` / ``hitl`` / ``utils``, and the import boundary is
+    part of the module's contract (see the module docstring).
+
+    One pass, one connection: the panel polls the read model every few
+    seconds, and a tree with a dozen announced failures must not turn
+    one poll into a dozen database opens.
+
+    **One plan's bad row does not cost the others their phase.**  The
+    read of each plan is guarded on its own, so a row that cannot be
+    read leaves **that** plan unknown and the rest are read as usual.
+    A single try around the whole loop would answer "every phase is
+    unknown" for one broken row — and unknown means *keep the review*,
+    so one bad row would keep a dozen questions alive that should have
+    been retired.
+    """
+    wanted = [plan_id for plan_id in plan_ids if plan_id]
+    phases: Dict[str, Optional[str]] = {plan_id: None for plan_id in wanted}
+    if not wanted:
+        return phases
     try:
         from state_machine.db.connection import open as open_db
         from state_machine.db.schema import migrate
@@ -771,21 +875,519 @@ def _plan_phase(plan_id: str) -> Optional[str]:
         conn = open_db(resolve_state_db_path())
         try:
             migrate(conn)
-            row = RoutingRepository(conn).current(plan_id)
+            routing = RoutingRepository(conn)
+            for plan_id in wanted:
+                try:
+                    row = routing.current(plan_id)
+                except Exception:  # noqa: BLE001 - one bad row is not a verdict.
+                    logger.warning(
+                        "failure_review: the phase of plan %s could not be read",
+                        plan_id,
+                        exc_info=True,
+                    )
+                    continue
+                if not row:
+                    continue
+                phase = row.get("current_phase")
+                if not phase:
+                    continue
+                phases[plan_id] = str(phase)
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - the phase is a fact, not a verdict.
         logger.warning(
-            "failure_review: reading the phase of plan %s failed", plan_id,
+            "failure_review: reading the phases of %s failed",
+            ", ".join(wanted),
             exc_info=True,
         )
+        return {plan_id: None for plan_id in wanted}
+    return phases
+
+
+def failure_review_phases(plan_ids: Sequence[str]) -> Dict[str, Optional[str]]:
+    """The plans' current phases, read **once**, for the panel's readers.
+
+    The panel answers one request with two panels — 「等待中」 and
+    「待你审核」 — and the two are two views of **one** question.  They
+    must not disagree, so the phases are read once per request and the
+    same map is handed to both readers.  Reading them twice would let
+    the two panels see two different phases of the same plan (the plan
+    moved in between), and would open the database twice per poll.
+
+    A phase that cannot be read is ``None`` — **unknown**, which is not
+    the same as "not terminal".
+    """
+    return _routing_phases(list(plan_ids))
+
+
+def normalized_phase(phase: Optional[str]) -> Optional[str]:
+    """The phase as the vocabulary spells it today.
+
+    Two vocabularies have to be folded together before a phase can be
+    judged, because the **rows** were written by older versions of the
+    framework:
+
+    * :func:`plan_state.normalize_phase` maps the phases that were
+      renamed (``verification_rerunning`` → ``verification_repairing``,
+      ``verification_stopping`` → ``user_stopping``);
+    * ``plan_lifecycle._PHASE_ALIASES`` maps the pre-v5 **stage** words
+      that a row written before the migration may still carry —
+      ``terminal_failed`` → ``failed``, ``terminal_done`` →
+      ``completed`` and the rest.
+
+    A row that still carries ``terminal_failed`` says the plan
+    **failed**, and a review about a failed plan must not be retired
+    because the word is old.  Judging the raw word instead would throw
+    the review away — and the plan it is about really did fail.
+
+    The ``plan_lifecycle`` import is inside the function on purpose:
+    this module's top level imports nothing but ``plan_state`` /
+    ``config_paths`` / ``hitl`` / ``utils``, and the import boundary is
+    part of the module's contract (see the module docstring).
+    """
+    if phase is None:
         return None
-    if not row:
-        return None
-    phase = row.get("current_phase")
+    normalized = normalize_phase(phase)
+    if not isinstance(normalized, str):
+        return normalized
+    from plan_lifecycle import _PHASE_ALIASES
+
+    return _PHASE_ALIASES.get(normalized.strip().lower(), normalized)
+
+
+def is_failure_terminal_phase(phase: Optional[str]) -> bool:
+    """Whether the phase is one of the failure-shaped terminal phases.
+
+    The one definition of "this plan is sitting in a failure":
+    :data:`FAILURE_TERMINAL_PHASES`.  A phase that is not there (or not
+    readable) is not a failure phase.
+
+    The phase is **normalized** first (see :func:`normalized_phase`), so
+    a row that still carries an old word — ``terminal_failed`` — is
+    judged as the phase it stood for.
+    """
     if not phase:
-        return None
-    return str(phase)
+        return False
+    return str(normalized_phase(phase) or "").strip() in FAILURE_TERMINAL_PHASES
+
+
+def failure_review_stale_plans(
+    plan_ids: Sequence[str],
+    *,
+    phases: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, bool]:
+    """Which of these plans have left the failure-shaped terminal phases.
+
+    A failure review is a question about a plan that **failed**.  Once
+    the plan has left the failure phases — it is running again, it
+    finished, it is in the finishing stage — the question is about a
+    state the plan is no longer in, and it must not keep a row on the
+    operator's panel.
+
+    **A phase that cannot be read is not a veto.**  Unknown means the
+    routing row is not there or the database cannot be opened, and the
+    doubt resolves towards **keeping** the question: a review nobody
+    needed is one row on a panel, while a review that was thrown away
+    because the database was busy is a failure nobody was told about.
+    The same rule :func:`is_terminal_failure` applies on the other
+    side of the same question.
+
+    Parameters
+    ----------
+    plan_ids:
+        The plans to judge.
+    phases:
+        The phases already read for these plans, when the caller has
+        them.  The panel answers **one** request with **two** panels, and
+        the two must not disagree about one question — so the caller
+        reads the phases **once** and hands the same map to both
+        readers.  ``None`` means "read them here".
+
+    Returns
+    -------
+    dict
+        ``plan_id`` → whether that plan's failure review has gone
+        stale.  A plan that is not in the argument is not in the
+        answer.
+    """
+    if phases is None:
+        phases = _routing_phases(list(plan_ids))
+    else:
+        missing = [plan_id for plan_id in plan_ids if plan_id not in phases]
+        if missing:
+            # The map the caller handed over does not cover every plan
+            # that was asked about.  The ones it does not cover are
+            # read here rather than answered "unknown": unknown means
+            # *keep the review*, and a map that was built for another
+            # question must not keep a question alive by accident.
+            phases = {**phases, **_routing_phases(missing)}
+    return {
+        plan_id: (
+            phases.get(plan_id) is not None
+            and not is_failure_terminal_phase(phases.get(plan_id))
+        )
+        for plan_id in plan_ids
+        if plan_id
+    }
+
+
+#: The note a retired failure review is settled with.
+#:
+#: The question is settled as ``unroutable`` — the store's own word for
+#: a question that is not asked any more — and **not** as ``paused``.
+#: ``paused`` is an **open** state (:data:`hitl.service.OPEN_STATUSES`):
+#: it holds the scheduling gate shut
+#: (:data:`hitl.service.BLOCKING_STATUSES`), and
+#: :func:`hitl.service.answer_decision` accepts an answer to it and
+#: resumes the plan through it.  A retired question must do neither: the
+#: plan has already left the failure phases, so it must not keep the
+#: schedule shut, and the question must not be answerable any more.
+#:
+#: The note says **why**, so an audit reader knows the question was
+#: retired because the plan left the failure phases — not because
+#: somebody answered it.
+RETIRED_FAILURE_REVIEW_NOTE = (
+    "failure review retired: the plan has left the failure terminal "
+    "phases, so the question is no longer asked"
+)
+
+#: The states a failure review can be in, as the **readers** see them.
+#:
+#: The two panels, the detail view and the read-only endpoint all ask
+#: the same question about a review — *is this still a question somebody
+#: waits for?* — and they must not answer it differently.  These four
+#: words are that one answer.
+#:
+#: ``waiting``
+#:     The decision is pending and the plan is still in a failure phase.
+#:     This is the only state a review is shown in.
+#: ``settled``
+#:     The decision is no longer pending: it was retired, answered or
+#:     defaulted.  It is not waiting for anybody.
+#: ``stale``
+#:     The decision is still pending, but the plan has left the failure
+#:     phases: the question is about a state the plan is no longer in.
+#:     It is settled on the way out.
+#: ``unknown``
+#:     The decision could not be read — the store is busy, or the row
+#:     belongs to another plan.  **Unknown is not a reason to hide a
+#:     question**: the doubt resolves towards keeping it.
+#: ``missing``
+#:     There is **no such decision** — the sidecar names a row that is
+#:     not in the store.  That is not a doubt: the question does not
+#:     exist, so there is nothing to wait for.
+#: ``foreign``
+#:     The decision belongs to **another plan**.  That is not a doubt
+#:     either — it is a fact, and the fact says the question is not this
+#:     plan's question at all.  A sidecar can be copied, and a copied
+#:     one must not put a row on this plan's panel: the row would sit
+#:     there forever (the question is about the other plan, so it is
+#:     never stale here and never retired here) and it could not be
+#:     answered from here either.
+REVIEW_WAITING = "waiting"
+REVIEW_SETTLED = "settled"
+REVIEW_STALE = "stale"
+REVIEW_UNKNOWN = "unknown"
+REVIEW_MISSING = "missing"
+REVIEW_FOREIGN = "foreign"
+
+
+def _retire_with_store(
+    store: HitlStore, decision_id: str, plan_id: str, note: str
+) -> bool:
+    """Retire one decision through an open store."""
+    decision = store.get(decision_id)
+    if decision is None:
+        return False
+    if str(getattr(decision, "plan_id", "") or "") != str(plan_id):
+        # The decision belongs to **another** plan.  The record that
+        # named it is a copy, a leftover, or a mistake — and retiring
+        # it would answer a question somebody else is waiting for.
+        logger.warning(
+            "failure_review: the decision %s belongs to plan %s, not to "
+            "plan %s — it is left alone",
+            decision_id,
+            getattr(decision, "plan_id", None),
+            plan_id,
+        )
+        return False
+    if getattr(decision, "status", None) != DecisionStatus.PENDING.value:
+        # Only a question somebody still waits for is retired.  A
+        # question that was already retired or answered is left exactly
+        # as it is — and the call writes nothing, so the steady-state
+        # poll stays read-only.
+        return False
+    return bool(store.mark_unroutable(decision_id, note=note))
+
+
+def retire_failure_review(
+    decision_id: str,
+    *,
+    plan_id: str,
+    store: Optional[HitlStore] = None,
+    note: str = RETIRED_FAILURE_REVIEW_NOTE,
+) -> bool:
+    """Retire one failure-review question; ``True`` when this call did it.
+
+    A retired question is settled as ``unroutable``: the question is not
+    asked any more, nobody waits for it, and it must not hold the plan's
+    schedule shut behind it.  The transition is **pending-only**, so
+    calling this twice settles once — the second call finds the row
+    settled and writes nothing.  A question that was already answered is
+    left exactly as it is — it was answered, and this is not its story to
+    tell.
+
+    **The decision must belong to ``plan_id``.**  The read side finds
+    the decision through a sidecar that lives in the plan's own
+    directory, and a sidecar can be copied: retiring a decision that
+    belongs to another plan would answer a question somebody else is
+    waiting for.  The ownership is checked before anything is written.
+
+    Parameters
+    ----------
+    decision_id:
+        The decision to retire.
+    plan_id:
+        The plan the decision must belong to.
+    store:
+        The store to write through.  One is opened for the call when not
+        given; a store that cannot be opened answers ``False``.
+    note:
+        The note the retirement is recorded with.
+
+    Returns
+    -------
+    bool
+        ``True`` when this call is the one that retired the decision.
+    """
+    if not decision_id or not plan_id:
+        return False
+    try:
+        if store is not None:
+            return _retire_with_store(store, decision_id, plan_id, note)
+        with HitlStore(resolve_state_db_path()) as opened:
+            return _retire_with_store(opened, decision_id, plan_id, note)
+    except Exception:  # noqa: BLE001 - a question that cannot be retired is not a failure.
+        logger.warning(
+            "failure_review: the decision %s could not be retired",
+            decision_id,
+            exc_info=True,
+        )
+        return False
+
+
+def retire_plan_failure_reviews(
+    plan_id: str,
+    *,
+    store: Optional[HitlStore] = None,
+    note: str = RETIRED_FAILURE_REVIEW_NOTE,
+) -> List[str]:
+    """Retire every pending failure-review question of one plan.
+
+    This is the **write** half of the retirement: the plan has left the
+    failure phases, so the questions asked about that failure are no
+    longer asked.  The read side does the same thing when it notices —
+    this is the path that does not depend on anybody polling the panel.
+
+    Only the **pending** questions are retired, and only the ones that
+    belong to this plan.  The questions that were already retired or
+    answered are left as they are.
+
+    Returns
+    -------
+    list of str
+        The ids of the decisions this call retired.
+    """
+    if not plan_id:
+        return []
+    retired: List[str] = []
+    try:
+        if store is not None:
+            opened: Any = store
+            close = False
+        else:
+            opened = HitlStore(resolve_state_db_path())
+            close = True
+        try:
+            for decision in list(opened.list_by_plan(plan_id)):
+                if getattr(decision, "source", None) != FAILURE_REVIEW_SOURCE:
+                    continue
+                decision_id = str(getattr(decision, "decision_id", "") or "")
+                if not decision_id:
+                    continue
+                if _retire_with_store(opened, decision_id, plan_id, note):
+                    retired.append(decision_id)
+        finally:
+            if close:
+                opened.close()
+    except Exception:  # noqa: BLE001 - a question that cannot be retired is not a failure.
+        logger.warning(
+            "failure_review: the failure reviews of plan %s could not be retired",
+            plan_id,
+            exc_info=True,
+        )
+    return retired
+
+
+def retire_failure_reviews_on_phase_change(
+    plan_id: str,
+    previous_phase: Optional[str],
+    new_phase: Optional[str],
+    *,
+    store: Optional[HitlStore] = None,
+) -> List[str]:
+    """Retire the plan's failure reviews when the plan left a failure phase.
+
+    **This is the one rule, and every phase change goes through it.**
+    A plan's phase can be written by three different paths — the plan
+    state's transition machinery, its forced writes, and the routing
+    repository's compare-and-set — and the failure review has to be
+    retired on **all** of them.  A rule that lives on one of them is a
+    rule that is true only when the plan happened to move that way: the
+    question stays pending, the scheduler's admission reads the pending
+    decisions, and the plan sits at ``hitl_pending`` until somebody
+    happens to poll the panel.
+
+    The rule itself:
+
+    * the plan was in a **failure** phase (:func:`is_failure_terminal_phase`)
+      and
+    * it is **not** in one any more —
+
+    then the failure review about that failure is settled.  Both sides
+    are judged by :func:`is_failure_terminal_phase`, so the phases are
+    normalised on both sides of the comparison: a row that still
+    carries ``terminal_failed`` counts as ``failed``, and a phase with
+    stray whitespace counts as itself.  The announce gate and the read
+    side judge the phases the same way, and this rule must not be the
+    one place that disagrees.
+
+    The retirement is **never** this function's business to fail over:
+    it happens after the phase write has landed, it never raises, and a
+    review that cannot be retired is left pending — which is the safe
+    direction (the question stays answerable and the schedule stays
+    shut behind it, which is what a pending question means).
+
+    Parameters
+    ----------
+    plan_id:
+        The plan whose phase moved.
+    previous_phase:
+        The phase the plan was in, as it was written.
+    new_phase:
+        The phase the plan is in now.
+    store:
+        The store to write through.  One is opened for the call when
+        not given.
+
+    Returns
+    -------
+    list of str
+        The ids of the decisions this call retired.
+    """
+    if not plan_id:
+        return []
+    if not is_failure_terminal_phase(previous_phase):
+        return []
+    if is_failure_terminal_phase(new_phase):
+        return []
+    return retire_plan_failure_reviews(plan_id, store=store)
+
+
+def failure_review_state(
+    plan_id: str,
+    decision_id: str,
+    *,
+    stale: Optional[Mapping[str, bool]] = None,
+    store: Optional[HitlStore] = None,
+) -> str:
+    """Where this failure review stands — the one judgement the readers share.
+
+    The two panels, the detail view and the read-only endpoint all ask
+    the same question about a review — *is this still a question
+    somebody waits for?* — and they must not answer it differently: a
+    review that is on one panel and not on the other is worse than a
+    review that is on neither.  This function is that one answer.
+
+    The answer is one of :data:`REVIEW_WAITING`,
+    :data:`REVIEW_SETTLED`, :data:`REVIEW_STALE`, :data:`REVIEW_MISSING`,
+    :data:`REVIEW_FOREIGN` and :data:`REVIEW_UNKNOWN`.
+
+    **Unknown is not a reason to hide a question.**  A store that cannot
+    be opened and a row that cannot be read answer ``unknown``: the
+    doubt resolves towards keeping the review, because a review nobody
+    needed is one row on a panel while a review that was thrown away
+    because the database was busy is a failure nobody was told about.
+
+    **A decision of another plan is a different answer.**  A sidecar
+    can be copied, and a copied one names a decision that belongs to
+    somebody else.  That is a **fact**, not a doubt: the question is
+    not this plan's question, so it answers ``foreign`` — and the
+    readers leave it alone.  It is not ``unknown``, because a doubt
+    that resolves towards keeping the review would put the row on this
+    plan's panel forever: the question is about the other plan, so it
+    never goes stale here and is never retired here, and it cannot be
+    answered from here either.
+
+    **A decision that is not there is a different answer.**  A sidecar
+    that names a row the store does not hold answers ``missing``: the
+    question does not exist, so there is nothing to wait for and nothing
+    to retire.
+
+    Parameters
+    ----------
+    plan_id:
+        The plan the review belongs to.  A decision of another plan is
+        ``foreign`` — it is not this plan's question.
+    decision_id:
+        The decision the sidecar names.
+    stale:
+        Which of these plans have left the failure phases, as
+        :func:`failure_review_stale_plans` answers it.  The caller that
+        already has the map hands it over, so the phases are read **once**
+        per request and both panels see the same ones.
+    store:
+        The store to read through.  One is opened for the call when not
+        given.
+    """
+    if not decision_id or not plan_id:
+        return REVIEW_UNKNOWN
+    try:
+        if store is not None:
+            opened: Any = store
+            close = False
+        else:
+            opened = HitlStore(resolve_state_db_path())
+            close = True
+        try:
+            decision = opened.get(decision_id)
+        finally:
+            if close:
+                opened.close()
+    except Exception:  # noqa: BLE001 - a row that cannot be read is not a failure.
+        logger.warning(
+            "failure_review: the decision %s could not be read",
+            decision_id,
+            exc_info=True,
+        )
+        return REVIEW_UNKNOWN
+    if decision is None:
+        return REVIEW_MISSING
+    if str(getattr(decision, "plan_id", "") or "") != str(plan_id):
+        # The decision belongs to **another** plan: it is not this
+        # plan's question.  A copied sidecar must not put a row on this
+        # plan's panel — the row would never go stale here, never be
+        # retired here, and could not be answered from here either.
+        return REVIEW_FOREIGN
+    if str(getattr(decision, "status", "") or "") != DecisionStatus.PENDING.value:
+        # Retired, answered or defaulted: the question is not waiting
+        # for anybody any more.
+        return REVIEW_SETTLED
+    if stale is None:
+        stale = failure_review_stale_plans([plan_id])
+    if stale.get(plan_id):
+        return REVIEW_STALE
+    return REVIEW_WAITING
 
 
 def is_terminal_failure(
@@ -811,9 +1413,22 @@ def is_terminal_failure(
        from the inside, and the inner reason is the one that says
        whether the work broke.
     2. **The phase.**  A failure is worth announcing when the plan has
-       reached a terminal phase.  A plan that is still on its way
+       reached a **failure-shaped** terminal phase — one of
+       :data:`FAILURE_TERMINAL_PHASES`.  A plan that is still on its way
        (``post_processing``, ``executing``) is not there yet, and the
        announcement would describe a state the plan is about to leave.
+
+    **The phase that announces and the phase that keeps are the same
+    set.**  The read side answers "is this review still waiting?" with
+    the very same :data:`FAILURE_TERMINAL_PHASES`, and a review is
+    retired exactly when the plan leaves it.  The two sides used to
+    disagree: the announcement fired in every terminal phase
+    (``completed`` and ``archived`` among them), while the read side
+    only kept the review in the failure-shaped ones — so a failure was
+    announced and then retired by the first poll that read it.  The
+    operator was told about a failure and could find nothing to read.
+    One vocabulary removes the gap: what can be announced is what can
+    be waited for.
 
     A phase that cannot be read is **not** a veto.  Unknown means the
     plan is not in the state machine yet (a legacy plan, a plan with
@@ -827,7 +1442,7 @@ def is_terminal_failure(
     if _is_parked_reason(_executor_stop_reason(directory)):
         return False
     phase = _plan_phase(plan_id)
-    if phase is not None and phase not in TERMINAL_PHASES:
+    if phase is not None and not is_failure_terminal_phase(phase):
         return False
     return True
 

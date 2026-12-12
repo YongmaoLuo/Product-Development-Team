@@ -747,8 +747,8 @@ def build_facts(
                     "账本把执行侧与验证侧并集计数：一个计划占一个槽，不是两个。"
                     "这四个数都是默认：backend/config.yaml 的 scheduler.capacity 能改全局容量"
                     "（backend/plan_scheduler/config.py:45、203），运行时的 capacity_override "
-                    "设置优先（backend/plan_scheduler/engine.py:5683-5760；"
-                    "backend/routes/scheduler.py:1234-1236 写入/删除）；框架修复车道的三个数"
+                    "设置优先（backend/plan_scheduler/engine.py:5738-5815；"
+                    "backend/routes/scheduler.py:1401-1425 写入/删除）；框架修复车道的三个数"
                     "同理由 backend/config.yaml 的 framework_fix 段（backend/config.py:136）改，"
                     "运行时的 framework_fix.max_active / .max_per_repo / .oversubscribe "
                     "设置优先（backend/plan_scheduler/capacity.py:274-293、873-905）。"
@@ -855,7 +855,7 @@ def build_facts(
             "agents_display": "0（等待不占 provider 槽）",
             "agents_note": "等的是人，不是 Agent：没有 provider 槽被占用。",
             "limits": [],
-            "note": "但计划槽位只在进程存活期间保留 —— 人没答而进程已死，槽位就还回去了（backend/plan_scheduler/engine.py:4567 `_release_hitl_slots`）。",
+            "note": "但计划槽位只在进程存活期间保留 —— 人没答而进程已死，槽位就还回去了（backend/plan_scheduler/engine.py:4622 `_release_hitl_slots`）。",
         }
     )
 
@@ -882,7 +882,7 @@ def build_facts(
             },
         ],
         "exec-completion": [
-            {"label": "权威判据", "value": "pytest 退出码", "source": "backend/agent.py:9851"},
+            {"label": "权威判据", "value": "pytest 退出码", "source": "backend/agent.py:9937"},
         ],
         "exec-split": [
             {"label": "修复期每轮最多拆分 VP", "value": split_rounds, "source": "backend/vp_split.py:65"},

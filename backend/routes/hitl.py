@@ -89,7 +89,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from hitl.models import Decision, DecisionMode, DecisionRequest
+from failure_review import FAILURE_REVIEW_SOURCE
+from hitl.models import Decision, DecisionMode, DecisionRequest, DecisionStatus
 from hitl.service import (
     DecisionRejected,
     answer_decision,
@@ -324,6 +325,24 @@ def list_hitl_decisions(
     An unknown plan is not an error but an empty list: the question
     this answers is "what is outstanding", not "does the plan exist".
     """
+    # NOTE: this docstring is part of the **published contract** —
+    # FastAPI puts it into the OpenAPI schema, and the schema is
+    # frozen by ``tests/api/test_openapi_unchanged.py``.  It therefore
+    # does **not** mention the retired-review rule below; the rule is
+    # stated here instead, and in the module docstring.
+    #
+    # A retired failure review is not in the list.  A failure review is
+    # settled — the plan left the failure phases, so the question is no
+    # longer asked — and it is not answerable any more: the answer door
+    # refuses it, and answering it would resume a plan that is not the
+    # one that failed.  Handing it out would give the caller a
+    # ``decision_id`` to press and a question about a failure the plan
+    # has already left behind.
+    #
+    # The settlement status identifies a retired review **exactly**: a
+    # failure review is created with ``settle_unrouted=False``
+    # (:func:`failure_review.announce_failure`), so the only thing that
+    # can settle one that way is the retirement itself.
     _server._validated_plan_id(plan_id)   # uniform contract — see that function
 
     try:
@@ -334,7 +353,28 @@ def list_hitl_decisions(
             {"error": "invalid_status", "detail": str(exc)},
         ) from exc
 
-    return [_decision_body(decision) for decision in decisions]
+    return [
+        _decision_body(decision)
+        for decision in decisions
+        if not _is_retired_failure_review(decision)
+    ]
+
+
+def _is_retired_failure_review(decision: Any) -> bool:
+    """Whether this decision is a failure review that was retired.
+
+    A failure review is **retired** when it was settled as
+    ``unroutable``: the plan left the failure phases, the question is
+    no longer asked, and it must not be handed out as something the
+    operator can answer.
+
+    The identification is exact rather than a guess: a failure review
+    is created with ``settle_unrouted=False``, so nothing but the
+    retirement can settle one that way.
+    """
+    if str(getattr(decision, "source", "") or "") != FAILURE_REVIEW_SOURCE:
+        return False
+    return str(getattr(decision, "status", "") or "") == DecisionStatus.UNROUTABLE.value
 
 
 @router.post("/api/hitl/{plan_id}/decisions/{decision_id}/answer")
