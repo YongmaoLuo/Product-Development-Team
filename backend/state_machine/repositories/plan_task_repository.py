@@ -288,7 +288,19 @@ class PlanTaskRepository:
     # ------------------------------------------------------------------
 
     def get_task(self, plan_id: str, task_id: str) -> Optional[dict[str, Any]]:
-        """Return the per-task row as a dict, or ``None`` if absent."""
+        """Return the per-task row as a dict, or ``None`` if absent.
+
+        **One** implementation, one shape.  2026-12-12: this method was
+        defined twice in this class — the second definition silently
+        replaced the first (a class body keeps the last one), so every
+        caller that had been written against the original shape was
+        silently switched to the other one, which returned an extra
+        ``id`` key.  The duplicate is gone; this is the original
+        implementation and the original shape.
+
+        The shape is the row's own columns — the caller already knows
+        the id it asked for, so it is not repeated in the answer.
+        """
         cur = self._conn.execute(
             "SELECT status, end_ts, schedule_ts, attempt, commit_sha, "
             "failure_reason, breakdown_count, _repo_version, title, "

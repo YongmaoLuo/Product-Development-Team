@@ -12,6 +12,107 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A clean merge's re-verify runs synchronously, and only a dispatch that
+  has not come back yet is a hand-off (`backend/verification_loop.py`).**
+  The close gate starts the next round *inline* — the tree changed, so the
+  round that just passed says nothing about the tree that is about to be
+  delivered — and the gate used to call every one of those "a hand-off". So
+  a round that had already ended left the plan's services running for ever
+  and its phase stuck at `executing`: nothing reaped them, and the phase
+  was never settled. The re-entered round now reports which kind of ending
+  it had — it dispatched work of its own, or it ended — and the two early
+  exits that end it without a verdict (the round's services were not
+  usable; the service-owner claim was refused) now end their round as
+  terminal instead of leaving the services to nobody. A pause whose kill
+  did not land is no longer read as "the operator stopped this round": the
+  executor went back to running, the round ran, and its empty repair is
+  counted again. The consecutive-empty-repair streak now ends with EVERY
+  exit that ends the base-drift episode — a dirty tree, a failed merge, a
+  conflict that became no task, and the guard's own "three in a row" — so
+  the next episode starts with its first chances instead of inheriting the
+  old count. A counter that could not be written now says so (with the
+  plan, the verification point and the attempt) instead of failing
+  silently, a streak that is already zero is not written again, and "the
+  conflict became a task" has one implementation instead of two names.
+
+- **The passed exit now says which kind of exit it was, the close gate's
+  dispatch is counted like the other two, and a round the operator stopped
+  is not counted as an empty repair (`backend/verification_loop.py`,
+  `backend/task_status.py`, `backend/server.py`,
+  `backend/routes/execution.py`, `backend/routes/plans.py`).** A round that
+  passed leaves the verification loop in one of three ways — it ended, it
+  was refused, or it handed the work over — and from the outside they used
+  to look the same. So the repair callback ended its round as terminal even
+  when the close gate had just dispatched a merge executor, and its
+  `finally` reaped the plan's services: the merge was about to use the very
+  services the reap took away from underneath it — the same defect this
+  PR fixed on the auto-loop path. The passed exit now returns which kind of
+  exit it was, and the callback derives its terminal flag from it. The close
+  gate's base-drift dispatch is now wrapped in the zero-progress guard like
+  the other two dispatch sites, so "three empty dispatches in a row stop the
+  plan" holds on that entry point too. A round the operator **paused or
+  stopped** is no longer counted as an empty repair: the pause writes no
+  verification status, so the guard read the round as running, and three
+  pauses were enough to stop the plan and ask a human about a merge the
+  operator had killed on purpose. The consecutive-empty-repair counter counts
+  *consecutive* repairs, so it now ends with the episode it belongs to — a
+  base that is aligned again, or a plan that passed, clears the streak;
+  otherwise the next episode's first empty repair landed on three and
+  stopped the plan. And the "will this row ever run again?" vocabulary has
+  one source: the terminal task statuses now come from
+  `backend/task_status.py` everywhere they were spelled out a second time,
+  and the extra `obsolete` one copy carried is gone — `obsolete` is the
+  operator's delta action, not a status a row can carry.
+
+- **The base-drift zero-progress guard now counts what it can actually read,
+  and the close gate's merge dispatch is a hand-off (`backend/verification_loop.py`,
+  `backend/verification_agent.py`, `backend/agent.py`, `backend/task_status.py`,
+  `backend/state_machine/repositories/verification_repository.py`,
+  `backend/state_machine/repositories/plan_task_repository.py`).** The
+  consecutive-empty-repair counter used to live in the round's
+  `plan_verification.results` envelope, and `init_round` clears that
+  envelope on every round — so every round read the counter back as zero,
+  the bound of three empty repairs was never reached, and the guard was a
+  guard in name only. The counter now lives in the plan's `executor_state`
+  blob, the one column a round boundary does not clear, written through a
+  single merge-inside-one-transaction writer (`merge_executor_state`) so
+  another writer's key is never dropped. A round that **parked** for quota
+  is no longer counted as an empty repair and its park reason is no longer
+  rewritten into `base_drift_conflicts`; a `voided` or `superseded` merge
+  task — which the executor will never run — no longer counts as progress.
+  The close gate's base-drift dispatch now hands the loop's `outcome` over, so
+  it is a hand-off rather than a terminal exit: the services the merge is
+  about to use are no longer reaped underneath it, and the plan's phase is
+  no longer stamped `completed` while the merge executor is still running.
+  The write-back check for a merge task now reads the **executor's** own
+  terminal-status set (one truth, in `backend/task_status.py`), so a row the
+  executor will never run again (`failed`, `superseded`) is not handed out
+  as a task. The base-drift human question offers its own answers, and the
+  default is the one the code really performs when nobody replies — the plan
+  stays stopped and waits for a human — instead of "retry the generation",
+  which the code stopped doing three rounds earlier. And the terminal
+  verdict is now written even when the question could not be created or the
+  asker raised: a plan that stopped without a verdict is a plan nobody
+  picks up.
+
+- **The base-drift merge task is now written by the parent process, and a
+  repair round that made no progress is now counted
+  (`backend/verification_loop.py`).** The verification worker is a child
+  process: it was handed a temporary copy of the state database, so the
+  base-drift merge task it wrote landed in that sandbox and never in the
+  database the repair executor reads — the executor found no open task,
+  exited 0, and the plan looped. The parent process now writes the merge
+  task itself, through the same "a conflict becomes a task" implementation
+  (`backend/verification_agent.py`), and reads the row back before it hands
+  out a task id: `persist_conflict_repair_task` returns `False` when the
+  row cannot be read back or is already terminal, and
+  `_persist_base_drift_repair_task` hands back no id at all in that case, so
+  "the task was written" and "the executor will pick it up" can no longer
+  look alike. A repair round whose merge task is still `pending` when the
+  executor returns has made no progress — the executor picked up nothing —
+  and is now counted as such; three consecutive empty repair rounds stop the
+  plan (`base_drift_never_progressed`) and open a human exit instead of
+  starting another round.
 - **A requirement deviation now means the same thing on EVERY exit
   (`backend/verification/orchestrator.py`,
   `backend/verification/verification_report_reader.py`,
@@ -1127,7 +1228,7 @@ half the readers never see.*
     write to the authoritative `plan_verification` row:
     `_persist_verification_terminal` (in `backend/verification_loop.py`)
     hands that verdict to
-    `backend/state_machine/repositories/verification_repository.py:471`
+    `backend/state_machine/repositories/verification_repository.py:522`
     (`complete_round`) — the round's terminal state is recorded on that
     row there, and that file's bytes are the ones the pin table below
     freezes (`backend/tests/static_gates/test_verification_mode_scope_gates.py`),
@@ -1250,12 +1351,12 @@ half the readers never see.*
     the bytes now pinned are the ones without it. **The baselines have moved
     forward, and that is not the element coming back**: both pins were
     advanced to the branch's approved state
-    (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
+    (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2719`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2802`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

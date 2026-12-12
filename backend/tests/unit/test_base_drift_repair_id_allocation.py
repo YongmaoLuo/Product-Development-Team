@@ -507,8 +507,17 @@ def test_reusing_a_finished_id_keeps_it_finished(monkeypatch, tmp_path):
         "title": "合并 origin/main：解决 1 个文件的冲突",
         "description": "written a second time under the very same id",
     }
-    assert verification_agent.persist_conflict_repair_task(
+    # 2026-12-12: the writer now REPORTS this shape instead of silently
+    # claiming success.  The row is there and the row is finished, so it
+    # is not a task the executor can run — handing its id back is the
+    # empty dispatch (the executor finds a terminal task, skips it as
+    # superseded, and reports that it drained the queue).  So the
+    # writer says "no": the row landed, but it is not a task.
+    assert not verification_agent.persist_conflict_repair_task(
         PLAN_ID, task, db_path=db_path
+    ), (
+        "writing over a finished id must be reported as 'not a task the "
+        "executor can run', not as a successful write"
     )
 
     rows = _base_drift_rows(db_path, PLAN_ID)

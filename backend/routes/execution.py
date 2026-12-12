@@ -65,6 +65,7 @@ from scheduler_ownership import scheduler_holds
 from process_reaper import DEFAULT_GRACE_SECONDS
 from process_reaper import EVENT_IDENTITY_MISMATCH
 from process_reaper import reap_plan
+from task_status import EXECUTOR_TERMINAL_TASK_STATUSES
 
 # The park's kind is decided ONCE — in the module that owns the
 # decision — and written down by the writer that records the park.
@@ -6356,9 +6357,21 @@ def reset_task_status(
 # four steps below are ordered, and the order is the contract.
 
 #: Task statuses that mean "this task will not run again".
-_EXECUTION_TERMINAL_TASK_STATUSES = frozenset({
-    "completed", "failed", "skipped", "superseded", "voided", "obsolete",
-})
+#:
+#: 2026-12-12 (second review round): the set is the executor's own, read
+#: from :mod:`task_status` — the leaf module the dispatcher reads it
+#: from.  This file used to spell its own copy out, and the copy had one
+#: extra status in it: ``obsolete``.
+#:
+#: ``obsolete`` is not a task status at all.  It is the name of the
+#: operator's *delta action* (``{"obsolete": [...]}``) and the name of a
+#: VP's *retirement reason* (``verification_buckets.RETIRED_OBSOLETE``);
+#: the action lands as ``status="voided"`` on the row it retires (see
+#: ``task_plan_delta.apply_task_plan_delta``), and ``voided`` is already
+#: in the set.  So the extra name could never match a row — it was a
+#: second answer to "what is terminal?" that disagreed with the
+#: dispatcher's, which is exactly what a shared leaf module is for.
+_EXECUTION_TERMINAL_TASK_STATUSES = EXECUTOR_TERMINAL_TASK_STATUSES
 
 #: Task statuses that mean "this task is running right now".
 _EXECUTION_IN_PROGRESS_TASK_STATUSES = frozenset({
@@ -8338,7 +8351,7 @@ def get_execution_progress(plan_id: str):
     # orphans get a placeholder, terminal orphans are dropped
     # because the dispatcher never re-runs them anyway.
     try:
-        _TERMINAL = {"completed", "failed", "skipped", "superseded", "voided"}
+        _TERMINAL = EXECUTOR_TERMINAL_TASK_STATUSES
         disk_ids = {t.get("id") for t in tasks if isinstance(t, dict)}
         for tid, rt in runtime.items():
             if tid in disk_ids:
