@@ -2328,8 +2328,23 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # （仍是 `frontend/app.js` / `frontend/style.css` /
     # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
     # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-12（本次前移）：「base-drift 合并任务必须真正落到执行器」落在
+    # `verification_loop.py` 上 —— 父进程自己写那条合并任务（写进**执行器读得
+    # 到的那一份库**，而不是验证 worker 的沙箱拷贝）、派活前校验读得到、以及
+    # 「修复执行器空转」连续 3 次就停下并问人。改动该文件的提交清单因此新增
+    # 一条（由 17 条增至 `共 18 条`），最新一条按本 gate 的配对写法记为
+    # `35d9fbb0 → cec6b8ac758a`，与现钉值一致。前移的前后两端都记在这里：基线
+    # 由 `893abfa5859f`（上一次前移后的批准态）移到 `cec6b8ac758a`（本次提交态）。
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show HEAD:...` 的字节一致），也是本记录里最后一个 sha256 —— 是
+    # `cec6b8ac758a4c0f5cbba229ef6436e73e6078f1815a5a36e05b5b832334e797`。
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/verification_loop.py": (
-        "893abfa5859ff343c064ed320eabf0cc79ce8d3c7bd09df4f373646671c765a4"
+        "cec6b8ac758a4c0f5cbba229ef6436e73e6078f1815a5a36e05b5b832334e797"
     ),
 }
 
@@ -3326,6 +3341,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "35d9fbb0",
     "5342be4f",
     "1193000",
     "7caa097",

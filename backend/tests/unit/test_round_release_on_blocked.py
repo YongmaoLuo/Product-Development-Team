@@ -98,8 +98,16 @@ BASE_DRIFT_REPAIR_REPORT = {
     "base_drift_conflicts": {
         "status": "base_drift_conflicts",
         "base_ref": "main",
-        "base_commit": "0" * 40,
-        "conflicts": ["backend/a.py"],
+        "base_sha": "0" * 40,
+        "behind": 1,
+        # The shape the base-drift check really produces: the files in
+        # conflict, each with the number of conflict blocks it holds.
+        # The parent rebuilds the merge task from THIS evidence (the
+        # round's own task id may name a row the executor cannot read),
+        # so a report that does not carry it cannot become a task.
+        "conflict_files": [
+            {"path": "backend/a.py", "conflict_blocks": 1},
+        ],
     },
     "base_drift_repair_task_id": "RP-1",
     "verification_results": [],
@@ -138,6 +146,10 @@ def hermetic(tmp_path, monkeypatch):
     migrate(conn)
     conn.close()
     monkeypatch.setattr(server, "_state_db_path", lambda: db)
+    # The ONE resolver the backend uses — the parent writes the base-drift
+    # merge task through it, so the whole backend has to be pointed at
+    # the throwaway database, not only ``server._state_db_path``.
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(db))
 
     plan_dir = plans_dir / PLAN_ID
     plan_dir.mkdir()

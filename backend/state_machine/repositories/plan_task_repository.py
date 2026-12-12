@@ -523,6 +523,47 @@ class PlanTaskRepository:
                 entry[col] = _decode_field(col, val)
             yield entry
 
+    def get_task(
+        self, plan_id: str, task_id: str,
+    ) -> Optional[dict[str, Any]]:
+        """One task row, read on its own.
+
+        A **narrow** read: it asks for the one row and nothing else.
+        :meth:`load_all` would answer the same question, but it reads
+        the plan's whole task set — and a caller that only wants to know
+        whether ONE row is there (the base-drift channel asks exactly
+        that, right after it writes) does not want the whole set, and
+        must not be affected by a failure in the code that reads the
+        rest.
+
+        ``None`` when the row is not there.
+        """
+        cur = self._conn.execute(
+            "SELECT task_id, status, end_ts, schedule_ts, attempt, "
+            "commit_sha, failure_reason, breakdown_count, _repo_version, "
+            "title, description, test_command, files_to_modify, "
+            "depends_on, model_type, project_dir, provider, task_group, "
+            "execution_group, priority, acceptance_criteria, "
+            "failed_vp_id, round, deliverable, report_path "
+            "FROM plan_tasks WHERE plan_id = ? AND task_id = ?",
+            (plan_id, task_id),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        cols = (
+            "status", "end_ts", "schedule_ts", "attempt", "commit_sha",
+            "failure_reason", "breakdown_count", "_repo_version", "title",
+            "description", "test_command", "files_to_modify", "depends_on",
+            "model_type", "project_dir", "provider", "task_group",
+            "execution_group", "priority", "acceptance_criteria",
+            "failed_vp_id", "round", "deliverable", "report_path",
+        )
+        entry: dict[str, Any] = {"id": row[0]}
+        for col, val in zip(cols, row[1:]):
+            entry[col] = _decode_field(col, val)
+        return entry
+
     def iter_by_task_group_prefix(
         self,
         plan_id: str,

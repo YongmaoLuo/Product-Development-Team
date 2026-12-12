@@ -93,13 +93,21 @@ def test_persist_uses_repository_add_task(monkeypatch, tmp_path):
     the table's static allow-list.  ``add_task`` is where the field
     validation, the upsert and the initial ``pending`` status live; a
     second writer would have to re-implement all three.
+
+    The stub is a **spy**, not a barrier: it records the call and then
+    lets the real ``add_task`` write the row.  That is what the
+    channel's contract now requires — ``persist`` reads the row back
+    before it says the write worked, so a stub that wrote nothing
+    would prove the opposite of what this test is about.
     """
     calls = []
+    real_add_task = PlanTaskRepository.add_task
 
-    def fake_add_task(self, plan_id, task_dict, expected_version=0):
+    def spy_add_task(self, plan_id, task_dict, expected_version=0):
         calls.append((plan_id, task_dict))
+        return real_add_task(self, plan_id, task_dict, expected_version)
 
-    monkeypatch.setattr(PlanTaskRepository, "add_task", fake_add_task)
+    monkeypatch.setattr(PlanTaskRepository, "add_task", spy_add_task)
 
     task = _task()
     ok = verification_agent.persist_conflict_repair_task(
@@ -116,6 +124,33 @@ def test_persist_uses_repository_add_task(monkeypatch, tmp_path):
     # mirror), no stray key the table would reject.
     assert "status" not in written_task
     assert set(written_task).issubset(ALLOWED_STATIC_TASK_FIELDS)
+
+
+def test_persist_reports_a_row_it_cannot_read_back(monkeypatch, tmp_path):
+    """A write that cannot be read back is **not** a task.
+
+    2026-12-12 (the empty-dispatch incident).  The channel's promise
+    used to be "the call did not raise".  That promise is too weak: a
+    row that was written into a database nobody else opens — or a row
+    that a reader cannot find — is not a task the executor will run, and
+    an id handed back for it sends the executor after an empty queue.
+
+    So the write is read back, and a row that is not there is reported
+    as a failure.
+    """
+    def fake_add_task(self, plan_id, task_dict, expected_version=0):
+        return 0
+
+    monkeypatch.setattr(PlanTaskRepository, "add_task", fake_add_task)
+
+    ok = verification_agent.persist_conflict_repair_task(
+        PLAN_ID, _task(), db_path=tmp_path / "state.db"
+    )
+
+    assert ok is False, (
+        "a write that cannot be read back must not be reported as a "
+        "task the executor can run"
+    )
 
 
 def test_persist_is_idempotent(tmp_path):

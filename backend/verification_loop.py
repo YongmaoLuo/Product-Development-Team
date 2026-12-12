@@ -11984,6 +11984,267 @@ BASE_DRIFT_ROUND_BLOCKED_STATUS = "base_drift_blocked"
 #: terminal verdict — a blocked round is re-run, not healed.
 BASE_DRIFT_ROUND_BLOCK_RECORDER = "_base_drift_round_block"
 
+#: The key the consecutive-empty-repair counter lives under, inside the
+#: blocked-round envelope.
+#:
+#: It is in the envelope rather than in a column of its own because the
+#: envelope is already the place where this round's base-drift evidence
+#: lives (the conflict, the repair task id, the round token).  A reader
+#: who wants to know "did this plan's base-drift repairs ever do
+#: anything?" reads one blob.
+BASE_DRIFT_EMPTY_REPAIRS_KEY = "base_drift_empty_repairs"
+
+#: How many consecutive base-drift repairs may drain nothing before the
+#: plan is stopped and a human is asked.
+#:
+#: 2026-12-12 (the empty-dispatch incident): the round was blocked by a
+#: base-drift conflict, a merge task was handed to the executor, the
+#: executor found an empty queue, reported "All tasks completed!", and
+#: exited successfully — ten times over, in a loop, while the plan made
+#: no progress at all.  Nothing in the chain could see that, because
+#: every individual round looked like a success.
+#:
+#: Three is enough to tell "the base moved once and the merge needed a
+#: second attempt" from "nobody is ever going to merge this": the first
+#: two still get a chance, and the third asks a human instead of burning
+#: the rest of the budget.
+MAX_BASE_DRIFT_EMPTY_REPAIRS = 3
+
+#: The ``stop_reason`` a plan that never got its base merged carries.
+#:
+#: It is its own word rather than ``base_drift_conflicts`` because the
+#: two say different things: ``base_drift_conflicts`` says "the branch
+#: is in conflict and there was nothing to repair it with", while this
+#: one says "there WAS something to repair it with, and the repair
+#: executor never touched it, three times in a row".
+BASE_DRIFT_NEVER_PROGRESSED_STOP_REASON = "base_drift_never_progressed"
+
+
+def _base_drift_empty_repair_count(plan_id: str) -> int:
+    """How many consecutive base-drift repairs this plan has seen do nothing.
+
+    The count is read out of the blocked-round envelope — the same blob
+    that carries the conflict's evidence — so the reader and the writer
+    can never disagree about where the number lives.
+
+    A count that cannot be read is ``0``: the guard then behaves as if
+    this is the first empty repair, which is the safe direction (a
+    missing counter must not be read as "already gave up").
+    """
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            row = verif.current(plan_id) or {}
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a lost counter is not a block
+        return 0
+    results = row.get("results")
+    if not isinstance(results, Mapping):
+        return 0
+    try:
+        return max(0, int(results.get(BASE_DRIFT_EMPTY_REPAIRS_KEY) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_base_drift_empty_repair(plan_id: str, count: int) -> None:
+    """Write the consecutive-empty-repair counter into the round's envelope.
+
+    The write is a **merge**, not a replacement: the envelope carries
+    this round's conflict evidence and its round token, and a counter
+    must not wipe them out.
+
+    Best-effort, like every other state write in this module: a counter
+    that cannot be written is logged, never raised into the round.
+    """
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            row = verif.current(plan_id) or {}
+            results = row.get("results")
+            if not isinstance(results, Mapping):
+                return
+            envelope = dict(results)
+            envelope[BASE_DRIFT_EMPTY_REPAIRS_KEY] = int(count)
+            verif.mark_round_blocked(
+                plan_id,
+                reason=BASE_DRIFT_CONFLICTS_STOP_REASON,
+                results=envelope,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a lost counter never blocks
+        _server.logger.exception(
+            "[base_drift] the empty-repair counter could not be written "
+            "plan=%s", plan_id,
+        )
+
+
+def _base_drift_merge_progressed(plan_id: str, repair_task_id: str) -> bool:
+    """Did the repair executor actually take the base-drift merge task?
+
+    The signal is the **task's own status** after the executor exited,
+    not the executor's exit code: an executor that found an empty queue
+    exits 0, exactly like one that merged the base and ran the probe.
+
+    * ``pending`` — the task was **never picked up**.  This is the empty
+      dispatch.
+    * the row is gone, or unreadable — the executor could not see it at
+      all.  Same thing.
+    * ``in_progress`` / ``failed`` / ``completed`` — the executor touched
+      it.  That is progress, whatever its outcome: a merge that failed
+      is a merge that ran, and the retry bound is what governs it.
+    """
+    try:
+        from verification_agent import base_drift_merge_task_status
+    except Exception:  # noqa: BLE001 — no reader means no claim
+        return False
+    try:
+        status = base_drift_merge_task_status(plan_id, repair_task_id)
+    except Exception:  # noqa: BLE001 — a failed read is not a claim
+        return False
+    if status is None:
+        return False
+    return status != "pending"
+
+
+def _base_drift_zero_progress_guard(
+    plan_id: str,
+    repair_task_id: str,
+    on_complete: Callable[[int], None],
+    *,
+    stop: Callable[[], None],
+) -> Callable[[int], None]:
+    """Wrap the repair callback: an empty merge must not open the next round.
+
+    2026-12-12 (the empty-dispatch incident).  A round blocked by a
+    base-drift conflict hands the plan to the executor; the executor
+    drains the queue; the callback re-enters verification; the next round
+    finds the same conflict and hands the plan to the executor again.
+    Nothing in that chain asks whether the merge **happened** — and the
+    answer was "no", every single time, while every round looked like a
+    success.
+
+    So the counter lives here: a repair that drained nothing is counted,
+    and :data:`MAX_BASE_DRIFT_EMPTY_REPAIRS` of them in a row stop the
+    plan (``stop``) instead of opening yet another round.
+
+    A repair that DID drain something resets the count: the counter
+    counts *consecutive* empty repairs, not empty repairs in total.
+
+    The guard never swallows the callback it wraps — unless it stops the
+    plan, which is the whole point.
+    """
+    def _guarded(returncode: int) -> None:
+        progressed = _base_drift_merge_progressed(plan_id, repair_task_id)
+        if progressed:
+            _record_base_drift_empty_repair(plan_id, 0)
+            on_complete(returncode)
+            return
+        count = _base_drift_empty_repair_count(plan_id) + 1
+        _record_base_drift_empty_repair(plan_id, count)
+        if count >= MAX_BASE_DRIFT_EMPTY_REPAIRS:
+            _server.logger.error(
+                "[base_drift] the merge task %r was not picked up %d times "
+                "in a row (plan=%s) — the base is not going to be merged by "
+                "retrying; stopping",
+                repair_task_id, count, plan_id,
+            )
+            stop()
+            return
+        _server.logger.warning(
+            "[base_drift] the merge task %r was not picked up (plan=%s, "
+            "attempt %d of %d) — the round continues",
+            repair_task_id, plan_id, count, MAX_BASE_DRIFT_EMPTY_REPAIRS,
+        )
+        on_complete(returncode)
+
+    return _guarded
+
+
+def _ask_human_about_base_drift_never_progressed(
+    plan_dir: Path, plan_id: str, count: int, repair_task_id: str,
+) -> str:
+    """Ask a human about a base-drift merge that never ran.
+
+    The plan's branch is in conflict with its base, the merge task was
+    written, and the repair executor did not pick it up — three times in
+    a row.  Retrying is not going to merge anything: something outside
+    this loop has to decide what happens next.
+
+    Fail-open in the same way as the other two HITL exits in this
+    module: the terminal write that follows is not disturbed by a
+    question that could not be created.
+
+    Returns:
+        The decision id, or ``""`` when no question was asked.
+    """
+    from verification.orchestrator import (
+        REPAIR_UNUSABLE_DEFAULT_OPTION,
+        REPAIR_UNUSABLE_OPTIONS,
+    )
+
+    question = (
+        f"the branch is in conflict with its base and the merge task "
+        f"({repair_task_id}) was never picked up by the repair executor — "
+        f"{count} times in a row. Retrying has stopped; the base has to be "
+        f"reconciled by hand. What should happen to this plan?"
+    )
+    try:
+        from hitl.models import DecisionRequest
+        from hitl.service import create_decision
+        from verification.orchestrator import VERIFICATION_DECISION_SOURCE
+
+        request = DecisionRequest(
+            plan_id=str(plan_id),
+            source=VERIFICATION_DECISION_SOURCE,
+            question=question,
+            options=list(REPAIR_UNUSABLE_OPTIONS),
+            default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
+        )
+        decision = create_decision(request, plan_dir)
+        return str(getattr(decision, "decision_id", "") or "")
+    except Exception:  # noqa: BLE001 — a question is not a verdict
+        _server.logger.exception(
+            "[base_drift] could not ask about the base-drift merge that "
+            "never ran (plan=%s) — the terminal write proceeds as before",
+            plan_id,
+        )
+        return ""
+
+
+def _stop_base_drift_never_progressed(
+    plan_id: str,
+    plan_dir: Any,
+    repair_task_id: str,
+    round_token: Any = None,
+) -> None:
+    """Stop a plan whose base-drift merge never ran — and say why.
+
+    The two writes are independent, and both are best-effort: the
+    question goes to a human, and the verdict goes to the plan's state.
+    A question that could not be created must not swallow the verdict,
+    and a verdict that could not be written must not swallow the
+    question.
+    """
+    count = _base_drift_empty_repair_count(plan_id)
+    _ask_human_about_base_drift_never_progressed(
+        plan_dir, plan_id, count, repair_task_id,
+    )
+    try:
+        _record_verification_terminal(
+            plan_id, "loop_stopped", BASE_DRIFT_NEVER_PROGRESSED_STOP_REASON,
+            round_token=_round_token_of(round_token) or None,
+        )
+    except Exception:  # noqa: BLE001 — a lost verdict never raises back
+        _server.logger.exception(
+            "[base_drift] the terminal write for the merge that never ran "
+            "failed (plan=%s)", plan_id,
+        )
+
 
 def _record_base_drift_round_block(
     plan_id: str,
@@ -12237,6 +12498,71 @@ def _verification_round_budget(plan_id: str) -> int:
     return int(_server.DEFAULT_MAX_VERIFICATION_ROUNDS)
 
 
+def _ensure_base_drift_repair_task(
+    plan_id: str,
+    plan_dir: Any,
+    project_dir: Any,
+    round_number: int,
+    report: Any,
+) -> str:
+    """把冲突变成一条**执行器读得到**的修复任务。
+
+    2026-12-12（base-drift 空派单事故）：这条路的父进程是**权威库**的持有者
+    —— 执行器读的就是它（``config_paths.resolve_state_db_path()`` 解析到的
+    那一份）。而验证 worker 跑在自己的**沙箱拷贝**里
+    （``routes/verification.py`` 的 ``_worker_sandbox_db``）：它写进去的那条
+    合并任务落在 ``/var/folders/…/pdt-verification-worker-*/worker-scratch.db``，
+    随 worker 一起被丢掉。父进程再拿那条 id 去派执行器，执行器读到的只有
+    ``tasks.json`` 里那几十条终态任务，于是「Filtered N terminal tasks」
+    「All tasks completed!」退出 0 —— 一轮看起来修过东西、其实什么都没修，
+    下一轮再来一次，永远不停。
+
+    所以这条任务由**父进程**写：写进执行器读的那一份库，写完**读回来**确认
+    读得到（读不到就不算有任务），把那个 id 交出去。冲突变成任务仍然只有
+    一份实现（``verification_agent`` 那一份，连同它的收敛守卫）—— 这里只是
+    把它放在有权威库的那一侧调用。
+
+    Returns:
+        那条任务的 id；写不进去、或写进去读不回来时是 ``""``。
+    """
+    try:
+        from verification_agent import Orchestrator as _AgentOrchestrator
+    except Exception:  # noqa: BLE001 — 拿不到 agent 就先不生成任务
+        _server.logger.warning(
+            "[base_drift] the verification agent could not be loaded — no "
+            "conflict repair task is written (plan=%s)", plan_id,
+        )
+        return ""
+
+    class _BaseDriftStub:
+        """agent 的那个方法要读的属性，仅此而已。
+
+        ``_base_drift_field`` 是 ``Orchestrator`` 上的一个 **staticmethod**，
+        替身没有它 —— 少了这一条，agent 走到读任务 id 那一步就抛
+        ``AttributeError``，整条路静悄悄地退化成「没有任务」。收口闸门原来
+        的替身就少了它（2026-12-12 发现）。
+        """
+
+        _base_drift_field = staticmethod(_AgentOrchestrator._base_drift_field)
+
+        def __init__(self) -> None:
+            self.plan_dir = Path(plan_dir)
+            self.project_dir = project_dir
+            self._current_round = int(round_number or 0)
+
+    try:
+        task_id = _AgentOrchestrator._persist_base_drift_repair_task(
+            _BaseDriftStub(), report,
+        )
+    except Exception as exc:  # noqa: BLE001 — 丢一条任务不许把轮次带下去
+        _server.logger.warning(
+            "[base_drift] the conflict repair task could not be written "
+            "(plan=%s): %s", plan_id, exc,
+        )
+        return ""
+    return str(task_id or "")
+
+
 def _persist_close_base_drift_repair_task(
     plan_id: str,
     plan_dir: Any,
@@ -12247,34 +12573,17 @@ def _persist_close_base_drift_repair_task(
     """把冲突变成一条修复任务 —— 走验证 agent 自己的那一条路。
 
     2026-12-01：收口闸门跑在验证 agent **之外**（它跑在一轮通过之后），
-    所以这里用一个只带三份属性的替身去调 agent 自己的
+    所以这里用一个只带几份属性的替身去调 agent 自己的
     ``_persist_base_drift_repair_task``。「冲突变成任务」只有一份实现
     （连同它那份收敛守卫），收口闸门与轮前预检说的是同一件事。
+
+    2026-12-12：实现搬到了 :func:`_ensure_base_drift_repair_task` —— 父进程
+    写进**执行器读得到的那一份库**（那次事故里，写进的是验证 worker 自己
+    的沙箱拷贝，执行器读不到）。这里保留这个名字，因为收口闸门按它调用。
     """
-    try:
-        from verification_agent import Orchestrator as _AgentOrchestrator
-    except Exception:  # noqa: BLE001 — 拿不到 agent 就先不生成任务
-        return ""
-
-    class _CloseGateStub:
-        """agent 的那个方法要读的三份属性，仅此而已。"""
-
-        def __init__(self) -> None:
-            self.plan_dir = Path(plan_dir)
-            self.project_dir = project_dir
-            self._current_round = int(round_number or 0)
-
-    try:
-        task_id = _AgentOrchestrator._persist_base_drift_repair_task(
-            _CloseGateStub(), report,
-        )
-    except Exception as exc:  # noqa: BLE001 — 丢一条任务不许把轮次带下去
-        _server.logger.warning(
-            "[base_drift] the close gate could not write the conflict "
-            "repair task (plan=%s): %s", plan_id, exc,
-        )
-        return ""
-    return str(task_id or "")
+    return _ensure_base_drift_repair_task(
+        plan_id, plan_dir, project_dir, round_number, report,
+    )
 
 
 def _start_base_drift_reverify_round(
@@ -13836,7 +14145,19 @@ def _make_repair_on_complete(
                 # treatment here.
                 _base_drift_blocked = _base_drift_blocked_report(_report)
                 if _base_drift_blocked is not None:
-                    if _base_drift_round_action(_report) == "repair":
+                    # 2026-12-12（base-drift 空派单）：这一轮自己写的那条
+                    # 任务可能写在 worker 的**沙箱**里 —— 执行器读的是权威库，
+                    # 读不到它。权威库在父进程手里，所以父进程自己写一条，
+                    # 并且只有写完**读得到**才派活。
+                    _repair_task_id = _ensure_base_drift_repair_task(
+                        plan_id, plan_dir, project_dir, _next_round,
+                        _base_drift_blocked,
+                    )
+                    _base_drift_report = dict(_report)
+                    _base_drift_report["base_drift_repair_task_id"] = (
+                        _repair_task_id
+                    )
+                    if _base_drift_round_action(_base_drift_report) == "repair":
                         # The conflict went through the repair channel
                         # that already exists, so the round hands the
                         # plan to the executor the way every other
@@ -13858,13 +14179,18 @@ def _make_repair_on_complete(
                             plan_id,
                             round_token,
                             _base_drift_blocked,
-                            repair_task_id=str(
-                                _report.get("base_drift_repair_task_id") or ""
-                            ),
+                            repair_task_id=_repair_task_id,
                         )
                         _server._run_repair_execution_async(
                             plan_id, project_dir, tool=tool,
-                            on_complete=_on_repair_complete,
+                            on_complete=_base_drift_zero_progress_guard(
+                                plan_id, _repair_task_id,
+                                _on_repair_complete,
+                                stop=lambda: _stop_base_drift_never_progressed(
+                                    plan_id, plan_dir, _repair_task_id,
+                                    _instance_token,
+                                ),
+                            ),
                             scene=base_drift.BASE_DRIFT_MERGE_SCENE,
                         )
                         return
@@ -14667,7 +14993,19 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 # ever looked at.
                 _base_drift_blocked = _base_drift_blocked_report(report)
                 if _base_drift_blocked is not None:
-                    if _base_drift_round_action(report) == "repair":
+                    # 2026-12-12（base-drift 空派单）：这一轮自己写的那条
+                    # 任务可能写在 worker 的**沙箱**里 —— 执行器读的是权威库，
+                    # 读不到它。权威库在父进程手里，所以父进程自己写一条，
+                    # 并且只有写完**读得到**才派活。
+                    _repair_task_id = _ensure_base_drift_repair_task(
+                        plan_id, plan_dir, project_dir, round_num,
+                        _base_drift_blocked,
+                    )
+                    _base_drift_report = dict(report)
+                    _base_drift_report["base_drift_repair_task_id"] = (
+                        _repair_task_id
+                    )
+                    if _base_drift_round_action(_base_drift_report) == "repair":
                         # The conflict went through the repair channel that
                         # already exists, so the round hands the plan to the
                         # executor the way every other repair round does.
@@ -14688,9 +15026,7 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                             plan_id,
                             round_token,
                             _base_drift_blocked,
-                            repair_task_id=str(
-                                report.get("base_drift_repair_task_id") or ""
-                            ),
+                            repair_task_id=_repair_task_id,
                         )
                         # 2026-11-15: the round dispatched nothing, so its
                         # number goes back.  The release lands AFTER the
@@ -14709,7 +15045,14 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                         )
                         _server._run_repair_execution_async(
                             plan_id, project_dir, tool=tool,
-                            on_complete=_base_drift_on_complete,
+                            on_complete=_base_drift_zero_progress_guard(
+                                plan_id, _repair_task_id,
+                                _base_drift_on_complete,
+                                stop=lambda: _stop_base_drift_never_progressed(
+                                    plan_id, plan_dir, _repair_task_id,
+                                    round_token,
+                                ),
+                            ),
                             outcome=outcome,
                             scene=base_drift.BASE_DRIFT_MERGE_SCENE,
                         )
@@ -14718,7 +15061,8 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                     # to repair with, so the round ends here and says why.
                     _server.logger.warning(
                         "[Auto-Verification] Round %d blocked by base drift "
-                        "— no repair task to run; stopping plan=%s",
+                        "— no repair task the executor could read; stopping "
+                        "plan=%s",
                         round_num, plan_id,
                     )
                     _record_terminal(

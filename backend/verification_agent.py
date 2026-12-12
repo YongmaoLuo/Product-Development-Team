@@ -426,6 +426,26 @@ def persist_conflict_repair_task(
     failure.  A task that cannot be stored must not take the whole
     verification round down with it: the caller decides what a lost
     row means, this function only refuses to raise.
+
+    **The row is read back before ``True`` is returned.**  A write is
+    only a task when the executor can find it: a row that landed in a
+    database nobody else opens, or on an id that already carries a
+    terminal status, is not a task the executor will run — and a task
+    id handed back for it is an **empty dispatch** (the executor finds
+    an empty queue, reports "all tasks completed", and exits
+    successfully).  So the write is verified, and a row that cannot be
+    read back — or that is already terminal — is reported as a failure,
+    exactly like a write that did not happen.
+
+    2026-12-12: this is what the empty-dispatch incident came down to.
+    The verification **worker** writes into its own sandbox copy of the
+    state database (see ``routes.verification._worker_sandbox_db``), so
+    the row was written and could be read back — but only in the file
+    that was about to be thrown away.  The read-back here proves the row
+    is in the database the caller named; it cannot prove that database
+    is the one the *executor* reads.  That half of the guarantee is the
+    parent's: the parent owns the authoritative database and writes the
+    task there (``verification_loop._ensure_base_drift_repair_task``).
     """
     if not isinstance(task, dict):
         return False
@@ -453,6 +473,26 @@ def persist_conflict_repair_task(
             task_id,
             plan_id,
             exc,
+        )
+        return False
+    # 写进去了 ≠ 那一行在那里。读回来确认它真的在、而且读得到、而且不是
+    # 终态 —— 一行写进了没人会打开的库（或者一行早已终态的旧行），
+    # 执行器都看不见它 / 不会捡起它，交出去仍然是空派单。
+    stored = read_base_drift_merge_task(plan_id, task_id, db_path=target)
+    if stored is None:
+        logger.warning(
+            "[BaseDrift] conflict repair task %r for plan %r was written "
+            "but cannot be read back — it is not a task the executor can run",
+            task_id,
+            plan_id,
+        )
+        return False
+    if str(stored.get("status") or "") in TERMINAL_TASK_STATUSES:
+        logger.warning(
+            "[BaseDrift] conflict repair task %r for plan %r landed on an "
+            "already-terminal row — it is not a task the executor can run",
+            task_id,
+            plan_id,
         )
         return False
     return True
@@ -630,6 +670,78 @@ def find_open_base_drift_merge_task(
             best = (str(task_id), status)
             best_rank = rank
     return best
+
+
+def read_base_drift_merge_task(
+    plan_id: str,
+    task_id: str,
+    *,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """The row a base-drift merge task occupies — as the executor sees it.
+
+    **Writing a task is not the same as the task being there.**  A row
+    that was written into a database nobody else opens is invisible to
+    the executor, and an executor that cannot see the row finds an empty
+    queue, reports "all tasks completed", and exits successfully — a
+    round that looks like it repaired something and repaired nothing.
+
+    So the writer has to **read the row back** before it hands the id
+    to anybody.  This function is that read: it goes through the same
+    repository and the same resolver
+    (:func:`config_paths.resolve_state_db_path`) as the write, so the
+    answer it gives is the answer the executor's own reader gives.
+
+    ``None`` when the row is not there, or when the read failed — both
+    mean the same thing to the caller: **there is no task to dispatch**.
+
+    ``db_path`` defaults to :func:`config_paths.resolve_state_db_path`
+    — the one resolver the rest of the backend uses, so this read and
+    the write it checks reach the same database.
+    """
+    plan = str(plan_id or "").strip()
+    tid = str(task_id or "").strip()
+    if not plan or not tid:
+        return None
+    target = Path(db_path) if db_path is not None else resolve_state_db_path()
+    try:
+        conn = _open_state_db(target)
+        try:
+            _migrate_state_db(conn)
+            entry = PlanTaskRepository(conn).get_task(plan, tid)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 — a failed read is not a task
+        logger.warning(
+            "[base_drift] could not read back the merge task %r of plan %r: %s",
+            tid, plan, exc,
+        )
+        return None
+    if not isinstance(entry, Mapping):
+        return None
+    return dict(entry)
+
+
+def base_drift_merge_task_status(
+    plan_id: str,
+    task_id: str,
+    *,
+    db_path: Optional[Path] = None,
+) -> Optional[str]:
+    """The status of a base-drift merge task — ``None`` when there is none.
+
+    A status of ``pending`` is the one that matters to the caller that
+    asks whether the repair executor did anything: a task that is still
+    ``pending`` after the executor exited was **never picked up**.  A
+    task that is ``in_progress`` was picked up and did not finish; one
+    that is ``failed`` was picked up and lost; one that is ``completed``
+    was picked up and won.  Only the first is an executor that drained
+    nothing.
+    """
+    row = read_base_drift_merge_task(plan_id, task_id, db_path=db_path)
+    if row is None:
+        return None
+    return str(row.get("status") or "").strip().lower() or None
 
 
 def count_base_drift_merge_tasks(
@@ -18161,8 +18273,19 @@ class Orchestrator:
         a merge task that can still run — or ``None`` when there was
         nothing to repair (the report names no conflicting file), the
         task could not be built, or the plan exhausted its merge
-        attempts.  A task that cannot be **stored** is reported and
-        the round goes on: a lost row must not take the round down.
+        attempts.
+
+        **A task that cannot be stored, or cannot be read back, returns
+        ``None``** — not a task id.  The id is what the loop dispatches
+        the executor with, and an executor that is handed an id it
+        cannot find runs an empty queue, reports "all tasks
+        completed", and exits successfully: a round that looks like it
+        repaired something and repaired nothing, and the next round
+        does it again.  A lost row is reported and the round goes on;
+        what it may not do is **look like a task**.  (2026-12-12: the
+        write used to succeed and the id used to be handed back even
+        when the write had not happened at all — ``persist`` returned
+        ``False`` and the id was returned anyway.)
         """
         plan_id = str(
             getattr(getattr(self, "plan_dir", None), "name", "") or ""
@@ -18252,10 +18375,14 @@ class Orchestrator:
             )
             persisted = False
         if not persisted:
+            # 写不进去 = 没有任务。交出一个 id 只会让执行器去跑一个空的
+            # 队列，然后报一句「All tasks completed!」退出 0 —— 那一轮看起来
+            # 修过东西，其实什么都没修，而下一轮会再来一次。
             logger.warning(
-                "[base_drift] the conflict repair task %r was not stored",
-                task_id,
+                "[base_drift] the conflict repair task %r was not stored — "
+                "no task id is handed back", task_id,
             )
+            return None
         return task_id or None
 
     @staticmethod
