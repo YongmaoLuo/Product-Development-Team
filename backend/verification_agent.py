@@ -40,10 +40,18 @@ from coding_tool import (
     HardTimeoutError,
     ProviderSlotWaitExpired,
     is_deterministic_local_error,
+    # 2026-12-12: the ONE place a provider refusal becomes the typed
+    # quota-exhaustion signal.  The verification side parks on it; the
+    # executor waits on the same type.
+    quota_exhaustion_signal,
     # 2026-11-02: the heartbeat for a dispatch that waits on a provider
     # (task 9).  Reused as-is — this module does not build a second one.
     _QueryProgressReporter,
 )
+# 2026-12-12: the exhaustion signal is imported from its own home rather
+# than through ``coding_tool``'s re-exports, so the type this module
+# catches is provably the type the wait raises.
+from capacity_wait import QuotaWaitExhausted
 from config_paths import resolve_plans_dir, resolve_state_db_path
 import provider_capacity
 from verification_config import TimeoutPolicy
@@ -6594,6 +6602,53 @@ class Orchestrator:
         with open(self.verification_plan_file, "w", encoding="utf-8") as f:
             json.dump(plan_data, f, indent=2, ensure_ascii=False)
 
+    def _quota_exhaustion_signal(
+        self, exc: BaseException,
+    ) -> Optional[QuotaWaitExhausted]:
+        """The typed quota-exhaustion signal for ``exc`` — or ``None``.
+
+        2026-12-12.  One rule, asked in one place: "did the provider
+        chain run out of budget, and for how long?".
+
+        The decision is made by the shared classifier
+        (:func:`coding_tool.quota_exhaustion_signal`), which reads the
+        LIVE quota reading for the kind and the length of the wait.  The
+        vendor's own wording never decides it: a refusal that says
+        "insufficient balance" is not a hard cap when the reading says a
+        five-hour window is what ran out, and a reading that cannot be
+        read gets the conservative default without claiming that a
+        person has to act.
+
+        ``None`` means "not a quota exhaustion" — the caller keeps its
+        own handling.
+
+        The reading is fetched here (and not inside the classifier) so
+        the classifier itself does no I/O and can be asked the same
+        question in a test without a provider endpoint.
+        """
+        provider = ""
+        try:
+            provider = str(
+                getattr(self.coding_tool, "current_call_provider", "") or ""
+            )
+        except Exception:  # noqa: BLE001 — a broken tool names no provider
+            provider = ""
+        quota_map: Mapping[str, Any] = {}
+        try:
+            from provider_order import load_provider_quota_map
+
+            quota_map = load_provider_quota_map() or {}
+        except Exception:  # noqa: BLE001 — no reading is not a verdict
+            quota_map = {}
+        try:
+            return quota_exhaustion_signal(
+                exc,
+                providers=[provider] if provider else [],
+                quota_map=quota_map,
+            )
+        except Exception:  # noqa: BLE001 — a broken answer is no answer
+            return None
+
     def generate_verification_plan(self, retry_llm: int = 3) -> dict:
         """
         Phase 1: Generate verification plan from PRD/arch/test documents.
@@ -7132,6 +7187,21 @@ class Orchestrator:
                 return plan_data
 
             except ApiError as e:
+                # 2026-12-12 — a provider chain that ran out of budget is
+                # NOT a reason to spend three attempts on a prompt nobody
+                # can serve.  The executor's own answer to the same
+                # refusal is to wait and come back, and the verification
+                # side now parks on the SAME typed signal instead of
+                # wearing a plain ApiError's clothes all the way to a
+                # ``post_repair_verification_crashed`` verdict.
+                #
+                # The kind and the length of the wait are read from the
+                # live quota reading by the one shared classifier
+                # (:func:`coding_tool.quota_exhaustion_signal`), never
+                # from the vendor's wording.
+                _quota_exhausted = self._quota_exhaustion_signal(e)
+                if _quota_exhausted is not None:
+                    raise _quota_exhausted from e
                 print(f"[Verification] LLM API error (attempt {attempt + 1}/{retry_llm}): {e}")
                 if attempt == retry_llm - 1:
                     raise
@@ -7145,6 +7215,14 @@ class Orchestrator:
                 # refuses to ship an unjudgeable plan).
                 raise
             except Exception as e:
+                # The typed quota signal is NOT "something went wrong
+                # generating the plan".  It is the chain running dry, and
+                # it has to reach the caller as itself so the round is
+                # PARKED — a minimal plan that says nothing about why
+                # would turn "come back later" into "we checked and there
+                # is nothing to check".
+                if isinstance(e, QuotaWaitExhausted):
+                    raise
                 print(f"[Verification] Error generating plan (attempt {attempt + 1}/{retry_llm}): {e}")
                 if attempt == retry_llm - 1:
                     # Return minimal plan on total failure
@@ -15147,10 +15225,25 @@ class Orchestrator:
                 return report_data
 
             except ApiError as e:
+                # 2026-12-12 — the same rule as the plan generation above:
+                # a provider chain that ran out of budget is not a reason
+                # to spend the retry budget on a prompt nobody can serve.
+                # The typed signal goes up so the caller PARKS the round
+                # and comes back to it, instead of recording a report
+                # that says "we looked and there was nothing to look
+                # at".
+                _quota_exhausted = self._quota_exhaustion_signal(e)
+                if _quota_exhausted is not None:
+                    raise _quota_exhausted from e
                 print(f"[Verification] LLM API error (attempt {attempt + 1}/{retry_llm}): {e}")
                 if attempt == retry_llm - 1:
                     raise
             except Exception as e:
+                # The typed quota signal is not "the report could not be
+                # written".  It is the chain running dry, and it has to
+                # reach the caller as itself so the round is parked.
+                if isinstance(e, QuotaWaitExhausted):
+                    raise
                 print(f"[Verification] Error generating report (attempt {attempt + 1}/{retry_llm}): {e}")
                 # 2026-10-23 (incident A, second retry chain): a
                 # DETERMINISTIC local error — the dispatch's working

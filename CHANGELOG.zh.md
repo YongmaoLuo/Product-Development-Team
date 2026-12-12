@@ -11,6 +11,31 @@
 
 ### 判定语义变更
 
+- **验证轮次遇到配额耗尽，现在改成停驻，不再当成失败
+  （`backend/verification_agent.py`、`backend/verification_loop.py`、
+  `backend/coding_tool.py`、`backend/capacity_wait.py`、
+  `backend/agent.py`）。** 执行器对「供应商额度用完」一直有一套完整的答案：
+  等窗口过去、写 `waiting_for_quota` 标记、**不**把任务判失败，计划之后
+  在同一轮次上续跑（`backend/agent.py` 的 `_stop_reason_for_quota_wait`）。
+  验证侧一直没有这套答案：它的两条 LLM 错误路径重试三次后抛一个普通的
+  `coding_tool.ApiError`，再被验证回路的兜底 except 记成
+  `post_repair_verification_crashed` —— 一个**终态失败**。于是五个小时的
+  配额窗口在操作员眼里变成了「你的计划坏了」。现在验证侧抛的是执行器
+  等的那个**同一种类型化信号**（`capacity_wait.QuotaWaitExhausted`，由
+  唯一的共享分类器 `coding_tool.quota_exhaustion_signal` 产出），验证回路
+  把轮次停驻在执行侧同一个词上（`plan_status.QUOTA_WAIT_PHASE`）：轮次
+  号与已判 verdict 原样保留，恢复（`quota_resume.resume_verification`）
+  在原轮次上续跑。等待的**类别**以**实时配额读数**为准，绝不信厂商文案 ——
+  拒绝原文写着「402 insufficient balance」，但读数说
+  `exhausted_tier='five_hour'` 且带 `resets_at`，那它就是五小时窗口，
+  等待长度就是窗口上剩下的时间；读数读不出来时用保守默认冷却
+  （`PDT_QUOTA_UNREADABLE_COOLDOWN_SEC`，默认值与配额机制自身的默认一致），
+  而且**不**宣称需要人工充值。决定「整队都在硬上限时能不能升级」的场景闸门
+  现在也把验证场景列了进去（`coding_tool.QUOTA_PARK_SCENES`）—— 验证场景
+  有能把它捡起来继续跑的读侧，这正是「停驻」在那儿才安全的原因；PRD、
+  架构与 refine 仍然没有这样的读侧，行为不变。算作容量类拒绝的理由集合现在
+  只有一份（`coding_tool.CAPACITY_WAIT_REASONS`），执行器与验证侧读的是同一份。
+
 - **父任务依赖自己的 sibling 子任务时，调度器不再空转（`backend/agent.py`）。**
   `_build_layers` 会把 sibling 子任务压到父任务被调度之后，而父任务的入度只有
   在该 sibling 被发射之后才归零 —— 于是当父任务把自己的 sibling 写进
@@ -675,7 +700,7 @@
   未恢复的；挨着它的*门禁*则可能因为本分支的合同在合并中胜出而转绿、或者
   冻结基线被前移。那边的门禁转绿并不等于元素回来了。**
 
-  - *本分支侧 ——* `backend/verification_loop.py:1708`
+  - *本分支侧 ——* `backend/verification_loop.py:1715`
     （`_update_plan_state_to_terminal`）不在合并后的树里。它把轮次的终态判决
     写在状态权威之外的 `plan_routing.verification` 上。**不恢复**：恢复它等于
     在 `state_authority.apply` / `bootstrap_plan` 之外写 `plan_routing.verification`，
@@ -788,11 +813,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2637`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2712`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

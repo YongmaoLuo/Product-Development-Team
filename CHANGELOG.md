@@ -12,6 +12,41 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification round that runs out of provider quota is now parked, not
+  failed (`backend/verification_agent.py`, `backend/verification_loop.py`,
+  `backend/coding_tool.py`, `backend/capacity_wait.py`,
+  `backend/agent.py`).** The executor has always had a complete answer for
+  "the provider ran out of budget": it waits the window out, writes a
+  `waiting_for_quota` marker, does **not** fail the task, and the plan is
+  resumed later under the same round (`backend/agent.py`'s
+  `_stop_reason_for_quota_wait`). The verification side had no such answer:
+  its two LLM error paths retried three times and then raised a plain
+  `coding_tool.ApiError`, which the verification loop's catch-all recorded as
+  `post_repair_verification_crashed` — a TERMINAL failure. A five-hour quota
+  window therefore read to the operator as "your plan is broken". The
+  verification side now raises the **same typed signal** the executor waits
+  on (`capacity_wait.QuotaWaitExhausted`, built by the one shared classifier
+  `coding_tool.quota_exhaustion_signal`), and the verification loop parks
+  the round under the same word the execution side parks under
+  (`plan_status.QUOTA_WAIT_PHASE`): the round number and the verdicts it
+  already collected are kept, and the resume
+  (`quota_resume.resume_verification`) continues that round in place. The
+  KIND of the wait is read from the **live quota reading** and never from
+  the vendor's wording — a refusal that says "402 insufficient balance" is
+  a five-hour window when the reading says `exhausted_tier='five_hour'` with
+  a `resets_at`, and the wait length is the time left on that window; a
+  reading that cannot be read gets the conservative default cooldown
+  (`PDT_QUOTA_UNREADABLE_COOLDOWN_SEC`, defaulting to the capacity
+  machinery's own default) and never claims that a person has to top
+  anything up. The scene gate that decides whether a fleet at a hard cap may
+  escalate now names the verification scene as well
+  (`coding_tool.QUOTA_PARK_SCENES`) — that scene has a reader that can pick
+  the work up again, which is what makes parking it safe; PRD, architecture
+  and refine still have no such reader and keep their old behaviour. The
+  set of refusal reasons that count as capacity refusals now lives in one
+  place (`coding_tool.CAPACITY_WAIT_REASONS`) and both the executor and the
+  verification side read it.
+
 - **A parent task that depends on its own sibling subtask no longer spins the
   scheduler (`backend/agent.py`).** `_build_layers` holds a sibling subtask back
   until its parent has been scheduled, while the parent's in-degree only
@@ -946,7 +981,7 @@ half the readers never see.*
   forward, because this branch's contract won the merge. A green gate there
   is not the element coming back.**
 
-  - *This branch's side —* `backend/verification_loop.py:1708`
+  - *This branch's side —* `backend/verification_loop.py:1715`
     (`_update_plan_state_to_terminal`) is not in the merged tree. It wrote the
     round's terminal verdict into `plan_routing.verification` outside the state
     authority. **Not restored**: restoring it would write
@@ -1090,10 +1125,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`b3c43b059bef24839e59986626aca74a614159e686ff54201fe8133ae109b89e`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2618`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2637`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2693`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2712`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
