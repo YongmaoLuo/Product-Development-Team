@@ -27,7 +27,7 @@
 两个阶段共用一个脚本，靠环境变量 ``PDT_TREE_GUARD_PHASE`` 区分。payload 从
 stdin 读（Claude Code 的钩子协议），JSON 解析不出来就当没有 payload。
 
-三个环境变量
+四个环境变量
 ------------
 ``PDT_TREE_GUARD_PHASE``
     ``pre`` 或 ``post``。没设 → 当 ``pre``（拍快照是这脚本默认做的事）；是
@@ -36,6 +36,8 @@ stdin 读（Claude Code 的钩子协议），JSON 解析不出来就当没有 pa
     **被观察的树**。快照拍的是它，比对比的也是它。没设 → exit 0。
 ``PDT_VP_ROUND``
     轮次号，决定证据落在 ``round-<n>/`` 下面。缺省 ``0``。
+``PDT_TREE_GUARD_KEEP_ROUNDS``
+    证据目录保留几轮。缺省 ``2``；不是正整数 → 同样用默认值。
 
 还有一个开关
 ------------
@@ -61,6 +63,20 @@ stdin 读（Claude Code 的钩子协议），JSON 解析不出来就当没有 pa
     "上一次 pre 拍的是哪一份快照、比过了没有"。**缺 ``tool_use_id`` 时它才是
     配对的唯一线索** —— 那时快照叫 ``snapshot-_pending.json``，post 靠
     ``last.json`` 找回它。
+
+证据留几轮
+----------
+证据目录只保留最近的几轮（默认 ``2``，见 ``PDT_TREE_GUARD_KEEP_ROUNDS``）。
+
+**为什么**：快照是"上一条工具调用把树变成了什么样"的测量记录。判定层读的是
+**账本**（``.pdt/vp_write_scope/mutations/``），不是这些快照；一轮测完之后，
+它的快照对下一轮、对判定、对任何守护都没有价值。而每一份快照都是整棵树的
+哈希清单，一轮下来就有几百份 —— 历史轮次**只进不出**，磁盘于是被一轮轮的
+旧证据吃干。
+
+**怎么回收**：某一轮的证据目录**第一次出现**时，比它更旧的轮次整轮删掉。
+当前轮（和比它更新的轮次）永远不删 —— 正在写的那一轮不是垃圾。删不掉就
+留着：并发删除失败不是回收失败。
 
 改动被发现之后：存证 → 回滚 → 记账
 ----------------------------------
@@ -99,6 +115,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -121,12 +138,15 @@ from tree_snapshot import (  # noqa: E402
 
 __all__ = [
     "compare_path",
+    "ensure_round_dir",
     "evidence_dir",
     "guard_enabled",
+    "keep_rounds",
     "last_path",
     "ledger_path",
     "main",
     "project_root",
+    "prune_old_rounds",
     "read_mutations",
     "record_mutation",
     "restore_tree",
@@ -160,6 +180,17 @@ PENDING_ID = "_pending"
 #: 证据目录相对被观察的树的位置。``.pdt/`` 是这个仓库本来就有的运行时状态
 #: 目录（``.gitignore`` 里排除了它），所以证据不会变成"被验证仓库的变化"。
 VERIFY_SUBDIR = (".pdt", "verify")
+
+#: 证据目录里保留几轮。**历史轮次的快照对任何守护都没有价值** —— 判定层读
+#: 的是账本（``.pdt/vp_write_scope/mutations/``），不是这些快照；快照只是
+#: "上一条工具调用改了哪些文件"的测量记录，测过一次就没有下一次可测。
+#: 所以证据目录只留最近的几轮，更旧的整轮删掉。
+DEFAULT_KEEP_ROUNDS = 2
+
+#: 轮次保留上限的环境变量。没设 → :data:`DEFAULT_KEEP_ROUNDS`；设成不是正
+#: 整数 → 同样回退到默认值（一个"保留 0 轮"的上限会把当前轮也删掉，那不是
+#: 回收，是自毁）。
+KEEP_ROUNDS_ENV = "PDT_TREE_GUARD_KEEP_ROUNDS"
 
 #: 护栏自己的记账目录。报告里要把这个前缀下的路径剔掉。
 GUARD_STATE_DIR = ".pdt"
@@ -248,6 +279,127 @@ def compare_path(root: Path, round_number: int, tool_use_id: str) -> Path:
 def last_path(root: Path, round_number: int) -> Path:
     """The file that remembers the last pre-phase snapshot."""
     return verify_dir(root, round_number) / "last.json"
+
+
+# ---------------------------------------------------------------------------
+# 轮次回收
+# ---------------------------------------------------------------------------
+
+
+def keep_rounds() -> int:
+    """How many rounds of evidence the guard keeps.
+
+    ``PDT_TREE_GUARD_KEEP_ROUNDS`` 没设 → :data:`DEFAULT_KEEP_ROUNDS`。
+    设成不是正整数 → 同样回退到默认值：上限为 0 或负数会把**当前**轮也
+    当成旧轮删掉，而"删掉自己正在写的那一轮"不是回收。
+    """
+    raw = os.environ.get(KEEP_ROUNDS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_KEEP_ROUNDS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_KEEP_ROUNDS
+    return value if value > 0 else DEFAULT_KEEP_ROUNDS
+
+
+def _round_dirs(verify_root: Path) -> List[Tuple[int, Path]]:
+    """The round directories under ``.pdt/verify``, oldest first.
+
+    名字不是 ``round-<正整数>`` 的目录不是轮次目录 —— 不碰它。
+    """
+    found: List[Tuple[int, Path]] = []
+    try:
+        entries = list(Path(verify_root).iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("round-"):
+            continue
+        try:
+            number = int(name[len("round-"):])
+        except ValueError:
+            continue
+        if number <= 0:
+            continue
+        try:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+        except OSError:
+            continue
+        found.append((number, entry))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def prune_old_rounds(
+    root: Path,
+    round_number: int,
+    keep: Optional[int] = None,
+) -> List[str]:
+    """Delete the round directories that are older than the newest rounds.
+
+    只有**比当前轮更旧**的轮次才是候选：当前轮（以及比它更新的轮次）永远
+    不删 —— 正在写的那一轮不是垃圾。
+
+    Args:
+        root: The tree the evidence lives in.
+        round_number: The round that is being written right now.
+        keep: How many rounds to keep; ``None`` reads the environment.
+
+    Returns:
+        The names of the round directories that were deleted.
+    """
+    limit = keep_rounds() if keep is None else int(keep)
+    if limit <= 0:
+        limit = DEFAULT_KEEP_ROUNDS
+
+    verify_root = Path(root).joinpath(*VERIFY_SUBDIR)
+    older = [
+        (number, path)
+        for number, path in _round_dirs(verify_root)
+        if number < int(round_number)
+    ]
+    # 当前轮占掉一个名额，剩下的名额留给紧邻的旧轮。
+    keep_older = max(0, limit - 1)
+    doomed = older[: len(older) - keep_older] if keep_older else older
+
+    removed: List[str] = []
+    for _, path in doomed:
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            # 并发删除（别的进程已经删了它）不算失败：删不掉就留着。
+            continue
+        removed.append(path.name)
+    return removed
+
+
+def ensure_round_dir(root: Path, round_number: int) -> Path:
+    """The round's evidence directory, created when it is not there yet.
+
+    **某一轮的证据目录第一次出现**时，比它更旧的轮次被回收掉 —— 回收的
+    触发点是"新的一轮开始了"，不是"每写一个文件就扫一次"，所以回收本身
+    不在热路径上。
+
+    Args:
+        root: The tree the evidence lives in.
+        round_number: The round the evidence belongs to.
+
+    Returns:
+        The round's evidence directory.
+    """
+    evidence = verify_dir(root, round_number)
+    if evidence.exists():
+        return evidence
+    try:
+        evidence.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # 建不出来就照常往下走：写不进去的证据不是回收的理由。
+        return evidence
+    prune_old_rounds(root, round_number)
+    return evidence
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +647,8 @@ def _compare(
     before: Snapshot,
 ) -> Tuple[Path, MutationReport]:
     """Diff the tree against ``before`` and write the report out."""
+    # 比对结果也落在这一轮的目录里 —— 目录第一次出现时，更旧的轮次被回收。
+    ensure_round_dir(root, round_number)
     after = snapshot(root)
     report = _without_guard_paths(diff(before, after))
     out = compare_path(root, round_number, tool_use_id)
@@ -544,6 +698,10 @@ def run_pre(
     # 先补比对上一份 —— 顺序要紧：这一次的工具调用还没跑，树还是上一条命令
     # 跑完时的样子，那正是补比对要量的东西。
     _catch_up(root, round_number, payload)
+
+    # 新的一轮开始 → 更旧的轮次在这一刻被回收。回收的触发点只有这一个：
+    # 某一轮的证据目录**第一次**出现。
+    ensure_round_dir(root, round_number)
 
     snap = snapshot(root)
     target = snapshot_path(root, round_number, tool_use_id)

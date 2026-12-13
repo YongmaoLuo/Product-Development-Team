@@ -28,6 +28,7 @@ from datetime import datetime
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import threading
@@ -6763,6 +6764,104 @@ def _fact_seq_reached(plan_dir: Any) -> int:
     return reached
 
 
+#: worker 沙箱目录的名名前缀。沙箱是验证 worker 写自己那份 state DB 副本的
+#: 地方：权威库不能被子进程的写碰到，结论以事实回传给父进程。
+_WORKER_SANDBOX_PREFIX = "pdt-verification-worker-"
+
+#: 静止多久的 worker 沙箱算作遗留（秒）。一天的沙箱一定属于一个已经结束的
+#: 轮次 —— 还在跑的轮次每一刻都在写它。
+_STALE_SANDBOX_SECONDS = 24 * 60 * 60
+
+
+def _sandbox_is_in_use(directory: Path, cutoff: float) -> bool:
+    """Whether the sandbox's own files were written after ``cutoff``.
+
+    目录自己的 mtime 只在**增删**条目时变，而 sqlite 写 ``-wal`` / ``-shm``
+    是在写一个**已经存在**的文件 —— 目录的 mtime 于是会旧下去，尽管里面
+    的文件刚刚被写过。所以"静止"要问里面的文件，而不只问目录。
+    """
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        try:
+            if child.stat().st_mtime >= cutoff:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _sweep_stale_worker_sandboxes(temp_dir: Optional[str] = None) -> List[str]:
+    """Delete the sandbox directories that have been sitting still for a day.
+
+    沙箱属于**一轮**。轮次结束之后，那份副本就一文不值了 —— 判决早就以事实
+    的形式回传给父进程了 —— 但目录自己不会消失，于是每一轮都在磁盘上留下
+    一份完整的 state DB 副本，一轮接一轮地堆着。
+
+    只删**静止**的目录：里面还在写文件的沙箱属于一个还在跑的轮次，而还在跑
+    的轮次不是垃圾。删不掉也不算错 —— 目录留着，下一次清扫再试。
+
+    Args:
+        temp_dir: The directory to sweep; defaults to the system temp dir.
+
+    Returns:
+        The names of the directories that were deleted.
+    """
+    import tempfile
+
+    base = Path(temp_dir or tempfile.gettempdir())
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return []
+
+    cutoff = time.time() - _STALE_SANDBOX_SECONDS
+    removed: List[str] = []
+    for entry in entries:
+        if not entry.name.startswith(_WORKER_SANDBOX_PREFIX):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            if _sandbox_is_in_use(entry, cutoff):
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed.append(entry.name)
+    return removed
+
+
+def _remove_worker_sandbox(directory: Optional[str]) -> None:
+    """Delete a worker sandbox directory, if there is one.
+
+    Best-effort by design: a sandbox that will not go is a directory on
+    disk, not a reason to fail the round that just ended.
+    """
+    if not directory:
+        return
+    try:
+        shutil.rmtree(str(directory), ignore_errors=True)
+    except Exception:  # noqa: BLE001 — a sandbox that stays is not a crash
+        pass
+
+
+def _release_worker_sandbox(handle: Any) -> None:
+    """Delete the sandbox the worker's handle carries, if it has one.
+
+    The handle is the parent's handle on the worker, so the sandbox goes
+    with it: the worker's own writes live in it, and the round's
+    conclusions came back as facts long before.
+    """
+    if handle is None:
+        return
+    _remove_worker_sandbox(str(getattr(handle, "sandbox_dir", "") or ""))
+
+
 def _worker_sandbox_db() -> Optional[str]:
     """A scratch copy of the state database for the child to write to.
 
@@ -6798,8 +6897,13 @@ def _worker_sandbox_db() -> Optional[str]:
         )
         return None
 
+    # 新沙箱建起来之前，先把一天前就静止的旧沙箱清掉。建之前清，而不是建
+    # 之后清：正在用的沙箱不动，正在建的沙箱也不动。
+    _sweep_stale_worker_sandboxes()
+
+    target_dir: Optional[Path] = None
     try:
-        target_dir = Path(tempfile.mkdtemp(prefix="pdt-verification-worker-"))
+        target_dir = Path(tempfile.mkdtemp(prefix=_WORKER_SANDBOX_PREFIX))
         # The copy's *name* is irrelevant — the child is handed the exact
         # path through ``PDT_STATE_DB_PATH``, and the canonical database
         # file name belongs to the resolver module alone.
@@ -6815,6 +6919,9 @@ def _worker_sandbox_db() -> Optional[str]:
             "[verification] the state database could not be copied for "
             "the worker",
         )
+        # 拷贝失败 → 刚建出来的那个目录也不能留在磁盘上。
+        if target_dir is not None:
+            shutil.rmtree(target_dir, ignore_errors=True)
         return None
     finally:
         try:
@@ -6957,8 +7064,18 @@ def spawn_verification_worker(
         env=env,
         plan_id=str(plan_id),
     )
-    handle = executor_runtime.spawn(spec)
+    try:
+        handle = executor_runtime.spawn(spec)
+    except Exception:
+        # 进程没起来 → 沙箱也没有存在的理由：没人会往里写，轮次也不会从
+        # 里面读出任何结论。
+        if sandbox:
+            _remove_worker_sandbox(str(Path(sandbox).parent))
+        raise
     handle.fact_seq_start = int(seq_start)
+    # 沙箱目录跟着 handle 走 —— 父进程只有拿着 handle 才知道该在 worker 结束
+    # 时删掉哪个目录。副本的判决早就以事实的形式回来了，副本本身一文不值。
+    handle.sandbox_dir = str(Path(sandbox).parent) if sandbox else ""
     # The record's role is the *stage* role — what this turn of the plan
     # is ("verification").  The process-ledger role is a different
     # vocabulary (the worker is an "executor" there), and it is the
@@ -7453,6 +7570,10 @@ def run_verification_round_in_child(
 
         # The round is over: its handle goes away, so nobody reads a
         # process that is gone as if it were running.
+        #
+        # The worker's sandbox goes with it: the child's writes live in
+        # there, and the round's conclusions came back as facts already.
+        _release_worker_sandbox(handle)
         _server._clear_verification_handle(plan_id)
 
         return {
@@ -7838,6 +7959,10 @@ def reap_verification_round(
         # The round is parked, not running: the child is gone, so nobody
         # may read a process that is not there as if it were still
         # running, and the resume opens its own connection.
+        #
+        # The worker's sandbox goes with the handle: the child is gone,
+        # so nobody will write into that copy again.
+        _release_worker_sandbox(handle)
         _server._clear_verification_handle(plan_id)
         _release_verification_connection(plan_id)
         return outcome
@@ -7901,6 +8026,10 @@ def reap_verification_round(
     # its facts) — a delegated round's reaping is not that round's
     # business, and dropping the entry here took the record away from
     # a thread that was still running.
+    #
+    # The worker's sandbox goes with the handle: the child is gone, so
+    # the copy of the state database it wrote into is worth nothing.
+    _release_worker_sandbox(handle)
     _server._clear_verification_handle(plan_id)
     _release_verification_connection(plan_id)
     return outcome
@@ -8910,6 +9039,12 @@ def stop_verification(plan_id: str):
         # round's record was taken away.
         try:
             _was_delegated = _server._verification_handle(plan_id) is not None
+            # The worker was killed above, so nobody will write into its
+            # sandbox again — the copy of the state database goes with the
+            # handle it belonged to.
+            _release_worker_sandbox(
+                _server._verification_worker_handle(plan_id)
+            )
             _server._clear_verification_handle(plan_id)
             if _was_delegated:
                 _server.logger.warning(
