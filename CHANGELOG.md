@@ -1373,6 +1373,33 @@ and this project adheres to
   connection — and the rule that draws the line in the base-alignment
   gate is written down once, in the helper that implements it.
 
+### Temporary-artefact reclamation
+
+- **The verification chain no longer piles temporary artefacts up forever
+  (`backend/verification_tree_guard.py`, `backend/routes/verification.py`).**
+  Two things were written on every round and never taken away: the tree
+  guard's snapshots (`<tree>/.pdt/verify/round-<n>/`) and the worker's
+  scratch copy of the state database
+  (`<temp>/pdt-verification-worker-*/`). The judgment layer reads the
+  **ledger** (`.pdt/vp_write_scope/mutations/`), not those snapshots, so a
+  finished round's evidence is worth nothing to anyone — and yet it stayed
+  on disk forever, so every round added one more full-size copy to the
+  pile.
+
+  * The evidence directory keeps the **newest rounds only** — two by
+    default, `PDT_TREE_GUARD_KEEP_ROUNDS` overrides that, and an unusable
+    value falls back to the default. The cleanup runs when a round's
+    evidence directory **first appears**: the round being written and any
+    round newer than it are never touched, and a delete that loses a race
+    with another process is tolerated.
+  * The worker's sandbox is deleted when the worker ends — the round's
+    ending, the parked round and the operator's stop each release it — and
+    a process that never started leaves no sandbox behind.
+  * Before a new sandbox is built, the sandboxes that have been **idle**
+    for a day are swept away. A sandbox whose files were written recently
+    belongs to a round that is still running, and a running round is not
+    garbage.
+
 ## [0.2.1] - 2026-12-02
 
 **PDT 0.2.1 — one writer for the state, a queue in front of the verification
