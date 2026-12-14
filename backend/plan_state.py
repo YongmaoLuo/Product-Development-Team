@@ -997,7 +997,12 @@ PHASE_TRANSITIONS = {
     # of a task list. The doc lands on disk first, then the plan parks in
     # ``verification_plan_review`` waiting for a human to accept / skip
     # every item.
-    "tasks_generation": ["ready", "queued", "executing", "verification_plan_review"],
+    # 2026-12-14: 任务生成之后再往测试设计里追加待审决策点时，计划要能退回
+    # ``test_refining`` → ``test_review`` 重审（与 ``test_approved ->
+    # test_refining`` / ``arch_approved -> arch_refining`` 同一形状）。
+    # 回退守卫原先只看 ``test_approved``：那一相位以前因为 generate_tasks
+    # 不推相位而一直停在原处；现在生成任务会把它带到 ``tasks_generation``。
+    "tasks_generation": ["ready", "queued", "executing", "verification_plan_review", "test_refining"],
     # The review phase's own exits. Four meanings:
     #   * ``verification`` — the review is complete and the baseline is
     #     frozen; the plan enters the verification sub-machine;

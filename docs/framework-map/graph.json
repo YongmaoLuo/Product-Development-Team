@@ -250,6 +250,13 @@
         "main"
       ],
       "source": "tasks_generation",
+      "target": "test_refining"
+    },
+    {
+      "kinds": [
+        "main"
+      ],
+      "source": "tasks_generation",
       "target": "queued"
     },
     {
@@ -1155,7 +1162,7 @@
     },
     {
       "creation": true,
-      "desc": "任务生成；出边 `queued`/`executing`/`verification_plan_review`",
+      "desc": "任务生成；出边 `queued`/`executing`/`verification_plan_review`；追加测试决策点可退回 `test_refining`",
       "file": "backend/plan_state.py",
       "id": "tasks_generation",
       "label": "任务生成",
@@ -1401,7 +1408,7 @@
     "base_drift.py": "304c66d0ac83c6bf36067808cfe076656d0d335d14681685ff0858426c6263ed",
     "engine.py": "691f0e000ae9747893b51ddc2e05add7b3efb29ea67d065f8819db0d6f8d888f",
     "plan_scheduler/capacity.py": "b5b2c11f2cea444e48af4c2cff2205e3ed04f96cdd3b629f71cb3c03303ef5a9",
-    "plan_state.py": "a6f1989009bf5a3992df23aa7f3a83fc62551ff6c9d1586f77d3989c14d2724b",
+    "plan_state.py": "6a9888c345b940df248277eaf369a5537c175008457eb7e4f697f3e7514fee1a",
     "provider_concurrency.py": "90175ae23cf632765c4fd613170a6dfe3c486c5ae5cba1ccbf935b66b2b9fec3"
   },
   "stage_edges": [
@@ -1506,7 +1513,7 @@
       "target": "arch"
     },
     {
-      "count": 1,
+      "count": 2,
       "desc": "",
       "kinds": [
         "main"
@@ -2114,7 +2121,7 @@
     }
   ],
   "stats": {
-    "edge_count": 111,
+    "edge_count": 112,
     "phase_count": 37,
     "stage_count": 13,
     "stage_edge_count": 35,

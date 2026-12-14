@@ -186,11 +186,15 @@ _MAIN_EDGES_BEFORE = {
         "arch_review",
         "test_review",
     ],
+    # 2026-12-14: 新增一条出边 —— 任务生成之后再往测试设计里追加待审决策点
+    # 时，``add_test_decision_point`` 把计划退回 ``test_refining`` →
+    # ``test_review`` 重审（与 ``test_approved -> test_refining`` 同形）。
     "tasks_generation": [
         "ready",
         "queued",
         "executing",
         "verification_plan_review",
+        "test_refining",
     ],
     # 2026-12-01: 新增一条出边 —— 纯验证分支的计划书审完之后进
     # ``queued``（等调度器准入，准入时跑的是**验证轮次**，不是开发任务）。
@@ -599,6 +603,12 @@ def test_phase_and_edge_sets_unchanged():
     plan doc is reviewed, the plan waits in the scheduler's queue, and the
     admission runs a **verification round**.  It is spelled out above, in
     the table it belongs to.
+
+    The edge added on 2026-12-14 is ``tasks_generation → test_refining``:
+    once task generation moves the plan to ``tasks_generation``, adding a
+    test-design decision point must still roll the plan back through
+    ``test_refining`` → ``test_review`` for the review loop (the old guard
+    only matched ``test_approved``).  Also spelled out above.
     """
     import plan_state
 

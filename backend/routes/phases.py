@@ -1288,7 +1288,12 @@ def review_test_item(plan_id: str, item_index: int, req: _server.ReviewActionReq
     # every decision point was explicitly accepted by the user.
     if summary["total"] > 0 and summary["accepted"] == summary["total"]:
         state = _server.PlanState(plan_dir)
-        state.transition_to("test_approved")
+        # ``test_approved`` 的合法来路只有 ``test_generation`` / ``test_review``
+        # （``PHASE_TRANSITIONS``）。计划已经走到更后面的相位（例如任务生成之后的
+        # ``tasks_generation``）时，审阅项的重按不能把相位往回拽，也不能抛
+        # Illegal transition 变成 500 —— 那种情况下这次 transition 是 no-op。
+        if state.get_current_phase() in ("test_generation", "test_review"):
+            state.transition_to("test_approved")
 
     return result
 
@@ -1444,7 +1449,7 @@ def add_test_decision_point(plan_id: str, req: _server.AddDecisionPointRequest):
         )
         state = _server.PlanState(plan_dir)
         cur_phase = state.get_state().get("current_phase", "")
-        if cur_phase == "test_approved":
+        if cur_phase in ("test_approved", "tasks_generation"):
             state.transition_to("test_refining")
             state.transition_to("test_review")
 
@@ -1895,6 +1900,43 @@ def generate_tasks(plan_id: str):
     tasks_file = plan_dir / "tasks.json"
     with open(tasks_file, "w", encoding="utf-8") as f:
         json.dump(tasks_data, f, ensure_ascii=False, indent=2)
+
+    # 相位推进：任务清单落盘之后把 plan 推进到 ``tasks_generation`` ——
+    # 与 generate_prd / generate_arch / generate_test_design 同一形状
+    # （它们都在产物写完之后 ``transition_to("<x>_generation")``）。
+    # 这一句以前漏了：任务生成完之后相位还停在 ``test_approved``，
+    # 调度页显示「测试通过」而不是「任务生成」，也没有从
+    # ``test_approved`` 通到 ``queued`` 的边可走。
+    #
+    # 推进失败（例如计划已经被挪到 queued / executing —— 那些相位没有
+    # 回 ``tasks_generation`` 的边）只记一条 warning，不让它把一次已经
+    # 落盘的成功生成变成 500：产物是真的，相位不是这一步的否决权。
+    state = _server.PlanState(plan_dir)
+    cur_phase = state.get_state().get("current_phase", "")
+    allowed_targets = set(PHASE_TRANSITIONS.get(cur_phase, []))
+    allowed_targets.update(VERIFICATION_PHASE_TRANSITIONS.get(cur_phase, []))
+    if cur_phase == "tasks_generation":
+        pass  # 已经在任务生成上；transition_to 的幂等 no-op，不用再写
+    elif not cur_phase or "tasks_generation" in allowed_targets:
+        state.transition_to("tasks_generation")
+        # transition_to 不把「写入被吞掉」当异常 —— 数据库忙、CAS 被拒时
+        # _save_state_to_sqlite 返回 False，_transition_to 只是跳过 failure
+        # review 的回收，不抛。重新读一次权威行，确认相位真的落下了。
+        landed = _server.PlanState(plan_dir).get_state().get("current_phase")
+        if landed != "tasks_generation":
+            _server.logger.warning(
+                "Plan %s: tasks.json written, but the phase is still %r "
+                "after transition_to('tasks_generation') — the write did not land",
+                plan_id,
+                landed,
+            )
+    else:
+        _server.logger.warning(
+            "Plan %s: tasks.json written, but the phase (%r) has no edge to "
+            "tasks_generation",
+            plan_id,
+            cur_phase,
+        )
 
     return {"plan_id": plan_id, "tasks": tasks_data}
 

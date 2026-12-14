@@ -302,3 +302,89 @@ def test_arch_add_decision_point_no_gap_returns_no_write(plan_dir):
     assert body["added"] == []
     assert body["no_gap_reason"] and "决策点 1" in body["no_gap_reason"]
     assert (pd / "arch-design.md").read_text(encoding="utf-8") == original
+
+
+# ---------------------------------------------------------------------------
+# Test endpoint — tasks_generation 之后的回退
+# ---------------------------------------------------------------------------
+#
+# ``generate_tasks`` 现在会把计划推进到 ``tasks_generation``（见
+# ``tests/api/test_tasks_generate_advances_phase.py``）。于是「任务生成之后再
+# 追加一个测试决策点」这条路径上，计划所处的相位不再是 ``test_approved`` ——
+# 回退守卫必须同时认这两个相位，否则新决策点会在没有重审的情况下静悄悄地
+# 落在已经生成好的任务清单旁边。
+
+
+def _seed_routing_phase(plan_id: str, phase: str) -> None:
+    import server as server_module
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+    from state_machine.repositories.routing_repository import RoutingRepository
+
+    conn = open_db(server_module._state_db_path(None))
+    try:
+        migrate(conn)
+        repo = RoutingRepository(conn)
+        if repo.find(plan_id) is None:
+            repo.insert(plan_id, phase)
+    finally:
+        conn.close()
+
+
+def _routing_phase(plan_id: str) -> str:
+    import server as server_module
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+    from state_machine.repositories.routing_repository import RoutingRepository
+
+    conn = open_db(server_module._state_db_path(None))
+    try:
+        migrate(conn)
+        row = RoutingRepository(conn).current(plan_id)
+    finally:
+        conn.close()
+    return "" if row is None else row.get("current_phase")
+
+
+def test_test_add_decision_point_rolls_back_from_tasks_generation(plan_dir):
+    """任务生成之后追加测试决策点，计划退回 test_review 重审。"""
+    pd, plan_id = plan_dir
+    _seed_routing_phase(plan_id, "tasks_generation")
+    with patch("server.create_coding_tool", return_value=_mock_coding_tool_with_text(TEST_LLM_RESPONSE)):
+        r = client.post(
+            f"/api/test/{plan_id}/decision_point/add",
+            json={"requirement": "缺 E2E", "count": 1},
+        )
+    assert r.status_code == 200, r.text
+    assert _routing_phase(plan_id) == "test_review"
+
+
+# ---------------------------------------------------------------------------
+# Test review item — 相位已过审阅期时重按 accept 不能 500
+# ---------------------------------------------------------------------------
+
+
+def test_test_review_accept_after_tasks_generation_does_not_500(plan_dir):
+    """计划已在 tasks_generation 时，再提交一条测试审阅 accept 仍然 200、相位不动。"""
+    pd, plan_id = plan_dir
+    _seed_routing_phase(plan_id, "tasks_generation")
+    with patch("server.create_coding_tool", return_value=_mock_coding_tool_with_text(TEST_LLM_RESPONSE)):
+        r = client.post(
+            f"/api/test/{plan_id}/review/item/0",
+            json={"action": "accept"},
+        )
+    assert r.status_code == 200, r.text
+    assert _routing_phase(plan_id) == "tasks_generation"
+
+
+def test_test_review_accept_from_test_review_still_approves(plan_dir):
+    """正常流程（test_review）下全部 accept 仍然推进到 test_approved。"""
+    pd, plan_id = plan_dir
+    _seed_routing_phase(plan_id, "test_review")
+    with patch("server.create_coding_tool", return_value=_mock_coding_tool_with_text(TEST_LLM_RESPONSE)):
+        r = client.post(
+            f"/api/test/{plan_id}/review/item/0",
+            json={"action": "accept"},
+        )
+    assert r.status_code == 200, r.text
+    assert _routing_phase(plan_id) == "test_approved"
