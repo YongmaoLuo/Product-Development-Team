@@ -112,6 +112,7 @@ STAGE_BY_SCENE: dict[str, str] = {
     "verification": "verification",
     "verification_plan_delta": "verification",
     "verification_command_audit": "verification",
+    "vp_definition_audit": "verification",
     "audit_second_pass": "verification",
 }
 

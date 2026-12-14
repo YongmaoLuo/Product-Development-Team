@@ -54,6 +54,7 @@ MAPPED_SCENES = {
     "verification": "verification",
     "verification_plan_delta": "verification",
     "verification_command_audit": "verification",
+    "vp_definition_audit": "verification",
     "audit_second_pass": "verification",
 }
 
@@ -82,7 +83,7 @@ def test_order_base_stage_scene(root):
 
 
 def test_mapping_table(root):
-    """16 个已映射 scene 逐一断言 stage，映射表不多不少。"""
+    """17 个已映射 scene 逐一断言 stage，映射表不多不少。"""
     assert STAGE_BY_SCENE == MAPPED_SCENES
 
     for scene, stage in MAPPED_SCENES.items():

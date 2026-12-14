@@ -16472,6 +16472,101 @@ class Orchestrator:
             "framework_checks": [],
         }
 
+    async def _semantic_audit_gaps(
+        self,
+        vp: dict,
+        plan_definitions: Optional[Dict[str, Dict[str, Any]]],
+    ) -> List[str]:
+        """``full_ci`` 判据的**语义**审计 → gap 列表（空列表 = 不拦）。
+
+        2026-12-14：这条审计接替了 ``verification_plan_delta`` 里那条
+        「``expected_result`` 点名的脚本必须出现在 ``ci_entry`` 里」的
+        **名字匹配**规则 —— 那条规则是代理指标：入口经 ``exec`` 转交到
+        另一个脚本时，转交是真的而名字不在入口里，于是判据被误报并拦下
+        （VP-013 就是这么被拦的）；反过来同名空脚本、验收文本压根不写
+        脚本名，它一个字都拦不住。
+
+        现在读的是**脚本正文**：入口脚本连同它的委托链，到底有没有在执行
+        ``expected_result`` 声称的那件事。
+
+        **fail-open**：provider 不可用、超时、返回缺字段、判 ``null``、
+        判 ``false`` 但给不出 ``file:line`` 引用 —— 一律**不拦**，只记一条
+        日志。唯一会拦的是「明确判 ``consistent: false`` 且带引用」，那条
+        走与 :func:`vp_dispatch_gaps` **完全相同**的 BLOCKED 路径。
+
+        权威是**计划文件里的那一条**（与 :func:`vp_dispatch_gaps` 同一个
+        权威），不是执行器 schema 的投影 —— 后者把 ``verification_method``
+        换成了 ``method``。
+
+        审计走 ``asyncio.to_thread``：``query_json`` 是**阻塞**的网络调用，
+        直接调会把这一轮的事件循环冻住（同 :func:`check_binary_freshness`
+        那条路的理由）。
+        """
+        from vp_definition_audit import audit_full_ci_definition, audit_gap
+
+        vp_id = str(vp.get("id") or "")
+        entry = None
+        if isinstance(plan_definitions, dict):
+            entry = plan_definitions.get(vp_id)
+        if isinstance(entry, dict):
+            subject = dict(entry)
+            method = subject.get("verification_method")
+        else:
+            # 没有计划文件（或计划里没这一条）—— 用执行器 schema 的投影，
+            # 它把 ``verification_method`` 换成了 ``method``。
+            subject = dict(vp)
+            method = subject.get("method")
+        subject["verification_method"] = method
+        if str(method or "").strip() != "full_ci":
+            # 只有 ``full_ci`` 的判据有「入口脚本」可言；别的 method 的
+            # 判据载荷在别处查，这里**不调用** provider。
+            return []
+
+        try:
+            result = await asyncio.to_thread(
+                audit_full_ci_definition,
+                subject,
+                self.project_dir,
+                self.coding_tool,
+            )
+        except Exception as exc:  # noqa: BLE001 — 审计失败绝不阻断派发
+            logger.warning(
+                "vp=%s semantic audit failed (%s: %s); dispatch continues",
+                vp_id, type(exc).__name__, exc,
+            )
+            self._safe_log_freshness_event(
+                vp_id,
+                "vp_definition_semantic_audit_inconclusive",
+                {"reason": "audit_failed", "error": f"{type(exc).__name__}: {exc}"},
+            )
+            return []
+
+        gap = audit_gap(result)
+        if gap:
+            logger.warning(
+                "vp=%s semantic audit found the entry does not verify what it "
+                "claims: %s", vp_id, gap,
+            )
+            return [gap]
+
+        consistent = None
+        if isinstance(result, dict):
+            consistent = result.get("consistent")
+        if consistent is True:
+            self._safe_log_freshness_event(
+                vp_id,
+                "vp_definition_semantic_audit_passed",
+                {"consistent": True},
+            )
+        else:
+            # 判不出来（null / false 但没引用 / 没有判定）：不拦，只留痕。
+            self._safe_log_freshness_event(
+                vp_id,
+                "vp_definition_semantic_audit_inconclusive",
+                {"consistent": consistent},
+            )
+        return []
+
     def _stage_plan_artifacts(self) -> str:
         """Stage the plan directory's forensic artifacts into the project dir.
 
@@ -16647,6 +16742,25 @@ class Orchestrator:
                     vp_id, VP_DEFINITION_MISSING_SIGNAL, {"gaps": _gaps},
                 )
                 return self._build_vp_definition_blocked_verdict(vp_id, _gaps)
+
+            # 2026-12-14：``full_ci`` 判据的**语义**审计。
+            #
+            # 位置承重：它在**分派台账之前** —— 被审计拦下的那条不算
+            # dispatch（它没有真的派出去过），台账里多一笔就等于告诉
+            # "停之后还有新派发"，那是假的。
+            #
+            # 它跑在 ``_gaps`` 之后：**形式**判据先过（缺入口 / 写死绝对
+            # 路径），语义审计再过。形式不过的没必要花钱审计。
+            _audit_gaps = await self._semantic_audit_gaps(vp, plan_definitions)
+            if _audit_gaps:
+                # 与 :func:`vp_dispatch_gaps` 的缺口**完全同一条路**：同一个
+                # signal、同一个 BLOCKED 判据、同一个 failure_class。
+                self._safe_log_freshness_event(
+                    vp_id, VP_DEFINITION_MISSING_SIGNAL, {"gaps": _audit_gaps},
+                )
+                return self._build_vp_definition_blocked_verdict(
+                    vp_id, _audit_gaps,
+                )
 
             # 2026-11-20（派发台账）：从这一行往后，任何一条路都可能 spawn
             # （子 agent、二进制重建、整仓 CI），所以台账在**第一次可能
