@@ -73,12 +73,14 @@ import re
 import os
 import sys
 import hashlib
+import threading
 from pathlib import Path
 from typing import (
     Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple,
 )
 
 from coding_tool import CodingTool, JsonSession, query_json_in_session
+from config_paths import PROJECT_ROOT, resolve_config_dir
 # ``stable_session_id`` is re-exported from ``plan_sessions`` rather than
 # defined here: the id belongs to the session, and the task-execution
 # path needs it without importing this module's verification stack. The
@@ -5024,11 +5026,19 @@ def _log_repair_reply(
 # below read those restriction sentences back out of the plan directory
 # so a caller can carry them into the repair prompt.
 
-#: Plan-directory members that can carry the plan's own wording. The
-#: imported material is the fast lane's own document; the PRD is the
-#: document the regular lane writes. Both are read; neither is
-#: required — a plan directory that has neither contributes nothing.
-_PLAN_INTENT_FILES: Tuple[str, ...] = ("import.json", "prd.json", "prd.md")
+#: Plan-directory members that can carry the plan's own wording, in the
+#: order they are read. The imported material is the fast lane's own
+#: document; the PRD is the document the regular lane writes; the
+#: architecture and test designs are where the file-scope restrictions
+#: are usually written down. All are read; none is required — a plan
+#: directory that has none of them contributes nothing.
+_PLAN_INTENT_FILES: Tuple[str, ...] = (
+    "import.json",
+    "prd.md",
+    "prd.json",
+    "arch-design.md",
+    "test-design.md",
+)
 
 #: Sentences are separated by these full-width terminators and by any
 #: line break. Half-width punctuation is deliberately not a separator:
@@ -5195,8 +5205,155 @@ def _plan_intent(plan_dir: Path) -> List[str]:
 #: name is matched against what Rust code looks like on disk: a ``.rs``
 #: file, a ``Cargo.toml`` / ``Cargo.lock`` manifest, or a crate directory
 #: (a segment ending in ``_rs``). Hard-coding one project's crate name
-#: would work for exactly one repository.
+#: would work for exactly one repository — which is why the concrete
+#: directory comes from the operator's own alias table (see
+#: :data:`LANGUAGE_REGION_ALIASES_ENV`), not from this table.
 _LANGUAGE_REGIONS = frozenset({"rust"})
+
+#: Environment variable that points at the operator's own
+#: "language name → directory" table.
+LANGUAGE_REGION_ALIASES_ENV = "PDT_LANGUAGE_REGION_ALIASES_FILE"
+
+#: The file names looked for in the config directory, in order. The
+#: yaml one is the documented shape; the json one is the fallback for a
+#: deployment whose config tooling writes json.
+_LANGUAGE_REGION_ALIAS_FILENAMES = (
+    "language_region_aliases.yaml",
+    "language_region_aliases.json",
+)
+
+#: Cache discipline: one entry keyed by the resolved path and its
+#: (mtime, size) fingerprint, so an edited table is picked up without a
+#: restart while a missing table costs one ``stat`` per call.
+_aliases_lock = threading.Lock()
+_aliases_cache_key: Optional[Tuple[str, int, int]] = None
+_aliases_cache: Dict[str, str] = {}
+
+
+def resolve_language_region_aliases_file() -> Optional[Path]:
+    """Where the operator's language → directory alias table lives.
+
+    Precedence (first hit wins):
+
+    1. ``PDT_LANGUAGE_REGION_ALIASES_FILE`` — absolute, or relative to
+       the project root.
+    2. ``<config dir>/language_region_aliases.yaml``.
+    3. ``<config dir>/language_region_aliases.json``.
+
+    There is deliberately **no bundled fallback**. The table names one
+    deployment's directories, and shipping a copy would compile them
+    into every install — the same reason ``provider_routing.yaml`` has
+    none. ``None`` means "this deployment has no table", and the matcher
+    falls back to the language-shape rule.
+
+    The config directory itself comes from
+    :func:`config_paths.resolve_config_dir`, so ``PDT_CONFIG_DIR``
+    redirects the lookup the same way it redirects every other
+    operator-owned file.
+    """
+    env_value = os.environ.get(LANGUAGE_REGION_ALIASES_ENV)
+    if env_value:
+        candidate = Path(env_value).expanduser()
+        if not candidate.is_absolute():
+            candidate = (PROJECT_ROOT / candidate).resolve()
+        return candidate
+    config_dir = resolve_config_dir()
+    for name in _LANGUAGE_REGION_ALIAS_FILENAMES:
+        candidate = config_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def clear_language_region_aliases_cache() -> None:
+    """Drop the cached table; the next call re-reads disk.
+
+    Operator escape hatch after an edit that did not change the file's
+    mtime/size fingerprint, and the hook the tests use.
+    """
+    global _aliases_cache_key, _aliases_cache
+    with _aliases_lock:
+        _aliases_cache_key = None
+        _aliases_cache = {}
+
+
+def _parse_language_region_aliases(path: Path) -> Dict[str, str]:
+    """The alias table in ``path``, or ``{}`` when it cannot be read.
+
+    Every failure mode answers ``{}`` rather than raising: an unreadable
+    file, malformed yaml or json, a document that is not a mapping, an
+    entry whose value is not a non-empty string. A broken table must
+    never crash a repair round — the matcher simply falls back to the
+    language-shape rule.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"[Repair] WARNING: 语言区域别名表读取失败 {path} — {exc}")
+        return {}
+
+    data: Any = None
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            print(f"[Repair] WARNING: 语言区域别名表 JSON 解析失败 {path} — {exc}")
+            return {}
+    else:
+        try:
+            import yaml  # imported lazily: keeps module-scope stdlib-only
+        except ImportError:
+            print("[Repair] WARNING: 语言区域别名表需要 PyYAML — 已跳过")
+            return {}
+        try:
+            data = yaml.safe_load(text)
+        except Exception as exc:  # noqa: BLE001 — any yaml error is a bad table
+            print(f"[Repair] WARNING: 语言区域别名表 YAML 解析失败 {path} — {exc}")
+            return {}
+
+    if not isinstance(data, dict):
+        print(f"[Repair] WARNING: 语言区域别名表不是映射 {path} — 已忽略")
+        return {}
+
+    aliases: Dict[str, str] = {}
+    for key, value in data.items():
+        name = str(key or "").strip().lower()
+        target = value.strip() if isinstance(value, str) else ""
+        if not name or not target:
+            print(f"[Repair] WARNING: 语言区域别名表条目无效 {key!r} — 已忽略")
+            continue
+        aliases[name] = target
+    return aliases
+
+
+def load_language_region_aliases() -> Dict[str, str]:
+    """The operator's language → directory alias table.
+
+    Keys are lower-cased on load, so the lookup is case-insensitive:
+    "Rust", "rust" and "RUST" all reach the same entry. Values are the
+    concrete directory names that hold that language's code in *this*
+    project.
+
+    Never raises: a missing or broken table is an empty table.
+    """
+    global _aliases_cache_key, _aliases_cache
+    path = resolve_language_region_aliases_file()
+    if path is None:
+        return {}
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _aliases_lock:
+        if _aliases_cache_key == key:
+            return dict(_aliases_cache)
+    parsed = _parse_language_region_aliases(path)
+    with _aliases_lock:
+        _aliases_cache_key = key
+        _aliases_cache = parsed
+    return dict(parsed)
+
 
 #: The tokens that can name a region: a backticked span, or a run of
 #: path-ish characters. The class stops at CJK punctuation, so
@@ -5306,7 +5463,10 @@ def _trim_region_token(token: str) -> str:
     return cleaned
 
 
-def _extract_banned_regions(texts: Any) -> List[str]:
+def _extract_banned_regions(
+    texts: Any,
+    aliases: Optional[Dict[str, str]] = None,
+) -> List[str]:
     """The regions the plan's own constraints put off limits.
 
     Read off the constraint sentences themselves, so the check does not
@@ -5328,9 +5488,20 @@ def _extract_banned_regions(texts: Any) -> List[str]:
     ``rust``) so that a file path can actually hit it — a Rust file is
     Rust whatever the project calls the directory it lives in.
 
+    The operator's alias table gets the first word on a language name:
+    when it maps "rust" onto the directory that holds this project's
+    Rust code, the region is *that directory* ("不碰 Rust" names the
+    folder the repair may not touch) rather than the language tag. The
+    language-shape rule is then the fallback for a deployment with no
+    table — and it no longer applies to the aliased region, which is a
+    plain directory name matched by path segment like any other.
+
     The regions come back in the order they appear in the text, and a
     region named twice is kept once, at its first place.
     """
+    if aliases is None:
+        aliases = load_language_region_aliases()
+    alias_map = aliases or {}
     regions: List[str] = []
     seen = set()
     for sentence in _constraint_sentences(texts):
@@ -5347,10 +5518,16 @@ def _extract_banned_regions(texts: Any) -> List[str]:
             else:
                 bare = match.group("bare")
                 candidate = _trim_region_token(bare)
-                if candidate.lower() in _LANGUAGE_REGIONS:
-                    # A language the matcher recognises: keep the
-                    # language itself, not a directory that stands in
-                    # for it.
+                alias = alias_map.get(candidate.lower())
+                if alias:
+                    # The operator's table says which directory holds
+                    # this language's code in this project; the region
+                    # is that directory.
+                    candidate = alias
+                elif candidate.lower() in _LANGUAGE_REGIONS:
+                    # A language the matcher recognises and the
+                    # operator did not map: keep the language itself,
+                    # not a directory that stands in for it.
                     candidate = candidate.lower()
                 elif not any(
                     sep in bare for sep in _REGION_NAME_SEPARATORS
@@ -5390,7 +5567,30 @@ def _path_hits_language_region(path: str, language: str) -> bool:
     return False
 
 
-def _path_hits_region(path: str, region: str) -> bool:
+def _is_language_region(name: str, aliases: Optional[Dict[str, str]] = None) -> bool:
+    """Whether ``name`` is still a language tag rather than a directory.
+
+    A language tag is matched by the shape of that language's code; a
+    directory is matched by path segment. The operator's alias table
+    turns a language name into a directory, so a region that came out
+    of that table is a directory even when it happens to spell a
+    language tag.
+    """
+    lowered = str(name or "").strip().lower()
+    if lowered not in _LANGUAGE_REGIONS:
+        return False
+    alias_values = {
+        str(value).strip().lower()
+        for value in (aliases or {}).values()
+    }
+    return lowered not in alias_values
+
+
+def _path_hits_region(
+    path: str,
+    region: str,
+    aliases: Optional[Dict[str, str]] = None,
+) -> bool:
     """Whether ``path`` falls inside ``region``.
 
     A region that names a *language* ("rust") is matched by the shape
@@ -5401,15 +5601,23 @@ def _path_hits_region(path: str, region: str) -> bool:
     appear *consecutively* in the path — so a file below a region hits
     it ("engine_rs/src/signals.rs" hits "engine_rs"), while a region
     that only shares a word with the path does not.
+
+    A region that came out of the operator's alias table is a
+    directory, so it is matched by path segment even when it spells a
+    language tag: the language-shape rule applies to the regions that
+    are *still* language tags.
     """
-    if str(region or "").strip().lower() in _LANGUAGE_REGIONS:
-        return _path_hits_language_region(path, str(region).strip().lower())
+    name = str(region or "").strip()
+    if aliases is None:
+        aliases = load_language_region_aliases()
+    if _is_language_region(name, aliases):
+        return _path_hits_language_region(path, name.lower())
     path_segments = [
         segment for segment in str(path or "").replace("\\", "/").split("/")
         if segment
     ]
     region_segments = [
-        segment for segment in str(region or "").replace("\\", "/").split("/")
+        segment for segment in name.replace("\\", "/").split("/")
         if segment
     ]
     if not path_segments or not region_segments:
@@ -5421,22 +5629,29 @@ def _path_hits_region(path: str, region: str) -> bool:
     return False
 
 
-def _constraint_for_region(region: str, texts: Any) -> str:
+def _constraint_for_region(
+    region: str,
+    texts: Any,
+    aliases: Optional[Dict[str, str]] = None,
+) -> str:
     """The constraint sentence that puts ``region`` off limits.
 
     A sentence names a region either by writing the name out ("不要改
     src 目录") or by naming it the way the plan does ("不碰 Rust" names
-    the language ``rust``). Both are recognised, and the
-    sentence is reported verbatim so the caller can quote the plan
-    itself rather than a paraphrase.
+    the language ``rust``, or — with the operator's alias table — the
+    directory that holds this project's Rust code). Both are
+    recognised, and the sentence is reported verbatim so the caller can
+    quote the plan itself rather than a paraphrase.
     """
     name = str(region or "").strip()
     if not name:
         return ""
+    if aliases is None:
+        aliases = load_language_region_aliases()
     for sentence in _constraint_sentences(texts):
         if name in sentence:
             return sentence
-        if name in _extract_banned_regions([sentence]):
+        if name in _extract_banned_regions([sentence], aliases=aliases):
             return sentence
     return ""
 
@@ -5464,7 +5679,11 @@ _MODEL_VIOLATION_REASON = "模型判断违背计划约束"
 _DETERMINISTIC_MISMATCH_REASON = "模型判断与确定性检查不一致"
 
 
-def _first_banned_region_hit(raw_files: Any, regions: Sequence[str]) -> str:
+def _first_banned_region_hit(
+    raw_files: Any,
+    regions: Sequence[str],
+    aliases: Optional[Dict[str, str]] = None,
+) -> str:
     """The first banned region one of the declared files falls into.
 
     The regions are read in the order the plan's constraints name them,
@@ -5483,7 +5702,7 @@ def _first_banned_region_hit(raw_files: Any, regions: Sequence[str]) -> str:
         return ""
     for region in regions:
         for path in paths:
-            if _path_hits_region(path, region):
+            if _path_hits_region(path, region, aliases=aliases):
                 return region
     return ""
 
@@ -5534,7 +5753,8 @@ def apply_intent_gate(
     if not isinstance(contents, (list, tuple)):
         return [], []
 
-    regions = _extract_banned_regions(plan_intent)
+    aliases = load_language_region_aliases()
+    regions = _extract_banned_regions(plan_intent, aliases=aliases)
     sentences = _constraint_sentences(plan_intent)
     fallback_constraint = sentences[0] if sentences else ""
 
@@ -5561,7 +5781,7 @@ def apply_intent_gate(
             continue
 
         region = _first_banned_region_hit(
-            content.get("files_to_modify"), regions,
+            content.get("files_to_modify"), regions, aliases=aliases,
         )
         if region:
             reason = (
@@ -5570,7 +5790,9 @@ def apply_intent_gate(
             )
             conflicts.append({
                 "vp_id": vp_id,
-                "constraint": _constraint_for_region(region, plan_intent)
+                "constraint": _constraint_for_region(
+                    region, plan_intent, aliases=aliases,
+                )
                 or region,
                 "reason": reason,
             })

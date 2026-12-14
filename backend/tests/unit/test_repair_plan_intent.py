@@ -16,7 +16,13 @@ What is pinned here
    a JSON *value*, not always a string;
 3. a plan directory with no material yields ``[]``;
 4. malformed JSON does not raise;
-5. the result is capped at 20 sentences.
+5. the result is capped at 20 sentences;
+6. the architecture and test design documents yield their constraints —
+   they are plan material too, and they are where the file-scope
+   restrictions are usually written down;
+7. the documents are read in a fixed order: ``import.json`` → ``prd.md``
+   → ``prd.json`` → ``arch-design.md`` → ``test-design.md``;
+8. a missing document is skipped without stopping the others.
 
 Plus the boundary conditions the extractor documents: order-preserving
 de-duplication, a 300-character cap per sentence, and sentences that
@@ -142,6 +148,70 @@ def test_reads_a_plain_text_plan_document(tmp_path):
     )
 
     assert rg._plan_intent(tmp_path) == ["只改 Python", "不得改动 Rust 代码"]
+
+
+# ---------------------------------------------------------------------------
+# _plan_intent — the design documents
+#
+# The architecture and test design are plan material too, and they are
+# where the file-scope restrictions are usually written down.  A plan
+# whose arch design says "不要改 api/ 下的文件" must not have those
+# files rewritten by the auto-repair.
+# ---------------------------------------------------------------------------
+
+
+def test_reads_the_architecture_design_document(tmp_path):
+    """arch-design.md contributes its own restrictions."""
+    (tmp_path / "arch-design.md").write_text(
+        "## 模块划分\n\n不要改 api/ 下的文件。\n",
+        encoding="utf-8",
+    )
+
+    assert rg._plan_intent(tmp_path) == ["不要改 api/ 下的文件"]
+
+
+def test_reads_the_test_design_document(tmp_path):
+    """test-design.md contributes its own restrictions."""
+    (tmp_path / "test-design.md").write_text(
+        "## 不在范围\n\n不在本期范围处理 web-frontend。\n",
+        encoding="utf-8",
+    )
+
+    assert rg._plan_intent(tmp_path) == ["不在本期范围处理 web-frontend"]
+
+
+# ---------------------------------------------------------------------------
+# _plan_intent — reading order across the plan documents
+# ---------------------------------------------------------------------------
+
+
+def test_reads_the_plan_documents_in_a_fixed_order(tmp_path):
+    """The documents are read in the documented order."""
+    (tmp_path / "import.json").write_text(
+        '{"note": "禁止改动 backend/ 下的接口层"}', encoding="utf-8"
+    )
+    (tmp_path / "prd.md").write_text("不得改动 Rust 代码", encoding="utf-8")
+    (tmp_path / "prd.json").write_text('{"note": "只改 Python 层"}', encoding="utf-8")
+    (tmp_path / "arch-design.md").write_text("不要改 api/ 下的文件", encoding="utf-8")
+    (tmp_path / "test-design.md").write_text(
+        "不在本期范围处理 web-frontend", encoding="utf-8"
+    )
+
+    assert rg._plan_intent(tmp_path) == [
+        "禁止改动 backend/ 下的接口层",
+        "不得改动 Rust 代码",
+        "只改 Python 层",
+        "不要改 api/ 下的文件",
+        "不在本期范围处理 web-frontend",
+    ]
+
+
+def test_a_missing_document_is_skipped_but_the_others_are_read(tmp_path):
+    """A missing member says nothing; it does not stop the others."""
+    (tmp_path / "prd.md").write_text("不得改动 Rust 代码", encoding="utf-8")
+    (tmp_path / "arch-design.md").write_text("不要改 api/ 下的文件", encoding="utf-8")
+
+    assert rg._plan_intent(tmp_path) == ["不得改动 Rust 代码", "不要改 api/ 下的文件"]
 
 
 # ---------------------------------------------------------------------------
