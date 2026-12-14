@@ -38,6 +38,7 @@ import os
 import re
 import shlex
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -813,6 +814,44 @@ PROGRESS_LOG_PLACEHOLDER = "<PROGRESS_LOG>"
 JUNIT_XML_PLACEHOLDER = "<JUNIT_XML>"
 
 
+# ---------------------------------------------------------------------------
+# The VP scratch root
+# ---------------------------------------------------------------------------
+#
+# 验证点子代理要在磁盘上建隔离拷贝、探针树、临时仓库 —— 那些目录的名字
+# 和生命周期都不受框架约束，于是它们只进不出：框架没有认领它们，也就没有
+# 回收它们的代码，每一轮都在临时目录里再加一堆。
+#
+# 所以框架**拥有**一个根：一轮一个，父进程建，子代理往里建，轮次结束删。
+# prompt 里写的是这个根的具体路径 —— 子代理照着建；清扫那边按前缀认领
+# 目录 —— 同一批目录。**写者与清理者必须认同同一个名字空间**：两边的
+# 拼写一旦漂移，子代理写的东西就没有人收（VP-032 的进度日志漂移是同一
+# 类 bug）。下面的常量和测试就是钉这个同源的。
+
+#: The placeholder the templates carry where the concrete scratch root
+#: belongs.  The framework replaces it before the prompt is dispatched
+#: (see :meth:`VerificationSubAgent._system_instruction`).
+VP_SCRATCH_ROOT_PLACEHOLDER = "<VP_SCRATCH_ROOT>"
+
+#: The variable that carries the root from the parent (which creates it)
+#: to the sub-agent (which writes into it).  The parent writes the same
+#: variable — ``verification_worker.ENV_VP_SCRATCH_ROOT`` — and a test
+#: pins the two names together, because two spellings of one variable is
+#: how the progress-log path drifted once (``VP-032``).
+VP_SCRATCH_ROOT_ENV = "PDT_VP_SCRATCH_ROOT"
+
+#: The namespace of the scratch roots.  The sweeper recognises a root by
+#: this prefix (``routes.verification._VP_SCRATCH_PREFIX``); the writer
+#: and the cleaner have to agree on one namespace, and a test pins the two
+#: prefixes together for the same reason the variable name is pinned.
+VP_SCRATCH_ROOT_PREFIX = "pdt-vp-scratch-"
+
+#: The variable that carries the round the sub-agent runs in.  The worker
+#: sets it (``verification_worker.ENV_ROUND``); it is read here only to
+#: name the **fallback** root, and a test pins the two names together.
+VP_ROUND_ENV = "PDT_VERIFICATION_ROUND"
+
+
 def _plan_path_token(value: Any) -> str:
     """A filesystem-safe token for a **plan** id.
 
@@ -877,6 +916,32 @@ def _junit_xml_path(plan_id: Any, vp_id: Any) -> str:
     if not plan_token:
         return f"/tmp/vp_{vp_token}.xml"
     return f"/tmp/vp_{plan_token}_{vp_token}.xml"
+
+
+def _vp_scratch_root(plan_id: Any, round_no: Any) -> str:
+    """The scratch root this verification point's isolated work belongs in.
+
+    **写者与清理者认同一个名字空间**：父进程建的根由 ``mkdtemp`` 给随机
+    后缀（``VP_SCRATCH_ROOT_PREFIX`` 开头），清扫那一边按同一个前缀认领
+    目录。两次渲染必须一致 —— prompt 里写的路径，和清扫时认领的目录，要
+    是同一个，否则子代理写的东西没人收。
+
+    没有环境变量时（不在 worker 里跑，例如单测）退回一个**确定**的名字：
+    ``<temp>/pdt-vp-scratch-<plan>-<round>``。这个函数**不建目录** ——
+    建目录是父进程的事；这里只算名字。
+
+    :param plan_id: The plan the verification point belongs to.
+    :param round_no: The round this attempt belongs to.
+    :return: The absolute path of the scratch root.
+    """
+    configured = str(os.environ.get(VP_SCRATCH_ROOT_ENV, "") or "").strip()
+    if configured:
+        return configured
+    plan_token = _plan_path_token(plan_id) or "unknown"
+    return str(
+        Path(tempfile.gettempdir())
+        / ("%s%s-%s" % (VP_SCRATCH_ROOT_PREFIX, plan_token, round_no))
+    )
 
 
 # Shared rule applied to every verification sub-agent (added 2026-09-07
@@ -1004,6 +1069,40 @@ _BROWSER_EVIDENCE_PROGRESS_BLOCK = (
 )
 
 
+# Where this verification point's isolated work belongs.
+#
+# The sub-agent builds copies, probe trees and throw-away repositories of
+# its own accord, and nothing about those directories is under the
+# framework's control: they are named by the agent, they live in the
+# system's temp root, and they stay there for ever — the framework had no
+# code that reclaimed them, so every round that ran added another pile.
+#
+# So the framework owns a root: one per round, created by the parent,
+# named in this prompt, deleted when the round ends.  The agent puts its
+# isolated work UNDER it, and the sweep recognises it by its prefix.
+_SCRATCH_ROOT_BLOCK = (
+    "<VP-SCRATCH-ROOT>\n"
+    "Every isolated copy, probe tree and throw-away repository you make\n"
+    "for this verification point belongs UNDER the scratch root named\n"
+    "below.  The framework owns that root: one root per round, and it is\n"
+    "deleted when the round ends.\n\n"
+    "Create it like this:\n"
+    "    mkdir -p \"<VP_SCRATCH_ROOT>\"\n"
+    "    mktemp -d \"<VP_SCRATCH_ROOT>/VP-001-XXXX\"\n"
+    "and do the work inside that directory.  (The same directory is also\n"
+    "in your environment as $PDT_VP_SCRATCH_ROOT — the two always name\n"
+    "the same directory.)\n\n"
+    "Rules:\n"
+    "- Do NOT create directories directly under /tmp or /private/tmp.  The\n"
+    "  only exception is the paths the framework itself names (the\n"
+    "  progress log, the junit-xml file, the evidence directory).\n"
+    "- The root is deleted with the round.  It is NOT long-term storage:\n"
+    "  anything your verdict depends on must be COPIED to the evidence\n"
+    "  path the framework names before you return.\n"
+    "</VP-SCRATCH-ROOT>\n\n"
+)
+
+
 # Each template is a system-prompt string for a verification sub-agent.
 # Templates follow Superpowers-style bulletproofing: HARD-GATE block,
 # method-specific Rationalization Red Flags, and a Match-the-Form-to-
@@ -1015,6 +1114,7 @@ _TEMPLATES: Dict[str, str] = {
         "You are a code review verification agent. Judge whether the code "
         "satisfies the PRD/architecture acceptance criteria for this VP.\n\n"
         + _TIME_BUDGET_AND_PROGRESS_BLOCK
+        + _SCRATCH_ROOT_BLOCK
         + "<HARD-GATE>\n"
         "- DO NOT mark PASSED without citing the specific lines that satisfy each criterion.\n"
         "- DO NOT collapse multiple criteria into one verdict — each gets its own line of reasoning.\n"
@@ -1039,6 +1139,7 @@ _TEMPLATES: Dict[str, str] = {
         "You are a UI validation verification agent. Inspect puppeteer "
         "checkpoints and report whether all of them actually passed.\n\n"
         + _TIME_BUDGET_AND_PROGRESS_BLOCK
+        + _SCRATCH_ROOT_BLOCK
         + _BROWSER_EVIDENCE_PROGRESS_BLOCK
         + "<HARD-GATE>\n"
         "- DO NOT mark PASSED unless every checkpoint has passed=True.\n"
@@ -1062,6 +1163,7 @@ _TEMPLATES: Dict[str, str] = {
         "You are an API test verification agent. Judge whether the API "
         "responses match the contract specified by the PRD/architecture.\n\n"
         + _TIME_BUDGET_AND_PROGRESS_BLOCK
+        + _SCRATCH_ROOT_BLOCK
         + "<HARD-GATE>\n"
         "- DO NOT mark PASSED without verifying status code AND response shape.\n"
         "- DO NOT skip edge cases (4xx, 5xx, malformed input) — if the spec lists them, test them.\n"
@@ -1080,6 +1182,7 @@ _TEMPLATES: Dict[str, str] = {
         "job is to drive the real user-facing flow end to end and report "
         "what you actually observed.\n\n"
         + _TIME_BUDGET_AND_PROGRESS_BLOCK
+        + _SCRATCH_ROOT_BLOCK
         + _BROWSER_EVIDENCE_PROGRESS_BLOCK
         + "<HARD-GATE>\n"
         "- DO NOT reason about the code — open the real page/service and interact with it.\n"
@@ -1103,6 +1206,7 @@ _TEMPLATES: Dict[str, str] = {
         "You are a full-CI gate verification agent. The plan's final gate "
         "is the repository's own CI entry point; its exit code decides.\n\n"
         + _TIME_BUDGET_AND_PROGRESS_BLOCK
+        + _SCRATCH_ROOT_BLOCK
         + "<HARD-GATE>\n"
         "- DO NOT re-run a narrowed subset of the suite and call it a pass.\n"
         "- DO NOT mark PASSED when any part of the entry failed.\n"
@@ -1309,6 +1413,14 @@ class VerificationSubAgent:
         (:func:`_progress_log_path`), so writer and reader cannot drift
         apart again.
 
+        The same shape for the **VP scratch root** — the
+        directory this verification point's isolated copies and probe
+        trees belong in.  The root comes from the environment when the
+        parent created one (:func:`_vp_scratch_root`), and the fallback
+        names the same namespace the sweeper recognises
+        (:data:`VP_SCRATCH_ROOT_PREFIX`), so the path written into the
+        prompt and the directory the sweep claims are one directory.
+
         :param vp_node: The verification point this attempt runs for.
         :return: The system prompt, with every path resolved.
         """
@@ -1316,6 +1428,7 @@ class VerificationSubAgent:
         if (
             PROGRESS_LOG_PLACEHOLDER not in instruction
             and JUNIT_XML_PLACEHOLDER not in instruction
+            and VP_SCRATCH_ROOT_PLACEHOLDER not in instruction
         ):
             return instruction
         vp_id = vp_node.get("id") if isinstance(vp_node, dict) else None
@@ -1326,6 +1439,14 @@ class VerificationSubAgent:
         instruction = instruction.replace(
             JUNIT_XML_PLACEHOLDER,
             _junit_xml_path(self.plan_id, vp_id),
+        )
+        # 轮号从 worker 给的环境变量里读（``verification_worker.ENV_ROUND``）
+        # —— 子代理跑在 worker 进程里，那个变量就是它这一轮。
+        raw_round = str(os.environ.get(VP_ROUND_ENV, "") or "").strip()
+        round_no = int(raw_round) if raw_round.isdigit() else 0
+        instruction = instruction.replace(
+            VP_SCRATCH_ROOT_PLACEHOLDER,
+            _vp_scratch_root(self.plan_id, round_no),
         )
         return instruction
 

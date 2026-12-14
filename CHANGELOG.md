@@ -1418,6 +1418,34 @@ and this project adheres to
     belongs to a round that is still running, and a running round is not
     garbage.
 
+- **The verification points' own scratch space now belongs to the framework
+  (`backend/verification_subagent.py`, `backend/routes/verification.py`,
+  `backend/verification_worker.py`).** A verification sub-agent builds its
+  own isolated copies, probe trees and throw-away repositories, and nothing
+  about those directories was under the framework's control: the agent named
+  them, they lived in the **root** of the system's temporary directory, and
+  they stayed there for ever. The framework had no code that reclaimed them
+  at all, so every round that ran added another pile to a directory nothing
+  ever emptied.
+
+  * The parent creates **one scratch root per round** before the worker is
+    spawned and hands it over through the environment
+    (`PDT_VP_SCRATCH_ROOT`). The name is given by `mkdtemp`, so a round
+    number that runs backwards cannot make two rounds share one directory.
+  * Every template tells the sub-agent to build its isolated work **under**
+    that root (`<VP_SCRATCH_ROOT>/<vp-id>-XXXX`), and not to create
+    directories in the root of `/tmp` or `/private/tmp` at all. The root is
+    deleted with the round, so it is not long-term storage: whatever a
+    verdict depends on has to be copied to the evidence path the framework
+    names.
+  * The root is deleted when the worker's handle is released — the round's
+    ending, the parked round and the operator's stop each release it — and
+    a process that never started leaves no root behind.
+  * Before a new sandbox is built, the scratch roots that have been **idle**
+    for a day are swept away by the same rule as the worker's sandboxes: a
+    root whose files were written recently belongs to a round that is still
+    running, and a running round is not garbage.
+
 ## [0.2.1] - 2026-12-02
 
 **PDT 0.2.1 — one writer for the state, a queue in front of the verification

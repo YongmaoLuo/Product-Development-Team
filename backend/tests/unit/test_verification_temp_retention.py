@@ -11,19 +11,30 @@
 * ``<temp>/pdt-verification-worker-*/`` —— 验证 worker 写自己那份 state DB
   副本的沙箱。轮次结束之后副本一文不值（判决是以**事实**回传给父进程的），
   但目录自己不会消失，于是每一轮都在磁盘上留下一份完整的数据库副本。
+* ``<temp>/pdt-vp-scratch-*/`` —— **VP 的临时探针根**。验证点
+  子代理自己建的隔离拷贝、探针树、临时仓库原本落在临时目录的**根**下，名字
+  和生命周期都不受框架约束 —— 框架里没有任何回收它们的代码，于是每一轮都在
+  那堆上加一层。现在框架**拥有**一个根：一轮一个，父进程建、子代理往里建、
+  轮次结束删。
 
-这份测试钉五件事
+这份测试钉八件事
 ----------------
   1. 某一轮的证据目录**第一次出现**时，比它更旧的轮次被删掉；
   2. 留几轮由 ``PDT_TREE_GUARD_KEEP_ROUNDS`` 决定，默认 2；非法值回退默认值；
   3. **当前轮**（和比它更新的轮次）永远不被回收；
   4. 静止了一天的 worker 沙箱在**下一次**建沙箱时被清掉，还在用的不动；
   5. worker 结束（收尸）时，它的沙箱目录被删掉；进程没起来时，沙箱也不留下。
+  6. 派发出去的 worker 带着一个 **VP 探针根**，handle 上也带着它；
+  7. 静止了一天的 VP 探针根在**下一次**建沙箱时被清掉，还在用的不动；
+  8. 轮次收尸时，VP 探针根跟着 handle 一起走；prompt 里写的路径与清扫那
+     一边认领的目录是**同一个**名字空间。
 
 测的是**生产入口**：树护栏的钩子入口（``verification_tree_guard.main``）、
 建沙箱的那条路（``routes.verification._worker_sandbox_db``）、收尸的那条路
 （``routes.verification.reap_verification_round``）、派发的那条路
-（``routes.verification.spawn_verification_worker``）—— 不是直接摸内部函数。
+（``routes.verification.spawn_verification_worker``）、渲染 prompt 的那条路
+（``verification_subagent.VerificationSubAgent._system_instruction``）——
+不是直接摸内部函数。
 
 不变量
 ------
@@ -55,6 +66,8 @@ if str(_BACKEND_DIR) not in sys.path:
 import server as server_mod  # noqa: E402
 import executor_runtime  # noqa: E402
 import verification_tree_guard  # noqa: E402
+import verification_subagent as subagent_mod  # noqa: E402
+import verification_worker as worker_mod  # noqa: E402
 from routes import verification as routes_verification  # noqa: E402
 
 
@@ -376,9 +389,10 @@ class _FakeProcess:
 class _FakeHandle:
     """A handle that carries the worker's sandbox directory."""
 
-    def __init__(self, sandbox_dir: str) -> None:
+    def __init__(self, sandbox_dir: str, scratch_dir: str = "") -> None:
         self.fact_seq_start = 0
         self.sandbox_dir = sandbox_dir
+        self.scratch_dir = scratch_dir
 
 
 def _reap(monkeypatch, tmp_path: Path, handle: Any) -> Optional[Dict[str, Any]]:
@@ -468,4 +482,277 @@ def test_the_spawn_failure_leaves_no_sandbox_behind(tmp_path, monkeypatch):
 
     assert not sandbox.exists(), (
         "进程没起来，沙箱却留在磁盘上 —— 没有人会往里写，也没有人会读它"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 第三刀 —— VP 的临时探针根
+# ---------------------------------------------------------------------------
+#
+# 验证点子代理自己建的隔离拷贝 / 探针树落在临时目录的**根**下，名字和生命
+# 周期都不受框架约束 —— 框架源码里没有任何清理它们的代码，于是每一轮都在
+# 那堆上加一层。
+#
+# 现在框架**拥有**一个根：一轮一个，父进程建 → 经 env 传给 worker / VP 子
+# 代理 → prompt 里写死具体路径 → 轮次结束（handle 释放）删掉；建新根之前把
+# 一天前就静止的旧根清掉。
+
+
+def _fake_scratch_root(base: Path, name: str, age_seconds: float) -> Path:
+    """A VP scratch root that looks ``age_seconds`` old.
+
+    目录**和它里面的文件**都是那么老 —— 一个里面还有刚写过的文件的根是在
+    用的，不是遗留（那是另一条用例）。
+    """
+    directory = base / name
+    directory.mkdir(parents=True, exist_ok=True)
+    probe = directory / "probe"
+    probe.mkdir(parents=True, exist_ok=True)
+    (probe / "copy.txt").write_text("copy\n", encoding="utf-8")
+    stamp = time.time() - age_seconds
+    os.utime(probe / "copy.txt", (stamp, stamp))
+    os.utime(probe, (stamp, stamp))
+    os.utime(directory, (stamp, stamp))
+    return directory
+
+
+def _spawn_capture(monkeypatch) -> Dict[str, Any]:
+    """Fake the spawn so the test can look at what was handed to the child."""
+    captured: Dict[str, Any] = {}
+
+    class _Handle:
+        pid = 424242
+
+    def _fake_spawn(spec: Any) -> Any:
+        captured["spec"] = spec
+        return _Handle()
+
+    monkeypatch.setattr(executor_runtime, "spawn", _fake_spawn)
+    # 登记 handle 那一步要写库 —— 这条用例与库无关，让它变成空操作。
+    monkeypatch.setattr(
+        server_mod, "_register_verification_handle", lambda *a, **k: {},
+    )
+    return captured
+
+
+def test_the_spawned_worker_gets_a_vp_scratch_root(tmp_path, monkeypatch):
+    """派发出去的 worker 带着一个 VP 探针根，handle 上也带着它。
+
+    这个根归这一轮所有：父进程建、子代理往里建、轮次结束删。没有它，子代
+    理就在临时目录的根下自己建目录 —— 而那些目录没人认领，也就永远留在那里。
+    """
+    temp = _temp_dir(monkeypatch, tmp_path)
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(_state_db(tmp_path / "s.db")))
+    captured = _spawn_capture(monkeypatch)
+
+    handle = routes_verification.spawn_verification_worker(
+        PLAN_ID,
+        tmp_path / "plan",
+        tmp_path / "project",
+        epoch=1,
+        token="token-1",
+        round_number=1,
+    )
+
+    env = captured["spec"].env
+    root = env.get(subagent_mod.VP_SCRATCH_ROOT_ENV)
+    try:
+        assert root, (
+            "派发出去的 worker 没有拿到 VP 探针根 —— 子代理只能自己找地方建"
+            "隔离拷贝，于是那些目录谁也不收"
+        )
+        assert Path(root).name.startswith("pdt-vp-scratch-"), (
+            "VP 探针根没有落在框架认领的名字空间里：%s" % (root,)
+        )
+        assert Path(root).parent == temp, (
+            "VP 探针根不在系统临时目录下：%s" % (root,)
+        )
+        assert Path(root).is_dir(), "VP 探针根没有建起来"
+        assert getattr(handle, "scratch_dir", "") == str(root), (
+            "handle 上没有这个根 —— 父进程收尸时不知道该删哪个目录"
+        )
+    finally:
+        shutil.rmtree(str(root), ignore_errors=True)
+        sandbox = env.get("PDT_STATE_DB_PATH")
+        if sandbox:
+            shutil.rmtree(str(Path(sandbox).parent), ignore_errors=True)
+
+
+def test_the_vp_scratch_root_is_deleted_when_the_round_is_reaped(
+    tmp_path, monkeypatch,
+):
+    """worker 结束 → 它的 VP 探针根被删掉（与沙箱同理）。"""
+    sandbox = tmp_path / "pdt-verification-worker-done"
+    sandbox.mkdir()
+    (sandbox / "worker-scratch.db").write_text("scratch\n", encoding="utf-8")
+    scratch = tmp_path / "pdt-vp-scratch-done"
+    scratch.mkdir()
+    (scratch / "probe").mkdir()
+    handle = _FakeHandle(str(sandbox), str(scratch))
+
+    _reap(monkeypatch, tmp_path, handle)
+
+    assert not scratch.exists(), (
+        "worker 结束之后它的 VP 探针根还留在磁盘上 —— 根里的隔离拷贝是"
+        "临时的，判定读的是证据目录里的东西"
+    )
+
+
+def test_the_spawn_failure_leaves_no_vp_scratch_root_behind(
+    tmp_path, monkeypatch,
+):
+    """进程没起来 → 探针根也不留下（没人会往里建目录）。"""
+    temp = _temp_dir(monkeypatch, tmp_path)
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(_state_db(tmp_path / "s.db")))
+
+    def _boom(spec: Any) -> Any:
+        raise RuntimeError("the process could not be started")
+
+    monkeypatch.setattr(executor_runtime, "spawn", _boom)
+
+    with pytest.raises(RuntimeError):
+        routes_verification.spawn_verification_worker(
+            PLAN_ID,
+            tmp_path / "plan",
+            tmp_path / "project",
+            epoch=1,
+            token="token-1",
+            round_number=1,
+        )
+
+    leftovers = sorted(p.name for p in temp.iterdir() if p.is_dir())
+    assert leftovers == [], (
+        "进程没起来，VP 探针根却留在磁盘上 —— 没有人会往里建目录：%s"
+        % (leftovers,)
+    )
+
+
+def test_a_scratch_root_that_has_been_idle_for_a_day_is_deleted(
+    tmp_path, monkeypatch,
+):
+    """静止了一天的旧探针根 → 下一次建沙箱时被清掉。"""
+    temp = _temp_dir(monkeypatch, tmp_path)
+    stale = _fake_scratch_root(temp, "pdt-vp-scratch-stale", 25 * 3600)
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(_state_db(tmp_path / "s.db")))
+
+    sandbox = routes_verification._worker_sandbox_db()
+
+    assert sandbox is not None, "沙箱没有建起来，这条用例什么也没证明"
+    try:
+        assert not stale.exists(), (
+            "一个静止了一天的 VP 探针根没有在建下一个沙箱时被清掉 —— "
+            "每一轮都留下一整棵拷贝树"
+        )
+    finally:
+        shutil.rmtree(str(Path(sandbox).parent), ignore_errors=True)
+
+
+def test_a_scratch_root_that_was_used_an_hour_ago_survives(
+    tmp_path, monkeypatch,
+):
+    """一小时前用过的探针根还在 → 它不算遗留。"""
+    temp = _temp_dir(monkeypatch, tmp_path)
+    recent = _fake_scratch_root(temp, "pdt-vp-scratch-recent", 3600)
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(_state_db(tmp_path / "s.db")))
+
+    sandbox = routes_verification._worker_sandbox_db()
+
+    assert sandbox is not None
+    try:
+        assert recent.is_dir(), (
+            "一个一小时前还在用的探针根被清掉了 —— 清扫只该动真正静止的目录"
+        )
+    finally:
+        shutil.rmtree(str(Path(sandbox).parent), ignore_errors=True)
+
+
+def test_a_scratch_root_that_is_still_being_written_survives(
+    tmp_path, monkeypatch,
+):
+    """目录很旧、但里面的文件刚写过 → 它在用，不动它。
+
+    目录自己的 mtime 只在**增删**条目时变，而子代理往里写文件是在写一个
+    **已经存在**的文件 —— 目录的 mtime 于是会旧下去，尽管里面的东西刚刚被
+    写过。
+    """
+    temp = _temp_dir(monkeypatch, tmp_path)
+    busy = _fake_scratch_root(temp, "pdt-vp-scratch-busy", 25 * 3600)
+    (busy / "probe" / "fresh.txt").write_text("fresh\n", encoding="utf-8")
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(_state_db(tmp_path / "s.db")))
+
+    sandbox = routes_verification._worker_sandbox_db()
+
+    assert sandbox is not None
+    try:
+        assert busy.is_dir(), (
+            "一个还在被写的探针根被清掉了 —— 正在跑的轮次不是垃圾"
+        )
+    finally:
+        shutil.rmtree(str(Path(sandbox).parent), ignore_errors=True)
+
+
+def test_the_writer_and_the_cleaner_agree_on_one_namespace():
+    """写 prompt 的那一侧与清扫的那一侧认同**同一个**名字空间。
+
+    两边的拼写一旦漂移，子代理写的东西就没有人收 —— VP-032 的进度日志漂移
+    是同一类 bug。这里把两边的名字钉在一起：前缀、变量名、轮号变量。
+    """
+    assert (
+        subagent_mod.VP_SCRATCH_ROOT_PREFIX == routes_verification._VP_SCRATCH_PREFIX
+    ), (
+        "写 prompt 的前缀与清扫的前缀不是同一个 —— 子代理建的目录清扫认领"
+        "不到，那批目录又会留在磁盘上"
+    )
+    assert subagent_mod.VP_SCRATCH_ROOT_ENV == worker_mod.ENV_VP_SCRATCH_ROOT, (
+        "父进程写的变量与子代理读的变量不是同一个 —— 子代理读到的环境变量"
+        "永远是空的"
+    )
+    assert subagent_mod.VP_ROUND_ENV == worker_mod.ENV_ROUND, (
+        "轮号变量的两个拼写不是同一个 —— 退回来的根名会指向另一轮"
+    )
+
+
+def test_the_prompt_names_the_concrete_scratch_root(monkeypatch):
+    """prompt 里写的是 helper 算出来的那个根 —— 写者与读者不会漂移。"""
+    monkeypatch.delenv(subagent_mod.VP_SCRATCH_ROOT_ENV, raising=False)
+    agent = subagent_mod.VerificationSubAgent(
+        method="code_review", max_retries=1, plan_id="plan-alpha",
+    )
+    vp = {"id": "VP-032", "title": "t", "verification_method": "code_review"}
+
+    expected = subagent_mod._vp_scratch_root("plan-alpha", 0)
+
+    assert expected in agent._system_instruction(vp), (
+        "prompt 里没有那个根的具体路径 —— 子代理不知道该往哪里建隔离拷贝"
+    )
+    assert subagent_mod.VP_SCRATCH_ROOT_PLACEHOLDER not in agent._system_instruction(
+        vp,
+    ), "prompt 里还留着占位符 —— 子代理照着占位符建目录"
+
+    # 环境变量设了 → 它说了算（父进程建的那个根）。
+    monkeypatch.setenv(
+        subagent_mod.VP_SCRATCH_ROOT_ENV, str(Path(tempfile.gettempdir()) / "pdt-vp-scratch-xyz"),
+    )
+    rendered = agent._system_instruction(vp)
+    assert str(Path(tempfile.gettempdir()) / "pdt-vp-scratch-xyz") in rendered, (
+        "环境变量里的根没有出现在 prompt 里 —— prompt 与父进程建的不是同一个"
+    )
+
+
+def test_the_fallback_scratch_root_is_deterministic(monkeypatch):
+    """环境变量没设时，回退的根名是**确定的**，而且不建目录。"""
+    monkeypatch.delenv(subagent_mod.VP_SCRATCH_ROOT_ENV, raising=False)
+
+    first = subagent_mod._vp_scratch_root("plan-alpha", 3)
+    second = subagent_mod._vp_scratch_root("plan-alpha", 3)
+
+    assert first == second, (
+        "同一个计划同一轮算出两个根名 —— prompt 里写的路径和清扫时认领的"
+        "目录可能不是同一个"
+    )
+    assert Path(first).name.startswith(subagent_mod.VP_SCRATCH_ROOT_PREFIX), (
+        "退回来的根不在框架认领的名字空间里：%s" % (first,)
+    )
+    assert not Path(first).exists(), (
+        "算名字的那一步把目录建出来了 —— 建目录是父进程的事"
     )
