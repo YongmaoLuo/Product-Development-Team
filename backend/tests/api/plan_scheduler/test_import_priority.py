@@ -68,6 +68,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -287,21 +288,20 @@ def _queue_order() -> List[str]:
         conn.close()
 
 
-def _wait_for_row(plan_id: str, timeout: float = 10.0) -> List[Dict[str, Any]]:
-    """Wait for the worker to put the plan in the line, and return its row.
+def _wait_for_row(plan_id: str, worker, timeout: float = 30.0) -> List[Dict[str, Any]]:
+    """Synchronise with the worker, then read the row once.
 
-    The row is the worker's to write, and the worker writes it in its
-    own turn — so the case waits for it rather than expecting the
-    request that asked for the plan to have written it.
+    The row is the worker's to write (`fast_lane` hands the enqueue over with
+    `timeout=0`). A barrier is the right wait: the mailbox is FIFO, so it
+    cannot return before the enqueue ahead of it was carried out, it writes
+    nothing, and it cannot mask a missing enqueue the way a second enqueue
+    would.
     """
-    deadline = time.monotonic() + timeout
-    while True:
-        rows = _queue_rows(plan_id)
-        if rows:
-            return rows
-        if time.monotonic() >= deadline:
-            return rows
-        time.sleep(0.02)
+    assert worker.submit_barrier(timeout=timeout), (
+        "the scheduler worker did not reach the barrier; "
+        f"errors={worker.errors}"
+    )
+    return _queue_rows(plan_id)
 
 
 def _intent(plan_id: str) -> Optional[int]:
@@ -365,12 +365,12 @@ def test_import_persists_priority(
     assert _intent(ordinary_id) == 0
 
     # The priority is on the row, exactly as it was sent.
-    rows = _wait_for_row(prioritised_id)
+    rows = _wait_for_row(prioritised_id, worker)
     assert len(rows) == 1, f"expected one queue row, found {rows}"
     assert rows[0]["priority"] == -5
 
     # The default is the default.
-    assert _wait_for_row(ordinary_id)[0]["priority"] == 0
+    assert _wait_for_row(ordinary_id, worker)[0]["priority"] == 0
 
     # And the queue's own order puts the prioritised plan first.
     assert _queue_order() == [prioritised_id, ordinary_id]
@@ -397,7 +397,7 @@ def test_import_defaults_to_zero(
     plan_id = response.json()["plan_id"]
 
     assert _intent(plan_id) == 0
-    rows = _wait_for_row(plan_id)
+    rows = _wait_for_row(plan_id, worker)
     assert len(rows) == 1, f"expected one queue row, found {rows}"
     assert rows[0]["priority"] == 0
 
@@ -430,7 +430,7 @@ def test_extreme_priority_is_kept_verbatim(
 
     for label, value in extremes.items():
         assert _intent(plan_ids[label]) == value
-        rows = _wait_for_row(plan_ids[label])
+        rows = _wait_for_row(plan_ids[label], worker)
         assert len(rows) == 1, f"expected one queue row, found {rows}"
         assert rows[0]["priority"] == value
 
@@ -521,7 +521,11 @@ def test_a_scheduler_started_later_keeps_the_priority(
         "the production wiring did not build the scheduler engine"
     )
     try:
-        rows = _wait_for_row(plan_id)
+        # The engine this case started is the worker the wait talks to:
+        # there is no other one, and the `worker` fixture would have
+        # started a scheduler *before* the import — which is the very
+        # thing this case is about.
+        rows = _wait_for_row(plan_id, engine)
     finally:
         engine.stop()
         if runtime.conn is not None:
@@ -581,7 +585,7 @@ def test_config_change_does_not_affect_queued(
     monkeypatch.setenv("PDT_SCHEDULER_PRIORITY", "99")
 
     # The queued plan keeps the priority it was given.
-    rows = _wait_for_row(first_id)
+    rows = _wait_for_row(first_id, worker)
     assert len(rows) == 1, f"expected one queue row, found {rows}"
     assert rows[0]["priority"] == -5
 
@@ -594,7 +598,7 @@ def test_config_change_does_not_affect_queued(
     })
     assert second.status_code == 200, second.text
     second_id = second.json()["plan_id"]
-    assert _wait_for_row(second_id)[0]["priority"] == 0
+    assert _wait_for_row(second_id, worker)[0]["priority"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +630,7 @@ def test_reimport_does_not_duplicate(
     assert first.status_code == 200, first.text
     plan_id = first.json()["plan_id"]
 
-    rows = _wait_for_row(plan_id)
+    rows = _wait_for_row(plan_id, worker)
     assert len(rows) == 1, f"expected one queue row, found {rows}"
     assert rows[0]["priority"] == -5
     first_seq = rows[0]["seq"]
@@ -656,7 +660,70 @@ def test_reimport_does_not_duplicate(
     # The number the plan carries is the one the first import fixed.
     assert _intent(plan_id) == -5
 
-    rows = _wait_for_row(plan_id)
+    rows = _wait_for_row(plan_id, worker)
     assert len(rows) == 1, f"expected one queue row, found {rows}"
     assert rows[0]["priority"] == -5
     assert rows[0]["seq"] == first_seq
+
+
+# ---------------------------------------------------------------------------
+# 5 — the barrier waits for the worker, and writes nothing
+# ---------------------------------------------------------------------------
+
+
+#: The plan the first job is handed to the worker under.  It exists so
+#: that the worker binds itself — and with it opens this case's database
+#: in its WAL mode — before the case opens its own handle on it.
+_BINDING_PLAN = "plan-that-binds-the-engine"
+
+#: The plan the job ahead of the barrier is handed to the worker under.
+#: It is not a plan anybody imported: it only gives the worker something
+#: to do, and something to be held up by.
+_WAITING_PLAN = "plan-ahead-of-the-barrier"
+
+
+def test_the_barrier_waits_for_the_worker_and_writes_nothing(
+    isolated_plans_dir, checkout, monkeypatch, worker
+):
+    """The barrier is a wait, not a write.
+
+    The job ahead of the barrier is held in the queue by this case's own
+    write transaction, so the barrier cannot be answered before that job
+    has committed.  A barrier that answered without waiting would come
+    back at once and the row would not be there.
+    """
+    # The first job binds the engine, and with it creates this case's
+    # database in its WAL mode: two handles opening a brand-new database
+    # at the same time race for the journal-mode change, and this case's
+    # handle must not be the one that loses it.
+    assert worker.submit_enqueue(_BINDING_PLAN, 0, timeout=30), (
+        "the scheduler worker never carried the first job out; "
+        f"errors={worker.errors}"
+    )
+
+    holder = _open_state_db()
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        assert worker.submit_enqueue(_WAITING_PLAN, 0, timeout=0.0)
+        answered = {}
+        waiter = threading.Thread(
+            target=lambda: answered.setdefault(
+                "ok", worker.submit_barrier(timeout=30)
+            ),
+            daemon=True,
+        )
+        waiter.start()
+        time.sleep(0.2)
+        assert waiter.is_alive() and "ok" not in answered, (
+            "the barrier was answered while the job ahead of it was still "
+            f"waiting: {answered}"
+        )
+    finally:
+        holder.rollback()
+        holder.close()
+    waiter.join(30)
+    assert answered.get("ok") is True, "the barrier was never answered"
+    # The job queued ahead of the barrier committed: its row is there.
+    assert len(_queue_rows(_WAITING_PLAN)) == 1
+    # And the barrier wrote nothing.
+    assert _queue_rows("plan-that-was-never-imported") == []

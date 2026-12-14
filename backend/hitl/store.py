@@ -66,6 +66,15 @@ processes) are serialised by SQLite's own write lock plus
 ``busy_timeout`` — that is the cross-actor case, and it is what
 ``test_answer_cas`` exercises.
 
+The same lock serialises the connection's **lifetime** against every
+read and every write.  A background settlement thread (``hitl-dispatch``)
+commits through the caller's store while the caller may be closing it,
+and a close that is not serialised frees the handle under a ``COMMIT``
+that is still on its way to it — a use-after-free that killed CI run
+49175028481 (unit-10, SIGSEGV in :meth:`HitlStore._txn`).  So every
+access to ``self._conn`` happens under ``self._lock``, and ``close()``
+takes it too.
+
 ``_AUDIT_LOCK`` is module-level because an audit line must be whole:
 one ``write()`` of a complete line under ``O_APPEND``.  It is
 independent of the transaction locks on purpose — a slow audit write
@@ -261,14 +270,34 @@ class HitlStore:
         # (check_same_thread=False), so two threads must not drive one
         # transaction.
         self._lock = threading.RLock()
+        # Whether the connection has already been closed.  ``close()``
+        # is idempotent, so this is what turns a second close into a
+        # no-op instead of a second trip over a freed handle.
+        self._closed = False
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def close(self) -> None:
-        """Close the underlying connection."""
-        self._conn.close()
+        """Close the underlying connection — once, and under the lock.
+
+        The lock is what makes this safe: the connection is shared with
+        worker threads, and a settlement thread may be inside
+        ``BEGIN IMMEDIATE`` … ``COMMIT`` on it right now.  Closing
+        without the lock frees the handle under that ``COMMIT`` — the
+        use-after-free that killed CI run 49175028481 (unit-10,
+        SIGSEGV in :meth:`_txn`, on the ``COMMIT`` at the end of
+        ``mark_unroutable``).
+
+        Closing twice is not an error: the second call finds the store
+        already closed and returns.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._conn.close()
 
     def __enter__(self) -> "HitlStore":
         return self
@@ -286,14 +315,19 @@ class HitlStore:
         ``None`` is the documented answer for "no such decision" — an
         unknown id is an ordinary outcome (a stale card, a CLI pointed
         at a database that was reset), not an error.
+
+        The read happens under ``self._lock``, like every other access
+        to the connection: a read that is not serialised against
+        ``close()`` is a read on a handle that may already be freed.
         """
-        row = self._conn.execute(
-            "SELECT * FROM plan_decisions WHERE decision_id = ?",
-            (decision_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return Decision.from_row(row)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM plan_decisions WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return Decision.from_row(row)
 
     def list_by_plan(
         self,
@@ -314,7 +348,10 @@ class HitlStore:
             sql += " AND status = ?"
             params.append(DecisionStatus(status).value)
         sql += " ORDER BY created_at, decision_id"
-        return [Decision.from_row(row) for row in self._conn.execute(sql, params)]
+        with self._lock:
+            return [
+                Decision.from_row(row) for row in self._conn.execute(sql, params)
+            ]
 
     def list_open_all(self) -> List[Dict[str, Any]]:
         """Return every open decision, across every plan, oldest first.
@@ -348,8 +385,9 @@ class HitlStore:
             f"FROM plan_decisions WHERE status IN ({placeholders}) "
             "ORDER BY created_at, decision_id"
         )
-        rows = self._conn.execute(sql, list(_OPEN_STATUSES))
-        return [dict(row) for row in rows]
+        with self._lock:
+            rows = self._conn.execute(sql, list(_OPEN_STATUSES))
+            return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Writes

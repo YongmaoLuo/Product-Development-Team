@@ -76,11 +76,15 @@ HOLD_SECONDS = 8.0
 #: part of a write that is NOT serialised by the database, so it is the
 #: part that can show whether two plans are writing at the same time.
 #:
-#: A few milliseconds are asked for and rather more are delivered — the
-#: operating system's timer is coarse — but the point is only that the
-#: announcement costs the same in every run, so the ratio below is a
-#: fact about the lock rather than about the speed of the machine.
-ANNOUNCEMENT_SECONDS = 0.003
+#: The announcement has to **dominate** the part that is serialised — the
+#: commit — or the ratio below measures the disk and not the lock.  At
+#: 3 ms it did not: on the 4-vCPU runner the concurrent run came back at
+#: 2.15x the serial baseline (CI run 49206890543: 0.898 s against
+#: 1.933 s) and the case failed for a reason that had nothing to do with
+#: the code under test.  20 ms is 8 s of announcement across the 400
+#: writes, which held the ratio at 4-5x both on an idle machine and on
+#: one at load 28 — the margin this comparison needs.
+ANNOUNCEMENT_SECONDS = 0.02
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +245,7 @@ def test_eight_threads_on_one_plan(isolated_data_root, make_plan) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.time_sensitive
 def test_cross_plan_is_not_serialised(isolated_data_root, make_plan) -> None:
     """Eight plans, fifty writes each: the writers overlap.
 

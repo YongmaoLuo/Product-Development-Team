@@ -9,6 +9,20 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **worker 线程的结果在回传途中丢失时，验证 attempt 不再挂住
+  （`backend/verification_subagent.py`）。** `asyncio.to_thread` 通过
+  `call_soon_threadsafe` 把 worker 的结果交回事件循环；这条唤醒一旦丢失，
+  等待方就会一直坐到 work clock（约 13 分钟）耗尽，而不是失败 —— 这正是
+  2026-12-14 那次 CI 在 `Unit tests (root-4)` 里被 pytest 的 60 秒超时杀掉
+  的形状。现在结果先放进一个普通 future，由事件循环按自己的定时节拍来取，
+  唤醒丢失只值一个轮询间隔，而不是整份预算；`StopIteration` /
+  `GeneratorExit` 一律归一成 `RuntimeError`；worker 死了却没留下结果时，
+  future 也会带着错误收尾而不是空转。新增的
+  `backend/tests/unit/test_worker_result_delivery.py` 钉住这三条，并以
+  `asyncio.to_thread` 作对照组：同样丢掉唤醒时它必须仍然超时。
+
 ### 判定语义变更
 
 - **配额停驻现在能穿过「provider → 停驻臂」之间的最后六条支路

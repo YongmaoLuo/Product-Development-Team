@@ -29,6 +29,8 @@ it before a PASSED is honoured.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import functools
 import json
 import logging
@@ -296,6 +298,124 @@ def _marshal_safe_on_worker_thread(func: Any) -> Any:
             ) from exc
 
     return _wrapper
+
+
+#: How often the event loop looks for a worker thread's outcome.
+#:
+#: Short enough that a lost wake-up costs one beat instead of the whole
+#: work-clock budget; long enough that a dispatch which runs for minutes
+#: does not keep the loop busy waking up for nothing.
+_WORKER_RESULT_POLL_SECONDS = 0.05
+
+
+def _run_in_thread_lossproof(func: Any, /, **kwargs: Any) -> "asyncio.Future":
+    """Run ``func`` on a worker thread; deliver its outcome without a wake-up.
+
+    ``asyncio.to_thread`` hands the outcome back through
+    ``_chain_future`` → ``call_soon_threadsafe``.  That hand-back can be
+    lost (a cancelled destination, a dead self-pipe), and when it is, the
+    future is never resolved and the awaiting task parks until the work
+    clock — ~13 minutes — runs out.  This version does not need the
+    wake-up at all: the outcome is parked in a plain ``Future`` the loop
+    polls on its own ``call_later`` beat, so a lost wake-up costs one
+    poll interval instead of the whole budget.
+
+    Cancelling the returned future stops the polling.  The worker thread
+    keeps running to completion, exactly as it does with
+    ``asyncio.to_thread`` — a thread cannot be cancelled from outside.
+    """
+    loop = asyncio.get_running_loop()
+    outcome: "concurrent.futures.Future" = concurrent.futures.Future()
+    afut: "asyncio.Future" = loop.create_future()
+    # ``asyncio.to_thread`` runs the callable in a copy of the caller's
+    # context, and that copy is load-bearing: the usage registry reads
+    # the plan/task binding out of a ContextVar on the worker side
+    # (``coding_tool`` takes the same copy for its own dispatch).  A raw
+    # thread inherits nothing, so the copy is taken here, in the
+    # caller's thread, exactly where ``to_thread`` takes it.
+    ctx = contextvars.copy_context()
+
+    def _worker() -> None:
+        try:
+            result = ctx.run(func, **kwargs)
+        except BaseException as exc:
+            try:
+                outcome.set_exception(exc)
+            except BaseException:
+                # A ``StopIteration`` cannot be set on some future
+                # types; the plain one below always takes it, but the
+                # fallback keeps the outcome non-empty either way.
+                try:
+                    outcome.set_exception(RuntimeError(repr(exc)))
+                except BaseException:
+                    pass
+        else:
+            try:
+                outcome.set_result(result)
+            except BaseException:
+                pass
+
+    def _deliver() -> None:
+        exc = outcome.exception()
+        if exc is None:
+            afut.set_result(outcome.result())
+            return
+        if isinstance(exc, (StopIteration, GeneratorExit)):
+            # Neither can be handed to an asyncio Future as they are:
+            # a ``StopIteration`` makes ``set_exception`` raise a
+            # TypeError there, and a ``GeneratorExit`` inside a
+            # coroutine closes it.  Both become the RuntimeError the
+            # awaiting side already knows how to catch.
+            afut.set_exception(
+                RuntimeError(
+                    f"{getattr(func, '__name__', repr(func))} ended with "
+                    f"{type(exc).__name__}({exc!r}) on a worker thread; it "
+                    f"cannot be set on an asyncio.Future, so it is "
+                    f"normalised to RuntimeError here"
+                )
+            )
+            return
+        afut.set_exception(exc)
+
+    def _drain() -> None:
+        if afut.done():
+            return
+        try:
+            if outcome.done():
+                _deliver()
+                return
+            if not worker.is_alive():
+                # The worker is gone and left nothing behind: the
+                # outcome was lost in a way this helper cannot repair.
+                # Resolving with an error beats polling for ever.
+                afut.set_exception(
+                    RuntimeError(
+                        "the worker thread finished without producing an "
+                        "outcome"
+                    )
+                )
+                return
+        except BaseException as exc:
+            # The drain must never die: a drain that dies stops the
+            # polling, and a stopped polling is the very hang this
+            # helper exists to remove.
+            if not afut.done():
+                afut.set_exception(
+                    RuntimeError(
+                        f"the worker outcome could not be delivered: {exc!r}"
+                    )
+                )
+            return
+        loop.call_later(_WORKER_RESULT_POLL_SECONDS, _drain)
+
+    worker = threading.Thread(
+        target=_worker,
+        daemon=True,
+        name="verification-worker",
+    )
+    worker.start()
+    loop.call_soon(_drain)
+    return afut
 
 
 def _verification_point_anchor(vp_node: Dict[str, Any]) -> str:
@@ -2624,7 +2744,7 @@ class VerificationSubAgent:
                     # 的上下文，工具在 dispatch 里读得到它、并把真正作答
                     # 的会话 id 写回句柄。
                     response_dict = await _await_under_work_clock(
-                        asyncio.to_thread(
+                        _run_in_thread_lossproof(
                             _marshal_safe_on_worker_thread(
                                 functools.partial(
                                     query_json_in_session,
