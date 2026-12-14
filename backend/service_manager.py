@@ -7720,13 +7720,16 @@ def read_round_pins(plan_dir: Path) -> List[Dict[str, Any]]:
     """Every pin this plan has, expired ones included.
 
     A damaged pin file is not a verdict: it reads as "no pins", so a
-    corrupt file can never keep a service alive for good.
+    corrupt file can never keep a service alive for good.  "Damaged"
+    covers a file that is not text at all -- it never raises, because
+    the reader is a sweep that runs in another process, and one broken
+    file must not take the sweep down with it.
     """
     try:
         data = json.loads(
             round_pins_path(plan_dir).read_text(encoding="utf-8"),
         )
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
     pins = data.get("pins") if isinstance(data, dict) else None
     if not isinstance(pins, list):
@@ -7817,6 +7820,62 @@ def _runtimes_of(runtimes: Any) -> List[ServiceRuntime]:
     return [r for r in candidates if r is not None]
 
 
+def _keep_the_later_expiry(
+    plan_dir: Path, round_token: str, pins: List[Dict[str, Any]],
+) -> None:
+    """Never shorten a protection that has already been granted.
+
+    A pin is a promise made to **another process**: "this process is
+    protected until then".  A round that pins the same process again
+    with a **shorter** lifetime must not take part of that promise
+    back -- the entry that is already there was written with a longer
+    lifetime, and shortening it would end the protection of a service
+    that is still in use.
+
+    The expiry only ever moves **forward**.  A shorter lifetime is not
+    a ceiling; it is only what an entry gets when it is written for the
+    first time.
+
+    The old entry is the one of the **same round** and the **same
+    process** -- a pin of another round speaks for another round, and a
+    pid alone is not an identity -- so the promise that is kept is the
+    promise that was made for this round's process.
+
+    Only the expiry is carried over.  Every other field of the entry is
+    what this round knows about the process now.
+    """
+    token = str(round_token or "")
+    later: Dict[Tuple[str, int], float] = {}
+    for pin in read_round_pins(plan_dir):
+        if str(pin.get("round_token") or "") != token:
+            continue
+        try:
+            pid = int(pin.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        try:
+            expires_at = float(pin.get("expires_at"))
+        except (TypeError, ValueError):
+            continue
+        key = (token, pid)
+        if expires_at > later.get(key, float("-inf")):
+            later[key] = expires_at
+    for pin in pins:
+        try:
+            pid = int(pin.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        old_expires_at = later.get((token, pid))
+        if old_expires_at is None:
+            continue
+        try:
+            new_expires_at = float(pin.get("expires_at"))
+        except (TypeError, ValueError):
+            continue
+        if old_expires_at > new_expires_at:
+            pin["expires_at"] = old_expires_at
+
+
 def pin_services_for_round(
     plan_dir: Path,
     round_token: str,
@@ -7848,6 +7907,14 @@ def pin_services_for_round(
     one plan directory — and the pins of *this* round are replaced, so a
     round that starts services again refreshes its own protection
     instead of stacking a second copy of it.
+
+    Refreshing never **shortens** the protection.  A pin is a promise
+    made to another process — "this process is protected until then" —
+    and a refresh that pulled the expiry backwards would take protection
+    back that was already granted, ending the protection of a service
+    that is still in use.  The expiry only ever moves forward: a shorter
+    lifetime is not a ceiling, it is only what an entry gets when it is
+    written for the first time.
 
     Returns the path of the pin file, or ``None`` when there was nothing
     to pin.  Never raises: a pin that cannot be written costs the
@@ -7893,6 +7960,7 @@ def pin_services_for_round(
         if str(pin.get("round_token") or "") != token
         and _pin_is_live(pin, now=now)
     ]
+    _keep_the_later_expiry(plan_dir, token, pins)
     _write_pins(plan_dir, kept + pins)
     return round_pins_path(plan_dir)
 
