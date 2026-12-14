@@ -637,6 +637,22 @@ class _EnqueueRequest:
     done: bool = False
 
 
+@dataclass
+class _Barrier:
+    """A no-op marker the worker answers when it reaches it in the mailbox.
+
+    It carries no fact of its own: the worker sets the event and moves on.
+    What it buys the caller is the worker's **turn** — the mailbox is FIFO,
+    so a barrier that has been answered means every item queued before it
+    has been carried out.
+
+    Attributes:
+        event: set by the worker when it reaches the barrier.
+    """
+
+    event: threading.Event = field(default_factory=threading.Event)
+
+
 # ---------------------------------------------------------------------------
 # The helpers
 # ---------------------------------------------------------------------------
@@ -2519,6 +2535,46 @@ class PlanSchedulerEngine:
             return False
         return bool(request.done)
 
+    def submit_barrier(
+        self,
+        *,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Wait for the worker to reach this point in the mailbox.
+
+        The mailbox is FIFO, so when the worker has answered the barrier it has
+        carried out every item queued before it. The barrier writes nothing — it
+        exists so a caller can wait for the worker's turn without polling the
+        state the worker owns, and without performing the operation it is waiting
+        for (which would mask that operation's own failure).
+
+        The wait is bounded, like the command's: a caller that asked for the
+        worker's turn must come back with an answer either way.
+
+        The barrier is **not** the switch.  A scheduler that is switched off
+        still has a worker, and that worker's turn still comes, so this says
+        nothing about whether the scheduler may run — only about where the
+        worker has got to.
+
+        Args:
+            timeout: how long to wait for the worker to answer; the
+                configuration's ``command_timeout_seconds`` when it is
+                omitted.
+
+        Returns:
+            ``True`` when the worker has reached the barrier by the time the
+            wait ended.  ``False`` when there is no live worker, or when the
+            wait ran out.
+        """
+        if self._thread is None or not self._thread.is_alive():
+            return False
+
+        request = _Barrier()
+        self._mailbox.put(request)
+
+        limit = self._command_timeout() if timeout is None else float(timeout)
+        return request.event.wait(timeout=limit)
+
     # ------------------------------------------------------------------
     # The read model
     # ------------------------------------------------------------------
@@ -2827,6 +2883,10 @@ class PlanSchedulerEngine:
             if isinstance(item, _EnqueueRequest):
                 self._handle_enqueue(item)
                 continue
+            if isinstance(item, _Barrier):
+                # The barrier answers the worker's turn and writes nothing.
+                item.event.set()
+                continue
             self._handle_command(item)
 
     def _recover_safely(self) -> None:
@@ -2874,9 +2934,16 @@ class PlanSchedulerEngine:
         leave its caller waiting for an answer that is not coming.
         """
         if not self._bound:
-            # The scheduler may not run: there is no queue to write on.
-            # The plan is not lost — the tick reconciles the queue when
-            # the scheduler is switched on again.
+            # An enqueue can arrive in the worker's first moments, before the
+            # first tick has bound the engine.  The scheduler is on — the route
+            # only hands a plan over when it is — so the bind belongs here:
+            # dropping the job would keep the plan out of the line until the
+            # next tick, which is a whole cadence away, not a retry.
+            self._may_schedule()
+        if not self._bound:
+            # The scheduler is switched off, or the bind failed: there is no
+            # queue to write on.  The plan is not lost — the tick reconciles
+            # the queue when the scheduler is switched on again.
             request.done = False
             request.done_event.set()
             return
