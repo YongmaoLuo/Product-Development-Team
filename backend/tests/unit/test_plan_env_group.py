@@ -28,7 +28,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -274,11 +273,15 @@ def test_the_group_redirect_is_what_moves_the_plan_context(
 # ---------------------------------------------------------------------------
 
 
-def test_the_verification_settings_name_the_plan_directory_once():
+def test_the_verification_settings_name_the_plan_directory_once(tmp_path):
     """``PDT_VP_WRITE_SCOPE`` is the plan directory; there is no second copy."""
     from verification_subagent import SettingsJsonBuilder
 
-    plan_dir = Path(tempfile.mkdtemp(prefix="vp-plan-"))
+    # The plan directory lives in ``tmp_path``: a ``mkdtemp`` here left an
+    # empty directory in the operator's temp dir on **every** run, and
+    # nobody ever cleaned it up.
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
     builder = SettingsJsonBuilder(vp_id="VP-001", plan_id="p", plan_dir=plan_dir)
     path = builder.build()
     try:

@@ -201,6 +201,7 @@ __all__ = [
     "ENV_SEQ_START",
     "ENV_TOKEN",
     "ENV_TOOL",
+    "ENV_VP_SCRATCH_ROOT",
     "EXIT_CONFIG_ERROR",
     "EPOCH_UNRESOLVED_ERROR_KIND",
     "EXIT_QUOTA_WAIT",
@@ -284,6 +285,12 @@ ENV_RUNNER = "PDT_VERIFICATION_RUNNER"
 #: The sequence number the plan's facts have reached.  The worker
 #: continues the history instead of starting a second one.
 ENV_SEQ_START = "PDT_VERIFICATION_FACT_SEQ_START"
+
+#: The scratch root this round's verification points build their isolated
+#: copies and probe trees in.  The parent creates it (one root per round)
+#: and deletes it when the round ends; without it the sub-agent builds
+#: directories of its own in /tmp, and those stay there for ever.
+ENV_VP_SCRATCH_ROOT = "PDT_VP_SCRATCH_ROOT"
 
 #: The name of the variable that carries the configuration error code.
 #: It exists so the constants below can be read as one block.

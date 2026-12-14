@@ -6772,6 +6772,16 @@ _WORKER_SANDBOX_PREFIX = "pdt-verification-worker-"
 #: 轮次 —— 还在跑的轮次每一刻都在写它。
 _STALE_SANDBOX_SECONDS = 24 * 60 * 60
 
+#: VP 的临时探针根目录的名名前缀。验证点子代理要建隔离拷贝、探针树、临时
+#: 仓库 —— 那些目录归框架所有：**一轮一个根**，轮次结束就删（见
+#: ``_release_worker_sandbox``），建新根之前先把一天前就静止的旧根清掉（见
+#: ``_sweep_stale_vp_scratch_roots``）。
+#:
+#: 根**不按轮号命名**。轮号会回退（重跑、修复轮），按轮号命名的根会在两轮
+#: 之间撞名 —— 上一轮的残留被当成本轮的东西读。``mkdtemp`` 的随机后缀天生
+#: 避开这件事：同一个计划、同一个轮号，两次建根也是两个目录。
+_VP_SCRATCH_PREFIX = "pdt-vp-scratch-"
+
 
 def _sandbox_is_in_use(directory: Path, cutoff: float) -> bool:
     """Whether the sandbox's own files were written after ``cutoff``.
@@ -6836,11 +6846,61 @@ def _sweep_stale_worker_sandboxes(temp_dir: Optional[str] = None) -> List[str]:
     return removed
 
 
+def _sweep_stale_vp_scratch_roots(temp_dir: Optional[str] = None) -> List[str]:
+    """Delete the VP scratch roots that have been sitting still for a day.
+
+    语义与 :func:`_sweep_stale_worker_sandboxes` **完全一致**，只是对象换了：
+    沙箱是 worker 写自己那份 state DB 副本的地方，VP 的 scratch 根是验证点
+    子代理建隔离拷贝 / 探针树的地方。两者都是"一轮一份、轮次结束即无价值"，
+    两者都不受框架约束 —— 子代理自己建的目录，框架不认，也就不收。
+
+    静止的判据与沙箱共用同一个 helper（``_sandbox_is_in_use``）：目录自己的
+    mtime 只在**增删**条目时变，所以"静止"要问里面的文件。
+
+    只删**静止**的根：里面还在写文件的根属于一个还在跑的轮次 —— 正在跑的
+    轮次不是垃圾。删不掉也不算错 —— 目录留着，下一次清扫再试。
+
+    Args:
+        temp_dir: The directory to sweep; defaults to the system temp dir.
+
+    Returns:
+        The names of the directories that were deleted.
+    """
+    import tempfile
+
+    base = Path(temp_dir or tempfile.gettempdir())
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return []
+
+    cutoff = time.time() - _STALE_SANDBOX_SECONDS
+    removed: List[str] = []
+    for entry in entries:
+        if not entry.name.startswith(_VP_SCRATCH_PREFIX):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            if _sandbox_is_in_use(entry, cutoff):
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed.append(entry.name)
+    return removed
+
+
 def _remove_worker_sandbox(directory: Optional[str]) -> None:
     """Delete a worker sandbox directory, if there is one.
 
     Best-effort by design: a sandbox that will not go is a directory on
-    disk, not a reason to fail the round that just ended.
+    disk, not a reason to fail the round that just ended.  The same
+    helper deletes the round's VP scratch root — both are "a directory
+    that belongs to this round", and both are worthless once the round
+    is over.
     """
     if not directory:
         return
@@ -6851,15 +6911,17 @@ def _remove_worker_sandbox(directory: Optional[str]) -> None:
 
 
 def _release_worker_sandbox(handle: Any) -> None:
-    """Delete the sandbox the worker's handle carries, if it has one.
+    """Delete the directories the worker's handle carries.
 
-    The handle is the parent's handle on the worker, so the sandbox goes
-    with it: the worker's own writes live in it, and the round's
-    conclusions came back as facts long before.
+    The handle is the parent's handle on the worker, so **both** go with
+    it: the **sandbox** (the child's writes live in it) and the **VP
+    scratch root** (the sub-agent's isolated copies and probe trees live
+    in it).  The round's conclusions came back as facts long before.
     """
     if handle is None:
         return
     _remove_worker_sandbox(str(getattr(handle, "sandbox_dir", "") or ""))
+    _remove_worker_sandbox(str(getattr(handle, "scratch_dir", "") or ""))
 
 
 def _worker_sandbox_db() -> Optional[str]:
@@ -6900,6 +6962,9 @@ def _worker_sandbox_db() -> Optional[str]:
     # 新沙箱建起来之前，先把一天前就静止的旧沙箱清掉。建之前清，而不是建
     # 之后清：正在用的沙箱不动，正在建的沙箱也不动。
     _sweep_stale_worker_sandboxes()
+    # 同一把清扫的第二把：**VP 的临时探针根**（验证点子代理建隔离拷贝的地方）。
+    # 同样是"建之前清" —— 正在跑的轮次正在往它的根里写，那不是垃圾。
+    _sweep_stale_vp_scratch_roots()
 
     target_dir: Optional[Path] = None
     try:
@@ -6946,6 +7011,7 @@ def _verification_worker_env(
     runner: Optional[str] = None,
     state_db_path: Optional[str] = None,
     seq_start: int = 0,
+    scratch_root: Optional[str] = None,
 ) -> Dict[str, str]:
     """The environment the parent writes for the worker.
 
@@ -6988,6 +7054,11 @@ def _verification_worker_env(
     if state_db_path:
         # The child's writes go HERE, not to the operator's database.
         env["PDT_STATE_DB_PATH"] = str(state_db_path)
+    if scratch_root:
+        # 验证点子代理的临时探针根：隔离拷贝、探针树、临时仓库都建在它
+        # 下面，轮次结束它被删掉。没有它，子代理就在 /tmp 的根下自己建
+        # 目录 —— 而那些目录没人认领，也就永远留在那里。
+        env[_worker.ENV_VP_SCRATCH_ROOT] = str(scratch_root)
     return env
 
 
@@ -7028,6 +7099,12 @@ def spawn_verification_worker(
     # this round's facts are applied once, and an earlier round's facts
     # are not applied a second time.
     seq_start = _fact_seq_reached(plan_dir)
+    # 这一轮的 **VP 临时探针根**。父进程建，轮次结束随 handle
+    # 一起删 —— 验证点子代理在它下面建隔离拷贝 / 探针树（prompt 里写死了
+    # 这个路径）。名字由 ``mkdtemp`` 给随机后缀，不按轮号命名：轮号会回退。
+    import tempfile as _tempfile
+
+    scratch_root = _tempfile.mkdtemp(prefix=_VP_SCRATCH_PREFIX)
     env = _verification_worker_env(
         plan_id,
         plan_dir,
@@ -7043,6 +7120,7 @@ def spawn_verification_worker(
         runner=runner,
         state_db_path=sandbox,
         seq_start=seq_start,
+        scratch_root=scratch_root,
     )
     spec = executor_runtime.ExecutorSpec(
         # 2026-11-20 (process facts first): the token travels on the
@@ -7068,14 +7146,18 @@ def spawn_verification_worker(
         handle = executor_runtime.spawn(spec)
     except Exception:
         # 进程没起来 → 沙箱也没有存在的理由：没人会往里写，轮次也不会从
-        # 里面读出任何结论。
+        # 里面读出任何结论。VP 的探针根同理 —— 没人会往它下面建目录。
         if sandbox:
             _remove_worker_sandbox(str(Path(sandbox).parent))
+        _remove_worker_sandbox(scratch_root)
         raise
     handle.fact_seq_start = int(seq_start)
     # 沙箱目录跟着 handle 走 —— 父进程只有拿着 handle 才知道该在 worker 结束
     # 时删掉哪个目录。副本的判决早就以事实的形式回来了，副本本身一文不值。
     handle.sandbox_dir = str(Path(sandbox).parent) if sandbox else ""
+    # VP 探针根同样跟着 handle 走：轮次一结束，根里的隔离拷贝就一文不值 ——
+    # 判定读的是证据目录里的东西，不是临时拷贝。
+    handle.scratch_dir = str(scratch_root)
     # The record's role is the *stage* role — what this turn of the plan
     # is ("verification").  The process-ledger role is a different
     # vocabulary (the worker is an "executor" there), and it is the
