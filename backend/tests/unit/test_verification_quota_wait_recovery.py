@@ -343,6 +343,31 @@ def _verification_row(db_path: Path, plan_id: str = PLAN_ID) -> Dict[str, Any]:
     return row
 
 
+def _refusal_code(answer: Any) -> str:
+    """The error code the start path's refusal envelope carries.
+
+    The envelope is the authority's own: ``{"error": {"code", ...}}``.
+    Reading the CODE is what says WHICH gate refused — the phase
+    (``STATE_NOT_ALLOWED``) or the executor (``EXECUTOR_RUNNING``) — and
+    a bare 409 says neither.
+    """
+    raw = getattr(answer, "body", answer)
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("utf-8", "replace")
+    if not isinstance(raw, str):
+        return ""
+    try:
+        envelope = json.loads(raw)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(envelope, dict):
+        return ""
+    error = envelope.get("error")
+    if not isinstance(error, dict):
+        return ""
+    return str(error.get("code") or "")
+
+
 def _quota_signal() -> QuotaWaitExhausted:
     """The typed signal the providers' refusal becomes."""
     return QuotaWaitExhausted(
@@ -1165,6 +1190,86 @@ def test_the_auto_loop_parks_the_round_and_reaps_its_services(
     )
 
 
+def test_the_parked_round_is_still_resumable_when_its_teardown_lingers(
+    auto_plan_env, monkeypatch,
+):
+    """NEGATIVE CONTROL — a slow teardown must not make the round unresumable.
+
+    2026-12-14 (VP-027).  The case above asserts that a parked round is
+    resumable, but it WAITED for the parked STATUS — and that status is
+    published while the round is still winding down.  The round's own
+    end sequence (close the ledger, release the owner, REAP the
+    services) runs AFTER the publication, and the round's thread dies
+    only after all of that.
+
+    So a wait that reads the published status can hand the plan back to
+    the start path while the round still holds it, and the start path
+    answers ``409 EXECUTOR_RUNNING`` for a plan whose round is still
+    running.  That is the shard-level failure CI run 49159436763
+    recorded in unit-02.
+
+    This case pins that interleaving DETERMINISTICALLY instead of
+    leaving it to the scheduler: the round's own teardown — the reap of
+    the services the round started — is given a bounded linger, so the
+    round is still ALIVE after it has published the parked status.  A
+    wait that reads the published status resumes the plan while the
+    round still holds it and is refused; a wait that reads the round's
+    TERMINAL condition waits the teardown out, and the resume is
+    admitted and picks the same round back up.
+    """
+    import time
+
+    from routes import verification as routes_verification
+
+    _install_reading(monkeypatch, _exhausted_window_reading())
+    monkeypatch.setattr(
+        server_mod, "create_coding_tool", lambda *a, **k: _capacity_tool(),
+    )
+    monkeypatch.setattr(
+        server_mod, "_get_project_dir", lambda pid: auto_plan_env["project_dir"],
+    )
+
+    reaped: List[Any] = []
+
+    def _lingering_reap(*args: Any, **kwargs: Any) -> None:
+        # The round's OWN teardown, and it runs INSIDE the round's
+        # thread, right after the round published its parked status: for
+        # the length of this sleep the round is still alive and still
+        # holds the plan.
+        time.sleep(1.0)
+        reaped.append((args, kwargs))
+
+    monkeypatch.setattr(
+        server_mod, "_reap_managed_services", _lingering_reap,
+    )
+
+    request = server_mod.StartVerificationRequest(auto_fix=True)
+    routes_verification.start_verification(PLAN_ID, request)
+
+    _wait_for_the_round_to_settle(auto_plan_env)
+
+    row = _verification_row(auto_plan_env["db_path"])
+    assert row["verification_status"] == QUOTA_WAIT_PHASE, (
+        "the negative control only means something while the round really "
+        "parks (got "
+        f"{row['verification_status']!r})"
+    )
+
+    # The parked round is resumable EVEN SO: the start path admits it
+    # and picks the SAME round back up.
+    answer = routes_verification.start_verification(PLAN_ID, None)
+    status = getattr(answer, "status_code", 200)
+    assert status < 400, (
+        "the auto-loop's parked round must be resumable even while its "
+        "teardown is still running ("
+        f"status={status!r}, body={getattr(answer, 'body', answer)!r})"
+    )
+    assert answer["round"] == ROUND_N, (
+        "the parked round must resume IN PLACE (got "
+        f"{answer.get('round')!r})"
+    )
+
+
 def test_without_the_phase_move_the_auto_parked_round_is_refused(
     auto_plan_env, monkeypatch,
 ):
@@ -1213,30 +1318,96 @@ def test_without_the_phase_move_the_auto_parked_round_is_refused(
         "without the phase move the parked plan is refused — that is the "
         f"behaviour the fix replaced (status={status!r})"
     )
+    # The refusal must come from the PHASE, not from the executor.  The
+    # wait above waited for the round's END, so nothing is running any
+    # more and the only thing left to refuse the start is the routing
+    # phase the fix was supposed to move.  A bare 409 cannot say which
+    # gate refused — and under the OLD wait (which read the published
+    # status) the round was still alive, so the 409 could have been
+    # ``EXECUTOR_RUNNING`` for the wrong reason.
+    assert _refusal_code(answer) == "STATE_NOT_ALLOWED", (
+        "the refusal must be the phase's — the round is over, so the "
+        "executor cannot be what refused the start (got "
+        f"{_refusal_code(answer)!r})"
+    )
+
+
+#: The statuses that mean the round has reached an ENDING of its own.
+_SETTLED_STATUSES = (
+    QUOTA_WAIT_PHASE, "failed", "passed", "loop_stopped",
+)
 
 
 def _wait_for_the_round_to_settle(plan_env, timeout: float = 30.0) -> None:
-    """Wait for the route's background thread to finish its round.
+    """Wait for the round's TERMINAL condition — not for a published status.
 
     The auto path runs the round in a thread, so the assertion has to
-    wait for the TERMINAL condition — the round's own record — rather
-    than read it the instant the request returned.
+    wait for the round to be OVER rather than read it the instant the
+    request returned.
+
+    2026-12-14 (VP-027).  The round PUBLISHES its parked status while
+    it is still winding down: the status is written first, and only
+    then does the round close its ledger, release its owner and REAP
+    its services — and only after all of that does its thread die.
+
+    So the parked status is a fact about the MIDDLE of the round, not
+    about its end.  A wait that reads it can hand the plan back to the
+    start path while the round still holds the plan, and the start
+    path answers ``409 EXECUTOR_RUNNING`` for a plan whose round is
+    still running.  That is the shard-level failure CI run 49159436763
+    recorded in unit-02 — the same shape as the one in
+    ``test_execution_status_stopping.py`` ("the finalize clears it after
+    the reap and the requeue, so the assertion lost the race under CI
+    load").
+
+    The terminal condition is therefore the ONE the start path itself
+    reads — the facts that decide whether the plan is still occupied:
+
+    * ``_verification_process_is_alive`` — the round's own handle;
+    * ``_verification_start_in_progress`` — a start being served here;
+    * the plan's round lease — a lease held by ANOTHER process.
+
+    A lease of THIS process never blocks (its holder is us — see
+    ``routes/verification._round_lease_state``), so the third fact
+    normally holds by itself; it is read anyway, because a lease
+    another process holds is a round this process cannot see.
+
+    A wait that times out has to say WHICH fact was still true: "the
+    status never settled" and "the round's thread is still alive" are
+    different failures, and a reader who cannot tell them apart
+    cannot tell which one to fix.
     """
     import time
 
+    from routes.verification import _round_lease_state
+
     deadline = time.monotonic() + timeout
+    facts: Dict[str, Any] = {}
     while time.monotonic() < deadline:
         record = server_mod._verification_legacy_state.get(PLAN_ID) or {}
-        if str(record.get("verification_status") or "") in (
-            QUOTA_WAIT_PHASE, "failed", "passed", "loop_stopped",
+        status = str(record.get("verification_status") or "")
+        alive = bool(server_mod._verification_process_is_alive(PLAN_ID))
+        starting = bool(server_mod._verification_start_in_progress(PLAN_ID))
+        lease = _round_lease_state(server_mod._plan_dir(PLAN_ID))
+        blocking = bool(lease.get("blocking"))
+        facts = {
+            "status": status,
+            "the round's handle is alive": alive,
+            "a start is being served here": starting,
+            "the round lease is blocking": blocking,
+        }
+        if (
+            status in _SETTLED_STATUSES
+            and not alive
+            and not starting
+            and not blocking
         ):
             return
         time.sleep(0.05)
-    record = server_mod._verification_legacy_state.get(PLAN_ID) or {}
     raise AssertionError(
-        "the round did not settle within "
-        f"{timeout}s — its status is "
-        f"{record.get('verification_status')!r}"
+        f"the round did not settle within {timeout}s — "
+        f"a settled status is one of {sorted(_SETTLED_STATUSES)!r}, and "
+        f"the facts the start path reads are {facts!r}"
     )
 
 
