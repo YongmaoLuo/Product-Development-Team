@@ -10,6 +10,24 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- **A verification attempt no longer hangs when a worker thread's
+  result is lost on its way back to the event loop
+  (`backend/verification_subagent.py`).** `asyncio.to_thread` hands a
+  worker's outcome back through `call_soon_threadsafe`; when that
+  wake-up is lost, the awaiting task sits on the work clock (~13
+  minutes) instead of failing — which is the shape the 2026-12-14 CI
+  run showed as a 60-second pytest timeout in `Unit tests (root-4)`.
+  The outcome is now parked in a plain future the event loop polls on
+  its own timer, so a lost wake-up costs one poll interval instead of
+  the whole budget; `StopIteration` / `GeneratorExit` are normalised to
+  `RuntimeError`, and a worker that dies without leaving an outcome
+  also resolves with an error rather than polling for ever. The new
+  `backend/tests/unit/test_worker_result_delivery.py` pins all three,
+  with `asyncio.to_thread` as the control that must still time out
+  under the same broken wake-up.
+
 ### 判定语义变更
 
 - **The quota park now survives the last six branches between the
