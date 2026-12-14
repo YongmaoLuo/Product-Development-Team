@@ -25,6 +25,27 @@
 
 ### 判定语义变更
 
+- **`full_ci` 判据不再用「脚本名匹配」来判
+  （`backend/verification_plan_delta.py`、`backend/verification_agent.py`、
+  `backend/vp_definition_audit.py`、`backend/prompts.py`）。** 「
+  `expected_result` 点名的每个脚本都必须出现在 `ci_entry` 里」这条规则被删掉了，
+  它的 gap code `VP_DEFINITION_GAP_CODE_CI_ENTRY_SCRIPT_MISMATCH` 一起消失；取代它
+  的是 `VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH`。
+
+  那条规则是**代理指标** —— 它比的是名字，不是入口到底在做什么 —— 于是入口把活儿
+  转交给另一个脚本的判据被报成「缺那个脚本」（转交是真的：做出那个转交的就是入口
+  脚本自己的正文），而点名的脚本是空的、压根没点名、或者只在注释里被提一句的判据
+  却照样放行。取代它的是**读脚本正文**的语义审计：读入口脚本与它沿 `exec` /
+  `source` 转交出去的脚本，判「这条入口真的在执行 `expected_result` 声称的那件事」，
+  判「不」必须带一条 `file:line` 引用 —— 注释不算证据。
+
+  审计是 **fail-open** 的：provider 失败、超时、判不出来，以及判「不」却给不出
+  引用，一律**不拦**，判据照旧派发；只有明确判 `consistent: false` 且带引用才拦，
+  且走与形式缺口**同一条** `criterion_defect` 的路。这条规则对**所有** `full_ci`
+  判据生效，不只一条计划；审计走 `low` 档（`vp_definition_audit`）。
+  `backend/tests/unit/test_vp_definition_semantic_audit.py` 钉住委托链抓取、判定处理
+  与分派接线。
+
 - **配额停驻现在能穿过「provider → 停驻臂」之间的最后六条支路
   （`backend/verification_agent.py`、`backend/verification_subagent.py`、
   `backend/verification_executor.py`、`backend/verification_loop.py`、

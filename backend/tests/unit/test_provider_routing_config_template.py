@@ -86,6 +86,7 @@ EXPECTED_SCENES = {
     "service_restart": "medium",
     # --- Low-stakes auxiliary calls ---
     "summarizer": "low",
+    "vp_definition_audit": "low",
 }
 
 

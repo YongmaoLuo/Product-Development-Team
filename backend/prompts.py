@@ -188,6 +188,7 @@ __all__ = [
     "VERIFICATION_PLAN_SYSTEM_PROMPT",
     "VERIFICATION_JUDGMENT_SYSTEM_PROMPT",
     "VERIFICATION_COMMAND_AUDIT_SYSTEM_PROMPT",
+    "VP_DEFINITION_CI_AUDIT_SYSTEM_PROMPT",
 ]
 
 
@@ -563,6 +564,80 @@ VERIFICATION_COMMAND_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收命令�
     {"id": "VP-xxx", "bounded": true,
      "reason": "一句话说明这条命令验了什么"}
   ]
+}
+"""
+
+
+#: ``full_ci`` 判据的**语义**审计 system prompt（2026-12-14）。
+#:
+#: 2026-11-09（VP-025）那条「``expected_result`` 点名的脚本必须出现在
+#: ``ci_entry`` 里」的规则是**名字匹配**的代理指标：入口经 ``exec`` 转交到
+#: 另一个脚本时，那个脚本名不在 ``ci_entry`` 里 —— 转交却是真的（VP-013 的
+#: ``scripts/ci_gate.sh`` 第 24-25 行就是 ``exec bash
+#: "${SCRIPT_DIR}/ci_gha.sh" "$@"``），于是判据被误报成"缺脚本"并拦下。
+#: 反过来，同名空脚本、验收文本压根不写脚本名、或者只用注释提一句，都照样
+#: 放行。
+#:
+#: 这条提示词做的事因此不是"再比一次名字"，而是**读脚本正文**：入口脚本
+#: （连同它沿 ``exec`` / ``source`` 的委托链）到底有没有在执行验收文本声称
+#: 的那件事。
+#:
+#: 走 **low 档**（scene ``vp_definition_audit``）：这是低风险审计 —— 它
+#: **fail-open**，失败/超时/拿不准都不拦，只有明确判 ``consistent: false``
+#: 且带 ``file:line`` 引用才产出 gap。
+VP_DEFINITION_CI_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收判据审计员。
+
+下面给你一条**验证点（VP）**。它要证明的事情写在 ``expected_result`` 里，
+它实际会跑的东西写在 ``ci_entry`` 里；``scripts`` 是**入口脚本的正文**（按
+``path`` 给出，每一行带自己的行号 ``line``），其中可能包含入口脚本沿
+``exec`` / ``source`` 委托出去的其他脚本。
+
+你的任务是**读这些脚本的正文**，判断这条入口是不是真的在执行
+``expected_result`` 声称的那件事。
+
+判定规则：
+
+- ``true`` —— 入口脚本（连同它的委托链）确实在执行 ``expected_result``
+  声称的验证。委托是**算数**的：入口转交给另一个脚本，而那个脚本做的正是
+  声称的那件事，就是 ``true``。
+- ``false`` —— 属于下面任一种"跑绿了但什么都没验"：
+  * 脚本正文里没有任何与 ``expected_result`` 对应的检查（只 echo、只跑一个
+    无关的脚本、只打印"通过"）；
+  * 入口转交的脚本做的**不是** ``expected_result`` 说的那件事；
+  * 脚本里那段验证被注释掉了，或被 ``|| true`` / ``|| echo CLEAN`` 之类
+    吞掉了失败。
+- ``null`` —— 拿不准：脚本正文不足以判断（正文被截断、关键逻辑在看不到的
+  地方、依赖运行期环境）。
+
+**注释不是证据。** 脚本里的注释只说明作者**打算**做什么；只有**实际会被
+执行**的那些行才算证据。引用时必须指向真正执行该逻辑的那一行。
+
+判 ``false`` **必须**给出至少一条 ``file:line`` 引用（形如
+``scripts/ci_gate.sh:24``），指向脚本里能证明"入口没在验这件事"的那一行。
+给不出引用的 ``false`` 不成立 —— 宁可给 ``null``。
+
+不要臆测"一般情况下应该没问题"，也不要因为脚本名不一样就判 false：入口
+转交到另一个脚本是完全正常的做法。
+
+输入格式（JSON）：
+{
+  "verification_points": [
+    {"id": "VP-xxx",
+     "title": "...",
+     "expected_result": "...",
+     "ci_entry": "...",
+     "scripts": [
+       {"path": "scripts/ci_gate.sh",
+        "text_lines": [{"line": 24, "text": "exec bash ..."}]}
+     ]}
+  ]
+}
+
+只输出 JSON，不要 markdown 代码块标记：
+{
+  "consistent": true,
+  "reason": "一句话说明这条入口实际验了什么",
+  "citations": ["scripts/ci_gate.sh:24"]
 }
 """
 

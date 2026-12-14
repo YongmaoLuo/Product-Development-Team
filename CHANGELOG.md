@@ -30,6 +30,30 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A `full_ci` criterion is no longer judged by matching script names
+  (`backend/verification_plan_delta.py`, `backend/verification_agent.py`,
+  `backend/vp_definition_audit.py`, `backend/prompts.py`).** The rule that
+  required every script named in `expected_result` to appear in `ci_entry` is
+  gone, and its gap code `VP_DEFINITION_GAP_CODE_CI_ENTRY_SCRIPT_MISMATCH`
+  with it; the replacement carries `VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH`.
+  That rule was a proxy metric — it compared names, not what the entry
+  actually does — so it reported a criterion whose entry hands over to
+  another script as missing that script (the hand-over is real: it is the
+  entry script's own body that makes it), and it let a criterion through
+  when the named script was empty, unnamed, or merely mentioned in a
+  comment. The replacement reads the entry script's body and the scripts it
+  delegates to (`exec` / `source`), asks the model whether the entry really
+  executes what the criterion claims, and accepts a negative answer only
+  with a `file:line` citation — a comment is not evidence. The audit fails
+  open: a provider failure, a timeout, an inconclusive answer and a verdict
+  without a citation all leave the criterion dispatchable; only an explicit
+  `consistent: false` with a citation blocks it, through the same
+  `criterion_defect` path a formal gap takes. The rule applies to every
+  `full_ci` criterion rather than to one plan, and the audit runs on the
+  `low` tier (`vp_definition_audit`).
+  `backend/tests/unit/test_vp_definition_semantic_audit.py` pins the
+  delegation walk, the verdict handling and the dispatch wiring.
+
 - **The quota park now survives the last six branches between the
   provider and the park arm (`backend/verification_agent.py`,
   `backend/verification_subagent.py`, `backend/verification_executor.py`,

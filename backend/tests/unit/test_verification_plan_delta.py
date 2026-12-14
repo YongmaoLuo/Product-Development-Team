@@ -1335,9 +1335,10 @@ def test_apply_delta_rejects_full_ci_addition_with_an_inconsistent_entry() -> No
     assert any("repo-relative" in gap for gap in gaps), (
         f"the rejection must say the entry is not repo-relative; got {gaps!r}"
     )
-    assert any("run_tests.sh" in gap for gap in gaps), (
-        f"the rejection must name the script the entry does not run; got "
-        f"{gaps!r}"
+    # 2026-12-14：这条判据被拒的理由**只有**绝对路径那一条了 —— 曾经还有
+    # 一条「入口没跑点名的脚本」，那条**名字匹配**规则已被语义审计取代。
+    assert not any("run_tests.sh" in gap for gap in gaps), (
+        f"the removed script-name rule must not survive here; got {gaps!r}"
     )
 
 

@@ -158,3 +158,11 @@ scenes:
   service_restart: medium
   # --- Low-stakes auxiliary calls ---
   summarizer: low
+  # full_ci 判据的**语义**审计（2026-12-14）：读入口脚本的正文（沿
+  # exec / source 委托链 1-2 层），判「这条入口真的在验它声称的事」。
+  #
+  # 走 low 档的理由：判据简单（读几段脚本正文，比一句「它在不在跑那件事」），
+  # 而且它 **fail-open** —— 失败/超时/拿不准都不拦，只有明确判
+  # ``consistent: false`` 且带 file:line 引用才产出 gap。判错的代价只是少
+  # 一条告警，不值得为它花高档的推理。
+  vp_definition_audit: low

@@ -74,7 +74,7 @@ import os
 import re
 import shlex
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from utils import atomic_io
@@ -112,16 +112,21 @@ _ID_RE = re.compile(r"^VP-(\d+)$")
 
 #: 命令行里"看起来是脚本"的 token（``*.sh`` / ``*.py``）。
 #:
-#: 2026-11-09（VP-025）：判据的**入口**与**验收文本**要能对上，判据就得
-#: 认得出"这条命令里提到了哪个脚本"。认脚本只认**后缀**（``.sh`` / ``.py``），
-#: 路径里的目录分隔符与连字符都算路径的一部分（``scripts/run_tests.sh`` 是
-#: 一个 token，不是三个）。
+#: 2026-11-09（VP-025）：判据的**入口**里出现的脚本必须是 repo-relative，
+#: 判据就得认得出"这条命令里提到了哪个脚本"。认脚本只认**后缀**（``.sh`` /
+#: ``.py``），路径里的目录分隔符与连字符都算路径的一部分
+#: （``scripts/run_tests.sh`` 是一个 token，不是三个）。
 #:
 #: 2026-11-24（VP-005）：这个正则**在 token 内部找**脚本路径（``finditer``），
 #: 不是拿它去**匹配整个 token**（``match``）。中文标点会粘在 token 上 ——
 #: 前缀匹配只看得见「run_ci.sh」这一段，看不见后面的「，全绿」，于是认出来的
 #: 脚本名被撑大；反过来 token 前面带中文标点时前缀匹配整个落空，点名的脚本
 #: 被静默漏认。
+#:
+#: 2026-12-14：这条正则现在**只**服务于绝对路径检查
+#: （:func:`_absolute_script_tokens`）。曾经还有一条「``expected_result``
+#: 点名的脚本必须出现在 ``ci_entry`` 里」的**名字匹配**规则用它 —— 那条规则
+#: 已被语义审计取代（见 :func:`vp_definition_gaps` 的 2026-12-14 段）。
 _SCRIPT_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]+\.(?:sh|py)\b")
 
 #: ``vp_definition_gaps`` 每一条 gap 的**机器可读标识**。
@@ -141,8 +146,21 @@ VP_DEFINITION_GAP_CODE_CI_ENTRY_MISSING = "vp_definition_gap_code_ci_entry_missi
 VP_DEFINITION_GAP_CODE_CI_ENTRY_ABSOLUTE_PATH = (
     "vp_definition_gap_code_ci_entry_absolute_path"
 )
-VP_DEFINITION_GAP_CODE_CI_ENTRY_SCRIPT_MISMATCH = (
-    "vp_definition_gap_code_ci_entry_script_mismatch"
+#: 2026-12-14：``full_ci`` 判据的**语义**不一致 —— 入口脚本（连同它的
+#: 委托链）没有在执行 ``expected_result`` 声称的那件事。
+#:
+#: 这条 code **取代**了 2026-11-09（VP-025）那条「脚本名匹配」规则
+#: （``vp_definition_gap_code_ci_entry_script_mismatch``）：名字匹配是**代理
+#: 指标** —— 写法不同（经 ``exec`` 转交、换同目录相对路径）就误报，同名空
+#: 脚本或压根不写脚本名就漏报。语义审计读的是脚本**正文**，判据是「入口
+#: 真的在验它声称的事」，并且只有**明确判 false 且带 ``file:line`` 引用**
+#: 才产出 gap。
+#:
+#: 语义审计的**生产**在 :mod:`vp_definition_audit`；code 登记在这里，是因为
+#: :data:`VP_DEFINITION_GAP_CODES` 是全仓唯一的 gap code 词汇表 —— 消费方靠
+#: 它分辨 gap 种类，code 不动。
+VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH = (
+    "vp_definition_gap_code_ci_entry_semantic_mismatch"
 )
 
 #: 全部 gap code —— 供"每条 gap 都带一个已知 code"这类自检用。
@@ -152,7 +170,7 @@ VP_DEFINITION_GAP_CODES: FrozenSet[str] = frozenset({
     VP_DEFINITION_GAP_CODE_API_TEST_ASSERTION,
     VP_DEFINITION_GAP_CODE_CI_ENTRY_MISSING,
     VP_DEFINITION_GAP_CODE_CI_ENTRY_ABSOLUTE_PATH,
-    VP_DEFINITION_GAP_CODE_CI_ENTRY_SCRIPT_MISMATCH,
+    VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH,
 })
 
 #: 增量新增的条目里，**原样**搬进新 VP 的可选字段（骨架之外的判据载荷）。
@@ -364,20 +382,6 @@ def _script_fragments(command: str) -> List[str]:
     return fragments
 
 
-def _script_names(command: str) -> List[str]:
-    """命令里提到的脚本名（basename，去重保序）。
-
-    取 basename 是因为判据比的是**脚本身份**而不是它的写法：入口写
-    ``scripts/run_tests.sh``、验收文本写 ``run_tests.sh``，说的是同一件事。
-    """
-    names: List[str] = []
-    for fragment in _script_fragments(command):
-        name = PurePosixPath(fragment).name
-        if name and name not in names:
-            names.append(name)
-    return names
-
-
 def _absolute_script_tokens(command: str) -> List[str]:
     """命令里以绝对路径出现的脚本片段。
 
@@ -425,17 +429,20 @@ def vp_definition_gaps(vp: Dict[str, Any]) -> List[str]:
     口径与 ``verification_ci_runner.validate_vp`` 一致：入口必须是一个
     **非空字符串**（空串、纯空白、非字符串都算没给）。
 
-    2026-11-09（VP-025）：入口**给了**还不够，它还得**说得清**。两条
-    **形式**规则（都不猜语义）：
+    2026-11-09（VP-025）：入口**给了**还不够，它还得**说得清**。一条
+    **形式**规则（不猜语义）：
 
     * ``ci_entry`` 里的脚本必须是 **repo-relative** —— 绝对路径是某台机器上
-      的路径，换个 checkout 就指向别的东西；
-    * ``expected_result`` 点名的脚本（``*.sh`` / ``*.py``）必须出现在
-      ``ci_entry`` 的脚本集合里 —— 入口跑的不是验收文本说的那件事时，
-      "跑绿了"证明不了任何东西。
+      的路径，换个 checkout 就指向别的东西。
 
-    ``expected_result`` 没点名任何脚本时只查第一条：没有点名就没有"漏掉"
-    可言，硬凑一个缺口就是假话。
+    ``expected_result`` 点名的脚本（``*.sh`` / ``*.py``）必须出现在
+    ``ci_entry`` 的脚本集合里 —— 这条规则曾经在这里（VP-025 的第二条），
+    **2026-12-14 被删掉了**：它是**名字匹配**的代理指标，既会误报（入口经
+    ``exec`` 转交到另一个脚本时，那个脚本名不在 ``ci_entry`` 里，转交却是
+    真的），也会漏报（同名空脚本、验收文本压根不写脚本名）。现在这件事由
+    :mod:`vp_definition_audit` 的**语义审计**负责 —— 读入口脚本的正文（沿
+    ``exec`` / ``source`` 委托链 1-2 层），判「入口真的在验它声称的事」，
+    要求给出 ``file:line`` 引用，失败/拿不准一律 fail-open。
 
     2026-11-24（VP-005）：gap 本身也得**机器可读**。每条 gap 以自己的 code
     开头（``VP_DEFINITION_GAP_CODE_*``），散文跟在后面：消费方靠 code 区分
@@ -481,30 +488,42 @@ def vp_definition_gaps(vp: Dict[str, Any]) -> List[str]:
                 "（整仓门禁的判定依据就是这条入口的退出码）",
             ))
         else:
-            # 2026-11-09（VP-025）：入口**跑的是什么**与验收文本**说的是什么**
-            # 必须对得上，否则这条判据"跑绿了"证明的根本不是它声称的那件事。
+            # 2026-11-09（VP-025）：入口写死了绝对路径 —— 判据说的是"跑的是
+            # 某个具体脚本"，写死的路径换台机器就指向别的东西。
             #
             # VP-025 的入口写的是绝对路径的 ``scripts/ci_gha.sh``（GHA 派发器，
             # 路径写死在那台机器上），验收文本点名的却是 ``grep_guard.sh`` 与
             # ``run_tests.sh``。以前这里只校验"是不是非空字符串"，于是这种形式
             # 冲突静默通过 —— 定义被判完整，跑起来才发现入口对不上。
+            #
+            # （这条规则当年还有第二条：**名字**匹配 —— 验收文本点名的脚本
+            # 必须出现在入口里。那一条 2026-12-14 已被语义审计取代，见下面
+            # 的注释。）
             for token in _absolute_script_tokens(entry):
                 gaps.append(_gap(
                     VP_DEFINITION_GAP_CODE_CI_ENTRY_ABSOLUTE_PATH,
                     "full_ci 的 ci_entry 必须是 repo-relative"
                     f"（不能是绝对路径）：{token}",
                 ))
-            entry_names = set(_script_names(entry))
-            expected = vp.get("expected_result")
-            expected_text = expected if isinstance(expected, str) else ""
-            for name in _script_names(expected_text):
-                if name in entry_names:
-                    continue
-                gaps.append(_gap(
-                    VP_DEFINITION_GAP_CODE_CI_ENTRY_SCRIPT_MISMATCH,
-                    "full_ci 的 ci_entry 未包含 expected_result 点名的脚本 "
-                    f"{name}（ci_entry={entry}）",
-                ))
+            # 2026-12-14：**名字匹配**那条规则在这里被删掉了。
+            #
+            # 曾经这里拿 ``expected_result`` 点名的脚本名去 ``ci_entry`` 的
+            # 脚本集合里比对，缺一个就报一条 gap。那是**代理指标**：它比的是
+            # 名字，不是"入口真的在跑哪件事"。
+            #
+            # 误报的方向很具体：VP-013 的入口是 ``bash scripts/ci_gate.sh``，
+            # 而 ``scripts/ci_gate.sh`` 的正文第 24-25 行就是
+            # ``exec bash "${SCRIPT_DIR}/ci_gha.sh" "$@"`` —— 转交是真的，
+            # 名字却在 ``ci_entry`` 里看不见，于是判据被判"缺脚本"并拦下。
+            # 漏报的方向同样具体：同名空脚本、``expected_result`` 压根不写
+            # 脚本名、或者只用注释提一句，都照样放行。
+            #
+            # 现在这件事由 :mod:`vp_definition_audit` 的**语义审计**负责：
+            # 读入口脚本的正文（沿 ``exec`` / ``source`` 委托链 1-2 层），
+            # 判"这条入口真的在验它声称的事"，并要求给出 ``file:line`` 引用。
+            # 审计**fail-open**（失败/超时/拿不准都不拦），只有明确判
+            # ``consistent: false`` 且带引用才产出 gap
+            # （:data:`VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH`）。
     return gaps
 
 
