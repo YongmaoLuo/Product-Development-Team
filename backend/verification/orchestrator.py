@@ -7888,6 +7888,16 @@ class VerificationOrchestrator:
             if r.get("status") == "FAILED"
             and str(r.get("id") or "").strip() not in void_vp_ids
         )
+        # 2026-12-15 (the void-VP false failure): the entries the report
+        # failed on.  The count above says how many of them are about a
+        # criterion the plan still asks for; this says whether the
+        # report's FAILED verdict is about *anything* at all — a report
+        # that says FAILED without a single FAILED entry is not a failed
+        # round, it is a report whose verdict nothing backs.
+        failed_entries = [
+            r for r in report.get("verification_results", [])
+            if str(r.get("status") or "") == "FAILED"
+        ]
         # 2026-12-12 (second review): the round's deviations are read
         # through the one export (:meth:`_deviation_entries`), so this
         # count and the reader's candidate list cannot disagree.
@@ -8069,9 +8079,38 @@ class VerificationOrchestrator:
         # stands on its own as well, so a report written before that
         # change — or by hand — cannot buy its way past the repair path
         # on its ``overall_status`` alone.
+        #
+        # 2026-12-15 (the void-VP false failure): the third disjunct is
+        # the same rule for a report that says **FAILED**.  The report's
+        # verdict is derived from its entries, and its entries may hold
+        # a verdict about a criterion the plan no longer requires — a
+        # retired point's stale failure, carried into the report from an
+        # older round's file.  On 2026-12-15 that is exactly what
+        # happened: 56 points judged, 56 passed, and one retired
+        # criterion's verdict from three days earlier made the report
+        # say FAILED, so a green round went down the failure path, bought
+        # no repair task (there was nothing to repair), and ended in a
+        # dead-end question to the operator.
+        #
+        # So the rule the failure count already follows is applied to the
+        # verdict as well: a report whose FAILED verdict is **entirely**
+        # about voided criteria is a report about nothing the plan asks
+        # for.  ``failed_count == 0`` says every FAILED entry is voided;
+        # ``failed_entries`` says the verdict is about something (a
+        # report that says FAILED without a single FAILED entry is not
+        # this case, and keeps its old behaviour).
+        #
+        # A **live** failure is untouched: it is in ``failed_count``, so
+        # the round still goes down the failure path and still buys its
+        # repair task.
         if deviation_count == 0 and (
             overall_status == "PASSED"
             or (overall_status == "PARTIAL" and failed_count == 0)
+            or (
+                overall_status == "FAILED"
+                and failed_count == 0
+                and bool(failed_entries)
+            )
         ):
             self._previous_failed_ids = None
             self._consecutive_same_failure_rounds = 0
@@ -8153,8 +8192,12 @@ class VerificationOrchestrator:
         # failure set here too, so the same-cause counter is not moved by
         # a criterion that does not exist and the repair path never sees
         # it.
+        #
+        # 2026-12-15: the subtraction goes through the one reader
+        # (:meth:`_live_failed_ids`) — the same set the auto-loop asks
+        # for, so the two cannot drift apart.
         current_failed_ids = (
-            self._extract_failed_ids(report) - void_vp_ids
+            self._live_failed_ids(report, void_vp_ids)
         )
         # 2026-10-22 (v2): the same-cause comparison is per
         # ``(verification point, failure class)`` pair. The pre-v2 code
@@ -9879,6 +9922,76 @@ class VerificationOrchestrator:
         for dev in self._deviation_entries(report):
             failed_ids.add(str(dev.get("vp_id") or ""))
         return {fid for fid in failed_ids if fid}
+
+    def _void_vp_ids(self, report: Dict[str, Any]) -> Set[str]:
+        """The criteria this round does not judge.
+
+        Two ways for a criterion to be gone, and they are the same thing
+        to the failure set: the plan **retired** it (``obsolete`` /
+        ``obsolete_reason``), or the plan **never wrote it down**
+        (:meth:`_undefined_vp_ids`).  A criterion that is not asked for
+        cannot be failed — so it is not a failure of the deliverable, it
+        is not a repair task, and it is not something the same-cause
+        counter may count.
+
+        The union is the one :meth:`check_cycle_conditions` builds for its
+        own exit payload; it is spelled once here so the two readers
+        cannot drift apart.
+
+        A plan we cannot read voids **nothing**: "the plan does not ask
+        for it" and "we could not read what the plan asks for" are
+        different facts (the same boundary
+        :meth:`_undefined_vp_ids` holds).
+
+        Returns:
+            The void criteria, as the plan spells them (stripped).
+        """
+        try:
+            return self._obsolete_vp_ids() | self._undefined_vp_ids(report)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[Verification] the void criteria could not be read — "
+                "nothing is voided (an unknown plan cannot excuse a "
+                "failure)",
+            )
+            return set()
+
+    def _live_failed_ids(
+        self, report: Dict[str, Any], void_vp_ids: Optional[Set[str]] = None,
+    ) -> set:
+        """The round's failure set, net of the criteria the plan voided.
+
+        2026-12-15.  :meth:`_extract_failed_ids` is the raw reading of
+        the report — it knows about ``timeout`` / ``SPLIT`` /
+        ``hard_timeout`` and about the ``rounds[-1].results`` fallback,
+        and it reads **no** instance state, so it works on a bare
+        orchestrator.  What it cannot know is which of the points it
+        found are still asked for: a criterion the plan retired (or
+        never defined) is not a failure of the deliverable, and one such
+        criterion is enough to send a whole green round down the failure
+        path.
+
+        This is the one reading of "this round's failures" that both the
+        criteria layer and the auto-loop use — the loop's
+        ``_round_failed_vp_ids`` asks the orchestrator for it rather
+        than re-deriving "failed" a second time.
+
+        Args:
+            report: The round's report.
+            void_vp_ids: The void criteria, when the caller already has
+                them (the criteria layer does).  Read from the plan when
+                not given.
+
+        Returns:
+            The ids that failed and are still asked for.
+        """
+        failed = self._extract_failed_ids(report)
+        if void_vp_ids is None:
+            void_vp_ids = self._void_vp_ids(report)
+        return {
+            fid for fid in failed
+            if str(fid).strip() not in void_vp_ids
+        }
 
     def _extract_failed_keys(self, report: dict) -> set:
         """The ``(verification point, failure class)`` pairs that failed.

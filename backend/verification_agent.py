@@ -3413,6 +3413,150 @@ def _derive_overall_status(entries: Any, deviations: Any = None) -> str:
     return "PASSED"
 
 
+def _drop_unasked_verdicts(
+    report_data: Dict[str, Any], execution_results: Dict[str, Any],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Take the criteria the judgment layer invented out of the round's report.
+
+    2026-12-15 (production incident — a plan whose verification round 3
+    judged 56 points and passed all 56).
+    The report it wrote
+    said ``FAILED`` — and it carried **three more entries than the round
+    judged**: VP-019, VP-026 and VP-027.  All three are criteria the plan
+    had retired in round 1 (``obsolete: true``), and VP-027's entry was the
+    *old* verdict from 2026-12-13 (a remote CI run that has been green
+    since — the root cause was fixed afterwards and the case passes at
+    HEAD).
+
+    **Where they came from** — not the ledger:
+
+    * the round's envelope (the account of what the round judged) held
+      exactly 56 entries, none of them those three (``executor_facts.jsonl``
+      — epoch 34, seq 4210 — ``verification_points`` 56 /
+      ``execution_results`` 56, all ``PASSED``);
+    * the round log has 56 ``vp_complete`` events and **no** execution
+      event for any of the three;
+    * the Phase-3 judgment layer runs as a coding agent with full tool
+      access, so it read ``verification_plan.json`` (59 points, three of
+      them marked obsolete) and the **previous** round's
+      ``verification_report.json`` — which still listed VP-027 as FAILED —
+      and wrote entries for three criteria this round never asked about.
+      Its own evidence line says so, verbatim: ``verifier ledger
+      (plans/.../verification_report.json#/verification_results/VP-027)``.
+
+    The judgment layer may **judge** this round's results; it may not
+    **add** criteria.  The round's ledger is the account of what the
+    round judged, and a verdict about a criterion the round never asked
+    about is not this round's evidence — it is a copy of an older file.
+    Left in, one retired criterion's stale verdict decides the whole
+    round: the derivation (:func:`_derive_overall_status`) reads the
+    entries, sees a FAILED one, and calls the round FAILED — while every
+    point the plan still asks for passed.
+
+    So the entries the round never asked about are taken out here — before
+    the verdict is derived, before the failure classes are backfilled,
+    before anything downstream reads the report.  The dropped ids are
+    handed back to the caller so the round can name them: the operator
+    still sees that the judgment layer went looking for criteria it was
+    not given.
+
+    The same rule applies to the requirement deviations: a deviation about
+    a criterion the round never asked about is not a deviation of this
+    round's deliverable either.
+
+    The scope is the round's own account of what it judged — the
+    envelope's points **and** its results.  When that account is empty
+    (no plan, no ledger) nothing is dropped: an unknown scope cannot
+    tell an invented entry from a real one.
+
+    Args:
+        report_data: The judgment layer's report.  Mutated in place.
+        execution_results: The round's execution envelope.
+
+    Returns:
+        ``(report_data, dropped_ids)`` — the report and the ids that were
+        taken out of it (sorted, unique).
+    """
+    points = execution_results.get("verification_points") or []
+    results = execution_results.get("execution_results") or []
+
+    judged: Set[str] = set()
+
+    def _add(entry: Any) -> None:
+        """The ids an envelope entry speaks about.
+
+        Three of them: the entry's own id, the clauses it was split into
+        (a split parent's aggregation rolls the clauses up into the
+        parent, and the per-clause deviation names the clause — not the
+        parent), and the criteria the entry's own deviations name.
+        """
+        if not isinstance(entry, dict):
+            return
+        vp_id = str(entry.get("id") or "").strip()
+        if vp_id:
+            judged.add(vp_id)
+        children = entry.get("child_results")
+        if isinstance(children, (list, tuple)):
+            for child in children:
+                _add(child)
+        deviations = entry.get("requirement_deviations")
+        if isinstance(deviations, (list, tuple)):
+            for deviation in deviations:
+                if not isinstance(deviation, dict):
+                    continue
+                named = str(
+                    deviation.get("verification_point_id") or ""
+                ).strip()
+                if named:
+                    judged.add(named)
+
+    for point in points:
+        _add(point)
+    for entry in results:
+        _add(entry)
+    for deviation in (execution_results.get("requirement_deviations") or []):
+        _add({"id": deviation.get("verification_point_id")})
+
+    if not judged:
+        # The round's scope is unknown (no plan, no ledger): nothing can
+        # be told apart from an invented entry.
+        return report_data, []
+
+    dropped: List[str] = []
+
+    entries = report_data.get("verification_results")
+    if isinstance(entries, list):
+        kept: List[Dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                kept.append(entry)
+                continue
+            vp_id = str(entry.get("id") or "").strip()
+            if vp_id and vp_id not in judged:
+                dropped.append(vp_id)
+                continue
+            kept.append(entry)
+        report_data["verification_results"] = kept
+
+    deviations = report_data.get("requirement_deviations")
+    if isinstance(deviations, list):
+        kept_deviations: List[Dict[str, Any]] = []
+        for deviation in deviations:
+            if not isinstance(deviation, dict):
+                kept_deviations.append(deviation)
+                continue
+            vp_id = str(
+                deviation.get("verification_point_id") or ""
+            ).strip()
+            if vp_id and vp_id not in judged:
+                dropped.append(vp_id)
+                continue
+            kept_deviations.append(deviation)
+        report_data["requirement_deviations"] = kept_deviations
+
+    return report_data, sorted(set(dropped))
+
+
 def _has_requirement_deviations(deviations: Any) -> bool:
     """Does this list hold a requirement deviation?
 
@@ -15311,6 +15455,34 @@ class Orchestrator:
                 for field in required_fields:
                     if field not in report_data:
                         raise ValueError(f"Missing required field: {field}")
+
+                # 2026-12-15 (the void-VP false failure): the judgment
+                # layer may judge this round's results; it may not **add**
+                # criteria.  It has the tool access to read the plan file
+                # and the previous round's report off disk, and on
+                # 2026-12-15 it did exactly that: it wrote entries for
+                # three criteria the plan had retired (VP-019 / VP-026 /
+                # VP-027), and the stale verdict of one of them decided the
+                # whole round — ``overall_status: FAILED`` for a round in
+                # which all 56 points the plan asks for passed.
+                #
+                # So the entries the round never asked about are taken out
+                # here, at the layer that lets them in, and the round's
+                # verdict is re-derived from what is left (the derivation
+                # reads the entries — the entries are the evidence).
+                report_data, invented_vp_ids = _drop_unasked_verdicts(
+                    report_data, execution_results,
+                )
+                if invented_vp_ids:
+                    print(
+                        "[Verification] the judgment layer wrote entries for "
+                        "criteria this round never asked about — dropped: "
+                        + ", ".join(invented_vp_ids)
+                    )
+                    report_data["overall_status"] = _derive_overall_status(
+                        report_data.get("verification_results", []),
+                        report_data.get("requirement_deviations"),
+                    )
 
                 # Trust the executor's PASSED verdicts. The Phase 3 LLM
                 # is instructed to act as a "senior QA engineer" and may

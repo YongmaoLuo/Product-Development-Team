@@ -175,9 +175,9 @@
     "ver-agents": {
       "label": "并行 VP Agent",
       "stage": "verification",
-      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:16191）。",
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:16363）。",
       "file": "backend/verification_agent.py",
-      "line": 16198,
+      "line": 16370,
       "anchor": "max_parallel=0"
     },
     "ver-verdicts": {
@@ -191,9 +191,9 @@
     "ver-repair": {
       "label": "修复回流",
       "stage": "verification",
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9254），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9268），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "file": "backend/verification_loop.py",
-      "line": 9254,
+      "line": 9268,
       "anchor": "def _get_pending_repair_tasks"
     }
   },

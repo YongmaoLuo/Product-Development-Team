@@ -2625,8 +2625,35 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # （仍是 `frontend/app.js` / `frontend/style.css` /
     # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
     # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-12-15（修「作废验证点的旧判词让一轮全绿的验证被判失败」）：本次改动
+    # 落在自动循环读「这一轮失败了哪些点」的那一处 —— 它向判据层要失败清单，
+    # 判据层现在给的是**扣掉作废点**的那一份（``_live_failed_ids``）：计划已经
+    # 作废（或从未定义）的判据不是这一轮的失败项。2026-12-15 那一轮就是这样把
+    # 一条 2026-12-13 的旧判词报成「1 个失败项（VP-027）」，并拿它问出了那句
+    # 死胡同问题。
+    #
+    # 改动该文件的提交清单因此是 `共 30 条`（上一条的 29 条 + 本次这一条），
+    # 最新一条按本 gate 的配对写法记为
+    # `592d1025 → a5691dfc038b`，与现钉值一致。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里
+    # 最后一个 sha256 —— 是
+    # `a5691dfc038b5c63bbbce2fba2b55c85f7c3abcaa4daab0206b192869d5cfce2`。
+    #
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
+    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
+    # 所记的那个提交之后；随后的 amend 改的是**本门禁文件**（把账本里的占位名
+    # 换成本次提交的提交号），不改 `backend/verification_loop.py`，所以最终的单
+    # 提交与它所记的那次提交在该文件上逐字节相同。
+    #
+    # 这是「移动冻结」而不是「放松门禁」：断言（mismatched == []）、被钉文件的范围
+    # （仍是 `frontend/app.js` / `frontend/style.css` /
+    # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
+    # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/verification_loop.py": (
-        "ca4ba0366d396bcb09927fbc42010461dd2dfa27d4d4b95f39e5486c381a2a0b"
+        "a5691dfc038b5c63bbbce2fba2b55c85f7c3abcaa4daab0206b192869d5cfce2"
     ),
 }
 
@@ -3670,6 +3697,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "592d1025",
     "d048dddf",
     "4c4e360f",
     "0334823e",
