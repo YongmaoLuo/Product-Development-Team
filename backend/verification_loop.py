@@ -8925,8 +8925,22 @@ def _round_failed_vp_ids(orch: Any, report: Any) -> set:
     ``None`` — revival off — if the orchestrator or the report is absent.
     Nothing here reads disk, which is the point: the round's verdict is a
     value the loop is already holding.
+
+    2026-12-15 (the void-VP false failure). The set asked for is now the
+    orchestrator's **live** failure set (``_live_failed_ids``) — the raw
+    one minus the criteria the plan voided (retired, or never defined).
+    The raw reading counted a retired criterion's stale verdict as this
+    round's failure, so the loop reported "1 个失败项（VP-027）" for a
+    round in which every point the plan asks for passed, and asked the
+    operator a question about a failure nobody could repair.
+
+    The orchestrator without that method (a stand-in, an older shape) is
+    asked for the raw set instead — the loop does not define "failed" on
+    its own either way.
     """
-    extractor = getattr(orch, "_extract_failed_ids", None)
+    extractor = getattr(orch, "_live_failed_ids", None)
+    if not callable(extractor):
+        extractor = getattr(orch, "_extract_failed_ids", None)
     if not callable(extractor) or not isinstance(report, dict):
         return None
     try:

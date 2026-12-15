@@ -25,6 +25,21 @@
 
 ### 判定语义变更
 
+- **计划仍然要求的判据全部通过的一轮，不再被作废判据的旧判词判成失败
+  （`backend/verification_agent.py`、`backend/verification/orchestrator.py`、
+  `backend/verification_loop.py`）。** 2026-12-15，一个验证轮 3 判了 56 个点、
+  56 个全过，报告却写着 `FAILED` —— 报告里多了**这一轮根本没判过的 3 条**：
+  计划在第 1 轮就作废的判据，其中一条还带着三天前的**旧**判词。这 3 条是
+  Phase 3 判定层自己写出来的：它有工具权限，读了计划文件和**上一轮**的报告，
+  就给没给过它的判据编了条目 —— 这一轮自己的账本里只有 56 条，轮次日志里这 3 条
+  一条执行事件都没有。现在三层一起守住这条线。判定层可以**判**这一轮的结果，
+  但不可以**加**判据：关于这一轮没问过的点的条目从报告里摘掉，判决按剩下的条目
+  重推（条目才是证据）。判据层按**自己**的「扣掉作废点」的计数说话：判决**全部**
+  落在作废（或从未定义）判据上的报告，说的是计划根本不再要求的事，这一轮判过；
+  真的失败、需求偏离，以及「自称 FAILED 却一条失败条目都没有」的报告，行为一律
+  保持原样。自动循环向判据层要同一份「扣掉作废点」的失败清单 —— 作废判据不再
+  被报成一个失败项，也不再拿它去问操作员那句死胡同问题。
+
 - **`full_ci` 判据不再用「脚本名匹配」来判
   （`backend/verification_plan_delta.py`、`backend/verification_agent.py`、
   `backend/vp_definition_audit.py`、`backend/prompts.py`）。** 「
@@ -1427,11 +1442,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2938`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2965`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3021`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3048`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

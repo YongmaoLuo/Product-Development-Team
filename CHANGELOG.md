@@ -30,6 +30,30 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A round in which every criterion the plan still asks for passed is no
+  longer failed by a retired criterion's stale verdict
+  (`backend/verification_agent.py`, `backend/verification/orchestrator.py`,
+  `backend/verification_loop.py`).** On 2026-12-15 a verification round 3
+  judged 56 points and all 56 passed — yet the report said `FAILED`, because
+  it carried three entries the round never judged: three criteria the plan
+  had retired in round 1, one of them holding the *old* verdict from three
+  days earlier. They came from the Phase-3 judgment layer, which has the
+  tool access to read the plan file and the previous round's report off disk
+  and wrote entries for criteria it was never given — the round's own
+  ledger held exactly 56, and the round log has no execution event for any
+  of the three. Three layers now hold the line. The judgment layer may
+  judge the round's results but may not add criteria: entries about points
+  the round never asked about are taken out of the report, and the round's
+  verdict is re-derived from what is left (the entries are the evidence).
+  The criteria layer decides the round by its own void-aware counts: a
+  report whose `FAILED` verdict is *entirely* about retired (or never
+  defined) criteria is a report about nothing the plan asks for, so the
+  round passes — while a live failure, a requirement deviation, and a
+  report that says `FAILED` without a single failed entry all keep their
+  previous behaviour. The auto-loop asks the orchestrator for the same
+  void-aware failure set, so a retired criterion is no longer reported as
+  a failure item and no longer opens a dead-end question to the operator.
+
 - **A `full_ci` criterion is no longer judged by matching script names
   (`backend/verification_plan_delta.py`, `backend/verification_agent.py`,
   `backend/vp_definition_audit.py`, `backend/prompts.py`).** The rule that
@@ -2027,10 +2051,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2938`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2965`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3021`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3048`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
