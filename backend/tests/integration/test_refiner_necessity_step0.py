@@ -380,6 +380,51 @@ def test_q4_merged_domain_is_declared_before_the_split():
 
 
 # ---------------------------------------------------------------------------
+# A finished task is not part of the batch the audit judges
+# ---------------------------------------------------------------------------
+
+
+def test_a_finished_task_does_not_drop_its_live_replacement():
+    """The live task survives the round; the cancelled one does not decide it.
+
+    2026-12-15, plan 20261023-PDT-MiniMax-Code-CLI: ``mcode-gap-12`` was
+    voided and the equivalent ``mcode-gap-12b`` was added in its place.
+    The audit called the live one the cancelled one's duplicate and
+    dropped it, and the round then removed it from the task table.
+
+    This drives the production entry — the refiner's own ``refine()`` —
+    so the verdict is checked where it is acted on, not only where it is
+    computed.
+    """
+    voided = _task(
+        id="mcode-gap-12",
+        title="Close the gap",
+        status="voided",
+        files_to_modify=["src/gap.py"],
+        test_command="pytest -q tests/test_gap.py",
+    )
+    live = _task(
+        id="mcode-gap-12b",
+        title="Close the gap",
+        status="pending",
+        files_to_modify=["src/gap.py"],
+        test_command="pytest -q tests/test_gap.py",
+    )
+    r = _refiner([{"tasks": [live]}])
+
+    out = _refine(r, [voided, live], last_task_id="mcode-gap-12b")
+
+    # The live task is still there: it was not the duplicate of a task
+    # that was cancelled before it existed.
+    assert "mcode-gap-12b" in [t["id"] for t in out]
+    assert out.necessity_audit["dropped_duplicates"] == []
+    # ...and it does not wait for the cancelled task.
+    by_id = {t["id"]: t for t in out}
+    assert by_id["mcode-gap-12b"]["depends_on"] == []
+    assert out.necessity_audit["serialized"] == {}
+
+
+# ---------------------------------------------------------------------------
 # The audit itself must never block the refinement
 # ---------------------------------------------------------------------------
 

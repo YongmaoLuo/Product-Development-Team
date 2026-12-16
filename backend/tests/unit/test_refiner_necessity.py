@@ -554,6 +554,111 @@ def test_q4_prefix_conflict():
 
 
 # ---------------------------------------------------------------------------
+# Finished tasks — the audit ignores them
+# ---------------------------------------------------------------------------
+
+
+def test_q1_a_finished_task_does_not_drop_the_live_one():
+    """A cancelled task is not the duplicate of the live task that replaced it.
+
+    2026-12-15, plan 20261023-PDT-MiniMax-Code-CLI: task ``mcode-gap-12``
+    was voided, and the equivalent task ``mcode-gap-12b`` was added in its
+    place — the same files, the same test command.  The audit read the
+    cancelled task as "the earlier task of the pair" and dropped the live
+    one as its duplicate; the round then removed it from the task table.
+    """
+    audit = audit_tasks(
+        [
+            {
+                "id": "mcode-gap-12",
+                "title": "Close the gap",
+                "files_to_modify": ["src/gap.py"],
+                "test_command": "pytest -q tests/test_gap.py",
+                "status": "voided",
+            },
+            {
+                "id": "mcode-gap-12b",
+                "title": "Close the gap",
+                "files_to_modify": ["src/gap.py"],
+                "test_command": "pytest -q tests/test_gap.py",
+                "status": "pending",
+            },
+        ],
+        project_index={},
+    )
+
+    # The live task is not a duplicate of a task that will never run
+    # again — and the finished task is not dropped either.
+    assert audit.droppable_task_ids == set()
+    assert audit.findings == []
+
+
+def test_q4_a_finished_task_is_not_a_contender():
+    """A live task does not wait for a task that will never run again.
+
+    2026-12-15, plan 20261023-PDT-MiniMax-Code-CLI: every finished task
+    that shared a write domain became a contender, so the serialisation
+    plan grew a hundred dependency edges — most of them pointing at rows
+    that can never run, and therefore blocking their downstream forever.
+    """
+    audit = audit_tasks(
+        [
+            {
+                "id": "1",
+                "title": "Write the parser",
+                "files_to_modify": ["src/pkg"],
+                "test_command": "pytest -q tests/test_parser.py",
+                "status": "voided",
+            },
+            {
+                "id": "2",
+                "title": "Write the parser helper",
+                "files_to_modify": ["src/pkg/helper.py"],
+                "test_command": "pytest -q tests/test_helper.py",
+                "status": "pending",
+            },
+        ],
+        project_index={},
+    )
+
+    # No conflict is reported against a task that cannot act on it, and
+    # the live task acquires no merged domain — and so no wait.
+    assert [f.rule for f in audit.findings] == []
+    assert audit.resolved_files == {}
+
+
+def test_q1_two_live_duplicates_still_drop_the_later_one():
+    """The rule does not weaken the duplicate check between live tasks.
+
+    The negative control: a task that carries **no** status is not
+    finished — it is audited like any other — so the later of two live
+    duplicates is still dropped.
+    """
+    audit = audit_tasks(
+        [
+            {
+                "id": "1",
+                "title": "Implement the login flow",
+                "files_to_modify": ["src/a"],
+                "test_command": "pytest -q tests/a",
+                "status": "pending",
+            },
+            {
+                "id": "2",
+                "title": "Add the login handler",
+                "files_to_modify": ["src/a"],
+                "test_command": "pytest -q tests/a",
+            },
+        ],
+        project_index={},
+    )
+
+    assert audit.droppable_task_ids == {"2"}
+    assert audit.findings[0].rule == "Q1"
+    assert audit.findings[0].detail == "duplicate file domain and command"
+
+
+# ---------------------------------------------------------------------------
 # Purity
 # ---------------------------------------------------------------------------
 
