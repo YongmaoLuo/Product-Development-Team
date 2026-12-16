@@ -5548,8 +5548,17 @@ def _restore_no_conclusion_verdicts(
     落进报告，买下一条去修一个没人验过的东西的任务（2026-11-18 的
     VP-032 就是这样长出一条针对交付物的修复任务的）。
 
-    还原的判定顺序是**五步**（VP-045 要求这个顺序是可检查的）：
+    还原的判定顺序是**账本优先 + 五步**（VP-045 要求这个顺序是可检查的）：
 
+      ⓪ **账本优先**（2026-12-16）：账本说 ``UNKNOWN`` 的点，判定层
+         写什么都是猜 —— 判定层的词表里没有 UNKNOWN（见上），所以一个
+         「执行器没判出来」的点，它只能猜一个 FAILED 或 PARTIAL。猜出来
+         的那个状态一律作废：还原成 ``UNKNOWN`` / ``infra`` /
+         ``deterministic``。这一步**先于**下面五步，与它们的顺序无关。
+         （2026-12-16 的两个例子都栽在这一步之前：一条被判定层写成
+         FAILED 并登记了一条需求偏离，一条被写成 PARTIAL —— 两条的账本
+         都是 ``UNKNOWN``，理由都是「执行器的裁决解析不出来」，而两条都
+         因此走进了失败路径。）
       ① 条目不是 ``FAILED`` → 跳过（只有被判失败的条目才可能是
          「被误判成失败」的那一条）；
       ② 条目**自述交付物缺陷** → 跳过（它说了交付物有毛病，说明它
@@ -5589,6 +5598,19 @@ def _restore_no_conclusion_verdicts(
     for entry in report_results:
         if not isinstance(entry, dict):
             continue
+        vp_id = str(entry.get("id") or "").strip()
+        # ⓪ 账本优先：账本说 UNKNOWN 的点，判定层写什么都是猜 ——
+        #    还原成 UNKNOWN / infra / deterministic，摘掉它的需求偏离。
+        ledger_entry = ledger.get(vp_id) if vp_id else None
+        if ledger_entry is not None and str(
+            ledger_entry.get("status") or ""
+        ).strip().upper() == VERDICT_UNKNOWN:
+            entry["status"] = VERDICT_UNKNOWN
+            entry["failure_class"] = INFRA_FAILURE_CLASS
+            entry["failure_class_source"] = DETERMINISTIC_FAILURE_CLASS_SOURCE
+            restored = True
+            restored_ids.add(vp_id)
+            continue
         # ① 只有 FAILED 的条目才可能被误判成失败。
         if str(entry.get("status") or "").strip().upper() != "FAILED":
             continue
@@ -5599,7 +5621,6 @@ def _restore_no_conclusion_verdicts(
         # ③ 条目没有**明说**本轮没拿到结论 → 没触发条件，不许动它。
         if not _contains_marker(text, NO_CONCLUSION_MARKERS):
             continue
-        vp_id = str(entry.get("id") or "").strip()
         source = ledger.get(vp_id)
         if source is not None and str(
             source.get("status") or ""
