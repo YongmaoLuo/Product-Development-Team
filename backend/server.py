@@ -2,6 +2,7 @@
 FastAPI Web Server for Spec-Driven Development System
 """
 
+import asyncio
 import importlib.util
 import json
 import logging
@@ -41,6 +42,7 @@ from typing import (
 )
 
 import anyio
+import uvicorn
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -2866,6 +2868,154 @@ def _stop_feishu_notifier(
                 app.state.feishu_notifier = None
 
 
+# --- the order the shutdown happens in ---------------------------------
+#
+# 2026-12-16.  A SIGTERM left the backend parked in uvicorn's
+# ``INFO: Waiting for connections to close. (CTRL+C to force quit)``
+# and never reached ``[server_lifecycle] shutdown begin`` -- so the
+# lifespan's ``finally`` never ran, no shutdown checkpoint was written,
+# and the supervisor's SIGKILL was what ended the process.
+#
+# Three facts make that hang possible, and three changes undo it.  They
+# are one order, and the order is the whole point:
+#
+#   1. **The drain is bounded.**  ``uvicorn.Config`` was built without
+#      ``timeout_graceful_shutdown``, so uvicorn waited for the open
+#      connections for ever.  A connection that never closes -- the
+#      Feishu notifier's HTTP self-call holds one -- is then a hang
+#      that only the supervisor's SIGKILL can end.
+#   2. **The checkpoint comes before the drain.**  The checkpoint pass
+#      used to run inside the lifespan's ``finally``, i.e. *after* the
+#      drain -- and the drain was the thing that hung, so the
+#      checkpoint was exactly the artefact the hang cost.  It now runs
+#      first, from :class:`_PdtServer`, so the resume points are on
+#      disk before the first byte of the drain.
+#   3. **The handler threads are waited for.**  Every route handler
+#      in this backend is a synchronous ``def``, so FastAPI runs it in
+#      a worker thread.  When uvicorn's timeout cancels the request
+#      task, the ``CancelledError`` is raised in the *awaiting* task
+#      and the worker thread keeps running to the end of the handler --
+#      so "the task is gone" is not "the handler is gone", and the
+#      cleanup used to run next to a handler that was still writing.
+
+#: How long uvicorn waits for the open connections and the in-flight
+#: request tasks before it cancels them.  ``None`` -- uvicorn's own
+#: default -- waits for ever, and that wait is what the 2026-12-16
+#: restart never came out of.  Two seconds is long enough for the
+#: ordinary requests to answer and short enough to leave the
+#: supervisor's own budget room for the rest of the shutdown.
+GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 2.0
+
+#: How long the shutdown waits for the in-flight handler threads to
+#: finish.  Bounded on purpose: a handler that never returns must not
+#: keep the process alive.  The wait gives the well-behaved handlers a
+#: chance to be counted out, and then the shutdown continues.
+HANDLER_SETTLE_TIMEOUT_SECONDS = 1.0
+
+#: How many synchronous route handlers are running right now.
+#:
+#: The count has to be taken **in the worker thread**, not around the
+#: ``await``: a cancelled request task raises ``CancelledError`` in the
+#: awaiting coroutine immediately, while the synchronous handler keeps
+#: running in the thread pool until it returns on its own.  A count
+#: taken around the ``await`` would therefore report "nothing in
+#: flight" exactly when the threads are still working -- which is the
+#: moment the shutdown needs to know about.
+#:
+#: ``anyio``'s thread limiter is not that signal: its borrowed tokens
+#: drop back to zero as soon as the task is cancelled, while the
+#: thread itself is still running.
+_inflight_handler_threads = 0
+_inflight_handler_threads_lock = threading.Lock()
+
+
+def _counted_handler_call(func):
+    """Wrap a handler so the in-flight count is taken in its own thread.
+
+    The increment and the decrement both happen inside the worker
+    thread, and the decrement happens on every path out of the handler
+    -- a handler that raises still has to be counted out.
+    """
+
+    def _wrapper(*args, **kwargs):
+        global _inflight_handler_threads
+        with _inflight_handler_threads_lock:
+            _inflight_handler_threads += 1
+        try:
+            return func(*args, **kwargs)
+        finally:
+            with _inflight_handler_threads_lock:
+                _inflight_handler_threads -= 1
+
+    return _wrapper
+
+
+async def _counting_run_in_threadpool(func, *args, **kwargs):
+    """``starlette.concurrency.run_in_threadpool`` with a counted call.
+
+    The original function is resolved at call time, so the seam stays a
+    seam and a test that replaces it is honoured.
+    """
+    from starlette.concurrency import run_in_threadpool as _starlette_rit
+
+    return await _starlette_rit(_counted_handler_call(func), *args, **kwargs)
+
+
+def _install_handler_thread_counter() -> None:
+    """Make every synchronous route handler count itself.
+
+    ``fastapi.routing`` resolves ``run_in_threadpool`` as a module
+    global when it runs an endpoint, so replacing that global is what
+    makes the count cover the handlers.  The replacement is idempotent:
+    installing it twice must not count a handler twice.
+    """
+    import fastapi.routing as _fr
+
+    if _fr.run_in_threadpool is _counting_run_in_threadpool:
+        return
+    _fr.run_in_threadpool = _counting_run_in_threadpool
+
+
+# Installed at import time, not in the lifespan startup: a request that
+# arrives before the startup hook has run would then be uncounted, and
+# the wait at the end of the shutdown would undercount what is still
+# running.
+_install_handler_thread_counter()
+
+
+async def _wait_for_inflight_handler_threads(
+    timeout: float = HANDLER_SETTLE_TIMEOUT_SECONDS,
+) -> None:
+    """Wait for the in-flight handler threads to finish, up to a bound.
+
+    Never raises: this runs on the shutdown path, where an exception
+    would cost the shutdown every step that comes after it.  A timeout
+    is logged and the shutdown continues -- a handler that never returns
+    must not be able to keep the process alive.
+    """
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            with _inflight_handler_threads_lock:
+                remaining = _inflight_handler_threads
+            if remaining <= 0:
+                return
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "[server_lifecycle] %d handler thread(s) still in flight "
+                    "after %.1fs; the shutdown continues",
+                    remaining,
+                    timeout,
+                )
+                return
+            await asyncio.sleep(0.02)
+    except Exception:
+        logger.exception(
+            "[server_lifecycle] waiting for the handler threads failed; "
+            "the shutdown continues"
+        )
+
+
 @asynccontextmanager
 async def _lifespan(app):
     """FastAPI lifespan handler — replaces deprecated @app.on_event decorators.
@@ -3170,6 +3320,14 @@ async def _lifespan(app):
     try:
         yield
     finally:
+        # 2026-12-16: wait for the handler threads that are still
+        # running.  uvicorn has already cancelled the request tasks it
+        # could not wait for, and a cancelled task does not stop the
+        # synchronous handler in its worker thread -- so without this
+        # wait the cleanup below runs next to a handler that is still
+        # writing.  The wait is bounded (see
+        # ``HANDLER_SETTLE_TIMEOUT_SECONDS``) and never raises.
+        await _wait_for_inflight_handler_threads()
         # 2026-09-07: log shutdown path *before* the work, so even
         # a SIGKILL that bypasses atexit/lifespan still leaves the
         # heartbeat monitor tick to write its own exit line.
@@ -6162,36 +6320,44 @@ def _stand_down_shutdown_interrupted_plans() -> None:
         )
 
 
-def _shutdown_all_executions() -> None:
-    """Terminate all running execution and verification subprocesses.
+def _shutdown_checkpoint_pass() -> None:
+    """Write the shutdown checkpoints, before anything is torn down.
 
-    Called during server shutdown (lifespan finally block) and atexit
-    to prevent orphaned processes.
+    Three steps, in this order, and each of them is stepped over rather
+    than allowed to raise:
 
-    The checkpoint pass comes **first**, on purpose.  A checkpoint
-    written after the kill would describe a plan whose process tree is
-    already gone, and a resume reading it would restart work that had in
-    fact been torn down mid-flight — so the resume point has to be on
-    disk before the first SIGTERM.
+    * :func:`_begin_shutdown` -- the shutdown flag goes up and every
+      plan that is in flight right now is marked, because the processes
+      this shutdown kills are killed *by the shutdown* and the watchers
+      that see them die have to be able to tell that apart from a
+      crash;
+    * :func:`shutdown_checkpoint.write_shutdown_checkpoints` -- the
+      resume point of every in-flight plan reaches the disk.  A
+      checkpoint written after the kill would describe a plan whose
+      process tree is already gone;
+    * :func:`_stand_down_shutdown_interrupted_plans` -- the plans this
+      shutdown took down are recorded as stopped, which is what the
+      watcher reads once the executor is gone.  It comes between the
+      checkpoint and the first SIGTERM: the checkpoint is about the work
+      that *was* in flight, and a plan that already reads ``stopped`` is
+      not in flight any more.
 
-    The shutdown flag goes up before both of them, for the same reason
-    the checkpoint goes first: the processes this function kills are
-    killed *by the shutdown*, and the watchers that see them die have
-    to be able to tell that apart from a crash.  Raising the flag also
-    marks every plan that is in flight right now, so the mark is on
-    the record before the first SIGTERM — the watcher wakes up from
-    ``process.wait()`` as soon as the process dies.
+    Every one of the three is idempotent, so running the pass twice
+    costs nothing and changes nothing:
 
-    Nothing here may raise.  The shutdown path is the last code to run
-    before the process goes away: a checkpoint that cannot be written
-    costs one plan its resume point, while an exception would cost the
-    shutdown every remaining plan its SIGTERM.  So the writer's own
-    failures (it reports them in ``report['failed']``) and a writer that
-    raises outright are both logged and stepped over.
-    Two passes, in this order: the in-memory handles first (they know
-    the process object and can be killed directly), then the ledgers —
-    which is what covers the plans whose handle the backend no longer
-    has.
+    * the flag is a set-flag, and a plan that is not ``running`` any
+      more is not marked again;
+    * the writer remembers the plans it already stamped
+      (``shutdown_checkpoint._WRITTEN_PLAN_IDS``) and skips them;
+    * the stand-down only touches a plan that is still ``running``.
+
+    That is what lets :class:`_PdtServer` run the pass **before**
+    uvicorn's drain -- so the resume points are on disk even if the
+    process is killed during the drain -- while the lifespan's own
+    ``finally`` still runs it before the first SIGTERM.
+
+    Never raises: this runs on the shutdown path, where an exception
+    would cost the shutdown every remaining plan its SIGTERM.
     """
     try:
         _begin_shutdown()
@@ -6234,6 +6400,40 @@ def _shutdown_all_executions() -> None:
             "[shutdown_checkpoint] standing the interrupted plans down "
             "failed; the shutdown continues"
         )
+
+
+def _shutdown_all_executions() -> None:
+    """Terminate all running execution and verification subprocesses.
+
+    Called during server shutdown (lifespan finally block) and atexit
+    to prevent orphaned processes.
+
+    The checkpoint pass comes **first**, on purpose.  A checkpoint
+    written after the kill would describe a plan whose process tree is
+    already gone, and a resume reading it would restart work that had in
+    fact been torn down mid-flight — so the resume point has to be on
+    disk before the first SIGTERM.
+
+    The shutdown flag goes up before both of them, for the same reason
+    the checkpoint goes first: the processes this function kills are
+    killed *by the shutdown*, and the watchers that see them die have
+    to be able to tell that apart from a crash.  Raising the flag also
+    marks every plan that is in flight right now, so the mark is on
+    the record before the first SIGTERM — the watcher wakes up from
+    ``process.wait()`` as soon as the process dies.
+
+    Nothing here may raise.  The shutdown path is the last code to run
+    before the process goes away: a checkpoint that cannot be written
+    costs one plan its resume point, while an exception would cost the
+    shutdown every remaining plan its SIGTERM.  So the writer's own
+    failures (it reports them in ``report['failed']``) and a writer that
+    raises outright are both logged and stepped over.
+    Two passes, in this order: the in-memory handles first (they know
+    the process object and can be killed directly), then the ledgers —
+    which is what covers the plans whose handle the backend no longer
+    has.
+    """
+    _shutdown_checkpoint_pass()
 
     for plan_id, state in list(_execution_state.items()):
         proc = state.get("process")
@@ -7417,10 +7617,39 @@ def _port_is_already_serving(host: str, port: int) -> bool:
 
 
 
+class _PdtServer(uvicorn.Server):
+    """The uvicorn server this backend runs, with the checkpoint first.
+
+    ``uvicorn.Server.shutdown`` closes the listening socket, asks the
+    open connections to close, and then waits for them -- for as long
+    as ``config.timeout_graceful_shutdown`` says, and for ever when that
+    is ``None``.  That wait is where the 2026-12-16 restart hung, and
+    the wait sits *after* the point where the shutdown checkpoint has
+    to be written: the checkpoint used to be written by the lifespan's
+    ``finally``, which uvicorn only reaches after the wait is over.
+
+    So the checkpoint pass runs **before** the super call: the resume
+    points of the in-flight plans are on disk before the first byte of
+    the drain, not after it.  A process that is SIGKILLed during the
+    drain still leaves the checkpoint behind, and the next boot parks
+    the plan instead of finding it dead.
+
+    The pass is idempotent (see :func:`_shutdown_checkpoint_pass`), so
+    the lifespan's own ``finally`` running it again -- before the first
+    SIGTERM -- costs nothing.
+    """
+
+    async def shutdown(self, sockets=None) -> None:
+        _shutdown_checkpoint_pass()
+        await super().shutdown(sockets=sockets)
+
+
 if __name__ == "__main__":
 
     import socket
-    import uvicorn
+    # ``uvicorn`` is imported at module level: the ``_PdtServer`` subclass
+    # needs its base class at *definition* time, and the definition is
+    # module level.
     from uvicorn.main import STARTUP_FAILURE
 
     # Port backoff: try PDT_PORT (or default 8000); on AddressInUse, increment until free.
@@ -7474,8 +7703,24 @@ if __name__ == "__main__":
     # to know when it is listening, and to stop it if the guard is not
     # in force.  ``uvicorn.run`` does exactly this for the single-worker
     # case, plus its own "the process never came up" exit.
-    config = uvicorn.Config(app, host=host, port=bound_port)
-    instance = uvicorn.Server(config=config)
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=bound_port,
+        # The drain is bounded: uvicorn waits for the open connections
+        # and the in-flight request tasks for at most this long before
+        # it cancels them.  Without it the wait is unbounded, and a
+        # connection that never closes (the Feishu notifier's HTTP
+        # self-call holds one) keeps the process alive until the
+        # supervisor's SIGKILL -- and the lifespan's ``finally``, which
+        # writes the shutdown checkpoint, never runs.  See
+        # ``GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS``.
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+    )
+    # ``_PdtServer`` and not ``uvicorn.Server``: the subclass writes the
+    # shutdown checkpoints *before* uvicorn's drain, so the resume
+    # points are on disk even if the process is killed during it.
+    instance = _PdtServer(config=config)
     _start_request_guard_selfcheck(instance, host, bound_port)
     try:
         instance.run()

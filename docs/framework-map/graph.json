@@ -876,13 +876,13 @@
             "source": {
               "anchor": "def _read_dynamic_provider_limits",
               "file": "backend/server.py",
-              "line": 7337
+              "line": 7537
             },
             "unit": "",
             "value": "按 provider 配置"
           }
         ],
-        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7337，7388 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
+        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7537，7588 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
         "scope": "每计划 · 执行"
       },
       {
@@ -896,7 +896,7 @@
             "source": {
               "anchor": "DEFAULT_MAX_VERIFICATION_ROUNDS =",
               "file": "backend/server.py",
-              "line": 835
+              "line": 837
             },
             "unit": "轮",
             "value": 4
@@ -938,7 +938,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:7337（7374、7388 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:7537（7574、7588 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -976,7 +976,7 @@
       "ver-round": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
-          "source": "backend/server.py:835",
+          "source": "backend/server.py:837",
           "value": 4
         }
       ],
@@ -1830,7 +1830,7 @@
         "value": "refresh_config → read_state → reconcile_queue → reconcile_capacity → converge → fill → execute → record"
       },
       {
-        "label": "允许开始执行的源相位（server.py:5573）",
+        "label": "允许开始执行的源相位（server.py:5731）",
         "value": "queued / failed / stopped / verification_failed / verification_loop_stopped / completed / verification_passed / waiting_for_quota"
       }
     ],
@@ -2236,7 +2236,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:7337（7374、7388 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:7537（7574、7588 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -2286,7 +2286,7 @@
       "facts": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4111-4120），4 只是默认",
-          "source": "backend/server.py:835",
+          "source": "backend/server.py:837",
           "value": 4
         }
       ],
