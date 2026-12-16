@@ -78,6 +78,29 @@ offer.
     number of collected items.  Without it the probe is not run, and no
     conclusion is drawn from it.
 
+Finished tasks
+--------------
+A batch can hold tasks that are already finished — ``completed``,
+``failed``, ``skipped``, ``superseded`` or ``voided``.  They are
+audited by nobody and contend for nothing: a task that will never run
+again cannot be a duplicate of a live task, cannot be split, and
+cannot collide with one.
+
+Leaving them in the comparison cost a plan its work twice over.  A
+live task was dropped as the duplicate of a *cancelled* one — the
+cancelled task had already written the same bytes and was judged by
+the same command, so the live task looked like a copy of it and was
+deleted from the task table.  And a live task was made to wait for a
+cancelled one: every finished task that shared a write domain became
+a contender, so the serialisation plan grew a hundred dependency
+edges, most of them pointing at rows that can never run and will
+therefore block their downstream forever.
+
+The vocabulary is the executor's own (:mod:`task_status`), so the
+audit and the dispatcher agree on what "finished" means.  A task that
+carries **no** status is not finished: the audit says nothing it
+cannot support.
+
 Why the rules are conservative
 -------------------------------
 A wrong verdict here is worse than no verdict.  A task dropped as a
@@ -107,6 +130,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 from file_lock_manager import domains_overlap
 from task import NO_FILE_CHANGES_SENTINEL, UNKNOWN_MODIFICATIONS_SENTINEL
+from task_status import EXECUTOR_TERMINAL_TASK_STATUSES
 from test_command_rules import collect_only_probe, is_empty_shell_test
 
 __all__ = [
@@ -223,7 +247,9 @@ def audit_tasks(tasks: Any, project_index: Any = None) -> NecessityAudit:
         tasks: The tasks to audit, in the order they are planned.  Order
             matters: for a duplicate, the *first* task of the pair is the
             one that survives, because it is the one the plan already
-            promised to do.
+            promised to do.  A task that is already finished is not
+            audited at all — see "Finished tasks" in the module
+            docstring.
         project_index: What the project provides — see the module
             docstring.  ``None`` and ``{}`` mean the same thing: the
             audit has nothing to compare against and says so by
@@ -236,14 +262,22 @@ def audit_tasks(tasks: Any, project_index: Any = None) -> NecessityAudit:
     views = _build_views(tasks)
     index = _ProjectIndex(project_index)
 
+    # A task that is already finished is audited by nobody and
+    # contends for nothing: it will never run, so it cannot duplicate
+    # a live task, cannot be split, and cannot collide with one.  It
+    # is left out of every comparison below, so that a live task is
+    # never dropped, blocked or serialised because of work that is
+    # already done — or already cancelled.
+    active = [view for view in views if not view.terminal]
+
     findings: List[NecessityFinding] = []
     droppable: Set[str] = set()
     env_blocked: Set[str] = set()
     merged_domains: Dict[str, Set[str]] = {}
 
     # -- Q1: is this task a duplicate of one already in the batch? ------
-    for position, view in enumerate(views):
-        match = _duplicate_of(view, views[:position])
+    for position, view in enumerate(active):
+        match = _duplicate_of(view, active[:position])
         if match is None:
             continue
         earlier, detail = match
@@ -258,7 +292,7 @@ def audit_tasks(tasks: Any, project_index: Any = None) -> NecessityAudit:
         droppable.add(view.task_id)
 
     # -- Q2 and Q3: can this task be judged, and can it run here? ------
-    for view in views:
+    for view in active:
         if view.task_id in droppable:
             # A duplicate is on its way out.  It is not also sent back
             # for a fix — there is nothing left to fix.
@@ -294,13 +328,20 @@ def audit_tasks(tasks: Any, project_index: Any = None) -> NecessityAudit:
     # against a task that cannot act on it — and, more importantly, so
     # that a task held for the environment never acquires a resolved
     # domain it will not use.
+    #
+    # A task that is already finished is left out for the same reason,
+    # and for a stronger one: it will never run again, so making a live
+    # task wait for it is a wait that never ends.
     contenders = [
         view
-        for view in views
+        for view in active
         if view.task_id not in droppable and view.task_id not in env_blocked
     ]
     for earlier, later, shared in _domain_conflicts(contenders):
         names = ", ".join(sorted(shared))
+        # The cycle check reads the whole batch's dependencies, finished
+        # tasks included: they are still edges of the plan, and dropping
+        # them would let a cycle through.
         if _can_serialise(earlier, later, views):
             findings.append(
                 NecessityFinding(
@@ -659,6 +700,17 @@ class _TaskView:
     depends_on: Tuple[str, ...]
     requires: Dict[str, Tuple[str, ...]]
     domain_known: bool
+    status: str
+
+    @property
+    def terminal(self) -> bool:
+        """Whether this task is already finished.
+
+        The vocabulary is the executor's own (:mod:`task_status`), so
+        the audit and the dispatcher agree on what "will never run
+        again" means.  A task that carries no status is not finished.
+        """
+        return self.status in EXECUTOR_TERMINAL_TASK_STATUSES
 
 
 def _build_views(tasks: Any) -> List[_TaskView]:
@@ -691,7 +743,17 @@ def _view_of(raw: Mapping[str, Any], position: int) -> _TaskView:
         depends_on=_depends_on(raw),
         requires=_requirements(raw),
         domain_known=_domain_known(raw.get("files_to_modify")),
+        status=_task_status(raw),
     )
+
+
+def _task_status(raw: Mapping[str, Any]) -> str:
+    """The task's status, or the empty string when it carries none.
+
+    A task that carries no status is not finished — see
+    :attr:`_TaskView.terminal`.
+    """
+    return _text(raw.get("status"))
 
 
 def _normalise_title(title: str) -> str:
