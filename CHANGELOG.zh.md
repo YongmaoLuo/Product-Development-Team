@@ -23,6 +23,19 @@
   `backend/tests/unit/test_worker_result_delivery.py` 钉住这三条，并以
   `asyncio.to_thread` 作对照组：同样丢掉唤醒时它必须仍然超时。
 
+- **看门狗不再收割父进程正在等待的验证轮次，被拒绝的修复派发也不再被读成终态
+  （`backend/verification_loop.py`）。** 2026-12-16，一个计划最终停在
+  `phase=completed`，而它的验证状态是 `failed`、两个修复任务还在排队。这条链
+  上有两个环节：看门狗的 legacy 通道把父进程已经认领、并且还在睡着的委派轮次
+  提前收割了 —— 写下的结束语来自一份没人评判过的报告；随后那次被判为 stale
+  而遭拒的修复派发没有把 outcome 标成拒绝，outcome 仍是终态，于是调用方把
+  这次拒绝读成了判决，把计划的 `executing` 阶段提升成了 `completed`。
+  现在 `_lazy_check_verification` 在收割之前会先问一句「父进程是否在等这一轮」
+  （与看门狗 tick 本来就有的那道守卫同一条规则），而 stale 拒绝会把 outcome
+  标成 `refused` —— 拒绝既没有派发也没有下结论，就不该读成判决。新增的
+  `backend/tests/unit/test_verification_reap_respects_waiter.py` 用看门狗自己的
+  tick 与派发器的拒绝，把这两个决定都驱动了一遍。
+
 ### 判定语义变更
 
 - **计划仍然要求的判据全部通过的一轮，不再被作废判据的旧判词判成失败
@@ -1442,11 +1455,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2965`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2985`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3048`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3068`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

@@ -4408,6 +4408,23 @@ def _lazy_check_verification(plan_id: str) -> None:
     # inference must not end a round that is still going.
     handle_record = _server._verification_state.get(plan_id)
     if isinstance(handle_record, dict) and _server._process_of(handle_record) is not None:
+        # 2026-12-16: the parent is waiting for this round and judges it
+        # itself.  The watchdog must not conclude it — the ending it would
+        # write comes from a report nobody judged, and a measured-but-
+        # unjudged round has no verdict to write down.  This is the SAME
+        # rule as the watcher guard in ``server._watcher_tick`` (VP-013):
+        # the exit fact is the kernel's and is written once, but the
+        # ENDING belongs to the parent.
+        #
+        # The guard was missing here, and the missing guard was the whole
+        # defect: the watcher walks the legacy table first and calls this
+        # function for every plan in it, so a plan that has BOTH a legacy
+        # record (the auto-loop writes one) and a handle record (the
+        # delegated round) was reaped from here — before the parent had
+        # judged the report it was waiting for.  The parent's own waiter
+        # claim was in force the whole time; nothing asked about it.
+        if _server._verification_round_is_waited_for(plan_id):
+            return
         _reap_delegated_round(plan_id, handle_record)
         return
 
@@ -5841,6 +5858,23 @@ def _run_repair_execution_async(
             "repair was started",
             plan_id,
         )
+        if outcome is not None:
+            # 2026-12-16: a refused dispatch is NOT a terminal exit.
+            #
+            # This run dispatched nothing and concluded nothing: the round
+            # that asked for the repair has been overtaken, so the plan
+            # belongs to a newer generation now.  A TERMINAL outcome would
+            # let the caller promote the plan's ``executing`` phase to
+            # ``completed`` — a plan stamped done while its verification
+            # was ``failed`` and its repair tasks were still pending (a
+            # production plan, 2026-12-16).
+            #
+            # ``refused`` is the word this class already has for "this run
+            # dispatched nothing and ended" — see the round-lease refusal
+            # in :func:`_run_auto_verification_loop`, which is the same
+            # shape: another live round owns the plan, so this one ends
+            # without a verdict and without touching the phase.
+            outcome.refused = True
         return {
             "status": "skipped",
             "reason": "stale_generation",

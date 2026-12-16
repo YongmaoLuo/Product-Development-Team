@@ -2652,8 +2652,28 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # （仍是 `frontend/app.js` / `frontend/style.css` /
     # `backend/verification_loop.py` 这三个，一个不多一个不少）与 sha256 逐字节
     # 比对的强度都不变，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    #
+    # 2026-12-16（修「看门狗收割父进程正在等的轮次」+「被拒绝的修复派发被当成
+    # 终态」）：本次改动落在 `backend/verification_loop.py` 的两处 ——
+    # `_lazy_check_verification` 里的等待者守卫（收割之前先问一句父进程是否在等
+    # 这一轮），与 `_run_repair_execution_async` 的 stale 拒绝分支（拒绝即
+    # `outcome.refused`，不再读成终态退出）。改动该文件的提交清单因此是
+    # `共 31 条`（上一条的 30 条 + 本次这一条），最新一条按本 gate 的配对写法
+    # 记为 `7e3ab192 → 04e7396c3d78`，与现钉值一致。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里
+    # 最后一个 sha256 —— 是
+    # `04e7396c3d786f8628a0b8810100d69802f04d873467ff50809b6f6e85511249`。
+    #
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
+    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
+    # 所记的那个提交之后；随后的 amend 改的是**本门禁文件**（账本、钉值与这段
+    # 记录），不改 `backend/verification_loop.py`，所以最终的单提交与它所记的
+    # `7e3ab192` 在该文件上逐字节相同 —— 两者同为上面那个
+    # `04e7396c3d786f8628a0b8810100d69802f04d873467ff50809b6f6e85511249`。
     "backend/verification_loop.py": (
-        "a5691dfc038b5c63bbbce2fba2b55c85f7c3abcaa4daab0206b192869d5cfce2"
+        "04e7396c3d786f8628a0b8810100d69802f04d873467ff50809b6f6e85511249"
     ),
 }
 
@@ -3697,6 +3717,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "7e3ab192",
     "592d1025",
     "d048dddf",
     "4c4e360f",
