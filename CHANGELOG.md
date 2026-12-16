@@ -28,6 +28,24 @@ and this project adheres to
   with `asyncio.to_thread` as the control that must still time out
   under the same broken wake-up.
 
+- **The watchdog no longer concludes a verification round the parent is
+  waiting for, and a refused repair dispatch is no longer read as a
+  terminal exit (`backend/verification_loop.py`).** On 2026-12-16 a plan
+  ended with `phase=completed` while its verification status was `failed`
+  and two repair tasks were still pending. The chain had two links: the
+  watchdog's legacy pass reaped a delegated round the parent had claimed
+  and was still asleep on — writing an ending that came from a report
+  nobody had judged — and the repair dispatch that was then refused as
+  stale left its outcome TERMINAL, so the caller read that refusal as a
+  verdict and promoted the plan's `executing` phase to `completed`.
+  `_lazy_check_verification` now asks the waiter claim before it reaps
+  (the same rule the watcher tick already applied), and a stale-generation
+  refusal marks its outcome `refused` — a refusal dispatched nothing and
+  concluded nothing, so it must not read as a verdict. The new
+  `backend/tests/unit/test_verification_reap_respects_waiter.py` drives
+  both decisions through the watcher's own tick and the dispatcher's
+  refusal.
+
 ### 判定语义变更
 
 - **A round in which every criterion the plan still asks for passed is no
@@ -2051,10 +2069,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2965`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2985`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3048`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3068`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
