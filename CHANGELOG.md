@@ -12,6 +12,33 @@ and this project adheres to
 
 ### Fixed
 
+- **A SIGTERM now ends the backend in a bounded, ordered way: the drain
+  is bounded, the shutdown checkpoint is written before the drain, and
+  the in-flight handler threads are waited for (`backend/server.py`).**
+  On 2026-12-16 a restart of the backend on `:8000` parked in uvicorn's
+  `INFO: Waiting for connections to close. (CTRL+C to force quit)` and
+  never reached `[server_lifecycle] shutdown begin` — so the lifespan's
+  `finally` never ran, no shutdown checkpoint was written, and the
+  supervisor's SIGKILL was what ended the process. Three facts held that
+  hang together: `uvicorn.Config` was built without
+  `timeout_graceful_shutdown`, so uvicorn waited for the open connections
+  for ever (the Feishu notifier's HTTP self-call holds one); the
+  checkpoint was written by the lifespan's `finally`, which uvicorn only
+  reaches *after* the drain — so the drain was exactly the artefact the
+  checkpoint cost; and every route handler is a synchronous `def`, so
+  FastAPI runs it in a worker thread, and uvicorn's timeout cancels the
+  request task while the handler keeps running — the `CancelledError` is
+  raised in the awaiting task, not in the thread, so the cleanup used to
+  run next to a handler that was still writing. The drain is now bounded
+  (`GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS`), the checkpoint pass runs **first**
+  from the new `_PdtServer` subclass — the resume points are on disk
+  before the first byte of the drain — and the in-flight handler threads
+  are counted *in the worker thread* and waited for (bounded by
+  `HANDLER_SETTLE_TIMEOUT_SECONDS`) before the shutdown tears anything
+  down. The new `backend/tests/unit/test_shutdown_ordering.py` pins all
+  three, including that a cancelled request task does not count its
+  handler out.
+
 - **A verification attempt no longer hangs when a worker thread's
   result is lost on its way back to the event loop
   (`backend/verification_subagent.py`).** `asyncio.to_thread` hands a

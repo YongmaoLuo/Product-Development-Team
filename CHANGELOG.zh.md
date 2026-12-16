@@ -11,6 +11,25 @@
 
 ### 修复
 
+- **SIGTERM 现在以有界、有序的方式结束后端：排空有界、关闭检查点写在排空之前、
+  取消之后等处理线程收尾（`backend/server.py`）。** 2026-12-16，`:8000` 上的
+  一次重启停在 uvicorn 的 `INFO: Waiting for connections to close. (CTRL+C to
+  force quit)`，始终没有走到 `[server_lifecycle] shutdown begin` —— lifespan 的
+  `finally` 从未运行，关闭检查点没有落盘，最后由 supervisor 的 SIGKILL 收场。
+  这个挂起由三件事叠成：`uvicorn.Config` 没有传
+  `timeout_graceful_shutdown`，uvicorn 于是无限等待仍然打开的连接（飞书通知
+  线程的 HTTP 自调用占着一条）；检查点原本由 lifespan 的 `finally` 写，而
+  uvicorn 只有在排空之后才走到那里 —— 排空恰恰就是检查点的代价；并且所有路由
+  handler 都是同步 `def`，FastAPI 在线程池里跑它，uvicorn 超时取消的是请求
+  task，而 `CancelledError` 抛在等待方、线程里的 handler 仍在跑，所以清理
+  曾经与一个还在写的 handler 并行。现在排空有界
+  （`GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS`），检查点那一趟由新的 `_PdtServer`
+  子类**先行**执行 —— 恢复点先落盘，再开始排空 —— 并且在途的 handler 线程在
+  **工作线程里**计数，在关闭拆掉任何东西之前有界等待
+  （`HANDLER_SETTLE_TIMEOUT_SECONDS`）。新增的
+  `backend/tests/unit/test_shutdown_ordering.py` 把这三条都钉住，其中包括
+  「取消请求 task 不会把它的 handler 记成已结束」。
+
 - **worker 线程的结果在回传途中丢失时，验证 attempt 不再挂住
   （`backend/verification_subagent.py`）。** `asyncio.to_thread` 通过
   `call_soon_threadsafe` 把 worker 的结果交回事件循环；这条唤醒一旦丢失，
