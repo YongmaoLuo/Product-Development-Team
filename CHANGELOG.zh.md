@@ -29,6 +29,22 @@
   （`HANDLER_SETTLE_TIMEOUT_SECONDS`）。新增的
   `backend/tests/unit/test_shutdown_ordering.py` 把这三条都钉住，其中包括
   「取消请求 task 不会把它的 handler 记成已结束」。
+- **通知线程不再通过 HTTP 调用本后端自己的 API
+  （`backend/notifications/plan_dir_resolver.py`）。** 通知 worker 读取计划状态
+  的四个 fetch —— `fetch_plan_status`、`fetch_summary`、
+  `fetch_execution_progress`、`fetch_verification_progress` —— 过去是向
+  `http://127.0.0.1:8000` 要答案，再从 socket 上把答案收回来：同一个守护进程
+  调用自己，而这条请求会排在它正在汇报的那批工作后面。2026-12-16 的一次 :8000
+  重启里，uvicorn 停在 `Waiting for connections to close.`，等的就是通知线程
+  对自己进程发出的那几条请求。现在这四个 fetch **在同进程内**直接调用提供同一
+  份响应的处理函数 —— 没有 socket、没有排队，重启时也没有任何请求需要等待。
+  调用方看到的契约没有变（读得到计划就给处理函数返回的那份 dict；「计划不存在」、
+  「验证还没开始」、任何非 200、任何失败一律给 `None`，且绝不抛异常）；`base_url`
+  形参仍然保留，所以调用点一个都不用改。新增的
+  `backend/tests/unit/notifications/test_plan_dir_resolver_in_process.py` 用真实
+  处理函数钉住这些答案；`backend/tests/unit/test_notifier_satisfies_request_guard.py`
+  原本钉的是相反的契约（通知线程是受守卫的 `/api/*` 面的客户端，所以必须带
+  请求守卫头），现在钉的是「通知线程根本不开 socket」。
 
 - **worker 线程的结果在回传途中丢失时，验证 attempt 不再挂住
   （`backend/verification_subagent.py`）。** `asyncio.to_thread` 通过

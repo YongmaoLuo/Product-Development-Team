@@ -13,20 +13,23 @@ The notifier needs two things from a ``plan_id``:
    ``/api/plan/{id}/summary`` / ``/api/execution/{id}/progress`` /
    ``/api/verification/{id}/progress``. Those three endpoints are
    the authoritative data source the notifier feeds into the card
-   builders; they live in ``server.py`` alongside many other
-   FastAPI handlers and would require a large refactor to import
-   directly. We call them over HTTP from a background worker
-   thread — the bridge did the same for years and the round-trip
-   on localhost is sub-millisecond.
+   builders; they live in ``routes/`` alongside many other FastAPI
+   handlers. They are called **in this process** — the worker thread
+   calls the handler directly instead of asking this same daemon for
+   the answer over HTTP (see the section comment further down).
 
-The notifier owns an ``httpx.Client`` (sync) and reuses it across
-events; HTTP calls happen on the worker thread, so they do NOT
-block the FastAPI request path.
+Why in process and not over HTTP
+--------------------------------
+The four fetches used to ``GET http://127.0.0.1:8000/...`` from the
+notifier's worker thread — one daemon calling itself. That request
+queued behind the very work the notifier was reporting on, and on
+2026-12-16 a :8000 restart left uvicorn waiting on ``Waiting for
+connections to close.`` for requests this module had opened. The
+handlers are plain synchronous functions, so the worker calls them
+directly now: no socket, no queue, nothing for a shutdown to wait on.
 
-Why we don't HTTP-call our own server in production: the bridge
-worked fine for ~10 years this way. The "extract service-layer
-functions" refactor is the long-term cleanup; we leave a
-``TODO(perf)`` here so the next maintainer sees it.
+The notifier still owns an ``httpx.Client`` (sync) and reuses it across
+events for the *outgoing* pushes; only the self-reads changed.
 """
 
 from __future__ import annotations
@@ -37,15 +40,11 @@ import os
 import re
 import sqlite3
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Optional
 
 from config_paths import resolve_plans_dir, resolve_state_db_path
-from request_guard import REQUEST_HEADER, REQUEST_HEADER_VALUE
 
 
 logger = logging.getLogger(__name__)
@@ -527,19 +526,156 @@ def list_plan_ids_with_pending_card_state() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Data fetch (HTTP to localhost backend)
+# Data fetch (in process — the route handlers, called directly)
 # ---------------------------------------------------------------------------
 #
-# TODO(perf): the long-term move is to extract the summary / progress /
-# verification-progress builders from server.py into plain functions
-# under ``backend.notifications.data_providers`` and call those
-# directly, eliminating the HTTP hop. Until then, the worker thread
-# uses urllib (already imported, zero new deps) to hit the same
-# endpoints the bridge used to poll. Localhost round-trip is ~1ms.
+# 2026-12-16: these four used to call this process's own HTTP API over
+# ``urllib`` — ``GET http://127.0.0.1:8000/api/plan/{id}/status`` and its
+# three siblings — from the notifier's worker thread.  That is one daemon
+# talking to itself: the request queued behind the very work the notifier
+# was reporting on, and on 2026-12-16 a :8000 restart left uvicorn waiting
+# on ``Waiting for connections to close.`` for requests that this very
+# module had opened.
+#
+# The endpoints are plain synchronous handlers, so the worker calls them
+# **in this process** now: no socket, no queue, no request for the
+# shutdown to wait on.  The answers are the same bodies the endpoints
+# served, so every caller keeps working unchanged.
+#
+# The contract the four functions below keep, unchanged from the HTTP
+# version:
+#
+# * a readable plan -> the handler's dict;
+# * "no such plan" / "not started" / any non-200 -> ``None``;
+# * any failure at all -> ``None``, logged, never raised.
+#
+# ``base_url`` is still accepted (and now ignored): the callers pass it,
+# and rewriting their call sites is not this change's business.
 
 DEFAULT_BACKEND_BASE = os.environ.get(
     "BACKEND_API_BASE_URL", "http://127.0.0.1:8000"
 ).rstrip("/")
+
+
+def _route_handler(module_name: str, handler_name: str) -> Optional[Callable]:
+    """Resolve a route handler **in this process**, or ``None``.
+
+    The application module is imported **first**, on purpose.  Every
+    route module imports it back (``import server as _server`` at the top
+    of ``routes/plans.py``), and ``server.py`` imports the route modules
+    at its own bottom — so importing ``routes.plans`` first lands in a
+    half-initialized ``routes.plans`` and raises ``ImportError`` from
+    inside ``server``.  Loading ``server`` first breaks that circle.
+
+    The import is deferred on purpose too: ``routes`` reaches back into
+    this package, so a module-level import here would be a cycle.
+    """
+    import importlib
+
+    try:
+        importlib.import_module("server")
+        module = importlib.import_module(module_name)
+    except Exception as exc:  # noqa: BLE001 — a fetch never raises
+        logger.warning(
+            "in-process route %s.%s is unavailable: %s",
+            module_name, handler_name, exc,
+        )
+        return None
+    handler = getattr(module, handler_name, None)
+    if handler is None:
+        logger.warning(
+            "in-process route %s.%s does not exist",
+            module_name, handler_name,
+        )
+    return handler
+
+
+def _call_route_in_process(
+    module_name: str, handler_name: str, *args: Any
+) -> Optional[dict]:
+    """Call a route handler in this process and normalise its answer.
+
+    The HTTP version answered with a decoded body on 200 and with
+    ``None`` on everything else.  The in-process version has to say the
+    same thing about the three shapes the handlers can answer with:
+
+    * a ``dict`` — the body, returned as-is;
+    * a :class:`fastapi.responses.JSONResponse` — the handler's own
+      status code decides: 200 is a body, anything else is a refusal
+      (404 "Plan not found", 503 "plan data unavailable");
+    * an :class:`fastapi.HTTPException` — the handler refused, which the
+      HTTP version saw as a 4xx and answered with ``None``.
+
+    Anything else (a handler that returns something that is not a dict,
+    an unexpected error) is ``None`` as well, logged, never raised.
+
+    The body is **encoded** before it is handed back, because the HTTP
+    version delivered FastAPI's serialisation of it and a direct call
+    delivers the handler's raw dict.  Without the encoding the two
+    answers would differ in exactly the place it hurts: a ``datetime``
+    in the payload is an ISO string over HTTP and a ``datetime`` object
+    in process, and the caller's ``json.dumps`` of the card snapshot
+    would raise where it did not before.
+    """
+    from fastapi import HTTPException
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+
+    handler = _route_handler(module_name, handler_name)
+    if handler is None:
+        return None
+
+    try:
+        result = handler(*args)
+    except HTTPException as exc:
+        # A deliberate refusal — "no such plan", "not started yet".  The
+        # HTTP version saw this as a 4xx and answered ``None``; warn at
+        # DEBUG so a fresh plan does not spam ERROR.
+        logger.debug(
+            "in-process %s.%s refused: %s", module_name, handler_name, exc.detail,
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 — a fetch never raises
+        logger.warning(
+            "in-process %s.%s failed: %s", module_name, handler_name, exc,
+        )
+        return None
+
+    if isinstance(result, JSONResponse):
+        if result.status_code != 200:
+            logger.debug(
+                "in-process %s.%s answered HTTP %s",
+                module_name, handler_name, result.status_code,
+            )
+            return None
+        try:
+            result = json.loads(result.body)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "in-process %s.%s returned an unreadable body: %s",
+                module_name, handler_name, exc,
+            )
+            return None
+
+    # The body the HTTP version delivered was FastAPI's serialisation of
+    # the handler's answer.  Encoding it here is what makes the direct
+    # call deliver the same answer and not merely a similar one.
+    try:
+        result = jsonable_encoder(result)
+    except Exception as exc:  # noqa: BLE001 — a fetch never raises
+        logger.warning(
+            "in-process %s.%s returned an unencodable body: %s",
+            module_name, handler_name, exc,
+        )
+        return None
+
+    if not isinstance(result, dict):
+        logger.warning(
+            "in-process %s.%s returned %s, not a dict",
+            module_name, handler_name, type(result).__name__,
+        )
+        return None
+    return result
 
 
 def fetch_plan_status(
@@ -557,9 +693,11 @@ def fetch_plan_status(
     The response carries the same sub-payload shapes the three endpoints
     return, under ``summary`` / ``execution`` / ``verification``, so the
     card body keeps working unchanged.
+
+    2026-12-16: the handler is called **in this process** instead of
+    over HTTP — see the section comment above.
     """
-    encoded = urllib.parse.quote(plan_id, safe="")
-    return _get_json(f"{base_url}/api/plan/{encoded}/status")
+    return _call_route_in_process("routes.plans", "get_plan_status", plan_id)
 
 
 def fetch_summary(plan_id: str, base_url: str = DEFAULT_BACKEND_BASE) -> Optional[dict]:
@@ -569,22 +707,25 @@ def fetch_summary(plan_id: str, base_url: str = DEFAULT_BACKEND_BASE) -> Optiona
     notifier treats this as "skip this rebuild cycle" and the plan
     is retried on the next event. Never raises.
 
-    Plan ids often contain CJK characters or other non-ASCII bytes;
-    we percent-encode them per RFC 3986 (``safe=""`` so ``/`` and
-    ``:`` are also encoded — ``plan_id`` may legitimately contain
-    ``:`` for legacy plans truncated to ``(`` on macOS APFS, but
-    never ``/``).
+    Plan ids often contain CJK characters or other non-ASCII bytes.
+    The HTTP version percent-encoded them per RFC 3986 (``safe=""`` so
+    ``/`` and ``:`` were also encoded — ``plan_id`` may legitimately
+    contain ``:`` for legacy plans truncated to ``(`` on macOS APFS, but
+    never ``/``).  In process the id is handed to the handler as it is,
+    which is what the other in-process callers do.
     """
-    encoded = urllib.parse.quote(plan_id, safe="")
-    return _get_json(f"{base_url}/api/plan/{encoded}/summary")
+    return _call_route_in_process(
+        "routes.plans", "get_plan_summary", None, plan_id,
+    )
 
 
 def fetch_execution_progress(
     plan_id: str, base_url: str = DEFAULT_BACKEND_BASE
 ) -> Optional[dict]:
     """Return the body of ``GET /api/execution/{id}/progress`` or ``None``."""
-    encoded = urllib.parse.quote(plan_id, safe="")
-    return _get_json(f"{base_url}/api/execution/{encoded}/progress")
+    return _call_route_in_process(
+        "routes.execution", "get_execution_progress", plan_id,
+    )
 
 
 def fetch_verification_progress(
@@ -597,40 +738,6 @@ def fetch_verification_progress(
     progress card (which still renders the execution state) rather
     than treating it as a hard error.
     """
-    encoded = urllib.parse.quote(plan_id, safe="")
-    return _get_json(f"{base_url}/api/verification/{encoded}/progress")
-
-
-
-def _api_headers() -> Dict[str, str]:
-    """Headers for a call back into this backend's own HTTP API.
-
-    The notifier reads plan state over HTTP rather than importing the
-    server, so it is a *client* of the guarded ``/api/*`` surface and has
-    to satisfy the request guard like any other caller.
-
-    It did not, until 2026-09-26: the guard answers 403 to a request with
-    no ``X-PDT-Request`` header, ``_get_json`` turns an ``HTTPError`` into
-    ``None``, and every caller reads ``None`` as "no state yet, retry next
-    tick". The execution watch therefore never saw a fingerprint change
-    and never refreshed a card — the whole push path was dead on a
-    correctly-configured machine, and its only symptom was silence.
-    """
-    return {"Accept": "application/json", REQUEST_HEADER: REQUEST_HEADER_VALUE}
-
-def _get_json(url: str, timeout: float = 5.0) -> Optional[dict]:
-    try:
-        req = urllib.request.Request(url, headers=_api_headers())
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read()
-            return json.loads(body)
-    except urllib.error.HTTPError as exc:
-        # 404 is a normal "no progress yet" signal; warn at DEBUG
-        # so a fresh-plan startup doesn't spam ERROR.
-        logger.debug(
-            "GET %s -> HTTP %s", url, exc.code,
-        )
-        return None
-    except Exception as exc:
-        logger.warning("GET %s failed: %s", url, exc)
-        return None
+    return _call_route_in_process(
+        "routes.verification", "get_verification_progress", plan_id,
+    )

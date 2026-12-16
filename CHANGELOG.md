@@ -38,6 +38,27 @@ and this project adheres to
   down. The new `backend/tests/unit/test_shutdown_ordering.py` pins all
   three, including that a cancelled request task does not count its
   handler out.
+- **The notifier no longer calls this backend's own API over HTTP
+  (`backend/notifications/plan_dir_resolver.py`).** The four fetches the
+  notification worker uses to read plan state — `fetch_plan_status`,
+  `fetch_summary`, `fetch_execution_progress` and
+  `fetch_verification_progress` — asked `http://127.0.0.1:8000` for the
+  answer and got it back over a socket: one daemon calling itself, on a
+  request that queued behind the very work the notifier was reporting on.
+  On 2026-12-16 a :8000 restart left uvicorn waiting on `Waiting for
+  connections to close.` for requests the notifier had opened against the
+  process it was running inside. The four now call the handler that
+  serves the same body **in this process** — no socket, no queue, nothing
+  for a shutdown to wait on. The contract the callers see is unchanged (a
+  readable plan gives the handler's dict; "no such plan", "not started
+  yet", any non-200 and any failure give `None`, and nothing is ever
+  raised), and the `base_url` argument is still accepted, so no call site
+  had to change. `backend/tests/unit/notifications/test_plan_dir_resolver_in_process.py`
+  pins the answers against the real handlers, and
+  `backend/tests/unit/test_notifier_satisfies_request_guard.py` — which
+  used to pin the opposite contract (the notifier had to satisfy the
+  request guard, because it was a client of the guarded `/api/*` surface)
+  — now pins that the notifier opens no socket at all.
 
 - **A verification attempt no longer hangs when a worker thread's
   result is lost on its way back to the event loop
