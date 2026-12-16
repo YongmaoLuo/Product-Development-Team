@@ -1490,9 +1490,9 @@ class TestRequirementDeviationDetection:
         with open(prd_file, 'w') as f:
             json.dump(prd_data, f, indent=2)
 
- # For sub-agent calls, use a helper that returns verdicts based on call context
-        # The default return_value handles sub-agent calls; side_effect handles plan + report
-        # Build side_effect as a list so we can use it directly
+        # The sub-agent's verdict call is routed by prompt identity, so
+        # the sub-agent answers with a verdict and the report call answers
+        # with the report — see ``_router_side_effect``.
         plan_response = {
             "verification_points": [
                 {
@@ -1506,7 +1506,6 @@ class TestRequirementDeviationDetection:
                 }
             ]
         }
-        # Sub-agent calls use the default return_value (PASSED verdict)
         # Report generation needs the specific response with deviations
         report_response = {
             "overall_status": "FAILED",
@@ -1528,16 +1527,28 @@ class TestRequirementDeviationDetection:
                 }
             ]
         }
-        # Use side_effect to return plan for call 1, report for call 2
-        # Sub-agent calls (call 2-5) use the default return_value
-        call_count = [0]
-        def side_effect_func(*args, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return plan_response
-            else:
-                return report_response
-        mock_coding_tool.query_json.side_effect = side_effect_func
+        # The sub-agent's own call has to answer with a VERDICT.  The old
+        # positional side_effect returned the *report* payload for every
+        # call after the first, so the sub-agent's answer was never a
+        # verdict: the executor could not read one out of it and recorded
+        # the point as UNKNOWN, and the report layer then restored that
+        # UNKNOWN over the judgment layer's FAILED.  This test only ever
+        # passed because that blind spot existed — it is a deviation
+        # test, not a "the verdict could not be parsed" test.
+        #
+        # 2026-09-13: route on prompt identity — the sub-agent's call
+        # count is no longer fixed (self-heal loops, parse retries);
+        # positional lists drift and an exhausted list hangs the
+        # asyncio Future (never-set StopIteration chain). See
+        # ``_router_side_effect``.
+        verdict_response = {
+            "verdict": "FAILED",
+            "reasons": ["error handling and failure-rate monitoring are missing"],
+            "evidence": ["no try-catch, no logging, no failure-rate statistics"]
+        }
+        mock_coding_tool.query_json.side_effect = _router_side_effect(
+            plan_response, verdict_response, report_response
+        )
 
         report = verification_agent.run_full_verification()
 

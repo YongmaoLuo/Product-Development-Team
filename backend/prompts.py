@@ -688,8 +688,12 @@ VERIFICATION_JUDGMENT_SYSTEM_PROMPT = """你是一位资深 QA 工程师。你�
   交付物，是这一轮没问成。
 - 这些验证点**也不得**为它们登记 requirement_deviations —— 一条「偏离」是对
   交付物的判决，而「机器没答出来」不是判决。
-- 你只能写上面那四个状态（PASSED / FAILED / SKIPPED / PARTIAL）。`INCONCLUSIVE`
-  由框架按执行器的账本还原，不需要（也不允许）你猜。
+- 执行结果里被标成 `UNKNOWN`（例如 `verdict unparseable after 2 attempts: ...`）的验证点，
+  同样**不得写成交付物缺陷**、**不得登记 requirement_deviations**：它的状态**只能写
+  `UNKNOWN`**，不要猜 FAILED，也不要写 PARTIAL。
+- 你能写的状态只有：上面那四个（PASSED / FAILED / SKIPPED / PARTIAL），以及执行结果里
+  已经标成 `UNKNOWN` 的那一档（**原样写**）。`INCONCLUSIVE` / `UNKNOWN` 由框架按执行器的
+  账本还原，不需要（也不允许）你猜。
 
 输出格式（纯 JSON）：
 {

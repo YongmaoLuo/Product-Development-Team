@@ -57,6 +57,20 @@
 
 ### 判定语义变更
 
+- **执行器没判出来的验证点，不再被判定层重新判一遍
+  （`backend/verification_agent.py`、`backend/prompts.py`）。** 2026-12-16，
+  两个验证轮各带了一条验证点：执行器自己的裁决解析不出来，账本记的是
+  `UNKNOWN`。而 Phase 3 判定层的词表里没有 UNKNOWN（只有 PASSED / FAILED /
+  SKIPPED / PARTIAL），它只能猜：一条被写成 `FAILED`（还顺手登记了一条需求偏离），
+  一条被写成 `PARTIAL`。两轮因此都走进了失败路径：生成了修复任务，还把「这个
+  交付物坏了，怎么办」抛给了操作者 —— 而没人在这条上发现过任何毛病。账本是
+  权威，现在它先说话：账本状态是 `UNKNOWN` 的条目一律还原成 `UNKNOWN` /
+  `infra` / `deterministic`，判定层写什么都作废，它的那条需求偏离也一并摘掉 ——
+  一条「偏离」是对交付物的判决，而这一条没有判决可下。读条目自己那句话的五步
+  还原，对账本没有标 `UNKNOWN` 的条目一个字都不变。判定提示词现在把同一件事
+  告诉模型：被标成 `UNKNOWN` 的验证点只能原样写成 `UNKNOWN` —— 不得写成交付物
+  缺陷，也不得登记需求偏离。
+
 - **计划仍然要求的判据全部通过的一轮，不再被作废判据的旧判词判成失败
   （`backend/verification_agent.py`、`backend/verification/orchestrator.py`、
   `backend/verification_loop.py`）。** 2026-12-15，一个验证轮 3 判了 56 个点、

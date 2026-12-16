@@ -64,6 +64,10 @@ from verification.failure_triage import (  # noqa: E402
     Disposition,
     disposition_for,
 )
+from verification.orchestrator import (  # noqa: E402
+    _round_has_unknown_verdict,
+    _round_judged_nothing,
+)
 
 #: The verbatim text of an attempt that was cancelled while its dispatch
 #: was in flight (taken from the attempt log of the 2026-10-24 round).
@@ -1065,3 +1069,289 @@ def test_the_restore_decision_order_is_checkable():
     positions = [source.find(step) for step in steps]
     assert all(at != -1 for at in positions), (steps, positions)
     assert positions == sorted(positions), (steps, positions)
+
+
+# ---------------------------------------------------------------------------
+# 7. 账本优先：执行器判 UNKNOWN 的点，判定层猜的状态一律作废（2026-12-16）
+# ---------------------------------------------------------------------------
+#
+# 两轮事故是同一个形状：执行器把一条验证点判成了 ``UNKNOWN``（它自己的
+# 裁决解析不出来），判定层的词表里没有 UNKNOWN，只能猜 —— 一条猜成
+# FAILED（还顺手登记了一条需求偏离），一条猜成 PARTIAL。两条都因此
+# 走进了失败路径：修复任务被生成，操作者被问「这个交付物坏了，怎么办」。
+#
+# 账本是权威：它说 UNKNOWN，就是 UNKNOWN。判定层猜的那个状态一律作废。
+#
+# 旧的五步规则救不回来 —— 它读的是条目**自己的话**：
+#
+#   * ② 「实现侧未见缺陷」里的「缺陷」命中缺陷标记（否定词表里没有
+#     「未」），条目被当成「有结论」；
+#   * ③ 「验证点未能交付判定」不在强标记词表里，条目也没说
+#     「没拿到结论」。
+#
+# 两条一挡，五步整条不触发 —— 条目留在判定层猜的那个状态上。
+
+#: The executor's own ledger text for a point whose verdict could not be
+#: read.  This is *why* the point is UNKNOWN at all.
+UNPARSEABLE_LEDGER = (
+    "verdict unparseable after 2 attempts: top-level JSON must be an "
+    "object, got list"
+)
+
+#: The judgment layer's own words for that point, verbatim.  It never says
+#: "未产生任何结论" — so strong marker ③ does not fire on it.
+VP_076_ACTUAL = (
+    "验证点未能交付判定：执行器判定原文「verdict unparseable after 2 attempts: "
+    "top-level JSON must be an object, got list」，判定依据为 "
+    '{"details": "raw_output: []"} —— 两次尝试的 verdict 都是 JSON 数组而非顶层对象。'
+    "本判定按「测试/判定格式错误 = FAILED，不算 SKIPPED」处理：该点（反伪造守卫非空转且可证伪）"
+    "本轮没有被验证。"
+)
+
+#: … and its evidence, which names a defect — so strong marker ② does fire
+#: on it, and the five-step rule skips the entry before it ever looks at
+#: the marker.
+VP_076_EVIDENCE = (
+    "执行器两次尝试的 raw_output 都是 JSON 数组；实现侧未见缺陷，本轮没有被验证。"
+)
+
+
+def _unknown_ledger(vp_id: str) -> list:
+    """The executor's ledger for a point whose verdict could not be read."""
+    return [
+        {
+            "id": vp_id,
+            "status": VERDICT_UNKNOWN,
+            "actual_result": UNPARSEABLE_LEDGER,
+            "evidence": UNPARSEABLE_LEDGER,
+            "failure_class": INFRA_FAILURE_CLASS,
+            "failure_class_source": DETERMINISTIC_FAILURE_CLASS_SOURCE,
+        }
+    ]
+
+
+def test_a_ledger_unknown_is_restored_over_a_judgment_layer_failed(tmp_path):
+    """The judgment layer's FAILED does not beat the ledger's UNKNOWN.
+
+    The shape of the round that failed: the executor could not read its
+    own verdict and said so in the ledger, and the judgment layer —
+    which has no UNKNOWN in its vocabulary — guessed FAILED and
+    registered a requirement deviation on top of it.  The round then
+    went down the failure path for a deliverable nobody had found
+    anything wrong with.
+    """
+    agent = _make_agent(tmp_path, _ReportingTool({
+        "overall_status": "FAILED",
+        "summary": "本轮有一条验证点没有拿到结论",
+        "verification_results": [
+            {
+                "id": "VP-076",
+                "status": "FAILED",
+                "actual_result": VP_076_ACTUAL,
+                "evidence": VP_076_EVIDENCE,
+            },
+        ],
+        "requirement_deviations": [
+            {
+                "verification_point_id": "VP-076",
+                "type": "missing",
+                "requirement": "反伪造守卫非空转且可证伪",
+                "description": "本轮没有被验证",
+                "severity": "high",
+            },
+        ],
+    }))
+
+    report = agent.generate_verification_report({
+        "verification_points": [],
+        "execution_results": _unknown_ledger("VP-076"),
+    })
+
+    entry = report["verification_results"][0]
+    assert entry["status"] == VERDICT_UNKNOWN, entry
+    # 「没判出来」是环境/流程的事，不是交付物的账
+    assert entry["failure_class"] == INFRA_FAILURE_CLASS, entry
+    assert entry["failure_class_source"] == DETERMINISTIC_FAILURE_CLASS_SOURCE, entry
+    # 一条「偏离」是对交付物的判决 —— 这一条没有判决可下
+    assert report.get("requirement_deviations") == [], report.get(
+        "requirement_deviations"
+    )
+    # 这一轮因此是**没判**的一轮，不是失败的一轮
+    assert report["overall_status"] == "SKIPPED", report["overall_status"]
+    # …而这正是既有「未判定轮次」通道认的那件事：它只认条目的状态是
+    # UNKNOWN，所以还原必须真的落到条目上，通道才会被点亮。
+    assert _round_has_unknown_verdict(report) is True, report
+    assert _round_judged_nothing(report, 0, 0) is True, report
+    # 下游读的是磁盘上那份 —— 还原必须活到落盘那一刻
+    on_disk = json.loads(
+        (tmp_path / "plan" / "verification_report.json").read_text(encoding="utf-8")
+    )
+    disk_entry = on_disk["verification_results"][0]
+    assert disk_entry["status"] == VERDICT_UNKNOWN, disk_entry
+    assert disk_entry["failure_class"] == INFRA_FAILURE_CLASS, disk_entry
+
+
+def test_a_ledger_unknown_is_restored_over_a_judgment_layer_partial(tmp_path):
+    """The judgment layer's PARTIAL does not beat the ledger's UNKNOWN.
+
+    The other shape of the same two rounds: the judgment layer guessed
+    PARTIAL — a state the framework reads as "partly passed, needs
+    attention" — while the ledger said the executor never reached a
+    verdict at all.  PARTIAL is a verdict about the deliverable, so the
+    round stayed red for a point nobody judged.
+    """
+    agent = _make_agent(tmp_path, _ReportingTool({
+        "overall_status": "PARTIAL",
+        "summary": "本轮有一条验证点没有拿到结论",
+        "verification_results": [
+            {
+                "id": "VP-015",
+                "status": "PARTIAL",
+                "actual_result": VP_076_ACTUAL,
+                "evidence": VP_076_EVIDENCE,
+                "failure_class": INFRA_FAILURE_CLASS,
+            },
+        ],
+        "requirement_deviations": [],
+    }))
+
+    report = agent.generate_verification_report({
+        "verification_points": [],
+        "execution_results": _unknown_ledger("VP-015"),
+    })
+
+    entry = report["verification_results"][0]
+    assert entry["status"] == VERDICT_UNKNOWN, entry
+    assert entry["failure_class"] == INFRA_FAILURE_CLASS, entry
+    assert entry["failure_class_source"] == DETERMINISTIC_FAILURE_CLASS_SOURCE, entry
+    # PARTIAL 是一条关于交付物的判决；账本说没判出来，这一轮就没判
+    assert report["overall_status"] == "SKIPPED", report["overall_status"]
+    assert _round_has_unknown_verdict(report) is True, report
+    assert _round_judged_nothing(report, 0, 0) is True, report
+
+
+def test_a_ledger_failure_is_not_restored_into_unknown(tmp_path):
+    """The control: a point the executor really failed stays FAILED.
+
+    The ledger-first branch reads the ledger's ``UNKNOWN`` and nothing
+    else.  A ledger that says FAILED is a conclusion, and it keeps the
+    class the executor gave it.
+    """
+    agent = _make_agent(tmp_path, _ReportingTool({
+        "overall_status": "FAILED",
+        "summary": "s",
+        "verification_results": [
+            {
+                "id": "VP-076",
+                "status": "FAILED",
+                "actual_result": "交付物缺陷：反伪造守卫是空转的，断言缺失",
+                "evidence": "guard.py:120 没有断言",
+            },
+        ],
+        "requirement_deviations": [],
+    }))
+
+    report = agent.generate_verification_report({
+        "verification_points": [],
+        "execution_results": [
+            {
+                "id": "VP-076",
+                "status": "FAILED",
+                "actual_result": "交付物缺陷：反伪造守卫是空转的，断言缺失",
+                "evidence": "guard.py:120 没有断言",
+                "failure_class": DEFAULT_FAILURE_CLASS,
+                "failure_class_source": DEFAULT_FAILURE_CLASS_SOURCE,
+            }
+        ],
+    })
+
+    entry = report["verification_results"][0]
+    assert entry["status"] == "FAILED", entry
+    assert entry["failure_class"] == DEFAULT_FAILURE_CLASS, entry
+
+
+def test_the_ledger_first_check_runs_before_the_five_steps():
+    """The ledger speaks **first** — that is the whole rule.
+
+    The five steps read the entry's own words; the ledger-first branch
+    reads the executor's verdict.  A ledger-first rule that ran *after*
+    them would still be defeated by the two of them (a defect claim, a
+    missing marker), so the order is what makes it work — and it has to
+    stay checkable.
+
+    The check reads the **AST**, not the source text: a branch that was
+    commented out is still text, and a text search would call it present.
+    """
+    import ast
+
+    from verification_agent import _restore_no_conclusion_verdicts
+
+    tree = ast.parse(inspect.getsource(_restore_no_conclusion_verdicts))
+    loop = next(
+        (node for node in ast.walk(tree) if isinstance(node, ast.For)), None
+    )
+    assert loop is not None, "the function has no loop over the report entries"
+
+    branches = [node for node in loop.body if isinstance(node, ast.If)]
+    assert branches, "the loop has no conditional branch at all"
+
+    def _reads_unknown(node) -> bool:
+        return any(
+            isinstance(sub, ast.Name) and sub.id == "VERDICT_UNKNOWN"
+            for sub in ast.walk(node.test)
+        )
+
+    def _reads_entry_status(node) -> bool:
+        for sub in ast.walk(node.test):
+            if not (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "get"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "entry"
+                and sub.args
+                and isinstance(sub.args[0], ast.Constant)
+                and sub.args[0].value == "status"
+            ):
+                continue
+            return True
+        return False
+
+    ledger_branches = [node for node in branches if _reads_unknown(node)]
+    entry_status_branches = [node for node in branches if _reads_entry_status(node)]
+
+    assert ledger_branches, "no branch tests the ledger's UNKNOWN"
+    assert entry_status_branches, "the ① branch is gone"
+    assert branches.index(ledger_branches[0]) < branches.index(
+        entry_status_branches[0]
+    ), (
+        "the ledger-first branch must come before the ① branch — the five "
+        "steps read the entry's own words, and they defeat it"
+    )
+
+
+def test_the_judgment_prompt_tells_the_model_to_write_unknown_as_is():
+    """The prompt says the same thing the framework now enforces.
+
+    The framework restores a ledger ``UNKNOWN`` whatever the judgment
+    layer wrote — but the layer still has to *write* something, and a
+    prompt that never mentions ``UNKNOWN`` is a prompt that invites a
+    guess.  So the prompt says it: a point the executor marked
+    ``UNKNOWN`` is written as ``UNKNOWN`` — never as a deliverable
+    defect, never as a requirement deviation.
+    """
+    from prompts import VERIFICATION_JUDGMENT_SYSTEM_PROMPT as prompt
+
+    paragraphs = [
+        paragraph for paragraph in prompt.split("\n\n") if "UNKNOWN" in paragraph
+    ]
+    assert paragraphs, "the prompt says nothing about UNKNOWN"
+
+    rules = "\n\n".join(paragraphs)
+    assert "requirement_deviations" in rules, rules
+    assert "交付物缺陷" in rules, rules
+
+    # The JSON schema keeps its four-valued enum: ``UNKNOWN`` is prose the
+    # model is told to copy, not a fifth value the schema declares.
+    assert '"status": "PASSED|FAILED|SKIPPED|PARTIAL"' in prompt
+    assert '"status": "PASSED|FAILED|SKIPPED|PARTIAL|UNKNOWN"' not in prompt

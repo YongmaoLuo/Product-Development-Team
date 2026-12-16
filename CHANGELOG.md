@@ -75,6 +75,26 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A point the executor could not judge is no longer re-judged by the
+  judgment layer (`backend/verification_agent.py`, `backend/prompts.py`).**
+  On 2026-12-16 two verification rounds each carried one point whose
+  executor verdict could not be parsed, so the ledger recorded it as
+  `UNKNOWN`. The Phase-3 judgment layer has no `UNKNOWN` in its
+  vocabulary — it only has PASSED / FAILED / SKIPPED / PARTIAL — so it
+  guessed: one point became `FAILED` (with a requirement deviation
+  registered on top of it) and one became `PARTIAL`. Both rounds then
+  took the failure path, raising a repair task and asking the operator
+  about a deliverable nobody had found anything wrong with. The ledger
+  is the authority and it now speaks first: an entry whose ledger status
+  is `UNKNOWN` is restored to `UNKNOWN` / `infra` / `deterministic`
+  whatever the judgment layer wrote, and its requirement deviation is
+  dropped — a deviation is a verdict about the deliverable, and this
+  point carries none. The five-step restore that reads the entry's own
+  words is unchanged for every point the ledger did not mark `UNKNOWN`.
+  The judgment prompt now says the same to the model: a point marked
+  `UNKNOWN` must be written as `UNKNOWN` — never as a deliverable
+  defect, never as a requirement deviation.
+
 - **A round in which every criterion the plan still asks for passed is no
   longer failed by a retired criterion's stale verdict
   (`backend/verification_agent.py`, `backend/verification/orchestrator.py`,
