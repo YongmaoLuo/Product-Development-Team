@@ -110,9 +110,20 @@ scheduler:
 # A missing section, an empty value, or a file that cannot be read is
 # not an error: the plan then asks nobody, which is the degradation this
 # subsystem already knows how to be in.
+#
+# Why the session key carries no ``:ou_...`` suffix (2026-12-17)
+# ------------------------------------------------------------
+# A Feishu session key can be written ``feishu:<chat_id>`` or
+# ``feishu:<chat_id>:<user_id>``.  The two are not equivalent for a
+# *send*: given the user-suffixed form, cc-connect resolves the chat's
+# live interactive session and reuses its stored reply context — the
+# message lands as a reply inside the thread of that session's last
+# message, out of the main dialog.  The chat-only key is reconstructed
+# without a message id, so the message is created as a new message in
+# the chat itself.
 hitl:
   default_destination: weixin-cc
-  default_session_id: feishu:oc_227e957da3721a18da29a2cf73be0fb7:ou_de96110c53ccaa582c6f13615724f48e
+  default_session_id: feishu:oc_227e957da3721a18da29a2cf73be0fb7
 
 # The framework-fix lane's settings.
 #
