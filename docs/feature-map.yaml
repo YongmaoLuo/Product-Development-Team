@@ -76,17 +76,28 @@ features:
   - id: scheduler-card-visibility
     surface: renderSchedulerCards
     decisions:
-      - id: only-active-plans-get-a-card
+      - id: attention-plans-get-a-card
         surface: renderSchedulerCards
-        statement: "调度页只画还在进行中的计划：span 只有 running 与 queued 两种，没有第三种「已结束」。"
-        rationale: "旧的第三组是个洞——计划结束了仍留着执行行，会把它放回进行中的那一组，操作者就分不出哪个还在跑。结束的计划不是画在别处，是不画。"
+        statement: "调度页画三种卡片：running、queued 与 attention。attention 组是给「没成功结束、需要操作者处理」的计划的——failed、stopped、verification_loop_stopped、postprocess_failed；这类计划不会静默消失。"
+        rationale: "旧的第三组是个洞——计划结束了仍留着执行行，会把它放回进行中的那一组，操作者就分不出哪个还在跑。彻底结束的计划不是画在别处，是不画。但「没成功结束」不等于「结束」：一个被停止或跑挂的计划不会再自己跑起来，要处理它的是操作者；它一死就从页面上消失，操作者就没有任何东西可以处置了。attention 组是给它一个位置——它看起来仍然不像在跑，但操作者看得见它，也拿得到处置它的按钮。"
         critical: true
         enforced_by:
           - backend/tests/unit/plan_scheduler/test_scheduler_span_visibility.py
           - backend/tests/unit/plan_scheduler/test_snapshot_cards.py
+          - backend/tests/contract/test_plan_visibility_matrix.py
           - backend/tests/static_gates/test_frontend_scheduler_terminal_only.py
         golden:
           - backend/tests/golden/scheduler_card.json
+
+      - id: an-attention-card-offers-the-archive-action
+        surface: renderSchedulerCards
+        statement: "attention 组的卡片带一个「归档」动作；它写的是计划自己的状态——POST /api/plan/{id}/state，body 为 {\"current_phase\":\"archived\"}——和计划详情页上那个按钮是同一个命令。"
+        rationale: "看得见却动不了是最没用的一种看得见。操作者在 attention 组里要做的第一件事往往就是「把它收起来，不再打扰我」，所以那个命令得长在卡片上；两条路径写的是同一个计划状态，所以计划不会在一个地方被归档、在另一个地方还活着。"
+        critical: true
+        enforced_by:
+          - backend/tests/static_gates/test_frontend_scheduler_action_semantics.py
+          - frontend-dom/tests/dom/plan-archive.test.mjs
+        golden: []
 
       - id: a-refused-import-is-not-a-running-card
         surface: renderSchedulerCards
@@ -106,6 +117,40 @@ features:
           - backend/tests/unit/plan_scheduler/test_scheduler_counts_keep_all.py
         golden:
           - backend/tests/golden/scheduler_card.json
+
+  # -------------------------------------------------------------------------
+  # The plan's own action bar — the commands that are about the plan, not
+  # about the view.
+  # -------------------------------------------------------------------------
+  - id: plan-actions
+    surface: updatePlanActionBar
+    decisions:
+      - id: the-action-bar-follows-the-view
+        surface: updatePlanActionBar
+        statement: "计划详情页顶部有一条计划级操作条：打开某个计划时可见，回到计划列表或调度页时隐藏。show() 是唯一切换视图的函数，操作条的显隐跟着它走。"
+        rationale: "操作条上的命令是关于计划的，不是关于视图的，所以每个计划视图共享同一条。视图不是计划的时候（计划列表、调度页）它就没有对象可操作，留在屏幕上只会让人以为那条命令对当前页面有意义。"
+        critical: false
+        enforced_by:
+          - frontend-dom/tests/dom/plan-archive.test.mjs
+        golden: []
+
+      - id: archiving-is-writing-the-plan-own-phase
+        surface: archiveCurrentPlan
+        statement: "「归档计划」写的是计划自己的状态：POST /api/plan/{id}/state，body 为 {\"current_phase\":\"archived\"}；写成功后回到计划列表并刷新侧栏。"
+        rationale: "归档是计划自己的一个相位，服务端本来就认它，所以前端不新增接口，只把那个相位写下去。侧栏要单独刷新：goHome() 读的是计划列表和调度状态，不读侧栏——刚归档的计划会继续留在侧栏上，直到侧栏被读一次。"
+        critical: true
+        enforced_by:
+          - frontend-dom/tests/dom/plan-archive.test.mjs
+        golden: []
+
+      - id: a-done-or-working-plan-is-not-archived
+        surface: archiveCurrentPlan
+        statement: "已完成的计划不能归档（按钮不可用）；还在执行或验证中的计划也不能归档（按下按钮只提示，不发请求）。"
+        rationale: "completed 是服务端拒绝归档的唯一来源——归档会抹掉「它完成过」这个事实，所以按钮在那个相位上直接不可用，而不是让操作者按了以后才被服务端驳回。运行中与验证中的相位是另一回事：那里的计划还没做完，现在归档等于把还在跑的工作藏起来，所以按钮留着，但按下它只说清楚为什么什么都没发生。"
+        critical: true
+        enforced_by:
+          - frontend-dom/tests/dom/plan-archive.test.mjs
+        golden: []
 
   # -------------------------------------------------------------------------
   # The detail card — what an expanded scheduler card says about one plan.

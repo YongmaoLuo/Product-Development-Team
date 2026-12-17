@@ -799,13 +799,14 @@ with sync_playwright() as driver:
     report["pause_response_body"] = response.text()
 
     # The pause has landed: the plan is taken out of the line, and the
-    # card says so — it is drawn in the group of the plans that are over.
+    # card says so — it is drawn in the group of the plans that need
+    # the operator.
     # The panel is given time to say so — the repaint follows the answer
     # — and the wait is bounded, so a panel that still shows the card in
     # the line is a failure and not a hang.
     card = (
         '#scheduler-plan-list .scheduler-plan-card'
-        '[data-plan-id="%s"][data-span="terminal"]' % stopping_plan
+        '[data-plan-id="%s"][data-span="attention"]' % stopping_plan
     )
     try:
         page.wait_for_selector(card, timeout=15000)
@@ -1104,7 +1105,7 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
     )
 
     # And the pause really was carried out: the plan leaves the line,
-    # and its card is drawn among the plans that are over.
+    # and its card is drawn among the plans that need the operator.
     assert report.get("pause_landed"), (
         "the plan is still in the line after its pause was answered: the "
         "pause did not land"
@@ -1116,9 +1117,9 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
         f"the panel draws no card at all for the paused plan: "
         f"{(report.get('settled') or {}).get('cards')!r}"
     )
-    assert settled_card["span"] == "terminal", (
+    assert settled_card["span"] == "attention", (
         f"the paused plan is drawn in the group {settled_card['span']!r}, not "
-        "the group of the plans that are over"
+        "the group of the plans that need the operator"
     )
     line_after = _line_plan_ids(report.get("state_document") or {})
     assert STOPPING_PLAN_ID not in line_after, (

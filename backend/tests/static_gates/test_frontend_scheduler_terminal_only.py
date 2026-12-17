@@ -18,11 +18,20 @@ span, ``terminal``, was in the page's ``SCHEDULER_SPAN_ORDER`` and in
 the list's ``data-span-order`` attribute as well.
 
 That was a **second answer to the same question**, and it answered it
-differently from the server: the server says "a plan that is over has
-no group — it is simply not drawn" (``backend/plan_visibility.py``,
+differently from the server: the server says "a plan that is over and
+done has no group — it is simply not drawn" (``backend/plan_visibility.py``,
 ``scheduler_span``), while the page said "a plan that is over is drawn
-in a third group".  Two answers to one question is how the sidebar, the
+in a group of its own".  Two answers to one question is how the sidebar, the
 scheduler and the detail card came to disagree in the first place.
+
+The rule has moved on since: the server now sends **three** groups —
+``running``, ``queued`` and ``attention``, the last one for the plans
+that did not finish successfully and that the operator has to deal with.
+The page still keeps no table of its own, and it still names the groups
+the server sends and nothing else.  What the page may **not** do is
+count them in prose: how many groups the panel has is the server's
+answer, and a comment that says it is a second answer to that question
+too.
 
 The rule
 --------
@@ -33,29 +42,28 @@ The rule
 * The page asks **no** membership question about a phase: there is no
   ``phase in {...}`` and no ``set.has(phase)`` anywhere in it.  A
   membership question is a decision; the decision belongs to the server.
-* The span vocabulary of the page is **exactly** ``running`` and
-  ``queued`` — the two the server sends — in the script's
+* The span vocabulary of the page is **exactly** the server's groups —
+  ``running``, ``queued`` and ``attention`` — in the script's
   ``SCHEDULER_SPAN_ORDER`` and in the list's ``data-span-order``.  One
-  span too many is a second answer; one too few is a plan the panel
-  cannot place.
+  span too many is a group the server never sends; one too few is a
+  plan the panel cannot place.
 * The page does not read the terminal listing (``/plans?
   include_terminal=true``) any more: the scheduler panel consumes the
   read model the server sends it, and nothing else.
-* The **stylesheet** styles the server's two groups and no third: the
+* The **stylesheet** styles the server's groups and no other: the
   set of ``[data-span="..."]`` selectors it holds is exactly
-  ``running`` and ``queued``.  The quote style is not part of the
-  contract — ``[data-span='terminal']`` names the third group just as
-  much as ``[data-span="terminal"]`` does.  Neither is the way the
+  ``running``, ``queued`` and ``attention``.  The quote style is not
+  part of the contract — ``[data-span='terminal']`` names a group just
+  as much as ``[data-span="terminal"]`` does.  Neither is the way the
   value is written: an unquoted ``[data-span=terminal]`` and a
   case-flagged ``[data-span="terminal" i]`` name it just as much.
-* No comment in the three frontend files may describe a third group: a
-  comment that says ``terminal`` next to a grouping word, or one that
-  claims there are three groups, is the same second answer written in
-  prose instead of in code.  **Every** comment in the three files is
-  scanned: a comment that does not happen to use the word "span" is
-  not about something else, and a claim is a claim wherever it is
-  written down.  A comment at the end of a line is a comment too —
-  the words say the same thing wherever they sit on the line.
+* No comment in the three frontend files may **count** the groups: a
+  comment that says ``three groups``, ``third group`` or ``三组`` claims
+  something about the panel's shape, and that shape is the server's
+  answer.  A prose claim is a second answer — it is right until the
+  server sends a group the page has not heard of, and nobody notices
+  the day it stops being right.  So the page **names** the groups it
+  handles and says nothing about how many there are.
 * A comment may **deny** the claim, and only a real denial counts.
   The denial has to be in the same sentence and before the claim it
   denies, and one denial covers one claim — a sentence that denies one
@@ -119,10 +127,10 @@ _REMOVED_SYMBOLS = (
     "schedulerPlanPhase",
 )
 
-#: The two spans the server sends.  The list is **exactly** these: one
-#: more is a group the server never sends, one fewer is a plan the panel
-#: cannot place.
-_SPANS = ("running", "queued")
+#: The three groups the server sends.  The list is **exactly** these:
+#: one more is a group the server never sends, one fewer is a plan the
+#: panel cannot place.
+_SPANS = ("running", "queued", "attention")
 
 #: The attribute selector that names a card's span, in every spelling
 #: CSS allows.  The value may be unquoted, single-quoted or
@@ -153,10 +161,15 @@ _PHASE_MEMBERSHIP_PATTERNS = (
 #: without any of these words, so they are left alone.
 _GROUPING_WORDS = ("group", "block", "span", "组")
 
-#: The claims that say there is a third group of plans.  ``three
-#: groups`` is the shape the stylesheet used; the rest are the shapes
-#: the same claim takes in prose.
-_THIRD_GROUP_CLAIMS = (
+#: The claims that **count** the groups.  ``three groups`` is the
+#: shape the stylesheet used; the rest are the shapes the same claim
+#: takes in prose.
+#:
+#: Counting the groups is the page's claim about the panel's shape,
+#: and that shape is the server's answer.  The page names the groups
+#: it handles — running, queued, attention — and says nothing about
+#: how many there are.
+_GROUP_COUNT_CLAIMS = (
     r"three\s+groups",
     r"third\s+group",
     r"third\s+span",
@@ -543,14 +556,14 @@ def _sentences(block: str) -> list[str]:
 
 
 def _claims(sentence: str) -> list[tuple[int, str]]:
-    """The third-group claims in ``sentence``, as ``(offset, matched)``.
+    """The group-counting claims in ``sentence``, as ``(offset, matched)``.
 
     The offset is the position in the sentence, and it is what the
     denial is measured against: a denial that comes *after* a claim
     denies something else.
     """
     found: list[tuple[int, str]] = []
-    for pattern in _THIRD_GROUP_CLAIMS:
+    for pattern in _GROUP_COUNT_CLAIMS:
         for match in re.finditer(pattern, sentence, re.IGNORECASE):
             found.append((match.start(), match.group(0)))
     return sorted(found)
@@ -695,34 +708,34 @@ def _stylesheet_spans(css: str) -> set[str]:
 
 
 def _stylesheet_span_problems(css: str) -> list[str]:
-    """The ways the stylesheet's span set departs from the server's two."""
+    """The ways the stylesheet's span set departs from the server's."""
     spans = _stylesheet_spans(css)
     if spans == set(_SPANS):
         return []
     return [
         f"the stylesheet writes a rule for the spans {sorted(spans)!r}, "
-        f"not {sorted(_SPANS)!r}. The server sends two groups and the "
-        "stylesheet describes exactly those two."
+        f"not {sorted(_SPANS)!r}. The server sends three groups and the "
+        "stylesheet describes exactly those three."
     ]
 
 
 def _comment_problems(text: str, path: Path) -> list[str]:
-    """The comments of one file that describe a third group."""
+    """The comments of one file that count the groups or name one of their own."""
     problems: list[str] = []
     for offset, block in _comments(text, path):
         line = text.count("\n", 0, offset) + 1
 
         if _names_a_terminal_group(block):
             problems.append(
-                f"{path.name}:{line}: the comment names a third group "
-                f"— {block.strip().splitlines()[0][:70]!r}"
+                f"{path.name}:{line}: the comment names a group the server "
+                f"does not send — {block.strip().splitlines()[0][:70]!r}"
             )
 
         for sentence in _sentences(block):
             if not _claims_left(sentence):
                 continue
             problems.append(
-                f"{path.name}:{line}: the comment claims a third group "
+                f"{path.name}:{line}: the comment counts the groups "
                 f"— {sentence[:70]!r}"
             )
     return problems
@@ -740,14 +753,14 @@ def _stylesheet_rule_problems(css: str, path: Path) -> list[str]:
     for offset, matched in _claims(rules):
         line = rules.count("\n", 0, offset) + 1
         problems.append(
-            f"{path.name}:{line}: the stylesheet still claims a third "
-            f"group — {matched!r}"
+            f"{path.name}:{line}: the stylesheet still counts the groups "
+            f"— {matched!r}"
         )
     return problems
 
 
-def _third_group_problems(files: tuple[Path, ...]) -> list[str]:
-    """Every place the given frontend files describe a third group.
+def _group_count_problems(files: tuple[Path, ...]) -> list[str]:
+    """Every place the given frontend files count the groups.
 
     The same judgement the comment test makes, applied to whatever
     files it is handed — so a negative control can run it against a
@@ -805,14 +818,14 @@ def test_the_frontend_asks_no_membership_question_about_a_phase() -> None:
         )
 
 
-def test_the_frontend_span_vocabulary_is_exactly_running_and_queued() -> None:
-    """The page's groups must be the server's two, and only those.
+def test_the_frontend_span_vocabulary_is_exactly_the_servers_spans() -> None:
+    """The page's groups must be the server's, and only those.
 
-    The server sends ``running`` and ``queued``.  A third group on the
-    page is a group the server never sends — the ``terminal`` one that
-    used to be there — and it is the same defect as a second phase
-    table, spelled differently.  One group too few is just as wrong: a
-    card the panel cannot place is a plan the operator cannot see.
+    The server sends ``running``, ``queued`` and ``attention``.  A group
+    on the page that the server never sends — the ``terminal`` one that
+    used to be there — is the same defect as a second phase table,
+    spelled differently.  One group too few is just as wrong: a card the
+    panel cannot place is a plan the operator cannot see.
 
     Both places the vocabulary is written down are checked: the script's
     order and the list's own attribute.
@@ -821,8 +834,8 @@ def test_the_frontend_span_vocabulary_is_exactly_running_and_queued() -> None:
 
     assert spans == _SPANS, (
         f"SCHEDULER_SPAN_ORDER holds {spans!r}, not {_SPANS!r}. The "
-        "server sends two groups and the page must know exactly those "
-        "two."
+        "server sends three groups and the page must know exactly those "
+        "three."
     )
 
     groups = _markup_span_order(_source(_INDEX_HTML))
@@ -876,16 +889,16 @@ def test_the_phase_to_action_matrix_stays() -> None:
         )
 
 
-def test_the_stylesheet_describes_exactly_the_two_spans() -> None:
-    """The stylesheet must style the server's two groups and no third.
+def test_the_stylesheet_describes_exactly_the_servers_spans() -> None:
+    """The stylesheet must style the server's groups and no others.
 
     A card's ``data-span`` is the server's word, and the script writes
     it out unfiltered — there is no whitelist between the server's span
-    and the attribute in the markup.  A rule that names a third span is
-    therefore **live**: the moment the server sends that span, the rule
-    styles it.
+    and the attribute in the markup.  A rule that names a span the
+    server never sends is therefore **live**: the moment the server
+    sends that span, the rule styles it.
 
-    The set is compared for **equality**, not for containment: a third
+    The set is compared for **equality**, not for containment: an extra
     selector is a group the server never sends, and a missing one is a
     card the panel cannot place.
     """
@@ -897,40 +910,42 @@ def test_the_stylesheet_describes_exactly_the_two_spans() -> None:
     )
 
 
-def test_no_comment_claims_a_third_group() -> None:
-    """No comment may describe a third group of plans.
+def test_no_comment_counts_the_groups() -> None:
+    """No comment may count the groups of plans.
 
-    The third span was not only a rule in the stylesheet: the comments
-    around it said it was there.  "The three groups are told apart by
-    that attribute", "running, queued or terminal" — a reader (or a
-    test) taking the page's word for it would learn that the panel has
-    three groups, while the server sends two.
+    How many groups the panel has is the server's answer: it is read
+    out of the read model, and the page draws the groups the server
+    sends.  A comment that counts them — "the three groups are told
+    apart by that attribute" — is a claim about the panel's shape
+    written in prose, and a prose claim is a second answer: it is right
+    until the server sends a group the page has not heard of, and
+    nobody notices the day it stops being right.
 
     Two shapes are caught:
 
     * a comment that says ``terminal`` next to a grouping word — that
-      is a third group by name.  The execution's terminal phases, a
-      plan's terminal state and the terminal report are said without a
-      grouping word and are left alone;
-    * a comment that claims there are three groups.  **Every** comment
-      in the three files is read for that claim: a comment that does
-      not happen to use the word "span" is not about something else.
+      is a group the server does **not** send, by name.  The execution's
+      terminal phases, a plan's terminal state and the terminal report
+      are said without a grouping word and are left alone;
+    * a comment that counts the groups.  **Every** comment in the three
+      files is read for that claim: a comment that does not happen to
+      use the word "span" is not about something else.
 
     A comment may deny the claim, and only a real denial counts: the
     denial is in the same sentence and before the claim it denies
-    ("a plan that is over is not drawn in a third group"), and one
-    denial covers one claim.  The ``terminal``-next-to-a-grouping-word
-    shape is denied the same way, with the relation in mind — the
-    denial has to sit between the two words.
+    ("there is no third group of spans"), and one denial covers one
+    claim.  The ``terminal``-next-to-a-grouping-word shape is denied
+    the same way, with the relation in mind — the denial has to sit
+    between the two words.
 
     The stylesheet is held to the stricter rule: it is entirely about
     the plan list, so a claim in its **rules** — the text that is not a
     comment — is a claim with no denial to hide behind.
     """
-    problems = _third_group_problems(_FRONTEND_FILES)
+    problems = _group_count_problems(_FRONTEND_FILES)
 
     assert problems == [], (
-        "the frontend still describes a third group of plans:\n  "
+        "the frontend still counts the groups of plans:\n  "
         + "\n  ".join(problems)
     )
 
@@ -1133,7 +1148,7 @@ def test_a_trailing_comment_after_a_postfix_update_is_in_the_scan_surface() -> N
         )
 
 
-def test_the_gate_catches_a_third_span_in_a_mutated_copy(tmp_path) -> None:
+def test_the_gate_catches_an_unknown_span_in_a_mutated_copy(tmp_path) -> None:
     """The scan has teeth: a third span written into a copy is caught.
 
     The mutation is made on a **copy** of the frontend files, in a
@@ -1149,7 +1164,7 @@ def test_the_gate_catches_a_third_span_in_a_mutated_copy(tmp_path) -> None:
         copy.write_text(_source(path), encoding="utf-8")
         copies.append(copy)
 
-    assert _third_group_problems(tuple(copies)) == [], (
+    assert _group_count_problems(tuple(copies)) == [], (
         "the frontend files as they stand already describe a third group"
     )
 
@@ -1162,7 +1177,7 @@ def test_the_gate_catches_a_third_span_in_a_mutated_copy(tmp_path) -> None:
 
     problems = _stylesheet_span_problems(
         stylesheet.read_text(encoding="utf-8")
-    ) + _third_group_problems(tuple(copies))
+    ) + _group_count_problems(tuple(copies))
 
     assert problems != [], (
         "a stylesheet rule that names a third span was not caught"
@@ -1192,7 +1207,7 @@ def test_the_gate_catches_a_claim_in_a_trailing_comment_in_a_copy(
         encoding="utf-8",
     )
 
-    problems = _third_group_problems(tuple(copies))
+    problems = _group_count_problems(tuple(copies))
 
     assert problems != [], (
         "a third-group claim in a trailing comment was not caught"
@@ -1225,7 +1240,7 @@ def test_the_gate_catches_a_claim_after_a_postfix_update_in_a_copy(
         encoding="utf-8",
     )
 
-    problems = _third_group_problems(tuple(copies))
+    problems = _group_count_problems(tuple(copies))
 
     assert problems != [], (
         "a third-group claim in a trailing comment after a postfix update "
@@ -1233,7 +1248,7 @@ def test_the_gate_catches_a_claim_after_a_postfix_update_in_a_copy(
     )
 
 
-def test_the_gate_catches_every_spelling_of_a_third_span_in_a_copy(
+def test_the_gate_catches_every_spelling_of_an_unknown_span_in_a_copy(
     tmp_path,
 ) -> None:
     """The unquoted and the case-flagged spellings are caught too.
@@ -1267,7 +1282,7 @@ def test_the_gate_catches_every_spelling_of_a_third_span_in_a_copy(
 
         problems = _stylesheet_span_problems(
             stylesheet.read_text(encoding="utf-8")
-        ) + _third_group_problems(tuple(copies))
+        ) + _group_count_problems(tuple(copies))
 
         assert problems != [], (
             f"a stylesheet rule that names a third span was not caught: {rule}"

@@ -2170,10 +2170,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3027`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3053`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3136`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

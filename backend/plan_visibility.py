@@ -100,10 +100,20 @@ The rules
 
 ``scheduler_span``
     Which group of the scheduler page is this card drawn in?  ``None``
-    means *no card at all* — a plan that is over is not drawn in a
-    third group, it is not drawn.  (The card read model used to have
-    such a group, and a row that outlived its run could put a finished
-    plan back into the working one.)
+    means *no card at all* — a plan that is over and done is not drawn
+    in a group of its own, it is not drawn.  (The card read model used
+    to have such a group, and a row that outlived its run could put a
+    finished plan back into the working one.)
+
+    **A plan that did not finish successfully is drawn.**  A plan whose
+    phase says it failed, was stopped, gave up its verification round
+    or could not finish its post-processing is drawn in the **attention**
+    group.  Such a plan is not in play any more — it will not run
+    again by itself — but the operator is the one who has to deal with
+    it, and a plan that vanishes the moment it dies is a plan nobody
+    can act on.  The listing (the sidebar) still hides these plans:
+    the scheduler page is where the operator looks for the work that
+    needs a decision, and the sidebar is the list of work to do.
 
 ``workflow_phase_is_terminal``
     Does the **phase alone** end this plan?  This is the half of the
@@ -162,6 +172,8 @@ __all__ = [
     "STOPPED_EXEC_STATUS",
     "SPAN_RUNNING",
     "SPAN_QUEUED",
+    "SPAN_ATTENTION",
+    "ATTENTION_PHASES",
     "DETAIL_LIVE",
     "DETAIL_HISTORY",
     "DETAIL_NONE",
@@ -244,10 +256,38 @@ QUEUED_PHASE = "queued"
 #: The phase that says the plan is doing the work right now.
 EXECUTING_PHASE = "executing"
 
-#: The scheduler groups a plan can be drawn in.  There is no third
-#: group: a plan that is over gets no card (see :func:`scheduler_span`).
+#: The scheduler groups a plan can be drawn in.  There is no group for
+#: a plan that is over and done: a plan that is finished gets no card
+#: (see :func:`scheduler_span`).  A plan that is over but **not done**
+#: gets the third one — :data:`SPAN_ATTENTION`.
 SPAN_RUNNING = "running"
 SPAN_QUEUED = "queued"
+SPAN_ATTENTION = "attention"
+
+#: The phases of a plan that **did not finish successfully** and that
+#: the operator therefore has to deal with.
+#:
+#: ``failed`` and ``stopped`` are the run's own words: the run died or
+#: was stopped.  ``verification_loop_stopped`` is the verification
+#: round giving up, and ``postprocess_failed`` is the finishing stage
+#: failing to finish — both are the workflow's own words for "this
+#: plan is not done and will not finish itself".
+#:
+#: These are the phases the scheduler page draws in the **attention**
+#: group.  The listing (the sidebar) still hides them — see
+#: :func:`sidebar_visible` — because the sidebar is the list of work to
+#: do, and the scheduler page is where the operator looks for the work
+#: that needs a decision.
+#:
+#: ``completed`` is **not** in this set, and neither is
+#: ``verification_passed``: those plans are over and done, and they get
+#: no card at all.
+ATTENTION_PHASES = frozenset({
+    "failed",
+    "stopped",
+    "verification_loop_stopped",
+    "postprocess_failed",
+})
 
 #: The contracts the detail page renders under.
 DETAIL_LIVE = "live"
@@ -440,8 +480,29 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
     says it is executing, and in the waiting group otherwise — a plan
     in ``ready`` is waiting for a start, and a plan that holds no side
     is waiting too.
+
+    **A plan that did not finish successfully is drawn in the
+    attention group.**  The order of the rules is the answer:
+
+    1. a plan that is **put away** — carrying the archived flag — is
+       not drawn at all: it is not in play whatever else is recorded
+       about it;
+    2. a plan whose phase says it **failed, was stopped, gave up its
+       verification round or could not finish its post-processing**
+       (:data:`ATTENTION_PHASES`) is drawn in the attention group.  It
+       will not run again by itself, but the operator is the one who
+       has to deal with it — and a plan that vanishes the moment it
+       dies is a plan nobody can act on;
+    3. otherwise a plan that is not in play is not drawn;
+    4. otherwise the working and the waiting groups answer as before.
     """
-    if facts.archived_flag or not is_active(facts.phase):
+    if facts.archived_flag:
+        return None
+
+    if facts.phase in ATTENTION_PHASES:
+        return SPAN_ATTENTION
+
+    if not is_active(facts.phase):
         return None
 
     if facts.has_execution or facts.has_verification or facts.phase == EXECUTING_PHASE:
@@ -459,7 +520,10 @@ def detail_contract(facts: PlanFacts) -> str:
 
     The contract follows the span, rather than being decided again
     here: the detail page and the scheduler page must not disagree
-    about whether a plan is still in play.
+    about whether a plan is still in play.  A plan in the attention
+    group is drawn on the scheduler page, so it is drawn under the
+    live contract too — a card the operator can open has to open onto
+    something.
     """
     if not facts.phase:
         return DETAIL_NONE

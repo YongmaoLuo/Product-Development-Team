@@ -86,9 +86,10 @@ _SERVER_PHASE_WORDS = (
 )
 
 #: The groups the panel draws, in the order the operator reads them:
-#: what runs, what waits.  They are the two the server sends; a plan
-#: that is over is not drawn in a third group.
-_SPANS = ("running", "queued")
+#: what runs, what waits, and what needs the operator.  They are the
+#: three the server sends; a plan that is over **and done** is not
+#: drawn at all.
+_SPANS = ("running", "queued", "attention")
 
 #: The attribute that carries the group a card belongs to.
 _SPAN_ATTRIBUTE = "data-span"

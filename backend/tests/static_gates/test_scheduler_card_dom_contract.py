@@ -76,10 +76,10 @@ _REMOVED_PLAN_CONTAINER_IDS = (
     "scheduler-queue-cards",
 )
 
-#: The two groups, in the order the operator reads them: what runs,
-#: what waits.  They are the two the server sends — a plan that is over
-#: is not drawn in a third group, it is not drawn at all.
-_SPANS = ("running", "queued")
+#: The three groups, in the order the operator reads them: what runs,
+#: what waits, and what needs the operator.  They are the three the
+#: server sends — a plan that is over **and done** is not drawn at all.
+_SPANS = ("running", "queued", "attention")
 
 #: The attribute that carries a card's group.
 _SPAN_ATTRIBUTE = "data-span"

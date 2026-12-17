@@ -59,10 +59,12 @@ one read behind all of them.
 The list holds the plans that are **still in play**, and the group each
 of them is drawn in comes from the visibility control point
 (:func:`plan_visibility.scheduler_span`) — the same place the sidebar
-and the detail page ask.  A plan that is over is not drawn in a group
-of its own: it is not drawn.  Every row also carries the plan's
-``lifecycle``, so a consumer can tell which side of the workflow the
-plan is on without deriving it a second time.
+and the detail page ask.  A plan that is over **and done** is not drawn
+in a group of its own: it is not drawn.  A plan that is over but **not
+done** — a failed or a stopped one — is drawn in the attention group,
+because the operator is the one who has to deal with it.  Every row
+also carries the plan's ``lifecycle``, so a consumer can tell which
+side of the workflow the plan is on without deriving it a second time.
 
 A folded card shows four things — the plan's name, what the plan is
 doing, how long it has been running, and whether it occupies capacity
@@ -460,19 +462,37 @@ SPAN_RUNNING = "running"
 #: The group a card is drawn in: the plans that are waiting.
 SPAN_QUEUED = "queued"
 
+#: The group a card is drawn in: the plans that did not finish
+#: successfully and that the operator has to deal with — a failed or a
+#: stopped plan, one whose verification round gave up, one whose
+#: post-processing could not finish.
+SPAN_ATTENTION = "attention"
+
 #: The group a card is drawn in: the plans that are over.
 SPAN_TERMINAL = "terminal"
 
-#: The order the groups come out in — working first, waiting second.
+#: The order the groups come out in — working first, waiting second,
+#: the ones that need attention last.
 #: It is the order the operator reads them in, and it is written down
 #: here so that the list and the page cannot disagree about it.
 #:
-#: The third group is the one the card read model used to have: the
+#: The third group is the one that needs a decision: the plans that
+#: did not finish successfully.  They are drawn last, because a plan
+#: that needs the operator is read after the plans that are getting on
+#: with the work — but they are drawn at all, because a plan nobody
+#: can see is a plan nobody can deal with.
+#:
+#: The fourth name is the one the card read model used to have: the
 #: plans that are over.  The order still names it, because the page
 #: still knows the word — but no card is drawn in it any more: a plan
-#: that is over is not in play, and a plan that is not in play has no
-#: group.  The control point decides that, not this module.
-SPAN_ORDER: Tuple[str, ...] = (SPAN_RUNNING, SPAN_QUEUED, SPAN_TERMINAL)
+#: that is over and done is not in play, and a plan that is not in
+#: play has no group.  The control point decides that, not this module.
+SPAN_ORDER: Tuple[str, ...] = (
+    SPAN_RUNNING,
+    SPAN_QUEUED,
+    SPAN_ATTENTION,
+    SPAN_TERMINAL,
+)
 
 #: The waiting row's eleven keys — the shape the panel draws.  A row
 #: that carried a twelfth key would be a field the panel cannot render,
@@ -972,14 +992,16 @@ def _card_span(row: Any, phase: str) -> str:
 
     The group comes from the **visibility control point** — the one
     place that answers "is this plan still in play, and if it is, is it
-    working or waiting?" — and this function only names that answer in
-    the vocabulary the scheduler page draws in.
+    working, waiting, or does it need a decision?" — and this function
+    only names that answer in the vocabulary the scheduler page draws
+    in.
 
-    The control point has two groups: the plans that are working (the
-    ones that hold a side, or whose phase says they are executing) and
-    the plans that are waiting.  It has no third group: a plan that is
-    over gets **no** card, and it is not drawn in a group of its own
-    either.
+    The control point has three groups: the plans that are working (the
+    ones that hold a side, or whose phase says they are executing), the
+    plans that are waiting, and the plans that did not finish
+    successfully and need the operator to deal with them.  A plan that
+    is over **and done** gets **no** card, and it is not drawn in a
+    group of its own either.
 
     The answer is still a **string** here, because that is the contract
     this function has always had: a caller that asks about a plan that
@@ -1143,16 +1165,20 @@ def _plans_view(state: Any, now: float) -> List[Dict[str, Any]]:
       both of them on the page: a finished plan drawn beside the
       working ones, and a plan that will never run drawn as work in
       progress.  The control point says which plans are in play, and
-      the ones it does not name are not drawn.
+      the ones it does not name are not drawn.  The one it names that
+      is not in play is the plan that did not finish successfully: it
+      is drawn in the attention group, because the operator is the one
+      who has to deal with it.
 
     The filter decides the cards and nothing else: the fleet reading
     and the count beside it are the same before the filter and after
     it, because neither of them is computed here.
 
-    The list comes out grouped — working first, waiting second — and
-    the order inside a group is the order the facts were read in,
-    which is the plan id order.  The grouping is a **stable** sort, so
-    the plans of one group keep the order they came in.
+    The list comes out grouped — working first, waiting second, and
+    the ones that need attention last — and the order inside a group
+    is the order the facts were read in, which is the plan id order.
+    The grouping is a **stable** sort, so the plans of one group keep
+    the order they came in.
     """
     plan_starts = _plan_starts(state)
     rows = [

@@ -343,7 +343,73 @@ function show(id) {
         if (stepsVisibleFor(id)) nav.classList.remove("hidden");
         else nav.classList.add("hidden");
     }
+    updatePlanActionBar(id);
     schedulerSyncUrl(id);
+}
+
+/** The plan's own action bar.
+
+    It carries the commands that are about **the plan** and not about
+    the view, so every plan view shares one bar — and the bar is on
+    screen exactly while the page is about one plan.  The plan list and
+    the scheduler page are about no plan in particular, so it goes away
+    there.
+
+    ``show()`` is the only place that decides, the same way the step
+    indicator is decided: the bar follows the view that is on screen,
+    and a caller that shows a view does not also have to decide whether
+    the bar belongs on the page.
+
+    The bar carries the plan's own id, so that the operator can see
+    which plan the button is about. */
+function updatePlanActionBar(viewId) {
+    const bar = $("#plan-action-bar");
+    if (!bar) return;
+
+    const onAPlan =
+        Boolean(currentPlanId) &&
+        viewId !== "plans-view" &&
+        viewId !== "scheduler-view";
+
+    if (onAPlan) {
+        bar.classList.remove("hidden");
+        const label = $("#plan-action-bar-id");
+        if (label) label.textContent = currentPlanId;
+    } else {
+        bar.classList.add("hidden");
+    }
+
+    refreshPlanArchiveButton();
+}
+
+/** The archive button's own state.
+
+    A plan that is **done** may not be archived at all: ``completed``
+    says the work really finished, and archiving it would erase the
+    very fact the phase carries — the server refuses the write for the
+    same reason, and a button that always fails is worse than a button
+    that says it is not available.
+
+    A plan that is **still working** is a different case: the button is
+    there — the operator has to be able to ask — and pressing it says
+    why nothing happened.
+
+    The state is refreshed whenever the plan's own state is read, so a
+    phase that changes under the open plan is answered by the button
+    and not by the phase the button was drawn with. */
+function refreshPlanArchiveButton() {
+    const button = $("#btn-archive-plan");
+    if (!button) return;
+
+    const phase =
+        currentPlanState && currentPlanState.current_phase
+            ? String(currentPlanState.current_phase)
+            : "";
+    const refused = PLAN_ARCHIVE_DISABLED_PHASES.includes(phase);
+    button.disabled = refused;
+    button.title = refused
+        ? "这个计划已经做完了，不能归档。"
+        : "归档这个计划：把它收起来，不再出现在侧栏";
 }
 
 /** The scheduler view's own address.
@@ -483,10 +549,15 @@ async function loadPlanState(planId) {
         const state = await api(`/plan/${planId}/state`);
         currentPlanState = state;
         renderSteps(state.flags.arch_enabled, state.flags.test_enabled);
+        // The phase the commands of the open plan are judged by is the
+        // phase the state just read, so the button that carries them
+        // answers the phase that is actually in force.
+        refreshPlanArchiveButton();
         return state;
     } catch {
         currentPlanState = null;
         renderSteps(false, false);
+        refreshPlanArchiveButton();
         return null;
     }
 }
@@ -2391,6 +2462,7 @@ const SCHEDULER_ACTION_LABELS = {
     resume: "恢复排队",
     start: "立即启动（可抢占）",
     "rerun-verification": "重跑验证",
+    archive: "归档",
 };
 
 /** 每个动作一句话，作为按钮的 tooltip。「恢复排队」和「立即启动」在
@@ -2402,6 +2474,7 @@ const SCHEDULER_ACTION_HINTS = {
     resume: "回到队首等待名额，不抢占正在运行的计划",
     start: "排到队首并尽快运行；名额已满时会抢占一个已运行较久的计划",
     "rerun-verification": "重跑验证轮（不重新排队执行）",
+    archive: "把这个计划收起来：它不再出现在侧栏和调度页",
 };
 
 function schedulerActionHint(action) {
@@ -2420,15 +2493,20 @@ const SCHEDULER_ACTION_LABEL_BY_PHASE = {
 /** Which actions may be offered for a plan in a given phase.  This is
     the action matrix from the design: the panel offers what the server
     accepts, so a button that is on screen is a button the command will
-    carry out.  A phase that is not in the table gets no buttons. */
+    carry out.  A phase that is not in the table gets no buttons.
+
+    The plans that did not finish successfully carry the **archive**
+    command: they are the ones the operator has to deal with, and
+    putting one away is one of the ways to deal with it. */
 const SCHEDULER_ACTIONS_BY_PHASE = {
     queued: ["promote", "pause", "start"],
     executing: ["pause"],
-    stopped: ["resume", "start"],
-    failed: ["start", "rerun-verification"],
+    stopped: ["resume", "start", "archive"],
+    failed: ["start", "rerun-verification", "archive"],
     waiting_for_quota: ["start"],
-    verification_loop_stopped: ["rerun-verification"],
+    verification_loop_stopped: ["rerun-verification", "archive"],
     verification_failed: ["rerun-verification"],
+    postprocess_failed: ["archive"],
 };
 
 /** The text one action's button carries.  The phase-specific label wins
@@ -2838,9 +2916,8 @@ function schedulerCard(row) {
     // it carries none.  The id stays on the card as its identity: it
     // is what the buttons act on and what a detail is asked for.
     const planName = item.plan_name ? String(item.plan_name) : planId;
-    // The group the card is drawn in — running or queued.  It is the
-    // card's own attribute, and the stylesheet tells the two groups
-    // apart by it.
+    // The group the card is drawn in.  It is the card's own attribute,
+    // and the stylesheet tells the groups apart by it.
     const span = item.span ? String(item.span) : "";
     // The scheduler's rows name the label ``phase_label`` and the
     // plans listing names it ``label``; both are the server's word for
@@ -3460,14 +3537,16 @@ function schedulerRestoreExpandedCard() {
     card.dataset.expanded = "true";
 }
 
-/** The order the cards are drawn in: what runs, what waits.  The list
-    says the same order in its own attribute; this is the copy the
-    script draws by.
+/** The order the cards are drawn in: what runs, what waits, and what
+    needs the operator.
 
-    These are the two spans the server sends, and they are the only
-    two.  A plan that is over is not drawn in a third group — it is
-    simply not drawn, and that is the server's answer, not the page's. */
-const SCHEDULER_SPAN_ORDER = ["running", "queued"];
+    These are the spans the server sends, and the page names them one
+    by one — it does not count them.  A plan that is over but not
+    finished — a stopped or a failed one — is drawn in the attention
+    span, because the operator has to be able to see it; a plan that
+    is over and finished is simply not drawn, and that is the server's
+    answer. */
+const SCHEDULER_SPAN_ORDER = ["running", "queued", "attention"];
 
 /** The label of one of a card's own measurements, or the dash.
 
@@ -3666,10 +3745,11 @@ function renderSchedulerCards(state) {
     }
 
     // The groups come in the order the operator reads them: what runs,
-    // what waits.  The sort is a **stable** one, so the plans of one
-    // group keep the order the read model gave them, and a group the
-    // order does not name goes last rather than not at all: a plan in
-    // a group nobody knows about is still a plan.
+    // what waits, and what needs a decision.  The sort is a **stable**
+    // one, so the plans of one group keep the order the read model
+    // gave them, and a group the order does not name goes last rather
+    // than not at all: a plan in a group nobody knows about is still a
+    // plan.
     const spanRank = (span) => {
         const index = SCHEDULER_SPAN_ORDER.indexOf(String(span || ""));
         return index === -1 ? SCHEDULER_SPAN_ORDER.length : index;
@@ -5000,6 +5080,7 @@ function schedulerOutcomeText(result) {
         if (detail === "resumed") return "已恢复排队";
         if (detail.startsWith("promote_order:")) return "已提升顺序";
         if (detail === "verification_rerun") return "已提交重跑验证";
+        if (detail === "archived") return "已归档";
         if (detail === "paused" || detail === "stopping" || detail === "idle") {
             return "已暂停";
         }
@@ -5059,6 +5140,9 @@ function schedulerDetailText(result) {
     }
     if (detail === "verification_rerun") {
         return "已重绕轮次并提交验证启动。";
+    }
+    if (detail === "archived") {
+        return "计划已归档：它不再出现在侧栏和调度页。";
     }
     if (detail === "paused" || detail === "stopping" || detail === "idle") {
         return "计划已停止，名额已释放。";
@@ -5192,6 +5276,37 @@ async function schedulerRerunVerification(planId) {
     }
 }
 
+/** Put a plan away from the scheduler page.
+
+    The command is the plan's own state endpoint with the ``archived``
+    phase — the same command the plan's own action bar carries, so a
+    plan that needs attention can be put away from either side.
+
+    The operator is asked to confirm first: the plan disappears from
+    the listing, and the button that undoes it is not next to this
+    one.
+
+    The body is JSON.stringify({...}) and not {...} because api()
+    spreads its options straight into fetch() and serialises nothing
+    itself — a plain object would reach the server as "[object
+    Object]" and be rejected. */
+async function schedulerArchive(planId) {
+    if (!planId) return;
+    if (!confirm(`确定归档计划 ${planId} 吗？归档后它会从列表中消失。`)) {
+        return;
+    }
+    try {
+        await api(`/plan/${encodeURIComponent(planId)}/state`, {
+            method: "POST",
+            body: JSON.stringify({ current_phase: "archived" }),
+        });
+    } catch (err) {
+        renderSchedulerError(err);
+        return;
+    }
+    await schedulerActionDone({ outcome: "applied", detail: "archived" });
+}
+
 /** Push a wait's deadline out.
 
     The command is the scheduler's own wait endpoint — the panel does
@@ -5323,6 +5438,8 @@ async function schedulerRunAction(action, planId, itemId, scope, button) {
             await schedulerStart(planId);
         } else if (action === "rerun-verification") {
             await schedulerRerunVerification(planId);
+        } else if (action === "archive") {
+            await schedulerArchive(planId);
         } else if (action === "extend") {
             await schedulerExtendWait(planId, itemId);
         } else if (action === "terminate") {
@@ -5436,6 +5553,103 @@ function startNewPlan() {
     $("#interview-input").focus();
 }
 
+/** The phases whose plan may not be archived at all.
+
+    ``completed`` says the work really finished, and archiving it would
+    erase the very fact the phase carries — the server refuses the
+    write for the same reason, so the button is not offered there.
+
+    These are the machine's own words, and what a phase is *called* is
+    the server's table (``backend/plan_state.PHASE_LABELS``): the page
+    keeps no second one, and a list of machine values is not a table of
+    labels. */
+const PLAN_ARCHIVE_DISABLED_PHASES = ["completed"];
+
+/** The phases whose plan is still doing something.
+
+    A plan that is executing, waiting for provider capacity or in the
+    middle of a verification round is not finished with anything, and
+    putting it away now would hide work that is still going on.  The
+    button is there — the operator has to be able to ask — and pressing
+    it says why nothing happened.
+
+    This is a phase→**command** mapping, the same kind of thing the
+    scheduler's action matrix is: it says which command the page may
+    offer for a plan in a given phase, not which plans are visible.
+    Which plans are drawn is the server's answer. */
+const PLAN_ARCHIVE_RUNNING_PHASES = [
+    "executing",
+    "waiting_for_quota",
+    "verification",
+    "verification_running",
+    "verification_repairing",
+    "verification_rerunning",
+    "verify_first_pass",
+    "verify_recheck",
+    "verification_plan_review",
+    "verification_failed",
+    "blocked_on_framework_fix",
+    "user_stopping",
+    "post_processing",
+];
+
+/** Put the plan that is open away.
+
+    The command is the plan's own state endpoint with the ``archived``
+    phase: the server accepts it from every phase except ``completed``,
+    and the plan is gone from the listing afterwards.
+
+    Three refusals, and each of them says so:
+
+    * a plan that is done cannot be archived at all;
+    * a plan that is still working cannot be archived while it is
+      working;
+    * a plan that is not open is not archived either — the bar is not
+      on screen, and the function says so rather than guessing which
+      plan was meant.
+
+    The operator is asked to confirm: archiving takes the plan out of
+    the listing, and there is no undo button next to this one. */
+async function archiveCurrentPlan() {
+    if (!currentPlanId) return;
+
+    const phase =
+        currentPlanState && currentPlanState.current_phase
+            ? String(currentPlanState.current_phase)
+            : "";
+
+    if (PLAN_ARCHIVE_DISABLED_PHASES.includes(phase)) {
+        alert("这个计划已经做完了，不能归档。");
+        return;
+    }
+
+    if (PLAN_ARCHIVE_RUNNING_PHASES.includes(phase)) {
+        alert("这个计划还在进行中，不能归档。");
+        return;
+    }
+
+    if (!confirm(`确定归档计划 ${currentPlanId} 吗？归档后它会从侧栏消失。`)) {
+        return;
+    }
+
+    try {
+        await api(`/plan/${encodeURIComponent(currentPlanId)}/state`, {
+            method: "POST",
+            body: JSON.stringify({ current_phase: "archived" }),
+        });
+    } catch (err) {
+        const reason = err && err.message ? err.message : "未知错误";
+        alert(`归档失败：${reason}`);
+        return;
+    }
+
+    goHome();
+    // goHome() reads the plan list and the scheduler state, but not
+    // the sidebar: the plan that was just archived is still on the
+    // list until the list is read again.
+    loadInBackground(loadSidebar, "sidebar");
+}
+
 function goHome() {
     currentPlanId = null;
     currentPlanState = null;
@@ -5462,6 +5676,10 @@ function init() {
     // of it, which is the same action.
     safeBind("#btn-new-plan", "click", startNewPlan);
     safeBind("#scheduler-empty-new-plan", "click", startNewPlan);
+
+    // The plan's own archive button.  It lives on the action bar that
+    // every plan view shares, so it is bound once here.
+    safeBind("#btn-archive-plan", "click", archiveCurrentPlan);
 
     // Send interview message
     $("#btn-send-interview").addEventListener("click", async () => {

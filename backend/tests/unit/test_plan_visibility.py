@@ -36,8 +36,12 @@ The properties
   run to have been *stopped* (not failed), and the reason to say
   ``evicted:``;
 * **a plan with no span has no span at all** — the scheduler answers
-  ``None`` rather than a third group, so a finished plan cannot be
-  drawn back into the working group by a row that outlived its run;
+  ``None`` rather than a group of its own, so a finished plan cannot
+  be drawn back into the working group by a row that outlived its run;
+* **a plan that did not finish successfully is drawn** — the failed,
+  stopped, verification-gave-up and post-process-failed phases are
+  drawn in the attention group, because the operator is the one who
+  has to deal with them;
 * **the detail page's contract follows the span** — live while the plan
   is in play, history once it is not, and ``none`` when there is no
   plan at all.
@@ -53,7 +57,9 @@ as a value, and the answer is a function of that value alone.
 """
 
 from plan_visibility import (
+    ATTENTION_PHASES,
     LISTING_TERMINAL_PHASES,
+    SPAN_ATTENTION,
     TERMINAL_EXEC_STATUSES,
     WORKFLOW_TERMINAL_PHASES,
     PlanFacts,
@@ -118,6 +124,68 @@ def test_executing_is_running_and_ready_is_queued():
     """
     assert scheduler_span(PlanFacts(phase='executing')) == 'running'
     assert scheduler_span(PlanFacts(phase='ready')) == 'queued'
+
+
+def test_the_attention_phases_get_the_attention_span():
+    """A plan that did not finish successfully is drawn in the attention group.
+
+    A plan that failed, that was stopped, that gave up its verification
+    round or that could not finish its post-processing is not in play
+    any more — it will not run again by itself.  But the operator is the
+    one who has to deal with it, and a plan that vanishes the moment it
+    dies is a plan nobody can act on.
+
+    So the scheduler page draws it, in a group of its own, and the
+    listing (the sidebar) still hides it: the sidebar is the list of
+    work to do, and the scheduler page is where the operator looks for
+    the work that needs a decision.
+    """
+    for phase in ('failed', 'stopped', 'verification_loop_stopped', 'postprocess_failed'):
+        facts = PlanFacts(phase=phase)
+
+        assert scheduler_span(facts) == 'attention', phase
+        # The card the operator opens has to open onto something.
+        assert detail_contract(facts) == 'live', phase
+
+
+def test_the_attention_span_is_the_one_the_control_point_names():
+    """The group has one name, and it is the control point's.
+
+    The page draws the group the server names, and the server names
+    this one ``attention``: it is the group for the plans that need
+    the operator, and the word says what the group is for.
+    """
+    assert SPAN_ATTENTION == 'attention'
+    assert ATTENTION_PHASES == frozenset({
+        'failed', 'stopped', 'verification_loop_stopped', 'postprocess_failed',
+    })
+
+
+def test_a_plan_that_is_put_away_is_not_drawn_even_when_it_needs_attention():
+    """The archived flag wins over the attention group.
+
+    A plan the operator has already put away is not in play whatever
+    else is recorded about it — including the fact that it died.  The
+    flag is read first, and the flag wins.
+    """
+    facts = PlanFacts(phase='stopped', archived_flag=True)
+
+    assert scheduler_span(facts) is None
+
+
+def test_the_plans_that_are_over_and_done_are_not_drawn():
+    """A plan that is over **and** done gets no card at all.
+
+    ``completed``, ``archived`` and ``import_failed`` are the three
+    answers of a plan nobody has to do anything about: it either
+    finished, or it was put away on purpose, or it never became a
+    plan.  None of them is drawn — not in the attention group either.
+    """
+    for phase in ('completed', 'archived', 'import_failed'):
+        facts = PlanFacts(phase=phase, has_execution=True)
+
+        assert scheduler_span(facts) is None, phase
+        assert detail_contract(facts) == 'history', phase
 
 
 def test_detail_contract_for_each_span():

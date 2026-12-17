@@ -50,10 +50,11 @@ for something the tree does not have:
    that is in the **failed** phase.  The panel has **one** list now:
    every plan it knows about is one card in ``#scheduler-plan-list``,
    and the card says which group the plan is drawn in through its own
-   ``data-span`` — a plan that is over is drawn in the group of the
-   plans that are over.  So the case does not have to bring the plan
-   back to find it: it opens the plan's own card, the way an operator
-   does.  The scheduler's capacity is zero, so nothing is ever run.
+   ``data-span`` — a plan that did not finish successfully is drawn in
+   the group of the plans that need the operator.  So the case does not
+   have to bring the plan back to find it: it opens the plan's own card,
+   the way an operator does.  The scheduler's capacity is zero, so
+   nothing is ever run.
 
 Reading the data
 ----------------
@@ -685,8 +686,9 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                     #    The panel draws every plan it knows about as one
                     #    card in its one list, and the card says which
                     #    group the plan belongs to through its own
-                    #    ``data-span`` — a plan that is over is drawn in
-                    #    the group of the plans that are over — and what
+                    #    ``data-span`` — a plan that did not finish successfully is
+                    #    drawn in the group of the plans that need the
+                    #    operator — and what
                     #    phase it is in through the phase on its header,
                     #    worded as the panel words a phase everywhere
                     #    else: 「the label（the raw phase）」.  The card is

@@ -201,7 +201,14 @@ def test_hints_say_whether_an_action_preempts() -> None:
         "that pausing frees the slot the plan was holding."
     )
 
-    for action in ("promote", "resume", "start", "pause", "rerun-verification"):
+    for action in (
+        "promote",
+        "resume",
+        "start",
+        "pause",
+        "rerun-verification",
+        "archive",
+    ):
         assert hints.get(action), (
             f"the `{action}` action has no hint, so its button's tooltip "
             "says nothing about what pressing it does."

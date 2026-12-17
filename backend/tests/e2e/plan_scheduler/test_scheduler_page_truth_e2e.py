@@ -348,12 +348,12 @@ def _task_rows(db_path: Path, plan_id: str) -> List[Dict[str, Any]]:
 def _visible_plan_ids(page: Dict[str, Any]) -> set:
     """Every plan id the scheduler page draws."""
     ids = {str(card["plan_id"]) for card in page.get("cards", [])}
-    ids |= {str(row["plan_id"]) for row in page.get("terminal_rows", [])}
+    ids |= {str(row["plan_id"]) for row in page.get("attention_rows", [])}
     return ids
 
 
 def _phase_texts(page: Dict[str, Any]) -> List[str]:
     """Every phase text the scheduler page draws."""
     texts = [str(card["phase_text"]) for card in page.get("cards", [])]
-    texts += [str(row["phase_text"]) for row in page.get("terminal_rows", [])]
+    texts += [str(row["phase_text"]) for row in page.get("attention_rows", [])]
     return [text for text in texts if text]

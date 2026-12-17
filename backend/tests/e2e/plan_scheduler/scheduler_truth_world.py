@@ -218,13 +218,14 @@ live_plan_id = sys.argv[3]
 #:
 #: The panel draws **one** list: every plan it knows about is one card
 #: in ``#scheduler-plan-list``, and the card says which group it is in
-#: through its own ``data-span`` attribute.  The three groups are the
-#: three blocks the panel used to have — ``running``, ``queued`` and
-#: ``terminal`` — so the group a card is in is read from the card
-#: itself, and the plan it is about from its own ``data-plan-id``.
+#: through its own ``data-span`` attribute.  The groups are the three
+#: the server sends — ``running``, ``queued`` and ``attention`` — so
+#: the group a card is in is read from the card itself, and the plan it
+#: is about from its own ``data-plan-id``.
 #:
-#: The plans that are over are read as the terminal rows they used to
-#: be: a plan id and the phase it is in.  Everything else is a card.
+#: The cards that need the operator — the ones that did not finish
+#: successfully — are read as their own rows: a plan id and the phase
+#: it is in.  Everything else is a card.
 READ_PAGE = """
 () => {
     const isVisible = (el) => {
@@ -245,12 +246,12 @@ READ_PAGE = """
         };
     };
     const cards = [];
-    const terminalRows = [];
+    const attentionRows = [];
     document.querySelectorAll("#scheduler-plan-list .scheduler-plan-card")
         .forEach((card) => {
             const read = readCard(card);
-            if (read.span === "terminal") {
-                terminalRows.push({
+            if (read.span === "attention") {
+                attentionRows.push({
                     plan_id: read.plan_id,
                     phase_text: read.phase_text,
                 });
@@ -264,7 +265,7 @@ READ_PAGE = """
     const view = document.querySelector("#scheduler-view");
     return {
         cards: cards,
-        terminal_rows: terminalRows,
+        attention_rows: attentionRows,
         scheduler_view_visible: isVisible(view),
         steps_nav_visible: isVisible(nav),
         steps_nav_text: nav ? (nav.textContent || "") : "",
@@ -305,7 +306,7 @@ with sync_playwright() as driver:
     page.goto(base_url + "/", wait_until="load")
     page.click("#btn-open-scheduler")
     page.wait_for_function(WAIT_FOR_LIVE_CARD, arg=live_plan_id, timeout=30000)
-    # The terminal plans are a second read; give it a moment to land.
+    # The attention rows are a second read; give it a moment to land.
     page.wait_for_timeout(1500)
     payload = page.evaluate(READ_PAGE)
     unhandled = page.evaluate("() => window.__pdtUnhandled || []")
@@ -821,7 +822,7 @@ class _SchedulerTruthWorld:
 
         The reading is made **once**: the page is the same page for
         every case in the module, and a browser is expensive.  What is
-        read is a document -- the cards, the terminal rows, and what the
+        read is a document -- the cards, the attention rows, and what the
         page says about the creation steps -- and the cases assert on
         it.
         """

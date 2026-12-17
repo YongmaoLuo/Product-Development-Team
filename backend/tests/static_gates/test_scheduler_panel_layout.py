@@ -93,10 +93,10 @@ _WAITING_TABLE_ID = "scheduler-waiting-table"
 #: draws them in.
 _SPAN_ORDER_ATTRIBUTE = "data-span-order"
 
-#: The two groups, in the order the operator reads them: what runs,
-#: what waits.  They are the two the server sends — a plan that is over
-#: is not drawn in a third group, it is not drawn at all.
-_SPANS = ("running", "queued")
+#: The three groups, in the order the operator reads them: what runs,
+#: what waits, and what needs the operator.  They are the three the
+#: server sends — a plan that is over **and done** is not drawn at all.
+_SPANS = ("running", "queued", "attention")
 
 #: The panel's three states, each its own element: a refresh that
 #: failed, a read that failed, and a list with nothing in it.
@@ -445,21 +445,22 @@ _TERMINAL_SPAN = "terminal"
 
 
 def test_there_is_no_third_terminal_group() -> None:
-    """The plan list must hold the server's two groups and no third.
+    """The plan list must hold the server's groups and no group of its own.
 
     The terminal group used to be there: the failed plans were drawn in
     it, below the queue.  It is gone now, and the reason is a contract
     rather than a preference — **the server says a plan that is over
-    has no group at all, it is simply not drawn**
-    (``backend/plan_visibility.py``, ``scheduler_span``).  A third
-    group in the markup is the page answering the same question a
-    second time, and the two answers were never the same: the server
-    stopped drawing the finished plans, and the page kept a place to
-    draw them.
+    **and done** has no group at all, it is simply not drawn**
+    (``backend/plan_visibility.py``, ``scheduler_span``).  A group in
+    the markup that the server never sends is the page answering the
+    same question a second time, and the two answers were never the
+    same: the server stopped drawing the finished plans, and the page
+    kept a place to draw them.
 
-    So this case now says the opposite of what it used to say, in the
-    same direction: the group is **not** there, and the list holds
-    exactly the groups the server sends.
+    The group that took its place is the **attention** group, and it is
+    the server's own: the plans that did not finish successfully and
+    that the operator has to deal with.  The list holds exactly the
+    groups the server sends — no more, and no fewer.
     """
     view = _section_html(_source(_INDEX_HTML), "scheduler-view")
 
@@ -467,11 +468,12 @@ def test_there_is_no_third_terminal_group() -> None:
 
     assert _TERMINAL_SPAN not in groups, (
         f"the plan list still holds a {_TERMINAL_SPAN!r} group; the groups "
-        f"are {groups}. A plan that is over is not drawn in a group of its "
-        "own — it is not drawn at all, and that is the server's answer."
+        f"are {groups}. A plan that is over and done is not drawn in a "
+        "group of its own — it is not drawn at all, and that is the "
+        "server's answer."
     )
 
     assert groups == _SPANS, (
         f"the plan list holds the groups {groups}, not {_SPANS}. The list "
-        "holds the groups the server sends, and the server sends two."
+        "holds the groups the server sends, and the server sends three."
     )
