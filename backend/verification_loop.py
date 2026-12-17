@@ -110,6 +110,11 @@ import plan_state
 # means.  The module is stdlib-only with no import-time side effects,
 # so a top-level import carries no cycle risk.
 import quota_resume
+# 2026-12-17: the round's stage registry.  It is stdlib-only with no
+# import-time side effects, so a top-level import carries no cycle risk —
+# and the stage marks have to be visible to the heartbeat's stall check,
+# which lives in another module of the same process.
+import verification_round_stage
 # 2026-10-22: the type a cancelled round raises. Dependency-free (stdlib
 # only), so a top-level import carries no cycle risk — and the auto-loop
 # has to be able to name it in an ``except`` clause, which a lazy
@@ -16175,6 +16180,15 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                         plan_id, plan_dir, _round_conflict,
                     )
                     return
+                # 2026-12-17: 这一段（轮次派发之后的判定段）也开始打点。
+                #
+                # 轮次本身（``run_verification_round_in_child``）的打点回答的是
+                # 「卡在轮次里」；这一段回答的是「卡在轮次之后」—— 派发回来了，
+                # 但父线程没有走完后面的判定。两段合起来才是这一轮的全程。
+                verification_round_stage.mark_stage(
+                    plan_dir, plan_id, "post_dispatch_checks",
+                    round_number=round_num,
+                )
                 # 2026-10-25 (repair-r1-33): the round's services were not
                 # usable, so the round dispatched nothing and measured
                 # nothing.  There is no verdict to repair against, and the
@@ -16340,8 +16354,19 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 # judgment is waiting for.  The wait beats every 60 seconds
                 # so the watchdog can see that a round blocked on a human is
                 # waiting and not dead.
+                #
+                # 2026-12-17: ``waiting_open_decisions`` 是**豁免**阶段 ——
+                # 等人本来就是这个阶段该做的事，报「卡住」只会训练读者忽略告警。
+                verification_round_stage.mark_stage(
+                    plan_dir, plan_id, "waiting_open_decisions",
+                    round_number=round_num,
+                )
                 blocked = _wait_for_open_verification_decisions(
                     plan_id, round_num,
+                )
+                verification_round_stage.mark_stage(
+                    plan_dir, plan_id, "open_decisions_settled",
+                    blocked=blocked is not None,
                 )
                 if blocked is not None:
                     # Nobody answered, and nobody may answer in a human's
@@ -16356,9 +16381,23 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 # criterion_defect / infra 的记录被标上 ``superseded_by``，
                 # 原记录留在文件里（审计不丢），但不再进入失败集合 —— 同一个
                 # id 的旧记录不得每轮重新出现。幂等，跑几遍结论一样。
+                verification_round_stage.mark_stage(
+                    plan_dir, plan_id, "reconciling_failure_history",
+                )
                 _reconcile_failure_history(plan_id)
+                verification_round_stage.mark_stage(
+                    plan_dir, plan_id, "failure_history_reconciled",
+                )
 
+                verification_round_stage.mark_stage(
+                    plan_dir, plan_id, "check_cycle_conditions",
+                    round_number=round_num,
+                )
                 result = orch.check_cycle_conditions(report, round_number=round_num)
+                verification_round_stage.mark_stage(
+                    plan_dir, plan_id, "cycle_conditions_judged",
+                    round_number=round_num,
+                )
 
                 status = result.get("status", "failed")
 
@@ -17167,6 +17206,12 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 return
     finally:
         _close_round_in_ledger(plan_dir, round_token)
+        # 2026-12-17: 这一轮到此为止 —— 计划离开「活跃阶段」注册表。
+        #
+        # 不清的话，最后一个打点的阶段会永远留在注册表里，age 一直涨，
+        # 看门狗会在一轮**正常结束**之后报一次「卡住」并 dump 一份毫无意义的
+        # 线程栈。sidecar 留在磁盘上当证物（``clear_stage`` 只清内存）。
+        verification_round_stage.clear_stage(plan_id)
 
     # 2026-09-17 — REACHABLE, and no longer a "safety net".
     #
@@ -17195,5 +17240,13 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
             plan_dir, max_rounds,
             _last_repair_generation_error, _last_repair_generation_kind,
         )
+    # 2026-12-17: 这条尾巴上**不需要**再清一次活跃阶段。
+    #
+    # 上面那个 ``finally``（函数级的 try/finally，try 在 16036 行、finally 在
+    # 17207 行）已经清过了：for 循环跑完后控制流离开 try 块时会先走 finally，
+    # 然后才执行这段 budget tail。所以这条尾巴上的第二次 clear 是多余的 ——
+    # 而且它会顶掉这条尾巴**最后一句话**的位置，那句话有两条既有测试按源码
+    # 钉着（``test_auto_loop_asks_before_the_budget_tail`` 与
+    # ``test_the_loop_tail_reports_a_budget_stop_not_an_impossible_exit``）。
     _record_terminal("loop_stopped", "max_rounds_reached")
 

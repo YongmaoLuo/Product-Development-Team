@@ -191,9 +191,9 @@
     "ver-repair": {
       "label": "修复回流",
       "stage": "verification",
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9302），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9307），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "file": "backend/verification_loop.py",
-      "line": 9302,
+      "line": 9307,
       "anchor": "def _get_pending_repair_tasks"
     }
   },

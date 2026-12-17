@@ -2672,8 +2672,50 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 记录），不改 `backend/verification_loop.py`，所以最终的单提交与它所记的
     # `7e3ab192` 在该文件上逐字节相同 —— 两者同为上面那个
     # `04e7396c3d786f8628a0b8810100d69802f04d873467ff50809b6f6e85511249`。
+    #
+    # 2026-12-17（验证轮次卡点可见性）：本次改动落在 `backend/verification_loop.py`
+    # 的一处 —— `_run_auto_verification_loop_inner` 派发之后的判定段打点
+    # （`post_dispatch_checks` / `waiting_open_decisions` /
+    # `open_decisions_settled` / `reconciling_failure_history` /
+    # `failure_history_reconciled` / `check_cycle_conditions` /
+    # `cycle_conditions_judged`）。改动该文件的提交清单因此是
+    # `共 32 条`（上一条的 31 条 + 本次这一条），最新一条按本 gate 的配对写法
+    # 记为 `906a5ff5 → 5d784aa484d7`，与现钉值一致。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里
+    # 最后一个 sha256 —— 是
+    # `5d784aa484d7a83651d76e54491060ba9338010541f2a5c146615e19ac02fc56`。
+    #
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
+    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
+    # 所记的那个提交之后；随后的 amend 改的是**本门禁文件**（账本、钉值与这段
+    # 记录），不改 `backend/verification_loop.py`，所以最终的单提交与它所记的
+    # `906a5ff5` 在该文件上逐字节相同 —— 两者同为上面那个
+    # `5d784aa484d7a83651d76e54491060ba9338010541f2a5c146615e19ac02fc56`。
+    #
+    # 2026-12-17（budget tail 末尾那次多余的 `clear_stage`）：本次改动落在
+    # `backend/verification_loop.py` 的一处 —— 删掉 `_record_terminal("loop_stopped",
+    # "max_rounds_reached")` 之后那次 `verification_round_stage.clear_stage(plan_id)`。
+    # 函数级 try/finally（try 在 16036 行、finally 在 17207 行）在 for 循环跑完后
+    # **先**执行 finally（里面已经清过一次），然后才走 budget tail，所以那次 clear
+    # 是多余的；而它把 budget tail **最后一句话**顶掉了，那句话有两条既有测试按
+    # 源码钉着。改动该文件的提交清单因此是 `共 33 条`（上一条的 32 条 + 本次这一条），
+    # 最新一条按本 gate 的配对写法记为 `92a9e5c5 → e97f0b412d18`，与现钉值一致。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里
+    # 最后一个 sha256 —— 是
+    # `e97f0b412d18175d7c0d4a3522ddb2a2bb2361d3d552fd2c4f21c533c7b76109`。
+    #
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
+    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
+    # 所记的那个提交之后；本次压进单提交改的是本门禁文件与 CHANGELOG（中英两版的
+    # ledger 引用行号），不改 `backend/verification_loop.py`，所以最终的单提交与它
+    # 所记的 `92a9e5c5` 在该文件上逐字节相同 —— 两者同为上面那个
+    # `e97f0b412d18175d7c0d4a3522ddb2a2bb2361d3d552fd2c4f21c533c7b76109`。
     "backend/verification_loop.py": (
-        "04e7396c3d786f8628a0b8810100d69802f04d873467ff50809b6f6e85511249"
+        "e97f0b412d18175d7c0d4a3522ddb2a2bb2361d3d552fd2c4f21c533c7b76109"
     ),
 }
 
@@ -3717,6 +3759,8 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "92a9e5c5",
+    "906a5ff5",
     "7e3ab192",
     "592d1025",
     "d048dddf",
