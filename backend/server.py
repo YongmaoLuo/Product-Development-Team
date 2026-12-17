@@ -1094,6 +1094,20 @@ class HeartbeatMonitor:
             quota_resume.run_resume_sweep()
         except Exception:
             logger.exception("quota resume sweep failed")
+        # 2026-12-17: the round-stage stall check.
+        #
+        # 2026-12-17 的事故里，看门狗在 66.5 分钟的盲窗里一直活着，却一个字
+        # 都没说 —— 因为父进程持有 waiter claim，按设计它不能下结论（那个结
+        # 论属于父进程）。这一段**不下结论**：它只回答「这一轮卡在哪一步」，
+        # 并把当时所有线程的栈 dump 到计划目录。
+        #
+        # 它是独立的一段：这一段炸了不能带走 tick，所以失败只记日志。
+        try:
+            import verification_round_stage
+
+            verification_round_stage.check_stalled_rounds()
+        except Exception:
+            logger.exception("verification round stage stall check failed")
         self._expire_hitl_decisions()
 
     def _expire_hitl_decisions(self) -> None:

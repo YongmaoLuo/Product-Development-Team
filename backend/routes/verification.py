@@ -75,6 +75,11 @@ from plan_artifacts import BRANCH_VERIFICATION, MACHINE_PLAN_FILENAME, detect
 # 转交，不重写口径。两份口径早晚会漂。
 from verification.convergence_metrics import summarize
 
+# 2026-12-17: ``verification_round_stage`` 是叶子模块（只依赖标准库），所以这里
+# 可以安全地模块级导入 —— 轮次「卡在哪一步」这件事只有一份实现，写侧打点、
+# 读侧（看门狗的 stall 检查）读的是同一个模块的同一个注册表。
+import verification_round_stage
+
 # ``bounded_log`` 是叶子模块（只依赖 os / threading / pathlib / typing），所以这里可以
 # 安全地模块级导入 —— 轮转副本的命名规则只有一份实现，读侧与写侧不可能漂移。
 from bounded_log import rotated_log_paths
@@ -7355,6 +7360,7 @@ def pump_verification_facts(
     if verdicts or progress or results:
         _apply_verification_facts(
             plan_id, verdicts=verdicts, progress=progress, results=results,
+            plan_dir=plan_dir,
         )
     return applied, last_seq, report
 
@@ -7365,12 +7371,17 @@ def _apply_verification_facts(
     verdicts: Optional[List[Dict[str, Any]]] = None,
     progress: Optional[Dict[str, Any]] = None,
     results: Optional[Dict[str, Any]] = None,
+    plan_dir: Any = None,
 ) -> None:
     """Write the worker's claims into the plan's own state.
 
     The parent is the authority, so the parent writes — with the same
     repository the in-process round uses, so the two paths cannot drift
     apart in what a verdict looks like once it has landed.
+
+    ``plan_dir`` is where the round's stage sidecar lives.  It is
+    optional: a caller that has no plan directory simply gets no stage
+    marks, and the marks are a witness anyway — they judge nothing.
     """
     if not verdicts and progress is None and results is None:
         return
@@ -7383,7 +7394,18 @@ def _apply_verification_facts(
         )
         return
     try:
-        for verdict in verdicts or []:
+        # 2026-12-17: 每条 verdict 之后都打一个点。
+        #
+        # 这一段是那次卡死最可能发生的地方之一：verdict 是逐条落库的，每一条
+        # 都要开事务、写行、提交。卡在某一条上时，**每条**都打点才能让 age
+        # 从那一条开始算 —— 只在循环前打一个点的话，age 会从循环开始算，看起来
+        # 像是循环本身慢，而不是某一条 verdict 卡住。
+        verdict_list = list(verdicts or [])
+        total = len(verdict_list)
+        verification_round_stage.mark_stage(
+            plan_dir, plan_id, "applying_verdicts", total=total,
+        )
+        for index, verdict in enumerate(verdict_list, start=1):
             try:
                 verification.append_verdict(plan_id, dict(verdict))
             except Exception:  # noqa: BLE001 — one bad verdict is not fatal
@@ -7391,7 +7413,17 @@ def _apply_verification_facts(
                     "[verification] a verdict could not be applied plan=%s",
                     plan_id,
                 )
+            verification_round_stage.mark_stage(
+                plan_dir, plan_id, "applying_verdicts",
+                index=index, total=total,
+            )
+        verification_round_stage.mark_stage(
+            plan_dir, plan_id, "verdicts_applied", total=total,
+        )
         if progress is not None:
+            verification_round_stage.mark_stage(
+                plan_dir, plan_id, "applying_progress",
+            )
             try:
                 verification.update_progress_state(
                     plan_id,
@@ -7405,7 +7437,13 @@ def _apply_verification_facts(
                     "[verification] the progress view could not be "
                     "applied plan=%s", plan_id,
                 )
+            verification_round_stage.mark_stage(
+                plan_dir, plan_id, "progress_applied",
+            )
         if results is not None:
+            verification_round_stage.mark_stage(
+                plan_dir, plan_id, "applying_results",
+            )
             try:
                 verification.save_execution_results(plan_id, dict(results))
             except Exception:  # noqa: BLE001 — the envelope is best-effort
@@ -7413,11 +7451,17 @@ def _apply_verification_facts(
                     "[verification] the execution envelope could not be "
                     "applied plan=%s", plan_id,
                 )
+            verification_round_stage.mark_stage(
+                plan_dir, plan_id, "results_applied",
+            )
     finally:
         try:
             conn.close()
         except Exception:  # noqa: BLE001 — closing must not raise
             pass
+        verification_round_stage.mark_stage(
+            plan_dir, plan_id, "facts_closed",
+        )
 
 
 def finish_verification_stage(
@@ -7561,6 +7605,16 @@ def run_verification_round_in_child(
     import executor_runtime
     import verification_worker
 
+    # 2026-12-17: every step of this function says where it is.
+    #
+    # 2026-12-17 的事故：worker 在 13:48:44 退出，进度视图最后一次写入是
+    # 14:00:45，下一次状态变化已经是 15:07:16 —— 中间 **66.5 分钟**没有
+    # 任何数据库写入、日志、ledger 事件或文件改动。线程卡在哪一行没人说得
+    # 出来：父进程持有 waiter claim，看门狗按设计保持沉默。
+    #
+    # 所以这里每一步都打一个点：卡住时能立刻知道卡在哪一步，而且所有线程
+    # 的栈会被 dump 到计划目录下。打点是**只读旁路**：不改任何判定，不改
+    # 返回结构，写失败也不影响这一轮。
     handle = spawn_verification_worker(
         plan_id, plan_dir, project_dir,
         epoch=int(epoch or 0),
@@ -7572,6 +7626,12 @@ def run_verification_round_in_child(
         resume=resumed,
         runner=runner or verification_worker.ROUND_RUNNER,
     )
+    verification_round_stage.mark_stage(
+        plan_dir, plan_id, "spawned",
+        worker_pid=_worker_pid_of(handle),
+        epoch=int(epoch or 0),
+        token=str(token or ""),
+    )
 
     # The parent is on the hook for this round from here on: the chain
     # waits for the child's exit code and judges the round itself.  The
@@ -7579,14 +7639,25 @@ def run_verification_round_in_child(
     # would write comes from a report nobody judged, and a round that
     # was measured but not judged has no verdict to write down.
     _server._claim_verification_round(plan_id)
+    verification_round_stage.mark_stage(
+        plan_dir, plan_id, "waiting_worker_exit",
+        worker_pid=_worker_pid_of(handle),
+    )
     try:
         exit_code = wait_verification_worker(
             handle, budget_seconds=budget_seconds,
+        )
+        verification_round_stage.mark_stage(
+            plan_dir, plan_id, "worker_exited", exit_code=exit_code,
         )
         if exit_code is None:
             # The child has not said anything yet: nothing may be
             # concluded about the round.  A quiet child is not a dead
             # child.
+            verification_round_stage.mark_stage(
+                plan_dir, plan_id, "worker_budget_exhausted",
+                worker_pid=_worker_pid_of(handle),
+            )
             return {
                 "status": "running",
                 "report": None,
@@ -7605,9 +7676,17 @@ def run_verification_round_in_child(
                 "[verification] the round worker's exit could not be recorded "
                 "plan=%s", plan_id,
             )
+        verification_round_stage.mark_stage(
+            plan_dir, plan_id, "exit_recorded", exit_code=exit_code,
+        )
 
+        verification_round_stage.mark_stage(plan_dir, plan_id, "pumping_facts")
         applied, last_seq, payload = pump_verification_facts(
             plan_id, plan_dir, after_seq=_fact_seq_start(handle),
+        )
+        verification_round_stage.mark_stage(
+            plan_dir, plan_id, "facts_pumped",
+            applied=applied, last_seq=last_seq,
         )
         report = payload.get("report") if isinstance(payload, dict) else None
 
@@ -7655,8 +7734,11 @@ def run_verification_round_in_child(
         #
         # The worker's sandbox goes with it: the child's writes live in
         # there, and the round's conclusions came back as facts already.
+        verification_round_stage.mark_stage(plan_dir, plan_id, "releasing_sandbox")
         _release_worker_sandbox(handle)
+        verification_round_stage.mark_stage(plan_dir, plan_id, "sandbox_released")
         _server._clear_verification_handle(plan_id)
+        verification_round_stage.mark_stage(plan_dir, plan_id, "handle_cleared")
 
         return {
             "status": status,
@@ -7667,7 +7749,26 @@ def run_verification_round_in_child(
             "quota_exhaustion": quota_exhaustion,
         }
     finally:
+        verification_round_stage.mark_stage(plan_dir, plan_id, "round_returned")
         _server._release_verification_round(plan_id)
+        verification_round_stage.mark_stage(plan_dir, plan_id, "claim_released")
+        # The live stage is over: the plan leaves the in-memory registry.
+        # The sidecar stays — it is the last evidence of where the round
+        # was when it ended.
+        verification_round_stage.clear_stage(plan_id)
+
+
+def _worker_pid_of(handle: Any) -> Optional[int]:
+    """The worker's pid — or ``None`` when the handle cannot say.
+
+    The pid is what an operator needs to find the child in ``ps``; a
+    handle that cannot give one is not a reason to fail the round.
+    """
+    try:
+        pid = getattr(handle, "pid", None)
+        return int(pid) if pid is not None else None
+    except Exception:  # noqa: BLE001 — an unknown pid is just unknown
+        return None
 
 
 def _fact_seq_start(handle: Any) -> int:

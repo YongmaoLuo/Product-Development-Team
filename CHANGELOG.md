@@ -12,6 +12,39 @@ and this project adheres to
 
 ### Fixed
 
+- **A stuck verification round now says where it is stuck
+  (`backend/verification_round_stage.py`, `backend/verification_loop.py`).**
+  A round's parent holds a waiter claim for as long as it waits for the
+  round, and the watchdog's delegated branch reads that claim as "the
+  parent is judging this round" and stays quiet — by design, because the
+  ending belongs to the parent. The consequence is that a parent parked
+  inside the round is invisible: nothing says which step it is on, and
+  nothing says where its threads are. The new module records the round's
+  current step as it goes — a stage name, the moment the step was
+  entered, the owning pid — in a sidecar next to the plan
+  (`.verification_round_stage.json`, written atomically) and in an
+  in-memory registry. The round's steps are marked in
+  `backend/routes/verification.py` (spawn → wait for the worker → record
+  its exit → pump the facts → apply the verdicts → apply the progress →
+  apply the results → release the sandbox → release the claim) and the
+  loop's post-dispatch segment is marked in `backend/verification_loop.py`
+  (the blocked-round checks → the wait for an open decision → the failure
+  history reconciliation → the cycle-condition judgment). Each applied
+  verdict is marked on its own, so a stall on the third verdict of ten is
+  a stall on that verdict rather than on the loop. The heartbeat tick
+  (`backend/server.py`) now asks the registry whether a stage has gone
+  unmoved for longer than the threshold (900 seconds by default,
+  `PDT_VERIFICATION_STAGE_STALL_SECONDS` to override); when one has, it
+  warns and dumps **every** thread's stack to
+  `<plan_dir>/logs/verification_stage_stuck_<timestamp>.txt` beside the
+  plan. The waiting-for-a-human stage is exempt — that wait is supposed
+  to last. Nothing here judges anything: the watchdog's ladder, the
+  waiter claim and the round's own verdict are untouched, and the stage
+  marks never raise — a sidecar that cannot be written does not stop the
+  round it describes. The new
+  `backend/tests/unit/test_verification_round_stage.py` pins the stage
+  order, the per-verdict clock, the once-only stall report and the
+  thread dump.
 - **A SIGTERM now ends the backend in a bounded, ordered way: the drain
   is bounded, the shutdown checkpoint is written before the drain, and
   the in-flight handler threads are waited for (`backend/server.py`).**
@@ -2137,10 +2170,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2985`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3027`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3068`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

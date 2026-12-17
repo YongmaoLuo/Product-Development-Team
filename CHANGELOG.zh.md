@@ -11,6 +11,29 @@
 
 ### 修复
 
+- **卡住的验证轮现在会说它卡在哪一步
+  （`backend/verification_round_stage.py`、`backend/verification_loop.py`）。**
+  父进程只要还在等这一轮，就一直持有 waiter claim；看门狗的 delegated 分支
+  读到这个 claim 就当作「父进程正在判这一轮」，于是保持沉默 —— 这是设计，
+  因为收尾的判定权属于父进程。后果是：父进程卡在轮次里时**没人看得见** ——
+  没有东西说它停在哪一步，也没有东西说它那些线程的栈长什么样。
+  新模块在轮次推进时记录它当前停在哪一步 —— 阶段名、进入这一步的时刻、
+  所属 pid —— 落在计划目录旁边的 sidecar
+  （`.verification_round_stage.json`，原子写）里，也落在一个内存注册表里。
+  轮次的各个步骤在 `backend/routes/verification.py` 里打点（拉起 worker →
+  等 worker 退出 → 记录退出码 → 泵事实 → 落 verdict → 落进度 → 落结果 →
+  释放沙箱 → 释放 claim），派发之后的判定段在 `backend/verification_loop.py`
+  里打点（各 blocked 检查 → 等开放决策 → 失败历史对账 → 轮次条件判定）。
+  每落一条 verdict 都单独打点，所以「十条里第三条卡住」会被读成那一条 verdict
+  卡住，而不是「循环慢」。心跳 tick（`backend/server.py`）现在会问注册表：
+  有没有哪个阶段超过阈值（默认 900 秒，可用 `PDT_VERIFICATION_STAGE_STALL_SECONDS`
+  覆盖）没动过；有的话就打一条告警，并把**所有**线程的栈 dump 到
+  `<plan_dir>/logs/verification_stage_stuck_<时间戳>.txt`。「等人」那个阶段
+  是豁免的 —— 那个等待本来就该久。这里**不判定任何东西**：看门狗的阶梯、waiter
+  claim、轮次自己的结论都没动，而且打点**永不抛异常** —— 写不下去的 sidecar
+  不会拖住它所描述的那一轮。新增的
+  `backend/tests/unit/test_verification_round_stage.py` 钉住阶段顺序、
+  逐条 verdict 的时钟、同一处卡死只报一次，以及线程栈 dump。
 - **SIGTERM 现在以有界、有序的方式结束后端：排空有界、关闭检查点写在排空之前、
   取消之后等处理线程收尾（`backend/server.py`）。** 2026-12-16，`:8000` 上的
   一次重启停在 uvicorn 的 `INFO: Waiting for connections to close. (CTRL+C to
@@ -1504,11 +1527,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:2985`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3027`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3068`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
