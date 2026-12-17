@@ -760,16 +760,27 @@ def test_the_test_design_self_review_reuses_the_generation_session(
 # ---------------------------------------------------------------------------
 
 
+#: The scope map the estimate answers with.  Task generation is two
+#: stages (R2.1): the model is first asked which files the work will
+#: touch, and the task list is written under that answer.  The tasks
+#: below name the scope they belong to and stay inside it, so the list
+#: the synthesis produced is one the scope contract accepts.
+_SCOPE_REPLY = {
+    "scopes": [{"scope_key": "T1", "files": ["app.py", "tests/test_e2e.py"]}],
+}
+
+
 def _tasks_payload():
     return {"tasks": [
         {
             "id": "1", "title": "写记账接口",
-            "description": "支持新增与查询", "files_to_modify": ["app.py"],
+            "description": "支持新增与查询", "scope_key": "T1",
+            "files_to_modify": ["app.py"],
             "test_command": "pytest -q tests/test_api.py",
         },
         {
             "id": "2", "title": "端到端验收",
-            "description": "模拟用户输入并断言页面",
+            "description": "模拟用户输入并断言页面", "scope_key": "T1",
             "files_to_modify": ["app.py", "tests/test_e2e.py"],
             "test_command": "pytest -q tests/test_e2e.py",
         },
@@ -778,20 +789,29 @@ def _tasks_payload():
 
 def test_the_whole_tasks_generate_shares_one_session(tmp_path, recorder,
                                                     monkeypatch):
-    """Synthesis, first review and every repair round are one conversation.
+    """Estimate, synthesis, first review and every repair round are one
+    conversation.
 
     Driven through the production entry point (``TasksGenerator.generate``)
-    so the three steps cannot drift apart again: the synthesis is a
-    ``query_json`` carrying the tasks system instruction, and both the
-    first review and the falsifiability rounds are plain ``query`` calls
-    that carry none.
+    so the steps cannot drift apart again: the estimate and the synthesis
+    are ``query_json`` calls carrying their own system instructions, and
+    both the first review and the falsifiability rounds are plain ``query``
+    calls that carry none.
     """
-    from tasks_generator import TasksGenerator
+    from tasks_generator import (
+        SCOPE_ESTIMATE_SYSTEM_INSTRUCTION, TASKS_SYSTEM_PROMPT,
+        TasksGenerator,
+    )
 
     payload = _tasks_payload()
 
     def _reply(call):
-        if call["system"] is not None:
+        system = call["system"] or ""
+        if SCOPE_ESTIMATE_SYSTEM_INSTRUCTION[:40] in system:
+            # The estimate is asked first and asks a different question:
+            # which files the work touches, not what the tasks are.
+            return json.dumps(_SCOPE_REPLY, ensure_ascii=False)
+        if TASKS_SYSTEM_PROMPT[:40] in system:
             return json.dumps(payload, ensure_ascii=False)
         # Same ids, same count, no changes -- the idempotent rewrite, so
         # the self-review pass does not have to invent a correction to
@@ -829,8 +849,14 @@ def test_the_whole_tasks_generate_shares_one_session(tmp_path, recorder,
 
     gen.generate()
 
-    synthesis = [c for c in rec.calls if c["system"] is not None]
+    synthesis = rec.where(system_contains=TASKS_SYSTEM_PROMPT[:40])
+    estimate = rec.where(
+        system_contains=SCOPE_ESTIMATE_SYSTEM_INSTRUCTION[:40],
+    )
     plain = rec.where(with_system=False)
+    assert len(estimate) == 1, (
+        f"expected one scope-estimate dispatch, got {len(estimate)}"
+    )
     assert len(synthesis) == 1, (
         f"expected one tasks synthesis dispatch, got {len(synthesis)}"
     )
@@ -839,12 +865,17 @@ def test_the_whole_tasks_generate_shares_one_session(tmp_path, recorder,
         f"got {len(plain)}"
     )
 
-    assert synthesis[0]["session_flag"] == "--session-id", (
-        "the synthesis opens the session"
+    assert rec.calls[0] is estimate[0], (
+        "the estimate comes first -- the task list is written under it, "
+        "so the other order asks for a bound the list did not exist for"
     )
-    assert all(c["session_flag"] == "--resume" for c in plain), (
-        "the review and both repair rounds re-open it rather than each "
-        "re-reading the upstream architecture and test design by path"
+    assert estimate[0]["session_flag"] == "--session-id", (
+        "the estimate opens the session"
+    )
+    assert all(c["session_flag"] == "--resume" for c in synthesis + plain), (
+        "the synthesis and the review and both repair rounds re-open it "
+        "rather than each re-reading the upstream architecture and test "
+        "design by path"
     )
     assert len({c["session_id"] for c in rec.calls}) == 1, (
         "one session for the whole generate(), not one per step"
@@ -1550,12 +1581,20 @@ def test_the_upstream_docs_are_inlined_into_the_first_review_only(
     ``_load_tasks_upstream_block`` (no stubbing of it) so the assertion is
     about what the CLI actually receives, not about a helper's return value.
     """
-    from tasks_generator import TasksGenerator
+    from tasks_generator import (
+        SCOPE_ESTIMATE_SYSTEM_INSTRUCTION, TASKS_SYSTEM_PROMPT,
+        TasksGenerator,
+    )
 
     payload = _tasks_payload()
 
     def _reply(call):
-        if call["system"] is not None:
+        system = call["system"] or ""
+        if SCOPE_ESTIMATE_SYSTEM_INSTRUCTION[:40] in system:
+            # The estimate is asked first and asks a different question:
+            # which files the work touches, not what the tasks are.
+            return json.dumps(_SCOPE_REPLY, ensure_ascii=False)
+        if TASKS_SYSTEM_PROMPT[:40] in system:
             return json.dumps(payload, ensure_ascii=False)
         # Idempotent rewrite: same ids, same count, no corrections, so the
         # self-review pass has an applicable result without inventing one.
@@ -1594,13 +1633,17 @@ def test_the_upstream_docs_are_inlined_into_the_first_review_only(
 
     gen.generate()
 
-    # Dispatch order: synthesis (carries a system prompt), then the first
-    # self-review and both falsifiability rounds (carry none).
+    # Dispatch order: the estimate and the synthesis (each carries its own
+    # system prompt), then the first self-review and both falsifiability
+    # rounds (carry none).
     prompts = rec.sent_prompts()
-    synthesis = [c for c in rec.calls if c["system"] is not None]
+    synthesis_idx = [
+        i for i, c in enumerate(rec.calls)
+        if TASKS_SYSTEM_PROMPT[:40] in (c["system"] or "")
+    ]
     plain_idx = [i for i, c in enumerate(rec.calls) if c["system"] is None]
-    assert len(synthesis) == 1, (
-        f"expected one tasks synthesis dispatch, got {len(synthesis)}"
+    assert len(synthesis_idx) == 1, (
+        f"expected one tasks synthesis dispatch, got {len(synthesis_idx)}"
     )
     assert len(plain_idx) == 3, (
         "expected the first self-review plus two falsifiability rounds, "
@@ -1609,6 +1652,9 @@ def test_the_upstream_docs_are_inlined_into_the_first_review_only(
 
     # Pin the route: the synthesis never inlines the documents, only names
     # them. If this ever stops holding the marker proves nothing below.
+    assert synthesis_idx[0] == plain_idx[0] - 1, (
+        "the synthesis is the dispatch right before the first review"
+    )
     assert _ARCH_MARKER not in prompts[plain_idx[0] - 1], (
         "the synthesis prompt is expected to name arch-design.md, not "
         "inline it -- if it inlines the body this test no longer proves "

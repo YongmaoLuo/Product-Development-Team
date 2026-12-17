@@ -164,6 +164,38 @@ class MockCodingTool:
         }
 
 
+def _write_tasks_query(mock: MockCodingTool) -> dict:
+    """The query that asked the model to write the task list.
+
+    Task generation runs in two stages (R2.1): the model is first asked
+    which files the work will touch (the scope estimate), and the task
+    list is then written under that answer.  Both go out as
+    ``query_json`` calls, so a query's **index** says nothing about
+    what it asked for — the system instruction does.
+
+    This returns the one query whose system instruction is the task
+    system's, and fails the test when there is not exactly one.  A
+    lookup that silently handed back "some other prompt" would let the
+    skip notice be asserted on the wrong text — the failure this
+    helper exists to make impossible.
+    """
+    candidates = [
+        q for q in mock.queries
+        if q["method"] == "query_json"
+        and (q["system_instruction"] or "").startswith(_ts_gen.TASKS_SYSTEM_PROMPT)
+    ]
+    if len(candidates) != 1:
+        seen = ", ".join(
+            f"{q['method']}/{(q['system_instruction'] or '')[:24]!r}"
+            for q in mock.queries
+        )
+        raise AssertionError(
+            "expected exactly one query asking for the task list, got "
+            f"{len(candidates)}; queries seen: {seen}"
+        )
+    return candidates[0]
+
+
 SAMPLE_PRD = {
     "title": "测试 PRD 包含 skip",
     "overview": "本 PRD 包含一个会被 skip 的『全量历史重生』主题,用来验证 arch/test/tasks generator 是否正确传播 skip。",
@@ -473,13 +505,16 @@ class TestTasksSkipPropagation(unittest.TestCase):
         mock = MockCodingTool()
         gen = TasksGenerator(mock, self.plan_dir)
         gen.generate()
-        # First call is the tasks JSON emit (query_json). The
-        # mandatory second-pass self-review then issues a
-        # follow-up ``query`` call (the old test was written
-        # before the second pass landed), so we expect 2 calls.
+        # The task list is the second ask of the two-stage generation
+        # (R2.1): the first ask is the file scope estimate, the second
+        # one writes the task list.  Both are ``query_json`` calls, so
+        # the prompt is located by its system instruction rather than
+        # by its position in the list.  The mandatory second-pass
+        # self-review then issues a follow-up ``query`` call, so the
+        # list holds more than the two asks above.
         methods = [q["method"] for q in mock.queries]
         self.assertIn("query_json", methods)
-        prompt = mock.queries[0]["prompt"]
+        prompt = _write_tasks_query(mock)["prompt"]
         # PRD skip section
         self.assertIn("⚠️ 重要:用户已 SKIP 的决策点", prompt)
         self.assertIn("PRD 决策点已被用户 SKIP", prompt)
@@ -496,7 +531,13 @@ class TestTasksSkipPropagation(unittest.TestCase):
         mock = MockCodingTool()
         gen = TasksGenerator(mock, self.plan_dir)
         gen.generate()
-        prompt = mock.queries[0]["prompt"]
+        # The **same** prompt the positive case checks: the one that
+        # writes the task list.  Asserting on the scope estimate's
+        # prompt instead would make this negative vacuous — that
+        # prompt never carried the skip notice in the first place,
+        # so a skip notice leaking into the task list would still
+        # leave this test green.
+        prompt = _write_tasks_query(mock)["prompt"]
         self.assertNotIn("⚠️ 重要:用户已 SKIP 的决策点", prompt)
 
 

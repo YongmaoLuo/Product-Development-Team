@@ -739,7 +739,40 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #: `parameters` / `responses` **逐项相等**。
 #: 实测（本次）：92 条路径，快照文件规范形式的指纹 `1e9739e6…`，与线上 app
 #: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "1e9739e63b9c582a4413bd963c1206bae53f3b7e27754a546138676f2a2122d2"
+#:
+#: 2026-12-16（本分支：三个生成端点接受可选的 `project_dir` 请求体）：本次变更
+#: **给对外 HTTP 契约新增了三段请求体** ——
+#: `POST /api/arch/{plan_id}/generate`、`POST /api/test/{plan_id}/generate`、
+#: `POST /api/tasks/{plan_id}/generate` 各自多出一个**可选**的请求体
+#: （`$ref` 到新增的 `GenerateArchRequest` / `GenerateTestDesignRequest` /
+#: `GenerateTasksRequest`），三个模型都**只有一个**属性 `project_dir`。
+#: 请求体是**可选**的（不传即旧行为），所以这不是破坏性变更 —— 旧调用方不改一行
+#: 仍然可用。除此以外这三个端点的 docstring 也扩写了（那段说明会被 FastAPI 原样
+#: 写进 `description`）。
+#:
+#: 故按同一条规矩重取基线：删掉 `openapi_snapshot.json` 让本门禁由**线上 app**
+#: （独立子进程、调试路由关闭）重新生成一份落盘，再由该快照的规范形式现算指纹
+#: （`_fingerprint(json.loads(SNAPSHOT_PATH.read_text()))`），并与线上 app 实际发布的
+#: schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异、指纹相同 —— 才把该值
+#: 写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度都未改动，移动的只是锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合不变** —— 仍是 92 条，增 0 删 0，路径名与每一条的方法**逐项相等**。
+#:   * **`info`**：**逐项相等** —— 没有改标题、版本、描述。
+#:   * **只有三条路径变了**，且每一条的 `post` 里**只有两个键**不同：
+#:     `description`（端点 docstring 本身）与 `requestBody`（新增的 `$ref`）；
+#:     其余 `post` 字段（`summary` / `operationId` / `parameters` / `responses` /
+#:     `tags`）**逐项相等**。
+#:   * **`components`**：**只新增**三个 schema（`GenerateArchRequest` /
+#:     `GenerateTestDesignRequest` / `GenerateTasksRequest`，各只有一个可选的
+#:     `project_dir`）；**删 0 个**、**改 0 个** —— 其余 schema 逐项相等。
+#:   * **legacy 端点与 legacy 字段一条没少** —— 方向闸门（`test_backward_compat`）
+#:     仍然成立：本次是纯「加」的契约变更。
+#:
+#: 实测（本次）：92 条路径，快照文件规范形式的指纹 `80f702ff…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "80f702ff773109e7b84b73f9b983cbcfbe11ace42130cacba3d836a6adb02fa9"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

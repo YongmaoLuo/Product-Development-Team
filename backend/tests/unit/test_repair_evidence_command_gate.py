@@ -33,6 +33,7 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
+import repair_generator as rg  # noqa: E402
 from repair_generator import RepairTaskAssembler  # noqa: E402
 from verification.verification_report_reader import (  # noqa: E402
     _vp_runnable_command,
@@ -42,6 +43,22 @@ from verification.verification_report_reader import (  # noqa: E402
 
 
 _EVIDENCE_CMD = "cargo test -p app-tauri remote::e2e -- --nocapture"
+
+
+class _RedProbe:
+    """A ``check_falsifiable`` double that answers "fails as required".
+
+    The assembler asks the RED probe whether the plan's own command is
+    already green on the tree the repair will be judged against — a
+    command that already exits 0 cannot tell a correct fix from no
+    change at all.  This file is about *which* command reaches the task,
+    not about the probe's verdict, so the probe is stubbed: the command
+    is red, and it is stamped.  The probe's own contract is pinned in
+    ``backend/tests/unit/test_repair_assembler_derived_command_falsifiability.py``.
+    """
+
+    def __call__(self, command, **kwargs):
+        return True, "fails as required before the work (exit 1)"
 
 
 def _write_plan(tmp_path: Path, vps: list[dict]) -> Path:
@@ -174,13 +191,20 @@ def test_vp_runnable_command_helper_returns_empty_when_neither_key():
 # ---------------------------------------------------------------------------
 
 
-def test_a_code_review_repair_is_gated_by_the_vps_evidence_command(tmp_path):
+def test_a_code_review_repair_is_gated_by_the_vps_evidence_command(
+    tmp_path, monkeypatch,
+):
     """The whole point, end to end.
 
     A ``code_review`` VP has no ``api_test`` replay to fall back on, so
     before this fix its repair task could only ever carry ``""``. Now it
     carries the command that actually exercises the VP's subject.
+
+    The RED probe is stubbed to answer "red": the plan's command is
+    stamped only when it fails on the tree the repair is judged against,
+    and this file's subject is *which* command reaches the task.
     """
+    monkeypatch.setattr(rg, "check_falsifiable", _RedProbe())
     vp = _code_review_vp("VP-001")
     plan_path = _write_plan(tmp_path, [vp])
     report_path = _write_report(tmp_path, ["VP-001"])

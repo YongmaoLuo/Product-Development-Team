@@ -218,6 +218,21 @@ def test_generate_signature_has_no_project_dir():
 # ---------------------------------------------------------------------------
 
 
+def _synthesis_calls(tool):
+    """The dispatch(es) that produced the task list.
+
+    Task generation is two stages (R2.1): the model is first asked which
+    files the work will touch, and the task list is written under that
+    answer. The estimate carries its own system prompt, so the synthesis
+    is found by the ask that identifies it rather than by its position in
+    the call list — the first dispatch is the estimate now.
+    """
+    return [
+        call for call in tool.calls
+        if "emit a valid JSON task plan" in call["prompt"]
+    ]
+
+
 def test_prompt_contains_files_to_modify(plan_dir):
     """The task generation prompt MUST describe the ``files_to_modify`` field.
 
@@ -244,7 +259,11 @@ def test_prompt_contains_files_to_modify(plan_dir):
     gen = TasksGenerator(coding_tool=tool, plan_dir=plan_dir)
     gen.generate()
 
-    system_prompt = tool.calls[0]["system_instruction"]
+    synthesis = _synthesis_calls(tool)
+    assert len(synthesis) == 1, (
+        f"expected one task-synthesis dispatch, got {len(synthesis)}"
+    )
+    system_prompt = synthesis[0]["system_instruction"]
     assert "files_to_modify" in system_prompt, "prompt template missing files_to_modify field name"
     assert "[]" in system_prompt, "prompt template missing empty-list boundary example"
     assert "相对路径" in system_prompt or "relative" in system_prompt.lower(), (
@@ -276,7 +295,11 @@ def test_prompt_example_paths_are_relative(plan_dir):
     gen = TasksGenerator(coding_tool=tool, plan_dir=plan_dir)
     gen.generate()
 
-    system_prompt = tool.calls[0]["system_instruction"]
+    synthesis = _synthesis_calls(tool)
+    assert len(synthesis) == 1, (
+        f"expected one task-synthesis dispatch, got {len(synthesis)}"
+    )
+    system_prompt = synthesis[0]["system_instruction"]
     matches = re.findall(
         r'"files_to_modify"\s*:\s*\[(.*?)\]',
         system_prompt,

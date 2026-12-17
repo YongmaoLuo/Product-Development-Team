@@ -55,7 +55,11 @@ from prd_review import PRDReviewer
 from pathlib import Path
 from preflight_review import PreFlightReviewer
 from self_review import SelfReviewUnavailableError
-from tasks_generator import TasksGenerator, TasksGenerationError
+from tasks_generator import (
+    TasksGenerator,
+    TasksGenerationError,
+    declared_workspaces_for_plan,
+)
 from test_design_generator import TestDesignGenerator
 from test_design_refiner import TestDesignRefiner
 from test_design_reviewer import TestDesignReviewer
@@ -141,6 +145,40 @@ class StartInterviewRequest(_server.StartInterviewRequest):
     hook_session_id: Optional[str] = None
 
 
+# The three generation bodies live here, next to the routes that read
+# them.  ``server.py`` does not refer to them, so this module is the one
+# place a reader has to look for "what does this endpoint accept".
+class GenerateArchRequest(BaseModel):
+    """``POST /api/arch/{plan_id}/generate``'s optional body.
+
+    ``project_dir`` names the checkout the generation agent reads.  It is
+    optional: a caller that says nothing keeps the old behaviour, and
+    the tree is then resolved by ``routes.phases._coding_tool_cwd`` —
+    the plan's declared workspace, else the execution state's, else the
+    plan's own directory.
+    """
+
+    project_dir: Optional[str] = None
+
+
+class GenerateTestDesignRequest(BaseModel):
+    """``POST /api/test/{plan_id}/generate``'s optional body.
+
+    Same shape and same purpose as :class:`GenerateArchRequest`.
+    """
+
+    project_dir: Optional[str] = None
+
+
+class GenerateTasksRequest(BaseModel):
+    """``POST /api/tasks/{plan_id}/generate``'s optional body.
+
+    Same shape and same purpose as :class:`GenerateArchRequest`.
+    """
+
+    project_dir: Optional[str] = None
+
+
 def _coding_tool_cwd(
     plan_id: str,
     plan_dir: Path,
@@ -153,16 +191,84 @@ def _coding_tool_cwd(
     server's working directory, which is a *different* checkout — so
     every construction site has to say which tree the call is about.
 
-    The plan's own ``project_dir`` is that tree: it is the checkout the
-    plan's work happens in, and the one the agent's Read/Grep/Glob are
-    meant to see.  A plan that has no ``project_dir`` owns only its plan
-    directory, so that is the root its tool gets — never the server's
-    directory, and never nothing at all.
+    The tree is the first of these that names one:
+
+    1. **the explicit ``project_dir``** — the caller said which tree;
+    2. **the plan's declared workspace** — the first declared workspace
+       that exists on disk;
+    3. **the execution state's ``project_dir``**;
+    4. **the plan's own directory**.
+
+    Why the declaration comes before the execution state: the
+    generation phases run BEFORE the plan is started, so the execution
+    state usually has no ``project_dir`` at all — the tool's root fell
+    back to the plan directory, which holds no source, and the agent's
+    Read/Grep/Glob saw nothing.  The plan's own documents (``prd.json``)
+    are the only authority that exists at that point, and they are the
+    same documents the run adopts its workspace from later.
+
+    A declared workspace that is not on disk is skipped rather than
+    obeyed: a declaration is a claim, and a claim that does not resolve
+    must not become the tool's root.  A plan that declares no workspace
+    and has no execution state owns only its plan directory — never the
+    server's directory, and never nothing at all.
     """
-    if project_dir is None:
-        project_dir = _server._get_project_dir(plan_id)
     named = str(project_dir).strip() if project_dir else ""
+    if named:
+        return named
+
+    declared = _first_existing_declared_workspace(plan_dir)
+    if declared:
+        return declared
+
+    execution = _server._get_project_dir(plan_id)
+    named = str(execution).strip() if execution else ""
     return named if named else str(plan_dir)
+
+
+def _first_existing_declared_workspace(plan_dir: Path) -> str:
+    """The plan's first declared workspace that exists, or ``""``.
+
+    The declaration is read through
+    :func:`tasks_generator.declared_workspaces_for_plan` — the same
+    lookup the run consults when it asks "did this plan name a
+    workspace at all?" — so the generation phase and the run read one
+    declaration, not two.
+
+    The declared path is returned as it was written (after ``~`` is
+    expanded); what the plan's documents say is what the tool's root
+    says.
+    """
+    for _key, raw in declared_workspaces_for_plan(plan_dir):
+        if not raw or not raw.strip():
+            continue
+        try:
+            candidate = Path(raw).expanduser()
+        except (OSError, RuntimeError):
+            continue
+        # A relative declaration would resolve against the backend
+        # server's own working directory — the one tree a tool's root
+        # must never be — so a claim that does not name an absolute
+        # checkout is skipped rather than obeyed.
+        if not candidate.is_absolute():
+            continue
+        if candidate.is_dir():
+            return str(candidate)
+    return ""
+
+
+def _requested_project_dir(req) -> Optional[str]:
+    """The ``project_dir`` a generation request carried, if any.
+
+    The body is optional, so ``req`` may be absent entirely — an
+    endpoint that says nothing must keep the old behaviour.
+    """
+    if req is None:
+        return None
+    value = getattr(req, "project_dir", None)
+    if not value:
+        return None
+    return str(value)
 
 
 @router.post("/api/interview/start")
@@ -851,8 +957,14 @@ def get_arch(plan_id: str):
 
 
 @router.post("/api/arch/{plan_id}/generate")
-def generate_arch(plan_id: str):
-    """Generate architecture design from approved PRD."""
+def generate_arch(plan_id: str, req: GenerateArchRequest = None):
+    """Generate architecture design from approved PRD.
+
+    Optionally accepts ``project_dir`` — the checkout the generation
+    agent reads.  Without it the root is resolved by
+    :func:`_coding_tool_cwd`: the plan's declared workspace, else the
+    execution state's, else the plan's own directory.
+    """
     plan_dir = _server._plan_dir(plan_id)
     if not plan_dir.exists():
         raise HTTPException(404, "Plan not found")
@@ -860,11 +972,18 @@ def generate_arch(plan_id: str):
     # VP-006: block downstream phases while the PRD is a placeholder.
     _reject_if_placeholder_prd(plan_dir, plan_id)
 
-    coding_tool = _server.create_coding_tool(cwd=_coding_tool_cwd(plan_id, plan_dir), scene="arch")
+    project_dir = _requested_project_dir(req)
+    cwd = _coding_tool_cwd(plan_id, plan_dir, project_dir)
+    coding_tool = _server.create_coding_tool(cwd=cwd, scene="arch")
     state = _server.PlanState(plan_dir)
     gen = ArchGenerator(
         coding_tool, plan_dir,
         self_review_enabled=state.is_self_review_enabled(),
+        # The checkout the document's repository references are
+        # relative to — the same tree the generation agent reads.  When
+        # it resolves to the plan directory there is no repository to
+        # check against, and the generator records that as a skip.
+        repo_root=Path(cwd),
     )
     try:
         content = gen.generate()
@@ -936,11 +1055,15 @@ def regenerate_arch(plan_id: str):
     state.reset_review_round("arch")
 
     # Re-generate
-    coding_tool = _server.create_coding_tool(cwd=_coding_tool_cwd(plan_id, plan_dir), scene="arch")
+    cwd = _coding_tool_cwd(plan_id, plan_dir)
+    coding_tool = _server.create_coding_tool(cwd=cwd, scene="arch")
     state = _server.PlanState(plan_dir)
     gen = ArchGenerator(
         coding_tool, plan_dir,
         self_review_enabled=state.is_self_review_enabled(),
+        # Same tree the generation agent reads — the repository the
+        # document's citations are checked against.
+        repo_root=Path(cwd),
     )
     try:
         content = gen.generate()
@@ -1090,8 +1213,14 @@ def get_test_design(plan_id: str):
 
 
 @router.post("/api/test/{plan_id}/generate")
-def generate_test_design(plan_id: str):
-    """Generate test design from approved architecture."""
+def generate_test_design(plan_id: str, req: GenerateTestDesignRequest = None):
+    """Generate test design from approved architecture.
+
+    Optionally accepts ``project_dir`` — the checkout the generation
+    agent reads.  Without it the root is resolved by
+    :func:`_coding_tool_cwd`: the plan's declared workspace, else the
+    execution state's, else the plan's own directory.
+    """
     plan_dir = _server._plan_dir(plan_id)
     if not plan_dir.exists():
         raise HTTPException(404, "Plan not found")
@@ -1099,11 +1228,18 @@ def generate_test_design(plan_id: str):
     # VP-006: block downstream phases while the PRD is a placeholder.
     _reject_if_placeholder_prd(plan_dir, plan_id)
 
-    coding_tool = _server.create_coding_tool(cwd=_coding_tool_cwd(plan_id, plan_dir), scene="test_design")
+    project_dir = _requested_project_dir(req)
+    cwd = _coding_tool_cwd(plan_id, plan_dir, project_dir)
+    coding_tool = _server.create_coding_tool(cwd=cwd, scene="test_design")
     state = _server.PlanState(plan_dir)
     gen = TestDesignGenerator(
         coding_tool, plan_dir,
         self_review_enabled=state.is_self_review_enabled(),
+        # The checkout the document's repository references are
+        # relative to — the same tree the generation agent reads.  When
+        # it resolves to the plan directory there is no repository to
+        # check against, and the generator records that as a skip.
+        repo_root=Path(cwd),
     )
     try:
         content = gen.generate()
@@ -1159,11 +1295,15 @@ def regenerate_test_design(plan_id: str):
     state.reset_review_round("test")
 
     # Re-generate
-    coding_tool = _server.create_coding_tool(cwd=_coding_tool_cwd(plan_id, plan_dir), scene="test_design")
+    cwd = _coding_tool_cwd(plan_id, plan_dir)
+    coding_tool = _server.create_coding_tool(cwd=cwd, scene="test_design")
     state = _server.PlanState(plan_dir)
     gen = TestDesignGenerator(
         coding_tool, plan_dir,
         self_review_enabled=state.is_self_review_enabled(),
+        # Same tree the generation agent reads — the repository the
+        # document's citations are checked against.
+        repo_root=Path(cwd),
     )
     try:
         content = gen.generate()
@@ -1775,8 +1915,14 @@ def transition_plan_phase(plan_id: str, req: _server.PlanPhaseTransitionRequest)
 
 
 @router.post("/api/tasks/{plan_id}/generate")
-def generate_tasks(plan_id: str):
-    """Generate tasks.json from reviewed PRD and auto-validate workspace."""
+def generate_tasks(plan_id: str, req: GenerateTasksRequest = None):
+    """Generate tasks.json from reviewed PRD and auto-validate workspace.
+
+    Optionally accepts ``project_dir`` — the checkout the generation
+    agent reads.  Without it the root is resolved by
+    :func:`_coding_tool_cwd`: the plan's declared workspace, else the
+    execution state's, else the plan's own directory.
+    """
     plan_dir = _server._plan_dir(plan_id)
     if not plan_dir.exists():
         raise HTTPException(404, "Plan not found")
@@ -1807,11 +1953,18 @@ def generate_tasks(plan_id: str):
     # VP-006: block downstream phases while the PRD is a placeholder.
     _reject_if_placeholder_prd(plan_dir, plan_id)
 
-    coding_tool = _server.create_coding_tool(cwd=_coding_tool_cwd(plan_id, plan_dir), scene="tasks_generation")
+    project_dir = _requested_project_dir(req)
+    cwd = _coding_tool_cwd(plan_id, plan_dir, project_dir)
+    coding_tool = _server.create_coding_tool(cwd=cwd, scene="tasks_generation")
     state = _server.PlanState(plan_dir)
     gen = TasksGenerator(
         coding_tool, plan_dir,
         self_review_enabled=state.is_self_review_enabled(),
+        # The checkout the task list's repository references are
+        # relative to — the same tree the generation agent reads.  When
+        # it resolves to the plan directory there is no repository to
+        # check against, and the generator records that as a skip.
+        repo_root=Path(cwd),
     )
     try:
         tasks_data = gen.generate()

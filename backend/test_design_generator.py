@@ -7,15 +7,32 @@ Generates a test design document from an approved architecture design.
 
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from coding_tool import CodingTool, JsonSession, query_in_session
 from plan_sessions import KEY_TEST_DESIGN, persist_session
+from repo_fact_check import (
+    REPO_FACT_VERIFICATION_REQUIREMENT,
+    Finding,
+    check_doc_facts,
+    fact_check_root,
+    format_findings_for_review,
+    write_repo_fact_report,
+)
 from self_review import run_doc_self_review, write_self_review_report
 from execution_logger import get_logger
 
 
 log = logging.getLogger("test_design_generator")
+
+
+#: The key this document's findings live under in
+#: ``plan_dir/repo_fact_report.json``.
+TEST_FACT_DOC_TYPE = "test"
+
+#: Recorded as ``skipped_reason`` when there is no repository to check
+#: against (no ``repo_root``, or the plan directory itself).
+SKIP_REASON_NO_REPO_ROOT = "no_repo_root"
 
 
 TEST_DESIGN_SYSTEM_PROMPT = """你是一位资深测试架构师。根据已批准的架构设计文档，生成测试设计文档。
@@ -91,10 +108,16 @@ class TestDesignGenerator:
         coding_tool: CodingTool,
         plan_dir: Path,
         self_review_enabled: bool = True,
+        repo_root: Optional[Path] = None,
     ):
         self.coding_tool = coding_tool
         self.plan_dir = Path(plan_dir)
         self.self_review_enabled = self_review_enabled
+        # The checkout the document's repository references are relative
+        # to.  ``None`` means "no usable root" — the fact check is then
+        # skipped and the report says so, rather than the checker
+        # guessing a root and reporting every citation as missing.
+        self.repo_root = Path(repo_root) if repo_root is not None else None
         self.arch_file = self.plan_dir / "arch-design.md"
         self.test_design_file = self.plan_dir / "test-design.md"
 
@@ -220,6 +243,12 @@ class TestDesignGenerator:
 
         scope_text = "\n".join(f"- {s}" for s in project["scope_in"]) if project["scope_in"] else ""
 
+        # The repository-fact obligation (R1.2) is appended *after* the
+        # numbered list rather than as another numbered item: the existing
+        # items keep their numbers and their meaning, and the obligation
+        # reads as a section of its own.  The wording lives in
+        # ``repo_fact_check`` so the prompt and the deterministic checker
+        # that re-reads these citations cannot drift apart.
         prompt = f"""请为以下项目生成完整的测试设计文档。
 
 项目名称：{project["name"]}
@@ -242,7 +271,10 @@ class TestDesignGenerator:
 2. 必须为每个测试策略决策点生成完整的 ### 决策点 N: 标题 格式的小节
 3. 每个决策点必须包含 [C] 背景、[P] 问题、[E] 评估、[A] 行动 四个段落
 4. 不要只生成概览或摘要，必须展开每个决策点的完整内容
-5. 至少包含 6 个决策点"""
+5. 至少包含 6 个决策点
+
+仓库事实核验（CRITICAL）：
+{REPO_FACT_VERIFICATION_REQUIREMENT}"""
 
         test_content = query_in_session(
             self.coding_tool, session,
@@ -287,6 +319,44 @@ class TestDesignGenerator:
 
         self.plan_dir.mkdir(parents=True, exist_ok=True)
 
+        # -- R1.4: deterministic repository-fact check ----------------
+        # The draft's repository references are checked *before* the
+        # document reaches the disk, so a citation that cannot be
+        # resolved never becomes part of ``test-design.md``.  The
+        # checker never edits: it only reports, and the self-review
+        # below — the one pass allowed to rewrite the draft — is handed
+        # the findings as its own prompt section.
+        draft_findings, skipped_reason = self._check_repo_facts(test_content)
+        write_repo_fact_report(
+            self.plan_dir,
+            TEST_FACT_DOC_TYPE,
+            draft_findings,
+            skipped_reason=skipped_reason,
+        )
+        extra_review_context = format_findings_for_review(draft_findings)
+        if draft_findings:
+            # The draft's findings are logged as well as reported: the
+            # report is overwritten below with the findings of the
+            # content that is actually written, so the log is what
+            # keeps the draft's own verdict.
+            draft_logger = get_logger(plan_id=self.plan_dir.name)
+            if draft_logger is not None:
+                draft_logger.info(
+                    "test_repo_fact_draft",
+                    f"test design draft cites {len(draft_findings)} "
+                    f"unresolvable repository reference(s); they are "
+                    f"handed to the self-review",
+                    phase="test_generation",
+                    data={
+                        "doc_type": TEST_FACT_DOC_TYPE,
+                        "findings_count": len(draft_findings),
+                        "references": [
+                            finding.reference
+                            for finding in draft_findings
+                        ],
+                    },
+                )
+
         # -- DP1: mandatory second-pass self-review -----------------
         # The LLM agent reviews the freshly emitted test design
         # against the upstream arch design. Failures abort the
@@ -301,6 +371,7 @@ class TestDesignGenerator:
                     coding_tool=self.coding_tool,
                     upstream_content=arch_content,
                     upstream_label="arch",
+                    extra_review_context=extra_review_context,
                     session=session,
                 )
             except Exception as exc:  # noqa: BLE001 — mandatory path
@@ -356,10 +427,66 @@ class TestDesignGenerator:
                     },
                 )
 
+        # The self-review rewrite is a *new* document, so it is checked
+        # again: the content that is about to be written is the one
+        # that has to be free of unresolvable citations.  A rewrite
+        # that still carries them does not abort the generation — the
+        # report is the audit trail, and the residual is logged so the
+        # next reader knows the document was not silently cleaned.
+        final_findings, final_skipped = self._check_repo_facts(
+            content_to_write
+        )
+        write_repo_fact_report(
+            self.plan_dir,
+            TEST_FACT_DOC_TYPE,
+            final_findings,
+            skipped_reason=final_skipped,
+        )
+        if final_findings:
+            fact_logger = get_logger(plan_id=self.plan_dir.name)
+            if fact_logger is not None:
+                fact_logger.warning(
+                    "test_repo_fact_residual",
+                    f"test design still cites {len(final_findings)} "
+                    f"unresolvable repository reference(s) after the "
+                    f"self-review rewrite",
+                    phase="test_generation",
+                    data={
+                        "doc_type": TEST_FACT_DOC_TYPE,
+                        "findings_count": len(final_findings),
+                        "references": [
+                            finding.reference
+                            for finding in final_findings
+                        ],
+                    },
+                )
+
         with open(self.test_design_file, "w", encoding="utf-8") as f:
             f.write(content_to_write)
 
         return test_content
+
+    # ------------------------------------------------------------------
+    # Repository-fact check (R1.4)
+    # ------------------------------------------------------------------
+
+    def _check_repo_facts(
+        self, doc_text: str
+    ) -> Tuple[List[Finding], Optional[str]]:
+        """Check the document's repository references against the repo.
+
+        Returns a ``(findings, skipped_reason)`` pair: the findings
+        themselves, and ``None`` when the check ran, or the reason it
+        could not run.  The reason is ``"no_repo_root"`` when there is
+        no usable checkout — no ``repo_root`` was given, it does not
+        exist, or it *is* the plan directory (which holds the plan's
+        own artefacts, not the repository, so every citation there
+        would be reported as missing).
+        """
+        root = fact_check_root(self.repo_root, self.plan_dir)
+        if root is None:
+            return [], SKIP_REASON_NO_REPO_ROOT
+        return list(check_doc_facts(doc_text, root)), None
 
     def load_test_design(self) -> Optional[str]:
         """Load existing test design if available."""

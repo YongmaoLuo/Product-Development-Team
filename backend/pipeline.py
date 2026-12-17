@@ -246,7 +246,13 @@ class Pipeline:
             return
 
         print("\n生成架构设计文档...")
-        gen = ArchGenerator(self.coding_tool, self.plan_dir)
+        gen = ArchGenerator(
+            self.coding_tool, self.plan_dir,
+            # The checkout the CLI reads — the same root the coding tool
+            # runs in (see ``__init__``), so the document's repository
+            # references are checked against the tree they name.
+            repo_root=self.project_dir,
+        )
         arch_content = gen.generate()
         self.plan_state.transition_to("arch_generation")
         self.plan_state.enable_arch(True)
@@ -356,7 +362,13 @@ class Pipeline:
             return
 
         print("\n生成测试设计文档...")
-        gen = TestDesignGenerator(self.coding_tool, self.plan_dir)
+        gen = TestDesignGenerator(
+            self.coding_tool, self.plan_dir,
+            # The checkout the CLI reads — the same root the coding tool
+            # runs in (see ``__init__``), so the document's repository
+            # references are checked against the tree they name.
+            repo_root=self.project_dir,
+        )
         test_content = gen.generate()
         self.plan_state.transition_to("test_generation")
         self.plan_state.enable_test(True)

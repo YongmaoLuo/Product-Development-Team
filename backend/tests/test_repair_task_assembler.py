@@ -15,6 +15,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Make the backend module importable when pytest is invoked from the
 # repo root or from backend/ directly.
@@ -24,6 +25,33 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from backend.repair_generator import RepairTaskAssembler  # noqa: E402
+
+
+class _RedProbe:
+    """A ``check_falsifiable`` double that answers "fails as required".
+
+    The assembler asks the RED probe whether the plan's own command is
+    already green on the tree the repair will be judged against — a
+    command that already exits 0 cannot tell a correct fix from no
+    change at all, so it must not become the task's criterion.
+
+    The tests below are about *which* command gets stamped, not about
+    the probe's verdict, so the probe is stubbed here: without a stub
+    the plan's command is discarded for want of a usable workspace and
+    the assertions about stamping are never reached.  The probe's own
+    contract is pinned in
+    ``backend/tests/unit/test_repair_assembler_derived_command_falsifiability.py``.
+    """
+
+    def __call__(self, command, **kwargs):
+        return True, "fails as required before the work (exit 1)"
+
+
+def _red_probe():
+    """Answer the RED probe with "red" for the duration of the block."""
+    return mock.patch(
+        "backend.repair_generator.check_falsifiable", _RedProbe(),
+    )
 
 
 def _vp(vp_id: str, priority: str = "medium") -> dict:
@@ -177,12 +205,13 @@ class TestRepairTaskAssemblerBasics(unittest.TestCase):
         """The 2026-10-11 shape, at the size where it actually hurt."""
         ids = [f"VP-{i}" for i in range(1, 9)]
         a = _asm(round_number=4, failed_vps=[_vp(i) for i in ids])
-        tasks = a.assemble([
-            {
-  "failed_vp_id": i, "title": f"Fix {i}", "description": "d",
-  "files_to_modify": [f"src/{i}.rs"],
+        with _red_probe():
+            tasks = a.assemble([
+                {
+      "failed_vp_id": i, "title": f"Fix {i}", "description": "d",
+      "files_to_modify": [f"src/{i}.rs"],
 } for i in ids
-        ])
+            ])
         self.assertEqual(len(tasks), 8)
         self.assertTrue(all(t["depends_on"] == [] for t in tasks))
         self.assertEqual(a.dropped_empty_files_to_modify, 0)
@@ -401,12 +430,13 @@ class TestRepairTaskCommandAndScope(unittest.TestCase):
             round_number=1, failed_vps=[_vp("VP-1")],
             vp_test_commands={"VP-1": "pytest tests/test_x.py -q"},
         )
-        tasks = a.assemble([
-            {
-  "failed_vp_id": "VP-1", "title": "Fix", "description": "d",
-  "files_to_modify": ["src/remote.rs"],
+        with _red_probe():
+            tasks = a.assemble([
+                {
+      "failed_vp_id": "VP-1", "title": "Fix", "description": "d",
+      "files_to_modify": ["src/remote.rs"],
 },
-        ])
+            ])
         self.assertEqual(tasks[0]["test_command"], "pytest tests/test_x.py -q")
 
     def test_a_task_with_no_resolvable_command_is_emitted_and_labelled(self):
@@ -512,13 +542,14 @@ class TestRepairTaskCommandAndScope(unittest.TestCase):
             round_number=1, failed_vps=[_vp("VP-1")],
             vp_test_commands={"VP-1": "pytest -q"},
         )
-        tasks = a.assemble([
-            {
-  "failed_vp_id": "VP-1", "title": "t",
-             "description": "改 verification_plan.json",
-  "files_to_modify": ["src/remote.rs"],
+        with _red_probe():
+            tasks = a.assemble([
+                {
+      "failed_vp_id": "VP-1", "title": "t",
+                 "description": "改 verification_plan.json",
+      "files_to_modify": ["src/remote.rs"],
 },
-        ])
+            ])
         self.assertEqual(tasks[0]["test_command"], "pytest -q")
 
     def test_files_to_modify_comes_from_the_llm_hint(self):
@@ -722,16 +753,18 @@ class TestRepairTaskGenerationGates(unittest.TestCase):
         a = _asm(round_number=2, failed_vps=[
             _vp("VP-1"), _vp("VP-2"), _vp("VP-3"),
         ], vp_test_commands={"VP-1": "pytest -q"})
-        tasks = a.assemble([
-            # good: scope + command
-            {"failed_vp_id": "VP-1", "title": "ok", "description": "d",
-             "files_to_modify": ["src/a.rs"]},
-            # no scope
-            {"failed_vp_id": "VP-2", "title": "no scope", "description": "d"},
-            # scope but no command
-            {"failed_vp_id": "VP-3", "title": "no cmd", "description": "d",
-             "files_to_modify": ["src/c.rs"]},
-        ])
+        with _red_probe():
+            tasks = a.assemble([
+                # good: scope + command
+                {"failed_vp_id": "VP-1", "title": "ok", "description": "d",
+                 "files_to_modify": ["src/a.rs"]},
+                # no scope
+                {"failed_vp_id": "VP-2", "title": "no scope",
+                 "description": "d"},
+                # scope but no command
+                {"failed_vp_id": "VP-3", "title": "no cmd", "description": "d",
+                 "files_to_modify": ["src/c.rs"]},
+            ])
         self.assertEqual(
             [t["failed_vp_id"] for t in tasks], ["VP-1", "VP-3"],
         )
