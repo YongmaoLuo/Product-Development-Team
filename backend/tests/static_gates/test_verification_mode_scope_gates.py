@@ -1225,8 +1225,22 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 实测值 `8631b6d11ce3d6be110b6d28d1c5a710d14e5dcdca7c49c2e77a4bd34bd1af90`，由 `fb46bbcc…`
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=23` 不动：服务器对 `.js` 发的是 `Cache-Control: no-cache, no-store, must-revalidate`，浏览器必须回源。
+    # 2026-12-17（feat/plan-archive-and-attention-span）：因「计划归档按钮 + 调度页的 attention 组」
+    # 改动了 `frontend/app.js` —— 新增计划级操作条（`updatePlanActionBar` / `archiveCurrentPlan`）、
+    # 新增 `schedulerArchive` 动作与 attention 组的 span 词表，按本 gate 的既定流程把冻结基线
+    # 前移到本分支的批准态（工作区 `shasum -a 256 frontend/app.js` 实测值 `bcae6ae8…`，由
+    # `8631b6d1…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=23` → `?v=24`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-17（feat/plan-archive-and-attention-span，同一分支内第二次前移）：`schedulerCard()`
+    # 的注释文案不再枚举分组名（「running or queued」改为不数分组），避免页面用自己的话回答
+    # 「面板有几组」这个问题 —— 只改注释文字，DOM 结构、id、类名与渲染逻辑一字未动。
+    # 按本 gate 的既定流程把冻结基线前移到本分支的批准态（工作区 `shasum -a 256 frontend/app.js`
+    # 实测值 `d31315ee…`，由 `bcae6ae8…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=24` 不动：本分支的 `?v=24` 尚未发布，浏览器还没拿到过这个版本号。
     "frontend/app.js": (
-        "8631b6d11ce3d6be110b6d28d1c5a710d14e5dcdca7c49c2e77a4bd34bd1af90"
+        "d31315eedf372a02a43aebf8b4cae1bd64c465e5dc1944594e4cbad5f6289904"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -1314,8 +1328,14 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `style.css?v=18` 不动：服务器对 `.css` 发的是
     # `Cache-Control: no-cache, no-store, must-revalidate`，浏览器必须回源。
+    # 2026-12-17（feat/plan-archive-and-attention-span）：因 attention 组卡片的左边框颜色与
+    # 计划级操作条的样式改动了 `frontend/style.css`，按本 gate 的既定流程把冻结基线前移到
+    # 本分支的批准态（工作区 `shasum -a 256 frontend/style.css` 实测值 `169e5b00…`，由
+    # `f63e7945…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `style.css?v=18` → `?v=19`：改了 `.css` 就要让浏览器问一次新的文件。
     "frontend/style.css": (
-        "f63e7945617769899ffb206ab9e505e9758e2bcf1b291a0e2d0ca42108597c43"
+        "169e5b003f79232a1f9e84f3b0be8fa79798f50271239d0475355956c80aa39f"
     ),
     # 2026-10-31：因本分支新增 `_repair_exit_writer`（修复轮退出事件的单一写入器）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -2922,8 +2942,14 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # `5572f68492b45e8b4a55722f0d4b12a72f4cd80bd7acd10efa92f829ba83b1fc`，由 `d5c84a8f…` 前移，
     # 不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=23` 不动：服务器对 `.js` 发的是 `Cache-Control: no-cache, no-store, must-revalidate`，浏览器必须回源。
+    # 2026-12-17（feat/plan-archive-and-attention-span）：因计划级操作条的标记与计划列表的
+    # `data-span-order` 加入 attention 改动了 `frontend/index.html`，按本 gate 的既定流程把冻结
+    # 基线前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html` 实测值 `7a6f6cd2…`，
+    # 由 `5572f684…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=23` → `?v=24`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/index.html": (
-        "5572f68492b45e8b4a55722f0d4b12a72f4cd80bd7acd10efa92f829ba83b1fc"
+        "7a6f6cd220cbf7c0bc1df47be15b416a523f0f6df05e653bb16cf29aa667b889"
     ),
 }
 
@@ -4086,9 +4112,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "23", (
+    assert version.group(1) == "24", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=23."
+        "changed file must be asked for as ?v=24."
     )
 
     for rel, expected in (

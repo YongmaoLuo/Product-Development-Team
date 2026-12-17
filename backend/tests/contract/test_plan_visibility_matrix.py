@@ -31,8 +31,11 @@ The properties
   without a row turns this red;
 * **the two blind spots are explicit rows** — ``archived`` carrying a
   verification row, and ``import_failed``;
-* **a plan that is not listed is not drawn** — no row expects a hidden
-  plan to have a scheduler card.
+* **a plan that is not listed is not drawn as work** — no row expects a
+  hidden plan to have a scheduler card beside the working ones; the
+  **one** exception is the attention group, which is for the plans
+  that did not finish successfully and that the operator has to deal
+  with.
 
 Note on why this is a table and not a pile of test functions
 ============================================================
@@ -75,6 +78,7 @@ if str(_CONTRACT_DIR) not in sys.path:
 
 from plan_state import VALID_PHASES  # noqa: E402
 from plan_visibility import (  # noqa: E402
+    ATTENTION_PHASES,
     PlanFacts,
     detail_contract,
     scheduler_span,
@@ -225,15 +229,50 @@ def test_import_failed_has_no_span():
 
 
 def test_no_row_expects_a_hidden_plan_to_have_a_card():
-    """A plan that is not listed is not drawn.
+    """A plan that is not listed is not drawn **as work**.
 
     The table never carries a row that expects ``sidebar`` to be
-    ``False`` while ``span`` says anything other than ``None``: a plan
-    that is not in play is not drawn in a third group either, it is not
-    drawn.  A row that said otherwise would be asking the control point
-    for two different answers to the same question.
+    ``False`` while ``span`` says ``running`` or ``queued``: a plan
+    that is not in play is not drawn beside the plans that are, and a
+    row that said otherwise would be asking the control point for two
+    different answers to the same question.
+
+    The **one** exception is the attention group.  A plan that did not
+    finish successfully — a failed or a stopped one — is drawn there
+    even though the listing no longer offers it as work: the operator
+    is the one who has to deal with it, and a plan that vanishes the
+    moment it dies is a plan nobody can act on.
     """
     for row in DECISIONS:
+        if row["sidebar"] is False and row["span"] == "attention":
+            continue
         assert not (
             row["sidebar"] is False and row["span"] is not None
         ), f"{row['id']} expects a hidden plan to have a card: {row['span']!r}"
+
+
+def test_the_attention_rows_are_the_ones_that_need_the_operator():
+    """Every attention row is a plan that did not finish successfully.
+
+    The group is not a drawer for plans nobody thought about: it is
+    the group for the plans that failed, that were stopped, that gave
+    up their verification round or that could not finish their
+    post-processing — the four phases of
+    ``plan_visibility.ATTENTION_PHASES``.
+
+    And every one of those four phases has a row, so the group cannot
+    quietly lose a phase: a phase nobody wrote a row for is a phase
+    nobody decided about.
+    """
+    attention_rows = [row for row in DECISIONS if row["span"] == "attention"]
+
+    assert attention_rows, "the matrix has no attention row at all"
+
+    covered = {row["facts"]["phase"] for row in attention_rows}
+
+    assert covered == set(ATTENTION_PHASES), (
+        f"the attention rows cover {sorted(covered)!r}, not "
+        f"{sorted(ATTENTION_PHASES)!r}. The group is for the plans that "
+        "did not finish successfully, and every one of them has to be "
+        "on the table."
+    )

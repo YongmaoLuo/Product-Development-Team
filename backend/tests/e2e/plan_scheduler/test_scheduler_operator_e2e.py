@@ -1306,17 +1306,17 @@ PLAN_LIST_SELECTOR: str = "#scheduler-plan-list"
 #: The card the panel draws in that list.
 CARD_SELECTOR: str = "#scheduler-plan-list .scheduler-plan-card"
 
-#: The three groups the cards are drawn in.  The group is the card's
+#: The groups the cards are drawn in.  The group is the card's
 #: own attribute, so a card is found by the group it says it is in:
-#: what works, what waits, and what is over.
+#: what works, what waits, and what needs the operator.
 QUEUE_CARD_SELECTOR: str = (
     '#scheduler-plan-list .scheduler-plan-card[data-span="queued"]'
 )
 RUNNING_CARD_SELECTOR: str = (
     '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
 )
-TERMINAL_CARD_SELECTOR: str = (
-    '#scheduler-plan-list .scheduler-plan-card[data-span="terminal"]'
+ATTENTION_CARD_SELECTOR: str = (
+    '#scheduler-plan-list .scheduler-plan-card[data-span="attention"]'
 )
 
 
@@ -2606,7 +2606,7 @@ def test_operator_full_flow(world):
     )
     # The panel draws every plan as one card and says which group the
     # plan is in through the card's own ``data-span``; a paused plan is
-    # in the group of the plans that are over, and in no other.
+    # in the group of the plans that need the operator, and in no other.
     assert card_for(paused["queue"], head) is None, (
         f"the paused plan still holds a place in the line the panel drew: "
         f"{paused['queue']!r}"
@@ -2616,9 +2616,9 @@ def test_operator_full_flow(world):
         f"the panel draws no card at all for the paused plan ({head!r}); it "
         f"draws {paused['cards']!r}"
     )
-    assert paused_card["span"] == "terminal", (
+    assert paused_card["span"] == "attention", (
         f"the paused plan is drawn in the group {paused_card['span']!r}, not "
-        f"the group of the plans that are over"
+        f"the group of the plans that need the operator"
     )
     assert paused_card["phase_text"] == "已停止（stopped）", (
         f"the paused plan's card reads {paused_card['phase_text']!r}, not the "

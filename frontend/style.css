@@ -548,6 +548,35 @@ main#app > .loading {
     gap: 12px;
 }
 
+/* The plan's own action bar: it sits under the step indicator and
+   carries the commands that are about the plan rather than about the
+   view.  The plan's id is on the left so that the operator can see
+   which plan the button is about. */
+.plan-action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+    padding: 8px 32px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+}
+
+.plan-action-bar-id {
+    font-size: 12px;
+    color: var(--text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* A command that cannot be carried out is not offered: the button is
+   there, and it says so, rather than being quietly absent. */
+.plan-action-bar .btn[disabled] {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 /* PRD / Arch / Test content */
 .prd-content {
     background: var(--surface);
@@ -1769,8 +1798,8 @@ main#app > .loading {
 .scheduler-plan-card[data-expanded="true"] .scheduler-plan-detail { display: block; }
 
 /* The scheduler panel's ONE list.  Every plan the scheduler knows about
-   is one card in it, and the group a card belongs to — running or
-   queued — is the card's own attribute (data-span), not a second
+   is one card in it, and the group a card belongs to — running, queued
+   or attention — is the card's own attribute (data-span), not a second
    list.  The list is where the panel's plans are drawn, and it is the
    only place they are drawn. */
 .scheduler-plan-list {
@@ -1782,14 +1811,19 @@ main#app > .loading {
     list-style: none;
 }
 
-/* The two groups are told apart by that attribute.  A running plan
-   wears the info colour and a waiting one the warning colour. */
+/* The groups are told apart by that attribute.  A running plan wears
+   the info colour, a waiting one the warning colour, and the one that
+   needs the operator the danger colour. */
 .scheduler-plan-list > .scheduler-plan-card[data-span="running"] {
     border-left: 3px solid var(--info);
 }
 
 .scheduler-plan-list > .scheduler-plan-card[data-span="queued"] {
     border-left: 3px solid var(--warning);
+}
+
+.scheduler-plan-list > .scheduler-plan-card[data-span="attention"] {
+    border-left: 3px solid var(--danger);
 }
 
 /* The panel's three states.  They are three elements, each with a class

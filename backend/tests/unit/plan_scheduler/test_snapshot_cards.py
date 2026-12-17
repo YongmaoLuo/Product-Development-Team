@@ -285,11 +285,12 @@ def test_runtime_of_a_plan_that_just_started_is_zero() -> None:
 def test_span_grouping_and_order() -> None:
     """The cards come out grouped: working first, waiting second.
 
-    The three tables the page used to have are two groups of **one**
-    list now, and the order is the order the operator reads them in.  A
-    plan that is over is not drawn at all: a finished plan keeps its
-    execution row, and a row that outlives the run must not put the
-    card back into the working group — nor give it a group of its own.
+    The three tables the page used to have are groups of **one** list
+    now, and the order is the order the operator reads them in.  A
+    plan that is over **and done** is not drawn at all: a finished
+    plan keeps its execution row, and a row that outlives the run must
+    not put the card back into the working group — nor give it a
+    group of its own.
     """
     cards = _cards(
         [
@@ -309,14 +310,45 @@ def test_span_grouping_and_order() -> None:
     ]
 
 
+def test_the_attention_group_comes_last() -> None:
+    """The plans that need the operator are drawn after the ones that are working.
+
+    A plan that needs a decision is read after the plans that are
+    getting on with the work — but it is drawn at all, because a plan
+    nobody can see is a plan nobody can deal with.
+    """
+    cards = _cards(
+        [
+            _fact("died", phase="stopped", has_execution=True),
+            _fact("working", phase="executing", has_execution=True),
+            _fact("waiting", phase="queued"),
+        ]
+    )
+
+    assert [card["span"] for card in cards] == [
+        "running",
+        "queued",
+        "attention",
+    ]
+    assert [card["plan_id"] for card in cards] == [
+        "working",
+        "waiting",
+        "died",
+    ]
+
+
 def test_span_of_a_plan_is_read_from_its_phase() -> None:
-    """Each group says what it is: working or waiting.
+    """Each group says what it is: working, waiting, or needing a decision.
 
     A plan that holds a side — an execution row or a verification row —
     is working, and so is a plan whose phase says it is executing.  A
-    plan that holds nothing is waiting.  A plan that is over is not a
-    card at all: the page has two groups, and a finished plan is in
-    neither of them.
+    plan that holds nothing is waiting.  A plan that is over **and
+    done** is not a card at all: the page draws the groups the server
+    sends, and a finished plan is in none of them.
+
+    A plan that is over but **not done** — a failed one — is drawn in
+    the attention group: the operator has to be able to see the plan
+    that died.
     """
     cards = _cards(
         [
@@ -327,7 +359,8 @@ def test_span_of_a_plan_is_read_from_its_phase() -> None:
                 has_verification=True,
             ),
             _fact("waits", phase="queued"),
-            _fact("is_over", phase="failed"),
+            _fact("is_over", phase="completed"),
+            _fact("died", phase="failed"),
         ]
     )
     spans = {card["plan_id"]: card["span"] for card in cards}
@@ -336,6 +369,7 @@ def test_span_of_a_plan_is_read_from_its_phase() -> None:
     assert spans["verifies"] == "running"
     assert spans["waits"] == "queued"
     assert "is_over" not in spans, sorted(spans)
+    assert spans["died"] == "attention", spans
 
 
 def test_capacity_says_whether_the_plan_holds_a_slot() -> None:

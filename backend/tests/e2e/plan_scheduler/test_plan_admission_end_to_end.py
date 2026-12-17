@@ -991,12 +991,12 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
             page.wait_for_selector("#scheduler-view:not(.hidden)", timeout=30000)
 
             # The failed plan is drawn in the panel's one list, in the
-            # terminal group, with the button that says what it does.
+            # attention group, with the button that says what it does.
             # The card says which group it is in through its own
             # ``data-span``, and the button lives in the card's own
             # actions row.
             button = page.locator(
-                '#scheduler-plan-list .scheduler-plan-card[data-span="terminal"] '
+                '#scheduler-plan-list .scheduler-plan-card[data-span="attention"] '
                 '.scheduler-row-actions button.scheduler-action'
                 '[data-action="start"][data-plan="{0}"]'.format(plan_id)
             )

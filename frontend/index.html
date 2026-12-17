@@ -8,7 +8,7 @@
     <meta http-equiv="Expires" content="0">
     <title>Spec-Driven Dev System</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%234f46e5'/%3E%3Ctext x='8' y='12' font-size='10' text-anchor='middle' fill='white' font-family='sans-serif'%3ES%3C/text%3E%3C/svg%3E">
-    <link rel="stylesheet" href="style.css?v=18">
+    <link rel="stylesheet" href="style.css?v=19">
 </head>
 <body>
     <div id="app-layout">
@@ -35,6 +35,16 @@
             <nav class="steps" id="steps-nav">
                 <!-- Steps rendered dynamically by JS -->
             </nav>
+
+            <!-- The plan's own action bar.  Every plan view shares it,
+                 because the command it carries is about the plan and
+                 not about the view: it is on screen while a plan is
+                 open and hidden whenever the page is not about one
+                 plan.  show() is the only place that decides. -->
+            <div id="plan-action-bar" class="plan-action-bar hidden">
+                <span id="plan-action-bar-id" class="plan-action-bar-id"></span>
+                <button id="btn-archive-plan" type="button" class="btn btn-outline">归档计划</button>
+            </div>
 
             <!-- Plans list view -->
             <section id="plans-view" class="view">
@@ -224,14 +234,14 @@
 
 <!-- The panel's one list.  Every plan the scheduler knows
                      about is one card in it, and the card says which group
-                     it belongs to — running or queued — through its own
-                     data-span attribute.  The groups are drawn in the
-                     order the operator reads them: what runs, what waits.
-                     A plan that is over is not drawn in a third group:
-                     it is not drawn at all, and that is the server's
+                     it belongs to — running, queued or attention — through
+                     its own data-span attribute.  The groups are drawn in
+                     the order the operator reads them: what runs, what
+                     waits, and what needs a decision.  A plan that is over
+                     and done is not drawn at all, and that is the server's
                      answer. -->
                 <ul id="scheduler-plan-list" class="scheduler-plan-list"
-                    data-span-order="running queued"></ul>
+                    data-span-order="running queued attention"></ul>
 
                 <!-- The finishing stage: the plans that are being
                      finished.  They hold no slot and wait for no
@@ -536,6 +546,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=23"></script>
+    <script src="app.js?v=24"></script>
 </body>
 </html>

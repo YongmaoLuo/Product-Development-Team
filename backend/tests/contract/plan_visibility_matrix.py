@@ -35,8 +35,8 @@ What a row holds
     control point does not know.
 ``sidebar`` / ``span`` / ``detail``
     The three answers: is the plan listed, which scheduler group is it
-    drawn in (``None`` means *not drawn at all* — there is no third
-    group), and which contract the detail page renders it under.
+    drawn in (``None`` means *not drawn at all*), and which contract
+    the detail page renders it under.
 
 The rules the table obeys
 =========================
@@ -46,10 +46,13 @@ The rules the table obeys
   and not to the table is a phase nobody decided about, and the
   completeness test fails on the first one.  The phase rows are named
   after the phase they cover (``phase-<phase>``).
-* **A plan that is not listed is not drawn.**  No row expects
-  ``sidebar`` to be ``False`` while ``span`` says anything but ``None``.
-  A plan that is not in play is not drawn in a third group either — it
-  is not drawn.
+* **A plan that is not listed is not drawn as work.**  No row expects
+  ``sidebar`` to be ``False`` while ``span`` says ``running`` or
+  ``queued``: a plan that is not in play is not drawn beside the plans
+  that are.  The **one** exception is the attention group — a plan
+  that did not finish successfully is drawn there, because the
+  operator is the one who has to deal with it, and a plan nobody can
+  see is a plan nobody can act on.
 * **The two blind spots are spelled out.**  ``archived`` carrying a
   verification row, and ``import_failed`` — the two combinations the
   three surfaces used to answer differently.
@@ -181,6 +184,9 @@ DECISIONS: list[dict] = [
         "detail": "history",
     },
     # A run that was stopped on purpose, in a phase that is over.
+    # The plan did not finish successfully, so it is drawn in the
+    # attention group — the operator is the one who has to deal with
+    # it — even though the listing no longer offers it as work.
     {
         "id": "stopped-run-in-a-terminal-phase",
         "facts": {
@@ -190,10 +196,11 @@ DECISIONS: list[dict] = [
             "stop_reason": "operator",
         },
         "sidebar": False,
-        "span": None,
-        "detail": "history",
+        "span": "attention",
+        "detail": "live",
     },
-    # A run that failed, in a phase that is over.
+    # A run that failed, in a phase that is over.  The same answer as
+    # the stopped one: it needs the operator.
     {
         "id": "failed-run-in-a-terminal-phase",
         "facts": {
@@ -202,8 +209,8 @@ DECISIONS: list[dict] = [
             "exec_status": "failed",
         },
         "sidebar": False,
-        "span": None,
-        "detail": "history",
+        "span": "attention",
+        "detail": "live",
     },
     # -- one row per phase --------------------------------------------------
     #
@@ -433,13 +440,14 @@ DECISIONS: list[dict] = [
         "detail": "live",
     },
     # The verification loop gave up: no round will start on its own
-    # again, but the plan is still the operator's history.
+    # again, and the plan is the operator's to deal with — so it is
+    # drawn in the attention group.
     {
         "id": "phase-verification-loop-stopped",
         "facts": {"phase": "verification_loop_stopped"},
         "sidebar": True,
-        "span": None,
-        "detail": "history",
+        "span": "attention",
+        "detail": "live",
     },
     {
         "id": "phase-import-failed",
@@ -459,15 +467,15 @@ DECISIONS: list[dict] = [
         "id": "phase-failed",
         "facts": {"phase": "failed"},
         "sidebar": False,
-        "span": None,
-        "detail": "history",
+        "span": "attention",
+        "detail": "live",
     },
     {
         "id": "phase-stopped",
         "facts": {"phase": "stopped"},
         "sidebar": False,
-        "span": None,
-        "detail": "history",
+        "span": "attention",
+        "detail": "live",
     },
     {
         "id": "phase-archived",
@@ -487,8 +495,8 @@ DECISIONS: list[dict] = [
         "id": "phase-postprocess-failed",
         "facts": {"phase": "postprocess_failed"},
         "sidebar": False,
-        "span": None,
-        "detail": "history",
+        "span": "attention",
+        "detail": "live",
     },
 ]
 

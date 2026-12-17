@@ -24,20 +24,25 @@ scheduler's read model does with that answer.
 What this file holds down
 =========================
 
-1. **A plan that is over is not a card.**  It is not drawn in a third
-   group either: the page has two groups, and a plan that is finished
-   is in neither of them.
-2. **A refused import is not a card.**  It is the same rule read from
+1. **A plan that is over and done is not a card.**  It is not drawn
+   in a group of its own either: the page names the groups the server
+   sends, and a finished plan is in none of them.
+2. **A plan that did not finish successfully is a card.**  The failed,
+   stopped, verification-gave-up and post-process-failed phases are
+   drawn in the attention group — the operator has to be able to see
+   the plan that died, because the operator is the one who has to deal
+   with it.
+3. **A refused import is not a card.**  It is the same rule read from
    the other side — the plan is not in play — and the case is here
    because the execution row behind it used to be enough to keep it on
    the page.
-3. **Every card says which side of the workflow it is on.**  The row
+4. **Every card says which side of the workflow it is on.**  The row
    carries ``lifecycle`` — ``active`` or ``terminal`` — so a consumer
    can tell without re-deriving the answer from the phase.
-4. **A plan that holds no side is waiting.**  The group a card is
+5. **A plan that holds no side is waiting.**  The group a card is
    drawn in comes from the same facts the control point reads, so the
-   panel's two groups cannot disagree with it.
-5. **The key set is closed.**  Exactly eight keys — one more than
+   panel's groups cannot disagree with it.
+6. **The key set is closed.**  Exactly eight keys — one more than
    before, and a decision rather than an accident.
 """
 
@@ -104,7 +109,7 @@ def _cards(plan_facts, running=None):
 
 
 # ---------------------------------------------------------------------------
-# 1. A plan that is over is not a card
+# 1. A plan that is over and done is not a card
 # ---------------------------------------------------------------------------
 
 
@@ -116,9 +121,9 @@ def test_terminal_plans_are_not_cards() -> None:
     group: the operator saw 172 cards, and the ones that were over
     looked exactly like the ones that were running.
 
-    A plan that is over is not drawn at all.  The page has two groups —
-    the plans that are working and the plans that are waiting — and a
-    finished plan is in neither of them.
+    A plan that is over **and done** is not drawn at all.  The page
+    draws the groups the server sends, and a finished plan is in none
+    of them.
     """
     cards = _cards(
         [_fact("p-done", phase="completed", has_execution=True)]
@@ -145,8 +150,78 @@ def test_import_failed_is_not_a_running_card() -> None:
     assert cards == [], cards
 
 
+def test_archived_plans_are_not_cards() -> None:
+    """A plan that was put away on purpose is not a card.
+
+    ``archived`` is the deliberate shelving of a plan — "keep it, never
+    run it again".  It is over and done, so it is drawn nowhere, not
+    even in the attention group: the operator has already dealt with
+    it, by putting it there.
+    """
+    cards = _cards(
+        [_fact("p-archived", phase="archived", has_execution=True)]
+    )
+
+    assert cards == [], cards
+
+
 # ---------------------------------------------------------------------------
-# 2. Every card says which side of the workflow it is on
+# 2. A plan that did not finish successfully is a card
+# ---------------------------------------------------------------------------
+
+
+def test_plans_that_did_not_finish_get_the_attention_span() -> None:
+    """The plans that died are drawn — in the attention group.
+
+    A plan that failed, that was stopped, that gave up its
+    verification round or that could not finish its post-processing is
+    not in play any more: it will not run again by itself.  But the
+    operator is the one who has to deal with it — and a plan that
+    vanishes the moment it dies is a plan nobody can act on.
+
+    So it is drawn, in the group that says what the group is for.
+    """
+    cards = _cards(
+        [
+            _fact("p-failed", phase="failed", has_execution=True),
+            _fact("p-stopped", phase="stopped", has_execution=True),
+            _fact(
+                "p-verification-gave-up",
+                phase="verification_loop_stopped",
+                has_verification=True,
+            ),
+            _fact("p-postprocess-failed", phase="postprocess_failed"),
+        ]
+    )
+
+    spans = {card["plan_id"]: card["span"] for card in cards}
+
+    assert spans == {
+        "p-failed": "attention",
+        "p-stopped": "attention",
+        "p-verification-gave-up": "attention",
+        "p-postprocess-failed": "attention",
+    }, cards
+
+
+def test_an_attention_card_is_not_drawn_as_work() -> None:
+    """The attention group is not the working group in another name.
+
+    A plan that died holds an execution row, and the row alone used to
+    be enough to draw it as work in progress.  It is drawn — but in the
+    group that says it needs the operator, and not in the one that
+    says it is running.
+    """
+    cards = _cards(
+        [_fact("p-stopped", phase="stopped", has_execution=True)]
+    )
+
+    assert [card["span"] for card in cards] == ["attention"], cards
+    assert "running" not in [card["span"] for card in cards], cards
+
+
+# ---------------------------------------------------------------------------
+# 3. Every card says which side of the workflow it is on
 # ---------------------------------------------------------------------------
 
 
@@ -168,7 +243,7 @@ def test_active_rows_carry_lifecycle() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. A plan that holds no side is waiting
+# 5. A plan that holds no side is waiting
 # ---------------------------------------------------------------------------
 
 
@@ -193,7 +268,7 @@ def test_queued_plan_stays_queued() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. The row's shape is closed
+# 6. The row's shape is closed
 # ---------------------------------------------------------------------------
 
 
