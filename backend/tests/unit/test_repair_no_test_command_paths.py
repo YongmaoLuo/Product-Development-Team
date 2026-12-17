@@ -114,6 +114,21 @@ def _write_plan(plan_dir: Path, points: List[Dict[str, Any]]) -> Path:
     return path
 
 
+class _RedProbe:
+    """A ``check_falsifiable`` double that answers "fails as required".
+
+    The assembler asks the RED probe whether the plan's own command is
+    already green on the tree the repair will be judged against — a
+    command that already exits 0 cannot tell a correct fix from no
+    change at all.  A test about the assembler's *labels* stubs it: the
+    command is red, and it is stamped.  The probe's own contract is
+    pinned in ``backend/tests/unit/test_repair_assembler_derived_command_falsifiability.py``.
+    """
+
+    def __call__(self, command, **kwargs):
+        return True, "fails as required before the work (exit 1)"
+
+
 def _generator(tmp_path: Path, coding_tool: Any) -> RepairTaskGenerator:
     plan_dir = tmp_path / "plans" / "P-1"
     plan_dir.mkdir(parents=True, exist_ok=True)
@@ -641,14 +656,19 @@ def test_a_task_with_a_runnable_command_skips_the_second_pass():
 
 
 def test_every_source_the_assembler_emits_is_in_its_declared_vocabulary(
-    tmp_path,
+    tmp_path, monkeypatch,
 ):
     """The label is the contract an operator greps, so it must be closed.
 
     ``test_command_sources`` is what tells "this needs no command" from
     "nobody found one". A source string outside the declared tuple would
     make that tally silently incomplete.
+
+    The RED probe is stubbed to answer "red": the plan's own command is
+    stamped only when it fails on the tree the repair is judged against,
+    and this file's subject is the *label*, not the probe's verdict.
     """
+    monkeypatch.setattr(rg, "check_falsifiable", _RedProbe())
     plan_dir = tmp_path / "plans" / "P-1"
     plan_dir.mkdir(parents=True, exist_ok=True)
     plan_path = _write_plan(plan_dir, [

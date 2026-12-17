@@ -28,15 +28,32 @@ Before ``arch-design.md`` is written, the generator:
 import json
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from coding_tool import CodingTool, JsonSession, query_in_session
 from plan_sessions import KEY_ARCH, persist_session
+from repo_fact_check import (
+    REPO_FACT_VERIFICATION_REQUIREMENT,
+    Finding,
+    check_doc_facts,
+    fact_check_root,
+    format_findings_for_review,
+    write_repo_fact_report,
+)
 from self_review import run_doc_self_review, write_self_review_report
 from execution_logger import get_logger
 
 
 log = logging.getLogger("arch_generator")
+
+
+#: The key this document's findings live under in
+#: ``plan_dir/repo_fact_report.json``.
+ARCH_FACT_DOC_TYPE = "arch"
+
+#: Recorded as ``skipped_reason`` when there is no repository to check
+#: against (no ``repo_root``, or the plan directory itself).
+SKIP_REASON_NO_REPO_ROOT = "no_repo_root"
 
 
 ARCH_SYSTEM_PROMPT = """你是一位资深系统架构师。根据已批准的 PRD 文档，生成系统架构设计文档。
@@ -131,10 +148,16 @@ class ArchGenerator:
         coding_tool: CodingTool,
         plan_dir: Path,
         self_review_enabled: bool = True,
+        repo_root: Optional[Path] = None,
     ):
         self.coding_tool = coding_tool
         self.plan_dir = Path(plan_dir)
         self.self_review_enabled = self_review_enabled
+        # The checkout the document's repository references are relative
+        # to.  ``None`` means "no usable root" — the fact check is then
+        # skipped and the report says so, rather than the checker
+        # guessing a root and reporting every citation as missing.
+        self.repo_root = Path(repo_root) if repo_root is not None else None
         self.prd_json = self.plan_dir / "prd.json"
         self.prd_md = self.plan_dir / "prd.md"
         self.arch_file = self.plan_dir / "arch-design.md"
@@ -189,6 +212,44 @@ class ArchGenerator:
 
         self.plan_dir.mkdir(parents=True, exist_ok=True)
 
+        # -- R1.4: deterministic repository-fact check ----------------
+        # The draft's repository references are checked *before* the
+        # document reaches the disk, so a citation that cannot be
+        # resolved never becomes part of ``arch-design.md``.  The
+        # checker never edits: it only reports, and the self-review
+        # below — the one pass allowed to rewrite the draft — is handed
+        # the findings as its own prompt section.
+        draft_findings, skipped_reason = self._check_repo_facts(arch_md)
+        write_repo_fact_report(
+            self.plan_dir,
+            ARCH_FACT_DOC_TYPE,
+            draft_findings,
+            skipped_reason=skipped_reason,
+        )
+        extra_review_context = format_findings_for_review(draft_findings)
+        if draft_findings:
+            # The draft's findings are logged as well as reported: the
+            # report is overwritten below with the findings of the
+            # content that is actually written, so the log is what
+            # keeps the draft's own verdict.
+            draft_logger = get_logger(plan_id=self.plan_dir.name)
+            if draft_logger is not None:
+                draft_logger.info(
+                    "arch_repo_fact_draft",
+                    f"arch draft cites {len(draft_findings)} unresolvable "
+                    f"repository reference(s); they are handed to the "
+                    f"self-review",
+                    phase="arch_generation",
+                    data={
+                        "doc_type": ARCH_FACT_DOC_TYPE,
+                        "findings_count": len(draft_findings),
+                        "references": [
+                            finding.reference
+                            for finding in draft_findings
+                        ],
+                    },
+                )
+
         # -- DP1: mandatory second-pass self-review -----------------
         # The LLM agent reviews the freshly emitted arch design
         # against the upstream PRD. If the agent finds issues, it
@@ -205,6 +266,7 @@ class ArchGenerator:
                     coding_tool=self.coding_tool,
                     upstream_content=self._load_prd(),
                     upstream_label="prd",
+                    extra_review_context=extra_review_context,
                     session=session,
                 )
             except Exception as exc:  # noqa: BLE001 — mandatory path
@@ -270,10 +332,66 @@ class ArchGenerator:
                     },
                 )
 
+        # The self-review rewrite is a *new* document, so it is checked
+        # again: the content that is about to be written is the one
+        # that has to be free of unresolvable citations.  A rewrite
+        # that still carries them does not abort the generation — the
+        # report is the audit trail, and the residual is logged so the
+        # next reader knows the document was not silently cleaned.
+        final_findings, final_skipped = self._check_repo_facts(
+            content_to_write
+        )
+        write_repo_fact_report(
+            self.plan_dir,
+            ARCH_FACT_DOC_TYPE,
+            final_findings,
+            skipped_reason=final_skipped,
+        )
+        if final_findings:
+            fact_logger = get_logger(plan_id=self.plan_dir.name)
+            if fact_logger is not None:
+                fact_logger.warning(
+                    "arch_repo_fact_residual",
+                    f"arch document still cites {len(final_findings)} "
+                    f"unresolvable repository reference(s) after the "
+                    f"self-review rewrite",
+                    phase="arch_generation",
+                    data={
+                        "doc_type": ARCH_FACT_DOC_TYPE,
+                        "findings_count": len(final_findings),
+                        "references": [
+                            finding.reference
+                            for finding in final_findings
+                        ],
+                    },
+                )
+
         with open(self.arch_file, "w", encoding="utf-8") as f:
             f.write(content_to_write)
 
         return arch_md
+
+    # ------------------------------------------------------------------
+    # Repository-fact check (R1.4)
+    # ------------------------------------------------------------------
+
+    def _check_repo_facts(
+        self, doc_text: str
+    ) -> Tuple[List[Finding], Optional[str]]:
+        """Check the document's repository references against the repo.
+
+        Returns a ``(findings, skipped_reason)`` pair: the findings
+        themselves, and ``None`` when the check ran, or the reason it
+        could not run.  The reason is ``"no_repo_root"`` when there is
+        no usable checkout — no ``repo_root`` was given, it does not
+        exist, or it *is* the plan directory (which holds the plan's
+        own artefacts, not the repository, so every citation there
+        would be reported as missing).
+        """
+        root = fact_check_root(self.repo_root, self.plan_dir)
+        if root is None:
+            return [], SKIP_REASON_NO_REPO_ROOT
+        return list(check_doc_facts(doc_text, root)), None
 
     def load_arch(self) -> Optional[str]:
         """Load existing architecture design if available."""
@@ -462,6 +580,12 @@ class ArchGenerator:
         prd_content = self._load_prd()
         skip_block = self._build_skip_notice_block()
 
+        # The repository-fact obligation (R1.2) is appended *after* the
+        # numbered list rather than as another numbered item: the existing
+        # items keep their numbers and their meaning, and the obligation
+        # reads as a section of its own.  The wording lives in
+        # ``repo_fact_check`` so the prompt and the deterministic checker
+        # that re-reads these citations cannot drift apart.
         prompt = f"""请根据以下已批准的 PRD 文档，生成完整的系统架构设计文档。
 
 PRD 文档：
@@ -475,7 +599,10 @@ PRD 文档：
 5. 不要只生成概览或摘要，必须展开每个决策点的完整内容
 6. 决策点数量通常 3-7 个,根据 PRD 实际范围调整,**不要为了凑数而加无关决策点**(如测试策略、错误处理、CI 流水线等不属于 arch)
 7. 严格聚焦系统设计层面:模块划分、接口契约、数据流、技术选型、关键非功能需求
-8. **禁止**在架构设计中包含:测试策略、错误处理模式、CI/CD、性能基准、部署 Stage、历史数据重生成(这些归后续 test_design / 部署工程 / 独立 follow-up plan)"""
+8. **禁止**在架构设计中包含:测试策略、错误处理模式、CI/CD、性能基准、部署 Stage、历史数据重生成(这些归后续 test_design / 部署工程 / 独立 follow-up plan)
+
+仓库事实核验（CRITICAL）：
+{REPO_FACT_VERIFICATION_REQUIREMENT}"""
 
         arch_content = query_in_session(
             self.coding_tool, session,

@@ -786,6 +786,91 @@ def one_row_per_defect(
     return kept
 
 
+# ---------------------------------------------------------------------------
+# The pre-repair RED probe — one implementation, two callers
+# ---------------------------------------------------------------------------
+#
+# A repair task's ``test_command`` is the criterion the completion gate
+# re-runs.  A command that already exits 0 *before* the repair runs
+# cannot tell a correct fix from no change at all, so shipping it makes
+# the verdict vacuous — the failure mode behind an earlier plan's 142
+# empty-diff commits.
+#
+# Two places ask that question, and for a while they were two
+# implementations.  The generator resolved the criterion before the
+# assembler ever saw the row: its own model-written command and the two
+# it derives from ``verification_plan.json`` all went through the RED
+# probe.  The **assembler** — the code path production repair assembly
+# actually runs — resolved the plan's ``evidence_command`` with a
+# *shape* check and stamped it verbatim, so a command that was green
+# before the repair reached the completion gate unchecked.  That is not
+# a second opinion about the same rule; it is the same rule with one of
+# its doors left open.
+#
+# One implementation, so the two cannot drift.  That is not
+# hypothetical: on 2026-09-22 the generation-side probe got a scope
+# guard and the repair-side probe did not, and the same hazard stayed
+# reachable through the other door — which is why
+# :func:`test_command_quality.probe_scope_is_usable` is a shared
+# function rather than a check inlined at each site.
+
+#: Name of the environment variable that turns the pre-repair RED probe
+#: off.  Module-level so the generator and the assembler read the same
+#: one; both classes re-export it as ``FALSIFIABILITY_PROBE_ENV``.
+_FALSIFIABILITY_PROBE_ENV = "PDT_DISABLE_FALSIFIABILITY_PROBE"
+
+
+def _falsifiability_probe_disabled() -> bool:
+    """Is the pre-repair RED probe switched off?
+
+    ``PDT_DISABLE_FALSIFIABILITY_PROBE=1`` is the operator's way out of
+    an environment where the project cannot execute (missing toolchain,
+    offline).  The switch means "do not ask the probe" — **not** "relax
+    the verdict": the probe is never run, so ``check_falsifiable`` is
+    not called at all.
+    """
+    return os.environ.get(_FALSIFIABILITY_PROBE_ENV) not in (None, "", "0")
+
+
+def _passes_falsifiability_probe(
+    command: str, cwd: Optional[str], timeout: int,
+) -> bool:
+    """True when ``command`` fails on the current, pre-repair tree.
+
+    The RED invariant, in one place.  ``cwd`` is the workspace the
+    repair will be judged in — the same directory the task is stamped
+    with — because a command's verdict is only meaningful relative to
+    the tree it ran against.
+
+    The probe's own semantics are
+    :func:`test_command_quality.check_falsifiable`'s: a command that
+    already exits 0 is rejected, a command that cannot start
+    (``OSError``, or the shell's 126/127) is rejected, a scope that
+    cannot be used is rejected, and a timeout counts as passing —
+    something real was executing, which is all this check needs to know.
+    """
+    if _falsifiability_probe_disabled():
+        return True
+    ok, detail = check_falsifiable(command, cwd=cwd, timeout=timeout)
+    if not ok:
+        print(f"[Repair] Falsifiability probe rejected a command: {detail}")
+    return ok
+
+
+def _log_discarded_vacuous_derived_command(origin: str, command: str) -> None:
+    """Say that a derived command was discarded for being already green.
+
+    One wording for both callers, so an operator reading the log sees
+    one rule rather than two.  ``origin`` tells the two sources apart:
+    ``vp VP-011`` for the plan's own command, ``the round's only
+    evidence command`` for the single-evidence derivation.
+    """
+    print(
+        f"[Repair] Discarding vacuous derived test_command from {origin} "
+        f"(it already passes before the repair): {command[:120]}"
+    )
+
+
 class RepairTaskGenerator:
     """Generates requirement-driven repair tasks from verification failures."""
 
@@ -1694,21 +1779,24 @@ class RepairTaskGenerator:
         resolution continues to the next path, ending at ``missing`` and
         the assembler's own ``audit_style`` / ``missing`` labelling.
 
-        The model-authored candidate additionally has to survive the
-        pre-repair probe (:meth:`_passes_falsifiability`): a command the
-        LLM wrote that already exits 0 on the current tree proves
-        nothing about the repair, so it is discarded the same way a
-        structurally-broken one is. Only source (1) is probed — the
-        derived fallbacks come from the verification point's own
-        command, and a vacuous command *there* means the verification
-        point itself is broken, which is a different defect that should
-        surface rather than be silently routed around. Probing them would
-        also be close to pure cost: the command belongs to a verification
-        point that has just failed, so its probe is nearly certain to
-        answer "fails as it should" without running anything the repair
-        needs. The structural check is different on both counts — it
-        executes nothing, and the false-failure argument above holds just
-        as well for an author-declared command.
+        The pre-repair probe (:meth:`_passes_falsifiability`) applies to
+        **every** source, not just the model's. A command that already
+        exits 0 on the current tree proves nothing about the repair: it
+        cannot distinguish a correct fix from no change at all, so the
+        completion verdict it carries is vacuous — the failure mode
+        behind an earlier plan's 142 empty-diff commits. That holds for a
+        command the LLM wrote and for one the plan author declared, for
+        the same reason: both were written *before* the repair, and
+        neither was checked against the tree the repair will be judged
+        on. The derived commands needed it most: they come from
+        ``verification_plan.json``, where a command naming a case an
+        earlier round already fixed survives untouched, and it is the
+        plan author's own string that the plan is then judged by.
+
+        A probe rejection is not a third outcome: like a structural
+        rejection it reads as "no command from this source", so
+        resolution continues to the next path and ends at ``missing``
+        and the assembler's own labelling.
 
         A candidate that does not **select the cases that failed** is
         treated the same way, and for the same reason. The round's own
@@ -1773,6 +1861,9 @@ class RepairTaskGenerator:
                 narrowed = self._selects_failing_cases(
                     derived, case_ids, f"vp {vp_id}",
                 )
+                narrowed = self._passes_derived_falsifiability(
+                    narrowed, f"vp {vp_id}",
+                )
                 if narrowed:
                     return narrowed, "vp"
 
@@ -1785,10 +1876,42 @@ class RepairTaskGenerator:
                 narrowed = self._selects_failing_cases(
                     derived, case_ids, "the round's only evidence command",
                 )
+                narrowed = self._passes_derived_falsifiability(
+                    narrowed, "the round's only evidence command",
+                )
                 if narrowed:
                     return narrowed, "single_evidence"
 
         return "", "missing"
+
+    def _passes_derived_falsifiability(self, command: str, origin: str) -> str:
+        """``command`` when it survives the RED probe, else ``""``.
+
+        The RED invariant applied to a **derived** command — one the plan
+        author wrote into ``verification_plan.json`` rather than the
+        model. Same rule as on the model's own command, and for the same
+        reason: the command was written before the repair, so it may
+        already be green on the tree it will be judged against, and a
+        green criterion cannot tell a correct fix from no change at all.
+
+        The rejection reads exactly like the model's one — same words,
+        same shape — so an operator reading the log sees one rule rather
+        than two, and the origin tells the two sources apart. The
+        caller's reading of ``""`` is the same too: "this source had
+        nothing to offer", so resolution continues to the next source
+        instead of stopping on a vacuous command.
+
+        The probe's own semantics are unchanged: a timeout counts as
+        passing, and ``PDT_DISABLE_FALSIFIABILITY_PROBE`` skips the probe
+        altogether (see :meth:`_passes_falsifiability`).
+        """
+        command = str(command or "").strip()
+        if not command:
+            return ""
+        if self._passes_falsifiability(command):
+            return command
+        _log_discarded_vacuous_derived_command(origin, command)
+        return ""
 
     @staticmethod
     def _selects_failing_cases(
@@ -1842,8 +1965,9 @@ class RepairTaskGenerator:
         line names the origin so an operator can tell a plan whose
         commands are all unusable from one that simply has none.
 
-        Only the shape is judged. The RED probe stays on the LLM path
-        alone — see :meth:`_resolve_repair_test_command`.
+        Only the shape is judged. The RED probe is a separate rule, and
+        it applies to every source alike — see
+        :meth:`_resolve_repair_test_command`.
         """
         command = str(command or "").strip()
         if not command:
@@ -2181,7 +2305,11 @@ class RepairTaskGenerator:
     #: an operator debugging generation in an environment where the
     #: project cannot execute (missing toolchain, offline) needs a way
     #: out that is not "edit the code".
-    FALSIFIABILITY_PROBE_ENV = "PDT_DISABLE_FALSIFIABILITY_PROBE"
+    #:
+    #: The variable itself is module-level, so the generator and the
+    #: assembler read the same one — see
+    #: :data:`_FALSIFIABILITY_PROBE_ENV`.
+    FALSIFIABILITY_PROBE_ENV = _FALSIFIABILITY_PROBE_ENV
 
     def _passes_falsifiability(self, command: str) -> bool:
         """True when ``command`` fails on the current, pre-repair tree.
@@ -2198,22 +2326,28 @@ class RepairTaskGenerator:
         tasks with the same command. A timeout counts as passing (see
         :func:`check_falsifiable`): something real was executing, which
         is all this check needs to know.
+
+        The judgement itself is :func:`_passes_falsifiability_probe` —
+        shared with the assembler, which asks the same question about
+        the plan's own command on the production path.  This method
+        keeps its one-argument signature and its own memo because both
+        are part of its contract: the signature is what the callers use,
+        and the memo is what keeps a round from running the same probe
+        once per task.
         """
-        if os.environ.get(self.FALSIFIABILITY_PROBE_ENV) not in (None, "", "0"):
+        if _falsifiability_probe_disabled():
             return True
 
         cached = self._falsifiability_cache.get(command)
         if cached is not None:
             return cached
 
-        ok, detail = check_falsifiable(
+        ok = _passes_falsifiability_probe(
             command,
             cwd=str(self.project_dir),
             timeout=self.FALSIFIABILITY_TIMEOUT_S,
         )
         self._falsifiability_cache[command] = ok
-        if not ok:
-            print(f"[Repair] Falsifiability probe rejected a command: {detail}")
         return ok
 
     def _get_next_repair_task_id(self, round_number: int) -> str:
@@ -2677,6 +2811,18 @@ class RepairTaskAssembler:
     #: the attribute has to be readable either way.
     project_dir: str = ""
 
+    #: How long the pre-repair falsifiability probe may run before it is
+    #: treated as inconclusive — the same ceiling the generator uses.
+    #: Deliberately short: a *vacuous* command returns in milliseconds
+    #: (it only reads a file), so anything still running after a minute
+    #: is a real test and the probe has already got its answer.
+    FALSIFIABILITY_TIMEOUT_S = 60
+
+    #: Set ``PDT_DISABLE_FALSIFIABILITY_PROBE=1`` to skip the pre-repair
+    #: probe — the same variable the generator reads, because the
+    #: question and the answer are the same on both sides.
+    FALSIFIABILITY_PROBE_ENV = _FALSIFIABILITY_PROBE_ENV
+
     def __init__(
         self,
         round_number: int,
@@ -2759,6 +2905,10 @@ class RepairTaskAssembler:
         self.project_dir: str = str(project_dir).strip() if project_dir else ""
         #: Lazy cache for :meth:`_plan_points`. ``_UNSET`` until first read.
         self._plan_points_cache: Any = _UNSET
+        #: Memo for :meth:`_passes_assembled_falsifiability`, keyed by
+        #: ``(command, cwd)``.  A batch routinely carries the same
+        #: command on several rows, and the probe is a subprocess.
+        self._falsifiability_cache: Dict[Tuple[str, Optional[str]], bool] = {}
 
     def _allocate_repair_task_id(self) -> Tuple[str, int]:
         """Allocate the next repair id in this **plan's** sequence.
@@ -3286,6 +3436,44 @@ class RepairTaskAssembler:
         record = self.failed_vps.get(str(failed_vp_id)) or {}
         return bool(record.get("requirement_deviation_only"))
 
+    def _passes_assembled_falsifiability(
+        self, command: str, cwd: Optional[str],
+    ) -> bool:
+        """True when ``command`` is red on the tree this repair is judged on.
+
+        The assembler's half of the RED invariant — the same judgement
+        the generator makes about its own command, asked through
+        :func:`_passes_falsifiability_probe` so the two cannot drift.
+
+        ``cwd`` is the workspace the task is stamped with: the directory
+        the repair runs in, and therefore the tree the completion gate
+        will re-run the command against.  A command's verdict is only
+        meaningful relative to the tree it ran against, so the probe is
+        asked there and nowhere else.
+
+        The answer is memoised per ``(command, cwd)``: a batch routinely
+        carries the same command on several rows, and the probe is a
+        subprocess.
+        """
+        if _falsifiability_probe_disabled():
+            return True
+
+        cache = getattr(self, "_falsifiability_cache", None)
+        if cache is None:
+            cache = {}
+            self._falsifiability_cache = cache
+        key = (command, cwd)
+        if key in cache:
+            return cache[key]
+
+        ok = _passes_falsifiability_probe(
+            command,
+            cwd=cwd,
+            timeout=self.FALSIFIABILITY_TIMEOUT_S,
+        )
+        cache[key] = ok
+        return ok
+
     def _resolve_test_command(
         self, failed_vp_id: str, content: Dict[str, Any],
     ) -> Tuple[str, str]:
@@ -3313,7 +3501,14 @@ class RepairTaskAssembler:
            It is still a *declared* command, so it is held to
            :func:`test_command_quality.inspect_command` before it is
            returned; a rejection falls through to case (3) rather than
-           shipping a chain that can only exit non-zero.
+           shipping a chain that can only exit non-zero.  A command that
+           passes the shape check is then held to the **RED probe**
+           (:meth:`_passes_assembled_falsifiability`): it was written
+           before the repair, so it may already be green on the tree the
+           repair is judged against, and a green criterion cannot tell a
+           correct fix from no change at all.  A rejection falls through
+           to case (3) as well — it reads as "this source had nothing to
+           offer", not as a third outcome.
         3. **The method yields one** — :meth:`_api_replay_command`
            replays an ``api_test`` VP's own request + assertions. Source
            ``api_replay``. Same shape check, for the same reason: both
@@ -3378,11 +3573,28 @@ class RepairTaskAssembler:
         if command:
             runnable = inspect_command(command)
             if not runnable:
-                return command, "vp"
-            print(
-                f"[Repair] Discarding structurally-broken VP command "
-                f"for {failed_vp_id} ({runnable[0].code}): {command[:120]}"
-            )
+                # The shape is legal.  That is not enough: the command was
+                # written *before* the repair, so it may already be green
+                # on the tree the repair will be judged against — and a
+                # green criterion cannot tell a correct fix from no
+                # change at all.  ``inspect_command`` cannot see that; the
+                # RED probe is the only check that can.
+                #
+                # The probe runs in the task's own workspace — the same
+                # directory the task is stamped with — so the verdict is
+                # measured against the tree the completion gate re-runs
+                # the command in.
+                workspace = self._resolve_task_project_dir(content) or None
+                if self._passes_assembled_falsifiability(command, workspace):
+                    return command, "vp"
+                _log_discarded_vacuous_derived_command(
+                    f"vp {failed_vp_id}", command,
+                )
+            else:
+                print(
+                    f"[Repair] Discarding structurally-broken VP command "
+                    f"for {failed_vp_id} ({runnable[0].code}): {command[:120]}"
+                )
         # 2026-10-11 — semantics of the map this reads.
         #
         # ``self.vp_test_commands`` is populated by

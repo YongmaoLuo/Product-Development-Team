@@ -147,6 +147,7 @@ def _build_prompt(
     content: str,
     upstream_content: Optional[str],
     upstream_label: str,
+    extra_review_context: Optional[str] = None,
 ) -> str:
     """Build the LLM agent's self-review prompt.
 
@@ -155,11 +156,27 @@ def _build_prompt(
     findings list AND a possibly-rewritten full document. If the
     document is already clean, it returns the same document
     unchanged in ``fixed_content``.
+
+    ``extra_review_context`` is an optional, independent body of
+    context (e.g. the repo fact-check findings) that is spliced in as
+    **its own section**, positioned after the upstream document and
+    before the document under review. The caller owns the section's
+    own heading; this function only guarantees the section boundaries.
+    When it is ``None`` / empty the prompt is byte-identical to the
+    one this function produced before the parameter existed.
     """
     focus = _REVIEW_FOCUS[doc_type]
     upstream_block = (
         f"\n\n## 上游文档（{upstream_label}）\n{upstream_content}\n"
         if upstream_content
+        else ""
+    )
+    # The section is separated from its neighbours by exactly one blank
+    # line on each side, so it reads as a section of its own rather
+    # than as a continuation of the upstream document.
+    extra_block = (
+        f"{extra_review_context.strip()}\n\n"
+        if extra_review_context and extra_review_context.strip()
         else ""
     )
     return (
@@ -172,6 +189,7 @@ def _build_prompt(
         "原文档不变，并在 findings 中说明「无需修改」。\n\n"
         f"## 审查焦点\n{focus}\n"
         f"{upstream_block}\n"
+        f"{extra_block}"
         f"## 待审文档（{doc_type}）\n{content}\n"
         "## 输出要求\n"
         "直接输出 JSON（不要 markdown 代码块、不要解释、不要对话前缀）。\n\n"
@@ -470,6 +488,7 @@ def run_doc_self_review(
     coding_tool: Any = None,
     upstream_content: Optional[str] = None,
     upstream_label: Optional[str] = None,
+    extra_review_context: Optional[str] = None,
     *,
     mandatory: bool = True,
     session: Optional["JsonSession"] = None,
@@ -488,6 +507,13 @@ def run_doc_self_review(
         coding_tool: Optional LLM client.
         upstream_content: Optional upstream document.
         upstream_label: Optional label for the upstream document.
+        extra_review_context: Optional independent context spliced into
+            the prompt as its own section (after the upstream
+            document, before the document under review) — e.g. the
+            repo fact-check findings the reviewer must react to. The
+            caller supplies the section's own heading. ``None`` /
+            empty leaves the prompt byte-identical to the pre-feature
+            one, and never changes the returned report's key set.
         mandatory: When True (default) the second pass is
             *mandatory* — any unrecoverable failure raises
             :class:`SelfReviewUnavailableError` so the generator
@@ -583,6 +609,7 @@ def run_doc_self_review(
         content=doc_content,
         upstream_content=upstream_content,
         upstream_label=label,
+        extra_review_context=extra_review_context,
     )
 
     # Try the first call. If the reply parses we are done; if not,

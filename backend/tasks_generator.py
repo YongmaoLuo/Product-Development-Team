@@ -6,6 +6,7 @@ Generates SubTask-compatible tasks.json from reviewed PRD.
 """
 
 import ast
+import fnmatch
 import hashlib
 import json
 import logging
@@ -27,6 +28,13 @@ from test_command_quality import (
     probe_scope_is_usable,
 )
 from preflight_review import PreFlightReviewer
+from repo_fact_check import (
+    REPO_FACT_VERIFICATION_REQUIREMENT,
+    Finding,
+    check_doc_facts,
+    fact_check_root,
+    write_repo_fact_report,
+)
 from self_review import run_doc_self_review, write_self_review_report
 from execution_logger import get_logger
 from plan_state import MIGRATION_AUDIT_SCHEMA as _MIGRATION_AUDIT_SCHEMA
@@ -47,6 +55,15 @@ MIGRATION_AUDIT_SCHEMA = _MIGRATION_AUDIT_SCHEMA
 # A single literal — no string-concat bypass. This is the contract
 # pinned by backend/tests/test_plan_state_filename_constant.py.
 PLAN_STATE_FILENAME: str = "plan_state.json"
+
+#: The key the tasks findings live under in
+#: ``plan_dir/repo_fact_report.json``.  The report is keyed by document
+#: type, so the arch and test-design results stay in the same file.
+TASKS_FACT_DOC_TYPE: str = "tasks"
+
+#: Recorded as ``skipped_reason`` when there is no repository to check
+#: against (no usable root at all).
+SKIP_REASON_NO_REPO_ROOT: str = "no_repo_root"
 
 _logger = logging.getLogger(__name__)
 
@@ -374,6 +391,7 @@ def _build_tasks_self_review_prompt(
     original_markdown: str,
     upstream: str,
     falsifiability: Optional[Dict[str, Any]] = None,
+    scopes: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Build the second-pass LLM prompt for tasks self-review.
 
@@ -387,10 +405,37 @@ def _build_tasks_self_review_prompt(
     The prompt enumerates every ``arch 决策点`` and ``test 决策点``
     discovered in ``upstream`` so the LLM is forced to cross-check
     the candidate task list against the source-of-truth decisions.
+
+    ``scopes`` is the file scope map the list was written under
+    (R2.1).  The second pass is asked to *fix* the list, and the fix
+    it is invited to make — moving a task's files to another path —
+    is exactly the move that can leave the scope map.  So the map
+    travels with the prompt: a model cannot keep a boundary it has
+    never seen, and ``scope_key`` — the field that binds a task to
+    that boundary — is listed among the fields the rewrite must
+    preserve.
+
+    Without a scope map there is nothing to show and nothing to
+    protect: the prompt is then the prompt it always was.
     """
     arch_index = _extract_decision_index(upstream, "arch")
     test_index = _extract_decision_index(upstream, "test")
     falsifiability_block = _render_falsifiability_block(falsifiability)
+    scope_block = ""
+    scope_field_rule = ""
+    if scopes:
+        scope_block = (
+            "## 文件范围约束（CRITICAL）\n"
+            "下面的范围图给出每个 scope_key 覆盖的文件集合。"
+            "每个 task 的 ``files_to_modify`` 必须完全落在它自己 "
+            "``scope_key`` 的文件集合内 —— 越界的清单不会被写盘，"
+            "整轮生成直接失败。新增任务也必须使用范围图里已有的 scope_key。\n\n"
+            f"{_render_scope_block(scopes)}\n\n"
+        )
+        scope_field_rule = (
+            "   - **scope_key**（任务所属的文件范围）：必须**保留**，"
+            "不得改写或删除。\n"
+        )
     upstream_block = (
         f"\n\n## 上游文档（架构 / 测试设计）\n{upstream}\n"
         if upstream
@@ -428,6 +473,7 @@ def _build_tasks_self_review_prompt(
         "     **若为空、或出现在下面「RED 实测结果」中**，必须换一条满足该节规则的命令。\n"
         "     空字符串或缺失视为 spec 违规。不要写 `test_command` 单数字段。\n"
         "   - **project_dir / status / depends_on**：必须**保留**（status 默认为 \"pending\"）。\n"
+        f"{scope_field_rule}"
         "   违反以上任一项 → findings 报 violation severity=high，并在 fixed_content 中**显式补回**。\n"
         "3. **决策点覆盖 cross-check（最重要）**：用下面「决策点索引」中的每一条\n"
         "   ``arch 决策点 N`` 与 ``test 决策点 N`` 反向搜索 task 描述与 depends_on。\n"
@@ -448,6 +494,7 @@ def _build_tasks_self_review_prompt(
         "8. **不在 fixed_content 中放 TBD / TODO / 待补充** 之类占位符；若是发现占位符，\n"
         "   应当场补全而不是仅记入 finding。\n\n"
         f"{falsifiability_block}"
+        f"{scope_block}"
         f"## 原始 tasks.json（JSON）\n{original_json}\n"
         f"{upstream_block}"
         f"{decision_index_block}"
@@ -495,6 +542,289 @@ def _extract_first_json_object(text: str) -> object:
         except json.JSONDecodeError:
             idx = cleaned.find("{", idx + 1)
     return None
+
+
+def _parse_scope_estimate(reply: Any) -> Optional[List[Dict[str, Any]]]:
+    """Turn a scope-estimate reply into the scopes it carries.
+
+    Accepts both shapes a reply can arrive in: the parsed mapping the
+    coding tool hands back (``CodingTool.query_json`` parses for its
+    callers) and the raw text of a model answer — bare JSON, or the
+    same JSON inside a ```` ```json ```` fence.
+
+    A reply that carries no usable scope list is ``None``, never an
+    empty list: "the estimate failed" and "the estimate scoped
+    nothing" are different answers, and only the first one licenses
+    the caller to fall back to single-stage generation (R2.4).
+
+    Each scope is normalised to exactly two keys — ``scope_key`` and
+    ``files`` — so the caller compares against a shape it knows.  A
+    scope that does not fit that shape (no key, no file list, a file
+    that is not a path) makes the whole estimate unusable: half a scope
+    map would silently narrow the later check, which is the outcome
+    this stage exists to prevent.
+
+    Args:
+        reply: what the model answered with.
+
+    Returns:
+        The scopes, or ``None`` when the reply cannot be used.
+    """
+    payload: Any = reply
+    if isinstance(reply, str):
+        payload = _extract_first_json_object(reply)
+    if not isinstance(payload, dict):
+        return None
+    scopes = payload.get("scopes")
+    if not isinstance(scopes, list) or not scopes:
+        return None
+
+    normalised: List[Dict[str, Any]] = []
+    for scope in scopes:
+        if not isinstance(scope, dict):
+            return None
+        scope_key = scope.get("scope_key")
+        if not isinstance(scope_key, str) or not scope_key.strip():
+            return None
+        files = scope.get("files")
+        if not isinstance(files, list):
+            return None
+        paths: List[str] = []
+        for path in files:
+            if not isinstance(path, str) or not path.strip():
+                return None
+            paths.append(path)
+        normalised.append({"scope_key": scope_key, "files": paths})
+    return normalised
+
+
+def _render_scope_block(scopes: Optional[List[Dict[str, Any]]]) -> str:
+    """The scope map, as the user prompt carries it (R2.2).
+
+    R2.1 estimated the file scope of each piece of work.  R2.2 makes
+    the task list obey that estimate, and the only way a model can obey
+    a map it has never seen is to be shown it — so the scopes travel in
+    the user prompt, next to the material they were derived from.
+
+    The *rules* the task list must obey live in the system prompt
+    (:data:`SCOPE_CONSTRAINT_SYSTEM_PROMPT`); this is the data.  The
+    split mirrors the scope-estimate request itself: schema and rules
+    on one side, the content on the other.
+
+    An empty or absent scope map renders nothing: there is no scope to
+    write down, and a section that says "the scopes are: none" would
+    be a different contract, not an absent one.
+
+    Args:
+        scopes: the scopes as ``_parse_scope_estimate`` normalised them
+            — ``[{"scope_key": str, "files": [str, ...]}, ...]`` — or
+            ``None`` when no estimate is available.
+
+    Returns:
+        The scope section, or ``""`` when there is nothing to show.
+    """
+    if not scopes:
+        return ""
+    payload = json.dumps({"scopes": scopes}, ensure_ascii=False, indent=2)
+    return (
+        "文件范围（CRITICAL）：\n"
+        "本次工作已经估计好文件范围（scope），下面的任务列表必须落在这些范围内"
+        "（规则见系统提示词的「文件范围约束」一节）。\n\n"
+        f"{payload}"
+    )
+
+
+#: The characters that make a scope entry a wildcard pattern rather
+#: than a literal path.  A scope entry containing one of them is
+#: matched by ``fnmatch`` only — comparing it as a literal prefix
+#: would read the ``*`` as a character that no path contains.
+_SCOPE_GLOB_CHARS = ("*", "?", "[")
+
+
+#: The framework's marker for "this task names no file".  It is *not* a
+#: path: it names no file on disk, so there is nothing for a scope to
+#: cover and nothing for the executor to check a write against.  The
+#: same literal is used by ``backend/task.py`` and
+#: ``backend/change_surface.py``; it is spelled out in one place here
+#: so the scope check can exempt it explicitly instead of treating it
+#: like a file that happens to be out of bounds.
+UNKNOWN_MODIFICATIONS_SENTINEL = "__UNKNOWN_MODIFICATIONS__"
+
+
+def _scope_covers(scope_path: str, target_path: str) -> bool:
+    """Whether one entry of a scope covers one declared file.
+
+    Three kinds of coverage count, and they are the three the scope
+    estimate was invited to produce (R2.1 allows a file, a directory
+    or a wildcard in ``files``):
+
+    1. **Exact** — the scope names the file itself.
+    2. **Directory prefix** — the scope names a directory and the
+       file lives under it.  The boundary must be a path separator,
+       so ``backend/routes`` covers ``backend/routes/phases.py`` but
+       not ``backend/routes_extra.py``.
+    3. **Wildcard** — the scope is a glob pattern and the file
+       matches it (``backend/tests/unit/test_*.py``).
+
+    Matching is case-sensitive: repository paths are, and a
+    case-folding match would let a file into a scope it does not
+    belong to.
+
+    Args:
+        scope_path: one entry of a scope's ``files`` list.
+        target_path: one entry of a task's ``files_to_modify`` list.
+
+    Returns:
+        ``True`` when the scope entry covers the file.
+    """
+    scope = (scope_path or "").strip()
+    target = (target_path or "").strip()
+    if not scope or not target:
+        return False
+    if scope == target:
+        return True
+    if any(ch in scope for ch in _SCOPE_GLOB_CHARS):
+        return fnmatch.fnmatchcase(target, scope)
+    if scope.endswith("/"):
+        return target.startswith(scope)
+    return target.startswith(scope + "/")
+
+
+def _validate_files_within_scope(
+    tasks: List[Dict[str, Any]],
+    scopes: List[Dict[str, Any]],
+) -> List[str]:
+    """Check every task's declared files against the scope map (R2.3).
+
+    The deterministic half of the scope contract.  R2.2 asks the model
+    to stay inside the scope; this decides whether it did, without
+    asking a model anything — the answer is the same on every run,
+    which is what makes a violation worth failing a round over.
+
+    Two things are checked per task:
+
+    * The task names a scope.  A missing ``scope_key`` and a
+      ``scope_key`` that is not in the map are both violations: a
+      task that names no scope has claimed no boundary, and a task
+      that names a scope nobody estimated has claimed a boundary
+      that does not exist.
+    * Every file the task declares is covered by that scope's
+      ``files`` — exactly, through a directory, or through a
+      wildcard (see :func:`_scope_covers`).
+
+    A task that declares no files is not a violation: there is
+    nothing to be out of bounds.
+
+    The framework's own marker (``__UNKNOWN_MODIFICATIONS__``) is
+    exempt: it names no file, so a scope cannot cover it and must
+    not be asked to.  It is the only exemption — every real path in
+    the list is judged.
+
+    Args:
+        tasks: the generated tasks, each with an ``id``, a
+            ``scope_key`` and a ``files_to_modify`` list.
+        scopes: the scope map as :func:`_parse_scope_estimate`
+            normalised it — ``[{"scope_key": str, "files": [str, ...]},
+            ...]``.
+
+    Returns:
+        The violations, one string per offending file (or per task
+        whose ``scope_key`` is missing or unknown).  Each string names
+        the task id and, for a file, the path that went out of bounds.
+        An empty list means every task is inside its scope.
+    """
+    allowed_by_scope: Dict[str, List[str]] = {}
+    for scope in scopes or []:
+        if not isinstance(scope, dict):
+            continue
+        key = scope.get("scope_key")
+        if not isinstance(key, str) or not key.strip():
+            continue
+        files = scope.get("files")
+        entries = files if isinstance(files, list) else []
+        allowed_by_scope.setdefault(key.strip(), []).extend(
+            path for path in entries
+            if isinstance(path, str) and path.strip()
+        )
+
+    violations: List[str] = []
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        task_id = str(task.get("id", ""))
+        scope_key = task.get("scope_key")
+        if not isinstance(scope_key, str) or not scope_key.strip():
+            violations.append(
+                f"task {task_id}: missing scope_key "
+                f"(every task must name the scope it belongs to)"
+            )
+            continue
+        scope_key = scope_key.strip()
+        if scope_key not in allowed_by_scope:
+            violations.append(
+                f"task {task_id}: unknown scope_key {scope_key!r} "
+                f"(not among the estimated scopes)"
+            )
+            continue
+        files = task.get("files_to_modify")
+        if not isinstance(files, list) or not files:
+            continue
+        allowed = allowed_by_scope[scope_key]
+        for path in files:
+            if not isinstance(path, str) or not path.strip():
+                continue
+            if path.strip() == UNKNOWN_MODIFICATIONS_SENTINEL:
+                # The framework's "this task names no file" marker. It
+                # is not a path, so no scope covers it and none should
+                # be asked to — judging it would turn every task that
+                # named no file into a scope violation.
+                continue
+            if any(_scope_covers(entry, path) for entry in allowed):
+                continue
+            violations.append(
+                f"task {task_id}: {path.strip()} is outside scope "
+                f"{scope_key!r} (not covered by any of its files)"
+            )
+    return violations
+
+
+#: The shape of a violation string: ``task <id>: <what went wrong>``.
+#: The check above is the only producer of these strings, so the
+#: pattern can be matched without being afraid of the format drifting
+#: — but it is matched *tolerantly*: a string that does not fit is
+#: passed through unchanged rather than mangled.
+_SCOPE_VIOLATION_RE = re.compile(
+    r"^task\s+(?P<id>[^:]+):\s*(?P<detail>.+)$", re.DOTALL,
+)
+
+
+def _format_scope_violation(violation: str) -> str:
+    """One violation, as ``id=<task id> -> <what went wrong>``.
+
+    The check reports what it found; this turns that into the shape a
+    reader of the error needs: *which* task reached *where*.  The
+    leading ``id=`` is what makes the message greppable — a round that
+    failed on a scope violation says which task to look at, without
+    the reader having to parse prose.
+
+    Args:
+        violation: one string from :func:`_validate_files_within_scope`.
+
+    Returns:
+        ``id=1 -> frontend/app.js`` for a file that reached outside its
+        scope, ``id=3 -> <the reason>`` for a task that named no scope
+        or one that does not exist.
+    """
+    text = (violation or "").strip()
+    match = _SCOPE_VIOLATION_RE.match(text)
+    if not match:
+        return text
+    task_id = match.group("id").strip()
+    detail = match.group("detail").strip()
+    path_match = re.match(r"^(?P<path>\S+)\s+is outside scope\b", detail)
+    if path_match:
+        return f"id={task_id} -> {path_match.group('path')}"
+    return f"id={task_id} -> {detail}"
 
 
 def _compute_hash(text: str) -> str:
@@ -675,6 +1005,118 @@ REVISION_USER_PROMPT_TEMPLATE = """你正在修订一份已经生成好的任务
 - 任务的 id 保持稳定：未改动的任务沿用原来的 id；只有反馈明确要求删除的任务才可以去掉。
 - depends_on / files_to_modify / test_command 必须自洽：被引用的 id 必须在列表里。
 - 只输出 JSON，不要输出解释文字。
+"""
+
+
+#: The scope-estimate request's contract with the model (R2.1).
+#:
+#: The estimate is the first half of the two-stage generation: the
+#: task list that follows is bounded by it, so a task cannot claim a
+#: file nobody scoped.  The model is asked for exactly one thing — a
+#: coarse map from a piece of work to the files it will touch — and
+#: nothing else, because a reply that carries anything else (a task
+#: list, dependencies, commands) is a reply this stage cannot use.
+#:
+#: The scope is deliberately coarse: a directory or a wildcard is a
+#: good answer here.  The later check compares prefixes, so
+#: ``backend/routes/`` covers every file under it, and an estimate that
+#: over-covers costs nothing while one that under-covers costs a
+#: rewritten task list.
+SCOPE_ESTIMATE_SYSTEM_INSTRUCTION = """你正在为一次开发任务生成估计**文件范围**（scope）。
+
+只输出一个 JSON 对象，不要输出任何其它文字，也不要用 Markdown 代码围栏包裹。
+
+格式：
+{"scopes": [{"scope_key": "<任务标题或临时编号>", "files": ["<粗粒度路径>", ...]}]}
+
+规则：
+1. `scope_key` 是这项工作的短标识：任务标题，或临时编号（如 `T1`、`T2`）。
+2. `files` 是这项工作**可能**改动的文件或目录。粒度可以粗：允许目录
+   （如 `backend/routes/`）与通配（如 `backend/tests/unit/test_*.py`），
+   不要求精确到每一个文件。
+3. 只估计范围。不要输出任务描述、依赖、验收标准或测试命令。
+4. 宁可多列一个范围，也不要输出空的 `scopes` 列表 —— 空的估计会被判定为
+   "估计失败"，整轮退回单段生成。
+"""
+
+#: The user side of the estimate request.  It says what the estimate is
+#: for; the schema lives in the system side, so it is not repeated here
+#: (the same rule the import prompt follows).
+SCOPE_ESTIMATE_USER_PROMPT = """请先估计本次工作会触及的文件范围。
+
+按上面的上游材料划分若干"范围"（scope）：一个范围 = 一件会改动某些文件的工作。
+每个范围给出 `scope_key`（短标识）和它会改动的 `files`（粗粒度即可，目录或通配都可以）。
+
+只输出 `{"scopes": [...]}` 这一个 JSON 对象。
+"""
+
+
+#: The scope constraint injected into the main generation prompt (R2.2).
+#:
+#: R2.1 estimated the file scope of each piece of work; R2.2 makes the
+#: task list obey it.  The rules live in the *system* prompt because
+#: they are a property of the product — every generated task list names
+#: the scope it belongs to and stays inside it — while the scopes
+#: themselves travel in the *user* prompt, next to the material they
+#: were derived from.  The split mirrors the scope-estimate request:
+#: the data on one side, the contract on the other.
+#:
+#: The containment rule is stated as a *subset* rule because that is
+#: what the deterministic check (R2.3) enforces: ``files_to_modify`` ⊆
+#: the named scope's files, matched by path prefix.
+SCOPE_CONSTRAINT_SYSTEM_PROMPT = """## 文件范围约束（CRITICAL）
+
+上面「文件范围（CRITICAL）」一节给出的 scope 是本次工作已经估计好的文件范围。
+生成的任务列表必须落在这些范围内：
+
+1. **每个任务必须带 scope_key 字段**：`scope_key` 的取值必须是上面某个 scope 的
+   `scope_key`，不得自造、不得留空、不得写任务标题。
+2. **`files_to_modify` 必须是该 scope 的 `files` 的子集**（按路径前缀匹配：scope 里的
+   目录覆盖其下的文件 —— scope 含 `backend/routes/` 时 `backend/routes/tasks.py` 合法）。
+3. 允许显式新增测试文件（如 `backend/tests/unit/test_xxx.py`），但**必须写进对应 scope 的
+   `files`**：新文件同样要落在范围内，scope 没覆盖它就等于越界。
+4. 越界会被确定性校验判为违规：违规的任务列表会被重写一次，重写后仍越界则整轮生成失败。
+
+示例（注意 `scope_key` 与 `files_to_modify` 的对应关系）：
+```json
+{
+  "id": "3",
+  "scope_key": "T1",
+  "title": "实现任务列表生成端点",
+  "files_to_modify": ["backend/routes/tasks.py"]
+}
+```
+"""
+
+
+#: The system side of the scope rewrite (R2.3).
+#:
+#: The rewrite is a *repair* request, not a second generation: the
+#: model is shown the list it produced and told exactly which parts of
+#: it reached outside the scope map.  It is asked for the **complete**
+#: list back — the tasks that were already fine included — because the
+#: generator cannot merge a fragment into the list it already holds
+#: without re-deriving the parts it never asked about.
+#:
+#: One rewrite, never two: a model that had its chance and still
+#: reached outside the map does not get another one (see
+#: :meth:`TasksGenerator._rewrite_for_scope_violations`).
+SCOPE_REWRITE_SYSTEM_INSTRUCTION = """你正在修正一份**越界**的任务列表。
+
+只输出一个 JSON 对象，不要输出任何其它文字，也不要用 Markdown 代码围栏包裹。
+
+格式：
+{"tasks": [...]}
+
+规则：
+1. 用户消息里给出了违规清单（哪些任务、哪些文件越界）和当前的**完整**任务列表。
+   违规的文件不在该任务所命名的 scope 的 `files` 之内。
+2. 只改动违规的任务：把越界的文件从 `files_to_modify` 里移走，或把该任务改挂到一个
+   **确实覆盖**这些文件的 scope 上（`scope_key` 必须是已给出的 scope 之一的
+   `scope_key`，不得自造）。
+3. 没有违规的任务原样保留：不要改它们的 `id`、`title`、`description`、
+   `depends_on`、`test_command`。
+4. 输出完整的任务列表（不是片段），任务数量与输入一致。
 """
 
 
@@ -1012,6 +1454,13 @@ def _workspace_line(key: str, path: str) -> str:
 class TasksGenerator:
     """Generates SubTask-compatible tasks.json from reviewed PRD."""
 
+    #: The scope-containment check (R2.3) is a pure function over the
+    #: tasks and the scope map; it is exposed on the class as well so
+    #: a caller holding a generator can reach it without importing
+    #: the module-level helper.
+    _scope_covers = staticmethod(_scope_covers)
+    _validate_files_within_scope = staticmethod(_validate_files_within_scope)
+
     def __init__(
         self,
         coding_tool: CodingTool,
@@ -1019,6 +1468,7 @@ class TasksGenerator:
         self_review_enabled: bool = True,
         import_mode: bool = False,
         import_project_dir: Optional[str] = None,
+        repo_root: Optional[Path] = None,
     ):
         self.coding_tool = coding_tool
         self.plan_dir = plan_dir
@@ -1033,6 +1483,13 @@ class TasksGenerator:
         #: request. Only read in import mode; a generated plan takes its
         #: workspaces from the PRD/interview constraints instead.
         self.import_project_dir = import_project_dir
+        #: The checkout the task list's repository references are
+        #: relative to. ``None`` means "no usable root" — the fact
+        #: check is then skipped and the report says so, rather than
+        #: the checker guessing a root and reporting every citation as
+        #: missing. See :meth:`_repo_root_for_fact_check` for the
+        #: fallbacks this argument has.
+        self.repo_root = Path(repo_root) if repo_root is not None else None
         self.prd_json = plan_dir / "prd.json"
         self.prd_md = plan_dir / "prd.md"
         self.review_file = plan_dir / "review.json"
@@ -1045,6 +1502,17 @@ class TasksGenerator:
         #: caller writes the accepted result instead, through
         #: ``TaskManager.save_tasks``.
         self._defer_tasks_writes = False
+        #: The scope map the current generation runs under (R2.1), kept
+        #: so the rewrite prompt can carry it: a task can only be
+        #: re-hung on a scope that exists, and the model should not
+        #: have to remember the map from an earlier turn of the same
+        #: conversation to know which scopes exist.  It is also what the
+        #: self-review is shown (the second pass fixes the list, and the
+        #: fix it is invited to make can leave the map) and what the
+        #: self-review's write is judged against (R2.3).  ``None`` means
+        #: "this run has no scope map" — the check is then skipped
+        #: entirely (R2.4), and there is nothing to carry.
+        self._active_scopes: Optional[List[Dict[str, Any]]] = None
 
     def generate(self, session: Optional["JsonSession"] = None) -> dict:
         """Generate tasks.json, from the PRD or from imported material.
@@ -1057,6 +1525,15 @@ class TasksGenerator:
         the same code — :meth:`_generate_with_prompt` — because the
         constraints a task list must satisfy do not depend on where its
         requirement came from.
+
+        The generated plan is produced in **two stages** (R2.1): the
+        model is first asked which files the work will touch, and the
+        task list is then written under that answer.  The two stages
+        share one conversation, so the upstream material is read once.
+        An estimate that cannot be used is not fatal — the generation
+        falls back to a single stage and says so on the list itself
+        (``scope_estimate="skipped"``, R2.4).  The fast lane is a
+        different door: it estimates nothing and records nothing.
 
         Writes the result to ``self.tasks_file`` (i.e.
         ``plans/{plan_id}/tasks.json``). This is the SINGLE source of
@@ -1089,9 +1566,7 @@ class TasksGenerator:
             TasksGenerationError: when the model returned no tasks, or a
                 post-generation gate rejected the list.
         """
-        if self.import_mode:
-            prompt, system_instruction = self._build_import_prompts()
-        else:
+        if not self.import_mode:
             # DP2 — preflight cross-document consistency check. Runs
             # before any LLM call so we don't burn tokens generating tasks
             # from a broken spec. ``preflight_enabled`` defaults to True
@@ -1100,24 +1575,43 @@ class TasksGenerator:
             # has no cross-document set to disagree, so there is nothing
             # for this gate to read.
             self._run_preflight_gate()
-            prompt, system_instruction = self._build_plan_prompts()
 
-        # One handle for the whole run. Three steps below ask about the
-        # same subject — this synthesis, the mandatory self-review that
-        # audits it, and the falsifiability rounds that re-ask the review
-        # with probe results it did not act on — so they run in one
-        # conversation instead of each re-reading the upstream material
-        # that every one of their prompts names. Created before the first
-        # dispatch, and scoped to this call: a later regeneration of the
-        # same plan is a different conversation — unless the caller
+        # One handle for the whole run. Four steps below ask about the
+        # same subject — the scope estimate, this synthesis, the
+        # mandatory self-review that audits it, and the falsifiability
+        # rounds that re-ask the review with probe results it did not
+        # act on — so they run in one conversation instead of each
+        # re-reading the upstream material that every one of their
+        # prompts names. Created *after* the preflight — the reviewer
+        # is its own conversation, and this handle belongs to the
+        # generation — and scoped to this call: a later regeneration of
+        # the same plan is a different conversation — unless the caller
         # brought a handle, in which case this run *is* that
         # conversation (the fast lane's revise path hands over the
         # session its import ran in).
         if session is None:
             session = JsonSession()
 
+        scopes: Optional[List[Dict[str, Any]]] = None
+        if self.import_mode:
+            prompt, system_instruction = self._build_import_prompts()
+        else:
+            # R2.1 — the first half of the two-stage generation: the
+            # model is asked, once, which files each piece of work will
+            # touch. The task list below is written *under* that
+            # answer, so the estimate has to be asked first and in the
+            # same conversation — the model has already read the
+            # upstream material when it answers the second question.
+            #
+            # A failed estimate is not fatal (R2.4): the generation
+            # falls back to a single stage and records
+            # ``scope_estimate="skipped"`` rather than pretending the
+            # check happened.
+            scopes = self._estimate_file_scopes(session)
+            prompt, system_instruction = self._build_plan_prompts(scopes)
+
         tasks_data = self._generate_with_prompt(
-            prompt, system_instruction, session,
+            prompt, system_instruction, session, scopes=scopes,
         )
 
         if self.import_mode:
@@ -1128,7 +1622,92 @@ class TasksGenerator:
             # resolvable directory.
             self._backfill_import_project_dir(tasks_data)
 
+        # -- R1.4: the final task list's repository references --------
+        # The list is what the executor runs, so the repository facts
+        # it carries are checked against the checkout it is about.  A
+        # finding never fails the generation: it is recorded in the
+        # plan's fact report and in the execution log, and the
+        # operator — not the framework — decides what to do about it.
+        self._record_tasks_repo_facts(tasks_data)
+
         return tasks_data
+
+    def _estimate_file_scopes(
+        self, session: "JsonSession",
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Ask the model, once, which files each piece of work will touch.
+
+        The first half of the two-stage generation (R2.1).  The second
+        half — the task list — is bounded by the answer, so a task
+        cannot claim a file nobody scoped.
+
+        What this method deliberately does **not** do is judge.  It
+        issues exactly one request, parses the reply, and hands back
+        the scopes.  It writes nothing, touches no task, and never
+        asks twice: a second ask would be a second conversation with a
+        model that already answered, and that cost is not this
+        method's to pay.
+
+        A reply that cannot be used is not an error here.  Illegal
+        JSON, a missing ``scopes`` key and an empty ``scopes`` list
+        all return ``None``, and the caller records the estimate as
+        skipped (R2.4) rather than pretending the check happened.
+
+        Args:
+            session: the conversation the generation runs in.  The
+                estimate is asked in the *same* session as the task
+                list, so the model does not re-read the upstream
+                material a second time.
+
+        Returns:
+            The scopes as ``[{"scope_key": str, "files": [str, ...]},
+            ...]``, or ``None`` when the estimate could not be used.
+        """
+        try:
+            reply = query_json_in_session(
+                self.coding_tool, session,
+                prompt=self._build_scope_estimate_prompt(),
+                system_instruction=SCOPE_ESTIMATE_SYSTEM_INSTRUCTION,
+            )
+        except Exception as exc:  # noqa: BLE001 — the estimate is best-effort
+            # The estimate is a question, not a gate: a tool that could
+            # not answer it leaves the caller free to fall back to
+            # single-stage generation instead of failing the plan.
+            _logger.warning(
+                "tasks_generator scope estimate request failed: %s: %s",
+                type(exc).__name__, exc,
+            )
+            return None
+        return _parse_scope_estimate(reply)
+
+    def _build_scope_estimate_prompt(self) -> str:
+        """The user side of the estimate request.
+
+        Same path-only contract as every other upstream reference in
+        this file: the model is told *where* the material is and reads
+        it itself.  The estimate needs the material — a scope estimate
+        without the requirement is a guess — but it needs less of it
+        than the task list does, so it gets the same references and no
+        inlined bodies.
+        """
+        parts: List[str] = []
+        if self.import_mode:
+            if self.import_file.exists():
+                parts.append(self._format_doc_reference(
+                    "import.json（调用方提供的上游材料）",
+                    self.import_file,
+                ))
+        else:
+            prd_reference = self._summarise_prd()
+            if prd_reference:
+                parts.append(prd_reference)
+            interview_path = self.plan_dir / "interview.json"
+            if interview_path.exists():
+                parts.append(self._format_doc_reference(
+                    "interview.json (用户原始需求)", interview_path,
+                ))
+        parts.append(SCOPE_ESTIMATE_USER_PROMPT)
+        return "\n\n".join(parts)
 
     def revise_from_feedback(
         self,
@@ -1193,6 +1772,11 @@ class TasksGenerator:
             # plan's checkout, or the plan runs against the wrong
             # directory.
             self._backfill_import_project_dir(tasks_data)
+
+        # The revision is the plan's new list, so it carries the same
+        # obligation as the list it replaces: its repository
+        # references are checked and recorded.
+        self._record_tasks_repo_facts(tasks_data)
 
         return tasks_data
 
@@ -1332,6 +1916,7 @@ class TasksGenerator:
         prompt: str,
         system_instruction: str,
         session: "JsonSession",
+        scopes: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Ask the model for a task list and take it all the way to disk.
 
@@ -1347,9 +1932,27 @@ class TasksGenerator:
                 order).
             system_instruction: the system-side prompt (schema + rules).
             session: the reusable conversation handle for this run.
+            scopes: the file scope map the list was written under — the
+                answer of the estimate stage (:meth:`_estimate_file_scopes`),
+                or ``None`` when there is none.  With a scope map the
+                list is *judged* against it (R2.3) before anything is
+                written; without one there is nothing to judge against
+                and the list is recorded as written under no scope
+                constraint (R2.4).
 
         Returns:
             The ``tasks.json`` dict, after every gate has passed.
+
+        Raises:
+            TasksGenerationError: when the list reached outside its
+                scope map and one rewrite did not bring it back
+                (R2.3).  Nothing is written in that case: a task list
+                nobody checked must never reach the executor, whose
+                ``files_to_modify`` promise is what the executor
+                checks writes against.  The rewrite's own failure — the
+                request could not be made, or the answer held no task
+                list — raises the same error with
+                ``error_type="scope_rewrite_failed"``.
         """
         tasks_data = query_json_in_session(
             self.coding_tool, session,
@@ -1383,6 +1986,75 @@ class TasksGenerator:
             else:
                 tasks_data = {"tasks": []}
 
+        # -- R2.3: the deterministic scope check, before the write ------
+        # A prompt is a request, not a guarantee: the model was *shown*
+        # the scope map (R2.2), and it can still declare a file no
+        # scope covers.  The check is what makes the map binding — it
+        # decides, without asking a model anything, whether the list
+        # stayed inside the boundary the plan was estimated under.
+        #
+        # It runs on the list **that will be written**, not on the list
+        # the model happened to type.  The ``files_to_modify`` backfill
+        # merges the paths a task's ``## 修改位置`` section names into
+        # the list, and the executor checks its writes against
+        # ``files_to_modify`` — so a path that arrives that way is a
+        # declaration like any other, and the check has to see it.  The
+        # backfill therefore runs *before* the check, not after it.
+        #
+        # A violating list is rewritten once (the repair the scope
+        # contract allows); a list that is still violating after that
+        # fails the round here, before anything is written.
+        self._active_scopes = scopes
+
+        # The backfill comes first: it is what turns the model's answer
+        # into the list the executor is going to be held to.  (It used
+        # to run further down, after the scope check — which is how a
+        # path named only in a description could reach ``tasks.json``
+        # without any scope ever having seen it.)
+        tasks_data["tasks"] = self._backfill_files_to_modify_from_description(
+            tasks_data.get("tasks", []), project_dir=str(self.plan_dir),
+        )
+
+        if scopes:
+            violations = self._validate_files_within_scope(
+                tasks_data.get("tasks", []), scopes,
+            )
+            if violations:
+                tasks_data = self._rewrite_for_scope_violations(
+                    session, tasks_data, violations,
+                )
+                # The rewrite may have cleaned the declaration and left
+                # the description alone — and the backfill reads the
+                # description, so the path would be merged straight
+                # back.  The repaired list therefore goes through the
+                # same backfill before it is checked again.
+                tasks_data["tasks"] = (
+                    self._backfill_files_to_modify_from_description(
+                        tasks_data.get("tasks", []),
+                        project_dir=str(self.plan_dir),
+                    )
+                )
+                remaining = self._validate_files_within_scope(
+                    tasks_data.get("tasks", []), scopes,
+                )
+                if remaining:
+                    raise TasksGenerationError(
+                        "scope violation: " + "; ".join(
+                            _format_scope_violation(violation)
+                            for violation in remaining
+                        ),
+                        {
+                            "error_type": "scope_violation",
+                            "violations": remaining,
+                            "hint": (
+                                "The task list reached outside the file scope "
+                                "the plan was estimated under, and one "
+                                "rewrite did not bring it back. Re-run the "
+                                "generation; the estimate is asked again."
+                            ),
+                        },
+                    )
+
         # Ensure tasks have required fields. LLM occasionally
         # emits non-dict items in the tasks list (e.g. a stray
         # string or number). Filter them out once at the top so
@@ -1401,6 +2073,20 @@ class TasksGenerator:
             task.setdefault("status", "pending")
             task.setdefault("updated_time", None)
             task.setdefault("failure_reason", None)
+
+        # -- R2.4: the estimate's verdict, on the list itself ----------
+        # The list either was written under a scope map or it was not,
+        # and whoever reads it later has to be able to tell which.
+        # ``skipped`` is the honest answer when there is no estimate:
+        # the list was then written *without* a scope constraint, and
+        # saying nothing would leave the plan looking as if its file
+        # scope had been checked — the silent pretend this field
+        # exists to prevent.
+        #
+        # The fast lane is a different door (R2.1): it never estimates
+        # a scope, so it has no verdict to record and records none.
+        if not self.import_mode:
+            tasks_data["scope_estimate"] = "ok" if scopes else "skipped"
 
         # Post-processing for ``depends_on`` (3-tier fallback).
         #
@@ -1449,9 +2135,12 @@ class TasksGenerator:
         # ``framework/task_output_validator.py`` step-3 rejects the
         # whole plan with ``unfixable failure`` and aborts the
         # dispatcher abort trace).
-        tasks = self._backfill_files_to_modify_from_description(
-            tasks, project_dir=str(self.plan_dir)
-        )
+        #
+        # The backfill itself runs *above*, next to the scope check:
+        # the paths it merges out of a description are declarations the
+        # scope has to judge, so it cannot run after the check.  It is
+        # still before this split — the split only partitions an
+        # already-backfilled list.
         # 2026-09-15: wire semantic "package ownership" dependencies that
         # prose never states (a module created inside a package depends
         # on the task that creates the package). Runs AFTER the file
@@ -1560,6 +2249,215 @@ class TasksGenerator:
 
         return tasks_data
 
+    def _rewrite_for_scope_violations(
+        self,
+        session: "JsonSession",
+        tasks_data: Dict[str, Any],
+        violations: List[str],
+    ) -> Dict[str, Any]:
+        """Ask the model to bring the task list back inside the scope map.
+
+        The one repair the scope contract allows (R2.3).  The task list
+        reached outside the boundary the plan was estimated under, and
+        the boundary is not negotiable — it is what the executor's
+        ``files_to_modify`` promise is checked against, and a promise
+        the plan cannot keep costs the round.  So the list is corrected
+        once, and the correction is asked for explicitly: the model is
+        shown what went wrong and the list it produced.
+
+        **One rewrite, never two.**  A second attempt would be a second
+        chance for a model that already had one, and the failure mode
+        it protects against — a plan that keeps reaching outside its
+        own scope map — is a plan that should fail loudly rather than
+        be nursed along.  The caller re-checks the answer; if it is
+        still violating, the round fails (see
+        :meth:`_generate_with_prompt`).
+
+        **A rewrite that could not be made fails the round here.**  The
+        request failed, or the answer carried no task list: no repair
+        was attempted, so there is nothing for the caller's re-check to
+        judge.  Returning the original list would collapse that failure
+        into the "still violating" one — the caller's re-check would
+        find the same violations and report them as if the model had
+        rewritten and failed, and the real cause (the request itself
+        blew up) would stay in a log line.  So this method raises
+        ``TasksGenerationError`` instead, with an error type of its own
+        so the two failures stay apart: ``scope_rewrite_failed`` here,
+        ``scope_violation`` over there.
+
+        Args:
+            session: the conversation the generation runs in.  The
+                rewrite is a follow-up question in the *same*
+                conversation, so the model does not re-read the upstream
+                material a second time.
+            tasks_data: the task list as it stands, ``{"tasks": [...]}``.
+            violations: what the check found, one string per
+                offending file (or per task whose ``scope_key`` is
+                missing or unknown).
+
+        Returns:
+            The rewritten task list.  Either way the caller re-checks
+            it — this method does not decide whether the repair worked.
+
+        Raises:
+            TasksGenerationError: when no repair could be made at all —
+                the rewrite request failed, or the answer carried no
+                task list.  Nothing is written in that case.
+        """
+        prompt = self._build_scope_rewrite_prompt(tasks_data, violations)
+        try:
+            reply = query_json_in_session(
+                self.coding_tool, session,
+                prompt=prompt,
+                system_instruction=SCOPE_REWRITE_SYSTEM_INSTRUCTION,
+            )
+        except Exception as exc:  # noqa: BLE001 — the rewrite is the last chance
+            # The rewrite is a repair, and a repair that could not be
+            # attempted is simply not a repair.  There is no answer to
+            # re-check, so the round fails here — with the cause
+            # attached, because "the list is still out of bounds" is a
+            # different fact and a different owner.
+            _logger.warning(
+                "tasks_generator scope rewrite request failed: %s: %s",
+                type(exc).__name__, exc,
+            )
+            raise TasksGenerationError(
+                "scope rewrite failed: the rewrite request failed: "
+                f"{type(exc).__name__}: {exc}",
+                {
+                    "error_type": "scope_rewrite_failed",
+                    "reason": "request_failed",
+                    "cause_type": type(exc).__name__,
+                    "cause": str(exc),
+                    "violations": list(violations),
+                    "hint": (
+                        "The task list reached outside the file scope the "
+                        "plan was estimated under, and the one rewrite "
+                        "could not be requested. Nothing was written; "
+                        "re-run the generation."
+                    ),
+                },
+            ) from exc
+
+        rewritten = self._extract_rewritten_task_list(reply)
+        if not rewritten:
+            # A reply with no task list in it is not a repair — there is
+            # nothing to re-check, and keeping the original list would
+            # hide the fact that the rewrite never happened behind a
+            # "still out of bounds" failure that has a different owner.
+            _logger.warning(
+                "tasks_generator scope rewrite returned no task list"
+            )
+            raise TasksGenerationError(
+                "scope rewrite failed: the rewrite reply carried no task list",
+                {
+                    "error_type": "scope_rewrite_failed",
+                    "reason": "no_task_list",
+                    "violations": list(violations),
+                    "hint": (
+                        "The task list reached outside the file scope the "
+                        "plan was estimated under, and the one rewrite "
+                        "answered without a task list. Nothing was "
+                        "written; re-run the generation."
+                    ),
+                },
+            )
+        return {**tasks_data, "tasks": rewritten}
+
+    def _build_scope_rewrite_prompt(
+        self,
+        tasks_data: Dict[str, Any],
+        violations: List[str],
+    ) -> str:
+        """The user side of the rewrite request.
+
+        Three things travel in it:
+
+        * the **violations** — which task reached where, and which
+          scope it claimed.  Without them the model would have to
+          guess which of its own declarations were the problem;
+        * the **complete task list** — so the tasks that were fine are
+          carried over as they are instead of being rewritten blind,
+          and the model can see the whole plan it is repairing;
+        * the **scope map** — a task can only be re-hung on a scope
+          that exists, and the model should not have to remember the
+          map from an earlier turn of this conversation to know which
+          scopes exist.
+
+        One instruction is added on top, because a violation can name
+        a path the model never *declared*: the ``## 修改位置`` section
+        of a description is read back into ``files_to_modify``, so a
+        repair that only drops the entry from the list leaves the path
+        in the description — and the path comes straight back.  The
+        repair has to remove the mention, not just the entry.
+
+        Args:
+            tasks_data: the task list as it stands.
+            violations: what the check found.
+
+        Returns:
+            The rewrite prompt.
+        """
+        violation_block = "\n".join(f"- {violation}" for violation in violations)
+        tasks_block = json.dumps(
+            tasks_data.get("tasks", []), ensure_ascii=False, indent=2,
+        )
+        parts = [
+            "上一次生成的任务列表越出了已估计的文件范围（scope）。",
+            "违规清单：\n" + violation_block,
+            "当前任务列表（完整）：\n" + tasks_block,
+        ]
+        scope_block = _render_scope_block(self._active_scopes)
+        if scope_block:
+            parts.append(scope_block)
+        parts.append(
+            "请只修正违规清单里点名的任务，其余任务原样保留；"
+            "输出完整的任务列表 JSON。"
+        )
+        parts.append(
+            "违规清单里的路径可能只出现在任务的「修改位置」小节里——"
+            "该小节写下的路径会被合并进 files_to_modify。"
+            "所以必须同时从 description 的「修改位置」小节里删掉这个路径，"
+            "只从 files_to_modify 里删掉是不够的。"
+        )
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _extract_rewritten_task_list(reply: Any) -> List[Dict[str, Any]]:
+        """The task list out of a rewrite reply.
+
+        Model replies are structurally unreliable in the same way the
+        synthesis reply is: a bare list, an object under ``tasks``, or
+        an object with the list under some other key.  All of them are
+        accepted here; a reply that carries no list of task objects at
+        all is empty, and the caller treats that as "no repair".
+
+        Args:
+            reply: what the model answered with.
+
+        Returns:
+            The task objects, in the order they came.
+        """
+        payload: Any = reply
+        if isinstance(reply, str):
+            payload = _extract_first_json_object(reply)
+        items: Any = None
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            for key in ("tasks", "rewritten_tasks", "task_list"):
+                value = payload.get(key)
+                if isinstance(value, list):
+                    items = value
+                    break
+            if items is None:
+                items = next(
+                    (v for v in payload.values() if isinstance(v, list)), [],
+                )
+        if not isinstance(items, list):
+            return []
+        return [task for task in items if isinstance(task, dict)]
+
     def _backfill_import_project_dir(self, tasks_data: Dict[str, Any]) -> None:
         """Give every imported task the checkout the request named.
 
@@ -1579,6 +2477,144 @@ class TasksGenerator:
             own = task.get("project_dir")
             if own is None or not str(own).strip():
                 task["project_dir"] = target
+
+    # ------------------------------------------------------------------
+    # Repository-fact check (R1.4)
+    # ------------------------------------------------------------------
+
+    def _repo_root_for_fact_check(self) -> Optional[Path]:
+        """The checkout the task list's repository references are about.
+
+        The base is **the tree the generation agent read** — the one
+        the coding tool's ``cwd`` named — and never a different one:
+
+        1. **the constructor's ``repo_root``** — the caller said which
+           tree the list is about;
+        2. **the import request's ``project_dir``** — the fast lane
+           brought its own checkout;
+        3. **the plan's first declared workspace that exists on disk**
+           — the declaration the plan itself made, and the base only
+           when the caller named neither of the two above.
+
+        A tree the caller named is the **only** candidate: the search
+        stops there, usable or not.  When it cannot be used, the
+        result is ``None`` — the check is skipped and the report says
+        so — instead of another tree being tried.
+
+        Why the search must not continue: the citations in the list
+        are relative to the tree the agent read.  Judged against a
+        different tree, every citation of the real one is reported as
+        missing and every citation of the other one as present — a
+        check that is not merely useless but wrong, and a clean report
+        that is not clean.  "Cannot be checked" is the honest verdict
+        when the tree the list is about cannot be reached.
+
+        ``None`` means there is no repository to check against: the
+        check is then skipped and the report says so, rather than the
+        checker guessing a root and reporting every citation as
+        missing.
+        """
+        plan_dir = getattr(self, "plan_dir", None)
+
+        repo_root = getattr(self, "repo_root", None)
+        if repo_root is not None:
+            return fact_check_root(Path(repo_root), plan_dir)
+
+        import_project_dir = getattr(self, "import_project_dir", None)
+        named = str(import_project_dir or "").strip()
+        if named:
+            return fact_check_root(Path(named).expanduser(), plan_dir)
+
+        if plan_dir is not None:
+            for _key, raw in declared_workspaces_for_plan(
+                Path(plan_dir)
+            ):
+                if not raw or not raw.strip():
+                    continue
+                try:
+                    candidate = Path(raw.strip()).expanduser()
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                # A relative declaration would resolve against the
+                # backend server's own working directory — the one
+                # tree a check must never be run against.
+                if not candidate.is_absolute():
+                    continue
+                # A declaration is a claim, and a claim that does not
+                # resolve must not become the root.
+                if not candidate.is_dir():
+                    continue
+                return fact_check_root(candidate, plan_dir)
+        return None
+
+    def _check_tasks_repo_facts(
+        self, tasks_data: Dict[str, Any]
+    ) -> List[Finding]:
+        """Check the task list's repository references against the repo.
+
+        Only the fields that carry repository facts are read: the
+        task's ``description`` and its test commands (``test_command``
+        and ``test_commands``).  Every other field — the title, the
+        changed files, the ids — is prose or bookkeeping that the
+        checker has no business judging.
+
+        Returns an empty list when there is no repository to check
+        against; the caller records that as a skip.
+        """
+        root = self._repo_root_for_fact_check()
+        if root is None:
+            return []
+
+        parts: List[str] = []
+        for task in (tasks_data or {}).get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            description = task.get("description")
+            if isinstance(description, str) and description.strip():
+                parts.append(description)
+            parts.extend(commands_of(task))
+
+        return list(check_doc_facts("\n".join(parts), root))
+
+    def _record_tasks_repo_facts(self, tasks_data: Dict[str, Any]) -> None:
+        """Check the final task list and persist the outcome.
+
+        The findings never fail the generation: a task list that cites
+        an unresolvable reference is still a task list, and the
+        operator — not the framework — decides what to do about it.  So
+        the outcome is recorded twice: in the plan's fact report (the
+        artefact the next reader opens) and in the execution log (the
+        audit trail of the run).
+        """
+        root = self._repo_root_for_fact_check()
+        findings = self._check_tasks_repo_facts(tasks_data)
+        skipped_reason = (
+            None if root is not None else SKIP_REASON_NO_REPO_ROOT
+        )
+        write_repo_fact_report(
+            self.plan_dir,
+            TASKS_FACT_DOC_TYPE,
+            findings,
+            skipped_reason=skipped_reason,
+        )
+
+        if not findings:
+            return
+        logger = get_logger(plan_id=self.plan_dir.name)
+        if logger is not None:
+            logger.warning(
+                "tasks_repo_fact",
+                f"tasks cite {len(findings)} unresolvable repository "
+                f"reference(s); they are recorded in the fact report",
+                phase="tasks_generation",
+                data={
+                    "doc_type": TASKS_FACT_DOC_TYPE,
+                    "findings_count": len(findings),
+                    "references": [
+                        finding.reference for finding in findings
+                    ],
+                },
+            )
 
     def _build_import_prompts(self) -> Tuple[str, str]:
         """Prompt pair for the fast lane: imported material, no PRD.
@@ -1607,12 +2643,28 @@ class TasksGenerator:
 
         return prompt, self._import_system_instruction()
 
-    def _build_plan_prompts(self) -> Tuple[str, str]:
+    def _build_plan_prompts(
+        self, scopes: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[str, str]:
         """Prompt pair for a generated plan: PRD + arch + test design.
 
         Split out of :meth:`generate` so the two front doors can differ in
         their prompt and share their pipeline; the wording here is the one
         the ``/api/tasks/{plan_id}/generate`` endpoint has always sent.
+
+        Args:
+            scopes: the file scope map estimated by
+                :meth:`_estimate_file_scopes` (R2.1), or ``None`` when no
+                estimate is available.  When scopes are given, the user
+                prompt carries them and the system prompt carries the
+                rules the task list must obey (R2.2): every task names
+                the scope it belongs to, and its ``files_to_modify`` is
+                a subset of that scope's files.
+
+                ``None`` means "no scope constraint", and the prompt is
+                then byte for byte the one this method has always sent:
+                a plan whose estimate failed falls back to generating as
+                before, not to generating under a different contract.
         """
         prd_content = self._summarise_prd()
         review_context = self._load_review_context()
@@ -1672,6 +2724,28 @@ class TasksGenerator:
             "\n\nRead the upstream docs in the order listed above and emit a valid JSON task plan."
         )
 
+        # The repository-fact obligation (R1.2) rides in the user prompt,
+        # after the numbered/ordered instructions above, so nothing that
+        # was there changes meaning.  The wording lives in
+        # ``repo_fact_check`` so the prompt and the deterministic checker
+        # that re-reads these citations cannot drift apart.  The import
+        # lane (``_build_import_prompts``) is a different door with a
+        # different contract and is deliberately left alone.
+        prompt += (
+            "\n\n仓库事实核验（CRITICAL）：\n"
+            f"{REPO_FACT_VERIFICATION_REQUIREMENT}"
+        )
+
+        # The scope map (R2.2) rides in the user prompt, after the
+        # obligations above, so nothing that was there changes meaning.
+        # Without it the estimate from R2.1 is decoration: the model
+        # would declare ``files_to_modify`` freely and the executor
+        # would find an ``undeclared_write`` for a file nobody scoped.
+        # No scopes means no section at all — see the method docstring.
+        scope_block = _render_scope_block(scopes)
+        if scope_block:
+            prompt += f"\n\n{scope_block}"
+
         # Append the JSON output contract to the system prompt so
         # the LLM sees "your reply must be a JSON object" as the
         # very last instruction. Smoke v5 surfaced silent empty
@@ -1694,6 +2768,14 @@ class TasksGenerator:
             )
         else:
             system_instruction = f"{system_instruction}\n\n{NO_WORKSPACE_PROMPT}"
+        # The rules the task list must obey come with the data they are
+        # about: the scopes go in the user prompt, the constraint goes
+        # in the system prompt (R2.2).  It is added before the JSON
+        # output contract, which has to stay the last instruction.
+        if scope_block:
+            system_instruction = (
+                f"{system_instruction}\n\n{SCOPE_CONSTRAINT_SYSTEM_PROMPT}"
+            )
         system_instruction = append_json_output_contract(system_instruction)
 
         return prompt, system_instruction
@@ -1946,6 +3028,7 @@ class TasksGenerator:
             original_markdown=original_markdown,
             upstream=upstream,
             falsifiability=falsifiability,
+            scopes=self._active_scopes,
         )
 
         # Drive the coding tool directly. ``mandatory=True``
@@ -2250,7 +3333,9 @@ class TasksGenerator:
         step). Returns True for an idempotent "no changes" rewrite
         as well — the LLM reviewed the doc and found it clean.
         Raises on a structurally broken rewrite (no ``tasks`` key,
-        id-set mismatch).
+        id-set mismatch), and on a rewrite that reached outside the
+        scope map the list was written under (R2.3) — the list that
+        reaches the disk is the one that has to be inside it.
         """
         if not isinstance(rewritten, dict):
             raise RuntimeError(
@@ -2306,6 +3391,47 @@ class TasksGenerator:
         merged["tasks"] = list(rewritten["tasks"])
         if "requirement" in rewritten and rewritten["requirement"]:
             merged["requirement"] = rewritten["requirement"]
+
+        # -- R2.3: the scope check on the list that is about to be written
+        # The self-review is the **last** writer of ``tasks.json``, and it
+        # is a model: the fix it is invited to make — moving a task's
+        # files to another path — is the very move that can leave the
+        # scope map.  The first pass was checked; this one was not, so
+        # the boundary the plan was estimated under was optional for the
+        # writer that had the last word.
+        #
+        # The same deterministic check therefore runs here, on the list
+        # that is about to reach the disk.  A violation fails the round
+        # instead of being written: a task list nobody checked must
+        # never reach the executor, whose ``files_to_modify`` promise
+        # is what the executor checks writes against.
+        #
+        # No scope map means no check and no error — the fast lane
+        # estimates nothing (R2.4), and there is then nothing to judge
+        # the list against.  Note that nothing merges description paths
+        # into ``files_to_modify`` on this path, so the list's own
+        # ``files_to_modify`` *is* the declaration the check judges.
+        scopes = self._active_scopes
+        if scopes:
+            violations = self._validate_files_within_scope(
+                merged.get("tasks", []), scopes,
+            )
+            if violations:
+                raise TasksGenerationError(
+                    "scope violation: " + "; ".join(
+                        _format_scope_violation(violation)
+                        for violation in violations
+                    ),
+                    {
+                        "error_type": "scope_violation",
+                        "violations": violations,
+                        "hint": (
+                            "The self-review moved a task outside the file "
+                            "scope the plan was estimated under. The rewrite "
+                            "was not written; re-run the generation."
+                        ),
+                    },
+                )
 
         self._write_tasks_file(merged, encoding="utf-8")
 
@@ -3228,7 +4354,7 @@ class TasksGenerator:
         Returns:
           The same list, mutated in place.
         """
-        sentinel = "__UNKNOWN_MODIFICATIONS__"
+        sentinel = UNKNOWN_MODIFICATIONS_SENTINEL
         # 2026-09-15: repo root for the pass-2b parent-exists guard.
         repo_root = self._find_repo_root()
         for task in tasks:

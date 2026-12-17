@@ -232,6 +232,24 @@
         "title": "ExtendWaitRequest",
         "type": "object"
       },
+      "GenerateArchRequest": {
+        "description": "``POST /api/arch/{plan_id}/generate``'s optional body.\n\n``project_dir`` names the checkout the generation agent reads.  It is\noptional: a caller that says nothing keeps the old behaviour, and\nthe tree is then resolved by ``routes.phases._coding_tool_cwd`` \u2014\nthe plan's declared workspace, else the execution state's, else the\nplan's own directory.",
+        "properties": {
+          "project_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Dir"
+          }
+        },
+        "title": "GenerateArchRequest",
+        "type": "object"
+      },
       "GeneratePRDRequest": {
         "properties": {
           "project_dir": {
@@ -247,6 +265,42 @@
           }
         },
         "title": "GeneratePRDRequest",
+        "type": "object"
+      },
+      "GenerateTasksRequest": {
+        "description": "``POST /api/tasks/{plan_id}/generate``'s optional body.\n\nSame shape and same purpose as :class:`GenerateArchRequest`.",
+        "properties": {
+          "project_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Dir"
+          }
+        },
+        "title": "GenerateTasksRequest",
+        "type": "object"
+      },
+      "GenerateTestDesignRequest": {
+        "description": "``POST /api/test/{plan_id}/generate``'s optional body.\n\nSame shape and same purpose as :class:`GenerateArchRequest`.",
+        "properties": {
+          "project_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Dir"
+          }
+        },
+        "title": "GenerateTestDesignRequest",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -1250,7 +1304,7 @@
     },
     "/api/arch/{plan_id}/generate": {
       "post": {
-        "description": "Generate architecture design from approved PRD.",
+        "description": "Generate architecture design from approved PRD.\n\nOptionally accepts ``project_dir`` \u2014 the checkout the generation\nagent reads.  Without it the root is resolved by\n:func:`_coding_tool_cwd`: the plan's declared workspace, else the\nexecution state's, else the plan's own directory.",
         "operationId": "generate_arch_api_arch__plan_id__generate_post",
         "parameters": [
           {
@@ -1263,6 +1317,15 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateArchRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -4036,7 +4099,7 @@
     },
     "/api/tasks/{plan_id}/generate": {
       "post": {
-        "description": "Generate tasks.json from reviewed PRD and auto-validate workspace.",
+        "description": "Generate tasks.json from reviewed PRD and auto-validate workspace.\n\nOptionally accepts ``project_dir`` \u2014 the checkout the generation\nagent reads.  Without it the root is resolved by\n:func:`_coding_tool_cwd`: the plan's declared workspace, else the\nexecution state's, else the plan's own directory.",
         "operationId": "generate_tasks_api_tasks__plan_id__generate_post",
         "parameters": [
           {
@@ -4049,6 +4112,15 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateTasksRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -4216,7 +4288,7 @@
     },
     "/api/test/{plan_id}/generate": {
       "post": {
-        "description": "Generate test design from approved architecture.",
+        "description": "Generate test design from approved architecture.\n\nOptionally accepts ``project_dir`` \u2014 the checkout the generation\nagent reads.  Without it the root is resolved by\n:func:`_coding_tool_cwd`: the plan's declared workspace, else the\nexecution state's, else the plan's own directory.",
         "operationId": "generate_test_design_api_test__plan_id__generate_post",
         "parameters": [
           {
@@ -4229,6 +4301,15 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateTestDesignRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {

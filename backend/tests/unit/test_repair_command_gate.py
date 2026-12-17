@@ -12,12 +12,17 @@ nothing, so the repair fails *even when it worked*.
 ``RepairTaskAssembler._resolve_test_command`` took a declared command as
 already vetted, so nothing downstream would have caught it.
 
-The RED probe is deliberately **not** extended to these paths: it runs
-the command, and the command belongs to a verification point that has
-just failed, so the probe answers "fails as it should" while costing a
-subprocess. :func:`inspect_command` executes nothing, and the
-false-failure argument applies exactly as well to an author-declared
-command.
+The RED probe reaches these paths as well. A derived command was
+written *before* the repair, so it may already be green on the tree the
+repair will be judged against -- and a green criterion cannot tell a
+correct fix from no change at all. The probe's answer is the one the
+model's own command has to earn; only the origin differs, and a
+rejection reads as "this source had nothing to offer", so resolution
+continues to the next source and ends at ``missing``.
+
+What this file pins is the **shape** half of the rule -- the check that
+executes nothing. The probe's own contract is pinned in
+``test_repair_derived_probe_contract.py``, which is the authority on it.
 """
 
 from __future__ import annotations
@@ -205,14 +210,22 @@ def test_a_rejected_derivation_continues_to_the_next_one(tmp_path):
     assert source == "missing"
 
 
-def test_structurally_sound_derived_commands_are_untouched(tmp_path):
+def test_structurally_sound_derived_commands_are_untouched(tmp_path, monkeypatch):
     """The counterweight: the gate rejects shapes, not commands.
 
     Both derivations still return the plan's string byte for byte, under
     the same ``source``. A gate that flagged these would make every
     repair of a declarative plan unverifiable, which is a strictly worse
     outcome than the one it prevents.
+
+    The probe's answer is pinned to "fails as it should": the subject
+    here is the shape check, and letting the probe really run would buy
+    this test nothing but a subprocess per call.
     """
+    monkeypatch.setattr(
+        rg, "check_falsifiable",
+        lambda command, **kwargs: (True, "fails as it should"),
+    )
     gen = _generator(tmp_path, _ExplodingCodingTool())
     one = [{"id": "VP-001", "vp_id": "VP-001",
             "test_command": _HEALTHY_COMMAND,
@@ -224,14 +237,19 @@ def test_structurally_sound_derived_commands_are_untouched(tmp_path):
     assert _resolve(gen, {}, one) == (_HEALTHY_COMMAND, "single_evidence")
 
 
-def test_the_red_probe_stays_off_the_derived_paths(tmp_path, monkeypatch):
-    """Structural check yes, RED probe no -- and that is deliberate.
+def test_the_red_probe_runs_on_the_derived_paths(tmp_path, monkeypatch):
+    """Structural check *and* RED probe -- the contract as it stands.
 
-    ``check_falsifiable`` spawns the command. These candidates belong to
-    verification points that have just failed, so the probe would nearly
-    always answer "fails as it should" while still costing a subprocess
-    per distinct command. The structural check executes nothing, which is
-    why it extends to these paths and the probe does not.
+    The derived command is probed like the model's own: a command that
+    already exits 0 before the repair cannot tell a correct fix from no
+    change at all, so it must not become the criterion. The rejection
+    side of that rule -- what a green answer does to the resolution -- is
+    pinned in ``test_repair_derived_probe_contract.py``, which is the
+    authority on the probe's contract.
+
+    What is pinned here is that the probe is *asked* about the derived
+    command at all: the old contract skipped it, and a skip is exactly
+    the hole this rule closes.
     """
     gen = _generator(tmp_path, _ExplodingCodingTool())
     calls: List[str] = []
@@ -249,7 +267,7 @@ def test_the_red_probe_stays_off_the_derived_paths(tmp_path, monkeypatch):
         _HEALTHY_COMMAND, "vp",
     )
     assert _resolve(gen, {}, evidence) == (_HEALTHY_COMMAND, "single_evidence")
-    assert calls == [], "a derived command must not be executed"
+    assert calls == [_HEALTHY_COMMAND], "a derived command must be probed"
 
 
 def test_a_model_command_still_has_to_survive_both_checks(

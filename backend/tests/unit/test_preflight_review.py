@@ -596,6 +596,13 @@ def test_tasks_generator_passes_when_no_high(tmp_path, monkeypatch):
 
     This pins the happy path: the preflight gate is transparent to
     aligned docs and does not block task generation.
+
+    The happy path asks the LLM **twice** (R2.1): first for the file
+    scope estimate, then for the task list itself.  Both the count and
+    the order are pinned here — the two asks are told apart by their
+    system instruction, so a generation that swapped them, dropped one
+    of them, or asked the same question twice is a failure rather than
+    a silent behaviour change.
     """
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir(parents=True)
@@ -621,8 +628,32 @@ def test_tasks_generator_passes_when_no_high(tmp_path, monkeypatch):
 
     # Reviewer was called, LLM was called, and tasks.json was written.
     assert call_log, "PreFlightReviewer.run must be invoked on the happy path"
-    assert tool.query_json.call_count == 1, (
-        "TasksGenerator must invoke the LLM exactly once on the happy path"
+    assert tool.query_json.call_count == 2, (
+        "TasksGenerator must invoke the LLM exactly twice on the happy path "
+        "(R2.1: the file scope estimate, then the task list)"
+    )
+
+    # Which ask is which: the system instruction names the role.
+    import tasks_generator as tasks_generator_mod
+
+    estimate_call, tasks_call = tool.query_json.call_args_list
+    assert estimate_call.kwargs["system_instruction"] == (
+        tasks_generator_mod.SCOPE_ESTIMATE_SYSTEM_INSTRUCTION
+    ), (
+        "the first LLM call on the happy path must be the file scope "
+        "estimate, identified by its system instruction"
+    )
+    tasks_system_instruction = tasks_call.kwargs["system_instruction"]
+    assert tasks_system_instruction != (
+        tasks_generator_mod.SCOPE_ESTIMATE_SYSTEM_INSTRUCTION
+    ), (
+        "the second LLM call must be the task list, not a second scope "
+        "estimate"
+    )
+    assert tasks_system_instruction.startswith(
+        tasks_generator_mod.TASKS_SYSTEM_PROMPT
+    ), (
+        "the second LLM call must carry the task system's own instruction"
     )
 
     canonical = plan_dir / "tasks.json"
