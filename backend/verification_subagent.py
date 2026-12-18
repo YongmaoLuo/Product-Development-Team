@@ -5644,6 +5644,15 @@ def parse_verdict_to_dataclass(raw_output: str) -> "Verdict":
     ``model_complexity`` / ``failure_class`` / ``failure_class_source``
     / ``evidence_quote`` through.
 
+    A top-level JSON **array** holding exactly one object is unwrapped
+    and read as that object: a model that wrapped its answer is still
+    answering, and the wrapper says nothing the object does not. Every
+    other array shape — empty, several objects, an element that is not
+    an object — stays a rejection, with the same reason as before. The
+    unwrapped object meets the same field contract either way: the
+    ``verdict`` vocabulary and the required ``evidence`` are not
+    relaxed by the wrapper.
+
     The three classification fields are optional: a payload that
     carries none of them is not malformed, it simply gets the
     conservative defaults (the class that counts, marked as
@@ -5660,6 +5669,22 @@ def parse_verdict_to_dataclass(raw_output: str) -> "Verdict":
     except json.JSONDecodeError as e:
         # Nothing decoded — the text IS the raw output.
         raise _reject_verdict_payload(f"Invalid JSON: {e}", str(raw_output or "")) from e
+
+    # A verdict object wrapped in a one-element array is the same
+    # payload as the object itself: the model wrapped its answer, and
+    # the wrapper carries no information the object does not. The
+    # wrapper is unwrapped and the object goes through the ordinary
+    # validation below, unchanged — the vocabulary, the required
+    # ``evidence`` and the failure-class defaults are the same rules
+    # the unwrapped object meets.
+    #
+    # Every other array shape stays a rejection. An empty array says
+    # nothing at all, several objects say nothing about *which* of
+    # them to believe, and an array whose element is not an object is
+    # not a verdict in any reading. Guessing there would be inventing
+    # a verdict the sub-agent never gave.
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        data = data[0]
 
     if not isinstance(data, dict):
         raise _reject_verdict_payload(

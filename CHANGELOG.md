@@ -129,6 +129,26 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verdict that arrives wrapped in a one-element array, or carrying one
+  escape sequence JSON does not define, is read as the verdict it is
+  (`backend/verification_subagent.py`, `backend/utils/json_repair.py`).**
+  On 2026-12-16 the VP-076 round of one plan was judged "verdict
+  unparseable" twice and then `UNKNOWN` — not because the model had said
+  anything unclear, but because its final message carried a backslash in
+  front of a backtick inside a JSON string (the model was quoting a
+  Markdown sample), and because the reply the parser settled on was an
+  array rather than the object. `parse_llm_json` now drops the backslash
+  of an escape sequence JSON does not define — the character it escaped
+  stays, and every legal escape unit, an escaped backslash included, is
+  kept verbatim — so the verdict object decodes instead of the reply's
+  prose array standing in for the payload. `parse_verdict_to_dataclass`
+  now unwraps a top-level array that holds exactly one object and reads
+  that object; every other array shape (empty, several objects, an
+  element that is not an object) is still refused, with the same "top-level
+  JSON must be an object, got list" reason as before. The field contract
+  is not relaxed either way: the `verdict` vocabulary and the required
+  `evidence` are as strict for the wrapped object as for the bare one.
+
 - **A point the executor could not judge is no longer re-judged by the
   judgment layer (`backend/verification_agent.py`, `backend/prompts.py`).**
   On 2026-12-16 two verification rounds each carried one point whose

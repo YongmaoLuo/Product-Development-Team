@@ -33,7 +33,11 @@ arch 决策点 1：引入显式「判定不可用」状态 ``UNKNOWN``，解析�
     故障的**先后顺序**会改变判定：先解析失败后被 kill → ``FAILED``，
     先被 kill 后解析失败 → ``UNKNOWN``；
   * ``max_retries=0``（无重试预算）→ 直接 ``UNKNOWN``，不新增重试次数；
-  * 原始输出为空 → 证据首项为 ``raw_output: <empty>``。
+  * 原始输出为空 → 证据首项为 ``raw_output: <empty>``；
+  * **顶层数组**：恰好一个元素且该元素是对象的数组会被拆开、当作那个对象
+    读（契约见 ``test_verdict_payload_robustness.py``）；其它形状（空数组、
+    多元素、元素不是对象）照旧被拒，理由文本一字未改。本文件用的数组因此
+    是**多元素**的那种 —— 「该信哪一个」不是解析器该替人猜的事。
 """
 
 from __future__ import annotations
@@ -105,7 +109,17 @@ def _vp_node() -> Dict[str, Any]:
 #: contract asks for an object. ``json.loads`` decodes it into a list,
 #: so the parse layer rejects it with "top-level JSON must be an
 #: object, got list".
-ARRAY_PAYLOAD: List[Dict[str, Any]] = [{"verdict": "PASSED"}]
+#:
+#: The array holds **two** objects on purpose. A one-element array
+#: holding one object is no longer refused as such — it is unwrapped
+#: and read as the object it wraps (see
+#: ``test_verdict_payload_robustness.py``) — so the malformed shape
+#: this file pins is the one that is still malformed: several objects,
+#: where the parser has no way to know which one to believe.
+ARRAY_PAYLOAD: List[Dict[str, Any]] = [
+    {"verdict": "PASSED"},
+    {"verdict": "FAILED"},
+]
 
 #: A well-formed payload — the second attempt's answer.
 VALID_PAYLOAD: Dict[str, Any] = {
