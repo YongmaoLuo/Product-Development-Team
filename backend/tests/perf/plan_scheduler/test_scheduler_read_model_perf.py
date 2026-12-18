@@ -546,6 +546,12 @@ def _panel_client(engine: PlanSchedulerEngine) -> Iterator[Any]:
     request, not a direct call into the route — because the thing under
     test is what the operator's panel actually asks for.  The engine
     handle on the application state is put back the way it was found.
+
+    The read model is **cached** for a few seconds (2026-12-18: the
+    panel's polls were each rebuilding the whole document, and the
+    pileup of those rebuilds is what took the backend down), so the
+    cache is dropped on the way in: a case that measures a read wants
+    to measure a read, not the answer to the request before it.
     """
     from fastapi.testclient import TestClient
 
@@ -555,6 +561,7 @@ def _panel_client(engine: PlanSchedulerEngine) -> Iterator[Any]:
     missing = object()
     previous = getattr(app.state, "scheduler_engine", missing)
     app.state.scheduler_engine = engine
+    server.invalidate_scheduler_state_cache()
     try:
         with TestClient(app) as client:
             yield client
@@ -582,6 +589,15 @@ def test_one_plan_facts_call_per_panel_request(tmp_path: Path) -> None:
     Two requests are made, and the count grows by exactly one per
     request: the read belongs to the request, and it is not paid once
     for the whole session.
+
+    The read model is **cached** for a few seconds (2026-12-18), so the
+    second request is answered out of the cache and reads no facts at
+    all — that is the point of the cache, and it is what the panel
+    actually gets.  The read still belongs to the **request** that
+    computes it, so the second request here is made against a dropped
+    cache: the count grows by exactly one, again.  A reader that read
+    the facts twice for one request, or not at all for one that
+    computed a fresh read model, would fail here.
     """
     world = _world(tmp_path / "world", _plan_ids(SMALL_WORLD))
     try:
@@ -598,6 +614,14 @@ def test_one_plan_facts_call_per_panel_request(tmp_path: Path) -> None:
                 % (len(calls), calls)
             )
 
+            # The cache is dropped before the second request, so the
+            # second request is one that **computes** the read model: the
+            # read belongs to the request that computes it, and it is not
+            # paid once for the whole session.
+            import server
+
+            server.invalidate_scheduler_state_cache()
+
             second = client.get(PANEL_PATH)
             assert second.status_code == 200, (
                 "the second panel request was not answered: %d %s"
@@ -605,7 +629,8 @@ def test_one_plan_facts_call_per_panel_request(tmp_path: Path) -> None:
             )
 
         assert len(calls) == 2, (
-            "two panel requests read the facts %d times, not once each: %r"
+            "two panel requests, each of which computed the read model, "
+            "read the facts %d times, not once each: %r"
             % (len(calls), calls)
         )
     finally:

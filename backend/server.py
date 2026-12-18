@@ -717,6 +717,27 @@ def invalidate_plans_cache() -> None:
     _PLANS_CACHE.clear()
 
 
+def invalidate_scheduler_state_cache() -> None:
+    """Clear every cached scheduler read model.
+
+    The read model of ``GET /api/scheduler/state`` is cached for a few
+    seconds and only one request rebuilds it when it has gone stale (see
+    ``routes.scheduler``).  A write that changes what the read model says
+    — a phase that moved, a decision that was asked or answered, a plan
+    that started or stopped — calls this the moment it knows the read
+    model is stale, so the next request reads the state again instead of
+    handing out the document that was made before the write.
+
+    The cache itself lives in ``routes.scheduler``; this is the door
+    every route module uses to reach it, because the route modules all
+    bind ``server`` late and none of them may import ``routes.scheduler``
+    at module level (that would be a circular import).
+    """
+    from routes import scheduler as _routes_scheduler
+
+    _routes_scheduler.invalidate_scheduler_state_cache()
+
+
 # ---------------------------------------------------------------------------
 # /api/execution/{plan_id}/files response cache
 # ---------------------------------------------------------------------------
@@ -4015,8 +4036,21 @@ FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 
 
 
+# 2026-12-18: this is an ``async def`` on purpose.  A synchronous handler is
+# handed to Starlette's thread pool, and the pool has a fixed number of
+# tokens (anyio's default limiter is 40): a request that wants a token waits
+# for one, and the liveness probe is then answered only when some *other*
+# request gives its token back.  On 2026-12-18 the read model of
+# ``/api/scheduler/state`` held all forty tokens for 1h45m, and this probe --
+# the one thing that says whether the process is alive -- was queued behind
+# them the whole time.  An ``async def`` handler needs no token at all, so
+# the probe answers even while every thread is busy.
+#
+# The docstring below is the **published** description (FastAPI puts it into
+# the OpenAPI document, and ``tests/api/test_openapi_unchanged.py`` freezes
+# that document), so the reason for the ``async`` lives here and not there.
 @app.get("/health")
-def health_check():
+async def health_check():
     """Liveness probe used by startup latency tests and load balancers.
 
     2026-09-23: this answers ONLY "is the process serving HTTP".  During
@@ -4276,8 +4310,14 @@ def health_data_check():
     }
 
 
+# 2026-12-18: ``async def`` for the same reason as :func:`health_check` --
+# a synchronous handler needs one of the thread pool's tokens, and this
+# probe must answer even when every token is taken.
+#
+# The docstring below is the **published** description, so the reason lives
+# here and not there.
 @app.get("/api/health")
-def api_health_check():
+async def api_health_check():
     """API-namespaced liveness probe (alias of /health)."""
     return {"status": "ok"}
 

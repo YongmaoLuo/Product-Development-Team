@@ -309,6 +309,10 @@ def create_hitl_decision(
             },
         ) from exc
 
+    # The open decisions are one of the three sections of the scheduler's
+    # read model, so the cached read model is stale the moment a question
+    # is asked.
+    _server.invalidate_scheduler_state_cache()
     return _decision_body(decision)
 
 
@@ -451,6 +455,10 @@ def answer_hitl_decision(
         )
 
     stored = _stored_decision(plan_id, decision_id)
+    # The open decisions are one of the three sections of the scheduler's
+    # read model, so the cached read model is stale the moment a question
+    # is answered.
+    _server.invalidate_scheduler_state_cache()
     if stored is None:
         # The answer was taken — the service said so — but the row is
         # not where it was a moment ago.  Report the outcome rather

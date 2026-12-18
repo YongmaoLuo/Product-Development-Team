@@ -1821,6 +1821,10 @@ def update_plan_state(plan_id: str, req: _server.PlanStateUpdateRequest):
         except ValueError as exc:
             raise HTTPException(400, str(exc))
 
+    # The phase is what the scheduler's read model says the plan is
+    # doing, so the cached read model is stale the moment it moves.
+    _server.invalidate_scheduler_state_cache()
+
     return state.get_state()
 
 
@@ -1907,6 +1911,10 @@ def transition_plan_phase(plan_id: str, req: _server.PlanPhaseTransitionRequest)
         state.transition_to(target)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+    # The phase is what the scheduler's read model says the plan is
+    # doing, so the cached read model is stale the moment it moves.
+    _server.invalidate_scheduler_state_cache()
 
     result = state.get_state()
     result["status"] = "ok"
