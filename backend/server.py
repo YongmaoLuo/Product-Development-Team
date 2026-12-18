@@ -2920,6 +2920,23 @@ def _stop_feishu_notifier(
 #: supervisor's own budget room for the rest of the shutdown.
 GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 
+#: Where this backend declares "I am shutting down on purpose".
+#:
+#: The declaration is one file: ``<pid>.json`` inside this directory,
+#: written by :func:`_announce_graceful_shutdown` when the shutdown
+#: begins.  The supervisor's watchdog reads it -- see
+#: ``ProcessSupervisor.GRACEFUL_SHUTDOWN_MARKER_DIR`` and
+#: ``ProcessSupervisor._graceful_shutdown_marker_fresh`` in
+#: ``autonomous-coding/tools/supervisor.py`` -- and, while the marker is
+#: fresh, it does not treat the released port as a hang.
+#:
+#: The two repositories have to agree on this path character for
+#: character: the marker file is the only thing that crosses between
+#: them, and it is recognised by its *name* (the pid) and its mtime.
+#: The body (``{"pid": ..., "started_at": ...}``) is informational --
+#: the watchdog never reads it.
+GRACEFUL_SHUTDOWN_MARKER_DIR = "/tmp/ac-graceful-shutdown"
+
 #: How long the shutdown waits for the in-flight handler threads to
 #: finish.  Bounded on purpose: a handler that never returns must not
 #: keep the process alive.  The wait gives the well-behaved handlers a
@@ -3064,6 +3081,16 @@ async def _lifespan(app):
     from instance_lock import acquire_instance_locks
     _instance_locks = acquire_instance_locks(resolve_plans_dir(), _state_db_path())
     app.state.instance_locks = _instance_locks
+
+    # 2026-12-18: this process' own (stale) graceful-shutdown marker.
+    #
+    # The marker a previous process wrote outlives it, and PIDs are
+    # reused — so a boot that inherits a PID would inherit a
+    # declaration that is not its own, and the watchdog would forgive
+    # a hang that has nothing to do with any shutdown.  Removing it
+    # here, before the instance serves anything, is what makes the
+    # declaration mean "this process, right now".
+    _clear_stale_graceful_shutdown_marker()
 
     # 2026-10-27 (T8): the orphan reaper's owner marker — first thing
     # the boot does, before anything that could spawn a child.
@@ -6334,6 +6361,90 @@ def _stand_down_shutdown_interrupted_plans() -> None:
         )
 
 
+def _graceful_shutdown_marker_path(pid: int | None = None) -> Path:
+    """The marker file of ``pid`` -- this process by default.
+
+    The file name *is* the pid: that is how the watchdog recognises
+    "this very process said it is going away", without trusting
+    anything the file says about itself.
+    """
+    the_pid = os.getpid() if pid is None else int(pid)
+    return Path(GRACEFUL_SHUTDOWN_MARKER_DIR) / (str(the_pid) + ".json")
+
+
+def _announce_graceful_shutdown() -> bool:
+    """Tell the watchdog that this shutdown is on purpose.
+
+    2026-12-18: the watchdog exists for the case where a service that
+    was supposed to be running stops in a way nobody asked for -- it
+    has to release the resources such a service holds.  A *graceful*
+    shutdown is the opposite case: the service is leaving on purpose,
+    and the watchdog has no business killing it half-way through (that
+    is what cost the 2026-12-16 restart its checkpoint, and what
+    cost the 2026-12-17 restart its executor).
+
+    So the backend says it out loud: this process writes
+    ``/tmp/ac-graceful-shutdown/<pid>.json`` before it starts tearing
+    anything down, and the supervisor's watchdog -- which reads the
+    marker by pid, in
+    ``autonomous-coding/tools/supervisor.py`` -- leaves it alone while
+    the marker is fresh.  A shutdown that gets stuck anyway still gets
+    collected, because the marker goes stale.
+
+    The write is a plain (non-atomic) write on purpose: the watchdog
+    reads the file's *name* and its mtime, never its body, so a torn
+    body cannot mislead it -- and a plain write keeps this to one
+    warning line when it fails.
+
+    Never raises: this runs on the shutdown path, where an exception
+    would cost the shutdown every step that comes after it.
+
+    Returns True when the declaration was written.
+    """
+    pid = None
+    try:
+        pid = os.getpid()
+        path = _graceful_shutdown_marker_path(pid)
+        payload = {"pid": pid, "started_at": time.time()}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 - the shutdown must continue
+        logger.warning(
+            "[shutdown_marker] could not declare the graceful shutdown "
+            "for pid %s: %s -- the shutdown continues anyway; the watchdog "
+            "will treat this process as hung if it outlasts its budget",
+            pid, exc,
+        )
+        return False
+    logger.info(
+        "[shutdown_marker] declared a graceful shutdown: %s", path,
+    )
+    return True
+
+
+def _clear_stale_graceful_shutdown_marker() -> None:
+    """Remove this process' own stale graceful-shutdown marker.
+
+    A marker outlives the process that wrote it (the process is on its
+    way out; nothing removes the file).  PIDs are reused, so a *new*
+    process that happens to get the PID of a process that shut down
+    gracefully would inherit its declaration -- and the watchdog would
+    then forgive a hang that has nothing to do with any shutdown.  So
+    the boot removes the marker of its own PID before it serves
+    anything.
+
+    Never raises: this runs on the startup path, where an exception
+    would cost the boot.
+    """
+    try:
+        path = _graceful_shutdown_marker_path()
+        path.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - the boot must continue
+        logger.warning(
+            "[shutdown_marker] could not remove the stale marker: %s", exc,
+        )
+
+
 def _shutdown_checkpoint_pass() -> None:
     """Write the shutdown checkpoints, before anything is torn down.
 
@@ -7651,9 +7762,20 @@ class _PdtServer(uvicorn.Server):
     The pass is idempotent (see :func:`_shutdown_checkpoint_pass`), so
     the lifespan's own ``finally`` running it again -- before the first
     SIGTERM -- costs nothing.
+
+    And before *that*, the shutdown declares itself:
+    :func:`_announce_graceful_shutdown` writes the marker that tells
+    the supervisor's watchdog this process is leaving on purpose, so
+    the watchdog does not read the port this shutdown is about to
+    release as a hang and kill the process half-way through.  The
+    declaration comes first because uvicorn closes the listening
+    socket *inside* ``super().shutdown()`` -- the marker has to be on
+    disk before the port goes unbound, or the watchdog's next tick
+    would already see "alive but portless" with nothing to forgive it.
     """
 
     async def shutdown(self, sockets=None) -> None:
+        _announce_graceful_shutdown()
         _shutdown_checkpoint_pass()
         await super().shutdown(sockets=sockets)
 

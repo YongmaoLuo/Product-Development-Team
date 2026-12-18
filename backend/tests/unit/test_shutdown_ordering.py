@@ -40,6 +40,24 @@ What these tests pin
 * the **wait happens before the shutdown begin line** -- so the log
   still tells the truth about when the shutdown started.
 
+And one more thing the shutdown has to do (2026-12-18): **declare
+itself**.  The supervisor's watchdog kills an adopted service that is
+alive but portless -- which is exactly what a graceful shutdown looks
+like from the outside, because uvicorn closes the listening socket
+before it finishes tearing down.  So the backend writes a marker
+(``/tmp/ac-graceful-shutdown/<pid>.json``) before it starts, and the
+watchdog leaves it alone while the marker is fresh.  What these tests
+pin:
+
+* the **declaration is written before the drain** -- the marker is on
+  disk before uvicorn closes the port, and its file name is this
+  process' own pid;
+* the **declaration never raises** -- a failed write is a warning, and
+  the shutdown goes on;
+* the **boot removes its own stale marker** -- PIDs are reused, so a
+  marker that outlived its process must not be inherited by the next
+  one.
+
 The count is deliberately *not* read from ``anyio``'s thread limiter:
 its borrowed tokens drop back to zero the moment the task is
 cancelled, while the thread is still running -- so the limiter cannot
@@ -48,7 +66,10 @@ tell "the handler is still working".
 
 import ast
 import asyncio
+import json
+import logging
 import math
+import os
 import threading
 import time
 from pathlib import Path
@@ -69,6 +90,11 @@ from shutdown_checkpoint import reset_shutdown_checkpoint_state
 
 _SERVER_SOURCE = Path(server.__file__).read_text(encoding="utf-8")
 _SERVER_TREE = ast.parse(_SERVER_SOURCE, filename=str(server.__file__))
+
+#: The marker directory as the module declares it.  The ``marker_dir``
+#: fixture below points it somewhere else for the duration of each
+#: test, so the literal is captured here, at import time.
+_MARKER_DIR = server.GRACEFUL_SHUTDOWN_MARKER_DIR
 
 
 def _is_main_test(test: ast.expr) -> bool:
@@ -287,6 +313,11 @@ def test_the_checkpoint_call_precedes_the_super_call_in_the_source():
     commented out is still text, so a text search would keep finding it
     and the check would go green over a method that does not do the
     thing.
+
+    The declaration comes first (2026-12-18): uvicorn closes the
+    listening socket *inside* ``super().shutdown()``, so the marker
+    that tells the watchdog "this process is leaving on purpose" has
+    to be on disk before the port goes unbound.
     """
     method = _method_node("_PdtServer", "shutdown")
     labels = []
@@ -302,7 +333,11 @@ def test_the_checkpoint_call_precedes_the_super_call_in_the_source():
         if isinstance(call, ast.Call):
             labels.append(_call_label(call))
 
-    assert labels == ["_shutdown_checkpoint_pass", "super.shutdown"], labels
+    assert labels == [
+        "_announce_graceful_shutdown",
+        "_shutdown_checkpoint_pass",
+        "super.shutdown",
+    ], labels
 
 
 def test_the_server_that_runs_is_the_one_that_writes_the_checkpoint():
@@ -640,4 +675,182 @@ def test_the_lifespan_waits_for_the_threads_before_it_logs_the_shutdown():
     assert begin_at is not None, "the finally block does not log the shutdown"
     assert begin_at > 0, (
         "the wait must come before the shutdown begin line, not after it"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. The shutdown declares itself to the watchdog
+# ---------------------------------------------------------------------------
+#
+# 2026-12-18: the supervisor's watchdog ends an adopted service that is
+# alive but portless -- three watchdog ticks (9s) after the port went
+# away.  A *graceful* shutdown looks exactly like that from the
+# outside: uvicorn closes the listening socket first and finishes
+# tearing down afterwards, so the port is unbound while the process is
+# very much alive.
+#
+# The user called it: the watchdog is for "the service stopped in a way
+# nobody asked for".  A service that says "I am going away on purpose"
+# must not be killed for it.  The declaration is one file --
+# ``/tmp/ac-graceful-shutdown/<pid>.json`` -- whose *name* is the pid
+# and whose mtime says how fresh it is.  The watchdog's half lives in
+# ``autonomous-coding/tools/supervisor.py``
+# (``ProcessSupervisor._graceful_shutdown_marker_fresh``); this half
+# writes it.
+
+
+@pytest.fixture(autouse=True)
+def marker_dir(tmp_path, monkeypatch):
+    """The marker directory, pointed away from the shared temp root.
+
+    The tests below drive the *real* shutdown path, and the real path
+    writes the marker -- so without this the suite would leave files
+    behind in ``/tmp/ac-graceful-shutdown`` and the supervisor's
+    watchdog would later read them.
+    """
+    target = tmp_path / "ac-graceful-shutdown"
+    monkeypatch.setattr(server, "GRACEFUL_SHUTDOWN_MARKER_DIR", str(target))
+    return target
+
+
+def test_the_marker_directory_is_the_one_the_watchdog_reads():
+    """两边必须逐字一致，否则标记永远不会被看见.
+
+    The supervisor's watchdog looks the marker up by that path in
+    ``autonomous-coding/tools/supervisor.py``; it is the only thing
+    that crosses between the two repositories, and a typo on either
+    side would make every declaration invisible while every test stayed
+    green (both sides patch the directory away while they test).
+    """
+    assert _MARKER_DIR == "/tmp/ac-graceful-shutdown"
+
+
+def test_the_shutdown_declares_itself_before_the_drain(monkeypatch, marker_dir):
+    """The declaration has to be on disk before uvicorn closes the port.
+
+    The marker is what the watchdog reads; the drain is what makes the
+    watchdog start counting.  So the marker is written first, and its
+    file name is this process' own pid -- the watchdog recognises the
+    declaration by pid, never by what the file says about itself.
+    """
+    order = []
+    real_announce = server._announce_graceful_shutdown
+
+    def _announce():
+        order.append("announce")
+        return real_announce()
+
+    monkeypatch.setattr(server, "_announce_graceful_shutdown", _announce)
+
+    async def _fake_super_shutdown(self, sockets=None):
+        order.append("drain")
+        # The declaration is already there when the port goes unbound.
+        assert (marker_dir / f"{os.getpid()}.json").exists(), (
+            "the marker must be on disk before uvicorn closes the port"
+        )
+
+    monkeypatch.setattr(uvicorn.Server, "shutdown", _fake_super_shutdown)
+
+    instance = _make_server()
+    asyncio.run(instance.shutdown())
+
+    assert order == ["announce", "drain"], order
+
+
+def test_the_marker_carries_the_pid_and_a_timestamp(marker_dir):
+    """The body is informational, but it has to say who wrote it."""
+    assert server._announce_graceful_shutdown() is True
+
+    path = marker_dir / f"{os.getpid()}.json"
+    assert path.exists(), "the marker must be written under the process' pid"
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["pid"] == os.getpid()
+    assert isinstance(payload["started_at"], float)
+    assert payload["started_at"] > 0
+
+
+def test_a_failed_declaration_does_not_stop_the_shutdown(
+    tmp_path, monkeypatch, caplog,
+):
+    """The declaration is best-effort: a failed write is a warning.
+
+    This runs on the shutdown path, where an exception would cost the
+    shutdown every step that comes after it -- the checkpoint pass, the
+    drain, the executor sweep.  So the write is stepped over: the
+    failure is logged and the shutdown goes on.
+    """
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    # The marker directory cannot be created under a plain file.
+    monkeypatch.setattr(
+        server, "GRACEFUL_SHUTDOWN_MARKER_DIR", str(blocker / "markers"),
+    )
+
+    drained = []
+
+    async def _fake_super_shutdown(self, sockets=None):
+        drained.append("drain")
+
+    monkeypatch.setattr(uvicorn.Server, "shutdown", _fake_super_shutdown)
+
+    with caplog.at_level(logging.WARNING):
+        instance = _make_server()
+        asyncio.run(instance.shutdown())
+
+    assert drained == ["drain"], "the shutdown must continue after the failure"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings, "the failed declaration must be logged as a warning"
+    assert any("shutdown_marker" in r.getMessage() for r in warnings)
+
+
+def test_the_declaration_never_raises(monkeypatch):
+    """Whatever the write does, the helper comes back.
+
+    This is the contract the shutdown path relies on: the helper is
+    called first, and an exception here would cost the checkpoint pass
+    and the drain behind it.
+    """
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("even the path could not be built")
+
+    monkeypatch.setattr(server, "_graceful_shutdown_marker_path", _boom)
+    assert server._announce_graceful_shutdown() is False
+
+
+def test_the_boot_removes_its_own_stale_marker(marker_dir):
+    """A marker outlives its process -- so the next boot clears its own.
+
+    PIDs are reused.  A process that inherits the PID of a process that
+    shut down gracefully would inherit that declaration, and the
+    watchdog would forgive a hang that has nothing to do with any
+    shutdown.
+    """
+    stale = marker_dir / f"{os.getpid()}.json"
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    stale.write_text('{"pid": 1, "started_at": 0.0}', encoding="utf-8")
+
+    server._clear_stale_graceful_shutdown_marker()
+
+    assert not stale.exists(), "the boot must clear its own stale marker"
+
+
+def test_the_boot_clears_the_marker_on_the_lifespan_path():
+    """The clearing is on the boot path, not only in a helper.
+
+    Read out of the parsed source: the helper is called by the
+    lifespan, which uvicorn runs before it binds the socket.
+    """
+    function = _function_node("_lifespan")
+    called = {
+        node.func.id
+        for node in ast.walk(function)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+        )
+    }
+    assert "_clear_stale_graceful_shutdown_marker" in called, (
+        "the lifespan must clear this process' own stale marker"
     )
