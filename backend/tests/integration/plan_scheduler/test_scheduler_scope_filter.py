@@ -269,7 +269,14 @@ class World:
     # -- the reads ---------------------------------------------------------
 
     def state(self) -> Dict[str, Any]:
-        """Return the scheduler's read model, as the panel gets it."""
+        """Return the scheduler's read model, as the panel gets it.
+
+        The route answers from a five-second cache, so the cache is
+        dropped before every read: a comparison of two read models that
+        both came out of the cache would prove nothing.  (The listing
+        below is dropped for the same reason, and says so.)
+        """
+        server.invalidate_scheduler_state_cache()
         response = self.client.get(STATE_PATH)
         assert response.status_code == 200, response.text
         return response.json()

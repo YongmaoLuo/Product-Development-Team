@@ -12,6 +12,42 @@ and this project adheres to
 
 ### Fixed
 
+- **The liveness probes answer while the workers are busy, and the
+  scheduler's read model is built once
+  (`backend/server.py`, `backend/routes/scheduler.py`).**
+  On 2026-12-18 the backend on `:8000` stopped answering for an hour and
+  three quarters. The operator's panel polls `GET /api/scheduler/state`
+  every five seconds, and every poll rebuilt the whole read model from
+  scratch — the engine's snapshot walks the plan table, reads every live
+  plan's verification progress and parses the process ledger. One
+  snapshot took longer than the poll period, so the polls piled up: 37
+  worker threads were inside the read model at the same moment, each
+  computing **the same** document, and the 40 tokens of the thread pool
+  Starlette hands to a synchronous handler were all taken. `/health` is a
+  synchronous handler, so it was queued behind them — the one endpoint
+  that says whether the process is alive could not be answered while the
+  process was demonstrably alive.
+  Two changes end that. `/health` and `/api/health` are `async def` now,
+  so they need no thread at all and answer even while every worker is
+  busy; the answer they give is unchanged. And `GET /api/scheduler/state`
+  keeps its read model for five seconds — the panel's own poll period —
+  and only **one** request rebuilds it when it has gone stale: the
+  others are handed the document that is already there and are not made
+  to wait for the new one, while a request that arrives while the
+  rebuild is running waits for it and is handed **its** result rather
+  than starting a second one. The read model is a function of the state,
+  and the state lives in the state database, so the database is part of
+  the cache key: a write that changes the state is visible to the next
+  read at once, and the write paths themselves (a promotion, a phase
+  that moved, a decision that was asked or answered) drop the cached
+  read model. The answer is the same document, with the same keys and
+  the same values; only the number of times it is computed changes. The
+  new `backend/tests/api/test_health_endpoint_async.py` and
+  `backend/tests/api/plan_scheduler/test_scheduler_state_cache.py` pin
+  all of it: the probes answering with every thread token taken, twelve
+  concurrent requests building one read model, a stale document handed
+  out without waiting for the new one, and a write visible to the next
+  read.
 - **A stuck verification round now says where it is stuck
   (`backend/verification_round_stage.py`, `backend/verification_loop.py`).**
   A round's parent holds a waiter claim for as long as it waits for the

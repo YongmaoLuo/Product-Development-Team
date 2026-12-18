@@ -11,6 +11,29 @@
 
 ### 修复
 
+- **存活探针在 worker 都忙的时候也答得上，调度读模型只算一次
+  （`backend/server.py`、`backend/routes/scheduler.py`）。**
+  2026-12-18，`:8000` 上的后端有 1 小时 45 分钟答不上任何请求。操作者面板
+  每 5 秒轮询一次 `GET /api/scheduler/state`，而每一次轮询都从头重算整份读
+  模型 —— engine 的 snapshot 要走一遍计划表、读每个活计划的验证进度、还要
+  解析 process ledger。一次快照比轮询周期还慢，于是轮询越堆越多：同一时刻
+  有 37 个 worker 线程待在读模型里，每一个都在算**同一份**文档，而 Starlette
+  交给同步 handler 的线程池 40 个 token 就此占满。`/health` 恰好是同步
+  handler，于是它排在这些请求后面 —— 唯一能说明进程还活着的那个端点，在进程
+  明摆着还活着的时候答不上来。
+  两处改动终结了这件事。`/health` 与 `/api/health` 现在是 `async def`，它们
+  根本不需要线程，所有 worker 都忙的时候也答得上；返回体一字未改。而
+  `GET /api/scheduler/state` 会把读模型留 5 秒 —— 就是面板自己的轮询周期 ——
+  过期之后**只有**一个请求会去重算：其余请求立刻拿到手上那份，不为新的那份
+  排队；在重算进行期间到达的请求则等它算完，拿到**它**的结果，而不是自己再
+  算一遍。读模型是状态的函数，状态住在状态库里，所以状态库是缓存键的一部分：
+  改动了状态的写，下一次读立刻看得见；写路径自己（一次提升、一次相位迁移、
+  一次被提出或被回答的决策）也会把缓存的读模型丢掉。答出来的还是同一份文档，
+  键还是那些键，值还是那些值；变的只是它被算了几次。新增的
+  `backend/tests/api/test_health_endpoint_async.py` 与
+  `backend/tests/api/plan_scheduler/test_scheduler_state_cache.py` 把这些都钉住：
+  线程池 token 全部占满时探针照样答、12 个并发请求只算一份读模型、过期文档
+  不等新文档就发出去、以及写之后下一次读立刻看得见。
 - **卡住的验证轮现在会说它卡在哪一步
   （`backend/verification_round_stage.py`、`backend/verification_loop.py`）。**
   父进程只要还在等这一轮，就一直持有 waiter claim；看门狗的 delegated 分支

@@ -156,6 +156,9 @@ def stop_plan(
         result = _SERVICE.stop_plan(plan_id, requeue=body.requeue)
     except PlanNotFoundError:
         raise _not_found()
+    # The plan's phase and running state are what the scheduler's read
+    # model says, so the cached read model is stale now.
+    _server.invalidate_scheduler_state_cache()
     return _result_body(result)
 
 
@@ -184,4 +187,7 @@ def start_plan(
         result = _SERVICE.start_plan(plan_id, spec)
     except PlanNotFoundError:
         raise _not_found()
+    # The plan's phase and running state are what the scheduler's read
+    # model says, so the cached read model is stale now.
+    _server.invalidate_scheduler_state_cache()
     return _result_body(result)
