@@ -31,6 +31,7 @@ from utils.json_repair import (  # noqa: E402
     _extract_json_slice,
     _strip_code_fence,
     _strip_control_characters,
+    _strip_invalid_json_escapes,
     _try_repair_truncated_json,
     parse_llm_json,
 )
@@ -425,6 +426,94 @@ class TestStripControlCharacters(unittest.TestCase):
         result = parse_llm_json(bad)
         self.assertEqual(result["name"], "abcdef")
         self.assertTrue(result["ok"])
+
+
+class TestInvalidJsonEscapes(unittest.TestCase):
+    """An escape sequence JSON does not define costs the whole document.
+
+    A model that writes Markdown-flavoured strings puts a backslash in
+    front of a backtick inside a JSON string. ``json.loads`` refuses
+    the document with "Invalid \\escape", and a verdict that was
+    perfectly well formed is lost to a punctuation slip.
+
+    The repair is deliberately narrow: the backslash of an illegal
+    escape unit goes, the character it escaped stays, and every legal
+    escape unit — the escaped backslash of ``"x\\\\y"`` above all — is
+    kept exactly as it was.
+    """
+
+    # The JSON text whose string holds a backslash + backtick.
+    ILLEGAL_ESCAPE_TEXT = '{"a": "x\\`y"}'
+    # The same text with the backslash gone.
+    CLEANED_TEXT = '{"a": "x`y"}'
+
+    def test_illegal_escape_loses_only_its_backslash(self):
+        self.assertEqual(
+            _strip_invalid_json_escapes(self.ILLEGAL_ESCAPE_TEXT),
+            self.CLEANED_TEXT,
+        )
+
+    def test_escaped_backslash_is_kept_verbatim(self):
+        # The regression the two-character unit scan exists for: a
+        # single-character scan would read the ``\\`` as one unit and
+        # the ``x`` after it as the lead of another one.
+        text = '{"a": "x\\\\xy"}'
+        self.assertEqual(_strip_invalid_json_escapes(text), text)
+
+    def test_every_legal_lead_character_survives(self):
+        for lead in '"\\/bfnrtu':
+            with self.subTest(lead=lead):
+                text = '{"a": "x\\' + lead + 'y"}'
+                self.assertEqual(_strip_invalid_json_escapes(text), text)
+
+    def test_a_trailing_backslash_is_kept(self):
+        # It has no unit to belong to; a truncated reply is the repair
+        # walker's business, not the cleaner's.
+        text = '{"a": "b\\'
+        self.assertEqual(_strip_invalid_json_escapes(text), text)
+
+    def test_legal_json_comes_out_unchanged(self):
+        text = '{"a": "b\\nc", "d": "e\\\\f", "g": "\\u00e9", "h": "i\\/j"}'
+        self.assertEqual(_strip_invalid_json_escapes(text), text)
+
+    def test_parse_llm_json_reads_a_backtick_escape(self):
+        self.assertEqual(
+            parse_llm_json(self.ILLEGAL_ESCAPE_TEXT),
+            {"a": "x`y"},
+        )
+
+    def test_parse_llm_json_keeps_an_escaped_backslash(self):
+        # The value is ``x\\xy`` — the backslash belongs to the string.
+        self.assertEqual(
+            parse_llm_json('{"a": "x\\\\xy"}'),
+            {"a": "x\\xy"},
+        )
+
+    def test_parse_llm_json_is_unchanged_for_legal_json(self):
+        text = '{"a": "b\\nc", "d": "e\\\\f", "g": "\\u00e9"}'
+        self.assertEqual(
+            parse_llm_json(text),
+            {"a": "b\nc", "d": "e\\f", "g": "é"},
+        )
+
+    def test_the_object_still_wins_over_a_prose_array(self):
+        # The same ordering rule as
+        # ``TestVerdictObjectNotStolenByProseBrackets``: a decodable
+        # object anywhere beats an array earlier in the reply — and it
+        # still does when the object only decodes after the cleaning.
+        text = (
+            "| check | expected | actual |\n"
+            "| --- | --- | --- |\n"
+            "| api.get | (missing `[]`, extra `[]`) | ok |\n"
+            "\n"
+            "```json\n"
+            '{"verdict": "PASSED", "note": "a\\`b", "evidence": []}\n'
+            "```\n"
+        )
+        result = parse_llm_json(text)
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result["verdict"], "PASSED")
+        self.assertEqual(result["note"], "a`b")
 
 
 class TestVerdictObjectNotStolenByProseBrackets(unittest.TestCase):

@@ -96,6 +96,21 @@
 
 ### 判定语义变更
 
+- **被包成单元素数组、或夹了一处 JSON 不认的转义的判定，按它本来的样子读
+  （`backend/verification_subagent.py`、`backend/utils/json_repair.py`）。**
+  2026-12-16，有一个计划的 VP-076 轮次两次被判成「verdict 无法解析」，
+  最后落成 `UNKNOWN` —— 不是模型说了什么含糊的话，而是它的最终回复里，
+  一段 JSON 字符串中夹了一个反斜杠加反引号（模型在引用一个 Markdown
+  样本），而解析器最后认下来的又是数组而不是那个对象。现在
+  `parse_llm_json` 会删掉 JSON 不认的那种转义的反斜杠 —— 被转义的字符
+  留下，每一个合法转义单元（转义的反斜杠也算）原样保留 —— 于是真正的
+  判定对象能解开，而不是回复正文里的那个数组替它冒充载荷。
+  `parse_verdict_to_dataclass` 现在会把「恰好一个对象」的顶层数组拆开、
+  当作那个对象读；其它数组形状（空数组、多元素、元素不是对象）照旧被拒，
+  理由文本一字未改（「top-level JSON must be an object, got list」）。
+  字段契约两头都没有放宽：`verdict` 词表与必填的 `evidence`，对包起来的
+  对象和裸对象一样严。
+
 - **执行器没判出来的验证点，不再被判定层重新判一遍
   （`backend/verification_agent.py`、`backend/prompts.py`）。** 2026-12-16，
   两个验证轮各带了一条验证点：执行器自己的裁决解析不出来，账本记的是

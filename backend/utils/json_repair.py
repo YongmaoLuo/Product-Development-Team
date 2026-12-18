@@ -73,6 +73,73 @@ from typing import Any, Dict, Optional
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
+#: The characters that may legally follow a backslash inside a JSON
+#: string.  A backslash in front of anything else is an escape sequence
+#: JSON does not define, and ``json.loads`` refuses the whole document
+#: over it ("Invalid \\escape").
+#:
+#: ``\\`` is on the list, which is why the scan below works on
+#: *two-character units* rather than on single characters: the escaped
+#: backslash of ``"x\\\\y"`` is one unit and must stay one unit, or the
+#: letter after it would be read as a lead character of its own.
+_LEGAL_JSON_ESCAPE_LEADS: frozenset[str] = frozenset('"\\/bfnrtu')
+
+
+def _strip_invalid_json_escapes(text: str) -> str:
+    """Delete the backslash of an escape sequence JSON does not define.
+
+    An LLM that answers with a Markdown-flavoured string writes escapes
+    JSON has no word for — ``\\``` inside a JSON string, for instance.
+    The document is then *not* JSON, and ``json.loads`` refuses it with
+    "Invalid \\escape", so a verdict the model did write is lost to a
+    punctuation slip.
+
+    The repair is deliberately narrow:
+
+    * the text is scanned **two characters at a time** — a backslash
+      and the character it escapes are one unit;
+    * a unit whose lead character is legal (``"``, ``\\``, ``/``,
+      ``b``, ``f``, ``n``, ``r``, ``t``, ``u``) is kept verbatim, so
+      ``"x\\\\y"`` survives as ``"x\\\\y"`` and not as ``"x\\y"``;
+    * any other unit loses **only** its backslash — the character that
+      followed it stays, because that character is the payload's, not
+      the escape's.
+
+    Nothing is invented and nothing is dropped but a backslash that
+    escaped nothing.  A trailing backslash has no unit to be part of
+    and is kept as it is: a truncated reply is the repair walker's
+    business (``_try_repair_truncated_json``), not this function's.
+    """
+    if "\\" not in text:
+        return text
+
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        if index + 1 >= length:
+            # A backslash at the very end has nothing to escape.
+            out.append(char)
+            index += 1
+            continue
+        following = text[index + 1]
+        if following in _LEGAL_JSON_ESCAPE_LEADS:
+            out.append(char)
+            out.append(following)
+            index += 2
+            continue
+        # An illegal escape unit: the backslash goes, the character it
+        # escaped stays.
+        out.append(following)
+        index += 2
+    return "".join(out)
+
+
 def _strip_control_characters(text: str) -> str:
     """Remove raw control characters from the LLM reply.
 
@@ -396,7 +463,15 @@ def parse_llm_json(
     # so a stray ``\x00`` from a binary Read doesn't crash ``json.loads``.
     text = _strip_control_characters(text)
     stripped = _strip_code_fence(text)
-    slice_ = _extract_json_slice(stripped)
+    # A JSON string may not carry an escape sequence JSON does not
+    # define, and one such backslash costs the whole document. The
+    # cleaning is parse-only and conservative: it drops a backslash
+    # that escapes nothing and leaves every legal escape unit — the
+    # escaped backslash of ``"x\\\\y"`` included — exactly as it was.
+    # Legal JSON cannot hold an illegal escape, so a legal document
+    # comes out of this step byte for byte unchanged.
+    cleaned = _strip_invalid_json_escapes(stripped)
+    slice_ = _extract_json_slice(cleaned)
     if slice_ is None:
         if fallback is not None:
             return fallback
