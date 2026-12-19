@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import json
 import os
 import sqlite3
+import threading
 import time
 
 # Late binding into the application module: ``server`` owns the shared
@@ -2866,6 +2867,126 @@ def start_all_tasks():
     return {"results": results, "batch": batch}
 
 
+# ---------------------------------------------------------------------------
+# The listing's stale-while-revalidate half
+# ---------------------------------------------------------------------------
+#
+# The sidebar asks for the listing every thirty seconds and the answer
+# takes three to fifteen seconds to compute (2026-12-19: a full read of
+# the plans tree, the state database and every per-plan file).  A request
+# that waits for that answer is a request the sidebar cannot keep up
+# with — the polls pile up behind each other and the page stops.
+#
+# So an expired answer goes out **at once** and a thread of its own
+# rebuilds it.  The reader gets the listing it had; the next reader gets
+# the rebuilt one.  Two edges are stated here because they are the ones
+# a reader has to know:
+#
+#   * **A write is not answered with a stale listing.**  A mutating
+#     request drops the cache (see ``server._invalidate_plans_cache_on_
+#     mutation``), so the read after a write computes a fresh listing
+#     instead of handing out the one from before it.
+#   * **A refresh that fails keeps the answer on hand.**  The thread
+#     swallows the failure, the listing stays where it is, and the next
+#     poll tries again.
+
+#: How long a background refresh may take before it is worth a warning.
+_PLAN_LISTING_REFRESH_WARN_SECONDS: float = 1.0
+
+#: The refreshes that are running, by the query parameter they refresh.
+_PLAN_LISTING_REFRESHES: Dict[bool, threading.Event] = {}
+
+#: The lock that guards the refresh bookkeeping.
+_PLAN_LISTING_REFRESH_LOCK = threading.Lock()
+
+
+def _empty_listing_provenance(
+    request: Optional[Request] = None,
+) -> Dict[str, Any]:
+    """The provenance of a listing of a plans root that does not exist.
+
+    The listing says which tree it read; a root that is not there is
+    still a tree that was read (and found empty), and the answer has to
+    name it — an empty list that names no tree cannot be told apart
+    from "this instance has no plans".
+    """
+    return _listing_provenance(
+        _data_source_block(
+            LIST_DATA_SOURCE_DIRECTORY,
+            _resolved_state_db_path(request),
+            0,
+        )
+    )
+
+
+def _refresh_plan_listing_in_background(include_terminal: bool) -> bool:
+    """Rebuild the listing in a thread of its own.
+
+    Returns ``True`` when this call started the refresh and ``False``
+    when one was already running — the single flight that keeps a burst
+    of expired polls from turning into a burst of full reads.
+
+    The thread does not touch the request it was started from: the
+    listing is a function of the plans tree and the state database, and
+    both are resolved from the process, not from the request.
+    """
+    with _PLAN_LISTING_REFRESH_LOCK:
+        if include_terminal in _PLAN_LISTING_REFRESHES:
+            return False
+        _PLAN_LISTING_REFRESHES[include_terminal] = threading.Event()
+
+    # The generation the answer is built under: a write that lands while
+    # the refresh runs must not be undone by its write-back.
+    generation = _server._plans_cache_generation()
+
+    def _refresh() -> None:
+        started = time.monotonic()
+        try:
+            if not _server.PLANS_DIR.exists():
+                result: List[Dict[str, Any]] = []
+                provenance = _empty_listing_provenance()
+            else:
+                result, provenance = _list_plans_impl(None, include_terminal)
+        except PlansDataPlaneMismatch:
+            # The refusal is the answer now.  Drop the cached listing so
+            # the next reader refuses too, instead of being handed the
+            # payload of a world that can no longer answer.
+            _server.invalidate_plans_cache()
+            _server.logger.warning(
+                "[plans] the background refresh of the listing refused: the "
+                "state database no longer describes the plans tree; the "
+                "cached listing was dropped",
+            )
+            return
+        except Exception:  # noqa: BLE001 — a failed refresh keeps the answer
+            _server.logger.exception(
+                "[plans] the background refresh of the listing failed; the "
+                "listing on hand is kept",
+            )
+            return
+        else:
+            _remember_listing_provenance(include_terminal, provenance)
+            _server._write_plans_cache(
+                include_terminal, result, generation=generation
+            )
+        finally:
+            with _PLAN_LISTING_REFRESH_LOCK:
+                _PLAN_LISTING_REFRESHES.pop(include_terminal, None)
+            duration = time.monotonic() - started
+            if duration >= _PLAN_LISTING_REFRESH_WARN_SECONDS:
+                _server.logger.warning(
+                    "[plans] the background refresh of the listing took %.3fs",
+                    duration,
+                )
+
+    threading.Thread(
+        target=_refresh,
+        name="pdt-plans-listing-refresh",
+        daemon=True,
+    ).start()
+    return True
+
+
 @router.get("/api/plans")
 def list_plans(
     request: Request,
@@ -2974,6 +3095,16 @@ def list_plans(
         _mark_listing_degraded(response, cached)
         _mark_listing_provenance(response, cached, include_terminal)
         return cached
+    # The answer has gone stale but it is still an answer: hand it out at
+    # once and rebuild it behind the request.  The sidebar's poll is
+    # every thirty seconds and the rebuild takes seconds — a poll that
+    # waited for the rebuild would be a poll that arrives late.
+    stale = _server._stale_plans_cache(include_terminal)
+    if stale is not None:
+        _mark_listing_degraded(response, stale)
+        _mark_listing_provenance(response, stale, include_terminal)
+        _refresh_plan_listing_in_background(include_terminal)
+        return stale
     # Fast-path: empty PLANS_DIR — skip the state-machine open + DB scan +
     # bulk snapshot entirely. A fresh install with no plans (or a runtime
     # where PLANS_DIR hasn't been populated yet) hits this on every
@@ -2989,13 +3120,7 @@ def list_plans(
         # plans".
         _remember_listing_provenance(
             include_terminal,
-            _listing_provenance(
-                _data_source_block(
-                    LIST_DATA_SOURCE_DIRECTORY,
-                    _resolved_state_db_path(request),
-                    0,
-                )
-            ),
+            _empty_listing_provenance(request),
         )
         _server._write_plans_cache(include_terminal, empty)
         _mark_listing_provenance(response, empty, include_terminal)

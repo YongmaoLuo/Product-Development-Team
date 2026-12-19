@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Mapping
@@ -67,6 +68,12 @@ from process_identity import executable_identity
 
 #: Name of the ledger file inside a plan directory.
 LEDGER_FILENAME = "process_ledger.jsonl"
+
+#: The line breaks a text reader counts as one.  A ledger is JSONL, so
+#: its lines end with ``\n``; the other two are what the text reader
+#: would have split on as well, and a ledger read in pieces has to be
+#: split the same way a ledger read in one go is.
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
 
 #: Name of the *legacy* ledger file inside a plan directory.
 #:
@@ -468,6 +475,84 @@ def _read_jsonl_events(path: Path) -> List[Dict[str, Any]]:
     return events
 
 
+def _read_jsonl_events_range(
+    path: Path, offset: int, size: int
+) -> Tuple[List[Dict[str, Any]], int]:
+    """The events between two offsets, and the offset the reader may keep.
+
+    Only the **complete** lines are read.  A line whose newline has not
+    been written yet is a torn tail: it is left where it is, the offset
+    stops at the end of the last line that was complete, and the next
+    call reads the tail again — whole, once the rest of it has arrived.
+
+    The lines are split the way the text reader splits them (on ``\\n``,
+    on ``\\r`` and on ``\\r\\n``), so a ledger read in pieces and a
+    ledger read in one go are the same ledger.  A line that cannot be
+    parsed is skipped, exactly as the whole-file reader skips it.
+    """
+    global _LIVE_RECORDS_BYTES_READ
+    if size <= offset:
+        return [], offset
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            chunk = handle.read(size - offset)
+    except OSError:
+        return [], offset
+    _LIVE_RECORDS_BYTES_READ += len(chunk)
+    if not chunk:
+        return [], offset
+
+    # The last line that is **complete** ends at the last line break.
+    # The bytes after it are a line that is still being written.
+    end = max(chunk.rfind(b"\n"), chunk.rfind(b"\r"))
+    if end < 0:
+        return [], offset
+    consumed = offset + end + 1
+    text = chunk[: end + 1].decode("utf-8", errors="replace")
+
+    events: List[Dict[str, Any]] = []
+    for line in _LINE_BREAK.split(text):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except (TypeError, ValueError):
+            continue  # a torn line; the rest of the ledger still reads
+        if isinstance(parsed, dict):
+            events.append(parsed)
+    return events, consumed
+
+
+def _last_complete_offset(path: Path, size: int) -> int:
+    """Where the last **complete** line of the ledger ends, in bytes.
+
+    A ledger whose last line was only half written has no line break at
+    its end, and the half line is not consumed: it is read again when
+    the rest of it arrives.  The search runs backwards so that a ledger
+    of any size is answered without reading all of it.
+    """
+    if size <= 0:
+        return 0
+    window = 65536
+    position = size
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return 0
+    with handle:
+        while position > 0:
+            start = max(0, position - window)
+            handle.seek(start)
+            chunk = handle.read(position - start)
+            index = max(chunk.rfind(b"\n"), chunk.rfind(b"\r"))
+            if index >= 0:
+                return start + index + 1
+            position = start
+    return 0
+
+
 def _legacy_cmdline(value: Any) -> Tuple[str, ...]:
     """Command line from a legacy entry, normalised to a tuple.
 
@@ -645,6 +730,334 @@ def _record_from_event(event: Mapping[str, Any]) -> Optional[ProcessRecord]:
         return None
 
 
+def _fold_event(live: Dict[int, ProcessRecord], event: Mapping[str, Any]) -> None:
+    """Apply one event to a live set.
+
+    The rule is the one the fold has always had: a **spawn** puts the
+    record in (a later spawn of the same pid replaces it), an **exit**
+    takes it out, and every other event leaves the set alone.  An exit
+    for a pid that was never spawned takes nothing out — it is evidence
+    that something happened, not a live process.
+    """
+    if event.get("event") == EVENT_SPAWN:
+        record = _record_from_event(event)
+        if record is None or record.pid <= 0:
+            return
+        live[record.pid] = record
+        return
+    if not _is_terminal(event):
+        return
+    pid = event.get("pid")
+    if pid is None:
+        nested = event.get("record")
+        pid = nested.get("pid") if isinstance(nested, Mapping) else None
+    if pid is None:
+        return
+    live.pop(_as_int(pid, -1), None)
+
+
+# ---------------------------------------------------------------------------
+# The live set's cache
+# ---------------------------------------------------------------------------
+#
+# The ledger is append-only and the reader asked the same question over
+# and over.  On 2026-12-19 the largest ledgers were 45MB, and every
+# ``live_records()`` read all of it — line by line, ``json.loads`` per
+# line — to answer "which pids are still running".  The scheduler's tick
+# asks that question for every plan on its roster, several times a
+# second, and the answer does not change between two of the asks: so the
+# cost was paid again and again for the same answer.
+#
+# The cache below keeps the **fold** instead of the file.  A fold over
+# an append-only stream can be carried forward: only the bytes that
+# were appended since the last read are read, and the fold is applied
+# to them.  The answer is the same answer — the fold is the same fold,
+# over the same events, in the same order.
+#
+# The rule that keeps this honest: the cached fold is the fold of the
+# bytes that were actually read.  A file that is rewritten in place, a
+# file that shrinks, a file that is replaced by another one — none of
+# them is an append, and none of them may be folded onto the old
+# answer.  Each of them drops the cache, and the ledger is read again
+# from the beginning.
+
+
+#: How many bytes of the ledger's head are kept, to notice a rewrite.
+#:
+#: The size and the mtime catch most rewrites; the head catches the
+#: rest — a file that was replaced by a *longer* one, for instance,
+#: which would otherwise look like an append.
+_HEAD_BYTES = 256
+
+#: How many bytes in front of the consumed offset are kept, to notice a
+#: rewrite that the head cannot see.
+#:
+#: A page.  The head covers the start of the file; this covers the end
+#: of what has been consumed.  Together they are the two edges a
+#: rewrite has to keep identical to pass for an append — and a rewrite
+#: that keeps **both** edges identical while changing the middle is
+#: still possible (see the report's uncertainty section).
+_ANCHOR_BYTES = 4096
+
+#: The cached folds, by the plan directory's real path.
+_LIVE_RECORDS_CACHE: Dict[str, "_LiveRecordsCacheEntry"] = {}
+
+#: The lock that guards the cache's bookkeeping.  It is held for the
+#: bookkeeping only — never while a ledger is being read, which takes a
+#: third of a second on a ledger of this size.
+_LIVE_RECORDS_LOCK = threading.Lock()
+
+#: How many ledgers the cache keeps.  A backend that serves thousands
+#: of plans must not keep thousands of folds alive for ever, and the
+#: least recently used ones are the ones that will be asked for last.
+_LIVE_RECORDS_CACHE_LIMIT = 64
+
+#: How many bytes the readers have read, in total.  It is a diagnostic
+#: only: it is what makes "the ledger is not read from the beginning
+#: any more" a fact that can be asserted rather than believed.
+_LIVE_RECORDS_BYTES_READ = 0
+
+
+class _LiveRecordsCacheEntry:
+    """One ledger's fold: where the reader is, and what it has folded.
+
+    ``live`` is the fold of the **event log alone**; ``live_with_legacy``
+    is the fold of the legacy file's events followed by the event log's.
+    Both are kept, because which one is the answer depends on the event
+    log: once it records a spawn it is the whole truth, and the legacy
+    file's processes — which may have been reaped long ago — are no
+    longer part of the live set.
+
+    The lock is the entry's own: two threads asking about the same
+    ledger take turns, and two threads asking about two different
+    ledgers do not wait for each other at all.
+    """
+
+    __slots__ = (
+        "lock",
+        "ready",
+        "dev",
+        "ino",
+        "head",
+        "anchor",
+        "offset",
+        "seen_size",
+        "seen_mtime_ns",
+        "has_spawn",
+        "live",
+        "live_with_legacy",
+        "legacy_sig",
+        "used_at",
+    )
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.ready = False
+        self.dev = 0
+        self.ino = 0
+        self.head = b""
+        self.anchor = b""
+        self.offset = 0
+        self.seen_size = 0
+        self.seen_mtime_ns = 0
+        self.has_spawn = False
+        self.live: Dict[int, ProcessRecord] = {}
+        self.live_with_legacy: Dict[int, ProcessRecord] = {}
+        self.legacy_sig: Tuple[Any, ...] = ()
+        self.used_at = 0.0
+
+    def answer(self) -> Dict[int, ProcessRecord]:
+        """The live set the ledger says is true."""
+        return self.live if self.has_spawn else self.live_with_legacy
+
+    def reset(self) -> None:
+        """Forget everything: there is no ledger to fold."""
+        self.ready = False
+        self.dev = 0
+        self.ino = 0
+        self.head = b""
+        self.anchor = b""
+        self.offset = 0
+        self.seen_size = 0
+        self.seen_mtime_ns = 0
+        self.has_spawn = False
+        self.live = {}
+        self.live_with_legacy = {}
+        self.legacy_sig = ()
+
+
+def _live_records_key(plan_dir: Any) -> str:
+    """The cache key of one plan's live set: the directory's real path."""
+    try:
+        return os.path.realpath(str(plan_dir))
+    except (OSError, TypeError, ValueError):
+        return str(plan_dir)
+
+
+def _prune_live_records_cache(keep: str = "") -> None:
+    """Drop the least recently used folds; the cache must not grow for ever.
+
+    Called with the cache's lock held.
+    """
+    if len(_LIVE_RECORDS_CACHE) <= _LIVE_RECORDS_CACHE_LIMIT:
+        return
+    stale = sorted(
+        (key for key in _LIVE_RECORDS_CACHE if key != keep),
+        key=lambda key: _LIVE_RECORDS_CACHE[key].used_at,
+    )
+    for key in stale[: len(_LIVE_RECORDS_CACHE) - _LIVE_RECORDS_CACHE_LIMIT]:
+        _LIVE_RECORDS_CACHE.pop(key, None)
+
+
+def _live_records_entry(key: str) -> _LiveRecordsCacheEntry:
+    """The entry one plan's fold is kept in, created when it is not there."""
+    with _LIVE_RECORDS_LOCK:
+        entry = _LIVE_RECORDS_CACHE.get(key)
+        if entry is None:
+            entry = _LiveRecordsCacheEntry()
+            _LIVE_RECORDS_CACHE[key] = entry
+        entry.used_at = time.monotonic()
+        _prune_live_records_cache(keep=key)
+        return entry
+
+
+def _legacy_signature(plan_dir: Any) -> Tuple[Any, ...]:
+    """A fingerprint of the legacy ledger file.
+
+    The legacy file is a whole-file dict, not an append-only log, so it
+    is not folded forward: when it changes, the fold that used it is
+    rebuilt from the beginning.
+    """
+    path = legacy_ledger_path(plan_dir)
+    try:
+        status = path.stat()
+    except OSError:
+        return ()
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
+
+
+def _read_head(path: Path) -> bytes:
+    """The first bytes of the ledger, as far as it has them."""
+    try:
+        with path.open("rb") as handle:
+            return handle.read(_HEAD_BYTES)
+    except OSError:
+        return b""
+
+
+def _read_anchor(path: Path, offset: int) -> bytes:
+    """The bytes that end at ``offset`` — the window the reader stopped at.
+
+    The head says what the file **starts** with; the anchor says what it
+    ended with, up to where the reader was.  A file rewritten in place
+    can keep its head byte for byte and still differ further down — the
+    2026-12-19 incident: a regenerated spawn event whose ``created_at``
+    float grew a digit, 382 bytes into the file, so the first 256 bytes
+    were identical and the file only *looked* like an append.  The fold
+    was then carried forward from an offset that no longer fell on a
+    line boundary, and one event was **silently dropped**.
+
+    The anchor is what catches that: the window in front of the offset
+    is compared on every call, and a rewrite that moved it is a
+    rewrite.  Reading it costs one seek and one window — never the
+    whole file, which is the cost this reader exists to avoid.
+    """
+    if offset <= 0:
+        return b""
+    start = max(0, offset - _ANCHOR_BYTES)
+    try:
+        with path.open("rb") as handle:
+            handle.seek(start)
+            return handle.read(offset - start)
+    except OSError:
+        return b""
+
+
+def _live_records_rebuild(
+    plan_dir: Any, entry: _LiveRecordsCacheEntry, status: Any
+) -> None:
+    """Read the ledger from the beginning and fold it again.
+
+    The whole-file reader is used, so the answer is the answer the
+    uncached reader gave — event for event, in the same order.  A
+    ``status`` of ``None`` means there is no event log at all: the
+    legacy file is then the only history there is.
+    """
+    global _LIVE_RECORDS_BYTES_READ
+    path = ledger_path(plan_dir)
+    if status is None:
+        events: List[Dict[str, Any]] = []
+        size = 0
+        dev = 0
+        ino = 0
+        mtime_ns = 0
+        head = b""
+    else:
+        _LIVE_RECORDS_BYTES_READ += int(status.st_size)
+        events = _read_jsonl_events(path)
+        size = int(status.st_size)
+        dev = status.st_dev
+        ino = status.st_ino
+        mtime_ns = status.st_mtime_ns
+        head = _read_head(path)
+    has_spawn = any(event.get("event") == EVENT_SPAWN for event in events)
+
+    legacy_live: Dict[int, ProcessRecord] = {}
+    legacy_sig: Tuple[Any, ...] = ()
+    if not has_spawn:
+        # The legacy file is only the truth while the event log has
+        # nothing to say; once the log records a spawn it is the whole
+        # truth and the old file's processes may have been reaped long
+        # ago.
+        for event in _read_legacy_events(plan_dir):
+            _fold_event(legacy_live, event)
+        legacy_sig = _legacy_signature(plan_dir)
+
+    live: Dict[int, ProcessRecord] = {}
+    with_legacy: Dict[int, ProcessRecord] = dict(legacy_live)
+    for event in events:
+        _fold_event(live, event)
+        _fold_event(with_legacy, event)
+
+    entry.ready = True
+    entry.dev = dev
+    entry.ino = ino
+    entry.head = head
+    entry.offset = _last_complete_offset(path, size) if status else 0
+    entry.anchor = _read_anchor(path, entry.offset)
+    entry.seen_size = size
+    entry.seen_mtime_ns = mtime_ns
+    entry.has_spawn = has_spawn
+    entry.live = live
+    entry.live_with_legacy = with_legacy
+    entry.legacy_sig = legacy_sig
+
+
+def _live_records_extend(
+    plan_dir: Any, entry: _LiveRecordsCacheEntry, status: Any
+) -> None:
+    """Read the bytes that were appended since the last read, and fold them.
+
+    Only the **complete** lines are consumed: the offset stops at the
+    end of the last line that was whole, and a half-written line is
+    read again — and read whole — once the rest of it has arrived.
+    """
+    path = ledger_path(plan_dir)
+    events, consumed = _read_jsonl_events_range(
+        path, entry.offset, status.st_size
+    )
+    for event in events:
+        _fold_event(entry.live, event)
+        _fold_event(entry.live_with_legacy, event)
+        if event.get("event") == EVENT_SPAWN:
+            entry.has_spawn = True
+    entry.offset = consumed
+    entry.anchor = _read_anchor(path, entry.offset)
+    entry.seen_size = status.st_size
+    entry.seen_mtime_ns = status.st_mtime_ns
+    entry.head = _read_head(path)
+
+
 def live_records(plan_dir: Any) -> Dict[int, ProcessRecord]:
     """The processes the ledger says are still running, keyed by pid.
 
@@ -653,22 +1066,63 @@ def live_records(plan_dir: Any) -> Dict[int, ProcessRecord]:
     result is the answer to "what is still running for this plan" —
     the question that in-memory handles could only answer until the
     backend restarted.
+    The fold is **carried forward** rather than recomputed: the ledger
+    is append-only, so the events that were folded last time are still
+    there, and only the events that were appended since are read.  The
+    answer is the same answer — the same events, folded in the same
+    order — and a ledger that was rewritten rather than appended to is
+    read from the beginning again.
+
+    The caller gets its **own** dictionary: the fold is the cache's,
+    and a caller that changed it would change it for everybody else.
+    The records in it are shared, which is safe because every caller
+    reads the records and never writes to them.
     """
-    live: Dict[int, ProcessRecord] = {}
-    for event in read_events(plan_dir):
-        if event.get("event") == EVENT_SPAWN:
-            record = _record_from_event(event)
-            if record is None or record.pid <= 0:
-                continue
-            live[record.pid] = record
-            continue
-        if not _is_terminal(event):
-            continue
-        pid = event.get("pid")
-        if pid is None:
-            nested = event.get("record")
-            pid = nested.get("pid") if isinstance(nested, Mapping) else None
-        if pid is None:
-            continue
-        live.pop(_as_int(pid, -1), None)
-    return live
+    key = _live_records_key(plan_dir)
+    entry = _live_records_entry(key)
+    with entry.lock:
+        path = ledger_path(plan_dir)
+        try:
+            status = path.stat()
+        except OSError:
+            status = None
+
+        if status is None:
+            # No event log at all.  The legacy file is then the only
+            # history there is, and it is read whenever it changes.
+            if (
+                entry.ready
+                and entry.dev == 0
+                and _legacy_signature(plan_dir) == entry.legacy_sig
+            ):
+                return dict(entry.answer())
+            _live_records_rebuild(plan_dir, entry, None)
+            return dict(entry.answer())
+
+        head = _read_head(path)
+        # The window in front of the offset: a rewrite that moved it is
+        # a rewrite, even when the head is byte for byte the same.
+        anchor = _read_anchor(path, entry.offset)
+        if (
+            not entry.ready
+            or entry.dev != status.st_dev
+            or entry.ino != status.st_ino
+            or head[: len(entry.head)] != entry.head
+            or anchor != entry.anchor
+            or status.st_size < entry.seen_size
+            or (
+                status.st_size == entry.seen_size
+                and status.st_mtime_ns != entry.seen_mtime_ns
+            )
+            or (
+                not entry.has_spawn
+                and _legacy_signature(plan_dir) != entry.legacy_sig
+            )
+        ):
+            # Not an append: another file, a shorter file, a file
+            # rewritten in place, or a legacy file that changed.  Each
+            # of them is read again from the beginning.
+            _live_records_rebuild(plan_dir, entry, status)
+        elif status.st_size > entry.seen_size:
+            _live_records_extend(plan_dir, entry, status)
+        return dict(entry.answer())

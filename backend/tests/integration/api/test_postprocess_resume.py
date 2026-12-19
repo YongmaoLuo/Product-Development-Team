@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 import pytest
 from fastapi.testclient import TestClient
@@ -237,6 +238,53 @@ def _wait_for_phase(db_path: Path, phase: str, timeout: float = 15.0) -> str:
     return current
 
 
+def _wait_for_budget_outcome(
+    plan_dir: Path, outcome: str, timeout: float = 15.0
+) -> Dict[str, Any]:
+    """Wait for the budget's history to carry ``outcome``; return the budget.
+
+    Parking the plan and recording the failed attempt are **two**
+    steps, and they happen in that order: the phase is committed to the
+    database first, the budget is written afterwards.  A reader that
+    looks at the budget the moment the phase flips can therefore read
+    the budget from **before** the record landed — the phase says the
+    attempt failed and the budget says nothing about it yet.
+
+    That is a race in the **reading**, not in the writing: the budget
+    is written whole (a temporary file and an ``os.replace``), so it
+    is never half-written — it is simply the previous version for a
+    moment.  So the wait is for the *outcome* to appear, bounded like
+    every other wait in this file, and the assertions that follow are
+    the same ones as before.
+    """
+    deadline = time.monotonic() + timeout
+    budget: Optional[Dict[str, Any]] = None
+    while True:
+        try:
+            budget = json.loads(
+                (plan_dir / "postprocess_retries.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, ValueError):
+            budget = None
+        if budget is not None:
+            outcomes = [
+                entry.get("outcome") for entry in budget.get("history") or []
+            ]
+            if outcome in outcomes:
+                return budget
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if budget is None:
+        # Nothing was ever written: say so the way the plain read did.
+        return json.loads(
+            (plan_dir / "postprocess_retries.json").read_text(encoding="utf-8")
+        )
+    return budget
+
+
 def test_a_resumed_stage_that_dies_early_parks_the_plan_again(
     env, client, monkeypatch,
 ):
@@ -273,9 +321,7 @@ def test_a_resumed_stage_that_dies_early_parks_the_plan_again(
         "postprocess_failed"
     )
     # The budget says the attempt was spent and it failed.
-    budget = json.loads(
-        (plan_dir / "postprocess_retries.json").read_text(encoding="utf-8")
-    )
+    budget = _wait_for_budget_outcome(plan_dir, "failed")
     assert budget["retries_used"] == 1
     outcomes = [
         entry.get("outcome") for entry in budget.get("history") or []

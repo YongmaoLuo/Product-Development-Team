@@ -411,9 +411,9 @@ class _World:
         """Return the plans that are waiting, by plan id."""
         return sorted(str(row["plan_id"]) for row in self.facts.queued_plans())
 
-    def used(self) -> int:
+    def used(self, active_rows: Any = None) -> int:
         """Return how many plans hold compute."""
-        return int(self.ledger.used())
+        return int(self.ledger.used(active_rows=active_rows))
 
     def evicted(self) -> List[str]:
         """Return the plans whose row carries an eviction verdict."""

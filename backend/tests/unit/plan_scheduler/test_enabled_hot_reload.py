@@ -161,15 +161,15 @@ class FakeLedger:
         self._used = int(used)
         self.reconciled = 0
 
-    def used(self) -> int:
+    def used(self, active_rows: Any = None) -> int:
         """How many slots are taken."""
         return self._used
 
-    def reconcile(self) -> None:
+    def reconcile(self, active_rows: Any = None) -> None:
         """Bring the slots in line with the facts."""
         self.reconciled += 1
 
-    def workspace_busy(self, key: Any) -> bool:
+    def workspace_busy(self, key: Any, active_rows: Any = None) -> bool:
         """No workspace of the case's is taken."""
         return False
 

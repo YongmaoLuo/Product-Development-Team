@@ -11,6 +11,27 @@
 
 ### 修复
 
+- **调度读路径不再把同一份状态反复读一遍
+  （`backend/process_ledger.py`、`backend/plan_scheduler/engine.py`、
+  `backend/plan_scheduler/capacity.py`、`backend/routes/scheduler.py`、
+  `backend/routes/verification.py`、
+  `backend/state_machine/repositories/verification_repository.py`、
+  `backend/server.py`）。**
+  2026-12-19，面板的轮询跑赢了它等的那个答案：最大的几个计划的进程账本有
+  45MB，而每次读都把整个文件逐行解一遍；一次快照要读三遍计划事实（队列里
+  每多一个等待计划就再读一遍）；`/api/scheduler/state` 由「发现缓存过期的那
+  个请求」自己重建（12–57s）；`/api/plans` 的缓存只有 2 秒，而侧栏每 30 秒
+  轮询一次 —— 于是侧栏永远吃不到缓存。
+  **账本的 fold 现在是往前带的**：只读上次之后追加的字节；被「改写」而不是
+  「追加」的账本会从头再读一遍。**一次快照只读一遍计划事实**，把答案交给
+  计数、运行视图和队列。**过期的读模型立刻发出去**，由它自己的线程重建；而
+  **状态已经变了**的读模型仍由发现它的那次请求重建 —— 所以写之后的下一次读
+  就能看到新值。**`/api/plans` 的缓存改成侧栏自己的轮询周期**，
+  `/api/scheduler/plan/{id}/detail` 也加了缓存。**验证进度只读一遍那一行**，
+  轮次日志的扫描在日志没动时就沿用上一次的结果。
+  在 48MB 的账本上实测：整文件 fold 每次 1.22s；往前带的 fold 是 1.5ms，
+  追加之后 2.4ms（读 490 字节，而不是 48MB）。
+
 - **配额恢复只听 routing 表点名的 provider，配额判定也会记下各 provider 当时的读数
   （`backend/provider_routing.py`、`backend/quota_resume.py`、
   `backend/provider_order.py`、`backend/capacity_wait.py`、
@@ -1632,14 +1653,15 @@
     `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256`。**元素仍未恢复**：那个文件的
     内容本身就是上面那条已知遗留 —— 本分支侧的镜像写机器没有进合并树 ——
     而如今被钉住的字节正是没有它的那些。
-    **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
-    （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
-    即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3100`
+    **冻结基线已前移，但这不等于元素回来**：两处 pin 现在钉住的是该文件当前的
+    sha256（`071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`；
+    本次合并落地时本分支批准态的值是
+    `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3183`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3203`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

@@ -4978,6 +4978,18 @@ def _read_latest_vp_start(plan_dir: Path, vp_id: str) -> Optional[str]:
     return None
 
 
+#: The cached ``vp_start`` scans, by the plan's directory.
+#:
+#: The value is the fingerprint of the log files the scan read and the
+#: answer it gave.  The logs are append-only, so a fingerprint that has
+#: not moved means the answer has not moved either.
+_VP_STARTS_CACHE: Dict[str, Tuple[Tuple[Any, ...], Dict[str, str]]] = {}
+
+#: The lock that guards the cache's bookkeeping.  It is held for the
+#: bookkeeping only — never while the logs are being scanned.
+_VP_STARTS_LOCK = threading.Lock()
+
+
 def _read_all_vp_starts(plan_dir: Path) -> Dict[str, str]:
     """Return ``{vp_id: latest_started_at_iso}`` for every VP with a
     ``vp_start`` event in the verification round logs.
@@ -4997,6 +5009,13 @@ def _read_all_vp_starts(plan_dir: Path) -> Dict[str, str]:
     ``<name>.1`` … ``<name>.N`` and the live file.  All of them are
     scanned — a rotation moves the *old* entries out of the live file,
     and a ``vp_start`` that was rotated out is still a ``vp_start``.
+
+    The scan is **cached** against the log files themselves: the answer
+    is a function of the files, and the files are append-only.  The
+    fingerprint is every log file's name, size and modification time, so
+    a log that grew, a log that was rotated and a log that was added are
+    all noticed — and a scan that is repeated for a log that has not
+    changed is not repeated.
     """
     logs_dir = plan_dir / "logs"
     if not logs_dir.exists():
@@ -5017,6 +5036,13 @@ def _read_all_vp_starts(plan_dir: Path) -> Dict[str, str]:
     # today's round-2 file and supplied stale timestamps (same root
     # cause as the _read_latest_vp_start fix).
     log_files.sort(key=_log_mtime)
+
+    fingerprint = _vp_starts_fingerprint(log_files)
+    cache_key = str(plan_dir)
+    with _VP_STARTS_LOCK:
+        entry = _VP_STARTS_CACHE.get(cache_key)
+        if entry is not None and entry[0] == fingerprint:
+            return dict(entry[1])
 
     starts: Dict[str, str] = {}
     for log_file in log_files:
@@ -5050,7 +5076,27 @@ def _read_all_vp_starts(plan_dir: Path) -> Dict[str, str]:
                         starts[vp_id] = ts
         except OSError:
             continue
+
+    with _VP_STARTS_LOCK:
+        _VP_STARTS_CACHE[cache_key] = (fingerprint, dict(starts))
     return starts
+
+
+def _vp_starts_fingerprint(log_files: List[Any]) -> Tuple[Any, ...]:
+    """The fingerprint of the round logs the scan reads.
+
+    Every file's name, size and modification time: a log that grew, a
+    log that was rotated away and a log that was added are all noticed.
+    """
+    marks: List[Any] = []
+    for log_file in log_files:
+        try:
+            status = os.stat(log_file)
+        except OSError:
+            marks.append((str(log_file), 0, 0))
+            continue
+        marks.append((str(log_file), status.st_size, status.st_mtime_ns))
+    return tuple(marks)
 
 
 def _read_latest_round_state(
@@ -5483,6 +5529,24 @@ def _derive_vp_buckets(
     }
 
 
+def _repair_stale_terminal_state(
+    verification_repo: Any, plan_id: str, row: Optional[Dict[str, Any]]
+) -> Optional[str]:
+    """Heal a stale terminal state, using the row the caller already read.
+
+    The repository takes the row as an argument so that the repair does
+    not read the same row a second time — the row is a big one, and the
+    read decodes twelve JSON columns.  A repository that does not know
+    the argument is called the old way, so the behaviour is the same
+    either way.
+    """
+    repair = verification_repo.repair_stale_terminal_state
+    try:
+        return repair(plan_id, row=row)
+    except TypeError:
+        return repair(plan_id)
+
+
 def _verification_progress_body(
     plan_id: str, sm: Optional[Tuple[Any, ...]],
 ) -> dict:
@@ -5530,43 +5594,63 @@ def _verification_progress_body(
     # the docstring above). It no longer mirrors the verdict into
     # ``plan_routing.verification`` — that column is not a state source
     # any more, so mirroring into it would be a second, unread answer.
-    if sm is not None:
-        _, _routing, _execution, verification_repo, _artifact = sm
-        if verification_repo is not None and hasattr(
-            verification_repo, "repair_stale_terminal_state"
-        ):
-            try:
-                previous = verification_repo.repair_stale_terminal_state(plan_id)
-                if previous is not None:
-                    import logging
-                    logging.getLogger(__name__).info(
-                        "[verification_progress_read] auto-repair plan=%s "
-                        "previous_status=%s",
-                        plan_id, previous,
-                    )
-            except Exception as exc:
-                # Repair is best-effort; the read continues with the
-                # row as-is and PlanState's "pending" default will
-                # only matter if no verdict is recoverable.
-                import logging
-                logging.getLogger(__name__).warning(
-                    "[verification_progress_read] repair failed plan=%s: %s",
-                    plan_id, exc,
-                )
-
     # ``progress_state`` is stored as a parsed JSON column on the
     # ``plan_verification`` SQLite row (via VerificationRepository).
     # The legacy on-disk JSON file is no longer written — reads must
     # go through the repository layer.
+    #
+    # The row is read **once**.  It is a big one — twelve JSON columns
+    # are decoded on every read — and two places below want it: the
+    # repair that heals a stale terminal state, and the progress state
+    # and the verdict table the answer is built from.  Reading it twice
+    # decoded those twelve columns twice for the same row.
     progress: Dict[str, Any] = {}
     verification_row: Optional[Dict[str, Any]] = None
     if sm is not None:
         _, _routing, _execution, verification_repo, _artifact = sm
         if verification_repo is not None:
-            try:
-                verification_row = verification_repo.summary(plan_id)
-            except Exception:
-                verification_row = None
+            reader = getattr(verification_repo, "current", None) or getattr(
+                verification_repo, "summary", None
+            )
+            if reader is not None:
+                try:
+                    verification_row = reader(plan_id)
+                except Exception:
+                    verification_row = None
+            if verification_repo is not None and hasattr(
+                verification_repo, "repair_stale_terminal_state"
+            ):
+                try:
+                    previous = _repair_stale_terminal_state(
+                        verification_repo, plan_id, verification_row
+                    )
+                    if previous is not None:
+                        import logging
+                        logging.getLogger(__name__).info(
+                            "[verification_progress_read] auto-repair plan=%s "
+                            "previous_status=%s",
+                            plan_id, previous,
+                        )
+                        if verification_row is not None:
+                            # The repair **wrote**: the row on hand is
+                            # the one from before it, so the row is read
+                            # again — the answer has to show the healed
+                            # status.  This is the rare path; the
+                            # everyday one reads the row once.
+                            try:
+                                verification_row = reader(plan_id)
+                            except Exception:
+                                verification_row = None
+                except Exception as exc:
+                    # Repair is best-effort; the read continues with the
+                    # row as-is and PlanState's "pending" default will
+                    # only matter if no verdict is recoverable.
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "[verification_progress_read] repair failed plan=%s: %s",
+                        plan_id, exc,
+                    )
+
             if isinstance(verification_row, dict):
                 column_value = verification_row.get("progress_state")
                 if isinstance(column_value, dict):

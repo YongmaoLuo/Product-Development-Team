@@ -584,7 +584,7 @@ class CapacityLedger:
     # The reconciliation
     # ------------------------------------------------------------------
 
-    def reconcile(self) -> Dict[str, Any]:
+    def reconcile(self, active_rows: Any = None) -> Dict[str, Any]:
         """Make ``scheduler_slot`` say what the plan facts say.
 
         A working plan with no slot row gets one, stamped with the
@@ -611,6 +611,11 @@ class CapacityLedger:
         moment the write lock was taken — and the read inside the
         transaction is the one that counts.
 
+        ``active_rows`` are the working plans the caller has already
+        read.  Passing them saves the light read from asking the facts
+        again; the read **inside** the transaction is made all the
+        same, because that is the read that decides what is written.
+
         Returns:
             A summary of what the reconciliation did: ``used`` (how many
             plans hold compute), ``added`` (the plans whose slot row was
@@ -623,7 +628,7 @@ class CapacityLedger:
 
         # The light read: the working plans and the slot rows, taken
         # without the write lock.
-        active = self._active_ids()
+        active = self._active_ids(active_rows)
         slots = self._slot_rows(conn)
         lease = self._oversubscribe_lease_holder()
         stale_lease = (
@@ -693,7 +698,7 @@ class CapacityLedger:
     # The used count
     # ------------------------------------------------------------------
 
-    def used(self) -> int:
+    def used(self, active_rows: Any = None) -> int:
         """Return how many plans hold compute.
 
         The unit is the plan: the execution side and the verification
@@ -703,11 +708,14 @@ class CapacityLedger:
         is the record of *when* each of those plans took its slot, not
         the count itself.
 
+        ``active_rows`` are the working plans the caller has already
+        read; passing them saves a second read of the facts.
+
         Returns:
             The number of plans holding compute.  Zero when nothing is
             working.
         """
-        return len(self._active_ids())
+        return len(self._active_ids(active_rows))
 
     # ------------------------------------------------------------------
     # The eviction candidates
@@ -831,7 +839,7 @@ class CapacityLedger:
     # The workspace
     # ------------------------------------------------------------------
 
-    def workspace_busy(self, key: Any) -> bool:
+    def workspace_busy(self, key: Any, active_rows: Any = None) -> bool:
         """Return whether a directory is taken by a working plan.
 
         The rule is about compute, not about order: a plan in the queue
@@ -842,6 +850,10 @@ class CapacityLedger:
 
         Args:
             key: the workspace key to ask about.
+            active_rows: the working plans the caller has already read;
+                passing them saves a second read of the facts.  The line
+                asks this question once per waiting plan, and the facts
+                are the same answer every time.
 
         Returns:
             ``True`` when a working plan holds that directory.
@@ -853,7 +865,7 @@ class CapacityLedger:
             return False
         target = _workspace_key_of(raw)
 
-        for row in self._active_rows():
+        for row in self._active_rows(active_rows):
             active_key = _field(row, "workspace")
             if active_key is None:
                 continue
@@ -1096,15 +1108,21 @@ class CapacityLedger:
     # The internals
     # ------------------------------------------------------------------
 
-    def _active_rows(self) -> List[Dict[str, Any]]:
-        """The plans that are working, as the facts derive them."""
-        rows = self._facts.active_plans()
+    def _active_rows(self, active_rows: Any = None) -> List[Dict[str, Any]]:
+        """The plans that are working, as the facts derive them.
+
+        ``active_rows`` are the rows the caller has already read; when
+        they are given, the facts are not asked again.  Reading them
+        once and handing the answer around is what keeps the tick from
+        asking the same question once per waiting plan.
+        """
+        rows = self._facts.active_plans() if active_rows is None else active_rows
         return [row for row in rows if _field(row, "plan_id")]
 
-    def _active_ids(self) -> List[str]:
+    def _active_ids(self, active_rows: Any = None) -> List[str]:
         """The ids of the plans that are working, each of them once."""
         seen: List[str] = []
-        for row in self._active_rows():
+        for row in self._active_rows(active_rows):
             plan_id = str(_field(row, "plan_id", ""))
             if plan_id and plan_id not in seen:
                 seen.append(plan_id)

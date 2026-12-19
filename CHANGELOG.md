@@ -12,6 +12,34 @@ and this project adheres to
 
 ### Fixed
 
+- **The scheduler's read path stopped reading the same state again and again
+  (`backend/process_ledger.py`, `backend/plan_scheduler/engine.py`,
+  `backend/plan_scheduler/capacity.py`, `backend/routes/scheduler.py`,
+  `backend/routes/verification.py`,
+  `backend/state_machine/repositories/verification_repository.py`,
+  `backend/server.py`).**
+  On 2026-12-19 the panel's poll outran the answer it was waiting for: the
+  process ledger of the largest plans was 45MB and every read of it parsed
+  the whole file, one snapshot read the plan facts three times (and once more
+  per waiting plan), `/api/scheduler/state` rebuilt its document in the
+  request that found it stale (12–57s), and `/api/plans` was cached for two
+  seconds while the sidebar polls every thirty — so the sidebar never saw a
+  hit.
+  **The ledger's fold is now carried forward** instead of recomputed: only
+  the bytes appended since the last read are read, and a ledger that was
+  rewritten rather than appended to is read again from the beginning. **One
+  snapshot reads the plan facts once** and hands the answer to the count, the
+  running view and the line. **A stale read model is handed out at once** and
+  a thread of its own rebuilds it, while a state that has *moved on* is
+  still rebuilt by the request that found it — so a write is visible in the
+  very next read. **`/api/plans` is cached for the sidebar's own poll
+  period**, and `/api/scheduler/plan/{id}/detail` is cached too. **The
+  verification progress reads its row once** and carries the round-log scan
+  forward as long as the logs have not moved.
+  Measured on a 48MB ledger: the whole-file fold took 1.22s per read; the
+  carried-forward fold takes 1.5ms, and 2.4ms after an append (490 bytes
+  read instead of 48MB).
+
 - **The quota resume only listens to the providers the routing table
   names, and a quota verdict now says what each provider's meter said
   (`backend/provider_routing.py`, `backend/quota_resume.py`,
@@ -2315,14 +2343,15 @@ half the readers never see.*
     unrestored**: that file's content is itself the known leftover named
     above — the branch's mirror write machine is not in the merged tree — and
     the bytes now pinned are the ones without it. **The baselines have moved
-    forward, and that is not the element coming back**: both pins were
-    advanced to the branch's approved state
-    (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
-    the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3100`
+    forward, and that is not the element coming back**: both pins hold the
+    file's sha256 as it stands today
+    (`071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`;
+    the value the branch's approved state carried when this merge landed was
+    `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3183`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3203`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
