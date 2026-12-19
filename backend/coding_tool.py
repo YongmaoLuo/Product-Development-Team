@@ -4020,6 +4020,9 @@ def _raise_if_all_blocked_are_manual_topup(
         providers=names,
         needs_manual_topup=True,
         waited_sec=float(waited_sec),
+        # The readings travel with the verdict: the verdict says the
+        # chain ran dry, the readings say WHO was dry.
+        readings=_quota_readings(quota_map, names),
     )
 
 

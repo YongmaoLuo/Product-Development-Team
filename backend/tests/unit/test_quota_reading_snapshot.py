@@ -469,3 +469,37 @@ def test_the_probe_event_carries_the_readings():
     assert rows[0]["exhausted"] is True
     assert rows[1]["provider"] == "MiniMax Token Plan Huawei"
     assert rows[1]["remaining_pct"] == 42.5
+
+
+def test_the_signal_rebuilt_from_a_fact_carries_the_readings():
+    """The parent's rebuild of the child's fact keeps the readings.
+
+    The child cannot raise an exception in the parent — it says so with
+    a fact, and the parent rebuilds the typed signal from that fact. A
+    rebuild that dropped the readings would park the round with the
+    evidence gone, and the park line would say "the chain ran dry" with
+    nothing behind it.
+    """
+    from routes.verification import _quota_exhaustion_signal_from_fact
+
+    readings = [
+        {
+            "provider": "MiniMax Token Plan Huawei",
+            "exhausted": True,
+            "remaining_pct": 0.0,
+            "exhausted_tier": "five_hour",
+            "resets_at": "2026-12-19T09:30:00+00:00",
+            "unreadable": False,
+        },
+    ]
+    signal = _quota_exhaustion_signal_from_fact({
+        "providers": ["MiniMax Token Plan Huawei"],
+        "wait_kind": "window",
+        "wait_sec": 6203.0,
+        "waited_sec": 0.0,
+        "readings": readings,
+    })
+
+    assert signal.readings == readings
+    assert signal.kind == "window"
+    assert signal.wait_sec == pytest.approx(6203.0)

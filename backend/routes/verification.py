@@ -7277,6 +7277,11 @@ def _quota_exhaustion_signal_from_fact(
     with a fact; this rebuilds the signal from that fact, so the parent
     parks with the child's OWN answer — the kind of the wait and how
     long the window says is coming — and not with a guess.
+
+    The readings come across too.  They are the part of the answer that
+    says WHICH provider was dry, and a parent that rebuilt the verdict
+    without them would park the round with the evidence dropped — which
+    is the question the park is asked to answer, hours later.
     """
     data = payload if isinstance(payload, dict) else {}
     return QuotaWaitExhausted(
@@ -7284,6 +7289,7 @@ def _quota_exhaustion_signal_from_fact(
         waited_sec=float(data.get("waited_sec") or 0.0),
         kind=str(data.get("wait_kind") or "") or None,
         wait_sec=float(data.get("wait_sec") or 0.0),
+        readings=list(data.get("readings") or []),
     )
 
 

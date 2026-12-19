@@ -11265,12 +11265,19 @@ def _dispatch_round_in_child(
         # ``RuntimeError`` below was raised, and the ``isinstance``
         # arms that park the round never matched: a five-hour quota
         # window read as a crashed round.
+        #
+        # The readings come across with it.  They are the part of the
+        # answer that says WHICH provider was dry; a parent that
+        # rebuilt the verdict without them would park the round with
+        # the evidence dropped — and the park line would say "the chain
+        # ran dry" with nothing behind it.
         _quota = outcome.get("quota_exhaustion") or {}
         raise QuotaWaitExhausted(
             providers=list(_quota.get("providers") or []),
             waited_sec=float(_quota.get("waited_sec") or 0.0),
             kind=str(_quota.get("wait_kind") or "") or None,
             wait_sec=float(_quota.get("wait_sec") or 0.0),
+            readings=list(_quota.get("readings") or []),
         )
     if status == "failed":
         raise RuntimeError(
