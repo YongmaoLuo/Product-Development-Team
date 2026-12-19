@@ -64,12 +64,24 @@ from test_design_generator import TestDesignGenerator
 from test_design_refiner import TestDesignRefiner
 from test_design_reviewer import TestDesignReviewer
 from framework.ids import InvalidPlanIdError, derive_plan_id, validate_plan_id
-from plan_artifacts import BRANCH_VERIFICATION, PLAN_DOC_FILENAME, detect
+from plan_artifacts import (
+    BRANCH_VERIFICATION,
+    MACHINE_PLAN_FILENAME,
+    PLAN_DOC_FILENAME,
+    PlanSource,
+    detect,
+    resolve_plan_source,
+)
 from plan_state import (
     DEDICATED_PHASE_TRANSITIONS,
     PHASE_TRANSITIONS,
     VERIFICATION_PHASE_TRANSITIONS,
 )
+# 2026-12-19: 提前生成机器验证计划那条路上，provider 侧配额耗尽是一个**类型
+# 化**的信号（不是一句 ApiError）：它要一个「等」的答案，而不是「生成失败」。
+# ``capacity_wait`` 不 import server（只依赖标准库与 provider 侧的叶子模块），
+# 所以模块级导入不闭环。
+from capacity_wait import QuotaWaitExhausted
 
 # ``phase_vocabulary`` 是纯词汇模块（只依赖 logging / typing，不 import
 # ``plan_state``），所以这里可以安全地模块级导入：两个**写入口**也必须把
@@ -2812,6 +2824,406 @@ def generate_verification_plan(plan_id: str, req: _server.RefineRequest = None):
     return {
         "plan_id": plan_id,
         "document_path": PLAN_DOC_FILENAME,
+        "current_phase": state.get_current_phase(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 开发分支：提前生成机器验证计划（``verification_plan.json``）
+# ---------------------------------------------------------------------------
+#
+# 验证轮**开始时**才会生成的那份机器计划（``verification_plan.json``），这里可以
+# **提前**生成一次 —— 跑起来的时候验证轮直接复用盘上那一份，不再临时问一次模型。
+#
+# 走的是**与验证轮完全相同**的那条生成路径（``VerificationAgent.
+# generate_verification_plan()`` → ``_persist_verification_plan``）：机器计划的
+# 形状、护栏、范围（``covers_paths``）都由那一条路径定。这个入口只把「什么时候
+# 问模型」从轮次开始挪到轮次之前，**不另写一套 schema** —— 另写一套就会有两份
+# 「机器计划该长成什么样」，而两份形状早晚会漂。
+#
+# 门禁（每一道都写清理由，因为每一道都在拒绝一种「看起来能跑」的请求）：
+#
+#   1. **产物门** —— 目录里必须有 ``tasks.json``（开发分支）。没有它 → 409
+#      ``artifact_conflict``：这个入口服务的是开发分支，纯验证分支的机器计划
+#      是**计划书的翻译**，不是模型的产物。
+#   2. **来源门** —— 目录里已经有计划书（``verification-plan.md``）→ 409
+#      ``verification_plan_reviewed``：那时机器计划的真源是计划书，验证轮消费
+#      的是翻译出来的那份。这里再生成一份模型计划，验证轮起跑时会因「与计划书
+#      不等价」被 422 拒掉 —— 那是在浪费一次模型调用换一个必然被拒的结果。
+#   3. **PRD 审核门** —— 审核面读得懂但还有没解决的决策点 → 409
+#      ``prd_review_incomplete``（与既有计划书生成入口**同一口径**：``accepted``
+#      或 ``skipped`` 才算已解决）。
+#   4. **既有机器计划门** —— 盘上已经有 ``verification_plan.json`` → 409
+#      ``verification_plan_exists``，**不许静默覆盖**。要重新生成必须显式
+#      ``force=true``；而验证轮正在跑的时候连 force 也不给（409
+#      ``verification_round_running``）：换掉盘上的机器计划，会让「这一轮读的」
+#      与「下一轮读的」变成两个不同的验证对象。
+#   5. **工作树门** —— 计划没有关联的 checkout（``project_dir``）→ 400
+#      ``missing_project_dir``：与验证轮自己那道门同一口径、同一答案 —— 生成
+#      计划要读的那棵树，验证轮也要读。
+#
+# **不改相位**：生成机器计划是一个**附加动作**，与既有计划书生成入口在开发
+# 分支上的语义一致 —— 生成与否都不动这条 plan 的相位。相位是这条 plan 在开发
+# 流程里的位置，验证计划只是它要验的东西。
+
+class GenerateVerificationPlanRequest(BaseModel):
+    """``POST /api/tasks/{plan_id}/verification-plan/generate``'s body.
+
+    ``force`` 允许在盘上已有机器计划时**显式**重新生成一份。不带它时，已有的
+    机器计划一律 409 —— 静默覆盖会让「验证轮正在跑的那份」与「下一轮读到的那
+    份」变成两个不同的验证对象，而没有人被问过。
+    """
+
+    force: bool = False
+
+
+@router.post("/api/tasks/{plan_id}/verification-plan/generate")
+def generate_machine_verification_plan(
+    plan_id: str, req: Optional[GenerateVerificationPlanRequest] = None
+):
+    """提前生成机器验证计划（开发分支；``verification_plan.json``）。
+
+    Args:
+        plan_id: 计划 id。
+        req: 请求体。只有 ``force`` 一个字段：它允许在盘上已有机器计划时
+            **显式**重新生成一份。
+
+    Returns:
+        200 ``{"plan_id", "verification_plan_path", "verification_points_count",
+        "verification_point_ids", "covers_paths", "covers_paths_coverage",
+        "current_phase"}``。``verification_plan_path`` 是**相对路径**
+        （``verification_plan.json``），不泄露本机绝对路径。
+        ``covers_paths_coverage`` 给「几条验证点带范围 / 几条不带」——
+        范围是复用判据的输入，缺了它就每轮重跑，所以它必须**看得见**。
+
+    Raises:
+        HTTPException: 400 ``Invalid plan id``（计划 id 非法或指向计划根之外）；
+            404 ``plan_not_found``；409 ``artifact_conflict``（目录里没有
+            ``tasks.json``，不是开发分支）；409 ``verification_plan_reviewed``
+            （目录里已有计划书，机器计划归它管）；409
+            ``prd_review_incomplete``（PRD 审核还有没解决的决策点）；409
+            ``verification_plan_exists``（盘上已有机器计划，且没有 ``force``）；
+            409 ``verification_round_running``（要 force，但验证轮正在跑）；400
+            ``missing_project_dir``（计划没有关联的 checkout）；503
+            ``verification_waiting_for_quota``（provider 侧没有位子）；502
+            ``verification_plan_generation_failed``（生成没成）；504
+            ``verification_plan_generation_timeout``（生成超时）。
+    """
+    # 入口的第一道门是 **plan id 本身**：字符串形态的穿越由共享校验器挡下，
+    # 符号链接形态由解析之后的包含性检查挡下。两道都在**碰文件系统之前**，
+    # 所以一个被拒的请求不会在盘上留下任何东西。
+    plan_id = _server._validated_plan_id(plan_id)
+    plan_dir = _server._plan_dir(plan_id)
+    if not _plan_dir_inside_plans_root(plan_dir):
+        raise HTTPException(
+            400,
+            {
+                "error": "Invalid plan id",
+                "detail": "plan id 指向的目录不在计划根目录之内。",
+                "plan_id": plan_id,
+            },
+        )
+    if not plan_dir.exists():
+        raise HTTPException(
+            404,
+            {
+                "error": "plan_not_found",
+                "detail": "Plan not found",
+                "plan_id": plan_id,
+            },
+        )
+
+    force = bool(req.force) if req is not None else False
+
+    # 门 1 —— 产物门：开发分支才有「任务清单之后的那份验证计划」。
+    artifacts = detect(plan_dir)
+    if artifacts.tasks_path is None:
+        raise HTTPException(
+            409,
+            {
+                "error": "artifact_conflict",
+                "detail": (
+                    "这个入口只服务开发分支：目录里必须有 tasks.json。纯验证分支"
+                    "的机器计划是验证计划书的翻译产物，由计划书审核那条路负责。"
+                ),
+                "plan_id": plan_id,
+            },
+        )
+
+    # 门 2 —— 来源门：已有计划书时，机器计划归计划书管。
+    #
+    # 判据用的是 :func:`plan_artifacts.resolve_plan_source` —— 与
+    # ``generate_verification_plan`` 自己判断「这一趟读盘还是问模型」用的是
+    # **同一个函数**（见 ``verification_agent.py``），所以两个入口对「这份
+    # 机器计划该由谁说了算」给出同一个答案。
+    if resolve_plan_source(plan_dir) is PlanSource.REVIEWED:
+        raise HTTPException(
+            409,
+            {
+                "error": "verification_plan_reviewed",
+                "detail": (
+                    "目录里已有验证计划书：机器计划是计划书的翻译产物（真源是"
+                    "计划书），不是模型的产物。这个入口只管开发分支那份由模型"
+                    "生成的机器计划。"
+                ),
+                "plan_id": plan_id,
+            },
+        )
+
+    # 门 3 —— PRD 审核面四态（与既有计划书生成入口同一口径、同一份实现）。
+    prd_state, prd_pending = _verification_prd_state(plan_dir)
+    if prd_state == PRD_GATE_UNREADABLE:
+        raise HTTPException(
+            409,
+            {
+                "error": "prd_review_incomplete",
+                "detail": (
+                    "PRD 审核面读不出来：审核文件在盘上但解析不了，按未解决处理"
+                    "——一份损坏的审核文件不能当成审完了。"
+                ),
+                "plan_id": plan_id,
+                "pending": [],
+                "review_readable": False,
+            },
+        )
+    if prd_state == PRD_GATE_PENDING:
+        raise HTTPException(
+            409,
+            {
+                "error": "prd_review_incomplete",
+                "detail": (
+                    "PRD 审核还没解决：每一条决策点都要 accept 或 skip，才能"
+                    "生成验证计划。"
+                ),
+                "plan_id": plan_id,
+                "pending": list(prd_pending),
+                "review_readable": True,
+            },
+        )
+
+    # 门 4 —— 既有机器计划：不许静默覆盖。
+    machine_plan_path = plan_dir / MACHINE_PLAN_FILENAME
+    if machine_plan_path.exists():
+        if not force:
+            raise HTTPException(
+                409,
+                {
+                    "error": "verification_plan_exists",
+                    "detail": (
+                        "盘上已经有机器验证计划，不覆盖它。确认要重新生成时带 "
+                        "force=true。"
+                    ),
+                    "plan_id": plan_id,
+                    "verification_plan_path": MACHINE_PLAN_FILENAME,
+                },
+            )
+        # 显式 force 也有一道门：验证轮正在跑的时候，盘上那份就是**那一轮**
+        # 的验证对象。换掉它会让这一轮与下一轮验的不是同一批东西。
+        if _server._executor_is_running(plan_id):
+            raise HTTPException(
+                409,
+                {
+                    "error": "verification_round_running",
+                    "detail": (
+                        "验证轮正在跑：盘上那份机器计划是这一轮的验证对象，"
+                        "不能在它跑的时候换掉。"
+                    ),
+                    "plan_id": plan_id,
+                },
+            )
+
+    # 门 5 —— 工作树：生成计划要读的那棵树，验证轮也要读，所以这道门与
+    # 验证轮自己那道门是同一个答案（``missing_project_dir``）。
+    project_dir = _server._get_project_dir(plan_id)
+    if not project_dir:
+        raise HTTPException(
+            400,
+            {
+                "error": "missing_project_dir",
+                "detail": (
+                    "No project directory configured for this plan."
+                ),
+                "plan_id": plan_id,
+            },
+        )
+
+    # 生成：走**与验证轮同一条**路径。``VerificationAgent``（``Orchestrator``
+    # 的历史别名）自己就是验证轮那一侧用的那个类，它的方法 ``
+    # generate_verification_plan`` 就是验证轮起跑时调的那一个 —— 机器计划的
+    # 形状、护栏、范围（``covers_paths``）全由它定，这里不重写任何一段。
+    #
+    # 这几个异常类型**延迟导入**：``verification_agent`` 与 ``coding_tool`` 都是
+    # 重模块，路由模块的导入期不该把它们拖进来（模块级导入还会让它们的加载
+    # 顺序参与这个模块的导入图）。
+    from coding_tool import ApiError
+    from verification_agent import ApiTestSchemaViolation, VerificationAgent
+
+    tool = _server.create_coding_tool(
+        cwd=str(project_dir), scene="verification",
+    )
+    agent = VerificationAgent(plan_dir, project_dir, coding_tool=tool)
+    try:
+        # ``regenerate=force``：不带 force 时，盘上那份（如果有什么）会被**复用**
+        # —— 那正是验证轮要的语义；带 force 时才真的重新问一次模型。
+        #
+        # 失败时盘上那份**不动**：生成失败走的是「返回失败占位计划、不落盘」那条
+        # 路，所以一次失败的重新生成不会毁掉原来那份能用的计划。
+        plan_data = agent.generate_verification_plan(regenerate=force)
+    except TimeoutError as exc:
+        _server.logger.warning(
+            "Verification plan prefetch timed out for plan %s: %s",
+            plan_id, exc,
+        )
+        raise HTTPException(
+            504,
+            {
+                "error": "verification_plan_generation_timeout",
+                "detail": str(exc),
+                "plan_id": plan_id,
+                "retry_after": 60,
+            },
+        )
+    except QuotaWaitExhausted as exc:
+        # 配额耗尽 / 场景门拒绝都不是「生成失败」，是**现在没有 provider 能接
+        # 这个活** —— 与翻译那条路同一口径：等，而不是判死（见
+        # ``routes/verification.py::_quota_wait_translation_response``）。
+        #
+        # 场景门拒绝（``SceneProviderUnavailable``）到这里时**已经是这个类型**
+        # 了：agent 自己问那唯一的分类器「这是不是配额」，是容量就把原始异常
+        # 换成类型化信号抛出来（见 ``verification_agent.py`` 里
+        # ``_quota_exhaustion_signal``）。所以这一道臂只接类型化信号 ——
+        # 原始那个异常不会走到这里。
+        #
+        # 这里**不**停驻计划：停驻要写相位，而这个入口不改相位。
+        _server.logger.warning(
+            "[verification_quota_wait] the verification plan prefetch hit "
+            "the provider wall — nothing was written plan=%s detail=%s",
+            plan_id, exc,
+        )
+        raise HTTPException(
+            503,
+            {
+                "error": "verification_waiting_for_quota",
+                "detail": (
+                    "provider 侧现在没有位子，这份机器验证计划没有被生成，盘上也"
+                    "没有留下任何东西。窗口回来之后再来一次即可。"
+                ),
+                "plan_id": plan_id,
+                "retry_after": 60,
+            },
+        )
+    except ApiTestSchemaViolation as exc:
+        # 计划里的 ``api_test`` 验证点**判不了**（运行器认不出主语/比较符）：
+        # 这不是「这次没生成出来」，是「生成出来的东西没法验」—— 422，把问题
+        # 说清楚，而不是 500。
+        _server.logger.warning(
+            "[verification_plan_prefetch] the generated plan has api_test "
+            "verification points the runner cannot grade for plan %s: %s",
+            plan_id, exc,
+        )
+        raise HTTPException(
+            422,
+            {
+                "error": "verification_plan_invalid",
+                "detail": (
+                    "生成的验证计划里有运行器判不了的 api_test 验证点，没有落盘。"
+                ),
+                "plan_id": plan_id,
+            },
+        )
+    except ApiError as exc:
+        # provider 侧拒绝了这一次调用：这是「这次没生成出来」，502。
+        _server.logger.warning(
+            "[verification_plan_prefetch] the provider refused the plan "
+            "generation for plan %s: %s", plan_id, exc,
+        )
+        raise HTTPException(
+            502,
+            {
+                "error": "verification_plan_generation_failed",
+                "detail": str(exc),
+                "plan_id": plan_id,
+            },
+        )
+
+    # 「生成成功」的判据是**盘上真的有那份计划**，不是「函数返回了一个
+    # dict」：Phase-1 彻底失败时 ``generate_verification_plan`` 返回的是一份
+    # 「失败占位」计划（``plan_generation_failed``），它没有落盘 —— 把它当成
+    # 成功，就是把一份没人验过的东西报成「验证任务列表已生成」。
+    points = plan_data.get("verification_points")
+    if plan_data.get("plan_generation_failed") or not isinstance(points, list):
+        _server.logger.warning(
+            "[verification_plan_prefetch] the plan generation failed for "
+            "plan %s — nothing was persisted", plan_id,
+        )
+        raise HTTPException(
+            502,
+            {
+                "error": "verification_plan_generation_failed",
+                "detail": (
+                    "验证计划生成失败，没有落盘任何东西。"
+                    + (
+                        "盘上原来那份机器计划没有被覆盖。"
+                        if machine_plan_path.exists()
+                        else "盘上仍然没有 verification_plan.json。"
+                    )
+                ),
+                "plan_id": plan_id,
+            },
+        )
+    if not machine_plan_path.exists():
+        # 生成路径声称落盘、盘上却没有 —— 那是「报成功但没有产物」，必须说
+        # 出来，而不是报一个假的成功。
+        _server.logger.error(
+            "[verification_plan_prefetch] the generation reported success but "
+            "no machine plan is on disk for plan %s", plan_id,
+        )
+        raise HTTPException(
+            502,
+            {
+                "error": "verification_plan_generation_failed",
+                "detail": (
+                    "生成过程没有报错，但盘上没有 verification_plan.json —— "
+                    "没有落盘就没有产物。"
+                ),
+                "plan_id": plan_id,
+            },
+        )
+
+    # 返回**可观测**的结果：验证点有几条、id 是什么、范围覆盖了多少。
+    #
+    # 范围（``covers_paths``）是复用判据的输入：一条验证点没有范围，它每轮
+    # 都要重跑。所以「有几条带着范围」必须看得见 —— 它是「这次生成到底有没有
+    # 把范围算出来」的证据，而不是一句「已完成」。
+    covers_by_vp: Dict[str, List[str]] = {}
+    with_covers = 0
+    for vp in points:
+        if not isinstance(vp, dict):
+            continue
+        vp_id = str(vp.get("id") or "")
+        raw_covers = vp.get("covers_paths")
+        covers = (
+            [str(item) for item in raw_covers if isinstance(item, str)]
+            if isinstance(raw_covers, (list, tuple))
+            else []
+        )
+        covers_by_vp[vp_id] = covers
+        if covers:
+            with_covers += 1
+
+    state = _server.PlanState(plan_dir)
+    return {
+        "plan_id": plan_id,
+        "verification_plan_path": MACHINE_PLAN_FILENAME,
+        "verification_points_count": len(points),
+        "verification_point_ids": [
+            str(vp.get("id") or "") for vp in points if isinstance(vp, dict)
+        ],
+        "covers_paths": covers_by_vp,
+        "covers_paths_coverage": {
+            "with_covers_paths": with_covers,
+            "without_covers_paths": len(covers_by_vp) - with_covers,
+        },
         "current_phase": state.get_current_phase(),
     }
 

@@ -10,6 +10,44 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **The verification plan can be generated ahead of the round
+  (`backend/routes/phases.py`, `backend/verification_agent.py`).**
+  `POST /api/tasks/{plan_id}/verification-plan/generate` generates the machine
+  verification plan (`verification_plan.json`) for a **development-branch** plan
+  — the very file the verification round used to generate at round start, every
+  time. It goes through **exactly** the round's own path
+  (`VerificationAgent.generate_verification_plan()` → `_persist_verification_plan`):
+  the shape of the plan, the guardrails and the scope (`covers_paths`) are all
+  decided there, so there is no second copy of "what a machine plan looks like"
+  that could drift away from the first. The scope is derived the way the round
+  derives it — a verification point's own declaration wins, otherwise it comes
+  from the `files_to_modify` of the tasks in its `source_task_ids`; no path is
+  ever invented.
+  **The round now reuses the prefetched plan instead of generating one again.**
+  With the plan already on disk, the round's `generate_verification_plan()`
+  takes the `MACHINE_ONLY` reuse path and **does not ask the model again** —
+  that is the whole point of generating it early.
+  The entry has gates, and each of them refuses a request that only looks
+  runnable: no `tasks.json` → 409 `artifact_conflict` (this entry serves the
+  development branch; a pure verification branch's machine plan is the plan
+  document's translation, not the model's product); a plan document on disk →
+  409 `verification_plan_reviewed` (there the plan document is the truth and
+  the machine plan is its translation); an unresolved PRD review → 409
+  `prd_review_incomplete`; a machine plan already on disk → 409
+  `verification_plan_exists` — **it is never overwritten silently**
+  (`force=true` asks for a new one explicitly, and even that is refused while a
+  round is running); no checkout → 400 `missing_project_dir`.
+  The provider-side failures each get their own answer instead of a bare 500:
+  no room on the provider side → 503 "come back later", the provider refused →
+  502 "this call produced nothing", and a generated `api_test` verification
+  point the runner cannot grade → 422 "that plan cannot be verified". None of
+  them leaves anything on disk.
+  **It does not move the phase.** Generating the verification plan is an
+  additional action: whether it happens or not, the plan stays where it is in
+  the development flow.
+
 ### Fixed
 
 - **The scheduler's read path stopped reading the same state again and again

@@ -772,7 +772,29 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（本次）：92 条路径，快照文件规范形式的指纹 `80f702ff…`，与线上 app
 #: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "80f702ff773109e7b84b73f9b983cbcfbe11ace42130cacba3d836a6adb02fa9"
+#:
+#: 2026-12-19（本分支：提前生成机器验证计划）：本次变更给对外 HTTP 契约
+#: **新增一个端点** —— `POST /api/tasks/{plan_id}/verification-plan/generate`
+#: （开发分支：任务清单生成之后，提前生成机器验证计划 ``verification_plan.json``）。
+#: 故按同一条规矩重取基线：删掉 `openapi_snapshot.json` 让本门禁由**线上 app**
+#: （独立子进程、调试路由关闭）重新生成一份落盘，再由该快照的规范形式现算指纹，
+#: 并与线上 app 实际发布的 schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零
+#: 差异、指纹相同 —— 才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹
+#: 比对的强度都未改动，移动的只是锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合**：92 → 93 条，**增 1 删 0** —— 新增的就是上面那一条；其余
+#:     92 条路径**逐项相等**（方法、参数、请求体、响应、描述一个都没动）。
+#:   * **`info`**：**逐项相等** —— 没有改标题、版本、描述。
+#:   * **`components`**：**只新增**一个 schema（`GenerateVerificationPlanRequest`，
+#:     只有一个属性 `force`）；**删 0 个**、**改 0 个** —— 其余 schema 逐项相等。
+#:   * **legacy 端点与 legacy 字段一条没少** —— 方向闸门（`test_backward_compat`）
+#:     仍然成立：本次是纯「加」的契约变更。
+#:
+#: 实测（本次）：93 条路径，快照文件规范形式的指纹 `a74e9eba…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "a74e9eba9c996d57e39e4fa13dbb15a0068fddbc43b53e1d52a2a4f431198388"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

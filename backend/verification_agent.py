@@ -7124,7 +7124,9 @@ class Orchestrator:
             tool = None
         return quota_exhaustion_signal_for_tool(exc, tool)
 
-    def generate_verification_plan(self, retry_llm: int = 3) -> dict:
+    def generate_verification_plan(
+        self, retry_llm: int = 3, *, regenerate: bool = False
+    ) -> dict:
         """
         Phase 1: Generate verification plan from PRD/arch/test documents.
 
@@ -7143,6 +7145,23 @@ class Orchestrator:
 
         Args:
             retry_llm: Number of retries for LLM calls
+            regenerate: 跳过「盘上已有机器计划 → 复用它」那条路，重新问一次
+                模型（2026-12-19）。
+
+                **它只跳过复用，不跳过别的东西**：``REVIEWED`` 那条路仍然
+                只读加载盘上那份（计划书是真源，模型计划是它的派生物 ——
+                重新生成一份模型计划只会与计划书不等价）。
+
+                为什么要这个开关：``generate_verification_plan`` 是验证轮与
+                「提前生成」那条路**共用**的入口，而「盘上已有机器计划就复用」
+                正是验证轮要的语义（不重复问一次模型）。但「显式重新生成」
+                （操作者改了 PRD 之后要一份新的）需要绕过它，而**绕过的方式
+                不能是另一条 schema** —— 那是「机器计划该长成什么样」的第二份
+                抄写，两份早晚会漂。
+
+                失败时盘上那份**不动**：生成失败走的是「返回失败占位计划、
+                不落盘」那条路（见 :meth:`_generate_minimal_plan`），所以旧的
+                机器计划还在盘上。
 
         Returns:
             Verification plan dict
@@ -7188,7 +7207,12 @@ class Orchestrator:
         # correlate). This is the canonical "skip already-run VPs"
         # optimisation: the disk plan is the LLM's last answer and is
         # at least as authoritative as a fresh regeneration.
-        if self.verification_plan_file.exists():
+        #
+        # 2026-12-19（``regenerate``）：这条复用语义是验证轮要的，也是「提前
+        # 生成」那条路**默认**要的（预取过就别再问一次模型）。但「显式重新
+        # 生成」必须能绕过它 —— 所以绕过是这个**开关**，而不是另一条生成路径：
+        # 机器计划的形状只有一份实现（就是下面这段）。
+        if not regenerate and self.verification_plan_file.exists():
             try:
                 # 2026-10-22：读入时记下计划文件的 sha256，作为增量落盘的
                 # ``expected_digest`` 透传下去（写回前复核一次：计划在增量

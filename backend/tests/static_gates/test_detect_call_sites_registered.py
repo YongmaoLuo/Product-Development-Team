@@ -190,6 +190,29 @@ DETECT_CALL_SITE_TABLE: Tuple[DetectCallSite, ...] = (
         ),
     ),
     DetectCallSite(
+        module="routes/phases.py",
+        function="generate_machine_verification_plan",
+        column="phases 提前生成机器计划",
+        cells={
+            "only_tasks": "允许（开发分支：提前生成 verification_plan.json）",
+            "only_plan_doc": "拒绝（artifact_conflict：不是开发分支）",
+            "coexist": "拒绝（verification_plan_reviewed：真源是计划书）",
+            "neither": "拒绝（artifact_conflict：没有任务清单）",
+        },
+        note=(
+            "2026-12-19：验证轮**开始时**才生成的那份机器计划"
+            "（``verification_plan.json``）现在可以提前生成一次 —— 跑起来的"
+            "时候验证轮直接复用盘上那一份。这个入口走的是**与验证轮完全相同**"
+            "的生成路径，机器计划的形状只有一份实现。\n"
+            "产物门按**分支**判：机器计划是开发分支（``tasks.json`` 在）"
+            "的产物，纯验证分支的机器计划是**计划书的翻译**（真源是计划书），"
+            "不是模型的产物 —— 所以 ``only_plan_doc`` 与 ``neither`` 都拒绝，"
+            "``coexist`` 另有一道来源门（``verification_plan_reviewed``）："
+            "那时真源是计划书，再生成一份模型计划只会与它不等价。\n"
+            "与「生成计划书」那个入口一样：**不改相位**。"
+        ),
+    ),
+    DetectCallSite(
         module="routes/plans.py",
         function="_plan_status_payload",
         column="plans 载荷/列表",

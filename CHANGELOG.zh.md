@@ -9,6 +9,34 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **验证计划可以在验证轮之前就生成好
+  （`backend/routes/phases.py`、`backend/verification_agent.py`）。**
+  `POST /api/tasks/{plan_id}/verification-plan/generate` 为**开发分支**的计划生成
+  机器验证计划（`verification_plan.json`）—— 正是验证轮过去每次在轮次开始时才
+  临时生成的那一份。它走的是**与验证轮完全相同**的那条路径
+  （`VerificationAgent.generate_verification_plan()` → `_persist_verification_plan`）：
+  计划的形状、护栏与范围（`covers_paths`）都由那条路径定，所以「机器计划该长成
+  什么样」只有一份实现，不会有第二份慢慢漂走。范围也按验证轮那套口径派生 ——
+  验证点自己声明的范围优先，否则从它 `source_task_ids` 对应任务的
+  `files_to_modify` 派生，绝不凭空发明路径。
+  **验证轮现在会复用预取好的那份，不再临时生成一次。** 盘上已经有计划时，验证轮
+  那次 `generate_verification_plan()` 走 `MACHINE_ONLY` 复用路径，**不再问一次
+  模型** —— 这正是「提前生成」的全部意义。
+  这个入口有门禁，每一道都拒绝那种「看起来能跑」的请求：没有 `tasks.json` →
+  409 `artifact_conflict`（这个入口服务开发分支；纯验证分支的机器计划是计划书的
+  翻译，不是模型的产物）；盘上已有计划书 → 409 `verification_plan_reviewed`
+  （那时真源是计划书，机器计划是它的翻译）；PRD 审核还有没解决的决策点 → 409
+  `prd_review_incomplete`；盘上已有机器计划 → 409 `verification_plan_exists` ——
+  **绝不静默覆盖**（`force=true` 是显式地说「我要重新生成」，而验证轮正在跑的
+  时候连它也拒绝）；计划没有关联的 checkout → 400 `missing_project_dir`。
+  provider 侧的三种失败各有各的答案，不会变成裸 500：provider 侧没有位子 → 503
+  「稍后再来」；provider 拒绝了这次调用 → 502「这次没生成出来」；生成出来的
+  `api_test` 验证点运行器判不了 → 422「这份计划没法验」。三者在盘上都不留东西。
+  **它不改相位。** 生成验证计划是一个附加动作：生成与否，这条 plan 在开发流程
+  里的位置都不动。
+
 ### 修复
 
 - **调度读路径不再把同一份状态反复读一遍
