@@ -159,10 +159,10 @@
   `_attach_covers_paths` 之后，生成路径、磁盘计划复用路径，以及计划增量护栏
   （`_plan_delta_guard`，在增量落盘之前）都会对 `covers_paths` 缺失**或为空**
   的 VP 跑 `verification_scope_backfill` 的确定性文本推断。已有非空范围绝不
-  被覆盖；新增的 `fill_empty=True` 开关保留 PR #305 存量回填的口径
+  被覆盖；新增的 `fill_empty=True` 开关保留存量回填的口径
   （`fill_empty=False`，已有键含空列表一律不动）。仓库根取 plan 的
-  `project_dir`（`tasks.json` / `execution.json`），或从计划目录向上找到的
-  最近 `.git` 祖先（agent 的 `project_dir` 作为最后兜底）；拿不到布局时什么都
+  `tasks.json` 里的 `project_dir`、从计划目录向上找到的最近 `.git` 祖先，或
+  agent 的 `project_dir`（作为最后兜底）；拿不到布局时什么都
   不写 —— 空范围意味着「每轮重跑」，这是安全的一侧。
 
 - **存量验证计划现在可以回填 `covers_paths`，让跨轮 verdict 复用对它们生效

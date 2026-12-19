@@ -219,11 +219,11 @@ and this project adheres to
   delta is persisted) now run the deterministic text inference from
   `verification_scope_backfill` for VPs whose `covers_paths` is missing **or
   empty**. Existing non-empty scopes are never overwritten. The new
-  `fill_empty=True` switch keeps PR #305's stock-backfill semantics
+  `fill_empty=True` switch keeps the stock-backfill semantics
   (`fill_empty=False`, existing keys including empty lists untouched) intact.
-  The repository root is the plan's `project_dir` (`tasks.json` /
-  `execution.json`), or the nearest `.git` ancestor of the plan directory (the
-  agent's `project_dir` is the last fallback); when no layout can be discovered
+  The repository root is the plan's `tasks.json` `project_dir`, the nearest
+  `.git` ancestor of the plan directory, or the agent's `project_dir` as the
+  last fallback; when no layout can be discovered
   nothing is written — an empty scope means "rerun every round", the safe side.
 
 - **Existing verification plans can now be backfilled with `covers_paths` so

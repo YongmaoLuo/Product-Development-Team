@@ -13,7 +13,7 @@
 1. 缺键**或值为空**的 VP 从文本里明确命名、能在 repo 布局里唯一解析的路径
    推断 ``covers_paths``（生成路径落盘）；
 2. 已有**非空** ``covers_paths`` 不被覆盖；
-3. 生成期「空列表可补」与 PR #305 存量回填「已有键（含空列表）不动」是
+3. 生成期「空列表可补」与 存量回填口径「已有键（含空列表）不动」是
    两个口径（``fill_empty`` 开关）；
 4. delta 新增的 VP 也会被补，并随增量落盘持久化；
 5. 拿不到 repo 布局（无 project_dir / 无 ``.git`` / 布局为空）→ 不写
@@ -76,13 +76,12 @@ def _make_generate_agent(
     vp: Dict[str, Any],
     *,
     tasks: Any = None,
-    execution: Any = None,
     project_files: tuple[str, ...] = (),
 ):
     """造一个只够跑 Phase-1 生成的 agent。
 
     ``project_dir`` 默认是空目录（用于无布局用例）；需要布局时用
-    ``tasks`` / ``execution`` 指向另一棵有文件的树，或直接写 ``project_files``。
+    ``tasks`` 指向另一棵有文件的树，或直接写 ``project_files``。
     """
     from verification_agent import VerificationAgent
 
@@ -95,10 +94,6 @@ def _make_generate_agent(
     if tasks is not None:
         (plan_dir / "tasks.json").write_text(
             json.dumps(tasks, ensure_ascii=False), encoding="utf-8",
-        )
-    if execution is not None:
-        (plan_dir / "execution.json").write_text(
-            json.dumps(execution, ensure_ascii=False), encoding="utf-8",
         )
 
     tool = Mock()
@@ -182,7 +177,7 @@ def test_generated_vp_existing_covers_not_overwritten(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 2. 生成期「空列表可补」与 PR #305 存量回填「已有键一律不动」的区别
+# 2. 生成期「空列表可补」与 存量回填口径「已有键一律不动」的区别
 # ---------------------------------------------------------------------------
 
 
@@ -279,7 +274,7 @@ def test_reuse_path_fills_empty_covers_on_disk_plan(tmp_path):
 def test_reuse_path_fills_missing_covers_key(tmp_path):
     """复用路径：磁盘计划里**没有** ``covers_paths`` 键的 VP 也会被补上。
 
-    用 ``execution.json`` 的 ``project_dir`` 提供布局（区别于上面那条的
+    用 ``tasks.json`` 任务的 ``project_dir`` 提供布局（区别于上面那条的
     ``.git`` 祖先来源）。
     """
     from verification_agent import VerificationAgent
@@ -296,8 +291,11 @@ def test_reuse_path_fills_missing_covers_key(tmp_path):
         }, ensure_ascii=False),
         encoding="utf-8",
     )
-    (plan_dir / "execution.json").write_text(
-        json.dumps({"project_dir": str(repo)}), encoding="utf-8",
+    (plan_dir / "tasks.json").write_text(
+        json.dumps({"tasks": [{
+            "id": "T-1", "title": "t", "project_dir": str(repo),
+        }]}),
+        encoding="utf-8",
     )
     empty_project = tmp_path / "empty_project"
     empty_project.mkdir()

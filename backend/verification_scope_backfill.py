@@ -258,10 +258,9 @@ def resolve_plan_repo_root(
     候选顺序（第一个存在的目录胜出）：
 
     1. plan 的 ``tasks.json`` 里唯一且存在的 ``project_dir``；
-    2. plan 的 ``execution.json`` 里的 ``project_dir``；
-    3. 从 ``plan_dir`` 往上的最近一个带 ``.git`` 的祖先（目录或 worktree
+    2. 从 ``plan_dir`` 往上的最近一个带 ``.git`` 的祖先（目录或 worktree
        的 ``.git`` 文件都算）；
-    4. 调用方显式传入的 ``project_dir``（``VerificationAgent.project_dir``）
+    3. 调用方显式传入的 ``project_dir``（``VerificationAgent.project_dir``）
        作为最后兜底。
     """
     plan_path = Path(plan_dir)
@@ -282,17 +281,6 @@ def resolve_plan_repo_root(
     }
     if len(task_dirs) == 1:
         candidates.append(Path(next(iter(task_dirs))))
-
-    try:
-        execution = json.loads(
-            (plan_path / "execution.json").read_text(encoding="utf-8")
-        )
-    except (OSError, TypeError, ValueError):
-        execution = None
-    if isinstance(execution, Mapping):
-        raw = execution.get("project_dir")
-        if isinstance(raw, str) and raw.strip():
-            candidates.append(Path(raw.strip()))
 
     for candidate in candidates:
         try:
@@ -552,7 +540,7 @@ def backfill_plan_covers(
 
     规则（宁宽勿窄 / 不动已有）：
     * ``fill_empty=False``（默认）：已有 ``covers_paths`` 键的 VP 一律不改
-      （含已有空列表）—— PR #305 的存量回填口径；
+      （含已有空列表）—— 存量回填口径；
     * ``fill_empty=True``：缺键或值为空的 VP 可以补上；已有**非空**
       ``covers_paths`` 的 VP 仍然一律不改；
     * 推断为空 → 不写（缺键时也不新建空键；空保持空，每轮重跑）；

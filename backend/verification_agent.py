@@ -1613,13 +1613,13 @@ def _fill_covers_paths_from_text(
     之后补一道**确定性文本推断**（:mod:`verification_scope_backfill`）：
 
     * 只补**缺键或值为空**的 VP；已有非空 ``covers_paths`` 一律不动
-      （``fill_empty=True`` 的语义；PR #305 默认的「已有键含空列表不动」
+      （``fill_empty=True`` 的语义；存量回填默认的「已有键含空列表不动」
       由 ``fill_empty=False`` 保留）。
     * repo 布局来自 ``discover_repo_paths``；仓库根用 plan 的
-      ``project_dir``（``tasks.json`` / ``execution.json``）、显式
-      ``project_dir``，或从 ``plan_dir`` 往上找 ``.git``
-      （``resolve_plan_repo_root``，**不退回当前目录**）。拿不到仓库根 /
-      布局为空 → **不写**（空范围 = 每轮重跑，安全侧）。
+      ``tasks.json`` 里的 ``project_dir``、显式 ``project_dir``，或从
+      ``plan_dir`` 往上找 ``.git``（``resolve_plan_repo_root``，**不退回
+      当前目录**）。拿不到仓库根 / 布局为空 → **不写**（空范围 = 每轮
+      重跑，安全侧）。
     * 推断是辅助事实：任何异常都只记日志、不阻断计划生成 / 增量落盘。
 
     返回本次实际补上的 VP 条数。
