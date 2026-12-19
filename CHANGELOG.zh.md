@@ -150,6 +150,18 @@
 
 ### 判定语义变更
 
+- **存量验证计划现在可以回填 `covers_paths`，让跨轮 verdict 复用对它们生效
+  （`backend/verification_scope_backfill.py`）。**
+  在 `covers_paths` 出现之前生成的验证点没有范围，而 `may_reuse` 要求非空
+  范围，于是那些计划每一轮都把验证点全量重跑 —— 有一个计划 round 1 有 49 条
+  PASSED 结论，一条都没被复用。新模块只从 VP 文本里**明确点名**的路径推断
+  目录前缀（解析依赖于仓库路径布局与计划的 `tasks.json`），写法与复用判据读到
+  的 `covers_paths_for_files` / `normalise_prefix` 同一口径。歧义、解析不到或
+  占位符提及一律不算：空范围意味着「每轮重跑」，这是安全的一侧。已有
+  `covers_paths` 的 VP 一律不动，回填幂等且不写其它字段，每条推断出的范围都在
+  CLI 的 JSON 输出（`--covers-out`；`--apply` 才写计划）里带一条可复核的
+  `basis`。
+
 - **恢复的验证轮沿用本轮已经落库的判定，不再把每个验证点重跑一遍
   （`backend/verification_worker.py`、`backend/routes/verification.py`）。**
   2026-12-19，有一个计划的验证轮被配额窗口打断，在新的 worker 进程里续跑。
