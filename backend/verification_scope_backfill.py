@@ -56,6 +56,7 @@ __all__ = [
     "infer_plan_covers",
     "main",
     "plan_default_repo_root",
+    "resolve_plan_repo_root",
 ]
 
 #: VP 定义里参与抽取的文本字段（brief 列出的四个）。
@@ -245,6 +246,71 @@ def plan_default_repo_root(plan_dir: Any) -> Path:
     return Path.cwd()
 
 
+def resolve_plan_repo_root(
+    plan_dir: Any, *, project_dir: Any = None,
+) -> Optional[Path]:
+    """解析 plan 对应的仓库根；**没有已知的树就返回 ``None``**。
+
+    与 :func:`plan_default_repo_root` 的差别是**不退回当前目录**：调用方
+    （生成 / 复用 / 增量路径上的自动补范围）必须区分「知道被验证的树」与
+    「不知道」。拿不到仓库根 → 没有布局 → 推不出范围 → 不写（安全侧）。
+
+    候选顺序（第一个存在的目录胜出）：
+
+    1. plan 的 ``tasks.json`` 里唯一且存在的 ``project_dir``；
+    2. 从 ``plan_dir`` 往上的最近一个带 ``.git`` 的祖先（目录或 worktree
+       的 ``.git`` 文件都算）；
+    3. 调用方显式传入的 ``project_dir``（``VerificationAgent.project_dir``）
+       作为最后兜底。
+    """
+    plan_path = Path(plan_dir)
+    candidates: List[Path] = []
+
+    try:
+        from verification_plan_delta import load_tasks
+
+        rows = load_tasks(plan_path)
+    except Exception:  # noqa: BLE001 — 读不到任务就继续兜底
+        rows = []
+    task_dirs = {
+        str(row.get("project_dir")).strip()
+        for row in rows
+        if isinstance(row, Mapping)
+        and isinstance(row.get("project_dir"), str)
+        and str(row.get("project_dir")).strip()
+    }
+    if len(task_dirs) == 1:
+        candidates.append(Path(next(iter(task_dirs))))
+
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                return candidate
+        except OSError:
+            continue
+
+    try:
+        resolved = plan_path.resolve()
+    except OSError:
+        resolved = plan_path
+    for parent in (resolved, *resolved.parents):
+        if (parent / ".git").exists():
+            return parent
+
+    if project_dir is not None:
+        try:
+            explicit = Path(project_dir)
+        except TypeError:
+            explicit = None
+        if explicit is not None:
+            try:
+                if explicit.is_dir():
+                    return explicit
+            except OSError:
+                pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 抽取：从 VP 文本到 covers_paths + basis
 # ---------------------------------------------------------------------------
@@ -411,21 +477,50 @@ def _iter_vps(plan: Any) -> List[Mapping[str, Any]]:
     return [item for item in points if isinstance(item, Mapping)]
 
 
+def _has_nonempty_covers(value: Any) -> bool:
+    """``covers_paths`` 的值是否已经声明了至少一条非空范围。"""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(isinstance(item, str) and item.strip() for item in value)
+    return False
+
+
+def _needs_covers(vp: Mapping[str, Any], *, fill_empty: bool) -> bool:
+    """这条 VP 是否属于本次推断/回填的目标。
+
+    ``fill_empty=False``（存量回填口径）：只有**没有键**的 VP 才算缺；
+    已有键（含空列表）一概不动。
+    ``fill_empty=True``（生成 / 复用 / 增量路径口径）：缺键**或**键在但
+    值为空（如 ``create_empty=True`` 造出的 ``[]``）都算缺；**非空**的
+    已有范围仍然不动。
+    """
+    if "covers_paths" not in vp:
+        return True
+    if not fill_empty:
+        return False
+    return not _has_nonempty_covers(vp.get("covers_paths"))
+
+
 def infer_plan_covers(
     verification_plan: Any,
     repo_paths: Iterable[str],
     *,
     task_rows: Optional[Iterable[Mapping[str, Any]]] = None,
+    fill_empty: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
-    """对计划里**没有 ``covers_paths`` 键**的每条 VP 产出推断条目。
+    """对缺 ``covers_paths`` 的每条 VP 产出推断条目。
 
-    返回 ``{vp_id: {"covers_paths": [...], "basis": "..."}}``。键已存在
-    （即使是空列表）的 VP 不属于「没有 covers_paths」，不出现在结果里。
+    返回 ``{vp_id: {"covers_paths": [...], "basis": "..."}}``。
+    ``fill_empty=False``（默认，存量回填口径）：键已存在（即使是空列表）
+    的 VP 不属于「没有 covers_paths」，不出现在结果里。
+    ``fill_empty=True``：键缺失**或**值为空（空列表 / ``None`` / 空串）的
+    VP 都出现在结果里；已有非空范围的 VP 仍然不出现。
     """
     files, dirs = _build_layout(repo_paths, task_rows)
     entries: Dict[str, Dict[str, Any]] = {}
     for vp in _iter_vps(verification_plan):
-        if "covers_paths" in vp:
+        if not _needs_covers(vp, fill_empty=fill_empty):
             continue
         vp_id = str(vp.get("id") or "").strip()
         if not vp_id:
@@ -439,19 +534,26 @@ def backfill_plan_covers(
     repo_paths: Iterable[str],
     *,
     task_rows: Optional[Iterable[Mapping[str, Any]]] = None,
+    fill_empty: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """就地给缺 ``covers_paths`` 的 VP 补范围；返回本次实际写入的条目。
 
     规则（宁宽勿窄 / 不动已有）：
-    * 已有 ``covers_paths`` 键的 VP 一律不改（含已有空列表）；
-    * 推断为空 → 不写该键（空保持空，每轮重跑）；
-    * 只新增 ``covers_paths`` 一个字段，不改其它字段；
-    * 幂等：补过之后再跑一次，键已存在 → 不会改动。
+    * ``fill_empty=False``（默认）：已有 ``covers_paths`` 键的 VP 一律不改
+      （含已有空列表）—— 存量回填口径；
+    * ``fill_empty=True``：缺键或值为空的 VP 可以补上；已有**非空**
+      ``covers_paths`` 的 VP 仍然一律不改；
+    * 推断为空 → 不写（缺键时也不新建空键；空保持空，每轮重跑）；
+    * 只新增 / 填充 ``covers_paths`` 一个字段，不改其它字段；
+    * 幂等：补过之后再跑一次，键已有非空值 → 不会改动。
     """
-    entries = infer_plan_covers(verification_plan, repo_paths, task_rows=task_rows)
+    entries = infer_plan_covers(
+        verification_plan, repo_paths,
+        task_rows=task_rows, fill_empty=fill_empty,
+    )
     written: Dict[str, Dict[str, Any]] = {}
     for vp in _iter_vps(verification_plan):
-        if not isinstance(vp, dict) or "covers_paths" in vp:
+        if not isinstance(vp, dict) or not _needs_covers(vp, fill_empty=fill_empty):
             continue
         vp_id = str(vp.get("id") or "").strip()
         entry = entries.get(vp_id)
@@ -494,6 +596,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--apply", action="store_true",
         help="atomically rewrite verification_plan.json with inferred covers_paths",
     )
+    parser.add_argument(
+        "--fill-empty", action="store_true",
+        help="also fill VPs whose covers_paths key exists but is empty "
+             "(generation-time semantics; default leaves existing keys untouched)",
+    )
     args = parser.parse_args(argv)
 
     plan_dir = Path(args.plan_dir)
@@ -508,7 +615,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else plan_default_repo_root(plan_dir)
     )
     repo_paths = discover_repo_paths(repo_root)
-    entries = infer_plan_covers(plan, repo_paths, task_rows=task_rows)
+    entries = infer_plan_covers(
+        plan, repo_paths, task_rows=task_rows, fill_empty=args.fill_empty,
+    )
 
     if args.covers_out:
         atomic_write_json(Path(args.covers_out), entries, indent=2, ensure_ascii=False)
@@ -516,7 +625,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     applied = 0
     if args.apply:
         for vp in _iter_vps(plan):
-            if not isinstance(vp, dict) or "covers_paths" in vp:
+            if not isinstance(vp, dict) or not _needs_covers(
+                vp, fill_empty=args.fill_empty,
+            ):
                 continue
             vp_id = str(vp.get("id") or "").strip()
             entry = entries.get(vp_id)

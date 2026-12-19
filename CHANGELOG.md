@@ -208,6 +208,24 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **Verification points generated, reused, or added by a plan delta now get
+  `covers_paths` inferred from the repository paths their text names explicitly
+  (`backend/verification_agent.py`, `backend/verification_scope_backfill.py`).**
+  `may_reuse` requires a non-empty scope, so a VP that neither declared one nor
+  derived it from its `source_task_ids` re-ran every round — the generation
+  path's `create_empty=True` gave every VP the key, often as `[]`, and nothing
+  ever filled it. After `_attach_covers_paths`, the generation path, the
+  on-disk reuse path, and the plan-delta guard (`_plan_delta_guard`, before the
+  delta is persisted) now run the deterministic text inference from
+  `verification_scope_backfill` for VPs whose `covers_paths` is missing **or
+  empty**. Existing non-empty scopes are never overwritten. The new
+  `fill_empty=True` switch keeps the stock-backfill semantics
+  (`fill_empty=False`, existing keys including empty lists untouched) intact.
+  The repository root is the plan's `tasks.json` `project_dir`, the nearest
+  `.git` ancestor of the plan directory, or the agent's `project_dir` as the
+  last fallback; when no layout can be discovered
+  nothing is written — an empty scope means "rerun every round", the safe side.
+
 - **Existing verification plans can now be backfilled with `covers_paths` so
   cross-round verdict reuse applies to them
   (`backend/verification_scope_backfill.py`).**
