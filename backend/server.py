@@ -677,7 +677,35 @@ VERIFICATION_TERMINAL_STOP_REASONS = frozenset(
 # answered ``[]`` for a plan that existed on disk.
 
 _PLANS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
-_PLANS_CACHE_TTL_SECONDS: float = 2.0
+
+#: The generation of the cached listing; every invalidation bumps it.
+#:
+#: A refresh that runs behind the request (the stale-while-revalidate
+#: half of the listing's cache, see ``routes.plans``) reads the listing
+#: from disk and writes it back when it is done.  A write that lands in
+#: between must not be undone by that write-back — the refresh would put
+#: back a listing that describes the world as it was before the write.
+#: The generation is how the write-back knows that the world moved on:
+#: it carries the generation it started with, and the cache takes the
+#: payload only while the generation still stands.
+_PLANS_CACHE_GENERATION: int = 0
+
+#: The lock that guards the generation counter.
+_PLANS_CACHE_LOCK = threading.Lock()
+
+#: How long a cached ``/api/plans`` payload stays fresh, in seconds.
+#:
+#: Thirty seconds — the sidebar's own poll period (``SIDEBAR_POLL_MS`` in
+#: ``frontend/app.js``).  The old two seconds were **shorter** than the
+#: poll, so the sidebar never saw a cache hit: every poll was a miss and
+#: every miss was a full read of the plans directory, the state-machine
+#: SQLite DB and every per-plan file (3–15 seconds on 2026-12-19).
+#:
+#: The TTL is the *bound* on how long a payload may be stale, not the
+#: only thing that keeps it fresh: every write path calls
+#: :func:`invalidate_plans_cache` the moment it knows the listing has
+#: changed, so a write is visible in the very next read.
+_PLANS_CACHE_TTL_SECONDS: float = 30.0
 
 
 def _plans_cache_key(include_terminal: bool) -> str:
@@ -697,10 +725,49 @@ def _read_plans_cache(include_terminal: bool) -> Optional[List[Dict[str, Any]]]:
     return result
 
 
+def _stale_plans_cache(include_terminal: bool) -> Optional[List[Dict[str, Any]]]:
+    """Return the cached ``/api/plans`` payload even when it has expired.
+
+    The stale-while-revalidate half: a payload that is out of date is
+    still a payload, and handing it out **at once** is what keeps the
+    sidebar's poll off the slow path.  The caller refreshes it behind
+    the request (see ``routes.plans._refresh_plans_cache_in_background``).
+
+    ``None`` when there is no payload at all — then there is nothing to
+    hand out and the caller has to compute one.
+    """
+    entry = _PLANS_CACHE.get(_plans_cache_key(include_terminal))
+    if entry is None:
+        return None
+    return entry[1]
+
+
+def _plans_cache_generation() -> int:
+    """The generation the cached listing stands at.
+
+    A refresh that runs behind the request carries this number with it
+    and hands it back when it writes its answer (see
+    :func:`_write_plans_cache`): the write is taken only while the
+    generation still stands, so a listing that was invalidated while the
+    refresh was running is not put back.
+    """
+    return _PLANS_CACHE_GENERATION
+
+
 def _write_plans_cache(
-    include_terminal: bool, result: List[Dict[str, Any]]
+    include_terminal: bool,
+    result: List[Dict[str, Any]],
+    generation: Optional[int] = None,
 ) -> None:
-    """Store the rendered ``/api/plans`` payload under the query + root key."""
+    """Store the rendered ``/api/plans`` payload under the query + root key.
+
+    ``generation`` is the generation the payload was computed under.  When
+    it no longer stands — a write invalidated the listing while the
+    payload was being built — the payload describes a world that is not
+    there any more, and it is dropped instead of cached.
+    """
+    if generation is not None and generation != _PLANS_CACHE_GENERATION:
+        return
     _PLANS_CACHE[_plans_cache_key(include_terminal)] = (time.monotonic(), result)
 
 
@@ -713,7 +780,17 @@ def invalidate_plans_cache() -> None:
     call this the moment they know the listing is stale, so the next
     ``GET /api/plans`` request re-reads from disk instead of returning
     a snapshot from before the mutation.
+
+    The mutation endpoints are not the only way in: the request guard in
+    :func:`_invalidate_plans_cache_on_mutation` calls this for every
+    mutating request that reaches the API, so a write is never left
+    invisible to the sidebar.  The clear also bumps the cache's
+    generation, which is what tells a refresh that runs behind the
+    request that its answer is stale (see :func:`_write_plans_cache`).
     """
+    global _PLANS_CACHE_GENERATION
+    with _PLANS_CACHE_LOCK:
+        _PLANS_CACHE_GENERATION += 1
     _PLANS_CACHE.clear()
 
 
@@ -1519,6 +1596,80 @@ def _release_scheduler_engine(
     _close_scheduler_connection(conn, "the engine's connection")
 
 
+#: How long a plan's load stays answerable from the memo, in seconds.
+#:
+#: Two seconds.  The panel polls the scheduler every five
+#: (``SCHEDULER_POLL_MS``), so a load that is at most two seconds old is
+#: one the panel could not tell apart from a fresh one — and the
+#: scheduler asks for the load of every live plan on every snapshot.
+#:
+#: This is the *bound* on how stale a memoised load may be, not the
+#: thing that keeps it fresh: the fingerprint below notices the data
+#: moving and the memo is dropped at once.
+_PLAN_LOAD_MEMO_TTL_SECONDS: float = 2.0
+
+#: The memoised loads: plan id -> (written at, fingerprint, value).
+_PLAN_LOAD_MEMO: Dict[str, Tuple[float, Tuple[Any, ...], int]] = {}
+
+#: The lock that guards the memo.
+_PLAN_LOAD_MEMO_LOCK = threading.Lock()
+
+
+def _plan_load_fingerprint(plan_id: str) -> Tuple[Any, ...]:
+    """The marks that say this plan's load moved.
+
+    The load is made of three things, and all three have to be in here
+    or the memo would answer about a world that is not there any more:
+
+    * the **state database** (and its write-ahead log) — the task rows
+      and the verification row both live there;
+    * the **plan's own files** — its artifacts, its sidecars;
+    * the **round logs** under it — a ``vp_start`` appended to a log is
+      a verification point that started running.
+
+    A file's size and modification time are the marks: a file that grew
+    and a file that was rewritten in place both move them.
+    """
+    marks: List[Any] = []
+    try:
+        db_path = Path(str(_state_db_path()))
+    except Exception:  # noqa: BLE001 — an unreadable path is a mark of its own
+        db_path = None
+    if db_path is not None:
+        for path in (db_path, Path(str(db_path) + "-wal")):
+            try:
+                status = path.stat()
+                marks.append((path.name, status.st_mtime_ns, status.st_size))
+            except OSError:
+                marks.append((path.name, 0, 0))
+    try:
+        plan_dir = _plan_dir(plan_id)
+    except Exception:  # noqa: BLE001 — a malformed id is refused downstream
+        return tuple(marks)
+    try:
+        for entry in sorted(plan_dir.iterdir()):
+            try:
+                status = entry.stat()
+            except OSError:
+                continue
+            marks.append((entry.name, status.st_mtime_ns, status.st_size))
+    except OSError:
+        pass
+    try:
+        from routes.verification import _round_log_families
+
+        for family in _round_log_families(plan_dir / "logs"):
+            for candidate in family:
+                try:
+                    status = candidate.stat()
+                except OSError:
+                    continue
+                marks.append((candidate.name, status.st_mtime_ns, status.st_size))
+    except Exception:  # noqa: BLE001 — no logs is no marks
+        pass
+    return tuple(marks)
+
+
 def _plan_load(plan_id: str) -> int:
     """One plan's load — the work it carries right now.
 
@@ -1545,10 +1696,31 @@ def _plan_load(plan_id: str) -> int:
     engine's own contract holds: the plan counts zero and is **named**
     as stale, which says "this contribution is missing" instead of
     "this plan carries nothing".
+
+    The read is **memoised** for :data:`_PLAN_LOAD_MEMO_TTL_SECONDS`:
+    the verification read is the expensive half (2026-12-19: 0.18s of
+    the 0.19s, most of it one 23MB JSON column), and the scheduler
+    asks for the load of every live plan on every snapshot.  The memo
+    is dropped the moment the fingerprint says the data moved, so a
+    write is visible at once; the TTL is the bound on what the
+    fingerprint cannot see.
     """
+    fingerprint = _plan_load_fingerprint(plan_id)
+    now = time.monotonic()
+    with _PLAN_LOAD_MEMO_LOCK:
+        memoised = _PLAN_LOAD_MEMO.get(plan_id)
+        if memoised is not None:
+            written_at, marks, value = memoised
+            if marks == fingerprint and (
+                now - written_at
+            ) <= _PLAN_LOAD_MEMO_TTL_SECONDS:
+                return value
     task_counts = _task_counts(_read_task_rows(plan_id))
     tasks_in_progress = int(task_counts.get("in_progress") or 0)
-    return tasks_in_progress + _verification_points_in_progress(plan_id)
+    value = tasks_in_progress + _verification_points_in_progress(plan_id)
+    with _PLAN_LOAD_MEMO_LOCK:
+        _PLAN_LOAD_MEMO[plan_id] = (time.monotonic(), fingerprint, value)
+    return value
 
 
 def _verification_points_in_progress(plan_id: str) -> int:
@@ -3514,6 +3686,38 @@ async def _plan_usage_context_middleware(request, call_next):
     if match:
         with plan_usage_context(plan_id=match.group("pid")):
             return await call_next(request)
+    return await call_next(request)
+
+
+#: The HTTP methods that change something.
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+# The listing's cache and the writes that outdate it.
+#
+# ``GET /api/plans`` answers from a cache whose TTL is the sidebar's own
+# poll period (see :data:`_PLANS_CACHE_TTL_SECONDS`).  A cached listing
+# that survives a write is a listing that describes a world that is not
+# there any more: the operator creates a plan, the sidebar reads the
+# cached answer, and the plan they just made is not in it.
+#
+# So every write drops the cache.  It is done HERE, in one place, rather
+# than in the write handlers: the handlers that change what the listing
+# says are spread over the phase routes, the execution routes, the
+# verification routes and the scheduler routes, and a handler that
+# forgets to drop the cache leaves a write invisible until the TTL runs
+# out.  One place cannot be forgotten by a route that does not exist yet.
+#
+# Only *mutating* requests drop it.  The sidebar's poll and the panel's
+# poll are reads, so the cache keeps its payload across the polls — that
+# is the whole point of the TTL.
+@app.middleware("http")
+async def _invalidate_plans_cache_on_mutation(request, call_next):
+    if (
+        request.method in _MUTATING_METHODS
+        and request.url.path.startswith("/api/")
+    ):
+        invalidate_plans_cache()
     return await call_next(request)
 
 

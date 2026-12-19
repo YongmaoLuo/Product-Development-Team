@@ -112,7 +112,7 @@ class _Facts:
 class _Ledger:
     """A capacity ledger that says nobody holds compute."""
 
-    def used(self) -> int:
+    def used(self, active_rows: Any = None) -> int:
         """No plan holds a slot."""
         return 0
 

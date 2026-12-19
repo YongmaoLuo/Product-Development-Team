@@ -1003,7 +1003,9 @@ class VerificationRepository:
                 # assertion can detect.
                 pass
 
-    def repair_stale_terminal_state(self, plan_id: str) -> Optional[str]:
+    def repair_stale_terminal_state(
+        self, plan_id: str, row: Optional[dict] = None
+    ) -> Optional[str]:
         """Self-heal ``verification_status`` when ``results.recorded_by``
         indicates a terminal write that the status column didn't catch.
 
@@ -1027,6 +1029,12 @@ class VerificationRepository:
 
         Idempotent: a no-op if the row is already consistent.
 
+        Args:
+            plan_id: the plan whose row is examined.
+            row: the row the caller has already read.  Passing it saves
+                a second read of the same row — and the row is a **big**
+                one: twelve JSON columns are decoded on every read.
+
         Returns:
             The previous ``verification_status`` value if a repair was
             performed, otherwise ``None``.
@@ -1039,7 +1047,8 @@ class VerificationRepository:
         mode self-correcting the next time any caller invokes
         ``complete_round`` / ``mark_stopped`` / the API status read.
         """
-        row = self.current(plan_id)
+        if row is None:
+            row = self.current(plan_id)
         if row is None:
             return None
         status = row.get("verification_status")

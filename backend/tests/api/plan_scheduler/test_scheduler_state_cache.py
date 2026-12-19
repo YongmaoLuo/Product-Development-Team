@@ -348,23 +348,29 @@ async def test_a_second_request_after_the_first_is_served_from_the_cache(engine)
 
 
 # ---------------------------------------------------------------------------
-# 2 — a stale document is handed out while one request rebuilds it
+# 2 — a stale document is handed out while a background thread rebuilds it
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_a_stale_document_is_handed_out_while_one_request_rebuilds(
+async def test_a_stale_document_is_handed_out_while_a_background_rebuild_runs(
     engine, clock
 ):
-    """When the document has gone stale, one request rebuilds it — and the
-    others are handed the **old** one without waiting.
+    """When the document has gone stale, it goes out **at once** — and one
+    background thread rebuilds it.
 
     This is the shape the pileup had: a rebuild that takes longer than
     the poll period, and every poll that arrives in the meantime adding
-    another request that computes the same thing.  Here the eleven that
-    arrive during the rebuild are answered **at once**, with the document
-    that was already there: a document that is one poll period old is one
-    the panel could not have told apart from a fresh one.
+    another request that computes the same thing.
+
+    The rebuild therefore does **not** happen in the request that found
+    the document stale.  The request hands out the document that is
+    there — a document that is one poll period old is one the panel
+    could not have told apart from a fresh one — and a thread of its own
+    rebuilds the next one.  The request does not wait, and it does not
+    hold a token of the thread pool while it waits: the panel polls
+    every five seconds, and a rebuild that takes longer than that would
+    otherwise pile up requests that are all waiting for the same answer.
     """
     # The first request builds the document.  The clock does not move, so
     # the document is fresh.
@@ -372,8 +378,8 @@ async def test_a_stale_document_is_handed_out_while_one_request_rebuilds(
         await client.get(STATE_PATH)
     assert engine.snapshot_calls == 1
 
-    # The TTL passes, and the state moves: the rebuild must produce a
-    # document that says something different.
+    # The TTL passes, and the engine's answer moves on: the rebuild must
+    # produce a document that says something different.
     clock.advance(_routes_scheduler.SCHEDULER_STATE_CACHE_TTL_SECONDS + 1.0)
     engine.capacity = 9
     engine.gate = threading.Event()
@@ -390,27 +396,16 @@ async def test_a_stale_document_is_handed_out_while_one_request_rebuilds(
             for index in range(CONCURRENT_REQUESTS)
         ]
 
-        # The rebuild has started, and it is blocked inside the engine.
-        assert await _wait_for(lambda: engine.snapshot_calls == 2), (
-            "the stale document was never rebuilt; the requests were "
-            "answered from the cache and nothing was rebuilt"
-        )
-        # And all but the one that is rebuilding are already answered.
-        # They are answered **while the rebuild is running** — that is the
-        # whole point: a slow rebuild must not turn into a queue.
+        # Every request is answered — **while the rebuild is still
+        # running**.  That is the whole point: the rebuild must not turn
+        # into a queue of waiting requests.
         assert await _wait_for(
-            lambda: len(answered) >= CONCURRENT_REQUESTS - 1
+            lambda: len(answered) >= CONCURRENT_REQUESTS
         ), (
             "only {0} of {1} requests were answered while the rebuild was "
             "running; the stale document must be handed out without "
             "waiting for the new one".format(
                 len(answered), CONCURRENT_REQUESTS
-            )
-        )
-        assert len(answered) == CONCURRENT_REQUESTS - 1, (
-            "the rebuild was not the only request still waiting: {0} "
-            "requests were still running".format(
-                CONCURRENT_REQUESTS - len(answered)
             )
         )
 
@@ -421,27 +416,111 @@ async def test_a_stale_document_is_handed_out_while_one_request_rebuilds(
                 [body["capacity"]["total"] for body in stale]
             )
         )
+        assert engine.snapshot_calls == 2, (
+            "the read model was built {0} times; one rebuild is "
+            "enough".format(engine.snapshot_calls)
+        )
 
+        # The rebuild is still running: the requests did not wait for it.
+        assert not engine.gate.is_set()
+        engine.gate.set()
+        await asyncio.gather(*tasks)
+
+    # And the next request sees the document the rebuild produced.  The
+    # rebuild runs in a thread of its own, so the case waits for the
+    # answer it is after rather than for a duration.
+    async with _client() as client:
+        body: Dict[str, Any] = {}
+        for _ in range(300):
+            response = await client.get(STATE_PATH)
+            body = response.json()
+            if body["capacity"]["total"] == 9:
+                break
+            await asyncio.sleep(0.01)
+    assert body["capacity"]["total"] == 9, (
+        "the rebuild did not produce the new document: {0}".format(
+            body["capacity"]["total"]
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_ten_expired_requests_rebuild_the_read_model_once(engine, clock):
+    """Ten requests that arrive together after the TTL rebuild it once.
+
+    The rebuild is single-flight: the second request that finds the
+    document stale does not start a second rebuild, and the nine after
+    it do not either.  Ten rebuilds of the same document would be the
+    pileup this cache exists to prevent.
+    """
+    async with _client() as client:
+        await client.get(STATE_PATH)
+    assert engine.snapshot_calls == 1
+
+    clock.advance(_routes_scheduler.SCHEDULER_STATE_CACHE_TTL_SECONDS + 1.0)
+    engine.gate = threading.Event()
+
+    answered: Dict[int, httpx.Response] = {}
+
+    async with _client() as client:
+
+        async def one(index: int) -> None:
+            answered[index] = await client.get(STATE_PATH)
+
+        tasks = [
+            asyncio.create_task(one(index))
+            for index in range(10)
+        ]
+        assert await _wait_for(lambda: len(answered) >= 10)
         engine.gate.set()
         await asyncio.gather(*tasks)
 
     assert engine.snapshot_calls == 2, (
-        "the read model was built {0} times; one rebuild is enough".format(
+        "the read model was built {0} times for ten expired requests; it "
+        "is a function of the state, so it is built once".format(
             engine.snapshot_calls
         )
     )
-    assert len(answered) == CONCURRENT_REQUESTS, (
-        "only {0} of {1} requests were answered".format(
-            len(answered), CONCURRENT_REQUESTS
-        )
+
+
+@pytest.mark.asyncio
+async def test_a_state_that_moved_on_is_rebuilt_by_the_request_that_found_it(
+    engine, clock, monkeypatch
+):
+    """A write is visible in the very next read — not one poll later.
+
+    The rebuild of a **stale** document is left to a background thread,
+    because the document that goes out is still a usable answer.  The
+    rebuild of a document whose **state has moved on** is not: that
+    document describes a state that is not there any more, and the write
+    that moved the state on has to be visible in the very next read.
+
+    So the request that finds the changed state rebuilds it itself, and
+    the answer it hands out is the new one.
+    """
+    async with _client() as client:
+        first = await client.get(STATE_PATH)
+    assert first.json()["capacity"]["total"] == 4
+
+    # The state moves on: the fingerprint the cache reads changes.
+    state = {"fingerprint": ("before",)}
+    monkeypatch.setattr(
+        _routes_scheduler, "_state_fingerprint", lambda: state["fingerprint"]
     )
-    responses = list(answered.values())
-    assert all(r.status_code == 200 for r in responses)
-    fresh = [r.json() for r in responses]
-    assert any(body["capacity"]["total"] == 9 for body in fresh), (
-        "the rebuild did not produce the new document: {0}".format(
-            [body["capacity"]["total"] for body in fresh]
-        )
+    engine.capacity = 9
+    state["fingerprint"] = ("after",)
+
+    async with _client() as client:
+        response = await client.get(STATE_PATH)
+
+    assert response.status_code == 200
+    assert response.json()["capacity"]["total"] == 9, (
+        "the request was answered with the document of the state before "
+        "the write: {0}".format(response.json()["capacity"]["total"])
+    )
+    assert engine.snapshot_calls == 2, (
+        "the read model was not rebuilt by the request that found the "
+        "changed state: {0} builds".format(engine.snapshot_calls)
     )
 
 

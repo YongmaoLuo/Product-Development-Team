@@ -2475,10 +2475,14 @@ def test_workspace_block_is_recomputed_every_tick(tmp_path, monkeypatch):
     world.engine._run_tick()
 
     # The control itself: the workspace rule answers "taken" for ever.
+    # The rule takes the rows it is given as an **optional** argument
+    # (``active_rows``): the double has to accept it, or the scheduler
+    # cannot ask the question at all.  The answer it gives is the same
+    # answer it has always given.
     monkeypatch.setattr(
         CapacityLedger,
         "workspace_busy",
-        lambda self, key: True,
+        lambda self, key, active_rows=None: True,
     )
 
     control_holder = _execution_row(world.conn, control_running_id)

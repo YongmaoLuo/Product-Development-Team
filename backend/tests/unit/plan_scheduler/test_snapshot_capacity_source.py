@@ -66,7 +66,7 @@ class _Facts:
 class _Ledger:
     """The concurrency ledger, with no slot taken."""
 
-    def used(self) -> int:
+    def used(self, active_rows: Any = None) -> int:
         """No plan holds a slot."""
         return 0
 

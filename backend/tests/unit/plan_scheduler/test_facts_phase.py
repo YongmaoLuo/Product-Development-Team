@@ -265,11 +265,13 @@ class _Store:
 class _Ledger:
     """A ledger that holds no workspace."""
 
-    def used(self) -> int:
+    def used(self, active_rows: Any = None) -> int:
         """Nobody holds compute."""
         return 0
 
-    def workspace_busy(self, workspace: Optional[str]) -> bool:
+    def workspace_busy(
+        self, workspace: Optional[str], active_rows: Any = None
+    ) -> bool:
         """No workspace is held."""
         return False
 

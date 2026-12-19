@@ -3096,8 +3096,18 @@ FROZEN_WRITE_PATH_SURFACE_SHA256: dict[str, str] = {
     # `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-19（调度读路径提速）：`repair_stale_terminal_state` 多一个
+    # **可选**关键字 `row`（默认 None 时行为逐字节不变）：调用方已经读过
+    # 那一行时把它交过来，仓储层就不用把同一行再读一遍 —— 那一行是
+    # 「宽行」（十二个 JSON 列，每次读都要解一遍），而
+    # `GET /api/verification/{id}/progress` 在同一次读里既要用它当进度
+    # 状态与裁决表，又要用它判断要不要自愈。文件字节因此变化，按本 gate
+    # 的既定流程把冻结基线前移到**当前实测值**
+    # `071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca"
+        "071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b"
     ),
     "backend/verification_api_runner.py": (
         "bd5c49c7cfd4e8abfa3da40dd289619a672c8e4ceb1dda3728ee42e95f3c1751"
@@ -3179,8 +3189,18 @@ FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-19（调度读路径提速）：`repair_stale_terminal_state` 多一个
+    # **可选**关键字 `row`（默认 None 时行为逐字节不变）：调用方已经读过
+    # 那一行时把它交过来，仓储层就不用把同一行再读一遍 —— 那一行是
+    # 「宽行」（十二个 JSON 列，每次读都要解一遍），而
+    # `GET /api/verification/{id}/progress` 在同一次读里既要用它当进度
+    # 状态与裁决表，又要用它判断要不要自愈。文件字节因此变化，按本 gate
+    # 的既定流程把冻结基线前移到**当前实测值**
+    # `071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca"
+        "071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b"
     ),
 }
 

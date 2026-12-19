@@ -3173,14 +3173,23 @@ class PlanSchedulerEngine:
         Args:
             state: the state this tick decides on.
         """
-        self._release_hitl_slots()
-        self._ledger.reconcile()
-        live_ids = self._live_plan_ids()
+        # The working plans are read **once** for this phase: the
+        # release, the reconciliation, the count the tick decides on and
+        # the running view are four names for one set, and the facts are
+        # the expensive answer.  The reconciliation reads the facts
+        # again **inside its own transaction**, when it has something to
+        # write — that read is the one that decides what is written,
+        # and it is made all the same.
+        active_rows = self._facts.active_plans()
+        self._release_hitl_slots(active_rows=active_rows)
+        self._ledger.reconcile(active_rows=active_rows)
+        live_ids = self._live_plan_ids(active_rows=active_rows)
         state["used"] = len(live_ids)
         state["live_plan_ids"] = sorted(live_ids)
-        state["ledger_used"] = self._ledger.used()
+        state["ledger_used"] = self._ledger.used(active_rows=active_rows)
         state["running"] = self._running_view(
-            self._store.list_slots(self._conn), self._now()
+            self._store.list_slots(self._conn), self._now(),
+            active_rows=active_rows,
         )
 
     def _retry_reconcile(self, name: str, work: Callable[[], Any]) -> bool:
@@ -4686,7 +4695,7 @@ class PlanSchedulerEngine:
     # The capacity rules
     # ------------------------------------------------------------------
 
-    def _release_hitl_slots(self) -> List[str]:
+    def _release_hitl_slots(self, active_rows: Any = None) -> List[str]:
         """Give the slot back to the plans that are waiting for an answer.
 
         A plan that is parked in front of a human holds its slot **only
@@ -4735,7 +4744,11 @@ class PlanSchedulerEngine:
             return []
         working = {
             str(row.get("plan_id") or "")
-            for row in self._facts.active_plans()
+            for row in (
+                self._facts.active_plans()
+                if active_rows is None
+                else active_rows
+            )
         }
         candidates: List[str] = []
         for slot in slots:
@@ -4903,7 +4916,9 @@ class PlanSchedulerEngine:
     # The state
     # ------------------------------------------------------------------
 
-    def _live_plan_ids(self, facts: Any = None) -> frozenset[str]:
+    def _live_plan_ids(
+        self, facts: Any = None, active_rows: Any = None
+    ) -> frozenset[str]:
         """Return the ids of the plans that are working, each of them once.
 
         Two sides answer "who is working", and the scheduler needs both
@@ -4931,15 +4946,18 @@ class PlanSchedulerEngine:
         Args:
             facts: the facts to read the active plans from.  ``None``
                 means the facts the engine reads by default.
+            active_rows: the active plans the caller has already read.
+                ``None`` means the facts are asked for them.
 
         Returns:
             The ids of the working plans.  Empty when nothing is
             working.
         """
         facts = self._facts if facts is None else facts
+        rows = facts.active_plans() if active_rows is None else active_rows
         facts_ids = [
             str(row.get("plan_id") or "")
-            for row in facts.active_plans()
+            for row in rows
         ]
         process_ids: Iterable[str] = ()
         if self._process_plan_ids is not None:
@@ -5013,7 +5031,13 @@ class PlanSchedulerEngine:
         # could disagree with each other.  They are read on the facts
         # the caller reads on, so the document and the tick do not mix
         # two databases.
-        live_ids = self._live_plan_ids(facts=facts)
+        #
+        # Reading them once is also what makes the read cheap: the
+        # facts are the expensive answer here — every reading of them
+        # walks the plan tables and the process roster — and the line
+        # below asks about every waiting plan.
+        active_rows = facts.active_plans()
+        live_ids = self._live_plan_ids(facts=facts, active_rows=active_rows)
 
         state: Dict[str, Any] = {
             "now": now,
@@ -5031,7 +5055,7 @@ class PlanSchedulerEngine:
             # the difference between the two is what the old count
             # could not see.  It is read on the ledger the caller reads
             # on, so the read model and the tick count the same rows.
-            "ledger_used": ledger.used(),
+            "ledger_used": ledger.used(active_rows=active_rows),
             "min_runtime_seconds": self._min_runtime(),
             # The tick never interrupts anybody to make room: the
             # convergence above is the only thing that does, and the
@@ -5043,7 +5067,8 @@ class PlanSchedulerEngine:
             "queued": [],
             "queue": [],
             "running": self._running_view(
-                self._store.list_slots(conn), now, facts=facts
+                self._store.list_slots(conn), now, facts=facts,
+                active_rows=active_rows,
             ),
             # The plans parked for quota — the facts' answer.  A parked
             # plan holds no slot and is in no line, so without this the
@@ -5056,7 +5081,10 @@ class PlanSchedulerEngine:
             # queue, so the read model has to name it somewhere.
             "stopping": self._open_commands(conn=conn),
         }
-        self._rebuild_line(state, conn=conn, facts=facts, ledger=ledger)
+        self._rebuild_line(
+            state, conn=conn, facts=facts, ledger=ledger,
+            active_rows=active_rows,
+        )
         return state
 
     def _open_commands(
@@ -5152,6 +5180,7 @@ class PlanSchedulerEngine:
         conn: Optional[sqlite3.Connection] = None,
         facts: Any = None,
         ledger: Any = None,
+        active_rows: Any = None,
     ) -> None:
         """Rebuild the line from the queue table and the plan facts.
 
@@ -5231,7 +5260,8 @@ class PlanSchedulerEngine:
                     ),
                     "workspace_busy": bool(
                         ledger.workspace_busy(
-                            facts.workspace_key(plan_id)
+                            facts.workspace_key(plan_id),
+                            active_rows=active_rows,
                         )
                     ),
                 }
@@ -5243,6 +5273,7 @@ class PlanSchedulerEngine:
                 max_seq,
                 facts=facts,
                 ledger=ledger,
+                active_rows=active_rows,
             )
         )
         state["queued"] = queued
@@ -5255,6 +5286,7 @@ class PlanSchedulerEngine:
         max_seq: int,
         facts: Any = None,
         ledger: Any = None,
+        active_rows: Any = None,
     ) -> List[Dict[str, Any]]:
         """Return the rows the waiting plans do not have yet.
 
@@ -5330,7 +5362,8 @@ class PlanSchedulerEngine:
                     ),
                     "workspace_busy": bool(
                         ledger.workspace_busy(
-                            facts.workspace_key(plan_id)
+                            facts.workspace_key(plan_id),
+                            active_rows=active_rows,
                         )
                     ),
                 }
@@ -5424,6 +5457,7 @@ class PlanSchedulerEngine:
         slots: Sequence[Dict[str, Any]],
         now: float,
         facts: Any = None,
+        active_rows: Any = None,
     ) -> List[Dict[str, Any]]:
         """The plans that hold compute, as the policy reads them.
 
@@ -5473,7 +5507,8 @@ class PlanSchedulerEngine:
             }
 
         running: List[Dict[str, Any]] = []
-        for row in facts.active_plans():
+        rows = facts.active_plans() if active_rows is None else active_rows
+        for row in rows:
             plan_id = str(row.get("plan_id") or "")
             if not plan_id:
                 continue

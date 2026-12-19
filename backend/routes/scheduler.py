@@ -291,6 +291,7 @@ from config_paths import resolve_plans_dir, resolve_state_db_path
 # the module that wrote it, so the row the panel draws and the record
 # the announcement left behind cannot tell two different stories.
 from failure_review import (
+    FAILURE_REVIEW_FILENAME,
     FAILURE_REVIEW_SOURCE,
     RETIRED_FAILURE_REVIEW_NOTE,
     REVIEW_FOREIGN,
@@ -675,6 +676,14 @@ SCHEDULER_STATE_CACHE_TTL_SECONDS: float = 5.0
 SCHEDULER_STATE_REBUILD_WAIT_SECONDS: float = 30.0
 
 
+#: How long a rebuild may take before it is worth a warning.
+#:
+#: A rebuild that takes a second is already slow enough for the panel
+#: to feel it, and the number is what says so on a machine that is
+#: under load.  The rebuild is logged at info level below it.
+SCHEDULER_STATE_REBUILD_WARN_SECONDS: float = 1.0
+
+
 def _now() -> float:
     """The clock the cache reads.
 
@@ -728,14 +737,42 @@ _SCHEDULER_STATE_CACHE_LOCK = threading.Lock()
 _SCHEDULER_STATE_CACHE: Dict[Tuple[int, int, str], _SchedulerStateCacheEntry] = {}
 
 #: The rebuilds that are running, by the same key.  The value is the
-#: event a waiting request is woken by.
-_SCHEDULER_STATE_REBUILD: Dict[Tuple[int, int, str], threading.Event] = {}
+#: record of the rebuild: what a waiting request waits on, and which
+#: state the rebuild was made from.
+_SCHEDULER_STATE_REBUILD: Dict[Tuple[int, int, str], "_SchedulerStateRebuild"] = {}
 
 #: Bumped by every invalidation.  A rebuild that was started before the
 #: bump must not write its result into the cache afterwards: the cache
 #: was emptied on purpose, and a document that arrives late would undo
 #: that.
 _SCHEDULER_STATE_CACHE_GENERATION = 0
+
+
+class _SchedulerStateRebuild:
+    """One rebuild of the read model: the mark it leaves, and what it saw.
+
+    ``event`` is what a waiting request waits on.  ``generation`` and
+    ``fingerprint`` say **which state** the rebuild was made from: a
+    request that finds a different state must not take the result of a
+    rebuild made from the old one, because that result describes a
+    state that is not there any more.
+
+    ``background`` says whether the rebuild runs in a thread of its own
+    or in the request that asked for it.
+    """
+
+    __slots__ = ("event", "generation", "fingerprint", "background")
+
+    def __init__(
+        self,
+        generation: int,
+        fingerprint: Tuple[Any, ...],
+        background: bool = False,
+    ) -> None:
+        self.event = threading.Event()
+        self.generation = generation
+        self.fingerprint = fingerprint
+        self.background = background
 
 
 def invalidate_scheduler_state_cache() -> None:
@@ -867,11 +904,11 @@ def _prune_other_engines(
 def _scheduler_state_document(request: Request, kind: str) -> Dict[str, Any]:
     """The read model: the cached one when it is fresh, a new one when it is not.
 
-    The three answers this gives:
+    The answers this gives:
 
     * **fresh** — the cached document is handed out, and nothing is read;
-    * **stale** — the cached document is handed out while one request
-      rebuilds it in the background;
+    * **stale** — the cached document is handed out **at once**, and one
+      background thread rebuilds it;
     * **cold** — there is no document to hand out, so this request waits
       for the rebuild that is already running and is handed **its**
       result.
@@ -880,7 +917,9 @@ def _scheduler_state_document(request: Request, kind: str) -> Dict[str, Any]:
     changed**.  A document describes one state, and a document built from
     a state that has since moved on describes a state that is not there
     any more — so it is not handed out, and the request that arrives
-    builds a new one.
+    builds a new one.  That rebuild is **synchronous**: the write that
+    changed the state has to be visible in the very next read, and a
+    document that is rebuilt in the background would break that.
 
     Every caller is handed its **own copy** of the document: the cached
     one is shared by every concurrent request, and a document that one
@@ -892,55 +931,69 @@ def _scheduler_state_document(request: Request, kind: str) -> Dict[str, Any]:
 
     while True:
         with _SCHEDULER_STATE_CACHE_LOCK:
+            current = _state_fingerprint()
             entry = _SCHEDULER_STATE_CACHE.get(key)
             if entry is not None and not entry.belongs_to(app, engine):
                 entry = None
-            if entry is not None and entry.fingerprint != _state_fingerprint():
+            state_changed = False
+            if entry is not None and entry.fingerprint != current:
                 # The state has moved on since this document was built, so
                 # the document is about a state that is not there any more.
                 entry = None
+                state_changed = True
             if entry is not None:
                 age = _now() - entry.stamp
                 if age <= SCHEDULER_STATE_CACHE_TTL_SECONDS:
                     return copy.deepcopy(entry.document)
-                rebuild = _SCHEDULER_STATE_REBUILD.get(key)
-                if rebuild is not None:
-                    # A rebuild is already running and there is an older
-                    # document to hand out: the old one goes out now and
-                    # nobody waits for the new one.
-                    return copy.deepcopy(entry.document)
-                rebuild = None
-            else:
-                rebuild = _SCHEDULER_STATE_REBUILD.get(key)
+                # The document has gone stale, but the state it describes
+                # has not changed: the old document goes out **now**, and
+                # one background thread rebuilds it.  The request does
+                # not wait for the rebuild, and it does not hold a token
+                # of the thread pool while it waits — the panel polls
+                # every five seconds, and a rebuild that takes longer
+                # than that would otherwise pile up requests that are
+                # all waiting for the same answer.
+                if _SCHEDULER_STATE_REBUILD.get(key) is None:
+                    _start_background_rebuild(request, app, engine, kind, key)
+                return copy.deepcopy(entry.document)
 
-            if rebuild is not None:
+            rebuild = _SCHEDULER_STATE_REBUILD.get(key)
+            if rebuild is not None and not state_changed:
                 # Nothing to hand out, and a rebuild is running: wait for
                 # it and take its result.
                 waiting = True
             else:
-                # This request is the one that rebuilds.
+                # This request is the one that rebuilds.  A rebuild that
+                # is already running is **not** waited for when the state
+                # has changed: its document describes the state before
+                # the change, and the write that changed it has to be
+                # visible in the very next read.
                 waiting = False
-                rebuild = threading.Event()
+                rebuild = _SchedulerStateRebuild(
+                    _SCHEDULER_STATE_CACHE_GENERATION, current
+                )
                 _SCHEDULER_STATE_REBUILD[key] = rebuild
-                generation = _SCHEDULER_STATE_CACHE_GENERATION
 
         if waiting:
-            rebuild.wait(timeout=SCHEDULER_STATE_REBUILD_WAIT_SECONDS)
+            rebuild.event.wait(timeout=SCHEDULER_STATE_REBUILD_WAIT_SECONDS)
             with _SCHEDULER_STATE_CACHE_LOCK:
                 if _SCHEDULER_STATE_REBUILD.get(key) is rebuild:
                     # The rebuild is still running and it has taken
                     # longer than the bound: take it over rather than
                     # wait for it for ever.
                     _SCHEDULER_STATE_REBUILD.pop(key, None)
-                    rebuild = threading.Event()
+                    rebuild = _SchedulerStateRebuild(
+                        _SCHEDULER_STATE_CACHE_GENERATION,
+                        _state_fingerprint(),
+                    )
                     _SCHEDULER_STATE_REBUILD[key] = rebuild
-                    generation = _SCHEDULER_STATE_CACHE_GENERATION
                     waiting = False
                 else:
                     continue
 
         document = None
         built = False
+        started = time.monotonic()
         try:
             document = _compute_scheduler_state(request, kind)
             built = True
@@ -949,25 +1002,136 @@ def _scheduler_state_document(request: Request, kind: str) -> Dict[str, Any]:
             # read model was built or not: a mark that outlives a failed
             # rebuild would make every later request wait for a rebuild
             # that is not running.
-            with _SCHEDULER_STATE_CACHE_LOCK:
-                if _SCHEDULER_STATE_REBUILD.get(key) is rebuild:
-                    _SCHEDULER_STATE_REBUILD.pop(key, None)
-                    if (
-                        built
-                        and generation == _SCHEDULER_STATE_CACHE_GENERATION
-                        and getattr(app.state, "scheduler_engine", None) is engine
-                    ):
-                        # The engine is still the application's own: a
-                        # rebuild that finished after the engine was
-                        # replaced would otherwise evict the document
-                        # the *new* engine made.
-                        _SCHEDULER_STATE_CACHE[key] = _SchedulerStateCacheEntry(
-                            _now(), document, app, engine, _state_fingerprint(),
-                        )
-                        _prune_other_engines(key[0], key[1], kind)
-            rebuild.set()
+            _store_scheduler_state_document(
+                key, rebuild, document, app, engine, built
+            )
+            rebuild.event.set()
+            _log_rebuild_duration("scheduler state", started, built)
 
         return copy.deepcopy(document)
+
+
+def _store_scheduler_state_document(
+    key: Tuple[int, int, str],
+    rebuild: "_SchedulerStateRebuild",
+    document: Optional[Dict[str, Any]],
+    app: Any,
+    engine: Any,
+    built: bool,
+) -> None:
+    """Put a rebuilt read model into the cache — if it is still the one wanted.
+
+    Three things have to hold for the document to be cached, and each of
+    them says the same thing: the document must describe the state the
+    next reader will ask about.
+
+    * the rebuild must still be **the** rebuild for this key — a newer
+      one has taken over, and its document is the newer one;
+    * the **generation** must not have moved — the cache was emptied on
+      purpose, and a document that arrives late would undo that;
+    * the **engine** must still be the application's own — a rebuild
+      that finished after the engine was replaced would otherwise evict
+      the document the *new* engine made.
+    """
+    with _SCHEDULER_STATE_CACHE_LOCK:
+        if _SCHEDULER_STATE_REBUILD.get(key) is not rebuild:
+            return
+        _SCHEDULER_STATE_REBUILD.pop(key, None)
+        if (
+            built
+            and document is not None
+            and rebuild.generation == _SCHEDULER_STATE_CACHE_GENERATION
+            and getattr(app.state, "scheduler_engine", None) is engine
+        ):
+            _SCHEDULER_STATE_CACHE[key] = _SchedulerStateCacheEntry(
+                _now(), document, app, engine, _state_fingerprint(),
+            )
+            _prune_other_engines(key[0], key[1], kind=key[2])
+
+
+def _log_rebuild_duration(
+    what: str, started: float, built: bool
+) -> None:
+    """Say how long a rebuild took, and how loudly it failed."""
+    elapsed = time.monotonic() - started
+    if not built:
+        logger.warning(
+            "[scheduler] the %s read model could not be rebuilt", what
+        )
+        return
+    if elapsed >= SCHEDULER_STATE_REBUILD_WARN_SECONDS:
+        logger.warning(
+            "[scheduler] the %s read model took %.1fs to rebuild", what, elapsed
+        )
+    else:
+        logger.info(
+            "[scheduler] the %s read model was rebuilt in %.3fs", what, elapsed
+        )
+
+
+def _start_background_rebuild(
+    request: Request,
+    app: Any,
+    engine: Any,
+    kind: str,
+    key: Tuple[int, int, str],
+) -> None:
+    """Rebuild the read model in a thread of its own.
+
+    The thread is **not** an anyio worker: the request that found the
+    document stale must not wait for the rebuild, and it must not hold
+    a token of the thread pool while it waits either.  The thread is a
+    daemon, so it is never the reason the process stays alive.
+
+    Only one rebuild runs per key: the mark in
+    :data:`_SCHEDULER_STATE_REBUILD` is taken before the thread starts,
+    so a second stale request finds the rebuild and does not start
+    another one.
+    """
+    rebuild = _SchedulerStateRebuild(
+        _SCHEDULER_STATE_CACHE_GENERATION,
+        _state_fingerprint(),
+        background=True,
+    )
+    _SCHEDULER_STATE_REBUILD[key] = rebuild
+    thread = threading.Thread(
+        target=_background_rebuild,
+        args=(request, app, engine, kind, key, rebuild),
+        name="scheduler-state-rebuild",
+        daemon=True,
+    )
+    thread.start()
+
+
+def _background_rebuild(
+    request: Request,
+    app: Any,
+    engine: Any,
+    kind: str,
+    key: Tuple[int, int, str],
+    rebuild: "_SchedulerStateRebuild",
+) -> None:
+    """The background rebuild: build the read model and put it in the cache.
+
+    A rebuild that fails leaves the cached document alone: the panel
+    keeps drawing the document it has, and the next request tries again.
+    """
+    document = None
+    built = False
+    started = time.monotonic()
+    try:
+        document = _compute_scheduler_state(request, kind)
+        built = True
+    except Exception:  # noqa: BLE001 — a failed rebuild must not kill the thread
+        logger.exception(
+            "[scheduler] the background rebuild of the read model failed"
+        )
+    finally:
+        _store_scheduler_state_document(
+            key, rebuild, document, app, engine, built
+        )
+        rebuild.event.set()
+        _log_rebuild_duration("background scheduler state", started, built)
 
 
 def _compute_scheduler_state(request: Request, kind: str) -> Dict[str, Any]:
@@ -1415,6 +1579,170 @@ def _detail_running_sec(payload: Any) -> Optional[int]:
 #: The title the failure review's section carries in the detail view.
 _FAILURE_REVIEW_TITLE = "失败分析"
 
+
+# ---------------------------------------------------------------------------
+# The plan detail's cache
+# ---------------------------------------------------------------------------
+#
+# The detail view is polled every five seconds — the panel redraws the
+# expanded card as often as it redraws the list — and every poll used to
+# rebuild the whole answer: the plan's status (which reads the routing
+# row, the verification progress and the plan's own files) and the card's
+# own wording.  On 2026-12-19 that was 7.5 seconds per poll, which is
+# longer than the poll period, so the polls piled up.
+#
+# The cache below keeps the answer for a few seconds.  The rules are the
+# ones the read model's cache follows:
+#
+# * **fresh** — the answer is handed out and nothing is read;
+# * **stale** — the answer is handed out **at once** and a thread of its
+#   own rebuilds it;
+# * **changed** — the plan's own state has moved on, so the answer is
+#   rebuilt by the request that found it: an answer that describes a
+#   state that is not there any more must not be handed out.
+#
+# The key carries the plan's **directory** as well as its id: two
+# callers may name the same plan id in two different directories (the
+# tests do), and they must never be handed each other's answer.
+
+#: How long a plan's detail answer stays fresh, in seconds.
+#:
+#: Five seconds — the panel's own poll period.  A document that is at
+#: most one poll period old is one the panel could not have told apart
+#: from a fresh one.
+SCHEDULER_PLAN_DETAIL_CACHE_TTL_SECONDS: float = 5.0
+
+#: The cached detail answers, by the plan's id and its directory.
+_PLAN_DETAIL_CACHE: Dict[str, Tuple[float, Any, Tuple[Any, ...]]] = {}
+
+#: The rebuilds that are running, by the same key.
+_PLAN_DETAIL_REBUILD: Dict[str, threading.Event] = {}
+
+#: The lock that guards the detail cache's bookkeeping.
+_PLAN_DETAIL_LOCK = threading.Lock()
+
+
+def _plan_detail_cache_key(plan_id: str) -> str:
+    """The key one plan's detail answer is cached under."""
+    try:
+        directory = str(_server._plan_dir(plan_id))
+    except Exception:  # noqa: BLE001 — a malformed id is refused by the route
+        directory = ""
+    return "{0}::{1}".format(plan_id, directory)
+
+
+def _plan_detail_fingerprint(plan_id: str) -> Tuple[Any, ...]:
+    """A cheap fingerprint of what the detail answer is made of.
+
+    The **state database** is the state the routing row and the
+    verification progress live in, and the **plan's own directory** is
+    where its files live — the failure review's sidecar among them.  A
+    change in either means the answer on hand describes a state that is
+    not there any more.
+
+    What it does **not** cover: the content of a file that is rewritten
+    in place (the directory's own timestamp does not move when a file
+    inside it is written).  Those are bounded by the TTL.
+    """
+    marks: List[Any] = list(_state_fingerprint())
+    try:
+        plan_dir = _server._plan_dir(plan_id)
+    except Exception:  # noqa: BLE001 — a malformed id is refused by the route
+        return tuple(marks)
+    for path in (
+        plan_dir,
+        plan_dir / FAILURE_REVIEW_FILENAME,
+        plan_dir / "tasks.json",
+    ):
+        try:
+            status = path.stat()
+            marks.append((status.st_mtime_ns, status.st_size))
+        except OSError:
+            marks.append((0, 0))
+    return tuple(marks)
+
+
+def invalidate_plan_detail_cache() -> None:
+    """Forget every cached detail answer."""
+    with _PLAN_DETAIL_LOCK:
+        _PLAN_DETAIL_CACHE.clear()
+
+
+def _background_plan_detail_rebuild(
+    plan_id: str,
+    key: str,
+    fingerprint: Tuple[Any, ...],
+    event: threading.Event,
+) -> None:
+    """Rebuild one plan's detail answer in a thread of its own.
+
+    The rebuild's own mark is cleared **here**, whether the answer was
+    built or not: a mark that outlives a failed rebuild would keep every
+    later request from starting a new one, and the answer on hand would
+    go stale for good.
+    """
+    document = None
+    built = False
+    try:
+        document = _build_scheduler_plan_detail(plan_id)
+        built = True
+    except Exception:  # noqa: BLE001 — a failed rebuild keeps the old answer
+        logger.exception(
+            "[scheduler] the background rebuild of the detail of plan=%s "
+            "failed", plan_id,
+        )
+    finally:
+        with _PLAN_DETAIL_LOCK:
+            if _PLAN_DETAIL_REBUILD.get(key) is event:
+                _PLAN_DETAIL_REBUILD.pop(key, None)
+                if (
+                    built
+                    and document is not None
+                    and _plan_detail_fingerprint(plan_id) == fingerprint
+                ):
+                    # The plan did not move on while the answer was
+                    # being built, so the answer is the answer for the
+                    # state that is there now.
+                    _PLAN_DETAIL_CACHE[key] = (_now(), document, fingerprint)
+        event.set()
+
+
+def _scheduler_plan_detail_document(plan_id: str) -> Any:
+    """The detail answer: the cached one when it is fresh, a new one when not."""
+    key = _plan_detail_cache_key(plan_id)
+    fingerprint = _plan_detail_fingerprint(plan_id)
+    with _PLAN_DETAIL_LOCK:
+        entry = _PLAN_DETAIL_CACHE.get(key)
+        if entry is not None:
+            stamp, document, entry_fingerprint = entry
+            if entry_fingerprint == fingerprint:
+                age = _now() - stamp
+                if age <= SCHEDULER_PLAN_DETAIL_CACHE_TTL_SECONDS:
+                    return copy.deepcopy(document)
+                # The answer has gone stale, but the plan has not moved
+                # on: the answer goes out **now**, and one thread of its
+                # own rebuilds it.  The request does not wait, and it
+                # does not hold a token of the thread pool while it
+                # waits.
+                if _PLAN_DETAIL_REBUILD.get(key) is None:
+                    event = threading.Event()
+                    _PLAN_DETAIL_REBUILD[key] = event
+                    thread = threading.Thread(
+                        target=_background_plan_detail_rebuild,
+                        args=(plan_id, key, fingerprint, event),
+                        name="scheduler-detail-rebuild",
+                        daemon=True,
+                    )
+                    thread.start()
+                return copy.deepcopy(document)
+
+    document = _build_scheduler_plan_detail(plan_id)
+    with _PLAN_DETAIL_LOCK:
+        _PLAN_DETAIL_CACHE[key] = (
+            _now(), document, _plan_detail_fingerprint(plan_id),
+        )
+    return document
+
 #: The four fields the failure review hands on — the same four the
 #: read-only failure-review endpoint hands on, so the detail view and
 #: that endpoint cannot tell two different stories about one failure.
@@ -1534,6 +1862,20 @@ def _detail_contract_facts(
     )
 
 
+# The description below is the **published** HTTP contract: FastAPI puts
+# the handler's docstring into the OpenAPI document, and
+# ``tests/api/test_openapi_unchanged.py`` compares that document against a
+# committed snapshot and fingerprint.  Rewording it is a change to the
+# contract, and it has to be done together with that baseline — not here.
+#
+# 2026-12-19: the answer is **cached** for
+# ``SCHEDULER_PLAN_DETAIL_CACHE_TTL_SECONDS`` — the panel polls this
+# endpoint every five seconds, and every poll used to rebuild the whole
+# answer (7.5 seconds on 2026-12-19), which is longer than the poll
+# period itself.  The cache decides who has to build the answer; it does
+# not change what the answer says.  That is why the reason for the cache
+# lives here and not in the docstring below: the docstring is the
+# published contract.
 @router.get("/api/scheduler/plan/{plan_id}/detail")
 def get_scheduler_plan_detail(plan_id: str) -> Any:
     """Answer with one plan's progress — the card's own wording.
@@ -1581,6 +1923,17 @@ def get_scheduler_plan_detail(plan_id: str) -> Any:
     # left alone — a malformed id is a bad request, not a missing plan.
     _server._plan_dir(plan_id)
 
+    return _scheduler_plan_detail_document(plan_id)
+
+
+def _build_scheduler_plan_detail(plan_id: str) -> Any:
+    """Build one plan's detail answer — the card's own wording.
+
+    The body of the route, with the cache around it.  It is a **read**,
+    and it reads one thing only: the routing row's phase is the same
+    before the call and after it.  A detail endpoint that stamped a
+    phase would be a second writer of the plan's state.
+    """
     status = _routes_plans.get_plan_status(plan_id)
 
     if isinstance(status, JSONResponse):
