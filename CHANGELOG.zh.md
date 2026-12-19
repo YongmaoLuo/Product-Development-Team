@@ -15,8 +15,8 @@
   （`backend/provider_routing.py`、`backend/quota_resume.py`、
   `backend/provider_order.py`、`backend/capacity_wait.py`、
   `backend/coding_tool.py`、`backend/verification_worker.py`、
-  `backend/verification_loop.py`、`backend/agent.py`、
-  `backend/quota_watchdog.py`）。**
+  `backend/verification_loop.py`、`backend/routes/verification.py`、
+  `backend/agent.py`、`backend/quota_watchdog.py`）。**
   2026-12-19，MiniMax 适配计划的验证轮整夜在「配额停驻 → 被复活 → 再撞墙」里
   转圈，大约每 25 秒一轮，直到窗口真的关上。
   **恢复判定问的是整台机器。** sweep 要回答的是「配额窗口重新开了吗」，而它拿
@@ -38,7 +38,10 @@
   读 —— 这些行跟着判定一起走：跟着类型化信号、跟着
   `verification_round_quota_exhausted` fact、跟着验证停驻日志行、跟着 agent 的
   `waiting_for_quota` marker，也跟着配额看门狗自己的探针事件 —— 在那里，判定还没
-  把读数收窄之前，原始读数仍然看得见。
+  把读数收窄之前，原始读数仍然看得见。这些读数还**跨过了进程边界**：子进程没法
+  在父进程里抛异常，只能用一条 fact 把话说完，父进程再从那条 fact 把类型化信号
+  重建出来 —— 而重建时把读数丢掉，就等于停驻时把证据扔了，那正是这次事故真正
+  留下的缺口。
 - **存活探针在 worker 都忙的时候也答得上，调度读模型只算一次
   （`backend/server.py`、`backend/routes/scheduler.py`）。**
   2026-12-18，`:8000` 上的后端有 1 小时 45 分钟答不上任何请求。操作者面板
@@ -1593,11 +1596,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3053`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3100`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3136`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3183`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

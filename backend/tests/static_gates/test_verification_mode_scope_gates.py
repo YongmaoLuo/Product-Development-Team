@@ -2758,8 +2758,31 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 不改 `backend/verification_loop.py`，所以 HEAD 与它所记的 `3a9b07cb` 在该
     # 文件上逐字节相同 —— 两者同为上面那个
     # `4b4c918262620443d5cd73751b8ee1ad6c8867f11101806bfa79c89aaaba73e0`。
+    # 2026-12-19（读数要跨过进程边界）：本次改动落在
+    # `backend/verification_loop.py` 的一处 —— `_dispatch_round_in_child` 里从
+    # 子进程 fact 重建类型化信号的那几行，补上 `readings=...`。子进程没法在父进程里
+    # 抛异常，只能用一条 fact 把话说完，父进程再从那条 fact 把信号重建出来 —— 而重建
+    # 时把读数丢掉，读数就死在进程边界上：停驻日志行写不出「谁空了」。
+    #
+    # 改动该文件的提交清单因此新增一条（由 34 条增至 `共 35 条`），最新一条按本 gate
+    # 的配对写法记为 `b1b92b3a → 851365ae8876`，与现钉值一致。前移的前后两端都记
+    # 在这里：基线由 `4b4c91826262`（上一次前移后的批准态，即 `3a9b07cb` 那一版的
+    # 字节）移到 `851365ae8876`（本次提交态）。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show b1b92b3a:backend/verification_loop.py` 的字节一致），也是本记录里
+    # 最后一个 sha256 —— 是
+    # `851365ae88768073f4abb60196b01de8342f62c8be74c392cdf752c9514c4c01`。
+    #
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
+    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
+    # 所记的那个提交之后；本次提交改的是**本门禁文件**（账本、钉值与这段记录）与
+    # CHANGELOG（中英两版的 ledger 引用行号），不改 `backend/verification_loop.py`，
+    # 所以 HEAD 与它所记的 `b1b92b3a` 在该文件上逐字节相同 —— 两者同为上面那个
+    # `851365ae88768073f4abb60196b01de8342f62c8be74c392cdf752c9514c4c01`。
     "backend/verification_loop.py": (
-        "4b4c918262620443d5cd73751b8ee1ad6c8867f11101806bfa79c89aaaba73e0"
+        "851365ae88768073f4abb60196b01de8342f62c8be74c392cdf752c9514c4c01"
     ),
 }
 
@@ -3809,6 +3832,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "b1b92b3a",
     "3a9b07cb",
     "92a9e5c5",
     "906a5ff5",

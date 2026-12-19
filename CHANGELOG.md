@@ -17,8 +17,8 @@ and this project adheres to
   (`backend/provider_routing.py`, `backend/quota_resume.py`,
   `backend/provider_order.py`, `backend/capacity_wait.py`,
   `backend/coding_tool.py`, `backend/verification_worker.py`,
-  `backend/verification_loop.py`, `backend/agent.py`,
-  `backend/quota_watchdog.py`).**
+  `backend/verification_loop.py`, `backend/routes/verification.py`,
+  `backend/agent.py`, `backend/quota_watchdog.py`).**
   On 2026-12-19 the MiniMax verification plan spent the night parked
   for quota → revived → hitting the wall again, roughly every twenty-five
   seconds, until the window finally closed for real.
@@ -49,7 +49,12 @@ and this project adheres to
   the typed signal, on the `verification_round_quota_exhausted` fact,
   on the verification park line, on the agent's `waiting_for_quota`
   marker, and on the quota watchdog's own probe event, where the raw
-  readings are still legible before a verdict narrows them down.
+  readings are still legible before a verdict narrows them down. They
+  also **cross the process boundary**: the child cannot raise an
+  exception in the parent, so it says so with a fact and the parent
+  rebuilds the typed signal from that fact — and a rebuild that dropped
+  the readings would park the round with the evidence gone, which is
+  the gap the incident actually left open.
 - **The liveness probes answer while the workers are busy, and the
   scheduler's read model is built once
   (`backend/server.py`, `backend/routes/scheduler.py`).**
@@ -2264,10 +2269,10 @@ half the readers never see.*
     advanced to the branch's approved state
     (`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`,
     the file's current sha256) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3053`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3100`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3136`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3183`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
