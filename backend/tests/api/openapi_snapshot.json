@@ -303,6 +303,18 @@
         "title": "GenerateTestDesignRequest",
         "type": "object"
       },
+      "GenerateVerificationPlanRequest": {
+        "description": "``POST /api/tasks/{plan_id}/verification-plan/generate``'s body.\n\n``force`` \u5141\u8bb8\u5728\u76d8\u4e0a\u5df2\u6709\u673a\u5668\u8ba1\u5212\u65f6**\u663e\u5f0f**\u91cd\u65b0\u751f\u6210\u4e00\u4efd\u3002\u4e0d\u5e26\u5b83\u65f6\uff0c\u5df2\u6709\u7684\n\u673a\u5668\u8ba1\u5212\u4e00\u5f8b 409 \u2014\u2014 \u9759\u9ed8\u8986\u76d6\u4f1a\u8ba9\u300c\u9a8c\u8bc1\u8f6e\u6b63\u5728\u8dd1\u7684\u90a3\u4efd\u300d\u4e0e\u300c\u4e0b\u4e00\u8f6e\u8bfb\u5230\u7684\u90a3\n\u4efd\u300d\u53d8\u6210\u4e24\u4e2a\u4e0d\u540c\u7684\u9a8c\u8bc1\u5bf9\u8c61\uff0c\u800c\u6ca1\u6709\u4eba\u88ab\u95ee\u8fc7\u3002",
+        "properties": {
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
+          }
+        },
+        "title": "GenerateVerificationPlanRequest",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -4198,6 +4210,61 @@
           }
         },
         "summary": "Validate Task Workspace"
+      }
+    },
+    "/api/tasks/{plan_id}/verification-plan/generate": {
+      "post": {
+        "description": "\u63d0\u524d\u751f\u6210\u673a\u5668\u9a8c\u8bc1\u8ba1\u5212\uff08\u5f00\u53d1\u5206\u652f\uff1b``verification_plan.json``\uff09\u3002\n\nArgs:\n    plan_id: \u8ba1\u5212 id\u3002\n    req: \u8bf7\u6c42\u4f53\u3002\u53ea\u6709 ``force`` \u4e00\u4e2a\u5b57\u6bb5\uff1a\u5b83\u5141\u8bb8\u5728\u76d8\u4e0a\u5df2\u6709\u673a\u5668\u8ba1\u5212\u65f6\n        **\u663e\u5f0f**\u91cd\u65b0\u751f\u6210\u4e00\u4efd\u3002\n\nReturns:\n    200 ``{\"plan_id\", \"verification_plan_path\", \"verification_points_count\",\n    \"verification_point_ids\", \"covers_paths\", \"covers_paths_coverage\",\n    \"current_phase\"}``\u3002``verification_plan_path`` \u662f**\u76f8\u5bf9\u8def\u5f84**\n    \uff08``verification_plan.json``\uff09\uff0c\u4e0d\u6cc4\u9732\u672c\u673a\u7edd\u5bf9\u8def\u5f84\u3002\n    ``covers_paths_coverage`` \u7ed9\u300c\u51e0\u6761\u9a8c\u8bc1\u70b9\u5e26\u8303\u56f4 / \u51e0\u6761\u4e0d\u5e26\u300d\u2014\u2014\n    \u8303\u56f4\u662f\u590d\u7528\u5224\u636e\u7684\u8f93\u5165\uff0c\u7f3a\u4e86\u5b83\u5c31\u6bcf\u8f6e\u91cd\u8dd1\uff0c\u6240\u4ee5\u5b83\u5fc5\u987b**\u770b\u5f97\u89c1**\u3002\n\nRaises:\n    HTTPException: 400 ``Invalid plan id``\uff08\u8ba1\u5212 id \u975e\u6cd5\u6216\u6307\u5411\u8ba1\u5212\u6839\u4e4b\u5916\uff09\uff1b\n        404 ``plan_not_found``\uff1b409 ``artifact_conflict``\uff08\u76ee\u5f55\u91cc\u6ca1\u6709\n        ``tasks.json``\uff0c\u4e0d\u662f\u5f00\u53d1\u5206\u652f\uff09\uff1b409 ``verification_plan_reviewed``\n        \uff08\u76ee\u5f55\u91cc\u5df2\u6709\u8ba1\u5212\u4e66\uff0c\u673a\u5668\u8ba1\u5212\u5f52\u5b83\u7ba1\uff09\uff1b409\n        ``prd_review_incomplete``\uff08PRD \u5ba1\u6838\u8fd8\u6709\u6ca1\u89e3\u51b3\u7684\u51b3\u7b56\u70b9\uff09\uff1b409\n        ``verification_plan_exists``\uff08\u76d8\u4e0a\u5df2\u6709\u673a\u5668\u8ba1\u5212\uff0c\u4e14\u6ca1\u6709 ``force``\uff09\uff1b\n        409 ``verification_round_running``\uff08\u8981 force\uff0c\u4f46\u9a8c\u8bc1\u8f6e\u6b63\u5728\u8dd1\uff09\uff1b400\n        ``missing_project_dir``\uff08\u8ba1\u5212\u6ca1\u6709\u5173\u8054\u7684 checkout\uff09\uff1b503\n        ``verification_waiting_for_quota``\uff08provider \u4fa7\u6ca1\u6709\u4f4d\u5b50\uff09\uff1b502\n        ``verification_plan_generation_failed``\uff08\u751f\u6210\u6ca1\u6210\uff09\uff1b504\n        ``verification_plan_generation_timeout``\uff08\u751f\u6210\u8d85\u65f6\uff09\u3002",
+        "operationId": "generate_machine_verification_plan_api_tasks__plan_id__verification_plan_generate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/GenerateVerificationPlanRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Generate Machine Verification Plan"
       }
     },
     "/api/test/{plan_id}": {
