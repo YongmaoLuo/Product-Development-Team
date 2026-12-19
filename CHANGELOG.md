@@ -208,6 +208,22 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A resumed verification round keeps the verdicts it already has, instead of
+  re-running every verification point (`backend/verification_worker.py`,
+  `backend/routes/verification.py`).**
+  On 2026-12-19 a plan's verification round was interrupted by a quota window
+  and resumed in a new worker process. The worker's in-memory verdict table
+  started empty, so the executor's hydration saw no verdicts, `completed_vps`
+  stayed empty, and `BaseExecutor.run` dispatched every verification point of
+  the round again — including the ones the interrupted process had already
+  marked PASSED. On a resume the parent now reads this round's persisted
+  verdicts out of the worker's sandbox copy of the state database (latest
+  verdict per VP, filtered to this round) and hands them to the worker as a
+  JSON sidecar beside the sandbox database; `FactVerifRepo` loads that sidecar
+  on `resume=True` and returns those verdicts from `summary()` without
+  emitting them as facts. A fresh round (`resume=False`) still starts from an
+  empty table and runs every point.
+
 - **A verdict that arrives wrapped in a one-element array, or carrying one
   escape sequence JSON does not define, is read as the verdict it is
   (`backend/verification_subagent.py`, `backend/utils/json_repair.py`).**
