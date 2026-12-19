@@ -1598,6 +1598,59 @@ def _attach_covers_paths(
     return plan
 
 
+def _fill_covers_paths_from_text(
+    points: Any,
+    plan_dir: Any,
+    *,
+    task_rows: Optional[List[Dict[str, Any]]] = None,
+    project_dir: Any = None,
+) -> int:
+    """给缺 / 空 ``covers_paths`` 的 VP 从文本明确点名的路径推断范围。
+
+    2026-12-19：``create_empty=True``（生成路径）让每条 VP 都带着键，作者
+    没声明、任务也派生不出时是空列表 —— 生成物「恰好声明了范围」才复用
+    的旧口径于是让绝大多数 VP 每轮重跑。这里在 ``_attach_covers_paths``
+    之后补一道**确定性文本推断**（:mod:`verification_scope_backfill`）：
+
+    * 只补**缺键或值为空**的 VP；已有非空 ``covers_paths`` 一律不动
+      （``fill_empty=True`` 的语义；PR #305 默认的「已有键含空列表不动」
+      由 ``fill_empty=False`` 保留）。
+    * repo 布局来自 ``discover_repo_paths``；仓库根用 plan 的
+      ``project_dir``（``tasks.json`` / ``execution.json``）、显式
+      ``project_dir``，或从 ``plan_dir`` 往上找 ``.git``
+      （``resolve_plan_repo_root``，**不退回当前目录**）。拿不到仓库根 /
+      布局为空 → **不写**（空范围 = 每轮重跑，安全侧）。
+    * 推断是辅助事实：任何异常都只记日志、不阻断计划生成 / 增量落盘。
+
+    返回本次实际补上的 VP 条数。
+    """
+    if not isinstance(points, list) or not points:
+        return 0
+    try:
+        from verification_scope_backfill import (
+            backfill_plan_covers,
+            discover_repo_paths,
+            resolve_plan_repo_root,
+        )
+
+        repo_root = resolve_plan_repo_root(plan_dir, project_dir=project_dir)
+        if repo_root is None:
+            return 0
+        repo_paths = discover_repo_paths(repo_root)
+        if not repo_paths:
+            return 0
+        rows = task_rows if task_rows is not None else _load_task_rows(plan_dir)
+        written = backfill_plan_covers(
+            points, repo_paths, task_rows=rows, fill_empty=True,
+        )
+        return len(written)
+    except Exception as exc:  # noqa: BLE001 — 推断失败绝不阻断主流程
+        logger.warning(
+            "[Verification] covers_paths text inference failed: %s", exc
+        )
+        return 0
+
+
 def _render_task_catalog(task_rows: Optional[List[Dict[str, Any]]]) -> str:
     """把任务清单渲染成提示词里的 ``## 本次任务清单`` 段。
 
@@ -6967,6 +7020,23 @@ class Orchestrator:
                 exc_info=True,
             )
 
+        # 2026-12-19：增量新增的 VP 不经过 ``_attach_covers_paths`` ——
+        # 从文本明确点名的路径补范围（缺 / 空都补，已有非空不动），在
+        # 写盘之前完成，落盘的增量条目因此带着 covers_paths。推断失败
+        # 只留下原样（每轮重跑，安全侧），绝不阻断增量落盘。
+        _filled_scope = _fill_covers_paths_from_text(
+            candidate.get("verification_points"),
+            self.plan_dir,
+            task_rows=_load_task_rows(self.plan_dir),
+            project_dir=self.project_dir,
+        )
+        if _filled_scope:
+            logger.info(
+                "[plan_delta] filled covers_paths from VP text for %d "
+                "verification point(s)",
+                _filled_scope,
+            )
+
     # -----------------------------------------------------------------------
     # Phase 1: Planning
     # -----------------------------------------------------------------------
@@ -7155,6 +7225,21 @@ class Orchestrator:
                         disk_plan["verification_points"] = _attach_covers_paths(
                             _disk_points, task_rows, create_empty=False,
                         )
+                        # 2026-12-19：缺键 / 空列表的 VP 从文本明确点名的
+                        # 路径补范围。放在增量评估**之前** —— 增量落盘时
+                        # 补好的范围一并写回磁盘；拿不到仓库布局则不写。
+                        _filled_scope = _fill_covers_paths_from_text(
+                            disk_plan["verification_points"],
+                            self.plan_dir,
+                            task_rows=task_rows,
+                            project_dir=self.project_dir,
+                        )
+                        if _filled_scope:
+                            logger.info(
+                                "[Verification] reused plan: filled covers_paths "
+                                "from VP text for %d verification point(s)",
+                                _filled_scope,
+                            )
                     # 2026-09-16: 阶段字段在复用路径上同样要归一化——老计划
                     # 没有 ``verification_phase``，一律按 Phase 1 处理。
                     # 归一化只让字段自洽，**不判定阶段**：阶段由规划 LLM 在
@@ -7576,6 +7661,23 @@ class Orchestrator:
                     plan_data["verification_points"] = _attach_covers_paths(
                         _points, task_rows,
                     )
+                    # 2026-12-19：生成路径上 ``create_empty=True`` 让每条 VP
+                    # 都带 ``covers_paths``（可能是空列表）。作者没声明、任务
+                    # 也派生不出时，再从 VP 文本**明确点名的路径**推断一次
+                    # （生成期补空；已有非空范围不动）。落盘前完成，下一轮
+                    # 读到的就是带范围的那份。拿不到仓库布局则不写。
+                    _filled_scope = _fill_covers_paths_from_text(
+                        plan_data["verification_points"],
+                        self.plan_dir,
+                        task_rows=task_rows,
+                        project_dir=self.project_dir,
+                    )
+                    if _filled_scope:
+                        logger.info(
+                            "[Verification] filled covers_paths from VP text "
+                            "for %d verification point(s)",
+                            _filled_scope,
+                        )
 
                 # Save plan
                 self._persist_verification_plan(plan_data)
