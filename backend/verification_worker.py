@@ -68,6 +68,7 @@ The environment
 ``PDT_VERIFICATION_AUTO_FIX`` ``1`` — chain rounds; ``0`` — one round
 ``PDT_VERIFICATION_FORCE``    ``1`` — re-verify what already passed
 ``PDT_VERIFICATION_RESUME``   ``1`` — pick the round up where it stopped
+``PDT_VERIFICATION_RESUME_VERDICTS``  path to the JSON file holding this round's persisted verdicts (resume only)
 ``PDT_VERIFICATION_RUNNER``   the round runner (see below)
 ``PDT_VERIFICATION_FACT_SEQ_START``  the sequence number to continue from
 ============================  ==========================================
@@ -107,6 +108,7 @@ Exit codes
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import os
 import sys
@@ -196,6 +198,7 @@ __all__ = [
     "ENV_PLAN_ID",
     "ENV_PROJECT_DIR",
     "ENV_RESUME",
+    "ENV_RESUME_VERDICTS",
     "ENV_ROUND",
     "ENV_RUNNER",
     "ENV_SEQ_START",
@@ -278,6 +281,13 @@ ENV_FORCE = "PDT_VERIFICATION_FORCE"
 
 #: Whether the round picks up where the interrupted one stopped.
 ENV_RESUME = "PDT_VERIFICATION_RESUME"
+
+#: The file holding the verdicts this round already persisted before it
+#: was interrupted.  Only the parent can read the state database (the
+#: worker has no state stack), so on a resume the parent copies this
+#: round's verdicts next to the worker's sandbox database and names the
+#: file here.  Absent on a fresh round.
+ENV_RESUME_VERDICTS = "PDT_VERIFICATION_RESUME_VERDICTS"
 
 #: Which runner drives the round.
 ENV_RUNNER = "PDT_VERIFICATION_RUNNER"
@@ -446,6 +456,8 @@ class WorkerConfig:
         resume: Whether the round picks up where the last one stopped.
         runner: The name of the runner that drives the round.
         seq_start: The sequence number the plan's facts have reached.
+        resume_verdicts: Path to the JSON file with this round's persisted
+            verdicts (resume only; ``None`` on a fresh round).
     """
 
     plan_id: str
@@ -461,6 +473,7 @@ class WorkerConfig:
     resume: bool = False
     runner: str = DEFAULT_RUNNER
     seq_start: int = 0
+    resume_verdicts: Optional[Path] = None
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "WorkerConfig":
@@ -532,6 +545,13 @@ class WorkerConfig:
         raw_project_dir = str(source.get(ENV_PROJECT_DIR, "") or "").strip()
         project_dir = Path(raw_project_dir) if raw_project_dir else None
 
+        raw_resume_verdicts = str(
+            source.get(ENV_RESUME_VERDICTS, "") or ""
+        ).strip()
+        resume_verdicts = (
+            Path(raw_resume_verdicts) if raw_resume_verdicts else None
+        )
+
         return cls(
             plan_id=plan_id,
             epoch=epoch,
@@ -548,6 +568,7 @@ class WorkerConfig:
                 str(source.get(ENV_RUNNER, "") or "").strip() or DEFAULT_RUNNER
             ),
             seq_start=_as_int(source.get(ENV_SEQ_START), 0),
+            resume_verdicts=resume_verdicts,
         )
 
 
@@ -602,9 +623,53 @@ class FactVerifRepo:
 
     def __init__(self, context: "WorkerContext") -> None:
         self._context = context
-        self._verdicts: List[Dict[str, Any]] = []
+        self._verdicts: List[Dict[str, Any]] = self._load_resume_verdicts()
         self._progress: Dict[str, Any] = {}
         self._results: Optional[Dict[str, Any]] = None
+
+    def _load_resume_verdicts(self) -> List[Dict[str, Any]]:
+        """The verdicts this round had already persisted when it resumed.
+
+        A fresh round (``resume=False``) starts from an empty table, exactly
+        as before.  On a resume the parent has copied this round's verdicts
+        out of the state database's ``plan_verification.verdicts`` into a
+        JSON file and named it in :data:`ENV_RESUME_VERDICTS`; reading it
+        here is what lets the executor's own hydration see the verdicts the
+        previous worker process produced before it was interrupted.
+
+        The file is filtered to ``round == config.round`` defensively and
+        the loaded verdicts are **not** emitted as facts: they are history
+        the parent already holds, not something this worker just decided.
+        A missing or unreadable file means "nothing to resume from" — the
+        round then runs its verification points from scratch, which is the
+        safe direction.
+        """
+        config = self._context.config
+        if not config.resume or config.resume_verdicts is None:
+            return []
+        try:
+            raw = json.loads(
+                Path(config.resume_verdicts).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return []
+        if isinstance(raw, dict):
+            raw = list(raw.values())
+        if not isinstance(raw, list):
+            return []
+        round_no = int(config.round)
+        loaded: List[Dict[str, Any]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                entry_round = int(entry.get("round"))
+            except (TypeError, ValueError):
+                continue
+            if entry_round != round_no:
+                continue
+            loaded.append(dict(entry))
+        return loaded
 
     # -- the repository's surface ------------------------------------
 

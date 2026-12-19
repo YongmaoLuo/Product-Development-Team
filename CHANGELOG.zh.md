@@ -150,6 +150,18 @@
 
 ### 判定语义变更
 
+- **恢复的验证轮沿用本轮已经落库的判定，不再把每个验证点重跑一遍
+  （`backend/verification_worker.py`、`backend/routes/verification.py`）。**
+  2026-12-19，有一个计划的验证轮被配额窗口打断，在新的 worker 进程里续跑。
+  worker 内存里的 verdict 表从空开始，executor 水合时看不到任何 verdict，
+  `completed_vps` 为空，`BaseExecutor.run` 就把这一轮的所有验证点全部重新
+  派发了一遍 —— 连被打断的进程已经判过 PASSED 的也再跑一遍。现在 resume
+  时父进程会从 worker 的 state.db 沙箱拷贝里读出本轮已落库的 verdict
+  （同一 VP 取最新一条，只取本轮），写入沙箱数据库旁的 JSON sidecar 交给
+  worker；`FactVerifRepo` 在 `resume=True` 时加载这个 sidecar，经 `summary()`
+  返回这些 verdict，且不把它们再作为 fact 发出。fresh 轮（`resume=False`）
+  照旧从空表开始、全量跑。
+
 - **被包成单元素数组、或夹了一处 JSON 不认的转义的判定，按它本来的样子读
   （`backend/verification_subagent.py`、`backend/utils/json_repair.py`）。**
   2026-12-16，有一个计划的 VP-076 轮次两次被判成「verdict 无法解析」，

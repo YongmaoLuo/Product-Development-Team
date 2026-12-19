@@ -6787,6 +6787,13 @@ _STALE_SANDBOX_SECONDS = 24 * 60 * 60
 #: 避开这件事：同一个计划、同一个轮号，两次建根也是两个目录。
 _VP_SCRATCH_PREFIX = "pdt-vp-scratch-"
 
+#: The file the parent writes beside the worker's sandbox database on a
+#: resume: the verdicts this round already persisted, filtered to the
+#: round.  The worker has no state stack and cannot read the database, so
+#: this is how it gets its own round's history back.  It lives inside
+#: the sandbox directory and is deleted with it.
+_WORKER_RESUME_VERDICTS_FILENAME = "worker-resume-verdicts.json"
+
 
 def _sandbox_is_in_use(directory: Path, cutoff: float) -> bool:
     """Whether the sandbox's own files were written after ``cutoff``.
@@ -7000,6 +7007,89 @@ def _worker_sandbox_db() -> Optional[str]:
             pass
 
 
+def _write_worker_resume_verdicts(
+    sandbox_db: Optional[str],
+    plan_id: str,
+    round_number: int,
+) -> Optional[str]:
+    """Write this round's persisted verdicts beside the worker's sandbox DB.
+
+    A resumed round runs in a **fresh** worker process, so the in-memory
+    table of the interrupted one is gone.  The verdicts it already
+    recorded live in the parent's authoritative state database — and in
+    the sandbox copy made for this worker.  The worker deliberately has
+    no state stack (it does not import ``sqlite3`` or the repositories),
+    so it cannot read that copy itself: the parent reads the copy here,
+    keeps only this round's verdicts (latest one per VP, which is the
+    final state within a round), and writes them to a JSON sidecar the
+    worker's :class:`verification_worker.FactVerifRepo` loads on resume.
+
+    Returns the sidecar path, or ``None`` when there is nothing to hand
+    over (no sandbox, no row, or the read/write failed) — the round then
+    re-runs its verification points, which is the safe direction.
+    """
+    if not sandbox_db:
+        return None
+    try:
+        from state_machine.db.connection import open as open_db
+        from state_machine.repositories.verification_repository import (
+            VerificationRepository,
+        )
+
+        conn = open_db(sandbox_db)
+        try:
+            row = VerificationRepository(conn).summary(str(plan_id))
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — no sidecar means no resume cache
+        _server.logger.exception(
+            "[verification] the round's persisted verdicts could not be "
+            "read for the worker",
+        )
+        return None
+
+    raw = row.get("verdicts") if isinstance(row, dict) else None
+    if isinstance(raw, dict):
+        entries = [v for v in raw.values() if isinstance(v, dict)]
+    elif isinstance(raw, list):
+        entries = [v for v in raw if isinstance(v, dict)]
+    else:
+        entries = []
+
+    wanted_round = int(round_number or 0)
+    latest: Dict[str, Dict[str, Any]] = {}
+    for entry in entries:
+        try:
+            entry_round = int(entry.get("round"))
+        except (TypeError, ValueError):
+            continue
+        if entry_round != wanted_round:
+            continue
+        vp_id = str(entry.get("vp_id") or "")
+        if not vp_id:
+            continue
+        # Within one round a later verdict replaces an earlier one
+        # (``keeps_previous_conclusion`` only protects a cross-round
+        # DEFERRED from replacing a conclusion).  The executor hydrates
+        # one final state per VP, so the latest one is the whole answer.
+        latest.pop(vp_id, None)
+        latest[vp_id] = dict(entry)
+
+    sidecar = Path(sandbox_db).parent / _WORKER_RESUME_VERDICTS_FILENAME
+    try:
+        sidecar.write_text(
+            json.dumps(list(latest.values()), ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:  # noqa: BLE001 — no sidecar means no resume cache
+        _server.logger.exception(
+            "[verification] the round's persisted verdicts could not be "
+            "written for the worker",
+        )
+        return None
+    return str(sidecar)
+
+
 def _verification_worker_env(
     plan_id: str,
     plan_dir: Any,
@@ -7017,6 +7107,7 @@ def _verification_worker_env(
     state_db_path: Optional[str] = None,
     seq_start: int = 0,
     scratch_root: Optional[str] = None,
+    resume_verdicts: Optional[str] = None,
 ) -> Dict[str, str]:
     """The environment the parent writes for the worker.
 
@@ -7064,6 +7155,12 @@ def _verification_worker_env(
         # 下面，轮次结束它被删掉。没有它，子代理就在 /tmp 的根下自己建
         # 目录 —— 而那些目录没人认领，也就永远留在那里。
         env[_worker.ENV_VP_SCRATCH_ROOT] = str(scratch_root)
+    if resume_verdicts:
+        # This round's persisted verdicts, read out of the sandbox copy by
+        # the parent: the worker has no state stack, so this sidecar is
+        # the only way its executor hydration sees what the interrupted
+        # worker process already decided.
+        env[_worker.ENV_RESUME_VERDICTS] = str(resume_verdicts)
     return env
 
 
@@ -7098,6 +7195,10 @@ def spawn_verification_worker(
     import verification_worker
 
     sandbox = _worker_sandbox_db()
+    resume_verdicts = (
+        _write_worker_resume_verdicts(sandbox, plan_id, round_number)
+        if resume else None
+    )
     # 2026-11-20 (VP-013): the fact channel is one file per plan and it
     # accumulates.  The child continues the history from where it
     # stands, and the parent's pump starts from the same number — so
@@ -7126,6 +7227,7 @@ def spawn_verification_worker(
         state_db_path=sandbox,
         seq_start=seq_start,
         scratch_root=scratch_root,
+        resume_verdicts=resume_verdicts,
     )
     spec = executor_runtime.ExecutorSpec(
         # 2026-11-20 (process facts first): the token travels on the
