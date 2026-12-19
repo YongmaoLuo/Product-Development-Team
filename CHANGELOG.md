@@ -208,6 +208,22 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **Existing verification plans can now be backfilled with `covers_paths` so
+  cross-round verdict reuse applies to them
+  (`backend/verification_scope_backfill.py`).**
+  Verification points generated before `covers_paths` existed have no scope,
+  and `may_reuse` requires a non-empty scope, so those plans re-ran every
+  verification point on every round — one plan's round 1 had 49 PASSED
+  verdicts and not one was reused. The new module derives directory prefixes
+  only from paths the VP text names explicitly (resolved against the
+  repository layout plus the plan's `tasks.json`), in the same
+  `covers_paths_for_files` / `normalise_prefix` shape the reuse predicate
+  reads. Ambiguous, unresolved or placeholder mentions are left out: an empty
+  scope means "rerun every round", the safe side. Existing `covers_paths`
+  are never touched, the fill is idempotent and writes no other field, and
+  every inferred scope carries an auditable `basis` string in the CLI's JSON
+  output (`--covers-out`; `--apply` writes the plan).
+
 - **A resumed verification round keeps the verdicts it already has, instead of
   re-running every verification point (`backend/verification_worker.py`,
   `backend/routes/verification.py`).**
