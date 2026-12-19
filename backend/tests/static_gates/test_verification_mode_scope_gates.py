@@ -2734,8 +2734,32 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # ledger 引用行号），不改 `backend/verification_loop.py`，所以最终的单提交与它
     # 所记的 `92a9e5c5` 在该文件上逐字节相同 —— 两者同为上面那个
     # `e97f0b412d18175d7c0d4a3522ddb2a2bb2361d3d552fd2c4f21c533c7b76109`。
+    # 2026-12-19（配额判定带上各 provider 的读数）：本次改动落在
+    # `backend/verification_loop.py` 的一处 —— `_park_round_for_quota_exhaustion` 里
+    # `[verification_quota_wait]` 那一行日志，追加一个 `readings=%s` 字段，把停驻
+    # 那一刻各 provider 的读数（exhausted / remaining_pct / exhausted_tier /
+    # resets_at / unreadable）写进这一行。原有字段名与顺序一字未动，只是多带了一段
+    # 读数；停驻本身的行为、相位的迁移、旁路快照的写入都没有碰过。
+    #
+    # 改动该文件的提交清单因此新增一条（由 33 条增至 `共 34 条`），最新一条按本 gate
+    # 的配对写法记为 `3a9b07cb → 4b4c91826262`，与现钉值一致。前移的前后两端都记
+    # 在这里：基线由 `e97f0b412d18`（上一次前移后的批准态，即 `92a9e5c5` 那一版的
+    # 字节）移到 `4b4c91826262`（本次提交态）。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
+    # `git show 3a9b07cb:backend/verification_loop.py` 的字节一致），也是本记录里
+    # 最后一个 sha256 —— 是
+    # `4b4c918262620443d5cd73751b8ee1ad6c8867f11101806bfa79c89aaaba73e0`。
+    #
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
+    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
+    # 所记的那个提交之后；本次提交改的是**本门禁文件**（账本、钉值与这段记录），
+    # 不改 `backend/verification_loop.py`，所以 HEAD 与它所记的 `3a9b07cb` 在该
+    # 文件上逐字节相同 —— 两者同为上面那个
+    # `4b4c918262620443d5cd73751b8ee1ad6c8867f11101806bfa79c89aaaba73e0`。
     "backend/verification_loop.py": (
-        "e97f0b412d18175d7c0d4a3522ddb2a2bb2361d3d552fd2c4f21c533c7b76109"
+        "4b4c918262620443d5cd73751b8ee1ad6c8867f11101806bfa79c89aaaba73e0"
     ),
 }
 
@@ -3785,6 +3809,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "3a9b07cb",
     "92a9e5c5",
     "906a5ff5",
     "7e3ab192",
