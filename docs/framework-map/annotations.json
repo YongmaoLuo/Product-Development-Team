@@ -143,9 +143,9 @@
     "exec-completion": {
       "label": "完成判据",
       "stage": "execution",
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10584）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10617）。",
       "file": "backend/agent.py",
-      "line": 11068,
+      "line": 11105,
       "anchor": "def _cross_verify_test_result"
     },
     "exec-split": {
@@ -191,9 +191,9 @@
     "ver-repair": {
       "label": "修复回流",
       "stage": "verification",
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9307），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9312），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "file": "backend/verification_loop.py",
-      "line": 9307,
+      "line": 9312,
       "anchor": "def _get_pending_repair_tasks"
     }
   },

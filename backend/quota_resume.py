@@ -45,6 +45,17 @@ open again, and revives what it can.  Its defining property is the
 sent second, because a sweep that probed on every heartbeat tick would
 ask the provider quota endpoint every thirty seconds on a machine with
 nothing parked at all.  Nothing parked means no probe is sent at all.
+
+The **scope** of the question is the fourth half's own rule: "is the
+window open again?" is asked of the providers the ROUTING TABLE names,
+and of nobody else.  CC Switch's quota payload covers the whole
+machine — DeepSeek, Kimi, Zhipu and every other tool's providers are in
+it — while the routing table is an allowlist for THIS product.  Judged
+against the whole map, a provider nobody routes to is never exhausted,
+the window therefore always reads as open, and a parked plan is revived
+straight back into the wall it just hit (the 2026-12-19 loop).  A
+deployment with no routing table dispatches without tier limits, so
+there the whole map IS the fleet and the whole-map answer stands.
 """
 from __future__ import annotations
 
@@ -143,13 +154,73 @@ class ParkedPlan:
     project_dir: Optional[str] = None
 
 
-def quota_recovered(quota_map: Optional[Mapping[str, Any]]) -> bool:
+def quota_recovered(
+    quota_map: Optional[Mapping[str, Any]],
+    providers: Optional[Iterable[str]] = None,
+) -> bool:
+    """Is the quota window open again?
+
+    Args:
+        quota_map: the live reading, provider name → quota row.
+        providers: the providers whose reading may answer the question.
+            ``None`` means "every provider in the map" — the reading
+            itself is the only thing that counts.  A collection of names
+            means "only these providers": a provider outside the set is
+            not evidence either way, and a set that matches nobody in
+            the map is not a recovery.
+
+    The filter exists because the quota payload CC Switch returns covers
+    the WHOLE machine — DeepSeek, Kimi, Zhipu and every other tool's
+    providers are in it — while this product may only use the providers
+    the routing table names.  Judged against the whole map, a provider
+    nobody routes to is never exhausted, so the window always reads as
+    open and a parked plan is revived straight back into the wall (the
+    2026-12-19 loop).
+
+    ``None`` keeps the old whole-map answer for callers that have no
+    provider set to narrow it by.
+    """
     if not quota_map:
         return False
-    for entry in quota_map.values():
+    if providers is None:
+        for entry in quota_map.values():
+            if not getattr(entry, "exhausted", False):
+                return True
+        return False
+
+    allowed = {str(name).strip() for name in providers}
+    for name, entry in quota_map.items():
+        if str(name).strip() not in allowed:
+            continue
         if not getattr(entry, "exhausted", False):
             return True
     return False
+
+
+def _routed_provider_names() -> List[str]:
+    """The providers the routing table names.
+
+    These are the only ones whose reading can say the quota window is
+    open again: the routing table is an allowlist, so a provider it does
+    not name is not this product's fleet, and CC Switch's quota payload
+    carries providers of other tools anyway.
+
+    An empty answer means "the routing table could not be read, or names
+    nobody" — never a guess.  The caller then falls back to the
+    whole-map reading, because a deployment with no routing table
+    dispatches without tier limits and the whole map IS its fleet.
+    """
+    try:
+        from provider_routing import routed_provider_names
+
+        return list(routed_provider_names() or [])
+    except Exception:  # noqa: BLE001 — an unreadable table is not a fleet
+        log.warning(
+            "quota_resume the routing table could not be read; the quota "
+            "reading will be judged as a whole",
+            exc_info=True,
+        )
+        return []
 
 
 def _read(row: Any, key: str) -> Any:
@@ -916,7 +987,26 @@ def run_resume_sweep(
         return []
     if not isinstance(reading, Mapping):
         reading = {}
-    if not quota_recovered(reading):
+    # Only the providers the routing table names may say the window is
+    # open again.  The quota payload covers the whole machine, so a
+    # provider nobody routes to would otherwise read as "open" and
+    # revive the plan straight back into the wall it just hit.
+    routed = _routed_provider_names()
+    if routed:
+        recovered = quota_recovered(reading, providers=routed)
+    else:
+        # No routing table (routing disabled, or the table could not be
+        # read): the dispatch runs the legacy path, which is not tier
+        # limited, so the WHOLE map is the fleet and the whole-map
+        # reading is the right answer.  An empty answer must never mean
+        # "never recover" — that would strand every parked plan forever.
+        log.warning(
+            "quota_resume the routing table names no providers; the quota "
+            "reading is judged as a whole (parked=%d)",
+            len(parked),
+        )
+        recovered = quota_recovered(reading)
+    if not recovered:
         return []
 
     stamp = time.time() if now is None else _as_clock(now)

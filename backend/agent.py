@@ -7470,6 +7470,30 @@ class AutonomousAgent:
         except Exception:
             return {}
 
+    def _capacity_wait_readings(
+        self, providers: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """What each provider's meter said, for the providers named.
+
+        The exhausted-wait marker answers "the chain ran out of budget".
+        It cannot answer "was EVERY provider out, or only one of them?" —
+        and that is the question an operator asks when the park is
+        explained hours later, which is why the rows travel with the
+        marker.
+
+        The readings are evidence, not the claim: a meter that cannot be
+        read answers an empty list, and the marker is written either
+        way.  Never raises — this runs inside the failure path.
+        """
+        try:
+            from provider_order import quota_reading_snapshot
+
+            return quota_reading_snapshot(
+                self._capacity_wait_quota_map(), list(providers or [])
+            )
+        except Exception:
+            return []
+
     def _chain_has_dispatchable_member(self, chain: List[str]) -> bool:
         """Is anybody on ``chain`` still able to serve a dispatch?
 
@@ -7678,10 +7702,12 @@ class AutonomousAgent:
                 # is the old one, immediately.  Nothing was waited
                 # out, so there is nothing to re-judge — the chain
                 # verdict belongs to a wait that actually happened.
+                providers = self._capacity_wait_providers()
                 raise QuotaWaitExhausted(
-                    providers=self._capacity_wait_providers(),
+                    providers=providers,
                     needs_manual_topup=False,
                     waited_sec=waited,
+                    readings=self._capacity_wait_readings(providers),
                 ) from refusal
 
             if waited >= budget:
@@ -7696,10 +7722,12 @@ class AutonomousAgent:
                     supplemented = True
                     self._log_chain_not_exhausted(task, chain, waited)
                     continue
+                exhausted_providers = self._capacity_wait_exhausted_providers(chain)
                 raise QuotaWaitExhausted(
-                    providers=self._capacity_wait_exhausted_providers(chain),
+                    providers=exhausted_providers,
                     needs_manual_topup=False,
                     waited_sec=waited,
+                    readings=self._capacity_wait_readings(exhausted_providers),
                 ) from refusal
 
             sleep_for = min(capacity_wait_poll_sec(), budget - waited)
@@ -7767,6 +7795,11 @@ class AutonomousAgent:
                 getattr(exc, "needs_manual_topup", False)
             ),
             "waited_sec": float(getattr(exc, "waited_sec", 0.0) or 0.0),
+            # What each provider's meter said when the wait ran out.
+            # The marker says the chain ran dry; the readings say WHO
+            # was dry.  Without them the explanation of a park is a
+            # guess about the providers that were never asked.
+            "readings": list(getattr(exc, "readings", None) or []),
             "at": datetime.now().isoformat(),
         }
         reason_detail = json.dumps(marker)
@@ -10592,6 +10625,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         "\nPROVIDER CAPACITY ERROR — marking the task as "
                         "waiting for quota instead of failing it\n"
                     )
+                    defensive_providers = self._capacity_wait_exhausted_providers()
                     self._stop_reason_for_quota_wait(
                         QuotaWaitExhausted(
                             # The whole chain when the scene can be
@@ -10600,9 +10634,12 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             # says "that call went there".  A chain
                             # nobody could resolve keeps the older
                             # answer.
-                            providers=self._capacity_wait_exhausted_providers(),
+                            providers=defensive_providers,
                             needs_manual_topup=False,
                             waited_sec=0.0,
+                            readings=self._capacity_wait_readings(
+                                defensive_providers
+                            ),
                         ),
                         task=task,
                         attempt=attempt + 1,

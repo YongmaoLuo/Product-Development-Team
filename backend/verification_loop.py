@@ -8821,12 +8821,17 @@ def _park_round_for_quota_exhaustion(
     _park_verification_round_for_quota(plan_id, round_n)
     _server.logger.warning(
         "[verification_quota_wait] the verification round is parked for "
-        "quota plan=%s round=%s kind=%s wait_sec=%s providers=%s",
+        "quota plan=%s round=%s kind=%s wait_sec=%s providers=%s readings=%s",
         plan_id,
         round_n,
         getattr(exc, "kind", "unknown"),
         getattr(exc, "wait_sec", 0.0),
         list(getattr(exc, "providers", None) or []),
+        # What each provider's meter said when the wait ran out.  The
+        # verdict says the chain ran dry; the readings say WHO was dry
+        # — the question an operator asks when the park is explained
+        # hours later.
+        json.dumps(list(getattr(exc, "readings", None) or []), ensure_ascii=False),
     )
 
 
@@ -11260,12 +11265,19 @@ def _dispatch_round_in_child(
         # ``RuntimeError`` below was raised, and the ``isinstance``
         # arms that park the round never matched: a five-hour quota
         # window read as a crashed round.
+        #
+        # The readings come across with it.  They are the part of the
+        # answer that says WHICH provider was dry; a parent that
+        # rebuilt the verdict without them would park the round with
+        # the evidence dropped — and the park line would say "the chain
+        # ran dry" with nothing behind it.
         _quota = outcome.get("quota_exhaustion") or {}
         raise QuotaWaitExhausted(
             providers=list(_quota.get("providers") or []),
             waited_sec=float(_quota.get("waited_sec") or 0.0),
             kind=str(_quota.get("wait_kind") or "") or None,
             wait_sec=float(_quota.get("wait_sec") or 0.0),
+            readings=list(_quota.get("readings") or []),
         )
     if status == "failed":
         raise RuntimeError(

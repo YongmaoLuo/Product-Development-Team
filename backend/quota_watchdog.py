@@ -104,6 +104,29 @@ def _blocked_names(quota_map: Optional[Mapping[str, Any]]) -> List[str]:
     )
 
 
+def _readings_snapshot(
+    quota_map: Optional[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """The probe's readings, as JSON-safe rows.
+
+    The probe line used to name the shut providers and nothing else, so
+    "was the OTHER one empty too?" could only be answered by going and
+    looking — and the answer was gone by then.  The rows travel with the
+    probe instead.
+
+    Never raises: the import is inside the body (the reader is a seam,
+    and a missing module must not cost the caller its reading), and a
+    snapshot that cannot be built is an empty list rather than a crash
+    in the middle of a log write.
+    """
+    try:
+        from provider_order import quota_reading_snapshot
+
+        return quota_reading_snapshot(quota_map)
+    except Exception:  # noqa: BLE001 — evidence is optional, the probe is not
+        return []
+
+
 def _default_fetch() -> Dict[str, Any]:
     """One forced read of the quota payload.
 
@@ -259,6 +282,12 @@ class QuotaWatchdog:
                     "shared": shared,
                     "waiting_dispatches": self.waiting_dispatches,
                     "probes": self.probe_count,
+                    # What each provider's meter said on THIS probe.
+                    # The probe line used to name the shut providers and
+                    # nothing else, so "was the other one empty too?"
+                    # could only be answered by going and looking — and
+                    # the answer was gone by then.
+                    "readings": _readings_snapshot(reading),
                 },
             )
         except Exception:
@@ -301,6 +330,10 @@ class QuotaWatchdog:
                     "quota_exhausted": names,
                     "earliest_resets_at": soonest,
                     "waiting_dispatches": waiters,
+                    # The readings behind the wait, so the line says
+                    # what each provider's meter said rather than only
+                    # which providers are shut.
+                    "readings": _readings_snapshot(quota_map),
                 },
             )
         except Exception:

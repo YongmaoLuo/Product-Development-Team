@@ -11,6 +11,37 @@
 
 ### 修复
 
+- **配额恢复只听 routing 表点名的 provider，配额判定也会记下各 provider 当时的读数
+  （`backend/provider_routing.py`、`backend/quota_resume.py`、
+  `backend/provider_order.py`、`backend/capacity_wait.py`、
+  `backend/coding_tool.py`、`backend/verification_worker.py`、
+  `backend/verification_loop.py`、`backend/routes/verification.py`、
+  `backend/agent.py`、`backend/quota_watchdog.py`）。**
+  2026-12-19，MiniMax 适配计划的验证轮整夜在「配额停驻 → 被复活 → 再撞墙」里
+  转圈，大约每 25 秒一轮，直到窗口真的关上。
+  **恢复判定问的是整台机器。** sweep 要回答的是「配额窗口重新开了吗」，而它拿
+  **整张** quota_map 来判 —— 那正是 CC Switch 的 `/api/usage` 返回的东西，覆盖的
+  是这台机器上的所有 provider，而不是本产品的机队。DeepSeek、Kimi、Zhipu 都在
+  这份读数里，却不在 `provider_routing.yaml` 的**任何**一档里，所以它们永远
+  「未耗尽」，于是窗口永远读作「已开」，于是刚停驻的计划被直接复活回它刚撞上
+  的那堵墙。routing 表是一张白名单，表里没点名的 provider 本来就不该替我们的
+  配额作证。`provider_routing.routed_provider_names()` 现在回答「表点名了谁」——
+  取**所有**档的并集，而不是只有 scene 恰好引用到的那几档 —— 而
+  `quota_resume.quota_recovered()` 只统计这些 provider 的读数。**没有** routing
+  表的部署走的是不分档的 legacy 路径，整张表对它而言就是机队：那种情况下旧的
+  整表判定照旧成立，而且 sweep 会把「我退回了整表判定」说出来。空答案绝不等于
+  「永远不恢复」—— 那会把每一个停驻的计划永久吊死。
+  **判定事后解释不了。** 配额耗尽事件只带 provider **名字**和等待时长，别的什么
+  都没有：第二个 provider 是不是也空了，事实写下去之后就再也答不上来。
+  `provider_order.quota_reading_snapshot()` 现在为每个 provider 生成一行 JSON-safe
+  的读数 —— 是否耗尽、剩余百分比、是哪一档触发的闸门、什么时候重置、有没有表可
+  读 —— 这些行跟着判定一起走：跟着类型化信号、跟着
+  `verification_round_quota_exhausted` fact、跟着验证停驻日志行、跟着 agent 的
+  `waiting_for_quota` marker，也跟着配额看门狗自己的探针事件 —— 在那里，判定还没
+  把读数收窄之前，原始读数仍然看得见。这些读数还**跨过了进程边界**：子进程没法
+  在父进程里抛异常，只能用一条 fact 把话说完，父进程再从那条 fact 把类型化信号
+  重建出来 —— 而重建时把读数丢掉，就等于停驻时把证据扔了，那正是这次事故真正
+  留下的缺口。
 - **存活探针在 worker 都忙的时候也答得上，调度读模型只算一次
   （`backend/server.py`、`backend/routes/scheduler.py`）。**
   2026-12-18，`:8000` 上的后端有 1 小时 45 分钟答不上任何请求。操作者面板
@@ -1565,11 +1596,11 @@
     **冻结基线已前移，但这不等于元素回来**：两处 pin 都已前移到本分支的批准态
     （`1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`，
     即该文件当前的 sha256），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3053`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3100`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3136`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3183`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

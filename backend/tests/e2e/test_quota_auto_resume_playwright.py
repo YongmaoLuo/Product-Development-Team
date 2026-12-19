@@ -41,7 +41,9 @@ The cases
 The seams this file drives
 --------------------------
 * the quota window: ``PDT_QUOTA_FIXTURE`` names a JSON file whose
-  ``exhausted`` flag *is* the reading (``quota_resume._fixture_reading``);
+  provider-keyed entries are the readings (``quota_resume._fixture_reading``)
+  — one entry per provider, each saying whether that provider's window
+  is shut;
 * the scheduler's settings: ``PDT_SCHEDULER_FILE`` names a YAML file
   whose ``scheduler.enabled`` says whether the scheduler is bound at all.
   It is off by default — that is the rollback switch — and a scheduler
@@ -177,14 +179,37 @@ MANUAL_START_REQUESTS = (
 # ---------------------------------------------------------------------------
 
 
+#: The provider the quota fixture speaks about.
+#:
+#: It is a real CC Switch display name, and one the routing table
+#: matches, so the fixture means the same thing whether the deployment
+#: has a routing table (the sweep then judges only the providers the
+#: table names) or not (the sweep falls back to the whole reading).
+#: A synthetic name would be filtered out by a deployment that HAS a
+#: routing table, and the plan would never come back — the case would
+#: pass in one environment and hang in the other.
+FIXTURE_PROVIDER = "MiniMax Token Plan Apple"
+
+
 def _write_quota_reading(path: Path, exhausted: bool) -> None:
     """Write the quota reading the sweep will read.
 
-    The file is the seam the product itself offers for this case: a
-    JSON object with an ``exhausted`` key is one reading.  ``True`` is a
-    shut window — every provider is out — and ``False`` is an open one.
+    The file is the seam the product itself offers for this case, and
+    it is written in the PROVIDER-KEYED shape the reader supports: one
+    entry per provider, each saying whether that provider's window is
+    shut.  ``True`` is a shut window — the provider is out — and
+    ``False`` is an open one.
+
+    The provider-keyed shape is the one the sweep can act on in either
+    mode.  A single ``{"exhausted": bool}`` reading becomes one entry
+    under a name no routing table matches, so a deployment WITH a
+    routing table would filter it out and the plan would never come
+    back.
     """
-    path.write_text(json.dumps({"exhausted": exhausted}), encoding="utf-8")
+    path.write_text(
+        json.dumps({FIXTURE_PROVIDER: {"exhausted": exhausted}}),
+        encoding="utf-8",
+    )
 
 
 def _write_scheduler_settings(path: Path) -> None:

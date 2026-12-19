@@ -2906,12 +2906,38 @@ def quota_exhaustion_signal(
     # not claim that anything was waited out.  ``kind`` is the authority
     # (the class derives the top-up flag from it), and ``wait_sec``
     # carries how long the window says is coming.
+    #
+    # The readings travel with the verdict: the verdict says the chain
+    # ran dry, the readings say WHO was dry — which is the question an
+    # operator asks hours later, when the park is being explained.
     return QuotaWaitExhausted(
         providers=names,
         waited_sec=0.0,
         kind=wait.kind,
         wait_sec=wait.seconds,
+        readings=_quota_readings(quota_map, names),
     )
+
+
+def _quota_readings(
+    quota_map: Optional[Mapping[str, Any]],
+    names: Optional[Iterable[str]],
+) -> List[Dict[str, Any]]:
+    """The per-provider readings behind a quota verdict.
+
+    A verdict with no readings says "the chain ran out" and leaves the
+    reader to guess whether every provider was really empty or only one
+    of them was.  So the rows travel with the verdict.
+
+    Never raises: the readings are evidence, and evidence that cannot be
+    collected must not take the verdict down with it.
+    """
+    try:
+        from provider_order import quota_reading_snapshot
+
+        return quota_reading_snapshot(quota_map, list(names or []))
+    except Exception:  # noqa: BLE001 — evidence is optional, the verdict is not
+        return []
 
 
 def quota_exhaustion_signal_for_tool(
@@ -3994,6 +4020,9 @@ def _raise_if_all_blocked_are_manual_topup(
         providers=names,
         needs_manual_topup=True,
         waited_sec=float(waited_sec),
+        # The readings travel with the verdict: the verdict says the
+        # chain ran dry, the readings say WHO was dry.
+        readings=_quota_readings(quota_map, names),
     )
 
 

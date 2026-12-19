@@ -1145,3 +1145,119 @@ def test_without_the_chain_the_classification_falls_back_to_the_unknown(
         "without the chain the classification is the conservative unknown "
         f"— that is the behaviour the fix replaced (got {signal.kind!r})"
     )
+
+
+# ---------------------------------------------------------------------------
+# The readings cross the process boundary
+# ---------------------------------------------------------------------------
+#
+# 2026-12-19.  The child cannot raise an exception in the parent, so it
+# says so with a FACT, and the parent rebuilds the signal from that fact.
+# The readings are the part of the answer that says WHICH provider was
+# dry — so a rebuild that dropped them would park the round with the
+# evidence gone, and the park line would say "the chain ran dry" with
+# nothing behind it.
+
+
+_QUOTA_RUNNER_MODULE_WITH_READINGS = '''\
+"""A round that runs out of provider budget — and says what it saw."""
+
+from capacity_wait import QuotaWaitExhausted
+
+
+def run(context):
+    raise QuotaWaitExhausted(
+        providers=["MiniMax Token Plan Huawei", "MiniMax Token Plan Apple"],
+        waited_sec=0.0,
+        kind="window",
+        wait_sec=123.0,
+        readings=[
+            {
+                "provider": "MiniMax Token Plan Huawei",
+                "exhausted": True,
+                "remaining_pct": 0.0,
+                "exhausted_tier": "five_hour",
+                "resets_at": "2026-12-19T09:30:00+00:00",
+                "unreadable": False,
+            },
+            {
+                "provider": "MiniMax Token Plan Apple",
+                "exhausted": True,
+                "remaining_pct": 0.0,
+                "exhausted_tier": "five_hour",
+                "resets_at": "2026-12-19T09:30:00+00:00",
+                "unreadable": False,
+            },
+        ],
+    )
+'''
+
+
+def test_the_readings_cross_the_process_boundary(tmp_path, monkeypatch):
+    """The parent's signal carries the child's readings.
+
+    Driven through a REAL child process and the production
+    :func:`verification_loop._dispatch_round_in_child`, so the whole
+    chain is exercised: the child writes the fact, the parent reads it,
+    and the parent rebuilds the typed signal the park arms catch.
+
+    The readings are the answer to "was the OTHER provider empty too?" —
+    a question only the child's meter could answer, and one that is
+    gone for good once the child exits.
+    """
+    from routes import verification as routes_verification
+
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    (runner_dir / "quota_readings_runner.py").write_text(
+        _QUOTA_RUNNER_MODULE_WITH_READINGS, encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([
+            str(runner_dir),
+            os.environ.get("PYTHONPATH", ""),
+        ]),
+    )
+
+    plans_root = tmp_path / "plans"
+    plan_dir = plans_root / PLAN_ID
+    plan_dir.mkdir(parents=True)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+
+    outcome = routes_verification.run_verification_round_in_child(
+        PLAN_ID, plan_dir, project_dir,
+        round_number=ROUND_N,
+        token="token-readings",
+        epoch=1,
+        runner="quota_readings_runner:run",
+    )
+
+    quota = outcome.get("quota_exhaustion") or {}
+    assert len(list(quota.get("readings") or [])) == 2, (
+        "the child's fact must carry the readings — they are the child's "
+        "own answer and the child is gone afterwards (got "
+        f"{quota.get('readings')!r})"
+    )
+
+    class _Orch:
+        plan_state = None
+
+    with pytest.raises(QuotaWaitExhausted) as excinfo:
+        verification_loop._dispatch_round_in_child(
+            PLAN_ID, plan_dir, _Orch(), ROUND_N,
+            resume=True, force=False,
+            project_dir=project_dir, tool_type=None,
+            round_token="token-readings",
+            runner="quota_readings_runner:run",
+        )
+    signal = excinfo.value
+    readings = list(signal.readings or [])
+    assert len(readings) == 2, (
+        "the parent's rebuilt signal must carry the readings too — a "
+        "rebuild that dropped them parks the round with the evidence "
+        f"gone (got {signal.readings!r})"
+    )
+    assert readings[0]["provider"] == "MiniMax Token Plan Huawei"
+    assert readings[0]["exhausted_tier"] == "five_hour"

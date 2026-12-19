@@ -157,6 +157,29 @@ def _clear_the_retry_ledger():
     quota_resume._LAST_ATTEMPT.clear()
 
 
+@pytest.fixture(autouse=True)
+def _the_routing_table_names_p1(monkeypatch):
+    """The routing table names exactly the provider these cases use.
+
+    2026-12-19.  The sweep asks "is the quota window open again?" of
+    the providers the ROUTING TABLE names, and of nobody else — a
+    provider nobody routes to is not evidence either way.
+
+    So the table is pinned here.  Without this the answer would depend
+    on whether the machine running the case happens to have a routing
+    table and a CC Switch database: the same case would be green in a
+    container (no table, so the whole-map fallback) and red on the
+    developer's box (a real table naming four other providers, so
+    ``p1`` is filtered out and the plan never revives).  A test whose
+    answer depends on the machine it runs on pins nothing.
+
+    A case that wants a different fleet patches the seam itself.
+    """
+    monkeypatch.setattr(
+        quota_resume, "_routed_provider_names", lambda: ["p1"]
+    )
+
+
 # ---------------------------------------------------------------------------
 # Nothing parked: no probe is sent
 # ---------------------------------------------------------------------------
@@ -644,3 +667,217 @@ def test_sweep_names_the_missing_project_dir_in_its_skip_line(caplog):
         for message in messages
     )
     assert any("reason=missing_project_dir" in message for message in messages)
+
+
+# ---------------------------------------------------------------------------
+# The scope of the question: only the routed providers may answer it
+# ---------------------------------------------------------------------------
+#
+# 2026-12-19.  The sweep judged "the quota window is open again" against
+# the WHOLE quota map.  CC Switch's payload covers the whole machine —
+# DeepSeek, Kimi, Zhipu and every other tool's providers are in it — so
+# a provider nobody routes to was never exhausted, the window therefore
+# always read as open, and a parked plan was revived straight back into
+# the wall it had just hit.
+#
+# The rule: the routing table is an ALLOWLIST, so only the providers it
+# names may say the window is open again.
+
+
+def test_quota_recovered_ignores_a_provider_outside_the_routing_table():
+    """A provider nobody routes to is not evidence that the window is open.
+
+    This is the incident, stated at the level of the predicate: the four
+    routed providers are all exhausted, and one provider the table does
+    NOT name still has budget.  Judged against the whole map that reads
+    as "recovered"; judged against the routed providers it is "still
+    shut".
+    """
+    quota_map = {
+        "MiniMax Token Plan Apple": _closed_window(),
+        "MiniMax Token Plan Huawei": _closed_window(),
+        "MiniMax Token Plan Father": _closed_window(),
+        "MiniMax Token Plan mother": _closed_window(),
+        "DeepSeek API": _open_window(),
+    }
+
+    assert quota_resume.quota_recovered(
+        quota_map,
+        providers=[
+            "MiniMax Token Plan Apple",
+            "MiniMax Token Plan Huawei",
+            "MiniMax Token Plan Father",
+            "MiniMax Token Plan mother",
+        ],
+    ) is False, (
+        "a provider the routing table does not name must not open the "
+        "window — that is what revived the plan into the wall"
+    )
+
+
+def test_quota_recovered_is_true_when_one_routed_provider_is_open():
+    """One routed provider with budget IS a recovery."""
+    quota_map = {
+        "p1": _closed_window(),
+        "p2": _open_window(),
+        "DeepSeek API": _closed_window(),
+    }
+
+    assert quota_resume.quota_recovered(quota_map, providers=["p1", "p2"]) is True
+
+
+def test_quota_recovered_is_false_when_no_routed_provider_has_a_reading():
+    """A provider set that matches nobody in the reading is not a recovery.
+
+    "No reading" is not "an open window": a provider the reading does
+    not mention was never asked, and treating it as open would revive a
+    plan on the strength of a question nobody answered.
+    """
+    quota_map = {"DeepSeek API": _open_window()}
+
+    assert quota_resume.quota_recovered(quota_map, providers=["p1"]) is False
+
+
+def test_quota_recovered_without_a_provider_set_keeps_the_whole_map_answer():
+    """The single-argument call is unchanged.
+
+    Several callers have no provider set to narrow the reading by, and
+    their answer must stay what it was: any entry that is not exhausted
+    is a recovery.
+    """
+    quota_map = {"p1": _closed_window(), "DeepSeek API": _open_window()}
+
+    assert quota_resume.quota_recovered(quota_map) is True
+    assert quota_resume.quota_recovered({"p1": _closed_window()}) is False
+    assert quota_resume.quota_recovered({}) is False
+
+
+def test_sweep_does_not_revive_on_a_provider_outside_the_routing_table(
+    monkeypatch, caplog,
+):
+    """The sweep leaves the plan parked when only an unrouted provider is open.
+
+    This is the whole accident, driven through the production entry: the
+    parked plan, the probe, the sweep.  The reading says the four routed
+    providers are all shut and one provider nobody routes to has budget.
+    The plan must stay parked, and the log must NOT carry a revival
+    line.
+    """
+    monkeypatch.setattr(
+        quota_resume,
+        "_routed_provider_names",
+        lambda: [
+            "MiniMax Token Plan Apple",
+            "MiniMax Token Plan Huawei",
+            "MiniMax Token Plan Father",
+            "MiniMax Token Plan mother",
+        ],
+    )
+    conn = _state_db()
+    _seed_execution(conn, "p9")
+    revived: list = []
+
+    with caplog.at_level(logging.INFO, logger="quota_resume"):
+        resumed = quota_resume.run_resume_sweep(
+            conn=conn,
+            probe=lambda: {
+                "MiniMax Token Plan Apple": _closed_window(),
+                "MiniMax Token Plan Huawei": _closed_window(),
+                "MiniMax Token Plan Father": _closed_window(),
+                "MiniMax Token Plan mother": _closed_window(),
+                "DeepSeek API": _open_window(),
+            },
+            now=1000.0,
+            resume_execution_fn=lambda plan: revived.append(plan.plan_id) or True,
+        )
+
+    assert resumed == []
+    assert revived == [], (
+        "the plan must stay parked — a provider the routing table does not "
+        "name is not evidence that the window is open"
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("quota_recovered_resume" in line for line in messages), (
+        f"no revival may be reported (got {messages!r})"
+    )
+
+
+def test_sweep_revives_when_a_routed_provider_is_open(caplog):
+    """The ordinary case still revives.
+
+    The filter narrows the question; it must not close it.  A routed
+    provider with budget is a recovery, and the plan comes back.
+    """
+    conn = _state_db()
+    _seed_execution(conn, "p9")
+    revived: list = []
+
+    with caplog.at_level(logging.INFO, logger="quota_resume"):
+        resumed = quota_resume.run_resume_sweep(
+            conn=conn,
+            probe=lambda: {"p1": _open_window(), "DeepSeek API": _closed_window()},
+            now=1000.0,
+            resume_execution_fn=lambda plan: revived.append(plan.plan_id) or True,
+        )
+
+    assert resumed == ["p9"]
+    assert revived == ["p9"]
+    assert any(
+        "quota_recovered_resume plan=p9 round=0 reason=quota_recovered"
+        in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_sweep_falls_back_to_the_whole_reading_without_a_routing_table(
+    monkeypatch, caplog,
+):
+    """No routing table means the whole map is the fleet.
+
+    A deployment with no routing table dispatches without tier limits,
+    so every provider CC Switch reports IS one of ours, and the
+    whole-map reading is the right answer.  The sweep must say it fell
+    back — an operator reading the log has to be able to tell which
+    question was asked.
+    """
+    monkeypatch.setattr(quota_resume, "_routed_provider_names", lambda: [])
+    conn = _state_db()
+    _seed_execution(conn, "p9")
+    revived: list = []
+
+    with caplog.at_level(logging.INFO, logger="quota_resume"):
+        resumed = quota_resume.run_resume_sweep(
+            conn=conn,
+            probe=lambda: {"DeepSeek API": _open_window()},
+            now=1000.0,
+            resume_execution_fn=lambda plan: revived.append(plan.plan_id) or True,
+        )
+
+    assert resumed == ["p9"], (
+        "without a routing table the whole reading is the fleet's reading"
+    )
+    assert revived == ["p9"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "the routing table names no providers" in line for line in messages
+    ), f"the fallback must be said out loud (got {messages!r})"
+
+
+def test_sweep_never_asks_for_a_probe_when_nothing_is_parked(monkeypatch):
+    """An empty table still ends the sweep before the probe.
+
+    The routing scope does not change the ORDER of the two questions: the
+    table is read first, and nothing parked means no probe is sent.
+    """
+    monkeypatch.setattr(
+        quota_resume, "_routed_provider_names", lambda: ["p1"]
+    )
+    conn = _state_db()
+    calls: list = []
+
+    def probe():
+        calls.append("probed")
+        return {"p1": _open_window()}
+
+    assert quota_resume.run_resume_sweep(conn=conn, probe=probe, now=1000.0) == []
+    assert calls == []
