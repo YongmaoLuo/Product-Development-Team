@@ -216,6 +216,13 @@ def _ledger_pid_is_alive(record: Any) -> bool:
     and when the record carries the process' start time, the live
     process' start time is compared with it, so a recycled pid is not
     mistaken for the process that was recorded.
+
+    ``os.kill(pid, 0)`` is a liveness hint, not identity: its
+    ``PermissionError`` (EPERM) says only that the pid exists and
+    belongs to somebody this process may not signal.  On macOS that is
+    exactly what a *recycled* pid handed to a system process looks
+    like, so EPERM must fall through to the identity probe rather than
+    answering "alive" on its own.
     """
     try:
         pid = int(getattr(record, "pid", 0) or 0)
@@ -228,23 +235,29 @@ def _ledger_pid_is_alive(record: Any) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass  # EPERM is not identity; the probe below decides
     except OSError:
         return False
     try:
         create_time = float(getattr(record, "create_time", 0.0) or 0.0)
     except (TypeError, ValueError):
         create_time = 0.0
-    if create_time > 0:
-        try:
-            from process_identity import CREATE_TIME_TOLERANCE, probe
+    try:
+        from process_identity import CREATE_TIME_TOLERANCE, probe_result
 
-            identity = probe(pid)
-        except Exception:  # noqa: BLE001 — an unreadable identity is no verdict
-            return True
-        if identity is not None and identity.create_time is not None:
-            if abs(identity.create_time - create_time) > CREATE_TIME_TOLERANCE:
-                return False
+        identity, readable = probe_result(pid)
+    except Exception:  # noqa: BLE001 — an unreadable identity is no verdict
+        return True
+    if identity is None:
+        # The kernel was read and the pid names no process → gone.
+        # The kernel could not be read → conservative, as before.
+        return not readable
+    if (
+        create_time > 0
+        and identity.create_time is not None
+        and abs(identity.create_time - create_time) > CREATE_TIME_TOLERANCE
+    ):
+        return False
     return True
 
 
