@@ -241,6 +241,14 @@ class QuotaWaitExhausted(RuntimeError):
             :attr:`waited_sec`: ``waited_sec`` is what happened, this is
             what the window says is coming.  It is ``0.0`` when nobody
             asked, and it is never negative.
+        readings: What each provider's meter said when the wait ran
+            out — one JSON-safe row per provider (exhausted, remaining
+            percentage, the tier that tripped, the reset moment).  It
+            is OPTIONAL, and it answers the question the exception's
+            other fields cannot: "was every provider really out, or
+            just one of them?".  The verdict says the chain ran dry;
+            the readings say who was dry.  A verdict with no readings
+            is still a verdict — the rows are evidence, not the claim.
     """
 
     def __init__(
@@ -250,8 +258,10 @@ class QuotaWaitExhausted(RuntimeError):
         waited_sec: float = 0.0,
         kind: Optional[str] = None,
         wait_sec: float = 0.0,
+        readings: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.providers: List[str] = list(providers or [])
+        self.readings: List[Dict[str, Any]] = list(readings or [])
         self.waited_sec = float(waited_sec)
         try:
             self.wait_sec = max(0.0, float(wait_sec or 0.0))

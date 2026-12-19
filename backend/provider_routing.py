@@ -520,6 +520,127 @@ def _resolve_tier_chain(
     return ranked + unranked
 
 
+def routed_provider_names(
+    config_path: Optional[Path] = None,
+    db_path=None,
+) -> List[str]:
+    """Every provider display name ANY tier in the routing table can reach.
+
+    2026-12-19.  The routing table is an ALLOWLIST, so the providers it
+    does not name are not part of this product's fleet — they belong to
+    other tools, and the quota payload CC Switch returns carries them
+    anyway.
+
+    That is what broke the resume sweep: it judged "the quota window is
+    open again" against the WHOLE quota map, and a provider outside the
+    table (DeepSeek, Kimi, Zhipu — nobody routes to them) was never
+    exhausted, so the sweep read the window as open the moment the plan
+    parked and revived it straight back into the wall.  The table says
+    which providers this product may use; only THEIR readings can say the
+    window is open again.
+
+    So this function answers "who does the table name?" — the union over
+    EVERY tier (not only the tiers a scene happens to reference), because
+    a tier with no scene today can have one tomorrow and the fleet's
+    quota verdict must not depend on which scenes the current yaml
+    happens to route.
+
+    The membership rule is the one :func:`_resolve_tier_chain` uses: a
+    tier entry is a bare regex string or a mapping carrying ``pattern``,
+    both matched with ``re.search`` against the live CC Switch display
+    names.  A bad regex is skipped with a warning, never fatal.
+
+    One config read and one display-name read answer the whole table —
+    the patterns are then applied to the SAME name list, so this is one
+    DB read rather than one per tier.
+
+    The result is in CC Switch's DB row order, which is the order the
+    display names come in.
+
+    An EMPTY result is not a guess and not an error: a missing file, an
+    invalid yaml, no tiers, no live providers, or a table whose patterns
+    match nobody all answer ``[]`` with a warning.  The caller decides
+    what an empty answer means — the resume sweep falls back to the
+    whole-map reading, because in that mode the dispatch is not tiered
+    at all (see :func:`quota_resume.quota_recovered`).
+
+    Args:
+        config_path: the routing yaml to read.  ``None`` means the
+            configured one (``PDT_PROVIDER_ROUTING_FILE`` or the config
+            directory's copy).
+        db_path: the CC Switch database to read.  ``None`` means the
+            default one.
+
+    Returns:
+        The display names the table names, each listed once, in DB row
+        order.  Empty when the table names nobody.
+    """
+    config = _load_config(_config_path(config_path))
+    if not config:
+        return []
+
+    tiers = config.get("tiers")
+    if not isinstance(tiers, dict):
+        log.warning(
+            "provider_routing.yaml has no valid 'tiers' mapping; "
+            "no routed provider names",
+        )
+        return []
+
+    db_names = _list_display_names(db_path)
+    if not db_names:
+        log.warning(
+            "no live CC Switch providers with an Anthropic endpoint; "
+            "no routed provider names",
+        )
+        return []
+
+    # Every tier's patterns, compiled once.  The membership rule is the
+    # one ``_resolve_tier_chain`` applies: a bare regex string or a
+    # mapping carrying ``pattern``, matched with ``re.search``.  A bad
+    # regex is skipped with a warning — one broken pattern must not
+    # void the other tiers.
+    compiled: List[re.Pattern] = []
+    for tier, patterns in tiers.items():
+        label = str(tier)
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if not isinstance(patterns, list) or not patterns:
+            log.warning(
+                "tier=%r has an empty or invalid pattern list; skipped",
+                label,
+            )
+            continue
+        for raw in patterns:
+            pattern = _tier_entry_pattern(raw, label)
+            if pattern is None:
+                continue
+            try:
+                compiled.append(re.compile(pattern))
+            except re.error as exc:
+                log.warning(
+                    "tier=%r has invalid regex %r (%s) — skipped",
+                    label, pattern, exc,
+                )
+    if not compiled:
+        return []
+
+    # The union of the hits, in DB row order.  The order the patterns
+    # are written in carries no meaning — a tier's pattern list is a
+    # membership filter, and so is this.
+    hits: List[str] = []
+    seen = set()
+    for name in db_names:
+        if name in seen:
+            continue
+        for pattern in compiled:
+            if pattern.search(name):
+                seen.add(name)
+                hits.append(name)
+                break
+    return hits
+
+
 def _scene_tier_for_overrides(scene: str, config: Dict) -> Optional[str]:
     """Resolve ``scene`` → tier for the override lookup.
 
@@ -677,9 +798,10 @@ def resolve_provider_overrides(
 
 
 # Public aliases kept minimal on purpose — this module's surface is the
-# two resolve functions, the override lookup, the cache clear, and the
-# error type. One tier resolves one chain; there is no second entry
-# point that answers for a different tier.
+# two resolve functions, the override lookup, the cache clear, the error
+# type, and the one "who does the table name at all" lookup. One tier
+# resolves one chain; there is no second entry point that answers for a
+# different tier.
 __all__ = [
     "EFFORT_LEVELS",
     "ProviderRoutingError",
@@ -688,6 +810,7 @@ __all__ = [
     "resolve_provider_chain",
     "resolve_provider_overrides",
     "resolve_scene_tier",
+    "routed_provider_names",
 ]
 
 

@@ -12,6 +12,44 @@ and this project adheres to
 
 ### Fixed
 
+- **The quota resume only listens to the providers the routing table
+  names, and a quota verdict now says what each provider's meter said
+  (`backend/provider_routing.py`, `backend/quota_resume.py`,
+  `backend/provider_order.py`, `backend/capacity_wait.py`,
+  `backend/coding_tool.py`, `backend/verification_worker.py`,
+  `backend/verification_loop.py`, `backend/agent.py`,
+  `backend/quota_watchdog.py`).**
+  On 2026-12-19 the MiniMax verification plan spent the night parked
+  for quota → revived → hitting the wall again, roughly every twenty-five
+  seconds, until the window finally closed for real.
+  **The resume was asking the whole machine.** The sweep's question is
+  "is the quota window open again?", and it judged that against the
+  **entire** quota map — which is what CC Switch's `/api/usage` returns,
+  and which covers every provider on the box, not this product's fleet.
+  DeepSeek, Kimi and Zhipu are in that payload and are in **no** tier of
+  `provider_routing.yaml`, so they are never exhausted, so the window
+  always reads as open, so a parked plan is revived straight back into
+  the wall it had just hit. The routing table is an allowlist, so a
+  provider it does not name is not evidence about our quota either way.
+  `provider_routing.routed_provider_names()` now answers "who does the
+  table name?" — the union over **every** tier, not only the tiers a
+  scene happens to reference — and `quota_resume.quota_recovered()`
+  counts only those providers' readings. A deployment with **no**
+  routing table dispatches without tier limits, so the whole map really
+  is its fleet: there the old whole-map answer stands, and the sweep
+  says out loud that it fell back. An empty answer never means "never
+  recover" — that would strand every parked plan forever.
+  **The verdict could not be explained afterwards.** A quota exhaustion
+  carried the provider **names** and the length of the wait, and nothing
+  else: whether the second provider was empty too was a question nobody
+  could answer once the fact was written. `provider_order.quota_reading_snapshot()`
+  now builds one JSON-safe row per provider — exhausted, remaining
+  percentage, the tier that tripped the gate, the reset moment, whether
+  there was a meter at all — and those rows travel with the verdict: on
+  the typed signal, on the `verification_round_quota_exhausted` fact,
+  on the verification park line, on the agent's `waiting_for_quota`
+  marker, and on the quota watchdog's own probe event, where the raw
+  readings are still legible before a verdict narrows them down.
 - **The liveness probes answer while the workers are busy, and the
   scheduler's read model is built once
   (`backend/server.py`, `backend/routes/scheduler.py`).**

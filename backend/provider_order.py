@@ -1769,3 +1769,133 @@ def load_provider_quota_map(*, force: bool = False) -> Dict[str, ProviderQuota]:
             _quota_refreshed_at = stamp
             _record_quota_read(None, frozenset(merged))
         return {name: quota for name, (_, quota) in merged.items()}
+
+
+# ---------------------------------------------------------------------------
+# The reading, as a record
+# ---------------------------------------------------------------------------
+#
+# A quota VERDICT ("the chain ran out of budget") says nothing about the
+# readings it was made from.  The verdict is a single word; the readings
+# are a table — four providers, each with its own window, its own reset
+# moment, its own "no meter at all".  When a park is explained after the
+# fact, only the second one can answer "was Huawei really out of budget
+# too, or was that one provider".
+#
+# So the readings travel WITH the verdict: a snapshot is taken when the
+# verdict is made and carried on the event, so the record says what the
+# machine saw at the moment it decided.
+
+
+def _quota_field(entry: Any, name: str, default: Any = None) -> Any:
+    """Read one field off a quota row, whatever shape the row has.
+
+    The row is a :class:`ProviderQuota` in production and a
+    ``SimpleNamespace`` in a test, so the read is duck-typed: an
+    attribute first, a mapping key second.  Nothing here raises — a
+    row nobody can read answers the default, because a snapshot that
+    blew up would take the verdict down with it.
+    """
+    try:
+        value = getattr(entry, name)
+    except Exception:  # noqa: BLE001 — an unreadable row is not a crash
+        value = None
+    if value is None and isinstance(entry, dict):
+        try:
+            value = entry.get(name)
+        except Exception:  # noqa: BLE001
+            value = None
+    return default if value is None else value
+
+
+def _quota_reading_row(provider: str, entry: Any) -> Dict[str, Any]:
+    """One provider's reading, as a JSON-safe dict."""
+    remaining = _quota_field(entry, "remaining_pct")
+    try:
+        remaining = float(remaining) if remaining is not None else None
+    except (TypeError, ValueError):
+        remaining = None
+
+    tier = _quota_field(entry, "exhausted_tier")
+    resets = _quota_field(entry, "exhausted_resets_at")
+    resets_at: Optional[str] = None
+    if isinstance(resets, datetime):
+        resets_at = resets.isoformat()
+    elif isinstance(resets, str) and resets.strip():
+        resets_at = resets.strip()
+
+    return {
+        "provider": provider,
+        "exhausted": bool(_quota_field(entry, "exhausted", False)),
+        "remaining_pct": remaining,
+        "exhausted_tier": str(tier) if tier else None,
+        "resets_at": resets_at,
+        "unreadable": bool(_quota_field(entry, "unreadable", False)),
+    }
+
+
+def quota_reading_snapshot(
+    quota_map: Optional[Mapping[str, Any]],
+    names: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """The quota readings, as JSON-safe rows.
+
+    One row per provider, each carrying what the reading said at the
+    moment it was taken: whether the provider is exhausted, how much of
+    the window is left, which tier tripped the gate, when the provider
+    comes back, and whether there was a meter at all.
+
+    Args:
+        quota_map: the live reading, provider name → quota row.  ``None``
+            or empty is not an error — the answer is then the missing
+            rows alone.
+        names: the providers the caller cares about.  ``None`` means
+            every provider in the map, sorted by name.  A list means
+            one row per name, IN THAT ORDER, and a name the map does
+            not carry still gets a row — a missing reading is a fact
+            too, and a provider that was never asked about is not the
+            same as a provider that was asked and had nothing.
+
+    Returns:
+        A list of dicts, JSON-safe: no datetime, no tuple, no object
+        that a log writer or a fact emitter cannot serialise.
+    """
+    rows: List[Dict[str, Any]] = []
+    mapping = quota_map or {}
+
+    if names is None:
+        for key, entry in mapping.items():
+            provider = str(key).strip()
+            if not provider:
+                continue
+            rows.append(_quota_reading_row(provider, entry))
+        rows.sort(key=lambda row: row["provider"])
+        return rows
+
+    for key in names:
+        provider = str(key).strip()
+        if not provider:
+            continue
+        entry = None
+        try:
+            entry = mapping.get(provider)
+        except Exception:  # noqa: BLE001 — an unreadable map is not a crash
+            entry = None
+        if entry is None:
+            # The provider was asked about and there is no reading for
+            # it: it is neither exhausted nor known to be open, so the
+            # row says "no reading" rather than inventing a verdict.
+            rows.append(
+                {
+                    "provider": provider,
+                    "missing": True,
+                    "exhausted": False,
+                    "remaining_pct": None,
+                    "exhausted_tier": None,
+                    "resets_at": None,
+                    "unreadable": True,
+                }
+            )
+            continue
+        rows.append(_quota_reading_row(provider, entry))
+    return rows

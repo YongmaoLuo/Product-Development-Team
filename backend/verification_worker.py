@@ -1387,6 +1387,12 @@ def _run_round_and_report(
                 getattr(exc, "needs_manual_topup", False)
             ),
             providers=list(getattr(exc, "providers", None) or []),
+            # What each provider's meter said when the wait ran out.
+            # The verdict says the chain ran dry; the readings say WHO
+            # was dry — the question an operator asks when the park is
+            # explained hours later, and the one the 2026-12-19 loop
+            # could not answer.
+            readings=list(getattr(exc, "readings", None) or []),
             error=str(exc),
         )
         return EXIT_QUOTA_WAIT

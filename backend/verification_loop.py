@@ -8821,12 +8821,17 @@ def _park_round_for_quota_exhaustion(
     _park_verification_round_for_quota(plan_id, round_n)
     _server.logger.warning(
         "[verification_quota_wait] the verification round is parked for "
-        "quota plan=%s round=%s kind=%s wait_sec=%s providers=%s",
+        "quota plan=%s round=%s kind=%s wait_sec=%s providers=%s readings=%s",
         plan_id,
         round_n,
         getattr(exc, "kind", "unknown"),
         getattr(exc, "wait_sec", 0.0),
         list(getattr(exc, "providers", None) or []),
+        # What each provider's meter said when the wait ran out.  The
+        # verdict says the chain ran dry; the readings say WHO was dry
+        # — the question an operator asks when the park is explained
+        # hours later.
+        json.dumps(list(getattr(exc, "readings", None) or []), ensure_ascii=False),
     )
 
 

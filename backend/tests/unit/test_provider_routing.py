@@ -531,3 +531,208 @@ class TestATierIsOnePool:
             "the sibling tier has rows and the scene's own tier has none; "
             "the answer is still the scene's own tier"
         )
+
+
+# ---------------------------------------------------------------------------
+# routed_provider_names — the WHOLE table, not one tier
+# ---------------------------------------------------------------------------
+#
+# The resume sweep asks "is the quota window open again?", and the quota
+# payload CC Switch returns covers the WHOLE machine — DeepSeek, Kimi,
+# Zhipu and every other tool's providers are in it.  This product may
+# only use the providers the routing table names, so the question has to
+# be asked of THOSE providers and nobody else.
+#
+# These cases pin that scope: the union over EVERY tier (not only the
+# tiers a scene happens to reference), the membership rule, and the
+# degradation to an empty answer.
+
+
+@pytest.mark.unit
+class TestRoutedProviderNames:
+    def test_the_union_covers_every_tier_not_just_the_referenced_one(
+        self, routing_yaml,
+    ):
+        """A tier with no scene today is still part of the fleet.
+
+        The union is over EVERY tier: a scene map that references only
+        ``medium`` must not hide the providers ``high`` names, because
+        the fleet's quota verdict must not depend on which scenes the
+        current yaml happens to route.
+        """
+        cfg = routing_yaml(
+            """
+            version: 1
+            default_tier: medium
+            tiers:
+              medium: ["^Vendor A"]
+              high:   ["^Vendor D"]
+            scenes:
+              execution: medium
+            """
+        )
+
+        assert provider_routing.routed_provider_names(config_path=cfg) == [
+            "Vendor D API", "Vendor A", "Vendor A Pro", "Vendor A API",
+        ], (
+            "the union must cover every tier, in DB row order, and a tier "
+            "no scene references must not be dropped"
+        )
+
+    def test_a_mapping_entry_and_a_bare_string_mean_the_same_thing(
+        self, routing_yaml,
+    ):
+        """Both spellings of a tier entry are honoured.
+
+        A tier entry is either a bare regex string or a mapping whose
+        ``pattern`` key carries the regex.  A table that mixes the two
+        spellings must still answer for both — the mapping form only
+        exists so a tier can pin a model or an effort alongside the
+        pattern.
+        """
+        cfg = routing_yaml(
+            """
+            version: 1
+            default_tier: medium
+            tiers:
+              high:
+                - pattern: "^Vendor D"
+                  model: "vendor-d"
+                - "^Vendor B Pro$"
+            scenes:
+              prd: high
+            """
+        )
+
+        assert provider_routing.routed_provider_names(config_path=cfg) == [
+            "Vendor D API", "Vendor B Pro",
+        ]
+
+    def test_a_bad_regex_is_skipped_and_the_other_tiers_still_answer(
+        self, routing_yaml,
+    ):
+        """One broken pattern must not void the whole table.
+
+        A bad regex is skipped with a warning — never an exception, and
+        never "the table names nobody".  The tiers around it keep their
+        providers.
+        """
+        cfg = routing_yaml(
+            """
+            version: 1
+            default_tier: medium
+            tiers:
+              high:   ["^Vendor D", "([unclosed"]
+              medium: ["^Vendor A"]
+            scenes:
+              prd: high
+            """
+        )
+
+        names = provider_routing.routed_provider_names(config_path=cfg)
+
+        assert "Vendor D API" in names, (
+            "the good pattern of the broken tier must still answer "
+            f"(got {names!r})"
+        )
+        assert "Vendor A" in names, (
+            "the other tier must still answer (got " f"{names!r})"
+        )
+
+    def test_an_empty_tier_is_skipped_without_raising(self, routing_yaml):
+        """A tier with no patterns is skipped, not fatal."""
+        cfg = routing_yaml(
+            """
+            version: 1
+            default_tier: medium
+            tiers:
+              high: []
+              medium: ["^Vendor A"]
+            scenes:
+              prd: high
+            """
+        )
+
+        assert provider_routing.routed_provider_names(config_path=cfg) == [
+            "Vendor A", "Vendor A Pro", "Vendor A API",
+        ]
+
+    def test_a_missing_config_answers_empty(self, tmp_path):
+        """No routing table at all is an empty answer, never an error.
+
+        The empty answer is what tells the caller "there is no table to
+        narrow the reading by" — a question nobody answered, not a
+        guess about which providers exist.
+        """
+        assert provider_routing.routed_provider_names(
+            config_path=tmp_path / "absent.yaml"
+        ) == []
+
+    def test_a_table_that_names_nobody_answers_empty(self, routing_yaml):
+        """A table whose patterns match no live provider is empty.
+
+        This is the "the routing table exists but the fleet it names is
+        gone" case.  It must NOT be answered with the whole map: that
+        would put the sweep back where it started.
+        """
+        cfg = routing_yaml(
+            """
+            version: 1
+            default_tier: medium
+            tiers:
+              medium: ["^Nobody At All"]
+            scenes:
+              execution: medium
+            """
+        )
+
+        assert provider_routing.routed_provider_names(config_path=cfg) == []
+
+    def test_no_live_providers_answers_empty(self, routing_yaml, monkeypatch):
+        """No CC Switch rows at all is an empty answer, not a crash."""
+        monkeypatch.setattr(
+            provider_routing, "_list_display_names", lambda db_path=None: []
+        )
+        cfg = routing_yaml(STANDARD_YAML)
+
+        assert provider_routing.routed_provider_names(config_path=cfg) == []
+
+    def test_the_names_come_from_the_stubbed_db_not_the_optimizer(
+        self, routing_yaml, monkeypatch,
+    ):
+        """The order is CC Switch's DB row order.
+
+        The optimizer order is the DISPATCH order; the fleet's membership
+        is a set question, and a set has no ranking.  A provider the
+        optimizer does not rank is still a provider the table names.
+        """
+        monkeypatch.setattr(
+            provider_routing,
+            "_list_display_names",
+            lambda db_path=None: ["Vendor A", "Vendor D API"],
+        )
+        monkeypatch.setattr(
+            provider_routing, "_optimizer_order", lambda: ["Vendor D API"]
+        )
+        cfg = routing_yaml(
+            """
+            version: 1
+            default_tier: medium
+            tiers:
+              medium: ["^Vendor A"]
+              high:   ["^Vendor D"]
+            scenes:
+              execution: medium
+            """
+        )
+
+        assert provider_routing.routed_provider_names(config_path=cfg) == [
+            "Vendor A", "Vendor D API",
+        ], (
+            "the names must be in DB row order — the optimizer's ranking "
+            "is a dispatch order, not a membership list"
+        )
+
+    def test_it_is_exported(self):
+        """The sweep imports it by name, so it has to be public."""
+        assert "routed_provider_names" in provider_routing.__all__

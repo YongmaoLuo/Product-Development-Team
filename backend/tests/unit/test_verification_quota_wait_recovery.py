@@ -41,6 +41,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import logging
 import os
 import sys
 import textwrap
@@ -1524,4 +1525,70 @@ def test_the_worker_answers_a_quota_exhaustion_with_its_own_exit_code(
     )
     assert worker_mod.FACT_ROUND_FAILED not in kinds, (
         f"a quota exhaustion is not a failed round (kinds={kinds!r})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The park line says WHO was empty
+# ---------------------------------------------------------------------------
+
+
+def test_the_park_line_carries_each_providers_reading(plan_env, caplog):
+    """The park line says what each provider's meter said.
+
+    2026-12-19.  The park line named the providers and the length of
+    the wait, and that was all: an operator reading it hours later could
+    not tell whether the provider that had just hit the wall was the
+    only one that was empty.  The rows travel with the line now.
+
+    The line is read from the LOG — the place an operator actually
+    looks — so the assertion is on the line, not on a return value.
+    """
+    signal = QuotaWaitExhausted(
+        providers=["MiniMax Token Plan Apple", "MiniMax Token Plan Huawei"],
+        waited_sec=0.0,
+        kind=WAIT_WINDOW,
+        wait_sec=6203.0,
+        readings=[
+            {
+                "provider": "MiniMax Token Plan Apple",
+                "exhausted": True,
+                "remaining_pct": 0.0,
+                "exhausted_tier": "five_hour",
+                "resets_at": "2026-12-19T09:30:00+00:00",
+                "unreadable": False,
+            },
+            {
+                "provider": "MiniMax Token Plan Huawei",
+                "exhausted": True,
+                "remaining_pct": 0.0,
+                "exhausted_tier": "five_hour",
+                "resets_at": "2026-12-19T09:30:00+00:00",
+                "unreadable": False,
+            },
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="server"):
+        verification_loop._park_round_for_quota_exhaustion(
+            PLAN_ID, ROUND_N, signal,
+        )
+
+    lines = [
+        record.getMessage() for record in caplog.records
+        if "[verification_quota_wait]" in record.getMessage()
+    ]
+    assert lines, (
+        "the park line must be written (got "
+        f"{[r.getMessage() for r in caplog.records]!r})"
+    )
+    line = lines[0]
+    assert "readings=" in line, (
+        f"the park line must carry the readings (got {line!r})"
+    )
+    assert "MiniMax Token Plan Apple" in line, (
+        f"the readings must name the providers (got {line!r})"
+    )
+    assert "five_hour" in line, (
+        f"the readings must carry the tier that tripped (got {line!r})"
     )
