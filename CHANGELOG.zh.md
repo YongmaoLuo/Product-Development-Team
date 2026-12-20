@@ -37,6 +37,21 @@
   **它不改相位。** 生成验证计划是一个附加动作：生成与否，这条 plan 在开发流程
   里的位置都不动。
 
+- **预取入口可以指定用哪棵 checkout（`backend/routes/phases.py`）。**
+  `POST /api/tasks/{plan_id}/verification-plan/generate` 的请求体现在接受一个可选的
+  `project_dir` —— 与 `GenerateArchRequest` / `GenerateTestDesignRequest` /
+  `GenerateTasksRequest` 里的同名字段**同义**。显式给的 `project_dir` **优先于**
+  `plan_execution.project_dir` 记着的那棵，而且它必须是**绝对路径**：相对路径会在
+  server 进程的工作目录（主 checkout）上 resolve 成另一棵**合法**目录，说的就不是
+  调用方指的那棵。
+  为什么需要这条：`plan_execution.project_dir` 那一列只在
+  `/api/execution/{id}/start`（带 project_dir）时写入，所以「任务刚生成完、还没
+  start 过」的 plan 那一列是空的 —— 而它恰恰是最该提前生成验证计划的那一类
+  （worktree 已经拉好、还没跑）。
+  不合格的 `project_dir`（相对路径，或不存在的绝对路径）→ 400
+  `invalid_project_dir`；既没有显式给的、库里也没有的 plan → 仍然是 400
+  `missing_project_dir`。
+
 ### 修复
 
 - **调度读路径不再把同一份状态反复读一遍

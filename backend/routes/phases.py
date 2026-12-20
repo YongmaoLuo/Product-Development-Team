@@ -83,6 +83,12 @@ from plan_state import (
 # 所以模块级导入不闭环。
 from capacity_wait import QuotaWaitExhausted
 
+# ``project_dir_guard`` 是 ``project_dir`` 的**唯一**校验点（目录必须已经存在，
+# 且是一个目录）。它只依赖标准库，所以模块级导入不闭环 —— 验证轮自己那道门
+# （``verification_loop.py``）与起跑入口那道门（``routes/execution.py``）用的
+# 都是它，这里用的是**同一个**实现，三条路不会各自漂走。
+from project_dir_guard import ProjectDirInvalidError, validate_project_dir
+
 # ``phase_vocabulary`` 是纯词汇模块（只依赖 logging / typing，不 import
 # ``plan_state``），所以这里可以安全地模块级导入：两个**写入口**也必须把
 # 等待相位的历史别名（``ready``）归一化成现行词汇（``queued``）——
@@ -2860,7 +2866,9 @@ def generate_verification_plan(plan_id: str, req: _server.RefineRequest = None):
 #      与「下一轮读的」变成两个不同的验证对象。
 #   5. **工作树门** —— 计划没有关联的 checkout（``project_dir``）→ 400
 #      ``missing_project_dir``：与验证轮自己那道门同一口径、同一答案 —— 生成
-#      计划要读的那棵树，验证轮也要读。
+#      计划要读的那棵树，验证轮也要读。**调用方可以显式给一棵**（请求体的
+#      ``project_dir``）：显式给的**优先于** ``plan_execution.project_dir``，且
+#      必须是绝对路径 —— 不合格 → 400 ``invalid_project_dir``。
 #
 # **不改相位**：生成机器计划是一个**附加动作**，与既有计划书生成入口在开发
 # 分支上的语义一致 —— 生成与否都不动这条 plan 的相位。相位是这条 plan 在开发
@@ -2872,9 +2880,20 @@ class GenerateVerificationPlanRequest(BaseModel):
     ``force`` 允许在盘上已有机器计划时**显式**重新生成一份。不带它时，已有的
     机器计划一律 409 —— 静默覆盖会让「验证轮正在跑的那份」与「下一轮读到的那
     份」变成两个不同的验证对象，而没有人被问过。
+
+    ``project_dir`` 是**显式**的 checkout —— 调用方说「就用这棵树」时，它**优先
+    于** ``plan_execution.project_dir``（与 :class:`GenerateArchRequest` /
+    :class:`GenerateTestDesignRequest` / :class:`GenerateTasksRequest` 的同名字段
+    同义）。为什么需要它：``plan_execution.project_dir`` 那一列只在
+    ``/api/execution/{id}/start``（带 project_dir）时写入，于是「任务刚生成完、
+    还没 start 过」的 plan 那一列是空的 —— 而它恰恰是最该提前生成的那一类
+    （worktree 已经拉好、还没跑）。它必须是**绝对路径**：相对路径会在 server
+    进程的工作目录（主 checkout）上 resolve 成另一棵合法目录，那不是调用方说的
+    那棵，而错误会晚到「生成出来的范围对不上」才显形。
     """
 
     force: bool = False
+    project_dir: Optional[str] = None
 
 
 @router.post("/api/tasks/{plan_id}/verification-plan/generate")
@@ -2885,8 +2904,12 @@ def generate_machine_verification_plan(
 
     Args:
         plan_id: 计划 id。
-        req: 请求体。只有 ``force`` 一个字段：它允许在盘上已有机器计划时
-            **显式**重新生成一份。
+        req: 请求体。两个字段：``force`` 允许在盘上已有机器计划时**显式**重新
+            生成一份；``project_dir`` 是**显式**的 checkout —— 调用方说「就用
+            这棵树」时，它**优先于** ``plan_execution.project_dir``（与
+            ``GenerateArchRequest`` / ``GenerateTestDesignRequest`` /
+            ``GenerateTasksRequest`` 的同名字段同义）。``project_dir`` 必须是
+            **绝对路径**，否则 400 ``invalid_project_dir``。
 
     Returns:
         200 ``{"plan_id", "verification_plan_path", "verification_points_count",
@@ -2904,7 +2927,9 @@ def generate_machine_verification_plan(
             ``prd_review_incomplete``（PRD 审核还有没解决的决策点）；409
             ``verification_plan_exists``（盘上已有机器计划，且没有 ``force``）；
             409 ``verification_round_running``（要 force，但验证轮正在跑）；400
-            ``missing_project_dir``（计划没有关联的 checkout）；503
+            ``missing_project_dir``（计划没有关联的 checkout，且请求体也没显式
+            给一棵）；400 ``invalid_project_dir``（请求体显式给的 ``project_dir``
+            不是绝对路径，或不是一个已经存在的目录）；503
             ``verification_waiting_for_quota``（provider 侧没有位子）；502
             ``verification_plan_generation_failed``（生成没成）；504
             ``verification_plan_generation_timeout``（生成超时）。
@@ -3034,18 +3059,74 @@ def generate_machine_verification_plan(
 
     # 门 5 —— 工作树：生成计划要读的那棵树，验证轮也要读，所以这道门与
     # 验证轮自己那道门是同一个答案（``missing_project_dir``）。
-    project_dir = _server._get_project_dir(plan_id)
-    if not project_dir:
-        raise HTTPException(
-            400,
-            {
-                "error": "missing_project_dir",
-                "detail": (
-                    "No project directory configured for this plan."
-                ),
-                "plan_id": plan_id,
-            },
-        )
+    #
+    # 2026-12-20：调用方可以**显式**说「就用这棵树」（``req.project_dir``）——
+    # 显式给的**优先于** ``plan_execution.project_dir``。为什么需要这条口子：
+    # 那一列只在 ``/api/execution/{id}/start``（带 project_dir）时写入，所以
+    # 「任务刚生成完、还没 start 过」的 plan 那一列是空的 —— 提前生成对这样的
+    # plan 反而用不了，而它恰恰是最该提前生成的那一类（worktree 已经拉好、
+    # 还没跑）。
+    #
+    # 显式给的路径必须是**绝对路径**：相对路径会在 server 进程的工作目录
+    # （主 checkout）上 resolve 成**另一棵**合法目录 —— 那不是调用方说的那棵，
+    # 而且错误会晚到「生成出来的范围对不上」才显形。所以先拒相对路径，再走
+    # 共享校验器（``project_dir_guard.validate_project_dir``：目录必须已经
+    # 存在、且是一个目录）—— 与验证轮自己那道门、起跑入口那道门同一个实现。
+    #
+    # 门序不变：这道门仍然排在既有机器计划门之后 —— 先问「能不能生成」，再问
+    # 「在哪棵树上生成」。
+    explicit = (
+        str(req.project_dir).strip()
+        if (req is not None and req.project_dir)
+        else ""
+    )
+    if explicit:
+        if not Path(explicit).expanduser().is_absolute():
+            raise HTTPException(
+                400,
+                {
+                    "error": "invalid_project_dir",
+                    "detail": (
+                        "project_dir must be an absolute path: a relative path "
+                        "resolves against the server process's working directory "
+                        "(the main checkout), which is not the tree the caller "
+                        "named."
+                    ),
+                    "plan_id": plan_id,
+                },
+            )
+        try:
+            project_dir = validate_project_dir(explicit)
+        except ProjectDirInvalidError as exc:
+            raise HTTPException(
+                400,
+                {
+                    "error": "invalid_project_dir",
+                    # 只说**为什么**、不说**哪棵**：这个端点的响应刻意不泄露
+                    # 本机绝对路径（``str(exc)`` 里带着它）。调用方自己知道
+                    # 自己传了什么路径，而原因码（``does not exist`` /
+                    # ``not a directory``）是共享校验器给的机器可读判据。
+                    "detail": (
+                        "project_dir is not a usable working directory: "
+                        "%s (the directory must already exist, and be a "
+                        "directory)." % exc.reason
+                    ),
+                    "plan_id": plan_id,
+                },
+            )
+    else:
+        project_dir = _server._get_project_dir(plan_id)
+        if not project_dir:
+            raise HTTPException(
+                400,
+                {
+                    "error": "missing_project_dir",
+                    "detail": (
+                        "No project directory configured for this plan."
+                    ),
+                    "plan_id": plan_id,
+                },
+            )
 
     # 生成：走**与验证轮同一条**路径。``VerificationAgent``（``Orchestrator``
     # 的历史别名）自己就是验证轮那一侧用的那个类，它的方法 ``
