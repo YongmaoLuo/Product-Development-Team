@@ -19,6 +19,10 @@
 * 门 4（既有机器计划门）：盘上已有机器计划 → 409 ``verification_plan_exists``，
   **一个字节都不许被覆盖**；``force=true`` 才重新生成；
 * 门 5（工作树门）：计划没有关联的 checkout → 400 ``missing_project_dir``；
+* 门 5b（**显式**的 checkout）：请求体里给了 ``project_dir`` → 就用那棵，
+  且**优先于** ``plan_execution.project_dir``（库里那一列只在 start 时才写入，
+  所以「任务刚生成完、还没 start 过」的 plan 只能靠它）；相对路径或不存在的
+  绝对路径 → 400 ``invalid_project_dir``；
 * 成功路径：机器计划落盘、每条验证点都带**非空** ``covers_paths``（任务声明了
   ``files_to_modify`` 时）、**相位不变**、任务清单一个字节都没动；
 * 验证轮复用：预取之后，验证轮起跑时的那次 ``generate_verification_plan()``
@@ -133,13 +137,18 @@ def _raiser(exc: BaseException):
 
 
 class _DevPlan:
-    """一个开发分支的计划：任务清单 + 一棵关联的 checkout。"""
+    """一个开发分支的计划：任务清单 + 一棵关联的 checkout。
+
+    ``project_dir`` 为 ``None`` 表示这个计划**没有**关联的 checkout —— 那正是
+    「任务刚生成完、还没 start 过」的 plan 的样子（``plan_execution`` 那一列
+    只在 ``/api/execution/{id}/start`` 时才写入）。
+    """
 
     def __init__(
         self,
         plan_id: str,
         plan_dir: Path,
-        project_dir: Path,
+        project_dir: Optional[Path],
         tool: _ScriptedTool,
     ) -> None:
         self.plan_id = plan_id
@@ -193,6 +202,53 @@ def dev_plan(tmp_path: Path, plan_sqlite_seeder, monkeypatch) -> _DevPlan:
     monkeypatch.setattr(server, "create_coding_tool", lambda *a, **k: tool)
 
     return _DevPlan(plan_id, plan_dir, project_dir, tool)
+
+
+@pytest.fixture
+def dev_plan_without_checkout(
+    tmp_path: Path, plan_sqlite_seeder, monkeypatch
+) -> _DevPlan:
+    """一个开发分支的计划：任务清单在盘上，但**没有**关联的 checkout。
+
+    这正是「任务刚生成完、还没 start 过」的 plan 的样子 ——
+    ``plan_execution.project_dir`` 那一列只在 ``/api/execution/{id}/start``
+    （带 project_dir）时写入，所以那样的 plan 那一列是空的。
+
+    worktree 已经拉好了、只是还没 start —— 提前生成机器计划对这样的 plan 恰恰
+    最有用，而它只能靠请求体里**显式**指一棵。
+    """
+    plan_id = "prefetch-verification-plan-no-checkout"
+    plan_dir = server.PLANS_DIR / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _write_tasks(plan_dir)
+
+    plan_sqlite_seeder(plan_dir, plan_id, phase=DEV_PHASE)
+
+    tool = _ScriptedTool()
+    monkeypatch.setattr(server, "create_coding_tool", lambda *a, **k: tool)
+
+    return _DevPlan(plan_id, plan_dir, None, tool)
+
+
+def _record_cwd(
+    monkeypatch: pytest.MonkeyPatch, tool: _ScriptedTool
+) -> List[Optional[str]]:
+    """把 ``create_coding_tool`` 换成会记下 ``cwd`` 的替身。
+
+    记 ``cwd`` 是「真的用了这棵树」的**唯一**证据：请求体里带了一个目录，
+    不等于那个目录被用上了 —— 门 5 有可能读的是库里那一列，或者读的是别处。
+    """
+    seen: List[Optional[str]] = []
+
+    def _fake_create_coding_tool(*args: Any, **kwargs: Any):
+        cwd = kwargs.get("cwd")
+        if cwd is None and args:
+            cwd = args[0]
+        seen.append(cwd)
+        return tool
+
+    monkeypatch.setattr(server, "create_coding_tool", _fake_create_coding_tool)
+    return seen
 
 
 def _prefetch(plan: _DevPlan, **body: Any):
@@ -395,6 +451,156 @@ def test_prefetch_refuses_a_plan_without_a_checkout(
     assert not dev_plan.tool.calls, (
         "工作树门在问模型之前就拒了这条请求；模型被问了 %d 次"
         % len(dev_plan.tool.calls)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5b) 门 5：显式给的 project_dir
+# ---------------------------------------------------------------------------
+
+
+def test_prefetch_uses_an_explicitly_given_project_dir(
+    dev_plan_without_checkout: _DevPlan,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式给了 ``project_dir`` → 就用那棵树，机器计划落盘。
+
+    这是「任务刚生成完、还没 start 过」的 plan 唯一的用法：
+    ``plan_execution.project_dir`` 那一列是空的，但 worktree 已经拉好了 ——
+    调用方说「就用这棵」。
+
+    断言的是**用的到底是哪棵树**（记下 ``create_coding_tool`` 拿到的 ``cwd``），
+    不是「请求体里带了一个目录」。
+    """
+    assert server._get_project_dir(
+        dev_plan_without_checkout.plan_id
+    ) is None, (
+        "这个用例的前提就是「计划没有关联的 checkout」"
+    )
+
+    checkout = tmp_path / "explicit-checkout"
+    checkout.mkdir()
+    seen = _record_cwd(monkeypatch, dev_plan_without_checkout.tool)
+
+    resp = _prefetch(dev_plan_without_checkout, project_dir=str(checkout))
+
+    assert resp.status_code == 200, resp.text
+    assert (dev_plan_without_checkout.plan_dir / MACHINE_PLAN).exists(), (
+        "机器计划必须落盘"
+    )
+    assert dev_plan_without_checkout.tool.calls, "模型被问过了"
+    assert len(seen) == 1, "生成工具必须只被造出来一次；实际 %d 次" % len(seen)
+    assert Path(seen[0]) == Path(checkout).resolve(), (
+        "必须用的是显式给的那棵树；实际用的是 %r" % (seen[0],)
+    )
+    # 这个端点的响应刻意不泄露本机绝对路径。
+    for literal in (str(checkout), str(Path(checkout).resolve())):
+        assert literal not in resp.text, (
+            "载荷里不许出现绝对路径 %s；实际响应：%s" % (literal, resp.text)
+        )
+
+
+def test_prefetch_prefers_the_explicit_project_dir_over_the_recorded_one(
+    dev_plan: _DevPlan,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式给的**优先于** ``plan_execution.project_dir``。
+
+    ``dev_plan`` 那一列**有**值，而请求体指的是另一棵树 —— 用的是请求体指的
+    那棵：调用方说了「就用这棵」，它比库里记着的那棵更近。
+    """
+    assert server._get_project_dir(dev_plan.plan_id) is not None, (
+        "这个用例的前提就是「库里记着一棵 checkout」"
+    )
+
+    other = tmp_path / "other-checkout"
+    other.mkdir()
+    seen = _record_cwd(monkeypatch, dev_plan.tool)
+
+    resp = _prefetch(dev_plan, project_dir=str(other))
+
+    assert resp.status_code == 200, resp.text
+    assert len(seen) == 1, "生成工具必须只被造出来一次；实际 %d 次" % len(seen)
+    assert Path(seen[0]) == Path(other).resolve(), (
+        "显式给的必须赢过库里那一列；实际用的是 %r" % (seen[0],)
+    )
+    assert Path(seen[0]) != Path(dev_plan.project_dir).resolve(), (
+        "不能退回库里那一棵"
+    )
+
+
+def test_prefetch_refuses_a_relative_project_dir(dev_plan: _DevPlan) -> None:
+    """相对路径 → 400 ``invalid_project_dir``。
+
+    相对路径会在 server 进程的工作目录（主 checkout）上 resolve 成**另一棵**
+    合法目录 —— 那不是调用方说的那棵，而错误要晚到「生成出来的范围对不上」
+    才显形。所以必须拒，而不是照单全收。
+    """
+    resp = _prefetch(dev_plan, project_dir="relative/checkout")
+
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["error"] == "invalid_project_dir", body
+    assert body["plan_id"] == dev_plan.plan_id, body
+    assert not dev_plan.tool.calls, (
+        "工作树门在问模型之前就拒了这条请求；模型被问了 %d 次"
+        % len(dev_plan.tool.calls)
+    )
+    assert not (dev_plan.plan_dir / MACHINE_PLAN).exists(), (
+        "被拒绝的请求不许在盘上留下机器计划"
+    )
+
+
+def test_prefetch_refuses_a_project_dir_that_does_not_exist(
+    dev_plan: _DevPlan,
+    tmp_path: Path,
+) -> None:
+    """不存在的绝对路径 → 400 ``invalid_project_dir``。
+
+    与共享校验器（``project_dir_guard``）同一口径：目录必须**已经**存在，且是
+    一个目录 —— 它绝不替调用方创建。
+    """
+    missing = tmp_path / "no-such-checkout"
+
+    resp = _prefetch(dev_plan, project_dir=str(missing))
+
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["error"] == "invalid_project_dir", body
+    assert body["plan_id"] == dev_plan.plan_id, body
+    assert "does not exist" in body["detail"], body
+    assert not dev_plan.tool.calls, (
+        "工作树门在问模型之前就拒了这条请求；模型被问了 %d 次"
+        % len(dev_plan.tool.calls)
+    )
+    assert not (dev_plan.plan_dir / MACHINE_PLAN).exists(), (
+        "被拒绝的请求不许在盘上留下机器计划"
+    )
+    # 响应不泄露本机绝对路径（这个端点刻意如此）。
+    for literal in (str(missing), str(Path(missing).resolve())):
+        assert literal not in resp.text, (
+            "载荷里不许出现绝对路径 %s；实际响应：%s" % (literal, resp.text)
+        )
+
+
+def test_prefetch_without_a_checkout_and_without_an_explicit_one(
+    dev_plan_without_checkout: _DevPlan,
+) -> None:
+    """既没有 checkout、也没显式给 → 400 ``missing_project_dir``。
+
+    显式的那条口子**不改变**「两者都没有」时的答案：还是同一道门、同一个错误
+    码 —— 只是多了一个「调用方自己指了一棵」的办法。
+    """
+    resp = _prefetch(dev_plan_without_checkout)
+
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["error"] == "missing_project_dir", body
+    assert not dev_plan_without_checkout.tool.calls, (
+        "工作树门在问模型之前就拒了这条请求；模型被问了 %d 次"
+        % len(dev_plan_without_checkout.tool.calls)
     )
 
 

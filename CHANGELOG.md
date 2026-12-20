@@ -48,6 +48,24 @@ and this project adheres to
   additional action: whether it happens or not, the plan stays where it is in
   the development flow.
 
+- **The prefetch entry can be told which checkout to read
+  (`backend/routes/phases.py`).**
+  `POST /api/tasks/{plan_id}/verification-plan/generate` now accepts an optional
+  `project_dir` in its body — the same field, with the same meaning, as
+  `GenerateArchRequest` / `GenerateTestDesignRequest` / `GenerateTasksRequest`
+  carry. An explicit `project_dir` **wins over** the one recorded in
+  `plan_execution.project_dir`, and it must be an **absolute** path: a relative
+  one would resolve against the server process's working directory (the main
+  checkout) and name a different — yet perfectly valid — tree.
+  Why this matters: that column is only written by `/api/execution/{id}/start`,
+  so a plan whose tasks were just generated but that has never been started has
+  no recorded checkout at all — and that is exactly the plan that gains most
+  from generating its verification plan early (the worktree is already
+  prepared, the run has not started).
+  An unusable `project_dir` — relative, or an absolute path that does not exist
+  — is refused with 400 `invalid_project_dir`; a plan with neither an explicit
+  nor a recorded checkout still answers 400 `missing_project_dir`.
+
 ### Fixed
 
 - **The scheduler's read path stopped reading the same state again and again
