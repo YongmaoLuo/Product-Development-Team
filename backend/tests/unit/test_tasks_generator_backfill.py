@@ -21,6 +21,8 @@ the plan-load path again.
 
 from __future__ import annotations
 
+import copy
+import json
 import sys
 from pathlib import Path
 
@@ -293,3 +295,242 @@ def test_backfill_returns_same_list_in_place(gen):
     tasks = [{"id": "1", "title": "x", "description": "", "files_to_modify": []}]
     out = gen._backfill_files_to_modify_from_description(tasks)
     assert out is tasks
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21: a dotted directory (``.github/workflows/ci.yml``)
+# ---------------------------------------------------------------------------
+#
+# The scanner's left boundary was ``\b``, and a word boundary cannot
+# sit on a dot: in ``.github/workflows/ci.yml`` the boundary is between
+# ``.`` and ``g``, so the match started at ``g`` and the extracted path
+# was ``github/workflows/ci.yml`` — a path that exists nowhere. It was
+# merged into ``files_to_modify``, the scope check did not cover it
+# (the scope named ``.github/workflows/ci.yml``), and the round died on
+# ``scope_violation``.
+
+#: A path whose first segment starts with a dot.
+DOTTED_PATH = ".github/workflows/ci.yml"
+
+#: The corrupted form the old scanner produced for it.
+DOTTED_TWIN = "github/workflows/ci.yml"
+
+
+def test_backfill_keeps_the_leading_dot_of_a_dotted_directory(gen):
+    """The dotted path is extracted whole, dot included."""
+    tasks = [
+        {
+            "id": "1",
+            "title": "ci",
+            "description": "新建 `.github/workflows/ci.yml`：PR 必跑",
+            "files_to_modify": [],
+        }
+    ]
+    out = gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert DOTTED_PATH in files, (
+        "the dotted path must reach files_to_modify with its leading dot; "
+        f"got: {files}"
+    )
+    assert DOTTED_TWIN not in files, (
+        "the dot-less form is not a path in this repo; it must not be "
+        f"invented; got: {files}"
+    )
+
+
+def test_backfill_drops_the_dotless_twin_of_a_dotted_path(gen):
+    """Both spellings in one description → the dotted one survives.
+
+    The two spellings name one file. The dotted one is the path that
+    exists on disk; the dot-less one is the corrupted spelling, and it
+    is a path no scope covers — keeping it would put the round back
+    where the bug put it.
+    """
+    tasks = [
+        {
+            "id": "1",
+            "title": "ci",
+            "description": (
+                "新建 `.github/workflows/ci.yml`：PR 必跑"
+                "（不要写成 github/workflows/ci.yml）"
+            ),
+            "files_to_modify": [],
+        }
+    ]
+    out = gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert DOTTED_PATH in files, f"got: {files}"
+    assert DOTTED_TWIN not in files, (
+        "the dot-less twin must not reach files_to_modify; got: "
+        f"{files}"
+    )
+
+
+def test_backfill_keeps_normal_paths_and_still_skips_absolute_ones(gen):
+    """The dotted-path fix leaves the other two shapes alone.
+
+    A normal relative path is still extracted whole, and an absolute
+    path is still not mistaken for a repo-relative one (the scanner
+    returns it without its leading slash, and the caller's guard drops
+    it).
+    """
+    tasks = [
+        {
+            "id": "1",
+            "title": "ci",
+            "description": (
+                "修改 backend/agent.py 与 .github/workflows/ci.yml，"
+                "参考 /Users/whoami/foo.py。"
+            ),
+            "files_to_modify": [],
+        }
+    ]
+    out = gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "backend/agent.py" in files, f"got: {files}"
+    assert DOTTED_PATH in files, f"got: {files}"
+    assert "/Users/whoami/foo.py" not in files, f"got: {files}"
+    assert "Users/whoami/foo.py" not in files, (
+        "the tail of an absolute path is not a repo-relative path; "
+        f"got: {files}"
+    )
+
+
+def test_backfill_never_rewrites_an_explicit_entry(gen):
+    """What the model wrote is the model's declaration.
+
+    The dot-less twin rule applies to *extracted* paths only: an entry
+    the model put into ``files_to_modify`` itself is left exactly as it
+    is, and the scope check (which sees the whole list) is what judges
+    it.
+    """
+    tasks = [
+        {
+            "id": "1",
+            "title": "ci",
+            "description": "新建 `.github/workflows/ci.yml`：PR 必跑",
+            "files_to_modify": [DOTTED_TWIN],
+        }
+    ]
+    out = gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert DOTTED_TWIN in files, (
+        "an explicit entry is never rewritten by this helper; got: "
+        f"{files}"
+    )
+    assert DOTTED_PATH in files, f"got: {files}"
+
+
+def test_path_regex_matches_a_dotted_path_whole():
+    """The scanner's own contract, one level below the helper.
+
+    The helper's tests above pin what reaches ``files_to_modify``; this
+    one pins the shape of the match itself, so a future change to the
+    regex cannot quietly re-cut the path.
+    """
+    from tasks_generator import TasksGenerator
+
+    assert TasksGenerator._PATH_REGEX.findall(
+        "新建 `.github/workflows/ci.yml`：PR 必跑"
+    ) == [DOTTED_PATH]
+
+
+# ---------------------------------------------------------------------------
+# The same fix, end to end: the public entry point and the scope check
+# ---------------------------------------------------------------------------
+#
+# The helper-level tests above pin the extraction.  This one pins the
+# *live path*: ``TasksGenerator.generate()`` writes the task list, and
+# the list is checked against the scope map before it reaches disk.  A
+# dotted path used to arrive at that check as ``github/workflows/ci.yml``
+# — a path the scope did not cover — and the round died on
+# ``scope_violation``.
+
+
+class _ScopeFakeTool:
+    """A coding tool that answers the estimate and the synthesis.
+
+    The stages are told apart by the system instruction they go out
+    with — the same constants the production code passes — so a stage
+    that asked with the wrong instruction gets the wrong answer and
+    fails the test rather than quietly passing.
+    """
+
+    def __init__(self, estimate_reply, synthesis_reply):
+        self._estimate_reply = estimate_reply
+        self._synthesis_reply = synthesis_reply
+        #: The stages that ran, in order.
+        self.stages = []
+
+    def query(self, *args, **kwargs):  # pragma: no cover — unused
+        raise NotImplementedError
+
+    def query_json(self, *args, **kwargs):
+        from tasks_generator import SCOPE_ESTIMATE_SYSTEM_INSTRUCTION
+
+        system_instruction = kwargs.get("system_instruction") or (
+            args[1] if len(args) > 1 else ""
+        )
+        if system_instruction == SCOPE_ESTIMATE_SYSTEM_INSTRUCTION:
+            stage, reply = "estimate", self._estimate_reply
+        else:
+            stage, reply = "synthesis", self._synthesis_reply
+        self.stages.append(stage)
+        # A copy every time: the pipeline edits the reply in place, so
+        # handing back the same object twice would let one stage's
+        # edits land in the next stage's answer.
+        return copy.deepcopy(reply)
+
+
+def test_generate_writes_the_dotted_path_it_found_in_the_description(
+    tmp_path, monkeypatch,
+):
+    """A dotted path in a description must not cost the round.
+
+    The scope map names the dotted file; the task's description names
+    it too; the list the generator writes must carry it whole, and the
+    scope check must find nothing to complain about.
+    """
+    from tasks_generator import TasksGenerator
+
+    monkeypatch.setattr(
+        TasksGenerator, "_run_preflight_gate", lambda self: None,
+    )
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    tool = _ScopeFakeTool(
+        {"scopes": [{"scope_key": "T1", "files": [DOTTED_PATH]}]},
+        {
+            "requirement": "调整 CI 工作流的触发条件",
+            "tasks": [
+                {
+                    "id": "1",
+                    "title": "调整 CI 工作流的触发条件",
+                    "description": "新建 `.github/workflows/ci.yml`：PR 必跑",
+                    "files_to_modify": [],
+                    "scope_key": "T1",
+                    "depends_on": [],
+                    "test_command": "pytest backend/tests/unit",
+                }
+            ],
+        },
+    )
+    gen = TasksGenerator(
+        coding_tool=tool,
+        plan_dir=plan_dir,
+        self_review_enabled=False,
+        import_mode=False,
+    )
+
+    gen.generate()
+
+    written = json.loads(
+        (plan_dir / "tasks.json").read_text(encoding="utf-8")
+    )
+    files = written["tasks"][0]["files_to_modify"]
+    assert DOTTED_PATH in files, f"got: {files}"
+    assert DOTTED_TWIN not in files, f"got: {files}"
+    assert tool.stages == ["estimate", "synthesis"], (
+        "a list that stays inside its scope must not cost a rewrite; got: "
+        f"{tool.stages}"
+    )

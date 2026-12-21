@@ -3994,14 +3994,36 @@ class TasksGenerator:
             return []
         return ["-".join(parts[:-1])]
 
-    # Regex for backfilling files_to_modify from description text.
-    # Mirrors ``backend/agent.py:_extract_target_files`` so behaviour
-    # stays consistent across generator (plan-load) and dispatcher
-    # (runtime file-lock detection).
-    _PATH_REGEX = re.compile(
-        r"\b([a-zA-Z0-9_./-]+\.(?:py|js|ts|jsx|tsx|java|kt|go|rs|"
+    #: The extensions a description path may end in.
+    _PATH_EXTENSIONS = (
+        r"(?:py|js|ts|jsx|tsx|java|kt|go|rs|"
         r"c|cpp|h|hpp|cs|rb|php|swift|m|mm|sh|bash|"
-        r"yaml|yml|json|toml|md))\b"
+        r"yaml|yml|json|toml|md)"
+    )
+
+    # Regex for backfilling files_to_modify from description text.
+    #
+    # 2026-12-21: two branches, one capture group.
+    #
+    # * Branch 1 (unchanged): ``\b`` + path body + extension. It cannot
+    #   start at a dot — the word boundary in ``.github/workflows/ci.yml``
+    #   sits between ``.`` and ``g``, so the match began at ``g`` and
+    #   produced ``github/workflows/ci.yml``: a path that exists nowhere
+    #   in the repo, which the scope check then rejects (422
+    #   ``scope_violation``).
+    # * Branch 2 (new): a path that *starts* with a dot, matched whole.
+    #   Its lookbehind refuses a dot that follows a path character, so a
+    #   dotted spelling is only taken on its own — ``foo/.github/x.yml``
+    #   stays branch 1's business (branch 1 already matches it whole).
+    #
+    # Branch 1 is deliberately left intact: it is what makes an absolute
+    # path come back *without* its leading slash (``/Users/x/y.py`` →
+    # ``Users/x/y.py``), which the caller's "the match is preceded by a
+    # slash" guard drops. Both branches live inside one capture group, so
+    # ``match.group(1)`` is the path either way.
+    _PATH_REGEX = re.compile(
+        r"(\b[a-zA-Z0-9_./-]+\." + _PATH_EXTENSIONS + r"\b"
+        r"|(?<![A-Za-z0-9_./-])\.[a-zA-Z0-9_./-]*\." + _PATH_EXTENSIONS + r"\b)"
     )
 
     # 2026-09-15: extensionless module paths (``backend/failure_miner/
@@ -4424,6 +4446,31 @@ class TasksGenerator:
                         continue
                     seen.add(py_path)
                     extracted_paths.append(py_path)
+            # Pass 2c (2026-12-21): drop the dot-less twin of a dotted
+            # path.
+            #
+            # ``.github/workflows/ci.yml`` and ``github/workflows/ci.yml``
+            # name the same file; the second spelling is the corrupted
+            # form the scanner used to produce for the first one (the
+            # ``\b`` left boundary could not sit on a dot). When one
+            # description carries both spellings, the dotted one is the
+            # path that exists on disk and the dot-less one is a path no
+            # scope covers — the scope check would reject it and the
+            # round would die on ``scope_violation``.
+            #
+            # Only *extracted* paths are dropped. An entry the model
+            # wrote into ``files_to_modify`` itself is its own
+            # declaration and is never rewritten here (same rule as the
+            # cap below).
+            dotted_twins = {
+                path[1:] for path in extracted_paths if path.startswith(".")
+            }
+            if dotted_twins:
+                extracted_paths = [
+                    path
+                    for path in extracted_paths
+                    if path.startswith(".") or path not in dotted_twins
+                ]
             # Cap ONLY the extracted paths (defensive — LLM may have
             # written 50 paths in description). Already-explicit
             # ``files_to_modify`` entries are NEVER truncated by this
