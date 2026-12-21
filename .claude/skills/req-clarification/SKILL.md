@@ -8,7 +8,7 @@ description: |
   concrete inputs. Activates when the user has not yet confirmed whether they
   want a deployable service, a Claude skill, an agent loop, a standalone
   script, or a library.
-license: MIT
+license: Apache-2.0
 compatibility: opencode
 metadata:
   author: "Autonomous Coding System"
