@@ -46,6 +46,18 @@ there:
 * ``no-changes-reports-nothing`` — nothing changed, so there is nothing
   to report.
 
+2026-12-21 (directory claims). A declaration that names a DIRECTORY is
+a claim on the subtree it names, so the rows below pin the coverage
+rule the gate now uses:
+
+* ``dir-claim-covers-a-file-under-it`` — a change under
+  ``backend/app/db/`` is what the task declared;
+* ``dir-claim-does-not-cover-a-sibling-prefix`` — ``backend/app/db2/``
+  is a different directory, and the boundary is the path separator;
+* ``an-existing-directory-is-a-dir-claim`` — an entry that names a
+  directory that EXISTS is that directory's claim, trailing slash or
+  not.
+
 Scope, stated honestly: this file **reads** the function it pins.  It
 never writes to it.
 """
@@ -176,6 +188,31 @@ CASES = [
         inputs=(
             [],
             ["a.py"],
+        ),
+        expected=[],
+    ),
+    Case(
+        id="dir-claim-covers-a-file-under-it",
+        inputs=(
+            ["backend/app/db/schema.py"],
+            ["backend/app/db/"],
+        ),
+        expected=[],
+    ),
+    Case(
+        id="dir-claim-does-not-cover-a-sibling-prefix",
+        inputs=(
+            ["backend/app/db2/x.py"],
+            ["backend/app/db/"],
+        ),
+        expected=["backend/app/db2/x.py"],
+    ),
+    Case(
+        id="an-existing-directory-is-a-dir-claim",
+        inputs=(
+            ["backend/app/models/user.py"],
+            ["backend/app/models"],
+            lambda rel: rel == "backend/app/models",
         ),
         expected=[],
     ),

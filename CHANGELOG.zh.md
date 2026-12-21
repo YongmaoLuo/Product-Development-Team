@@ -214,6 +214,19 @@
 
 ### 判定语义变更
 
+- **`files_to_modify` 的条目可以写目录，并且被读作对该子树的声明
+  （`backend/agent.py`、`backend/file_claims.py`、`backend/coding_tool.py`、
+  `backend/file_lock_broker.py`、`backend/verification_rules.py`）。**
+  以前每个条目都被读成一个文件名，目录条目直接被拒；于是要建一棵全新目录树
+  （`backend/app/db/`）的任务没有合法写法，干完活之后被判成未声明写入。
+  目录声明（以 `/` 结尾、或指向一个已存在目录的条目）现在按路径分隔符边界
+  覆盖它下面所有路径 —— `backend/app/db/` 覆盖 `backend/app/db/schema.py`，
+  不覆盖 `backend/app/db2/x.py`。写闸门、未声明写闸门、micro-layer 冲突
+  规划器、锁 broker 与 VP-006 审计共用 `backend/file_claims.py` 里同一条
+  覆盖/重叠规则；两份声明当且仅当一方覆盖另一方时冲突，因此目录声明会与
+  碰它下面文件的任务串行，而同一目录下两个不同文件仍然并行。退化的目录声明
+  （项目根、空串、绝对路径或含 `..`）在拿任何锁之前就被拒绝。
+
 - **终局判官现在会说出本轮失败的验证点各自怎么办，框架照此执行
   （`backend/verification/terminal_analysis.py`、
   `backend/hitl/terminal_decision_port.py`、

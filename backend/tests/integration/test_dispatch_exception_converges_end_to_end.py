@@ -2,10 +2,15 @@
 
 The accident this reproduces
 ---------------------------
-A task whose ``files_to_modify`` names a DIRECTORY (e.g.
-``backend/.venv``) makes ``AutonomousAgent._pre_task_lock_hook`` raise
-``RuntimeError("files_to_modify must name files, not directories: ...")``
-— a directory is not a lock key and cannot authorise a write.
+A task whose ``files_to_modify`` names a DEGENERATE directory — the
+PROJECT ROOT (``./``) — makes ``AutonomousAgent._pre_task_lock_hook``
+raise ``RuntimeError("目录声明不能是项目根、...")``: a claim that names
+the whole workspace is not a claim on anything.
+
+(Until 2026-12-21 the same hook refused EVERY directory declaration,
+and this file reproduced that accident.  A directory claim is legal
+now — it claims the subtree it names — so the accident's trigger is
+the one declaration that still cannot be honoured.)
 
 That raise used to unwind straight past ``_execute_task_with_retry`` —
 the only place that records a task verdict — so the task stayed
@@ -26,7 +31,7 @@ So this file drives the production entry point —
 with the real ``_load_tasks``, the real ``TaskManager`` and the real
 ``_pre_task_lock_hook``.  Nothing about the failure is re-implemented
 here: the declaration is a real ``files_to_modify`` entry, the
-``backend/.venv`` it names is a real directory, and the task reaches its
+``./`` it names is the real project root, and the task reaches its
 terminal state through the same code path a production run takes.
 
 The contracts pinned here
@@ -181,15 +186,22 @@ def _git_init(project_dir: Path) -> None:
 
 
 def _directory_task() -> Dict[str, Any]:
-    """A task whose declaration names a DIRECTORY — the accident."""
+    """A task whose declaration is a DEGENERATE directory claim.
+
+    Since 2026-12-21 a directory declaration is LEGAL — it is a claim on
+    the subtree it names.  The claim that is not legal is the one that
+    names the PROJECT ROOT: it would widen the task's claim to the
+    whole workspace, so the dispatch phase refuses it with an explicit
+    message.  That refusal is what this file drives to convergence.
+    """
     return {
         "id": "1",
-        "title": "write into the virtualenv directory",
-        "description": "declares a directory in files_to_modify",
+        "title": "claim the whole project root",
+        "description": "declares the project root in files_to_modify",
         "test_command": "true",
         "depends_on": [],
         "provider": "test-provider",
-        "files_to_modify": ["backend/.venv"],
+        "files_to_modify": ["./"],
     }
 
 
@@ -366,7 +378,7 @@ def test_directory_declaration_reaches_terminal_state_without_infinite_loop(
         f"stuck at 'pending' forever. Got {task.status!r}"
     )
     assert task.failure_reason is not None
-    assert "files_to_modify must name files, not directories" in task.failure_reason, (
+    assert "目录声明不能是项目根" in task.failure_reason, (
         "the failure_reason must carry the ORIGINAL hook message, so an "
         "operator can see WHY the task could not be dispatched. Got "
         f"{task.failure_reason!r}"

@@ -19,7 +19,7 @@ import logging
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Optional, List, Dict, Any, Set, Union, Iterable
+from typing import Callable, Mapping, Optional, List, Dict, Any, Set, Union, Iterable
 
 # Module-level logger — surfaces provider-fallback resolution to
 # backend.log (or any Python logging handler). Distinct from
@@ -123,6 +123,14 @@ from file_lock_broker import (
     BrokerTaskHandle,
     FileLockBroker,
 )
+# 2026-12-21 — what one ``files_to_modify`` entry covers.
+#
+# Every gate that asks "may this task write this path" goes through
+# ``file_claims``: the layer planner, the runtime conflict check, the
+# undeclared-write rule and the broker prefetch.  One module, one rule,
+# so a directory claim cannot mean one thing to the planner and another
+# to the guard.
+import file_claims
 from file_lock_manager import FileLockManager
 from file_lock_protocol import (
     ACQUIRED,
@@ -997,10 +1005,17 @@ DETAIL_REFINE_MAX = 1
 # The accident: ``_pre_task_lock_hook`` runs INSIDE
 # ``_run_task_with_provider_slot`` but OUTSIDE
 # ``_execute_task_with_retry`` — and the executor is the only place that
-# records a task verdict.  A task whose ``files_to_modify`` names a
-# directory makes the hook raise; the raise unwound past the executor,
-# so the task stayed ``pending`` and the outer dispatcher re-picked it
-# forever.  Measured: 13.5 hours, ZERO LLM calls, no convergence.
+# records a task verdict.  A task whose ``files_to_modify`` could not be
+# honoured made the hook raise (it named a DIRECTORY, back then);
+# the raise unwound past the executor, so the task stayed ``pending`` and
+# the outer dispatcher re-picked it forever.  Measured: 13.5 hours, ZERO
+# LLM calls, no convergence.
+#
+# 2026-12-21: a directory declaration is legal now — it claims the subtree
+# it names — so the hook refuses only the claims that cannot be honoured
+# (a directory claim on the project root).  The budget below still
+# matters: the hook is still the place where a task that CANNOT run is
+# discovered.
 #
 # The fix is a bounded retry around the dispatch phase, and — the part
 # that actually stops the loop — a TERMINAL verdict when the budget runs
@@ -1225,7 +1240,7 @@ def _stamp_breakdown_depths(
     return stamped
 
 
-def _build_layers(tasks: list) -> list:
+def _build_layers(tasks: list, project_dir=None) -> list:
     """Build a sequence of parallel-execution layers from a task list.
 
     Each *outer* layer is a topological batch — every task in outer
@@ -1264,7 +1279,12 @@ def _build_layers(tasks: list) -> list:
     Micro-layer construction (per outer layer):
 
       1. Build an undirected conflict graph where two tasks are
-         adjacent if they share any ``files_to_modify`` entry.
+         adjacent if their declarations OVERLAP — one covers the other
+         (2026-12-21).  A directory claim covers the subtree it names,
+         so a task claiming ``backend/app/db/`` conflicts with a task
+         claiming ``backend/app/db/schema.py``; two DIFFERENT files in
+         the same directory do not conflict and keep running in
+         parallel.
       2. Tasks that declare the unknown-modification sentinel
          (``["__UNKNOWN_MODIFICATIONS__"]``) do NOT conflict with each
          other — the sentinel means "files unknown", not "touches every
@@ -1297,6 +1317,13 @@ def _build_layers(tasks: list) -> list:
         tasks: List of ``SubTask`` objects. Each may carry
             ``depends_on`` (list of task ids) and ``files_to_modify``
             (list of relative file paths); both attributes are optional.
+        project_dir: The workspace root, when the caller knows it.  It is
+            what tells the micro-layer planner whether a declaration that
+            names no trailing slash (``backend/app/models``) is a
+            directory — the same question the runtime guard asks, and it
+            has to be answered the same way or the planner would
+            schedule two overlapping tasks in parallel.  ``None`` falls
+            back to each task's own ``project_dir``.
 
     Returns:
         list[list[list[SubTask]]] — ``outer layer → micro layer → tasks``.
@@ -1522,7 +1549,11 @@ def _build_layers(tasks: list) -> list:
             next_deferred = []
 
         if layer_tids:
-            outer_layers.append(_build_micro_layers([by_id[tid] for tid in layer_tids]))
+            outer_layers.append(
+                _build_micro_layers(
+                    [by_id[tid] for tid in layer_tids], project_dir=project_dir
+                )
+            )
 
         # Compute nxt from ALL emitted tids (current items + merged
         # siblings), so downstream tasks of merged siblings are
@@ -1655,13 +1686,12 @@ def _normalise_repo_path(path: str) -> str:
     arrives with ``\\`` in it. Both spellings have to land on the same
     key, or the comparison against the declaration compares strings
     instead of files.
+
+    The rule itself lives in :mod:`file_claims` — the module every
+    backend call site goes through for claim semantics — so this stays
+    the name the rest of this file already uses.
     """
-    if not isinstance(path, str):
-        return ""
-    norm = path.strip().replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm
+    return file_claims.normalize_path(path)
 
 
 def _is_runtime_artifact(path: str) -> bool:
@@ -1843,18 +1873,23 @@ class _DeclaredFilesView:
 def excess_declared_paths(
     actual_changes: Iterable[str],
     files_to_modify: Optional[Iterable[str]],
+    is_existing_dir: Optional[Callable[[str], bool]] = None,
 ) -> list[str]:
     """The changed paths that the task's declaration does not cover.
 
     The rule behind material R1: before a task may complete, the set of
-    files git actually reports as changed is compared against the
-    task's ``files_to_modify``, and anything outside the declaration is
-    an undeclared write. The Edit/Write guard cannot answer that — it
+    files git actually reports as changed is compared against the task's
+    ``files_to_modify``, and anything outside the declaration is an
+    undeclared write. The Edit/Write guard cannot answer that — it
     only sees tool calls, so a write performed by a shell command slips
     past it entirely.
 
     Pure by construction: no git, no filesystem, no IO. The caller
-    supplies the change set; this function only judges it.
+    supplies the change set; this function only judges it. The one
+    question that cannot be answered without a disk — "does this
+    entry name an existing directory?" — arrives as the ``is_existing_dir``
+    probe, which the caller builds with
+    :func:`file_claims.dir_probe`.
 
     Parameters
     ----------
@@ -1863,6 +1898,10 @@ def excess_declared_paths(
     files_to_modify:
         The task's declaration. ``None``, an empty collection or either
         sentinel means "no usable declaration".
+    is_existing_dir:
+        Probe answering "is this relative path an existing directory?".
+        ``None`` (the default) leaves the kind of each entry to its
+        spelling alone.
 
     Returns
     -------
@@ -1883,17 +1922,26 @@ def excess_declared_paths(
     Runtime artefacts (plan bookkeeping, scratch space, lock and log
     files) are never reported: they belong to the runtime, not to the
     task's deliverable.
+
+    A declaration is matched by COVERAGE, not by equality (2026-12-21).
+    A directory claim covers the whole subtree it names, so a task that
+    declared ``backend/app/db/`` and created
+    ``backend/app/db/schema.py`` has written what it declared, while a
+    change under ``backend/app/db2/`` is still an undeclared write. The
+    boundary is the path separator: a directory claim never reaches a
+    sibling that merely shares its prefix.
     """
     declared = _declared_modification_files(_DeclaredFilesView(files_to_modify))
     if not declared:
         return []
-    declared_paths = {
-        norm for norm in (_normalise_repo_path(p) for p in declared) if norm
-    }
+    claims = [
+        file_claims.classify_entry(entry, is_existing_dir=is_existing_dir)
+        for entry in declared
+    ]
     excess: set[str] = set()
     for raw in actual_changes or []:
         norm = _normalise_repo_path(raw)
-        if not norm or norm in declared_paths:
+        if not norm or file_claims.any_covers(claims, norm):
             continue
         if _is_runtime_artifact(norm):
             continue
@@ -1979,11 +2027,40 @@ def read_report_deliverable(task, project_dir=None) -> tuple[bool, str, str]:
     return True, text, str(path)
 
 
-def _build_micro_layers(layer_tasks: list) -> list:
+def _claims_overlap(
+    a: Optional[list[tuple[str, str]]],
+    b: Optional[list[tuple[str, str]]],
+) -> bool:
+    """Do two tasks' declaration surfaces overlap?
+
+    ``None`` stands for "this task's modifications are unknown" (the
+    sentinel), which conflicts with NOTHING — not even another sentinel
+    task, because "files unknown" is not "touches everything".
+
+    Otherwise the two surfaces overlap when one claim covers the other:
+    a directory claim covers the subtree it names, a file claim covers
+    exactly itself, and two DIFFERENT files never overlap — that
+    parallelism is the whole reason a layer is split into micro layers
+    in the first place.
+    """
+    if a is None or b is None:
+        return False
+    for claim_a in a:
+        for claim_b in b:
+            if file_claims.overlaps(claim_a, claim_b):
+                return True
+    return False
+
+
+def _build_micro_layers(layer_tasks: list, project_dir=None) -> list:
     """Split one dependency layer into serialised micro layers.
 
-    Tasks that share a ``files_to_modify`` entry are placed in the same
-    conflict component and serialised across individual micro layers.
+    Two tasks conflict when their declarations OVERLAP — one covers the
+    other (2026-12-21).  A file claim covers one file; a directory claim
+    covers the subtree it names, so a task claiming ``backend/app/db/``
+    conflicts with a task claiming ``backend/app/db/schema.py``, and
+    two DIFFERENT files in the same directory do not conflict at all.
+
     Tasks whose ``files_to_modify`` is the unknown-modification sentinel
     do NOT conflict with each other (sentinel = "files unknown", not
     "touches everything"), so they coalesce into the shared singleton
@@ -1994,6 +2071,9 @@ def _build_micro_layers(layer_tasks: list) -> list:
     Args:
         layer_tasks: Tasks belonging to one outer dependency layer,
             in input order.
+        project_dir: The workspace root, when known — it decides whether
+            a declaration that names no trailing slash is a directory.
+            ``None`` falls back to each task's own ``project_dir``.
 
     Returns:
         list[list[SubTask]] — micro layers for this outer layer.
@@ -2024,25 +2104,37 @@ def _build_micro_layers(layer_tasks: list) -> list:
     # non-real-path markers — neither contributes a file-conflict key.
     # Each task with any sentinel value gets a unique synthetic key
     # so it can run in parallel with other sentinel tasks.
-    task_files: list[tuple[int, SubTask, frozenset[str]]] = []
+    #
+    # 2026-12-21: the conflict key is no longer the raw entry but the
+    # CLAIM the entry makes, so a directory entry covers the subtree
+    # it names instead of matching nothing.  A sentinel task keeps its
+    # private key, which is ``None`` here: it conflicts with nothing,
+    # not even another sentinel task.
+    task_files: list[tuple[int, SubTask, Optional[list[tuple[str, str]]]]] = []
     for idx, task in enumerate(layer_tasks):
         declared = _declared_modification_files(task)
         if declared is None:
             # Unique per-task key ⇒ sentinel tasks never collide
             # with each other, so they batch into one parallel micro
             # layer instead of serialising.
-            keys = frozenset([f"__SENTINEL__#{task.id}"])
+            claims: Optional[list[tuple[str, str]]] = None
         else:
-            keys = frozenset(declared)
-        task_files.append((idx, task, keys))
+            probe = file_claims.dir_probe(
+                project_dir or getattr(task, "project_dir", None)
+            )
+            claims = [
+                file_claims.classify_entry(entry, is_existing_dir=probe)
+                for entry in declared
+            ]
+        task_files.append((idx, task, claims))
 
-    # Build an undirected conflict graph: edge between tasks that share
-    # at least one file key.
+    # Build an undirected conflict graph: edge between tasks whose
+    # declarations overlap.
     n = len(layer_tasks)
     adjacency: list[set[int]] = [set() for _ in range(n)]
     for i in range(n):
         for j in range(i + 1, n):
-            if task_files[i][2] & task_files[j][2]:
+            if _claims_overlap(task_files[i][2], task_files[j][2]):
                 adjacency[i].add(j)
                 adjacency[j].add(i)
 
@@ -3779,6 +3871,15 @@ class AutonomousAgent:
         # mentioned. That path queues rather than fails, because a
         # legitimate holder really can be a different process.
         self._in_flight_files: Dict[str, str] = {}
+        # The CLAIM each in-flight entry makes, keyed the same way.
+        #
+        # ``_in_flight_files`` answers "who holds this exact path"; it
+        # cannot answer "who holds something that overlaps this path",
+        # and a directory claim makes that the interesting question
+        # (2026-12-21): a task holding ``backend/app/db/`` and a task
+        # holding ``backend/app/db/schema.py`` name the same bytes.
+        # The map is kept beside the one above and cleared with it.
+        self._in_flight_claims: Dict[str, tuple[str, str]] = {}
         self._in_flight_lock = threading.Lock()
 
         # File-lock broker — started lazily on the first task that claims
@@ -5889,7 +5990,7 @@ class AutonomousAgent:
             # — the dispatcher would then mistakenly exit as if the
             # plan were complete. The completed tasks are filtered out
             # again below when we pick the next micro-layer to run.
-            outer_layers = _build_layers(self._all_tasks)
+            outer_layers = _build_layers(self._all_tasks, project_dir=str(self.project_dir))
 
             # Pick the first non-empty micro-layer that contains at least
             # one non-terminal task. ``_build_layers`` now returns
@@ -6619,9 +6720,9 @@ class AutonomousAgent:
         """Memory conflict check + OS lock acquisition for target files.
 
         The in-memory ``self._in_flight_files`` check runs first so two
-        tasks claiming the same file fail fast without blocking on the OS
-        lock — a same-layer overlap is a planning defect, and queueing on
-        it would hide the defect rather than surface it.
+        tasks claiming overlapping paths fail fast without blocking on the
+        OS lock — a same-layer overlap is a planning defect, and queueing
+        on it would hide the defect rather than surface it.
 
         The declared files are then locked through the **broker** when one
         is running, so that the lock the sub-agent takes mid-task (for a
@@ -6641,10 +6742,12 @@ class AutonomousAgent:
             these to :meth:`_post_task_lock_hook` in a ``finally`` block.
 
         Raises:
-            RuntimeError: If any target file is already recorded in
-                ``self._in_flight_files``, if a declared path is a
-                directory, or if a declared file cannot be locked within
-                the acquire timeout (or deadlocks while trying).
+            RuntimeError: If any declared path overlaps a path already
+                recorded in ``self._in_flight_files``, if a declared
+                directory claim is degenerate (it names the project root,
+                an empty string, an absolute path or a ``..`` segment),
+                or if a declared file cannot be locked within the acquire
+                timeout (or deadlocks while trying).
         """
         files = self._extract_target_files(task)
         broker = self._active_lock_broker()
@@ -6667,39 +6770,31 @@ class AutonomousAgent:
                 return [], FileLockManager()
             return [], BrokerTaskHandle(broker, task.id)
 
-        # A directory is not a lock key and must not become one.
-        # ``files_to_modify`` is a list of FILES, and the guard hook
-        # (2026-10-19) matches declarations exactly — a directory can
-        # never match the concrete path the sub-agent ends up editing.
-        # So a directory entry is neither a usable lock nor a usable
-        # permission: it is a declaration the task cannot honour. Fail
-        # here, before acquiring anything, rather than lock a name that
-        # protects no file and refuse every write it should have allowed.
-        directories = [
-            f for f in files
-            if os.path.isdir(os.path.join(str(self.project_dir), f))
-        ]
-        if directories:
-            raise RuntimeError(
-                "files_to_modify must name files, not directories: "
-                + ", ".join(sorted(directories)[:5])
-                + ". A directory cannot be locked (a lock is taken on one "
-                "file) and cannot authorise a write (declarations are "
-                "matched exactly), so naming one silently grants nothing. "
-                "List every file the task will change instead."
-            )
+        # A directory entry is a CLAIM on a subtree, not a mistake
+        # (2026-12-21).  ``backend/app/db/`` is how a task says "I am
+        # going to build this tree" — the file list of a greenfield
+        # directory is unknown until the task has written it, and
+        # refusing the declaration left the task with no way to be
+        # legal.  The claim is checked, not rejected: the rules below
+        # treat it as covering everything under it, and only a
+        # DEGENERATE one (the project root, an empty string, an
+        # absolute path, a ``..`` segment) is refused — because each of
+        # those would widen one task's claim to the whole workspace.
+        claims = self._task_claims(task)
 
         disable_in_flight_check = os.environ.get("PDT_DISABLE_IN_FLIGHT_CHECK") == "1"
         with self._in_flight_lock:
             if not disable_in_flight_check:
-                for file_path in files:
-                    if file_path in self._in_flight_files:
+                for entry, claim in zip(files, claims):
+                    conflict = self._in_flight_conflict(claim)
+                    if conflict is not None:
                         raise RuntimeError(
-                            f"File conflict detected: {file_path} is already being "
-                            f"modified by task {self._in_flight_files[file_path]}"
+                            f"File conflict detected: {entry} is already being "
+                            f"modified by task {conflict}"
                         )
-            for file_path in files:
-                self._in_flight_files[file_path] = task.id
+            for entry, claim in zip(files, claims):
+                self._in_flight_files[entry] = task.id
+                self._in_flight_claims[entry] = claim
 
         if broker is not None:
             handle = BrokerTaskHandle(broker, task.id)
@@ -6708,7 +6803,12 @@ class AutonomousAgent:
                 # the common multi-file case has a deterministic global
                 # order — which is what keeps two tasks that claim
                 # overlapping sets from deadlocking on each other.
-                for file_path in sorted(files):
+                #
+                # The path handed to the broker is the CANONICAL
+                # declaration: a directory claim keeps its trailing "/",
+                # which is how the broker learns the kind of the claim
+                # after the realpath has flattened the path away.
+                for file_path in sorted(self._canonical_declarations(task)):
                     state = broker.acquire(
                         task.id, file_path, self._lock_acquire_timeout()
                     )
@@ -6732,8 +6832,9 @@ class AutonomousAgent:
             except Exception:
                 handle.release()
                 with self._in_flight_lock:
-                    for file_path in files:
-                        self._in_flight_files.pop(file_path, None)
+                    for entry in files:
+                        self._in_flight_files.pop(entry, None)
+                        self._in_flight_claims.pop(entry, None)
                 raise
             return files, handle
 
@@ -6744,10 +6845,84 @@ class AutonomousAgent:
             # Roll back the in-flight memory state so the file is not
             # permanently blocked after a lock acquisition failure.
             with self._in_flight_lock:
-                for file_path in files:
-                    self._in_flight_files.pop(file_path, None)
+                for entry in files:
+                    self._in_flight_files.pop(entry, None)
+                    self._in_flight_claims.pop(entry, None)
             raise
         return files, manager
+
+    def _task_claims(self, task: SubTask) -> list[tuple[str, str]]:
+        """The claims ``task``'s declaration makes, in declaration order.
+
+        One entry per declared path: ``(kind, path)`` as
+        :mod:`file_claims` defines it.  A directory entry is a claim on
+        the subtree it names; a file entry is a claim on that one file.
+
+        A DEGENERATE directory claim — the project root, an empty
+        string, an absolute path, a path with a ``..`` segment — is
+        refused here, before any lock is taken.  Each of those would
+        otherwise widen the task's claim to the whole workspace, and a
+        claim on the whole workspace is a claim on nothing: it would
+        serialise the plan against itself and, worse, authorise every
+        write in the project.
+        """
+        probe = file_claims.dir_probe(self.project_dir)
+        claims: list[tuple[str, str]] = []
+        for entry in _declared_modification_files(task) or []:
+            kind, path = file_claims.classify_entry(entry, is_existing_dir=probe)
+            reason = file_claims.degenerate_reason(kind, path)
+            if reason is not None:
+                raise RuntimeError(
+                    str(file_claims.degenerate_error(entry, reason))
+                )
+            claims.append((kind, path))
+        return claims
+
+    def _canonical_declarations(self, task: SubTask) -> list[str]:
+        """The canonical declaration strings of ``task``.
+
+        A directory claim keeps its trailing ``/`` so the broker can
+        tell a subtree claim from a one-file claim; a file claim is its
+        normalised path.  See
+        :func:`file_claims.canonical_declaration`.
+        """
+        probe = file_claims.dir_probe(self.project_dir)
+        return [
+            file_claims.canonical_declaration(entry, is_existing_dir=probe)
+            for entry in (_declared_modification_files(task) or [])
+        ]
+
+    def _in_flight_conflict(self, claim: tuple[str, str]) -> Optional[str]:
+        """The task already holding an overlapping claim, if any.
+
+        Overlap, not equality (2026-12-21): a task holding
+        ``backend/app/db/`` blocks another task from claiming
+        ``backend/app/db/schema.py``, because both name the same bytes.
+        Two different files never block each other.
+
+        The walk is over ``_in_flight_files`` — the map that says WHO
+        holds what, and the one the post-task hook drains — and the
+        claim map is consulted per entry for the KIND of that holding.
+
+        An entry recorded WITHOUT a claim is a FILE claim: that is
+        what every entry was before the claim map existed, and
+        ``_in_flight_files`` is instance state that other code (and
+        the tests that simulate a sibling task) can populate directly.
+        Reading the claim map alone would let such an entry slip past
+        the conflict check, which is the gate the whole layer exists
+        to enforce.
+        """
+        probe = file_claims.dir_probe(self.project_dir)
+        for entry, holder in self._in_flight_files.items():
+            held = self._in_flight_claims.get(entry)
+            if held is None:
+                kind, path = file_claims.classify_entry(
+                    entry, is_existing_dir=probe
+                )
+                held = (kind, path)
+            if file_claims.overlaps(claim, held):
+                return holder
+        return None
 
     def _resolve_locks_dir(self) -> Path:
         """Where this run's lock files live.
@@ -6910,6 +7085,7 @@ class AutonomousAgent:
             for file_path in files:
                 if self._in_flight_files.get(file_path) == task_id:
                     self._in_flight_files.pop(file_path, None)
+                    self._in_flight_claims.pop(file_path, None)
 
     def _dispatch_max_attempts(self) -> int:
         """How many times a dispatch may fail before the task is failed.
@@ -6968,8 +7144,9 @@ class AutonomousAgent:
         """Take the task's file locks, retrying a dispatch failure.
 
         The pre-task lock hook is where a task that CANNOT be run is
-        discovered: a ``files_to_modify`` entry that names a directory,
-        a file already claimed by a sibling, a lock that times out.
+        discovered: a ``files_to_modify`` entry that cannot be honoured
+        (a directory claim on the project root), a file already claimed
+        by a sibling, a lock that times out.
         Every one of those raises, and the raise used to travel straight
         past :meth:`_execute_task_with_retry` — the only place that
         records a verdict — so the task stayed ``pending`` and the outer
@@ -12971,6 +13148,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         return excess_declared_paths(
             [p for p in changed if _normalise_repo_path(p) not in other],
             _declared_modification_files(task),
+            file_claims.dir_probe(self.project_dir),
         )
 
     def _rollback_undeclared_writes(

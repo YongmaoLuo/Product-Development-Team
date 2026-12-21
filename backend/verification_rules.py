@@ -21,11 +21,14 @@ For every task in the input tasks list:
      destination path). For merge commits, ``git log -m
      --name-only`` may emit an empty name row; the rule tolerates
      that case (treats it as zero name rows).
-  3. Count how many of those name rows appear in the task's
-     ``files_to_modify`` list (the entry must match exactly on the
-     tasks.json-relative path; directory prefixes are NOT matched —
-     ``files_to_modify == ['src/a.py']`` does NOT match a commit
-     whose names include ``src/``).
+  3. Count how many of those name rows are COVERED by the task's
+     ``files_to_modify`` list. Since 2026-12-21 the match is by
+     coverage, not by equality: a directory claim covers the files
+     under it (``files_to_modify == ['src/app/db/']`` matches a commit
+     whose names include ``src/app/db/schema.py``), while a one-file
+     claim still covers exactly one file (``src/a.py`` does NOT match
+     ``src/a.py.bak``). The boundary is the path separator, so
+     ``src/app/db/`` does not match ``src/app/db2/x.py``.
   4. ``verdict``:
        * ``files_to_modify == []`` → SKIPPED + warning
          ("no files_to_modify declared");
@@ -59,6 +62,12 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+# 2026-12-21 — what a ``files_to_modify`` entry covers. The same module
+# the executor, the planner, the guard and the broker use, so the audit
+# cannot read a directory claim differently from the gate that enforced
+# it.
+import file_claims
 
 
 # Substring used to find the task in commit messages. The rule uses
@@ -278,6 +287,11 @@ class VP006RevisedRule:
         tasks = _load_tasks(tasks_json_path)
         per_task: List[PerTaskVerdict] = []
 
+        # The probe that answers "does this entry name an existing
+        # directory?", rooted at the repo whose commit names are being
+        # matched.  Built once: it is the same question for every task.
+        probe = file_claims.dir_probe(exec_repo_path)
+
         for task in tasks:
             task_id = str(task.get("id", "")).strip()
             if not task_id:
@@ -297,6 +311,21 @@ class VP006RevisedRule:
                 files_to_modify_raw = []
             files_to_modify: List[str] = [
                 str(p) for p in files_to_modify_raw
+            ]
+            # The claims the declaration makes. A directory entry is a
+            # claim on the subtree it names, and a commit that touched
+            # a file under it has written what the task declared.
+            #
+            # The probe is rooted at ``exec_repo_path`` — the very repo
+            # whose commit names are being matched — so an entry that
+            # names an EXISTING directory is read as a subtree claim
+            # here too, exactly as the executor's gate reads it. Without
+            # it the audit would call ``backend/app/db`` a one-file
+            # claim while the gate called it a subtree claim, and the
+            # two would disagree about the very same declaration.
+            claims = [
+                file_claims.classify_entry(entry, is_existing_dir=probe)
+                for entry in files_to_modify
             ]
 
             # ---- Empty files_to_modify: SKIPPED + warning ----
@@ -324,13 +353,16 @@ class VP006RevisedRule:
                 # ---- count file overlaps ----
                 for name in names:
                     # Normalize so ``/``-style paths from ``git``
-                    # match the canonical entry in tasks.json. We
-                    # do a strict equality check (no prefix), per
-                    # the task spec: "files_to_modify ⊂ commit
-                    # names → match". A loose prefix match would
-                    # silently accept ``src/a.py.bak`` against
-                    # ``src/a.py`` which is wrong for audits.
-                    if name in files_to_modify:
+                    # match the canonical entry in tasks.json. The
+                    # match is by COVERAGE (2026-12-21): a directory
+                    # claim covers the files under it, so a task that
+                    # declared ``backend/app/db/`` and committed
+                    # ``backend/app/db/schema.py`` has written what it
+                    # declared. A one-file claim still covers exactly
+                    # one file, so ``src/a.py`` does NOT match
+                    # ``src/a.py.bak`` — the prefix rule is anchored on
+                    # the path separator, never on bare characters.
+                    if file_claims.any_covers(claims, file_claims.normalize_path(name)):
                         file_match_count += 1
 
             # ---- Determine verdict ----

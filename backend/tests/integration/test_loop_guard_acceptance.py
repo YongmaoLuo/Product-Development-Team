@@ -443,13 +443,16 @@ def test_incident_task_converges_with_bounded_log(tmp_path, monkeypatch):
     from agent import DISPATCH_FAILURE_PREFIX
 
     project_dir = tmp_path / "project"
-    # The declaration names a directory that REALLY is one: the guard
-    # checks the filesystem, so a fake would not reproduce anything.
+    # The declaration is a DEGENERATE directory claim: the project
+    # root.  A directory declaration is LEGAL (2026-12-21) — it claims
+    # the subtree it names — but a claim on the ROOT would widen the
+    # task's permission to the whole workspace, so the dispatch phase
+    # refuses it.
     (project_dir / "backend" / ".venv").mkdir(parents=True)
     _git_init(project_dir)
 
     plan_root = tmp_path / "plans"
-    tasks_file = _write_plan(plan_root, [_task("1", ["backend/.venv"])])
+    tasks_file = _write_plan(plan_root, [_task("1", ["./"])])
     plan_dir = tasks_file.parent
 
     logger = _LogRecorder()
@@ -482,7 +485,7 @@ def test_incident_task_converges_with_bounded_log(tmp_path, monkeypatch):
         f"stuck at 'pending' forever. Got {task.status!r}"
     )
     assert task.failure_reason is not None
-    assert "files_to_modify must name files, not directories" in task.failure_reason, (
+    assert "目录声明不能是项目根" in task.failure_reason, (
         "the failure_reason must carry the ORIGINAL hook message, so an "
         "operator can see WHY the task could not be dispatched. Got "
         f"{task.failure_reason!r}"
