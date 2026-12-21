@@ -8,7 +8,7 @@ description: |
   coverage", or when the approved architecture introduces testability concerns
   the implementer can't infer. Skips for throwaway prototypes or when the
   user has already supplied the test plan.
-license: MIT
+license: Apache-2.0
 compatibility: opencode
 metadata:
   author: "Autonomous Coding System"

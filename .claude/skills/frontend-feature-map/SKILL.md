@@ -9,7 +9,7 @@ description: |
   renamed, split or added. Skips for one-off UI tweaks that carry no
   decision, or when the behaviour is already pinned by a contract test
   and nobody needs the registry.
-license: MIT
+license: Apache-2.0
 compatibility: opencode
 metadata:
   author: "Autonomous Coding System"

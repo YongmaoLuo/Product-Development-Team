@@ -348,4 +348,5 @@ plain and renders on github.com too.
 
 ## License / 许可证
 
-See [`LICENSE`](LICENSE). / 见 [`LICENSE`](LICENSE)。
+Licensed under the [Apache License, Version 2.0](LICENSE). See [`NOTICE`](NOTICE) for attribution.
+本项目采用 [Apache License 2.0](LICENSE) 许可，署名信息见 [`NOTICE`](NOTICE)。
