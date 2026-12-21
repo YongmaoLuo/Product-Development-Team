@@ -1119,6 +1119,8 @@ _TEMPLATES: Dict[str, str] = {
         "- DO NOT mark PASSED without citing the specific lines that satisfy each criterion.\n"
         "- DO NOT collapse multiple criteria into one verdict — each gets its own line of reasoning.\n"
         "- DO NOT mark a spec deviation as 'minor' — spec compliance is binary (PASSED/FAILED); quality concerns go in evidence.\n"
+        "- DO NOT judge this VP by anything outside its own criteria (本 VP 判据). The verdict answers exactly one question: does EACH criterion in THIS VP's `Expected result` hold? A FAILED must name WHICH criterion fails, quoting it; if every criterion holds, report PASSED.\n"
+        "- DO NOT use the whole-tree gate (整树门禁), other red tests, another VP's failure, PRD-level global criteria (整树门禁 0 failed, PR CI 绿) or repository-level rules (AGENTS.md) as grounds for FAILED — those are observations for `reasons`, not the verdict. Whole-tree acceptance belongs to the Phase 2 `full_ci` / `e2e` points, never to a Phase 1 local VP.\n"
         "</HARD-GATE>\n\n"
         "## Rationalization Red Flags — STOP\n"
         "| Thought | Reality |\n"
@@ -4365,6 +4367,29 @@ class VerificationSubAgent:
             "code review — observed once as 21 unrelated test failures and "
             "a 59% coverage number reported against a point that verified "
             "three specific functions.",
+            "",
+            "VERDICT SCOPE FENCE (HARD RULE — the verdict answers one "
+            "question, and only one):",
+            "1. The verdict answers exactly ONE question: does EACH criterion "
+            "written in THIS VP's `Expected result` hold in this tree? Those "
+            "criteria are the 本 VP 判据 — the only thing you are judging.",
+            "2. To report FAILED you MUST name WHICH criterion does not hold, "
+            "quoting that criterion's own sentence from `Expected result`. A "
+            "FAILED without a named criterion is not a verdict.",
+            "3. If every criterion in THIS VP's `Expected result` holds, report "
+            "PASSED — even when you saw other problems. Those go into "
+            "`reasons` as observations; they do not go into the verdict.",
+            "4. The following are NOT grounds for THIS VP to be FAILED, no "
+            "matter how true they are: the whole-tree gate being red "
+            "(整树门禁), other tests being red, another VP failing, "
+            "PRD-level global acceptance criteria (e.g. 整树门禁 0 failed, "
+            "PR CI 绿), and repository-level rules (AGENTS.md). Record them "
+            "in `reasons` as observations only.",
+            "   Whole-tree / full acceptance belongs to the Phase 2 `full_ci` "
+            "or `e2e` verification points (or to the VP that owns that "
+            "criterion). It must never be applied to a Phase 1 local VP: a "
+            "local VP judged by the whole tree reports FAILED for a defect "
+            "that is not the one it verifies.",
             "",
             "EVIDENCE: Whatever your method, you must be able to show the "
             "basis of your conclusion. For code_review and ui_validation "

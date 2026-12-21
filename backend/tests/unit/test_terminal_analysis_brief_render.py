@@ -165,8 +165,8 @@ def test_the_card_has_the_documented_shape():
         "\n"
         "选项：\n"
         "1. 重跑本轮验证（rerun_this_round）—— 环境偶发失败，重跑一轮可能就通过\n"
-        "2. 修订判据（本轮失败的判据作废，由操作者另行补充新判据）"
-        "（revise_criterion）—— 判据本身有问题，需要人重写判据\n"
+        "2. 修订判据（按判官的处置作废 / 保留 / 新增）"
+        "（revise_criterion）—— 按判官的处置修订验证计划后继续\n"
         "\n"
         "建议：修订判据（revise_criterion）—— "
         "同一失败连续 3 轮，重跑不会再产生新信息\n"
@@ -636,4 +636,102 @@ def test_folding_keeps_the_spaces_inside_a_line():
 
     assert "理由  第一行 理由第二行" in card, (
         f"the spacing inside the line was rewritten:\n{card}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. The disposition's counts (2026-12-21)
+# ---------------------------------------------------------------------------
+#
+# The card is what a human reads to answer one question.  The judge's
+# **disposition** says what happens to the verification plan — which
+# failed points are retired, which are kept, which are added — and its
+# three counts ride on the advice line: they cost no line, and they say
+# whether the advice is the one the reader wants.
+
+
+def _with_disposition():
+    """The sample analysis, plus a disposition."""
+    analysis = _long_analysis()
+    analysis["disposition"] = {
+        "obsolete": [
+            {"id": "VP-3", "reason": "判据把整树门禁算进了本 VP"},
+        ],
+        "keep": [
+            {"id": "VP-4", "reason": "判据仍然成立"},
+            {"id": "VP-5", "reason": "判据仍然成立"},
+        ],
+        "add": [
+            {
+                "title": "契约变更的本地判据",
+                "related_prd_criteria": "AC-1",
+                "verification_method": "code_review",
+                "expected_result": "逐条可判定",
+                "reason": "补上缺口",
+            }
+        ],
+    }
+    return analysis
+
+
+def test_the_card_carries_the_disposition_counts():
+    """The advice line says what the advice is about to do."""
+    module = _module()
+    render_brief = _render_brief()
+
+    card = render_brief(
+        _with_disposition(),
+        plan_id="demo-plan",
+        round_number=4,
+        failed_point_ids=["VP-3"],
+        report_path=_REPORT_PATH,
+    )
+
+    advice_lines = [
+        line for line in card.splitlines() if line.startswith("建议：")
+    ]
+    assert advice_lines, f"the card has no advice line:\n{card}"
+    assert "处置：作废 1 / 保留 2 / 新增 1" in advice_lines[0], (
+        f"the advice line does not carry the disposition's counts:\n{card}"
+    )
+
+
+def test_the_card_stays_within_its_caps_with_a_disposition():
+    """The counts do not push the card past its line or character cap."""
+    module = _module()
+    render_brief = _render_brief()
+
+    card = render_brief(
+        _with_disposition(),
+        plan_id="demo-plan",
+        round_number=4,
+        failed_point_ids=["VP-3"],
+        report_path=_REPORT_PATH,
+    )
+
+    assert len(card) <= module.TERMINAL_BRIEF_MAX_CHARS, (
+        f"the card is {len(card)} characters, over the cap of "
+        f"{module.TERMINAL_BRIEF_MAX_CHARS}"
+    )
+    assert len(card.splitlines()) <= module.TERMINAL_BRIEF_MAX_LINES, (
+        f"the card has {len(card.splitlines())} lines, over the cap of "
+        f"{module.TERMINAL_BRIEF_MAX_LINES}"
+    )
+
+
+def test_the_card_without_a_disposition_has_no_counts():
+    """An analysis without a disposition renders exactly as it did."""
+    module = _module()
+    render_brief = _render_brief()
+
+    card = render_brief(
+        _long_analysis(),
+        plan_id="demo-plan",
+        round_number=4,
+        failed_point_ids=["VP-3"],
+        report_path=_REPORT_PATH,
+    )
+
+    assert "处置：" not in card, (
+        f"a card without a disposition grew a disposition summary:\n{card}"
     )

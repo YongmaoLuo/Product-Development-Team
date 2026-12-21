@@ -92,6 +92,34 @@ one, or whose recommendation is not one of the actions, is
 rejected whole rather than half-used: a half-analysis in front of a
 human is worse than none, because it reads as an analysis.
 
+**The answer carries a disposition, and the judge is its author.**  A
+``revise_criterion`` answer used to say *the criterion has to be
+rewritten* and leave the rewriting to somebody else — which is the one
+conclusion nobody in the loop can act on, because the party that has
+to write the new criterion is the party that read the failure.  So the
+answer now carries a **disposition**: which failed points are
+**obsolete** (their criterion does not hold and must be retired),
+which are **kept** (their criterion still stands), and which **new**
+verification points are added in their place.  The disposition is a
+**partition** of the round's failed points — every one of them is
+decided exactly once — and the new points are written as complete
+verification points, not as titles.  A judge that answers
+``revise_criterion`` without one has not answered: the analysis is
+refused, because "somebody has to rewrite the criterion" is not a
+decision.
+
+**The disposition is a partition, and the partition is checked.**  The
+check is structural, and it is skipped when the caller does not say
+which points failed — an archive written years ago carries an analysis
+without a disposition, and it still renders.
+
+**The disposition is executed, not displayed.**  The execution side
+(:meth:`hitl.terminal_decision_port.DefaultTerminalDecisionPort.revise_criterion`)
+reads it out of the decision's sidecar record and turns it into a
+**plan delta**: the obsolete points are marked obsolete, the new points
+are added, and the points the judge kept are left exactly as they
+were.
+
 **One string of evidence is still evidence.**  The contract asks for an
 array of strings, and a judge that found a *single* fact may write it
 as a sentence instead of a one-element array.  That answer is not
@@ -115,6 +143,15 @@ What the rendering guarantees
 answers a question.  :func:`render_analysis` turns the six contracted
 fields into 背景（C）/ 问题（P）/ 证据（E）/ 建议（A）/ 不确定（U）, in
 the order a person reads them, with the evidence carried verbatim.
+
+**A sixth section carries the disposition.**  When the answer has one,
+the report says what will actually happen to the verification plan:
+which points are retired, which are kept, and which are added.  It is
+the section that turns "the criterion must be rewritten" into
+"these three are retired, these two stay, these two are added" — and
+it sits next to the advice, because it *is* the advice, spelled out.
+An answer without a disposition renders exactly as it did before: the
+section is left out entirely rather than rendered empty.
 
 **The question is bounded, and it is bounded by argument order.**  Over
 the cap, the evidence is dropped **from its tail** first — the front of
@@ -206,6 +243,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 __all__ = [
     "ANALYSIS_ERROR_EMPTY",
     "ANALYSIS_ERROR_REJECTED",
+    "DISPOSITION_KEYS",
     "MAX_EXPECTED_RESULT_CHARS",
     "MAX_FAILED_POINTS",
     "MAX_REASON_CHARS",
@@ -252,7 +290,7 @@ RECOMMENDATIONS: Tuple[str, ...] = (
 #: the person answering is Chinese-speaking.
 RECOMMENDATION_LABELS: Dict[str, str] = {
     "rerun_this_round": "重跑本轮验证",
-    "revise_criterion": "修订判据（本轮失败的判据作废，由操作者另行补充新判据）",
+    "revise_criterion": "修订判据（按判官的处置作废 / 保留 / 新增）",
 }
 
 #: What each recommendation costs, in one sentence.
@@ -265,7 +303,7 @@ RECOMMENDATION_LABELS: Dict[str, str] = {
 #: option a person can decide on.
 RECOMMENDATION_CONSEQUENCES: Dict[str, str] = {
     "rerun_this_round": "环境偶发失败，重跑一轮可能就通过",
-    "revise_criterion": "判据本身有问题，需要人重写判据",
+    "revise_criterion": "按判官的处置修订验证计划后继续",
 }
 
 #: The tools the judge may use to investigate.
@@ -391,6 +429,62 @@ ANALYSIS_ERROR_REJECTED = "analysis_rejected:"
 
 
 # ---------------------------------------------------------------------------
+# The disposition's contract
+# ---------------------------------------------------------------------------
+#
+# The disposition is what the judge does about the round's failed
+# points: it says which of them are **obsolete** (the criterion does
+# not hold and must be retired), which are **kept** (the criterion
+# still stands), and which **new** verification points are added in
+# their place.
+#
+# It is a **partition** of the round's failed points — every failed
+# point is decided exactly once, by exactly one of the two lists — and
+# the added points are complete verification points rather than
+# titles.  A disposition that leaves a failed point undecided has not
+# said what happens to it, and one that decides the same point twice
+# has said two things about it.
+
+#: The three lists a disposition is made of.
+DISPOSITION_KEYS: Tuple[str, ...] = ("obsolete", "keep", "add")
+
+#: The fields an obsolete/kept point must carry.
+_DISPOSITION_POINT_FIELDS: Tuple[str, ...] = ("id", "reason")
+
+#: The fields a newly added verification point must carry.
+#:
+#: ``title`` / ``expected_result`` say what the point asserts,
+#: ``verification_method`` says how it is judged, and ``reason`` says
+#: why it is added — the same "新增必须有依据" rule the plan-delta
+#: machinery enforces.
+_DISPOSITION_ADD_FIELDS: Tuple[str, ...] = (
+    "title",
+    "expected_result",
+    "verification_method",
+    "reason",
+)
+
+#: The payload keys an added point may carry through to the plan file.
+#:
+#: They are the **method's own contract**: an ``api_test`` carries its
+#: ``request`` / ``assertions``, a ``full_ci`` carries its ``ci_entry``,
+#: a ``ui_validation`` carries its ``target_url``.  They are listed
+#: here rather than spelled out one by one because the delta machinery
+#: owns the list of keys it carries through
+#: (:data:`verification_plan_delta.ADD_THROUGH_FIELDS`).
+_DISPOSITION_PAYLOAD_FIELDS: Tuple[str, ...] = (
+    "request",
+    "assertions",
+    "target_url",
+    "timeout_seconds",
+    "execution_group",
+    "ci_entry",
+    "replacement_for",
+    "covers_paths",
+)
+
+
+# ---------------------------------------------------------------------------
 # Reading the answer
 # ---------------------------------------------------------------------------
 
@@ -434,8 +528,9 @@ def _validate_analysis(payload: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
 
 def validate_analysis_with_reason(
     payload: Mapping[str, Any],
+    failed_point_ids: Optional[Sequence[str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
-    """The answer as the six contracted fields, and why it was refused.
+    """The answer as the contracted fields, and why it was refused.
 
     The same contract as :func:`_validate_analysis`, plus the reason
     the answer was refused.  A bare ``None`` says *that* the answer was
@@ -445,9 +540,24 @@ def validate_analysis_with_reason(
     can carry it into a card (``analysis_rejected:evidence must be a
     list of strings``) without parsing anything.
 
+    **The disposition is optional here, and checked when it is there.**
+    An answer that carries no ``disposition`` is an answer written
+    before the disposition existed — an archive from an earlier day, a
+    fixture from an earlier test — and it is accepted as it always was.
+    An answer that *does* carry one is held to the disposition's
+    contract: the three lists are there, the entries say what they are,
+    the obsolete and kept sets do not overlap, and (when the caller
+    says which points failed) the two together decide every failed
+    point exactly once.
+
     Args:
         payload: The answer as a mapping, as
             :func:`_parse_payload` read it.
+        failed_point_ids: The round's failed point ids.  When it is
+            given, the disposition has to be a **partition** of it:
+            every failed point decided exactly once, and no point that
+            did not fail.  When it is not given, only the disposition's
+            structure is checked.
 
     Returns:
         ``(analysis, "")`` when the answer holds the contract, and
@@ -484,14 +594,243 @@ def validate_analysis_with_reason(
     if evidence is None:
         return None, reason
 
-    return {
+    analysis = {
         "context": text_fields["context"],
         "problem": text_fields["problem"],
         "evidence": evidence,
         "recommendation": recommendation,
         "recommendation_reason": text_fields["recommendation_reason"],
         "uncertainty": text_fields["uncertainty"],
-    }, ""
+    }
+
+    # The disposition is carried **into** the validated analysis: an
+    # answer that is validated and then thrown away would lose the very
+    # thing the execution side has to act on.
+    if "disposition" in payload:
+        disposition, reason = _normalize_disposition(
+            payload.get("disposition"), failed_point_ids,
+        )
+        if disposition is None:
+            return None, reason
+        if recommendation == "revise_criterion" and not (
+            disposition["obsolete"] or disposition["add"]
+        ):
+            # A revision with nothing to revise is not a revision: it
+            # is the same "somebody has to write the criterion" that
+            # this answer was supposed to replace.
+            return None, (
+                "revise_criterion needs something to revise: the "
+                "disposition obsoletes nothing and adds nothing"
+            )
+        analysis["disposition"] = disposition
+
+    return analysis, ""
+
+
+def _method_tables() -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """The methods a verification point may declare, and the Phase-2 ones.
+
+    Imported **on demand**: ``verification_subagent`` is the execution
+    layer (it builds coding tools), and this module is a leaf that has
+    to stay importable on its own.  The import failing is not fatal —
+    the method check is then skipped, and the delta machinery's own
+    guard (``verification_plan_delta.vp_definition_gaps``) still
+    refuses an unusable method before anything is written to disk.
+    """
+    try:
+        from verification_subagent import (
+            PHASE_2_ONLY_METHODS,
+            SUPPORTED_METHODS,
+        )
+    except Exception:  # noqa: BLE001 — the check is skipped, not fatal
+        return (), ()
+    return tuple(SUPPORTED_METHODS), tuple(PHASE_2_ONLY_METHODS)
+
+
+def _disposition_point(item: Any) -> Tuple[Optional[Dict[str, str]], str]:
+    """One obsolete/kept point, as the two fields it must carry.
+
+    ``id`` says which point it is and ``reason`` says why — a point
+    that is retired without a reason leaves the audit trail saying
+    nothing, and a point that is kept without a reason says nothing
+    about what was checked.
+    """
+    if not isinstance(item, Mapping):
+        return None, "each entry must be an object"
+    entry: Dict[str, str] = {}
+    for field in _DISPOSITION_POINT_FIELDS:
+        value = str(item.get(field) or "").strip()
+        if not value:
+            return None, f"entry is missing {field}"
+        entry[field] = value
+    return entry, ""
+
+
+def _disposition_add(item: Any) -> Tuple[Optional[Dict[str, Any]], str]:
+    """One newly added verification point, as the definition it has to be.
+
+    An added point is **not** a title: it is a complete verification
+    point, because it is going to be executed.  The method's own
+    payload (``request`` / ``assertions`` / ``ci_entry`` /
+    ``target_url``) is carried through untouched — the delta machinery
+    owns which keys survive, and this module does not second-guess it.
+    """
+    if not isinstance(item, Mapping):
+        return None, "each entry must be an object"
+    entry: Dict[str, Any] = {}
+    for field in _DISPOSITION_ADD_FIELDS:
+        value = str(item.get(field) or "").strip()
+        if not value:
+            return None, f"entry is missing {field}"
+        entry[field] = value
+
+    supported, phase_two_only = _method_tables()
+    if supported and entry["verification_method"] not in supported:
+        return None, (
+            f"entry declares an unsupported verification_method "
+            f"{entry['verification_method']!r}"
+        )
+
+    # The phase: 1 unless the point says 2, and 2 for the methods that
+    # are Phase 2 by definition (a whole-tree gate written on Phase 1
+    # would run before the parts it gates).
+    phase: Optional[int] = None
+    raw_phase = item.get("verification_phase")
+    if raw_phase is not None:
+        try:
+            phase = int(raw_phase)
+        except (TypeError, ValueError):
+            phase = None
+        if phase not in (1, 2):
+            return None, "entry declares an illegal verification_phase"
+    if phase is None:
+        phase = 2 if entry["verification_method"] in phase_two_only else 1
+    entry["verification_phase"] = phase
+
+    related = str(item.get("related_prd_criteria") or "").strip()
+    if related:
+        entry["related_prd_criteria"] = related
+    priority = str(item.get("priority") or "").strip()
+    if priority:
+        entry["priority"] = priority
+    covers = item.get("covers_paths")
+    if isinstance(covers, (list, tuple)):
+        entry["covers_paths"] = [
+            str(path).strip() for path in covers if str(path).strip()
+        ]
+    for field in _DISPOSITION_PAYLOAD_FIELDS:
+        if field in item and item[field] is not None:
+            entry[field] = item[field]
+    return entry, ""
+
+
+def _normalize_disposition(
+    raw: Any,
+    failed_point_ids: Optional[Sequence[str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """The disposition as its three lists, or ``None`` and the reason.
+
+    The disposition is a **partition** of the round's failed points:
+    every failed point is decided exactly once — obsolete or kept, not
+    both and not neither — and the added points say what replaces what
+    was retired.
+
+    The partition is checked **only when the caller says which points
+    failed**.  A caller that does not know them (an archive read back
+    years later) gets the structure checked and nothing more; a caller
+    that does know them gets the check that matters, because a
+    disposition that leaves a failed point undecided is a disposition
+    that does not say what happens to it.
+    """
+    if not isinstance(raw, Mapping):
+        return None, "disposition must be an object"
+    for key in DISPOSITION_KEYS:
+        if key not in raw:
+            return None, f"disposition is missing {key}"
+        if not isinstance(raw.get(key), (list, tuple)):
+            return None, f"disposition {key} must be a list"
+
+    obsolete: List[Dict[str, str]] = []
+    for item in raw["obsolete"]:
+        entry, reason = _disposition_point(item)
+        if entry is None:
+            return None, f"disposition obsolete: {reason}"
+        obsolete.append(entry)
+
+    keep: List[Dict[str, str]] = []
+    for item in raw["keep"]:
+        entry, reason = _disposition_point(item)
+        if entry is None:
+            return None, f"disposition keep: {reason}"
+        keep.append(entry)
+
+    obsolete_ids = [entry["id"] for entry in obsolete]
+    keep_ids = [entry["id"] for entry in keep]
+    for label, ids in (("obsolete", obsolete_ids), ("keep", keep_ids)):
+        repeated = sorted({vp_id for vp_id in ids if ids.count(vp_id) > 1})
+        if repeated:
+            return None, (
+                f"disposition {label} decides the same point twice: "
+                + ", ".join(repeated)
+            )
+
+    overlap = sorted(set(obsolete_ids) & set(keep_ids))
+    if overlap:
+        return None, (
+            "a verification point cannot be both obsolete and kept: "
+            + ", ".join(overlap)
+        )
+
+    if failed_point_ids is not None:
+        expected = {
+            str(vp_id).strip()
+            for vp_id in failed_point_ids
+            if str(vp_id or "").strip()
+        }
+        decided = set(obsolete_ids) | set(keep_ids)
+        undecided = sorted(expected - decided)
+        if undecided:
+            return None, (
+                "the disposition does not decide every failed point: "
+                + ", ".join(undecided)
+            )
+        unknown = sorted(decided - expected)
+        if unknown:
+            return None, (
+                "the disposition decides points that did not fail: "
+                + ", ".join(unknown)
+            )
+
+    add: List[Dict[str, Any]] = []
+    for item in raw["add"]:
+        entry, reason = _disposition_add(item)
+        if entry is None:
+            return None, f"disposition add: {reason}"
+        add.append(entry)
+
+    return {"obsolete": obsolete, "keep": keep, "add": add}, ""
+
+
+def _failed_point_ids(failed_points: Any) -> List[str]:
+    """The round's failed point ids, in order and without repeats.
+
+    The prompt shows only the first :data:`MAX_FAILED_POINTS` points,
+    but the disposition has to decide **every** one of them — so the
+    ids of the ones that did not fit are read from the same list the
+    prompt was built from, and named to the judge.
+    """
+    ids: List[str] = []
+    try:
+        points = list(failed_points or ())
+    except TypeError:
+        return []
+    for point in points:
+        if not isinstance(point, Mapping):
+            continue
+        vp_id = str(point.get("id") or "").strip()
+        if vp_id and vp_id not in ids:
+            ids.append(vp_id)
+    return ids
 
 
 def _normalize_evidence(raw: Any) -> Tuple[Optional[List[str]], str]:
@@ -651,6 +990,65 @@ def _fit_problem_to_budget(problem: str, budget: int) -> str:
     return _cut_head_to_budget(problem, budget)
 
 
+def _render_disposition(disposition: Any) -> str:
+    """The disposition as the report's own lines.
+
+    Three groups, one per list: what is retired (with the reason it is
+    retired), what is kept (with the reason it stays), and what is
+    added (title and method — the two facts a reader needs to know
+    that the new point is a *runnable* one).
+
+    A disposition that is not a mapping renders as nothing: the report
+    is a rendering of a recorded scene, and a scene with one unreadable
+    part in it is still a scene.
+    """
+    if not isinstance(disposition, Mapping):
+        return ""
+
+    lines: List[str] = []
+
+    obsolete = disposition.get("obsolete")
+    if isinstance(obsolete, (list, tuple)) and obsolete:
+        lines.append("作废：")
+        for item in obsolete:
+            if not isinstance(item, Mapping):
+                continue
+            vp_id = _text(item.get("id"))
+            reason = _text(item.get("reason"))
+            line = f"- {vp_id}" if vp_id else "-"
+            if reason:
+                line += f"：{reason}"
+            lines.append(line)
+
+    keep = disposition.get("keep")
+    if isinstance(keep, (list, tuple)) and keep:
+        lines.append("保留：")
+        for item in keep:
+            if not isinstance(item, Mapping):
+                continue
+            vp_id = _text(item.get("id"))
+            reason = _text(item.get("reason"))
+            line = f"- {vp_id}" if vp_id else "-"
+            if reason:
+                line += f"：{reason}"
+            lines.append(line)
+
+    added = disposition.get("add")
+    if isinstance(added, (list, tuple)) and added:
+        lines.append("新增：")
+        for item in added:
+            if not isinstance(item, Mapping):
+                continue
+            title = _text(item.get("title"))
+            method = _text(item.get("verification_method"))
+            line = f"- {title}" if title else "-"
+            if method:
+                line += f"（{method}）"
+            lines.append(line)
+
+    return "\n".join(lines)
+
+
 def _render_cpea(
     *,
     context: str,
@@ -659,14 +1057,21 @@ def _render_cpea(
     recommendation: str,
     recommendation_reason: str,
     uncertainty: Optional[str],
+    disposition_body: str = "",
 ) -> str:
-    """The five C/P/E/A/U sections, joined by exactly one blank line.
+    """The C/P/E/A/U sections, joined by exactly one blank line.
 
     The evidence section is left out when there is no evidence left to
     show — an empty section under a heading reads as "the judge had
     nothing", which is a different claim from "the judge said this".
     The uncertainty section is dropped whole rather than cut, because
     half an uncertainty is a fact.
+
+    The **disposition** section sits between the advice and the
+    uncertainty: it says what the advice is going to do to the
+    verification plan, and it is left out entirely when the analysis
+    has none — an answer without a disposition renders exactly as it
+    did before.
     """
     sections: List[str] = [
         _section("背景（C）", _clean_body(context)),
@@ -684,6 +1089,9 @@ def _render_cpea(
         )
     )
 
+    if disposition_body:
+        sections.append(_section("处置（D）", disposition_body))
+
     if uncertainty is not None:
         sections.append(_section("不确定（U）", _clean_body(uncertainty)))
 
@@ -694,12 +1102,13 @@ def render_analysis(
     analysis: Mapping[str, Any],
     limit: int = TERMINAL_QUESTION_MAX_CHARS,
 ) -> str:
-    """Render a six-field analysis into the terminal question's body.
+    """Render an analysis into the terminal question's body.
 
     The judge answers with a dict; the human answers with a click on a
     button, and the thing between them is a question.  This is the
     question: five sections — 背景 / 问题 / 证据 / 建议 / 不确定 — in the
-    order a person reads them.
+    order a person reads them — plus a **处置（D）** section when the
+    answer carries a disposition.
 
     The question is bounded, and it is bounded **by argument order**.
     When the rendered text is too long, the tail of the evidence goes
@@ -718,12 +1127,18 @@ def render_analysis(
     is the text cut, with the cut marked by ``…``; even then the advice
     survives, because it is put back after the cut.
 
+    The disposition section is part of that tail: it says what the
+    advice is about to do to the verification plan, so it survives the
+    same cuts the advice does — after the advice's reason is shortened,
+    and before the section itself is given up.
+
     The returned string is never longer than ``limit``.
 
     Args:
-        analysis: The six contracted fields — ``context``, ``problem``,
-            ``evidence``, ``recommendation``, ``recommendation_reason``
-            and ``uncertainty``.
+        analysis: The contracted fields — ``context``, ``problem``,
+            ``evidence``, ``recommendation``, ``recommendation_reason``,
+            ``uncertainty``, and (when the judge produced one)
+            ``disposition``.
         limit: The cap, in characters.
 
     Returns:
@@ -760,6 +1175,10 @@ def render_analysis(
     context_body = _clean_body(context)
     problem_body = _clean_body(problem)
 
+    # The disposition, when the analysis has one.  An analysis without
+    # one renders exactly as it did before: the section is not there.
+    disposition_body = _render_disposition(validated.get("disposition"))
+
     def build(items: List[str], keep_uncertainty: bool) -> str:
         return _render_cpea(
             context=context_body,
@@ -768,6 +1187,7 @@ def render_analysis(
             recommendation=recommendation,
             recommendation_reason=recommendation_reason,
             uncertainty=uncertainty if keep_uncertainty else None,
+            disposition_body=disposition_body,
         )
 
     rendered = build(evidence, True)
@@ -787,23 +1207,61 @@ def render_analysis(
     if len(rendered) <= max_chars:
         return rendered
 
-    # 3. The 问题 section is cut, its head kept, and the room the advice
-    #    needs is reserved first: the advice is what the human is asked
-    #    to act on, and it must survive every cut below.
+    # 3. The 问题 section is cut, its head kept, and the room the tail
+    #    needs is reserved first: the tail is the advice — and, when
+    #    the analysis has one, the disposition that says what the
+    #    advice will do to the verification plan.  It is what the human
+    #    is asked to act on, and it must survive every cut below.
     advice_body = f"{recommendation} —— {recommendation_reason}"
     advice_section = _section("建议（A）", advice_body)
     context_section = _section("背景（C）", context_body)
+    disposition_section = (
+        _section("处置（D）", disposition_body) if disposition_body else ""
+    )
 
-    if len(advice_section) + 2 > max_chars:
-        # Even the advice alone does not fit: its reason is cut, its
-        # heading and its recommendation id are not.
+    def join_tail(advice: str, disposition: str) -> str:
+        parts = [advice]
+        if disposition:
+            parts.append(disposition)
+        return "\n\n".join(parts)
+
+    tail = join_tail(advice_section, disposition_section)
+
+    if len(tail) + 2 > max_chars:
+        # The tail alone does not fit.  The advice's reason is cut
+        # first — its heading and its recommendation id are not — and
+        # the disposition's body is cut after it, so the advice (the
+        # thing the human acts on) outranks the disposition.
         room = max_chars - len("## 建议（A）") - 1 - 2
         advice_body = _cut_head_to_budget(advice_body, room)
         advice_section = _section("建议（A）", advice_body)
+        if disposition_section:
+            body_room = (
+                max_chars
+                - len(advice_section)
+                - len("## 处置（D）")
+                - 1
+                - 4
+            )
+            disposition_body = _cut_head_to_budget(disposition_body, body_room)
+            # An empty section under a heading reads as "the judge had
+            # nothing" — so the section goes whole rather than staying
+            # empty.
+            disposition_section = (
+                _section("处置（D）", disposition_body)
+                if disposition_body
+                else ""
+            )
+        tail = join_tail(advice_section, disposition_section)
+        if len(tail) + 2 > max_chars and disposition_section:
+            # Even the cut disposition does not fit: it goes whole, and
+            # the advice keeps the room.
+            disposition_section = ""
+            tail = join_tail(advice_section, disposition_section)
 
-    # The sections that will be rendered are 背景 / 问题 / (证据) / 建议,
-    # each pair separated by exactly one blank line — the same join
-    # ``_render_cpea`` uses, so the two renderings are the same text.
+    # The sections that will be rendered are 背景 / 问题 / (证据) / 建议
+    # (/ 处置), each pair separated by exactly one blank line — the same
+    # join ``_render_cpea`` uses, so the two renderings are the same text.
     # Everything but the 问题 body has a fixed size, so the room the
     # 问题 body gets is what is left of the cap.
     #
@@ -820,7 +1278,7 @@ def render_analysis(
     overhead = (
         len(context_section)
         + len(problem_heading)
-        + len(advice_section)
+        + len(tail)
         + 2 * 2
         + (2 + len(evidence_section) if evidence_section else 0)
     )
@@ -834,22 +1292,22 @@ def render_analysis(
         front_sections.append(evidence_section)
     front = "\n\n".join(front_sections)
 
-    result = f"{front}\n\n{advice_section}"
+    result = f"{front}\n\n{tail}"
     if len(result) <= max_chars:
         return result
 
     # 4. The hard cut, marked so that it does not read as a complete
-    #    text — and the advice survives it: the cut takes from the
-    #    front, and the advice is put back after it.
-    allowance = max_chars - len(advice_section) - 2
+    #    text — and the tail survives it: the cut takes from the
+    #    front, and the tail is put back after it.
+    allowance = max_chars - len(tail) - 2
     if allowance < 1:
-        return advice_section
+        return tail
     if len(front) > allowance:
         front = front[: allowance - 1] + "…"
 
-    result = f"{front}\n\n{advice_section}"
+    result = f"{front}\n\n{tail}"
     if len(result) > max_chars:
-        # Only reachable for a limit too small to hold the advice's own
+        # Only reachable for a limit too small to hold the tail's own
         # heading: the length promise wins over the advice.
         result = result[: max_chars - 1] + "…"
     return result
@@ -979,6 +1437,27 @@ def _one_line(text: str) -> str:
     return _LINE_BREAKS.sub(" ", text).strip()
 
 
+def _disposition_summary(disposition: Any) -> str:
+    """The disposition as the card's one-line summary.
+
+    ``作废 1 / 保留 4 / 新增 2`` — three counts, and nothing else.  The
+    card has eight lines and six hundred characters, and the counts are
+    what the reader needs to decide *whether* the advice is the one
+    they want; the detail is one click away, in the report.
+    """
+    if not isinstance(disposition, Mapping):
+        return ""
+    counts: List[str] = []
+    for key, label in (("obsolete", "作废"), ("keep", "保留"), ("add", "新增")):
+        value = disposition.get(key)
+        if not isinstance(value, (list, tuple)):
+            continue
+        counts.append(f"{label} {len(value)}")
+    if not counts:
+        return ""
+    return "；处置：" + " / ".join(counts)
+
+
 def _render_brief_card(
     *,
     plan_id: str,
@@ -988,6 +1467,7 @@ def _render_brief_card(
     reason: str,
     recommendation: str,
     report_path: str,
+    disposition_summary: str = "",
 ) -> str:
     """The card's lines, joined by newlines.
 
@@ -1007,6 +1487,7 @@ def _render_brief_card(
     scene = _one_line(background)
     why = _one_line(reason)
     path = _one_line(report_path)
+    summary = _one_line(disposition_summary)
 
     title_parts: List[str] = []
     if plan:
@@ -1040,6 +1521,11 @@ def _render_brief_card(
     )
     if why:
         advice += f"—— {why}"
+    if summary:
+        # The disposition's counts ride on the advice line: they say what
+        # the advice is about to do to the verification plan, and they
+        # cost no extra line.
+        advice += summary
     lines.append(advice)
 
     if path:
@@ -1104,6 +1590,7 @@ def render_brief(
     the reason is the one part of the card that is an argument rather
     than a fact, and the argument's opening is what the decision rests
     on.  Only then is the background sentence cut, and only after that
+    is the disposition's one-line summary given up, and only after that
     is the reason shortened past its first sentence.  The option lines,
     the recommendation id and the report path are **never** cut: they
     are what the human acts on, and a card that omits them asks for a
@@ -1113,16 +1600,18 @@ def render_brief(
     shape is fixed, and every text that goes on it is folded into one
     line first, so the judge's line breaks cannot push the card past
     the cap.  Its *length* is kept within ``limit`` by reducing the
-    reason to its first sentence, then cutting the background, and only
-    then cutting the reason further; when the parts of the card that are
-    never cut are longer than ``limit`` on their own, the card is longer
-    than ``limit`` — those parts are what the human acts on, and a card
+    reason to its first sentence, then cutting the background, then
+    dropping the disposition's summary, and only then cutting the
+    reason further; when the parts of the card that are never cut are
+    longer than ``limit`` on their own, the card is longer than
+    ``limit`` — those parts are what the human acts on, and a card
     that omits them asks for a decision nobody can make.
 
     Args:
-        analysis: The six contracted fields — ``context``, ``problem``,
-            ``evidence``, ``recommendation``, ``recommendation_reason``
-            and ``uncertainty``.
+        analysis: The contracted fields — ``context``, ``problem``,
+            ``evidence``, ``recommendation``, ``recommendation_reason``,
+            ``uncertainty``, and (when the judge produced one)
+            ``disposition``.
         plan_id: The plan the round belongs to.
         round_number: The round that stopped.
         failed_point_ids: The ids of the points that failed.
@@ -1157,8 +1646,14 @@ def render_brief(
     reason = _one_line(_as_sentence(validated["recommendation_reason"]))
     background = _first_sentence(validated["context"])
     points = _point_ids(failed_point_ids)
+    # The disposition's counts ride on the advice line.  They are the
+    # first thing the summary gives up when the card is too long: the
+    # option lines, the recommendation id and the report path are what
+    # the human acts on, and the counts are a convenience on top of
+    # them.
+    summary = _disposition_summary(validated.get("disposition"))
 
-    def build(scene: str, why: str) -> str:
+    def build(scene: str, why: str, counts: str = "") -> str:
         return _render_brief_card(
             plan_id=str(plan_id or ""),
             round_number=_round_number(round_number),
@@ -1167,9 +1662,10 @@ def render_brief(
             reason=why,
             recommendation=recommendation,
             report_path=str(report_path or ""),
+            disposition_summary=counts,
         )
 
-    card = build(background, reason)
+    card = build(background, reason, summary)
     if len(card) <= max_chars:
         return card
 
@@ -1177,23 +1673,31 @@ def render_brief(
     lead = _first_sentence_of_reason(reason)
     if lead and lead != reason:
         reason = lead
-        card = build(background, reason)
+        card = build(background, reason, summary)
         if len(card) <= max_chars:
             return card
 
     # 2. The background sentence goes next.
     background = _shrink_to_fit(
-        lambda scene: build(scene, reason), background, max_chars
+        lambda scene: build(scene, reason, summary), background, max_chars
     )
-    card = build(background, reason)
+    card = build(background, reason, summary)
     if len(card) <= max_chars:
         return card
 
-    # 3. Only then is the reason shortened past its first sentence.
+    # 3. The disposition's counts go next — they are a summary of the
+    #    report, and the report is one click away.
+    if summary:
+        summary = ""
+        card = build(background, reason, summary)
+        if len(card) <= max_chars:
+            return card
+
+    # 4. Only then is the reason shortened past its first sentence.
     reason = _shrink_to_fit(
-        lambda why: build(background, why), reason, max_chars
+        lambda why: build(background, why, summary), reason, max_chars
     )
-    return build(background, reason)
+    return build(background, reason, summary)
 
 
 # ---------------------------------------------------------------------------
@@ -1547,10 +2051,11 @@ class TerminalDecisionJudge:
             f"   - rerun_this_round：{RECOMMENDATION_LABELS['rerun_this_round']}"
             "（环境偶发失败、重跑一轮可能就过）。\n"
             f"   - revise_criterion：{RECOMMENDATION_LABELS['revise_criterion']}"
-            "（判据本身有问题，不是交付物有问题：这一轮的失败判据要由人重写）。\n"
+            "（判据本身有问题，不是交付物有问题：这一轮由**你**给出处置 —— "
+            "作废哪些判据、保留哪些判据、新增哪些判据）。\n"
             "5. 全部用中文回答。字段名（context / problem / evidence / "
-            "recommendation / recommendation_reason / uncertainty）和 "
-            "recommendation 的取值保持英文原样，其余内容一律中文。\n"
+            "recommendation / recommendation_reason / uncertainty / disposition）"
+            "和 recommendation 的取值保持英文原样，其余内容一律中文。\n"
             "6. 只输出 JSON，不要输出解释性文字，不要用 markdown 代码块包裹。"
             "六个字段一个都不许少。\n"
             "7. context 只写一句，recommendation_reason 只写一句。"
@@ -1560,7 +2065,65 @@ class TerminalDecisionJudge:
             "那两个字段里写完整。\n"
             "8. evidence 必须是字符串数组：JSON 数组，元素是字符串。"
             "只找到一条证据时也写成单元素数组（[\"…\"]），"
-            "不要写成一段话 —— 一段话不是数组。"
+            "不要写成一段话 —— 一段话不是数组。\n"
+        ) + self._disposition_rules()
+
+    def _disposition_rules(self) -> str:
+        """The disposition's rules, as the prompt states them.
+
+        The method vocabulary and the guard header are **read from the
+        modules that own them** rather than copied here: a copy drifts,
+        and a prompt that teaches a stale method list or a stale header
+        name produces verification points the framework refuses on
+        arrival.
+        """
+        supported, phase_two_only = _method_tables()
+        methods = "、".join(supported) if supported else (
+            "框架支持的那几种（见 verification_subagent.SUPPORTED_METHODS）"
+        )
+        phase_two = "、".join(phase_two_only) if phase_two_only else (
+            "e2e、full_ci"
+        )
+        try:
+            from verification_plan_delta import GUARD_HEADER_SPEC
+
+            guard = str(GUARD_HEADER_SPEC)
+        except Exception:  # noqa: BLE001 - the prompt must not fail
+            guard = (
+                "仓库强制的守卫请求头（见 backend/request_guard.py 的 "
+                "REQUEST_HEADER / REQUEST_HEADER_VALUE）"
+            )
+        return (
+            "9. disposition（处置）——**你就是写新判据的那个人**。\n"
+            "   判据不许原地改字：不合适就作废旧的（obsolete）+ 新增一条新的"
+            "（add）。\n"
+            "   disposition 是三个列表：\n"
+            "   - obsolete：本轮失败的判据里**不成立**的那些"
+            "（id + 为什么作废）；\n"
+            "   - keep：本轮失败的判据里**仍然成立**的那些"
+            "（id + 为什么保留）；\n"
+            "   - add：要**新增**的验证点（完整定义，见下面第 10 条）。\n"
+            "   硬规则（违反即整个回答被丢弃）：\n"
+            "   a) 本轮**每一个**失败点必须**恰好**出现在 obsolete 或 keep "
+            "之一里 —— 不重不漏，是失败点的一个划分。\n"
+            "   b) obsolete 与 keep 不得重叠。\n"
+            "   c) recommendation 是 revise_criterion 时，obsolete 或 add "
+            "至少一个非空 —— 否则 revise 无东西可改，"
+            "那种情况应该推 rerun_this_round。\n"
+            "   d) obsolete / keep 的每一条都要写 reason"
+            "（为什么作废 / 为什么保留）。\n"
+            "10. add 的每一条是**完整的验证点定义**，不是一个标题：\n"
+            f"   - verification_method 只能是 {methods}；\n"
+            "   - api_test 必须带 request（method / url / headers / body / "
+            "timeout_seconds，url 用 {{svc.<name>.url}} 占位符）与 "
+            "assertions（非空数组，json_path 必须以 $ 开头）；\n"
+            f"     打 /api/* 的请求必须带仓库强制的守卫头：{guard}；\n"
+            "   - full_ci 必须带 ci_entry（整仓门禁的入口）；\n"
+            "   - ui_validation 必须带 target_url；\n"
+            f"   - {phase_two} 只能落在 Phase 2"
+            "（verification_phase: 2），其余默认 1。\n"
+            "   写不出完整定义的 add 条目会被框架整条丢弃"
+            "（缺方法载荷的 api_test、缺 ci_entry 的 full_ci 都一样）。\n"
         )
 
     def build_prompt(
@@ -1634,12 +2197,29 @@ class TerminalDecisionJudge:
             hidden = len(points) - len(shown)
             if hidden > 0:
                 parts.append(f"({hidden} more failed point(s) not shown)")
+            # The disposition has to decide **every** failed point, so the
+            # ids of the ones that did not fit are named here.  A judge
+            # that cannot see them cannot partition them, and a
+            # disposition that leaves a point undecided is refused.
+            all_ids = _failed_point_ids(points)
+            if hidden > 0 and all_ids:
+                parts.append(
+                    "本轮全部失败点 id（每一个都要在 disposition 里给出 "
+                    "obsolete 或 keep 的判断）："
+                    + ", ".join(all_ids)
+                )
 
         parts.extend(["", "## 可选动作（recommendation 只能二选一）"])
         for recommendation in RECOMMENDATIONS:
             parts.append(
                 f"- {recommendation}: {RECOMMENDATION_LABELS[recommendation]}"
             )
+        parts.append(
+            "选了 revise_criterion 就要**同时**给出 disposition"
+            "（作废哪些 / 保留哪些 / 新增哪些）："
+            "判据不合适由**你**处置 —— 作废旧的 + 新增新的，"
+            "不许原地改旧判据的字，也不许把这件事推给「由人另行补充」。"
+        )
 
         parts.extend(self._investigation_section(plan_dir, project_dir))
         parts.extend(self._answer_requirements_section())
@@ -1650,6 +2230,8 @@ class TerminalDecisionJudge:
                 "## 输出要求",
                 "evidence 必须是字符串数组：只有一条证据时也写成单元素数组"
                 '（["<支撑判断的事实，中文>"]），不要写成一段话。',
+                "recommendation 是 revise_criterion 时，disposition 必填，"
+                "而且必须把本轮每一个失败点恰好判给 obsolete 或 keep 之一。",
                 "只输出下面这个 JSON 对象，不要解释、不要 markdown：",
                 '{"context": "<背景：这一轮停在哪里，一句话，中文>", "problem": '
                 '"<问题：到底出了什么问题，逐 VP 的预期/实际/为何失败，中文>", '
@@ -1657,7 +2239,16 @@ class TerminalDecisionJudge:
                 '["<支撑判断的事实，中文>"], "recommendation": '
                 '"<rerun_this_round|revise_criterion>", '
                 '"recommendation_reason": "<为什么是这个建议，一句话，中文>", '
-                '"uncertainty": "<还缺哪一条事实、去哪读，中文>"}',
+                '"uncertainty": "<还缺哪一条事实、去哪读，中文>", '
+                '"disposition": {"obsolete": '
+                '[{"id": "<VP-0NN>", "reason": "<为什么这条判据不成立、要作废>"}], '
+                '"keep": [{"id": "<VP-0NN>", "reason": "<为什么这条判据仍然成立>"}], '
+                '"add": [{"title": "<验证点标题>", '
+                '"related_prd_criteria": "<对应的验收标准 / 依据>", '
+                '"verification_method": "<api_test|code_review|ui_validation|e2e|full_ci>", '
+                '"verification_phase": 1, "priority": "<high|medium|low>", '
+                '"expected_result": "<判据正文，一条条可判定>", '
+                '"reason": "<为什么新增它>", "covers_paths": ["<目录前缀>"]}]}}',
             ]
         )
         return "\n".join(parts)
@@ -1819,8 +2410,18 @@ class TerminalDecisionJudge:
         Returns:
             The analysis as a dict with ``context``, ``problem``,
             ``evidence``, ``recommendation``, ``recommendation_reason``
-            and ``uncertainty`` — or ``None`` when there is none.
+            and ``uncertainty`` — plus ``disposition`` when the judge
+            produced one — or ``None`` when there is none.
             Never raises.
+
+        **A ``revise_criterion`` answer without a disposition is
+        refused** (2026-12-21).  The answer would say "the criterion
+        has to be rewritten" and leave the rewriting to somebody else;
+        the judge is the party that read the failure, so it is the
+        party that writes the replacement.  The refusal goes down the
+        existing path: ``last_analysis_error`` says
+        ``analysis_rejected:<reason>`` and the caller falls back to
+        the factual question.
 
         The call runs inside a session handle, so the id of the session
         that produced the answer is kept on the judge
@@ -1881,11 +2482,39 @@ class TerminalDecisionJudge:
             self.last_analysis_error = ANALYSIS_ERROR_EMPTY
             return None
 
-        analysis, reason = validate_analysis_with_reason(payload)
+        analysis, reason = validate_analysis_with_reason(
+            payload, _failed_point_ids(failed_points),
+        )
         if analysis is None:
             logger.warning(
                 "[terminal-analysis] the answer does not carry the six "
                 "contracted fields: %s",
+                reason,
+            )
+            self.last_analysis_error = ANALYSIS_ERROR_REJECTED + reason
+            return None
+
+        if (
+            analysis["recommendation"] == "revise_criterion"
+            and "disposition" not in analysis
+        ):
+            # 2026-12-21: a revision without a disposition is the
+            # conclusion this whole path was built to remove — "the
+            # criterion has to be rewritten, by somebody".  The judge is
+            # that somebody: it read the failure, it knows which
+            # criteria do not hold, and it can write the replacement.
+            # An answer that says only "somebody has to rewrite it" is
+            # refused, and the round falls back to the factual
+            # question — which is what a human is asked when there is
+            # no usable analysis.
+            reason = (
+                "revise_criterion needs a disposition: the judge must "
+                "say which failed points are obsolete, which are kept, "
+                "and what is added"
+            )
+            logger.warning(
+                "[terminal-analysis] the answer recommends "
+                "revise_criterion but carries no disposition: %s",
                 reason,
             )
             self.last_analysis_error = ANALYSIS_ERROR_REJECTED + reason

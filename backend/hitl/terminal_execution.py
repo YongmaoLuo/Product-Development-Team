@@ -157,7 +157,14 @@ class TerminalExecutionPort(Protocol):
         ...
 
     def revise_criterion(self, plan_id: str, record: Any) -> int:
-        """Obsolete the round's failed points; return how many."""
+        """Carry out the round's disposition; return how many changed.
+
+        The disposition — the judge's own answer, kept in the record's
+        ``analysis`` — says which failed points are obsolete, which are
+        kept, and which verification points are added.  The count is
+        what actually changed: the points obsoleted plus the points
+        added.
+        """
         ...
 # ---------------------------------------------------------------------------
 # The audit
@@ -273,8 +280,9 @@ def execute_terminal_decision(
     The result always carries ``action`` (what was asked for),
     ``status`` (``"done"`` or ``"failed"``) and ``error`` (``None``, or
     the failure as it happened).  The *revise the criterion* and
-    *generate repair tasks* actions also report ``count`` — how many
-    points were obsoleted, how many tasks were generated.
+    *generate repair tasks* actions also report ``count`` — for a
+    criterion revision, how many points were obsoleted plus how many
+    were added; for a repair, how many tasks were generated.
 
     **This function never raises.**  A step that fails produces a
     ``failed`` result and one audit line; the answer that caused it is

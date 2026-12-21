@@ -194,7 +194,31 @@ def test_build_prompt_caps_points_at_ten():
         "the points left out are not counted"
     )
     assert "VP-10" in prompt, "the tenth point should still be rendered"
-    assert "VP-11" not in prompt, "the eleventh point should have been cut"
+    assert "### VP-11" not in prompt, (
+        "the eleventh point's detail should have been cut"
+    )
+
+
+def test_build_prompt_names_every_failed_point_id():
+    """Every failed point's id is named, even the ones cut out.
+
+    The disposition has to decide **every** failed point — obsolete or
+    kept, exactly once each.  A judge that cannot see the ids of the
+    points whose detail was cut cannot partition them, and a
+    disposition that leaves a point undecided is refused.
+    """
+    points = [_point(id=f"VP-{index}") for index in range(1, 13)]
+    prompt = _build(_judge(), points)
+
+    for index in range(1, 13):
+        assert f"VP-{index}" in prompt, (
+            f"VP-{index} is not named in the prompt; the disposition "
+            "cannot decide a point the judge never saw"
+        )
+    assert "本轮全部失败点 id" in prompt, (
+        "the prompt does not tell the judge that the id list is the "
+        "complete set it has to partition"
+    )
 
 
 def test_build_prompt_states_when_no_points_failed():

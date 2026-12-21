@@ -61,7 +61,12 @@ def _terminal_analysis():
 # ---------------------------------------------------------------------------
 
 
-#: A well-formed answer: the six fields the contract asks for.
+#: A well-formed answer: the six fields the contract asks for, plus the
+#: disposition a ``revise_criterion`` answer has to carry (2026-12-21).
+#:
+#: The judge is the one who writes the new criterion, so an answer that
+#: says "the criterion has to be rewritten" without saying **which**
+#: criteria and **what** replaces them is refused.
 _PAYLOAD = {
     "context": "第 3 轮终局停止",
     "problem": "0 条修复任务，链路无法自愈",
@@ -69,9 +74,26 @@ _PAYLOAD = {
     "recommendation": "revise_criterion",
     "recommendation_reason": "同一失败已重复 3 轮",
     "uncertainty": "无法判断是否环境问题",
+    "disposition": {
+        "obsolete": [{"id": "VP-3", "reason": "判据把整树门禁算进了本 VP"}],
+        "keep": [],
+        "add": [
+            {
+                "title": "登录接口的本地契约",
+                "related_prd_criteria": "AC-1 登录返回 200",
+                "verification_method": "code_review",
+                "verification_phase": 1,
+                "priority": "high",
+                "expected_result": "登录接口的判据只覆盖它自己的契约",
+                "reason": "补上被整树门禁吞掉的那条判据",
+                "covers_paths": ["backend"],
+            }
+        ],
+    },
 }
 
-#: The six keys the analysis is allowed to have.
+#: The keys the analysis is allowed to have: the six contracted fields
+#: plus the disposition.
 _EXPECTED_KEYS = {
     "context",
     "problem",
@@ -79,6 +101,7 @@ _EXPECTED_KEYS = {
     "recommendation",
     "recommendation_reason",
     "uncertainty",
+    "disposition",
 }
 
 

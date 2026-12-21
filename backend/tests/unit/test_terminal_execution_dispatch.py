@@ -179,7 +179,7 @@ def test_rerun_clears_the_root_cause_chain():
 
 
 def test_revise_criterion_obsoletes_then_starts():
-    """*Revise the criterion* obsoletes the failed points, then starts."""
+    """*Revise the criterion* carries out the disposition, then starts."""
     module = _terminal_execution()
     port = RecordingPort()
     record = {"failed_points": [{"id": "VP-001"}]}
@@ -193,7 +193,7 @@ def test_revise_criterion_obsoletes_then_starts():
     )
 
     assert port.calls == ["revise_criterion", "start"], (
-        "revise_criterion must obsolete the failed points and then start "
+        "revise_criterion must carry out the disposition and then start "
         f"the round again; the port was asked for {port.calls!r}"
     )
     assert port.records == [record], (
@@ -201,8 +201,8 @@ def test_revise_criterion_obsoletes_then_starts():
         f"{port.records!r}"
     )
     assert result["count"] == 3, (
-        "the number of obsoleted points must be reported; got "
-        f"{result!r}"
+        "the number of changed points must be reported (obsoleted plus "
+        f"added); got {result!r}"
     )
     assert result["action"] == "revise_criterion"
     assert result["status"] == "done"

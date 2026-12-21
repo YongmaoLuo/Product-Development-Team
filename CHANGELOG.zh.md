@@ -214,6 +214,37 @@
 
 ### 判定语义变更
 
+- **终局判官现在会说出本轮失败的验证点各自怎么办，框架照此执行
+  （`backend/verification/terminal_analysis.py`、
+  `backend/hitl/terminal_decision_port.py`、
+  `backend/verification_plan_delta.py`，commit `bec57b75`）。**
+  判官的答案以前只能说「判据要重写」，而重写留给别人 —— 这是整条链上唯一
+  一条谁也执行不了的结论：必须写新判据的那一方，正是读懂了失败的那一方。
+  现在答案带一份 `disposition`：`obsolete`（判据不成立、予以作废）、`keep`
+  （判据仍然成立）与 `add`（补上的验证点，写成完整定义而不是标题）。这份处置
+  是本轮失败点的一个**划分** —— 每个失败点恰好被判一次，两个列表各判一次 ——
+  而 `revise_criterion` 的答案若不带处置就被**拒绝**：分析作废，本轮回落到
+  事实问句，于是判据再也不会被留给「别人来重写」。
+  执行端从决策的 sidecar 记录里读出处置，把它变成一份 **plan delta**：
+  `obsolete` 的点被标作废，`add` 的点带着自己的定义落盘（连同它们自己的
+  `covers_paths` —— `backend/verification_plan_delta.py` 现在会把它透传下去，
+  而不是让它在写进计划文件的路上落地即丢），`keep` 的点原样不动 —— 仍然留在
+  根因链上，因为它们仍然挡在计划与人之间。**任何验证点都不会被原地改写**：
+  不成立的判据被作废并被替换，而不是被改字。处置出现之前记下的决策回落到旧
+  行为（把本轮失败点全部作废），而什么也没改动的增量会被报成失败，而不是
+  一次空成功。
+
+- **验证子 agent 现在只按本验证点自己的判据判它，不按别的
+  （`backend/verification_subagent.py`，commit `bec57b75`）。**
+  verdict 只回答一个问题：本 VP 的 `Expected result` 里**每一条**判据在这棵树上
+  是否成立。判 `FAILED` 必须点名是哪一条判据不成立，并引用它；每一条判据都
+  成立时判 `PASSED` —— 哪怕子 agent 看到了别的问题，那些问题写进 `reasons`
+  当观察，而不是写进 verdict。整树门禁红、别的测试红、别的 VP 失败、PRD 级
+  全局验收标准（例如「整树门禁 0 failed」「PR CI 绿」）以及仓库级规则
+  （`AGENTS.md`）**都不是**判本点失败的依据：一条 Phase 1 的局部点拿整棵树
+  去判，报出的是一个它并不验证的失败。全量验收归 Phase 2 的 `full_ci` /
+  `e2e` 验证点，或者归拥有那条判据的验证点。
+
 - **生成、复用或由计划增量新增的验证点，现在会自动从文本里明确点名的仓库
   路径推断 `covers_paths`（`backend/verification_agent.py`、
   `backend/verification_scope_backfill.py`）。**
