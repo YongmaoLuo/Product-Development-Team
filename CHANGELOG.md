@@ -292,6 +292,52 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The terminal judge now says what happens to the round's failed
+  verification points, and the framework carries that out
+  (`backend/verification/terminal_analysis.py`,
+  `backend/hitl/terminal_decision_port.py`,
+  `backend/verification_plan_delta.py`, commit `bec57b75`).**
+  The judge's answer used to be able to say only "the criterion has to be
+  rewritten", and the rewriting was left to somebody else — the one
+  conclusion nobody in the loop can act on, because the party that has to
+  write the new criterion is the party that read the failure. The answer now
+  carries a `disposition`: `obsolete` (the criterion does not hold and is
+  retired), `keep` (it still holds) and `add` (the replacement verification
+  points, written as complete definitions rather than titles). The
+  disposition is a **partition** of the round's failed points — every one of
+  them is decided exactly once, by exactly one of the two lists — and a
+  `revise_criterion` answer that does not carry one is **refused**: the
+  analysis is dropped and the round falls back to the factual question, so
+  the criterion is never left for somebody else to rewrite.
+  The execution side reads the disposition out of the decision's sidecar
+  record and turns it into a **plan delta**: the `obsolete` points are marked
+  obsolete, the `add` points are added with their own definitions (and with
+  their own `covers_paths`, which `backend/verification_plan_delta.py` now
+  carries through instead of dropping it on the way to the plan file), and
+  the `keep` points are left exactly as they were — still standing on the
+  root-cause chain, because they are still standing between the plan and the
+  human. **No verification point is ever edited in place**: a criterion that
+  does not hold is retired and replaced, never rewritten. A decision
+  recorded before the disposition existed falls back to the old behaviour
+  (every failed point obsoleted), and a delta that changes nothing is
+  reported as a failure rather than as an empty success.
+
+- **A verification sub-agent now judges one verification point by that
+  point's own criteria, and by nothing else
+  (`backend/verification_subagent.py`, commit `bec57b75`).**
+  The verdict answers exactly one question: does **each** criterion in THIS
+  VP's `Expected result` hold in this tree? A `FAILED` has to name which
+  criterion does not hold, quoting it; when every criterion holds, the
+  verdict is `PASSED` — even when the sub-agent saw other problems, which go
+  into `reasons` as observations instead. The whole-tree gate being red,
+  other tests being red, another VP failing, PRD-level global acceptance
+  criteria (e.g. "the whole-tree gate has zero failures", "PR CI is green")
+  and repository-level rules (`AGENTS.md`) are **not** grounds for this point
+  to fail: a local Phase 1 point judged by the whole tree reports a failure
+  that is not the one it verifies. Whole-tree acceptance belongs to the
+  Phase 2 `full_ci` / `e2e` points, or to the point that owns that
+  criterion.
+
 - **Verification points generated, reused, or added by a plan delta now get
   `covers_paths` inferred from the repository paths their text names explicitly
   (`backend/verification_agent.py`, `backend/verification_scope_backfill.py`).**
