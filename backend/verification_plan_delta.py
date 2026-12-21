@@ -196,6 +196,12 @@ VP_DEFINITION_GAP_CODES: FrozenSet[str] = frozenset({
 #: 的是一条没有入口的空壳 ``full_ci``，被 :func:`vp_definition_gaps` 判成
 #: "缺 ci_entry" —— 而增量 LLM 明明写了。那条 gap 就是一句假话，操作者照着
 #: 它重声明多少次都过不去。
+#
+# 2026-12-21：``covers_paths`` 也在这里 —— 增量新增的验证点自己声明的
+#: **覆盖面**（它管的文件夹）。它不声明就不会被派生（派生读的是任务的
+#: ``files_to_modify``），于是"这条验证点管哪一片代码"在增量落地的条目
+#: 上是空的：读侧把空范围当成"每轮重跑"，这条新判据每轮都白跑一遍。
+#: 同样只在该键**确实写了**时才搬。
 ADD_THROUGH_FIELDS: Tuple[str, ...] = (
     "request",
     "assertions",
@@ -203,6 +209,7 @@ ADD_THROUGH_FIELDS: Tuple[str, ...] = (
     "timeout_seconds",
     "execution_group",
     "ci_entry",
+    "covers_paths",
     REPLACEMENT_FOR_FIELD,
 )
 

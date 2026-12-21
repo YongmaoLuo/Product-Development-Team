@@ -62,7 +62,8 @@ def _terminal_analysis():
     return terminal_analysis
 
 
-#: A well-formed answer: the six fields the contract asks for.
+#: A well-formed answer: the six fields the contract asks for, plus the
+#: disposition a ``revise_criterion`` answer has to carry (2026-12-21).
 _PAYLOAD = {
     "context": "第 3 轮终局停止",
     "problem": "0 条修复任务，链路无法自愈",
@@ -70,6 +71,21 @@ _PAYLOAD = {
     "recommendation": "revise_criterion",
     "recommendation_reason": "同一失败已重复 3 轮",
     "uncertainty": "无法判断是否环境问题",
+    "disposition": {
+        "obsolete": [{"id": "VP-3", "reason": "判据本身不成立"}],
+        "keep": [],
+        "add": [
+            {
+                "title": "登录接口的本地契约",
+                "related_prd_criteria": "AC-1 登录返回 200",
+                "verification_method": "code_review",
+                "verification_phase": 1,
+                "priority": "high",
+                "expected_result": "登录接口的判据只覆盖它自己的契约",
+                "reason": "补上被整树门禁吞掉的那条判据",
+            }
+        ],
+    },
 }
 
 

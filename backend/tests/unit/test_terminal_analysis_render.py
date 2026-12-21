@@ -464,7 +464,116 @@ def test_render_multi_line_analysis_is_byte_identical():
 
 
 # ---------------------------------------------------------------------------
-# 7. The production path: the question the terminal branch asks
+# 7. The disposition section (2026-12-21)
+# ---------------------------------------------------------------------------
+#
+# The judge's answer now carries a **disposition**: which failed points
+# are obsolete, which are kept, and which verification points are
+# added.  The report has to show it — it is what turns "the criterion
+# must be rewritten" into "these go, these stay, these arrive" — and
+# the cap has to survive it.
+
+
+def _disposition():
+    """A disposition over two obsolete points, one kept point, one add."""
+    return {
+        "obsolete": [
+            {"id": "VP-014", "reason": "判据把整树门禁算进了本 VP"},
+            {"id": "VP-016", "reason": "判据指向的接口已经不存在"},
+        ],
+        "keep": [{"id": "VP-025", "reason": "判据仍然成立"}],
+        "add": [
+            {
+                "title": "契约变更的本地判据",
+                "related_prd_criteria": "AC-1 契约变更",
+                "verification_method": "code_review",
+                "verification_phase": 1,
+                "priority": "high",
+                "expected_result": "契约变更只覆盖它自己的判据",
+                "reason": "补上被整树门禁吞掉的那条判据",
+            }
+        ],
+    }
+
+
+def test_render_shows_the_disposition():
+    """The report says what happens to the plan."""
+    module = _terminal_analysis()
+
+    result = module.render_analysis(_analysis(disposition=_disposition()))
+
+    assert "## 处置（D）" in result, "the disposition section is missing"
+    assert "VP-014" in result, "an obsoleted point is not named"
+    assert "VP-025" in result, "a kept point is not named"
+    assert "契约变更的本地判据" in result, "an added point is not named"
+    assert "code_review" in result, "the added point's method is not shown"
+
+
+def test_render_without_a_disposition_has_no_disposition_section():
+    """An old analysis renders exactly as it did."""
+    module = _terminal_analysis()
+
+    result = module.render_analysis(_analysis())
+
+    assert "## 处置（D）" not in result, (
+        "an analysis without a disposition grew an empty disposition "
+        "section"
+    )
+
+
+def test_render_keeps_the_cap_with_a_disposition():
+    """The cap survives the disposition section."""
+    module = _terminal_analysis()
+
+    analysis = _long_analysis()
+    analysis["disposition"] = _disposition()
+
+    result = module.render_analysis(analysis)
+
+    assert result, "the long analysis with a disposition rendered as nothing"
+    assert len(result) <= 2000, (
+        f"the rendered question is {len(result)} characters, over the cap"
+    )
+    assert "## 建议（A）" in result, (
+        "the advice section did not survive the truncation"
+    )
+
+
+@pytest.mark.parametrize("limit", [200, 400, 800, 1200, 1600, 2000])
+def test_render_keeps_the_cap_with_a_disposition_at_every_limit(limit):
+    """However tight the cap is, the rendered report stays within it."""
+    module = _terminal_analysis()
+
+    analysis = _long_analysis()
+    analysis["disposition"] = _disposition()
+
+    result = module.render_analysis(analysis, limit=limit)
+
+    assert len(result) <= limit, (
+        f"the rendered question is {len(result)} characters, over the "
+        f"limit of {limit}"
+    )
+
+
+def test_render_keeps_the_advice_and_the_disposition_at_every_limit():
+    """The advice survives every cut; the disposition rides with it."""
+    module = _terminal_analysis()
+
+    analysis = _long_analysis()
+    analysis["disposition"] = _disposition()
+
+    for limit in (400, 800, 1200, 1600, 2000):
+        result = module.render_analysis(analysis, limit=limit)
+        assert "## 建议（A）" in result, (
+            f"the advice section did not survive a limit of {limit}"
+        )
+        assert "rerun_this_round" in result, (
+            f"the recommendation id is missing at a limit of {limit}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. The production path: the question the terminal branch asks
 # ---------------------------------------------------------------------------
 
 

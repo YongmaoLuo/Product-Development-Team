@@ -83,7 +83,7 @@ _FALLBACK_CARD = (
     "1. VP-3 FAILED\n"
     "选项：\n"
     "1. 重跑本轮验证（rerun_this_round）—— 环境偶发失败，重跑一轮可能就通过\n"
-    "2. 修订判据（revise_criterion）—— 判据本身有问题，需要人重写判据\n"
+    "2. 修订判据（revise_criterion）—— 按判官的处置修订验证计划后继续\n"
     "建议：（本次没有生成分析，无推荐）\n"
     "完整分析：{report_path}（分析未生成：analysis_empty）"
 )

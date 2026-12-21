@@ -342,3 +342,318 @@ def test_revise_criterion_survives_a_missing_chain_file(
     assert points["VP-001"].get("obsolete") is True, (
         f"the failed point must still be obsoleted; got {points['VP-001']!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. The disposition is executed (2026-12-21)
+# ---------------------------------------------------------------------------
+#
+# The terminal judge's answer carries a **disposition**: which of the
+# round's failed points are obsolete (their criterion does not hold),
+# which are kept (it still holds), and which verification points are
+# added in their place.  The *revise the criterion* door carries that
+# disposition out through the delta machinery — the same code that
+# rewrites the plan for any other criterion change, so the audit trail
+# and the atomic write are the same ones.
+#
+# What is pinned here:
+#
+# 1. **Only the obsolete points are obsoleted.**  A point the judge
+#    kept is left exactly as it was.
+# 2. **The added points really land**, with a fresh id and their own
+#    definition.
+# 3. **The chain follows the obsolete points only** — a kept point is
+#    still standing between the plan and the human.
+# 4. **The count is what changed**: obsoleted + added.
+# 5. **A record without a disposition falls back** to the old
+#    behaviour (every failed point obsoleted).
+# 6. **A disposition that changes nothing is a failure**, not an empty
+#    success.
+
+
+def _disposition(*, obsolete=("VP-001",), keep=("VP-002",), added=True):
+    """A disposition over the fixture's two points."""
+    disposition = {
+        "obsolete": [
+            {"id": vp_id, "reason": f"{vp_id} 的判据不成立"}
+            for vp_id in obsolete
+        ],
+        "keep": [
+            {"id": vp_id, "reason": f"{vp_id} 的判据仍然成立"}
+            for vp_id in keep
+        ],
+        "add": [],
+    }
+    if added:
+        disposition["add"] = [
+            {
+                "title": "契约变更的本地判据",
+                "related_prd_criteria": "AC-1 契约变更",
+                "verification_method": "code_review",
+                "verification_phase": 1,
+                "priority": "high",
+                "expected_result": "契约变更只覆盖它自己的判据",
+                "reason": "补上被整树门禁吞掉的那条判据",
+                "covers_paths": ["backend"],
+            }
+        ]
+    return disposition
+
+
+def _record_with(disposition, failed_points=None):
+    """A sidecar record carrying a disposition."""
+    return {
+        "round_number": 3,
+        "failed_points": failed_points if failed_points is not None else [
+            {"id": "VP-001"},
+            {"id": "VP-002"},
+        ],
+        "analysis": {
+            "recommendation": "revise_criterion",
+            "disposition": disposition,
+        },
+    }
+
+
+def test_only_the_obsolete_points_are_obsoleted(plan_dir, started, audits):
+    """The judge kept VP-002, so VP-002 is left alone."""
+    result = _run(
+        plan_dir, audits, record=_record_with(_disposition()),
+    )
+
+    assert result["status"] == "done", (
+        f"the disposition must be carried out; got {result!r}"
+    )
+    points = _plan_on_disk(plan_dir)
+    assert points["VP-001"].get("obsolete") is True, (
+        f"the obsolete point must be marked obsolete; got {points['VP-001']!r}"
+    )
+    assert "VP-001" in (points["VP-001"].get("obsolete_reason") or ""), (
+        "the obsoletion must carry the judge's reason; got "
+        f"{points['VP-001']!r}"
+    )
+    assert points["VP-002"].get("obsolete") is not True, (
+        "a point the judge kept must not be obsoleted; got "
+        f"{points['VP-002']!r}"
+    )
+
+
+def test_the_added_point_lands_with_a_new_id(plan_dir, started, audits):
+    """The new criterion is a real verification point in the plan."""
+    result = _run(
+        plan_dir, audits, record=_record_with(_disposition()),
+    )
+
+    assert result["status"] == "done", (
+        f"the disposition must be carried out; got {result!r}"
+    )
+    points = _plan_on_disk(plan_dir)
+    added = [
+        point for point in points.values()
+        if point.get("title") == "契约变更的本地判据"
+    ]
+    assert len(added) == 1, (
+        f"the added verification point did not land; the plan holds "
+        f"{sorted(points)}"
+    )
+    new_point = added[0]
+    assert new_point.get("id") not in ("VP-001", "VP-002"), (
+        "the added point must get a fresh id; got "
+        f"{new_point.get('id')!r}"
+    )
+    assert new_point.get("verification_method") == "code_review", (
+        f"the added point lost its method; got {new_point!r}"
+    )
+    assert new_point.get("expected_result"), (
+        f"the added point lost its expected result; got {new_point!r}"
+    )
+    assert new_point.get("added_reason"), (
+        f"the added point lost the reason it was added; got {new_point!r}"
+    )
+    assert new_point.get("obsolete") is not True, (
+        f"an added point is not an obsoleted one; got {new_point!r}"
+    )
+
+
+def test_the_count_is_what_changed(plan_dir, started, audits):
+    """One obsoleted plus one added: the count says two."""
+    result = _run(
+        plan_dir, audits, record=_record_with(_disposition()),
+    )
+
+    assert result["count"] == 2, (
+        "the count must be the points obsoleted plus the points added; "
+        f"got {result!r}"
+    )
+
+
+def test_only_the_obsolete_points_come_off_the_chain(plan_dir, started, audits):
+    """A kept point is still standing between the plan and the human."""
+    _run(plan_dir, audits, record=_record_with(_disposition()))
+
+    chain = _chain_on_disk(plan_dir)
+    entries = chain.get("vps") or {}
+    assert "VP-001" not in entries, (
+        f"the obsoleted point must come off the chain; the chain still "
+        f"holds {entries!r}"
+    )
+    assert "VP-002" in entries, (
+        "a point the judge kept must stay on the chain; the chain holds "
+        f"{entries!r}"
+    )
+
+
+def test_a_record_without_a_disposition_falls_back(plan_dir, started, audits):
+    """A decision recorded before the judge produced one still works."""
+    result = _run(
+        plan_dir,
+        audits,
+        record={"failed_points": [{"id": "VP-001"}], "round_number": 3},
+    )
+
+    assert result["status"] == "done", (
+        f"a legacy record must still be carried out; got {result!r}"
+    )
+    points = _plan_on_disk(plan_dir)
+    assert points["VP-001"].get("obsolete") is True, (
+        f"the legacy fallback must obsolete the failed point; got "
+        f"{points['VP-001']!r}"
+    )
+    assert result["count"] == 1, (
+        f"the legacy fallback obsoletes one point and adds none; got "
+        f"{result!r}"
+    )
+
+
+def test_an_analysis_without_a_disposition_falls_back(
+    plan_dir, started, audits
+):
+    """A record whose analysis has no disposition is a legacy record."""
+    result = _run(
+        plan_dir,
+        audits,
+        record={
+            "failed_points": [{"id": "VP-001"}],
+            "round_number": 3,
+            "analysis": {"recommendation": "revise_criterion"},
+        },
+    )
+
+    assert result["status"] == "done", (
+        f"a record with no disposition must fall back; got {result!r}"
+    )
+    points = _plan_on_disk(plan_dir)
+    assert points["VP-001"].get("obsolete") is True, (
+        f"the fallback must obsolete the failed point; got "
+        f"{points['VP-001']!r}"
+    )
+
+
+def test_a_disposition_that_changes_nothing_fails(plan_dir, started, audits):
+    """Nothing obsoleted and nothing added is not a revision."""
+    before = (plan_dir / PLAN_FILENAME).read_bytes()
+
+    result = _run(
+        plan_dir,
+        audits,
+        record=_record_with(_disposition(obsolete=(), keep=(), added=False)),
+    )
+
+    assert result["action"] == "revise_criterion", (
+        f"the decision must have been carried out as the criterion "
+        f"revision; got {result!r}"
+    )
+    assert result["status"] == "failed", (
+        "a disposition that changes nothing cannot be reported as done; "
+        f"got {result!r}"
+    )
+    after = (plan_dir / PLAN_FILENAME).read_bytes()
+    assert after == before, (
+        "a refused revision must leave the plan file exactly as it was"
+    )
+
+
+def test_an_kept_point_keeps_its_own_fields(plan_dir, started, audits):
+    """The judge kept VP-002: its definition is not touched at all."""
+    plan_file = plan_dir / PLAN_FILENAME
+    raw = json.loads(plan_file.read_text(encoding="utf-8"))
+    raw["verification_points"][1]["expected_result"] = "下单返回 201"
+    plan_file.write_text(
+        json.dumps(raw, ensure_ascii=False), encoding="utf-8",
+    )
+
+    _run(plan_dir, audits, record=_record_with(_disposition()))
+
+    points = _plan_on_disk(plan_dir)
+    assert points["VP-002"].get("expected_result") == "下单返回 201", (
+        f"a kept point's definition was rewritten; got {points['VP-002']!r}"
+    )
+    assert points["VP-002"].get("obsolete_reason") is None, (
+        f"a kept point must not carry an obsoletion trail; got "
+        f"{points['VP-002']!r}"
+    )
+
+
+def test_an_added_whole_tree_gate_lands_on_phase_two(plan_dir, started, audits):
+    """A ``full_ci`` point is a whole-tree gate: it belongs to Phase 2.
+
+    Written on Phase 1 it would run before the parts it gates — the
+    framework's phase semantics read the method as the point's own
+    declaration and move it.
+    """
+    plan_file = plan_dir / PLAN_FILENAME
+    raw = json.loads(plan_file.read_text(encoding="utf-8"))
+    raw["verification_points"].append(
+        {
+            "id": "VP-900",
+            "title": "整仓门禁",
+            "verification_method": "full_ci",
+            "verification_phase": 2,
+            "phase_order": 1,
+            "ci_entry": "bash scripts/ci_gate.sh",
+        }
+    )
+    plan_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    disposition = _disposition(added=False)
+    disposition["add"] = [
+        {
+            "title": "新增的整仓门禁",
+            "related_prd_criteria": "AC-9",
+            "verification_method": "full_ci",
+            "verification_phase": 1,
+            "priority": "high",
+            "expected_result": "整仓门禁全绿",
+            "reason": "整树门禁要有自己的验证点",
+            "ci_entry": "bash scripts/ci_gate.sh",
+        }
+    ]
+    result = _run(
+        plan_dir, audits, record=_record_with(disposition),
+    )
+
+    assert result["status"] == "done", (
+        f"the disposition must be carried out; got {result!r}"
+    )
+    points = _plan_on_disk(plan_dir)
+    added = [
+        point for point in points.values()
+        if point.get("title") == "新增的整仓门禁"
+    ]
+    assert len(added) == 1, (
+        f"the added whole-tree gate did not land; the plan holds "
+        f"{sorted(points)}"
+    )
+    new_point = added[0]
+    assert new_point.get("verification_phase") == 2, (
+        "a whole-tree gate written on Phase 1 would run before the parts "
+        f"it gates; got {new_point.get('verification_phase')!r}"
+    )
+    assert new_point.get("phase_order") == 2, (
+        "the new gate must run after the one already in the plan; got "
+        f"{new_point.get('phase_order')!r}"
+    )
+    assert points["VP-900"].get("phase_order") == 1, (
+        "the gate that was already in the plan must keep its order; got "
+        f"{points['VP-900']!r}"
+    )

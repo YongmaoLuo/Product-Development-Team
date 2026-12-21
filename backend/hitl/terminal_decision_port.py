@@ -29,29 +29,38 @@ What the actions call
 The door: revise the criterion
 ------------------------------
 *Revise the criterion* is the answer that says "the criterion is
-wrong, not the deliverable" — the round's failed points are marked
-**obsolete** and the round carries on without them.  The new criterion
-is written by the operator **outside** the framework (a new plan, or a
-delta of their own); this door does not invent verification points.
+wrong, not the deliverable".  **The judge decides which criterion**
+(2026-12-21): the terminal judge's answer carries a **disposition** —
+which of the round's failed points are *obsolete* (their criterion does
+not hold), which are *kept* (it still holds), and which verification
+points are *added* in their place — and this door carries that
+disposition out.
 
 It closes in the shape the rest of the chain already speaks:
 
-* the sidecar record's ``failed_points`` become the ids to obsolete
-  (:func:`failed_vps_from_record`);
-* the ids go through the **existing delta machinery**
-  (:func:`verification_plan_delta.apply_delta_persisted`) — the plan
-  file is rewritten by the same code that rewrites it for a
-  criterion replacement, so the obsoleting keeps the same audit trail
-  and the same atomic write.  Nothing here hand-writes the plan file;
+* the disposition's obsolete and added points become a **plan delta**
+  (:func:`verification_plan_delta.PlanDelta` /
+  :func:`verification_plan_delta.apply_delta_persisted`) — the plan
+  file is rewritten by the same code that rewrites it for a criterion
+  replacement, so the change keeps the same audit trail and the same
+  atomic write.  Nothing here hand-writes the plan file, and **no
+  verification point is edited in place**: a criterion that does not
+  hold is retired and replaced, never rewritten;
 * the obsoleted points are then removed from the **root-cause chain**
   (:func:`verification.orchestrator.load_root_cause_chain` /
   :func:`verification.orchestrator.save_root_cause_chain`) — the same
   ledger the orchestrator reads, written by the same functions, so the
-  two cannot disagree about its shape.
+  two cannot disagree about its shape.  The points the judge **kept**
+  stay on it: they are still standing between the plan and the human.
 
-**Nothing obsoleted means nothing happened.**  If the delta refuses —
-the point is not in the plan, or the write fails — this method raises
-with the reason, and
+**A record without a disposition falls back to the old behaviour** —
+every failed point is obsoleted — because a decision recorded before
+the judge produced one has no disposition to read.
+
+**Nothing changed means nothing happened.**  If the delta refuses —
+the point is not in the plan, the added point is not a usable
+definition, or the write fails — this method raises with the reason,
+and
 :func:`hitl.terminal_execution.execute_terminal_decision` is what
 records it in the audit (arch decision point 5).  A silent success
 would leave the human believing the criterion was revised when the
@@ -115,9 +124,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 __all__ = [
     "DefaultTerminalDecisionPort",
@@ -125,6 +135,8 @@ __all__ = [
     "failed_vps_from_record",
     "resolve_tool_cwd",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +377,90 @@ def failed_vps_from_record(record: Any) -> List[Dict[str, Any]]:
             }
         )
     return failed_vps
+
+
+#: The reason a point is marked obsolete when the record carries **no**
+#: disposition.
+#:
+#: 2026-12-21: the disposition is the judge's own answer now, and it
+#: says *why* each point is retired.  A record written before that —
+#: an old decision, a round that never produced an analysis — has no
+#: disposition to read, so the fallback retires the round's failed
+#: points under this reason, which says plainly that nobody said why.
+_LEGACY_OBSOLETE_REASON = (
+    "the operator revised the criterion — the round's failure was "
+    "accepted and the criterion is written outside the framework "
+    "(legacy record: no disposition was produced by the judge)"
+)
+
+
+def _disposition_from_record(record: Any) -> Optional[Dict[str, Any]]:
+    """The record's disposition, or ``None`` when the record carries none.
+
+    The disposition lives in the sidecar record's ``analysis`` — the
+    judge's own answer, kept verbatim next to the decision it produced.
+    A record from before the disposition existed, a record whose
+    analysis was never produced (``analysis`` is ``None``), and a
+    record whose analysis has no disposition all read as "no
+    disposition": the caller then falls back to the old behaviour.
+    """
+    if not isinstance(record, Mapping):
+        return None
+    analysis = record.get("analysis")
+    if not isinstance(analysis, Mapping):
+        return None
+    disposition = analysis.get("disposition")
+    if not isinstance(disposition, Mapping):
+        return None
+    return dict(disposition)
+
+
+def _disposition_delta(
+    disposition: Mapping[str, Any],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The disposition as a delta: ``(added, obsoleted)``.
+
+    **The added points are complete definitions** — a title, an
+    expected result, a method and the reason they are added — because
+    they are going to be executed, not read.  Their method payload
+    (``request`` / ``assertions`` / ``ci_entry`` / ``target_url``)
+    rides along untouched; the delta machinery owns which keys survive
+    into the plan file.
+
+    The **obsoleted** points are ``{"id", "reason"}`` pairs: the id is
+    the point, the reason is the audit trail that says why it went.
+    """
+    added: List[Dict[str, Any]] = []
+    raw_added = disposition.get("add")
+    if isinstance(raw_added, (list, tuple)):
+        for item in raw_added:
+            if not isinstance(item, Mapping):
+                continue
+            entry = {str(key): value for key, value in item.items()}
+            if not str(entry.get("title") or "").strip():
+                continue
+            added.append(entry)
+
+    obsoleted: List[Dict[str, Any]] = []
+    raw_obsolete = disposition.get("obsolete")
+    if isinstance(raw_obsolete, (list, tuple)):
+        for item in raw_obsolete:
+            if not isinstance(item, Mapping):
+                continue
+            vp_id = str(item.get("id") or "").strip()
+            if not vp_id:
+                continue
+            reason = str(item.get("reason") or "").strip()
+            obsoleted.append(
+                {
+                    "id": vp_id,
+                    "reason": reason or (
+                        "the terminal judge obsolete this verification "
+                        "point — its criterion does not hold"
+                    ),
+                }
+            )
+    return added, obsoleted
 
 
 def _default_write_tasks(plan_id: str, rows: List[Dict[str, Any]]) -> None:
@@ -744,48 +840,65 @@ class DefaultTerminalDecisionPort:
     # -- the criterion door ----------------------------------------------
 
     def revise_criterion(self, plan_id: str, record: Any = None) -> int:
-        """Obsolete the round's failed points; return how many.
+        """Carry out the round's disposition; return how many changed.
 
         This is the *revise the criterion* answer, carried out:
 
-        1. the record's failed points become the ids to obsolete
-           (:func:`failed_vps_from_record`);
-        2. the ids go through the **existing delta machinery**
+        1. the **disposition** — the judge's own answer, kept in the
+           sidecar record's ``analysis`` — says what happens to the
+           round's failed points: which are **obsolete** (their
+           criterion does not hold), which are **kept** (it still
+           holds), and which verification points are **added** in
+           their place;
+        2. the obsolete and added points go through the **existing
+           delta machinery**
            (:func:`verification_plan_delta.apply_delta_persisted`) — the
-           plan file is rewritten by the same code that rewrites it for
-           a criterion replacement, so the obsoleting keeps the same
+           plan file is rewritten by the same code that rewrites it
+           for a criterion replacement, so the change keeps the same
            audit trail (``obsolete`` / ``obsolete_reason`` /
-           ``obsoleted_round``) and the same atomic write.  The plan
-           file is **not** hand-written here;
+           ``obsoleted_round``, ``added_reason`` / ``added_round``) and
+           the same atomic write.  The plan file is **not** hand-written
+           here, and no verification point is edited in place: a
+           criterion that does not hold is retired and replaced, never
+           rewritten;
         3. the obsoleted points are removed from the **root-cause
            chain** (:func:`_clear_chain_entries`) — the same ledger the
-           orchestrator reads, written by the same functions.
+           orchestrator reads, written by the same functions.  The
+           points the judge **kept** stay on it: they are still
+           standing between the plan and the human.
 
-        The new criterion itself is **not** written here: it is the
-        operator's work, outside the framework (a new plan, or a delta
-        of their own).  What this door does is take the broken
-        criterion out of the round's way and leave a record of why.
+        The **count** is what actually changed: the points obsoleted
+        plus the points added.
 
-        **Nothing obsoleted means nothing happened.**  When the delta
-        refuses — the point is not in the plan, or the write fails —
-        this method raises with the reason instead of returning zero:
-        a silent zero would read as "the criterion was revised" while
-        the plan still carries it.  The failure is recorded by
+        **A record without a disposition falls back to the old
+        behaviour** (2026-12-21): the round's failed points are all
+        obsoleted, under a reason that says nobody said why.  That is
+        the shape of a decision recorded before the judge produced a
+        disposition — and of a round that never produced an analysis at
+        all.
+
+        **Nothing changed means nothing happened.**  When the delta
+        refuses — the point is not in the plan, the added point is not
+        a usable definition, or the write fails — this method raises
+        with the reason instead of returning zero: a silent zero would
+        read as "the criterion was revised" while the plan still
+        carries it.  The failure is recorded by
         :func:`hitl.terminal_execution.execute_terminal_decision` (arch
         decision point 5).
         """
         from verification_plan_delta import PlanDelta, apply_delta_persisted
 
-        failed_vps = failed_vps_from_record(record)
-        vp_ids: List[str] = []
-        for failed_vp in failed_vps:
-            vp_id = str(failed_vp.get("id") or "").strip()
-            if vp_id and vp_id not in vp_ids:
-                vp_ids.append(vp_id)
-        if not vp_ids:
-            raise ValueError(
-                "the record names no failed verification point to revise"
-            )
+        disposition = _disposition_from_record(record)
+        if disposition is None:
+            added, obsoleted = self._legacy_revision(record)
+        else:
+            added, obsoleted = _disposition_delta(disposition)
+            if not added and not obsoleted:
+                raise ValueError(
+                    "the disposition carries nothing to revise — it "
+                    "obsoletes no failed verification point and adds no "
+                    "new one"
+                )
 
         plan_dir = Path(self._plan_dir_of(plan_id))
         plan_file = plan_dir / "verification_plan.json"
@@ -808,40 +921,137 @@ class DefaultTerminalDecisionPort:
             )
 
         round_number = _record_round_number(record) or 1
-        delta = PlanDelta(
-            added=[],
-            obsoleted=[
-                {
-                    "id": vp_id,
-                    "reason": (
-                        "the operator revised the criterion — the round's "
-                        "failure was accepted and the criterion is written "
-                        "outside the framework"
-                    ),
-                }
-                for vp_id in vp_ids
-            ],
-        )
+        delta = PlanDelta(added=added, obsoleted=obsoleted)
         summary = apply_delta_persisted(
             plan_file, plan_data, delta, round_number,
             expected_digest=digest,
+            post_apply=self._delta_phase_guard,
         )
-        obsoleted = [
+        obsoleted_ids = [
             str(entry.get("id"))
             for entry in (summary.get("obsoleted") or [])
             if isinstance(entry, Mapping) and entry.get("id")
         ]
-        if not obsoleted:
+        added_ids = [
+            str(entry.get("id"))
+            for entry in (summary.get("added") or [])
+            if isinstance(entry, Mapping) and entry.get("id")
+        ]
+        if not obsoleted_ids and not added_ids:
             # The delta refused: the plan file is untouched, and
             # nothing may be claimed about it.
+            asked = ", ".join(
+                entry["id"] for entry in obsoleted if entry.get("id")
+            )
+            if asked:
+                raise RuntimeError(
+                    "the plan delta changed nothing — the failed "
+                    f"verification point(s) {asked} are not in the plan, "
+                    "or the plan refused the change"
+                )
             raise RuntimeError(
-                "the plan delta obsoleted nothing — the failed "
-                f"verification point(s) {', '.join(vp_ids)} are not in "
-                "the plan, or the plan refused the change"
+                "the plan delta changed nothing — the added verification "
+                "point(s) were refused as incomplete definitions, or the "
+                "plan refused the change"
+            )
+        rejected = summary.get("rejected_definitionless") or []
+        if rejected:
+            logger.warning(
+                "[terminal-decision] plan %s: %d added verification "
+                "point(s) were dropped as incomplete definitions: %s",
+                plan_id,
+                len(rejected),
+                ", ".join(
+                    str(entry.get("title") or "?")
+                    for entry in rejected
+                    if isinstance(entry, Mapping)
+                ),
             )
 
-        self._clear_chain_entries(plan_dir, obsoleted)
-        return len(obsoleted)
+        # Only the **obsoleted** points come off the chain: the ones the
+        # judge kept are still standing between the plan and the human.
+        self._clear_chain_entries(plan_dir, obsoleted_ids)
+        return len(obsoleted_ids) + len(added_ids)
+
+    def _legacy_revision(
+        self, record: Any,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """The fallback revision: obsolete every failed point.
+
+        Used when the record carries no disposition — a decision
+        recorded before the judge produced one, or a round that never
+        produced an analysis.  Nothing is added: there is no new
+        criterion to write, and the framework does not invent one.
+        """
+        failed_vps = failed_vps_from_record(record)
+        vp_ids: List[str] = []
+        for failed_vp in failed_vps:
+            vp_id = str(failed_vp.get("id") or "").strip()
+            if vp_id and vp_id not in vp_ids:
+                vp_ids.append(vp_id)
+        if not vp_ids:
+            raise ValueError(
+                "the record names no failed verification point to revise"
+            )
+        obsoleted = [
+            {"id": vp_id, "reason": _LEGACY_OBSOLETE_REASON}
+            for vp_id in vp_ids
+        ]
+        return [], obsoleted
+
+    @staticmethod
+    def _delta_phase_guard(
+        candidate: Dict[str, Any], summary: Dict[str, Any],
+    ) -> None:
+        """The added points' phases, made self-consistent before the write.
+
+        A newly added ``e2e`` / ``full_ci`` point declares "I am the
+        whole-tree gate" by its method; written on Phase 1 it would run
+        before the parts it gates.  The framework's own phase semantics
+        (:mod:`verification_phases`) read that declaration and move the
+        point to Phase 2 — here it is applied to the **added** points
+        only, because the points that were already in the plan are not
+        this decision's business.
+        """
+        added_ids = {
+            str(entry.get("id"))
+            for entry in (summary.get("added") or [])
+            if isinstance(entry, Mapping) and entry.get("id")
+        }
+        if not added_ids:
+            return
+        try:
+            from verification_phases import (
+                ORDER_FIELD,
+                PHASE_FINAL_GATE,
+                is_final_gate,
+            )
+            from verification_subagent import PHASE_2_ONLY_METHODS
+        except Exception:  # noqa: BLE001 - the phases stay as they are
+            return
+
+        points = [
+            vp for vp in (candidate.get("verification_points") or [])
+            if isinstance(vp, Mapping)
+        ]
+        next_order = 1
+        for vp in points:
+            if not is_final_gate(vp):
+                continue
+            raw_order = vp.get(ORDER_FIELD)
+            if isinstance(raw_order, int) and not isinstance(raw_order, bool):
+                next_order = max(next_order, raw_order + 1)
+        for vp in points:
+            if str(vp.get("id")) not in added_ids:
+                continue
+            method = str(vp.get("verification_method") or "").strip()
+            if method not in PHASE_2_ONLY_METHODS:
+                continue
+            if is_final_gate(vp):
+                continue
+            vp["verification_phase"] = PHASE_FINAL_GATE
+            vp[ORDER_FIELD] = next_order
+            next_order += 1
 
     def _clear_chain_entries(self, plan_dir: Path, vp_ids: List[str]) -> None:
         """Take the given points off the root-cause chain.
