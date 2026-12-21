@@ -4015,6 +4015,22 @@ class TasksGenerator:
     #   Its lookbehind refuses a dot that follows a path character, so a
     #   dotted spelling is only taken on its own — ``foo/.github/x.yml``
     #   stays branch 1's business (branch 1 already matches it whole).
+    #   Its lookahead refuses a dot that is followed by ``/`` or ``.``:
+    #   ``./backend/main.py`` / ``../scripts/run.sh`` / ``...main.py``
+    #   are *relative-path prefixes*, not directories whose name starts
+    #   with a dot.  The prefix belongs to the way the path was written,
+    #   not to the path: a scope entry names ``backend/main.py``, and
+    #   ``./backend/main.py`` would cover nothing.  Those fall back to
+    #   branch 1, which drops the prefix (see below).
+    #
+    # The optional prefix outside the capture group (2026-12-21) is what
+    # makes that fallback reach ``files_to_modify``: ``./backend/main.py``
+    # is matched *with* its prefix — so the match no longer starts right
+    # after a ``/`` and the caller's "the match is preceded by a slash"
+    # guard (which is there for absolute paths) does not drop it — but
+    # the prefix is outside the group, so group 1 is the bare path
+    # ``backend/main.py``.  Without it the guard would read the ``/`` of
+    # ``./`` as the root of an absolute path and drop the file.
     #
     # Branch 1 is deliberately left intact: it is what makes an absolute
     # path come back *without* its leading slash (``/Users/x/y.py`` →
@@ -4022,8 +4038,10 @@ class TasksGenerator:
     # slash" guard drops. Both branches live inside one capture group, so
     # ``match.group(1)`` is the path either way.
     _PATH_REGEX = re.compile(
+        r"(?:\.{1,2}/)?"
         r"(\b[a-zA-Z0-9_./-]+\." + _PATH_EXTENSIONS + r"\b"
-        r"|(?<![A-Za-z0-9_./-])\.[a-zA-Z0-9_./-]*\." + _PATH_EXTENSIONS + r"\b)"
+        r"|(?<![A-Za-z0-9_./-])\.(?![/.])[a-zA-Z0-9_./-]*\."
+        + _PATH_EXTENSIONS + r"\b)"
     )
 
     # 2026-09-15: extensionless module paths (``backend/failure_miner/

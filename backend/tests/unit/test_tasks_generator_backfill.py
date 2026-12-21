@@ -436,6 +436,82 @@ def test_path_regex_matches_a_dotted_path_whole():
 
 
 # ---------------------------------------------------------------------------
+# 2026-12-21: a relative-path prefix is not part of the path
+# ---------------------------------------------------------------------------
+#
+# The dotted-directory branch also swallowed the relative-path
+# prefixes: ``./backend/main.py`` came back whole, and
+# ``../scripts/frontend-prod.sh`` with its ``../``.  A scope entry
+# names the path *without* the prefix (``backend/``, ``scripts/``), so
+# the prefixed form matches no scope — the same ``scope_violation``
+# the dotted directory was, one shape later.  The prefix must not
+# travel into the extracted path.
+
+
+def test_backfill_drops_a_relative_path_prefix(gen):
+    """``./backend/main.py`` is the path ``backend/main.py``."""
+    tasks = [
+        {
+            "id": "1",
+            "title": "main",
+            "description": "修改 ./backend/main.py 里的入口。",
+            "files_to_modify": [],
+        }
+    ]
+    out = gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "backend/main.py" in files, f"got: {files}"
+    assert "./backend/main.py" not in files, (
+        "a relative-path prefix is not part of the path; got: "
+        f"{files}"
+    )
+
+
+def test_backfill_drops_a_parent_relative_path_prefix(gen):
+    """``../scripts/frontend-prod.sh`` is ``scripts/frontend-prod.sh``.
+
+    This is the shape a real description used: the 20261117-Tailscale
+    plan's task 8 wrote ``../scripts/frontend-prod.sh`` in its 修改位置
+    section, and the file it declared was
+    ``scripts/frontend-prod.sh``.
+    """
+    tasks = [
+        {
+            "id": "1",
+            "title": "frontend prod",
+            "description": "修改 ../scripts/frontend-prod.sh 里的前端产物路径。",
+            "files_to_modify": [],
+        }
+    ]
+    out = gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "scripts/frontend-prod.sh" in files, f"got: {files}"
+    assert "../scripts/frontend-prod.sh" not in files, (
+        "a parent-relative prefix is not part of the path; got: "
+        f"{files}"
+    )
+
+
+def test_backfill_drops_an_ellipsis_prefix(gen):
+    """``...main.py`` is the path ``main.py``."""
+    tasks = [
+        {
+            "id": "1",
+            "title": "main",
+            "description": "修改 ...main.py 里的入口。",
+            "files_to_modify": [],
+        }
+    ]
+    out = gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "main.py" in files, f"got: {files}"
+    assert "...main.py" not in files, (
+        "an ellipsis is not part of the path; got: "
+        f"{files}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # The same fix, end to end: the public entry point and the scope check
 # ---------------------------------------------------------------------------
 #
@@ -530,6 +606,61 @@ def test_generate_writes_the_dotted_path_it_found_in_the_description(
     files = written["tasks"][0]["files_to_modify"]
     assert DOTTED_PATH in files, f"got: {files}"
     assert DOTTED_TWIN not in files, f"got: {files}"
+    assert tool.stages == ["estimate", "synthesis"], (
+        "a list that stays inside its scope must not cost a rewrite; got: "
+        f"{tool.stages}"
+    )
+
+
+def test_generate_writes_the_unprefixed_path_it_found_in_the_description(
+    tmp_path, monkeypatch,
+):
+    """A relative-path prefix must not cost the round either.
+
+    The scope map names a directory (``backend/``); the description
+    names the file through a prefix (``./backend/main.py``).  The list
+    the generator writes must carry the path the scope covers, and the
+    scope check must find nothing to complain about.
+    """
+    from tasks_generator import TasksGenerator
+
+    monkeypatch.setattr(
+        TasksGenerator, "_run_preflight_gate", lambda self: None,
+    )
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    tool = _ScopeFakeTool(
+        {"scopes": [{"scope_key": "T1", "files": ["backend/"]}]},
+        {
+            "requirement": "调整服务入口的启动参数",
+            "tasks": [
+                {
+                    "id": "1",
+                    "title": "调整服务入口的启动参数",
+                    "description": "修改 ./backend/main.py 里的入口。",
+                    "files_to_modify": [],
+                    "scope_key": "T1",
+                    "depends_on": [],
+                    "test_command": "pytest backend/tests/unit",
+                }
+            ],
+        },
+    )
+    gen = TasksGenerator(
+        coding_tool=tool,
+        plan_dir=plan_dir,
+        self_review_enabled=False,
+        import_mode=False,
+    )
+
+    gen.generate()
+
+    written = json.loads(
+        (plan_dir / "tasks.json").read_text(encoding="utf-8")
+    )
+    files = written["tasks"][0]["files_to_modify"]
+    assert "backend/main.py" in files, f"got: {files}"
+    assert "./backend/main.py" not in files, f"got: {files}"
     assert tool.stages == ["estimate", "synthesis"], (
         "a list that stays inside its scope must not cost a rewrite; got: "
         f"{tool.stages}"
