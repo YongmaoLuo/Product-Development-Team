@@ -8,7 +8,7 @@ description: |
   PRD references decisions that belong at this layer. Skips for single-file
   scripts, prototypes with pre-fixed stacks, or when the user has already
   supplied the architecture.
-license: MIT
+license: Apache-2.0
 compatibility: opencode
 metadata:
   author: "Autonomous Coding System"
