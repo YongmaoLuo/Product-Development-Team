@@ -345,6 +345,87 @@ def test_concrete_file_conflict_still_serialises():
     assert [t.id for m in micro_layers for t in m] == ["a", "b"]
 
 
+def test_a_directory_claim_conflicts_with_a_file_under_it():
+    """A subtree claim and a file inside it name the same bytes.
+
+    2026-12-21. The conflict graph used to intersect the raw
+    ``files_to_modify`` entries, so ``backend/app/db/`` and
+    ``backend/app/db/schema.py`` looked like two different keys and the
+    two tasks were scheduled in parallel — one of them was going to
+    write over the other.
+    """
+    tasks = [
+        _st("a", files=["backend/app/db/"]),
+        _st("b", files=["backend/app/db/schema.py"]),
+    ]
+    outer = _build_layers(tasks)
+    micro_layers = outer[0]
+    assert len(micro_layers) == 2, (
+        f"a directory claim and a file under it must serialise into 2 "
+        f"micro layers; got {len(micro_layers)}"
+    )
+    assert [t.id for m in micro_layers for t in m] == ["a", "b"]
+
+
+def test_a_file_claim_conflicts_with_a_directory_claim_above_it():
+    """The same pair in the other order serialises too.
+
+    Overlap is symmetric: the file is under the directory, so whichever
+    task the planner meets first, the second one waits.
+    """
+    tasks = [
+        _st("a", files=["backend/app/db/schema.py"]),
+        _st("b", files=["backend/app/db/"]),
+    ]
+    outer = _build_layers(tasks)
+    micro_layers = outer[0]
+    assert len(micro_layers) == 2, (
+        f"a file claim and a directory claim above it must serialise; "
+        f"got {len(micro_layers)} micro layers"
+    )
+    assert [t.id for m in micro_layers for t in m] == ["a", "b"]
+
+
+def test_two_different_files_in_one_directory_stay_parallel():
+    """Sharing a DIRECTORY is not sharing a file.
+
+    The rule the whole micro-layer split rests on: two tasks that touch
+    different files run at the same time, even when their files sit
+    next to each other. A subtree claim must not swallow that.
+    """
+    tasks = [
+        _st("a", files=["backend/app/db/one.py"]),
+        _st("b", files=["backend/app/db/two.py"]),
+    ]
+    outer = _build_layers(tasks)
+    micro_layers = outer[0]
+    assert len(micro_layers) == 1, (
+        f"two different files must stay in one parallel micro layer; "
+        f"got {len(micro_layers)}"
+    )
+    assert sorted(t.id for t in micro_layers[0]) == ["a", "b"]
+
+
+def test_a_directory_claim_does_not_conflict_with_a_sibling_prefix():
+    """``backend/app/db/`` is not ``backend/app/db2/``.
+
+    The boundary is the path separator. A bare-prefix rule would
+    serialise two independent tasks and, worse, would let one of them
+    claim a tree the plan never named.
+    """
+    tasks = [
+        _st("a", files=["backend/app/db/"]),
+        _st("b", files=["backend/app/db2/other.py"]),
+    ]
+    outer = _build_layers(tasks)
+    micro_layers = outer[0]
+    assert len(micro_layers) == 1, (
+        f"a sibling directory is not part of the claim; got "
+        f"{len(micro_layers)} micro layers"
+    )
+    assert sorted(t.id for t in micro_layers[0]) == ["a", "b"]
+
+
 def test_sentinel_does_not_conflict_with_concrete_file_task():
     """A sentinel task and a concrete-file task share no key → parallel."""
     from task import UNKNOWN_MODIFICATIONS_SENTINEL

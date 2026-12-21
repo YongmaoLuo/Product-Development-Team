@@ -234,40 +234,70 @@ def test_the_batch_is_taken_in_sorted_order(agent_with_broker):
 
 
 # ---------------------------------------------------------------------------
-# the directory guard (1c)
+# the directory claim (2026-12-21)
 # ---------------------------------------------------------------------------
-def test_a_directory_declaration_fails_before_anything_is_locked(agent_with_broker):
-    """A directory is neither a lock key nor a permission, so it is refused.
+def test_a_directory_declaration_is_a_claim_on_the_subtree(agent_with_broker):
+    """A directory entry is legal, and it claims the files under it.
 
-    Locking it would create a lock nobody could ever contend on (every
-    task locks the same directory name, while the files inside it stay
-    unlocked), and allowing it would grant no write at all, because the
-    guard matches declarations exactly. Failing here says the true thing:
-    the declaration is not a list of files.
+    The old contract refused a directory outright, on the grounds that
+    a directory "cannot be locked" and "cannot authorise a write". Both
+    are now true in the other direction: a directory claim is locked as a
+    subtree claim and it authorises exactly the files under it. A task
+    that is going to build a greenfield tree has to be able to say so.
     """
     agent, broker = agent_with_broker
     (agent.project_dir / "backend").mkdir(parents=True, exist_ok=True)
 
     task = _task("t1", ["backend", "a.py"])
-    with pytest.raises(RuntimeError) as exc:
-        agent._pre_task_lock_hook(task)
+    files, handle = agent._pre_task_lock_hook(task)
+    try:
+        assert files == ["backend", "a.py"]
+        assert broker.held("t1") == ["a.py", "backend"], (
+            f"the directory claim was not taken: {broker.held('t1')!r}"
+        )
+    finally:
+        agent._post_task_lock_hook("t1", files, handle)
 
-    assert "files_to_modify must name files, not directories" in str(exc.value)
-    assert "backend" in str(exc.value)
-    assert broker.held("t1") == [], (
-        "the directory check must run BEFORE acquisition, or the sibling "
-        "file would still have been locked"
-    )
 
-
-def test_a_directory_declaration_is_refused_even_when_it_is_the_only_entry(
-    agent_with_broker,
-):
-    """It is not a mixed-list edge case; on its own it is still wrong."""
+def test_a_directory_declaration_alone_is_still_a_claim(agent_with_broker):
+    """It is not a mixed-list edge case; on its own it is still legal."""
     agent, broker = agent_with_broker
     (agent.project_dir / "backend").mkdir(parents=True, exist_ok=True)
-    with pytest.raises(RuntimeError):
-        agent._pre_task_lock_hook(_task("t1", ["backend"]))
+
+    files, handle = agent._pre_task_lock_hook(_task("t1", ["backend"]))
+    try:
+        assert files == ["backend"]
+        assert broker.held("t1") == ["backend"]
+    finally:
+        agent._post_task_lock_hook("t1", files, handle)
+
+
+def test_a_degenerate_directory_declaration_fails_before_anything_is_locked(
+    agent_with_broker,
+):
+    """The project root is not a claim; it is everything, which is nothing.
+
+    A directory claim that names the project root (or an empty string,
+    or an absolute path, or a path with a ``..``) would widen the task's
+    claim to the whole workspace. It is refused explicitly, before any
+    lock is taken, and the refusal says what is wrong.
+
+    Only the project-root spellings are exercised here: the others are
+    already refused by the ``SubTask`` model, which is the earlier and
+    stricter gate. ``backend/file_claims.py`` carries the full list.
+    """
+    agent, broker = agent_with_broker
+    (agent.project_dir / "backend").mkdir(parents=True, exist_ok=True)
+
+    for entry in (".", "./"):
+        with pytest.raises(RuntimeError) as exc:
+            agent._pre_task_lock_hook(_task("t1", [entry, "a.py"]))
+        assert "目录声明不能是项目根" in str(exc.value), str(exc.value)
+
+    assert broker.held("t1") == [], (
+        "the degenerate-claim check must run BEFORE acquisition, or the "
+        "sibling file would still have been locked"
+    )
 
 
 # ---------------------------------------------------------------------------

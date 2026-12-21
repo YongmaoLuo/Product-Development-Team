@@ -5,9 +5,9 @@ The accident this pins down
 ``AutonomousAgent._run_task_with_provider_slot`` calls
 ``_pre_task_lock_hook`` — the in-memory conflict check plus the OS
 file-lock acquisition — before ``_execute_task_with_retry``.  A task
-whose ``files_to_modify`` names a DIRECTORY (e.g. ``backend/.venv``)
-makes that hook raise ``RuntimeError("files_to_modify must name files,
-not directories: ...")``.
+whose ``files_to_modify`` cannot be honoured (it named a DIRECTORY,
+back then; since 2026-12-21 it has to name the PROJECT ROOT) makes
+that hook raise ``RuntimeError("目录声明不能是项目根、...")``.
 
 That raise used to unwind straight past ``_execute_task_with_retry`` —
 the only place that records a task verdict — so the task stayed
@@ -224,18 +224,22 @@ def _no_backoff_sleep(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_directory_declaration_fails_task_and_records_reason(tmp_path):
-    """A directory in ``files_to_modify`` ends as a FAILED task.
+    """A declaration that cannot be honoured ends as a FAILED task.
 
-    Uses the REAL pre-task lock hook: the directory check lives there,
-    and it is the production path that produced 13.5 hours of zero LLM
-    calls.
+    Uses the REAL pre-task lock hook: the check lives there, and it is
+    the production path that produced 13.5 hours of zero LLM calls.
+
+    Since 2026-12-21 a directory declaration is LEGAL — it claims the
+    subtree it names.  What the hook still refuses is a DEGENERATE one:
+    a directory claim on the PROJECT ROOT, which would widen the task's
+    permission to the whole workspace.
     """
     project_dir = tmp_path / "project"
     (project_dir / "backend" / ".venv").mkdir(parents=True)
 
     logger = _RecordingLogger()
     agent = _build_agent(project_dir, logger=logger)
-    task = _register(agent, _make_task(files=["backend/.venv"]))
+    task = _register(agent, _make_task(files=["./"]))
 
     controller = _RecordingController()
     result = await agent._run_task_with_provider_slot(task, controller, None)
@@ -246,7 +250,7 @@ async def test_directory_declaration_fails_task_and_records_reason(tmp_path):
     )
     assert task.failure_reason is not None
     assert task.failure_reason.startswith(
-        "dispatch_error: files_to_modify must name files"
+        "dispatch_error: 目录声明不能是项目根"
     ), (
         "the failure_reason must carry the ORIGINAL hook message behind "
         f"the dispatch_error prefix, got {task.failure_reason!r}"
@@ -565,10 +569,15 @@ async def test_infinite_backoff_env_does_not_hang_dispatch(tmp_path, monkeypatch
 
     Walks the SAME path as
     :func:`test_directory_declaration_fails_task_and_records_reason` —
-    a directory in ``files_to_modify`` makes the pre-task lock hook
+    a declaration the pre-task lock hook cannot honour makes it
     raise — with ``PDT_DISPATCH_RETRY_BACKOFF_SECONDS=inf`` in the
     environment.  The dispatch must still converge to the terminal
     verdict, and it must do so well inside the timeout.
+
+    Since 2026-12-21 a directory declaration is LEGAL — it claims the
+    subtree it names — so the declaration used here is a DEGENERATE
+    one: ``./`` names the PROJECT ROOT, which would widen the task's
+    permission to the whole workspace, and the hook refuses it.
     """
     project_dir = tmp_path / "project"
     (project_dir / "backend" / ".venv").mkdir(parents=True)
@@ -577,7 +586,7 @@ async def test_infinite_backoff_env_does_not_hang_dispatch(tmp_path, monkeypatch
 
     logger = _RecordingLogger()
     agent = _build_agent(project_dir, logger=logger)
-    task = _register(agent, _make_task(files=["backend/.venv"]))
+    task = _register(agent, _make_task(files=["./"]))
 
     controller = _RecordingController()
     result = await asyncio.wait_for(
@@ -591,7 +600,7 @@ async def test_infinite_backoff_env_does_not_hang_dispatch(tmp_path, monkeypatch
     )
     assert task.failure_reason is not None
     assert task.failure_reason.startswith(
-        "dispatch_error: files_to_modify must name files"
+        "dispatch_error: 目录声明不能是项目根"
     ), (
         "the failure_reason must carry the ORIGINAL hook message behind "
         f"the dispatch_error prefix, got {task.failure_reason!r}"

@@ -222,21 +222,141 @@ def test_a_declaration_matches_exactly_and_never_by_prefix(workspace, broker):
         assert code == 2, f"{target} was allowed by a prefix match: {stderr!r}"
 
 
-def test_a_directory_declaration_matches_nothing(workspace, broker):
-    """A directory entry authorises no file, loudly.
+def test_a_directory_declaration_authorises_the_files_under_it(workspace, broker):
+    """A directory entry is a claim on a subtree, and it means it.
 
-    This is deliberate and it is the safe direction. A directory that
-    matched everything under it would restore the exact hole this closes
-    (looks allowed, holds no lock); failing instead tells the task its
-    declaration is incomplete, which is true. ``agent`` refuses a
-    directory declaration before it ever locks one, on the same grounds.
+    2026-12-21. This used to be refused, on the grounds that a directory
+    "matches nothing" — which left a task that was going to build a
+    greenfield tree (``backend/app/db/``) with no legal way to say so.
+    The directory claim covers the files under it and nothing else.
+    """
+    code, stderr = _run_hook(
+        workspace, workspace["project"] / "backend" / "app" / "db" / "schema.py",
+        allowed=["backend/app/db/"],
+    )
+    assert code == 0, stderr
+
+
+def test_a_directory_declaration_does_not_authorise_a_sibling_prefix(
+    workspace, broker,
+):
+    """The boundary is the path separator, not the characters.
+
+    ``backend/app/db/`` covers ``backend/app/db/schema.py``. It does NOT
+    cover ``backend/app/db2/x.py``: that is a different directory, and a
+    bare-prefix rule would hand the permission to a tree the plan never
+    named.
+    """
+    code, stderr = _run_hook(
+        workspace, workspace["project"] / "backend" / "app" / "db2" / "x.py",
+        allowed=["backend/app/db/"],
+    )
+    assert code == 2, stderr
+    assert "did not declare" in stderr
+
+
+def test_an_existing_directory_without_a_trailing_slash_is_a_claim(
+    workspace, broker,
+):
+    """``backend`` names a directory that exists, so it claims it.
+
+    The trailing slash is not the only way to say "directory" — an entry
+    that resolves to an existing directory under the project dir says the
+    same thing, and the plan author should not have to know that.
     """
     code, stderr = _run_hook(
         workspace, workspace["project"] / "backend" / "a.py",
         allowed=["backend"],
     )
+    assert code == 0, stderr
+
+
+def test_a_degenerate_directory_declaration_authorises_nothing(workspace, broker):
+    """The project root is not a permission.
+
+    A directory claim that names the project root would authorise every
+    write in the workspace. The executor refuses such a declaration
+    outright; the guard, which is the last line, refuses to act on it.
+    """
+    code, stderr = _run_hook(
+        workspace, workspace["project"] / "backend" / "a.py",
+        allowed=["./"],
+    )
     assert code == 2, stderr
     assert "did not declare" in stderr
+
+
+def test_a_doubled_separator_is_read_the_way_the_shared_module_reads_it(
+    workspace, broker,
+):
+    """``.//backend/`` is the directory claim ``backend/``.
+
+    The guard is an inline copy of ``file_claims`` — it runs as a
+    standalone process and cannot import the backend package — so the
+    two have to normalise the same way.  They did not: the shared
+    module collapses the doubled separator BEFORE it strips the leading
+    ``./``, and the guard did it the other way round, so ``.//backend/``
+    became ``/backend/`` — an absolute path — and the guard skipped a
+    claim the shared module reads as the directory ``backend``.
+
+    The divergence only ever denied a write the shared module allows,
+    so it was an over-denial rather than a privilege widening.  Both
+    sides now normalise in the shared module's order, and this row
+    pins the agreement.
+    """
+    import file_claims
+
+    assert file_claims.classify_entry(".//backend/") == ("dir", "backend")
+
+    code, stderr = _run_hook(
+        workspace, workspace["project"] / "backend" / "a.py",
+        allowed=[".//backend/"],
+    )
+    assert code == 0, stderr
+
+
+@pytest.mark.parametrize(
+    "entry,expected,target",
+    [
+        # (declaration, what the shared module says it is, what it covers)
+        (".//backend/", ("dir", "backend"), "backend/a.py"),
+        ("./backend/", ("dir", "backend"), "backend/a.py"),
+        ("backend/app/./db/", ("dir", "backend/app/db"), "backend/app/db/schema.py"),
+        ("backend/./x.py", ("file", "backend/x.py"), "backend/x.py"),
+        ("./backend/x.py", ("file", "backend/x.py"), "backend/x.py"),
+    ],
+)
+def test_the_guard_and_the_shared_module_read_a_declaration_the_same_way(
+    workspace, broker, entry, expected, target,
+):
+    """The two implementations must agree on what a declaration MEANS.
+
+    The guard is an inline copy of ``file_claims`` — it runs as a
+    standalone process and cannot import the backend package — so any
+    difference in normalisation is a difference in PERMISSION: a
+    declaration the shared module reads as one claim is read by the
+    guard as another, and the two gates then answer "may this task
+    write here?" differently for the same declaration.
+
+    ``backend/./x.py`` and ``backend/x.py`` are the same file, and the
+    shared module now says so (2026-12-21, PR review pass-2 finding B).
+    The guard used to collapse the "." segment on its own while the
+    shared module kept it, so the two disagreed about the same
+    declaration.
+    """
+    import file_claims
+
+    assert file_claims.classify_entry(entry) == expected, (
+        f"the shared module reads {entry!r} as something else"
+    )
+
+    code, stderr = _run_hook(
+        workspace, workspace["project"] / target, allowed=[entry],
+    )
+    assert code == 0, (
+        f"the guard does not authorise the write the shared module's "
+        f"claim covers: {stderr}"
+    )
 
 
 @pytest.mark.timeout(600)

@@ -1847,28 +1847,75 @@ if ro:
 # the touched set is a subset of the declared set, the lock set is fixed
 # before the task runs and no incremental acquisition can interleave.
 #
-# Exact match, never a directory prefix. A directory declaration would
-# silently "match" every file under it and hand back the very hole this
-# closes; failing loudly tells the task its declaration is incomplete,
-# which is the truth. Only writes INSIDE the project dir are checked:
-# plans/ and scratch space never went through the broker and still do
-# not. Deliberately BEFORE the broker acquire, so a refused write leaves
-# no broker row behind.
+# The declaration is the PERMISSION, matched by COVERAGE.
+#
+# 2026-12-21: a directory declaration is not a hole any more — it is a
+# CLAIM on the subtree it names, and it covers the files under it. The
+# boundary is the path separator: "backend/app/db/" covers
+# "backend/app/db/schema.py" and NOT "backend/app/db2/x.py", and a
+# one-file claim still covers exactly one file ("backend/a.py" never
+# authorises "backend/a.py.bak" or "backend/ab.py"). The rule below is
+# an inline copy of ``file_claims`` — this script runs as a standalone
+# process under an arbitrary ``python3``, so it cannot import the
+# backend package — and the two have to agree.
+#
+# Only writes INSIDE the project dir are checked: plans/ and scratch
+# space never went through the broker and still do not. Deliberately
+# BEFORE the broker acquire, so a refused write leaves no broker row
+# behind.
 af=os.environ.get("PDT_ALLOWED_WRITE_FILES","")
 if af and pdr and rp and inside(rp, pdr):
     try: allowed=json.loads(af)
     except Exception: allowed=None
     if allowed is not None:
-        rel=os.path.normpath(os.path.relpath(rp, pdr))
-        norm=set()
+        rel=os.path.normpath(os.path.relpath(rp, pdr)).replace("\\\\","/")
+        claims=[]
         for a in allowed:
-            a=str(a).replace("\\\\","/")
-            if a.startswith("./"): a=a[2:]
-            if os.path.isabs(a):
-                try: a=os.path.relpath(a, pdr)
+            text=str(a).strip().replace("\\\\","/")
+            # The kind comes from the ORIGINAL spelling, exactly as
+            # file_claims.normalize_entry decides it.
+            kind="file"
+            if text.endswith("/"): kind="dir"
+            # file_claims.normalize_path, in the SAME order: collapse the
+            # doubled separator, strip the leading "./", then drop the
+            # "." segments.  The other order turned ".//backend/" into
+            # "/backend/" — an absolute path — and the guard then SKIPPED
+            # a claim the shared module reads as the directory
+            # "backend"; and leaving the "." segments in turned
+            # "backend/./x.py" into a key the shared module does not
+            # have.  The two implementations have to agree (see the note
+            # above this block), and this is the shared module's order.
+            raw=text
+            while "//" in raw: raw=raw.replace("//","/")
+            while raw.startswith("./"): raw=raw[2:]
+            if "." in raw.split("/"):
+                segs=[s for s in raw.split("/") if s!="."]
+                if segs: raw="/".join(segs)
+            path=raw
+            if kind=="dir": path=path.rstrip("/")
+            # A degenerate claim authorises nothing: the project root,
+            # an empty path, a ".." segment, an absolute directory.
+            if not path or path==".": continue
+            if ".." in path.split("/"): continue
+            if os.path.isabs(path):
+                if kind=="dir": continue
+                try: path=os.path.relpath(path, pdr)
                 except Exception: continue
-            norm.add(os.path.normpath(a))
-        if rel not in norm:
+                path=path.replace("\\\\","/")
+            if kind=="file":
+                if not path or path==".": continue
+                # An entry that names an existing directory is a
+                # directory claim, whether or not it was spelled with a
+                # trailing slash.
+                if os.path.isdir(os.path.join(pdr, path)): kind="dir"
+            claims.append((kind, path))
+        ok=False
+        for kind, path in claims:
+            if kind=="dir":
+                if rel==path or rel.startswith(path+"/"): ok=True; break
+            elif rel==path:
+                ok=True; break
+        if not ok:
             # The executor classifies failures from test_reason /
             # coder_response, and this line is only ever seen by the
             # sub-agent -- which is free to paraphrase or omit it. So the

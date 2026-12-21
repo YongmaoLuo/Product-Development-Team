@@ -292,6 +292,24 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A `files_to_modify` entry may name a directory, and it is read as a
+  claim on that subtree (`backend/agent.py`, `backend/file_claims.py`,
+  `backend/coding_tool.py`, `backend/file_lock_broker.py`,
+  `backend/verification_rules.py`).**
+  Until now every entry was read as one file name and a directory entry was
+  refused, so a task building a greenfield tree (`backend/app/db/`) had no
+  legal way to declare it and was failed as an undeclared write after doing
+  the work. A directory claim (an entry ending in `/`, or naming an existing
+  directory) now covers every path below it at a path-separator boundary —
+  `backend/app/db/` covers `backend/app/db/schema.py` and not
+  `backend/app/db2/x.py`. The write guard, the undeclared-write gate, the
+  micro-layer conflict planner, the lock broker and the VP-006 audit all use
+  the same coverage/overlap rule from `backend/file_claims.py`; two claims
+  conflict when one covers the other, so a directory claim serialises with a
+  task touching a file under it while two different files in one directory
+  still run in parallel. A degenerate directory claim (project root, empty,
+  absolute, or containing `..`) is refused before any lock is taken.
+
 - **The terminal judge now says what happens to the round's failed
   verification points, and the framework carries that out
   (`backend/verification/terminal_analysis.py`,

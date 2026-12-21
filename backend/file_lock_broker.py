@@ -98,7 +98,7 @@ import socket
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:  # POSIX only. Elsewhere the broker reports itself unavailable.
     import fcntl
@@ -117,6 +117,14 @@ from file_lock_protocol import (
     request,
     socket_path,
 )
+# 2026-12-21 — what a held claim covers.
+#
+# The broker has to know the KIND of every claim it holds: a directory
+# claim on ``backend/app/db`` and a file claim on
+# ``backend/app/db/schema.py`` are two keys that name the same bytes,
+# and only the kind tells them apart.
+import file_claims
+from file_claims import CLAIM_DIR, CLAIM_FILE
 
 #: Default wait when a caller does not name one. Long enough to absorb a
 #: busy neighbouring task, short enough that a genuine deadlock surfaces
@@ -174,12 +182,51 @@ class FileLockBroker:
         self._cond = threading.Condition()
         #: task id -> {canonical key: open fd holding the flock}
         self._held: Dict[str, Dict[str, int]] = {}
+        #: canonical key -> the KIND of claim that took it ("file" or
+        #: "dir").  The key alone cannot answer the conflict question: a
+        #: directory claim on ``backend/app/db`` and a file claim on
+        #: ``backend/app/db/schema.py`` are two different keys that name
+        #: the same bytes, so the broker has to know which of them is a
+        #: subtree claim before it can say whether they conflict.
+        self._claim_kinds: Dict[str, str] = {}
+        #: task id -> {canonical key: the CLAIM reserved for that key}.
+        #:
+        #: A reservation is a claim the broker has PROMISED to a task
+        #: but has not yet recorded in ``_held``: between the moment the
+        #: broker decides a task may proceed and the moment the OS lock
+        #: file is open, the claim belongs to nobody.
+        #:
+        #: That gap is a race, and claim-overlap semantics make it a
+        #: REAL one.  Under the old exact-key semantics two tasks that
+        #: wanted the same file took the same lock file, and the OS
+        #: ``flock`` serialised them even when the broker's own
+        #: bookkeeping was out of date.  A directory claim and a file
+        #: claim under it use DIFFERENT lock files, so the OS lock
+        #: cannot close the gap for us any more: two tasks could both
+        #: pass the conflict check and both walk away holding
+        #: overlapping bytes.
+        #:
+        #: The reservation closes the gap.  It is taken under
+        #: ``self._cond`` TOGETHER WITH the conflict check, so the two
+        #: cannot interleave, and it is withdrawn the moment the claim
+        #: becomes a holding (or the attempt fails).
+        self._reserved: Dict[str, Dict[str, tuple[int, tuple[str, str]]]] = {}
+        #: The reservation token counter.  Strictly increasing and never
+        #: reused, so a token names ONE acquisition for the life of the
+        #: broker — a stale acquisition can never be mistaken for a
+        #: newer one.
+        self._reservation_seq = 0
         #: canonical key -> FIFO queue of task ids waiting for it
         self._waiting: Dict[str, List[str]] = {}
         #: task id -> the key it is currently blocked on. The wait-for
         #: edge the deadlock walk follows; absent for a task that is
         #: holding locks and not waiting on anything.
         self._waiting_for: Dict[str, str] = {}
+        #: task id -> the CLAIM it is currently blocked on, in the same
+        #: ``(kind, path)`` shape the conflict test uses.  The key alone
+        #: is not enough for the walk: a waiter blocked by somebody
+        #: else's directory claim is blocked by a key nobody holds.
+        self._waiting_claims: Dict[str, tuple[str, str]] = {}
 
         self._sock_path = socket_path(self.project_dir)
         self._server: Optional[socket.socket] = None
@@ -398,17 +445,43 @@ class FileLockBroker:
     # ------------------------------------------------------------------
     # lock operations
     # ------------------------------------------------------------------
-    def acquire(self, task_id: str, target, timeout: Optional[float] = None) -> str:
+    def acquire(
+        self,
+        task_id: str,
+        target,
+        timeout: Optional[float] = None,
+        kind: Optional[str] = None,
+    ) -> str:
         """Acquire ``target`` for ``task_id``, waiting up to ``timeout``.
 
         Returns :data:`ACQUIRED`, :data:`ALREADY_HELD` (this task already
         holds it — the mid-task re-edit case, which must not deadlock on
         its own lock), :data:`DEADLOCK` (this wait provably can never end),
         or :data:`TIMED_OUT`.
+
+        ``target`` may name a FILE or a DIRECTORY (2026-12-21).  A
+        directory target is a claim on the whole subtree it names: while
+        one task holds ``backend/app/db``, another task may not take
+        ``backend/app/db/schema.py``, and vice versa.  The kind travels
+        with the target — ``kind`` when the caller knows it, otherwise
+        the trailing ``/`` of the target string, which is how a
+        directory claim keeps its identity after the realpath has
+        flattened the path away.
+
+        A task's OWN claim never blocks it: the same task re-acquiring
+        a file inside the directory it already holds is re-entrant and
+        succeeds, because the hook acquires one concrete file per edit.
         """
         timeout = self.default_timeout if timeout is None else float(timeout)
         key = normalize_target(self.project_dir, target)
+        if kind is None:
+            kind = CLAIM_DIR if str(target).endswith("/") else CLAIM_FILE
+        claim = (kind, key)
         deadline = time.monotonic() + timeout
+        # The token that identifies THIS acquisition.  It is allocated
+        # under the condition, together with the reservation it will
+        # own, so the reservation and its owner are born together.
+        token = 0
 
         with self._cond:
             if key in self._held.get(task_id, {}):
@@ -418,13 +491,27 @@ class FileLockBroker:
                 waiters.append(task_id)
             waited = False
             while True:
-                holder = self._holder_locked(key)
+                holder = self._conflict_holder_locked(task_id, claim)
                 if holder is None and waiters[0] == task_id:
+                    # RESERVE the claim before leaving the condition.
+                    #
+                    # The conflict check above and this reservation have
+                    # to be ONE atomic step, and both happen under
+                    # ``self._cond``: between here and the moment the OS
+                    # lock file is open the claim belongs to nobody, and
+                    # a directory claim and a file claim under it use
+                    # DIFFERENT lock files — so the OS flock cannot
+                    # serialise them the way it used to serialise two
+                    # tasks that wanted the same file.
+                    self._reservation_seq += 1
+                    token = self._reservation_seq
+                    self._reserve_locked(task_id, key, claim, token)
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self._drop_waiter_locked(key, task_id)
                     self._waiting_for.pop(task_id, None)
+                    self._waiting_claims.pop(task_id, None)
                     self._cond.notify_all()
                     self._emit(
                         "file_lock_timeout",
@@ -438,44 +525,52 @@ class FileLockBroker:
                     # holder of ``key`` sees a wait-for link to us and the
                     # cycle walk can close a loop through it.
                     self._waiting_for[task_id] = key
+                    self._waiting_claims[task_id] = claim
                     self._emit(
                         "file_lock_wait",
                         {"task_id": task_id, "key": key, "held_by": holder},
                     )
-                    cycle = self._deadlock_cycle(task_id, key)
-                    if cycle is not None:
-                        # Provably stuck: nobody in the chain will release
-                        # first, so the timeout would only convert a
-                        # certain failure into a 300-second one.
-                        self._drop_waiter_locked(key, task_id)
-                        self._waiting_for.pop(task_id, None)
-                        self._cond.notify_all()
-                        self._emit(
-                            "file_lock_deadlock",
-                            {"task_id": task_id, "key": key,
-                             "held_by": holder, "cycle": cycle,
-                             # The whole wait-for graph, not just the
-                             # one cycle. The cycle names the two tasks
-                             # that are wedged; these three say what
-                             # everything else in the run is holding and
-                             # queueing for, which is what an operator
-                             # needs to tell "this pair is deadlocked"
-                             # from "the whole plan is starved behind
-                             # them". Built here, under ``_cond``, and
-                             # copied (never aliased) so the JSON that
-                             # leaves this call cannot be mutated by the
-                             # next acquire.
-                             "held": {
-                                 t: sorted(k)
-                                 for t, k in self._held.items()
-                             },
-                             "waiting": {
-                                 k: list(v)
-                                 for k, v in self._waiting.items()
-                             },
-                             "waiting_for": dict(self._waiting_for)},
-                        )
-                        return DEADLOCK
+                # The cycle check runs on EVERY pass, not only on the
+                # first.  The wait-for graph changes while we wait — a
+                # second holder starts waiting, the first one releases —
+                # and a cycle that appears later is still a cycle.
+                # Checking only the first time let a real deadlock hide
+                # until the acquire timeout expired.
+                cycle = self._deadlock_cycle(task_id, key)
+                if cycle is not None:
+                    # Provably stuck: nobody in the chain will release
+                    # first, so the timeout would only convert a
+                    # certain failure into a 300-second one.
+                    self._drop_waiter_locked(key, task_id)
+                    self._waiting_for.pop(task_id, None)
+                    self._waiting_claims.pop(task_id, None)
+                    self._cond.notify_all()
+                    self._emit(
+                        "file_lock_deadlock",
+                        {"task_id": task_id, "key": key,
+                         "held_by": holder, "cycle": cycle,
+                         # The whole wait-for graph, not just the
+                         # one cycle. The cycle names the two tasks
+                         # that are wedged; these three say what
+                         # everything else in the run is holding and
+                         # queueing for, which is what an operator
+                         # needs to tell "this pair is deadlocked"
+                         # from "the whole plan is starved behind
+                         # them". Built here, under ``_cond``, and
+                         # copied (never aliased) so the JSON that
+                         # leaves this call cannot be mutated by the
+                         # next acquire.
+                         "held": {
+                             t: sorted(k)
+                             for t, k in self._held.items()
+                         },
+                         "waiting": {
+                             k: list(v)
+                             for k, v in self._waiting.items()
+                         },
+                         "waiting_for": dict(self._waiting_for)},
+                    )
+                    return DEADLOCK
                 # Notify-driven, with a poll backstop: a missed wake-up
                 # would otherwise park the task until its deadline.
                 self._cond.wait(min(remaining, _TURN_POLL_SECONDS))
@@ -485,39 +580,96 @@ class FileLockBroker:
         # still hold it — hence a bounded retry loop rather than a single
         # call, and hence keeping our place at the head of the queue
         # while we retry.
-        path = lock_file_path(self._locks_dir, self.project_dir, key)
+        #
+        # The claim stays RESERVED for the whole of this window (2026-12-
+        # 21): the reservation is what stops another task from taking an
+        # overlapping claim while this task is between "the broker said
+        # yes" and "the lock file is open".  The ``finally`` withdraws it
+        # on every exit path — a leaked reservation would block every
+        # overlapping claim for the life of the broker.
+        #
+        # ``path`` is computed INSIDE the ``try`` for the same reason: an
+        # exception raised while building it would otherwise unwind past
+        # the ``finally`` and leave the reservation behind.
         fd: Optional[int] = None
-        while True:
-            try:
-                fd = _flock_nonblocking(path)
-                break
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+        published = False
+        try:
+            path = lock_file_path(self._locks_dir, self.project_dir, key)
+            while True:
+                try:
+                    fd = _flock_nonblocking(path)
                     break
-                time.sleep(min(_OS_LOCK_PROBE_SECONDS, remaining))
-            except OSError as exc:
-                # Cannot even open the lock file (permissions, missing
-                # parent, fd exhaustion). That is an I/O failure, not
-                # contention — reporting it as "timeout" would block an
-                # edit that nobody is competing for.
-                with self._cond:
-                    self._drop_waiter_locked(key, task_id)
-                    self._waiting_for.pop(task_id, None)
-                    self._cond.notify_all()
-                self._emit(
-                    "file_lock_unavailable",
-                    {"task_id": task_id, "key": key,
-                     "error": f"{type(exc).__name__}: {exc}"},
-                )
-                return UNAVAILABLE
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(_OS_LOCK_PROBE_SECONDS, remaining))
+                except OSError as exc:
+                    # Cannot even open the lock file (permissions, missing
+                    # parent, fd exhaustion). That is an I/O failure, not
+                    # contention — reporting it as "timeout" would block an
+                    # edit that nobody is competing for.
+                    with self._cond:
+                        self._drop_waiter_locked(key, task_id)
+                        self._waiting_for.pop(task_id, None)
+                        self._waiting_claims.pop(task_id, None)
+                        self._cond.notify_all()
+                    self._emit(
+                        "file_lock_unavailable",
+                        {"task_id": task_id, "key": key,
+                         "error": f"{type(exc).__name__}: {exc}"},
+                    )
+                    return UNAVAILABLE
 
-        with self._cond:
-            self._drop_waiter_locked(key, task_id)
-            self._waiting_for.pop(task_id, None)
-            if fd is not None:
-                self._held.setdefault(task_id, {})[key] = fd
-            self._cond.notify_all()
+            with self._cond:
+                self._drop_waiter_locked(key, task_id)
+                self._waiting_for.pop(task_id, None)
+                self._waiting_claims.pop(task_id, None)
+                # The promise becomes a fact ONLY if it is still OUR
+                # promise (2026-12-21, PR review pass-2 finding A).
+                #
+                # The reservation can have been withdrawn while we were
+                # taking the OS lock: the task was released, or
+                # cancelled, and its release dropped the reservation.  By
+                # then another task may have taken the overlapping claim
+                # — so publishing our holding now would leave two tasks
+                # holding the same bytes.  The token says which promise
+                # is ours; a stale one is not published.
+                owned = self._reservation_owner_locked(task_id, key, token)
+                if fd is not None and owned:
+                    self._held.setdefault(task_id, {})[key] = fd
+                    self._claim_kinds[key] = kind
+                    self._drop_reservation_locked(task_id, key)
+                    published = True
+                self._cond.notify_all()
+        finally:
+            with self._cond:
+                # Only OUR reservation — a stale acquisition must not
+                # withdraw a newer one's.
+                if self._reservation_owner_locked(task_id, key, token):
+                    self._drop_reservation_locked(task_id, key)
+                # A waiter blocked by THIS reservation has to be told:
+                # the promise is withdrawn, so the claim may be free now.
+                self._cond.notify_all()
+        if fd is not None and not published:
+            # The reservation was withdrawn while the OS lock was being
+            # taken: this task was released or cancelled, and the claim
+            # may already belong to somebody else.  The lock file is
+            # given back — it protects nothing now — and the attempt is
+            # reported as a TIMEOUT.
+            #
+            # TIMED_OUT rather than UNAVAILABLE on purpose: the caller
+            # (the executor's pre-task lock hook) treats a timeout as a
+            # hard failure and raises on it, while it has no branch for
+            # UNAVAILABLE at all — an unavailable lock would be
+            # swallowed and the task would carry on as if it held the
+            # lock.  Failing closed is the point.
+            _unlock_and_close(fd)
+            self._emit(
+                "file_lock_reservation_withdrawn",
+                {"task_id": task_id, "key": key, "token": token},
+            )
+            return TIMED_OUT
         if fd is None:
             self._emit(
                 "file_lock_timeout",
@@ -558,40 +710,193 @@ class FileLockBroker:
                 return task_id
         return None
 
-    def _deadlock_cycle(self, task_id: str, key: str) -> Optional[List[str]]:
-        """Follow holder -> its waiting key -> that key's holder ...
+    def _conflict_holders_locked(
+        self,
+        exclude_task_id: Optional[str],
+        claim: tuple[str, str],
+        include_reserved: bool = True,
+    ) -> List[str]:
+        """Every task holding OR RESERVING a claim that OVERLAPS ``claim``.
 
-        Returns the closed chain when ``task_id``'s new wait makes the
-        wait-for graph cyclic, else ``None``.
+        Overlap, not equality (2026-12-21): a task holding the directory
+        ``backend/app/db`` blocks another task from taking
+        ``backend/app/db/schema.py``, and a task holding that file blocks
+        a directory claim over it.  Two different files never block each
+        other.
+
+        A RESERVATION counts as a holding.  A task that has been given
+        the claim and is on its way to the OS lock owns those bytes as
+        surely as one that already has the lock file open — and reading
+        a reservation as "free" is exactly the race the reservation
+        exists to close (2026-12-21, PR review finding #1).
+
+        ``include_reserved=False`` leaves the reservations out.  The
+        DEADLOCK walk needs exactly that: a reservation is a PROMISE
+        that can still be withdrawn (the OS lock may fail), so it cannot
+        ground a cycle — only a real holding can.  Counting one would
+        let the walk report a deadlock between two tasks that would have
+        separated the moment the reservation was withdrawn.
+
+        ``exclude_task_id`` is the task doing the asking: its OWN claims
+        never block it.  That is what makes a directory claim
+        re-entrant — the hook acquires one concrete file per edit, and
+        those files live under the directory the task already holds.
+        """
+        holders: List[str] = []
+        for task_id, locks in self._held.items():
+            if task_id == exclude_task_id:
+                continue
+            for key in locks:
+                held = (self._claim_kinds.get(key, CLAIM_FILE), key)
+                if file_claims.overlaps(claim, held):
+                    holders.append(task_id)
+                    break
+        if not include_reserved:
+            return holders
+        for task_id, bucket in self._reserved.items():
+            if task_id == exclude_task_id or task_id in holders:
+                continue
+            for _token, held in bucket.values():
+                if file_claims.overlaps(claim, held):
+                    holders.append(task_id)
+                    break
+        return holders
+
+    def _conflict_holder_locked(
+        self,
+        exclude_task_id: Optional[str],
+        claim: tuple[str, str],
+    ) -> Optional[str]:
+        """The FIRST task holding a claim that OVERLAPS ``claim``.
+
+        The one-holder answer is what the wait loop needs ("who is in my
+        way?"); the walk-for-a-cycle needs ALL of them, and asks for
+        them through :meth:`_conflict_holders_locked`.
+        """
+        holders = self._conflict_holders_locked(exclude_task_id, claim)
+        return holders[0] if holders else None
+
+    def _reserve_locked(
+        self,
+        task_id: str,
+        key: str,
+        claim: tuple[str, str],
+        token: int,
+    ) -> None:
+        """Reserve ``claim`` for ``task_id`` (called with ``_cond`` held).
+
+        The reservation is the atom that closes the gap between "the
+        broker said yes" and "the lock file is open".  It is taken under
+        the same condition as the conflict check, so a task holding an
+        overlapping claim and a task reserving one cannot interleave.
+
+        The ``token`` identifies THIS acquisition.  A release (a cancel,
+        a task that ended) withdraws the reservation, and the
+        acquisition that made it may still be inside the OS-lock window
+        when that happens — so it checks the token before it publishes
+        anything (2026-12-21, PR review pass-2 finding A).
+        """
+        self._reserved.setdefault(task_id, {})[key] = (token, claim)
+
+    def _reservation_owner_locked(
+        self,
+        task_id: str,
+        key: str,
+        token: int,
+    ) -> bool:
+        """Is this acquisition still the owner of the reservation on ``key``?
+
+        ``False`` means the reservation was withdrawn — the task was
+        released or cancelled — so this acquisition must NOT publish a
+        holding: the claim may belong to somebody else by now.
+        """
+        bucket = self._reserved.get(task_id)
+        if not bucket:
+            return False
+        entry = bucket.get(key)
+        return entry is not None and entry[0] == token
+
+    def _drop_reservation_locked(
+        self,
+        task_id: str,
+        key: Optional[str] = None,
+    ) -> None:
+        """Withdraw a reservation (called with ``_cond`` held).
+
+        ``key=None`` withdraws every reservation of the task.  A
+        reservation that outlives the attempt it was made for would block
+        every overlapping claim for the life of the broker, so every exit
+        path has to call this.
+        """
+        if key is None:
+            self._reserved.pop(task_id, None)
+            return
+        bucket = self._reserved.get(task_id)
+        if not bucket:
+            return
+        bucket.pop(key, None)
+        if not bucket:
+            self._reserved.pop(task_id, None)
+
+    def _deadlock_cycle(self, task_id: str, key: str) -> Optional[List[str]]:
+        """Is ``task_id``'s wait part of a cycle in the wait-for graph?
+
+        The walk follows "who blocks me" edges, and it follows ALL of
+        them.  A task can be blocked by SEVERAL holders at once
+        (2026-12-21 — a directory claim and a file claim under it are two
+        different holders of the same bytes), and the cycle can run
+        through ANY of them.  Following only the first one let a real
+        deadlock hide behind a second holder that was not waiting: the
+        walk stopped there, reported "no cycle", and the two wedged
+        tasks sat there until the acquire timeout expired.
 
         The walk terminates on three conditions, and each one is a
-        genuine "no cycle": the key is unheld (its holder will release
-        and we are merely queued behind work that ends), the chain leads
-        back to the requester itself (that IS the cycle), or a task in
-        the chain is waiting for nothing — it is holding, or between
-        acquisitions, so it is not blocked and can still make progress.
-        A task repeated without closing the loop is the third case
-        arriving late; returning ``None`` for it is correct (that task's
-        upstream edge is the real terminator) and stops the walk from
-        running away on a long chain.
+        genuine "no cycle": nothing blocks the current task (its holder
+        will release and we are merely queued behind work that ends),
+        the chain leads back to the requester itself (that IS the
+        cycle), or a task in the chain is waiting for nothing — it is
+        holding, or between acquisitions, so it is not blocked and can
+        still make progress.
+
+        The holder of a claim is whoever holds an OVERLAPPING claim
+        (2026-12-21), and the walk asks "who blocks THIS task" rather
+        than "who holds this exact key": a waiter blocked by somebody
+        else's directory claim is blocked by a key nobody holds, and an
+        exact-key walk would walk straight past it.
         """
-        chain = [task_id]
-        seen = set()
-        cur_key = key
-        while True:
-            holder = self._holder_locked(cur_key)
-            if holder is None:
-                return None
-            if holder == task_id:
-                return chain + [task_id]
-            if holder in seen:
-                return None
-            seen.add(holder)
-            chain.append(holder)
-            nxt = self._waiting_for.get(holder)
-            if not nxt:
-                return None
-            cur_key = nxt
+        start_claim = self._waiting_claims.get(task_id) or (CLAIM_FILE, key)
+        stack: List[Tuple[str, tuple[str, str], List[str]]] = [
+            (task_id, start_claim, [task_id]),
+        ]
+        visited: set = set()
+        while stack:
+            cur_task, cur_claim, chain = stack.pop()
+            # ``include_reserved=False``: only a real HOLDING can ground a
+            # cycle.  A reservation is a promise that can still be
+            # withdrawn, so counting one would report a deadlock between
+            # two tasks that separate the moment the promise is broken.
+            for holder in self._conflict_holders_locked(
+                cur_task, cur_claim, include_reserved=False
+            ):
+                if holder == task_id:
+                    return chain + [holder]
+                if holder in visited:
+                    # Already explored on another branch — the cycle it
+                    # belongs to does not have to be discovered twice.
+                    continue
+                visited.add(holder)
+                nxt = self._waiting_for.get(holder)
+                if not nxt:
+                    # Not waiting: it is holding, or between acquisitions
+                    # — it can still make progress, so there is no edge
+                    # to follow.
+                    continue
+                holder_claim = self._waiting_claims.get(holder) or (
+                    CLAIM_FILE,
+                    nxt,
+                )
+                stack.append((holder, holder_claim, chain + [holder]))
+        return None
 
     def _drop_waiter_locked(self, key: str, task_id: str) -> None:
         waiters = self._waiting.get(key)
@@ -605,6 +910,27 @@ class FileLockBroker:
             self._waiting.pop(key, None)
 
     def _release_locked(self, task_id: str, targets) -> int:
+        # Reservations are the claims this task has been PROMISED but has
+        # not yet recorded as holdings.  A release withdraws the promise
+        # for the keys it releases — and for those keys ONLY: a targeted
+        # release must not cancel an acquisition of a DIFFERENT key that
+        # is still in flight (2026-12-21, PR review pass-2 finding A).
+        # A full release withdraws all of them, and the acquisitions
+        # that lost their reservation refuse to publish their holding
+        # (they check the token under ``_cond``).
+        if targets is None:
+            self._drop_reservation_locked(task_id)
+        else:
+            wanted = {normalize_target(self.project_dir, t) for t in targets}
+            bucket = self._reserved.get(task_id)
+            if bucket:
+                for key in [k for k in bucket if k in wanted]:
+                    bucket.pop(key, None)
+                if not bucket:
+                    # No empty buckets left behind: a stale bucket would
+                    # keep the task's name alive in the reservation table
+                    # for no reason.
+                    self._reserved.pop(task_id, None)
         locks = self._held.get(task_id)
         if not locks:
             return 0
@@ -615,6 +941,7 @@ class FileLockBroker:
             keys = [k for k in locks if k in wanted]
         for key in keys:
             fd = locks.pop(key)
+            self._claim_kinds.pop(key, None)
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
@@ -666,6 +993,26 @@ class BrokerTaskHandle:
             self._broker.release(self._task_id)
         except Exception:
             pass
+
+
+def _unlock_and_close(fd: int) -> None:
+    """Give an OS lock file back.
+
+    Used when the broker took the lock but may not keep it — the claim
+    it was taken for was withdrawn while the lock was being acquired.
+    The lock protects nothing then, and holding the file descriptor
+    open would keep the lock alive for a claim this task does not have.
+    """
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        # Closing the fd releases the lock regardless, so a failed
+        # LOCK_UN is not a reason to keep the descriptor open.
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def _flock_nonblocking(path: Path) -> int:
