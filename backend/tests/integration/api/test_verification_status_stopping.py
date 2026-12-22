@@ -460,3 +460,45 @@ def test_start_resumes_same_round_after_finalize(
     assert body["round"] == 2, body
     assert body["resumed"] is True, body
     assert init_round_calls == [2], init_round_calls
+
+
+def test_status_payload_does_not_leak_covers_missing_reasons(env, client):
+    """The published status answer does not grow a field for the report.
+
+    The plan's report carries a "this verification point had no usable
+    scope" table (the fail-closed refusal reason).  That table is
+    **framework-internal**: it lives in the plan's
+    ``verification_report.json``, in the Markdown report and in the
+    plan's event log, where the operator can read it.
+
+    It is not part of the published read surface.  A field that appears
+    only when the report happens to carry it makes the answer's shape
+    depend on the plan's history — a reader cannot tell "this build does
+    not report it" from "this plan had no missing scope", and the
+    published contract (the key set above) would be violated by a plan
+    that had nothing to do with the reader.
+
+    So the status answer stays exactly the published key set, whatever
+    the report carries.
+    """
+    plans_dir, db_path = env
+    plan_dir, _project_dir = _seed_plan(plans_dir, db_path)
+
+    (plan_dir / "verification_report.json").write_text(
+        json.dumps(
+            {"covers_missing_reasons": {"VP-001": "covers_missing"}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    resp = client.get(f"/api/verification/{PLAN_ID}/status")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "covers_missing_reasons" not in body, (
+        f"the published answer grew a framework-internal field: {sorted(body)!r}"
+    )
+    assert set(body) == _IDLE_STATUS_KEYS, (
+        f"the published answer changed shape: {sorted(body)!r}"
+    )

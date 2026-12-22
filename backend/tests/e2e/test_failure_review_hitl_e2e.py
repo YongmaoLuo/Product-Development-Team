@@ -651,38 +651,8 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                     )
                     page.screenshot(path=waiting_shot, full_page=True)
 
-                    # 2. The answer: typed into the row, then sent.
-                    page.fill(answer_input, answer)
-                    payload["answer_input_value"] = page.eval_on_selector(
-                        answer_input, "el => el.value"
-                    )
-                    page.click(answer_button)
-                    page.wait_for_function(
-                        "(sel) => !document.querySelector(sel)",
-                        arg=waiting_row,
-                        timeout=BROWSER_TIMEOUT_MS,
-                    )
-                    payload["waiting_row_after_answer"] = (
-                        lambda row: row.text_content() if row else ""
-                    )(page.query_selector(waiting_row))
-
-                    # 3. The decision, read through the page's own api().
-                    payload["decisions"] = page.evaluate(
-                        """async (planId) => {
-                            const list = await api(
-                                `/hitl/${encodeURIComponent(planId)}/decisions`
-                            );
-                            return list.map((d) => ({
-                                decision_id: d.decision_id,
-                                source: d.source,
-                                status: d.status,
-                                answer: d.answer,
-                            }));
-                        }""",
-                        plan_id,
-                    )
-
-                    # 4. The plan's own card.
+                    # 2. The plan's own card, opened while the question is
+                    #    still a question.
                     #    The panel draws every plan it knows about as one
                     #    card in its one list, and the card says which
                     #    group the plan belongs to through its own
@@ -693,6 +663,14 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                     #    worded as the panel words a phase everywhere
                     #    else: 「the label（the raw phase）」.  The card is
                     #    opened the way an operator opens it.
+                    #
+                    #    It is opened **before** the answer is given, on
+                    #    purpose (2026-12-21, repair-13): the failure
+                    #    review is on the card while it is still a
+                    #    question.  Once the human has answered it the
+                    #    review is retired, and the card has nothing left
+                    #    to show about it — so a card read after the
+                    #    answer could not carry the paragraph at all.
                     page.wait_for_selector(card, timeout=BROWSER_TIMEOUT_MS)
                     payload["span_order"] = page.eval_on_selector(
                         "#scheduler-plan-list",
@@ -713,6 +691,20 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                     payload["card_expanded"] = page.eval_on_selector(
                         card, "el => el.getAttribute('data-expanded') === 'true'"
                     )
+                    # The card is open and empty until the detail lands
+                    # with the answer, which is a separate moment: a card
+                    # that is open and empty has proved nothing.
+                    page.wait_for_function(
+                        """(sel) => {
+                            const card = document.querySelector(sel);
+                            const box = card
+                                ? card.querySelector('.scheduler-plan-detail')
+                                : null;
+                            return Boolean(box && (box.textContent || '').trim().length > 0);
+                        }""",
+                        arg=card,
+                        timeout=BROWSER_TIMEOUT_MS,
+                    )
                     payload["card_detail_text"] = page.eval_on_selector(
                         card_detail, "el => el.textContent"
                     )
@@ -721,7 +713,7 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                     )
                     page.screenshot(path=detail_shot, full_page=True)
 
-                    # 5. The plan's own detail: the paragraph the
+                    # 3. The plan's own detail: the paragraph the
                     #    announcement wrote, in a block of its own.  The
                     #    panel asks this question when the operator opens
                     #    a plan, and the failure review is one of the
@@ -729,6 +721,14 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                     #    because it is the thing the operator has to act
                     #    on.  Asked the way the page asks, with the
                     #    guard header the backend demands.
+                    #
+                    #    It is asked while the review is still a
+                    #    question (2026-12-21, repair-13): a settled
+                    #    review is retired, and the answer then carries
+                    #    no review section at all — the panel would be
+                    #    right not to, and a case that read it after the
+                    #    answer would be reading a plan that had
+                    #    already left the failure behind.
                     payload["plan_detail"] = page.evaluate(
                         """async (planId) => {
                             const headers = (typeof REQUEST_GUARD_HEADERS !== "undefined")
@@ -745,7 +745,7 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                         plan_id,
                     )
 
-                    # 6. The read-only endpoint, asked the way the page
+                    # 4. The read-only endpoint, asked the way the page
                     #    asks: with the guard header the backend demands.
                     payload["review"] = page.evaluate(
                         """async (planId) => {
@@ -759,6 +759,37 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                             let body = null;
                             try { body = await res.json(); } catch (err) { body = null; }
                             return {status: res.status, body: body};
+                        }""",
+                        plan_id,
+                    )
+
+                    # 5. The answer: typed into the row, then sent.
+                    page.fill(answer_input, answer)
+                    payload["answer_input_value"] = page.eval_on_selector(
+                        answer_input, "el => el.value"
+                    )
+                    page.click(answer_button)
+                    page.wait_for_function(
+                        "(sel) => !document.querySelector(sel)",
+                        arg=waiting_row,
+                        timeout=BROWSER_TIMEOUT_MS,
+                    )
+                    payload["waiting_row_after_answer"] = (
+                        lambda row: row.text_content() if row else ""
+                    )(page.query_selector(waiting_row))
+
+                    # 6. The decision, read through the page's own api().
+                    payload["decisions"] = page.evaluate(
+                        """async (planId) => {
+                            const list = await api(
+                                `/hitl/${encodeURIComponent(planId)}/decisions`
+                            );
+                            return list.map((d) => ({
+                                decision_id: d.decision_id,
+                                source: d.source,
+                                status: d.status,
+                                answer: d.answer,
+                            }));
                         }""",
                         plan_id,
                     )
@@ -1025,6 +1056,19 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
         assert payload.get("card_expanded") is True, (
             "the plan's card did not open when the operator opened it: "
             f"{payload.get('card_expanded')!r}{context}"
+        )
+        # And the card itself carries the announcement's own two
+        # sentences: the failure review is drawn on the card while it is
+        # still a question (2026-12-21, repair-13 -- a settled review is
+        # retired, and the card is read while the question stands).
+        card_detail_text = str(payload.get("card_detail_text") or "")
+        assert PROBLEM in card_detail_text, (
+            "the plan's card does not carry the problem "
+            f"{PROBLEM!r}: {card_detail_text!r}{context}"
+        )
+        assert SUGGESTION in card_detail_text, (
+            "the plan's card does not carry the suggestion "
+            f"{SUGGESTION!r}: {card_detail_text!r}{context}"
         )
 
         # 4. The plan's own detail carries the same paragraph.

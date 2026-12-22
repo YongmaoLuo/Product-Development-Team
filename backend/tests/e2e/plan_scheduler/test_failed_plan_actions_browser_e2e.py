@@ -102,9 +102,16 @@ pytestmark = [pytest.mark.e2e]
 #: This one is only ever looked at.
 PANEL_PLAN_ID: str = "pdt-e2e-failed-panel"
 
-#: The two labels the failed row must carry.
+#: The labels the failed row must carry.
+#:
+#: 2026-12-21（repair-13）：失败的计划有三枚按钮 —— 「重新排队执行」、
+#: 「重跑验证」，以及「归档」。前两个是**不同的命令**（排回队列 / 只重跑
+#: 验证轮），第三个是把计划收起来；前端自己的动作表
+#: （``frontend/app.js``：``failed: ["start", "rerun-verification",
+#: "archive"]``）是这一节的契约。
 START_LABEL: str = "重新排队执行"
 RERUN_LABEL: str = "重跑验证"
+ARCHIVE_LABEL: str = "归档"
 
 
 # ---------------------------------------------------------------------------
@@ -607,12 +614,18 @@ def _assert_no_page_errors(report: Dict[str, Any]) -> None:
 def test_panel_offers_two_distinct_actions(
     failed_browser_world, playwright_interpreter, driver_script, artifacts_dir
 ):
-    """A failed plan offers two buttons, and they say different things.
+    """A failed plan offers its buttons, and they say different things.
 
     The operator has to be able to tell "put this plan back in the
     queue" from "run its verification again" — those are two different
     commands, and a button that says "启动" for both of them sends the
     operator to the wrong one.
+
+    2026-12-21（repair-13）：失败的计划现在带**三**个动作 —— 上面那两个
+    命令，外加「归档」（把这个计划收起来）。前端自己的动作表是契约
+    （``frontend/app.js``：``failed: ["start", "rerun-verification",
+    "archive"]``）；这一节仍然钉住的是：**每一个动作一枚按钮**，而且那
+    两条曾经会被人混起来的命令**仍然是两枚不同的按钮、写着不同的字**。
     """
     report = _run_driver(
         playwright_interpreter,
@@ -623,17 +636,19 @@ def test_panel_offers_two_distinct_actions(
     )
 
     buttons = report.get("buttons") or []
-    assert len(buttons) == 2, (
-        f"the failed row offers {len(buttons)} buttons, not two: {buttons!r}"
+    assert len(buttons) == 3, (
+        f"the failed row offers {len(buttons)} buttons, not three: {buttons!r}"
     )
     assert {button.get("action") for button in buttons} == {
         "start",
         "rerun-verification",
-    }, f"the two buttons are not the two actions: {buttons!r}"
+        "archive",
+    }, f"the buttons are not the failed phase's actions: {buttons!r}"
     assert {button.get("label") for button in buttons} == {
         START_LABEL,
         RERUN_LABEL,
-    }, f"the two buttons do not say two different things: {buttons!r}"
+        ARCHIVE_LABEL,
+    }, f"the buttons do not say three different things: {buttons!r}"
 
     _assert_no_page_errors(report)
 

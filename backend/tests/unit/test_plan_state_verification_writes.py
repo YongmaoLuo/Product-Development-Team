@@ -311,7 +311,7 @@ def test_begin_verification_keeps_the_phase_transition(
     """相位转换本身不受影响：相位落 routing，完成相位被追加。"""
     ps = _plan(tmp_path, "begin-phase", phase="executing")
 
-    ps.begin_verification()
+    ps.begin_verification(round_n=1)
 
     assert ps.get_current_phase() == "verification"
     fresh = PlanState(ps.plan_dir)
@@ -457,3 +457,171 @@ def test_the_writers_do_not_call_save_state(
     assert calls == [], (
         f"这些写入方法不得调用 _save_state, got {calls!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 轮次列的写路径必须能追溯到一个显式入参（2026-12-21, repair-01 / VP-010 (3)）
+# ---------------------------------------------------------------------------
+#
+# ``plan_verification.round`` 只有一个权威来源：**调用方显式给出的那个值**。
+# 缺行插入路径以前写 ``round=round_n or 0`` —— 没有轮次可写时就自己编一个 0；
+# ``release_round`` 的回退写 ``max(current - 1, 0)`` —— 从「读到的当前轮次」
+# 派生。两条都不是显式入参，于是轮次列有了第二套来源。
+
+
+def test_set_state_refuses_to_create_a_row_without_an_explicit_round(
+    state_db: Path,
+):
+    """缺行 + 没有显式轮次 → 报错，且不留下一行。
+
+    插入路径不得自己编一个轮次（``round_n or 0``）。调用方说不出轮次，
+    这一行就不该被造出来 —— 否则这条计划从此有了一个「没人选过的」轮次。
+    """
+    from config_paths import resolve_state_db_path
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+
+    conn = open_db(resolve_state_db_path())
+    try:
+        migrate(conn)
+        repo = VerificationRepository(conn)
+
+        with pytest.raises(ValueError):
+            repo.set_state("no-round", status="pending")
+
+        row = repo.current("no-round")
+    finally:
+        conn.close()
+
+    assert row is None, (
+        f"被拒绝的插入不得留下任何行, got {row!r}"
+    )
+
+
+def test_release_round_rewinds_the_round_it_was_given() -> None:
+    """``release_round`` 的回退目标来自入参，不是来自读到的当前值。
+
+    2026-12-21 (repair-01, VP-010 (3))：轮次列的每次写都要能追溯到一个
+    显式入参。``release_round`` 以前写 ``max(current - 1, 0)`` —— 那个
+    ``current`` 是**读**出来的，于是回退目标成了第二套轮次来源。
+
+    两个值按构造相等（上面那道 guard 拒绝释放行上不存在的轮次），所以这是
+    「可追溯性」而不是「行为」性质 —— 检查落在源码上。
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+
+    source = textwrap.dedent(
+        inspect.getsource(VerificationRepository.release_round)
+    )
+    tree = ast.parse(source)
+
+    def _names(node) -> set:
+        return {
+            child.id for child in ast.walk(node)
+            if isinstance(child, ast.Name)
+        }
+
+    rewinds = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub)
+    ]
+    assert rewinds, (
+        "release_round 根本没有回退轮次 —— 交还的轮次得有个来源"
+    )
+    assert not [
+        node for node in rewinds if "current" in _names(node)
+    ], (
+        "回退目标是从读到的 current 派生的 —— 那是一次读, 不是一个显式入参。"
+        "它必须来自调用方给出的那个轮次。"
+    )
+    assert any("target" in _names(node) for node in rewinds), (
+        "回退目标没有用调用方给出的轮次"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 轮次写点不得把权威行写低（2026-12-21, VP-031）
+# ---------------------------------------------------------------------------
+#
+# ``plan_verification.round`` 是轮次的唯一权威。写点把权威行写低 =
+# 把这条计划已经花掉的轮次抹掉 —— 于是预算检查读到的是一条更年轻的
+# 计划。写点因此要有一道闸：比权威行当前值低的轮次一律被拒，且这次
+# 调用什么都不写。
+
+
+def test_set_verification_round_refuses_to_write_the_authoritative_row_down(
+    state_db: Path, tmp_path: Path,
+):
+    """``set_verification_round`` 不得把权威行写低。"""
+    ps = _plan(tmp_path, "round-down", phase="executing")
+
+    ps.set_verification_round(3)
+    row = _verification_row("round-down")
+    assert row is not None and row["round"] == 3, (
+        "前提不成立：上升写入没有落进权威表"
+    )
+
+    with pytest.raises(ValueError):
+        ps.set_verification_round(1)
+
+    row = _verification_row("round-down")
+    assert row["round"] == 3, (
+        f"被拒的写入不得改写权威行；它带着 {row['round']}"
+    )
+    assert ps.get_verification_round() == 3, (
+        f"被拒的写入不得改写内存里的轮次；它带着 "
+        f"{ps.get_verification_round()}"
+    )
+
+
+def test_begin_verification_refuses_to_write_the_authoritative_row_down(
+    state_db: Path, tmp_path: Path,
+):
+    """``begin_verification`` 不得把权威行写低。
+
+    修复前这条调用不抛异常，还把权威行写成了命名的那个更低的轮次。
+    """
+    ps = _plan(tmp_path, "begin-round-down", phase="executing")
+
+    ps.set_verification_round(3)
+    assert _verification_row("begin-round-down")["round"] == 3
+
+    with pytest.raises(ValueError):
+        ps.begin_verification(round_n=1)
+
+    row = _verification_row("begin-round-down")
+    assert row["round"] == 3, (
+        f"被拒的 begin_verification 不得改写权威行；它带着 {row['round']}"
+    )
+    assert ps.get_current_phase() == "executing", (
+        "被拒的 begin_verification 不得移动相位"
+    )
+
+
+def test_writing_the_round_the_authoritative_row_already_carries_is_allowed(
+    state_db: Path, tmp_path: Path,
+):
+    """对照：写一个**等于**权威行的轮次仍然被允许。
+
+    闸比的是「低于」，不是「必须大于」—— 写点照旧要能把权威行已经
+    带着的那一轮重新写回去。
+    """
+    ps = _plan(tmp_path, "round-equal", phase="executing")
+
+    ps.set_verification_round(3)
+    ps.set_verification_round(3)
+
+    row = _verification_row("round-equal")
+    assert row["round"] == 3, (
+        f"命名等于权威行的轮次必须照旧写进去；它带着 {row['round']}"
+    )
+    assert ps.get_verification_round() == 3

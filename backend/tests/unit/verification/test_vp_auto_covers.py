@@ -16,8 +16,10 @@
 3. 生成期「空列表可补」与 存量回填口径「已有键（含空列表）不动」是
    两个口径（``fill_empty`` 开关）；
 4. delta 新增的 VP 也会被补，并随增量落盘持久化；
-5. 拿不到 repo 布局（无 project_dir / 无 ``.git`` / 布局为空）→ 不写
-   （安全侧：空范围 = 每轮重跑）。
+5. 拿不到 repo 布局（无 project_dir / 无 ``.git`` / 布局为空）→ 生成端
+   **拒绝落盘**（fail closed：抛 ``CoversPathsContractError``，原因
+   ``covers_missing``，计划不落盘）—— 生成端不再写出 ``covers_paths: []``
+   的验证点（2026-12-20 缺陷 3）。
 """
 
 from __future__ import annotations
@@ -139,8 +141,20 @@ def test_generated_vp_gets_covers_from_explicit_text_path(tmp_path):
     assert saved["verification_points"][0]["covers_paths"] == ["backend/harness"]
 
 
-def test_generated_vp_with_unresolvable_text_stays_empty(tmp_path):
-    """文本里的路径解析不到 / 有歧义 → 保持空列表（安全侧）。"""
+def test_generated_vp_with_unresolvable_text_is_rejected_before_persist(tmp_path):
+    """文本里的路径解析不到 / 有歧义 → 推导不出范围 → 生成端拒绝落盘。
+
+    2026-12-20（缺陷 3）起的新契约是 **fail closed**：生成端**不得**写出
+    ``covers_paths: []`` 的验证点 —— 那样一条验证点永远没有范围，既不参与
+    跨轮复用（读侧按"没有范围"处理），也看不出"为什么没复用"。作者声明、
+    任务派生、文本推断三条来源都给不出范围时，在**持久化前**拒绝：抛
+    :class:`CoversPathsContractError`（原因 ``covers_missing``，与读侧逐字
+    一致），计划**不落盘**。
+
+    旧契约断言的是"保持空列表并被持久化" —— 那正是新契约禁止的行为。
+    """
+    from verification_agent import CoversPathsContractError
+
     repo = tmp_path / "repo"
     _touch(repo, "pkg/a/README.md")
     _touch(repo, "pkg/b/README.md")
@@ -150,14 +164,17 @@ def test_generated_vp_with_unresolvable_text_stays_empty(tmp_path):
         tasks={"tasks": [{"id": "T-1", "title": "x", "project_dir": str(repo)}]},
     )
 
-    plan = agent.generate_verification_plan(retry_llm=1)
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        agent.generate_verification_plan(retry_llm=1)
 
-    point = plan["verification_points"][0]
-    assert point["covers_paths"] == []
-    saved = json.loads(
-        (plan_dir / "verification_plan.json").read_text(encoding="utf-8")
+    # 原因标识与读侧同源：范围缺失在两侧是同一件事。
+    assert excinfo.value.reason == "covers_missing", excinfo.value
+    # 拒绝要指名道姓：调用方不必重走一遍计划就知道是谁缺范围。
+    assert excinfo.value.vp_ids == ["VP-001"], excinfo.value
+    # 拒绝 = 不落盘：盘上不许留一份"看起来能跑"的计划。
+    assert not (plan_dir / "verification_plan.json").exists(), (
+        "拒绝落盘的计划不许在盘上留一份"
     )
-    assert saved["verification_points"][0]["covers_paths"] == []
 
 
 def test_generated_vp_existing_covers_not_overwritten(tmp_path):
@@ -406,24 +423,36 @@ def test_delta_added_vp_gets_covers_and_is_persisted(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 5. 无 repo 布局 → 不写（安全侧）
+# 5. 无 repo 布局 → 生成端拒绝落盘（fail closed）
 # ---------------------------------------------------------------------------
 
 
-def test_no_repo_layout_writes_nothing_on_generation(tmp_path):
-    """没有任何仓库布局（空 project_dir / 无 .git / 无 project_dir）→ 不写。"""
+def test_no_repo_layout_rejects_generation_before_persist(tmp_path):
+    """没有任何仓库布局（空 project_dir / 无 .git / 无 project_dir）→ 推导不出
+    范围 → 生成端拒绝落盘（fail closed）。
+
+    旧契约是"不写范围，落一份带 ``covers_paths: []`` 的计划"；新契约下那份
+    计划根本不许落盘 —— 生成端抛 :class:`CoversPathsContractError`（原因
+    ``covers_missing``），盘上不留计划文件。
+
+    注意与下面那条 **复用路径**的用例对照：复用路径不 strict，存量计划里
+    没有 ``covers_paths`` 键就仍然没有键（存量不回填，见 PRD 决策点 5 ②）。
+    """
+    from verification_agent import CoversPathsContractError
+
     agent, plan_dir, _ = _make_generate_agent(
         tmp_path,
         _llm_vp(expected_result="backend/harness/mcode.py 的行为"),
     )
 
-    plan = agent.generate_verification_plan(retry_llm=1)
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        agent.generate_verification_plan(retry_llm=1)
 
-    assert plan["verification_points"][0]["covers_paths"] == []
-    saved = json.loads(
-        (plan_dir / "verification_plan.json").read_text(encoding="utf-8")
+    assert excinfo.value.reason == "covers_missing", excinfo.value
+    assert excinfo.value.vp_ids == ["VP-001"], excinfo.value
+    assert not (plan_dir / "verification_plan.json").exists(), (
+        "拒绝落盘的计划不许在盘上留一份"
     )
-    assert saved["verification_points"][0]["covers_paths"] == []
 
 
 def test_no_repo_layout_writes_nothing_on_reuse(tmp_path):

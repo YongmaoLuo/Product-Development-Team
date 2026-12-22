@@ -23,9 +23,9 @@ The fix adds:
 
   * :meth:`plan_state.PlanState.start_repair_execution` — invokes the
     existing ``verification_repairing → executing`` edge.
-  * :meth:`plan_state.PlanState.begin_verification` — accepts an
-    optional ``round_n`` parameter so the post-repair callback can
-    preserve the bumped round counter.
+  * :meth:`plan_state.PlanState.begin_verification` — REQUIRES an
+    explicit ``round_n`` so the post-repair callback can name the round
+    it re-enters (2026-12-21, repair-01).
   * ``orchestrator.confirm_repair_and_rerun`` — calls
     ``start_repair_execution()`` (was ``start_verification_rerun()``).
   * ``_persist_verification_terminal`` — step 2 + step 3 only CAS to
@@ -36,13 +36,16 @@ Contract pinned here:
 
   1. ``start_repair_execution`` is legal ONLY from
      ``verification_repairing``; any other source raises ``ValueError``.
-  2. ``start_repair_execution`` increments ``verification.round`` by 1
-     so the post-repair cycle starts on round N+1, not round N.
+  2. ``start_repair_execution`` does NOT advance ``verification.round``.
+     The counter names the rounds already spent, and the post-repair
+     re-entry derives round N+1 from it — so advancing it here made
+     the re-entry run round N+2 (2026-12-21, repair-01).
   3. ``confirm_repair_and_rerun`` triggers
      ``verification_repairing → executing`` (NOT
      ``verification_repairing → verification_rerunning``).
-  4. ``begin_verification(round_n=N)`` preserves ``round = N``;
-     ``begin_verification()`` (no arg) defaults to ``round = 0``.
+  4. ``begin_verification(round_n=N)`` preserves ``round = N``; a call
+     that names NO round is refused (``TypeError``) and never writes 0
+     into the authoritative row.
   5. ``_persist_verification_terminal`` does NOT CAS routing.stage to
      ``failed`` for a mid-loop write — one the caller marks with the
      explicit ``chain_ending=False`` — and DOES for a chain-ending one.
@@ -144,8 +147,13 @@ def _seed_repairing_plan(tmp_path, plan_id, *, current_round=2):
 def test_start_repair_execution_legal_from_verification_repairing(tmp_path):
     """``start_repair_execution`` from ``verification_repairing`` → ``executing``.
 
-    Round counter must bump by 1 so the post-repair verification
-    cycle starts on round N+1, not the same N.
+    The round counter is NOT advanced here (2026-12-21, repair-01).
+
+    The counter names the rounds a plan has already spent, and the
+    post-repair re-entry derives the round it runs from that counter
+    (``counter + 1``).  Advancing it here as well made the re-entry
+    run round N+2 — and with a budget of N+1 rounds, the re-entry ran
+    out of budget before it ran at all.
     """
     plan_dir = _seed_repairing_plan(tmp_path, "repair-loop-ok", current_round=2)
     ps = PlanState(plan_dir)
@@ -159,10 +167,12 @@ def test_start_repair_execution_legal_from_verification_repairing(tmp_path):
         "start_repair_execution must transition "
         "verification_repairing → executing"
     )
-    # Round bumped so the next verification round is round 3.
-    assert ps.get_verification_round() == 3, (
-        "round counter must increment by 1 when transitioning to "
-        "executing (mirrors start_verification_rerun)"
+    # The counter still names the round that was spent, so the
+    # re-entry derives round 3 from it.
+    assert ps.get_verification_round() == 2, (
+        "start_repair_execution must not advance the round counter; the "
+        "post-repair re-entry derives the next round from it "
+        "(counter + 1), and advancing it here made the re-entry skip a round"
     )
 
 
@@ -194,6 +204,133 @@ def test_start_repair_execution_illegal_from_other_phases(tmp_path, wrong_phase)
     # Phase must NOT have been mutated on error.
     assert ps.get_current_phase() == wrong_phase, (
         "illegal start_repair_execution must not mutate current_phase"
+    )
+
+
+# ---------------------------------------------------------------------------
+# TDD spec 1b: the repair-start write point may not lower the authority
+# ---------------------------------------------------------------------------
+#
+# 2026-12-21 (VP-032, PRD decision point 0).  ``plan_verification.round``
+# is the single authority for "which round is this plan on".  The
+# repair-start write point names the plan's FIRST round, and the number it
+# names has to be DERIVED from the authority — a literal is a second round
+# source: it is a number that comes from nowhere, and it lands on the
+# authoritative row whatever the row carries.
+#
+# The static half of this contract lives in
+# ``backend/tests/static_gates/test_round_authority_has_one_source.py``
+# (layer 5: no write point may lower the authoritative round).  These are
+# the behavioural half: what the write point actually does to the row.
+
+
+def _seed_verification_row(isolated_data_root, plan_id, round_n) -> None:
+    """把权威行种成「已经走到第 ``round_n`` 轮」。"""
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+
+    conn = isolated_data_root.connect()
+    try:
+        VerificationRepository(conn).insert(
+            plan_id,
+            verification_status="failed",
+            round=round_n,
+            max_rounds=3,
+            verification_stop_reason=None,
+            results=None,
+            verdicts=[],
+            execution_results=[],
+            started_at="2026-12-21T00:00:00Z",
+        )
+    finally:
+        conn.close()
+
+
+def _authoritative_round(isolated_data_root, plan_id):
+    """读回权威行上的轮次。"""
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+
+    conn = isolated_data_root.connect()
+    try:
+        row = VerificationRepository(conn).current(plan_id)
+    finally:
+        conn.close()
+    return None if row is None else row.get("round")
+
+
+def test_start_repair_execution_names_the_round_derived_from_the_authority(
+    isolated_data_root, make_plan,
+) -> None:
+    """写点写下的轮次 = 权威计数器 + 1（下限 1）。
+
+    权威行还没有轮次（计数器 0）时，写点写下的是 1 —— 与修复前写的那个
+    字面量 ``1`` 数值相同，但它是**推导**出来的：权威计数器 + 1。
+    """
+    plan_id = make_plan(
+        phase="verification_repairing", plan_id="repair-start-derived",
+    )
+    plan_dir = isolated_data_root.plan_dir(plan_id)
+
+    ps = PlanState(plan_dir)
+    ps.reload()
+    assert ps.get_verification_round() == 0, (
+        "前提不成立：这条计划本来就没有轮次"
+    )
+
+    ps.start_repair_execution()
+
+    assert _authoritative_round(isolated_data_root, plan_id) == 1, (
+        "写点必须把权威计数器 + 1 写进权威行（计数器 0 → 轮次 1）"
+    )
+    assert ps.get_current_phase() == "executing", (
+        "写点不得妨碍这次合法的相位转移"
+    )
+
+
+def test_start_repair_execution_does_not_write_over_a_higher_authority(
+    isolated_data_root, make_plan,
+) -> None:
+    """权威行已经带着更高的轮次时，写点不得把它写低。
+
+    这就是「把权威行写低」的那一步：把权威行已经带着的轮次换成更小的
+    数字，计划看起来就像少花了几轮，而每一条预算检查读的都是那个数字。
+
+    这里的镜像是**陈旧的**：这条 ``PlanState`` 先读了一次（那时权威行
+    还没有轮次），权威行随后才被别的写者推进到第 3 轮。写点必须按权
+    威行的当前值判断，而不是按自己手里那份缓存判断 —— 修复前这条写点
+    只看缓存里的 0（写着 0 的那份镜像），写点这一层没有任何东西拦住
+    它把更小的轮次写在第 3 轮上面。
+    """
+    plan_id = make_plan(
+        phase="verification_repairing", plan_id="repair-start-no-down",
+    )
+    plan_dir = isolated_data_root.plan_dir(plan_id)
+
+    ps = PlanState(plan_dir)
+    ps.reload()
+    assert ps.get_verification_round() == 0, (
+        "前提不成立：这条计划本来就没有轮次"
+    )
+
+    # 别的写者把权威行推进到第 3 轮；这份实例手里的镜像仍然是 0。
+    _seed_verification_row(isolated_data_root, plan_id, round_n=3)
+    assert _authoritative_round(isolated_data_root, plan_id) == 3, (
+        "前提不成立：权威行的轮次没有被推进到 3"
+    )
+    assert ps.get_verification_round() == 0, (
+        "前提不成立：这份实例手里的镜像本该仍然是陈旧的 0"
+    )
+
+    ps.start_repair_execution()
+
+    assert _authoritative_round(isolated_data_root, plan_id) == 3, (
+        "写点不得把权威行写低；权威行必须仍然带着 3"
+    )
+    assert ps.get_current_phase() == "executing", (
+        "写点不得妨碍这次合法的相位转移"
     )
 
 
@@ -319,21 +456,23 @@ def test_begin_verification_round_n_preserves_value(tmp_path):
     )
 
 
-def test_begin_verification_default_round_zero(tmp_path):
-    """``begin_verification()`` (no arg) must default to ``round = 0``.
+def test_begin_verification_without_a_round_is_refused(tmp_path):
+    """``begin_verification()`` (no arg) must be REFUSED.
 
-    Backward-compat: pre-fix callers that don't pass ``round_n``
-    must see the same behaviour as before this plan.
+    2026-12-21 (repair-01, PRD decision point 0 / VP-010): the round
+    column has one authority, and a caller that names no round must not
+    write one.  The old contract — "no argument means round 0" — is
+    what let a re-entry reset the plan's round to 0, so it is gone:
+    the call that names no round raises instead of writing.
     """
     plan_dir = _seed_plan_in_phase(tmp_path, "begin-verify-default", "executing")
     ps = PlanState(plan_dir)
 
-    ps.begin_verification()
+    with pytest.raises(TypeError):
+        ps.begin_verification()
 
-    assert ps.get_current_phase() == "verification"
     assert ps.get_verification_round() == 0, (
-        "begin_verification() without round_n must default to round=0 "
-        "(backward compat with pre-2026-09-12 callers)"
+        "a refused begin_verification must not write the round column at all"
     )
 
 
@@ -392,7 +531,7 @@ def test_begin_verification_maintains_the_completed_phases_invariant(tmp_path):
         "completed_phases at all"
     )
 
-    ps.begin_verification()
+    ps.begin_verification(round_n=1)
 
     completed = ps.get_completed_phases()
     assert "executing" in completed, (

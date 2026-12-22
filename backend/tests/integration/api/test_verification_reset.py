@@ -522,3 +522,181 @@ def test_supersede_can_be_turned_off(env, client):
 def test_unknown_plan_is_a_404(env, client):
     resp = client.post("/api/verification/no-such-plan/reset", json={})
     assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# The release ledger is an AUDIT trail — a reset does not erase it
+# ---------------------------------------------------------------------------
+
+#: A ledger with two entries, shaped the way
+#: ``VerificationRepository.release_round`` writes it.
+_LEDGER = [
+    {
+        "round": 3,
+        "reason": "base_drift_conflicts",
+        "released_at": "2026-12-21T10:11:12",
+    },
+    {
+        "round": 2,
+        "reason": "service_preflight_failed",
+        "released_at": "2026-12-21T12:13:14",
+    },
+]
+
+
+def _seed_release_ledger(db_path: Path, entries, also: tuple | None = None) -> None:
+    """Write a release ledger into the row's ``executor_state`` blob.
+
+    The ledger is written through the repository's own merge call — the
+    one the release path uses — so the test does not hand-write a blob
+    shape no production writer would produce.
+    """
+    conn = open_db(db_path)
+    try:
+        verif = VerificationRepository(conn)
+        assert verif.merge_executor_state(PLAN_ID, "released_rounds", entries)
+        if also is not None:
+            key, value = also
+            assert verif.merge_executor_state(PLAN_ID, key, value)
+    finally:
+        conn.close()
+
+
+def _executor_state(db_path: Path) -> dict:
+    """The row's ``executor_state`` blob, as the database holds it."""
+    raw = _row(db_path, "plan_verification").get("executor_state")
+    if raw in (None, ""):
+        return {}
+    return json.loads(raw)
+
+
+def test_reset_keeps_the_release_ledger(env, client):
+    """A hard reset does not erase the audit trail.
+
+    2026-12-22 (VP-028): ``executor_state`` holds the release ledger
+    (``released_rounds``) — the record of every round number that was
+    handed back.  It is an audit trail: it is read for exactly one
+    question ("does a checkpoint name a handed-back round?") and it is
+    never cleared and never rewritten.  A reset that nulls the whole
+    column took that trail with it.
+    """
+    plans_dir, _conn, db_path = env
+    _seed_mid_flight_plan(plans_dir, db_path)
+    _seed_release_ledger(db_path, _LEDGER)
+
+    resp = client.post(f"/api/verification/{PLAN_ID}/reset", json={})
+    assert resp.status_code == 200, resp.text
+
+    blob = _executor_state(db_path)
+    assert blob.get("released_rounds") == _LEDGER, (
+        "the reset erased the release ledger — it is an audit trail and "
+        f"may only be read, never cleared. Blob: {blob!r}"
+    )
+
+
+def test_reset_clears_other_executor_state_keys_but_keeps_the_release_ledger(
+    env, client,
+):
+    """The reset keeps the ledger and drops every other runtime key.
+
+    ``executor_state`` has more than one key owner: the release ledger
+    (``released_rounds``) and the runtime keys (``orphaned_vp_ids``, the
+    zero-progress counter).  A reset clears the runtime keys — that is
+    its job — and keeps the ledger.
+    """
+    plans_dir, _conn, db_path = env
+    _seed_mid_flight_plan(plans_dir, db_path)
+    _seed_release_ledger(
+        db_path, _LEDGER, also=("orphaned_vp_ids", ["VP-007"]),
+    )
+
+    resp = client.post(f"/api/verification/{PLAN_ID}/reset", json={})
+    assert resp.status_code == 200, resp.text
+
+    blob = _executor_state(db_path)
+    assert blob.get("released_rounds") == _LEDGER, (
+        f"the reset erased the release ledger. Blob: {blob!r}"
+    )
+    assert "orphaned_vp_ids" not in blob, (
+        f"the reset kept a runtime key it is supposed to clear: {blob!r}"
+    )
+
+
+def test_reset_without_a_release_ledger_writes_a_null_executor_state(
+    env, client,
+):
+    """A plan that never released a round still ends up with NULL.
+
+    The absence of a ledger is not a licence to write a blob: the
+    column keeps the NULL semantics it has always had when there is
+    nothing to preserve.
+    """
+    plans_dir, _conn, db_path = env
+    _seed_mid_flight_plan(plans_dir, db_path)
+
+    resp = client.post(f"/api/verification/{PLAN_ID}/reset", json={})
+    assert resp.status_code == 200, resp.text
+
+    raw = _row(db_path, "plan_verification")["executor_state"]
+    assert raw in (None, ""), (
+        f"executor_state should stay empty when there is no ledger: {raw!r}"
+    )
+
+
+def test_reset_tolerates_a_release_ledger_blob_that_is_not_an_object(
+    env, client,
+):
+    """A blob that is not a JSON object reads as "no ledger" — no raise.
+
+    The blob is free-form: a previous writer may have left an array or
+    a bare string in it.  Reading it with the repository's tolerant
+    semantics means "there is no ledger" — never an exception, and the
+    reset goes on.
+    """
+    plans_dir, _conn, db_path = env
+    _seed_mid_flight_plan(plans_dir, db_path)
+    conn = open_db(db_path)
+    try:
+        conn.execute(
+            "UPDATE plan_verification SET executor_state = ? WHERE plan_id = ?",
+            ("[]", PLAN_ID),
+        )
+    finally:
+        conn.close()
+
+    resp = client.post(f"/api/verification/{PLAN_ID}/reset", json={})
+    assert resp.status_code == 200, resp.text
+
+    raw = _row(db_path, "plan_verification")["executor_state"]
+    assert raw in (None, ""), (
+        f"a blob that is not an object reads as no ledger: {raw!r}"
+    )
+
+
+def test_reset_rounds_only_dials_the_counter_and_keeps_the_release_ledger(
+    env, client,
+):
+    """The counter-only reset never touches the ledger.
+
+    ``/reset_rounds`` resets the round COUNTER (the plan's budget is
+    immutable); it does not clear the runtime columns, so the ledger
+    and every other key of the blob stay exactly as they were.
+    """
+    plans_dir, _conn, db_path = env
+    _seed_mid_flight_plan(plans_dir, db_path)
+    _seed_release_ledger(
+        db_path, _LEDGER, also=("orphaned_vp_ids", ["VP-007"]),
+    )
+    before = _executor_state(db_path)
+
+    resp = client.post(
+        f"/api/verification/{PLAN_ID}/reset_rounds",
+        json={"reset_round_to": 1},
+    )
+    assert resp.status_code == 200, resp.text
+
+    after = _executor_state(db_path)
+    assert after == before, (
+        "the counter-only reset must not touch executor_state at all: "
+        f"before {before!r}, after {after!r}"
+    )

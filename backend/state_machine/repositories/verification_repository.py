@@ -11,7 +11,7 @@ from typing import Any, Iterator, Optional
 
 import state_authority
 
-__all__ = ["VerificationRepository"]
+__all__ = ["QUOTA_PARK_DETAIL_KEY", "VerificationRepository"]
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,30 @@ logger = logging.getLogger(__name__)
 # constant: a status the product writes but the vocabulary does not
 # know is a write the choke point refuses.
 _PARKED_VERIFICATION_STATUS = "waiting_for_quota"
+
+#: The key the park's metadata lives under, inside the row's
+#: ``runtime_state`` blob.
+#:
+#: 2026-12-20 (vloop fixes, task 7): a parked round has to say HOW LONG
+#: it waits and SINCE WHEN, and whether the meter could be read at all.
+#: The execution side answers that in its own marker (``tasks.json``'s
+#: ``reason_detail``); the verification side parks itself in its own
+#: row, so the row is where the answer has to live.
+#:
+#: ``runtime_state`` is the column for it: it is the round's own runtime
+#: state, it survives a round boundary (``init_round`` preserves it), and
+#: nothing in the live flow replaces the blob wholesale — so a key
+#: written here is still there when the round resumes.  The blob is
+#: free-form JSON and its reader projects a fixed key set, so an extra
+#: key costs no reader anything.
+#:
+#: It is PUBLIC because it is a contract between two modules: the
+#: repository writes the metadata under this key, and the verification
+#: loop mirrors the same metadata under the same key in its in-memory
+#: record and in its side-channel snapshot.  One string, one place that
+#: says it — a reader that has to know two names to find one fact is
+#: reading two facts.
+QUOTA_PARK_DETAIL_KEY = "quota_park"
 
 #: The verification statuses a plan can be in.
 #:
@@ -350,6 +374,10 @@ class VerificationRepository:
             created on the way out;
           * the rewind stops at 0 — a round number is never written
             negative;
+          * the round the rewind lands on is derived from the round
+            the CALLER named (``round_n``), not from the row's current
+            value — the round column has one source (2026-12-21,
+            repair-01 / VP-010 (3));
           * ``max_rounds`` is the plan's budget and is left alone;
           * ``verification_status`` is NOT rewritten here — how a
             released round reads downstream is the caller's business;
@@ -393,7 +421,16 @@ class VerificationRepository:
                 "UPDATE plan_verification SET round = ?, executor_state = ?, "
                 "updated_at = ? WHERE plan_id = ?",
                 (
-                    max(current - 1, 0),
+                    # 2026-12-21 (repair-01, PRD decision point 0 /
+                    # VP-010 (3)): the round this rewinds to comes from
+                    # the round the CALLER named (``target``), not from
+                    # the row's current value — every write of the
+                    # round column has to be traceable to an explicit
+                    # input.  The two are equal by construction (the
+                    # guard above refuses to release a round the row is
+                    # not on), so this is a traceability change, not a
+                    # behavioural one.
+                    max(target - 1, 0),
                     json.dumps(blob, ensure_ascii=False),
                     now,
                     plan_id,
@@ -481,7 +518,11 @@ class VerificationRepository:
           SQLite, so ``updated_at`` stays where it was.
         * A missing row is created rather than raising: the caller gets
           a row that says what it was told (``status`` defaults to
-          ``not_started``, ``round`` / ``max_rounds`` to ``0``).
+          ``not_started``, ``max_rounds`` to ``0``).  The round is the
+          one exception — it is REQUIRED on this path (2026-12-21,
+          repair-01 / VP-010 (3)): a row whose round the writer had to
+          invent is a second source for the round, so a write that
+          names no round is refused instead of creating one.
 
         Unlike the round-lifecycle writers this is NOT a VP state
         change — no ``vp_state_changed`` event is published. The write
@@ -511,10 +552,25 @@ class VerificationRepository:
             # what the caller asked for. ``_update`` rolls its
             # transaction back before raising, so the insert gets a
             # clean slate.
+            #
+            # 2026-12-21 (repair-01, PRD decision point 0 / VP-010 (3)):
+            # the round is REQUIRED here.  The insert used to write
+            # ``round=round_n or 0`` — a round the caller never named,
+            # invented by the writer.  The round column has ONE
+            # authority (the value the caller names), so a row that
+            # would have to carry an invented round is not created at
+            # all: the call is refused.
+            if round_n is None:
+                raise ValueError(
+                    "plan_verification has no row for plan "
+                    f"{plan_id!r} and this write names no round: creating "
+                    "the row would write a round nobody chose. Name the "
+                    "round explicitly (or write the row first)."
+                )
             self.insert(
                 plan_id,
                 status or "not_started",
-                round=round_n or 0,
+                round=round_n,
                 max_rounds=max_rounds or 0,
                 verification_stop_reason=stop_reason,
             )
@@ -766,7 +822,10 @@ class VerificationRepository:
         self._assert_terminal_state_consistent(plan_id, expected_status=status)
 
     def mark_parked(
-        self, plan_id: str, reason: str = _PARKED_VERIFICATION_STATUS,
+        self,
+        plan_id: str,
+        reason: str = _PARKED_VERIFICATION_STATUS,
+        detail: Optional[dict[str, Any]] = None,
     ) -> None:
         """Park the verification cycle — the round is NOT over.
 
@@ -785,14 +844,30 @@ class VerificationRepository:
 
           * ``verification_status`` becomes ``waiting_for_quota``;
           * ``verification_stop_reason`` records why the round parked;
-          * ``round`` / ``max_rounds`` / ``verdicts`` / ``results`` are
-            left untouched — the round resumes where it stopped;
+          * ``round`` / ``max_rounds`` / ``verdicts`` / ``results`` /
+            ``execution_results`` are left untouched — the round resumes
+            where it stopped;
           * NO ``plan_closed`` is published — a parked plan is not a
             closed one;
           * a row that already reached a terminal status
             (``passed`` / ``failed`` / ``loop_stopped``) is NOT
             overwritten: the first ending wins, the attempt is only
             logged.
+
+        2026-12-20 (vloop fixes, task 7): the park also carries its
+        METADATA — how long the wait is (``wait_sec``), since when
+        (``at``), and whether the meter could be read at all
+        (``quota_unreadable``).  The execution side answers the same
+        question in its own marker; the verification side parks itself
+        in its own row, so the row is where the answer has to live.  The
+        metadata goes into the row's ``runtime_state`` blob under
+        :data:`QUOTA_PARK_DETAIL_KEY` — the round's own runtime state,
+        which survives a round boundary and is not replaced wholesale by
+        anything in the live flow.
+
+        A park that is REFUSED writes nothing at all — not the status,
+        not the reason, and not the metadata: the operator's own ending
+        won, and a half-written park would say two things at once.
 
         Parking twice is idempotent — the second call writes the same
         values.
@@ -801,6 +876,11 @@ class VerificationRepository:
             plan_id: The plan whose verification round is parked.
             reason: Why the round parked; defaults to
                 ``"waiting_for_quota"``.
+            detail: The park's metadata, as a JSON-safe mapping.  It is
+                OPTIONAL: a park with no metadata to write (a park that
+                never saw a quota signal) still parks the round, and a
+                second park with no metadata does not erase the metadata
+                an earlier park wrote.
 
         Raises:
             KeyError: when the plan has no verification row — the same
@@ -819,11 +899,62 @@ class VerificationRepository:
             )
             return
 
-        self._update(
+        landed = self._update(
             plan_id,
             verification_status=_PARKED_VERIFICATION_STATUS,
             verification_stop_reason=reason,
         )
+        if not landed:
+            # The writer's generation is no longer the current one: the
+            # park was refused, so the metadata is not written either.
+            # A refused park writes nothing.
+            return
+
+        if isinstance(detail, dict) and detail:
+            self._merge_runtime_detail(plan_id, detail)
+
+    def _merge_runtime_detail(
+        self, plan_id: str, detail: dict[str, Any],
+    ) -> bool:
+        """Merge the park's metadata into the row's ``runtime_state``.
+
+        The write is a MERGE, and it happens inside the transaction that
+        reads the blob: the column is free-form and other keys live in
+        it, so a read-then-replace outside the transaction could drop
+        another writer's key.
+
+        Contract:
+
+          * ``True`` when the merge landed;
+          * ``False`` when the plan has no verification row — a plan
+            without a row is not created here;
+          * a blob that is not a JSON object is rebuilt as an empty
+            object rather than raising into the caller.
+
+        Args:
+            plan_id: The plan whose blob is merged into.
+            detail: The metadata to write, under
+                :data:`QUOTA_PARK_DETAIL_KEY`.
+        """
+        with self._txn() as conn:
+            row = conn.execute(
+                "SELECT runtime_state FROM plan_verification WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            blob = self._decode_state_blob(row[0])
+            blob[QUOTA_PARK_DETAIL_KEY] = detail
+            conn.execute(
+                "UPDATE plan_verification SET runtime_state = ?, updated_at = ? "
+                "WHERE plan_id = ?",
+                # ``default=str``: a value JSON cannot hold is written as
+                # its text form rather than raising into the park — the
+                # park's job is to stop the round gently, and a crash on
+                # this path is the opposite of gentle.
+                (json.dumps(blob, ensure_ascii=False, default=str), _now_iso(), plan_id),
+            )
+        return True
 
     def _stop_reason_is_write_once(self, plan_id: str, reason: str) -> bool:
         """Is the stop reason of this round already fixed?
@@ -1237,6 +1368,37 @@ class VerificationRepository:
         into that blob: anything that is not an object is treated as an
         empty object, so a corrupt blob costs the caller its
         sidecar content but never raises into the caller's path.
+        """
+        if raw is None:
+            return {}
+        if isinstance(raw, dict):
+            return dict(raw)
+        if isinstance(raw, (bytes, bytearray)):
+            try:
+                raw = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return {}
+        if not isinstance(raw, str):
+            return {}
+        try:
+            loaded = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(loaded, dict):
+            return dict(loaded)
+        return {}
+
+    @staticmethod
+    def _decode_state_blob(raw: Any) -> dict[str, Any]:
+        """Read the ``runtime_state`` column as a JSON OBJECT.
+
+        The column is free-form, so it can hold anything a previous
+        writer left behind — including a JSON array, a bare string, or
+        text that does not parse at all.  This is the tolerant reader
+        used by the writer that MERGES into that blob: anything that is
+        not an object is treated as an empty object, so a corrupt blob
+        costs the caller its sidecar content but never raises into the
+        caller's path.
         """
         if raw is None:
             return {}

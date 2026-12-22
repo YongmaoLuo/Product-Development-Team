@@ -3244,8 +3244,27 @@ def _write_failed_row(
     reader that has seen ``failed`` can read the reason and the phase
     that belong to it.
 
-    ``stop_reason`` is written only when the caller has one: a caller
-    with no reason to report leaves the column exactly as it found it.
+    ``stop_reason`` is written either way — the caller's own reason, or
+    the explicit absence of one (2026-12-21).  "The caller has no
+    reason" means "this run has no reason to report", so the PARK
+    reason must not survive onto this verdict; it does not mean "keep
+    whatever the last writer left there".  A failure that kept the
+    previous run's ``server_shutdown`` reported a shutdown for a run
+    that failed for its own reasons, and the row then answered "why
+    did this run stop?" with an answer that belonged to a different
+    run.
+
+    2026-12-22: the clear is NARROWED by reason.  A caller with no
+    reason does not get to erase the reasons that mean something else
+    (the startup reconcile's ``startup_reconcile``) — the contract
+    ``update_status``'s ``stop_reason=None`` ("leave the column as it
+    is") already protects those.  So the shutdown reason is the only
+    one taken off the row here, and
+    :meth:`ExecutionRepository.clear_stop_reason_if` is the one door
+    that says "take this reason off the row, and only this one".
+
+    The clear cannot be said through :meth:`update_status` at all:
+    its ``stop_reason=None`` means "leave the column as it is".
 
     ``create_if_missing=True`` creates the row when there is none — the
     spawn-failure branch runs before the row was ever written, and a
@@ -3267,25 +3286,58 @@ def _write_failed_row(
         try:
             migrate(persist_conn)
             repository = ExecutionRepository(persist_conn)
-            if create_if_missing:
-                repository.update_fields(
-                    plan_id,
-                    create_if_missing=True,
-                    exec_status="failed",
-                    stop_reason=stop_reason,
-                    # The executor never came up, so there is no pid to
-                    # keep.  A stale pid left on a row that says
-                    # ``failed`` reads as a live execution to every
-                    # "is this execution alive?" reader — the same ghost
-                    # the terminal-status rule forbids (accident B,
-                    # 2026-10-23).
-                    exec_pid=None,
-                )
+            if stop_reason is not None:
+                # The caller HAS a reason: it is this run's own reason
+                # and it wins — it replaces whatever the last writer
+                # left there.
+                if create_if_missing:
+                    repository.update_fields(
+                        plan_id,
+                        create_if_missing=True,
+                        exec_status="failed",
+                        stop_reason=stop_reason,
+                        # The executor never came up, so there is no pid
+                        # to keep.  A stale pid left on a row that says
+                        # ``failed`` reads as a live execution to every
+                        # "is this execution alive?" reader — the same
+                        # ghost the terminal-status rule forbids
+                        # (accident B, 2026-10-23).
+                        exec_pid=None,
+                    )
+                else:
+                    # The status and the reason land together, and the
+                    # terminal status takes the pid with it (the
+                    # terminal rule lives in ``update_fields``), so the
+                    # ghost pid of a dead executor cannot survive on a
+                    # failed row.
+                    repository.update_status(
+                        plan_id,
+                        "failed",
+                        stop_reason=stop_reason,
+                    )
             else:
-                repository.update_status(
+                # The caller has NO reason to report.  That does not
+                # mean "keep whatever the last writer left there" — it
+                # means "this run has no reason", so the PARK reason
+                # (the server's shutdown) must not survive onto this
+                # run's verdict: a row that says ``failed`` with
+                # ``server_shutdown`` on it reports a shutdown for a
+                # run that failed for its own reasons.
+                #
+                # It DOES mean "leave the reasons that mean something
+                # else alone" — the startup reconcile's
+                # ``startup_reconcile`` is not this run's business to
+                # erase, and ``update_status``'s "None means leave it"
+                # contract says so.  The clear is therefore NARROWED by
+                # reason, and ``clear_stop_reason_if`` is the one door
+                # that says it.
+                from shutdown_checkpoint import SHUTDOWN_STOP_REASON
+
+                repository.clear_stop_reason_if(
                     plan_id,
-                    "failed",
-                    stop_reason=stop_reason,
+                    reason=SHUTDOWN_STOP_REASON,
+                    create_if_missing=create_if_missing,
+                    exec_status="failed",
                 )
         finally:
             persist_conn.close()
@@ -3653,6 +3705,28 @@ def _refusal_when_the_run_cannot_be_confirmed(
     )
 
 
+def _wait_seconds(value: Any) -> float:
+    """A wait as a non-negative number of seconds.
+
+    A wait nobody can read is no wait at all: a malformed number, a
+    negative one and a NaN all say the same thing — nobody recorded a
+    wait — and the plan then carries no window, which is how a plan
+    parked before the wait existed is read.
+
+    The number is compared, never rounded: a wait of a whole afternoon
+    is a wait, and a wait of ``49530`` seconds is not a wait of zero.
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return 0.0
+    if seconds < 0.0:
+        return 0.0
+    return seconds
+
+
 def _quota_wait_detail(tasks_file: Path) -> Optional[Dict[str, Any]]:
     """Read the ``waiting_for_quota`` marker out of ``tasks.json``.
 
@@ -3664,7 +3738,11 @@ def _quota_wait_detail(tasks_file: Path) -> Optional[Dict[str, Any]]:
 
     A readable detail is normalised to the four fields the marker
     carries (``providers`` / ``needs_manual_topup`` / ``waited_sec`` /
-    ``at``) so a consumer never has to guess at a missing key.
+    ``at``) so a consumer never has to guess at a missing key.  The
+    wait (``wait_sec``) is normalised the same way, and it is in the
+    detail only when the marker carried one: a marker written before
+    the wait existed reads exactly as it always did, and the absence
+    means "no wait was recorded".
 
     A marker that spells its kind is handed back as it was written:
     the read side does not get a second opinion about it.  A marker
@@ -3712,6 +3790,12 @@ def _quota_wait_detail(tasks_file: Path) -> Optional[Dict[str, Any]]:
         "waited_sec": waited,
         "at": str(detail.get("at") or ""),
     }
+    if "wait_sec" in detail:
+        # The wait is the floor under the revival, so it comes back as
+        # a number a deadline can be computed from.  It is in the
+        # detail only when the marker carried one — a marker written
+        # before the wait existed reads exactly as it always did.
+        normalised["wait_sec"] = _wait_seconds(detail.get("wait_sec"))
     kind = detail.get(WAIT_KIND_FIELD)
     if kind:
         # Verbatim: the marker named the kind, so the kind is the
@@ -3872,18 +3956,28 @@ def _enter_quota_wait(
     #    the kind and the numbers come from ONE place.  A reader is
     #    never left combining them by hand, and a hard cap can never be
     #    described as a window that reopens by itself.
+    #
+    #    The wait is added on top of that payload: it is the one field
+    #    the payload builder does not own, and it is the field that says
+    #    how long the provider's room stays gone.  Only the whitelist
+    #    travels — the marker never carries a token, and neither does
+    #    this line.
+    event_data = quota_wait_event_data(
+        providers=detail.get("providers"),
+        kind=detail.get(WAIT_KIND_FIELD),
+        waited_sec=detail.get("waited_sec", 0.0),
+        at=detail.get("at"),
+        needs_manual_topup=bool(detail.get("needs_manual_topup", False)),
+    )
+    wait_sec = detail.get("wait_sec")
+    if wait_sec is not None:
+        event_data["wait_sec"] = _wait_seconds(wait_sec)
     _quota_wait_log(
         plan_id,
         "execution_waiting_for_quota",
         "The run parked because every provider had no capacity — no task "
         "was failed and no task was skipped.",
-        quota_wait_event_data(
-            providers=detail.get("providers"),
-            kind=detail.get(WAIT_KIND_FIELD),
-            waited_sec=detail.get("waited_sec", 0.0),
-            at=detail.get("at"),
-            needs_manual_topup=bool(detail.get("needs_manual_topup", False)),
-        ),
+        event_data,
     )
     return True
 
@@ -4883,8 +4977,26 @@ def start_execution(
     try:
         persist_conn = open_db(_server._state_db_path())
         migrate(persist_conn)
-        ExecutionRepository(persist_conn).update_fields(
+        # 2026-12-21: a reason belongs to the run that wrote it, and
+        # this write is the one that says "a run has started".  It
+        # therefore clears the column in the same breath: a row that
+        # keeps the PREVIOUS run's reason (the server's shutdown, say)
+        # answers "why did this run stop?" with the previous run's
+        # answer, for as long as this run lasts.
+        #
+        # 2026-12-22: the clear is NARROWED by reason.  The shutdown
+        # reason names the PARK state, so it must not survive into a
+        # normal round; a reason with a different meaning — the
+        # startup reconcile's ``startup_reconcile`` — belongs to a
+        # different semantic and is left alone (the contract
+        # ``update_status``'s "None means leave it" already protects).
+        # ``clear_stop_reason_if`` is the one door that says "take this
+        # reason off the row, and only this one".
+        from shutdown_checkpoint import SHUTDOWN_STOP_REASON
+
+        ExecutionRepository(persist_conn).clear_stop_reason_if(
             plan_id,
+            reason=SHUTDOWN_STOP_REASON,
             create_if_missing=True,
             project_dir=str(project_dir),
             exec_pid=process.pid,
@@ -5203,8 +5315,16 @@ def start_execution(
                                 persist_conn = open_db(_server._state_db_path())
                                 try:
                                     migrate(persist_conn)
-                                    ExecutionRepository(persist_conn).update_status(
-                                        plan_id, "completed"
+                                    # 2026-12-21: the run's own reason
+                                    # goes on the row with its status —
+                                    # a partial completion is not an
+                                    # unexplained completion, and the
+                                    # row must not keep the last
+                                    # writer's reason either.
+                                    ExecutionRepository(persist_conn).update_fields(
+                                        plan_id,
+                                        exec_status="completed",
+                                        stop_reason=state["stop_reason"],
                                     )
                                 finally:
                                     persist_conn.close()
@@ -5291,8 +5411,34 @@ def start_execution(
                         persist_conn = open_db(_server._state_db_path())
                         try:
                             migrate(persist_conn)
-                            ExecutionRepository(persist_conn).update_status(
-                                plan_id, "completed"
+                            # 2026-12-21: a run that completed on its
+                            # own has no reason to report, so the
+                            # column is CLEARED in the same write that
+                            # stamps the status.  A row that says
+                            # ``completed`` with the previous run's
+                            # ``server_shutdown`` on it reports a
+                            # shutdown for a run that was never shut
+                            # down — and the column would keep saying
+                            # so until the next run happened to
+                            # overwrite it.
+                            #
+                            # 2026-12-22: the clear is NARROWED by
+                            # reason.  ``update_status`` cannot clear
+                            # the column at all (its ``stop_reason=None``
+                            # means "leave the column as it is"), and
+                            # clearing it UNCONDITIONALLY would break
+                            # that same contract for the reasons that
+                            # mean something else (the startup
+                            # reconcile's ``startup_reconcile``).  So
+                            # the shutdown reason — the reason of the
+                            # PARK state — is the only one taken off
+                            # the row here.
+                            from shutdown_checkpoint import SHUTDOWN_STOP_REASON
+
+                            ExecutionRepository(persist_conn).clear_stop_reason_if(
+                                plan_id,
+                                reason=SHUTDOWN_STOP_REASON,
+                                exec_status="completed",
                             )
                         finally:
                             persist_conn.close()
@@ -5502,16 +5648,37 @@ def start_execution(
                 persist_conn = open_db(_server._state_db_path())
                 try:
                     migrate(persist_conn)
+                    # The reason the run ended is known here and
+                    # nowhere else: the watcher put it in the
+                    # in-memory state, and without this the row
+                    # kept the reason of whatever wrote it last
+                    # (the startup reconcile's).
+                    _watcher_reason = state.get("stop_reason")
+                    _watcher_status = state.get("status", "running")
                     ExecutionRepository(persist_conn).update_status(
                         plan_id,
-                        state.get("status", "running"),
-                        # The reason the run ended is known here and
-                        # nowhere else: the watcher put it in the
-                        # in-memory state, and without this the row
-                        # kept the reason of whatever wrote it last
-                        # (the startup reconcile's).
-                        stop_reason=state.get("stop_reason"),
+                        _watcher_status,
+                        stop_reason=_watcher_reason,
                     )
+                    if _watcher_reason is None:
+                        # 2026-12-22: the watcher ended a run that has
+                        # no reason of its own.  The PARK reason (the
+                        # server's shutdown) must not stay on this row:
+                        # a ``completed`` / ``failed`` row that still
+                        # names the shutdown reports a shutdown for a
+                        # run that was never shut down.
+                        #
+                        # The clear is NARROWED by reason — a reason
+                        # that means something else (the startup
+                        # reconcile's) belongs to another semantic and
+                        # is left alone, exactly as ``update_status``'s
+                        # "None means leave it" says.
+                        from shutdown_checkpoint import SHUTDOWN_STOP_REASON
+
+                        ExecutionRepository(persist_conn).clear_stop_reason_if(
+                            plan_id,
+                            reason=SHUTDOWN_STOP_REASON,
+                        )
                 finally:
                     persist_conn.close()
             except ExecPlanNotFoundError:

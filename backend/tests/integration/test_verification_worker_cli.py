@@ -42,7 +42,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 import pytest
 
@@ -136,6 +136,53 @@ def _raising_runner(directory: Path) -> str:
     )
 
 
+#: worker 的环境变量都在这个前缀下（``verification_worker`` 的 ``ENV_*``）。
+_WORKER_ENV_PREFIX = "PDT_VERIFICATION_"
+
+
+def _worker_env_keys() -> Set[str]:
+    """worker 自己认的环境变量名（**从模块里读**，不抄名单）。
+
+    抄名单追不上新增的那一项：今天多了一个 ``ENV_SEQ_START``，名单上还
+    没有它，于是它就顺着环境流进了子进程 —— 事实的编号从那儿起（259、
+    260、261……），而单跑时永远是 1。两条用例都绿，线上那条编号是错的。
+
+    Args:
+        无。
+
+    Returns:
+        worker 认的环境变量名集合。
+    """
+    return {
+        value
+        for name, value in vars(verification_worker).items()
+        if name.startswith("ENV_") and isinstance(value, str)
+    }
+
+
+def _without_inherited_worker_env(env: Dict[str, str]) -> Dict[str, str]:
+    """把环境里**继承来的** worker 变量全部去掉。
+
+    「事实编号从 1 起」这条契约不能依赖「lane 里恰好没人碰过环境」：
+    环境里残留一个 ``PDT_VERIFICATION_FACT_SEQ_START``，事实就从那儿起。
+
+    清的是**整个命名空间**（加上模块里登记的每一个 ``ENV_*``），不是
+    名单上的几项 —— 名单永远追不上新增的那一项。
+
+    Args:
+        env: 父进程的环境（通常是一份 ``os.environ`` 的拷贝）。
+
+    Returns:
+        去掉继承来的 worker 变量之后的环境。
+    """
+    known = _worker_env_keys()
+    return {
+        key: value
+        for key, value in env.items()
+        if not key.startswith(_WORKER_ENV_PREFIX) and key not in known
+    }
+
+
 def _environment(
     plan_dir: Path,
     runner_dir: Path,
@@ -146,8 +193,12 @@ def _environment(
 
     ``PDT_STATE_DB_PATH`` 指向一个**不存在**的文件：worker 不该碰它，
     碰了就会留下痕迹（文件本身，或者 SQLite 的 ``-wal`` / ``-shm`` 边车）。
+
+    继承来的 worker 变量**全部**清掉（见
+    :func:`_without_inherited_worker_env`）：这一节要证明的是「环境里
+    写了什么，这一轮就做什么」，环境里残留的变量会替它把话说了。
     """
-    env = dict(os.environ)
+    env = _without_inherited_worker_env(dict(os.environ))
     env["PYTHONPATH"] = os.pathsep.join([str(runner_dir), str(BACKEND_DIR)])
     env["PDT_STATE_DB_PATH"] = str(state_db)
     env[verification_worker.ENV_PLAN_ID] = PLAN_ID
@@ -522,23 +573,96 @@ def _entry_point_env(
     state_db: Path,
     **overrides: object,
 ) -> Dict[str, str]:
-    """入口子进程的环境：**清空** worker 的那几项，只留 plans 根。
+    """入口子进程的环境：**清空** worker 的整个命名空间，只留 plans 根。
 
     清空是故意的：这一节要证明「那三个参数**自己**就够了」，所以环境
     不得替它们把话说了。``PDT_PLANS_DIR`` 留着 —— 它是 plans 根，不是
     这一轮的形状。
+
+    这里是**删掉**而不是「置空」：留着 ``PDT_VERIFICATION_FACT_SEQ_START``
+    这种空壳也还是「环境替这一轮把话说了」—— 空串在 worker 里读出来
+    是 0，可它证明不了「这条事实的编号从 1 起」是自己定的。
+
+    Args:
+        plans_dir: plans 根目录。
+        runner_dir: runner 脚本目录。
+        state_db: 状态库路径（指向一个不存在的文件）。
+        **overrides: 逐个覆盖/追加的环境变量。
+
+    Returns:
+        入口子进程的环境。
     """
-    env = dict(os.environ)
+    env = _without_inherited_worker_env(dict(os.environ))
     env["PYTHONPATH"] = os.pathsep.join([str(runner_dir), str(BACKEND_DIR)])
     env["PDT_STATE_DB_PATH"] = str(state_db)
     env["PDT_PLANS_DIR"] = str(plans_dir)
-    env[verification_worker.ENV_PLAN_ID] = ""
-    env[verification_worker.ENV_EPOCH] = ""
-    env[verification_worker.ENV_TOKEN] = ""
-    env[verification_worker.ENV_PLAN_DIR] = ""
     for key, value in overrides.items():
         env[key] = "" if value is None else str(value)
     return env
+
+
+#: 父进程里可能残留的 worker 变量（每一项都会改掉这一轮的行为）。
+_INHERITED_WORKER_ENV = {
+    "PDT_VERIFICATION_FACT_SEQ_START": "258",
+    "PDT_VERIFICATION_ROUND": "7",
+    "PDT_VERIFICATION_TOKEN": "inherited-token",
+    "PDT_VERIFICATION_MAX_ROUNDS": "99",
+    "PDT_VERIFICATION_AUTO_FIX": "0",
+    "PDT_VERIFICATION_FORCE": "1",
+}
+
+
+def test_the_worker_environment_drops_every_inherited_verification_variable(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """负控：环境里继承来的 worker 变量，一个都不许进到子进程。
+
+    「事实的编号从 1 起」这条契约**不能**依赖「lane 里恰好没人碰过
+    环境」：父进程里残留一个 ``PDT_VERIFICATION_FACT_SEQ_START``，事实
+    就从 258 起编号 —— 而那条用例单跑时永远是 1，绿得毫无意义。
+
+    所以这里做两件事：
+
+    1. 清空的动作**按命名空间**做：``PDT_VERIFICATION_`` 开头的变量全部
+       去掉，再加上 worker 模块里登记的每一个 ``ENV_*``（抄名单追不上
+       新增的那一项）。
+    2. 清空之后**一个都不许残留** —— 不是「残留的都恰好无害」，是零。
+
+    Args:
+        monkeypatch: 用来往父进程的环境里塞进继承来的变量。
+        tmp_path: 本次测试的临时目录。
+
+    Returns:
+        无。
+    """
+    for key, value in _INHERITED_WORKER_ENV.items():
+        monkeypatch.setenv(key, value)
+
+    plans_dir = tmp_path / "plans"
+    runner_dir = tmp_path / "runners"
+    state_db = tmp_path / "state.db"
+
+    # 1. 入口的环境：一个 PDT_VERIFICATION_* 变量都不许有。
+    entry_env = _entry_point_env(plans_dir, runner_dir, state_db)
+    leaked = {
+        key: value
+        for key, value in entry_env.items()
+        if key.startswith("PDT_VERIFICATION_")
+    }
+    assert leaked == {}, (
+        "the entry point's environment still carries inherited worker "
+        "variables: %r" % (sorted(leaked.items()),)
+    )
+
+    # 2. runner 的环境：继承来的值一个都不许活下来（被这一节自己写的
+    #    值替掉是可以的 —— 那是「这一轮自己说的话」）。
+    runner_env = _environment(plans_dir, runner_dir, state_db)
+    for key, value in _INHERITED_WORKER_ENV.items():
+        assert runner_env.get(key) != value, (
+            "the inherited %s=%r survived into the worker's environment"
+            % (key, value)
+        )
 
 
 def test_cli_emits_facts_and_exits_zero(tmp_path: Path) -> None:

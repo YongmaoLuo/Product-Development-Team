@@ -824,14 +824,22 @@ def test_e2e_dryrun_state_machine_repair_loop(
 
         # --- Round 1: FAILED → repair ---
         orch.start_verification_cycle(round_number=1)
-        # Agent is now in verification_running with round 0.
+        # Agent is now in verification_running with round 1 -- the
+        # 2026-12-21 (PRD decision point 0 / VP-027 migration) contract:
+        # the caller that NAMES the round writes the authoritative
+        # ``plan_verification.round``, so the round in flight is what the
+        # authority carries.
         from plan_state import PlanState
         ps = PlanState(temp_plan_dir)
         assert ps.get_current_phase() == "verification_running", (
             f"after start_verification_cycle, expected "
             f"verification_running, got {ps.get_current_phase()!r}"
         )
-        assert ps.get_verification_round() == 0
+        assert ps.get_verification_round() == 1, (
+            f"the authoritative round must carry the round named by "
+            f"start_verification_cycle (expected 1), got "
+            f"{ps.get_verification_round()}"
+        )
 
         # The orchestrator evaluates the report and decides
         # whether to wait for the user (FAILED + round <

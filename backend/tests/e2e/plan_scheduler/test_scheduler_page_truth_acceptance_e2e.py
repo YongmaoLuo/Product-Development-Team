@@ -25,8 +25,10 @@ The five facts
 1. the capacity strip's plan count is the server's ``fleet.plan_count``;
 2. a card's phase is 「中文标签（原始相位）」 -- a Chinese label and the
    raw phase, side by side;
-3. an opened card's detail carries the server's own
-   ``progress_view.tasks.summary_label``;
+3. an opened card's detail carries the server's own progress -- the
+   percentage and the fraction the plan's ``task_progress`` section
+   carries (2026-12-21, repair-13: the card draws the **numbers**, not
+   the plan card's own ``progress_view`` sentence);
 4. the creation steps are **not** on the scheduler page;
 5. the evidence -- the screenshots, the DOM snapshots and the request
    log -- is on disk, and the report says where.
@@ -81,7 +83,10 @@ from tests.e2e.plan_scheduler._playwright_gate import (
     browser_failure_or_skip,
     interpreter_or_skip,
 )
-from tests.e2e.plan_scheduler.scheduler_truth_world import _SchedulerTruthWorld
+from tests.e2e.plan_scheduler.scheduler_truth_world import (
+    LIVE_PLAN_ID,
+    _SchedulerTruthWorld,
+)
 
 pytestmark = [pytest.mark.e2e]
 
@@ -252,6 +257,13 @@ READ_PANEL = """
                       text: (badge.textContent || "").trim(),
                   }))
                 : [];
+            // The progress the card draws: the percentage and the
+            // fraction the server's own progress section carried
+            // (2026-12-21, repair-13 -- the old progress *badge* is not
+            // drawn any more; the numbers are).
+            const pct = detail
+                ? detail.querySelector(".scheduler-detail-pct")
+                : null;
             cards.push({
                 plan_id: card.getAttribute("data-plan-id") || "",
                 name: strong ? (strong.textContent || "").trim() : "",
@@ -260,6 +272,7 @@ READ_PANEL = """
                 detail_text: detail ? (detail.textContent || "").trim() : "",
                 detail_visible: isVisible(detail),
                 detail_badges: badges,
+                detail_progress: pct ? (pct.textContent || "").trim() : "",
             });
         });
     const nav = document.querySelector("#steps-nav");
@@ -499,11 +512,50 @@ def world(tmp_path_factory: pytest.TempPathFactory):
     instance.requested_port = REQUESTED_PORT
     instance.seed_all()
     instance.start()
+    _seed_live_plan_tasks(instance)
     try:
         instance.launch_plans()
         yield instance
     finally:
         _teardown_world(instance, archive=ARTIFACTS_DIR)
+
+
+def _seed_live_plan_tasks(instance: _SchedulerTruthWorld) -> None:
+    """Give the plan that is alive a task list, so it has progress to draw.
+
+    The card the operator opens draws the **server's** numbers -- the
+    percentage and the fraction -- and the server has no numbers at all
+    for a plan with no tasks.  So the plan that is alive is given a task
+    list here: one task the plan has finished and one it is waiting for.
+
+    Without it the case would compare an empty answer with an empty
+    screen, and a comparison between two empties cannot fail.
+    """
+    plan_dir = Path(instance.plans_dir) / LIVE_PLAN_ID
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    (plan_dir / "tasks.json").write_text(
+        json.dumps(
+            {
+                "requirement": "A plan the scheduler truth case opens.",
+                "tasks": [
+                    {
+                        "id": "task-finished",
+                        "title": "the task this plan has finished",
+                        "description": "Written by the scheduler truth case.",
+                        "status": "completed",
+                    },
+                    {
+                        "id": "task-waiting",
+                        "title": "the task this plan is waiting for",
+                        "description": "Written by the scheduler truth case.",
+                        "status": "pending",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
 
 def _teardown_world(
@@ -721,16 +773,6 @@ def _write_evidence(payload: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def _strip_decoration(text: str) -> str:
-    """A badge's text without the symbol in front of it.
-
-    The progress view draws 「📋 0/0 完成」: the symbol is the page's
-    own, the sentence behind it is the server's.  The sentence is what
-    is compared.
-    """
-    return re.sub(r"^[^0-9A-Za-z一-鿿]+", "", str(text))
-
-
 def _strip_value(pairs: List[Any], label: str) -> Optional[str]:
     """The value the strip draws under *label*.
 
@@ -874,28 +916,46 @@ def test_expand_shows_progress_view_summary(
     world: _SchedulerTruthWorld,
     acceptance: Dict[str, Any],
 ) -> None:
-    """The opened card carries the server's own progress sentence.
+    """The opened card carries the server's own progress.
 
-    The detail is read off the screen and compared with the
-    ``progress_view.tasks.summary_label`` the plan's own status endpoint
-    answers with.  The sentence is not empty, and the badge that carries
-    it is the progress badge -- so the comparison cannot pass by
-    accident on an empty box.
+    The detail is read off the screen and compared with the progress
+    the **server's** own detail answer carries -- the percentage and
+    the fraction out of the plan's ``task_progress`` section.  The
+    answer is not empty, and the text the card draws is not empty
+    either -- so the comparison cannot pass by accident on an empty
+    box.
+
+    2026-12-21（repair-13）：面板的卡片读的是**详情端点**，画的是
+    百分比与分数（50% (1/2)）；计划卡片自己那句 ``progress_view`` 的
+    「1/2 完成」不再被面板画出来，拿它当判据，正确的卡片也会永远对不上。
     """
     _print_evidence(acceptance)
 
     plan_id = str(acceptance["plan_id"])
     assert plan_id, "the flow opened no card at all"
 
-    status, payload = world.get(f"/api/plan/{plan_id}/status")
+    status, payload = world.get(f"/api/scheduler/plan/{plan_id}/detail")
     assert status == 200, (
-        f"the plan's status endpoint answered {status}: {payload!r}"
+        f"the plan's detail endpoint answered {status}: {payload!r}"
     )
-    progress = (payload or {}).get("progress_view") or {}
-    summary = str((progress.get("tasks") or {}).get("summary_label") or "")
-    assert summary, (
-        "the server's own progress sentence is empty: the comparison below "
-        "would pass on an empty box"
+    sections = (payload or {}).get("sections") or []
+    section = next(
+        (
+            row
+            for row in sections
+            if isinstance(row, dict) and row.get("kind") == "task_progress"
+        ),
+        None,
+    )
+    assert section is not None, (
+        "the server reports no progress for this plan: the comparison "
+        f"below would pass on an empty box: {sections!r}"
+    )
+    counts = section.get("counts") or {}
+    expected = "{0}% ({1}/{2})".format(
+        section.get("percent"),
+        counts.get("completed"),
+        counts.get("total"),
     )
 
     expanded = acceptance["expanded"]
@@ -914,21 +974,17 @@ def test_expand_shows_progress_view_summary(
     )
 
     detail_text = str(card["detail_text"])
-    assert summary in detail_text, (
-        f"the detail does not carry the server's sentence {summary!r}: "
+    assert expected in detail_text, (
+        f"the detail does not carry the server's progress {expected!r}: "
         f"{detail_text!r}"
     )
 
-    badges = card["detail_badges"]
-    progress_badges = [
-        badge for badge in badges if "in_progress" in str(badge.get("cls") or "")
-    ]
-    assert progress_badges, (
-        "the detail carries no progress badge: " f"{badges!r}"
+    drawn = str(card["detail_progress"])
+    assert drawn, (
+        "the detail draws no progress of its own: " f"{card!r}"
     )
-    drawn = _strip_decoration(str(progress_badges[0]["text"]))
-    assert drawn == summary, (
-        f"the progress badge draws {drawn!r} and the server says {summary!r}"
+    assert drawn == expected, (
+        f"the card draws {drawn!r} and the server says {expected!r}"
     )
 
 

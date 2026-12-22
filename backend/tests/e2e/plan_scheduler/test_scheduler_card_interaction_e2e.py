@@ -100,10 +100,15 @@ pytestmark = [pytest.mark.e2e]
 #: The read model the panel polls.  One read per tick.
 STATE_PATH: str = "/api/scheduler/state"
 
-#: The plan's own status -- the **second** read of a tick, and the only
+#: The plan's own detail -- the **second** read of a tick, and the only
 #: read an opened card costs.  The path is matched, not compared: the
 #: plan's id is in it, so the request says which plan it is about.
-DETAIL_PATH = re.compile(r"^/api/plan/[^/]+/status$")
+#:
+#: 2026-12-21（repair-13）：这个端点是**现在**的那一个
+#: （``GET /api/scheduler/plan/<id>/detail``）。老的
+#: ``/api/plan/<id>/status`` 是计划详情页的快照，不是调度卡片读细节的
+#: 入口 —— 拿它当「卡片的细节请求」，展开时数出来的永远是 0。
+DETAIL_PATH = re.compile(r"^/api/scheduler/plan/[^/]+/detail$")
 
 #: The methods a read may use.  Opening a card and folding it again are
 #: the operator's business, not the plan's: neither writes.
@@ -190,7 +195,7 @@ from playwright.sync_api import sync_playwright
 STATE_PATH = "/api/scheduler/state"
 
 #: The plan's own status.
-DETAIL_PATH = re.compile(r"^/api/plan/[^/]+/status$")
+DETAIL_PATH = re.compile(r"^/api/scheduler/plan/[^/]+/detail$")
 
 #: The panel's own list of cards.
 LIST_SELECTOR = "#scheduler-plan-list"

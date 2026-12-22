@@ -16,7 +16,9 @@ downgrading a FAILED would be a no-op anyway.
 from __future__ import annotations
 
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -31,9 +33,12 @@ from verification_evidence import (  # noqa: E402
     CITATIONS_FILENAME,
     CHECKPOINTS_FILENAME,
     MAX_EVIDENCE_OUTPUT_CHARS,
+    NO_BASIS_REASON,
+    apply_placeholder_prose_guard_to_verdict,
     apply_to_verdict,
     artifact_dir_for,
     attach_evidence_command,
+    is_placeholder_prose,
     run_evidence_command,
     verify_checkpoints,
     verify_citations,
@@ -843,3 +848,277 @@ def test_the_agent_never_raises_on_a_broken_evidence_command(tmp_path: Path, mon
     )
 
     assert checked is verdict
+
+
+# ---------------------------------------------------------------------------
+# Placeholder prose — a conclusion whose text says nothing (2026-12-21, VP-030)
+# ---------------------------------------------------------------------------
+#
+# VP-030 第 1 轮交回一份 PASSED，两段文字（``actual_result`` 与
+# ``evidence``）却都是 ``...``：报告里的结论无字可依，验证者只能判
+# 「证据缺失」。而同一轮的 ``citations.json`` 完整、逐条核对通过 ——
+# 依据已经在框架手里，只是没有写进报告。
+#
+# 这一组用例钉住那道闸：占位符不能作为通过的文字依据。
+
+
+def _write_citations(plan_dir: Path, vp_id: str, citations) -> Path:
+    directory = artifact_dir_for(plan_dir, vp_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / CITATIONS_FILENAME
+    target.write_text(
+        json.dumps({"citations": citations}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return target
+
+
+def _placeholder_verdict() -> dict:
+    """The shape VP-030 produced: a PASSED whose text says nothing."""
+    return {
+        "id": "VP-030",
+        "status": "PASSED",
+        "reasons": ["..."],
+        "actual_result": "...",
+        "evidence": {"details": "...", "raw": ["..."]},
+    }
+
+
+def test_a_code_review_passed_with_placeholder_prose_is_recorded_with_citable_evidence(
+    project: Path, tmp_path: Path,
+):
+    plan_dir = tmp_path / "plan"
+    _write_citations(plan_dir, "VP-030", [{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let metric = find_metric(&bars);",
+    }])
+
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        _placeholder_verdict(), "code_review", plan_dir, project, "VP-030",
+    )
+
+    # The conclusion stands — its basis checks out.
+    assert guarded["status"] == "PASSED"
+    # Both report segments now carry a checkable citation: the file, the
+    # line, and the text that line actually holds.
+    assert "src/engine.rs:2" in guarded["actual_result"]
+    assert "let metric = find_metric(&bars);" in guarded["actual_result"]
+    assert "src/engine.rs:2" in guarded["evidence"]["details"]
+    assert guarded["evidence"]["raw"] == [
+        "src/engine.rs:2 | let metric = find_metric(&bars);",
+    ]
+    # No placeholder survives anywhere in the record.
+    assert "..." not in guarded["actual_result"]
+    assert "..." not in guarded["evidence"]["details"]
+    assert guarded["reasons"] == [
+        "src/engine.rs:2 | let metric = find_metric(&bars);",
+    ]
+
+
+def test_a_code_review_passed_with_placeholder_prose_is_recorded_with_citable_evidence_in_a_serialized_evidence_segment(
+    project: Path, tmp_path: Path,
+):
+    # One path (the re-run projection) carries the evidence segment as a
+    # serialized fragment rather than as a dict.  The placeholder lives
+    # inside that fragment, so the gate has to look inside it too — and
+    # the framework's address facts have to survive the rewrite.
+    plan_dir = tmp_path / "plan"
+    _write_citations(plan_dir, "VP-030", [{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let metric = find_metric(&bars);",
+    }])
+    verdict = _placeholder_verdict()
+    verdict["evidence"] = json.dumps(
+        {"details": "...", "raw": ["..."], "requested_url": ""},
+        ensure_ascii=False,
+    )
+
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        verdict, "code_review", plan_dir, project, "VP-030",
+    )
+
+    assert guarded["status"] == "PASSED"
+    assert "src/engine.rs:2" in guarded["actual_result"]
+    segment = json.loads(guarded["evidence"])
+    assert "src/engine.rs:2" in segment["details"]
+    assert segment["raw"] == [
+        "src/engine.rs:2 | let metric = find_metric(&bars);",
+    ]
+    # The address facts the framework added are not thrown away.
+    assert "requested_url" in segment
+
+
+def test_a_code_review_passed_without_citable_evidence_is_not_recorded_as_passed(
+    project: Path, tmp_path: Path,
+):
+    plan_dir = tmp_path / "plan"
+
+    # (1) No citations at all.
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        _placeholder_verdict(), "code_review", plan_dir, project, "VP-030",
+    )
+
+    assert guarded["status"] != "PASSED"
+    assert "结论无依据" in guarded["actual_result"]
+    assert "..." not in guarded["actual_result"]
+    assert "..." not in guarded["evidence"]["details"]
+
+    # (2) Citations that do not resolve — a conclusion nobody can re-check.
+    _write_citations(plan_dir, "VP-030", [{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let manufactured_evidence = true;",
+    }])
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        _placeholder_verdict(), "code_review", plan_dir, project, "VP-030",
+    )
+
+    assert guarded["status"] != "PASSED"
+    assert "结论无依据" in guarded["actual_result"]
+    assert "..." not in guarded["actual_result"]
+    assert "..." not in guarded["evidence"]["details"]
+
+
+def test_real_prose_is_not_treated_as_a_placeholder(
+    project: Path, tmp_path: Path,
+):
+    # The placeholder forms: nothing but a full stop or an ellipsis.
+    assert is_placeholder_prose("...") is True
+    assert is_placeholder_prose("…") is True
+    assert is_placeholder_prose(".") is True
+    assert is_placeholder_prose("   ") is True
+    assert is_placeholder_prose('"..."') is True
+
+    # A sentence that merely contains an ellipsis — or ends with one — is
+    # prose, and the gate must not touch it.
+    assert is_placeholder_prose("the gate passes…") is False
+    assert is_placeholder_prose("the gate passes...") is False
+    assert is_placeholder_prose("... and then the gate passes") is False
+    assert is_placeholder_prose("检查通过…") is False
+    assert is_placeholder_prose("结论成立。") is False
+
+    # A verdict whose prose says something is left exactly as it is.
+    plan_dir = tmp_path / "plan"
+    verdict = {
+        "id": "VP-030",
+        "status": "PASSED",
+        "reasons": ["四层判据齐全，三个扫描器各有负控样本"],
+        "actual_result": "四层判据齐全",
+        "evidence": {
+            "details": "backend/gate.py:12 | def test_gate():",
+            "raw": ["backend/gate.py:12 | def test_gate():"],
+        },
+    }
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        verdict, "code_review", plan_dir, project, "VP-030",
+    )
+
+    assert guarded is verdict
+
+
+# ---------------------------------------------------------------------------
+# A stale artifact suppresses *rendering* — never the fail closed (2026-12-22)
+# ---------------------------------------------------------------------------
+#
+# VP-030 第 2 轮：报告里的两段文字仍然是占位符，验证者判「证据缺失」。
+# 读代码发现这一闸里有一条未覆盖的分支：
+#
+#   产物早于本轮起点时，``apply_placeholder_prose_guard_to_verdict`` 原来
+#   直接 ``return verdict`` —— 连**fail closed** 那一支一起跳过了。于是
+#   「两段都是占位符」的结论仍然是 PASSED。
+#
+# 陈旧只该压制「用这份引用渲染」这一支：那份引用属于上一次尝试，不能当
+# 本轮的依据。它**不该**压制「没有依据 → 不得记 PASSED」这一支 ——
+# 结论有没有依据，与这份引用新不新鲜是两件事。
+
+
+def _iso(epoch: float) -> str:
+    """The stamp shape the framework writes (``YYYY-MM-DDTHH:MM:SSZ``)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def _write_citations_at(plan_dir: Path, vp_id: str, citations, epoch: float):
+    """The citations artifact, written at a chosen moment."""
+    target = _write_citations(plan_dir, vp_id, citations)
+    os.utime(target, (epoch, epoch))
+    return target
+
+
+def test_a_code_review_with_placeholder_prose_and_a_stale_artifact_is_not_recorded_as_passed(
+    project: Path, tmp_path: Path,
+):
+    plan_dir = tmp_path / "plan"
+    _write_citations_at(plan_dir, "VP-030", [{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let metric = find_metric(&bars);",
+    }], time.time() - 3600)
+
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        _placeholder_verdict(), "code_review", plan_dir, project, "VP-030",
+        round_started_at=_iso(time.time()),
+    )
+
+    # Both report segments say nothing → the conclusion has no basis, and
+    # a conclusion without a basis may never be recorded as a pass — not
+    # even when the citations it could have used belong to an earlier
+    # attempt.
+    assert guarded["status"] != "PASSED"
+    assert NO_BASIS_REASON in guarded["actual_result"]
+    # The stale citations are not the basis either: they were written by
+    # an earlier attempt, so they may not be rendered as this round's
+    # evidence.
+    assert "src/engine.rs:2" not in guarded["actual_result"]
+    assert "src/engine.rs:2" not in guarded["evidence"]["details"]
+    assert "..." not in guarded["actual_result"]
+
+
+def test_a_code_review_with_placeholder_prose_and_a_fresh_artifact_is_still_rendered(
+    project: Path, tmp_path: Path,
+):
+    # The negative control for the test above: the very same artifact,
+    # written inside this round, still renders the conclusion.  The stale
+    # branch did not swallow the ordinary one.
+    plan_dir = tmp_path / "plan"
+    _write_citations_at(plan_dir, "VP-030", [{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let metric = find_metric(&bars);",
+    }], time.time() - 3600)
+
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        _placeholder_verdict(), "code_review", plan_dir, project, "VP-030",
+        round_started_at=_iso(time.time() - 7200),
+    )
+
+    assert guarded["status"] == "PASSED"
+    assert "src/engine.rs:2" in guarded["actual_result"]
+    assert "let metric = find_metric(&bars);" in guarded["actual_result"]
+
+
+def test_a_code_review_with_one_placeholder_segment_and_a_stale_artifact_is_left_alone(
+    project: Path, tmp_path: Path,
+):
+    # One half of the record says something → this is not a "no basis"
+    # conclusion, so it is not failed closed.  But the half that says
+    # nothing may not be filled in from a stale artifact either: the
+    # conclusion is kept exactly as it is.
+    plan_dir = tmp_path / "plan"
+    _write_citations_at(plan_dir, "VP-030", [{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let metric = find_metric(&bars);",
+    }], time.time() - 3600)
+    verdict = {
+        "id": "VP-030",
+        "status": "PASSED",
+        "reasons": ["四层判据齐全，三个扫描器各有负控样本"],
+        "actual_result": "四层判据齐全，三个扫描器各有负控样本",
+        "evidence": {"details": "...", "raw": ["..."]},
+    }
+
+    guarded = apply_placeholder_prose_guard_to_verdict(
+        verdict, "code_review", plan_dir, project, "VP-030",
+        round_started_at=_iso(time.time()),
+    )
+
+    assert guarded["status"] == "PASSED"
+    assert NO_BASIS_REASON not in guarded["actual_result"]
+    assert "src/engine.rs:2" not in guarded["evidence"]["details"]
+    assert guarded["evidence"]["details"] == "..."

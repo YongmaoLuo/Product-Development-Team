@@ -182,9 +182,31 @@ _REPAIR_DETAIL_KEYS = (
 )
 
 #: 三张表的表头。
-_VP_HEADER = ("VP", "计划书条目", "状态", "说明")
+#:
+#: 「验证点结果」表多一列「原因」（2026-12-21，缺陷 3）—— 被拒的验证点与
+#: 它"为什么被拒"必须出现在报告里：拒绝原因此前只落在执行日志，报告看上去
+#: 一切正常，"这条验证点没有可用范围"这个计划缺陷就查不到。
+#:
+#: 这一列是**条件列**：报告里没有缺范围的原因时，表头与表格逐字节不变
+#: （存量报告不许因为多一列而变样 —— 见
+#: ``tests/unit/test_report_test_mode_cost_section.py`` 的黄金输出）。
+_VP_HEADER = ("VP", "计划书条目", "状态", "说明", "原因")
+_VP_HEADER_WITHOUT_REASON = ("VP", "计划书条目", "状态", "说明")
 _REVIEW_HEADER = ("条目", "审核状态", "说明")
 _REPAIR_HEADER = ("修复任务", "验证点", "状态", "说明")
+
+#: 报告里「缺范围原因」所在的字段 —— 执行器的 ``covers_missing_reasons()``
+#: 经供数链路（``verification_loop`` → 报告构建）写进报告 JSON。
+#:
+#: 值是 ``{vp_id: 原因}``；原因以 ``covers_missing`` 开头（既有匹配口径），
+#: 细节可读（如 ``covers_missing:path_not_found:<path>``）。
+COVERS_MISSING_REASONS_FIELD = "covers_missing_reasons"
+
+#: 「缺范围」小节的标题（渲染时前面加 ``##``）。
+COVERS_MISSING_SECTION_TITLE = "范围缺失（covers_missing）"
+
+#: 「缺范围」小节的表头。
+_COVERS_MISSING_HEADER = ("VP", "原因")
 
 #: 「因成本跳过」小节的表头。
 _COST_DEFERRED_HEADER = ("VP", "成本", "原因")
@@ -399,20 +421,62 @@ def _reused_from_round(entry: Mapping[str, Any]) -> Optional[int]:
     return round_no if round_no > 0 else None
 
 
-def _vp_rows(report: Mapping[str, Any], plan_items: Mapping[str, Any]) -> List[List[str]]:
+def _covers_missing_reasons(report: Mapping[str, Any]) -> Dict[str, str]:
+    """报告里「缺范围」的原因表（``vp_id`` → 原因）。
+
+    值来自执行器的 ``covers_missing_reasons()``（经供数链路写进报告 JSON）。
+    形状认不出来（不是映射）→ 空表（当"没有原因"），报告因此照旧渲染 ——
+    畸形持久化输入不许把报告渲染带崩。
+    """
+    raw = report.get(COVERS_MISSING_REASONS_FIELD)
+    if not isinstance(raw, Mapping):
+        return {}
+    reasons: Dict[str, str] = {}
+    for vp_id, reason in raw.items():
+        text = _text(reason)
+        if not text:
+            continue
+        reasons[_text(vp_id)] = text
+    return reasons
+
+
+def _covers_missing_rows(reasons: Mapping[str, str]) -> List[List[str]]:
+    """「缺范围」小节的数据行（已转义、按 VP id 排序）。
+
+    这一节把**被拒的验证点**与**为什么被拒**摆在一起：被拒的验证点可能
+    根本不在「验证点结果」表里（它这一轮压根没跑），只在表里加一列读不
+    到它。
+    """
+    prepared = sorted(
+        (vp_id, reason) for vp_id, reason in reasons.items() if reason
+    )
+    return [
+        [_escape(vp_id or _MISSING_CELL), _escape(reason)]
+        for vp_id, reason in prepared
+    ]
+
+
+def _vp_rows(
+    report: Mapping[str, Any],
+    plan_items: Mapping[str, Any],
+    covers_reasons: Optional[Mapping[str, str]] = None,
+) -> List[List[str]]:
     """验证点表的数据行（已转义、按 VP id 排序）。
 
     这里只放**本轮真跑**的结论 —— 复用来的那些单列一节（见
     :func:`_reuse_rows`）。两者混在一张表里，读者就分不清「这一轮跑过」
-    与「上一轮跑过、这一轮没动它所以复用了」。
+    与「上一轮跑过、这轮没动它所以复用了」。
 
     排序键包含这一行渲染出来的全部内容，所以两个入参顺序不同的报告渲染
     出来的表格逐行相同。
 
     :param report: 报告 JSON。
     :param plan_items: 计划书条目表（由 :func:`render` 保证是 mapping）。
+    :param covers_reasons: 缺范围的原因表（``vp_id`` → 原因）。给了就多
+        一列「原因」；没给（或为空）→ 表格逐字节不变。
     :return: 数据行列表。
     """
+    reasons = covers_reasons or {}
     prepared: List[Tuple[str, str, str, str, str]] = []
     for point in _vp_entries(report):
         if _reused_from_round(point) is not None:
@@ -430,7 +494,7 @@ def _vp_rows(report: Mapping[str, Any], plan_items: Mapping[str, Any]) -> List[L
         )
 
     prepared.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
-    return [
+    rows = [
         [
             _escape(row[0] or _MISSING_CELL),
             _escape(row[4] or row[1] or _MISSING_CELL),
@@ -439,6 +503,11 @@ def _vp_rows(report: Mapping[str, Any], plan_items: Mapping[str, Any]) -> List[L
         ]
         for row in prepared
     ]
+    if not reasons:
+        return rows
+    for index, row in enumerate(prepared):
+        rows[index].append(_escape(reasons.get(row[0], "")))
+    return rows
 
 
 def _reuse_rows(report: Mapping[str, Any]) -> List[List[str]]:
@@ -1025,17 +1094,40 @@ def render(
 
     「回溯问题」一节只在**给了机器计划 / 计划书且确实查出问题**时出现：
     没给就不查（无从查起），查了没问题就不渲染（空节不携带信息）。
+
+    「范围缺失（covers_missing）」一节只放**被拒的验证点**与**为什么被拒**
+    （2026-12-21，缺陷 3）：拒绝原因此前只落在执行日志，报告看上去一切正
+    常，那条"没有可用范围"的计划缺陷就查不到。有这类原因时，「验证点结
+    果」表多一列「原因」；没有 → 表格与整份报告逐字节不变。
     """
     report = report_json if isinstance(report_json, Mapping) else {}
     items = plan_items if isinstance(plan_items, Mapping) else {}
     reviews = review_state if isinstance(review_state, Mapping) else {}
     repairs = repair_rows if isinstance(repair_rows, (list, tuple)) else []
+    covers_reasons = _covers_missing_reasons(report)
 
     sections = [
         "# 验证报告",
         "## 最终结论\n" + _escape(_final_verdict(report)),
-        "## 验证点结果\n" + _table(_VP_HEADER, _vp_rows(report, items)),
+        "## 验证点结果\n" + _table(
+            _VP_HEADER if covers_reasons else _VP_HEADER_WITHOUT_REASON,
+            _vp_rows(report, items, covers_reasons),
+        ),
     ]
+
+    # 2026-12-21（缺陷 3）：被拒的验证点与它的原因单列一节。
+    #
+    # 原因此前只落在执行日志里 —— 报告看上去一切正常，"这条验证点没有可用
+    # 范围"这个计划缺陷在报告里查不到。没有这类原因时整节省略（旧报告
+    # 逐字节不变）。
+    covers_rows = _covers_missing_rows(covers_reasons)
+    if covers_rows:
+        sections.append(
+            "## "
+            + COVERS_MISSING_SECTION_TITLE
+            + "\n"
+            + _table(_COVERS_MISSING_HEADER, covers_rows)
+        )
 
     reuse_rows = _reuse_rows(report)
     if reuse_rows:

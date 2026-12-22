@@ -63,8 +63,11 @@ import stop_supervisor
 import verification_cancel
 import verification_loop
 from routes import execution as execution_routes
+from shutdown_checkpoint import SHUTDOWN_STOP_REASON
 from state_machine.db.connection import open as open_db
 from state_machine.db.schema import migrate
+from state_machine.repositories.execution_repository import ExecutionRepository
+from state_machine.repositories.plan_task_repository import PlanTaskRepository
 from state_machine.repositories.routing_repository import RoutingRepository
 
 PLAN_ID = "20261023-stop-must-hold"
@@ -1017,4 +1020,817 @@ def test_two_overlapping_stops_keep_the_stop_worker_in_the_survivors(env):
         )
     finally:
         execution_routes._stop_worker_finished(PLAN_ID)
-        execution_routes._stop_worker_finished(PLAN_ID)
+
+
+# ---------------------------------------------------------------------------
+# The stop-reason lifecycle of a repair round (2026-12-20, arch decision 2)
+# ---------------------------------------------------------------------------
+
+
+class _RepairProc:
+    """A repair executor whose end the test controls.
+
+    ``wait()`` parks on :meth:`release`, so the round can be observed
+    while it is still running: the startup write and the exit write are
+    two different moments, and only a round that is still running shows
+    the first one.
+    """
+
+    def __init__(self, returncode: int) -> None:
+        self.pid = 5151
+        self.returncode = returncode
+        self._gate = threading.Event()
+
+    def poll(self) -> Optional[int]:
+        return None
+
+    def wait(self, timeout=None) -> int:
+        self._gate.wait(timeout=30)
+        return self.returncode
+
+    def release(self) -> None:
+        self._gate.set()
+
+
+def _seed_execution_row(
+    db_path: Path,
+    plan_id: str = PLAN_ID,
+    **fields: Any,
+) -> None:
+    """The ``plan_execution`` row a previous run left behind."""
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        ExecutionRepository(conn).insert(plan_id, **fields)
+    finally:
+        conn.close()
+
+
+def _read_execution_row(
+    db_path: Path, plan_id: str = PLAN_ID,
+) -> Dict[str, Any]:
+    """The ``plan_execution`` row, as the readers see it."""
+    conn = open_db(db_path)
+    try:
+        row = ExecutionRepository(conn).summary(plan_id)
+    finally:
+        conn.close()
+    return dict(row or {})
+
+
+def _wait_for_execution_row(
+    db_path: Path,
+    predicate: Any,
+    *,
+    plan_id: str = PLAN_ID,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Wait for the row to satisfy ``predicate``; return what it says."""
+    deadline = time.monotonic() + timeout
+    row: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        row = _read_execution_row(db_path, plan_id)
+        if predicate(row):
+            return row
+        time.sleep(0.02)
+    raise AssertionError(
+        f"the plan_execution row never reached the expected shape; "
+        f"the last row was {row!r}"
+    )
+
+
+def _spawn_repair_proc(monkeypatch, proc: _RepairProc) -> None:
+    """Make the repair dispatch spawn ``proc`` instead of an executor."""
+    monkeypatch.setattr(
+        server,
+        "_spawn_executor_subprocess",
+        lambda **kw: (
+            proc,
+            Path(str(kw.get("log_path") or "/dev/null")),
+        ),
+    )
+
+
+def test_repair_start_clears_stale_shutdown_stop_reason(env, monkeypatch):
+    """A run that starts says nothing about why the PREVIOUS run ended.
+
+    The row carries ``stop_reason='server_shutdown'`` — the reason the
+    server wrote when it took the last run down.  The new run clears it
+    in the same write that stamps ``running``: a reason belongs to the
+    run that wrote it, and a row that still carries it while the new run
+    is alive answers "why did this run stop?" with the previous run's
+    answer.
+    """
+    plans_dir, db_path = env
+    _plan_dir, project_dir = _seed_plan(plans_dir, db_path)
+    _seed_execution_row(
+        db_path,
+        exec_status="stopped",
+        exec_pid=None,
+        stop_reason=SHUTDOWN_STOP_REASON,
+        project_dir=str(project_dir),
+    )
+
+    proc = _RepairProc(returncode=0)
+    _spawn_repair_proc(monkeypatch, proc)
+
+    before = {t.ident for t in _worker_threads()}
+    server._run_repair_execution_async(
+        PLAN_ID, project_dir, on_complete=lambda rc: None,
+    )
+
+    # The round is still running: its exit has not been written yet.
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+    )
+    assert row.get("exec_status") == "running", (
+        f"the repair never reached the running state; the row is {row!r}"
+    )
+    assert row.get("stop_reason") is None, (
+        "the stale 'server_shutdown' survived into the new run — the row "
+        "still answers 'why did this run stop?' with the previous run's "
+        f"answer: {row!r}"
+    )
+
+    proc.release()
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_repair_shutdown_exit_writes_stopped_and_server_shutdown(
+    env, monkeypatch,
+):
+    """A round the server took down is PARKED, and the row says so.
+
+    The row that names a shutdown-parked run has ONE shape:
+    ``exec_status='stopped'`` TOGETHER WITH
+    ``stop_reason='server_shutdown'``.  The repair exit wrote neither:
+    the round's status stayed ``running`` and no reason was written at
+    all, so the row could not be recognised as a shutdown park and the
+    plan was stranded in a phase nobody owns.
+    """
+    plans_dir, db_path = env
+    _plan_dir, project_dir = _seed_plan(plans_dir, db_path)
+    _seed_execution_row(
+        db_path,
+        exec_status="running",
+        exec_pid=None,
+        stop_reason=None,
+        project_dir=str(project_dir),
+    )
+
+    proc = _RepairProc(returncode=-15)
+    _spawn_repair_proc(monkeypatch, proc)
+    # The server is on its way out…
+    monkeypatch.setattr(server, "_shutdown_in_progress", True)
+
+    before = {t.ident for t in _worker_threads()}
+    server._run_repair_execution_async(
+        PLAN_ID, project_dir, on_complete=lambda rc: None,
+    )
+    # …and it is what killed THIS plan's work.
+    server._mark_shutdown_interrupted(PLAN_ID)
+    proc.release()
+
+    row = _wait_for_execution_row(
+        db_path,
+        lambda r: (
+            r.get("exec_status") == "stopped"
+            and r.get("stop_reason") == SHUTDOWN_STOP_REASON
+        ),
+    )
+    assert row.get("exec_status") == "stopped", (
+        "a round the server took down must be parked, not left running: "
+        f"the row is {row!r}"
+    )
+    assert row.get("stop_reason") == SHUTDOWN_STOP_REASON, (
+        "the parked row must name the server as the reason — the shape "
+        "the shutdown predicate recognises is the PAIR "
+        f"(stopped, {SHUTDOWN_STOP_REASON}): the row is {row!r}"
+    )
+
+    with server._execution_state_lock:
+        state = dict(server._execution_state[PLAN_ID])
+    assert state["status"] == "stopped", (
+        f"the in-memory state must agree with the row; it says {state!r}"
+    )
+    assert state["stop_reason"] == SHUTDOWN_STOP_REASON, (
+        f"the in-memory state must agree with the row; it says {state!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_repair_non_shutdown_exit_keeps_existing_semantics(env, monkeypatch):
+    """A crash that is not the server's doing keeps its own verdict.
+
+    The shutdown park is a verdict about the SERVER, and it belongs to
+    the round the server ended.  A round that ended on its own — the
+    executor crashed and nothing else — is judged by the batch
+    classifier as it always was, and the row never carries the
+    shutdown's word.
+    """
+    plans_dir, db_path = env
+    _plan_dir, project_dir = _seed_plan(plans_dir, db_path)
+    _seed_execution_row(
+        db_path,
+        exec_status="running",
+        exec_pid=None,
+        stop_reason=None,
+        project_dir=str(project_dir),
+    )
+
+    proc = _RepairProc(returncode=1)
+    _spawn_repair_proc(monkeypatch, proc)
+
+    before = {t.ident for t in _worker_threads()}
+    server._run_repair_execution_async(
+        PLAN_ID, project_dir, on_complete=lambda rc: None,
+    )
+    proc.release()
+
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "failed",
+    )
+    assert row.get("exec_status") == "failed", (
+        "a crash that is not the server's doing must keep the failure "
+        f"verdict it always had; the row is {row!r}"
+    )
+    assert row.get("stop_reason") != SHUTDOWN_STOP_REASON, (
+        "a round the server did not take down must never be parked as a "
+        f"shutdown park; the row is {row!r}"
+    )
+
+    with server._execution_state_lock:
+        state = dict(server._execution_state[PLAN_ID])
+    assert state["status"] == "failed", (
+        f"the in-memory state must agree with the row; it says {state!r}"
+    )
+    assert state["stop_reason"] != SHUTDOWN_STOP_REASON, (
+        f"the in-memory state must agree with the row; it says {state!r}"
+    )
+    assert state.get("stop_reason"), (
+        "a round that ended on its own still has a reason — the batch "
+        f"classifier's verdict; the state says {state!r}"
+    )
+    assert row.get("stop_reason") == state.get("stop_reason"), (
+        "the row must carry THIS run's reason and not a stale or empty "
+        "answer: the exit persists the round's own verdict, so the column "
+        "is cleared when the round starts and rewritten when it ends; "
+        f"the row is {row!r} and the state says {state!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)
+
+
+# ---------------------------------------------------------------------------
+# The NORMAL execution path
+# ---------------------------------------------------------------------------
+#
+# The repair path (``_run_repair_execution_async``) already learned to
+# clear the column when it starts a round: a reason belongs to the run
+# that wrote it.  The NORMAL path — ``POST /api/execution/{id}/start``
+# and the watcher that ends the run — never did, so a row that carried
+# the shutdown's reason (``server_shutdown``, written when the server
+# took the previous run down) kept it through the next run: the start
+# did not clear it, the normal ending did not clear it, and the row
+# answered "why did this run stop?" with the PREVIOUS run's answer.
+#
+# What is pinned here:
+#
+#   1. A normal START clears the column in the same write that stamps
+#      ``running``.
+#   2. A normal COMPLETION clears it too — the run has no reason of its
+#      own, and the column must not keep the last writer's.
+#   3. A normal FAILURE with no reason of its own clears it as well:
+#      "the caller has no reason" means "clear the column", not "keep
+#      whatever was there".
+#   4. A normal failure that DOES have a reason of its own still writes
+#      it — the fix must not turn every failure into a reason-less one.
+#   5. The shutdown PARK still carries its reason — the negative
+#      control: the fix must not clear the one verdict that names the
+#      server.
+#   6. The read surface (``GET /api/execution/{id}/status``) shows no
+#      stale shutdown reason.
+
+NORMAL_PLAN_ID = "20261221-normal-stop-reason"
+
+
+class _NormalProc:
+    """The executor subprocess of a NORMAL run.
+
+    ``wait()`` parks on :meth:`release`, so the round can be observed
+    while it is still running: the start write and the ending write are
+    two different moments, and only a round that is still running shows
+    the first one.
+    """
+
+    def __init__(self, returncode: int = 0) -> None:
+        self.pid = 6161
+        self.returncode = returncode
+        self._gate = threading.Event()
+
+    def poll(self) -> Optional[int]:
+        return None if not self._gate.is_set() else self.returncode
+
+    def wait(self, timeout=None) -> int:
+        self._gate.wait(timeout=30)
+        return self.returncode
+
+    def release(self) -> None:
+        self._gate.set()
+
+    def terminate(self) -> None:
+        self._gate.set()
+
+
+def _seed_normal_plan(
+    plans_dir: Path,
+    db_path: Path,
+    plan_id: str,
+    *,
+    tasks: Optional[List[Dict[str, Any]]] = None,
+    phase: str = "stopped",
+):
+    """A plan a NORMAL execution may start from.
+
+    The phase is ``stopped`` — the phase a plan the server took down is
+    parked at, and one of the phases a start may begin from.
+    """
+    plan_dir = plans_dir / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    (plan_dir / "logs").mkdir(exist_ok=True)
+    project_dir = plan_dir / "project"
+    project_dir.mkdir(exist_ok=True)
+    (plan_dir / "tasks.json").write_text(
+        json.dumps({"tasks": list(tasks or [])}), encoding="utf-8",
+    )
+    (plan_dir / "plan_state.json").write_text(
+        json.dumps({
+            "plan_id": plan_id,
+            "current_phase": phase,
+            "completed_phases": ["execution"],
+            "review_rounds": {"prd": 0, "arch": 0, "test": 0},
+            "flags": {"arch_enabled": False, "test_enabled": False},
+        }),
+        encoding="utf-8",
+    )
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        RoutingRepository(conn).insert(plan_id, phase)
+    finally:
+        conn.close()
+    return plan_dir, project_dir
+
+
+def _start_normal_run(
+    client,
+    monkeypatch,
+    plan_id: str,
+    project_dir: Path,
+    proc: _NormalProc,
+) -> None:
+    """Start a NORMAL execution with a faked executor process."""
+    monkeypatch.setattr(
+        server,
+        "_spawn_executor_subprocess",
+        lambda **kw: (
+            proc,
+            Path(str(kw.get("log_path") or "/dev/null")),
+        ),
+    )
+    # The auto-verification hand-off is not what this file is about, and
+    # a real one would spawn a repair round of its own.
+    monkeypatch.setattr(
+        server,
+        "_run_auto_verification_loop",
+        lambda *a, **kw: server._VerificationLoopOutcome(),
+    )
+    monkeypatch.setattr(
+        server, "_refresh_usage_report", lambda *a, **kw: None,
+    )
+    resp = client.post(
+        f"/api/execution/{plan_id}/start",
+        json={"project_dir": str(project_dir)},
+    )
+    assert resp.status_code == 200, (
+        f"the normal start was refused: {resp.status_code} {resp.text}"
+    )
+
+
+def _write_stale_shutdown_reason(db_path: Path, plan_id: str) -> None:
+    """Another writer leaves the shutdown reason on the row.
+
+    The reason belongs to the run that wrote it.  A row that still
+    carries it while a LATER run is finishing answers "why did this run
+    stop?" with the previous run's answer — so the ending write of the
+    run that is finishing has to clear it.
+    """
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        ExecutionRepository(conn).update_fields(
+            plan_id, stop_reason=SHUTDOWN_STOP_REASON,
+        )
+    finally:
+        conn.close()
+
+
+def test_a_normal_start_clears_a_previous_stop_reason(
+    env, client, monkeypatch,
+):
+    """A normal run that starts says nothing about the PREVIOUS run.
+
+    The row carries ``stop_reason='server_shutdown'`` — the reason the
+    server wrote when it took the last run down.  The new run clears it
+    in the same write that stamps ``running``: a reason belongs to the
+    run that wrote it, and a row that still carries it while the new run
+    is alive answers "why did this run stop?" with the previous run's
+    answer.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-start"
+    _plan_dir, project_dir = _seed_normal_plan(plans_dir, db_path, plan_id)
+    _seed_execution_row(
+        db_path,
+        plan_id,
+        exec_status="stopped",
+        exec_pid=None,
+        stop_reason=SHUTDOWN_STOP_REASON,
+        project_dir=str(project_dir),
+    )
+
+    proc = _NormalProc(returncode=0)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+
+    # The round is still running: its ending has not been written yet.
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+        plan_id=plan_id,
+    )
+    assert row.get("exec_status") == "running", (
+        f"the normal run never reached the running state; the row is {row!r}"
+    )
+    assert row.get("stop_reason") is None, (
+        "the stale 'server_shutdown' survived into the new run — the row "
+        "still answers 'why did this run stop?' with the previous run's "
+        f"answer: {row!r}"
+    )
+
+    proc.release()
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_a_normal_start_keeps_a_reason_that_is_not_the_park_reason(
+    env, client, monkeypatch,
+):
+    """A normal start takes the PARK reason off the row — and only that.
+
+    The clear is NARROWED by reason.  ``server_shutdown`` names the park
+    state ("the server took the last run down"), so it must not survive
+    into a normal round; a reason with a different meaning — the
+    startup reconcile's ``startup_reconcile`` — belongs to another
+    semantic, and erasing it would break the contract that a caller
+    with no reason to report leaves the column exactly as it found it
+    (``update_status``'s "None means leave it", and the watcher
+    regression that pins it).
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-start-keeps-other-reason"
+    _plan_dir, project_dir = _seed_normal_plan(plans_dir, db_path, plan_id)
+    _seed_execution_row(
+        db_path,
+        plan_id,
+        exec_status="stopped",
+        exec_pid=None,
+        stop_reason="startup_reconcile",
+        project_dir=str(project_dir),
+    )
+
+    proc = _NormalProc(returncode=0)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+        plan_id=plan_id,
+    )
+    assert row.get("stop_reason") == "startup_reconcile", (
+        "the clear is narrowed by reason: a reason that is not the park "
+        "reason must survive a normal round — the row is "
+        f"{row!r}"
+    )
+
+    proc.release()
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_a_normal_failure_keeps_a_reason_that_is_not_the_park_reason(
+    env, client, monkeypatch,
+):
+    """A normal failure with no reason of its own keeps the other ones.
+
+    The failure verdict says "this run failed for its own reasons" by
+    having no reason at all.  That is not a licence to erase what
+    another writer left on the row: the PARK reason (the server's
+    shutdown) has to go, because it would report a shutdown for a run
+    that was never shut down — but the startup reconcile's
+    ``startup_reconcile`` is another semantic's business and stays.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-failed-keeps-other-reason"
+    # One task that the executor never started: the run exits cleanly
+    # with work still outstanding, which is the normal failure.
+    _plan_dir, project_dir = _seed_normal_plan(
+        plans_dir, db_path, plan_id,
+        tasks=[{"id": "1", "title": "first task"}],
+    )
+    _seed_execution_row(
+        db_path,
+        plan_id,
+        exec_status="running",
+        exec_pid=None,
+        stop_reason="startup_reconcile",
+        project_dir=str(project_dir),
+    )
+
+    proc = _NormalProc(returncode=0)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+    proc.release()
+
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "failed",
+        plan_id=plan_id,
+    )
+    assert row.get("stop_reason") == "startup_reconcile", (
+        "the clear is narrowed by reason: a failure with no reason of "
+        "its own must not erase the reasons that mean something else — "
+        f"the row is {row!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_a_normal_completion_clears_a_previous_stop_reason(
+    env, client, monkeypatch,
+):
+    """A normal run that completes carries no reason of its own.
+
+    The run ended the way it was supposed to, so it has no reason to
+    report — and the column must not keep the last writer's.  A row
+    that says ``completed`` with ``stop_reason='server_shutdown'``
+    reports a shutdown for a run that was never shut down.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-completed"
+    _plan_dir, project_dir = _seed_normal_plan(plans_dir, db_path, plan_id)
+
+    proc = _NormalProc(returncode=0)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+    _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+        plan_id=plan_id,
+    )
+    # Another writer leaves the shutdown reason on the row while this
+    # run is still going.
+    _write_stale_shutdown_reason(db_path, plan_id)
+    proc.release()
+
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "completed",
+        plan_id=plan_id,
+    )
+    assert row.get("exec_status") == "completed", (
+        f"the normal run never reached the completed state; the row is {row!r}"
+    )
+    assert row.get("stop_reason") is None, (
+        "a run that completed on its own carries no reason — the column "
+        "must not keep the last writer's: the row still names the "
+        f"shutdown: {row!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_a_normal_failure_clears_a_previous_stop_reason(
+    env, client, monkeypatch,
+):
+    """A normal failure with no reason of its own clears the column.
+
+    "The caller has no reason" means "clear the column" — not "keep
+    whatever was there".  A row that says ``failed`` with
+    ``stop_reason='server_shutdown'`` reports a shutdown for a run that
+    failed for its own reasons.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-failed"
+    # One task that the executor never started: the run exits cleanly
+    # with work still outstanding, which is the normal failure.
+    _plan_dir, project_dir = _seed_normal_plan(
+        plans_dir, db_path, plan_id,
+        tasks=[{"id": "1", "title": "first task"}],
+    )
+
+    proc = _NormalProc(returncode=0)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+    _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+        plan_id=plan_id,
+    )
+    # Another writer leaves the shutdown reason on the row while this
+    # run is still going.
+    _write_stale_shutdown_reason(db_path, plan_id)
+    proc.release()
+
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "failed",
+        plan_id=plan_id,
+    )
+    assert row.get("exec_status") == "failed", (
+        f"the normal run never reached the failed state; the row is {row!r}"
+    )
+    assert row.get("stop_reason") is None, (
+        "a failure with no reason of its own must clear the column — the "
+        "stale shutdown reason survived into this run's verdict: "
+        f"{row!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_a_normal_failure_still_writes_its_own_reason(
+    env, client, monkeypatch,
+):
+    """A normal failure that has a reason still writes it.
+
+    The fix clears the column when the run has no reason — it must not
+    clear it when the run HAS one.  An executor that died with a
+    non-zero exit code has a reason of its own, and it is the only
+    thing that tells exit 1 from exit 7.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-crashed"
+    _plan_dir, project_dir = _seed_normal_plan(plans_dir, db_path, plan_id)
+
+    proc = _NormalProc(returncode=1)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+    _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+        plan_id=plan_id,
+    )
+    proc.release()
+
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "failed",
+        plan_id=plan_id,
+    )
+    assert row.get("exec_status") == "failed", (
+        f"the crashed run never reached the failed state; the row is {row!r}"
+    )
+    assert row.get("stop_reason") == "non_zero_exit:1", (
+        "a crash that has a reason of its own must write it — the reason "
+        "carries the number that ended the run: the row is "
+        f"{row!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_the_shutdown_park_row_still_carries_its_reason(env):
+    """The park still names the server — the fix must not touch it.
+
+    The negative control.  ``('stopped', 'server_shutdown')`` is the ONE
+    shape that means "the server took this run down", and the whole
+    recovery depends on recognising it.  A fix that cleared the column
+    everywhere would leave a parked run indistinguishable from a run the
+    operator stopped.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-park"
+    plan_dir, project_dir = _seed_normal_plan(plans_dir, db_path, plan_id)
+    _seed_execution_row(
+        db_path,
+        plan_id,
+        exec_status="running",
+        exec_pid=None,
+        stop_reason=None,
+        project_dir=str(project_dir),
+    )
+
+    execution_routes._park_shutdown_interrupted(plan_id, plan_dir=plan_dir)
+
+    row = _read_execution_row(db_path, plan_id)
+    assert row.get("exec_status") == "stopped", (
+        f"a run the server took down must be parked, not left running: "
+        f"the row is {row!r}"
+    )
+    assert row.get("stop_reason") == SHUTDOWN_STOP_REASON, (
+        "the parked row must name the server as the reason — the shape "
+        "the shutdown predicate recognises is the PAIR "
+        f"(stopped, {SHUTDOWN_STOP_REASON}): the row is {row!r}"
+    )
+
+
+def test_the_execution_status_read_surface_shows_no_stale_shutdown_reason(
+    env, client, monkeypatch,
+):
+    """The read surface shows no stale shutdown reason.
+
+    The row is not a private file: ``GET /api/execution/{id}/status`` is
+    where an operator (and the scheduler) reads "why did this run stop?"
+    from.  A normal run that finished must not answer with the previous
+    run's shutdown.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-status"
+    _plan_dir, project_dir = _seed_normal_plan(plans_dir, db_path, plan_id)
+
+    proc = _NormalProc(returncode=0)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+    _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+        plan_id=plan_id,
+    )
+    # Another writer leaves the shutdown reason on the row while this
+    # run is still going.
+    _write_stale_shutdown_reason(db_path, plan_id)
+    proc.release()
+    _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "completed",
+        plan_id=plan_id,
+    )
+
+    resp = client.get(f"/api/execution/{plan_id}/status")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body.get("stop_reason") != SHUTDOWN_STOP_REASON, (
+        "the status surface still reports the previous run's shutdown — "
+        f"the answer is {body!r}"
+    )
+    assert body.get("stop_reason") is None, (
+        f"a run that completed on its own has no reason to report: {body!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)
+
+
+def test_a_partial_completion_writes_its_own_reason(
+    env, client, monkeypatch,
+):
+    """A partial completion writes the reason it computed.
+
+    The run finished what it could and skipped what a failed upstream
+    blocked — that IS the run's reason, so the row carries it.  It must
+    not carry the previous run's shutdown instead, and it must not be
+    left without any reason at all.
+    """
+    plans_dir, db_path = env
+    plan_id = f"{NORMAL_PLAN_ID}-partial"
+    _plan_dir, project_dir = _seed_normal_plan(
+        plans_dir, db_path, plan_id,
+        tasks=[
+            {"id": "1", "title": "mid", "depends_on": ["0"]},
+            {"id": "2", "title": "leaf", "depends_on": ["1"]},
+        ],
+    )
+    # The runtime overlay: the upstream task "0" failed, and "1" failed
+    # with it.  Task "2" was never started — the executor gave up on a
+    # subtree a failed upstream blocks for good.
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        overlay = PlanTaskRepository(conn)
+        overlay.update_task(plan_id, "0", {"status": "failed"})
+        overlay.update_task(plan_id, "1", {"status": "failed"})
+    finally:
+        conn.close()
+
+    proc = _NormalProc(returncode=0)
+    before = {t.ident for t in _worker_threads()}
+    _start_normal_run(client, monkeypatch, plan_id, project_dir, proc)
+    _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "running",
+        plan_id=plan_id,
+    )
+    # Another writer leaves the shutdown reason on the row while this
+    # run is still going.
+    _write_stale_shutdown_reason(db_path, plan_id)
+    proc.release()
+
+    row = _wait_for_execution_row(
+        db_path, lambda r: r.get("exec_status") == "completed",
+        plan_id=plan_id,
+    )
+    assert row.get("stop_reason") == "partial_completion:2_blocked_tasks_skipped", (
+        "a partial completion has a reason of its own — the row must "
+        "carry it, and it must not be the previous run's shutdown: the "
+        f"row is {row!r}"
+    )
+
+    _wait_for_new_workers_to_settle(before)

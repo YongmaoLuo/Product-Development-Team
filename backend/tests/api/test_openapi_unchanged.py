@@ -822,7 +822,30 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（本次）：93 条路径，快照文件规范形式的指纹 `754171d8…`，与线上 app
 #: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "754171d8a6da558786f0b009b89463bf3430fa4be5b6bec9dad78fbb977eeb91"
+#:
+#: 2026-12-22（本分支：hard reset 保留 `released_rounds` 审计账本，只清其余
+#: 运行期键）：本次变更改写了 `POST /api/verification/{plan_id}/reset` 的
+#: docstring（FastAPI 的 OpenAPI `description` 正是从 docstring 生成的），故
+#: 对外 HTTP 契约的形状随之改变，按同一条规矩重取基线：删掉
+#: `openapi_snapshot.json` 让本门禁由**线上 app**（独立子进程、调试路由关闭）
+#: 重新生成一份落盘，再由该快照的规范形式现算指纹，并与线上 app 实际发布的
+#: schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异、指纹相同 —— 才把
+#: 该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度都未改动，
+#: 移动的只是锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合**：**93 条，增 0 删 0** —— 路径集合一个没动。
+#:   * **`info`**：**逐项相等** —— 没有改标题、版本、描述。
+#:   * **`components`**：**逐项相等** —— 一个 schema 都没改。
+#:   * **端点形状**：只有 ``POST /api/verification/{plan_id}/reset`` 的
+#:     `description` 不同（docstring 改写：`executor_state` 清空但保留
+#:     `released_rounds` 账本），其余 92 条路径**逐项相等**。
+#:   * **无路径增删、无字段增删** —— 这是契约描述文字的变更，不是形状变更。
+#:
+#: 实测（本次）：93 条路径，快照文件规范形式的指纹 `b868608c…`，与线上 app
+#: 实际发布的 schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "b868608c72387a3c35ca876f6f2bfb93464d17c0892f7a25184becf622793db7"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

@@ -214,6 +214,21 @@
 
 ### 判定语义变更
 
+- **验证/修复环的 7 个框架缺陷修复（`backend/verification_loop.py`、
+  `backend/verification_agent.py`、`backend/verification_executor.py`、
+  `backend/verification_worker.py`、`backend/verification_round_scope.py`、
+  `backend/agent.py`、`backend/quota_resume.py`、`backend/routes/verification.py`）。**
+  repair 重入从持久化的权威轮次续跑，不再重置回第 1 轮；配额恢复续跑被中断
+  或停放的当前轮，不再跳过它；`released_rounds` 只是审计轨迹。repair 退出时
+  写明 `stop_reason`（优雅关停为 `server_shutdown`），启动时清掉上一轮残留；
+  启动对账识别 shutdown-parked 的 repair/verification 运行，把计划放回可自动
+  启动的相位并释放 scheduler 槽位。配额恢复把 `unreadable` 读数按不可用处理，
+  把 `wait_sec` 作为硬性最早恢复时间，全部 routed provider 持续不可读时以
+  `quota_unreadable` 停驻。FAILED/DEFERRED 结果一律进入判定 —— 输入超过预算
+  时拆成多次判定再合并 —— 判定合并门拒绝缺项、重复与未知 id。验证计划生成端
+  为每条新验证点声明 `covers_paths`（fail-closed），worker 的复用播种读取
+  上一轮的 verdict，使 `reused_from_round` 可统计。
+
 - **`files_to_modify` 的条目可以写目录，并且被读作对该子树的声明
   （`backend/agent.py`、`backend/file_claims.py`、`backend/coding_tool.py`、
   `backend/file_lock_broker.py`、`backend/verification_rules.py`）。**
@@ -1630,7 +1645,7 @@
   未恢复的；挨着它的*门禁*则可能因为本分支的合同在合并中胜出而转绿、或者
   冻结基线被前移。那边的门禁转绿并不等于元素回来了。**
 
-  - *本分支侧 ——* `backend/verification_loop.py:1715`
+  - *本分支侧 ——* `backend/verification_loop.py:1816`
     （`_update_plan_state_to_terminal`）不在合并后的树里。它把轮次的终态判决
     写在状态权威之外的 `plan_routing.verification` 上。**不恢复**：恢复它等于
     在 `state_authority.apply` / `bootstrap_plan` 之外写 `plan_routing.verification`，
@@ -1647,7 +1662,7 @@
     另一侧的语义落在轮次收尾那次对权威 `plan_verification` 行的写入上：
     `backend/verification_loop.py` 里的 `_persist_verification_terminal`
     把这个判决交给
-    `backend/state_machine/repositories/verification_repository.py:522`
+    `backend/state_machine/repositories/verification_repository.py:578`
     （`complete_round`）—— 轮次终态就是在那里记到那一行上的，而那个文件的
     字节被下面的 pin 表逐字节冻结
     （`backend/tests/static_gates/test_verification_mode_scope_gates.py`），
@@ -1741,7 +1756,7 @@
     内容本身就是上面那条已知遗留 —— 本分支侧的镜像写机器没有进合并树 ——
     而如今被钉住的字节正是没有它的那些。
     **冻结基线已前移，但这不等于元素回来**：两处 pin 现在钉住的是该文件当前的
-    sha256（`071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`；
+    sha256（`61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
     `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`

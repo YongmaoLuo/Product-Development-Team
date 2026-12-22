@@ -2758,31 +2758,31 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 不改 `backend/verification_loop.py`，所以 HEAD 与它所记的 `3a9b07cb` 在该
     # 文件上逐字节相同 —— 两者同为上面那个
     # `4b4c918262620443d5cd73751b8ee1ad6c8867f11101806bfa79c89aaaba73e0`。
-    # 2026-12-19（读数要跨过进程边界）：本次改动落在
-    # `backend/verification_loop.py` 的一处 —— `_dispatch_round_in_child` 里从
-    # 子进程 fact 重建类型化信号的那几行，补上 `readings=...`。子进程没法在父进程里
-    # 抛异常，只能用一条 fact 把话说完，父进程再从那条 fact 把信号重建出来 —— 而重建
-    # 时把读数丢掉，读数就死在进程边界上：停驻日志行写不出「谁空了」。
+    # 2026-12-22（验证侧这一轮修复）：上一次前移之后，本分支又改了本文件七次 ——
+    # `573d5da1`（重入先读当前轮）、`d1816432`（关停理由入 `shutdown_checkpoint`）、
+    # `151c2eeb`（停驻写 `wait_sec/at`）、`58625558`（关停辅助真值表）、`71e34257`
+    # （`covers` 指向不存在的路径也判不合格）、`0a600d82`（停放窗口被读回）、
+    # `bf5c9273`（e2e 用例迁到当前契约）。
     #
-    # 改动该文件的提交清单因此新增一条（由 34 条增至 `共 35 条`），最新一条按本 gate
-    # 的配对写法记为 `b1b92b3a → 851365ae8876`，与现钉值一致。前移的前后两端都记
-    # 在这里：基线由 `4b4c91826262`（上一次前移后的批准态，即 `3a9b07cb` 那一版的
-    # 字节）移到 `851365ae8876`（本次提交态）。
+    # 改动该文件的提交清单因此由 35 条增至 `共 37 条`，最新一条按本 gate 的配对写法
+    # 记为 `bf5c9273 → 6ecdefa5ddfc`，与现钉值一致。清单是
+    # `git log f961435..HEAD -- backend/verification_loop.py` 的真实清单：上一条记录里
+    # 那批 rebase 之前的幽灵提交号在本分支的任何提交里都不存在，已就地更正为改写后的
+    # 真实提交号 —— 放回去等于把假账本写回门禁。前移的前后两端都记在这里：基线由
+    # `851365ae8876`（上一次前移后的批准态，即 `b1b92b3a` 那一版）移到 `6ecdefa5ddfc`。
+    #
+    # 清单逐条列出（最新在前）：bf5c9273 / 0a600d82 / 71e34257 / 58625558 / 151c2eeb /
+    # d1816432 / 573d5da1 / b1b92b3a / 3a9b07cb / 956629ca / ebf6571c / d2fc08f1 /
+    # c163541e / 1110c3bc / eeb56f35 / 47664db6 / 49e15a97 / 70d57c0f / 470bcad2 /
+    # 3c3fc9fd / 2c470e98 / ca982126 / 77b7c565 / c432b0a0 / 64c60fe9 / c7411a24 /
+    # 7616ec00 / baeb209b / 78337372 / 88d898f9 / abbae73c / 3789399e / a932ed2f /
+    # 5482857c / dd1a8b62 / dbf9a037 / ca20174f
     #
     # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
-    # `shasum -a 256 backend/verification_loop.py` 的实测输出（提交后工作树与
-    # `git show b1b92b3a:backend/verification_loop.py` 的字节一致），也是本记录里
-    # 最后一个 sha256 —— 是
-    # `851365ae88768073f4abb60196b01de8342f62c8be74c392cdf752c9514c4c01`。
-    #
-    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
-    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
-    # 所记的那个提交之后；本次提交改的是**本门禁文件**（账本、钉值与这段记录）与
-    # CHANGELOG（中英两版的 ledger 引用行号），不改 `backend/verification_loop.py`，
-    # 所以 HEAD 与它所记的 `b1b92b3a` 在该文件上逐字节相同 —— 两者同为上面那个
-    # `851365ae88768073f4abb60196b01de8342f62c8be74c392cdf752c9514c4c01`。
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里最后一个
+    # sha256 —— 是 `6ecdefa5ddfc643e4108c42fe6e4daa549eb8c1edc8049dba505d6c5dc913493`。
     "backend/verification_loop.py": (
-        "851365ae88768073f4abb60196b01de8342f62c8be74c392cdf752c9514c4c01"
+        "6ecdefa5ddfc643e4108c42fe6e4daa549eb8c1edc8049dba505d6c5dc913493"
     ),
 }
 
@@ -3015,7 +3015,7 @@ FROZEN_CAPACITY_WAIT_SURFACE_SHA256: dict[str, str] = {
     # 「放松门禁」：被钉文件的范围、逐字节比对的强度都不变，该文件此后
     # 仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/execution_repository.py": (
-        "b001a889523b17840c35a4dd859e1d5bcc07894c58c39ca25d53d4831c149e68"
+        "6a100d608e3ae07678f80795476ed4dbf04e79d627f36d408bcdfc6c99bb0a6b"
     ),
 }
 
@@ -3103,11 +3103,11 @@ FROZEN_WRITE_PATH_SURFACE_SHA256: dict[str, str] = {
     # `GET /api/verification/{id}/progress` 在同一次读里既要用它当进度
     # 状态与裁决表，又要用它判断要不要自愈。文件字节因此变化，按本 gate
     # 的既定流程把冻结基线前移到**当前实测值**
-    # `071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`
+    # `61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b"
+        "61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354"
     ),
     "backend/verification_api_runner.py": (
         "bd5c49c7cfd4e8abfa3da40dd289619a672c8e4ceb1dda3728ee42e95f3c1751"
@@ -3196,11 +3196,11 @@ FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # `GET /api/verification/{id}/progress` 在同一次读里既要用它当进度
     # 状态与裁决表，又要用它判断要不要自愈。文件字节因此变化，按本 gate
     # 的既定流程把冻结基线前移到**当前实测值**
-    # `071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`
+    # `61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b"
+        "61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354"
     ),
 }
 
@@ -3852,41 +3852,41 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    "bf5c9273", "0a600d82",
+    "71e34257", "58625558",
+    "151c2eeb",
+    "d1816432",
+    "573d5da1",
     "b1b92b3a",
     "3a9b07cb",
-    "92a9e5c5",
-    "906a5ff5",
-    "7e3ab192",
-    "592d1025",
-    "d048dddf",
-    "4c4e360f",
-    "0334823e",
-    "d13ea67d",
-    "9e7aa6dd",
-    "beb72d9a",
-    "56645c48",
-    "e33b71cc",
-    "443af777",
-    "8dae6b4b",
-    "4585c20c",
-    "35d9fbb0",
-    "5342be4f",
-    "1193000",
-    "7caa097",
-    "e7639de",
-    "ea05fa0",
-    "e57237e",
-    "b6609ac",
-    "bfcfd97",
-    "f239efd",
-    "22c5f3a",
-    "08a5a8f",
-    "c329f2d",
-    "6cb029c",
-    "74c23c0",
-    "b0ff820",
-    "74dc3d3",
-    "19a54ad",
+    "956629ca",
+    "ebf6571c",
+    "d2fc08f1",
+    "c163541e",
+    "1110c3bc",
+    "eeb56f35",
+    "47664db6",
+    "49e15a97",
+    "70d57c0f",
+    "470bcad2",
+    "3c3fc9fd",
+    "2c470e98",
+    "ca982126",
+    "77b7c565",
+    "c432b0a0",
+    "64c60fe9",
+    "c7411a24",
+    "7616ec00",
+    "baeb209b",
+    "78337372",
+    "88d898f9",
+    "abbae73c",
+    "3789399e",
+    "a932ed2f",
+    "5482857c",
+    "dd1a8b62",
+    "dbf9a037",
+    "ca20174f",
 )
 
 

@@ -133,6 +133,14 @@ from project_dir_guard import ProjectDirInvalidError, validate_project_dir
 # stdlib-only with no import-time side effects, so a top-level import
 # carries no cycle risk.
 from plan_status import QUOTA_WAIT_PHASE
+# 2026-12-20: the reason a run the SERVER took down is written under.
+# It is the one word ``routes.execution._is_a_shutdown_parked_run``
+# recognises, and the startup reconcile needs that word on the row to
+# put an interrupted plan back into the waiting set instead of
+# stranding it in a phase nobody owns.  ``shutdown_checkpoint`` is a
+# leaf module (stdlib + ``pause_state``) and imports nothing from
+# here, so a top-level import carries no cycle risk.
+from shutdown_checkpoint import SHUTDOWN_STOP_REASON
 # 2026-12-12: the typed quota-exhaustion signal.  Imported from its own
 # home (``capacity_wait``) rather than through ``coding_tool``'s
 # re-exports, so the type this module catches is provably the type the
@@ -1009,12 +1017,30 @@ def _requeue_shutdown_interrupted_verification(plan_id: str, plan_dir: Path) -> 
 
     A failure to write the phase is logged and swallowed: one plan that
     cannot be requeued must not cost every other plan its recovery.
+
+    **The write happens once.**  The startup reconciliation runs at
+    EVERY boot, and a plan the server took down is requeued again by
+    every boot until it is picked up.  A second write is not free: it
+    appends the phase to the plan's completed history (so the plan's own
+    history would say it was queued twice) and it re-stamps the routing
+    row (so the row's version moves for nothing).  A plan that is
+    ALREADY waiting has nothing to repair, so the second call writes
+    nothing at all.
     """
     entry = _server._legacy_round_record(plan_id)
     if isinstance(entry, dict):
         entry["resumed_from_shutdown"] = True
     try:
-        _server.PlanState(plan_dir).force_set_phase("queued")
+        state = _server.PlanState(plan_dir)
+        # The phase is read from the SAME object the write goes to, and
+        # a stand-in for it may model only the write (a plan state that
+        # blows up on write).  An unknown phase is not "already
+        # queued", so the write goes ahead.
+        read_phase = getattr(state, "get_current_phase", None)
+        if callable(read_phase) and read_phase() == "queued":
+            # Already in the waiting set: the requeue already happened.
+            return
+        state.force_set_phase("queued")
     except Exception:
         _server.logger.exception(
             "[verification_recovery] requeue failed plan=%s", plan_id)
@@ -1070,22 +1096,91 @@ def _verification_run_started_at(plan_id: str) -> Optional[str]:
     return None
 
 
+#: The verification row's spellings of "the round stopped and carries
+#: no verdict of its own".
+#:
+#: Both spellings are listed for the same reason as
+#: :data:`_TERMINAL_FAILURE_STATUSES`: the phase vocabulary says
+#: ``verification_loop_stopped`` while the column itself says
+#: ``loop_stopped``.  A round that is still in flight (``running``),
+#: that was parked for the quota (``waiting_for_quota``) or that
+#: carries a verdict of its own (``passed`` / ``failed``) is NOT in
+#: this set -- those rounds say something else, and the two answers
+#: lead to different recovery paths.
+_VERIFICATION_SHUTDOWN_PARKED_STATUSES = frozenset({
+    "loop_stopped",
+    "verification_loop_stopped",
+})
+
+
+def _verification_row_shutdown_interrupted(row: Any) -> bool:
+    """Did the server's own shutdown stop this round? -- the row's verdict.
+
+    The row is the *other* shape of the same evidence the checkpoint
+    carries, and it is the shape the execution side reads off its own
+    row (``routes.execution._is_a_shutdown_parked_run``: ``stopped``
+    together with ``server_shutdown``).  Both sides of ONE event must
+    agree about which runs the server took down, so the two predicates
+    answer the same question in the two vocabularies the two tables
+    speak:
+
+    * the execution row says ``exec_status='stopped'``;
+    * the verification row says ``verification_status='loop_stopped'``.
+
+    The reason word is the SAME word on both sides
+    (:data:`shutdown_checkpoint.SHUTDOWN_STOP_REASON`), so the two
+    cannot disagree about *why* a run was parked -- only about which
+    status word their own column spells "stopped" in.
+
+    The judgement is one-sided, exactly like the checkpoint one: it
+    says yes only to a park it can PROVE.  A round somebody stopped on
+    purpose, a round parked for the quota, a round that is still in
+    flight and a round that carries a verdict of its own are all "no"
+    -- and "no" is the direction that treats the work as crashed, which
+    is the conservative answer.
+
+    A malformed row is "no" as well, never a crash: this runs on the
+    write path, where an exception would cost the plan its verdict.
+    """
+    if not isinstance(row, Mapping):
+        return False
+    status = row.get("verification_status")
+    if status not in _VERIFICATION_SHUTDOWN_PARKED_STATUSES:
+        return False
+    reason = row.get("stop_reason")
+    if reason is None:
+        # The column's own name for the same field; the runtime
+        # snapshot spells it ``stop_reason``, the table spells it
+        # ``verification_stop_reason``.
+        reason = row.get("verification_stop_reason")
+    return str(reason or "") == SHUTDOWN_STOP_REASON
+
+
 def _verification_shutdown_interrupted(
-    plan_id: str, plan_dir: Optional[Path] = None,
+    plan_id: str | Mapping[str, Any], plan_dir: Optional[Path] = None,
 ) -> bool:
     """Was this verification round interrupted by the server going down?
 
-    The evidence is the shutdown checkpoint the shutdown path writes for
-    every plan that was still in flight
-    (``backend/shutdown_checkpoint.py``).  The predicate is one-sided: it
-    says yes only to a shutdown it can PROVE -- the right kind, the
-    shutdown reason, and a checkpoint that is not older than the run's
-    start stamp.  "Cannot prove it" means "the work died", which is the
-    other recovery path, so an unreadable checkpoint answers False.
+    Two shapes of evidence, one question:
+
+    * the ROW's own verdict -- ``_verification_row_shutdown_interrupted``
+      answers it off the row's status and stop reason;
+    * the CHECKPOINT on disk -- what the shutdown path writes for every
+      plan that was still in flight (``backend/shutdown_checkpoint.py``).
+
+    The checkpoint is one-sided too: it says yes only to a shutdown it
+    can PROVE -- the right kind, the shutdown reason, and a checkpoint
+    that is not older than the run's start stamp.  "Cannot prove it"
+    means "the work died", which is the other recovery path, so an
+    unreadable checkpoint answers False.
 
     Never raises: this runs on the write path, where an exception would
     cost the plan its verdict.
     """
+    if isinstance(plan_id, Mapping):
+        # The row's own verdict -- no disk read, no plan id.
+        return _verification_row_shutdown_interrupted(plan_id)
+
     from shutdown_checkpoint import is_shutdown_interrupted
 
     if plan_dir is None:
@@ -6052,6 +6147,22 @@ def _run_repair_execution_async(
                 project_dir=str(project_dir),
                 exec_pid=process.pid,
                 exec_status="running",
+                # 2026-12-20 (arch decision 2 — the stop-reason
+                # lifecycle): a run that STARTS says nothing about why
+                # the PREVIOUS run ended.  The stale reason — the
+                # ``server_shutdown`` of the run the server took down,
+                # or a ``waiting_for_quota`` — would otherwise stay on
+                # the row for the whole of this run and be read as this
+                # run's verdict: the row answers "why did this run
+                # stop?" with the previous run's answer.
+                #
+                # The clear belongs HERE, in the same write that stamps
+                # ``running``: ``update_status`` cannot express it
+                # (``stop_reason=None`` leaves the column exactly as it
+                # found it), so a caller that wants a clean row has to
+                # say so explicitly, and the one write that says "this
+                # run has started" is this one.
+                stop_reason=None,
             )
         finally:
             _persist_conn.close()
@@ -6205,6 +6316,21 @@ def _run_repair_execution_async(
                     # phase it writes contradicts the checkpoint the next
                     # boot parks the plan from.  The round is the next
                     # boot's to start.
+                    #
+                    # 2026-12-20 (arch decision 2 — the stop-reason
+                    # lifecycle): the ROW has to carry the park too.
+                    # A shutdown-parked run has ONE shape, and it is a
+                    # PAIR: ``exec_status='stopped'`` TOGETHER WITH
+                    # ``stop_reason='server_shutdown'``
+                    # (``routes.execution._is_a_shutdown_parked_run``).
+                    # The status alone is not recognised, and neither is
+                    # the reason alone — so a row that says "running"
+                    # (which is what this arm used to leave behind)
+                    # cannot be recognised as a park at all, and the
+                    # startup reconcile leaves the plan stranded in a
+                    # phase nobody owns.
+                    state["status"] = "stopped"
+                    state["stop_reason"] = SHUTDOWN_STOP_REASON
                     interrupted_by_shutdown = True
                 else:
                     # ------------------------------------------------------------------
@@ -6410,6 +6536,20 @@ def _run_repair_execution_async(
                     _ExecRepo(_persist_conn).update_status(
                         plan_id,
                         state["status"],
+                        # 2026-12-20 (arch decision 2): the reason lands
+                        # WITH the status.  The shutdown park is
+                        # recognised by the PAIR (status, reason), so a
+                        # status without its reason is not a park — and
+                        # the reason is known here and nowhere else: the
+                        # round's own verdict put it in the state.
+                        #
+                        # This mirrors the main execution path's watcher
+                        # (``routes/execution.py``), which writes its
+                        # verdict the same way.  A row that kept the
+                        # reason of whatever wrote it last (the startup
+                        # reconcile's) answered "why did this run stop?"
+                        # with a stale explanation.
+                        stop_reason=state.get("stop_reason"),
                     )
                     _status_written = True
                 finally:
@@ -8434,7 +8574,167 @@ def _move_plan_to_quota_wait(plan_id: str) -> bool:
         return False
 
 
-def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
+def _quota_wait_seconds(value: Any) -> float:
+    """A quota wait, as a number of seconds that can be trusted.
+
+    The mirror of the executor's own normalisation
+    (``agent._quota_wait_seconds``): a wait nobody can read is no wait
+    at all, and a negative wait is a mistake, not "a very long time".
+
+    The number still has to be WRITTEN.  A marker that raises is a
+    round that crashes instead of parking, and the crash happens on the
+    one path whose whole job is to stop the round gently — so a
+    malformed number becomes a plain ``0.0`` and the park goes on.
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return 0.0
+    if seconds < 0.0:
+        return 0.0
+    return seconds
+
+
+def _quota_wait_is_measured(value: Any) -> bool:
+    """Was the wait actually measured?
+
+    The park writes zero for the wait in two different situations: the
+    provider really said "no wait", and nobody managed to read a wait
+    at all.  The park records which of the two it was, because they are
+    not the same fact.  A measured zero is a window that has already
+    run out; a wait nobody read is a wait of *unknown* length, and an
+    unknown length is not a length of zero — the reader keeps such a
+    plan parked until the window is measured again.
+
+    The mirror of the reader's own judgement
+    (``quota_resume._wait_is_readable``): a word where a number
+    belonged, a negative number, a NaN and a missing value are all
+    waits nobody measured.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return False
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return False
+    return seconds >= 0.0
+
+
+def _quota_reading_unreadable(reading: Any) -> bool:
+    """Could this provider's meter not be read?
+
+    The same two signals the sweep reads
+    (``quota_resume._entry_unreadable``): the ``unreadable`` flag and
+    the ``unreadable`` shape.  A reading that carries one of them says
+    nothing at all about the budget behind it.
+    """
+    if not isinstance(reading, dict):
+        return bool(getattr(reading, "unreadable", False))
+    if reading.get("unreadable"):
+        return True
+    shape = reading.get("shape")
+    return isinstance(shape, str) and shape.strip().lower() == "unreadable"
+
+
+def _quota_signal_unreadable(exc: BaseException) -> bool:
+    """Could not the meter be read AT ALL?
+
+    Two sources say the same thing, and each of them says it on its
+    own: the signal's own ``unreadable`` flag, and the reading rows.  A
+    row whose meter could not be read says nothing about the budget
+    behind it, so a park whose EVERY reading says that is a park
+    waiting for a MEASUREMENT, not for a window.
+
+    An empty answer is not "unreadable": a signal that carries no
+    readings at all says nothing about the meter, and a verdict
+    invented out of a silence is the mistake this rule exists to
+    prevent.
+    """
+    if bool(getattr(exc, "unreadable", False)):
+        return True
+    readings = [
+        row for row in (getattr(exc, "readings", None) or [])
+        if isinstance(row, dict)
+    ]
+    if not readings:
+        return False
+    return all(_quota_reading_unreadable(row) for row in readings)
+
+
+def _quota_park_detail(exc: BaseException) -> Dict[str, Any]:
+    """The park's metadata, read off the exhaustion signal.
+
+    Four facts, and the evidence each of them rests on:
+
+      * ``wait_sec`` — how long the wait is.  It is the floor under the
+        earliest recovery time: the round may not be woken before the
+        window runs out.
+      * ``wait_known`` — whether that wait was measured at all.  The
+        number cannot say: zero is both "the provider asked for no
+        wait" and "nobody managed to read a wait", and only the first
+        of the two may revive a round.
+      * ``at`` — when the round parked.  The wait counts from here.
+      * ``quota_unreadable`` — whether the meter could be read at all.
+        An unreadable meter says nothing about when it will come back,
+        so the wait it causes has NO upper bound.
+
+    The rest is what each provider's meter said, kept so that an
+    operator reading the park hours later can see WHO ran dry.  Only
+    the rows that are plain mappings are kept: the metadata is
+    persisted as JSON, and a value JSON cannot hold is a value the park
+    cannot write down.
+    """
+    readings = [
+        row for row in (getattr(exc, "readings", None) or [])
+        if isinstance(row, dict)
+    ]
+    kind = getattr(exc, "kind", None)
+    raw_wait = getattr(exc, "wait_sec", None)
+    return {
+        "wait_sec": _quota_wait_seconds(raw_wait),
+        # Whether the wait was measured at all.  The number alone
+        # cannot say: zero is both "the provider asked for no wait" and
+        # "nobody managed to read a wait", and only the first of the
+        # two may revive a round.
+        "wait_known": _quota_wait_is_measured(raw_wait),
+        "at": datetime.now().isoformat(),
+        "quota_unreadable": _quota_signal_unreadable(exc),
+        "kind": str(kind) if kind else None,
+        "waited_sec": _quota_wait_seconds(getattr(exc, "waited_sec", 0.0)),
+        "providers": list(getattr(exc, "providers", None) or []),
+        "readings": readings,
+    }
+
+
+def _quota_park_reason(detail: Dict[str, Any]) -> str:
+    """The reason the parked round carries.
+
+    A park whose meter could not be read says so, in words a reader can
+    act on: the wait it causes has no upper bound, because an
+    unreadable meter says nothing about when it will come back.  The
+    reason is the only place the row says this in plain text — the
+    metadata says it as a flag, and a flag is not something an operator
+    reads.
+
+    The word ``waiting_for_quota`` stays in front, because the readers
+    that ask "is this a park?" look for it: a park that answered a
+    different question would read as a failure to them.
+    """
+    if detail.get("quota_unreadable"):
+        return f"{QUOTA_WAIT_PHASE}:{quota_resume.UNREADABLE_REASON}"
+    return QUOTA_WAIT_PHASE
+
+
+def _park_verification_round_for_quota(
+    plan_id: str,
+    round_n: int,
+    detail: Optional[Dict[str, Any]] = None,
+    reason: str = QUOTA_WAIT_PHASE,
+) -> None:
     """Park the verification round that ran out of provider quota.
 
     2026-11-15 (arch decision R1 — 停放态原样保留): the repair path
@@ -8531,6 +8831,27 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
     middle of the repair bookkeeping.  A database that cannot be written
     is logged and stepped over — never raised into the exit, which would
     turn "the providers ran dry" into "the repair crashed".
+
+    2026-12-20 (vloop fixes, task 7).  **The park carries its
+    METADATA.**  A park that only says "waiting for quota" cannot say
+    how long the wait is (``wait_sec``), since when (``at``), or
+    whether the meter could be read at all (``quota_unreadable``) — and
+    the third one is the difference between "waited five minutes" and
+    "waits for a measurement that never came", which has no upper
+    bound at all.
+
+    The metadata goes to the three places that already carry the park:
+
+      * the row, under ``runtime_state``'s ``quota_park`` key (the
+        repository's ``mark_parked`` writes it);
+      * the in-memory record, under the same key;
+      * the side-channel snapshot, under the same key.
+
+    One key, three places: a reader that has to know three names to
+    find one fact is reading three facts.  A park with no metadata to
+    write (the repair exit parks without ever seeing a quota signal)
+    parks exactly as before — the metadata is OPTIONAL, and a park
+    without one is still a park.
     """
     try:
         caller_round = int(round_n)
@@ -8580,13 +8901,22 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
     #
     # The PHASE moves only when the park HAPPENED either way (below).
     refused = False
+    # The key the metadata lives under.  It is the repository's to say
+    # (it is the one that writes the row), and it is read here from the
+    # same module — a second copy of the string would be a second place
+    # to change it.  ``None`` means the state machine could not be
+    # imported at all, and then there is no row to write the metadata
+    # to either.
+    park_key: Optional[str] = None
     try:
         from state_machine.db.connection import open as open_db
         from state_machine.db.schema import migrate
         from state_machine.repositories.verification_repository import (
+            QUOTA_PARK_DETAIL_KEY,
             VerificationRepository,
         )
 
+        park_key = QUOTA_PARK_DETAIL_KEY
         conn = open_db(_server._state_db_path())
         try:
             migrate(conn)
@@ -8602,7 +8932,7 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
                 parked = True
             else:
                 try:
-                    repo.mark_parked(plan_id, reason=QUOTA_WAIT_PHASE)
+                    repo.mark_parked(plan_id, reason=reason, detail=detail)
                 except KeyError:
                     _server.logger.warning(
                         "[verification_park] the plan has no verification row "
@@ -8736,7 +9066,14 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
             state.update(stray)
             _server._verification_state.pop(plan_id, None)
         state["verification_status"] = QUOTA_WAIT_PHASE
-        state["stop_reason"] = QUOTA_WAIT_PHASE
+        state["stop_reason"] = reason
+        # The park's own metadata, under the same key the row carries
+        # it under: how long the wait is, since when, and whether the
+        # meter could be read at all.  A park without metadata (the
+        # repair exit never saw a quota signal) parks exactly as
+        # before — the key is simply not written.
+        if detail and park_key:
+            state[park_key] = detail
         # A parked round is NOT over: it has work left and it resumes
         # under the same number.  No end time, no verdict.
         state["ended_at"] = None
@@ -8748,7 +9085,9 @@ def _park_verification_round_for_quota(plan_id: str, round_n: int) -> None:
         snapshot = dict(state)
 
     snapshot["verification_status"] = QUOTA_WAIT_PHASE
-    snapshot["stop_reason"] = QUOTA_WAIT_PHASE
+    snapshot["stop_reason"] = reason
+    if detail and park_key:
+        snapshot[park_key] = detail
     snapshot["ended_at"] = None
     snapshot["updated_at"] = now
     if effective_round > 0:
@@ -8817,21 +9156,34 @@ def _park_round_for_quota_exhaustion(
             wait and how long the window says is coming, and both are
             written down here so an operator can tell "waited five
             minutes" from "waited until the window rolls".
+
+    2026-12-20 (vloop fixes, task 7): the signal is also where the
+    park's METADATA comes from.  It is read off the signal here and
+    handed to the park, so the row, the in-memory record and the
+    snapshot all carry the same three facts — how long the wait is,
+    since when, and whether the meter could be read at all.
     """
-    _park_verification_round_for_quota(plan_id, round_n)
+    detail = _quota_park_detail(exc)
+    reason = _quota_park_reason(detail)
+    _park_verification_round_for_quota(
+        plan_id, round_n, detail=detail, reason=reason,
+    )
     _server.logger.warning(
         "[verification_quota_wait] the verification round is parked for "
-        "quota plan=%s round=%s kind=%s wait_sec=%s providers=%s readings=%s",
+        "quota plan=%s round=%s reason=%s kind=%s wait_sec=%s "
+        "quota_unreadable=%s providers=%s readings=%s",
         plan_id,
         round_n,
-        getattr(exc, "kind", "unknown"),
-        getattr(exc, "wait_sec", 0.0),
-        list(getattr(exc, "providers", None) or []),
+        reason,
+        detail["kind"] or "unknown",
+        detail["wait_sec"],
+        detail["quota_unreadable"],
+        detail["providers"],
         # What each provider's meter said when the wait ran out.  The
         # verdict says the chain ran dry; the readings say WHO was dry
         # — the question an operator asks when the park is explained
         # hours later.
-        json.dumps(list(getattr(exc, "readings", None) or []), ensure_ascii=False),
+        json.dumps(detail["readings"], ensure_ascii=False, default=str),
     )
 
 
@@ -11128,6 +11480,173 @@ def _record_round_instance_handover(
         pass
 
 
+#: 报告里「没有可用范围」的原因所在的字段。
+#:
+#: 值来自执行器的 ``covers_missing_reasons()``（``verification_executor``），
+#: 经执行信封与报告构建链（``verification_agent`` → ``verification_report.
+#: json``）走到这一轮的报告里。口径：以 ``covers_missing`` 开头，细节可读
+#: （如 ``covers_missing:path_not_found:<path>``）。
+COVERS_MISSING_REASONS_FIELD = "covers_missing_reasons"
+
+#: 「没有可用范围」这件事在计划日志里的事件名。
+COVERS_MISSING_EVENT = "covers_missing"
+
+
+def _covers_missing_reasons_of(report: Any) -> Dict[str, str]:
+    """这一轮的报告里带的「没有可用范围」的原因表（``vp_id`` → 原因）。
+
+    形状认不出来（不是映射 / 不是字典）→ 空表（当"没有原因"）：畸形输入
+    不许把一轮验证带崩。
+    """
+    if not isinstance(report, Mapping):
+        return {}
+    raw = report.get(COVERS_MISSING_REASONS_FIELD)
+    if not isinstance(raw, Mapping):
+        return {}
+    reasons: Dict[str, str] = {}
+    for vp_id, reason in raw.items():
+        text = str(reason or "").strip()
+        if not text:
+            continue
+        reasons[str(vp_id)] = text
+    return reasons
+
+
+def _merge_covers_missing_into_report(
+    plan_dir: Path, reasons: Dict[str, str],
+) -> bool:
+    """把「没有可用范围」的原因并进盘上的报告，并重渲染它的 Markdown 视图。
+
+    盘上的 ``verification_report.json`` 是**源**，``verification-report.md``
+    是它的**派生视图** —— 两份由同一条写路径产出（``verification_persistence.
+    update_report``）。所以原因要出现在**渲染出的**报告里，就得先在源里。
+
+    正常路径上写报告的那一侧已经带了原因 → 这里什么都不做（既有报告逐
+    字节不变）。只有在源里**没有**原因时（降级路径、上一轮留下的报告）才
+    补写一次 —— 补的是这一轮刚读到的**事实**，不是猜测。
+
+    返回值：有没有补写。
+    """
+    report_path = Path(plan_dir) / "verification_report.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(report, dict):
+        return False
+    existing = report.get(COVERS_MISSING_REASONS_FIELD)
+    if isinstance(existing, Mapping) and existing:
+        # 源里已经带着原因了（正常路径）—— 不重复写，也不改它。
+        return False
+    report[COVERS_MISSING_REASONS_FIELD] = dict(reasons)
+    try:
+        from verification_persistence import VerificationPersistenceManager
+
+        VerificationPersistenceManager(Path(plan_dir)).update_report(report)
+    except Exception:  # noqa: BLE001 — 报告补写失败不能把一轮验证带下去
+        _server.logger.exception(
+            "[verification_covers_missing] the refusal reason was not "
+            "written into the report plan=%s", plan_dir.name,
+        )
+        return False
+    return True
+
+
+def _record_round_covers_missing(
+    plan_id: str, plan_dir: Path, report: Any,
+) -> Dict[str, str]:
+    """这一轮「没有可用范围」的验证点与原因 —— 写进计划侧，并传给报告面。
+
+    2026-12-21（缺陷 3）：拒绝原因此前只落在**执行日志**里 —— 报告构建链
+    无人读它，报告看上去一切正常，"这条验证点没有可用范围"这个**计划
+    缺陷**在报告里查不到。
+
+    这里是供数链路的最后一环：执行器记下原因 → 执行信封 → 报告 JSON →
+    这一轮的报告 → 计划侧的执行日志 + 盘上的报告与它的 Markdown 视图。
+
+    原因还落在**服务器日志**上：计划侧那份只有打开那个目录的人会读，
+    服务器那份是运营者平时看的一条 —— 「使问题可见」指的是后者。
+
+    Best-effort：写不进去只记一条日志，不抛 —— 一次写失败不能把一整轮
+    验证带下去（那一轮照样有结论）。
+    """
+    reasons = _covers_missing_reasons_of(report)
+    if not reasons:
+        return {}
+    try:
+        plan_logger = _verification_event_logger(plan_dir)
+        if plan_logger is not None:
+            for vp_id, reason in sorted(reasons.items()):
+                plan_logger.warning(
+                    COVERS_MISSING_EVENT,
+                    "This verification point declares no usable covers_paths "
+                    "— its previous verdict was not reused.",
+                    data={"vp_id": vp_id, "reason": reason},
+                )
+    except Exception:  # noqa: BLE001 — 记一笔失败不该带崩这一轮
+        _server.logger.exception(
+            "[verification_covers_missing] the refusal reason was not "
+            "written into the plan log plan=%s", plan_id,
+        )
+    # 2026-12-21（缺陷 3 · 可见性）：计划侧的执行日志只有**打开那个目录**
+    # 的人会读；服务器日志是运营者平时看的那一条。拒绝原因必须落在那里 ——
+    # 否则「这条验证点没有可用范围」这条**计划缺陷**在服务器上查不到，问题
+    # 就是「不可见」而不是「已记录」。
+    #
+    # 与计划侧那一条**同源同文**：两处写的是同一个事实（哪条验证点、什么
+    # 原因），一处写坏了不影响另一处。
+    for vp_id, reason in sorted(reasons.items()):
+        try:
+            _server.logger.warning(
+                "[%s] plan=%s vp_id=%s reason=%s — the verification point "
+                "declares no usable covers_paths; its previous verdict was "
+                "not reused.",
+                COVERS_MISSING_EVENT, plan_id, vp_id, reason,
+            )
+        except Exception:  # noqa: BLE001 — 记一笔失败不该带崩这一轮
+            pass
+    _merge_covers_missing_into_report(plan_dir, reasons)
+    return reasons
+
+
+def _log_refused_verification_plan(plan_id: str, exc: BaseException) -> None:
+    """一条「计划因为没有范围而没落盘」的服务器日志。
+
+    生成端对缺 ``covers_paths`` 的验证点是 fail closed 的：抛
+    ``CoversPathsContractError``（原因 :data:`verification_round_scope.
+    COVERS_MISSING_REASON`，逐字 ``covers_missing``），计划**不落盘**。
+
+    那条拒绝过去只被捕获它的那条臂记下一句散文 —— 服务器日志里看不出
+    **原因**，也看不出是**哪几条验证点**。这里补一条带原因与验证点 id 的
+    服务器日志：同一件事（缺范围 → 拒绝落盘）在运营者平时看的那一层有一行
+    可查的记录。
+
+    只记 ``covers_missing`` 这一种原因 —— 别的异常各有各的归属，不在这里
+    冒充。记不记得进去都不能把这一轮带崩。
+
+    Args:
+        plan_id: 计划 id。
+        exc: 这一轮抛出的异常。
+    """
+    reason = getattr(exc, "reason", None)
+    try:
+        from verification_round_scope import COVERS_MISSING_REASON
+    except Exception:  # noqa: BLE001 — 常量读不出来就不记这一条
+        return
+    if reason != COVERS_MISSING_REASON:
+        return
+    vp_ids = [str(vp_id) for vp_id in (getattr(exc, "vp_ids", None) or [])]
+    try:
+        _server.logger.warning(
+            "[%s] plan=%s reason=%s vp_ids=%s — the verification plan was "
+            "refused before it was persisted: its verification points "
+            "declare no usable covers_paths.",
+            COVERS_MISSING_EVENT, plan_id, reason, ",".join(vp_ids) or "-",
+        )
+    except Exception:  # noqa: BLE001 — 记一笔失败不该带崩这一轮
+        pass
+
+
 def _round_delegation_allowed(plan_dir: Any) -> bool:
     """Whether this round may run in a child process.
 
@@ -11365,6 +11884,16 @@ def _dispatch_verification_round(
                 force=force,
                 resume=resume,
             )
+    except Exception as exc:  # noqa: BLE001 — 记一笔，原样抛出
+        # 生成端对缺 covers 的验证点是 fail closed 的：抛
+        # ``CoversPathsContractError``（原因 ``covers_missing``），计划**不
+        # 落盘**。那条拒绝过去只被捕获它的那个臂记下一句散文 —— 运营者在
+        # 服务器日志里看不出**原因**，也看不出是**哪几条验证点**。这里补一
+        # 条带原因与验证点 id 的服务器日志（与
+        # :func:`_record_round_covers_missing` 同一种可见性），然后**原样**
+        # 抛出：这一轮的失败仍然是这一轮的失败。
+        _log_refused_verification_plan(plan_id, exc)
+        raise
     finally:
         if lease is not None:
             lease.release()
@@ -11381,6 +11910,10 @@ def _dispatch_verification_round(
     # written here because this is the one place every dispatch goes
     # through, so the record is made exactly once.
     _record_round_instance_handover(orch, plan_id, plan_dir)
+    # 2026-12-21（缺陷 3）：这一轮「没有可用范围」的验证点与原因 ——
+    # 写进计划侧的执行日志，并**传给报告面**（供数链路的最后一环）。
+    # 没有原因时什么都不做（绝大多数轮次）。
+    _record_round_covers_missing(plan_id, plan_dir, report)
     return report, None
 
 
@@ -15045,21 +15578,32 @@ def _make_repair_on_complete(
             # ``executing → verification`` is the proper
             # state-machine transition for the post-repair
             # re-entry. ``begin_verification`` (plan_state.py:884+)
-            # handles idempotency and bookkeeping. Pass
-            # ``round_n=_next_round`` so the bumped round is
-            # preserved (the executor completed round N; the
-            # next verification must start at round N+1, not
-            # round 0 — the original ``begin_verification``
-            # signature clobbered the round counter to 0 which
-            # broke the monotonic invariant).
+            # handles idempotency and bookkeeping.
+            #
+            # 2026-12-20: the transition is NOT taken here — it is
+            # taken ONCE, at the end of this block, naming the next
+            # round explicitly (``round_n=_next_round``).
+            #
+            # It used to be taken HERE, with NO argument, and that
+            # ordering was the defect.  ``begin_verification()``
+            # without a round writes round 0 into the authoritative
+            # ``plan_verification`` row, and the plan is in
+            # ``executing`` while its repair runs — a phase that is
+            # NOT one of the verification states, so the call is not
+            # the no-op the idempotency rule promises: it really
+            # wrote.  The row this callback then read (below) was
+            # the 0 it had just written, so ``_plan_next_round``
+            # answered 1 and EVERY re-entry started at round 1,
+            # however many rounds the plan had already spent.  The
+            # budget guard below could not trip either: 1 is never
+            # above ``max_rounds``.
+            #
+            # So the round is READ first (below) and the counter is
+            # written once, explicitly: the executor completed round
+            # N, so the next verification starts at round N+1 — not
+            # round 0.  That is the monotonic invariant the round
+            # counter is supposed to keep.
             plan_dir = _server._plan_dir(plan_id)
-            if plan_dir.exists():
-                ps = _server.PlanState(plan_dir)
-                ps.reload()  # pick up executor's state writes
-                # Will be overwritten below once _next_round
-                # is computed, so begin_verification with
-                # default round_n=0 is safe.
-                ps.begin_verification()
 
             # 2026-09-15: ``max_rounds`` is the
             # plan's BUDGET and this path must not touch it.
@@ -15197,6 +15741,13 @@ def _make_repair_on_complete(
             # so this is safe even when the executor subprocess
             # raced ahead and CAS'd the phase to
             # ``verification``.
+            #
+            # 2026-12-20: this is the re-entry's ONLY round write, and
+            # it names the round explicitly.  ``_next_round`` was
+            # computed from the row this callback read BEFORE anything
+            # wrote, so it is the round after the one that really
+            # finished — never 0, and never a round the callback
+            # invented on its way here.
             if plan_dir.exists():
                 ps = _server.PlanState(plan_dir)
                 ps.reload()

@@ -278,6 +278,7 @@ class TestFlowControl:
             "verification_points": [
                 {
                     "id": "VP-001",
+                    "covers_paths": ["backend"],
                     "title": "Test VP",
                     "related_prd_criteria": "Test criteria",
                     "verification_method": "code_review",
@@ -352,6 +353,7 @@ class TestFlowControl:
                 "verification_points": [
                     {
                         "id": "VP-001",
+                        "covers_paths": ["backend"],
                         "title": "Test VP",
                         "related_prd_criteria": "Test criteria",
                         "verification_method": "code_review",
@@ -547,6 +549,7 @@ class TestFlowControl:
             "verification_points": [
                 {
                     "id": "VP-001",
+                    "covers_paths": ["backend"],
                     "title": "Cached VP",
                     "related_prd_criteria": "Test criteria",
                     "verification_method": "code_review",
@@ -615,6 +618,7 @@ class TestFlowControl:
         mock_coding_tool.query_json.side_effect = _router_side_effect(
             {"verification_points": [
                 {"id": "VP-001", "title": "VP1", "related_prd_criteria": "c1",
+                 "covers_paths": ["backend"],
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "ok", "test_command": ""}
             ]},
@@ -639,6 +643,7 @@ class TestFlowControl:
         mock_coding_tool.query_json.side_effect = [
             {"verification_points": [
                 {"id": "VP-001", "title": "VP1", "related_prd_criteria": "c1",
+                 "covers_paths": ["backend"],
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "ok", "test_command": ""}
             ]},
@@ -798,6 +803,7 @@ class TestFlowControl:
             "verification_points": [
                 {
                     "id": "VP-001", "title": "Phase3 Continuity",
+                    "covers_paths": ["backend"],
                     "related_prd_criteria": "Test", "verification_method": "code_review",
                     "priority": "high", "expected_result": "ok", "test_command": "echo ok"
                 }
@@ -856,6 +862,7 @@ class TestFlowControl:
         mock_coding_tool.query_json.return_value = {
             "verification_points": [
                 {"id": "VP-001", "title": "T", "related_prd_criteria": "c",
+                 "covers_paths": ["backend"],
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "ok", "test_command": ""}
             ]
@@ -878,6 +885,7 @@ class TestFlowControl:
             "verification_points": [
                 {
                     "id": "VP-001",
+                    "covers_paths": ["backend"],
                     "title": "Phase Continuity",
                     "related_prd_criteria": "Test",
                     "verification_method": "code_review",
@@ -1007,6 +1015,7 @@ class TestLLMOutputStructure:
             "verification_points": [
                 {
                     "id": "VP-001",
+                    "covers_paths": ["backend"],
                     "title": "Field Validation VP",
                     "related_prd_criteria": "Criteria text",
                     "verification_method": "code_review",
@@ -1016,6 +1025,7 @@ class TestLLMOutputStructure:
                 },
                 {
                     "id": "VP-002",
+                    "covers_paths": ["backend"],
                     "title": "Code Review VP",
                     "related_prd_criteria": "Code quality check",
                     "verification_method": "code_review",
@@ -1142,6 +1152,7 @@ class TestLLMOutputStructure:
             "verification_points": [
                 {
                     "id": "VP-001",
+                    "covers_paths": ["backend"],
                     "title": "Login functionality",
                     "related_prd_criteria": "Users can log in with valid credentials",
                     "verification_method": "code_review",
@@ -1497,6 +1508,7 @@ class TestRequirementDeviationDetection:
             "verification_points": [
                 {
                     "id": "VP-001",
+                    "covers_paths": ["backend"],
                     "title": "登录失败率验证",
                     "related_prd_criteria": "登录失败率必须低于1%",
                     "verification_method": "code_review",
@@ -1589,6 +1601,7 @@ class TestRequirementDeviationDetection:
             "verification_points": [
                 {
                     "id": "VP-001",
+                    "covers_paths": ["backend"],
                     "title": "密码重置功能",
                     "related_prd_criteria": "必须支持密码重置功能",
                     "verification_method": "code_review",
@@ -1664,6 +1677,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "响应时间验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "API 响应时间 p95 < 200ms",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码包含缓存和查询优化", "test_command": ""}
@@ -1728,6 +1742,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "密码重置方式验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "密码重置必须通过邮件链接方式完成",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码使用邮件链接方式重置密码",
@@ -1794,6 +1809,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "浏览器兼容性验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "必须兼容Chrome、Firefox、Safari",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码使用标准Web API并包含polyfill",
@@ -1861,6 +1877,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "运算验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "加减乘除运算正确",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "所有运算正确",
@@ -1946,14 +1963,17 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "支付验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "支付成功率>99%",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "支付包含错误处理和重试", "test_command": ""},
                 {"id": "VP-002", "title": "移动端验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "支持移动端浏览器",
                  "verification_method": "code_review", "priority": "medium",
                  "expected_result": "前端包含响应式设计", "test_command": ""},
                 {"id": "VP-003", "title": "搜索性能验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "商品搜索响应<500ms",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码包含搜索索引", "test_command": ""}
@@ -2037,14 +2057,17 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "功能A验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "功能A正确",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "功能A实现正确", "test_command": "echo ok"},
                 {"id": "VP-002", "title": "功能B验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "功能B存在",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码包含功能B", "test_command": ""},
                 {"id": "VP-003", "title": "性能验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "性能达标",
                  "verification_method": "code_review", "priority": "medium",
                  "expected_result": "包含缓存机制", "test_command": ""}
@@ -2151,10 +2174,12 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "UI美观度验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "UI美观",
                  "verification_method": "code_review", "priority": "medium",
                  "expected_result": "UI符合设计规范", "test_command": ""},
                 {"id": "VP-002", "title": "日志验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "日志完善",
                  "verification_method": "code_review", "priority": "low",
                  "expected_result": "包含详细日志记录", "test_command": ""}
@@ -2250,18 +2275,22 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "功能A验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "功能A完整",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码包含功能A", "test_command": ""},
                 {"id": "VP-002", "title": "UI设计验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "UI符合设计稿",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "UI与设计稿一致", "test_command": ""},
                 {"id": "VP-003", "title": "响应时间验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "响应<200ms",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "包含缓存机制", "test_command": ""},
                 {"id": "VP-004", "title": "浏览器兼容验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "跨浏览器兼容",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "包含polyfill", "test_command": ""}
@@ -2341,14 +2370,17 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "核心功能验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "核心功能完整",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "核心功能已实现", "test_command": ""},
                 {"id": "VP-002", "title": "UI美观度验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "UI美观",
                  "verification_method": "code_review", "priority": "medium",
                  "expected_result": "UI符合设计规范", "test_command": ""},
                 {"id": "VP-003", "title": "日志验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "日志完善",
                  "verification_method": "code_review", "priority": "low",
                  "expected_result": "包含日志记录", "test_command": ""}
@@ -2424,6 +2456,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "日志覆盖验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "所有模块应包含INFO级别日志",
                  "verification_method": "code_review", "priority": "low",
                  "expected_result": "所有模块包含INFO级别日志", "test_command": ""}
@@ -2486,6 +2519,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "支付错误处理验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "支付功能必须包含错误处理和重试机制",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码包含try-catch和重试逻辑", "test_command": ""}
@@ -2551,6 +2585,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "文件名格式验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "导出文件名必须包含时间戳",
                  "verification_method": "code_review", "priority": "medium",
                  "expected_result": "文件名包含时间戳格式", "test_command": ""}
@@ -2616,6 +2651,7 @@ class TestRequirementDeviationDetection:
         plan_response = {
             "verification_points": [
                 {"id": "VP-001", "title": "通知方式验证",
+                 "covers_paths": ["backend"],
                  "related_prd_criteria": "通知必须通过站内信方式发送",
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "代码使用站内信方式发送通知",
@@ -3005,6 +3041,7 @@ class TestCoverage:
             {"wrong_key": []},  # Missing verification_points
             {"verification_points": [
                 {"id": "VP-001", "title": "T", "related_prd_criteria": "c",
+                 "covers_paths": ["backend"],
                  "verification_method": "code_review", "priority": "high",
                  "expected_result": "ok", "test_command": ""}
             ]}

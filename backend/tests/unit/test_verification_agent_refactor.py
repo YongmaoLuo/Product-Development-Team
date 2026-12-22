@@ -113,11 +113,19 @@ def verification_agent(
 
 
 def _sample_plan() -> Dict[str, Any]:
-    """A 2-VP plan covering the L1 layer (canonical smoke test shape)."""
+    """A 2-VP plan covering the L1 layer (canonical smoke test shape).
+
+    2026-12-22: each point declares the scope it covers.  The generator
+    refuses to persist a point without a usable scope, and the authored
+    declaration is the first-priority source for it.  ``tests/`` really
+    exists in this fixture's temporary project tree (``temp_project_dir``
+    creates ``tests/test_auth.py``), so the declaration is a real path.
+    """
     return {
         "verification_points": [
             {
                 "id": "VP-001",
+                "covers_paths": ["tests"],
                 "title": "Login API contract",
                 "related_prd_criteria": "PRD §1.1",
                 "verification_method": "automated_test",
@@ -127,6 +135,7 @@ def _sample_plan() -> Dict[str, Any]:
             },
             {
                 "id": "VP-002",
+                "covers_paths": ["tests"],
                 "title": "Login password hashing",
                 "related_prd_criteria": "PRD §1.2",
                 "verification_method": "code_review",

@@ -306,13 +306,13 @@ def _drive_exec_completed_reentry(state: PlanState) -> None:
 
 def _drive_begin_verification_from_executing(state: PlanState) -> None:
     """形状 2：:meth:`PlanState.begin_verification` 从 executing 进入。"""
-    state.begin_verification()
+    state.begin_verification(round_n=1)
 
 
 def _drive_terminal_migration(state: PlanState) -> None:
     """形状 3：终态迁移自动补 ``execution``，再从终态重入验证。"""
     state.transition_to("failed")
-    state.begin_verification()
+    state.begin_verification(round_n=1)
 
 
 def _drive_already_completed(state: PlanState) -> None:
