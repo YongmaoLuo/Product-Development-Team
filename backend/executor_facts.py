@@ -65,7 +65,7 @@ import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, Mapping
+from typing import Any, Dict, Iterator, List, Mapping, Tuple
 
 
 __all__ = [
@@ -73,6 +73,7 @@ __all__ = [
     "FactEmitter",
     "facts_path",
     "read_facts",
+    "read_facts_from",
 ]
 
 
@@ -262,3 +263,107 @@ def read_facts(path: Any) -> Iterator[Dict[str, Any]]:
                 )
                 continue
             yield row
+
+
+# ---------------------------------------------------------------------------
+# The incremental reader
+# ---------------------------------------------------------------------------
+#
+# Why a second reader
+# -------------------
+# :func:`read_facts` reads the whole file and parses every line.  That is
+# the right thing once, at the end of a round.  It is the wrong thing
+# every few seconds **while** the round is running: the fact file of a
+# long plan grows past tens of megabytes, and re-parsing all of it on a
+# timer means the parent spends its time re-reading history instead of
+# reading what is new.
+#
+# So the parent keeps a **byte offset**: where the last read stopped.  The
+# next read starts there and only sees the bytes that arrived since.
+#
+# Two rules make that safe:
+#
+# * **A partial line is not consumed.**  The writer appends a line with
+#   one ``os.write``; a reader that lands between the write's bytes sees
+#   half a fact.  A half-written line is therefore left for the next
+#   read — the offset stops at the last newline, so the partial tail is
+#   read again once the writer finishes it.  Consuming it would throw
+#   the fact away.
+# * **The offset counts bytes, not characters.**  The rows carry
+#   non-ASCII text (the emitter writes with ``ensure_ascii=False``), so a
+#   character offset would drift from the byte offset the file is
+#   actually addressed in.  The reader therefore works on bytes.
+
+
+def read_facts_from(
+    path: Any, byte_offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """The fact rows written after ``byte_offset`` — and where to read next.
+
+    Returns ``(rows, new_offset)``:
+
+    * ``rows`` — the fact rows that were appended after ``byte_offset``,
+      in the order they were written.  A line that is not a JSON object
+      is skipped and logged, exactly as :func:`read_facts` does: a
+      damaged line must not stop the reader that applies the facts.
+    * ``new_offset`` — the byte offset the next call should start from.
+      It is the offset just past the last **complete** line, so a
+      partial tail is not consumed: the next call re-reads it.
+
+    ``byte_offset`` past the end of the file means the file was
+    replaced or truncated under the reader; the read then starts from
+    the beginning again, because the offset no longer describes this
+    file.  A file that is not there yields ``([], byte_offset)``: a plan
+    that has produced no fact yet is not an error.
+    """
+    target = Path(path)
+    if target.is_dir():
+        target = target / FACTS_FILENAME
+    try:
+        offset = max(0, int(byte_offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        if not target.is_file():
+            return [], offset
+        size = target.stat().st_size
+    except OSError:
+        return [], offset
+    if offset > size:
+        # The file shrank: it is a different file now, and the old
+        # offset does not describe it.
+        offset = 0
+    try:
+        with target.open("rb") as handle:
+            handle.seek(offset)
+            chunk = handle.read()
+    except OSError:
+        return [], offset
+    if not chunk:
+        return [], offset
+
+    cut = chunk.rfind(b"\n")
+    if cut < 0:
+        # Not one complete line yet — the writer is mid-fact.  Leave it
+        # for the next read rather than losing it.
+        return [], offset
+    consumed = chunk[: cut + 1]
+    new_offset = offset + len(consumed)
+
+    rows: List[Dict[str, Any]] = []
+    for raw in consumed.split(b"\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            _LOG.warning("skipping a damaged fact line in %s", target)
+            continue
+        if not isinstance(row, dict):
+            _LOG.warning(
+                "skipping a fact line that is not an object in %s", target
+            )
+            continue
+        rows.append(row)
+    return rows, new_offset

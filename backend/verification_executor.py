@@ -487,6 +487,54 @@ VERDICT_ROUND_FIELD = "round"
 #: 执行器的轮次作用域表里。
 REUSED_FROM_ROUND_FIELD = "reused_from_round"
 
+# ---------------------------------------------------------------------------
+# 复用判断的**归一化原因词表**
+# ---------------------------------------------------------------------------
+#
+# 为什么要有词表
+# --------------
+# 「这条验证点为什么没复用」此前只有两种答案：复用，或者没有。读的人看见
+# 「80 个验证点跑了 68 个」时答不出「那 68 个为什么要跑」—— 于是复用判断
+# 这件事**不可观测**。
+#
+# 词表把「为什么」写成**固定的几个词**，跨轮次、跨计划、跨读法都一样：
+# 读侧（报告 / 卡片 / API）按词认，读的人不必再猜这句话是什么意思。
+#
+# 逐字固定：它是跨模块的契约（父侧按它落库，卡片按它渲染）。
+#
+# 判定顺序与 :meth:`VerificationExecutor._seed_reused_verdicts` 一致：
+# 先看上一轮有没有这条、状态是什么，再看范围，再看共享面，再看范围与变更集
+# 是否相交，最后才是「复用」。**复用哪些验证点**由那条路径决定 —— 本词表
+# 只解释它，不改变它。
+
+#: 复用了上一轮的结论（``decision`` = ``reused``）。
+REUSE_REASON_REUSED_FROM_ROUND = "reused_from_round"
+
+#: 本轮**自己**已经得出结论 —— 不派发，也不复用（``decision`` = ``rerun``）。
+REUSE_REASON_ALREADY_CONCLUDED = "already_concluded_this_round"
+
+#: 没有上一轮（第一轮，或轮次未知）。
+REUSE_REASON_NO_PREVIOUS_ROUND = "no_previous_round"
+
+#: 上一轮的裁决表里**没有**这条验证点。
+REUSE_REASON_PREV_VERDICT_MISSING = "prev_verdict_missing"
+
+#: 上一轮这条**不是** PASSED。
+REUSE_REASON_PREV_NOT_PASSED = "prev_not_passed"
+
+#: 没有本轮的轮次作用域记录（或缺 head sha）—— 不知道变了什么，一律重跑。
+REUSE_REASON_NO_ROUND_SCOPE = "no_round_scope"
+
+#: 本轮变更集命中**共享面** —— 几乎所有结论都可能失效。
+REUSE_REASON_SHARED_SURFACE = "shared_surface"
+
+#: 本轮变更集与这条验证点的**范围相交**。
+REUSE_REASON_CHANGED_INTERSECT = "changed_intersect"
+
+#: 缺范围的两种说法（``covers_missing`` / ``covers_missing:path_not_found:<path>``）
+#: **不另起词表**：判定内核给的就是原文（见
+#: :func:`verification_round_scope.covers_missing_reason`），照抄即可。
+
 #: 仓库 ``summary`` 里**跨轮历史**那一项的键名。
 #:
 #: worker 的 ``FactVerifRepo.summary`` 把两样东西分开给：``verdicts`` 是
@@ -952,6 +1000,7 @@ class VerificationExecutor(BaseExecutor):
         round_no: Optional[int] = None,
         plan_mode: Optional[str] = None,
         project_dir: Optional[Any] = None,
+        event_logger: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.verification_plan = verification_plan
         self.plan_id = plan_id
@@ -1027,6 +1076,26 @@ class VerificationExecutor(BaseExecutor):
         # :meth:`reused_verdict_sources`）。它曾经恒为空 —— 跨轮结论根本没进
         # 到执行器的轮次作用域表里，复用计数因此永远是 0。
         self._reused_verdict_sources: Dict[str, int] = {}
+
+        # 2026-12-22：**复用判断**（reuse preflight）—— 一个归一化的轮级阶段，
+        # 在任何验证点派发之前跑。它把「哪些复用了、哪些重跑了、为什么」写成
+        # 一份结构化的判断，落到账本（父侧写）与轮次日志里。
+        #
+        # ``_reuse_preflight_emitted`` 保证**只发一次**：播种在一轮里跑两遍
+        # （构造时一次、开跑时一次），发两遍就会让读侧数出两个判断。
+        self._reuse_preflight_emitted: bool = False
+
+        # 2026-12-22：**本轮**的复用判断（可读副本，``None`` = 还没判）。
+        #
+        # 这是一份**读数**：报告、卡片与 API 都从它读「这一轮复用了什么」。
+        self.reuse_judgement: Optional[Dict[str, Any]] = None
+
+        # 2026-12-22：轮次日志的**出口**（``event_logger``）。
+        #
+        # 执行器不自己知道轮次日志写在哪 —— 它只说「这件事发生了」，由调用方
+        # （:meth:`verification_agent.VerificationAgent._build_verification_executor`）
+        # 把出口给它。出口坏了不许影响派发，所以调用点一律包 try/except。
+        self._event_logger: Optional[Callable[..., Any]] = event_logger
 
         # 2026-10-27：``reset_state()`` 之后的**那一轮**不许装载裁决。
         #
@@ -1378,6 +1447,10 @@ class VerificationExecutor(BaseExecutor):
         # 而跳过：清空等于没做。标志是一次性的 —— 跳过这一轮之后恢复，
         # 否则执行器就再也看不见别人写的结论了。
         self._skip_next_hydration = True
+        # 2026-12-22：复用判断的**一次性**标志跟着一起复位 —— 状态清空了，
+        # 上一份判断就不再是这一轮的了，下一轮必须重新判一次。
+        self._reuse_preflight_emitted = False
+        self.reuse_judgement = None
 
     # ------------------------------------------------------------------
     # Public read-only progress state API
@@ -1553,7 +1626,16 @@ class VerificationExecutor(BaseExecutor):
         #
         #    默认一条都不复用：没有本轮的轮次作用域记录 = 不知道这一轮相对
         #    上一轮改了什么 = 全量重跑（安全的一侧）。
-        reused = self._seed_reused_verdicts_for_current_round()
+        #
+        #    2026-12-22：这一步现在是一个**显式的阶段** —— 复用判断
+        #    （reuse preflight）。它跑的仍是同一套判据（哪些复用、哪些重跑
+        #    一个字都没改），但它额外产出一份结构化的判断（每条验证点：复用
+        #    还是重跑、为什么、来自哪一轮），落进账本与轮次日志。
+        #
+        #    判断必须在这里跑、在任何派发之前跑：派发之后就晚了 ——
+        #    「为什么这一条要跑」必须在它跑之前就说得清。
+        reuse_payload = self._run_reuse_preflight()
+        reused = set(reuse_payload.get("reused") or [])
         # 4b. 重建派发集（2026-11-08）—— 计划里每个**还没有本轮结论**的
         #     验证点都必须被派发。
         #
@@ -4037,6 +4119,214 @@ class VerificationExecutor(BaseExecutor):
         if current <= 1:
             return set()
         return self._seed_reused_verdicts(current - 1)
+
+    # ------------------------------------------------------------------
+    # 复用判断（reuse preflight）—— 一个归一化的轮级阶段
+    # ------------------------------------------------------------------
+    #
+    # 复用判据本身在 :meth:`_seed_reused_verdicts` 里，本节**不动它**：
+    # 哪些验证点被复用、哪些重跑，一个字都不改。本节只做一件新的事 ——
+    # 把那个判断**说出来**：每条验证点一条记录，写清楚「复用还是重跑、
+    # 为什么、来自哪一轮」。
+    #
+    # 为什么值得单独一个阶段：
+    #
+    # * **可观测** —— 此前「为什么没复用」只有两种答案（复用 / 没有），
+    #   读的人答不出「那 68 个为什么要跑」；
+    # * **早** —— 它在**任何验证点派发之前**跑，所以判断先于行动落账；
+    # * **不用模型** —— 判据是纯函数（``may_reuse`` /
+    #   ``covers_missing_reason``），框架直接算，不问 LLM。
+
+    def _run_reuse_preflight(self) -> Dict[str, Any]:
+        """跑这一轮的复用判断，产出一份结构化的结果。
+
+        返回的 payload 形状是固定的::
+
+            {
+              "round": 3,
+              "prev_round": 2,
+              "counts": {"total": 80, "reused": 12, "rerun": 68},
+              "reused": ["VP-001", "..."],
+              "decisions": [
+                {"vp_id": "VP-001", "decision": "reused",
+                 "reason": "reused_from_round", "reused_from_round": 2},
+                {"vp_id": "VP-002", "decision": "rerun",
+                 "reason": "changed_intersect", "reused_from_round": null}
+              ]
+            }
+
+        **只发一次**：播种在一轮里跑两遍（构造时一次、开跑时一次），发两遍
+        就会让读侧数出两个判断。这一轮以**开跑时**这次为准 —— 那一刻移除集
+        已经就位，被移除的验证点不该出现在判断里。
+
+        第一轮没有上一轮：一条都不复用，但判断**照样产出**（全部
+        ``no_previous_round``）—— 「没判」与「判了，一条都没复用」是两件事，
+        前者读起来像坏了。
+        """
+        current = self._verdict_round_no()
+        prev_round = current - 1 if current > 1 else 0
+
+        # 复用本身：判据一个字都没改，只是现在它顺带产出一份判断。
+        reused = self._seed_reused_verdicts_for_current_round()
+
+        previous = self._verdicts_by_round.get(prev_round) if prev_round > 0 else None
+        scope = self._reuse_scope(current) if current > 0 else None
+        current_bucket = self._current_round_bucket()
+
+        decisions: List[Dict[str, Any]] = []
+        reused_ids: List[str] = []
+        for vp in self._plan_vps():
+            if not isinstance(vp, dict):
+                continue
+            vp_id = str(vp.get("id") or "").strip()
+            if not vp_id:
+                continue
+            # 被移除的验证点不进判断：它不属于这个计划的主题，
+            # 「它为什么没复用」这个问题对它没有意义。
+            if vp_id in self._removed_vp_ids:
+                continue
+            decision, reason, source = self._reuse_decision(
+                vp_id,
+                current=current,
+                prev_round=prev_round,
+                previous=previous,
+                scope=scope,
+                current_bucket=current_bucket,
+                reused=reused,
+            )
+            decisions.append({
+                "vp_id": vp_id,
+                "decision": decision,
+                "reason": reason,
+                "reused_from_round": source,
+            })
+            if decision == "reused":
+                reused_ids.append(vp_id)
+
+        total = len(decisions)
+        payload: Dict[str, Any] = {
+            "round": current,
+            "prev_round": prev_round,
+            "counts": {
+                "total": total,
+                "reused": len(reused_ids),
+                "rerun": total - len(reused_ids),
+            },
+            "reused": reused_ids,
+            "decisions": decisions,
+        }
+        self.reuse_judgement = payload
+        self._emit_reuse_preflight(payload)
+        return payload
+
+    def _reuse_decision(
+        self,
+        vp_id: str,
+        *,
+        current: int,
+        prev_round: int,
+        previous: Optional[Dict[str, Dict[str, Any]]],
+        scope: Optional[Tuple[Tuple[str, ...], bool]],
+        current_bucket: Dict[str, Dict[str, Any]],
+        reused: Set[str],
+    ) -> Tuple[str, str, Optional[int]]:
+        """这一条验证点的复用判断：``(decision, reason, source_round)``。
+
+        判定顺序与 :meth:`_seed_reused_verdicts` **一致** —— 先看上一轮有
+        没有这条、状态是什么，再看范围，再看共享面，再看范围与变更集是否
+        相交，最后才是复用。
+
+        「范围与变更集相交」这一条**不另写一份判定**：它由
+        :func:`verification_round_scope.may_reuse` 回答。走到这一步时，
+        状态已是 PASSED、范围齐全、也没命中共享面 —— 于是内核说不复用，
+        就只可能是范围与变更集相交。口径只有一份，不会分叉。
+        """
+        # 没有上一轮 —— 第一轮，或轮次未知。
+        if current <= 1 or prev_round <= 0 or prev_round >= current:
+            return "rerun", REUSE_REASON_NO_PREVIOUS_ROUND, None
+        # 没有本轮的轮次作用域记录 —— 不知道变了什么，一律重跑。
+        if scope is None:
+            return "rerun", REUSE_REASON_NO_ROUND_SCOPE, None
+        # 上一轮的裁决表里没有这条。
+        verdict = previous.get(vp_id) if isinstance(previous, dict) else None
+        if not isinstance(verdict, dict):
+            return "rerun", REUSE_REASON_PREV_VERDICT_MISSING, None
+        # 上一轮不是 PASSED。
+        status = str(verdict.get("status") or "")
+        if status.strip() != "PASSED":
+            return "rerun", REUSE_REASON_PREV_NOT_PASSED, None
+
+        changed, shared_hit = scope
+        covers = self._covers_paths_for_vp(vp_id, verdict)
+        # 缺范围 —— 原因**照抄**判定内核的原文
+        # （``covers_missing`` 或 ``covers_missing:path_not_found:<path>``）。
+        missing = covers_missing_reason(
+            status, covers, changed, shared_hit,
+            project_root=self.project_dir,
+        )
+        if missing is not None:
+            return "rerun", missing, None
+        # 共享面 —— 几乎所有结论都可能失效。
+        if shared_hit:
+            return "rerun", REUSE_REASON_SHARED_SURFACE, None
+        # 范围与变更集相交（由判定内核回答，口径只有一份）。
+        if not may_reuse(
+            status, covers, changed, shared_hit,
+            project_root=self.project_dir,
+        ):
+            return "rerun", REUSE_REASON_CHANGED_INTERSECT, None
+        # 本轮自己已经有结论了 —— 不派发，也不复用。
+        entry = current_bucket.get(vp_id)
+        if isinstance(entry, dict) and not entry.get(REUSED_FROM_ROUND_FIELD):
+            return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+        # 复用。
+        if vp_id in reused:
+            return "reused", REUSE_REASON_REUSED_FROM_ROUND, prev_round
+        # 到这里判据全都成立却没复用 —— 只可能是本轮已经落过账。
+        return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+
+    def _emit_reuse_preflight(self, payload: Dict[str, Any]) -> None:
+        """把复用判断说出去：一次账本，一次轮次日志。
+
+        * **账本**：``verif_repo.update_reuse_state`` —— worker 侧的仓库把
+          它变成一条**事实**，父侧在轮内就会把它落进 ``state.db``。
+          老仓库没有这个方法，跳过即可（不影响派发）。
+        * **轮次日志**：``event_logger`` —— 与 binary freshness 同一套出口。
+
+        两处都**只发一次**，两处都**不影响派发**：账本写不进去只是这一轮
+        的判断看不见，轮次日志写不进去只是日志少一行。
+        """
+        if self._reuse_preflight_emitted:
+            return
+        self._reuse_preflight_emitted = True
+
+        repo = self.verif_repo
+        updater = getattr(repo, "update_reuse_state", None)
+        if callable(updater):
+            try:
+                updater(self.plan_id, dict(payload))
+            except Exception:  # noqa: BLE001 — 写不进账本不是致命的
+                logger.warning(
+                    "[verification_executor] the reuse judgement could not be "
+                    "written to the ledger (plan_id=%s)",
+                    self.plan_id,
+                    exc_info=True,
+                )
+
+        event_logger = self._event_logger
+        if callable(event_logger):
+            try:
+                event_logger(
+                    "__reuse_preflight__", "reuse_preflight_judged",
+                    dict(payload),
+                )
+            except Exception:  # noqa: BLE001 — 日志坏了不影响派发
+                logger.warning(
+                    "[verification_executor] the reuse judgement could not be "
+                    "written to the round log (plan_id=%s)",
+                    self.plan_id,
+                    exc_info=True,
+                )
 
     def _persist_reused_verdict(
         self, vp_id: str, verdict: Dict[str, Any],

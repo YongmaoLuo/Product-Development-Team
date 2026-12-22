@@ -695,6 +695,59 @@ class VerificationRepository:
             verdict=verdict.get("status") if isinstance(verdict, dict) else None,
         )
 
+    def _merge_progress_state(
+        self, plan_id: str, changes: Dict[str, Any],
+    ) -> None:
+        """Merge ``changes`` into the ``progress_state`` column.
+
+        ``progress_state`` has **more than one writer**: the executor's
+        progress view owns four keys, the cross-round reuse judgement
+        owns ``reuse``.  A writer that replaced the whole blob would
+        erase the other writer's keys — so every write **merges** into
+        what is there.
+
+        The read and the write happen inside ONE transaction: the merge
+        is computed from the row as it is at that moment, so a write
+        that lands between the two cannot be lost.  The generation guard
+        is the same one :meth:`_update` applies — a writer that has
+        been overtaken writes nothing.
+        """
+        with self._txn() as conn:
+            row = conn.execute(
+                "SELECT progress_state FROM plan_verification WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(plan_id)
+            guarded = self._epoch
+            if guarded is not None:
+                refusal = self._refuse_stale_generation(conn, plan_id, guarded)
+                if refusal is not None:
+                    logger.warning(
+                        "refused a verification write from a superseded "
+                        "generation (plan=%s epoch=%s): %s",
+                        plan_id,
+                        guarded,
+                        getattr(refusal, "code", None),
+                    )
+                    return
+            current: Dict[str, Any] = {}
+            raw = row[0]
+            if raw is not None:
+                try:
+                    decoded = json.loads(raw)
+                except (ValueError, TypeError):
+                    decoded = None
+                if isinstance(decoded, dict):
+                    current = decoded
+            merged = dict(current)
+            merged.update(changes)
+            conn.execute(
+                "UPDATE plan_verification SET progress_state = ?, "
+                "updated_at = ? WHERE plan_id = ?",
+                (json.dumps(merged, ensure_ascii=False), _now_iso(), plan_id),
+            )
+
     def update_progress_state(
         self,
         plan_id: str,
@@ -732,6 +785,12 @@ class VerificationRepository:
         serialises writes against the read path; the column is
         a JSON blob so partial updates are not a concern at the
         row level.
+
+        The keys this method does **not** own are preserved: the
+        ``reuse`` key (the round's cross-round reuse judgement) is
+        written by :meth:`update_reuse_state`, and a live progress
+        view must not erase it — the operator reads both from the
+        same column.
         """
         if not plan_id:
             return
@@ -742,13 +801,27 @@ class VerificationRepository:
             "skipped_vps": list(skipped_vps or []),
             "updated_at": _now_iso(),
         }
-        self._update(plan_id, progress_state=payload)
+        self._merge_progress_state(plan_id, payload)
 
         self._publish_vp_event(
             plan_id,
             sub_kind="update_progress_state",
             current_vp=current_vp,
         )
+
+    def update_reuse_state(self, plan_id: str, reuse: Dict[str, Any]) -> None:
+        """Merge the round's cross-round reuse judgement into the state.
+
+        The judgement says which verification points the round took
+        from the previous round and which ones it runs again, each
+        with a normalised reason.  It lands in ``progress_state`` under
+        the ``reuse`` key so the progress endpoint and the card can
+        read it — and it is **merged**, not written over, so the live
+        progress view and the judgement can live in the same column.
+        """
+        if not plan_id:
+            return
+        self._merge_progress_state(plan_id, {"reuse": dict(reuse or {})})
 
     def save_execution_results(self, plan_id: str, execution_results: dict[str, Any]) -> None:
         """Persist the Phase 1 execution envelope (the full per-VP

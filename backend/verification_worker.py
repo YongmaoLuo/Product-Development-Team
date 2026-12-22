@@ -212,6 +212,7 @@ __all__ = [
     "EXIT_ROUND_FINISHED",
     "FACT_EXECUTION_RESULTS",
     "FACT_PROGRESS_UPDATED",
+    "FACT_REUSE_JUDGED",
     "FACT_ROUND_FAILED",
     "FACT_ROUND_FINISHED",
     "FACT_ROUND_QUOTA_EXHAUSTED",
@@ -348,6 +349,17 @@ FACT_ROUND_REPORT = "verification_round_report"
 #: says is coming, so the parent can park the round with the same
 #: answer the child had.
 FACT_ROUND_QUOTA_EXHAUSTED = "verification_round_quota_exhausted"
+
+#: The round judged its **cross-round reuse** before it dispatched
+#: anything: which verification points it takes from the previous round
+#: and which ones it runs again, each with a normalised reason.
+#:
+#: 2026-12-22.  The judgement itself is the framework's — no model is
+#: asked — but until it was said out loud the operator could only see
+#: "how many verdicts are there".  This fact carries the judgement, so
+#: the parent can put it in the database while the round is still
+#: running and the card can say *why* a point ran again.
+FACT_REUSE_JUDGED = "verification_reuse_judged"
 
 
 # ---------------------------------------------------------------------------
@@ -648,6 +660,7 @@ class FactVerifRepo:
         self._verdicts: List[Dict[str, Any]] = self._load_resume_verdicts()
         self._progress: Dict[str, Any] = {}
         self._results: Optional[Dict[str, Any]] = None
+        self._reuse: Optional[Dict[str, Any]] = None
 
     def _read_resume_verdict_entries(self) -> List[Dict[str, Any]]:
         """The verdicts the parent handed over — the well-formed ones.
@@ -792,6 +805,27 @@ class FactVerifRepo:
         self._results = payload
         self._context.emit(
             FACT_EXECUTION_RESULTS, plan_id=str(plan_id), results=payload,
+        )
+
+    def update_reuse_state(self, plan_id: str, reuse: Dict[str, Any]) -> None:
+        """Record the round's cross-round reuse judgement as a fact.
+
+        The judgement is the framework's own — the executor computes it
+        from the round scope, no model is asked — but the child cannot
+        write the database, so it says it and the **parent** applies it.
+        That is what makes the judgement visible *while* the round runs
+        rather than after it ends.
+
+        The payload's shape is fixed: ``round`` / ``prev_round`` /
+        ``counts`` / ``reused`` / ``decisions``.  It is kept out of
+        ``summary()`` on purpose: that method answers "what this round
+        knows about itself", and the reuse judgement is a **judgement**
+        about the round, not a piece of the round's own state.
+        """
+        payload = dict(reuse or {})
+        self._reuse = payload
+        self._context.emit(
+            FACT_REUSE_JUDGED, plan_id=str(plan_id), reuse=payload,
         )
 
     def summary(self, plan_id: str) -> Dict[str, Any]:

@@ -214,6 +214,41 @@
 
 ### 判定语义变更
 
+- **验证轮的进度在轮**进行当中**就落进数据库，而跨轮复用判断成了一个独立的
+  轮级阶段（`backend/routes/verification.py`、`backend/executor_facts.py`、
+  `backend/verification_worker.py`、`backend/verification_executor.py`、
+  `backend/verification_agent.py`、
+  `backend/state_machine/repositories/verification_repository.py`、
+  `backend/notifications/cards.py`）。**
+  验证轮跑在子进程里。子进程把裁决与进度写成**事实**，由父进程落进
+  `state.db`。过去父进程只在**子进程退出之后**落一次 —— 于是一个跑了九十分钟
+  的轮次，整整九十分钟里 `plan_verification` 那一行都是空的，
+  `/api/verification/{id}/progress` 答的是 404 `404 verification not started`，
+  飞书卡片上什么都看不到。**在跑的轮次和死掉的轮次长得一模一样。**
+  **现在父进程在轮次运行当中就 pump。** 每隔几秒它把新到的事实读进来落库，
+  于是这一轮的裁决与进度在轮次**还在跑**的时候就进了数据库、上了接口、上了
+  卡片。这次读是**增量的** —— 父进程记着自己读到的字节位置，所以长计划的
+  事实文件（几十 MB）不会定时被整个重新解析一遍；写到一半的事实留给下一次读，
+  而不是被丢掉。游标写在计划目录旁边的一个小 sidecar 里，所以丢了 handle 的
+  父进程（重启）能接着上次的位置走，而不是把同一条裁决再追加一遍。
+  **轮内的 pump 不判断任何事，也不推动任何一步。** 它不打轮次阶段（轮内跑的
+  时候轮次仍然是「在等 worker」），pump 失败只记一条日志就过去 —— 子进程的退出码
+  才是事实，pump 既不能打断等待，也不能推迟退出被看见的那一刻。
+  **跨轮复用判断现在是一个归一化的轮级阶段**
+  （`backend/verification_executor.py`、`backend/verification_worker.py`）。
+  它在派发任何验证点之前跑，每条验证点产出一条记录 —— 复用还是重跑、归一化的
+  原因（`reused_from_round`、`already_concluded_this_round`、
+  `no_previous_round`、`prev_verdict_missing`、`prev_not_passed`、
+  `no_round_scope`、`shared_surface`、`changed_intersect`，以及缺范围那条原因
+  的原文）、以及结论来自哪一轮。这份判断由**框架**算出来 —— 不问模型 ——
+  它把过去看不见的东西说出来了：这一轮到底真跑了多少条验证点，多少条是从上一轮
+  拿来的。**哪些验证点被复用并没有变** —— 复用判据与 `reused_from_round` 的
+  落账口径一个字都没动，变的只是这份判断被说出来了。
+  **这份判断与其他一切走同一条道进状态**
+  （`backend/state_machine/repositories/verification_repository.py`）：
+  它落在 `progress_state` 的 `reuse` 键下，而实时的进度视图是**合并**进这一列
+  而不是整列覆盖 —— 一次进度写入不再把判断抹掉（反之亦然）。`/progress` 会带上
+  这份判断，卡片上多一行：复用了几条、本轮要跑几条。
 - **base 漂移合并的额度改成 10 次，而拒绝建修复任务的那一轮会说清原因
   （`backend/verification_agent.py`、`backend/failure_review.py`）。**
   2026-12-22 实测：一个长期运行的 plan 因 base 漂移
@@ -1827,14 +1862,14 @@
     内容本身就是上面那条已知遗留 —— 本分支侧的镜像写机器没有进合并树 ——
     而如今被钉住的字节正是没有它的那些。
     **冻结基线已前移，但这不等于元素回来**：两处 pin 现在钉住的是该文件当前的
-    sha256（`61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`；
+    sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3119`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3203`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3221`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
