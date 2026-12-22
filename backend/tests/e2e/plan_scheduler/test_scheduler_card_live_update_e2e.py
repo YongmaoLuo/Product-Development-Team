@@ -35,21 +35,27 @@ double is installed: the plan's file is the plan's file.
 
 What the card's wording is compared against
 ------------------------------------------
-The card draws the **server's** sentence, not its own: the backend
-formats the plan's progress into a ``progress_view`` — the counts as
-a sentence (``"1/2 完成"``), the duration as a label — and the page
-only lays that answer out.  So the expected wording is read back out of
-the server's own status endpoint after the change, and the card is asked
-to agree with it, word for word.  A card that showed a percentage
-nobody asked for is a card that is counting on its own, and this case
-would not be able to tell that apart from a card that is right.
+The card draws the **server's** numbers, not its own: the backend
+answers the panel's detail endpoint with the plan's progress as
+sections, and the progress section carries the counts, the percentage
+and the bar.  The page lays that answer out as the percentage and the
+fraction (``"50% (1/2)"``) and counts nothing on its own.  So the
+expected numbers are read back out of the server's own detail answer
+after the change, and the card is asked to agree with it, word for
+word.  A card that showed a percentage nobody asked for is a card that
+is counting on its own, and this case would not be able to tell that
+apart from a card that is right.
 
-The counts the sentence is built from are the counts the **same
-response** carries under its own ``tasks`` section — the view falls
-back to them, so one response does not answer "how much is left to do"
-twice.  And what moves under the panel is the server's own clock: the
-card's duration is read again on every poll, and a card that froze it
-would be a card that stopped watching the plan.
+2026-12-21（repair-13）：早先这个比较用的是计划卡片自己那句
+``progress_view`` 里的「1/2 完成」。面板的卡片现在读的是**详情端点**，
+那句措辞不再被画出来 —— 拿它当判据，正确的卡片也会永远对不上。
+
+The counts the numbers are built from are the counts the plan's own
+status carries under its ``tasks`` section — the view falls back to
+them, so one response does not answer "how much is left to do" twice.
+And what moves under the panel is the server's own clock: the card's
+duration is read again on every poll, and a card that froze it would be
+a card that stopped watching the plan.
 
 The **node** the operator clicked is not the claim this case makes.
 The delivered panel redraws its whole list on every poll, so the node
@@ -210,6 +216,16 @@ PHASE_FACT_SELECTOR = '[data-fact="phase"]'
 #: this case are asked about the same facts.
 STATUS_PATH = "/api/plan/{0}/status"
 
+#: The **detail** endpoint -- the one the panel's open card is drawn
+#: from (``GET /api/scheduler/plan/<id>/detail``).  It answers with the
+#: plan's progress as sections, and the card's progress section carries
+#: the counts, the percentage and the bar.
+#:
+#: 2026-12-21（repair-13）：卡片的进度是**从这里**读的了。老的
+#: ``progress_view`` 里那句「1/2 完成」是计划卡片自己的措辞，调度面板
+#: 不再画它 —— 拿它当卡片该说的话，卡片永远对不上。
+DETAIL_PATH = "/api/scheduler/plan/{0}/detail"
+
 #: The name the opened card is put on the page's ``window`` under.  It
 #: is the driver's own name: the page is not asked to remember anything.
 PROBE_NAME = "__probeCard"
@@ -328,12 +344,80 @@ def server_status(base, plan_id):
     return payload if isinstance(payload, dict) else {}
 
 
-def server_progress_view(payload):
-    """The formatted progress the card's detail is drawn from.
+def server_detail(base, plan_id):
+    """The plan's own detail, as the server answers it.
 
-    The delivered card does not lay out the plan's progress itself: it
-    draws the server's ``progress_view``, so the view is the one thing
-    the card's wording can be compared against.
+    This is the reading the panel's open card is drawn from: the
+    endpoint answers with the plan's progress as **sections**, and the
+    card's progress section carries the counts, the percentage and the
+    bar.  So the card's wording is compared against the numbers the
+    very same answer carried.
+
+    2026-12-21（repair-13）：卡片现在读的是**这个**端点。
+    """
+    url = base.rstrip("/") + DETAIL_PATH.format(urllib.parse.quote(plan_id))
+    request = urllib.request.Request(url, headers={"X-PDT-Request": "1"})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return payload if isinstance(payload, dict) else {}
+
+
+def server_task_progress(payload):
+    """The numbers the card's progress section is drawn from.
+
+    The section carries the counts, the percentage and the bar; the
+    card draws the percentage and the fraction out of them.  Both are
+    the server's own numbers — the page does not count on its own.
+
+    2026-12-21（repair-13）：这一节取代了旧的 ``summary_label``。
+    那句「1/2 完成」是计划卡片自己的措辞，调度面板不再画它；面板画
+    的是**数字**（百分比与分数），而数字同样来自服务端。
+    """
+    sections = payload.get("sections") if isinstance(payload, dict) else None
+    sections = sections if isinstance(sections, list) else []
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        if section.get("kind") != "task_progress":
+            continue
+        counts = section.get("counts")
+        counts = counts if isinstance(counts, dict) else {}
+        total = _as_int(counts.get("total"))
+        completed = _as_int(counts.get("completed"))
+        return {
+            "percent": _as_int(section.get("percent")),
+            "total": total,
+            "completed": completed,
+            "ratio": "{0}/{1}".format(completed, total),
+        }
+    return {}
+
+
+def progress_text(progress):
+    """The numbers the card draws, as the card spells them.
+
+    The card's progress section is drawn as the percentage and the
+    fraction, put together: 「50% (1/2)」.  So the text the card is
+    expected to carry is built here out of the very numbers the
+    server's own answer carried — the page does not count on its own,
+    and neither does this case.
+    """
+    if not isinstance(progress, dict) or not progress:
+        return ""
+    percent = progress.get("percent")
+    ratio = str(progress.get("ratio") or "")
+    if percent is None or not ratio:
+        return ""
+    return "{0}% ({1})".format(percent, ratio)
+
+
+def server_progress_view(payload):
+    """The formatted progress the plan's status carries.
+
+    The status endpoint still formats the plan's progress into a
+    ``progress_view``; the card is not drawn from it any more (see
+    :func:`server_task_progress`), but the counts it carries are still
+    what the server says about the plan's tasks.
     """
     view = payload.get("progress_view") if isinstance(payload, dict) else None
     return view if isinstance(view, dict) else {}
@@ -386,12 +470,11 @@ def server_counts(payload):
 def server_progress_label(payload):
     """The sentence the server formats the plan's progress into.
 
-    This is the wording the card's detail carries: the server builds
-    it once (``plan_status.build_progress_view``) — the counts as a
-    sentence, the duration as a label — and the page only lays it
-    out.  A card that showed a percentage of its own would be counting
-    on its own, and this case would not be able to tell that apart
-    from a card that is right.
+    2026-12-21（repair-13）：**面板不再画这句话**。那句「1/2 完成」是
+    计划卡片自己的措辞；调度卡片的进度条画的是服务端给的**数字**
+    （百分比与分数），见 :func:`server_task_progress`。这个函数留着
+    是为了读出服务端**仍然**给出的那句计划卡片措辞 —— 断言它还在，
+    免得服务端悄悄把它改了。
     """
     tasks = server_progress_view(payload).get("tasks")
     tasks = tasks if isinstance(tasks, dict) else {}
@@ -412,6 +495,28 @@ def server_phase_text(payload):
     if not label or not code:
         return ""
     return "{0}（{1}）".format(label, code)
+
+
+def server_detail_phase_text(payload):
+    """The phase, as the **card's** status section words it.
+
+    The detail endpoint's status section carries the pair the card
+    draws: the raw phase and its Chinese label.  The page puts the two
+    together (``formatPhase``): 「执行中（executing）」.
+    """
+    sections = payload.get("sections") if isinstance(payload, dict) else None
+    sections = sections if isinstance(sections, list) else []
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        if section.get("kind") != "status":
+            continue
+        label = str(section.get("phase_label") or "").strip()
+        code = str(section.get("phase") or "").strip()
+        if not label or not code:
+            return ""
+        return "{0}（{1}）".format(label, code)
+    return ""
 
 
 def rewrite_tasks(tasks_file, plan_id):
@@ -483,16 +588,20 @@ SAMPLE_SCRIPT = """
   );
   const card = cards.find(c => String(c.dataset.planId || "") === planId) || null;
   const detail = card ? card.querySelector('.scheduler-plan-detail') : null;
-  const phase = card ? card.querySelector('[data-fact="phase"]') : null;
+  // The phase the card draws for itself, out of the **detail** -- the
+  // card header's own phase fact is gone (2026-12-21, repair-13), and
+  // the detail's status section is where the phase is worded now.
+  const phase = detail
+    ? detail.querySelector('.scheduler-detail-phase-badge')
+    : null;
   const text = detail ? String(detail.innerText || "") : "";
   const open = cards.filter(c => String(c.dataset.expanded || "") === "true");
-  // The clock badge: the one value of the detail that moves on its own.
-  const badges = detail
-    ? Array.from(detail.querySelectorAll('.task-counts-strip span'))
-    : [];
-  const clock = badges.find(
-    (b) => String(b.innerText || "").indexOf("⏱️") >= 0
-  ) || null;
+  // The clock: the one value of the detail that moves on its own.  It
+  // is the duration the status section draws (2026-12-21, repair-13 --
+  // the old ``task-counts-strip`` strip is not drawn any more).
+  const clock = detail
+    ? detail.querySelector('.scheduler-detail-duration')
+    : null;
   return {
     plan_id: planId,
     card_present: Boolean(card && document.contains(card)),
@@ -615,34 +724,35 @@ with sync_playwright() as driver:
                 "the card to watch could not be put on the window"
             )
 
-        # The baseline: the card as it was opened, and the sentence the
-        # server was formatting for that plan at that moment.
+        # The baseline: the card as it was opened, and the numbers the
+        # server was reporting for that plan at that moment.
         before = page.evaluate(SAMPLE_SCRIPT)
-        before_payload = server_status(base, plan_id)
-        before_label = server_progress_label(before_payload)
-        before_phase = server_phase_text(before_payload)
+        before_payload = server_detail(base, plan_id)
+        before_progress = server_task_progress(before_payload)
+        before_phase = server_detail_phase_text(before_payload)
+        before_text = progress_text(before_progress)
 
         # The change: the plan's own task list, rewritten.
         tasks_file = plans_dir / plan_id / "tasks.json"
         rewrite_tasks(tasks_file, plan_id)
 
-        # What the server says now — the sentence the card is expected
+        # What the server says now — the numbers the card is expected
         # to carry, the phase it is expected to carry, and the counts
-        # that sentence is built from.
-        after_payload = server_status(base, plan_id)
-        after_label = server_progress_label(after_payload)
-        after_phase = server_phase_text(after_payload)
-        counts = server_counts(after_payload)
-        total = counts["view"]["total"]
-        completed = counts["view"]["completed"]
-        percent = max(0, min(100, round(completed * 100 / total))) if total else 0
-        ratio = "{0}/{1}".format(completed, total)
+        # the plan's own status still reports.
+        after_payload = server_detail(base, plan_id)
+        after_progress = server_task_progress(after_payload)
+        after_phase = server_detail_phase_text(after_payload)
+        after_text = progress_text(after_progress)
+        status_payload = server_status(base, plan_id)
+        counts = server_counts(status_payload)
+        percent = after_progress.get("percent", 0)
+        ratio = after_progress.get("ratio", "")
 
         # The panel's own poll comes round, and the card catches up.
         page.wait_for_timeout(int(SETTLE_SECONDS * 1000))
         after = page.evaluate(SAMPLE_SCRIPT)
         resampled = False
-        if after_label not in after.get("detail_text", ""):
+        if after_text not in after.get("detail_text", ""):
             # One re-reading is allowed: the card may have been read
             # between the panel's poll and the refresh it asks for.
             page.wait_for_timeout(int(RESAMPLE_SECONDS * 1000))
@@ -657,10 +767,10 @@ with sync_playwright() as driver:
             js_errors.append("unhandledrejection: {0}".format(rejection))
 
         updated = (
-            bool(after_label)
-            and after_label in after.get("detail_text", "")
-            and bool(before_label)
-            and before_label in before.get("detail_text", "")
+            bool(after_text)
+            and after_text in after.get("detail_text", "")
+            and bool(before_text)
+            and before_text in before.get("detail_text", "")
             and after.get("detail_text") != before.get("detail_text")
         )
         record = {
@@ -672,9 +782,8 @@ with sync_playwright() as driver:
             "expected": {
                 "percent": percent,
                 "ratio": ratio,
-                "text": after_label,
-                "summary_label": after_label,
-                "before_summary_label": before_label,
+                "text": after_text,
+                "before_text": before_text,
                 "phase_text": after_phase,
                 "before_phase_text": before_phase,
             },
@@ -795,11 +904,15 @@ def _expected(report: Dict[str, Any]) -> Dict[str, Any]:
 def test_detail_updates_in_place_after_state_change(card_world):
     """The open card's detail says what the server says, after the change.
 
-    The card is asked for the sentence the server formats the plan's
-    progress into — the counts as a sentence, in the server's own
-    words — and it is asked for it **after** the plan's state changed.
-    A card that still shows the old sentence is a card that is showing
-    a picture of the past.
+    The card is asked for the numbers the server reports for the plan —
+    the percentage and the fraction, as the card itself spells them —
+    and it is asked for them **after** the plan's state changed.  A card
+    that still shows the old numbers is a card that is showing a
+    picture of the past.
+
+    2026-12-21（repair-13）：面板的卡片读的是**详情端点**的
+    ``task_progress`` 一节，画的是百分比与分数（50% (1/2)）；计划卡片
+    自己那句「1/2 完成」不再被面板画出来，所以拿它当判据只会永远对不上。
     """
     report = _drive(card_world)
     samples = _samples(report)
@@ -813,21 +926,20 @@ def test_detail_updates_in_place_after_state_change(card_world):
     before = samples[0]
     after = samples[-1]
 
-    # The server's own sentence: the card carries it word for word.
-    label = str(expected.get("summary_label") or "")
+    # The server's own numbers: the card carries them word for word.
+    label = str(expected.get("text") or "")
     assert label, (
-        f"the server did not format a progress sentence: {expected!r}"
+        f"the server did not report a progress: {expected!r}"
     )
     assert label in str(after.get("detail_text") or ""), (
-        "the card does not show the sentence the server formats "
+        "the card does not show the progress the server reports "
         f"({label!r}): {after.get('detail_text')!r}"
     )
 
-    # And it is the server's sentence for **this** plan: the fraction it
-    # is built from is the fraction the server reports — in the very
-    # counts the view is built from.
+    # And they are the server's numbers for **this** plan: the fraction
+    # the card draws is the fraction the server reports.
     assert expected.get("ratio") in label, (
-        "the server's sentence does not carry the fraction the server "
+        "the card's progress does not carry the fraction the server "
         f"reports ({expected.get('ratio')!r}): {label!r}"
     )
 
@@ -854,16 +966,16 @@ def test_detail_updates_in_place_after_state_change(card_world):
         f"({phase_text!r}): {after.get('phase_text')!r}"
     )
 
-    # The card was showing the *old* sentence before the change, so the
+    # The card was showing the *old* numbers before the change, so the
     # card moved with the plan rather than showing a picture of the
     # past.
-    before_label = str(expected.get("before_summary_label") or "")
+    before_label = str(expected.get("before_text") or "")
     assert before_label, (
-        f"the server did not format a progress sentence before the "
+        f"the server did not report a progress before the "
         f"change either: {expected!r}"
     )
     assert before_label in str(before.get("detail_text") or ""), (
-        "the card was not showing the server's sentence before the "
+        "the card was not showing the server's progress before the "
         f"change ({before_label!r}): {before.get('detail_text')!r}"
     )
 

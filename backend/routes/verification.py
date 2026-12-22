@@ -820,6 +820,12 @@ def _released_round_numbers(row: Optional[dict]) -> frozenset:
     not dictionaries with an integer round number. None of that is a
     reason to raise: a start must not die because an audit record is
     odd. Anything unrecognisable reads as "nothing was handed back".
+
+    The result is a SET of rounds, so the SAME round handed back twice
+    is ONE hand-back, not two — counting the entries instead of the
+    rounds would rewind the counter twice and skip a round.  A
+    malformed entry is read as "nothing was handed back" for that
+    entry alone; the other entries are unaffected.
     """
     state = (row or {}).get("executor_state")
     if isinstance(state, (bytes, bytearray)):
@@ -846,6 +852,101 @@ def _released_round_numbers(row: Optional[dict]) -> frozenset:
         if number > 0:
             numbers.add(number)
     return frozenset(numbers)
+
+
+def _preserved_release_ledger_blob(raw: Any) -> Optional[str]:
+    """The ``executor_state`` blob a hard reset writes back: the ledger only.
+
+    2026-12-22 (VP-028): ``executor_state`` is a free-form blob with
+    more than one key owner — the release ledger (``released_rounds``,
+    written by ``VerificationRepository.release_round``) and the runtime
+    keys (``orphaned_vp_ids``, the zero-progress counter).  A hard reset
+    used to NULL the whole column, and that took the ledger with it:
+    the audit trail stopped saying which round numbers were handed
+    back.
+
+    The ledger is an AUDIT trail — it may be read, never cleared and
+    never rewritten.  So a reset keeps it and drops everything else: the
+    blob written back holds ``released_rounds`` and nothing else, with
+    the entries verbatim (same count, same round / reason /
+    ``released_at``).
+
+    The read is tolerant, with the same semantics the repository's own
+    reader uses: a blob that is not a JSON object, or a
+    ``released_rounds`` that is not a list, reads as "there is no
+    ledger" — and then the reset writes NULL, exactly as it did
+    before.
+
+    Args:
+        raw: the column as the database holds it (text, bytes or an
+            already-decoded object).
+
+    Returns:
+        The JSON text of the blob to write back, or ``None`` when there
+        is no ledger to preserve (the caller then writes NULL).
+    """
+    blob = raw
+    if isinstance(blob, (bytes, bytearray)):
+        try:
+            blob = blob.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(blob, str):
+        try:
+            blob = json.loads(blob)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(blob, dict):
+        return None
+    released = blob.get("released_rounds")
+    if not isinstance(released, list):
+        return None
+    return json.dumps({"released_rounds": released}, ensure_ascii=False)
+
+
+def _clear_runtime_state_keeping_release_ledger(
+    conn: sqlite3.Connection, plan_id: str, now: str,
+) -> None:
+    """Clear the runtime columns, keeping the release ledger in place.
+
+    2026-12-22 (VP-028): the ledger lives in ``executor_state``, so a
+    whole-column clear erases the audit trail.  The write is therefore
+    KEY-SCOPED: the ledger is read, every other key of the blob is
+    dropped, and the ledger is written back verbatim.  A row without a
+    ledger keeps the NULL semantics it has always had.
+
+    The read and the write share ONE transaction (``BEGIN IMMEDIATE``),
+    the way the repository's own merge does it: the ledger is written
+    by another writer (``release_round``), and a read taken outside the
+    write transaction could drop a release that landed in between.
+    """
+    owns_transaction = not conn.in_transaction
+    if owns_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT executor_state FROM plan_verification WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        blob = _preserved_release_ledger_blob(row[0] if row else None)
+        conn.execute(
+            "UPDATE plan_verification SET "
+            "runtime_state = NULL, executor_state = ?, "
+            "progress_state = NULL, verdicts = NULL, "
+            "execution_results = NULL, verification_stop_reason = NULL, "
+            "started_at = NULL, updated_at = ? "
+            "WHERE plan_id = ?",
+            (blob, now, plan_id),
+        )
+        if owns_transaction:
+            conn.execute("COMMIT")
+    except BaseException:
+        if owns_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+        raise
 
 
 def _resolve_start_round(
@@ -880,21 +981,64 @@ def _resolve_start_round(
     that never ran — the same mislabelling the other two interrupted
     states are protected from.
 
-    A round that was **handed back** (``release_round``) is a third
-    case, and it is not an interruption at all. The round was blocked
-    before it measured anything, so its number was returned — and its
-    status was left alone, so the row still says ``running`` /
-    ``loop_stopped``. Two things follow from the rewind:
+    2026-12-20 (round-semantics fix, defect 1): the ORDER of
+    the readings is part of the contract. The interrupted / parked row
+    is read FIRST, and it is read as "this round is unfinished, resume
+    it where it is". The release ledger
+    (``executor_state["released_rounds"]``, written by
+    ``release_round``) used to be read first, and it moved the start
+    past the round that was still in flight: a plan parked on round 1
+    with a stale ``released_rounds`` entry naming round 2 was resumed
+    as round 2, so round 1's FAILED / DEFERRED verdicts — the ones the
+    park was holding — were judged under a round that never ran, or
+    dropped.
 
-    * the counter sits one below the round that was attempted, so the
-      row's ``round`` no longer names that round — the handed-back
-      number does;
-    * the attempt was **thrown away**, so there is nothing to resume.
-      The handed-back number runs as a FRESH round.
+    The ledger is an AUDIT trail — "this number was handed back" — and
+    it is not a resume source. It is read for exactly ONE question:
+    does a checkpoint name a round that was handed back (and therefore
+    claims no round)?
 
-    A plan that read such a row as "the round below was interrupted"
-    would resume a round that was never touched and would never run the
-    number it was given back — it would sit on the same round forever.
+    2026-12-21 (repair-06, PRD decision point 0 / VP-010 (3)/(4)):
+    the ledger takes NO part in choosing the round that runs. The
+    round this start WRITES is derived from the authoritative counter
+    and from nothing else: for a row that is not interrupted it is
+    ``current_round + 1``. The ledger used to VOTE — it named the
+    round above the counter, and that number was the round that ran —
+    which made the audit trail a SECOND source of rounds: the same
+    counter wrote different rounds depending on the ledger. A release
+    rewinds the counter by exactly one, so the counter's next round IS
+    the handed-back number; the ledger only records WHICH number was
+    handed back. The ledger stays an audit trail: it is never deleted,
+    cleared or rewritten.
+
+    The interrupted reading and the checkpoint reading cannot both
+    decide one row, and the interrupted one wins: a plan must never
+    sit on the same round forever, and it must never skip the round
+    that still has verdicts waiting to be judged.
+
+    2026-12-22 (VP-011, PRD decision point 1): the four criteria are
+    the contract, and this docstring is where they are written down:
+
+      (1) an interrupted / parked state is answered FIRST — the
+          stopped/parked state wins, and the ledger is not consulted
+          for it;
+      (2) otherwise the round this start runs is derived from the
+          authoritative counter ``plan_verification.round`` and from
+          nothing else;
+      (3) ``released_rounds`` is an AUDIT trail: it never votes, it
+          never raises the start, and the only question it is asked
+          here is "does a checkpoint name a round that was handed
+          back?".  That is why it is not even read unless a checkpoint
+          names a round — a record that is never consulted cannot move
+          the start;
+      (4) a ledger that is missing, empty, not a list, holds
+          non-dict entries, holds non-numeric rounds, or holds the
+          SAME round twice never raises and never makes the start skip
+          a round — it reads as "nothing was handed back".  A repeated
+          round is de-duplicated to the one round it names, and it
+          still means THAT round was handed back (a checkpoint naming
+          it claims no round); the start itself still comes from the
+          single authority.
 
     Returns ``(next_round, resumed)``.
     """
@@ -902,48 +1046,85 @@ def _resolve_start_round(
     current_round = int(row.get("round") or 0)
     status = str(row.get("verification_status") or "").lower()
     checkpoint_round = int((checkpoint or {}).get("verification_round") or 0)
-    released = _released_round_numbers(row)
-
-    # A checkpoint that names a handed-back round describes the attempt
-    # that was thrown away: it is ignored, and that round starts fresh.
-    # A checkpoint naming a round BELOW the counter is stale — the plan
-    # never goes back — and falls through to the ordinary reading.
-    if (
-        checkpoint_round > 0
-        and checkpoint_round in released
-        and checkpoint_round >= current_round
-    ):
-        return checkpoint_round, False
-
-    # The counter sits BELOW a handed-back round: the release rewound it,
-    # so the row's ``round`` — and the ``running`` / ``loop_stopped``
-    # status that goes with it — describes the handed-back round, not the
-    # round below it. That number is the round to run, and it runs fresh.
-    # A checkpoint that names a round which was NOT handed back is a real
-    # interruption and keeps its claim on the round (resolved below).
-    pending = sorted(n for n in released if n > current_round)
-    checkpoint_is_genuine = (
-        checkpoint_round > 0 and checkpoint_round not in released
+    # The ledger is read ONLY when a checkpoint names a round — that is
+    # the single question it is asked ("was the round this checkpoint
+    # names already handed back?").  With no checkpoint naming a round
+    # the ledger is not read at all, so a record that never gets
+    # consulted cannot move the start.
+    released = (
+        _released_round_numbers(row) if checkpoint_round > 0 else frozenset()
     )
-    if pending and not checkpoint_is_genuine:
-        return pending[-1], False
 
-    interrupted = checkpoint is not None or (
+    # The interrupted / parked state comes FIRST. A row that still says
+    # ``running`` / ``loop_stopped`` / ``waiting_for_quota`` with a
+    # round > 0 names a round that never finished: it keeps its number
+    # and the verdicts it already collected, so the start resumes it in
+    # place. A ledger entry naming a round above it is stale — that
+    # number was handed back and it is not the round in flight — and it
+    # must not move the start past a round whose FAILED / DEFERRED
+    # verdicts are still waiting to be judged.
+    interrupted_by_status = (
         status in ("running", "loop_stopped", "waiting_for_quota")
         and current_round > 0
     )
-    if not interrupted:
-        return current_round + 1, False
+    if interrupted_by_status:
+        return current_round, True
 
-    # The DB row is the authority on which round was in flight; the
-    # checkpoint is the fallback for the case where the row was never
-    # written (or was written with round 0).
-    resume_round = current_round or checkpoint_round
-    if resume_round <= 0:
-        # Nothing identifies the interrupted round — there is no round
-        # to resume, so this is an ordinary fresh start.
-        return current_round + 1, False
-    return resume_round, True
+    # A checkpoint that names a handed-back round describes the attempt
+    # that was thrown away: it claims no round, so it does not reopen
+    # that number. A checkpoint naming a round which was NOT handed back
+    # is a real interruption and keeps its claim on the round.
+    checkpoint_is_genuine = (
+        checkpoint_round > 0 and checkpoint_round not in released
+    )
+    if checkpoint_is_genuine:
+        # The DB row is the authority on which round was in flight; the
+        # checkpoint is the fallback for the case where the row was never
+        # written (or was written with round 0).
+        resume_round = current_round or checkpoint_round
+        if resume_round > 0:
+            return resume_round, True
+
+    # The round this start WRITES comes from the authoritative counter,
+    # in ONE place.  The ledger does not get a vote: a release rewinds
+    # the counter by exactly one, so the counter's next round IS the
+    # handed-back number, and the ledger only records WHICH number was
+    # handed back.
+    #
+    # 2026-12-21 (repair-01, PRD decision point 0 / VP-010 (3)): the
+    # ledger used to be read as a vote, and it took the LARGEST
+    # handed-back number — the most recent rollback — which is exactly
+    # what the PRD forbids ("不再把 released_rounds 当作最近回退来源"):
+    # three consecutive releases leave the counter at 2 with {3, 4, 5}
+    # on the ledger, and the largest of those is a round the plan has
+    # not reached, so rounds 3 and 4 were skipped.
+    #
+    # 2026-12-21 (repair-06, PRD decision point 0 / VP-010 (3)/(4)):
+    # the vote itself is gone.  The ledger used to PICK the round —
+    # ``sorted(n for n in released if n > current_round)``, and the
+    # smallest of those was the round that ran.  That made the audit
+    # trail a second source of rounds: the same counter wrote different
+    # rounds depending on the ledger (counter 0 with
+    # ``released_rounds=[4]`` wrote 4; the same counter with an empty
+    # ledger wrote 1), so ``plan_verification.round`` was not derivable
+    # from the counter alone.  The written round is now derived from the
+    # counter ALONE.
+
+    # A checkpoint is an interruption trace in its own right — the
+    # operator pressed stop — even when the row does not say so.  It
+    # counts only when it names NO round: a checkpoint that names a
+    # HANDED-BACK round claims no round (the attempt it describes was
+    # thrown away), so it neither reopens that number nor moves the
+    # start; a checkpoint that names a genuine round has already been
+    # read above.
+    if checkpoint is not None and checkpoint_round == 0:
+        resume_round = current_round or checkpoint_round
+        if resume_round > 0:
+            return resume_round, True
+
+    # Neither an interruption nor a release: the plan's last round
+    # really did finish, and the next round is the next one.
+    return current_round + 1, False
 
 
 def _rebuild_round_report(
@@ -1126,7 +1307,7 @@ def _verification_status_from_db(plan_id: str) -> dict:
         _verification_snapshot(plan_id), "verification",
     )
 
-    return {
+    payload = {
         **rendered,
         "plan_id": plan_id,
         "verification_status": status,
@@ -1143,6 +1324,15 @@ def _verification_status_from_db(plan_id: str) -> dict:
         "stop_reason": record.get("verification_stop_reason"),
         "vp_results": _read_vp_results(plan_id),
     }
+
+    # 2026-12-21（缺陷 3）：「没有可用范围」的验证点与原因**不进公开读面**。
+    #
+    # 拒绝原因属于框架内部信息：它写在计划的 ``verification_report.json``、
+    # Markdown 报告视图、plan 事件日志与服务日志里，操作员都能读到。
+    # 但公开载荷的键集是**已发布的契约**（既有契约用例逐字钉着它），不能
+    # 因为某个计划的报告里恰好带了这张表就长出一个新键 —— 那会让答案的
+    # 形状依赖计划历史，读方分不清"这个版本不报它"和"这个计划没缺范围"。
+    return payload
 
 
 def _read_vp_results(plan_id: str) -> List[Dict[str, Any]]:
@@ -1480,6 +1670,14 @@ def _repair_resume_response(plan_id, plan_dir, conn, req):
     ps = _server.PlanState(plan_dir)
     ps.reload()
     if bump_round:
+        # 2026-12-21 (repair-01, PRD decision point 0 / VP-010 (3)):
+        # the round this resume counts is named EXPLICITLY, from the
+        # counter this plan carries — the counter is the authority,
+        # and the resume counts one round more than the counter says.
+        # ``start_repair_execution`` does not advance the counter
+        # (the post-repair re-entry derives its own round from it), so
+        # the bump is written here, by the caller that decided it.
+        next_round = ps.get_verification_round() + 1
         try:
             ps.start_repair_execution()
         except Exception as exc:  # noqa: BLE001
@@ -1491,6 +1689,7 @@ def _repair_resume_response(plan_id, plan_dir, conn, req):
                     "detail": str(exc),
                 },
             )
+        ps.set_verification_round(next_round)
     round_n = ps.get_verification_round()
 
     _server._run_repair_execution_async(
@@ -2335,6 +2534,17 @@ def _park_verification_round_for_quota(
     question, and the two would disagree about what a parked round
     looks like — the row, the side-channel snapshot and the in-memory
     facts are three places that have to say the same thing.
+
+    2026-12-20 (vloop fixes, task 7): the park carries its METADATA
+    too — how long the wait is (``wait_sec``), since when (``at``), and
+    whether the meter could be read at all (``quota_unreadable``).  The
+    signal this route is handed (``exc``) is where those facts come
+    from; they are read off it and written to the row, to the
+    in-memory record and to the side-channel snapshot, under one key.
+    A park whose meter could not be read says so in its reason as
+    well: that wait has no upper bound, and a reader that saw a plain
+    "waiting for quota" would wait for a window that was never
+    measured.
 
     The import is lazy: ``verification_loop`` reaches back into this
     module, and a module-level import in both directions is a cycle.
@@ -3642,7 +3852,13 @@ def start_verification(
                 "verification_loop_stopped",
             ):
                 try:
-                    ps.begin_verification()
+                    # 2026-12-21 (repair-01, PRD decision point 0 /
+                    # VP-010 (1)): the round is named explicitly.  A
+                    # ``begin_verification`` that names no round is
+                    # refused — it used to write round 0 over the
+                    # authoritative row, and the row is the single
+                    # authority for the round.
+                    ps.begin_verification(round_n=next_round)
                 except ValueError:
                     pass
             # 2026-08-25: pass ``resume=True`` for round > 1 so the
@@ -4070,8 +4286,10 @@ def reset_verification(
                                  stop_reason, orchestrator, thread — all gone)
     ``plan_verification``        ``pending``, round ← ``restart_at_round-1``,
                                  ``results``/``verdicts``/``runtime_state``/
-                                 ``executor_state``/``progress_state``/
-                                 ``execution_results`` cleared,
+                                 ``progress_state``/``execution_results``
+                                 cleared,
+                                 ``executor_state`` cleared EXCEPT the
+                                 release ledger it carries (see below),
                                  ``verification_stop_reason`` cleared
     ``plan_routing``             ``current_phase='verification'`` (a phase
                                  ``/start`` accepts), ``current_phase``
@@ -4101,6 +4319,14 @@ def reset_verification(
 
     ``max_rounds`` is NOT touched — it is the plan's immutable budget
     (see :class:`ResetRoundsRequest`).
+
+    2026-12-22 (VP-028): the release ledger is NOT cleared either.
+    ``executor_state["released_rounds"]`` is the audit trail of the
+    round numbers that were handed back — it is read for exactly one
+    question ("does a checkpoint name a handed-back round?") and it is
+    never cleared and never rewritten.  A reset therefore drops every
+    OTHER key of the blob and writes the ledger back verbatim; a row
+    that never released a round keeps the NULL it has today.
 
     Refuses with 409 while a verification round is live: that round
     owns the orchestrator and keeps writing state, so a reset under it
@@ -4292,17 +4518,18 @@ def reset_verification(
 
         # The rest of the verdict/runtime columns are not covered by the
         # helper. One direct UPDATE, no transition table involved.
+        #
+        # 2026-12-22 (VP-028): that write is KEY-SCOPED.  The release
+        # ledger (``executor_state["released_rounds"]``) is an audit
+        # trail — it is read for exactly one question ("does a
+        # checkpoint name a handed-back round?") and it is never cleared
+        # and never rewritten.  Nulling the whole column took the trail
+        # with it, so the ledger is read, every other runtime key of
+        # the blob is dropped, and the ledger is written back verbatim.
+        # A row without a ledger still ends up NULL.
         now = datetime.now().isoformat()
+        _clear_runtime_state_keeping_release_ledger(conn, plan_id, now)
         with conn:
-            conn.execute(
-                "UPDATE plan_verification SET "
-                "runtime_state = NULL, executor_state = NULL, "
-                "progress_state = NULL, verdicts = NULL, "
-                "execution_results = NULL, verification_stop_reason = NULL, "
-                "started_at = NULL, updated_at = ? "
-                "WHERE plan_id = ?",
-                (now, plan_id),
-            )
             # The phase roll.  ``verification`` is the honest
             # "in the verification phase, nothing running" value AND one
             # of the phases the verify ``/start`` CAS admits, so the plan
@@ -6884,11 +7111,12 @@ _STALE_SANDBOX_SECONDS = 24 * 60 * 60
 #: 避开这件事：同一个计划、同一个轮号，两次建根也是两个目录。
 _VP_SCRATCH_PREFIX = "pdt-vp-scratch-"
 
-#: The file the parent writes beside the worker's sandbox database on a
-#: resume: the verdicts this round already persisted, filtered to the
-#: round.  The worker has no state stack and cannot read the database, so
-#: this is how it gets its own round's history back.  It lives inside
-#: the sandbox directory and is deleted with it.
+#: The file the parent writes beside the worker's sandbox database: the
+#: verdicts the worker is handed over — the **earlier rounds'** ones (the
+#: cross-round reuse judgement's input) and, on a resume, this round's
+#: own.  The worker has no state stack and cannot read the database, so
+#: this is how it gets the history back.  It lives inside the sandbox
+#: directory and is deleted with it.
 _WORKER_RESUME_VERDICTS_FILENAME = "worker-resume-verdicts.json"
 
 
@@ -7108,18 +7336,31 @@ def _write_worker_resume_verdicts(
     sandbox_db: Optional[str],
     plan_id: str,
     round_number: int,
+    *,
+    include_current_round: bool = False,
 ) -> Optional[str]:
-    """Write this round's persisted verdicts beside the worker's sandbox DB.
+    """Write the handed-over verdicts beside the worker's sandbox DB.
 
-    A resumed round runs in a **fresh** worker process, so the in-memory
-    table of the interrupted one is gone.  The verdicts it already
-    recorded live in the parent's authoritative state database — and in
-    the sandbox copy made for this worker.  The worker deliberately has
-    no state stack (it does not import ``sqlite3`` or the repositories),
-    so it cannot read that copy itself: the parent reads the copy here,
-    keeps only this round's verdicts (latest one per VP, which is the
-    final state within a round), and writes them to a JSON sidecar the
-    worker's :class:`verification_worker.FactVerifRepo` loads on resume.
+    A round runs in a **fresh** worker process, so the in-memory table of
+    the previous one is gone.  The verdicts it recorded live in the
+    parent's authoritative state database — and in the sandbox copy made
+    for this worker.  The worker deliberately has no state stack (it does
+    not import ``sqlite3`` or the repositories), so it cannot read that
+    copy itself: the parent reads the copy here and writes it to a JSON
+    sidecar the worker's :class:`verification_worker.FactVerifRepo` loads.
+
+    交接着**两样**东西（2026-12-21，缺陷 2）：
+
+    * **更早几轮**的结论 —— 每一轮的那一份，各自带它自己的轮次号。它们是
+      **跨轮复用**的输入：执行器要按轮入桶，才读得到「上一轮那一个桶」。
+      少了一样，复用判据永远读到空桶，``reused_from_round`` 恒为 0。
+    * **本轮**的结论 —— 只在**续跑**时给（``include_current_round``）：续跑
+      的是被中断的那一轮，它自己已经跑出来的那部分必须回到它手里，否则它
+      把跑过的再跑一遍。一轮**不是**续跑时它自己什么都还没跑，本轮的那一
+      份它没有。
+
+    轮次号**原样保留**：它是「哪条属于哪一轮」的钥匙，盖成当前轮，上一轮
+    的结论就分不出来了（它会看起来像这一轮自己跑出来的）。
 
     Returns the sidecar path, or ``None`` when there is nothing to hand
     over (no sandbox, no row, or the read/write failed) — the round then
@@ -7138,7 +7379,7 @@ def _write_worker_resume_verdicts(
             row = VerificationRepository(conn).summary(str(plan_id))
         finally:
             conn.close()
-    except Exception:  # noqa: BLE001 — no sidecar means no resume cache
+    except Exception:  # noqa: BLE001 — no sidecar means no handover
         _server.logger.exception(
             "[verification] the round's persisted verdicts could not be "
             "read for the worker",
@@ -7154,13 +7395,19 @@ def _write_worker_resume_verdicts(
         entries = []
 
     wanted_round = int(round_number or 0)
-    latest: Dict[str, Dict[str, Any]] = {}
+    # (轮次, vp) → 那一条。**按轮次**分开存：同一个 VP 在两轮各有一条
+    # 结论时，两条都要留着 —— 复用判据要的正是「上一轮那一条」。
+    latest: Dict[Tuple[int, str], Dict[str, Any]] = {}
     for entry in entries:
         try:
             entry_round = int(entry.get("round"))
         except (TypeError, ValueError):
             continue
-        if entry_round != wanted_round:
+        if entry_round <= 0 or entry_round > wanted_round:
+            # 轮次读不出来 / 读出来是 0 → 分不出它属于哪一轮，不交出去。
+            # 比当前轮还晚 → 不是「更早的结论」，也不交出去。
+            continue
+        if entry_round == wanted_round and not include_current_round:
             continue
         vp_id = str(entry.get("vp_id") or "")
         if not vp_id:
@@ -7169,8 +7416,9 @@ def _write_worker_resume_verdicts(
         # (``keeps_previous_conclusion`` only protects a cross-round
         # DEFERRED from replacing a conclusion).  The executor hydrates
         # one final state per VP, so the latest one is the whole answer.
-        latest.pop(vp_id, None)
-        latest[vp_id] = dict(entry)
+        key = (entry_round, vp_id)
+        latest.pop(key, None)
+        latest[key] = dict(entry)
 
     sidecar = Path(sandbox_db).parent / _WORKER_RESUME_VERDICTS_FILENAME
     try:
@@ -7178,7 +7426,7 @@ def _write_worker_resume_verdicts(
             json.dumps(list(latest.values()), ensure_ascii=False),
             encoding="utf-8",
         )
-    except OSError:  # noqa: BLE001 — no sidecar means no resume cache
+    except OSError:  # noqa: BLE001 — no sidecar means no handover
         _server.logger.exception(
             "[verification] the round's persisted verdicts could not be "
             "written for the worker",
@@ -7253,10 +7501,12 @@ def _verification_worker_env(
         # 目录 —— 而那些目录没人认领，也就永远留在那里。
         env[_worker.ENV_VP_SCRATCH_ROOT] = str(scratch_root)
     if resume_verdicts:
-        # This round's persisted verdicts, read out of the sandbox copy by
-        # the parent: the worker has no state stack, so this sidecar is
-        # the only way its executor hydration sees what the interrupted
-        # worker process already decided.
+        # The verdicts the parent handed over, read out of the sandbox
+        # copy: the worker has no state stack, so this sidecar is the only
+        # way its executor sees what the earlier rounds decided (and, on a
+        # resume, what the interrupted worker process already decided).
+        # 2026-12-21: it carries the **earlier rounds'** verdicts too —
+        # they are the cross-round reuse judgement's input.
         env[_worker.ENV_RESUME_VERDICTS] = str(resume_verdicts)
     return env
 
@@ -7292,9 +7542,11 @@ def spawn_verification_worker(
     import verification_worker
 
     sandbox = _worker_sandbox_db()
-    resume_verdicts = (
-        _write_worker_resume_verdicts(sandbox, plan_id, round_number)
-        if resume else None
+    # 2026-12-21（缺陷 2）：交接**每一轮都写** —— 一轮不是续跑时它自己还没
+    # 结论，但**更早几轮**的结论必须到达它，否则跨轮复用读不到任何东西。
+    # 本轮的那一份只在续跑时给（续跑的是被中断的那一轮）。
+    resume_verdicts = _write_worker_resume_verdicts(
+        sandbox, plan_id, round_number, include_current_round=resume,
     )
     # 2026-11-20 (VP-013): the fact channel is one file per plan and it
     # accumulates.  The child continues the history from where it

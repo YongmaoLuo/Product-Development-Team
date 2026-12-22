@@ -181,6 +181,58 @@ def _read_verification_row(plan_id: Optional[str]) -> Optional[dict]:
         conn.close()
 
 
+def _read_authoritative_round(plan_id: Optional[str]) -> int:
+    """Read ONLY the ``round`` column of the authoritative row.
+
+    A deliberately narrow read.  :func:`_read_verification_row` answers
+    "no row" for a row it merely failed to DECODE (the JSON columns go
+    through ``json.loads``), which is the right answer for a read but
+    the unsafe one for a *write guard*: a row that exists and carries a
+    round would read as "no round", and the guard would wave through
+    the very write it exists to stop.  The round column is an INTEGER,
+    so this read cannot fail to decode.
+
+    The authority is the ROW, never this instance's cached mirror:
+    ``reload()`` documents that several ``PlanState`` instances each
+    hold a copy that goes stale (see :meth:`PlanState.reload`), and a
+    guard that read the mirror would compare a write against a number
+    nobody wrote.
+
+    Returns the round the row carries.  A plan with no verification row
+    answers ``0`` — the same meaning the rest of the code gives it
+    (:meth:`PlanState._sqlite_row_to_state` reads a plan without a
+    verification row as round 0, "no round ran yet"), and the same
+    meaning an unreadable store answers: an authority that cannot be
+    read is no lower bound, and the write path is best-effort in the
+    same way (:meth:`PlanState._write_verification_state` logs and moves
+    on when the store is gone).
+    """
+    if not plan_id:
+        return 0
+    try:
+        from state_machine.db.connection import open as _open_db
+        from state_machine.db.schema import migrate as _migrate
+    except ImportError:
+        return 0
+    try:
+        conn = _open_db(_state_db_path())
+    except Exception:  # noqa: BLE001
+        return 0
+    try:
+        _migrate(conn)
+        row = conn.execute(
+            "SELECT round FROM plan_verification WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+    except Exception:  # noqa: BLE001
+        return 0
+    finally:
+        conn.close()
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])
+
+
 def _verification_row_exists(
     plan_id: Optional[str],
     conn: Optional[Any] = None,
@@ -3019,11 +3071,10 @@ class PlanState:
         ``executing``), but no method previously invoked it.
 
         Side effects:
-          * Increment ``verification.round`` so the post-repair
-            verification cycle starts on round N+1, not the same N.
-            This mirrors the round bookkeeping the removed
-            ``start_verification_rerun`` used to do, so the round
-            counter monotonically increases across all path types.
+          * Name the round this plan is on, when it does not have one
+            yet (a plan whose counter still says 0 has not run a
+            round, so its first round is 1).  The counter is NOT
+            advanced — see below.
         """
         current = self.get_current_phase()
         if current != "verification_repairing":
@@ -3031,10 +3082,40 @@ class PlanState:
                 f"Cannot start repair execution from '{current}'. "
                 f"Must be in 'verification_repairing' phase."
             )
-        # Increment round counter first so post-repair verification
-        # cycle starts on the next round number (the round bookkeeping
-        # the removed ``start_verification_rerun`` used to do).
-        self.increment_verification_round()
+        # 2026-12-21 (repair-01, PRD decision point 0 / VP-010): the
+        # counter is NOT advanced here.  The post-repair re-entry
+        # derives the round it starts from the counter it reads
+        # (``_plan_next_round``: the counter plus one), so advancing
+        # the counter here made every repair cycle count TWO rounds:
+        # the re-entry skipped a number, and a plan whose budget was
+        # two rounds exhausted the budget before its second round
+        # could run.
+        #
+        # What this method owes the counter is a round NUMBER: a plan
+        # that has not run a round yet (counter 0) has no round to
+        # hand back, so its first round is named here — explicitly,
+        # as the round this plan is on.
+        #
+        # "Has not run a round yet" is answered by the AUTHORITY (the
+        # row), not by this instance's cached mirror: a mirror that
+        # says 0 while the row says 3 would have us write 1 over 3
+        # (2026-12-21, VP-031 — the counter only goes up).
+        #
+        # 2026-12-21 (VP-032, PRD decision point 0): the round this
+        # write names is DERIVED from the authority, never invented.
+        # It used to write the LITERAL ``1`` — a number that came from
+        # nowhere, which is a second round source: it landed on the
+        # authoritative row whatever the row carried.  The value written
+        # is now one derivation from the counter the authority holds
+        # (counter + 1; the lower bound is 1 because the counter is
+        # never negative) — the same value in the same situation
+        # (counter 0 → round 1), but derived rather than invented.
+        authoritative_round = _read_authoritative_round(self.plan_dir.name)
+        if (
+            self.get_verification_round() < 1
+            and authoritative_round < 1
+        ):
+            self.set_verification_round(authoritative_round + 1)
         self.transition_to("executing")
 
     def stop_verification_loop(self, reason: str):
@@ -3378,9 +3459,21 @@ class PlanState:
             return False
         try:
             _migrate(conn)
-            VerificationRepository(conn).set_state(
-                self.plan_dir.name, **fields
-            )
+            repo = VerificationRepository(conn)
+            if "round_n" not in fields:
+                # A narrow write (status / budget / stop reason) does
+                # not name a round, and the repository refuses to
+                # create a row whose round it had to invent
+                # (2026-12-21, repair-01 / VP-010 (3)).  A plan with
+                # no row yet therefore needs its row created with an
+                # EXPLICIT round — the counter this plan state is
+                # carrying, which for a plan that has not run a round
+                # yet is 0 (the same value the legacy migration
+                # installs at plan_state.py:506).
+                if repo.current(self.plan_dir.name) is None:
+                    fields = dict(fields)
+                    fields["round_n"] = int(self.get_verification_round())
+            repo.set_state(self.plan_dir.name, **fields)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "verification_state_write_failed plan=%s reason=%s",
@@ -3448,7 +3541,28 @@ class PlanState:
         is written to the authoritative ``plan_verification`` row (arch
         decision point 1) and the in-memory copy follows, so the next
         increment reads the value that was just persisted.
+
+        2026-12-21 (VP-031, PRD decision point 0): the counter only
+        ever goes UP.  A round LOWER than the one the authoritative row
+        carries would erase the rounds the plan has already spent, and
+        every budget check downstream reads that number — so the write
+        is refused with ``ValueError`` before anything is written, the
+        same shape as "no round named" and "round 0".  The row keeps
+        the round it carried, and so does the in-memory copy.
+
+        The authoritative round is bound INSIDE the condition on
+        purpose: the refusal has to come before this method's first
+        assignment, so that a refused call writes nothing at all.
         """
+        if (
+            (authoritative := _read_authoritative_round(self.plan_dir.name))
+            > round_n
+        ):
+            raise ValueError(
+                f"set_verification_round() refuses to write round {round_n!r}: "
+                f"the authoritative plan_verification row already carries "
+                f"round {authoritative}"
+            )
         self._state.setdefault("verification", {})["round"] = round_n
         self._write_verification_state(round_n=round_n)
 
@@ -3463,7 +3577,7 @@ class PlanState:
         self._state.setdefault("verification", {})["stop_reason"] = reason
         self._write_verification_state(stop_reason=reason)
 
-    def begin_verification(self, round_n: Optional[int] = None) -> None:
+    def begin_verification(self, round_n: int) -> None:
         """Route the plan into the verification phase from any source.
 
         Audit 2026-07-16: ``completed`` is in ``TERMINAL_PHASES``, so
@@ -3481,12 +3595,67 @@ class PlanState:
         crashed-then-restarted thread) doesn't clobber an in-flight
         verification.
 
-        2026-09-12 (state machine closed-loop fix): added
-        optional ``round_n`` parameter so the post-repair callback
-        can preserve the bumped round (the executor completed round N;
-        the next verification must start at round N+1, not round 0).
-        Behavior unchanged when ``round_n=None`` (default).
+        2026-09-12 (state machine closed-loop fix): added the
+        ``round_n`` parameter so the post-repair callback can preserve
+        the bumped round (the executor completed round N; the next
+        verification must start at round N+1, not round 0).
+
+        2026-12-21 (repair-01, PRD decision point 0 / VP-010): the
+        round is REQUIRED, and it is the round the caller names.  The
+        parameter used to be optional, and "no round named" was read
+        as "round 0" — which was then written over the authoritative
+        ``plan_verification`` row.  A re-entry that forgot to name
+        its round therefore reset the plan to round 0, and the
+        ``_plan_next_round`` derivation that follows read that 0 back
+        and answered 1: every re-entry started at round 1, however
+        many rounds the plan had already spent.
+
+        The round column has ONE authority — ``plan_verification.round``
+        — so a caller that cannot name a round has no business moving
+        the plan into the verification phase:
+
+          * no round at all → ``TypeError`` (the argument is required);
+          * round 0 → ``ValueError`` (0 is "no round ran yet", not a
+            round a verification can start on — and it is the value the
+            old fallback wrote over the row);
+          * a round LOWER than the one the authoritative row carries →
+            ``ValueError`` (2026-12-21, VP-031 — the counter only goes
+            up; naming a lower round would erase the rounds the plan
+            has already spent).
+
+        In all three cases nothing is written: the authoritative row
+        keeps the round it carries.
+
+        The third guard reads the AUTHORITATIVE row, not this
+        instance's cached mirror — the mirror goes stale (see
+        :meth:`reload`), and a guard that compared against it would be
+        comparing against a number nobody wrote.  It sits BEFORE the
+        idempotent early return below: naming a lower round is refused
+        whatever phase the plan is in, and a plan that happens to be in
+        a verification phase does not get to lower its own counter.
+
+        The authoritative round is bound INSIDE the condition on
+        purpose: the refusal has to come before this method's first
+        assignment, so that a refused call writes nothing at all.
         """
+        if isinstance(round_n, bool) or not isinstance(round_n, int):
+            raise TypeError(
+                "begin_verification() needs the round it starts on, as an "
+                f"int; got {round_n!r}"
+            )
+        if round_n < 1:
+            raise ValueError(
+                f"begin_verification() needs a round of 1 or more; got {round_n!r}"
+            )
+        if (
+            (authoritative := _read_authoritative_round(self.plan_dir.name))
+            > round_n
+        ):
+            raise ValueError(
+                f"begin_verification() refuses to start on round {round_n!r}: "
+                f"the authoritative plan_verification row already carries "
+                f"round {authoritative}"
+            )
         current = self._state["current_phase"]
         verification_states = {
             "verification", "verification_running", "verify_first_pass",
@@ -3506,16 +3675,11 @@ class PlanState:
         if current == "executing" and "execution" not in self._state["completed_phases"]:
             self._state["completed_phases"].append("execution")
         self._state["current_phase"] = "verification"
-        # Reset round counter and re-initialize status so a new run
-        # starts from a clean slate (the executor's first-round
-        # increment_rev brings round to 1).
-        # 2026-09-12: when round_n is provided (post-repair
-        # callback), preserve the bumped value instead of clobbering
-        # to 0. Without this, the executor's RP-* run for round N
-        # would be followed by a verification round that thinks it is
-        # round 0 — destroying the round counter's monotonic
-        # invariant.
-        round_value = round_n if round_n is not None else 0
+        # The round is the one the caller named — the counter is never
+        # reset here.  The status is re-initialized so a new run starts
+        # from a clean slate, and the round it starts on is the round
+        # the caller says it starts on.
+        round_value = round_n
         self._state["verification"]["status"] = "pending"
         self._state["verification"]["round"] = round_value
         self._state["verification"]["stop_reason"] = None

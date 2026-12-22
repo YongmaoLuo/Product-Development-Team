@@ -460,10 +460,15 @@ def _wire_loop_fakes(monkeypatch, tmp_path, plan_id, plan_dir, current,
     # production order, and it is what puts ``execution`` into
     # ``completed_phases`` -- without which the loop's
     # ``transition_to("verification_running")`` refuses to fire.
+    #
+    # 2026-12-21 (repair-01): the round is named explicitly.  A
+    # ``begin_verification`` that names no round is refused -- it used
+    # to write round 0 over whatever the row already carried, and the
+    # row is the single authority for the round.
     from plan_state import PlanState
     ps = PlanState(plan_dir)
     ps.force_set_phase("executing")
-    ps.begin_verification()
+    ps.begin_verification(round_n=1)
     ps.set_verification_max_rounds(2)
 
     monkeypatch.setattr(srv, "_state_db_path", lambda: tmp_path / "state.db")

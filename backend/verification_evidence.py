@@ -836,6 +836,360 @@ def _mark_evidence_unavailable(
 
 
 # ---------------------------------------------------------------------------
+# Placeholder prose — a conclusion whose text says nothing (2026-12-21)
+# ---------------------------------------------------------------------------
+#
+# 2026-12-21（VP-030 第 1 轮）：一轮 ``code_review`` 交回 PASSED，
+# ``actual_result`` 与 ``evidence`` 两段却全是占位符（``...``）。报告里
+# 的结论**无字可依** —— 验证者拿不到任何可复核的东西，只能判「证据缺失」。
+# 而同一轮的 ``citations.json`` 完整、逐条核对通过：结论的依据其实已经在
+# 框架手里，只是没有被写进报告。
+#
+# 所以这里加一道闸：**占位符不能作为通过的文字依据**。
+#
+#   * 文字依据是占位符、citations 逐条核对通过 → 用 citations 把
+#     ``actual_result`` 与 ``evidence`` 渲染成可核对的原文：每条给出
+#     ``file:line`` 与该行逐字 snippet，验证者可以照着核。
+#   * 文字依据是占位符、citations 缺失或核对不通过 → **fail closed**：
+#     不记 PASSED，写明「结论无依据」。
+#
+# 判定必须**窄**：长句里的省略号、以省略号结尾的正常理由、含 ``…`` 的真实
+# 表述都要放过 —— 只有「整串不剩一个信息字符」才算占位符。
+
+#: The characters a placeholder is made of: the full stop and the
+#: ellipsis.  Nothing else — a real sentence keeps its letters.
+PLACEHOLDER_PROSE_CHARS = ".…"
+
+#: Quote characters a placeholder may be wrapped in (``"..."``).
+_PLACEHOLDER_WRAPPERS = "\"'`“”‘’"
+
+#: What the record says when a conclusion has no checkable basis.
+NO_BASIS_REASON = "结论无依据"
+
+
+def is_placeholder_prose(text: Any) -> bool:
+    """True when ``text`` carries no information at all.
+
+    A placeholder is a string whose every character (whitespace aside)
+    is a full stop or an ellipsis — ``...``, ``…``, ``.`` — or a string
+    that holds nothing but whitespace.
+
+    A sentence that merely *contains* an ellipsis (``"the gate passes…"``)
+    is prose, and so is one that *ends* with one.  Only a string that
+    says nothing at all is a placeholder: this gate exists to catch the
+    empty answer, not to punish a lazy ellipsis.
+    """
+    if text is None:
+        return True
+    raw = str(text).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in _PLACEHOLDER_WRAPPERS:
+        raw = raw[1:-1].strip()
+    compact = "".join(raw.split())
+    if not compact:
+        return True
+    return all(ch in PLACEHOLDER_PROSE_CHARS for ch in compact)
+
+
+def _serialized_dict(text: str) -> Optional[Dict[str, Any]]:
+    """The dict a serialized evidence segment holds, if it holds one.
+
+    One path (the re-run projection) carries the evidence segment as a
+    serialized fragment instead of as a dict; a placeholder living inside
+    that fragment is still a placeholder.
+    """
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        loaded = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _evidence_texts(evidence: Any) -> List[str]:
+    """The prose the verdict's evidence segment carries."""
+    if evidence is None:
+        return []
+    if isinstance(evidence, str):
+        decoded = _serialized_dict(evidence)
+        if decoded is not None:
+            return _evidence_texts(decoded)
+        return [evidence]
+    if isinstance(evidence, dict):
+        if "details" in evidence or "raw" in evidence:
+            texts: List[str] = []
+            details = evidence.get("details")
+            if isinstance(details, str):
+                texts.append(details)
+            raw = evidence.get("raw")
+            if isinstance(raw, (list, tuple)):
+                texts.extend(str(item) for item in raw)
+            return texts
+        return [
+            value for value in evidence.values() if isinstance(value, str)
+        ]
+    return []
+
+
+def evidence_is_placeholder(evidence: Any) -> bool:
+    """True when the evidence segment says nothing (or is absent)."""
+    return all(
+        is_placeholder_prose(text) for text in _evidence_texts(evidence)
+    )
+
+
+def _actual_result_text(verdict: Dict[str, Any]) -> str:
+    """The text the report's ``actual_result`` segment will carry.
+
+    The projection builds ``actual_result`` out of the reasons, so the
+    reasons are the segment's own words whenever there are any.  Only a
+    verdict that carries no reasons at all (the executor's projection
+    has none) is read off ``actual_result`` directly.
+    """
+    reasons = verdict.get("reasons")
+    if isinstance(reasons, (list, tuple)) and reasons:
+        return "\n".join(str(reason) for reason in reasons)
+    actual = verdict.get("actual_result")
+    return "" if actual is None else str(actual)
+
+
+def _actual_result_is_placeholder(verdict: Dict[str, Any]) -> bool:
+    """True when the report's summary segment says nothing."""
+    return is_placeholder_prose(_actual_result_text(verdict))
+
+
+def read_citations(plan_dir: Path, vp_id: str) -> List[Dict[str, Any]]:
+    """The citation records the review wrote, exactly as they are on disk."""
+    artifact = artifact_dir_for(plan_dir, vp_id) / CITATIONS_FILENAME
+    payload = _read_json(artifact)
+    if not isinstance(payload, dict):
+        return []
+    citations = payload.get("citations")
+    if not isinstance(citations, list):
+        return []
+    return [item for item in citations if isinstance(item, dict)]
+
+
+def render_citations_as_evidence(
+    citations: List[Dict[str, Any]],
+) -> List[str]:
+    """One checkable line per citation: ``file:line`` and the quoted text.
+
+    The line is what a reviewer needs to re-check the conclusion by
+    hand: the file, the line, and the text that line actually holds.
+    """
+    lines: List[str] = []
+    for citation in citations or []:
+        if not isinstance(citation, dict):
+            continue
+        rel = str(citation.get("file") or "").strip()
+        if not rel:
+            continue
+        try:
+            line_no = int(citation.get("line"))
+        except (TypeError, ValueError):
+            continue
+        snippet = str(citation.get("snippet") or "")
+        quoted = next(
+            (part.strip() for part in snippet.splitlines() if part.strip()),
+            "",
+        )
+        lines.append(f"{rel}:{line_no} | {quoted}")
+    return lines
+
+
+def _evidence_with_prose(
+    evidence: Any, details: str, raw: List[str],
+) -> Any:
+    """The evidence segment with its prose replaced, other facts kept.
+
+    The framework's address facts (the requested url, the resolved
+    port, the pid …) live in the same segment as the prose; replacing
+    the prose must not throw them away.
+    """
+    if isinstance(evidence, dict):
+        updated = dict(evidence)
+        updated["details"] = details
+        updated["raw"] = list(raw)
+        return updated
+    if isinstance(evidence, str):
+        decoded = _serialized_dict(evidence)
+        if decoded is not None:
+            updated = dict(decoded)
+            updated["details"] = details
+            updated["raw"] = list(raw)
+            try:
+                return json.dumps(updated, ensure_ascii=False)
+            except (TypeError, ValueError):  # pragma: no cover - defensive
+                return details
+        return details
+    return details
+
+
+def _render_citable_verdict(
+    verdict: Dict[str, Any],
+    actual_placeholder: bool,
+    evidence_placeholder: bool,
+    lines: List[str],
+) -> Dict[str, Any]:
+    """Write the checkable citations into the two report segments."""
+    rendered = "\n".join(lines)
+    updated = dict(verdict)
+    if actual_placeholder:
+        updated["actual_result"] = rendered
+    reasons = verdict.get("reasons")
+    if isinstance(reasons, (list, tuple)) and reasons and all(
+        is_placeholder_prose(str(reason)) for reason in reasons
+    ):
+        updated["reasons"] = list(lines)
+    if evidence_placeholder:
+        updated["evidence"] = _evidence_with_prose(
+            verdict.get("evidence"), rendered, list(lines),
+        )
+    return updated
+
+
+def _fail_closed_placeholder_verdict(
+    verdict: Dict[str, Any],
+    actual_placeholder: bool,
+    evidence_placeholder: bool,
+    issues: List[EvidenceIssue],
+) -> Dict[str, Any]:
+    """A conclusion with no checkable basis is not recorded as a pass.
+
+    The record says *why* it is not a pass (``结论无依据``) rather than
+    leaving the placeholder in place — a swallowed placeholder is
+    exactly what made this invisible in the first place.
+    """
+    details = "；".join(f"[{issue.kind}] {issue.detail}" for issue in issues)
+    message = (
+        "code_review 的结论文字是占位符，且没有可核对的 citations —— "
+        f"{NO_BASIS_REASON}，不能记为通过：{details}"
+    )
+    updated = dict(verdict)
+    if str(updated.get("status")) == "PASSED":
+        updated["status"] = "FAILED"
+    current = str(updated.get("actual_result") or "")
+    if actual_placeholder or not current.strip():
+        updated["actual_result"] = message
+    else:
+        updated["actual_result"] = f"{current}\n{message}"
+    reasons = verdict.get("reasons")
+    if isinstance(reasons, (list, tuple)):
+        kept = [
+            str(reason) for reason in reasons
+            if not is_placeholder_prose(str(reason))
+        ]
+        updated["reasons"] = kept + [message]
+    if evidence_placeholder:
+        updated["evidence"] = _evidence_with_prose(
+            verdict.get("evidence"), message, [message],
+        )
+    return updated
+
+
+def apply_placeholder_prose_guard_to_verdict(
+    verdict: Dict[str, Any],
+    method: str,
+    plan_dir: Path,
+    project_dir: Path,
+    vp_id: str,
+    vp: Optional[Dict[str, Any]] = None,
+    round_started_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """A conclusion whose text is a placeholder is not a conclusion.
+
+    2026-12-21（VP-030）：一轮 ``code_review`` 交回 PASSED，两段文字
+    （``actual_result`` 与 ``evidence``）却都是 ``...``。依据其实已经
+    在框架手里 —— ``citations.json`` 逐条核对通过 —— 只是没有被写进
+    报告。验证者因此判「证据缺失」。
+
+    这一闸只管 ``code_review``（唯一一种「结论必须能落到文件/行/原文」
+    的方法），而且只在**报告的两段都是占位符**时才把它当成「无依据」：
+
+    * 两段都是占位符、citations 逐条核对通过 → ``actual_result`` 与
+      ``evidence`` 被渲染成可核对的原文（每条给出 ``file:line`` 与该行
+      逐字 snippet）；
+    * 两段都是占位符、citations 缺失或核对不通过 → **fail closed**：不记
+      PASSED，记录里写明「结论无依据」。
+
+    只有一段是占位符时（另一段还带着真话），结论**不算无依据**：那一段
+    仍然拿 citations 补齐，citations 补不上时结论原样保留 —— 有一半
+    依据的结论不是「没有依据」的结论。
+
+    2026-12-22（VP-030 第 2 轮）：产物早于本轮起点时（见
+    :func:`stale_artifact_finding`），陈旧**只**压制「用这份引用渲染」
+    这一支 —— 它**不**压制「没有依据 → 不得记 PASSED」那一支。原来这里
+    在陈旧时直接 ``return verdict``，连 fail closed 一起跳过了，于是
+    「两段都是占位符」的结论仍然是 PASSED。
+
+    结论有没有依据，与这份引用新不新鲜是两件事：陈旧只说明「这份引用
+    不能当本轮的依据」；两段都是占位符的结论**本来就没有依据**，它跟
+    那份引用属于哪一轮无关 —— 所以陈旧的那条只留结论（缺的是「可核
+    对」而不是「判错」），没依据的那条照常 fail closed。
+
+    Never raises: 这一闸失败时结论原样保留。
+    """
+    if not isinstance(verdict, dict):
+        return verdict
+    if str(method or "").strip() != "code_review":
+        return verdict
+    if plan_dir is None or project_dir is None:
+        return verdict
+
+    actual_placeholder = _actual_result_is_placeholder(verdict)
+    evidence_placeholder = evidence_is_placeholder(verdict.get("evidence"))
+    if not (actual_placeholder or evidence_placeholder):
+        return verdict
+    # 只有两段都是占位符时，结论才是「无依据」的结论。
+    no_basis = actual_placeholder and evidence_placeholder
+
+    try:
+        stale = stale_artifact_issue(
+            "code_review", plan_dir, vp_id, vp=vp,
+            round_started_at=round_started_at,
+        )
+    except Exception:  # pragma: no cover - the probe never raises
+        logger.exception(
+            "[verification_evidence] staleness probe failed for %s", vp_id,
+        )
+        stale = None
+    if stale is not None:
+        # 陈旧只压制「用这份引用渲染」这一支。另一支 —— 「没有依据 →
+        # 不得记 PASSED」—— 它压不住：两段都是占位符的结论本来就没有
+        # 依据，与这份引用属于上一次尝试无关。
+        if not no_basis:
+            return verdict
+        return _fail_closed_placeholder_verdict(
+            verdict, actual_placeholder, evidence_placeholder, [stale],
+        )
+
+    citations = read_citations(plan_dir, vp_id)
+    issues = verify_citations(citations, project_dir)
+    if issues:
+        if not no_basis:
+            return verdict
+        return _fail_closed_placeholder_verdict(
+            verdict, actual_placeholder, evidence_placeholder, issues,
+        )
+
+    lines = render_citations_as_evidence(citations)
+    if not lines:
+        if not no_basis:
+            return verdict
+        return _fail_closed_placeholder_verdict(
+            verdict, actual_placeholder, evidence_placeholder,
+            [EvidenceIssue(
+                "missing_evidence", "citations 里没有可渲染的条目",
+            )],
+        )
+    return _render_citable_verdict(
+        verdict, actual_placeholder, evidence_placeholder, lines,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Subject check — is this verdict about *this* verification point?
 # ---------------------------------------------------------------------------
 #

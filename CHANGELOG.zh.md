@@ -236,6 +236,32 @@
   新增测试：`backend/tests/unit/test_empty_diff_sees_committed_work.py`。
   `docs/framework-map/annotations.json` 与 `docs/framework-map/graph.json`
   同步更新了这次改动挪动的行号引用。
+  **改动集现在只算这个任务自己的。** 别的任务明摆着拥有的路径 —— 同一个微层里
+  用自己的 `[task-<id>]` 标签提交了它的兄弟任务 —— 会被排除掉，跟未声明写入
+  闸门的排除方式一模一样；以前这种提交会让一个什么都没干的任务看起来有产出，
+  空 diff 闸门就会把它放行。
+  **已经提交过的交付物不再换来一个空 checkpoint commit。** 完成路径以前无条件
+  要一个 checkpoint commit，而 `git add -A` + `index.commit` 在干净树上不会
+  失败 —— 它会写出一个树同父的 commit，执行器还把这个 commit 的 sha 写回任务
+  的 `commit_sha`。现在只有树里确实有东西要记录时才写这个 commit。
+  **而且 `[task-<id>]` 标签必须出现在提交消息的开头。** `git log --grep` 匹配
+  消息里的任意位置 —— 正文也算 —— 所以一条只是「提到」这个标签的提交以前就能
+  满足「这个任务已经交付过」的检查；现在改成逐条手工比对消息开头。
+
+- **验证/修复环的 7 个框架缺陷修复（`backend/verification_loop.py`、
+  `backend/verification_agent.py`、`backend/verification_executor.py`、
+  `backend/verification_worker.py`、`backend/verification_round_scope.py`、
+  `backend/agent.py`、`backend/quota_resume.py`、`backend/routes/verification.py`）。**
+  repair 重入从持久化的权威轮次续跑，不再重置回第 1 轮；配额恢复续跑被中断
+  或停放的当前轮，不再跳过它；`released_rounds` 只是审计轨迹。repair 退出时
+  写明 `stop_reason`（优雅关停为 `server_shutdown`），启动时清掉上一轮残留；
+  启动对账识别 shutdown-parked 的 repair/verification 运行，把计划放回可自动
+  启动的相位并释放 scheduler 槽位。配额恢复把 `unreadable` 读数按不可用处理，
+  把 `wait_sec` 作为硬性最早恢复时间，全部 routed provider 持续不可读时以
+  `quota_unreadable` 停驻。FAILED/DEFERRED 结果一律进入判定 —— 输入超过预算
+  时拆成多次判定再合并 —— 判定合并门拒绝缺项、重复与未知 id。验证计划生成端
+  为每条新验证点声明 `covers_paths`（fail-closed），worker 的复用播种读取
+  上一轮的 verdict，使 `reused_from_round` 可统计。
 
 - **`files_to_modify` 的条目可以写目录，并且被读作对该子树的声明
   （`backend/agent.py`、`backend/file_claims.py`、`backend/coding_tool.py`、
@@ -1653,7 +1679,7 @@
   未恢复的；挨着它的*门禁*则可能因为本分支的合同在合并中胜出而转绿、或者
   冻结基线被前移。那边的门禁转绿并不等于元素回来了。**
 
-  - *本分支侧 ——* `backend/verification_loop.py:1715`
+  - *本分支侧 ——* `backend/verification_loop.py:1816`
     （`_update_plan_state_to_terminal`）不在合并后的树里。它把轮次的终态判决
     写在状态权威之外的 `plan_routing.verification` 上。**不恢复**：恢复它等于
     在 `state_authority.apply` / `bootstrap_plan` 之外写 `plan_routing.verification`，
@@ -1670,7 +1696,7 @@
     另一侧的语义落在轮次收尾那次对权威 `plan_verification` 行的写入上：
     `backend/verification_loop.py` 里的 `_persist_verification_terminal`
     把这个判决交给
-    `backend/state_machine/repositories/verification_repository.py:522`
+    `backend/state_machine/repositories/verification_repository.py:578`
     （`complete_round`）—— 轮次终态就是在那里记到那一行上的，而那个文件的
     字节被下面的 pin 表逐字节冻结
     （`backend/tests/static_gates/test_verification_mode_scope_gates.py`），
@@ -1764,7 +1790,7 @@
     内容本身就是上面那条已知遗留 —— 本分支侧的镜像写机器没有进合并树 ——
     而如今被钉住的字节正是没有它的那些。
     **冻结基线已前移，但这不等于元素回来**：两处 pin 现在钉住的是该文件当前的
-    sha256（`071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`；
+    sha256（`61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
     `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`

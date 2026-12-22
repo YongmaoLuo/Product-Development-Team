@@ -1885,6 +1885,16 @@ class TestEndpointContractRegression:
         from verification_agent import VerificationAgent
         from verification_config import TimeoutPolicy
 
+        # Every verification point declares the slice of the tree it is
+        # about.  The generation side refuses to write a point that has
+        # no usable scope (2026-12-20, defect 3): a point without a
+        # scope cannot take part in cross-round reuse, and the refusal
+        # has to happen **before** the plan lands on disk — so the sample
+        # plan carries ``covers_paths`` the way the product's own plans
+        # do.  The prefixes point into areas this throwaway project tree
+        # does not have, which the generator keeps as authored (the
+        # existence of an area the tree does not have is not decidable
+        # at generation time).
         sample_plan = {
             "verification_points": [
                 {
@@ -1894,6 +1904,7 @@ class TestEndpointContractRegression:
                     "priority": "high",
                     "expected_result": "should pass",
                     "test_command": "echo 1",
+                    "covers_paths": ["backend/tests"],
                 },
                 {
                     "id": "VP-002",
@@ -1902,6 +1913,7 @@ class TestEndpointContractRegression:
                     "priority": "medium",
                     "expected_result": "ui renders",
                     "target_url": "http://localhost:8000/",
+                    "covers_paths": ["frontend"],
                 },
                 {
                     "id": "VP-003",
@@ -1910,6 +1922,7 @@ class TestEndpointContractRegression:
                     "priority": "low",
                     "expected_result": "should also pass",
                     "test_command": "echo 3",
+                    "covers_paths": ["backend/tests"],
                 },
             ]
         }

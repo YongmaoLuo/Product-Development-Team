@@ -45,6 +45,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
 import urllib.error
@@ -317,6 +318,31 @@ def _register_scripted_answer(
     (script_dir / f"{key}.txt").write_text(answer, encoding="utf-8")
 
 
+def _plan_with_covers(
+    machine_plan: Dict[str, Any],
+    covers: Tuple[str, ...] = ("backend",),
+) -> Dict[str, Any]:
+    """一份**每条验证点都带范围**的机器计划（副本，不动原对象）。
+
+    生成端对缺 ``covers_paths`` 的验证点是 fail closed 的（PRD 决策点 5②
+    「生成端强制每个 VP 产出 covers」）：缺范围的验证点**不许落盘**，整份
+    计划被拒绝。所以「替身答得上来」这件事的前提是**替身答的那份计划带着
+    范围** —— 否则这一趟量到的是契约（拒绝），不是替身（被采纳）。
+
+    Args:
+        machine_plan: 原机器计划（**不改**它：夹具那份是共享的）。
+        covers: 每条验证点声明的范围（目录前缀）。
+
+    Returns:
+        带 ``covers_paths`` 的机器计划副本。
+    """
+    plan = copy.deepcopy(machine_plan)
+    for point in plan.get("verification_points") or []:
+        if isinstance(point, dict):
+            point["covers_paths"] = list(covers)
+    return plan
+
+
 def _verification_row(plan_id: str) -> Optional[Dict[str, Any]]:
     """``plan_verification`` 那一行 —— 验证执行器的**持久**状态。
 
@@ -471,13 +497,24 @@ def test_e2e_without_pre_generated_plan_uses_llm_stub(
         "case would be measuring the reuse path"
     )
 
+    # The scope the twin declares has to be a real place in the project
+    # tree: a scope that points nowhere is a scope that matches nothing.
+    (coexist_plan.project_dir / "backend").mkdir(parents=True, exist_ok=True)
+
     # Register the answer for the Phase-1 prompt.  The marker is the one
     # section heading that only the planning prompt carries.
+    #
+    # The answer carries a scope for every verification point: the
+    # generation side is fail closed about that (PRD decision 5②), so a
+    # twin that answers without a scope is refused — and a refused answer
+    # would prove nothing about the twin.
     _register_scripted_answer(
         scripted_scripts,
         "verification_phase1",
         "## 本次任务清单",
-        json.dumps(coexist_plan.machine_plan, ensure_ascii=False),
+        json.dumps(
+            _plan_with_covers(coexist_plan.machine_plan), ensure_ascii=False
+        ),
     )
 
     server = backend_factory()
@@ -518,6 +555,105 @@ def test_e2e_without_pre_generated_plan_uses_llm_stub(
         assert counts.get("translate", 0) == 0, (
             "a plan document was translated although there is none on disk: "
             f"{counts}"
+        )
+    finally:
+        server.stop()
+
+
+def test_a_plan_without_covers_is_refused_with_the_covers_missing_reason(
+    backend_factory,
+    coexist_plan,
+    scripted_scripts: Path,
+) -> None:
+    """负控：缺 covers 的计划被**拒绝**（不落盘），理由是 covers_missing。
+
+    主用例证明「替身答得上来」（答案被采纳）。这条证明**另一面**：一份
+    没有范围的验证点计划**不许落盘** —— 生成端是 fail closed 的（PRD 决策
+    点 5②），缺范围的验证点既不能参与跨轮复用，也看不出「为什么没复用」，
+    于是计划在**持久化前**就被拒绝。
+
+    没有这条负控，主用例的绿可以是「契约松了」的绿：拒绝这一面松掉之后，
+    主用例照样绿（它只量「有范围的答案被采纳」）。
+
+    断言的是三件事：
+
+    1. **没有落盘** —— 被拒绝的计划不会在盘上留下一份「看起来能跑」的；
+    2. **拒绝是看得见的** —— 服务器日志上写着它拒绝了哪一条验证点；
+    3. **理由就是契约里那一个** —— 生成端拒绝时用的原因与读侧回答
+       「这条验证点没有可用范围」时用的原因，是同一个词
+       （:data:`verification_round_scope.COVERS_MISSING_REASON`，逐字
+       ``covers_missing``）。
+
+    Args:
+        backend_factory: 任务 12 的后端工厂。
+        coexist_plan: 共存目录的夹具。
+        scripted_scripts: 任务 12 的脚本目录。
+    """
+    from verification_round_scope import COVERS_MISSING_REASON
+
+    plan_id = coexist_plan.plan_id
+    plan_dir = coexist_plan.plan_dir
+
+    # The input: neither artifact is on disk, so the source is NONE and the
+    # generation is what runs.
+    assert not (plan_dir / PLAN_DOC_FILENAME).exists()
+    assert not (plan_dir / MACHINE_PLAN_FILENAME).exists()
+
+    # The twin answers with a plan whose verification points declare **no**
+    # scope — the shape the generation side refuses.
+    _register_scripted_answer(
+        scripted_scripts,
+        "verification_phase1",
+        "## 本次任务清单",
+        json.dumps(coexist_plan.machine_plan, ensure_ascii=False),
+    )
+
+    server = backend_factory()
+    try:
+        status, body = _request(
+            server, "POST", f"/api/verification/{plan_id}/start", {"auto_fix": False}
+        )
+        assert status == 200, (
+            f"starting the verification round failed: {status} {body}"
+        )
+
+        _wait_for_the_round_to_settle(server, plan_id)
+
+        # 1. The refusal is fail closed: nothing was persisted.
+        assert not coexist_plan.machine_plan_path.exists(), (
+            "a plan whose verification points declare no covers_paths was "
+            "persisted — the generation side is supposed to refuse it "
+            f"before it is written. Backend output:\n{server.log_tail()}"
+        )
+
+        # 2. The refusal is on the record and it names the point it refused.
+        log = server.log_tail(limit=200000)
+        assert "VP-001" in log, (
+            "the refusal does not name the verification point it refused "
+            f"(VP-001). Backend output:\n{log}"
+        )
+
+        # 3. The reason is the **shared** one: the generation side refuses
+        # with ``CoversPathsContractError.reason`` and the read side answers
+        # "why is this scope unusable?" with ``covers_missing_reason`` — both
+        # are the same word, and that word is the contract.
+        #
+        # The shape the twin declared (no scope at all) is what
+        # ``covers_missing_reason`` answers for: the reason for "this
+        # verification point declares no usable scope" is ``covers_missing``.
+        from verification_agent import CoversPathsContractError
+        from verification_round_scope import covers_missing_reason
+
+        assert covers_missing_reason("PASSED", [], [], False) == (
+            COVERS_MISSING_REASON
+        ), (
+            "the shared reason for a verification point without a scope is "
+            f"not {COVERS_MISSING_REASON!r}"
+        )
+        assert CoversPathsContractError.reason == COVERS_MISSING_REASON, (
+            "the generation side refuses a plan without covers with a "
+            f"different reason than {COVERS_MISSING_REASON!r}: "
+            f"{CoversPathsContractError.reason!r}"
         )
     finally:
         server.stop()

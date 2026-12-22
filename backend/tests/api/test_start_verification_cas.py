@@ -110,6 +110,26 @@ def _routing_phase(plan_id: str) -> Optional[str]:
         conn.close()
 
 
+def _authoritative_round(plan_id: str) -> Optional[int]:
+    """Read the round straight out of the authoritative ``plan_verification``.
+
+    The in-memory copy is not the evidence here: the contract is about the
+    row that every other reader consults, so the assertion reads THAT row.
+    """
+    from config_paths import resolve_state_db_path
+    from state_machine.db.connection import open as open_db
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+
+    conn = open_db(resolve_state_db_path())
+    try:
+        row = VerificationRepository(conn).current(plan_id)
+    finally:
+        conn.close()
+    return None if row is None else row.get("round")
+
+
 # ---------------------------------------------------------------------------
 # 1. 验证分支：就绪 → 放行
 # ---------------------------------------------------------------------------
@@ -385,6 +405,14 @@ def test_begin_verification_states_exclude_review_phase(
     如果被算进那个集合，从它调 ``begin_verification`` 就什么都不会发生——
     计划会永远卡在「计划书待审」。所以从该阶段调 ``begin_verification``
     仍然必须进入 ``verification``。
+
+    2026-12-21（PRD 决策 0 / VP-027 迁移）：轮次是**必填**入参，而且是调用方
+    **命名**的那一轮。缺参 → ``TypeError``；轮次 0 → ``ValueError``；两种拒绝
+    都**不写**权威行 —— 权威行保留它自己带的轮次，不被写低成 0。
+
+    旧契约（``begin_verification()`` 无参）把「没命名轮次」当成「轮次 0」，
+    然后把 0 写进权威行：一个已经跑到第 3 轮的计划被一次没写轮次的重入拉回
+    第 0 轮，之后每一次「下一轮 = 计数器 + 1」的推导都从 1 起算。
     """
     from plan_state import PlanState
 
@@ -394,6 +422,29 @@ def test_begin_verification_states_exclude_review_phase(
     ps.reload()
     assert ps.get_current_phase() == REVIEW_PHASE
 
-    ps.begin_verification()
+    # 权威行先带上一个「已经跑过的轮次」。「拒绝不写权威行」这条断言要有的
+    # 就是这个可证伪的事实：写低成 0 正是这条契约要挡的那件事。
+    ps.set_verification_round(3)
+    assert _authoritative_round(plan.plan_id) == 3
+
+    # 缺轮次入参 → TypeError（入参必填；没有「没命名 = 轮次 0」这条路）
+    with pytest.raises(TypeError):
+        ps.begin_verification()
+    assert ps.get_current_phase() == REVIEW_PHASE
+    assert _authoritative_round(plan.plan_id) == 3, (
+        "被拒绝的调用不许把权威行的轮次写低成 0"
+    )
+
+    # 轮次 0 → ValueError（0 是「还没跑过一轮」，不是一个能开始的轮次）
+    with pytest.raises(ValueError):
+        ps.begin_verification(0)
+    assert ps.get_current_phase() == REVIEW_PHASE
+    assert _authoritative_round(plan.plan_id) == 3, (
+        "被拒绝的调用不许把权威行的轮次写低成 0"
+    )
+
+    # 显式命名一个轮次 → 计划进入验证态，权威行写的就是命名的那个轮次
+    ps.begin_verification(4)
 
     assert ps.get_current_phase() == "verification"
+    assert _authoritative_round(plan.plan_id) == 4

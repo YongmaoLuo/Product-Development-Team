@@ -1076,7 +1076,18 @@ class TestRepairLoopStillWorksAfterRefactor:
             orch.start_verification_cycle(round_number=1)
             ps = PlanState(temp_plan_dir)
             assert ps.get_current_phase() == "verification_running"
-            assert ps.get_verification_round() == 0
+            # 2026-12-21 (PRD decision point 0 / VP-027 migration): the
+            # round has ONE authority -- ``plan_verification.round`` -- and
+            # the caller that NAMES the round is the one that writes it.
+            # ``start_verification_cycle(round_number=1)`` names round 1,
+            # so the authority must carry round 1 while that round runs
+            # (the old "still 0 after starting a named round" wording
+            # described the counter lagging behind the round in flight).
+            assert ps.get_verification_round() == 1, (
+                "start_verification_cycle names the round it runs; the "
+                "authoritative round must carry that named round "
+                "(got %r)" % (ps.get_verification_round(),)
+            )
 
             cycle_result = orch.check_cycle_conditions(failed_report)
             assert cycle_result["status"] == "verification_failed"

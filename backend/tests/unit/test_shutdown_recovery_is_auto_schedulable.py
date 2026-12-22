@@ -502,6 +502,236 @@ def test_shutdown_restore_pins_phase_repair_for_a_terminal_plan(
     assert _phase_of(db_path, "p-done") == terminal
 
 
+# ----------------------------------------------------------------------
+# The fourth world: a repair run the server shutdown interrupted
+# ----------------------------------------------------------------------
+#
+# The three worlds above are all *execution* runs: the executor was a
+# subprocess of the backend and the backend's own shutdown took it
+# down.  A **repair** run (the verification chain's own re-entry) is
+# parked the other way round: the executor writes its verdict for
+# itself before the process goes away, so the row says ``stopped`` with
+# the reason ``server_shutdown`` and the plan is left wearing the phase
+# of a live run.
+#
+# That row is what the startup reconciliation has to recognise.  The
+# verdict is the row's, and it is the *only* evidence there is: no
+# checkpoint, no live pid, no reconcile to do.  So the reconciliation
+# reads the row, and a row it recognises must land the plan back in the
+# waiting set -- otherwise the plan waits in a phase nobody reads and
+# has to be rescued by hand.
+
+
+def _shutdown_parked_repair(sample_plan_factory, db_path, plan_id="p-repair"):
+    """A repair run the server shutdown interrupted.
+
+    The row carries the shutdown's verdict and nothing else: no pid
+    (the executor is gone), no checkpoint (the executor wrote the row
+    itself).  The plan still wears the phase of a live run, because the
+    phase write is the one that can be lost when the process dies.
+    """
+    plan_dir = _seed_plan(sample_plan_factory, db_path, plan_id, "executing")
+    _seed_execution(
+        db_path,
+        plan_id,
+        exec_status="stopped",
+        stop_reason=SHUTDOWN_STOP_REASON,
+        exec_pid=None,
+        project_dir=str(plan_dir / "project"),
+    )
+    return plan_dir
+
+
+def _stopped_for(sample_plan_factory, db_path, plan_id, reason, phase="executing"):
+    """A run somebody (or something) stopped, for a reason that is not the server.
+
+    The shape is the same as :func:`_shutdown_parked_repair` -- a
+    stopped run, a plan still wearing the phase of a live run -- and
+    only the reason differs.  That is what makes it the control: the
+    reconciliation must tell the two apart on the row alone.
+    """
+    plan_dir = _seed_plan(sample_plan_factory, db_path, plan_id, phase)
+    _seed_execution(
+        db_path,
+        plan_id,
+        exec_status="stopped",
+        stop_reason=reason,
+        exec_pid=None,
+        project_dir=str(plan_dir / "project"),
+    )
+    return plan_dir
+
+
+def test_recover_turns_stopped_server_shutdown_into_queued(
+    tmp_path, monkeypatch, sample_plan_factory
+):
+    """A repair run the server shutdown interrupted is waiting again.
+
+    The row says ``stopped`` with the reason ``server_shutdown``: the
+    work was interrupted, not broken, and an interrupted run is nobody's
+    business until it is back in the waiting set.  The startup
+    reconciliation is what puts it there -- it moves the plan's phase to
+    ``queued``, the only phase the scheduler reads, so the plan is
+    scheduled again without anybody touching it by hand.
+
+    The row itself keeps its verdict: ``stopped`` with the shutdown's
+    reason is still the truth about *that* run, and a verdict is never
+    rewritten by a later repair.
+    """
+    db_path = _state_db(tmp_path, monkeypatch)
+    plans_root = tmp_path / "plans"
+
+    _shutdown_parked_repair(sample_plan_factory, db_path)
+
+    _execution_state.clear()
+    _recover_execution_states(plans_root)
+
+    assert _phase_of(db_path, "p-repair") == "queued", (
+        "the interrupted repair run waits in the only phase the scheduler "
+        "reads"
+    )
+    assert _queued_plan_ids(db_path, plans_root) == ["p-repair"], (
+        "the scheduler sees the interrupted repair run, and only it"
+    )
+    row = _execution_row(db_path, "p-repair")
+    assert row["exec_status"] == "stopped", (
+        "the run's own verdict is not rewritten by the reconciliation"
+    )
+    assert row["stop_reason"] == SHUTDOWN_STOP_REASON, (
+        "the reason that named the server is still the reason"
+    )
+
+
+def test_recover_is_idempotent_second_call_no_changes(
+    tmp_path, monkeypatch, sample_plan_factory
+):
+    """A second reconciliation changes nothing.
+
+    The scan runs at every boot, and a plan that has been queued once
+    is queued for ever after: the reconciliation must not write a
+    second time, must not move the phase somewhere else, and must not
+    touch the row.  A reconciliation that rewrites a settled plan on
+    every boot is a reconciliation that can lose a plan's phase.
+    """
+    db_path = _state_db(tmp_path, monkeypatch)
+    plans_root = tmp_path / "plans"
+
+    _shutdown_parked_repair(sample_plan_factory, db_path)
+
+    _execution_state.clear()
+    _recover_execution_states(plans_root)
+
+    phase_after_first = _phase_of(db_path, "p-repair")
+    row_after_first = _execution_row(db_path, "p-repair")
+    spy = _phase_writer_spy(monkeypatch)
+
+    _execution_state.clear()
+    _recover_execution_states(plans_root)
+
+    assert spy.writes == [], (
+        "the second pass has nothing to repair, so it writes nothing"
+    )
+    assert _phase_of(db_path, "p-repair") == phase_after_first == "queued", (
+        "the plan stays where the first pass put it"
+    )
+    assert _execution_row(db_path, "p-repair") == row_after_first, (
+        "the settled row is not rewritten by a second pass"
+    )
+
+
+def test_recover_does_not_requeue_waiting_for_quota_or_operator_stop(
+    tmp_path, monkeypatch, sample_plan_factory
+):
+    """Negative control: only the server's own stop reason is requeued.
+
+    A run parked for the quota and a run somebody stopped on purpose
+    wear the same shape -- ``stopped``, a plan still in the phase of a
+    live run -- and neither of them may be put back in line.  The
+    reconciliation tells them apart on the row alone: the reason that
+    names the server is the only one that means "interrupted, try
+    again".
+
+    The truth table of the predicate is pinned here as well, because
+    the predicate is what every reader of that row asks, and a verdict
+    that is judged twice is judged differently by the two.
+
+    A fourth plan joins them: one the server *did* park, but whose plan
+    has moved on since (it is in a terminal phase).  Its row is an old
+    verdict rather than the current state, so re-queueing it would
+    resurrect work that is already done -- the parked shape alone does
+    not license the repair.
+    """
+    db_path = _state_db(tmp_path, monkeypatch)
+    plans_root = tmp_path / "plans"
+
+    quota_dir = _stopped_for(
+        sample_plan_factory, db_path, "p-quota", "waiting_for_quota"
+    )
+    _stopped_for(
+        sample_plan_factory, db_path, "p-operator", _USER_STOP_REASON
+    )
+    done_dir = _stopped_for(
+        sample_plan_factory,
+        db_path,
+        "p-done",
+        SHUTDOWN_STOP_REASON,
+        phase="completed",
+    )
+
+    # The predicate: exactly one shape means "the server parked this".
+    assert routes_execution._is_a_shutdown_parked_run(
+        {"exec_status": "stopped", "stop_reason": SHUTDOWN_STOP_REASON}
+    ) is True
+    assert routes_execution._is_a_shutdown_parked_run(
+        {"exec_status": "stopped", "stop_reason": "waiting_for_quota"}
+    ) is False
+    assert routes_execution._is_a_shutdown_parked_run(
+        {"exec_status": "stopped", "stop_reason": _USER_STOP_REASON}
+    ) is False
+    assert routes_execution._is_a_shutdown_parked_run(
+        {"exec_status": "running", "stop_reason": SHUTDOWN_STOP_REASON}
+    ) is False
+    assert routes_execution._is_a_shutdown_parked_run(
+        {"exec_status": "failed", "stop_reason": SHUTDOWN_STOP_REASON}
+    ) is False
+    assert routes_execution._is_a_shutdown_parked_run(None) is False
+
+    # The phase predicate: a parked row owes a phase only while the plan
+    # is still in flight.  A plan that is already queued, or that has
+    # moved on to a terminal phase, is left exactly as it is.
+    parked_row = {
+        "exec_status": "stopped", "stop_reason": SHUTDOWN_STOP_REASON
+    }
+    assert routes_execution._shutdown_park_needs_phase(
+        quota_dir, parked_row
+    ) is True, "a parked run whose plan is still in flight owes a phase"
+    assert routes_execution._shutdown_park_needs_phase(
+        done_dir, parked_row
+    ) is False, "a plan that has moved on is not owed a phase"
+    assert routes_execution._shutdown_park_needs_phase(
+        quota_dir,
+        {"exec_status": "stopped", "stop_reason": "waiting_for_quota"},
+    ) is False, "a row the server did not park owes no phase"
+
+    _execution_state.clear()
+    _recover_execution_states(plans_root)
+
+    assert _phase_of(db_path, "p-quota") == "executing", (
+        "a run parked for the quota is not interrupted work, and the "
+        "quota's own resume sweep owns it"
+    )
+    assert _phase_of(db_path, "p-operator") == "executing", (
+        "a run somebody stopped is not interrupted work either"
+    )
+    assert _phase_of(db_path, "p-done") == "completed", (
+        "a plan that has moved on since the server parked it is not "
+        "resurrected into the queue"
+    )
+    assert _queued_plan_ids(db_path, plans_root) == [], (
+        "none of them is waiting for anybody"
+    )
+
+
 def test_shutdown_restore_pins_phase_repair_without_a_plan_directory(
     tmp_path, monkeypatch, sample_plan_factory
 ):

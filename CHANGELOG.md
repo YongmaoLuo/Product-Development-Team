@@ -320,6 +320,44 @@ and this project adheres to
   New tests: `backend/tests/unit/test_empty_diff_sees_committed_work.py`.
   `docs/framework-map/annotations.json` and `docs/framework-map/graph.json`
   are updated for the line references this change moved.
+  **The change set is now this task's own.** A path another task
+  demonstrably owns — a sibling in the same micro-layer that committed
+  it under its own `[task-<id>]` tag — is excluded, exactly as the
+  undeclared-write gate excludes it; counted, such a commit made a task
+  that produced nothing look productive, and the gate waved it through.
+  **A committed deliverable no longer buys an empty checkpoint commit.**
+  The completion path asked for a checkpoint commit unconditionally, and
+  `git add -A` + `index.commit` on a clean tree does not fail — it writes
+  a commit whose tree equals its parent's, and the executor wrote that
+  commit's SHA back as the task's `commit_sha`. The commit is now
+  written only when the tree holds something to record.
+  **And the `[task-<id>]` tag has to START the commit message.**
+  `git log --grep` matches anywhere in the message — the body included —
+  so a commit that merely mentioned the tag used to satisfy the "this
+  task already delivered" check; the subject is now matched by hand,
+  from the start of the message.
+
+- **The verification/repair loop's seven framework defects are fixed
+  (`backend/verification_loop.py`, `backend/verification_agent.py`,
+  `backend/verification_executor.py`, `backend/verification_worker.py`,
+  `backend/verification_round_scope.py`, `backend/agent.py`,
+  `backend/quota_resume.py`, `backend/routes/verification.py`).**
+  A repair re-entry resumes the persisted authoritative round instead of
+  resetting to round 1, and a quota recovery resumes the interrupted or
+  parked round instead of skipping it; `released_rounds` is an audit trail
+  only. A repair run writes its `stop_reason` on exit (`server_shutdown`
+  on a graceful shutdown) and clears a stale one on start, and the boot
+  reconcile recognises a shutdown-parked repair/verification run, puts the
+  plan back into a phase that can be started automatically and releases
+  the scheduler slot. Quota recovery treats an `unreadable` reading as
+  unavailable, honours `wait_sec` as the earliest resume time, and parks
+  with `quota_unreadable` while every routed provider stays unreadable.
+  FAILED/DEFERRED results always enter the judgment — when the input
+  exceeds the budget it is split into separately judged batches and
+  merged — and the merge gate rejects a missing, duplicated or unknown id.
+  Verification plan generation declares `covers_paths` on every new point
+  (fail-closed), and the worker's reuse seeding reads the previous round's
+  verdicts so `reused_from_round` can be counted.
 
 - **A `files_to_modify` entry may name a directory, and it is read as a
   claim on that subtree (`backend/agent.py`, `backend/file_claims.py`,
@@ -2352,7 +2390,7 @@ half the readers never see.*
   forward, because this branch's contract won the merge. A green gate there
   is not the element coming back.**
 
-  - *This branch's side —* `backend/verification_loop.py:1715`
+  - *This branch's side —* `backend/verification_loop.py:1816`
     (`_update_plan_state_to_terminal`) is not in the merged tree. It wrote the
     round's terminal verdict into `plan_routing.verification` outside the state
     authority. **Not restored**: restoring it would write
@@ -2371,7 +2409,7 @@ half the readers never see.*
     write to the authoritative `plan_verification` row:
     `_persist_verification_terminal` (in `backend/verification_loop.py`)
     hands that verdict to
-    `backend/state_machine/repositories/verification_repository.py:522`
+    `backend/state_machine/repositories/verification_repository.py:578`
     (`complete_round`) — the round's terminal state is recorded on that
     row there, and that file's bytes are the ones the pin table below
     freezes (`backend/tests/static_gates/test_verification_mode_scope_gates.py`),
@@ -2494,7 +2532,7 @@ half the readers never see.*
     the bytes now pinned are the ones without it. **The baselines have moved
     forward, and that is not the element coming back**: both pins hold the
     file's sha256 as it stands today
-    (`071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`;
+    (`61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
     `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`

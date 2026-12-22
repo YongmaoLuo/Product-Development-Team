@@ -17,14 +17,19 @@ VP 是对一个**功能点**的黑盒综合验证，任务可以拆得很细 —
   不被任务派生结果覆盖；
 * 没声明 / 声明为空 → 从它对应任务声明的 ``files_to_modify`` 派生（文件所在
   的目录前缀）：去重保序，不跨目录合并；
-* 两者都得不到 → 空（该 VP 每轮重跑，安全的一侧）。
+* 两者都得不到 → **派生层**给空（该 VP 每轮重跑，安全的一侧）；但**生成端**
+  （Phase-1 新计划）派生不出范围时 **fail closed 拒绝落盘**（见下）。
 
-这份文件钉住派生口径与四条边界：
+这份文件钉住派生口径与五条边界：
 
 * 任务 id 不存在 / ``source_task_ids`` 缺失 → 派生不出范围（该 VP 每轮重跑）；
 * ``files_to_modify`` 只含哨兵（"这个任务不改文件"）→ 派生不出范围；
 * 没有 ``tasks.json`` / JSON 解析失败 → 读不到任务行 → 派生不出范围；
-* 作者自带 ``covers_paths`` → 保留（归一化去重），派生结果不参与。
+* 作者自带 ``covers_paths`` → 保留（归一化去重），派生结果不参与；
+* **生成端落盘闸门**（2026-12-20 缺陷 3）：作者声明 / 任务派生 / 文本推断
+  三条来源都给不出范围的验证点 → 生成端 **fail closed 拒绝落盘**（抛
+  ``CoversPathsContractError``，原因 ``covers_missing``），不再写一条
+  ``covers_paths: []`` 的验证点。
 
 TDD contract — 4 个必测用例
 ----------------------------
@@ -36,7 +41,8 @@ TDD contract — 4 个必测用例
 另附 ``test_load_task_rows_*``：读任务行的那一步自身的边界（缺文件 /
 坏 JSON / 两种载荷形状）；以及 ``test_generate_verification_plan_*`` /
 ``test_planning_prompt_*``：Phase-1 生成路径上的接线（范围真的被派生、
-真的落盘、提示词里真的带着任务清单）。
+真的落盘、提示词里真的带着任务清单；派生不出范围时按新契约 fail closed
+拒绝落盘）。
 
 测试命令::
 
@@ -550,7 +556,19 @@ def test_planning_prompt_carries_the_task_catalog(tmp_path):
 
 
 def test_planning_prompt_hides_file_sentinels(tmp_path):
-    """哨兵不是路径 → 提示词里不显示它（别让生成器以为那是真路径）。"""
+    """哨兵不是路径 → 提示词里不显示它（别让生成器以为那是真路径）。
+
+    同时钉住**新契约**（2026-12-20 缺陷 3）：哨兵不是路径 → 任务派生不出
+    范围 → 生成端 **fail closed 拒绝落盘**（抛
+    :class:`CoversPathsContractError`，原因 ``covers_missing``），而不是
+    写一条 ``covers_paths: []`` 的验证点。旧契约断言的是"照常落盘" ——
+    那正是新契约禁止的行为。
+
+    提示词在拒绝之前就已构造好（生成器先拿到任务清单），所以那三条提示词
+    断言一条都不能少。
+    """
+    from verification_agent import CoversPathsContractError
+
     agent, tool = _make_agent(
         tmp_path,
         {
@@ -564,12 +582,80 @@ def test_planning_prompt_hides_file_sentinels(tmp_path):
         },
     )
 
-    agent.generate_verification_plan(retry_llm=1)
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        agent.generate_verification_plan(retry_llm=1)
+
+    # 原因与读侧同源：范围缺失在两侧是同一件事。
+    assert excinfo.value.reason == "covers_missing", excinfo.value
+    # 拒绝要指名道姓：调用方不必重走一遍计划就知道是谁缺范围。
+    assert excinfo.value.vp_ids == ["VP-001"], excinfo.value
 
     prompt = tool.query_json.call_args.kwargs["prompt"]
     assert "## 本次任务清单" in prompt
     assert "__UNKNOWN_MODIFICATIONS__" not in prompt
     assert "（未声明）" in prompt
+
+    # 拒绝 = 不落盘：盘上不许留一份"看起来能跑"的计划。
+    assert not (tmp_path / "plan" / "verification_plan.json").exists(), (
+        "拒绝落盘的计划不许在盘上留一份"
+    )
+
+
+def test_generation_never_reads_covers_back_from_the_historical_plan(tmp_path):
+    """生成路径**不从历史** ``verification_plan.json`` **反读** covers。
+
+    PRD 决策点 5 ②：新计划的范围只能来自**作者声明 / 任务派生 / 文本推断**
+    三条来源；**存量不回填**，生成端也**不从历史 JSON 反读**。
+
+    盘上躺着一份历史机器计划（``VP-001`` 带着 ``covers_paths``），本次是
+    ``regenerate=True`` 的**生成路径**（复用路径被显式跳过）：模型给出的
+    ``VP-001`` 没声明范围、任务也派生不出（哨兵）→ 生成端必须 **fail closed
+    拒绝落盘**。若生成端从历史计划反读范围，这条验证点就会凭空拿到一个
+    范围、闸门被绕过 —— 这正是本用例钉住的那件事。
+
+    变异体敏感性：把生成路径改成"从历史 ``verification_plan.json`` 按 id 反读
+    ``covers_paths``"之后，本用例转红（不再抛
+    :class:`CoversPathsContractError`，历史计划还被覆盖了）。
+    """
+    from verification_agent import CoversPathsContractError
+
+    agent, _tool = _make_agent(
+        tmp_path,
+        {
+            "tasks": [
+                {
+                    "id": "3",
+                    "title": "不改文件",
+                    "files_to_modify": ["__UNKNOWN_MODIFICATIONS__"],
+                }
+            ]
+        },
+    )
+    plan_dir = tmp_path / "plan"
+    historical = json.dumps(
+        {
+            "verification_points": [
+                {
+                    "id": "VP-001",
+                    "title": "历史验证点",
+                    "covers_paths": ["backend/harness"],
+                }
+            ]
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    (plan_dir / "verification_plan.json").write_text(historical, encoding="utf-8")
+
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        agent.generate_verification_plan(retry_llm=1, regenerate=True)
+
+    assert excinfo.value.reason == "covers_missing", excinfo.value
+    assert excinfo.value.vp_ids == ["VP-001"], excinfo.value
+    # 历史计划原样躺在盘上：生成端既没拿它的范围反读，也没覆盖它。
+    assert (plan_dir / "verification_plan.json").read_text(
+        encoding="utf-8"
+    ) == historical, "生成端不许拿历史计划反读范围，也不许覆盖它"
 
 
 def test_system_prompt_requires_authored_covers_paths():

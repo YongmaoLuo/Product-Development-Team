@@ -237,13 +237,21 @@ def _wait_for_plan_listed(
 ) -> List[Dict[str, Any]]:
     """Wait until the served plan listing shows ``plan_id``.
 
-    The server caches the plan listing for two seconds
-    (``backend/server.py``'s ``_PLANS_CACHE``).  The health check that
-    waits for the server to come up reads the listing *before* the plan
-    is seeded, so a listing that is read right after the seed is
-    answered from that cache -- and answers empty.  The page reads the
-    listing exactly once, so the test waits for a listing that knows
-    about the plan before the browser opens the page.
+    The server caches the plan listing for thirty seconds
+    (``backend/server.py``'s ``_PLANS_CACHE``), and it hands the stale
+    answer out once more while it rebuilds behind the request -- so a
+    listing read right after a plan was written behind the server's back
+    answers empty, and stays empty for the whole cache window.
+
+    The plan is therefore seeded **before** the server boots (see the
+    case below): the first listing the health check reads already knows
+    about the plan, and this wait is a formality that holds the case to
+    the operator's own view -- the page reads the listing exactly once,
+    so the test waits for a listing that knows about the plan before the
+    browser opens the page.
+
+    2026-12-21（repair-13）：等待的时限从「缓存两秒」改成了「缓存三十秒」
+    的事实 —— 旧文案写的是两秒，于是这条等待必然输掉与缓存的赛跑。
     """
     deadline = time.time() + timeout
     body: Any = []
@@ -1684,9 +1692,14 @@ def test_stop_then_start_resumes_the_same_session(tmp_path):
     """
     work = tmp_path
     fake_bin = _install_fake_claude(work, keepalive=True)
+    # The plan is seeded **before** the server boots (2026-12-21,
+    # repair-13): the listing is cached for thirty seconds and a plan
+    # written behind the server's back is invisible to it for that
+    # whole window -- so the operator's page would open on a listing
+    # that does not know the plan at all.
+    _seed_plan(work, PLAN_ID)
     base_url, proc = _boot_server(work, fake_bin)
     try:
-        _seed_plan(work, PLAN_ID)
         _wait_for_plan_listed(base_url, PLAN_ID)
         checkout = _make_checkout(work)
 

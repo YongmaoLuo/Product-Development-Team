@@ -90,13 +90,17 @@ def _make_task(task_id: str, declaration=None):
     )
 
 
-def _make_agent(repo: Path, *, on_query):
+def _make_agent(repo: Path, *, on_query, real_commit: bool = False):
     """An ``AutonomousAgent`` skeleton whose sub-agent is ``on_query``.
 
     Everything around the gate under test is neutralised so that a
     failure can only come from the gate.  The parts that ARE the gate
     stay real: the working tree, the git history, the change-set
     computation and the empty-diff decision itself.
+
+    ``real_commit=True`` leaves ``_commit_task_changes`` real as well,
+    so the completion path's own side effect on the repository — the
+    checkpoint commit — is observed instead of mocked away.
     """
     from agent import AutonomousAgent
     from git_manager import GitManager
@@ -120,6 +124,15 @@ def _make_agent(repo: Path, *, on_query):
     agent.task_manager.record_task_superseded.return_value = False
     agent.plan_id = "pdt-empty-diff-gate"
     agent.rollback_manager = MagicMock()
+    # The production method assembles the checkpoint message from the
+    # task; a bare mock returns a MagicMock, which the message scrub
+    # cannot read, and a FIXED string would not carry the task's own id
+    # — so the executor's checkpoint commit could not be told apart from
+    # the sub-agent's own commit.
+    agent.rollback_manager.create_task_commit.side_effect = lambda **kw: (
+        f"[task-{kw.get('task_id')}] {kw.get('title', '')}\n"
+        f"\nTask ID: {kw.get('task_id')}\n"
+    )
     agent._session_task_completed_counts = {}
     agent._failure_occurrences = {}
     agent._refinement_count = 0
@@ -138,7 +151,8 @@ def _make_agent(repo: Path, *, on_query):
     agent._get_git_diff_stat_for_review = MagicMock(return_value="")
     agent._refine_after_failure = MagicMock()
     agent._persist_task_status = MagicMock()
-    agent._commit_task_changes = MagicMock()
+    if not real_commit:
+        agent._commit_task_changes = MagicMock()
     agent._audit_task_second_pass = MagicMock(return_value=(True, ""))
     # The audit and clean-tree branches have their own rules and their
     # own tests; here they must not swallow the empty-diff verdict.
@@ -467,4 +481,265 @@ def test_a_stale_undeclared_marker_is_not_this_attempts_fact(
     ), (
         "the failure should be the empty diff it actually was: "
         f"{texts!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4 — a sibling task's commit is not this task's deliverable
+# ---------------------------------------------------------------------------
+
+
+def _head_sha(repo: Path) -> str:
+    """The commit the repository is sitting on."""
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def test_a_sibling_tasks_path_is_not_counted_as_this_tasks_deliverable(
+    repo: Path,
+):
+    """A path another task owns does not belong to this task's change set.
+
+    Tasks in one micro-layer run concurrently, so a sibling that commits
+    after this task's baseline puts its file into this task's change set
+    — the comparison is against the working tree, and the working tree
+    holds the sibling's commit.  Counted, that makes a task which
+    produced nothing at all look productive, and the empty-diff gate
+    waves it through.
+    """
+    task_a = _make_task(f"empty-diff-owner-a-{uuid.uuid4().hex[:10]}")
+    task_b = _make_task(f"empty-diff-owner-b-{uuid.uuid4().hex[:10]}")
+
+    baseline = _head_sha(repo)
+    # The sibling commits a real file, tagged with its own task id.
+    (repo / "sibling.py").write_text("print('sibling')\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", f"[task-{task_b.id}] the sibling's work")
+
+    agent = _make_agent(
+        repo, on_query=lambda *_a, **_k: "Done.\nTEST_RESULT: PASSED"
+    )
+
+    changed = agent._changed_paths_since_baseline(task_a, baseline)
+
+    assert changed == [], (
+        "a path a sibling task demonstrably owns must not be counted as "
+        f"this task's deliverable: {changed!r}"
+    )
+
+
+def test_a_task_that_produced_nothing_is_not_waved_through_by_a_siblings_commit(
+    repo: Path,
+):
+    """The end-to-end half of the sibling-ownership rule.
+
+    Task A produces nothing.  Task B, running beside it in the same
+    micro-layer, commits a file after A's baseline.  A must still be
+    failed as an empty diff: B's commit is B's work, and a task that
+    produced nothing has not delivered.
+    """
+    task_b = _make_task(f"empty-diff-sibling-{uuid.uuid4().hex[:10]}")
+
+    def _query(*_args, **_kwargs) -> str:
+        # The sibling's commit lands while this attempt is running.
+        (repo / "sibling.py").write_text("print('sibling')\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", f"[task-{task_b.id}] the sibling's work")
+        # This task produces nothing of its own.
+        return "Done.\nTEST_RESULT: PASSED"
+
+    agent = _make_agent(repo, on_query=_query)
+    task = _make_task(f"empty-diff-lonely-{uuid.uuid4().hex[:10]}")
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is False, (
+        "a task that produced nothing must not be waved through because a "
+        "sibling task committed something after its baseline"
+    )
+    assert not _completed(agent, task)
+    assert any(
+        text.startswith("empty_diff_no_changes") for text in _recorded_texts(agent)
+    ), f"the task was not reported as an empty diff: {_recorded_texts(agent)!r}"
+
+
+# ---------------------------------------------------------------------------
+# 5 — a committed deliverable leaves no empty checkpoint commit
+# ---------------------------------------------------------------------------
+
+
+def _subjects(repo: Path) -> list[str]:
+    """Every commit subject in the repository's history, newest first."""
+    proc = subprocess.run(
+        ["git", "log", "--format=%s"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _empty_commits(repo: Path) -> list[str]:
+    """The commits whose tree equals their parent's — the empty ones.
+
+    ``git log`` lists newest first, so the entry below a commit is its
+    first parent; two adjacent commits with the same tree are a commit
+    that changed nothing.
+    """
+    proc = subprocess.run(
+        ["git", "log", "--format=%H %T"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    rows = [line.split() for line in proc.stdout.splitlines() if line.strip()]
+    return [
+        sha
+        for (sha, tree), (_parent_sha, parent_tree) in zip(rows, rows[1:])
+        if tree == parent_tree
+    ]
+
+
+def test_a_committed_deliverable_leaves_no_empty_checkpoint_commit(repo: Path):
+    """The completion path must not append an empty checkpoint commit.
+
+    ``GitManager.commit`` is ``git add -A`` + ``index.commit``: on a clean
+    tree it does NOT fail — it writes a commit whose tree equals its
+    parent's — and the executor wrote that commit's SHA back as the
+    task's ``commit_sha``.  The deliverable is already in the history, so
+    the checkpoint has nothing left to record: all it can add is an
+    empty entry.
+    """
+    agent = _make_agent(
+        repo,
+        on_query=_committing_query(
+            repo, {"src/feature.py": "print('hi')\n"}, "implement the feature"
+        ),
+        real_commit=True,
+    )
+    task = _make_task(f"empty-diff-no-empty-commit-{uuid.uuid4().hex[:10]}")
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is True, (
+        "the sub-agent committed its deliverable, so the task must still "
+        "complete — the checkpoint commit is not what makes it complete"
+    )
+    subjects = _subjects(repo)
+    assert not any(
+        subject.startswith(f"[task-{task.id}]") for subject in subjects
+    ), (
+        "the executor wrote a checkpoint commit although the deliverable was "
+        f"already committed: {subjects!r}"
+    )
+    assert _empty_commits(repo) == [], (
+        "a commit whose tree equals its parent's was written into the "
+        "history"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6 — the task tag has to START the commit message
+# ---------------------------------------------------------------------------
+
+
+def test_a_commit_that_only_mentions_the_task_tag_is_not_a_prior_commit(
+    repo: Path,
+):
+    """A tag in the middle of a message is not this task's checkpoint.
+
+    ``git log --grep`` matches anywhere in the commit message: the body
+    as well as the subject, and a body line of its own.  This gate
+    decides whether a task may complete with an empty diff, which is too
+    much authority to hand to a substring — a commit that merely
+    MENTIONS the tag says nothing about who produced the work.
+    """
+    task_id = f"empty-diff-mention-{uuid.uuid4().hex[:10]}"
+    (repo / "deliverable.md").write_text("done\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    # The tag is in the BODY, and the subject does not start with it.
+    _git(
+        repo,
+        "commit",
+        "-q",
+        "-m",
+        "wip",
+        "-m",
+        f"[task-{task_id}] deliver the thing",
+    )
+    # And once more with the tag in the middle of the SUBJECT.
+    (repo / "other.md").write_text("done\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", f"fix the thing [task-{task_id}]")
+
+    agent = _make_agent(
+        repo, on_query=lambda *_a, **_k: "Done.\nTEST_RESULT: PASSED"
+    )
+    task = _make_task(task_id, declaration=["never-created.py"])
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is False, (
+        "a commit that merely mentions the task tag is not the task's "
+        "checkpoint commit, so the empty diff must still be a failure"
+    )
+    assert not _completed(agent, task)
+    assert any(
+        text.startswith("empty_diff_no_changes") for text in _recorded_texts(agent)
+    ), f"the task was not reported as an empty diff: {_recorded_texts(agent)!r}"
+
+
+# ---------------------------------------------------------------------------
+# 7 — every shape the runtime's own bookkeeping takes
+# ---------------------------------------------------------------------------
+
+
+def test_every_runtime_artefact_shape_is_not_a_deliverable(repo: Path):
+    """The exclusions have to hold in every shape they can take.
+
+    The gate excludes the plan's own state files by name and the
+    runtime's own directories and file suffixes by shape, so each shape
+    is checked: a nested plan directory, the ``.pdt/`` state root, a
+    log file, a lock file, and the plan's lock next to its task file.
+    A change set made of those alone is not a task that changed a file.
+    """
+    agent = _make_agent(
+        repo,
+        on_query=_committing_query(
+            repo,
+            {
+                "plans/20261221-example/tasks.json": '{"tasks": []}\n',
+                "plans/20261221-example/nested/deep/tasks.lock": "{}\n",
+                ".pdt/attempt_baselines.json": "{}\n",
+                ".pdt/state.db": "sqlite\n",
+                "tmp/scratch.log": "noise\n",
+                "tmp/nested/run.log": "noise\n",
+                "backend/run.lock": "{}\n",
+                "tasks.lock": "{}\n",
+                "tasks.json": '{"tasks": []}\n',
+            },
+            "runtime bookkeeping",
+        ),
+    )
+    task = _make_task(f"empty-diff-runtime-shapes-{uuid.uuid4().hex[:10]}")
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is False, (
+        "a change set made of runtime artefacts only is not a deliverable — "
+        "the task must still be judged as an empty diff"
+    )
+    assert any(
+        text.startswith("empty_diff_no_changes") for text in _recorded_texts(agent)
+    ), (
+        "the empty diff was not reported as one: "
+        f"{_recorded_texts(agent)!r}"
     )

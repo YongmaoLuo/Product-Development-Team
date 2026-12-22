@@ -3787,6 +3787,51 @@ def _detach_refiner_probe(refiner: Any, probe: Optional[_RefinerReplyProbe]) -> 
         pass
 
 
+def _quota_wait_seconds(value: Any) -> float:
+    """A quota wait as a non-negative number of seconds.
+
+    A wait nobody can read is no wait at all.  The marker has to be
+    written even when the number is malformed — a marker that raises is
+    a run that crashes instead of parking, and the crash happens on the
+    one path that is *supposed* to stop the run gently.
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return 0.0
+    if seconds < 0.0:
+        return 0.0
+    return seconds
+
+
+def _quota_wait_is_measured(value: Any) -> bool:
+    """Was the wait actually measured?
+
+    The mirror of the verification side's own judgement
+    (``verification_loop._quota_wait_is_measured``): a word where a
+    number belonged, a negative number, a NaN and a missing value are
+    all waits nobody measured.
+
+    The number that goes into the marker cannot say this by itself: a
+    normalised zero is both "the provider asked for no wait" and
+    "nobody managed to read a wait", and only the first of the two may
+    revive a run.  So the marker says which of the two it was, and the
+    reader keeps the plan parked when the answer is "nobody measured
+    it".
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return False
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return False
+    return seconds >= 0.0
+
+
 class AutonomousAgent:
     """Configurable autonomous agent for various task types."""
 
@@ -7980,6 +8025,22 @@ class AutonomousAgent:
                 getattr(exc, "needs_manual_topup", False)
             ),
             "waited_sec": float(getattr(exc, "waited_sec", 0.0) or 0.0),
+            # How long the provider's room stays gone.  This is the
+            # floor under the revival: the plan may not be woken
+            # before the wait runs out, so the number has to survive
+            # the round trip — into the marker, out of it again, and
+            # into the sweep that reads it back.
+            "wait_sec": _quota_wait_seconds(getattr(exc, "wait_sec", 0.0)),
+            # Whether that wait was measured at all.  The number above
+            # cannot say it: a normalised zero is both "the provider
+            # asked for no wait" and "nobody managed to read a wait",
+            # and only the first of the two may revive a run.  The
+            # reader keeps the plan parked when the answer is "nobody
+            # measured it" — a wait of unknown length is not a wait of
+            # no length.
+            "wait_known": _quota_wait_is_measured(
+                getattr(exc, "wait_sec", None)
+            ),
             # What each provider's meter said when the wait ran out.
             # The marker says the chain ran dry; the readings say WHO
             # was dry.  Without them the explanation of a park is a
@@ -10617,6 +10678,44 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     task_id=task.id,
                                     data={"error": str(store_exc)[:200]},
                                 )
+                    elif not self._has_uncommitted_changes(task):
+                        # 2026-12-22 — the same empty-checkpoint-commit
+                        # hazard the report carve-out above describes,
+                        # reached by a different route: the sub-agent
+                        # committed its own deliverable, so the working
+                        # tree is clean, and ``_commit_task_changes``
+                        # would append a commit whose tree equals its
+                        # parent's — an empty commit — and write THAT
+                        # sha back as the task's ``commit_sha``.
+                        #
+                        # The carve-out is "nothing to commit", not
+                        # "this task type never commits": a task with
+                        # real uncommitted changes still commits them.
+                        # What is skipped is the commit that would
+                        # change nothing.
+                        #
+                        # It is logged rather than passed over silently:
+                        # a reader of the execution log has to be able to
+                        # tell "the deliverable was already committed"
+                        # apart from "the commit step did not run".
+                        print(
+                            f"No repo changes to commit (working tree is "
+                            f"clean: task [{task.id}] already committed its "
+                            f"deliverable)"
+                        )
+                        if self.logger:
+                            self.logger.info(
+                                "task_checkpoint_commit_skipped",
+                                (
+                                    f"Task [{task.id}]: the working tree holds "
+                                    f"nothing to commit, so no checkpoint "
+                                    f"commit was written — an empty commit "
+                                    f"would only add a tree-equal entry to "
+                                    f"the history."
+                                ),
+                                task_id=task.id,
+                                data={"changed_files": changed_files},
+                            )
                     else:
                         self._commit_task_changes(task, changed_files)
                         print("Changes committed.")
@@ -12102,6 +12201,46 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             return None
         return (proc.stderr or proc.stdout or "").strip()
 
+    def _has_uncommitted_changes(self, task=None) -> bool:
+        """Whether the repository holds anything a commit would record.
+
+        ``GitManager.commit`` is ``git add -A`` + ``index.commit``, so on a
+        clean tree it does NOT raise — it writes a commit whose tree
+        equals its parent's.  That empty commit is what this method
+        exists to prevent, and the question has to be asked of the TREE
+        rather than of the task's change set: the tree is what the
+        commit records.  A change set that is empty because the
+        sub-agent already committed its deliverable leaves a tree that
+        a commit would change; a change set that is empty because the
+        task produced nothing leaves a tree that a commit would not.
+
+        ``Repo.is_dirty`` answers exactly that — staged changes, unstaged
+        changes, or untracked files — and it is asked of the git
+        manager rather than of the executor's own change set on purpose:
+        the change set already excludes the plan's own state files, and
+        the question here is not "is there a deliverable" but "would the
+        commit be empty".
+
+        A repository that cannot answer is treated as clean: the
+        alternative is a commit whose emptiness nobody can rule out.
+        """
+        repo = getattr(getattr(self, "git_manager", None), "repo", None)
+        if repo is None:
+            return False
+        try:
+            return bool(repo.is_dirty(untracked_files=True))
+        except Exception as exc:  # noqa: BLE001 - a broken repo is not fatal
+            task_id = getattr(task, "id", "") if task is not None else ""
+            if self.logger:
+                self.logger.warning(
+                    "task_commit_tree_state_unknown",
+                    f"Could not read the working tree state for task "
+                    f"[{task_id}]: {exc}",
+                    task_id=task_id,
+                    data={"error": str(exc)[:200]},
+                )
+            return False
+
     def _commit_task_changes(self, task: SubTask, changed_files: List[str]):
         """
         Commit changes with task checkpoint format.
@@ -12325,14 +12464,32 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             )
         if not project_dir or not Path(project_dir).exists():
             return False
+        # 2026-12-22 — the subject has to START with the tag, not merely
+        # contain it.
+        #
+        # ``git log --grep`` matches ANYWHERE in the commit message: the
+        # body as well as the subject, and — because git matches the
+        # pattern per line — a body line of its own. So a commit whose
+        # subject was "wip" and whose body merely mentioned
+        # ``[task-42]`` satisfied the old check, and this gate decides
+        # whether a task may complete with an empty diff. That is too
+        # much authority to hand to a substring.
+        #
+        # The subjects are read one by one and compared by hand, so the
+        # question asked is exactly the one the docstring states. The
+        # whole history is scanned, not a bounded prefix of it: a
+        # checkpoint commit that has fallen out of the last N commits is
+        # still a checkpoint commit.
+        #
+        # The prefix is compared as a plain string, so the ``[`` and the
+        # ``-`` in ``[task-<id>]`` need no escaping — which is what
+        # ``--fixed-strings`` (``-F``) used to buy here. ``git log
+        # --grep`` without ``-F`` would parse the prefix as a regex,
+        # and the ``[`` ``]`` would be read as a character class with an
+        # invalid range (``fatal: ... invalid character range``).
         try:
-            # ``--fixed-strings`` (``-F``) is required: the ``[task-<id>]``
-            # prefix contains ``[`` ``]`` and ``-`` which ``git log
-            # --grep`` would otherwise parse as a regex character class
-            # with an invalid range, raising ``fatal: ... invalid
-            # character range``.
             proc = subprocess.run(
-                ["git", "log", "--oneline", "-F", "--grep", f"[task-{task.id}]", "-i", "-1"],
+                ["git", "log", "--format=%s"],
                 cwd=str(project_dir),
                 capture_output=True,
                 text=True,
@@ -12342,7 +12499,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             return False
         if proc.returncode != 0:
             return False
-        return bool(proc.stdout and proc.stdout.strip())
+        prefix = f"[task-{task.id}]".lower()
+        for line in (proc.stdout or "").splitlines():
+            if line.lstrip().lower().startswith(prefix):
+                return True
+        return False
 
     # ------------------------------------------------------------------
     # Audit-style task detection (2026-08-24 dual-criterion rule)
@@ -13182,6 +13343,18 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         "did this task produce a deliverable at all", and a deliverable
         committed by an earlier attempt is still the task's deliverable.
 
+        A path another task demonstrably owns is excluded, exactly as
+        the undeclared-write gate excludes it.  The two gates ask the
+        same question about the same change set — "is this MY work" —
+        and they have to answer it the same way: tasks in one
+        micro-layer run concurrently, so a sibling that commits after
+        this task's baseline puts its file into this task's change set.
+        Counted, that sibling's commit would make a task that produced
+        nothing look productive, and the empty-diff gate would wave it
+        through.  See :meth:`_paths_owned_by_other_tasks` for what
+        "demonstrably owned" means; the attribution is conservative, so
+        an untagged commit is never taken away from anybody.
+
         Args:
             task: The :class:`SubTask` being judged.
             baseline: The commit the attempt started from.
@@ -13193,14 +13366,28 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         """
         if not baseline:
             return []
+        raw_paths = self._changed_paths_since(task, baseline)
+        other = self._paths_owned_by_other_tasks(task, baseline, raw_paths)
+        if other and self.logger:
+            self.logger.info(
+                "task_changed_paths_owned_by_other_tasks",
+                (
+                    f"Task [{task.id}]: {len(other)} changed path(s) belong to "
+                    f"other tasks; excluded from this task's change set."
+                ),
+                task_id=task.id,
+                data={"paths": sorted(other)[:20]},
+            )
         changed: list[str] = []
         seen: set[str] = set()
-        for raw in self._changed_paths_since(task, baseline):
+        for raw in raw_paths:
             path = (raw or "").strip()
             if not path:
                 continue
             norm = _normalise_repo_path(path)
             if not norm or norm in seen:
+                continue
+            if norm in other:
                 continue
             if norm in _PLAN_STATE_FILES:
                 continue

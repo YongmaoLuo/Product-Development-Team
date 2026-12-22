@@ -7552,6 +7552,28 @@ class VerificationOrchestrator:
         # verification_rerunning -> verification_running directly (skip verification phase)
         self.plan_state.transition_to("verification_running")
 
+        # 2026-12-21 (PRD decision point 0 / VP-027 migration): the round
+        # has ONE authority -- ``plan_verification.round`` -- and the
+        # caller that NAMES the round is the one that writes it.  This
+        # cycle runs the round the caller named, so that round is what
+        # the authority must carry while it runs.
+        #
+        # It used to be written by nobody on this path: the counter was
+        # advanced by the REPAIR path (``start_repair_execution``), so
+        # while round 2 ran, the authority still described round 1.  Every
+        # derivation that reads the counter (``_resolve_start_round``:
+        # "the next round is the counter plus one") then answered about
+        # the round BEFORE the one in flight, and the round a caller
+        # named was a round the authority had never heard of.
+        #
+        # The write is MONOTONIC: a placeholder round -- the signature's
+        # default of 1 -- must not write a higher counter down.  Lowering
+        # it would erase rounds the plan has already spent, which is the
+        # very defect this authority was introduced to end.
+        _current_round = int(self.plan_state.get_verification_round() or 0)
+        if int(round_number) > _current_round:
+            self.plan_state.set_verification_round(int(round_number))
+
         # Short-circuit: if the plan has no actionable tasks, there is
         # nothing to verify. Returning a passed report immediately prevents
         # the verification pipeline from burning LLM tokens / hanging on VPs

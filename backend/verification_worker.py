@@ -619,33 +619,63 @@ class FactVerifRepo:
     round judging its own verification points needs to see the verdicts
     it has already reached; the history of the rounds before it is the
     parent's business, and the parent is the one that judges the round.
+
+    Since 2026-12-20 the round's own view and the **cross-round history**
+    are two separate things, and they are never mixed:
+
+    * the **current-round view** (:meth:`_load_resume_verdicts` /
+      ``summary()["verdicts"]``) — what this round has already concluded.
+      An older round's verdict says nothing about this one, so it never
+      enters this view: a PASSED from another round must not become this
+      round's "already verified".
+    * the **cross-round history** (:meth:`_load_all_verdicts` /
+      ``summary()["all_verdicts"]``) — every verdict the parent handed
+      over, each keeping the round it was reached in.  The executor
+      buckets the history by that stamp, and the reuse judgement reads
+      the previous round's bucket out of it.  A stamp rewritten here would
+      make the previous round's conclusion look like this round's own.
+
+    Since 2026-12-21 the history reaches a **fresh** round too: a round
+    that is not a resume has concluded nothing itself, but the earlier
+    rounds' conclusions are exactly what the cross-round reuse judgement
+    reads.  A fresh round's *own* view stays empty — it has skipped
+    nothing yet.
     """
 
     def __init__(self, context: "WorkerContext") -> None:
         self._context = context
+        self._history: List[Dict[str, Any]] = self._load_all_verdicts()
         self._verdicts: List[Dict[str, Any]] = self._load_resume_verdicts()
         self._progress: Dict[str, Any] = {}
         self._results: Optional[Dict[str, Any]] = None
 
-    def _load_resume_verdicts(self) -> List[Dict[str, Any]]:
-        """The verdicts this round had already persisted when it resumed.
+    def _read_resume_verdict_entries(self) -> List[Dict[str, Any]]:
+        """The verdicts the parent handed over — the well-formed ones.
 
-        A fresh round (``resume=False``) starts from an empty table, exactly
-        as before.  On a resume the parent has copied this round's verdicts
-        out of the state database's ``plan_verification.verdicts`` into a
-        JSON file and named it in :data:`ENV_RESUME_VERDICTS`; reading it
-        here is what lets the executor's own hydration see the verdicts the
-        previous worker process produced before it was interrupted.
+        The parent has copied the persisted verdicts out of the state
+        database's ``plan_verification.verdicts`` into a JSON file and
+        named it in :data:`ENV_RESUME_VERDICTS`; reading it here is what
+        lets the executor see the conclusions the earlier rounds reached
+        (and, on a resume, what the interrupted worker process already
+        decided).
 
-        The file is filtered to ``round == config.round`` defensively and
-        the loaded verdicts are **not** emitted as facts: they are history
-        the parent already holds, not something this worker just decided.
-        A missing or unreadable file means "nothing to resume from" — the
-        round then runs its verification points from scratch, which is the
-        safe direction.
+        2026-12-21（缺陷 2）：读它**不再**看 ``resume`` 标志。一轮不是续跑
+        时它自己还没结论，但**更早几轮**的结论必须到达它 —— 跨轮复用的判据
+        读的就是那一份；读不到，复用永远是 0。
+
+        An entry that is not a dict, or that carries no readable round, is
+        **skipped**: a broken handover must not take the round down, and
+        the round then sees less history — the safe direction.  A missing
+        or unreadable file means "nothing was handed over"; the round then
+        runs its verification points from scratch, which is the safe
+        direction too.
+
+        The entries come back as copies, and their ``round`` stamp is
+        kept exactly as it was written: the stamp is what tells the rounds
+        apart, and rewriting it here would lose that.
         """
         config = self._context.config
-        if not config.resume or config.resume_verdicts is None:
+        if config.resume_verdicts is None:
             return []
         try:
             raw = json.loads(
@@ -657,16 +687,67 @@ class FactVerifRepo:
             raw = list(raw.values())
         if not isinstance(raw, list):
             return []
-        round_no = int(config.round)
-        loaded: List[Dict[str, Any]] = []
+        entries: List[Dict[str, Any]] = []
         for entry in raw:
             if not isinstance(entry, dict):
                 continue
             try:
+                int(entry.get("round"))
+            except (TypeError, ValueError):
+                continue
+            entries.append(dict(entry))
+        return entries
+
+    def _load_all_verdicts(self) -> List[Dict[str, Any]]:
+        """**Every** verdict the parent handed over, each with its round.
+
+        This is the cross-round history: the conclusions of the rounds
+        before this one, next to this round's own handed-over verdicts,
+        each stamped with the round it was reached in.  Nothing is
+        filtered out here and no stamp is rewritten — the executor buckets
+        the history by that stamp, so a history that lost it could not be
+        told apart from this round's own conclusions.
+
+        2026-12-21（缺陷 2）：一轮**不是**续跑时它也**有**历史 —— 更早几轮
+        的结论正是跨轮复用的输入。没有它，复用永远是 0。
+        """
+        return self._read_resume_verdict_entries()
+
+    def _load_resume_verdicts(
+        self, round_no: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """**This round's** view of the verdicts that were handed over.
+
+        A fresh round (``resume=False``) starts from an empty table: it has
+        concluded nothing yet, so there is nothing of its own to resume
+        from.  On a resume the parent has copied this round's verdicts out
+        of the state database's ``plan_verification.verdicts`` into a JSON
+        file and named it in :data:`ENV_RESUME_VERDICTS`; reading it here
+        is what lets the executor's own hydration see the verdicts the
+        previous worker process produced before it was interrupted.
+
+        The view is filtered to ``round_no`` — this round by default — and
+        the loaded verdicts are **not** emitted as facts: they are history
+        the parent already holds, not something this worker just decided.
+
+        The other rounds' verdicts are not thrown away: they are the
+        cross-round history (:meth:`_load_all_verdicts`), and mixing them
+        into this view would let an older round's PASSED speak for this
+        round.
+        """
+        if not self._context.config.resume:
+            # 一轮不是续跑：它自己的结论表从空开始。
+            return []
+        wanted = int(
+            self._context.config.round if round_no is None else round_no
+        )
+        loaded: List[Dict[str, Any]] = []
+        for entry in self._history:
+            try:
                 entry_round = int(entry.get("round"))
             except (TypeError, ValueError):
                 continue
-            if entry_round != round_no:
+            if entry_round != wanted:
                 continue
             loaded.append(dict(entry))
         return loaded
@@ -714,10 +795,19 @@ class FactVerifRepo:
         )
 
     def summary(self, plan_id: str) -> Dict[str, Any]:
-        """What this round knows about itself."""
+        """What this round knows about itself.
+
+        ``verdicts`` is **this round's** view of the handed-over verdicts
+        (plus the ones this round has reached since); ``all_verdicts``
+        is the **handed-over** history — every round's verdicts, each
+        keeping the round it was reached in.  The two are separate on
+        purpose: the first is what this round may skip, the second is
+        what the reuse judgement reads.
+        """
         return {
             "round": int(self._context.config.round),
             "verdicts": list(self._verdicts),
+            "all_verdicts": list(self._history),
             "progress_state": dict(self._progress),
             "runtime_state": {"pending_vps": []},
             "executor_state": {},

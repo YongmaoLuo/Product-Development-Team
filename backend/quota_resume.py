@@ -56,6 +56,20 @@ the window therefore always reads as open, and a parked plan is revived
 straight back into the wall it just hit (the 2026-12-19 loop).  A
 deployment with no routing table dispatches without tier limits, so
 there the whole map IS the fleet and the whole-map answer stands.
+
+The **verdict** has one more rule, and it is the rule above read the
+other way round: only a reading that was *taken* may open the window.
+A provider CC Switch could not meter reports a reading whose
+``exhausted`` flag is false — the budget is not *known* to be spent,
+so the flag does not say it is spent — and a reading that says nothing
+read as "there is room" revives the plan straight back into the wall.
+So an unreadable reading is never evidence, whatever its other flags
+say.
+
+And the plan's own **wait** is a floor under the revival: the plan
+parked because the provider had no room, and it recorded how long that
+room stays gone.  No probe answers before that moment, however open the
+window looks.
 """
 from __future__ import annotations
 
@@ -63,9 +77,10 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from fastapi import HTTPException
 
@@ -134,6 +149,34 @@ _LAST_ATTEMPT: dict = {}
 #: reason leaves no reason behind.
 _LAST_REFUSAL_REASON: dict = {}
 
+#: Why each plan was last left parked for a reason of its own, by plan
+#: id.
+#:
+#: It exists so that a condition which does not change from tick to
+#: tick is said once and then stays quiet.  A provider whose meter
+#: stays unreadable is such a condition: the sweep runs every thirty
+#: seconds, and a line written every thirty seconds would bury the one
+#: line that matters under the line that repeats.
+_LAST_PARK_REASON: dict = {}
+
+#: The shape CC Switch gives a provider it could not meter
+#: (``provider_order.SHAPE_UNREADABLE``).
+#:
+#: It is spelled out here rather than imported so that this module
+#: keeps no import-time dependency on the provider reader.  The two
+#: constants must agree; this one says where it comes from.
+UNREADABLE_SHAPE = "unreadable"
+
+#: The reason a plan is left parked when every candidate provider's
+#: reading could not be taken.
+#:
+#: It is not an error and it is not a failure: the provider's meter
+#: was unreadable, the plan waits for a reading that says something,
+#: and that wait has no upper bound — an unreadable meter says nothing
+#: about when it will come back.  The provider's quota is
+#: infrastructure, and infrastructure waits.
+UNREADABLE_REASON = "quota_unreadable"
+
 
 @dataclass(frozen=True)
 class ParkedPlan:
@@ -152,6 +195,60 @@ class ParkedPlan:
     #: without one is still a parked plan; it is only a parked plan
     #: that the start path cannot be given a directory for.
     project_dir: Optional[str] = None
+    #: How long the plan's own quota wait asked for, in seconds.
+    #:
+    #: It is the floor on when the plan may be revived: the plan parked
+    #: because the provider had no room, and the reading that parks it
+    #: says how long that room stays gone.  Zero — the default — means
+    #: the plan recorded no wait at all, and the sweep answers it the
+    #: way it answered it before this rule existed.
+    #:
+    #: ``None`` is a different thing from zero: it says the record
+    #: carried a wait that nobody could read — a word where a number
+    #: belonged, a negative number, a NaN — and a wait of unknown
+    #: length is not a wait of no length.  The sweep keeps such a plan
+    #: parked.
+    wait_sec: Optional[float] = 0.0
+    #: The moment the plan was parked, as a number of seconds.
+    #:
+    #: The wait counts from this moment, so a plan that records a wait
+    #: without recording when it parked has no deadline to count to.
+    #: ``None`` says exactly that: the record does not say.
+    parked_at: Optional[float] = None
+    #: Was the window measured at all?
+    #:
+    #: ``True`` says the record carries a measured wait; ``False`` says
+    #: the window was never measured — the record says so itself, or the
+    #: wait it carries is unreadable.  ``None`` — the default — says
+    #: the record says nothing about it, which is how a plan parked
+    #: before this rule existed is read.
+    wait_known: Optional[bool] = None
+
+
+def _entry_unreadable(entry: Any) -> bool:
+    """Could this provider's meter not be read?
+
+    Two signals say the same thing, and each of them says it on its
+    own: the ``unreadable`` flag, and the ``unreadable`` shape.  A
+    reading that carries one of them says nothing at all about the
+    budget behind it.
+    """
+    if getattr(entry, "unreadable", False):
+        return True
+    shape = getattr(entry, "shape", None)
+    return isinstance(shape, str) and shape.strip().lower() == UNREADABLE_SHAPE
+
+
+def _entry_usable(entry: Any) -> bool:
+    """Does this reading say, affirmatively, that the window is open?
+
+    A reading that could not be taken is not a window that opened, and
+    a shut window is not one either.  Only a reading that was taken and
+    says the budget is not spent is evidence of a recovery.
+    """
+    if _entry_unreadable(entry):
+        return False
+    return not bool(getattr(entry, "exhausted", False))
 
 
 def quota_recovered(
@@ -179,12 +276,19 @@ def quota_recovered(
 
     ``None`` keeps the old whole-map answer for callers that have no
     provider set to narrow it by.
+
+    A reading that could not be taken is never a recovery, in either
+    scope.  CC Switch reports a provider it could not meter with
+    ``exhausted=False``: the budget is not *known* to be spent, so the
+    flag does not say it is spent.  Read that default as "there is
+    room", the plan is revived straight back into the wall it just hit
+    — and it parks again on the next tick, forever.
     """
     if not quota_map:
         return False
     if providers is None:
         for entry in quota_map.values():
-            if not getattr(entry, "exhausted", False):
+            if _entry_usable(entry):
                 return True
         return False
 
@@ -192,9 +296,41 @@ def quota_recovered(
     for name, entry in quota_map.items():
         if str(name).strip() not in allowed:
             continue
-        if not getattr(entry, "exhausted", False):
+        if _entry_usable(entry):
             return True
     return False
+
+
+def _reading_unreadable(
+    quota_map: Optional[Mapping[str, Any]],
+    providers: Optional[Iterable[str]] = None,
+) -> bool:
+    """Is every candidate provider's reading unreadable?
+
+    "Unreadable" is not "exhausted": it says the meter could not be
+    read, so the reading carries no verdict at all.  When *every*
+    candidate says that, the sweep has nothing to act on, and the one
+    thing it can say is why.
+
+    The candidates are the same ones :func:`quota_recovered` judges:
+    the routed providers when there are any, the whole map otherwise.
+    An empty answer is not "unreadable" — it is "no reading", which
+    has always been the empty answer.
+    """
+    if not quota_map:
+        return False
+    if providers is None:
+        candidates = list(quota_map.values())
+    else:
+        allowed = {str(name).strip() for name in providers}
+        candidates = [
+            entry
+            for name, entry in quota_map.items()
+            if str(name).strip() in allowed
+        ]
+    if not candidates:
+        return False
+    return all(_entry_unreadable(entry) for entry in candidates)
 
 
 def _routed_provider_names() -> List[str]:
@@ -270,6 +406,105 @@ def _is_parked(row, status_keys, reason_keys) -> bool:
     return status == QUOTA_PARK_REASON
 
 
+#: The key the verification side parks its own metadata under.  It is
+#: the repository's constant — the writer and the reader have to agree
+#: on one name, and the writer's name is the authority — so the
+#: constant is imported where it is needed.  This copy is the fallback
+#: for the case where the import is not available: a reader that cannot
+#: find the key finds no metadata, which is the reading of a row that
+#: carries none.
+_QUOTA_PARK_DETAIL_KEY = "quota_park"
+
+
+def _quota_park_detail_key() -> str:
+    """The key the verification side parks its metadata under."""
+    try:
+        from state_machine.repositories.verification_repository import (
+            QUOTA_PARK_DETAIL_KEY,
+        )
+    except Exception:  # noqa: BLE001 — an unreadable key is no key
+        return _QUOTA_PARK_DETAIL_KEY
+    return QUOTA_PARK_DETAIL_KEY
+
+
+def _runtime_state_blob(raw: Any) -> Dict[str, Any]:
+    """The row's ``runtime_state``, as an object.
+
+    The column holds a JSON blob.  A blob that cannot be read — a row
+    written before the column was filled in, a truncated write, a value
+    that is not JSON at all — is an empty object rather than an
+    exception: a plan whose runtime state cannot be read is a plan
+    with no runtime state, and the reader never raises.
+    """
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        blob = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return dict(blob) if isinstance(blob, Mapping) else {}
+
+
+def _wait_is_readable(value: Any) -> bool:
+    """Can this wait be read as a number of seconds?
+
+    A wait nobody can read says nothing about how long the provider's
+    room stays gone, and it is not the same thing as a wait of zero:
+    zero is a measurement — the room is back now — while a word, a
+    negative number or a NaN is the *absence* of a measurement.  The
+    difference is the whole point, because the first may revive a plan
+    and the second must not.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return False
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return False
+    return seconds >= 0.0
+
+
+def _verification_park_window(row: Any) -> Tuple[Optional[float], Optional[float], Optional[bool]]:
+    """The wait window the verification row's own park record carries.
+
+    The verification side parks itself and writes the park's metadata
+    into its own row (``runtime_state`` → ``quota_park``): how long
+    the wait is, since when it was parked, and whether that wait was
+    measured at all.  Reading it back is what makes the window a floor
+    instead of a suggestion — a reader that dropped it revived the
+    round on the first tick, straight back into the wall it had just
+    hit.
+
+    A row that carries no park record says nothing about a window and
+    is read the way it was read before the wait existed: no wait, no
+    moment, no deadline.  A row that carries a record whose wait
+    nobody can read is a different case: the wait is of unknown
+    length, and an unknown length is not a length of zero.
+    """
+    blob = _runtime_state_blob(_read(row, "runtime_state"))
+    detail = blob.get(_quota_park_detail_key())
+    if not isinstance(detail, Mapping):
+        return 0.0, None, None
+    raw = detail.get("wait_sec")
+    readable = _wait_is_readable(raw)
+    known = detail.get("wait_known")
+    if known is None:
+        # A record written before the flag existed: the wait itself is
+        # the only witness to whether it was measured.
+        known = readable
+    else:
+        # The flag may only take the window *down*: a record that
+        # claims a measured wait and carries an unreadable one is a
+        # record nobody can trust.
+        known = bool(known) and readable
+    wait_sec = float(raw) if readable else None
+    return wait_sec, _marker_moment(detail.get("at")), known
+
+
 def select_parked_plans(execution_rows=None, verification_rows=None) -> List[ParkedPlan]:
     selected: dict = {}
     for row in execution_rows or ():
@@ -291,8 +526,18 @@ def select_parked_plans(execution_rows=None, verification_rows=None) -> List[Par
         plan_id = _text(row, ("plan_id",))
         if not plan_id or plan_id in selected:
             continue
+        # The verification side parks itself in its own row, so the row
+        # is where its window comes from: the wait it recorded, the
+        # moment it parked, and whether that wait was measured at all.
+        wait_sec, parked_at, wait_known = _verification_park_window(row)
         selected[plan_id] = ParkedPlan(
-            plan_id, KIND_VERIFICATION, _number(row, _VERIFICATION_ROUND_KEYS), QUOTA_PARK_REASON
+            plan_id=plan_id,
+            kind=KIND_VERIFICATION,
+            round=_number(row, _VERIFICATION_ROUND_KEYS),
+            reason=QUOTA_PARK_REASON,
+            wait_sec=wait_sec,
+            parked_at=parked_at,
+            wait_known=wait_known,
         )
     return sorted(selected.values(), key=lambda entry: entry.plan_id)
 
@@ -325,11 +570,18 @@ _EXECUTION_COLUMNS = ("plan_id", "exec_status", "stop_reason", "project_dir")
 #: ``verification_status`` / ``verification_stop_reason`` — and the
 #: round number travels with them, because the resumed round *is* the
 #: round that stopped.
+#:
+#: ``runtime_state`` travels with them because the verification side
+#: parks itself in its own row: the row carries the park's own
+#: metadata — how long the wait is, since when, and whether that wait
+#: was measured at all.  A reader that left the column out saw a
+#: parked round with no window and revived it on the first tick.
 _VERIFICATION_COLUMNS = (
     "plan_id",
     "verification_status",
     "verification_stop_reason",
     "round",
+    "runtime_state",
 )
 
 #: The whole-table read of the executions.
@@ -337,8 +589,8 @@ _EXECUTION_SQL = "SELECT plan_id, exec_status, stop_reason, project_dir FROM pla
 
 #: The whole-table read of the verification rounds.
 _VERIFICATION_SQL = (
-    "SELECT plan_id, verification_status, verification_stop_reason, round "
-    "FROM plan_verification"
+    "SELECT plan_id, verification_status, verification_stop_reason, round, "
+    "runtime_state FROM plan_verification"
 )
 
 
@@ -465,6 +717,172 @@ def read_parked_plans(conn=None) -> List[ParkedPlan]:
         _close_quietly(owned)
 
 
+def _read_quota_marker(plan_id: str) -> Dict[str, Any]:
+    """The plan's own capacity marker; ``{}`` when there is none.
+
+    The execution side parks itself in the plan's ``tasks.json``: the
+    marker says *why* the run stopped and *how long* the provider's
+    room stays gone.  The durable row says the plan is parked, but it
+    has no column for the wait — so the wait is read back from the
+    marker, through the one reader the product has for markers
+    (:func:`capacity_wait.parse_capacity_marker`).
+
+    The plan's directory is resolved the way every other part of the
+    product resolves it — through ``server._plan_dir`` — so the reader
+    follows the same override and the same guard against a plan id that
+    is not a leaf.
+
+    A marker that cannot be read is no marker: the answer is the empty
+    one, and the plan is read the way it was read before the wait
+    existed — no wait, no moment, no deadline.
+    """
+    try:
+        import server as _server
+        from capacity_wait import parse_capacity_marker
+
+        raw = (_server._plan_dir(plan_id) / "tasks.json").read_text(encoding="utf-8")
+        marker = parse_capacity_marker(json.loads(raw))
+    except Exception:  # noqa: BLE001 — an unreadable plan carries no wait
+        return {}
+    return dict(marker) if isinstance(marker, dict) else {}
+
+
+def _marker_moment(value: Any) -> Optional[float]:
+    """The moment the marker records, as a number of seconds.
+
+    The marker writes the moment as an ISO stamp and the sweep counts
+    from it in seconds, so the stamp is turned into the number the
+    deadline is computed from.  A stamp that names a timezone is read
+    in that timezone; a stamp that does not is read as the local time
+    it was written in — which is how the executor writes it.
+
+    A stamp nobody can read is no moment: the plan then carries no
+    deadline, which is the way a plan parked before the moment was
+    recorded is read.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        # ``datetime.fromisoformat`` did not read a trailing "Z"
+        # before Python 3.11, and the marker writes one.
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _park_metadata(plan_id: str) -> Tuple[float, Optional[float]]:
+    """The wait and the moment the plan's own marker records.
+
+    Both come from the marker, and both are optional: a marker that
+    says nothing about the wait leaves the plan with no window, and a
+    marker that says nothing about the moment leaves it with no
+    deadline to count to.
+
+    The wait is reported as a number, the way it has always been
+    reported: a marker that carries a wait nobody can read reports a
+    wait of zero seconds here, and :func:`_park_window` is where the
+    difference between "no wait" and "a wait nobody can read" is kept.
+    """
+    wait_sec, parked_at, _known = _park_window(plan_id)
+    return _normalized_wait_sec(wait_sec), parked_at
+
+
+def _park_window(plan_id: str) -> Tuple[Optional[float], Optional[float], Optional[bool]]:
+    """The wait, the moment and the "was it measured" flag of a park.
+
+    The execution side parks itself in the plan's ``tasks.json``
+    marker, so that is where its wait is read from.  Three answers are
+    possible, and they are three different facts:
+
+    * **no marker at all** — the plan says nothing about a window, and
+      it is read the way it was read before the wait existed: no wait,
+      no moment, no deadline;
+    * **a marker with a readable wait** — the wait is the measurement,
+      and it is the floor under the revival;
+    * **a marker whose wait nobody can read** — a word where a number
+      belonged, a negative number, a NaN.  That is a wait of unknown
+      length, and an unknown length is not a length of zero: the plan
+      keeps waiting until somebody measures the window again.
+
+    The marker also carries a flag saying whether the wait was measured
+    at all, because the number cannot say it: the writer has to write a
+    number it can write (a marker that raised would be a crash instead
+    of a park), so a wait nobody could read comes back as a normalised
+    zero — and a normalised zero is both "the provider asked for no
+    wait" and "nobody measured one".  The flag may only take the
+    window *down*: a marker that claims a measured wait and carries an
+    unreadable one is a marker nobody can trust.  A marker written
+    before the flag existed is read the way it was read before — the
+    wait itself is the only witness to whether it was measured.
+    """
+    marker = _read_quota_marker(plan_id)
+    if not marker:
+        return 0.0, None, None
+    raw = marker.get("wait_sec")
+    parked_at = _marker_moment(marker.get("at"))
+    readable = _wait_is_readable(raw)
+    known = marker.get("wait_known")
+    if known is None:
+        # A marker written before the flag existed: the wait itself is
+        # the only witness to whether it was measured.
+        known = readable
+    else:
+        # The flag may only take the window *down*: a marker that
+        # claims a measured wait and carries an unreadable one is a
+        # marker nobody can trust.
+        known = bool(known) and readable
+    if not readable:
+        return None, parked_at, False
+    return float(raw), parked_at, known
+
+
+def _with_park_metadata(plans: Sequence[ParkedPlan]) -> List[ParkedPlan]:
+    """Give each plan the wait window its own record carries.
+
+    Both kinds of park have a record that carries their window, and
+    the two records are not the same thing:
+
+    * the **execution** side parks itself in the plan's ``tasks.json``
+      marker, so that is where its wait is read from;
+    * the **verification** side parks itself in its own row, and the
+      row's ``runtime_state`` is where its wait is — so the window is
+      already on the plan when it arrives here, and the marker path is
+      not its record.
+
+    A plan whose record says nothing keeps the defaults — no wait, no
+    moment — and is therefore read the way it was read before this
+    rule existed.
+    """
+    try:
+        filled: List[ParkedPlan] = []
+        for plan in plans:
+            if plan.kind == KIND_VERIFICATION:
+                # The verification side's record is its own row, and the
+                # window came with the plan.  Reading the marker here
+                # would be reading the wrong record: a verification
+                # round has no marker, and one that had one would lose
+                # the window it was parked with.
+                filled.append(plan)
+                continue
+            wait_sec, parked_at, wait_known = _park_window(plan.plan_id)
+            filled.append(
+                replace(
+                    plan,
+                    wait_sec=wait_sec,
+                    parked_at=parked_at,
+                    wait_known=wait_known,
+                )
+            )
+        return filled
+    except Exception:  # noqa: BLE001 — the read never raises
+        return list(plans)
+
+
 def _read_parked_plans(conn) -> List[ParkedPlan]:
     """The whole-table read, on a connection the caller owns."""
     try:
@@ -472,7 +890,9 @@ def _read_parked_plans(conn) -> List[ParkedPlan]:
         verification_rows = _fetch_rows(conn, _VERIFICATION_SQL, _VERIFICATION_COLUMNS)
     except Exception:  # noqa: BLE001
         return []
-    return select_parked_plans(execution_rows, verification_rows)
+    return _with_park_metadata(
+        select_parked_plans(execution_rows, verification_rows)
+    )
 
 
 def plan_parked(conn, plan_id) -> bool:
@@ -861,12 +1281,32 @@ def _default_probe() -> Mapping[str, Any]:
         return {}
 
 
+def _fixture_entry(payload: Mapping[str, Any]) -> SimpleNamespace:
+    """One provider's reading out of a fixture payload.
+
+    The reading keeps the two markers that say "this meter could not be
+    read": ``unreadable`` and ``shape``.  Dropping them would make an
+    unreadable provider look like an open one — the fixture would then
+    be able to say the opposite of what it was written to say.
+    """
+    return SimpleNamespace(
+        exhausted=bool(payload.get("exhausted", False)),
+        unreadable=bool(payload.get("unreadable", False)),
+        shape=payload.get("shape"),
+    )
+
+
 def _fixture_reading(path: str) -> Mapping[str, Any]:
     """Read the quota reading out of the fixture file.
 
     A missing file, an unreadable file, a file that is not JSON, and a
     file whose top level is not an object all answer the empty
     reading.  So does an object whose entries carry no reading at all.
+
+    The reading keeps the markers that say the meter could not be read
+    (``unreadable`` and ``shape``).  A fixture that could not say
+    "unreadable" would be able to say only half of the truth — the half
+    that opens windows.
     """
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -876,15 +1316,17 @@ def _fixture_reading(path: str) -> Mapping[str, Any]:
     if not isinstance(payload, dict):
         return {}
 
-    if "exhausted" in payload:
-        return {"fixture": SimpleNamespace(exhausted=bool(payload["exhausted"]))}
+    if "exhausted" in payload or "unreadable" in payload or "shape" in payload:
+        return {"fixture": _fixture_entry(payload)}
 
     reading: dict = {}
     for name, value in payload.items():
         if isinstance(value, bool):
-            reading[name] = SimpleNamespace(exhausted=value)
+            reading[name] = SimpleNamespace(
+                exhausted=value, unreadable=False, shape=None
+            )
         elif isinstance(value, dict):
-            reading[name] = SimpleNamespace(exhausted=bool(value.get("exhausted", False)))
+            reading[name] = _fixture_entry(value)
     return reading
 
 
@@ -920,6 +1362,110 @@ def _in_cooldown(plan_id: str, now: float) -> bool:
     return elapsed < MIN_RETRY_SEC
 
 
+def _normalized_wait_sec(value: Any) -> float:
+    """The wait a plan recorded, as a non-negative number of seconds.
+
+    A missing, malformed, negative or NaN value is zero: a plan whose
+    record says nothing about the wait carries no window, and the sweep
+    answers it the way it answered it before this rule existed.  A
+    value that is merely huge is kept as it is — a wait of a whole
+    afternoon is a wait, and it is compared rather than rounded.
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return 0.0
+    if seconds < 0.0:
+        return 0.0
+    return seconds
+
+
+def _wait_window_elapsed(plan: ParkedPlan, now: float) -> bool:
+    """Has the plan's own quota wait run out?
+
+    The wait is a hard floor.  The plan parked because the provider had
+    no room, and the reading that parks it says how long that room
+    stays gone; a probe that answers "there is room again" before that
+    moment is not evidence, it is the reading of a provider that has
+    not recharged yet.  So the plan waits.
+
+    The boundary belongs to the deadline: at exactly the moment the
+    wait runs out the plan may be revived, and after it the plan is
+    revived like any other parked plan.
+
+    The answer is conservative wherever the record is not clear.
+    "I do not know how long this takes" and "this takes no time" are
+    different facts, and only the second one may revive a plan:
+
+    * a record that says the window was never measured keeps the plan
+      parked;
+    * a wait nobody can read — a word, a negative number, a NaN —
+      keeps the plan parked, because a wait of unknown length is not a
+      wait of no length.
+
+    A plan that recorded no wait at all — or a measured wait of zero,
+    or a wait with no moment to count from — carries no window, and
+    the sweep answers it the way it answered every parked plan before
+    this rule existed.
+
+    The clock is the wall clock throughout: ``now`` is the moment the
+    sweep is running at, and the deadline is counted from the moment
+    the plan parked, both on that one clock.  Mixing a monotonic clock
+    into the comparison would move the deadline, and a deadline that
+    moves is a floor that does not hold.
+    """
+    if plan.wait_known is False:
+        # The record says the window was never measured.
+        return False
+    if not _wait_is_readable(plan.wait_sec):
+        # A wait nobody can read is a wait of unknown length.
+        return False
+    wait_sec = float(plan.wait_sec)
+    if wait_sec <= 0.0:
+        return True
+    parked_at = plan.parked_at
+    if parked_at is None:
+        return True
+    try:
+        deadline = float(parked_at) + wait_sec
+    except (TypeError, ValueError):
+        return True
+    if deadline != deadline:  # NaN
+        return True
+    try:
+        return float(now) >= deadline
+    except (TypeError, ValueError):
+        return True
+
+
+def _report_unreadable(parked: Sequence[ParkedPlan]) -> None:
+    """Say, once, that the reading could not be read.
+
+    The condition does not change from tick to tick, so the line is
+    written when it changes and not before: a sweep that wrote one
+    every thirty seconds would bury the line that matters under the
+    line that repeats.
+
+    The plan waits, and it waits without an upper bound.  An unreadable
+    meter says nothing about when it will come back, so there is no
+    deadline to count down to, nothing to escalate, and nobody to
+    escalate to: the provider's quota is infrastructure, and
+    infrastructure waits.
+    """
+    for plan in parked:
+        if _LAST_PARK_REASON.get(plan.plan_id) == UNREADABLE_REASON:
+            continue
+        _LAST_PARK_REASON[plan.plan_id] = UNREADABLE_REASON
+        log.warning(
+            "quota_resume_skipped plan=%s kind=%s reason=%s",
+            plan.plan_id,
+            plan.kind,
+            UNREADABLE_REASON,
+        )
+
+
 def run_resume_sweep(
     conn=None,
     probe=None,
@@ -935,11 +1481,16 @@ def run_resume_sweep(
     1. *Who is parked?*  The table is read first, and an empty table
        ends the sweep — no probe is sent, nothing is started.
     2. *Is the quota window open again?*  The probe answers that.  A
-       reading that is empty, or one where every provider is still
-       exhausted, is the answer "still shut", and nothing is started.
+       reading that is empty, one where every provider is still
+       exhausted, and one where every provider's meter could not be
+       read are all the answer "still shut", and nothing is started.
+       A reading that could not be taken says so in the log, because
+       "the meter was unreadable" and "the budget is spent" are
+       different answers to the operator's question.
     3. *Who can be revived?*  Each parked plan that is not inside its
-       retry window is handed to the start path that owns its kind of
-       work, and the answer is read.
+       retry window, and whose own recorded wait has run out, is handed
+       to the start path that owns its kind of work, and the answer is
+       read.
 
     The two lines R4 asks for are written here, and they are kept
     apart: ``quota_recovered_resume`` says a revival happened, and
@@ -994,6 +1545,7 @@ def run_resume_sweep(
     routed = _routed_provider_names()
     if routed:
         recovered = quota_recovered(reading, providers=routed)
+        candidates: Optional[Iterable[str]] = routed
     else:
         # No routing table (routing disabled, or the table could not be
         # read): the dispatch runs the legacy path, which is not tier
@@ -1006,12 +1558,29 @@ def run_resume_sweep(
             len(parked),
         )
         recovered = quota_recovered(reading)
+        candidates = None
     if not recovered:
+        if _reading_unreadable(reading, providers=candidates):
+            # Every candidate's meter could not be read, so the reading
+            # carries no verdict at all.  The plan waits for a reading
+            # that says something, and the reason it waits is written
+            # down — once.
+            _report_unreadable(parked)
         return []
+    # The reading said something, so whatever the plans were left
+    # parked for is over.  A new episode of it must be said again.
+    for plan in parked:
+        _LAST_PARK_REASON.pop(plan.plan_id, None)
 
     stamp = time.time() if now is None else _as_clock(now)
     revived: List[str] = []
     for plan in parked:
+        if not _wait_window_elapsed(plan, stamp):
+            # The plan's own quota wait has not run out yet.  The
+            # reading says the window is open; the plan says the
+            # provider's room is not back until later, and the plan's
+            # own record is the one that knows when.
+            continue
         if _in_cooldown(plan.plan_id, stamp):
             # Attempted too recently.  The window exists so that a
             # plan whose revival is refused does not fill the log

@@ -63,6 +63,8 @@ import json
 import logging
 import sqlite3
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +74,9 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+# ``server`` resolves the plan directory the execution side parks
+# itself in, so the sweep reads the marker's window from there.
+import server  # noqa: E402
 import quota_resume  # noqa: E402
 from quota_resume import ParkedPlan  # noqa: E402
 from state_machine.db import schema as _schema  # noqa: E402
@@ -133,6 +138,36 @@ def _seed_verification(
     )
 
 
+def _seed_verification_park(
+    conn: sqlite3.Connection,
+    plan_id: str,
+    detail: dict,
+    round: int = 2,
+) -> None:
+    """Write one parked ``plan_verification`` row that carries its detail.
+
+    The verification side parks itself and writes the park's own
+    metadata — how long the wait is, and since when — into the row's
+    ``runtime_state``.  A seed that leaves ``runtime_state`` empty is a
+    park that recorded nothing, which is a different case from a park
+    that recorded a window; this helper is how the two are told apart.
+    """
+    conn.execute(
+        "INSERT OR REPLACE INTO plan_verification "
+        "(plan_id, verification_status, round, verification_stop_reason, "
+        "runtime_state, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            plan_id,
+            "waiting_for_quota",
+            round,
+            "waiting_for_quota",
+            json.dumps({"quota_park": detail}, ensure_ascii=False),
+            _STAMP,
+        ),
+    )
+
+
 def _open_window():
     """A provider whose quota window is open again."""
     return SimpleNamespace(exhausted=False)
@@ -155,6 +190,20 @@ def _clear_the_retry_ledger():
     quota_resume._LAST_ATTEMPT.clear()
     yield
     quota_resume._LAST_ATTEMPT.clear()
+
+
+@pytest.fixture(autouse=True)
+def _clear_the_park_reason_ledger():
+    """The park-reason ledger is module state too, and it starts empty.
+
+    It remembers why a plan was last left parked, so that a condition
+    which does not change is said once.  A case that left an entry
+    behind would silence the next case's line — and the next case
+    would then be asserting on a ledger it does not own.
+    """
+    quota_resume._LAST_PARK_REASON.clear()
+    yield
+    quota_resume._LAST_PARK_REASON.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -881,3 +930,578 @@ def test_sweep_never_asks_for_a_probe_when_nothing_is_parked(monkeypatch):
 
     assert quota_resume.run_resume_sweep(conn=conn, probe=probe, now=1000.0) == []
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# A reading that could not be taken is not a window that opened
+# ---------------------------------------------------------------------------
+#
+# The defect, at the level of the predicate.  CC Switch reports a
+# provider it could not meter as a reading whose ``exhausted`` flag is
+# false — the budget is not *known* to be spent, so the flag does not
+# say it is spent.  Read that default as "there is room", the reading
+# revives a plan straight back into the wall it just hit, and the plan
+# parks again on the next tick, forever.
+#
+# So the two signals that say "this meter could not be read" are both
+# refusals, and each of them refuses on its own.
+
+
+def test_quota_recovered_unreadable_is_not_recovery():
+    """A reading that could not be taken is not an open window.
+
+    ``exhausted=False`` on an unreadable reading does not mean "there
+    is room": it means nobody could tell.  Treating the default as
+    evidence is what revived the plan into the wall.
+    """
+    reading = {
+        "deepseek": SimpleNamespace(
+            exhausted=False, unreadable=True, shape="unreadable"
+        ),
+    }
+
+    assert quota_resume.quota_recovered(reading) is False, (
+        "an unreadable reading carries no verdict — it must not open the "
+        "window"
+    )
+
+
+def test_quota_recovered_shape_unreadable_rejected():
+    """The shape refuses on its own, with no flag beside it.
+
+    The flag and the shape are two spellings of the same fact, and a
+    reading may carry one without the other.  A reading that says
+    "unreadable" in its shape and nothing else is just as unreadable,
+    so it is refused just as firmly.
+    """
+    reading = {
+        "deepseek": SimpleNamespace(
+            exhausted=False, unreadable=False, shape="unreadable"
+        ),
+    }
+
+    assert quota_resume.quota_recovered(reading) is False, (
+        "the shape alone says the meter could not be read"
+    )
+
+
+def test_quota_recovered_mixes_unreadable_and_readable_providers():
+    """One readable provider with room is still a recovery.
+
+    The unreadable reading is refused; the readable one is not.  A
+    fleet that has one provider with room can carry the work that was
+    parked, so the refusal must not swallow the whole map.
+    """
+    mixed = {
+        "p1": SimpleNamespace(exhausted=False, unreadable=True, shape="unreadable"),
+        "p2": _open_window(),
+    }
+    all_unreadable = {
+        "p1": SimpleNamespace(exhausted=False, unreadable=True, shape="unreadable"),
+        "p2": SimpleNamespace(exhausted=False, unreadable=False, shape="unreadable"),
+    }
+
+    assert quota_resume.quota_recovered(mixed) is True
+    assert quota_resume.quota_recovered(all_unreadable) is False
+
+
+def test_quota_recovered_with_an_empty_provider_set_is_not_recovery():
+    """An empty provider set names nobody, and nobody says nothing.
+
+    The whole-map answer is a different question: it asks about every
+    provider in the reading.  A set that matches nobody is not a
+    recovery, and it never was.
+    """
+    reading = {"p1": _open_window()}
+
+    assert quota_resume.quota_recovered(reading, providers=[]) is False
+
+
+def test_sweep_leaves_the_plan_parked_when_the_reading_is_unreadable(caplog):
+    """An unreadable reading parks the plan, and says why.
+
+    The plan waits for a reading that says something.  There is no
+    upper bound on that wait — an unreadable meter says nothing about
+    when it will come back — and no escalation: the provider's quota
+    is infrastructure, and infrastructure waits.
+    """
+    conn = _state_db()
+    _seed_execution(conn, "p9")
+    revived: list = []
+
+    with caplog.at_level(logging.INFO, logger="quota_resume"):
+        resumed = quota_resume.run_resume_sweep(
+            conn=conn,
+            probe=lambda: {
+                "p1": SimpleNamespace(
+                    exhausted=False, unreadable=True, shape="unreadable"
+                ),
+            },
+            now=1000.0,
+            resume_execution_fn=lambda plan: revived.append(plan.plan_id) or True,
+        )
+
+    assert resumed == []
+    assert revived == [], (
+        "an unreadable reading must not revive the plan"
+    )
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("quota_unreadable" in line for line in messages), (
+        f"the reason the plan stayed parked must be written down "
+        f"(got {messages!r})"
+    )
+
+
+def test_sweep_does_not_repeat_the_unreadable_line_on_every_tick(caplog):
+    """The condition does not change from tick to tick, so the line does not.
+
+    The sweep runs every thirty seconds.  A provider whose meter stays
+    unreadable would have one line written every thirty seconds,
+    forever, and the line that matters would be buried under the line
+    that repeats.
+    """
+    conn = _state_db()
+    _seed_execution(conn, "p9")
+
+    def unreadable_probe():
+        return {
+            "p1": SimpleNamespace(
+                exhausted=False, unreadable=True, shape="unreadable"
+            ),
+        }
+
+    with caplog.at_level(logging.INFO, logger="quota_resume"):
+        for tick in range(5):
+            assert quota_resume.run_resume_sweep(
+                conn=conn, probe=unreadable_probe, now=1000.0 + 30 * tick
+            ) == []
+
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "quota_unreadable" in record.getMessage()
+    ]
+    assert len(lines) == 1, (
+        f"the unreadable reason is written when it changes, not on every "
+        f"tick (got {lines!r})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The wait a plan recorded is a floor, not a suggestion
+# ---------------------------------------------------------------------------
+#
+# The plan parked because the provider had no room, and the reading that
+# parks it says how long that room stays gone.  A probe that answers
+# "there is room again" before that moment is not evidence — it is the
+# reading of a provider that has not recharged yet — so the plan waits.
+
+
+def _parked_plan(**overrides) -> ParkedPlan:
+    """A parked verification round, as the sweep sees it."""
+    fields = {
+        "plan_id": "p1",
+        "kind": "verification",
+        "round": 1,
+        "reason": "waiting_for_quota",
+    }
+    fields.update(overrides)
+    return ParkedPlan(**fields)
+
+
+def test_sweep_respects_wait_sec_floor(monkeypatch):
+    """A plan whose wait has not run out stays parked.
+
+    The reading says the window is open, but the plan recorded a wait
+    of sixty seconds and only fifty-nine have passed.  One second is
+    the difference between "the room is back" and "the room is still
+    gone", and the sweep answers the second one.
+    """
+    plan = _parked_plan(wait_sec=60.0, parked_at=1000.0)
+    monkeypatch.setattr(quota_resume, "read_parked_plans", lambda conn: [plan])
+    revived: list = []
+
+    def resume_verification_fn(parked) -> bool:
+        revived.append(parked.plan_id)
+        return True
+
+    resumed = quota_resume.run_resume_sweep(
+        conn=None,
+        probe=lambda: {"p1": _open_window()},
+        now=1059.0,
+        resume_verification_fn=resume_verification_fn,
+    )
+
+    assert resumed == [], (
+        "the plan must stay parked until its own wait has run out"
+    )
+    assert revived == [], (
+        "no revival may be attempted before the wait has run out"
+    )
+
+
+def test_sweep_revives_once_the_wait_window_has_passed(monkeypatch):
+    """At the deadline the plan comes back.
+
+    The window is a floor, not a gate: at exactly the moment the wait
+    runs out the plan may be revived, and after that it is revived the
+    way any other parked plan is.
+    """
+    plan = _parked_plan(wait_sec=60.0, parked_at=1000.0)
+    monkeypatch.setattr(quota_resume, "read_parked_plans", lambda conn: [plan])
+    revived: list = []
+
+    resumed = quota_resume.run_resume_sweep(
+        conn=None,
+        probe=lambda: {"p1": _open_window()},
+        now=1060.0,
+        resume_verification_fn=lambda parked: revived.append(parked.plan_id) or True,
+    )
+
+    assert resumed == ["p1"]
+    assert revived == ["p1"]
+
+
+def test_sweep_ignores_a_wait_of_zero(monkeypatch):
+    """A plan that recorded no wait carries no window.
+
+    Zero is the default, and it is what every plan parked before this
+    rule existed carries.  The sweep answers it the way it always
+    answered it.
+    """
+    plan = _parked_plan(wait_sec=0.0, parked_at=1000.0)
+    monkeypatch.setattr(quota_resume, "read_parked_plans", lambda conn: [plan])
+    revived: list = []
+
+    resumed = quota_resume.run_resume_sweep(
+        conn=None,
+        probe=lambda: {"p1": _open_window()},
+        now=1000.0,
+        resume_verification_fn=lambda parked: revived.append(parked.plan_id) or True,
+    )
+
+    assert resumed == ["p1"]
+    assert revived == ["p1"]
+
+
+def test_sweep_keeps_a_plan_with_an_unreadable_wait_parked(monkeypatch):
+    """A wait nobody can read is not "no wait" — the plan keeps waiting.
+
+    A record carrying a negative number, a word, a null or a NaN says
+    nothing about how long the provider's room stays gone.  It used to
+    be normalised to zero, and a zero wait is a window that has already
+    run out — so the plan was revived on the first tick and put
+    straight back into the wall it had just hit.
+
+    A wait that cannot be read is a wait of *unknown* length now, and
+    the only safe reading of an unknown length is "not yet".  The plan
+    stays parked until somebody measures the window again.
+    """
+    for index, malformed in enumerate((-5.0, "abc", None, float("nan"))):
+        plan = _parked_plan(
+            plan_id=f"p{index}", wait_sec=malformed, parked_at=1000.0
+        )
+        monkeypatch.setattr(
+            quota_resume, "read_parked_plans", lambda conn, plan=plan: [plan]
+        )
+        revived: list = []
+
+        resumed = quota_resume.run_resume_sweep(
+            conn=None,
+            probe=lambda: {"p1": _open_window()},
+            now=1000.0,
+            resume_verification_fn=lambda parked: revived.append(parked.plan_id) or True,
+        )
+
+        assert resumed == [], (
+            f"a wait nobody can read ({malformed!r}) must not revive the plan"
+        )
+        assert revived == []
+
+
+def test_sweep_keeps_a_plan_whose_window_was_never_measured_parked(monkeypatch):
+    """A plan whose wait was never measured keeps waiting.
+
+    "I do not know how long this takes" and "this takes no time" are
+    different facts, and only one of them may revive a plan.  A record
+    that says it never measured the window carries no usable wait, so
+    the plan stays parked — the same conservative answer a malformed
+    wait gets.
+    """
+    plan = _parked_plan(plan_id="p0", wait_sec=0.0, parked_at=1000.0, wait_known=False)
+    monkeypatch.setattr(quota_resume, "read_parked_plans", lambda conn: [plan])
+    revived: list = []
+
+    resumed = quota_resume.run_resume_sweep(
+        conn=None,
+        probe=lambda: {"p1": _open_window()},
+        now=1000.0,
+        resume_verification_fn=lambda parked: revived.append(parked.plan_id) or True,
+    )
+
+    assert resumed == [], "a window that was never measured must not revive the plan"
+    assert revived == []
+
+
+# ---------------------------------------------------------------------------
+# The verification row carries its own window
+# ---------------------------------------------------------------------------
+#
+# The verification side parks itself and writes the park's metadata into
+# its own row.  A reader that reads the row but not the metadata sees a
+# parked plan with no window at all — and revives it on the first tick,
+# which puts the round straight back into the wall it just hit.
+
+
+def test_sweep_respects_the_verification_rows_own_window():
+    """A parked verification round waits for its own window to run out.
+
+    The row says the wait is ten minutes and says since when.  A probe
+    that answers "the room is back" before that moment is not evidence —
+    it is the reading of a provider that has not recharged yet — so the
+    round stays parked.  At the deadline it comes back.
+    """
+    conn = _state_db()
+    parked_at = datetime(2026, 12, 20, tzinfo=timezone.utc).timestamp()
+    _seed_verification_park(
+        conn,
+        "pv1",
+        {"wait_sec": 600.0, "at": "2026-12-20T00:00:00Z", "wait_known": True},
+    )
+    revived: list = []
+
+    resumed = quota_resume.run_resume_sweep(
+        conn=conn,
+        probe=lambda: {"p1": _open_window()},
+        now=parked_at + 599.0,
+        resume_verification_fn=lambda parked: revived.append(parked.plan_id) or True,
+    )
+
+    assert resumed == [], "the round must stay parked until its own wait runs out"
+    assert revived == []
+
+    resumed = quota_resume.run_resume_sweep(
+        conn=conn,
+        probe=lambda: {"p1": _open_window()},
+        now=parked_at + 600.0,
+        resume_verification_fn=lambda parked: revived.append(parked.plan_id) or True,
+    )
+
+    assert resumed == ["pv1"], "the round comes back once its wait has run out"
+    assert revived == ["pv1"]
+
+
+def test_sweep_keeps_a_verification_row_with_an_unreadable_wait_parked():
+    """A verification row whose wait nobody can read stays parked.
+
+    The same conservative answer the malformed wait gets on the
+    execution side: a wait of unknown length is not a wait of no
+    length.  The row-level case matters because this is where the wait
+    actually comes from — the reader used to drop the window entirely
+    and revive the round on the first tick.
+    """
+    conn = _state_db()
+    parked_at = datetime(2026, 12, 20, tzinfo=timezone.utc).timestamp()
+    for index, detail in enumerate(
+        (
+            {"at": "2026-12-20T00:00:00Z"},
+            {"wait_sec": -5.0, "at": "2026-12-20T00:00:00Z"},
+            {"wait_sec": "abc", "at": "2026-12-20T00:00:00Z"},
+            {"wait_sec": None, "at": "2026-12-20T00:00:00Z"},
+            {"wait_sec": float("nan"), "at": "2026-12-20T00:00:00Z"},
+        )
+    ):
+        _seed_verification_park(conn, f"pv{index}", detail)
+        revived: list = []
+
+        resumed = quota_resume.run_resume_sweep(
+            conn=conn,
+            probe=lambda: {"p1": _open_window()},
+            now=parked_at + 1.0,
+            resume_verification_fn=lambda parked: revived.append(parked.plan_id) or True,
+        )
+
+        assert resumed == [], (
+            f"a wait nobody can read ({detail!r}) must not revive the round"
+        )
+        assert revived == []
+
+
+# ---------------------------------------------------------------------------
+# The execution side's own marker decides
+# ---------------------------------------------------------------------------
+#
+# The execution side parks itself in the plan's ``tasks.json`` marker,
+# and that marker is where its window comes from.  The cases below use
+# the marker the *product* writes — the one the executor produces when
+# it parks a run — so the sweep is asked about a plan that is really
+# parked and not about a marker shape no writer ever emits.
+
+
+def _park_by_the_production_writer(
+    plans_dir: Path, plan_id: str, wait_value
+) -> str:
+    """Park ``plan_id`` the way the executor parks it.
+
+    The wait is fed to the writer, and the marker the writer returns is
+    persisted on the plan's ``tasks.json`` — the same two steps the
+    product takes when a run stops for capacity.
+
+    Args:
+        plans_dir: The directory the plans live in.
+        plan_id: The plan to park.
+        wait_value: The wait the exhaustion signal carries.  It may be
+            a word, a negative number or a NaN: the writer must never
+            raise on it.
+
+    Returns:
+        The ``reason_detail`` string that was persisted.
+    """
+    from agent import AutonomousAgent
+
+    class _TaskManager:
+        def set_stop_reason(self, reason, detail):
+            self.reason = reason
+            self.detail = detail
+
+    agent = SimpleNamespace(
+        task_manager=_TaskManager(),
+        logger=None,
+    )
+    exc = SimpleNamespace(
+        providers=["p1"],
+        needs_manual_topup=False,
+        waited_sec=0.0,
+        wait_sec=wait_value,
+        readings=[],
+    )
+    reason_detail = AutonomousAgent._stop_reason_for_quota_wait(
+        agent, exc, None, 1, 1,
+    )
+    plan_dir = plans_dir / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    (plan_dir / "tasks.json").write_text(
+        json.dumps(
+            {
+                "tasks": [],
+                "stop_reason": "waiting_for_quota",
+                "reason_detail": reason_detail,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return reason_detail
+
+
+def test_sweep_keeps_a_plan_parked_when_its_own_marker_never_measured_the_wait(
+    tmp_path, monkeypatch
+):
+    """The plan's own marker holds it, even though the quota is back.
+
+    The chain is the one the product runs: the writer parks the run,
+    the marker is persisted, the sweep reads it back and decides.  A
+    wait nobody could read is a wait of *unknown* length, and an
+    unknown length is not a length of zero — so the plan stays parked
+    until somebody measures the window again.
+
+    The writer normalises that wait into a number it can write (a park
+    that raises is a crash, not a park), which is why the marker has to
+    say separately that nobody measured it.  A sweep that read the
+    number alone revived the plan on the first tick, straight back into
+    the wall it had just hit.
+    """
+    plans_dir = tmp_path / "plans"
+    monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
+
+    for index, raw in enumerate((-5.0, "abc", float("nan"))):
+        plan_id = f"pm{index}"
+        _park_by_the_production_writer(plans_dir, plan_id, raw)
+
+        conn = _state_db()
+        _seed_execution(conn, plan_id)
+        revived: list = []
+
+        resumed = quota_resume.run_resume_sweep(
+            conn=conn,
+            probe=lambda: {"p1": _open_window()},
+            now=time.time(),
+            resume_execution_fn=lambda parked: (
+                revived.append(parked.plan_id) or True
+            ),
+        )
+
+        assert resumed == [], (
+            "a wait nobody could read must not revive the plan "
+            f"(got {resumed!r} for {raw!r})"
+        )
+        assert revived == [], (
+            "a wait nobody could read must not revive the plan "
+            f"(got {revived!r} for {raw!r})"
+        )
+
+
+def test_sweep_revives_a_plan_whose_own_marker_measured_a_zero_wait(
+    tmp_path, monkeypatch
+):
+    """A measured zero is the one case where an immediate revival is right.
+
+    The provider said "no wait", so the window has already run out and
+    the plan may come back as soon as the quota opens again.  The flag
+    may only ever hold the window *down*, so a wait that was really
+    measured must not be treated like one nobody measured.
+    """
+    plans_dir = tmp_path / "plans"
+    monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
+
+    plan_id = "pm0"
+    _park_by_the_production_writer(plans_dir, plan_id, 0.0)
+
+    conn = _state_db()
+    _seed_execution(conn, plan_id)
+    revived: list = []
+
+    resumed = quota_resume.run_resume_sweep(
+        conn=conn,
+        probe=lambda: {"p1": _open_window()},
+        now=time.time(),
+        resume_execution_fn=lambda parked: (
+            revived.append(parked.plan_id) or True
+        ),
+    )
+
+    assert resumed == [plan_id], (
+        "a measured wait of zero is a window that has already run out, "
+        f"so the plan comes back (got {resumed!r})"
+    )
+    assert revived == [plan_id]
+
+
+# ---------------------------------------------------------------------------
+# The fixture can say what the provider's payload says
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_reading_keeps_the_unreadable_markers(monkeypatch, tmp_path):
+    """The fixture can say "unreadable", and the sweep believes it.
+
+    The fixture exists so that a case can *change* the reading.  A
+    fixture that could not say "unreadable" would be able to say only
+    half of the truth — the half that opens windows — and the marker
+    the provider's payload really carries would be dropped on the way
+    in.
+    """
+    path = tmp_path / "quota.json"
+    path.write_text(
+        json.dumps({"p1": {"exhausted": False, "unreadable": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PDT_QUOTA_FIXTURE", str(path))
+
+    assert quota_resume.quota_recovered(quota_resume._default_probe()) is False
+
+    path.write_text(
+        json.dumps({"p1": {"exhausted": False, "shape": "unreadable"}}),
+        encoding="utf-8",
+    )
+
+    assert quota_resume.quota_recovered(quota_resume._default_probe()) is False

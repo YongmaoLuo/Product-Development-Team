@@ -269,6 +269,13 @@ def _parked_execution(
     The plan's directory carries the two files the start path reads:
     ``tasks.json`` (the work that is still owed) and the pause
     checkpoint (the working directory the run continues in).
+
+    The marker in ``tasks.json`` is written the way the **product**
+    writes it (``agent._stop_reason_for_quota_wait``): the wait itself
+    (``wait_sec``) and the flag saying whether that wait was measured at
+    all (``wait_known``).  A seed that omits the flag describes a shape
+    the product never produces — and the reader is right to read it as
+    "nobody measured this wait", so the plan stays parked forever.
     """
     from pause_state import write_pause_checkpoint
     from state_machine.repositories.execution_repository import (
@@ -288,6 +295,9 @@ def _parked_execution(
                         "providers": ["kimi"],
                         "needs_manual_topup": True,
                         "waited_sec": 12.0,
+                        "wait_sec": 60.0,
+                        "wait_known": True,
+                        "readings": [{"provider": "kimi", "exhausted": True}],
                         "at": "2026-11-15T00:00:00",
                     }
                 ),

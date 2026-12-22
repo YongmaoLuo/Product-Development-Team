@@ -31,6 +31,22 @@ CI 工作流）。碰了它们就全量重跑，不再逐个判断范围。清�
 （见 :func:`covers_paths_for_files`），不允许模型自由发明路径 —— 否则"范围"
 就成了模型说了算的事，复用判据随之失效。没有范围的 VP 每轮重跑。
 
+缺范围时读得出原因
+------------------
+"没复用"这句话本身说不清是**作者没声明范围**还是**改到了它负责的那一片**。
+:func:`covers_missing_reason` 把前者单独答出来（:data:`COVERS_MISSING_REASON`
+= ``covers_missing``），执行器与日志据此把它暴露成计划缺陷，而不是让它混进
+"每轮重跑"里一起消失。
+
+范围的第三种形态：指向**树内不存在**的路径
+------------------------------------------
+范围不空、形状也认得出来，但它指向的路径在项目树里不存在 —— 这样的范围
+永远匹配不上任何变更路径，等于"没有范围"，只是**看起来像**声明过。给了
+项目根（``project_root``）时，:func:`may_reuse` 与
+:func:`covers_missing_reason` 都把它读成"没有可用的范围"（原因
+``covers_missing:path_not_found:<path>``），复用因此被拒。没有项目根就
+答不了这个问题 → 不做存在性判定（内核不替调用方猜树长什么样）。
+
 本仓库没有独立的 migrations 目录：DDL 在 ``backend/state_machine/db/``，
 已经被 ``backend/state_machine/`` 这条前缀覆盖。不要凭想象往清单里加路径。
 
@@ -56,6 +72,7 @@ CI 工作流）。碰了它们就全量重跑，不再逐个判断范围。清�
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -63,10 +80,15 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from utils.atomic_io import atomic_write_json
 
 __all__ = [
+    "COVERS_MISSING_REASON",
+    "COVERS_PATH_NOT_FOUND_REASON",
     "SCOPE_FILE_NAME",
     "SCOPE_VERSION",
     "SHARED_SURFACE_PREFIXES",
     "changed_files",
+    "covers_area_known",
+    "covers_missing_reason",
+    "covers_path_not_found",
     "covers_paths_for_files",
     "current_head_sha",
     "is_shared_surface",
@@ -101,6 +123,28 @@ _SENTINELS: Tuple[str, ...] = (
     "__UNKNOWN_MODIFICATIONS__",
     "__NO_FILE_CHANGES__",
 )
+
+#: 缺范围时的原因标识（``covers_missing``）。
+#:
+#: 2026-12-20（缺陷 3）：缺 ``covers_paths`` 的验证点此前被**静默降级**成
+#: "每轮重跑" —— 读侧只看得见"没复用"，看不见"为什么没复用"，于是"作者没
+#: 声明范围"这个计划缺陷被掩盖了。这个标识就是那个"为什么"：判定内核
+#: （:func:`covers_missing_reason`）给出，执行器与日志把它读出来。
+#:
+#: 逐字固定：它是跨模块的契约（执行器、报告、日志都按它认）。
+COVERS_MISSING_REASON = "covers_missing"
+
+#: 范围指向**树内不存在**的路径时的原因标识。
+#:
+#: 2026-12-21（缺陷 3 · 第三种形态）：范围不空、形状也认得出来，但它指向
+#: 的路径在项目树里**不存在** —— 这样的范围永远匹配不上任何变更路径，等
+#: 于"没有范围"，只是**看起来像**声明过。此前它被判为"范围齐全"，于是
+#: 上一轮的 PASSED 被复用，复用判据就建立在一个空范围上。
+#:
+#: 口径与 :data:`COVERS_MISSING_REASON` 同源：**以 ``covers_missing`` 开头**
+#: （读侧按它认"这条验证点没有可用的范围"），后面跟可读细节
+#: ``path_not_found`` 与那条路径。既有匹配口径不变，细节是新加的。
+COVERS_PATH_NOT_FOUND_REASON = "covers_missing:path_not_found"
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +186,46 @@ def _as_tuple(value: Union[str, Iterable[str], None]) -> Tuple[str, ...]:
     return tuple(value)
 
 
+def _effective_covers(value: Any) -> Tuple[str, ...]:
+    """一条验证点声明的范围（归一化 + 去重后）。
+
+    形状**认不出来**（数字、字典、集合…）→ 空元组，也就是"没有范围"：
+    范围只用来**缩小**复用的可能，认不出来时一律按"没有范围"处理 ——
+    那是安全的一侧（fail closed）。
+
+    认不出来与"没声明"在这里是**同一件事**：两者都让复用被拒绝，区别只在
+    诊断口径（缺键、空列表、畸形），不在判定结果。
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        raw: Iterable[Any] = (value,)
+    elif isinstance(value, (list, tuple)):
+        raw = value
+    else:
+        return ()
+    return _dedupe(
+        _normalise_one(item) for item in raw if isinstance(item, str)
+    )
+
+
+def _safe_changes(value: Any) -> Optional[Tuple[str, ...]]:
+    """变更集；形状认不出来 → ``None``（**不知道变了什么**）。
+
+    ``None``（读不出）与空元组（什么都没变）是两件事：前者答不出"范围够不
+    够小"，必须拒绝复用；后者答得出，可以复用。判据内核不替调用方猜。
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        raw: Iterable[Any] = (value,)
+    elif isinstance(value, (list, tuple)):
+        raw = value
+    else:
+        return None
+    return merge_change_sets(raw)
+
+
 def _unquote(value: str) -> str:
     """去掉 git 给"含特殊字符的路径"加的引号。"""
     if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
@@ -162,6 +246,122 @@ def _prefix_covers(prefix: str, path: str) -> bool:
     if path == prefix:
         return True
     return path.startswith(prefix + "/")
+
+
+def _prefix_escapes_tree(prefix: str) -> bool:
+    """这条范围是否**越出**项目树（绝对路径 / ``..``）。
+
+    越出的范围不是范围：它要么不在树里，要么会越出树。生成端已经拒
+    （见 ``verification_agent._prefix_outside_tree``），读侧遇到它一律
+    当"没有范围"（fail closed）—— 不能因为它"碰巧存在"就放行。
+    """
+    text = str(prefix or "").strip().replace("\\", "/")
+    if not text:
+        return False
+    if text.startswith("/") or text.startswith("~"):
+        return True
+    if re.match(r"^[A-Za-z]:", text):
+        return True
+    return any(part == ".." for part in text.split("/"))
+
+
+def _cover_path_not_found(
+    covers: Sequence[str], project_root: Any = None,
+) -> Optional[str]:
+    """范围里指向**树内不存在**路径的那一条（没有就 ``None``）。
+
+    没有项目根就**答不了**这个问题 → ``None``（不判、不拦）：判定内核不
+    替调用方猜树长什么样 —— 项目根由调用方给，给不出就不做存在性判定。
+
+    给了项目根却答不出"路径在不在"（读不了盘）时按**不存在**处理：那是
+    安全的一侧（fail closed）。
+    """
+    if not covers or project_root is None:
+        return None
+    try:
+        root = Path(str(project_root))
+    except (TypeError, ValueError):
+        return None
+    try:
+        if not root.is_dir():
+            # 没有项目树 → 答不出"路径在不在" → 不判（与"没有项目根"同义）。
+            return None
+    except OSError:
+        return None
+    for prefix in covers:
+        if _prefix_escapes_tree(prefix):
+            return str(prefix)
+        try:
+            if not (root / str(prefix)).exists():
+                return str(prefix)
+        except OSError:
+            return str(prefix)
+    return None
+
+
+def covers_path_not_found(
+    covers_paths: Sequence[str],
+    *,
+    project_root: Any = None,
+) -> Optional[str]:
+    """范围里有指向**树内不存在**路径的那一条（没有 → ``None``）。
+
+    这条判定是**一份事实、两个读者**：读侧（:func:`may_reuse` /
+    :func:`covers_missing_reason`）用它拒绝复用并给出原因；生成端
+    （``verification_agent._authored_covers_paths``）用它把"指向不存在路
+    径"的声明判为非法 —— 两边读的是同一个函数，不各写一套。
+
+    没有项目根 → 答不了这个问题 → ``None``（不判、不拦）。
+    """
+    covers = _effective_covers(covers_paths)
+    if not covers:
+        return None
+    return _cover_path_not_found(covers, project_root)
+
+
+def covers_area_known(
+    covers_paths: Sequence[str],
+    *,
+    project_root: Any = None,
+) -> bool:
+    """范围指向的**一级区域**在项目树里存在吗（存在 → ``True``）。
+
+    这是"这条范围指着树里的哪一片"这个问题：路径的第一段（``backend``、
+    ``frontend``…）在树根下有没有对应的目录或文件。
+
+    为什么要有这条判定
+    ------------------
+    "路径在不在树里"这个问题，只有当树**认识这个区域**时答得出来。指向一
+    个树里根本没有的区域（``frontend/src`` 而树里没有 ``frontend/``）时，
+    说它"不存在"是在替树猜：那个区域可能正是这次要新建的模块。生成端因此
+    只在**区域已知**时才判非法（见
+    ``verification_agent._authored_covers_paths``）；读侧不依赖这条判定 ——
+    读侧只要"路径不在树里"就 fail closed（宁可重跑，不可复用空转的范围）。
+
+    没有项目根 / 树根读不出来 → ``False``（答不出 = 不判）。
+    """
+    covers = _effective_covers(covers_paths)
+    if not covers or project_root is None:
+        return False
+    try:
+        root = Path(str(project_root))
+    except (TypeError, ValueError):
+        return False
+    try:
+        if not root.is_dir():
+            return False
+    except OSError:
+        return False
+    for prefix in covers:
+        head = str(prefix).split("/", 1)[0].strip()
+        if not head:
+            return False
+        try:
+            if not (root / head).exists():
+                return False
+        except OSError:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -266,30 +466,51 @@ def may_reuse(
     covers_paths: Sequence[str],
     changed: Sequence[str],
     shared_hit: bool,
+    *,
+    project_root: Any = None,
 ) -> bool:
     """本轮能否复用上一轮该 VP 的 verdict：四条判据全真才复用。
 
     :param prev_status: 上一轮该 VP 的状态。必须是 ``PASSED`` —— ``SKIPPED``
         只在本轮内有效，不参与跨轮复用。
-    :param covers_paths: 该 VP 声明的范围（前缀）。为空 → 一律重跑。
-    :param changed: 本轮变更集（相对上一轮）。
+    :param covers_paths: 该 VP 声明的范围（前缀）。为空 → 一律重跑；形状
+        认不出来（数字、字典…）同样按"没有范围"处理，**不抛异常**。
+    :param changed: 本轮变更集（相对上一轮）。形状认不出来 → 同样拒绝复用
+        （"不知道变了什么"答不出"范围够不够小"）。
     :param shared_hit: 变更集是否命中共享面。调用方按
         ``any(is_shared_surface(p) for p in changed)`` 预算好传进来；本函数
         还会自己复核一遍 —— 参数传错时不会静默放行。
+    :param project_root: 项目树根（**可选**）。给了它就多判一条：范围指
+        向的路径在树里**不存在** → 拒绝复用（fail closed）。不给 → 不做
+        存在性判定（内核答不出"路径在不在"，不替调用方猜）。
     :return: True 表示本轮可以复用上一轮的结论。
+
+    2026-12-20（缺陷 3）：本函数**仍然是布尔判据** —— 缺范围 → ``False``。
+    "为什么不可复用"由 :func:`covers_missing_reason` 回答（缺范围 →
+    ``covers_missing``），两者分开，缺范围就不再被静默降级成"普通重跑"。
+
+    2026-12-21（缺陷 3 · 第三种形态）：范围指向树内**不存在**的路径时，
+    同样 ``False`` —— 那条范围永远匹配不上任何变更路径，等于"没有范围"。
+    原因（``covers_missing:path_not_found:…``）由
+    :func:`covers_missing_reason` 回答，两边读的是**同一份事实**
+    （同一个 ``project_root``、同一份范围）。
     """
     if shared_hit:
         return False
     if str(prev_status or "").strip() != "PASSED":
         return False
 
-    covers = _dedupe(
-        _normalise_one(prefix) for prefix in _as_tuple(covers_paths) if isinstance(prefix, str)
-    )
+    covers = _effective_covers(covers_paths)
     if not covers:
         return False
+    if _cover_path_not_found(covers, project_root) is not None:
+        # 范围指向树内不存在的路径 → 没有可用的范围 → 不复用（fail closed）。
+        return False
 
-    changes = merge_change_sets(_as_tuple(changed))
+    changes = _safe_changes(changed)
+    if changes is None:
+        # 变更集读不出来 → 答不出"范围够不够小" → 不复用（安全的一侧）。
+        return False
     if any(is_shared_surface(path) for path in changes):
         return False
     for prefix in covers:
@@ -297,6 +518,46 @@ def may_reuse(
             if _prefix_covers(prefix, path):
                 return False
     return True
+
+
+def covers_missing_reason(
+    prev_status: str,
+    covers_paths: Sequence[str],
+    changed: Sequence[str],
+    shared_hit: bool,
+    *,
+    project_root: Any = None,
+) -> Optional[str]:
+    """这条验证点**缺范围**吗？缺 → ``"covers_missing"``；不缺 → ``None``。
+
+    签名与 :func:`may_reuse` 一致（同一组入参、同一个调用点），但回答的是
+    另一个问题：``may_reuse`` 答"能不能复用"，本函数答"是不是因为没声明
+    范围，所以不能复用"。
+
+    * 缺范围 / 空范围 / 范围形状认不出来 → :data:`COVERS_MISSING_REASON`；
+    * 范围指向**树内不存在**的路径 → :data:`COVERS_PATH_NOT_FOUND_REASON`
+      加那条路径（``covers_missing:path_not_found:<path>``）—— 口径与缺
+      范围同源（都以 ``covers_missing`` 开头），细节可读；
+    * 范围齐全 → ``None``（此时的不可复用另有原因：状态不是 ``PASSED``、
+      变更集命中共享面或与范围相交、变更集读不出来）。
+
+    范围形状认不出来（数字、字典、集合…）按**缺范围**处理，且**不抛异常**
+    —— 畸形持久化输入必须走到"拒绝"这一侧，而不是把执行器带崩。
+
+    其余三个入参（状态、变更集、共享面命中）不影响本函数的答案：它只回答
+    "范围在不在"。它们留在签名里，是为了让调用方能把同一组实参同时交给
+    :func:`may_reuse` 与本函数 —— 两边读到的必须是同一份事实。
+
+    :param project_root: 项目树根（**可选**）。给了它就多判一条"路径存不
+        存在"；不给 → 答不了这个问题，判据只到"范围齐不齐"。
+    """
+    covers = _effective_covers(covers_paths)
+    if not covers:
+        return COVERS_MISSING_REASON
+    missing_path = _cover_path_not_found(covers, project_root)
+    if missing_path is not None:
+        return f"{COVERS_PATH_NOT_FOUND_REASON}:{missing_path}"
+    return None
 
 
 # ---------------------------------------------------------------------------

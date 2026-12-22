@@ -209,13 +209,36 @@ PHASE_SOURCE_EXECUTION = "execution"
 PHASE_SOURCE_DEFAULT = "default"
 
 #: The fields the executor's capacity marker carries
-#: (``agent._stop_reason_for_quota_wait``): which providers had no
-#: capacity, whether a human has to top up, how long the run waited and
-#: when it gave up.  A detail that parses into an object with none of
-#: these is not a capacity fact.
-_CAPACITY_MARKER_KEYS = frozenset({
-    "providers", "needs_manual_topup", "waited_sec", "at",
-})
+#: (``agent._stop_reason_for_quota_wait``).  The vocabulary is the
+#: **writer's**, and it has ONE home: :data:`capacity_wait.
+#: CAPACITY_MARKER_KEYS`, the module that owns the marker and reads it
+#: back.
+#:
+#: This module used to keep a copy of the list, and a copy is free to
+#: drift.  The copy knew the wait side (``wait_sec``, ``wait_known``,
+#: ``readings``) while the reader did not, so the same marker read as a
+#: capacity fact here and as "no marker" there — two phases for one
+#: plan, and one of them claiming the plan was waiting for capacity
+#: when the reader could not tell.  The name is kept because callers
+#: ask for it; the table behind it is borrowed, not copied (see
+#: ``__getattr__`` below).
+
+
+def __getattr__(name: str) -> Any:
+    """This module's deferred attributes.
+
+    ``_CAPACITY_MARKER_KEYS`` is the capacity vocabulary, and the
+    vocabulary lives in ``capacity_wait`` — the module that owns the
+    marker and reads it back.  It is exposed here as a deferred edge
+    (an import inside the function), the same seam
+    :func:`derive_phase_from_rows` uses, so this module keeps no copy
+    of the list and no load-time edge to the module that owns it.
+    """
+    if name == "_CAPACITY_MARKER_KEYS":
+        import capacity_wait
+
+        return capacity_wait.CAPACITY_MARKER_KEYS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class DerivedPhase(NamedTuple):
@@ -237,27 +260,21 @@ def _capacity_marker(tasks_payload: Any) -> bool:
     The marker is written by the executor when a run parks because
     every provider had no capacity left.  It lives in the *top level*
     of ``tasks.json`` as ``reason_detail`` — a JSON string holding the
-    four fields of :data:`_CAPACITY_MARKER_KEYS`.
+    fields of :data:`capacity_wait.CAPACITY_MARKER_KEYS`.
+
+    The question is asked of the module that owns the vocabulary, so
+    that "is this a capacity fact?" has ONE answer: this reader and the
+    production reader recognise the same markers, and a marker the
+    writer produced is a capacity fact on both sides.
 
     False for every shape that is not a capacity fact: no file, no
     ``reason_detail``, a detail that is not JSON, a detail that is not
     an object, an empty object, or an object carrying something else
     entirely (the field is a free-form "why did this stop" slot).
     """
-    if not isinstance(tasks_payload, Mapping):
-        return False
-    raw = tasks_payload.get("reason_detail")
-    detail: Any = raw
-    if isinstance(raw, str):
-        if not raw.strip():
-            return False
-        try:
-            detail = json.loads(raw)
-        except (ValueError, TypeError):
-            return False
-    if not isinstance(detail, Mapping):
-        return False
-    return any(key in detail for key in _CAPACITY_MARKER_KEYS)
+    import capacity_wait
+
+    return capacity_wait.parse_capacity_marker(tasks_payload) is not None
 
 
 def _execution_row_is_parked(execution_row: Any) -> bool:

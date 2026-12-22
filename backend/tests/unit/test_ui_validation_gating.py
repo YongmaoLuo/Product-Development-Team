@@ -55,9 +55,15 @@ def _ui_vp(vp_id: str = "VP-001") -> dict:
     ``target_url`` 用一个**没有声明**的端口：服务引用护栏只对"声明过的服务"
     报错（未声明的端口是合法的外部端点），这样这条用例测的是裁剪策略本身，
     而不是服务引用护栏。
+
+    2026-12-22：这条验证点同时声明它管的范围。生成端对"没有可用范围的验证
+    点"fail closed（不落盘），作者声明是范围的第一优先来源。``frontend/``
+    正是这条界面验证点管的那一片；夹具的项目树是空的临时目录，树不认识这个
+    一级区域，声明按原样保留。
     """
     return {
         "id": vp_id,
+        "covers_paths": ["frontend"],
         "title": "界面可用",
         "verification_method": "ui_validation",
         "priority": "medium",
