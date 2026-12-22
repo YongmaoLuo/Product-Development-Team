@@ -292,6 +292,28 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The verification/repair loop's seven framework defects are fixed
+  (`backend/verification_loop.py`, `backend/verification_agent.py`,
+  `backend/verification_executor.py`, `backend/verification_worker.py`,
+  `backend/verification_round_scope.py`, `backend/agent.py`,
+  `backend/quota_resume.py`, `backend/routes/verification.py`).**
+  A repair re-entry resumes the persisted authoritative round instead of
+  resetting to round 1, and a quota recovery resumes the interrupted or
+  parked round instead of skipping it; `released_rounds` is an audit trail
+  only. A repair run writes its `stop_reason` on exit (`server_shutdown`
+  on a graceful shutdown) and clears a stale one on start, and the boot
+  reconcile recognises a shutdown-parked repair/verification run, puts the
+  plan back into a phase that can be started automatically and releases
+  the scheduler slot. Quota recovery treats an `unreadable` reading as
+  unavailable, honours `wait_sec` as the earliest resume time, and parks
+  with `quota_unreadable` while every routed provider stays unreadable.
+  FAILED/DEFERRED results always enter the judgment — when the input
+  exceeds the budget it is split into separately judged batches and
+  merged — and the merge gate rejects a missing, duplicated or unknown id.
+  Verification plan generation declares `covers_paths` on every new point
+  (fail-closed), and the worker's reuse seeding reads the previous round's
+  verdicts so `reused_from_round` can be counted.
+
 - **A `files_to_modify` entry may name a directory, and it is read as a
   claim on that subtree (`backend/agent.py`, `backend/file_claims.py`,
   `backend/coding_tool.py`, `backend/file_lock_broker.py`,

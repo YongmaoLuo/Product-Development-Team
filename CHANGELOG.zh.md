@@ -214,6 +214,21 @@
 
 ### 判定语义变更
 
+- **验证/修复环的 7 个框架缺陷修复（`backend/verification_loop.py`、
+  `backend/verification_agent.py`、`backend/verification_executor.py`、
+  `backend/verification_worker.py`、`backend/verification_round_scope.py`、
+  `backend/agent.py`、`backend/quota_resume.py`、`backend/routes/verification.py`）。**
+  repair 重入从持久化的权威轮次续跑，不再重置回第 1 轮；配额恢复续跑被中断
+  或停放的当前轮，不再跳过它；`released_rounds` 只是审计轨迹。repair 退出时
+  写明 `stop_reason`（优雅关停为 `server_shutdown`），启动时清掉上一轮残留；
+  启动对账识别 shutdown-parked 的 repair/verification 运行，把计划放回可自动
+  启动的相位并释放 scheduler 槽位。配额恢复把 `unreadable` 读数按不可用处理，
+  把 `wait_sec` 作为硬性最早恢复时间，全部 routed provider 持续不可读时以
+  `quota_unreadable` 停驻。FAILED/DEFERRED 结果一律进入判定 —— 输入超过预算
+  时拆成多次判定再合并 —— 判定合并门拒绝缺项、重复与未知 id。验证计划生成端
+  为每条新验证点声明 `covers_paths`（fail-closed），worker 的复用播种读取
+  上一轮的 verdict，使 `reused_from_round` 可统计。
+
 - **`files_to_modify` 的条目可以写目录，并且被读作对该子树的声明
   （`backend/agent.py`、`backend/file_claims.py`、`backend/coding_tool.py`、
   `backend/file_lock_broker.py`、`backend/verification_rules.py`）。**
