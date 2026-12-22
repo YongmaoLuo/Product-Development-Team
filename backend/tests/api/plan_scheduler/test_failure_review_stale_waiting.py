@@ -67,6 +67,7 @@ import server  # noqa: E402
 from config_paths import resolve_state_db_path  # noqa: E402
 from failure_review import (  # noqa: E402
     FAILURE_REVIEW_FILENAME,
+    FAILURE_REVIEW_SOURCE,
     FAILURE_TERMINAL_PHASES,
     announce_failure,
 )
@@ -130,12 +131,51 @@ def _set_phase(plan_id: str, phase: str) -> None:
         conn.close()
 
 
+def _legacy_review_row(plan_id: str, plan_dir: Path, *, round: int = 1) -> str:
+    """A pending failure-review **decision**, the way the announcement used to write it.
+
+    2026-12-22: the announcement is a **record**, not a decision — it no
+    longer creates a pending HITL row.  The retirement machinery still
+    has to settle the rows that exist (the ones written before that
+    change), so the row is planted here and the sidecar is pointed at it.
+
+    The sidecar is rewritten with the row's own ``created_at``, because
+    the row is what the panel shows and the two must say the same thing.
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+
+    sidecar = plan_dir / FAILURE_REVIEW_FILENAME
+    record = json.loads(sidecar.read_text(encoding="utf-8"))
+    decision = create_decision(
+        DecisionRequest(
+            plan_id=plan_id,
+            source=FAILURE_REVIEW_SOURCE,
+            round=round,
+            question=str(record.get("question") or ""),
+            options=["ack"],
+            default_option="ack",
+        ),
+        plan_dir,
+        settle_unrouted=False,
+    )
+    record["decision_id"] = decision.decision_id
+    record["created_at"] = decision.created_at
+    sidecar.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    return decision.decision_id
+
+
 def _announce(plan_id: str, plans_root: Path) -> str:
     """Announce the plan's failure, the way the workflow announces it.
 
-    The announcement is the production path: it creates the decision and
-    leaves the sidecar behind.  A sidecar the test wrote by hand would
-    not prove anything about the real thing.
+    The announcement is the production path: it writes the sidecar
+    behind.  A sidecar the test wrote by hand would not prove anything
+    about the real thing.
+
+    2026-12-22: the announcement no longer creates the decision — the
+    failure review is a **record**.  The row this file's tests settle is
+    planted the way the announcement used to write it, because that is
+    what the rows that already exist look like.
     """
     plan_dir = plans_root / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
@@ -146,9 +186,9 @@ def _announce(plan_id: str, plans_root: Path) -> str:
     # The plan is in a failure phase, so the announcement is allowed:
     # the rule that decides it is the one the workflow asks.
     _set_phase(plan_id, "failed")
-    decision_id = announce_failure(plan_id, plan_dir=plan_dir, round=1)
-    assert decision_id, "the failure must be announced as a decision"
-    return decision_id
+    record_id = announce_failure(plan_id, plan_dir=plan_dir, round=1)
+    assert record_id, "the failure must be announced"
+    return _legacy_review_row(plan_id, plan_dir, round=1)
 
 
 def _state() -> Dict[str, Any]:

@@ -101,10 +101,51 @@ def _set_phase(plan_id: str, phase: str) -> None:
         conn.close()
 
 
+def _legacy_review_row(plan_id: str, plan_dir: Path, *, round: int = 1) -> str:
+    """A pending failure-review **decision**, the way the announcement used to write it.
+
+    2026-12-22: the announcement is a **record**, not a decision — it no
+    longer creates a pending HITL row.  The panel and retirement
+    machinery still has to settle the rows that exist (the ones written
+    before that change), so the row is planted here and the sidecar is
+    pointed at it.
+
+    The sidecar is rewritten with the row's own ``created_at``, because
+    the row is what the panel shows and the two must say the same thing.
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+
+    sidecar = plan_dir / FAILURE_REVIEW_FILENAME
+    record = json.loads(sidecar.read_text(encoding="utf-8"))
+    decision = create_decision(
+        DecisionRequest(
+            plan_id=plan_id,
+            source=FAILURE_REVIEW_SOURCE,
+            round=round,
+            question=str(record.get("question") or ""),
+            options=["ack"],
+            default_option="ack",
+        ),
+        plan_dir,
+        settle_unrouted=False,
+    )
+    record["decision_id"] = decision.decision_id
+    record["created_at"] = decision.created_at
+    sidecar.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    return decision.decision_id
+
+
 def _announce(
     plan_id: str, plans_root: Path, *, round: int = 1, phase: str = "failed"
 ) -> str:
-    """Announce the plan's failure, the way the workflow announces it."""
+    """Announce the plan's failure, the way the workflow announces it.
+
+    2026-12-22: the announcement is a **record**, not a decision — it no
+    longer creates a pending HITL row.  The tests in this file pin the
+    machinery that settles the rows that already exist, so the row is
+    planted here the way the announcement used to write it.
+    """
     plan_dir = plans_root / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
     (plan_dir / PROGRESS_FILENAME).write_text(
@@ -112,9 +153,9 @@ def _announce(
         encoding="utf-8",
     )
     _set_phase(plan_id, phase)
-    decision_id = announce_failure(plan_id, plan_dir=plan_dir, round=round)
-    assert decision_id, "the failure must be announced as a decision"
-    return decision_id
+    record_id = announce_failure(plan_id, plan_dir=plan_dir, round=round)
+    assert record_id, "the failure must be announced"
+    return _legacy_review_row(plan_id, plan_dir, round=round)
 
 
 def _state() -> Dict[str, Any]:

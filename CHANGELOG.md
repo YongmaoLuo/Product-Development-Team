@@ -338,6 +338,39 @@ and this project adheres to
   both decisions through the watcher's own tick and the dispatcher's
   refusal.
 
+- **One repair-generation failure asks one question, and a failed plan's
+  review is no longer a decision anybody has to acknowledge
+  (`backend/verification_loop.py`, `backend/verification/orchestrator.py`,
+  `backend/failure_review.py`).**
+  On 2026-12-22 a round whose repair-task generation came back
+  unparseable asked **four** questions about that one reply: the
+  orchestrator's content question (split by attribution, so a reply that
+  named one point and also said something unattributable produced two),
+  the loop's unusable-repair question, the loop's dead-end question and
+  the loop's budget-exhausted question. All four offered the same four
+  answers, and the operator was handed the same question four times in
+  the same second. The four ask points are four **views of one event** —
+  repair-task generation left content nobody could turn into a repair
+  task — so the event now asks **once**: while that question is still
+  open (`pending` / `paused`), the other views create no decision and
+  send no message. The one question keeps what the four had between
+  them: the model's own words (every fragment, attributed or not —
+  nothing is dropped), the failed verification points that are pending
+  repair, and the same four answers. The budget tail now carries the
+  round the failing generation happened in, so "the same round" is a
+  fact rather than a guess.
+  **A failed plan's review is no longer a decision at all.** It used to
+  be a pending `strict` decision with a single `ack` option and no
+  deadline: it asked nobody to do anything, yet it put a
+  「⏳ HITL 决策待处理 … 选项 1) ack」 on the panel, held the plan's
+  schedule behind it, and — because answering a decision that is not a
+  terminal record resumes the plan — restarted a plan that had already
+  failed. The announcement now writes a **record** and nothing else: the
+  `failure_review.json` sidecar still carries the problem and the
+  suggestion, the plan's detail view and the read-only endpoint still
+  show them, and there is no row in `plan_decisions`, no message, and
+  nothing to answer.
+
 ### 判定语义变更
 
 - **A verification round's progress reaches the database while the round is

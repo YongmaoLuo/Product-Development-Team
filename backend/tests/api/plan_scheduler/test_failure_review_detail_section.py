@@ -49,7 +49,11 @@ if str(_BACKEND_DIR) not in sys.path:
 # is the one that resolves the cycle.
 import server  # noqa: E402
 from config_paths import resolve_state_db_path  # noqa: E402
-from failure_review import FAILURE_REVIEW_FILENAME, announce_failure  # noqa: E402
+from failure_review import (  # noqa: E402
+    FAILURE_REVIEW_FILENAME,
+    FAILURE_REVIEW_SOURCE,
+    announce_failure,
+)
 from hitl.store import HitlStore  # noqa: E402
 from notifications import cards  # noqa: E402
 from routes import plans as routes_plans  # noqa: E402
@@ -163,14 +167,21 @@ def test_detail_includes_failure_review_section(stub_status, plan_dir: Path) -> 
     这里就显示什么，不是另写一遍。段落放在**首位**：它是操作员唯一要动
     的东西，应该先看见。已有的段落一个不少、一段不改，只是排在它后面。
 
-    旁路记录指向的是**真的**那条决策（:func:`announce_failure` 建的）:
-    读侧只把**还问着**的复核交给操作员 —— 一条不存在的决策没有按钮可按，
-    四个读侧对它的说法因此是同一句。
+    2026-12-22: 失败复盘不再是一条待答决策 —— 它是一条**记录**，旁路
+    记录里没有 ``decision_id``。读侧照旧把它交给操作员：一条记录不等人
+    回答，但它说的是这个计划出了什么事。
     """
     stub_status({"current_phase": "failed"})
-    decision_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
-    assert decision_id, "the failure must be announced as a decision"
-    record = _seed_sidecar(plan_dir, decision_id=decision_id)
+    record_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
+    assert record_id, "the failure must be announced"
+    announced = json.loads(
+        (plan_dir / FAILURE_REVIEW_FILENAME).read_text(encoding="utf-8")
+    )
+    assert announced["decision_id"] == "", (
+        "the announcement still names a decision — the failure review is a "
+        "record, and there is no question to answer"
+    )
+    record = _seed_sidecar(plan_dir, decision_id="")
 
     response = _detail()
 
@@ -249,23 +260,37 @@ def test_detail_is_read_only(stub_status, plan_dir: Path) -> None:
     详情端点是**读**：它读出通告留下的旁路记录就交出去。写一份、或者
     把决策改成「已回答」，都是第二个写方 —— 那样面板上的等待行和这条
     决策就会各说各话。
+
+    2026-12-22: 失败复盘是记录，没有决策可答 —— 所以这里钉的是「读详情
+    不写出任何一条失败复核决策」。
     """
     stub_status({"current_phase": "failed"})
 
-    # The production path: the announcement creates the decision and
-    # leaves the sidecar behind.
-    decision_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
-    assert decision_id, "the failure must be announced as a decision"
+    # The production path: the announcement writes the record and leaves
+    # the sidecar behind.  It writes **no** decision.
+    record_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
+    assert record_id, "the failure must be announced"
 
     sidecar = plan_dir / FAILURE_REVIEW_FILENAME
     before_bytes = sidecar.read_bytes()
     with HitlStore(resolve_state_db_path()) as store:
-        before_status = store.get(decision_id).status
+        before = [
+            decision
+            for decision in store.list_by_plan(PLAN_ID)
+            if decision.source == FAILURE_REVIEW_SOURCE
+        ]
 
     response = _detail()
     assert response.status_code == 200, response.text
 
     assert sidecar.read_bytes() == before_bytes, "the sidecar was written to"
     with HitlStore(resolve_state_db_path()) as store:
-        after_status = store.get(decision_id).status
-    assert after_status == before_status, (before_status, after_status)
+        after = [
+            decision
+            for decision in store.list_by_plan(PLAN_ID)
+            if decision.source == FAILURE_REVIEW_SOURCE
+        ]
+    assert after == before, (before, after)
+    assert after == [], (
+        "the failure review is a record — there is no decision to answer"
+    )

@@ -647,6 +647,95 @@ REPAIR_UNUSABLE_OPTIONS = (
 #: cannot be undone by replying later.
 REPAIR_UNUSABLE_DEFAULT_OPTION = "retry_generation"
 
+#: 2026-12-22 — the **family** of the questions that are all about one
+#: event: repair-task generation left content that nobody could turn
+#: into a repair task.
+#:
+#: Four ask points offer :data:`REPAIR_UNUSABLE_OPTIONS` — the
+#: orchestrator's content question, the loop's unusable-repair question,
+#: the loop's dead-end question and the loop's budget-exhausted
+#: question.  They are four **views** of one event, and on 2026-12-22
+#: they fired **four** questions about a single model reply: the
+#: operator was handed the same question four times, and three of the
+#: four said nothing the first one had not already said.
+#:
+#: So the event is named here, and the guard that keeps it to one
+#: question is :func:`has_open_repair_generation_question`.
+REPAIR_UNUSABLE_QUESTION_FAMILY = "repair_generation_unusable"
+
+
+def _same_repair_question_round(
+    decision_round: Any, question_round: Any,
+) -> bool:
+    """Whether a stored question and a new one are about the same round.
+
+    The budget-exhausted tail runs after the loop is over, so it does not
+    know its own round: the question it asks belongs to the **nearest**
+    round, and a stored question without a round belongs to the nearest
+    round too.  Both therefore match any round.
+    """
+    if question_round is None or decision_round is None:
+        return True
+    try:
+        return int(decision_round) == int(question_round)
+    except (TypeError, ValueError):
+        return False
+
+
+def has_open_repair_generation_question(
+    plan_id: str, round_number: Optional[int] = None,
+) -> bool:
+    """Whether this plan already has an open question about this event.
+
+    "Open" is the pair of states the verification loop waits on
+    (``pending`` / ``paused``): a question nobody answered yet.  A
+    settled question — answered, defaulted, expired, unroutable — is not
+    open, so a later round may ask again.
+
+    A question belongs to this family when it was asked by the
+    **verification** side (``source == "verification"``) and it offers
+    exactly :data:`REPAIR_UNUSABLE_OPTIONS` — the one vocabulary this
+    family speaks.  The vocabulary is the identity: the four ask points
+    are four views of one event, and a question that offers these four
+    answers is a question about that event.
+
+    **A store that cannot be read answers ``False``.**  The doubt
+    resolves towards *asking*: a duplicate question is noise, while a
+    question nobody ever saw is a plan that failed in silence.
+    """
+    from hitl.models import DecisionStatus
+    from hitl.service import list_decisions
+
+    open_statuses = (
+        DecisionStatus.PENDING.value,
+        DecisionStatus.PAUSED.value,
+    )
+    wanted = list(REPAIR_UNUSABLE_OPTIONS)
+    try:
+        decisions = list_decisions(plan_id)
+    except Exception as exc:  # noqa: BLE001 — the store may be gone
+        logger.warning(
+            "[verification] the open repair-generation questions of plan %s "
+            "could not be read: %s: %s",
+            plan_id, type(exc).__name__, exc,
+        )
+        return False
+    for decision in decisions:
+        if str(getattr(decision, "source", "") or "") != (
+            VERIFICATION_DECISION_SOURCE
+        ):
+            continue
+        if str(getattr(decision, "status", "") or "") not in open_statuses:
+            continue
+        if list(getattr(decision, "options", []) or []) != wanted:
+            continue
+        if not _same_repair_question_round(
+            getattr(decision, "round", None), round_number,
+        ):
+            continue
+        return True
+    return False
+
 #: 2026-12-12 — the answers offered when the base-drift merge task was
 #: never picked up and the plan has stopped.
 #:
@@ -4109,6 +4198,7 @@ class VerificationOrchestrator:
         question=None, options=None, default_option=None,
         vp_id=_VP_ID_FROM_POINT, check_open_question=True,
         require_answer=False,
+        question_family=None,
         audit_event="verification_out_of_scope_decision_failed",
     ) -> str:
         """Put a check to a human, and report the question.
@@ -4168,6 +4258,19 @@ class VerificationOrchestrator:
             the clock's behalf — only a human answering it does.  A
             strict question has no default answer, so ``default_option``
             is left as the caller gave it (``None``).
+        question_family:
+            The family this question belongs to, when it belongs to
+            one.  A family is a set of ask points that are **views of
+            the same event**: the first one to reach a human asks, and
+            the others do not ask again while that question is still
+            open.  ``None`` — the default — asks every time, which is
+            what every question outside a family has always done.
+
+            The one family today is
+            :data:`REPAIR_UNUSABLE_QUESTION_FAMILY`: the four ask
+            points that offer :data:`REPAIR_UNUSABLE_OPTIONS` are four
+            views of one repair-generation event, and on 2026-12-22 they
+            asked the operator four times about the same model reply.
         audit_event:
             The audit event written when the question could not be
             created.
@@ -4192,6 +4295,26 @@ class VerificationOrchestrator:
         resolved_vp_id = (
             str(point.get("id") or "") if from_the_point else vp_id
         )
+        if question_family == REPAIR_UNUSABLE_QUESTION_FAMILY:
+            # 2026-12-22 — one event, one question.  This ask point and
+            # the three others that offer the same vocabulary are four
+            # views of the same repair-generation event, so the first one
+            # to reach a human asks and the others do not ask again.
+            # The point-keyed check below cannot see this: the event's
+            # question may be about no point at all.
+            if has_open_repair_generation_question(plan_id, round_number):
+                self._log_audit(
+                    "verification_repair_unusable_question_suppressed",
+                    "the repair-generation question for this round was "
+                    "already asked and is still open — no second question "
+                    "is asked",
+                    data={
+                        "plan_id": plan_id,
+                        "vp_id": resolved_vp_id,
+                        "round": round_number,
+                    },
+                )
+                return ""
         if (
             check_open_question
             and resolved_vp_id
@@ -4250,7 +4373,7 @@ class VerificationOrchestrator:
         return str(getattr(decision, "decision_id", "") or "")
 
     def _ask_human_about_unusable_repair_content(
-        self, items=None, round_number=0,
+        self, items=None, round_number=0, failed_vp_ids=None,
     ) -> List[str]:
         """Ask a human about model content that never became a repair task.
 
@@ -4267,29 +4390,39 @@ class VerificationOrchestrator:
         This is a rare event, and the whole point of the path is that the
         rare event is handled rather than logged.
 
-        Grouping is by attribution, so a human gets the smallest number of
-        questions that still loses nothing:
+        2026-12-22 — **one reply, one question.**  Every entry in
+        ``items`` came out of the **same** model reply, so they are one
+        event, not several.  The question used to be split by
+        attribution — one question for the point a fragment named, one
+        plan-level question for the rest — and on 2026-12-22 that split
+        was what put four questions about one reply in front of the
+        operator: this point's question, the plan-level one, the loop's
+        unusable-repair question and the loop's budget-exhausted
+        question.
 
-        * content that names exactly one known verification point becomes
-          one question **for that point** (``vp_id`` filled), so it lands
-          next to that point's other questions;
-        * everything that names no point, or names several and so cannot be
-          attributed to one of them, becomes **one** plan-level question
-          (``vp_id`` empty) — not one question per fragment, which would
-          bury the operator in noise about a single model response.
+        So the whole reply is asked **once**, and it keeps everything the
+        split used to keep:
 
-        Each question carries the model's own words: a question rewritten in
-        ours would ask the human something the model did not say. Text
-        longer than :data:`repair_generator.MAX_UNUSABLE_CONTENT_CHARS` is
-        cut and says so, so a huge response cannot make an unreadable
-        question. The options are :data:`REPAIR_UNUSABLE_OPTIONS` — the
-        existing human-decision vocabulary, not a second one invented for
-        this path.
+        * **the model's own words** — every fragment, attributed ones
+          and unattributed ones alike.  A fragment that is dropped would
+          be the "warn and skip" exit this path does not have;
+        * **the attribution** — the question is filed against the one
+          point every fragment names, when there is exactly one such
+          point.  A reply that names several points, or that mixes
+          attributed and unattributed fragments, is a question about the
+          plan (``vp_id`` empty), because it is not about one point.
+
+        The question also names the **failed verification points** that
+        are pending repair, so the one question says what is at stake
+        even when the operator never sees the loop's own question about
+        the same event.
 
         Everything goes through :meth:`_ask_a_human_about`: the same
         writer, the same table, the same push as every other verification
         question, and the same fail-open behaviour when a decision cannot
-        be created.
+        be created.  The question belongs to the
+        :data:`REPAIR_UNUSABLE_QUESTION_FAMILY` family, so it is asked
+        at most once per round while it is still open.
 
         Parameters
         ----------
@@ -4299,46 +4432,60 @@ class VerificationOrchestrator:
             Anything else — ``None``, a non-list — yields no question.
         round_number:
             Which round of the verification loop raised it.
+        failed_vp_ids:
+            The verification points that are pending repair, so the
+            question says what is at stake.  ``None`` names none.
 
         Returns:
             The decision ids created, in order. Empty when there was
-            nothing to ask about, or when no decision could be created.
+            nothing to ask about, when the question was already asked for
+            this round, or when no decision could be created.
         """
         if not isinstance(items, (list, tuple)):
             return []
 
-        by_vp: Dict[str, List[Dict[str, Any]]] = {}
-        unattributed: List[Dict[str, Any]] = []
+        entries: List[Dict[str, Any]] = []
+        named_vps: List[str] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
+            entries.append(item)
             vp_id = str(item.get("vp_id") or "").strip()
-            (by_vp.setdefault(vp_id, []) if vp_id else unattributed).append(item)
+            if vp_id and vp_id not in named_vps:
+                named_vps.append(vp_id)
+        if not entries:
+            return []
 
+        # The question is filed against a point only when the whole reply
+        # is about that one point.  A reply that names several points —
+        # or that mixes attributed and unattributed fragments — is about
+        # the plan, and a question filed against one point would hide the
+        # rest of the reply from that point's own history.
+        vp_id = named_vps[0] if len(named_vps) == 1 else ""
+        has_unattributed = any(
+            not str(entry.get("vp_id") or "").strip() for entry in entries
+        )
+        if len(named_vps) == 1 and has_unattributed:
+            vp_id = ""
+
+        question = self._unusable_repair_content_question(
+            entries, vp_id=vp_id, round_number=round_number,
+            failed_vp_ids=failed_vp_ids,
+        )
         created: List[str] = []
-        # One question per attributed verification point, then one for
-        # whatever is left. Attribution first, so the operator reads the
-        # point-specific questions before the plan-level one.
-        groups: List[tuple] = [(vp_id, group) for vp_id, group in sorted(by_vp.items())]
-        if unattributed:
-            groups.append(("", unattributed))
-
-        for vp_id, group in groups:
-            question = self._unusable_repair_content_question(
-                group, vp_id=vp_id, round_number=round_number,
-            )
-            decision_id = self._ask_a_human_about(
-                None,
-                DELIVERABLE_DEFECT,
-                round_number,
-                question=question,
-                options=list(REPAIR_UNUSABLE_OPTIONS),
-                default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
-                vp_id=vp_id or None,
-                audit_event="verification_repair_unusable_content_decision_failed",
-            )
-            if decision_id:
-                created.append(decision_id)
+        decision_id = self._ask_a_human_about(
+            None,
+            DELIVERABLE_DEFECT,
+            round_number,
+            question=question,
+            options=list(REPAIR_UNUSABLE_OPTIONS),
+            default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
+            vp_id=vp_id or None,
+            question_family=REPAIR_UNUSABLE_QUESTION_FAMILY,
+            audit_event="verification_repair_unusable_content_decision_failed",
+        )
+        if decision_id:
+            created.append(decision_id)
         if created:
             print(
                 f"[Repair] round {round_number}: "
@@ -4347,17 +4494,18 @@ class VerificationOrchestrator:
         return created
 
     def _unusable_repair_content_question(
-        self, group, *, vp_id="", round_number=0,
+        self, items, *, vp_id="", round_number=0, failed_vp_ids=(),
     ) -> str:
-        """Build the question for one group of unusable model content.
+        """Build the question for the unusable model content of one reply.
 
         Split out from :meth:`_ask_human_about_unusable_repair_content` so
         the wording can be asserted directly in a test, without standing
         up a decision store.
 
         The question says which point it is about (or says plainly that the
-        content could not be attributed to one), quotes the model's own
-        words, and — only when the file is really there — points at the
+        content could not all be attributed to one), names the failed
+        verification points that are pending repair, quotes the model's
+        own words — and — only when the file is really there — points at the
         raw response the round wrote. A path that is printed when no such
         file exists sends the operator looking for something that was never
         written, so the check is for the file, not for the instrumentation
@@ -4365,21 +4513,45 @@ class VerificationOrchestrator:
         """
         from repair_generator import MAX_UNUSABLE_CONTENT_CHARS
 
+        entries = [entry for entry in (items or ()) if isinstance(entry, dict)]
+        unattributed = [
+            entry for entry in entries
+            if not str(entry.get("vp_id") or "").strip()
+        ]
+
         if vp_id:
             lead = (
                 f"the repair model returned content about {vp_id} that could "
                 f"not be turned into a repair task."
             )
-        else:
+        elif unattributed and len(entries) == len(unattributed):
             lead = (
                 "模型返回了无法归属到具体 VP 的内容"
                 "（the repair model returned content that could not be "
                 "attributed to a specific verification point），"
                 "and none of it could be turned into a repair task."
             )
+        else:
+            lead = (
+                "the repair model answered, and none of its reply could be "
+                "turned into a repair task; 其中一部分模型返回了无法归属到具体 "
+                "VP 的内容（the repair model returned content that could not "
+                "be attributed to a specific verification point）."
+            )
+
+        failed = [
+            str(vp_id).strip()
+            for vp_id in (failed_vp_ids or ())
+            if str(vp_id or "").strip()
+        ]
+        if failed:
+            lead += (
+                " The failed verification points pending repair are: "
+                f"{', '.join(failed)}."
+            )
 
         quoted: List[str] = []
-        for item in group:
+        for item in entries:
             text = str(item.get("text") or "")
             if len(text) > MAX_UNUSABLE_CONTENT_CHARS:
                 text = (
@@ -9031,9 +9203,19 @@ class VerificationOrchestrator:
             # that is precisely the round where the human is most needed.
             # On a ``call_failed`` round there was no reply, so the
             # attribute is empty and this is a no-op.
+            # 2026-12-22 — the failed points that are pending repair are
+            # named in the question: this question may be the **only** one
+            # the operator gets about this event (the loop's own
+            # questions about the same event are suppressed while it is
+            # open), and "the model said something we could not read" on
+            # its own does not say what is at stake.
             self._ask_human_about_unusable_repair_content(
                 getattr(self.repair_generator, "last_unusable_content", None),
                 round_number,
+                failed_vp_ids=[
+                    str(candidate.get("id") or "")
+                    for candidate in repair_candidates
+                ],
             )
         else:
             # Every failure was either routed to a split, retired by the

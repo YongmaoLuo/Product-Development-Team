@@ -53,7 +53,11 @@ if str(_BACKEND_DIR) not in sys.path:
 
 import server  # noqa: E402
 from config_paths import resolve_plans_dir, resolve_state_db_path  # noqa: E402
-from failure_review import FAILURE_REVIEW_FILENAME, announce_failure  # noqa: E402
+from failure_review import (  # noqa: E402
+    FAILURE_REVIEW_FILENAME,
+    FAILURE_REVIEW_SOURCE,
+    announce_failure,
+)
 from hitl.store import HitlStore  # noqa: E402
 from plan_scheduler.snapshot import build  # noqa: E402
 from postprocess.progress import PROGRESS_FILENAME  # noqa: E402
@@ -102,27 +106,69 @@ def plan_dir() -> Path:
     return path
 
 
+def _legacy_review_row(plan_id: str, plan_dir: Path, *, round: int = 1) -> str:
+    """A pending failure-review **decision**, the way the announcement used to write it.
+
+    2026-12-22: the announcement is a **record**, not a decision — it no
+    longer creates a pending HITL row.  The waiting row is a view of a
+    pending question, so the rows that already exist (the ones written
+    before that change) are planted here, and the sidecar is pointed at
+    them.
+
+    The sidecar is rewritten with the row's own ``created_at``, because
+    the row is what the panel shows and the two must say the same thing.
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+
+    sidecar = plan_dir / FAILURE_REVIEW_FILENAME
+    record = json.loads(sidecar.read_text(encoding="utf-8"))
+    decision = create_decision(
+        DecisionRequest(
+            plan_id=plan_id,
+            source=FAILURE_REVIEW_SOURCE,
+            round=round,
+            question=str(record.get("question") or ""),
+            options=["ack"],
+            default_option="ack",
+        ),
+        plan_dir,
+        settle_unrouted=False,
+    )
+    record["decision_id"] = decision.decision_id
+    record["created_at"] = decision.created_at
+    sidecar.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    return decision.decision_id
+
+
 @pytest.fixture
 def announced(plan_dir: Path) -> Dict[str, Any]:
     """A plan whose failure has been announced, and is still pending.
 
-    The announcement is the production path: it creates the decision
-    and leaves the sidecar behind.  The sidecar is what the waiting row
-    is built out of, so a row that only the test could produce would
-    not prove anything about the real thing.
+    The announcement is the production path: it writes the sidecar
+    behind.  The sidecar is what the waiting row is built out of, so a
+    row that only the test could produce would not prove anything about
+    the real thing.
+
+    2026-12-22: the announcement no longer creates the decision — the
+    failure review is a **record**.  The row this panel shows is planted
+    the way the announcement used to write it, because that is what the
+    rows that already exist look like.
     """
     (plan_dir / PROGRESS_FILENAME).write_text(
         json.dumps({"spec_sha256": "", "started_at": "", "items": {}}),
         encoding="utf-8",
     )
-    decision_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
-    assert decision_id, "the failure must be announced as a decision"
+    record_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
+    assert record_id, "the failure must be announced"
+    decision_id = _legacy_review_row(PLAN_ID, plan_dir, round=1)
 
     sidecar = json.loads(
         (plan_dir / FAILURE_REVIEW_FILENAME).read_text(encoding="utf-8")
     )
     return {
         "decision_id": decision_id,
+        "record_id": record_id,
         "created_at": sidecar["created_at"],
         "question": sidecar["question"],
         "plan_dir": plan_dir,

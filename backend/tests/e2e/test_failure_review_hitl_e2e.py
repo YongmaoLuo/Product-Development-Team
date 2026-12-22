@@ -152,9 +152,6 @@ PROBLEM = "验证失败：登录接口 500"
 #: What should happen about it — the repair task's own title.
 SUGGESTION = "建议修复：修复登录接口"
 
-#: What the operator types into the waiting row.
-ANSWER = "已确认：修复登录接口"
-
 #: How the panel words a phase on a card: the server's label, then the
 #: raw phase in parentheses.  The panel never shows a raw phase on its
 #: own — the label is what the operator reads, the raw phase is what
@@ -556,7 +553,7 @@ def _write_scheduler_settings(path: Path) -> None:
 #: wants the event loop it was started with, and a test process that
 #: has been running for a while is not a good place to start one.
 _BROWSER_DRIVER = r'''
-"""Open the panel, answer the failure review, and open the plan's card."""
+"""Open the panel, read the failure review, and open the plan's card."""
 
 import json
 import sys
@@ -597,10 +594,8 @@ def browser_executable():
     return None
 
 
-def run(url, plan_id, answer, waiting_shot, detail_shot):
+def run(url, plan_id, waiting_shot, detail_shot):
     waiting_row = "tr[data-plan-id='{0}']".format(plan_id)
-    answer_input = ".scheduler-waiting-answer[data-plan='{0}']".format(plan_id)
-    answer_button = "button[data-action='answer'][data-plan='{0}']".format(plan_id)
     card = ("#scheduler-plan-list "
             ".scheduler-plan-card[data-plan-id='{0}']".format(plan_id))
     card_header = card + " .scheduler-plan-header"
@@ -637,40 +632,16 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                         """async () => await api("/scheduler/state")"""
                     )
 
-                    # 1. The waiting row: the question the operator is asked.
-                    page.wait_for_selector(waiting_row, timeout=BROWSER_TIMEOUT_MS)
-                    payload["waiting_row_text"] = page.eval_on_selector(
-                        waiting_row, "el => el.textContent"
-                    )
-                    payload["waiting_row_buttons"] = page.eval_on_selector_all(
-                        waiting_row + " button",
-                        "els => els.map(el => el.textContent.trim())",
-                    )
-                    payload["waiting_row_inputs"] = page.eval_on_selector_all(
-                        waiting_row + " .scheduler-waiting-answer", "els => els.length"
-                    )
-                    page.screenshot(path=waiting_shot, full_page=True)
-
-                    # 2. The plan's own card, opened while the question is
-                    #    still a question.
-                    #    The panel draws every plan it knows about as one
-                    #    card in its one list, and the card says which
-                    #    group the plan belongs to through its own
-                    #    ``data-span`` — a plan that did not finish successfully is
+                    # 1. The plan's own card.  The panel draws every
+                    #    plan it knows about as one card in its one
+                    #    list, and the card says which group the plan
+                    #    belongs to through its own ``data-span`` — a
+                    #    plan that did not finish successfully is
                     #    drawn in the group of the plans that need the
-                    #    operator — and what
-                    #    phase it is in through the phase on its header,
-                    #    worded as the panel words a phase everywhere
-                    #    else: 「the label（the raw phase）」.  The card is
-                    #    opened the way an operator opens it.
-                    #
-                    #    It is opened **before** the answer is given, on
-                    #    purpose (2026-12-21, repair-13): the failure
-                    #    review is on the card while it is still a
-                    #    question.  Once the human has answered it the
-                    #    review is retired, and the card has nothing left
-                    #    to show about it — so a card read after the
-                    #    answer could not carry the paragraph at all.
+                    #    operator — and what phase it is in through the
+                    #    phase on its header, worded as the panel words a
+                    #    phase everywhere else: 「the label（the raw phase）」.
+                    #    The card is opened the way an operator opens it.
                     page.wait_for_selector(card, timeout=BROWSER_TIMEOUT_MS)
                     payload["span_order"] = page.eval_on_selector(
                         "#scheduler-plan-list",
@@ -683,6 +654,26 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                         card_phase,
                         "el => (el.innerText || el.textContent || '').trim()",
                     )
+
+                    # 2. The failure review is a **record**, not a
+                    #    question: there is no row to answer and no
+                    #    answer box.  (2026-12-22: the announcement used
+                    #    to ask a question whose only answer was
+                    #    ``ack`` — a question nobody had to answer.)
+                    #    The check is made after the card is on the
+                    #    page, because the card and the waiting rows
+                    #    are drawn from the same read model: a check made
+                    #    before it would be a check made before the
+                    #    panel had drawn anything.
+                    payload["waiting_row_present"] = (
+                        page.query_selector(waiting_row) is not None
+                    )
+                    payload["waiting_rows"] = page.eval_on_selector_all(
+                        "tr[data-plan-id]",
+                        "els => els.map(el => el.textContent.trim())",
+                    )
+                    page.screenshot(path=waiting_shot, full_page=True)
+
                     page.click(card_header)
                     page.wait_for_selector(
                         card + "[data-expanded='true']",
@@ -721,14 +712,6 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                     #    because it is the thing the operator has to act
                     #    on.  Asked the way the page asks, with the
                     #    guard header the backend demands.
-                    #
-                    #    It is asked while the review is still a
-                    #    question (2026-12-21, repair-13): a settled
-                    #    review is retired, and the answer then carries
-                    #    no review section at all — the panel would be
-                    #    right not to, and a case that read it after the
-                    #    answer would be reading a plan that had
-                    #    already left the failure behind.
                     payload["plan_detail"] = page.evaluate(
                         """async (planId) => {
                             const headers = (typeof REQUEST_GUARD_HEADERS !== "undefined")
@@ -763,22 +746,10 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
                         plan_id,
                     )
 
-                    # 5. The answer: typed into the row, then sent.
-                    page.fill(answer_input, answer)
-                    payload["answer_input_value"] = page.eval_on_selector(
-                        answer_input, "el => el.value"
-                    )
-                    page.click(answer_button)
-                    page.wait_for_function(
-                        "(sel) => !document.querySelector(sel)",
-                        arg=waiting_row,
-                        timeout=BROWSER_TIMEOUT_MS,
-                    )
-                    payload["waiting_row_after_answer"] = (
-                        lambda row: row.text_content() if row else ""
-                    )(page.query_selector(waiting_row))
-
-                    # 6. The decision, read through the page's own api().
+                    # 5. The decisions, read through the page's own api().
+                    #    There is no failure-review decision among them:
+                    #    the failure review is a record, so there is
+                    #    nothing to answer and nothing to be asked.
                     payload["decisions"] = page.evaluate(
                         """async (planId) => {
                             const list = await api(
@@ -813,7 +784,7 @@ def run(url, plan_id, answer, waiting_shot, detail_shot):
     return payload
 
 
-payload = run(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+payload = run(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
 print(json.dumps(payload, ensure_ascii=False))
 '''
 
@@ -855,12 +826,19 @@ def _run_driver(
 
 
 def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
-    """A failed plan is announced, and a human answers it on the panel.
+    """A failed plan is announced, and the failure review is readable.
 
     The chain, in one case: the terminal write announces the failure,
-    the sidecar is written, the panel shows the question, the answer
-    settles the decision, and the plan's own card carries the same
-    paragraph the announcement wrote.
+    the sidecar is written, the plan's card and the plan's own detail
+    carry the same paragraph the announcement wrote, the read-only
+    endpoint answers with it — and **there is nothing to answer**: the
+    failure review is a record, not a pending question.
+
+    2026-12-22: the announcement used to ask a question whose only
+    answer was ``ack``.  It cost the operator a message, held the plan's
+    schedule behind a question nobody was going to answer, and answering
+    it restarted a plan that had already failed.  The record keeps the
+    two sentences and drops the question.
     """
     # The paths live **inside** ``tmp_path`` and are the very ones the
     # suite's own ``isolated_plans_dir`` fixture redirects the backend
@@ -921,10 +899,14 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
         f"the sidecar's suggestion is {record.get('suggestion')!r}, "
         f"not {SUGGESTION!r}: {record}"
     )
-    for field in ("decision_id", "problem", "suggestion", "created_at"):
+    for field in ("record_id", "problem", "suggestion", "created_at"):
         assert record.get(field), (
             f"the sidecar carries no {field}: {record}"
         )
+    assert not record.get("decision_id"), (
+        f"the sidecar still names a decision — the failure review is a "
+        f"record, and there is no question to answer: {record}"
+    )
 
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
@@ -956,7 +938,6 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
                 str(driver_script),
                 base_url,
                 PLAN_ID,
-                ANSWER,
                 str(waiting_shot),
                 str(detail_shot),
             ],
@@ -975,38 +956,30 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
 
         payload = json.loads(stdout.strip().splitlines()[-1])
 
-        # 1. The waiting row shows the question, and offers the answer
-        #    and nothing else.
-        waiting_text = str(payload.get("waiting_row_text") or "")
-        assert PROBLEM in waiting_text, (
-            f"the waiting row does not carry the problem {PROBLEM!r}: "
-            f"{waiting_text!r}{context}"
+        # 1. There is no waiting row: the failure review is a record,
+        #    and a record is not something the operator answers.
+        assert payload.get("waiting_row_present") is False, (
+            "the panel still shows a waiting row for the failed plan: "
+            f"{payload.get('waiting_rows')!r}{context}"
         )
-        assert SUGGESTION in waiting_text, (
-            f"the waiting row does not carry the suggestion {SUGGESTION!r}: "
-            f"{waiting_text!r}{context}"
+        waiting_rows = [str(row) for row in (payload.get("waiting_rows") or [])]
+        assert not any(PROBLEM in row for row in waiting_rows), (
+            "the panel still shows the failure review as a waiting row: "
+            f"{waiting_rows!r}{context}"
         )
-        buttons = [str(label) for label in (payload.get("waiting_row_buttons") or [])]
-        assert not any("延长" in label for label in buttons), (
-            f"the waiting row offers 延长: {buttons!r}{context}"
-        )
-        assert not any("终止" in label for label in buttons), (
-            f"the waiting row offers 终止: {buttons!r}{context}"
-        )
-        assert int(payload.get("waiting_row_inputs") or 0) == 1, (
-            "the waiting row does not offer an answer box: "
-            f"{buttons!r}{context}"
-        )
-        assert payload.get("answer_input_value") == ANSWER, (
-            "the answer box did not take the answer: "
-            f"{payload.get('answer_input_value')!r}{context}"
+        # And the read model the panel drew itself says the same thing.
+        state = payload.get("state") or {}
+        failure_rows = [
+            row
+            for row in (state.get("waiting") or [])
+            if isinstance(row, dict) and row.get("wait_type") == "failure_review"
+        ]
+        assert failure_rows == [], (
+            f"the read model still carries a failure-review waiting row: "
+            f"{failure_rows!r}{context}"
         )
 
-        # 2. The answer settled the decision, and the row is gone.
-        assert not payload.get("waiting_row_after_answer"), (
-            "the waiting row is still on the page after the answer: "
-            f"{payload.get('waiting_row_after_answer')!r}{context}"
-        )
+        # 2. There is no failure-review decision to answer either.
         decisions = payload.get("decisions") or []
         reviews = [
             decision
@@ -1014,18 +987,9 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
             if isinstance(decision, dict)
             and decision.get("source") == "failure_review"
         ]
-        assert len(reviews) == 1, (
-            f"the plan carries {len(reviews)} failure-review decisions: "
+        assert reviews == [], (
+            f"the plan still carries {len(reviews)} failure-review decisions: "
             f"{decisions!r}{context}"
-        )
-        assert reviews[0].get("status") == "answered", (
-            f"the failure-review decision is "
-            f"{reviews[0].get('status')!r}, not 'answered': "
-            f"{reviews[0]!r}{context}"
-        )
-        assert reviews[0].get("decision_id") == record.get("decision_id"), (
-            "the decision the panel answered is not the one the "
-            f"announcement made: {reviews[0]!r} vs {record!r}{context}"
         )
 
         # 3. The plan's own card.
@@ -1058,9 +1022,7 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
             f"{payload.get('card_expanded')!r}{context}"
         )
         # And the card itself carries the announcement's own two
-        # sentences: the failure review is drawn on the card while it is
-        # still a question (2026-12-21, repair-13 -- a settled review is
-        # retired, and the card is read while the question stands).
+        # sentences: the failure review is drawn on the card.
         card_detail_text = str(payload.get("card_detail_text") or "")
         assert PROBLEM in card_detail_text, (
             "the plan's card does not carry the problem "
@@ -1123,11 +1085,15 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
             f"{review.get('status')!r}, not 200: {review!r}{context}"
         )
         body = review.get("body") or {}
-        for field in ("decision_id", "problem", "suggestion", "created_at"):
+        for field in ("problem", "suggestion", "created_at"):
             assert body.get(field), (
                 f"the failure-review endpoint carries no {field}: "
                 f"{body!r}{context}"
             )
+        assert not body.get("decision_id"), (
+            "the failure-review endpoint still names a decision — the "
+            f"failure review is a record: {body!r}{context}"
+        )
         assert body.get("problem") == PROBLEM, (
             f"the endpoint's problem is {body.get('problem')!r}, not "
             f"{PROBLEM!r}: {body!r}{context}"

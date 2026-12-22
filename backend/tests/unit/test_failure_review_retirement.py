@@ -101,19 +101,69 @@ def _set_phase(plan_id: str, phase: str) -> None:
 def _announce(
     plan_id: str, plans_root: Path, *, round: int = 1, phase: str = "failed"
 ) -> str:
-    """Announce the plan's failure, the way the workflow announces it."""
+    """Announce the plan's failure, the way the workflow announces it.
+
+    2026-12-22: the announcement is a **record**, not a decision — there
+    is no row to wait for any more.  The return value is the record's
+    id.
+    """
     plan_dir = plans_root / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
     _set_phase(plan_id, phase)
-    decision_id = announce_failure(plan_id, plan_dir=plan_dir, round=round)
-    assert decision_id, "the failure must be announced as a decision"
-    return decision_id
+    record_id = announce_failure(plan_id, plan_dir=plan_dir, round=round)
+    assert record_id, "the failure must be announced"
+    return record_id
+
+
+def _review_row(
+    plan_id: str, plans_root: Path, *, round: int = 1, phase: str = "failed"
+) -> str:
+    """A pending failure-review **decision** for the plan.
+
+    2026-12-22: the announcement no longer creates one.  The retirement
+    machinery still has to settle the rows that exist — the ones written
+    before that change — so the row is written here the way the
+    announcement used to write it.
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+
+    plan_dir = plans_root / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _set_phase(plan_id, phase)
+    decision = create_decision(
+        DecisionRequest(
+            plan_id=plan_id,
+            source=FAILURE_REVIEW_SOURCE,
+            round=round,
+            question="[failure_review] 验证失败：登录接口 500",
+            options=["ack"],
+            default_option="ack",
+        ),
+        plan_dir,
+        settle_unrouted=False,
+    )
+    return decision.decision_id
 
 
 def _decision(decision_id: str) -> Any:
     """The decision, as the store holds it."""
     with HitlStore(resolve_state_db_path()) as store:
         return store.get(decision_id)
+
+
+def _review_rows(plan_id: str) -> List[Any]:
+    """The plan's failure-review **decisions**.
+
+    2026-12-22: the announcement does not create any, so this is the
+    assertion that it does not.
+    """
+    with HitlStore(resolve_state_db_path()) as store:
+        return [
+            decision
+            for decision in store.list_by_plan(plan_id)
+            if decision.source == FAILURE_REVIEW_SOURCE
+        ]
 
 
 def _sidecar(plans_root: Path, plan_id: str) -> Dict[str, Any]:
@@ -142,43 +192,37 @@ def _audit_lines(plans_root: Path, plan_id: str) -> List[Dict[str, Any]]:
 
 
 def test_a_pending_decision_is_reused(plans_root: Path) -> None:
-    """同一轮再通告一次 → 复用同一条决策（幂等键是 (plan, round)）。"""
+    """同一轮再通告一次 → 同一条记录（幂等键是 (plan, round)）。
+
+    2026-12-22：通告写的是**记录**而不是决策，所以复用的是记录：同一轮
+    的第二次通告写的是同一条（``created_at`` 不变），库里不会多出第二行。
+    """
     first = _announce(PLAN_ID, plans_root, round=1)
     second = announce_failure(
         PLAN_ID, plan_dir=plans_root / PLAN_ID, round=1,
     )
 
     assert second == first, (first, second)
+    assert _review_rows(PLAN_ID) == [], (
+        "the announcement must not create a decision any more"
+    )
 
 
 def test_a_retired_decision_is_not_reused(plans_root: Path) -> None:
-    """暂停过的决策不复用 —— 新的失败拿到**新**的问题。
+    """换一轮 → 另一条记录：新的失败有自己的记录。
 
-    旧的行为：按 (plan, round) 找到那条 paused 的决策就复用它，既不
-    ``create_decision``，也不新建问题 —— 新的失败在「等待中」里消失，
-    而「待你审核」里躺着的是一条**已经退役**的问题。
+    2026-12-22：这条用例原来的形状是「一条被退役的决策不复用」。现在
+    库里**没有**决策了 —— 复用的是**记录**，而记录的幂等键是 (plan,
+    round)：换一轮就是另一条记录，旧记录是历史。
     """
-    first = _announce(PLAN_ID, plans_root, round=1)
-    with HitlStore(resolve_state_db_path()) as store:
-        assert store.mark_paused(first, note="retired")
-
-    second = announce_failure(
-        PLAN_ID, plan_dir=plans_root / PLAN_ID, round=1,
-    )
-
-    assert second, "the new failure must get a question of its own"
-    assert second != first, (first, second)
-    assert _decision(second).status == "pending"
-    # The sidecar points at the **new** question.
-    assert _sidecar(plans_root, PLAN_ID)["decision_id"] == second
-
-
-def test_another_round_gets_its_own_decision(plans_root: Path) -> None:
-    """换一轮 → 另一条决策：幂等的键是 (plan, round)。"""
     first = _announce(PLAN_ID, plans_root, round=1)
     second = _announce(PLAN_ID, plans_root, round=2)
 
-    assert first != second, (first, second)
+    assert second, "the new failure must get a record of its own"
+    assert second != first, (first, second)
+    # The sidecar points at the **new** record.
+    assert _sidecar(plans_root, PLAN_ID)["record_id"] == second
+    assert _sidecar(plans_root, PLAN_ID)["round"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -187,11 +231,22 @@ def test_another_round_gets_its_own_decision(plans_root: Path) -> None:
 
 
 def test_a_failed_plan_is_announced(plans_root: Path) -> None:
-    """失败的计划 → 通告一条决策。"""
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    """失败的计划 → 通告一条**记录**（2026-12-22 起不再是一条决策）。
 
-    assert decision_id
-    assert _decision(decision_id).status == "pending"
+    记录是「出了什么问题 / 接下来做什么」的旁路留痕：它不是一条要人回答
+    的问题，所以库里没有待答决策。
+    """
+    record_id = _announce(PLAN_ID, plans_root, phase="failed")
+
+    assert record_id
+    assert _review_rows(PLAN_ID) == [], (
+        "the failure review is a record — it must not be a decision"
+    )
+    review = _sidecar(plans_root, PLAN_ID)
+    assert review["record_id"] == record_id
+    assert review["decision_id"] == "", (
+        "an empty decision id is what says: there is no question here"
+    )
 
 
 def test_a_completed_plan_is_not_announced(plans_root: Path) -> None:
@@ -326,7 +381,7 @@ def test_a_decision_of_another_plan_is_not_retired(plans_root: Path) -> None:
     回答了。
     """
     other = "20261212-other-plan"
-    decision_id = _announce(other, plans_root, round=1)
+    decision_id = _review_row(other, plans_root, round=1)
 
     retired = retire_failure_review(decision_id, plan_id=PLAN_ID)
 
@@ -340,7 +395,7 @@ def test_retiring_a_settled_decision_writes_nothing(plans_root: Path) -> None:
     退役只对 pending 的行生效，所以第二次调用什么都不写 —— 稳态轮询因此
     是**只读**的，不会每五秒拿一次写锁。
     """
-    decision_id = _announce(PLAN_ID, plans_root, round=1)
+    decision_id = _review_row(PLAN_ID, plans_root, round=1)
 
     assert retire_failure_review(decision_id, plan_id=PLAN_ID) is True
     assert retire_failure_review(decision_id, plan_id=PLAN_ID) is False
@@ -357,8 +412,8 @@ def test_retiring_the_plans_reviews_retires_only_the_pending_ones(
     plans_root: Path,
 ) -> None:
     """按计划退役：只退役 pending 的那些，已回答的不动。"""
-    first = _announce(PLAN_ID, plans_root, round=1)
-    second = _announce(PLAN_ID, plans_root, round=2)
+    first = _review_row(PLAN_ID, plans_root, round=1)
+    second = _review_row(PLAN_ID, plans_root, round=2)
     with HitlStore(resolve_state_db_path()) as store:
         store.answer_if_pending(first, "ack", answered_by="tester")
 
@@ -397,6 +452,7 @@ def test_the_review_states_are_exported() -> None:
         "REVIEW_UNKNOWN",
         "REVIEW_MISSING",
         "REVIEW_FOREIGN",
+        "REVIEW_RECORDED",
     ):
         assert name in failure_review.__all__, name
         assert hasattr(failure_review, name), name

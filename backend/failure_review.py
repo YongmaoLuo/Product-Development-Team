@@ -47,10 +47,9 @@ suggestion 一句。
   不 import 上面那三个模块；
 * ``config_paths`` 的两个解析器 —— 计划根目录与状态库路径各自在仓库里
   只有**一个**解析器（见 ``config_paths`` 的模块说明）；
-* ``hitl`` 的决策服务 / 模型 / 存储，加上 ``utils.atomic_io`` 的原子写
-  —— 决策只有一条落库路径（``hitl.service.create_decision``），旁路
-  记录只有一种写法（``atomic_write_json``）。这几个模块都不 import
-  上面那三个主流程模块。
+* ``hitl`` 的决策模型 / 存储，加上 ``utils.atomic_io`` 的原子写 ——
+  决策的状态词表与决策存储，加上旁路记录唯一的一种写法
+  （``atomic_write_json``）。这几个模块都不 import 上面那三个主流程模块。
 
 problem 提炼
 -----------
@@ -90,25 +89,32 @@ suggestion 提炼
 失败通告
 --------
 :func:`announce_failure` 把提炼出来的 problem / suggestion 变成一条
-**决策** —— 计划终态失败时，人要看到「出了什么问题」和「接下来做什么」。
+**记录** —— 计划终态失败时，人要看到「出了什么问题」和「接下来做什么」。
+
+2026-12-22（操作员判定）：失败复盘**不再**是一条要人回答的 HITL 决策。
+旧行为建一条只有 ``ack`` 一个选项、``strict``、没有期限的待答决策：它不
+需要人做任何事，却让面板上多出一条「⏳ HITL 决策待处理 … 选项 1) ack」，
+并把计划的调度一直挡在 ``hitl_pending`` 后面 —— 而且回答它还会把一个已经
+失败的计划重新排队（回答走的是「非终局决策一律 resume」那条路）。
+
+所以通告现在**只写记录**：``<plan_dir>/failure_review.json`` 里记下
+problem / suggestion / created_at，以及一个**空的** ``decision_id`` ——
+空的意思是「这里没有问题要人回答」。库里不再有这条决策，于是：
+没有待答决策、没有「待你审核」的行、没有那条推送消息、也没有回答之后
+的 requeue。
 
 三条硬规则：
 
 1. **绝不外抛。** 整个函数体包在 ``try`` 里：失败通告是**旁路**，
    主流程已经到终态了，通告失败绝不能把终态写入变成一次崩溃。出错时
    记一条 ``warning``（带 ``exc_info``），返回 ``None``。
-2. **同 plan 同轮只建一条。** 幂等键是 ``(plan_id, round)``：已经有一
-   条 ``source='failure_review'``、轮次相同**且仍是 pending** 的决策时，
-   直接复用它的 ``decision_id``，不再建第二条 —— 失败通告会被重复触发
-   （重试、收尾的第二次扫描），重复触发只能复用同一条决策。
-   **已退役（``paused``）或已回答的决策不复用**：那不是这次通告的决策，
-   复用它等于把旁路记录重新指向一个没人再等的问题 —— 新的失败就没有
-   自己的问题了，而面板上关于它的行会凭空消失。已经退役的那条是历史，
-   新的失败建**新**决策，旁路记录重新指向它。
-3. **旁路记录。** 通告同时把结论写进
-   ``<plan_dir>/failure_review.json``（原子写），供只读端点与等待行
-   读取 —— 它们读的是文件，不查库。写失败只记日志：决策已经建好了，
-   记录写不进去不该把 ``decision_id`` 也吞掉。
+2. **同 plan 同轮只记一条。** 幂等键是 ``(plan_id, round)``：同一轮里
+   再通告一次，写的是**同一条记录** —— ``created_at`` 不变，
+   problem / suggestion 重新提炼后覆写（同轮重复触发只能复用同一条
+   记录）。换一轮是**新的一条**：旧记录是历史，新失败有自己的记录。
+3. **旁路记录。** 通告把结论写进 ``<plan_dir>/failure_review.json``
+   （原子写），供只读端点与计划详情页读取 —— 它们读的是文件，不查库。
+   写失败只记日志。
 4. **只有终态失败才通告。** 「这一次是不是该通告的终态失败」由
    :func:`is_terminal_failure` 一处判定，执行侧与验证侧共用同一条规则：
    * **理由**说这一轮在**等**（``hitl_decision_pending`` 等人类决策、
@@ -128,7 +134,7 @@ suggestion 提炼
 
 退役
 ----
-失败复核问的是「这个失败怎么办」。计划**离开失败相位**之后，这个问题问的
+失败复核说的是「这个失败怎么办」。计划**离开失败相位**之后，这个问题问的
 是一个它已经不在的状态 —— 它必须退役，否则它会把计划的调度一直挡在
 ``hitl_pending`` 后面。
 
@@ -142,6 +148,11 @@ suggestion 提炼
 退役结算成的状态是 ``unroutable``，**不是** ``paused``：``paused`` 是
 **open** 的（它挡调度闸门，而且可以被回答、回答之后还会恢复计划），
 退役的问题必须两样都不是。
+
+2026-12-22（记录取代决策之后）：一条**记录**没有决策行可结算，于是
+「退役」落到读侧 —— 读侧用**同一份**相位词表判断记录是不是过期
+（:func:`failure_review_state` 答 ``stale``），过期的记录不再被交出来。
+历史决策行（这条改动之前建的）仍然按上面那条规则结算。
 
 用法
 ----
@@ -160,6 +171,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
@@ -174,9 +186,10 @@ from plan_state import PLAN_STATE_FILENAME, normalize_phase
 
 # 计划根目录与状态库路径 —— 各自在仓库里只有一个解析器。
 from config_paths import resolve_plans_dir, resolve_state_db_path
-# 决策的模型 / 落库路径 / 存储。
-from hitl.models import DecisionRequest, DecisionStatus
-from hitl.service import create_decision
+# 决策的模型 / 存储。
+# 2026-12-22：失败复盘不再建决策，所以 ``hitl.service`` 不再是本模块的
+# 依赖 —— 决策只有一条落库路径，而这条记录**不**走那条路。
+from hitl.models import DecisionStatus
 from hitl.store import HitlStore
 # 旁路记录的原子写。
 from utils.atomic_io import atomic_write_json
@@ -186,7 +199,6 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "COMPLETED_REPAIR_STATUSES",
     "FAILURE_REVIEW_FILENAME",
-    "FAILURE_REVIEW_OPTION",
     "FAILURE_REVIEW_SOURCE",
     "FAILURE_TERMINAL_PHASES",
     "FALLBACK_PROBLEM",
@@ -199,6 +211,7 @@ __all__ = [
     "PARKED_STOP_REASONS",
     "REVIEW_FOREIGN",
     "REVIEW_MISSING",
+    "REVIEW_RECORDED",
     "REVIEW_SETTLED",
     "REVIEW_STALE",
     "REVIEW_UNKNOWN",
@@ -289,10 +302,16 @@ FAILURE_REVIEW_FILENAME = "failure_review.json"
 #: 失败通告决策的 ``source``。决策的 schema 里没有 ``kind`` 字段，所以
 #: 「这是一条失败通告」由 ``source`` 承载（问题文本里的前缀是给人看的
 #: 同一件事）。
+#:
+#: 2026-12-22：失败复盘不再是一条决策了 —— 它是一条**记录**。这个
+#: ``source`` 仍然留着：它标的是**历史**决策行（这条改动之前建的），
+#: 退役路径还要认出它们。
 FAILURE_REVIEW_SOURCE = "failure_review"
 
-#: 失败通告问题唯一提供的答案：确认「我看到了」。
-FAILURE_REVIEW_OPTION = "ack"
+#: 失败通告记录的 ``record_id`` 的前缀。记录不是决策，所以它没有
+#: ``decision_id``；它有自己的身份，形状是
+#: ``failure-review:<plan_id>:<round>``。
+FAILURE_REVIEW_RECORD_PREFIX = "failure-review:"
 
 #: 旁路记录里**必须**有的字段。少一个就说明这份记录不是本模块写的，
 #: 读它的人（只读端点、等待行）宁可什么也不读，也不要读一半。
@@ -808,47 +827,33 @@ def _announcement_round(
     return round_number
 
 
-def _decision_round(decision: Any) -> int:
-    """The round a stored decision belongs to.
+def _review_round(review: Mapping[str, Any]) -> int:
+    """The round a stored record belongs to.
 
-    A decision that carries no round belongs to round ``0`` — the same
+    A record that carries no round belongs to round ``0`` — the same
     convention :func:`load_sources` uses for "nothing said which round
-    this was".  Without it a decision written without a round would
-    never match the announcement that looks for it.
+    this was".
     """
-    value = getattr(decision, "round", None)
+    value = review.get("round")
     if isinstance(value, bool) or not isinstance(value, int):
         return 0
     return value
 
 
-def _existing_review_decision(
-    store: HitlStore, plan_id: str, round_number: int
-) -> Optional[Any]:
-    """The plan's **pending** failure-review decision for this round.
+def _record_created_at(directory: Path, round_number: int) -> str:
+    """When this round's record was first written.
 
-    The idempotence key is ``(plan_id, round)``: a decision asked with
-    the same ``source`` **and** the same round is the one this
-    announcement would have created, so it is reused instead of asked
-    again.
-
-    **Only a pending decision is reused.**  A decision that was retired
-    (``paused``) or answered is **not** this announcement's decision:
-    reusing it would point the sidecar at a question nobody waits for
-    any more, and the new failure would have **no** question of its
-    own — the plan failed again, and the panel would show nothing about
-    it.  A retired decision is history; the new failure gets a new
-    decision, and the sidecar is re-pointed at it.
+    The same round announced twice is **one** record: its ``created_at``
+    is the first one's, so a second announcement does not read as a
+    second failure.  A different round is a different record, so it gets
+    a fresh stamp.
     """
-    for decision in store.list_by_plan(plan_id):
-        if getattr(decision, "source", None) != FAILURE_REVIEW_SOURCE:
-            continue
-        if _decision_round(decision) != round_number:
-            continue
-        if getattr(decision, "status", None) != DecisionStatus.PENDING.value:
-            continue
-        return decision
-    return None
+    existing = read_review(directory)
+    if existing is not None and _review_round(existing) == round_number:
+        stamp = str(existing.get("created_at") or "")
+        if stamp:
+            return stamp
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _write_review(directory: Path, payload: Dict[str, Any]) -> None:
@@ -1162,12 +1167,21 @@ RETIRED_FAILURE_REVIEW_NOTE = (
 #:     there forever (the question is about the other plan, so it is
 #:     never stale here and never retired here) and it could not be
 #:     answered from here either.
+#: ``recorded``
+#:     2026-12-22: the review is a **record**, not a question.  Nobody
+#:     waits for it, nothing has to be answered, and it holds the plan's
+#:     schedule nowhere.  It is still shown while the plan is in a
+#:     failure phase, and it stops being shown once the plan leaves it
+#:     (that is the ``stale`` answer below).  The sidecar says which it
+#:     is: an **empty** ``decision_id`` names a record, a filled one
+#:     names a decision.
 REVIEW_WAITING = "waiting"
 REVIEW_SETTLED = "settled"
 REVIEW_STALE = "stale"
 REVIEW_UNKNOWN = "unknown"
 REVIEW_MISSING = "missing"
 REVIEW_FOREIGN = "foreign"
+REVIEW_RECORDED = "recorded"
 
 
 def _retire_with_store(
@@ -1389,7 +1403,8 @@ def failure_review_state(
 
     The answer is one of :data:`REVIEW_WAITING`,
     :data:`REVIEW_SETTLED`, :data:`REVIEW_STALE`, :data:`REVIEW_MISSING`,
-    :data:`REVIEW_FOREIGN` and :data:`REVIEW_UNKNOWN`.
+    :data:`REVIEW_FOREIGN`, :data:`REVIEW_UNKNOWN` and
+    :data:`REVIEW_RECORDED`.
 
     **Unknown is not a reason to hide a question.**  A store that cannot
     be opened and a row that cannot be read answer ``unknown``: the
@@ -1412,13 +1427,20 @@ def failure_review_state(
     question does not exist, so there is nothing to wait for and nothing
     to retire.
 
+    **A review that is a record is not a question at all.**  2026-12-22:
+    an **empty** ``decision_id`` says the review is a record — there is
+    no decision, nobody waits for one, and the record holds the plan's
+    schedule nowhere.  It is shown while the plan is still in a failure
+    phase (``recorded``) and stops being shown once the plan leaves it
+    (``stale`` — the same answer a stale decision gets).
+
     Parameters
     ----------
     plan_id:
         The plan the review belongs to.  A decision of another plan is
         ``foreign`` — it is not this plan's question.
     decision_id:
-        The decision the sidecar names.
+        The decision the sidecar names.  Empty names a **record**.
     stale:
         Which of these plans have left the failure phases, as
         :func:`failure_review_stale_plans` answers it.  The caller that
@@ -1428,8 +1450,19 @@ def failure_review_state(
         The store to read through.  One is opened for the call when not
         given.
     """
-    if not decision_id or not plan_id:
+    if not plan_id:
         return REVIEW_UNKNOWN
+    if not decision_id:
+        # 2026-12-22 — a record, not a question.  Nobody waits for it, so
+        # there is no row to read and nothing to retire; what the readers
+        # still have to know is whether the plan is **still** in a failure
+        # phase, because a record about a failure the plan has left is a
+        # record about a state the plan is no longer in.
+        if stale is None:
+            stale = failure_review_stale_plans([plan_id])
+        if stale.get(plan_id):
+            return REVIEW_STALE
+        return REVIEW_RECORDED
     try:
         if store is not None:
             opened: Any = store
@@ -1533,12 +1566,22 @@ def announce_failure(
     failed_tasks: Optional[List[Dict[str, Any]]] = None,
     round: Optional[int] = None,
 ) -> Optional[str]:
-    """Announce a failed plan to a human, and report the decision.
+    """Announce a failed plan to a human, and report the record.
 
-    The plan has reached its terminal failure.  This asks the question
-    "what went wrong, and what should happen next?" as a **decision** —
-    a row a human can answer on the panel — and leaves a sidecar behind
-    for the read-only consumers.
+    The plan has reached its terminal failure.  This leaves a **record**
+    behind — what went wrong, what should happen about it, and when it
+    was noticed — for the read-only consumers (the plan's detail view and
+    the read-only endpoint).
+
+    2026-12-22: this used to ask the question "what went wrong, and what
+    should happen next?" as a **decision** — a row a human could answer on
+    the panel.  The only answer it offered was ``ack``, so it asked
+    somebody to do nothing, and it cost them a message ("⏳ HITL 决策待处理
+    … 选项 1) ack"), held the plan's schedule behind a question nobody was
+    going to answer, and — because answering a decision that is not a
+    terminal record resumes the plan — restarted a plan that had already
+    failed.  So the announcement is now a record and nothing else: there
+    is no row in ``plan_decisions``, no message, and nothing to answer.
 
     Parameters
     ----------
@@ -1557,7 +1600,7 @@ def announce_failure(
 
     Returns
     -------
-    The ``decision_id`` of the decision the failure was announced as, or
+    The ``record_id`` of the record the failure was announced as, or
     ``None`` when the announcement itself failed.
 
     The function **never raises**.  The announcement is a side path: the
@@ -1566,16 +1609,16 @@ def announce_failure(
     ``exc_info``) and reported as ``None``.
 
     Announcing the same plan twice in the same round is idempotent: the
-    decision that is already there is reused, and no second row is
-    created.
+    record that is already there is the one this announcement writes —
+    its ``created_at`` is kept, so the second announcement is not a second
+    record.
 
     **Only a terminal failure is announced.**  The question "is this a
     terminal failure worth announcing?" is asked once, by
     :func:`is_terminal_failure`, and both callers — the execution side
     and the verification side — get the same answer.  A run that is
     waiting for a human, and a plan that has not reached its terminal
-    phase yet, produce no decision and no sidecar: there is no failure
-    to review.
+    phase yet, produce no record at all: there is no failure to review.
     """
     try:
         directory = _plan_directory(plan_id, plan_dir)
@@ -1592,8 +1635,7 @@ def announce_failure(
             directory.mkdir(parents=True, exist_ok=True)
         except OSError:
             # A directory that cannot be created is not fatal here: the
-            # decision does not need it, and the sidecar write below
-            # reports the problem on its own.
+            # sidecar write below reports the problem on its own.
             pass
 
         sources = load_sources(
@@ -1606,50 +1648,26 @@ def announce_failure(
         suggestion = extract_suggestion(sources)
         question = build_question(problem, suggestion)
 
-        with HitlStore(resolve_state_db_path()) as store:
-            decision = _existing_review_decision(store, plan_id, round_number)
-
-        if decision is None:
-            decision = create_decision(
-                DecisionRequest(
-                    plan_id=plan_id,
-                    source=FAILURE_REVIEW_SOURCE,
-                    # The question is about the plan, not about one
-                    # task: a task id would put the plan's whole
-                    # schedule on hold behind it.
-                    task_id=None,
-                    round=round_number,
-                    question=question,
-                    options=[FAILURE_REVIEW_OPTION],
-                    default_option=FAILURE_REVIEW_OPTION,
-                ),
-                directory,
-                # The question has to stay answerable: it is read on a
-                # panel, and a plan with no outlet would otherwise
-                # close it as unroutable before anybody could answer.
-                settle_unrouted=False,
-                # It also has to wait for a person rather than for the
-                # clock.  The plan's configuration would otherwise make
-                # it an ``auto`` decision with a deadline, and the expiry
-                # sweep would settle it as ``defaulted`` half an hour
-                # later — the system answering a question that asks a
-                # human to confirm what to do about a failure.
-                require_answer=True,
-            )
+        # 2026-12-22 — the record, not a decision.  The ``decision_id``
+        # is **empty**: that is what says "there is no question here",
+        # and the readers read it as such.
+        record_id = f"{FAILURE_REVIEW_RECORD_PREFIX}{plan_id}:{round_number}"
+        created_at = _record_created_at(directory, round_number)
 
         _write_review(
             directory,
             {
-                "decision_id": decision.decision_id,
+                "decision_id": "",
+                "record_id": record_id,
                 "problem": problem,
                 "suggestion": suggestion,
-                "created_at": decision.created_at,
+                "created_at": created_at,
                 "plan_id": plan_id,
                 "round": round_number,
                 "question": question,
             },
         )
-        return decision.decision_id
+        return record_id
     except Exception:  # noqa: BLE001 - the announcement must never raise.
         logger.warning(
             "failure_review: announcing the failure of plan %s failed", plan_id,

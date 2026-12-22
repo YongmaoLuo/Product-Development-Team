@@ -380,8 +380,16 @@ def test_a_reply_that_is_not_json_is_kept_for_a_human():
     assert "I cannot help with that." in got[0]["text"]
 
 
-def test_unusable_content_becomes_decisions(orchestrator, spy):
-    """One decision per attributed VP, carrying the model's own words."""
+def test_unusable_content_becomes_one_decision(orchestrator, spy):
+    """One reply, one decision — carrying every fragment's own words.
+
+    2026-12-22 (behaviour change, required by the fix): the reply used to
+    be split by attribution — one question per point, one plan-level
+    question for the rest — and that split is what put four questions
+    about one model reply in front of the operator on 2026-12-22. The
+    reply is asked **once** now, and nothing is dropped: every fragment
+    is quoted.
+    """
     ids = orchestrator._ask_human_about_unusable_repair_content(
         [
             {"vp_id": "VP-034", "text": "判据写错了，应作废", "kind": "unknown_key:escalations"},
@@ -390,22 +398,22 @@ def test_unusable_content_becomes_decisions(orchestrator, spy):
         3,
     )
 
-    assert ids == ["DEC-EXIT", "DEC-EXIT"]
-    assert len(spy.requests) == 2
+    assert ids == ["DEC-EXIT"]
+    assert len(spy.requests) == 1
 
-    first, second = spy.requests
-    assert first.vp_id == "VP-034"
-    assert second.vp_id == "VP-036"
-    assert first.source == VERIFICATION_DECISION_SOURCE
-    assert first.round == 3
-    # The model's own words, not a paraphrase.
-    assert "判据写错了，应作废" in first.question
-    assert "目标 URL 不存在" in second.question
+    request = spy.requests[0]
+    # The reply names two points, so the question is about the plan.
+    assert request.vp_id is None
+    assert request.source == VERIFICATION_DECISION_SOURCE
+    assert request.round == 3
+    # Every fragment's own words, not a paraphrase — and none of them
+    # dropped on the floor.
+    assert "判据写错了，应作废" in request.question
+    assert "目标 URL 不存在" in request.question
     # One vocabulary for every human decision on this path.
-    assert first.options == list(REPAIR_UNUSABLE_OPTIONS)
-    assert second.options == list(REPAIR_UNUSABLE_OPTIONS)
-    assert first.default_option == REPAIR_UNUSABLE_DEFAULT_OPTION
-    assert first.default_option in first.options
+    assert request.options == list(REPAIR_UNUSABLE_OPTIONS)
+    assert request.default_option == REPAIR_UNUSABLE_DEFAULT_OPTION
+    assert request.default_option in request.options
 
 
 def test_unknown_shape_always_asks_and_quotes_the_model(orchestrator, spy):
@@ -433,7 +441,9 @@ def test_unattributed_content_is_one_plan_level_question(orchestrator, spy):
     """Several unattributed fragments collapse into ONE question.
 
     One question per fragment would bury the operator in noise about a
-    single model response.
+    single model response — and, since 2026-12-22, the whole reply is
+    asked once anyway: the fragments that name a point and the fragments
+    that name none are **one** question.
     """
     ids = orchestrator._ask_human_about_unusable_repair_content(
         [
@@ -444,14 +454,16 @@ def test_unattributed_content_is_one_plan_level_question(orchestrator, spy):
         2,
     )
 
-    assert ids == ["DEC-EXIT", "DEC-EXIT"]
-    assert len(spy.requests) == 2
-    attributed, plan_level = spy.requests
-    assert attributed.vp_id == "VP-034"
-    assert plan_level.vp_id is None
-    assert "fragment one" in plan_level.question
-    assert "fragment two" in plan_level.question
-    assert "模型返回了无法归属到具体 VP 的内容" in plan_level.question
+    assert ids == ["DEC-EXIT"]
+    assert len(spy.requests) == 1
+    request = spy.requests[0]
+    # The reply mixes an attributed fragment with unattributed ones, so
+    # the question is about the plan.
+    assert request.vp_id is None
+    assert "fragment one" in request.question
+    assert "fragment two" in request.question
+    assert "about a point" in request.question
+    assert "模型返回了无法归属到具体 VP 的内容" in request.question
 
 
 def test_long_content_is_truncated_and_says_so(orchestrator, spy):
