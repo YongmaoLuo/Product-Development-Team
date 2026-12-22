@@ -183,3 +183,118 @@ def test_never_exceeds_200_chars():
     assert len(result) == MAX_SUGGESTION_CHARS
     assert len(result) <= 200
     assert result.endswith("…")
+
+
+# ---------------------------------------------------------------------------
+# base 漂移合并冲突（2026-12-22）
+# ---------------------------------------------------------------------------
+#
+# base 漂移冲突既不是产品缺陷，也不是执行器能跑的修复任务：要么**分支**
+# 得跟 base 对齐，要么合并尝试的额度已经用完。兜底句「建议重跑验证或人工
+# 排查」两样都没说——实测那条失败复盘就是这么写的：让人去重跑一轮不可能
+# 通过的验证。
+
+
+def test_base_drift_with_task_id_names_the_task():
+    """有修复任务 → 说出 base_ref、文件数与任务 id。"""
+    sources = _sources(
+        stop_reason="base_drift_conflicts",
+        report={
+            "base_drift_repair_task_id": "repair-42",
+            "base_drift_conflicts": {
+                "base_ref": "origin/main",
+                "conflict_files": [{"path": "a.py"}, {"path": "b.py"}],
+            },
+        },
+    )
+
+    assert extract_suggestion(sources) == (
+        "建议修复：合并 origin/main 冲突（2 个文件，任务 repair-42）"
+    )
+
+
+def test_base_drift_with_exhausted_budget_says_so():
+    """额度用尽 → 说清「没自动建任务」的原因和上限。"""
+    sources = _sources(
+        stop_reason="base_drift_conflicts",
+        report={
+            "base_drift_conflicts": {
+                "base_ref": "origin/main",
+                "conflict_files": [{"path": "a.py"}] * 8,
+                "base_drift_repair_task_declined": {
+                    "reason": "attempts_exhausted",
+                    "attempts": 10,
+                    "limit": 10,
+                },
+            },
+        },
+    )
+
+    result = extract_suggestion(sources)
+
+    assert result == (
+        "base 漂移合并冲突：origin/main 冲突 8 个文件；"
+        "未自动建修复任务（已尝试 10 次，上限 10）"
+        "——需人工解冲突后重跑，或提高上限"
+    )
+    assert len(result) <= MAX_SUGGESTION_CHARS
+
+
+def test_base_drift_without_task_or_reason_asks_for_a_human():
+    """既没有任务也没有拒绝原因 → 说清要人工解冲突。"""
+    sources = _sources(
+        stop_reason="base_drift_conflicts",
+        report={
+            "base_drift_conflicts": {
+                "base_ref": "origin/main",
+                "conflict_files": [{"path": "a.py"}, {"path": "b.py"}],
+            },
+        },
+    )
+
+    assert extract_suggestion(sources) == (
+        "合并 origin/main 冲突（2 个文件）：需人工解冲突后重跑验证"
+    )
+
+
+def test_base_drift_triggered_by_the_report_alone():
+    """报告里带 base_drift_conflicts 就触发，不看 stop_reason。"""
+    sources = _sources(
+        stop_reason="verification_loop_stopped",
+        report={
+            "base_drift_conflicts": {
+                "base_ref": "origin/main",
+                "conflict_files": [],
+            },
+        },
+    )
+
+    assert extract_suggestion(sources) == (
+        "合并 origin/main 冲突（0 个文件）：需人工解冲突后重跑验证"
+    )
+
+
+def test_other_stop_reasons_keep_the_fallback():
+    """非 base_drift 场景 → 三级优先级不变，仍是兜底句。"""
+    sources = _sources(
+        stop_reason="verification_loop_stopped",
+        report={"summary": "验证失败"},
+    )
+
+    assert extract_suggestion(sources) == FALLBACK_SUGGESTION
+
+
+def test_repair_tasks_still_outrank_the_base_drift_case():
+    """修复任务仍在 base-drift 之前 —— 新分支不夺权。"""
+    sources = _sources(
+        stop_reason="base_drift_conflicts",
+        repair_tasks={"tasks": [{"id": "R-1", "title": "修复登录接口"}]},
+        report={
+            "base_drift_conflicts": {
+                "base_ref": "origin/main",
+                "conflict_files": [{"path": "a.py"}],
+            },
+        },
+    )
+
+    assert extract_suggestion(sources) == "建议修复：修复登录接口"

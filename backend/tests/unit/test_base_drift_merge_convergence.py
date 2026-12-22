@@ -537,16 +537,21 @@ def test_failed_task_is_not_retried_past_the_attempt_budget(
 ):
     """Past the budget the plan stops — and that is the *only* way it stops.
 
-    Three merge tasks have failed for this plan.  A fourth would be the
-    endless stream the guard exists to stop, so the round writes nothing
-    and hands the loop no task id — and the loop stops the plan with
-    ``base_drift_conflicts``.  This is the deliberate, bounded end of the
-    road; every other state keeps the plan moving.
+    The plan has had as many merge tasks as the budget allows.  One
+    more would be the endless stream the guard exists to stop, so the
+    round writes nothing and hands the loop no task id — and the loop
+    stops the plan with ``base_drift_conflicts``.  This is the
+    deliberate, bounded end of the road; every other state keeps the
+    plan moving.
+
+    The rows are generated from the constant, not written out by hand:
+    the bound is the thing under test, and a literal list of rows would
+    quietly pin the bound to whatever number it had when this test was
+    written.
     """
     rows = {
-        "repair-01": _base_drift_row("failed"),
-        "repair-02": _base_drift_row("failed"),
-        "repair-03": _base_drift_row("failed"),
+        f"repair-{i:02d}": _base_drift_row("failed")
+        for i in range(1, verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS + 1)
     }
     assert len(rows) == verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS
     _stub_plan_rows(monkeypatch, rows)
@@ -560,6 +565,102 @@ def test_failed_task_is_not_retried_past_the_attempt_budget(
     assert written == []
     assert "base_drift_repair_task_id" not in blocked
     assert verification_loop._base_drift_round_action(blocked) == "stop"
+
+
+def test_exhausted_budget_says_why_in_the_report(monkeypatch, tmp_path):
+    """The refusal is a fact the report carries — not a silence.
+
+    A round that stops without a task used to say nothing about why:
+    the failure review fell back to "re-run the verification", which
+    for a plan whose attempt budget is spent is advice that cannot
+    work.  The blocked report therefore carries the reason
+    (``attempts_exhausted``) and names it in the summary — inside the
+    300 characters the failure review reads the first paragraph in.
+    """
+    rows = {
+        f"repair-{i:02d}": _base_drift_row("failed")
+        for i in range(1, verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS + 1)
+    }
+    _stub_plan_rows(monkeypatch, rows)
+    _stub_writes(monkeypatch)
+
+    orch = _orchestrator(tmp_path)
+    _stub_conflict(monkeypatch)
+
+    blocked = orch._run_base_drift_preflight()
+
+    declined = blocked["base_drift_conflicts"]["base_drift_repair_task_declined"]
+    assert declined == {
+        "reason": "attempts_exhausted",
+        "attempts": verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS,
+        "limit": verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS,
+    }
+    assert "base_drift_repair_task_id" not in blocked
+    assert "base_drift_repair_task_id" not in blocked["base_drift_conflicts"]
+
+    summary = blocked["summary"]
+    first_paragraph = summary.split("\n\n")[0]
+    assert len(first_paragraph) <= 300, summary
+    assert "attempts" in first_paragraph, summary
+    assert "limit" in first_paragraph, summary
+
+
+def test_a_written_task_leaves_no_decline_behind(monkeypatch, tmp_path):
+    """The normal case: a task exists, so there is nothing to decline.
+
+    The decline reason is written **only** when no task was written.
+    A plan that got its repair task must not carry a decline reason
+    from an earlier round, or the failure review would tell the
+    operator that no task exists while the executor is running one.
+    """
+    _stub_plan_rows(monkeypatch, {})
+    _stub_writes(monkeypatch)
+
+    orch = _orchestrator(tmp_path)
+    _stub_conflict(monkeypatch)
+
+    blocked = orch._run_base_drift_preflight()
+
+    assert blocked["base_drift_repair_task_id"] == "repair-01"
+    assert (
+        "base_drift_repair_task_declined"
+        not in blocked["base_drift_conflicts"]
+    )
+    summary = blocked["summary"]
+    assert len(summary.split("\n\n")[0]) <= 300, summary
+    assert "attempts" not in summary, summary
+
+
+def test_the_field_plan_with_five_failed_merges_still_gets_a_task(
+    monkeypatch, tmp_path,
+):
+    """Five failed merges must not stop a plan — the 2026-12-22 case.
+
+    The plan ``20261210-refiner-dep-graph-convergence`` carried **five**
+    base-drift merge tasks when its round was blocked, and a budget of
+    three stopped it there: the round refused to write a repair task, the
+    plan failed, and the failure review never said why.  The budget is
+    ten now, so that plan's state is still worth retrying.
+
+    This is the floor the budget has to clear, so the constant itself is
+    pinned here and not only through the budget test above (which reads
+    whatever the constant happens to be).
+    """
+    rows = {
+        f"repair-{i:02d}": _base_drift_row("failed")
+        for i in range(1, 6)
+    }
+    _stub_plan_rows(monkeypatch, rows)
+    written = _stub_writes(monkeypatch)
+
+    orch = _orchestrator(tmp_path)
+    _stub_conflict(monkeypatch)
+
+    blocked = orch._run_base_drift_preflight()
+
+    assert len(written) == 1, written
+    assert blocked["base_drift_repair_task_id"] == "repair-06"
+    assert verification_loop._base_drift_round_action(blocked) == "repair"
 
 
 def test_no_open_task_writes_a_new_task_as_before(monkeypatch, tmp_path):

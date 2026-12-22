@@ -568,11 +568,29 @@ TERMINAL_TASK_STATUSES = frozenset({"completed", "skipped", "voided"})
 #: forever with a conflict nobody is even asked to resolve.  That is
 #: exactly what happened in the field on 2026-11-12.
 #:
-#: Three attempts is enough for the failures that are worth another try
+#: Ten attempts is enough for the failures that are worth another try
 #: (a transient executor crash, a base that moved again mid-merge) and
-#: few enough that a genuinely unresolvable conflict stops burning
-#: rounds.
-MAX_BASE_DRIFT_MERGE_ATTEMPTS = 3
+#: for a plan whose base drifts several times over a long run, while
+#: still few enough that a genuinely unresolvable conflict stops
+#: burning rounds.
+#:
+#: 2026-12-22: three was too tight in the field.  A plan that met the
+#: same base drift across several rounds — each merge attempt dying
+#: with the conflict still there — burned the whole budget in three
+#: rounds and was then called unresolvable, with nobody told why.  The
+#: bound stays (an unbounded retry is the endless stream this guard
+#: exists to stop); only its size moves.
+MAX_BASE_DRIFT_MERGE_ATTEMPTS = 10
+
+
+#: The blocked report's ``summary`` is the **first paragraph** the
+#: failure review shows, and that paragraph is capped at 300
+#: characters by the review's own ``MAX_PROBLEM_CHARS``.  A summary
+#: that overflows is cut mid-sentence, which is how a report ended up
+#: naming half a file path instead of the reason the round stopped.
+#: The cap is repeated here so the report side keeps the paragraph
+#: inside the budget the review reads it with.
+BASE_DRIFT_SUMMARY_MAX_CHARS = 300
 
 
 #: The statuses an unfinished base-drift merge task can have, in the
@@ -20626,14 +20644,85 @@ class Orchestrator:
         if status != base_drift.STATUS_CONFLICTS:
             return None
 
-        blocked = self._build_base_drift_blocked_report(report)
+        # The repair task is written **first**: the blocked report's
+        # summary has to say whether a task exists, and whether the
+        # plan refused to write one (and why).  Building the report
+        # first would mean writing the summary before the fact it
+        # describes exists.
         repair_task_id = self._persist_base_drift_repair_task(report)
+        blocked = self._build_base_drift_blocked_report(report)
         if repair_task_id:
             blocked["base_drift_repair_task_id"] = repair_task_id
             blocked["base_drift_conflicts"]["base_drift_repair_task_id"] = (
                 repair_task_id
             )
+        else:
+            # No task id — but the plan may have *refused* to write one
+            # for a reason worth telling.  The reason travels with the
+            # report: the failure review reads it and says what really
+            # happened instead of falling back to "re-run and see".
+            declined = getattr(self, "_last_base_drift_repair_declined", None)
+            if declined:
+                blocked["base_drift_conflicts"][
+                    "base_drift_repair_task_declined"
+                ] = dict(declined)
         return blocked
+
+    def _base_drift_blocked_summary(
+        self,
+        base_ref: str,
+        names: List[str],
+        declined: Optional[Dict[str, Any]],
+    ) -> str:
+        """The one-paragraph summary of a round that never started.
+
+        The paragraph answers three questions, in this order: what the
+        round did **not** do, why no repair task exists (when there is
+        none), and what a human has to do about it.
+
+        It is kept inside :data:`BASE_DRIFT_SUMMARY_MAX_CHARS` because
+        the failure review reads the **first** paragraph of the summary
+        and cuts it at 300 characters: a summary that overflows is cut
+        mid-sentence, and the operator reads half a file path instead
+        of the reason the round stopped (2026-12-22).
+
+        The conflicting files stay in the report's payload — the full
+        list, with their paths.  The summary names at most two of them
+        (basenames only), and only when they still fit.
+        """
+        head = (
+            f"The round dispatched no verification point: merging {base_ref} "
+            f"left conflicts in {len(names)} file(s)."
+        )
+        middle: List[str] = []
+        reason = str((declined or {}).get("reason") or "")
+        if reason == "attempts_exhausted":
+            # The count is never below the limit here (the branch is
+            # only reached when the budget is spent), so the plural is
+            # always the right one.
+            middle.append(
+                "No base-drift repair task was created: "
+                f"{(declined or {}).get('attempts')} merge attempts already "
+                f"used (limit {(declined or {}).get('limit')})."
+            )
+        elif reason:
+            middle.append(
+                f"No base-drift repair task was created (reason: {reason})."
+            )
+        tail = f"Reconcile the branch with {base_ref} before verifying."
+        summary = " ".join([head] + middle + [tail])
+        if names:
+            basenames = [os.path.basename(name) or name for name in names[:2]]
+            listed = " ".join(
+                [head, "Conflicting files: " + ", ".join(basenames)]
+                + middle
+                + [tail]
+            )
+            if len(listed) <= BASE_DRIFT_SUMMARY_MAX_CHARS:
+                summary = listed
+        if len(summary) > BASE_DRIFT_SUMMARY_MAX_CHARS:
+            summary = summary[: BASE_DRIFT_SUMMARY_MAX_CHARS - 1] + "…"
+        return summary
 
     def _build_base_drift_blocked_report(self, report: Any) -> Dict[str, Any]:
         """The report of a round that never started.
@@ -20646,12 +20735,16 @@ class Orchestrator:
 
         The conflict's own evidence travels with the report: which base
         was merged, at which commit, and which files are in conflict.
+
+        The summary is built **after** the repair task was written (or
+        refused), because it says whether a task exists: a report that
+        claims "no repair task" while one exists sends the operator
+        after a conflict the plan is already working on.
         """
         if report is None:
             report = getattr(self, "_last_base_drift_report", None)
         payload = self._base_drift_report_payload(report)
-        base_ref = str(payload.get("base_ref") or "")
-        base_sha = str(payload.get("base_sha") or "")
+        base_ref = str(payload.get("base_ref") or "") or "the base"
         names = []
         for entry in payload.get("conflict_files") or []:
             name = (
@@ -20661,14 +20754,8 @@ class Orchestrator:
             )
             if name:
                 names.append(name)
-        summary = (
-            f"The round dispatched no verification point: merging "
-            f"{base_ref or 'the base'} into the branch left conflicts in "
-            f"{len(names)} file(s) ({', '.join(names[:3])}). The branch has "
-            f"to be reconciled with {base_ref or 'the base'} "
-            f"({base_sha or 'unknown commit'}) before the round can verify "
-            f"anything."
-        )
+        declined = getattr(self, "_last_base_drift_repair_declined", None)
+        summary = self._base_drift_blocked_summary(base_ref, names, declined)
         return {
             "overall_status": "BLOCKED",
             "verification_results": [],
@@ -20736,6 +20823,16 @@ class Orchestrator:
         task could not be built, or the plan exhausted its merge
         attempts.
 
+        **A refusal is a fact too.**  When no task is written, the
+        reason is kept in ``self._last_base_drift_repair_declined``:
+        ``attempts_exhausted`` (the plan has already had
+        :data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS` merge tasks), or the
+        branch that could not write the task.  The preflight puts that
+        reason in the blocked report and the failure review reads it
+        from there — a round that stops without a task has to say
+        **why** (2026-12-22: the attempt budget had run out, and the
+        report said nothing about it).
+
         **A task that cannot be stored, or cannot be read back, returns
         ``None``** — not a task id.  The id is what the loop dispatches
         the executor with, and an executor that is handed an id it
@@ -20751,6 +20848,14 @@ class Orchestrator:
         plan_id = str(
             getattr(getattr(self, "plan_dir", None), "name", "") or ""
         )
+        # Why no task was written — set only when there is no task, and
+        # cleared first so a reason from an earlier round is never
+        # mistaken for this round's.  The preflight reads it right
+        # after this call and puts it in the blocked report: a round
+        # that stops without a task has to say **why** (2026-12-22: the
+        # attempt budget had run out, and the report said nothing about
+        # it).
+        self._last_base_drift_repair_declined = None
         # The convergence guard.  What it finds decides what this round
         # does with the conflict — it is not a yes/no that stops the
         # plan.
@@ -20785,6 +20890,14 @@ class Orchestrator:
                     plan_id,
                     attempts,
                 )
+                # The budget is spent.  The reason travels with the
+                # blocked report, so the failure review can say what
+                # really happened instead of the fallback sentence.
+                self._last_base_drift_repair_declined = {
+                    "reason": "attempts_exhausted",
+                    "attempts": attempts,
+                    "limit": MAX_BASE_DRIFT_MERGE_ATTEMPTS,
+                }
                 return None
             logger.info(
                 "[base_drift] the plan %r's last merge task %s failed; "
@@ -20818,12 +20931,18 @@ class Orchestrator:
                 "[base_drift] could not build the conflict repair task: %s",
                 exc,
             )
+            self._last_base_drift_repair_declined = {
+                "reason": "build_failed",
+            }
             return None
 
         if not task:
             # The report names no conflicting file: there is nothing to
             # repair, and a task without a change scope sends the
             # executor off to "fix" files that were never in conflict.
+            self._last_base_drift_repair_declined = {
+                "reason": "nothing_to_repair",
+            }
             return None
 
         task_id = str(self._base_drift_field(task, "id", "") or "")
@@ -20843,6 +20962,9 @@ class Orchestrator:
                 "[base_drift] the conflict repair task %r was not stored — "
                 "no task id is handed back", task_id,
             )
+            self._last_base_drift_repair_declined = {
+                "reason": "persist_failed",
+            }
             return None
         return task_id or None
 

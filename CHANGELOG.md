@@ -292,6 +292,36 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The base-drift merge budget is ten, and a round that refuses to write a
+  repair task says why (`backend/verification_agent.py`,
+  `backend/failure_review.py`).**
+  On 2026-12-22 a long-running plan was stopped
+  by a base-drift conflict with eight conflicting files, and the guard refused
+  to write a repair task because the plan had already had five base-drift merge
+  tasks — the budget was three. The round blocked, the plan failed, and the
+  failure review's suggestion was the fallback sentence ("re-run the
+  verification or look at it by hand"), so nobody could see that the budget was
+  the reason. `MAX_BASE_DRIFT_MERGE_ATTEMPTS` is now **10**: the bound stays
+  (an unbounded retry is the endless stream the guard exists to stop), but a
+  plan that meets the same drift over several rounds no longer runs out of
+  budget in three rounds. The counting rule is unchanged — a completed merge
+  still counts, because it is a merge this plan had.
+  **A refusal is now a fact the report carries.** When no repair task is
+  written, the reason travels with the blocked report
+  (`base_drift_conflicts.base_drift_repair_task_declined`): the attempt budget
+  is spent (`attempts_exhausted`, with the attempts and the limit), the task
+  could not be built, or it could not be stored. The blocked report's summary
+  is rewritten to fit the 300 characters the failure review reads its first
+  paragraph in — it used to list the conflicting paths and be cut mid-path, so
+  the operator read half a file name instead of the reason.
+  **The failure review now says what really happened**
+  (`backend/failure_review.py`): a `base_drift_conflicts` stop gets its own
+  suggestion — the repair task that exists, or the attempt budget that ran
+  out, or the plain "resolve the conflict by hand and re-run" — instead of the
+  fallback sentence, which asks for a re-run that cannot pass. The review also
+  reads the round from the report's `_metadata.current_round` when
+  `_metadata.round` is absent (the verification writes the former), so a
+  review is no longer filed against round 0.
 - **The binary-freshness check is single-flighted per verification round
   (`backend/verification_agent.py`, `backend/binary_freshness.py`).**
   Until now every verification point of a round ran its OWN freshness
