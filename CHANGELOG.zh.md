@@ -231,6 +231,39 @@
   的二进制仍会 BLOCK 每一个判到它的验证点，判为 fresh 的仍放行每一个。
   有一处后果要点名：**重建失败**之后，本轮的「再看一遍」复用首查判决而不再扫
   全仓 —— 树没变，两种做法给出的判决（stale）也一样。
+- **empty-diff 闸门现在会数出子 agent 已经**提交**的交付物；已经提交过的任务
+  可以带着空 diff 重跑（`backend/agent.py`）。**
+  `git_manager.get_changed_files()` 报的是**工作区**（`index.diff(None)` 加上
+  `untracked_files`），所以一个自己跑了 `git commit` 的子 agent 会把工作区留得
+  干干净净，执行器于是得出「这个任务什么都没产出」的结论 —— 而交付物一直躺在
+  历史里。因此改动集现在会**再数一遍**：从本次 attempt 的基线算起，提交也算它
+  本该算的那一次改动。排除规则仍是闸门原本就有的那几条：运行时自己的账本
+  （`plans/`、`tmp/`、`.pdt/`、`*.lock`、`*.log`）以及计划的
+  `tasks.json` / `tasks.lock` 永远不算交付物。
+  另外，已经有 `[task-id]` checkpoint commit 的任务可以带着空 diff 重跑 ——
+  那是一次合法的 no-op 重跑，因为那个 commit **就是**「活已经干完」的持久记录，
+  而且 reset 之后、换了新基线之后它依然成立。没有 prior commit 时行为一字不改：
+  首次运行任务的空 diff 仍然是失败。
+  **被拒写的 marker 现在归属于做出它的那一次 attempt。** Edit/Write 闸门把每一次
+  被拒的路径记在一个**按任务**命名的文件里，执行器在给失败分类时再把它读回来；
+  于是 attempt 1 留下的 marker 会被当成 attempt 2 自己的事实读回去，这个任务被
+  报成一个它从未犯过的未声明写入 —— 重试提示还指向了另一次尝试的错误。现在这个
+  marker 在每次 attempt 开始时、在子 agent 跑之前就被丢掉，所以分类能读到的只有
+  当前这一次 attempt 的拒绝。
+  新增测试：`backend/tests/unit/test_empty_diff_sees_committed_work.py`。
+  `docs/framework-map/annotations.json` 与 `docs/framework-map/graph.json`
+  同步更新了这次改动挪动的行号引用。
+  **改动集现在只算这个任务自己的。** 别的任务明摆着拥有的路径 —— 同一个微层里
+  用自己的 `[task-<id>]` 标签提交了它的兄弟任务 —— 会被排除掉，跟未声明写入
+  闸门的排除方式一模一样；以前这种提交会让一个什么都没干的任务看起来有产出，
+  空 diff 闸门就会把它放行。
+  **已经提交过的交付物不再换来一个空 checkpoint commit。** 完成路径以前无条件
+  要一个 checkpoint commit，而 `git add -A` + `index.commit` 在干净树上不会
+  失败 —— 它会写出一个树同父的 commit，执行器还把这个 commit 的 sha 写回任务
+  的 `commit_sha`。现在只有树里确实有东西要记录时才写这个 commit。
+  **而且 `[task-<id>]` 标签必须出现在提交消息的开头。** `git log --grep` 匹配
+  消息里的任意位置 —— 正文也算 —— 所以一条只是「提到」这个标签的提交以前就能
+  满足「这个任务已经交付过」的检查；现在改成逐条手工比对消息开头。
 
 - **验证/修复环的 7 个框架缺陷修复（`backend/verification_loop.py`、
   `backend/verification_agent.py`、`backend/verification_executor.py`、

@@ -319,6 +319,50 @@ and this project adheres to
   second look reuses the first verdict instead of sweeping the tree
   again — the tree did not change, and the verdict (stale) is the same
   either way.
+- **The empty-diff gate now counts a deliverable the sub-agent COMMITTED, and
+  a task that already committed may re-run with an empty diff
+  (`backend/agent.py`).**
+  `git_manager.get_changed_files()` reports the *working tree*
+  (`index.diff(None)` plus `untracked_files`), so a sub-agent that ran
+  `git commit` itself left the tree clean and the executor concluded "this
+  task produced nothing" — while the deliverable sat in the history all
+  along. The change set is therefore counted a second time, from the
+  attempt's baseline, so a commit counts as the change it is. The exclusions
+  stay the ones the gate already owned: the runtime's own bookkeeping
+  (`plans/`, `tmp/`, `.pdt/`, `*.lock`, `*.log`) and the plan's `tasks.json` /
+  `tasks.lock` are never a deliverable.
+  Separately, a task that already has a `[task-id]` checkpoint commit may
+  re-run with an empty diff — that is a legitimate no-op re-run, because the
+  commit IS the durable record that the work was done, and that record stays
+  true after a reset and a fresh baseline. Without a prior commit nothing
+  changes: an empty diff on a first-run task is still a failure.
+  **A refused-write marker now belongs to the attempt that made it.** The
+  Edit/Write guard records every refused path in a per-TASK file and the
+  executor reads that file back when it classifies a failure, so a marker
+  left by attempt 1 was read back as attempt 2's own fact and the task was
+  reported as an undeclared write it never made — with the retry hint
+  pointing at the wrong mistake. The marker is dropped at the start of every
+  attempt, before the sub-agent runs, so the only refusal a classification can
+  see is the current attempt's.
+  New tests: `backend/tests/unit/test_empty_diff_sees_committed_work.py`.
+  `docs/framework-map/annotations.json` and `docs/framework-map/graph.json`
+  are updated for the line references this change moved.
+  **The change set is now this task's own.** A path another task
+  demonstrably owns — a sibling in the same micro-layer that committed
+  it under its own `[task-<id>]` tag — is excluded, exactly as the
+  undeclared-write gate excludes it; counted, such a commit made a task
+  that produced nothing look productive, and the gate waved it through.
+  **A committed deliverable no longer buys an empty checkpoint commit.**
+  The completion path asked for a checkpoint commit unconditionally, and
+  `git add -A` + `index.commit` on a clean tree does not fail — it writes
+  a commit whose tree equals its parent's, and the executor wrote that
+  commit's SHA back as the task's `commit_sha`. The commit is now
+  written only when the tree holds something to record.
+  **And the `[task-<id>]` tag has to START the commit message.**
+  `git log --grep` matches anywhere in the message — the body included —
+  so a commit that merely mentioned the tag used to satisfy the "this
+  task already delivered" check; the subject is now matched by hand,
+  from the start of the message.
 
 - **The verification/repair loop's seven framework defects are fixed
   (`backend/verification_loop.py`, `backend/verification_agent.py`,
