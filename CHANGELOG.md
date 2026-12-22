@@ -68,6 +68,37 @@ and this project adheres to
 
 ### Fixed
 
+- **A count that ends in a zero digit is a count, not a zero
+  (`backend/notifications/cards.py`).**
+  On 2026-12-22 the operator reported that the Feishu card and the
+  scheduler page disagreed about a running verification round: the page
+  said how many verification points had passed, and the card said
+  nothing about it. The card's progress bars dropped every chip whose
+  last character was "0" — so a count of 70 rendered **no** completed
+  count at all, and a count of 30 in flight rendered no in-flight count
+  either. The filter now asks the COUNT: a real zero is still hidden
+  (`⏭0` and `📋0` never appear), and a count that merely ends in a zero
+  digit (10, 20, 30, 70, 80 …) is shown. **The card and the page read
+  the same builder**, so this is one same-source fix: the two surfaces
+  cannot disagree about a count any more.
+
+- **The card follows a verification round instead of waiting five
+  minutes for it (`backend/notifications/feishu_notifier.py`).**
+  On 2026-12-22 the same round showed the other half of the gap: the
+  page counted the verification points as they passed, and the card
+  caught up minutes later. The notifier's only progress watch watched
+  the EXECUTOR's state, so while a verification round ran — executor
+  idle, round judging verdicts and running verification points — that
+  state did not move, no refresh was scheduled, and the card kept
+  whatever the round last painted until the stale watchdog repainted it
+  five minutes later. **A new watch polls the round's own progress**
+  (`/api/verification/{id}/progress` — the payload the card is built
+  from) and schedules a refresh when it moves, so the card's latency is
+  bounded by the notifier's min-interval (60 s) instead of the stale
+  watchdog's five minutes. Same-source fix again: the watch reads the
+  endpoint the card renders, so the card cannot show a round the
+  endpoint has already moved past.
+
 - **The scheduler's read path stopped reading the same state again and again
   (`backend/process_ledger.py`, `backend/plan_scheduler/engine.py`,
   `backend/plan_scheduler/capacity.py`, `backend/routes/scheduler.py`,

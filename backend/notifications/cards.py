@@ -704,6 +704,25 @@ def _task_summary_data(
     return {"counts": counts, "percent": percent, "bar": bar}
 
 
+def _non_zero_count_chips(pairs: List[Tuple[int, str]]) -> List[str]:
+    """Keep the chips whose COUNT is above zero.
+
+    2026-12-22: the filter used to ask the RENDERED chip whether its
+    last character was "0" — which also threw away every count that
+    happened to END in a zero digit (10, 20, 30, 70, 80 …).  A round
+    that had completed 70 VPs therefore rendered no ✅ count at all: the
+    operator was told nothing about how many had already passed, on the
+    card and on the page that reads the same builder.
+
+    The filter now asks the COUNT, not its spelling: a real zero is
+    still dropped (the card keeps saying "… ✅41 ❌1", never
+    "… ✅41 ❌1 ⏭0 📋0"), and a count that merely ends in a zero digit
+    survives.  ``pairs`` is ``(count, chip)`` — the chip keeps its own
+    spelling, only the decision to keep it changes.
+    """
+    return [chip for count, chip in pairs if count > 0]
+
+
 def _task_summary_section(
     tasks_info: Optional[Dict[str, Any]],
     tasks_view: Optional[Any] = None,
@@ -738,16 +757,17 @@ def _task_summary_section(
             f" ({counts['completed']}/{counts['total']})"
         )
     chips = [
-        f"✅{counts['completed']}", f"⏳{counts['in_progress']}",
-        f"📋{counts['pending']}", f"❌{counts['failed']}",
-        f"⏭{counts['skipped']}",
+        (counts["completed"], f"✅{counts['completed']}"),
+        (counts["in_progress"], f"⏳{counts['in_progress']}"),
+        (counts["pending"], f"📋{counts['pending']}"),
+        (counts["failed"], f"❌{counts['failed']}"),
+        (counts["skipped"], f"⏭{counts['skipped']}"),
     ]
-    # The chip of a zero count is dropped. The test is on the rendered
-    # chip's last character, as it always was — which also drops a
-    # count that ends in "0" (10, 20, …). That quirk predates this
-    # refactor and the card's wording is frozen: changing it is a card
-    # change, not a refactor.
-    non_zero = [c for c in chips if not c.endswith("0")]
+    # The chip of a zero count is dropped — by the count's VALUE now.
+    # The old test was on the rendered chip's last character, which
+    # also dropped a count that ends in "0" (10, 20, 30, 70, 80 …);
+    # the card's wording is unchanged.
+    non_zero = _non_zero_count_chips(chips)
     if non_zero:
         line += "　" + "　".join(non_zero)
     return [
@@ -1657,16 +1677,17 @@ def _verification_sections(
         pct = overall["pct"]
         bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
         status_bits = [
-            f"✅{overall['completed']}",
-            f"⏳{overall['in_progress']}",
-            f"❌{overall['failed']}",
-            f"⏭{overall['skipped']}",
-            f"📋{overall['pending']}",
+            (overall["completed"], f"✅{overall['completed']}"),
+            (overall["in_progress"], f"⏳{overall['in_progress']}"),
+            (overall["failed"], f"❌{overall['failed']}"),
+            (overall["skipped"], f"⏭{overall['skipped']}"),
+            (overall["pending"], f"📋{overall['pending']}"),
         ]
-        # Suppress trailing zeros so the bar reads as
+        # Suppress the zero counts so the bar reads as
         # "████████░ 97% (41/42) ✅41 ❌1" instead of
-        # "... ✅41 ❌1 ⏭0 📋0".
-        non_zero = [b for b in status_bits if not b.endswith("0")]
+        # "... ✅41 ❌1 ⏭0 📋0" — by VALUE, so a count that merely ends
+        # in a zero digit (10, 20, 30, 70 …) is still shown.
+        non_zero = _non_zero_count_chips(status_bits)
         line = (
             f"**📈 总进度：**{bar} {pct}% "
             f"({overall['done']}/{overall['total']})　"
@@ -1695,10 +1716,15 @@ def _verification_sections(
             else:
                 bar = "░" * 10
                 pct = 0
-            bits = [f"✅{lcompleted}", f"❌{lfailed}", f"⏭{lskipped}", f"⏳{lin_progress}"]
+            bits = [
+                (lcompleted, f"✅{lcompleted}"),
+                (lfailed, f"❌{lfailed}"),
+                (lskipped, f"⏭{lskipped}"),
+                (lin_progress, f"⏳{lin_progress}"),
+            ]
             layer_lines.append(
                 f"- **{layer_key}**: {bar} {pct}% ({lcompleted}/{ltotal})　"
-                f"{'　'.join(b for b in bits if not b.endswith('0'))}"
+                f"{'　'.join(_non_zero_count_chips(bits))}"
             )
         if layer_lines:
             elements.append(
