@@ -3106,8 +3106,17 @@ FROZEN_WRITE_PATH_SURFACE_SHA256: dict[str, str] = {
     # `61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-22（轮内 live fact pump + 跨轮复用判断落库）：该文件新增
+    # `update_reuse_state`（把本轮的跨轮复用判断合并进 `progress_state` 的
+    # `reuse` 键），并把 `update_progress_state` 从「整列覆盖」改成「**合并**」
+    # —— 一次实时进度写入不再把复用判断抹掉（`progress_state` 有两个写者：
+    # 进度视图与复用判断，共用一列就必须合并写）。文件字节因此变化，按本 gate
+    # 的既定流程把冻结基线前移到**当前实测值**
+    # `74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354"
+        "74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680"
     ),
     "backend/verification_api_runner.py": (
         "bd5c49c7cfd4e8abfa3da40dd289619a672c8e4ceb1dda3728ee42e95f3c1751"
@@ -3199,8 +3208,17 @@ FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # `61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-22（轮内 live fact pump + 跨轮复用判断落库）：该文件新增
+    # `update_reuse_state`（把本轮的跨轮复用判断合并进 `progress_state` 的
+    # `reuse` 键），并把 `update_progress_state` 从「整列覆盖」改成「**合并**」
+    # —— 一次实时进度写入不再把复用判断抹掉（`progress_state` 有两个写者：
+    # 进度视图与复用判断，共用一列就必须合并写）。文件字节因此变化，按本 gate
+    # 的既定流程把冻结基线前移到**当前实测值**
+    # `74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354"
+        "74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680"
     ),
 }
 

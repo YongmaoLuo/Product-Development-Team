@@ -292,6 +292,53 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification round's progress reaches the database while the round is
+  still running, and the cross-round reuse judgement is a stage of its own
+  (`backend/routes/verification.py`, `backend/executor_facts.py`,
+  `backend/verification_worker.py`, `backend/verification_executor.py`,
+  `backend/verification_agent.py`,
+  `backend/state_machine/repositories/verification_repository.py`,
+  `backend/notifications/cards.py`).**
+  A verification round runs in a child process. The child writes its
+  verdicts and its progress as **facts**; the parent applies them to
+  `state.db`. Until now the parent applied them **once, after the child
+  exited** — so a round that ran for ninety minutes showed an empty
+  `plan_verification` row for ninety minutes, `/api/verification/{id}/progress`
+  answered `404 verification not started`, and the Feishu card showed
+  nothing at all. A running round and a dead round looked the same.
+  **The parent now pumps while the round runs.** Every few seconds it reads
+  the facts that arrived and applies them, so the round's verdicts and
+  progress are in the database, on the endpoint and on the card while the
+  round is still going. The read is **incremental** — the parent keeps the
+  byte offset it stopped at, so the fact file of a long plan (tens of
+  megabytes) is not re-parsed on a timer; a half-written fact is left for
+  the next read rather than lost. The cursor is written to a small sidecar
+  next to the plan, so a parent that lost its handle (a restart) resumes
+  where it stopped instead of appending the same verdict twice.
+  **The live pump judges nothing and moves nothing.** It does not mark the
+  round's stage (the round is still *waiting for the worker* while it runs),
+  and a pump that fails is logged and forgotten — the child's exit status is
+  the fact, and the pump must neither interrupt nor delay it.
+  **The cross-round reuse judgement is now a normalised round-level stage**
+  (`backend/verification_executor.py`, `backend/verification_worker.py`).
+  It runs before anything is dispatched and produces one record per
+  verification point — reused or re-run, with a fixed reason
+  (`reused_from_round`, `already_concluded_this_round`, `no_previous_round`,
+  `prev_verdict_missing`, `prev_not_passed`, `no_round_scope`,
+  `shared_surface`, `changed_intersect`, and the missing-scope reason
+  verbatim) and the round the conclusion came from. The framework computes
+  it — no model is asked — and it says out loud what used to be invisible:
+  how many verification points actually ran and how many were taken from the
+  previous round. **Which points are reused does not change** — the reuse
+  criteria and the `reused_from_round` bookkeeping are untouched; only the
+  judgement is now said out loud.
+  **The judgement reaches the plan's state through the same channel as
+  everything else** (`backend/state_machine/repositories/verification_repository.py`):
+  it lands in `progress_state` under a `reuse` key, and the live progress
+  view **merges** into that column instead of replacing it — a progress
+  write no longer erases the judgement (and vice versa). `/progress` serves
+  the judgement, and the card shows one line: how many points were reused
+  and how many run again.
 - **The base-drift merge budget is ten, and a round that refuses to write a
   repair task says why (`backend/verification_agent.py`,
   `backend/failure_review.py`).**
@@ -2589,13 +2636,13 @@ half the readers never see.*
     the bytes now pinned are the ones without it. **The baselines have moved
     forward, and that is not the element coming back**: both pins hold the
     file's sha256 as it stands today
-    (`61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`;
+    (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3119`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3203`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3221`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

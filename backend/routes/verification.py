@@ -6285,6 +6285,12 @@ def _verification_progress_body(
         "current_layer": None,
         "layer_summaries": {},
         "counts": counts,
+        # 2026-12-22: the round's **cross-round reuse judgement** — which
+        # verification points it took from the previous round and which
+        # ones it runs again, each with a normalised reason.  It is
+        # ``None`` when the round has not judged yet (the first round has
+        # no previous round to reuse from).
+        "reuse": progress.get("reuse"),
         "last_updated_at": progress.get("updated_at"),
     }
 
@@ -7654,8 +7660,69 @@ def _bind_worker_pid(stage_handle: Optional[Any], handle: Any) -> None:
         )
 
 
+#: The pump cursor's sidecar — the file name **inside** the plan directory.
+#:
+#: The live pump (see :func:`wait_verification_worker`) reads the fact
+#: file forward and keeps the byte offset it stopped at.  That offset is
+#: written here, so a parent that lost its handle (a restart) knows
+#: where the facts got to and does not apply them a second time.
+#:
+#: It is **derived data**: the sequence number is the fact's identity, so
+#: a lost or damaged sidecar costs a re-read — never a wrong answer.
+FACT_PUMP_CURSOR_FILENAME = "verification_fact_pump_cursor.json"
+
+#: How often the live pump reads the fact file while the worker runs.
+#:
+#: Five seconds is a compromise: the parent's poll loop is 50 ms, so this
+#: is a hundred polls' worth of history, and a round that produces one
+#: verdict a minute is reflected in the database within seconds.
+LIVE_PUMP_INTERVAL_SECONDS = 5.0
+
+
+def _live_pump_facts(handle: Any) -> Tuple[int, int]:
+    """Apply the facts the worker has written so far — without waiting for it.
+
+    The round's progress has to be visible **while** the round runs: a
+    round that takes an hour and shows nothing until it ends is a round
+    nobody can steer.  The worker writes its verdicts and its progress
+    as facts; this reads them and applies them, so the database, the
+    ``/progress`` endpoint and the card all show the round's real state.
+
+    The cursor lives on the handle (``fact_seq_applied`` /
+    ``fact_offset_applied``): the sequence number says which facts have
+    been applied, the byte offset says where the file was read up to.
+    """
+    spec = getattr(handle, "spec", None)
+    plan_dir = getattr(spec, "plan_dir", None)
+    if plan_dir is None:
+        plan_dir = getattr(handle, "plan_dir", None)
+    if plan_dir is None:
+        return 0, 0
+    plan_id = getattr(spec, "plan_id", None)
+    if not plan_id:
+        try:
+            plan_id = Path(str(plan_dir)).name
+        except Exception:  # noqa: BLE001 — an unusable path says nothing
+            plan_id = ""
+    applied, last_seq, _report, new_offset = pump_verification_facts_incremental(
+        str(plan_id or ""),
+        plan_dir,
+        after_seq=_fact_seq_cursor(handle),
+        after_offset=_fact_offset_cursor(handle),
+    )
+    try:
+        handle.fact_seq_applied = last_seq
+        handle.fact_offset_applied = new_offset
+    except Exception:  # noqa: BLE001 — a handle that cannot carry it is not fatal
+        pass
+    return applied, last_seq
+
+
 def wait_verification_worker(
-    handle: Any, *, budget_seconds: Optional[float] = None
+    handle: Any,
+    *,
+    budget_seconds: Optional[float] = None,
+    pump_interval_seconds: float = LIVE_PUMP_INTERVAL_SECONDS,
 ) -> Optional[int]:
     """Wait for the worker to exit and return its exit status.
 
@@ -7664,6 +7731,16 @@ def wait_verification_worker(
     yet.  Any other value is the child's own status: ``0`` for a round
     that finished, a positive number for a round that failed, and a
     negative number for a round a signal killed.
+
+    While the child runs, the facts it writes are applied **as they
+    arrive** — every ``pump_interval_seconds``.  That is the whole
+    point: the verdicts and the progress reach the database while the
+    round is still going, so the dashboard and the card show the round's
+    real state instead of an empty one until the child exits.
+
+    The pump decides nothing.  A pump that fails is logged and
+    forgotten: the exit status is the fact, and the pump must neither
+    interrupt the wait nor delay the moment the exit is noticed.
     """
     import time
 
@@ -7671,6 +7748,11 @@ def wait_verification_worker(
     if process is None:
         return None
     deadline = None if budget_seconds is None else time.time() + budget_seconds
+    try:
+        interval = float(pump_interval_seconds)
+    except (TypeError, ValueError):
+        interval = LIVE_PUMP_INTERVAL_SECONDS
+    last_pump = time.time()
     while True:
         try:
             code = process.poll()
@@ -7680,6 +7762,24 @@ def wait_verification_worker(
             return code
         if deadline is not None and time.time() >= deadline:
             return None
+        if time.time() - last_pump >= interval:
+            last_pump = time.time()
+            try:
+                _live_pump_facts(handle)
+            except Exception:  # noqa: BLE001 — the pump must not break the wait
+                _server.logger.warning(
+                    "[verification] the live fact pump failed plan=%s",
+                    getattr(getattr(handle, "spec", None), "plan_id", "?"),
+                    exc_info=True,
+                )
+            # The child may have exited while the pump ran: ask again, so
+            # the exit is not noticed a whole interval late.
+            try:
+                code = process.poll()
+            except Exception:  # noqa: BLE001 — a poll that fails says nothing
+                return None
+            if code is not None:
+                return code
         time.sleep(0.05)
 
 
@@ -7744,28 +7844,132 @@ def _quota_exhaustion_signal_from_fact(
     )
 
 
-def pump_verification_facts(
-    plan_id: str,
-    plan_dir: Any,
-    *,
-    after_seq: int = 0,
-) -> Tuple[int, int, Optional[Dict[str, Any]]]:
-    """Apply the facts the worker wrote, and return the round's report.
+def _fact_pump_cursor_path(plan_dir: Any) -> Optional[Path]:
+    """The pump cursor's path — or ``None`` when there is no plan directory."""
+    if plan_dir is None:
+        return None
+    try:
+        text = str(plan_dir)
+    except Exception:  # noqa: BLE001 — an unusable path says nothing
+        return None
+    if not text:
+        return None
+    return Path(text) / FACT_PUMP_CURSOR_FILENAME
 
-    This is the parent's **fact pump**: the child's claims become the
-    plan's state here, in the parent's process, against the parent's
-    database.  A fact that has already been applied is skipped — the
-    sequence number is the fact's identity, and applying it twice would
-    write the same verdict twice.
 
-    Returns ``(applied, last_seq, report)``:
+def _read_fact_pump_cursor(plan_dir: Any) -> Optional[Dict[str, Any]]:
+    """The pump cursor on disk — or ``None``.
 
-    * ``applied`` — how many facts this call applied;
-    * ``last_seq`` — the sequence number of the last fact applied,
-      which is where the next pump continues from;
-    * ``report`` — the round's report, when the worker sent one.
+    ``None`` for every way a read can fail: no file, an unreadable file,
+    a file that is not JSON, a file that is not an object.  A sidecar
+    that cannot be read is treated as "there is no cursor" — the caller
+    then falls back to the behaviour it had before the sidecar existed.
+    """
+    target = _fact_pump_cursor_path(plan_dir)
+    if target is None:
+        return None
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001 — an unreadable sidecar is no cursor
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001 — a broken sidecar is no cursor
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _write_fact_pump_cursor(
+    plan_dir: Any, *, last_seq: int, offset: int,
+) -> None:
+    """Write the pump cursor, atomically.  Never raises.
+
+    The write is a temporary file plus ``os.replace``, so a reader sees
+    either the previous cursor or the new one — never half of one.
+    """
+    target = _fact_pump_cursor_path(plan_dir)
+    if target is None:
+        return
+    payload = {"last_seq": int(last_seq or 0), "offset": int(offset or 0)}
+    temporary = target.with_name(
+        "{0}.{1}.tmp".format(target.name, os.getpid())
+    )
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except Exception:  # noqa: BLE001 — a cursor that cannot be written is not fatal
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        _server.logger.warning(
+            "[verification] the fact pump cursor could not be written plan=%s",
+            target,
+            exc_info=True,
+        )
+
+
+def _read_fact_rows_for_pump(
+    plan_dir: Any, *, after_seq: int,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """The fact rows the pump should consider — and where the read stopped.
+
+    Two ways to read the fact file:
+
+    * **incrementally** — from the byte offset the last pump stopped at.
+      The sidecar carries that offset, and it is only trusted when the
+      sequence number it carries is at or behind the cursor this call
+      starts from: then every line before that offset has been applied
+      already, and reading the rest is enough.
+    * **in full** — when there is no usable sidecar: the first pump of a
+      round, a plan whose sidecar is gone, a sidecar that claims a
+      cursor this call is not at yet.
+
+    The second value is the byte offset the read stopped at — ``0`` when
+    the file was read in full, because a full read does not say where it
+    stopped.
     """
     import executor_facts
+
+    cursor = _read_fact_pump_cursor(plan_dir)
+    if cursor is not None:
+        try:
+            offset = int(cursor.get("offset") or 0)
+            cursor_seq = int(cursor.get("last_seq") or 0)
+        except (TypeError, ValueError):
+            offset, cursor_seq = 0, 0
+        if offset > 0 and cursor_seq <= int(after_seq or 0):
+            rows, new_offset = executor_facts.read_facts_from(
+                plan_dir, byte_offset=offset,
+            )
+            return list(rows), new_offset
+    return list(executor_facts.read_facts(plan_dir)), 0
+
+
+def _apply_collected_verification_facts(
+    plan_id: str,
+    plan_dir: Any,
+    rows: Any,
+    *,
+    after_seq: int = 0,
+    mark_stage: bool = True,
+) -> Tuple[int, int, Optional[Dict[str, Any]]]:
+    """Turn the fact rows into state — the half both pumps share.
+
+    A fact that has already been applied is skipped: the sequence number
+    is the fact's identity, and applying it twice would write the same
+    verdict twice.
+
+    ``mark_stage=False`` is what the **live** pump uses: it applies
+    facts while the round is running, and the round's stage must stay
+    "waiting for the worker" — a pump that re-stamped the stage would
+    make the round look like it had moved on when it had not.
+    """
     import verification_worker as _worker
 
     applied = 0
@@ -7774,15 +7978,7 @@ def pump_verification_facts(
     progress: Optional[Dict[str, Any]] = None
     results: Optional[Dict[str, Any]] = None
     report: Optional[Dict[str, Any]] = None
-
-    try:
-        rows = list(executor_facts.read_facts(plan_dir))
-    except Exception:  # noqa: BLE001 — a missing fact file is "no facts"
-        _server.logger.exception(
-            "[verification] the fact file could not be read plan=%s",
-            plan_id,
-        )
-        rows = []
+    reuse: Optional[Dict[str, Any]] = None
 
     for row in rows:
         if not isinstance(row, dict):
@@ -7811,15 +8007,109 @@ def pump_verification_facts(
             candidate = row.get("report")
             if isinstance(candidate, dict):
                 report = candidate
+        elif kind == _worker.FACT_REUSE_JUDGED:
+            candidate = row.get("reuse")
+            if isinstance(candidate, dict):
+                reuse = candidate
         applied += 1
         last_seq = seq
 
-    if verdicts or progress or results:
+    if verdicts or progress or results or reuse:
         _apply_verification_facts(
             plan_id, verdicts=verdicts, progress=progress, results=results,
-            plan_dir=plan_dir,
+            reuse=reuse, plan_dir=plan_dir, mark_stage=mark_stage,
         )
     return applied, last_seq, report
+
+
+def pump_verification_facts(
+    plan_id: str,
+    plan_dir: Any,
+    *,
+    after_seq: int = 0,
+) -> Tuple[int, int, Optional[Dict[str, Any]]]:
+    """Apply the facts the worker wrote, and return the round's report.
+
+    This is the parent's **fact pump**: the child's claims become the
+    plan's state here, in the parent's process, against the parent's
+    database.  A fact that has already been applied is skipped — the
+    sequence number is the fact's identity, and applying it twice would
+    write the same verdict twice.
+
+    Returns ``(applied, last_seq, report)``:
+
+    * ``applied`` — how many facts this call applied;
+    * ``last_seq`` — the sequence number of the last fact applied,
+      which is where the next pump continues from;
+    * ``report`` — the round's report, when the worker sent one.
+
+    The read is **incremental** when the plan carries a usable pump
+    cursor (see :func:`_read_fact_rows_for_pump`) and a full read
+    otherwise.  Either way the facts that were already applied are not
+    applied a second time.
+    """
+    try:
+        rows, new_offset = _read_fact_rows_for_pump(
+            plan_dir, after_seq=after_seq,
+        )
+    except Exception:  # noqa: BLE001 — a missing fact file is "no facts"
+        _server.logger.exception(
+            "[verification] the fact file could not be read plan=%s",
+            plan_id,
+        )
+        rows, new_offset = [], 0
+
+    applied, last_seq, report = _apply_collected_verification_facts(
+        plan_id, plan_dir, rows, after_seq=after_seq,
+    )
+    if new_offset > 0:
+        _write_fact_pump_cursor(plan_dir, last_seq=last_seq, offset=new_offset)
+    return applied, last_seq, report
+
+
+def pump_verification_facts_incremental(
+    plan_id: str,
+    plan_dir: Any,
+    *,
+    after_seq: int = 0,
+    after_offset: int = 0,
+) -> Tuple[int, int, Optional[Dict[str, Any]], int]:
+    """Apply the facts written since ``after_offset`` — the **live** pump.
+
+    The difference from :func:`pump_verification_facts` is the read: this
+    one starts at a byte offset and reads only what arrived since.  The
+    fact file of a long plan grows past tens of megabytes, and re-parsing
+    all of it every few seconds would spend the parent's time reading
+    history instead of reading what is new.
+
+    Returns ``(applied, last_seq, report, new_offset)``: the same three
+    as the full pump, plus the byte offset the next call starts from.
+
+    The stage is **not** marked: the live pump runs while the round is
+    running, and the round's stage must stay "waiting for the worker".
+    """
+    import executor_facts
+
+    try:
+        offset = max(0, int(after_offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        rows, new_offset = executor_facts.read_facts_from(
+            plan_dir, byte_offset=offset,
+        )
+    except Exception:  # noqa: BLE001 — a missing fact file is "no facts"
+        _server.logger.exception(
+            "[verification] the fact file could not be read plan=%s",
+            plan_id,
+        )
+        rows, new_offset = [], offset
+
+    applied, last_seq, report = _apply_collected_verification_facts(
+        plan_id, plan_dir, rows, after_seq=after_seq, mark_stage=False,
+    )
+    _write_fact_pump_cursor(plan_dir, last_seq=last_seq, offset=new_offset)
+    return applied, last_seq, report, new_offset
 
 
 def _apply_verification_facts(
@@ -7828,7 +8118,9 @@ def _apply_verification_facts(
     verdicts: Optional[List[Dict[str, Any]]] = None,
     progress: Optional[Dict[str, Any]] = None,
     results: Optional[Dict[str, Any]] = None,
+    reuse: Optional[Dict[str, Any]] = None,
     plan_dir: Any = None,
+    mark_stage: bool = True,
 ) -> None:
     """Write the worker's claims into the plan's own state.
 
@@ -7839,9 +8131,23 @@ def _apply_verification_facts(
     ``plan_dir`` is where the round's stage sidecar lives.  It is
     optional: a caller that has no plan directory simply gets no stage
     marks, and the marks are a witness anyway — they judge nothing.
+
+    ``mark_stage=False`` is what the **live** pump uses.  The live pump
+    runs while the round is running; the round is still *waiting for the
+    worker* while it runs, and a pump that re-stamped the stage would
+    make the round look like it had moved on when it had not — the
+    stage would then name a step the round has not entered, and the
+    stall check would watch the wrong thing.
     """
-    if not verdicts and progress is None and results is None:
+    if not verdicts and progress is None and results is None and reuse is None:
         return
+
+    def _mark(stage: str, **details: Any) -> None:
+        """Record where the round is — unless the caller asked us not to."""
+        if not mark_stage:
+            return
+        verification_round_stage.mark_stage(plan_dir, plan_id, stage, **details)
+
     try:
         conn, _routing, verification = _server._open_verification_state()
     except Exception:  # noqa: BLE001 — a closed state means "not applied"
@@ -7859,9 +8165,7 @@ def _apply_verification_facts(
         # 像是循环本身慢，而不是某一条 verdict 卡住。
         verdict_list = list(verdicts or [])
         total = len(verdict_list)
-        verification_round_stage.mark_stage(
-            plan_dir, plan_id, "applying_verdicts", total=total,
-        )
+        _mark("applying_verdicts", total=total)
         for index, verdict in enumerate(verdict_list, start=1):
             try:
                 verification.append_verdict(plan_id, dict(verdict))
@@ -7870,17 +8174,10 @@ def _apply_verification_facts(
                     "[verification] a verdict could not be applied plan=%s",
                     plan_id,
                 )
-            verification_round_stage.mark_stage(
-                plan_dir, plan_id, "applying_verdicts",
-                index=index, total=total,
-            )
-        verification_round_stage.mark_stage(
-            plan_dir, plan_id, "verdicts_applied", total=total,
-        )
+            _mark("applying_verdicts", index=index, total=total)
+        _mark("verdicts_applied", total=total)
         if progress is not None:
-            verification_round_stage.mark_stage(
-                plan_dir, plan_id, "applying_progress",
-            )
+            _mark("applying_progress")
             try:
                 verification.update_progress_state(
                     plan_id,
@@ -7894,13 +8191,9 @@ def _apply_verification_facts(
                     "[verification] the progress view could not be "
                     "applied plan=%s", plan_id,
                 )
-            verification_round_stage.mark_stage(
-                plan_dir, plan_id, "progress_applied",
-            )
+            _mark("progress_applied")
         if results is not None:
-            verification_round_stage.mark_stage(
-                plan_dir, plan_id, "applying_results",
-            )
+            _mark("applying_results")
             try:
                 verification.save_execution_results(plan_id, dict(results))
             except Exception:  # noqa: BLE001 — the envelope is best-effort
@@ -7908,17 +8201,23 @@ def _apply_verification_facts(
                     "[verification] the execution envelope could not be "
                     "applied plan=%s", plan_id,
                 )
-            verification_round_stage.mark_stage(
-                plan_dir, plan_id, "results_applied",
-            )
+            _mark("results_applied")
+        if reuse is not None:
+            _mark("applying_reuse")
+            try:
+                verification.update_reuse_state(plan_id, dict(reuse))
+            except Exception:  # noqa: BLE001 — the judgement is best-effort
+                _server.logger.exception(
+                    "[verification] the reuse judgement could not be "
+                    "applied plan=%s", plan_id,
+                )
+            _mark("reuse_applied")
     finally:
         try:
             conn.close()
         except Exception:  # noqa: BLE001 — closing must not raise
             pass
-        verification_round_stage.mark_stage(
-            plan_dir, plan_id, "facts_closed",
-        )
+        _mark("facts_closed")
 
 
 def finish_verification_stage(
@@ -8004,6 +8303,17 @@ def spawn_verification_round(
         stage_handle=stage_handle,
         runner=runner,
     )
+    # 2026-12-22: the **pump cursor** starts on the handle.
+    #
+    # The sequence number says which facts have been applied; the byte
+    # offset says where the fact file was read up to.  Both start where
+    # this round's own facts start, and the live pump advances them as
+    # it applies facts (see :func:`_live_pump_facts`).
+    try:
+        handle.fact_seq_applied = _fact_seq_start(handle)
+        handle.fact_offset_applied = 0
+    except Exception:  # noqa: BLE001 — a handle that cannot carry it is not fatal
+        pass
     return handle
 
 
@@ -8139,7 +8449,7 @@ def run_verification_round_in_child(
 
         verification_round_stage.mark_stage(plan_dir, plan_id, "pumping_facts")
         applied, last_seq, payload = pump_verification_facts(
-            plan_id, plan_dir, after_seq=_fact_seq_start(handle),
+            plan_id, plan_dir, after_seq=_fact_seq_cursor(handle),
         )
         verification_round_stage.mark_stage(
             plan_dir, plan_id, "facts_pumped",
@@ -8239,6 +8549,34 @@ def _fact_seq_start(handle: Any) -> int:
     """
     try:
         return int(getattr(handle, "fact_seq_start", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fact_seq_cursor(handle: Any) -> int:
+    """The sequence number the pump has applied for this round so far.
+
+    The **live** pump advances this cursor on the handle as it applies
+    facts, so the pump that runs after the worker exits continues from
+    where the live pump stopped instead of from the beginning of the
+    round: every fact is applied once.
+
+    A handle that carries no cursor answers where its own round started
+    — the same number the pump used before the live pump existed.
+    """
+    try:
+        applied = int(getattr(handle, "fact_seq_applied", 0) or 0)
+    except (TypeError, ValueError):
+        applied = 0
+    if applied > 0:
+        return applied
+    return _fact_seq_start(handle)
+
+
+def _fact_offset_cursor(handle: Any) -> int:
+    """The byte offset the live pump has read up to — ``0`` when unknown."""
+    try:
+        return max(0, int(getattr(handle, "fact_offset_applied", 0) or 0))
     except (TypeError, ValueError):
         return 0
 
@@ -8540,21 +8878,37 @@ def reap_verification_round(
 
     # Where the pump continues from.  A LIVE handle knows: it carries
     # the sequence number its own round started from, which is exactly
-    # what this round's facts follow.  A handle that is GONE — a
-    # restart, where the process table did not survive — does not, and
-    # then the plan's own persisted cursor is the answer: it is where
-    # the facts had reached when the last ending landed.  Without it
-    # the pump would re-apply every fact the plan has ever applied, and
-    # a verdict applied twice is a verdict written twice.
+    # what this round's facts follow — and, once the live pump has run,
+    # the sequence number it has already applied.  A handle that is
+    # GONE — a restart, where the process table did not survive — does
+    # not, and then the plan's own persisted cursor is the answer: it is
+    # where the facts had reached when the last ending landed.  Without
+    # it the pump would re-apply every fact the plan has ever applied,
+    # and a verdict applied twice is a verdict written twice.
+    #
+    # The pump's own sidecar is the second witness: the live pump wrote
+    # the sequence number it had applied there, so a restart that lost
+    # the handle still knows where the facts got to.  The **larger** of
+    # the two wins: skipping a fact that was never applied loses it, and
+    # applying one twice writes it twice — the larger cursor is the one
+    # that cannot lose a fact.
     #
     # An UNKNOWN cursor (the row is not there, the read failed) keeps
     # the old fallback of 0: re-applying facts is wasteful, skipping
     # facts that were never applied loses them.
-    after_seq = _fact_seq_start(handle)
+    after_seq = _fact_seq_cursor(handle)
     if handle is None:
+        candidates: List[int] = []
         persisted = _routing_last_applied_seq(plan_id)
         if persisted is not None:
-            after_seq = int(persisted)
+            candidates.append(int(persisted))
+        sidecar = _read_fact_pump_cursor(plan_dir)
+        if sidecar is not None:
+            try:
+                candidates.append(int(sidecar.get("last_seq") or 0))
+            except (TypeError, ValueError):
+                pass
+        after_seq = max(candidates) if candidates else 0
 
     applied, last_seq, report = pump_verification_facts(
         plan_id, plan_dir, after_seq=after_seq,

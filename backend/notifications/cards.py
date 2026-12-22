@@ -1525,6 +1525,35 @@ def _verification_sections(
         )
         elements.append({"tag": "hr"})
 
+    # 2026-12-22: the round's **cross-round reuse judgement** — how many
+    # verification points it took from the previous round and how many it
+    # runs again.  Without this line the operator sees a round that
+    # "ran 80 points" and cannot tell how many of them actually ran:
+    # the reused ones cost nothing, and the distinction is the whole
+    # point of the judgement.
+    #
+    # Only rendered when the round HAS judged: a card without a reuse
+    # judgement must look exactly as it did before.
+    reuse = progress.get("reuse")
+    if isinstance(reuse, dict) and isinstance(reuse.get("counts"), dict):
+        reuse_counts = reuse["counts"]
+        try:
+            reused_count = int(reuse_counts.get("reused") or 0)
+            rerun_count = int(reuse_counts.get("rerun") or 0)
+            total_count = int(reuse_counts.get("total") or 0)
+        except (TypeError, ValueError):
+            reused_count = rerun_count = total_count = 0
+        if total_count or reused_count or rerun_count:
+            elements.append(
+                {"tag": "div", "text": {"tag": "lark_md",
+                    "content": (
+                        f"♻️ **复用判断：** 复用 {reused_count} 条 · "
+                        f"本轮待派发 {rerun_count} 条"
+                        f"（共 {total_count} 个 VP）"
+                    )}}
+            )
+            elements.append({"tag": "hr"})
+
     # 2026-09-14: surface the
     # VP that is being verified RIGHT NOW at the very top of the
     # verification section — id, title, method and start time — so

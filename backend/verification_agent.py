@@ -19052,6 +19052,10 @@ class Orchestrator:
             # 条：范围指向树内**不存在**的路径 → 拒绝复用，且原因读得出
             # （``covers_missing:path_not_found:…``）。
             project_dir=self.project_dir,
+            # 2026-12-22：轮次日志的**出口**。执行器用它把复用判断
+            # （reuse preflight）写进轮次日志 —— 与 binary freshness 同一套
+            # 出口。出口坏了不许影响派发，所以执行器那一侧包着 try/except。
+            event_logger=self._safe_log_freshness_event,
         )
 
     def _agent_round_no(self) -> Optional[int]:
