@@ -129,6 +129,9 @@ def _stub_the_round(orch):
     orch.start_verification_round = fake_start
     orch._freshness_cache = SimpleNamespace(clear=lambda: None)
     orch._rebuild_coordinator = SimpleNamespace(clear=lambda: None)
+    # 2026-12-22: the round also clears the freshness-scan single-flight
+    # (``_FreshnessCheckCoordinator``) — same shape as the two above.
+    orch._freshness_coordinator = SimpleNamespace(clear=lambda: None)
 
 
 def _dotted(node) -> str:

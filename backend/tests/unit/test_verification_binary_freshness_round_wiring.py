@@ -105,6 +105,11 @@ def _orchestrator(tmp_path: Path):
     orch.start_verification_round = lambda round_number: None
     orch._freshness_cache = SimpleNamespace(clear=lambda: None)
     orch._rebuild_coordinator = SimpleNamespace(clear=lambda: None)
+    # 2026-12-22: the round also clears the freshness-scan single-flight
+    # (``_FreshnessCheckCoordinator``) — same shape as the coordinator
+    # above: this file is about the gate's placement, not about what the
+    # per-round objects do.
+    orch._freshness_coordinator = SimpleNamespace(clear=lambda: None)
     # The base-drift gate is a different gate with a different verdict;
     # it must not be what stops this round.
     orch._run_base_drift_preflight = lambda: None
