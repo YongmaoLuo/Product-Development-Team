@@ -252,6 +252,20 @@ class FreshnessCache:
     this cache told them so. Collapsing that fan-out — and the
     duplicate rebuilds it causes — is the job of
     ``verification_agent._BinaryRebuildCoordinator``.
+
+    2026-12-22: the *check* has its own single-flight now —
+    ``verification_agent._FreshnessCheckCoordinator``.  Within one
+    round, one project is scanned ONCE and every verification point
+    (and the round-start preflight) receives the same
+    ``FreshnessReport``.  The reason is not tidiness: on a pure-Python
+    tree this check is a pure-Python stat sweep over every tracked
+    file, so N verification points scanning at once fight over the GIL
+    (measured on this repository: 1 thread 2.8s, 8 threads 148s,
+    22 threads >280s — a round's opening silence ran 698s).  A
+    successful rebuild invalidates that shared verdict once, and the
+    re-scan is shared the same way.  This cache still records every
+    scan; it is still write-only, and it is still not the thing that
+    collapses the fan-out.
     """
 
     def __init__(self) -> None:
@@ -275,7 +289,10 @@ class FreshnessCache:
     # computable *without* the stat sweep (e.g. a cheap
     # ``(project_dir, kind, round_number)``), and note that the check's
     # real cost — collapsing duplicate rebuilds — is already owned by
-    # ``verification_agent._BinaryRebuildCoordinator``.
+    # ``verification_agent._BinaryRebuildCoordinator``, and the cost of
+    # duplicate SCANS by ``verification_agent._FreshnessCheckCoordinator``
+    # (2026-12-22).  Both of those own the fan-out where the key is
+    # cheap to compute; this cache still owns nothing but the record.
 
     def put(self, report: FreshnessReport) -> None:
         if (

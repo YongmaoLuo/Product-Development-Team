@@ -5162,9 +5162,13 @@ class _BinaryRebuildCoordinator:
       * callers arriving while it runs await the same future and get the
         SAME ``RebuildResult`` object;
       * a key runs at most once per round. Once it has run — succeeded or
-        failed — later VPs trigger no new rebuild, but they still run
-        their OWN ``check_binary_freshness``: fresh passes, stale is
-        BLOCKED.
+        failed — later VPs trigger no new rebuild, but they still judge
+        the binary themselves: fresh passes, stale is BLOCKED. The
+        verdict they judge on is the round's ONE scan, shared through
+        :class:`_FreshnessCheckCoordinator` (2026-12-22) — the rebuild
+        and the check are single-flighted separately, and the check's
+        sharing does not make the rebuild's happen twice or the other
+        way round.
 
     Lifecycle: one instance on :class:`Orchestrator` (built in
     ``__init__``), ``clear()``-ed at the top of every round by
@@ -5266,6 +5270,320 @@ class _BinaryRebuildCoordinator:
             raise
         self._done[key] = _RebuildOutcome(result=result)
         return result
+
+
+#: The two scopes a freshness scan can be asked about.  The plain scope
+#: asks "is the build artefact newer than the sources?"; the provenance
+#: scope asks "is the code about to run the code under test?".  They are
+#: different questions with different answers, so they are different
+#: keys by construction — sharing one key would let one question answer
+#: the other.
+_FRESHNESS_SCOPE_DEFAULT = "default"
+_FRESHNESS_SCOPE_PROVENANCE = "provenance"
+
+
+class _FreshnessOutcome:
+    """What this round's ONE freshness scan produced for a key.
+
+    The same shape as :class:`_RebuildOutcome` — ``result`` is the
+    :class:`binary_freshness.FreshnessReport`, ``error`` is set instead
+    when the scan itself raised — and for the same reason: the error
+    travels inside the outcome rather than as the future's own
+    exception, so a leader that dies with no follower attached leaves
+    no unretrieved exception on a future nobody awaits (asyncio reports
+    those at GC time as a spurious error on an otherwise healthy round).
+
+    Both are recorded even on failure.  The contract is "scanned at most
+    once per generation, win or lose": a scan that raised must not turn
+    into 61 scans, one per verification point.
+    """
+
+    __slots__ = ("result", "error")
+
+    def __init__(self, result: Any = None, error: Optional[BaseException] = None):
+        self.result = result
+        self.error = error
+
+    def unwrap(self) -> Any:
+        """The scan's result, or re-raise the scan's error."""
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class _FreshnessCheckCoordinator:
+    """Per-round single-flight for the binary-freshness CHECK.
+
+    2026-12-22, Local-PDT 计划实测.  A round dispatches its verification
+    points with ``max_parallel=0`` — one event loop, every VP of the
+    layer at once.  Each VP's dispatch closure opened with::
+
+        await asyncio.to_thread(check_binary_freshness, self.project_dir, ...)
+
+    and for a pure-Python tree that check is a **pure Python loop**:
+    one ``git ls-files -z -- *.py`` and then a ``stat`` plus a
+    ``*.pyc`` glob per file (2461 ``.py`` files in this repository).
+    The GIL binds it, so N threads running the *same* sweep do not run
+    N times faster — they fight over it::
+
+        1 thread   2.8s
+        2 threads  5.8s
+        4 threads 15.6s
+        8 threads  148s
+       22 threads >280s (timeout)
+
+    Measured on this repository with 61 VPs: the round's first log line
+    ("📋 正在编排本轮验证点") was followed by **698 seconds** of silence
+    before the first ``binary_freshness_pass``.  That silence was the
+    fan-out fighting over the GIL, not a slow disk.
+
+    The rebuild was already single-flighted
+    (:class:`_BinaryRebuildCoordinator`); the CHECK was not, and the
+    check is the expensive part.  This coordinator is the check's
+    single-flight: **within one round, one project is scanned once**,
+    and every caller receives the SAME :class:`FreshnessReport` object.
+
+    What is shared and what is not
+    -------------------------------
+    * Shared: the *computation*.  One scan, one report object, one
+      verdict for the whole round.
+    * NOT shared: the **evidence**.  Every VP still logs its own
+      ``binary_stale_detected`` / ``binary_stale_blocked`` /
+      ``binary_freshness_pass`` line — those lines are the operator's
+      audit trail for *that* VP, and a shared scan does not make one
+      VP's evidence another VP's.
+
+    :class:`binary_freshness.FreshnessCache` cannot do this job: it is
+    write-only (it records every check and is never read back), so it
+    cannot hand one verification point a verdict another one computed.
+
+    Semantics:
+
+      * key = ``(str(project_dir), scope)`` — which question, about
+        which tree;
+      * the first caller to reach a key really runs the check, in
+        ``asyncio.to_thread`` (it stats every file in the tree; a
+        synchronous call freezes every sibling VP on the round's single
+        event loop);
+      * callers arriving while it runs await the same future and get the
+        SAME report object;
+      * a key is scanned at most once per **generation**.  A successful
+        rebuild earns one :meth:`invalidate` — the tree moved, so the
+        verdict everyone is holding describes a tree that no longer
+        exists — and the next check really scans again.  That re-scan
+        is shared by every VP the same way the first one was.
+
+    Lifecycle: one instance on :class:`Orchestrator` (built in
+    ``__init__``), ``clear()``-ed at the top of every round by
+    :meth:`Orchestrator.run_full_verification`.  The clear must happen
+    BEFORE the round-start preflight: the preflight's own verdict is
+    this round's verdict, and the VPs after it are meant to reuse it.
+
+    The preflight arm (:meth:`Orchestrator._maybe_rebuild_before_service_start`)
+    uses :meth:`check_sync`: it runs before the loop exists, so it stays
+    synchronous — pinned by ``test_preflight_rebuild_really_runs_with_no_event_loop``
+    in ``tests/unit/test_verification_rebuild_offloop.py``.  Both arms
+    write the same table, which is the whole point: a scan the preflight
+    already paid for is not paid for again by 61 VPs.
+    """
+
+    def __init__(self) -> None:
+        # key -> the outcome of the scan that already finished for the
+        # CURRENT generation of that key (failed ones included).
+        self._done: Dict[Tuple[str, str], _FreshnessOutcome] = {}
+        # key -> the in-flight scan's future. The leader creates it,
+        # the followers await it.
+        self._inflight: Dict[Tuple[str, str], "asyncio.Future"] = {}
+        # key -> the generation counter. ``invalidate`` advances it, so
+        # a verdict computed BEFORE an invalidation can never be
+        # mistaken for one computed after it.
+        self._epoch: Dict[Tuple[str, str], int] = {}
+
+    # -- the key ---------------------------------------------------------
+
+    @staticmethod
+    def key_for(project_dir: Any, *, provenance: bool = False) -> Tuple[str, str]:
+        """The single-flight key: which question, about which tree."""
+        return (str(project_dir),
+                _FRESHNESS_SCOPE_PROVENANCE if provenance
+                else _FRESHNESS_SCOPE_DEFAULT)
+
+    # -- the round's bookkeeping -----------------------------------------
+
+    def clear(self) -> None:
+        """Start a new round. Called once per round by the orchestrator."""
+        self._done.clear()
+        self._inflight.clear()
+        self._epoch.clear()
+
+    def invalidate(self, project_dir: Any) -> None:
+        """Throw the current verdict away: the next check really scans.
+
+        A successful rebuild earns this — the tree moved, so the verdict
+        every verification point is holding describes a tree that no
+        longer exists, and "the binary is still stale" would be a
+        statement about the past.
+
+        It is idempotent by construction: the generation only advances
+        while the current generation still HAS a verdict.  Once it does
+        not — the verdict was already thrown away, or a re-scan is
+        already waiting or running — another ``invalidate`` is a no-op.
+        That is what makes N verification points each calling it after
+        ONE rebuild cost ONE re-scan, not N: the first call discards the
+        verdict, the other N-1 calls find nothing left to discard, and
+        the N checks that follow join the same in-flight scan.
+        """
+        key = self.key_for(project_dir)
+        if key not in self._done:
+            # Already invalidated, waiting for a re-scan, or re-scanning
+            # right now — the next check scans anyway. Nothing to do.
+            return
+        self._epoch[key] = self._epoch.get(key, 0) + 1
+        del self._done[key]
+
+    # -- the two arms ----------------------------------------------------
+
+    async def check(
+        self, project_dir: Any, *, cache: Any = None,
+        expected_module_paths: Any = None,
+    ) -> Any:
+        """The round's verdict for ``project_dir`` — scanned at most once
+        per generation.
+
+        The first caller to reach a key really scans; concurrent callers
+        await the leader's future and receive the leader's own report
+        OBJECT (not one of their own).
+        """
+        key = self.key_for(
+            project_dir, provenance=expected_module_paths is not None,
+        )
+        epoch = self._epoch.get(key, 0)
+
+        done = self._done.get(key)
+        if done is not None:
+            return done.unwrap()
+
+        fut = self._inflight.get(key)
+        if fut is not None:
+            # ``shield`` is load-bearing: a follower being cancelled
+            # must not cancel the shared future out from under the other
+            # followers and the leader.
+            return (await asyncio.shield(fut)).unwrap()
+
+        # We are the leader: this key has no verdict and nothing in
+        # flight, so this scan is the round's one scan for this key.
+        fut = asyncio.get_event_loop().create_future()
+        self._inflight[key] = fut
+        try:
+            result = await asyncio.to_thread(
+                self._scan, project_dir, cache, expected_module_paths,
+            )
+        except BaseException as exc:  # noqa: BLE001 — recorded, then re-raised
+            outcome = _FreshnessOutcome(error=exc)
+            self._publish(key, epoch, outcome)
+            if not fut.done():
+                fut.set_result(outcome)
+            self._retire(key, fut)
+            raise
+        outcome = _FreshnessOutcome(result=result)
+        self._publish(key, epoch, outcome)
+        if not fut.done():
+            fut.set_result(outcome)
+        self._retire(key, fut)
+        return result
+
+    def check_sync(
+        self, project_dir: Any, *, cache: Any = None,
+        expected_module_paths: Any = None, force: bool = False,
+    ) -> Any:
+        """The synchronous arm — the round-start preflight, which runs
+        before the round's event loop exists.
+
+        It reads and writes the same table as :meth:`check`, so a scan
+        the preflight already paid for is the scan the verification
+        points reuse instead of repeating 61 times.
+
+        ``force`` makes this call really scan even when the current
+        generation already has a verdict — the escape hatch for a
+        caller that knows the tree moved but cannot say so through
+        :meth:`invalidate` (a rebuild says it that way).
+
+        A key with a scan in flight cannot be joined by a synchronous
+        caller — it cannot await — so it is refused rather than scanned
+        a second time.
+        """
+        key = self.key_for(
+            project_dir, provenance=expected_module_paths is not None,
+        )
+        epoch = self._epoch.get(key, 0)
+
+        done = self._done.get(key)
+        if done is not None and not force:
+            return done.unwrap()
+
+        if key in self._inflight:
+            # Unreachable today (the preflight runs before the loop
+            # exists, so no VP can be inside ``check`` yet).  If a
+            # refactor ever moves the preflight onto the loop, "do not
+            # start a second scan" is the conservative reading of the
+            # contract — but a sync caller cannot await the leader, so
+            # refuse rather than scan twice.
+            raise RuntimeError(
+                f"freshness check already in flight for {key!r}; the "
+                f"synchronous preflight arm cannot join it"
+            )
+        try:
+            result = self._scan(project_dir, cache, expected_module_paths)
+        except BaseException as exc:  # noqa: BLE001 — recorded, then re-raised
+            self._publish(key, epoch, _FreshnessOutcome(error=exc))
+            raise
+        self._publish(key, epoch, _FreshnessOutcome(result=result))
+        return result
+
+    # -- the scan itself -------------------------------------------------
+
+    def _scan(
+        self, project_dir: Any, cache: Any, expected_module_paths: Any,
+    ) -> Any:
+        """Run the real check.
+
+        ``check_binary_freshness`` is resolved by its module-global name
+        AT CALL TIME — not bound at import time — so a test that
+        replaces ``verification_agent.check_binary_freshness`` really
+        replaces the function this coordinator runs.
+
+        ``expected_module_paths`` is only passed when there is one: the
+        plain check's call shape stays exactly what it was, so a stub
+        that predates the provenance dimension keeps working.
+        """
+        if expected_module_paths is None:
+            return check_binary_freshness(project_dir, cache=cache)
+        return check_binary_freshness(
+            project_dir, cache=cache,
+            expected_module_paths=expected_module_paths,
+        )
+
+    # -- publishing ------------------------------------------------------
+
+    def _publish(
+        self, key: Tuple[str, str], epoch: int, outcome: _FreshnessOutcome,
+    ) -> None:
+        """Record the outcome — unless the key was invalidated while the
+        scan was running.
+
+        An invalidation during the scan means the tree moved under it:
+        the verdict describes a tree that no longer exists, so it must
+        not be handed to the next caller as this generation's answer.
+        The next check scans again.
+        """
+        if self._epoch.get(key, 0) != epoch:
+            return
+        self._done[key] = outcome
+
+    def _retire(self, key: Tuple[str, str], fut: "asyncio.Future") -> None:
+        """Drop the in-flight entry — but only our own future."""
+        if self._inflight.get(key) is fut:
+            del self._inflight[key]
 
 
 # ---------------------------------------------------------------------------
@@ -6615,6 +6933,19 @@ class Orchestrator:
         # queue that starved the round. See
         # :class:`_BinaryRebuildCoordinator`.
         self._rebuild_coordinator = _BinaryRebuildCoordinator()
+
+        # 2026-12-22: at most ONE freshness SCAN per (project, scope) per
+        # round, shared by the preflight arms and every VP arm.
+        #
+        # The rebuild was single-flighted in 2026-10-14; the CHECK was not,
+        # and the check is the expensive part: on a pure-Python tree it is
+        # a pure-Python stat sweep over every tracked file, so 61 VPs
+        # scanning at once fight over the GIL (measured here: 1 thread
+        # 2.8s, 8 threads 148s, 22 threads >280s — the round's opening
+        # silence was 698s long).  One scan per round, one report shared
+        # by everyone; the per-VP audit lines stay per VP.  See
+        # :class:`_FreshnessCheckCoordinator`.
+        self._freshness_coordinator = _FreshnessCheckCoordinator()
 
         # 2026-10-29（base drift 预检）：本轮最后一次漂移检查的报告。
         # ``None`` = 还没查过（或者查的那次没能给出报告）。
@@ -17609,13 +17940,20 @@ class Orchestrator:
         #
         # ``_rebuild_coordinator`` 是本轮「同一二进制只重建一次」的依据。
         #
-        # 顺序是承重的：这两行必须在下面的 round-start preflight **之前**。
+        # 2026-12-22：``_freshness_coordinator`` 是本轮「同一棵树只扫描一次」
+        # 的依据 —— 检查本身也按轮 single-flight，61 个 VP 不再各扫一遍全仓。
+        #
+        # 顺序是承重的：这三行必须在下面的 round-start preflight **之前**。
         # preflight 会通过 ``_maybe_rebuild_before_service_start`` 登记本轮的
         # 那次重建；如果先清再 preflight 就对了，但如果把 clear 放到
         # preflight 之后，preflight 的重建会被当成上一轮的残留抹掉，本轮的
         # VP 就会拿到第二次重建。
+        #
+        # 新鲜度协调器同理：preflight 扫过的那一次就是本轮该树的判决，
+        # 本轮的 VP 要复用它；先清后 preflight 才是对的顺序。
         self._freshness_cache.clear()
         self._rebuild_coordinator.clear()
+        self._freshness_coordinator.clear()
 
         # 2026-10-29（base drift 预检）：生成计划**之前**先确认分支没有落后
         # base。落后的分支验的是自己的陈旧 —— 测试挂掉是因为 base 改了契约，
@@ -18348,9 +18686,14 @@ class Orchestrator:
             # the round then emits no log line at all until the watchdog
             # fails it. The audit logging stays on the loop so the event
             # ordering is unchanged.
+            #
+            # 2026-12-22: the check now goes through
+            # ``_FreshnessCheckCoordinator`` — it still runs in a thread
+            # (the coordinator's own ``to_thread``), and the round's
+            # VPs now share ONE scan and ONE report instead of each
+            # running its own sweep over the whole tree.
             try:
-                freshness = await asyncio.to_thread(
-                    check_binary_freshness,
+                freshness = await self._freshness_coordinator.check(
                     self.project_dir, cache=self._freshness_cache,
                 )
                 if freshness.is_stale:
@@ -18386,10 +18729,22 @@ class Orchestrator:
                     # the round: N builds, a long silence, and a watchdog
                     # CAS to failed.
                     #
-                    # Only the REBUILD is single-flighted. The freshness
-                    # check above stays per-VP — it is cheap, and it is
-                    # each VP's own evidence for deciding BLOCKED. The
-                    # coordinator still runs its work in a thread.
+                    # 2026-12-22: the CHECK is single-flighted too (see
+                    # the call above): the whole round shares ONE scan
+                    # and ONE report. The reason is not tidiness — on a
+                    # pure-Python tree the scan is a pure-Python stat
+                    # sweep over every tracked file, so 61 VPs scanning
+                    # the same tree at once fight over the GIL (measured
+                    # here: 1 thread 2.8s, 8 threads 148s, 22 threads
+                    # >280s; the round's opening silence ran 698s).
+                    #
+                    # The REBUILD's sharing and the CHECK's sharing are
+                    # different things and both stay: the rebuild's
+                    # result is the round's one attempt, the check's
+                    # result is the round's one verdict — while the
+                    # evidence below stays per-VP, because those audit
+                    # lines are what the operator reads to see what
+                    # THIS verification point decided.
                     from binary_rebuild_agent import attempt_intelligent_rebuild
                     from sub_agent_registry import sub_agent_registry
 
@@ -18410,8 +18765,16 @@ class Orchestrator:
                         _rebuild_this_vp,
                     )
                     if rebuild_result.success:
-                        freshness = await asyncio.to_thread(
-                            check_binary_freshness,
+                        # 2026-12-22: the tree moved, so the verdict
+                        # everyone is holding describes a tree that no
+                        # longer exists. ``invalidate`` throws it away;
+                        # the re-scan that follows is shared by the whole
+                        # round the same way the first scan was (N VPs
+                        # calling ``invalidate`` cost ONE re-scan, not
+                        # N). The rebuild itself is still the round's one
+                        # attempt — see ``_BinaryRebuildCoordinator``.
+                        self._freshness_coordinator.invalidate(self.project_dir)
+                        freshness = await self._freshness_coordinator.check(
                             self.project_dir, cache=self._freshness_cache,
                         )
                     if freshness.is_stale:
@@ -22189,8 +22552,16 @@ class Orchestrator:
         (:meth:`_run_binary_freshness_round_preflight`) is the caller
         that reads it — it has to put the rebuild's own verdict into the
         report it hands back.
+
+        2026-12-22: the scan itself now goes through
+        ``_FreshnessCheckCoordinator.check_sync`` — the synchronous arm
+        of the round's scan single-flight.  This call asks the
+        **provenance** question ("is the code about to run the code
+        under test?"), so it gets its own key and never answers the
+        plain question the VPs ask; the plain key is what a successful
+        rebuild invalidates below.
         """
-        freshness = check_binary_freshness(
+        freshness = self._freshness_coordinator.check_sync(
             self.project_dir,
             cache=self._freshness_cache,
             expected_module_paths=_ci_runner_module_paths(self.project_dir),
@@ -22251,6 +22622,18 @@ class Orchestrator:
             "__preflight__", "binary_rebuild_attempted",
             rebuild_result.to_dict(),
         )
+        if rebuild_result.success:
+            # 2026-12-22: the tree moved, so the verdict the round is
+            # holding describes a tree that no longer exists.  Throw it
+            # away: the next plain-key scan really scans again, and the
+            # verification points of this round share THAT one scan
+            # instead of each running their own.
+            #
+            # The plain key, not the provenance key this method scanned:
+            # the VPs ask the plain question, and a provenance verdict
+            # (which asks whether the code about to run comes from the
+            # tree under test) is not an answer to it.
+            self._freshness_coordinator.invalidate(self.project_dir)
         return rebuild_result
 
     def _run_binary_freshness_round_preflight(self) -> Optional[Dict[str, Any]]:
@@ -22269,17 +22652,21 @@ class Orchestrator:
             environment BLOCKED report.  The rebuild either failed or
             could not fix the tree, and the round has to say which.
 
-        The second look is a **real** second look: ``_freshness_cache``
-        is write-only (it records every check and is never read back),
-        so the re-check re-runs the mtime sweep and sees the tree as it
-        is *now*.  There is no cache to invalidate.
+        The second look is a **real** second look — when the rebuild
+        actually rebuilt something.  The rebuild invalidates the plain
+        key (``_FreshnessCheckCoordinator.invalidate``), so the second
+        look really re-runs the mtime sweep and sees the tree as it is
+        *now*; and that second sweep is the one the verification points
+        of this round share.  When the rebuild FAILED the tree did not
+        change, so the first verdict still stands and the second look
+        reuses it (the verdict is the same either way: stale).
 
         This is a verdict, not a second rebuild path: the rebuild still
         goes through ``_maybe_rebuild_before_service_start`` and hence
         through the round's ``_BinaryRebuildCoordinator`` single-flight,
         exactly like the two preflight arms that already call it.
         """
-        freshness = check_binary_freshness(
+        freshness = self._freshness_coordinator.check_sync(
             self.project_dir, cache=self._freshness_cache,
         )
         if not freshness.is_stale:
@@ -22287,7 +22674,7 @@ class Orchestrator:
 
         rebuild_result = self._maybe_rebuild_before_service_start()
 
-        freshness = check_binary_freshness(
+        freshness = self._freshness_coordinator.check_sync(
             self.project_dir, cache=self._freshness_cache,
         )
         if not freshness.is_stale:

@@ -712,6 +712,9 @@ def test_the_round_itself_closes_its_start_marker_when_it_ends(
     orchestrator._clear_verification_state_files = lambda: None
     orchestrator._freshness_cache = SimpleNamespace(clear=lambda: None)
     orchestrator._rebuild_coordinator = SimpleNamespace(clear=lambda: None)
+    # 2026-12-22: the round also clears the freshness-scan single-flight
+    # (``_FreshnessCheckCoordinator``) — same shape as the two above.
+    orchestrator._freshness_coordinator = SimpleNamespace(clear=lambda: None)
 
     def _blocked():
         # 轮次的中途：起点标记必须已经在了 —— 证据窗口是开着的。
@@ -751,6 +754,9 @@ def test_a_round_that_raises_also_closes_its_start_marker(
     orchestrator._clear_verification_state_files = lambda: None
     orchestrator._freshness_cache = SimpleNamespace(clear=lambda: None)
     orchestrator._rebuild_coordinator = SimpleNamespace(clear=lambda: None)
+    # 2026-12-22: the round also clears the freshness-scan single-flight
+    # (``_FreshnessCheckCoordinator``) — same shape as the two above.
+    orchestrator._freshness_coordinator = SimpleNamespace(clear=lambda: None)
 
     def _boom():
         # 轮次的中途：起点标记必须已经在了。

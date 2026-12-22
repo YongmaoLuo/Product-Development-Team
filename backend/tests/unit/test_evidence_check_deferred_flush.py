@@ -432,6 +432,13 @@ def _round_agent(tmp_path: Path, executor: Any, calls: List[str]) -> Orchestrato
     agent.project_dir = tmp_path / "project"
     agent._freshness_cache = _Stub()
     agent._rebuild_coordinator = _Stub()
+    # 2026-12-22: the freshness SCAN is single-flighted per round
+    # (``_FreshnessCheckCoordinator``).  The real coordinator is used
+    # here — not a stub — because the round's own preflight asks it for
+    # the tree's verdict, and on an empty project the answer is
+    # "nothing to check" (SKIPPED, not stale), which is what lets this
+    # wiring test reach the part it is about.
+    agent._freshness_coordinator = verification_agent._FreshnessCheckCoordinator()
     agent._clear_verification_state_files = lambda: None
     agent.start_verification_round = lambda round_number: None
     agent.generate_verification_plan = lambda: {"verification_points": []}

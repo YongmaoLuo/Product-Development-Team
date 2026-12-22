@@ -234,6 +234,23 @@
   用尽的额度、或者「人工解冲突后重跑」—— 不再用那句兜底句（它让人去重跑一轮
   不可能通过的验证）。复盘还会在报告带有 `_metadata.round` 时优先用它，缺失时回退
   `_metadata.current_round`（验证写的是后者），复盘不再被记到第 0 轮上。
+- **验证轮内的二进制新鲜度检查改为每轮 single-flight 共享一次
+  （`backend/verification_agent.py`、`backend/binary_freshness.py`）。**
+  过去一轮里每个验证点各自扫一遍全仓 —— 纯 Python 树上那是一次纯 Python 的
+  `stat` 全量遍历，于是同时开扫的 N 个验证点不是在并行，而是在互抢 GIL
+  （本仓实测：1 线程 2.8s、2 线程 5.8s、4 线程 15.6s、8 线程 148s、
+  22 线程 >280s；61 个验证点的一轮在第一条 `binary_freshness_pass` 之前
+  静默了 698 秒）。
+  **现在一轮之内这棵树只扫一次**，轮首预检与每个验证点拿到的是**同一个**
+  `FreshnessReport` 对象，由新增的 `_FreshnessCheckCoordinator` 负责。重建成功
+  会作废这份共享判决一次，随后的重扫同样只有一次 —— 一轮最多两次真扫描
+  （首查 + 重建后重扫），不再是每个验证点一次。
+  **不变的是证据**：每个验证点仍各自记一条
+  `binary_stale_detected` / `binary_stale_blocked` / `binary_freshness_pass`
+  审计行，也仍各自拿到自己的裁决 —— 共享的是那次计算，不是那条记录。判为 stale
+  的二进制仍会 BLOCK 每一个判到它的验证点，判为 fresh 的仍放行每一个。
+  有一处后果要点名：**重建失败**之后，本轮的「再看一遍」复用首查判决而不再扫
+  全仓 —— 树没变，两种做法给出的判决（stale）也一样。
 - **empty-diff 闸门现在会数出子 agent 已经**提交**的交付物；已经提交过的任务
   可以带着空 diff 重跑（`backend/agent.py`）。**
   `git_manager.get_changed_files()` 报的是**工作区**（`index.diff(None)` 加上
