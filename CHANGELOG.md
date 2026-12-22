@@ -292,6 +292,34 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The binary-freshness check is single-flighted per verification round
+  (`backend/verification_agent.py`, `backend/binary_freshness.py`).**
+  Until now every verification point of a round ran its OWN freshness
+  scan over the whole tree — on a pure-Python tree that is a pure-Python
+  `stat` sweep over every tracked file, so N verification points
+  scanning at once fight over the GIL instead of running N times faster
+  (measured on this repository: 1 thread 2.8s, 2 threads 5.8s, 4 threads
+  15.6s, 8 threads 148s, 22 threads over 280s; a round with 61
+  verification points sat silent for 698 seconds before its first
+  `binary_freshness_pass`).
+  **Within one round the tree is now scanned ONCE** and every caller —
+  the round-start preflight and every verification point — receives the
+  SAME `FreshnessReport` object, through the new
+  `_FreshnessCheckCoordinator`. A successful rebuild invalidates that
+  shared verdict once, and the re-scan that follows is shared the same
+  way, so a round costs at most two real scans (first look, post-rebuild
+  re-scan) instead of one per verification point.
+  **What does not change: the evidence.** Every verification point still
+  logs its own `binary_stale_detected` / `binary_stale_blocked` /
+  `binary_freshness_pass` audit line, and still gets its own verdict:
+  the shared object is the computation, not the record. A stale binary
+  still BLOCKs every point that judges it, and a fresh one still lets
+  every point through.
+  One consequence worth naming: after a rebuild that FAILED, the round's
+  second look reuses the first verdict instead of sweeping the tree
+  again — the tree did not change, and the verdict (stale) is the same
+  either way.
+
 - **The verification/repair loop's seven framework defects are fixed
   (`backend/verification_loop.py`, `backend/verification_agent.py`,
   `backend/verification_executor.py`, `backend/verification_worker.py`,

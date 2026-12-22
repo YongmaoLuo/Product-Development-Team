@@ -45,9 +45,13 @@ produce the concurrency these assertions are about.
 2. **Failure does not retry.** A failed rebuild is still one rebuild.
    Every VP ends BLOCKED, none of them retries.
 
-3. **Freshness is still per-VP.** Single-flighting the rebuild must not
-   degrade the check: a fresh VP passes straight through, and a stale
-   VP whose rebuild succeeded still re-checks and passes.
+3. **The freshness CHECK is shared per round — the evidence is not.**
+   Since 2026-12-22 the check has a single-flight of its own
+   (``_FreshnessCheckCoordinator``): one scan per round, one report
+   shared by every verification point. A fresh VP passes straight
+   through, and a stale VP whose rebuild succeeded re-checks — that
+   re-scan is shared too — and passes. What stays per VP is the audit
+   line: each VP logs its own ``binary_freshness_pass``.
 
 4. **preflight and the VP arms share one coordinator.** If the
    round-start preflight rebuilt the binary, the VPs dispatched after it
@@ -62,9 +66,11 @@ produce the concurrency these assertions are about.
    happen before the preflight or the preflight's own rebuild reads as
    last round's residue.
 
-The freshness re-check is deliberately NOT part of the single flight.
-Checking is cheap and is each VP's own evidence for deciding BLOCKED;
-only the rebuild is shared.
+The rebuild's sharing and the check's sharing are two separate
+contracts, and neither replaces the other: the rebuild's result is the
+round's ONE attempt, the check's result is the round's ONE verdict —
+and the evidence each verification point leaves behind (its own audit
+line) is still its own.
 """
 
 from __future__ import annotations
@@ -480,40 +486,40 @@ def test_rebuild_raising_is_attempted_once_too(
 
 
 # ---------------------------------------------------------------------------
-# 3. The freshness CHECK is not degraded
+# 3. The freshness CHECK is shared per round — but the evidence is not
 # ---------------------------------------------------------------------------
 
 def test_fresh_vps_pass_through_a_single_flighted_rebuild(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    """Single-flighting the rebuild must not single-flight the check.
+    """The check is single-flighted per round; the rebuild is too.
 
-    The stub hands ``stale`` to the first caller and ``fresh`` to everyone
-    after. So one VP rebuilds — successfully, so it then RE-CHECKS, sees
-    fresh, and passes — while the rest judge it fresh outright. All five
-    must reach their downstream sub-agent, and the freshness check must
-    have run once per VP.
+    2026-12-22: the CHECK now has its own single-flight
+    (``_FreshnessCheckCoordinator``) — one scan per round, one report
+    shared by every verification point.  The stub therefore answers by
+    CALL ORDER, not by caller: the first scan says ``stale``, every scan
+    after it says ``fresh``.  That is the round's story: one scan says
+    stale, the round rebuilds once, the rebuild invalidates the verdict,
+    the re-scan says fresh — and that re-scan is the one everybody
+    shares.
 
-    The load-bearing assertion is ``checks >= VP_COUNT``: it is what
-    says the check was not memoised away by the single flight. If the
-    rebuild's sharing had leaked into the check, this would collapse to
-    a handful of calls and the fresh VPs would be judging the world
-    through one VP's eyes.
+    The load-bearing assertions are the counts: **one** rebuild, **two**
+    real scans (the first look and the post-rebuild re-scan — not one
+    per VP), every VP PASSED, and one ``binary_freshness_pass`` audit
+    line per VP.  The last one matters as much as the counts: what is
+    shared is the *computation*, while the *evidence* stays per VP.
     """
     agent = _make_agent(tmp_path)
     counter = _RebuildCounter(success=True)
 
-    lock = threading.Lock()
     checks = {"n": 0}
 
-    def first_caller_stale(*a: Any, **k: Any):
-        if lock.acquire(blocking=False):
-            checks["n"] += 1
-            return _freshness(stale=True)
+    def stale_then_fresh(*a: Any, **k: Any):
+        """The tree is stale until the rebuild has run."""
         checks["n"] += 1
-        return _freshness(stale=False)
+        return _freshness(stale=checks["n"] == 1)
 
-    events = _install(agent, monkeypatch, first_caller_stale, counter)
+    events = _install(agent, monkeypatch, stale_then_fresh, counter)
     reached = _downstream_pass_through(agent, monkeypatch)
 
     verdicts = _run_round(agent, _layer_plan())
@@ -522,18 +528,15 @@ def test_fresh_vps_pass_through_a_single_flighted_rebuild(
         f"exactly one VP should have rebuilt; the rebuild ran "
         f"{counter.count}×. calls={counter.calls}"
     )
-    assert checks["n"] >= VP_COUNT, (
-        f"every VP must run its OWN freshness check ({VP_COUNT} expected); "
-        f"the check ran {checks['n']}× — the single flight leaked into the "
-        f"check, which it must not: checking is each VP's own evidence "
-        f"for deciding BLOCKED"
+    assert checks["n"] == 2, (
+        f"the round must scan the tree TWICE — once before the rebuild and "
+        f"once after it — not once per VP; the scan ran {checks['n']}× for "
+        f"{VP_COUNT} VPs"
     )
     assert len(reached) == VP_COUNT, (
-        f"the {VP_COUNT - 1} VPs that judged the binary FRESH must reach "
-        f"their downstream sub-agent untouched, and the one that rebuilt "
-        f"must pass after its re-check; only {len(reached)} reached it. "
-        f"reached={reached} verdicts="
-        f"{ {v: r['status'] for v, r in verdicts.items()} }"
+        f"every VP must reach its downstream sub-agent: they share one "
+        f"fresh verdict; only {len(reached)} reached it. reached={reached} "
+        f"verdicts={ {v: r['status'] for v, r in verdicts.items()} }"
     )
     assert all(v["status"] == "PASSED" for v in verdicts.values()), (
         f"every VP must PASS here (the binary ends fresh); got "

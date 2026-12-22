@@ -415,6 +415,7 @@ def _late_close_agent(tmp_path: Path, executor: Any, plan_data: Dict[str, Any]):
     真实的顺序跑一遍（桩掉的全是与门禁/收口无关的协作者：计划生成、
     服务预检、树的指纹、报告的 LLM 判定）。
     """
+    import verification_agent
     from verification_agent import Orchestrator
 
     agent = Orchestrator.__new__(Orchestrator)
@@ -424,6 +425,13 @@ def _late_close_agent(tmp_path: Path, executor: Any, plan_data: Dict[str, Any]):
     agent.verif_repo = None
     agent._freshness_cache = _Stub()
     agent._rebuild_coordinator = _Stub()
+    # 2026-12-22: the freshness SCAN is single-flighted per round
+    # (``_FreshnessCheckCoordinator``).  The real coordinator is used
+    # here — not a stub — because the round's own preflight asks it for
+    # the tree's verdict, and on an empty project the answer is
+    # "nothing to check" (SKIPPED, not stale), which is what lets this
+    # test reach the part it is about.
+    agent._freshness_coordinator = verification_agent._FreshnessCheckCoordinator()
     agent._clear_verification_state_files = lambda: None
     agent.start_verification_round = lambda round_number: None
     agent.generate_verification_plan = lambda: plan_data

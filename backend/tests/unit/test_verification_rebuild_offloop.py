@@ -32,10 +32,16 @@ What is pinned here
    ``VerificationExecutor.run(max_parallel=0)`` →
    ``BaseExecutor._execute_one_item`` → ``sub_agent_runner``), with one
    VP pinned inside a sleeping rebuild agent, must show the *other* VP
-   entering its downstream ``_run_single_vp_async`` while that rebuild is
-   still in flight, and a heartbeat task on the same loop must keep
-   ticking. Revert the ``to_thread`` and this goes red — the sibling VP
-   does not get scheduled at all until the rebuild returns.
+   being **scheduled while that rebuild is still in flight**, and a
+   heartbeat task on the same loop must keep ticking. Revert the
+   ``to_thread`` and this goes red — the sibling VP does not get
+   scheduled at all until the rebuild returns.
+
+   2026-12-22: the sibling's progress is no longer "it reached its
+   downstream sub-agent".  The freshness check is single-flighted now
+   (``_FreshnessCheckCoordinator``): one scan, one verdict, so both VPs
+   judge the binary stale and both are BLOCKED with it.  What the round
+   still has to prove is the scheduling itself.
 
 2. **The rebuild logic is unchanged.** ``binary_stale_detected`` /
    ``binary_stale_blocked`` / ``binary_freshness_pass`` still fire, the
@@ -195,6 +201,12 @@ class _RebuildProbe:
     therefore has one VP parked inside a 1.5s "build" and one that sails
     straight through — which is exactly the production topology that
     freezes the round.
+
+    2026-12-22: the freshness CHECK is shared now, so the second VP no
+    longer sails through on a *fresh* verdict — it reaches the rebuild
+    branch too (one scan, one verdict, one rebuild attempt).  What the
+    round still has to prove is the same thing: the loop keeps
+    scheduling VPs while the rebuild is running.
     """
 
     def __init__(self) -> None:
@@ -207,7 +219,12 @@ class _RebuildProbe:
 
     # -- stubs ---------------------------------------------------------
     def freshness_for_first_caller(self, *a: Any, **k: Any):
-        """Stale for the first VP that asks, fresh for everyone after."""
+        """Stale for the first VP that asks, fresh for everyone after.
+
+        Since 2026-12-22 the check is single-flighted, so there is only
+        ONE caller for the whole round: the first scan decides the
+        round's verdict for everybody.
+        """
         if self.lock.acquire(blocking=False):
             return _freshness(stale=True)
         return _freshness(stale=False)
@@ -230,14 +247,22 @@ def test_sibling_vp_keeps_progressing_while_a_rebuild_runs(
     """THE load-bearing test: a rebuild must not freeze the round.
 
     Drives a real two-VP round through the real executor. One VP is
-    parked inside a sleeping rebuild agent; the other must reach its
-    downstream sub-agent call *while that rebuild is still running*, and
-    a heartbeat on the same event loop must keep ticking.
+    parked inside a sleeping rebuild agent; the other must be SCHEDULED
+    while that rebuild is still running, and a heartbeat on the same
+    event loop must keep ticking.
+
+    2026-12-22: the second VP's "progress" is no longer "it reached its
+    downstream sub-agent".  The freshness check is single-flighted now,
+    so there is ONE verdict for the round: the tree is stale, and both
+    VPs follow that verdict into the rebuild branch — one of them
+    rebuilds, the other joins the same attempt and is BLOCKED with it.
+    What still has to hold is the thing this file is about: the loop
+    kept scheduling that second VP while the rebuild was running.
 
     Negative control: revert ``await asyncio.to_thread(...)`` back to a
     plain synchronous call in ``_sub_agent_runner`` and the sibling VP
-    cannot be scheduled until the rebuild returns — ``saw_progress_while_
-    rebuilding`` stays False and the heartbeat never ticks.
+    cannot be scheduled until the rebuild returns — it never arrives
+    while the rebuild is running, and the heartbeat never ticks.
     """
     agent = _make_agent(tmp_path)
     probe = _RebuildProbe()
@@ -255,6 +280,30 @@ def test_sibling_vp_keeps_progressing_while_a_rebuild_runs(
     monkeypatch.setattr(
         agent.persistence, "write_verification_point_log",
         lambda vp_id, event_type, data: events.append((vp_id, event_type)),
+    )
+
+    # 2026-12-22: record every arrival at the rebuild branch, and
+    # whether the rebuild was RUNNING at that moment. The first arrival
+    # is the leader (the rebuild has not started yet); the second one is
+    # the sibling, and it is the sibling that proves the loop was still
+    # turning while the build was in flight.
+    from verification_agent import _BinaryRebuildCoordinator
+
+    original_run_once = _BinaryRebuildCoordinator.run_once
+    arrivals: List[Dict[str, Any]] = []
+
+    async def recording_run_once(self, key, factory):
+        arrivals.append({
+            "rebuild_running": (
+                probe.rebuild_started.is_set()
+                and not probe.rebuild_finished.is_set()
+            ),
+        })
+        return await original_run_once(self, key, factory)
+
+    monkeypatch.setattr(
+        "verification_agent._BinaryRebuildCoordinator.run_once",
+        recording_run_once,
     )
 
     async def fake_run_single_vp(vp: Dict[str, Any]):
@@ -310,15 +359,20 @@ def test_sibling_vp_keeps_progressing_while_a_rebuild_runs(
     )
 
     # --- THE assertion: the sibling VP moved during the rebuild ------
-    assert len(downstream) == 1, (
-        f"expected exactly one VP to reach the downstream sub-agent "
-        f"(the other must be BLOCKED by the stale binary); got {downstream}"
+    assert len(arrivals) == 2, (
+        f"both VPs must reach the rebuild branch (they share one stale "
+        f"verdict); got {arrivals}"
     )
-    progressed = downstream[0]
-    assert progressed["rebuild_in_flight"], (
-        "the sibling VP only started AFTER the rebuild finished — the "
-        "rebuild is still running on the event loop. "
-        f"downstream={progressed}"
+    assert any(a["rebuild_running"] for a in arrivals), (
+        "no VP reached the rebuild branch while the rebuild was RUNNING — "
+        "the sibling was only scheduled after the build returned, which is "
+        "exactly the freeze this file is about. arrivals="
+        f"{arrivals}"
+    )
+    # The shared verdict is stale and the rebuild failed, so no VP may
+    # reach its downstream sub-agent on a stale binary.
+    assert downstream == [], (
+        f"no VP may run its sub-agent on a stale binary; got {downstream}"
     )
 
     # --- and the loop itself kept turning ----------------------------
@@ -346,11 +400,17 @@ def test_stale_vp_still_blocked_and_events_still_fired(
 
     Pins, on the same executor path:
       * ``binary_stale_detected`` then ``binary_stale_blocked`` fire for
-        the stale VP, in that order;
-      * the stale VP gets a BLOCKED verdict carrying ``binary_freshness``
-        evidence and the rebuild diagnostics;
-      * a VP that sees a fresh binary logs ``binary_freshness_pass`` and
-        passes straight through to the downstream sub-agent.
+        every VP that judged the binary stale, in that order;
+      * every one of those VPs gets a BLOCKED verdict carrying
+        ``binary_freshness`` evidence and the rebuild diagnostics.
+
+    2026-12-22: the verdict is SHARED now — one scan, one report — so
+    "the stale VP" and "the fresh VP" are no longer two different VPs.
+    Under the old per-VP check the first caller saw ``stale`` and the
+    other saw ``fresh``, so the round had one BLOCKED VP and one PASSED
+    VP; under the shared scan the round has ONE verdict and every VP
+    follows it.  The fresh path keeps its own test
+    (``test_fresh_vps_log_their_own_pass`` below).
     """
     agent = _make_agent(tmp_path)
     probe = _RebuildProbe()
@@ -389,7 +449,6 @@ def test_stale_vp_still_blocked_and_events_still_fired(
 
     kinds = [(vp, kind) for vp, kind in events]
     stale_vp = probe.rebuild_calls[0]
-    fresh_vp = downstream[0]
 
     assert (stale_vp, "binary_stale_detected") in kinds, (
         f"the stale VP must log binary_stale_detected; got {kinds}"
@@ -397,10 +456,6 @@ def test_stale_vp_still_blocked_and_events_still_fired(
     assert (stale_vp, "binary_stale_blocked") in kinds, (
         f"a rebuild that could not clear the stale binary must log "
         f"binary_stale_blocked; got {kinds}"
-    )
-    assert (fresh_vp, "binary_freshness_pass") in kinds, (
-        f"the VP that saw a fresh binary must log binary_freshness_pass; "
-        f"got {kinds}"
     )
     assert kinds.index((stale_vp, "binary_stale_detected")) < kinds.index(
         (stale_vp, "binary_stale_blocked")
@@ -421,10 +476,87 @@ def test_stale_vp_still_blocked_and_events_still_fired(
         f"the rebuild failed, so the post-check must be False; got {attempt}"
     )
 
-    assert verdicts[fresh_vp]["status"] == "PASSED", (
-        f"a fresh-binary VP must pass through untouched; got "
-        f"{verdicts[fresh_vp]}"
+    # 2026-12-22: the shared verdict means EVERY VP is blocked — and
+    # every VP says so in its OWN audit line, which is the distinction
+    # the sharing must not blur.
+    assert all(v["status"] == "BLOCKED" for v in verdicts.values()), (
+        f"a stale binary must block every VP that shares the verdict; got "
+        f"{ {v: r['status'] for v, r in verdicts.items()} }"
     )
+    for vp_id in verdicts:
+        assert (vp_id, "binary_stale_detected") in kinds, (
+            f"every blocked VP must log its own binary_stale_detected; "
+            f"got {kinds}"
+        )
+        assert (vp_id, "binary_stale_blocked") in kinds, (
+            f"every blocked VP must log its own binary_stale_blocked; "
+            f"got {kinds}"
+        )
+    assert downstream == [], (
+        f"no VP may run its sub-agent on a stale binary; got {downstream}"
+    )
+
+
+def test_fresh_vps_log_their_own_pass(tmp_path: Path, monkeypatch) -> None:
+    """A fresh tree: every VP passes, and each logs its OWN pass line.
+
+    The scan is shared (one call for the whole round), the audit lines
+    are not.  That split is the contract the single-flight must not
+    blur: what is shared is the *computation*, while what each
+    verification point leaves behind is its own.
+    """
+    agent = _make_agent(tmp_path)
+    events: List[tuple] = []
+    downstream: List[str] = []
+    checks = {"n": 0}
+
+    def always_fresh(*a: Any, **k: Any):
+        checks["n"] += 1
+        return _freshness(stale=False)
+
+    monkeypatch.setattr(
+        "verification_agent.check_binary_freshness", always_fresh,
+    )
+    monkeypatch.setattr(
+        "binary_rebuild_agent.attempt_intelligent_rebuild",
+        lambda *a, **k: _rebuild_result(success=False),
+    )
+    monkeypatch.setattr(
+        agent.persistence, "write_verification_point_log",
+        lambda vp_id, event_type, data: events.append((vp_id, event_type)),
+    )
+
+    async def fake_run_single_vp(vp: Dict[str, Any]):
+        downstream.append(str(vp.get("id", "?")))
+        return {
+            "status": "PASSED", "reasons": [],
+            "actual_result": "test: downstream stub", "evidence": {},
+        }
+
+    monkeypatch.setattr(
+        agent, "_run_single_vp_async",
+        _with_artifact(agent, fake_run_single_vp),
+    )
+
+    executor = agent._build_verification_executor(_two_vp_plan())
+    asyncio.run(executor.run(max_parallel=0))
+
+    verdicts = {v["vp_id"]: v for v in executor.collect_verdicts()}
+    kinds = [(vp, kind) for vp, kind in events]
+
+    assert checks["n"] == 1, (
+        f"the round must scan the tree ONCE — the check is shared; it ran "
+        f"{checks['n']}×"
+    )
+    for vp_id in ("VP-A", "VP-B"):
+        assert (vp_id, "binary_freshness_pass") in kinds, (
+            f"every VP must log its own binary_freshness_pass; got {kinds}"
+        )
+        assert verdicts[vp_id]["status"] == "PASSED", (
+            f"a fresh-binary VP must pass through untouched; got "
+            f"{verdicts[vp_id]}"
+        )
+    assert sorted(downstream) == ["VP-A", "VP-B"], downstream
 
 
 def test_successful_rebuild_rechecks_freshness_in_a_thread(
