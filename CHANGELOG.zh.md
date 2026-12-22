@@ -214,6 +214,27 @@
 
 ### 判定语义变更
 
+- **base 漂移合并的额度改成 10 次，而拒绝建修复任务的那一轮会说清原因
+  （`backend/verification_agent.py`、`backend/failure_review.py`）。**
+  2026-12-22 实测：一个长期运行的 plan 因 base 漂移
+  合并冲突（8 个文件）被拦，而守卫拒绝建修复任务 —— 该 plan 历史上已有 5 条
+  base 漂移合并任务，额度当时是 3。那一轮被拦、计划失败，失败复盘的 suggestion
+  是兜底句「建议重跑验证或人工排查」，没人看得到真正的原因是额度用尽。
+  `MAX_BASE_DRIFT_MERGE_ATTEMPTS` 现在是 **10**：上限仍在（无上限重试正是这道守卫
+  要挡的无尽任务流），但一个在多轮里反复撞上同一次漂移的计划，不再三轮就耗光
+  额度。计数口径不变 —— completed 的合并照样计入，因为它本来就是这个 plan 做过
+  的一次合并。
+  **拒绝现在也是报告里的一条事实。** 没建出修复任务时，原因跟着被拦的报告一起
+  走（`base_drift_conflicts.base_drift_repair_task_declined`）：额度用尽
+  （`attempts_exhausted`，带上已用次数与上限）、任务建不出来、或者任务写不进去。
+  被拦报告的 summary 也重写成能塞进失败复盘读取首段的 300 字 —— 过去它把冲突
+  路径列全，被 300 字上限截在半截路径上，operator 读到的是半个文件名而不是原因。
+  **失败复盘现在说清真正发生了什么**（`backend/failure_review.py`）：
+  `base_drift_conflicts` 这一类停驻有自己的 suggestion —— 已有的修复任务、或者
+  用尽的额度、或者「人工解冲突后重跑」—— 不再用那句兜底句（它让人去重跑一轮
+  不可能通过的验证）。复盘还会在报告只有 `_metadata.current_round` 时用它取轮次
+  （验证写的就是这个字段），复盘不再被记到第 0 轮上。
+
 - **验证/修复环的 7 个框架缺陷修复（`backend/verification_loop.py`、
   `backend/verification_agent.py`、`backend/verification_executor.py`、
   `backend/verification_worker.py`、`backend/verification_round_scope.py`、

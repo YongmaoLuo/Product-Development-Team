@@ -9,8 +9,8 @@
 
 * 四份产物齐备时，字段就是解析出来的 dict；
 * 任何一份缺失或 JSON 损坏时，对应字段为空，且**不抛异常**；
-* ``round`` 的取值顺序是固定的：报告的 ``_metadata.round`` → 计划状态的
-  ``verification.round`` → 0；
+* ``round`` 的取值顺序是固定的：报告的 ``_metadata.round`` → 报告的
+  ``_metadata.current_round`` → 计划状态的 ``verification.round`` → 0；
 * 模块顶层不 import ``server`` / ``routes.*`` / ``verification_loop``，
   否则这条旁路链路会被拉回主流程，形成循环依赖。
 """
@@ -133,6 +133,39 @@ def test_round_falls_back_to_plan_state(tmp_path):
     sources = load_sources(plan_dir)
 
     assert sources.round == 7
+
+
+def test_round_falls_back_to_the_reports_current_round(tmp_path):
+    """报告只带 ``_metadata.current_round`` → 轮次取它。
+
+    2026-12-22 实测：验证写的报告 ``_metadata`` 里只有
+    ``current_round``（=1），没有 ``round``。旧代码只读 ``round``，
+    于是轮次退化成 0，失败复盘被记在第 0 轮上。
+    """
+    plan_dir = tmp_path / "p1"
+    plan_dir.mkdir()
+    _write_json(
+        plan_dir / "verification_report.json",
+        {"_metadata": {"current_round": 1}},
+    )
+
+    sources = load_sources(plan_dir)
+
+    assert sources.round == 1
+
+
+def test_the_explicit_round_wins_over_current_round(tmp_path):
+    """两个字段都在 → 显式的 ``round`` 赢。"""
+    plan_dir = tmp_path / "p1"
+    plan_dir.mkdir()
+    _write_json(
+        plan_dir / "verification_report.json",
+        {"_metadata": {"round": 3, "current_round": 1}},
+    )
+
+    sources = load_sources(plan_dir)
+
+    assert sources.round == 3
 
 
 def test_round_is_zero_when_no_source_has_one(tmp_path):

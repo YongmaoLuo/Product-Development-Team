@@ -347,13 +347,27 @@ def _as_round(value: Any) -> Optional[int]:
 
 
 def _round_from_report(report: Optional[Dict[str, Any]]) -> Optional[int]:
-    """The round the report itself carries (``_metadata.round``)."""
+    """The round the report itself carries.
+
+    The report's own field is ``_metadata.round``.  The round the
+    verification actually wrote the report for is
+    ``_metadata.current_round`` — that is the field the persistence
+    layer fills in (``verification_persistence.py``), and on
+    2026-12-22 it was the **only** one there, so the review was filed
+    against round ``0``.
+
+    ``_metadata.round`` is read first: when a report carries both, the
+    explicit one wins.
+    """
     if not isinstance(report, dict):
         return None
     metadata = report.get("_metadata")
     if not isinstance(metadata, dict):
         return None
-    return _as_round(metadata.get("round"))
+    round_number = _as_round(metadata.get("round"))
+    if round_number is not None:
+        return round_number
+    return _as_round(metadata.get("current_round"))
 
 
 def _round_from_plan_state(plan_state: Optional[Dict[str, Any]]) -> Optional[int]:
@@ -385,9 +399,10 @@ def load_sources(
     :return: The four artefacts plus the carried-through facts and the
         round number.
 
-    The round number is taken from the report's ``_metadata.round``; when
-    the report does not carry one, from the plan state's
-    ``verification.round``; when neither does, ``0``.
+    The round number is taken from the report's ``_metadata.round``,
+    then from its ``_metadata.current_round``; when the report carries
+    neither, from the plan state's ``verification.round``; when neither
+    does, ``0``.
     """
     directory = Path(plan_dir)
 
@@ -654,6 +669,59 @@ def _truncate_suggestion(text: str) -> str:
     return text[: MAX_SUGGESTION_CHARS - 1] + "…"
 
 
+def _base_drift_suggestion(sources: FailureSources) -> str:
+    """The suggestion for a round that stopped on a base-drift conflict.
+
+    A base-drift conflict is neither a product defect nor a repair
+    task the executor can run: it is the **branch** that has to be
+    reconciled with its base, or a merge attempt that has already been
+    spent.  The generic fallback sentence says neither — on 2026-12-22
+    the operator was told to "re-run the verification" for a round that
+    could not possibly pass, because the attempt budget had run out.
+
+    Two situations, and they need different words:
+
+    * a repair task **exists** — the conflict is being worked on, and
+      the suggestion names the task so the operator can follow it;
+    * no task exists — either the plan refused to write one (the
+      attempt budget is spent), or there was nothing to write.  Then
+      the suggestion says what a human has to do.
+
+    Returns ``""`` when this is not a base-drift stop at all: the
+    caller then falls through to the next level.
+    """
+    report = sources.report if isinstance(sources.report, dict) else {}
+    raw_conflicts = report.get("base_drift_conflicts")
+    conflicts = raw_conflicts if isinstance(raw_conflicts, dict) else {}
+    if (
+        sources.stop_reason != "base_drift_conflicts"
+        and not isinstance(raw_conflicts, dict)
+    ):
+        return ""
+
+    conflict_files = conflicts.get("conflict_files")
+    file_count = len(conflict_files) if isinstance(conflict_files, list) else 0
+    base_ref = str(conflicts.get("base_ref") or "base")
+    task_id = str(
+        report.get("base_drift_repair_task_id")
+        or conflicts.get("base_drift_repair_task_id")
+        or ""
+    )
+    raw_declined = conflicts.get("base_drift_repair_task_declined")
+    declined = raw_declined if isinstance(raw_declined, dict) else {}
+
+    if task_id:
+        return f"建议修复：合并 {base_ref} 冲突（{file_count} 个文件，任务 {task_id}）"
+    if str(declined.get("reason") or "") == "attempts_exhausted":
+        return (
+            f"base 漂移合并冲突：{base_ref} 冲突 {file_count} 个文件；"
+            f"未自动建修复任务（已尝试 {declined.get('attempts')} 次，"
+            f"上限 {declined.get('limit')}）"
+            "——需人工解冲突后重跑，或提高上限"
+        )
+    return f"合并 {base_ref} 冲突（{file_count} 个文件）：需人工解冲突后重跑验证"
+
+
 def extract_suggestion(sources: FailureSources) -> str:
     """The one-line "what to do about it" message for a failed plan.
 
@@ -665,6 +733,13 @@ def extract_suggestion(sources: FailureSources) -> str:
        — ``待人工确认：…``;
     3. the fixed sentence :data:`FALLBACK_SUGGESTION`.
 
+    Between the second level and the fallback sits one more case: a
+    round that stopped on a **base-drift conflict** says so in its own
+    words (see :func:`_base_drift_suggestion`).  It is not a level of
+    its own — it does not outrank a repair task or a pending decision —
+    but the fallback sentence is wrong for it: "re-run the
+    verification" is not what a branch that cannot be merged needs.
+
     The result never exceeds :data:`MAX_SUGGESTION_CHARS` characters —
     a long title is cut and marked with an ellipsis, because the
     message has to fit into a waiting row and a push notification.
@@ -675,6 +750,9 @@ def extract_suggestion(sources: FailureSources) -> str:
     items = _report_decision_items(sources)
     if items:
         return _truncate_suggestion("待人工确认：" + "；".join(items))
+    base_drift = _base_drift_suggestion(sources)
+    if base_drift:
+        return _truncate_suggestion(base_drift)
     return FALLBACK_SUGGESTION
 
 
