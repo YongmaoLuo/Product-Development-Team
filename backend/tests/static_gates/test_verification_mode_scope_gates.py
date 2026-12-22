@@ -1239,8 +1239,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 实测值 `d31315ee…`，由 `bcae6ae8…` 前移，不是抄来的）。表内条目集合与条目数不变、
     # sha256 逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=24` 不动：本分支的 `?v=24` 尚未发布，浏览器还没拿到过这个版本号。
+    # 2026-12-22：因「计划详情页的验证进度区改画卡片自己的 verification 段」
+    # （`verificationCardSection` / `schedulerSectionHtml`），并给每个验证点合入
+    # 轮次的 status（`verificationPointsWithStatus`）改动了 `frontend/app.js`，
+    # 按本 gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/app.js` 实测值 `3f39ab27…`，由 `d31315ee…` 前移，
+    # 不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是
+    # 「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=24` → `?v=25`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "d31315eedf372a02a43aebf8b4cae1bd64c465e5dc1944594e4cbad5f6289904"
+        "3f39ab272e4ae043fd3b896d79d1fcf8c98d0b52095749e6edb9bb869acbeda1"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -2995,8 +3003,15 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 由 `5572f684…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=23` → `?v=24`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-22：因「计划详情页的验证进度区改画卡片自己的 verification 段」
+    # 给 `frontend/index.html` 加了 `#verification-card-detail` 容器，并把
+    # `app.js` 的缓存版本号前移到 `?v=25`（改了 `.js` 就要让浏览器问一次新的
+    # 文件），按本 gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/index.html` 实测值 `785e226e…`，由 `7a6f6cd2…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "7a6f6cd220cbf7c0bc1df47be15b416a523f0f6df05e653bb16cf29aa667b889"
+        "785e226e1969facacceb47806542ddd932f8f5417c922d28b6aa1b32af5f6209"
     ),
 }
 
@@ -4199,9 +4214,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "24", (
+    assert version.group(1) == "25", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=24."
+        "changed file must be asked for as ?v=25."
     )
 
     for rel, expected in (

@@ -68,6 +68,23 @@ and this project adheres to
 
 ### Fixed
 
+- **The plan page's verification progress says what the card says
+  (`frontend/app.js`, `frontend/index.html`).**
+  On 2026-12-22 the operator reported that the page's progress was less
+  complete than the Feishu card's: the page showed a three-badge strip
+  and ninety-one verification points whose icon was the same dot for
+  every one of them, while the card showed the round, the VP in flight,
+  the progress bar with its counts, the parallel verification list, the
+  recently finished VPs and the reuse judgement.
+  **The page now draws the card's own block** — the `verification`
+  section of the plan's detail document, which the same builder
+  produces for the Feishu card — instead of writing a progress bar of
+  its own. One wording for 「总进度」, and it is the card's.
+  **Every verification point now draws the icon its round gave it**
+  (completed → ✅, running → 🔄, failed → ❌, skipped → ⏭, pending → ⏳):
+  the point list is the plan's own definition and the status belongs to
+  the round, so the two are joined by id.
+
 - **A count that ends in a zero digit is a count, not a zero
   (`backend/notifications/cards.py`).**
   On 2026-12-22 the operator reported that the Feishu card and the
@@ -2670,10 +2687,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3119`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3134`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3221`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3236`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

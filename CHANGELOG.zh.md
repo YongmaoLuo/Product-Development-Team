@@ -54,6 +54,18 @@
 
 ### 修复
 
+- **计划详情页的「验证进度」与飞书卡片说同一件事
+  （`frontend/app.js`、`frontend/index.html`）。**
+  2026-12-22 运营反馈：页面的进展不如飞书卡片完整 —— 页面只有三个 badge 的进度
+  条，加九十一个图标全是同一个圆点的验证点；卡片却有当前轮次、正在验证的 VP、
+  带计数的总进度条、当前并行验证列表、最近完成的 VP 和复用判断。
+  **页面现在画的是卡片自己的那一块** —— 计划详情文档里的 `verification` 段，与
+  飞书卡片出自同一个 builder —— 而不是自己另写一条进度条。「总进度」只有一份
+  措辞，就是卡片那份。
+  **每个验证点画的是它的轮次给它的图标**（completed → ✅、running → 🔄、
+  failed → ❌、skipped → ⏭、pending → ⏳）：点清单是计划自己的定义，状态属于
+  轮次，两者按 id 合起来。
+
 - **末位是 0 的计数是计数，不是零
   （`backend/notifications/cards.py`）。**
   2026-12-22 运营反馈：飞书卡片与调度页在同一个验证轮上对不上 —— 页面说得出
@@ -1887,11 +1899,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3119`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3134`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3221`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3236`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
