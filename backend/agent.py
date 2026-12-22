@@ -1677,6 +1677,14 @@ _RUNTIME_ARTIFACT_PREFIXES = ("plans/", "tmp/", ".pdt/")
 #: live in.
 _RUNTIME_ARTIFACT_SUFFIXES = (".lock", ".log")
 
+#: The plan's own state files: the task list and its lock.  They are the
+#: runtime's bookkeeping, never a task's deliverable — and
+#: :meth:`git_manager.GitManager.get_changed_files` has always excluded
+#: them.  The change set this file computes has to exclude them too, or
+#: the same tree would answer "something changed" here and "nothing
+#: changed" there.
+_PLAN_STATE_FILES = ("tasks.json", "tasks.lock")
+
 
 def _normalise_repo_path(path: str) -> str:
     """Repo-relative POSIX form of ``path``.
@@ -9148,6 +9156,28 @@ class AutonomousAgent:
                 break
             attempt_bound = max_retries + (1 if extra_attempt_granted else 0)
             try:
+                # 2026-12-22 — drop the PREVIOUS attempt's refused-write
+                # marker before this attempt starts.
+                #
+                # The Edit/Write guard records every refused path in a
+                # per-TASK file under the system temp dir, and the
+                # executor reads it back when it classifies a failure.
+                # The file is per task, but the FACT it carries is per
+                # attempt: a refusal belongs to the attempt that made
+                # it.  So a marker left by attempt 1 is still on disk
+                # when attempt 2 starts, and attempt 2's classification
+                # would read it back as its own — the task would be
+                # reported as an undeclared write it never made, and the
+                # retry hint would point at the wrong attempt's
+                # mistake.
+                #
+                # It is drained HERE — at the top of the attempt, before
+                # the sub-agent runs — so the only marker the drain can
+                # see is the one THIS attempt produced.  Draining it
+                # later (at the failure tail) would be too late: the
+                # attempt's own refusal would already be in the file
+                # together with the previous attempt's.
+                self._take_undeclared_writes(task.id)
                 print(f"\n--- Processing Task [{task.id}] (Attempt {attempt + 1}/{attempt_bound}): {task.title} ---")
                 if self.logger:
                     self.logger.info("task_started", f"Processing Task [{task.id}] attempt {attempt + 1}/{attempt_bound}",
@@ -9758,7 +9788,33 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         changed_files = git_changed
                         print(f"Detected {len(git_changed)} files changed by coding tool directly.")
                     else:
-                        print("No file changes provided.")
+                        # 2026-12-22 — the working tree is clean, but the
+                        # sub-agent may have COMMITTED its deliverable
+                        # itself.  ``get_changed_files`` only reports
+                        # *uncommitted* changes (``index.diff(None)`` plus
+                        # ``untracked_files``), so a sub-agent that ran
+                        # ``git commit`` leaves the tree clean and the
+                        # executor concluded "this task produced nothing"
+                        # — while the deliverable was sitting in the
+                        # history all along.
+                        #
+                        # The change set is therefore counted a second
+                        # time, from the attempt's baseline: every path
+                        # that differs from the commit the attempt started
+                        # on, committed or not.  Same baseline, same
+                        # comparison, same exclusions as the working-tree
+                        # answer above.
+                        committed_changed = self._changed_paths_since_baseline(
+                            task, baseline_sha,
+                        )
+                        if committed_changed:
+                            changed_files = committed_changed
+                            print(
+                                f"Detected {len(committed_changed)} file(s) "
+                                f"changed by coding tool directly (committed)."
+                            )
+                        else:
+                            print("No file changes provided.")
 
                 # Anti-cheat: cross-verify the AI's TEST_RESULT claim by
                 # re-running the test command in the task's project_dir.
@@ -9951,7 +10007,51 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         report_ok, report_text, report_abs = (
                             read_report_deliverable(task, self.project_dir)
                         )
-                    if not changed_files and not self._task_declared_files_exist(task):
+                    # 2026-12-22 — a task that already committed its
+                    # deliverable is a legitimate no-op re-run, even
+                    # when the file is no longer on disk.
+                    #
+                    # ``_task_declared_files_exist`` answers "is the
+                    # declared file there NOW".  That is the wrong
+                    # question for a re-run whose deliverable was
+                    # COMMITTED: the checkpoint commit
+                    # (``[task-<id>] …``) is the durable record that the
+                    # work was done, and it is still in the history
+                    # even after the working tree was reset or the
+                    # declared path was renamed away.  Requiring the
+                    # file to be present as well made a re-run fail as
+                    # "the subagent produced nothing" — a verdict about
+                    # the present tree, used to reject a task whose
+                    # deliverable is already committed.
+                    #
+                    # The constraint is deliberately one-sided: WITHOUT a
+                    # prior commit the behaviour is exactly what it was
+                    # (an empty diff on a first-run task is a real
+                    # failure), and the prior commit is read from the
+                    # git HISTORY, so the verdict survives a reset and a
+                    # re-run against a fresh baseline.
+                    #
+                    # It is applied to the branch that FAILS the task,
+                    # and to no other: the report branch above keeps its
+                    # own contract (a report task's deliverable is a
+                    # FILE, so a missing report is still a missing
+                    # deliverable even when the task committed something
+                    # earlier), and the audit branch keeps accepting an
+                    # empty diff for the reason it always did.
+                    #
+                    # ``_task_has_prior_commit`` reads the history with a
+                    # subprocess, so it is asked ONLY on the empty path —
+                    # a task that produced a diff never pays for it.
+                    empty_output = (
+                        not changed_files
+                        and not self._task_declared_files_exist(task)
+                    )
+                    has_prior_commit = (
+                        self._task_has_prior_commit(task)
+                        if empty_output
+                        else False
+                    )
+                    if empty_output:
                         if is_report:
                             if report_ok:
                                 if self.logger:
@@ -10121,6 +10221,33 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             )
                             # fall through to cross_verify + test_command
                             # evaluation below — no continue, no retry
+                        elif has_prior_commit:
+                            # 2026-12-22 — the task's deliverable is
+                            # already committed, so an empty diff here
+                            # is a no-op re-run and not a failure.
+                            #
+                            # It is logged rather than passed over
+                            # silently: an operator reading the execution
+                            # log has to be able to tell "this attempt
+                            # produced nothing new" apart from "this
+                            # attempt produced nothing, ever".
+                            if self.logger:
+                                self.logger.info(
+                                    "task_prior_commit_empty_diff_accepted",
+                                    f"Task [{task.id}] produced an empty diff "
+                                    f"but already has a [task-{task.id}] "
+                                    f"checkpoint commit in the history; the "
+                                    f"deliverable is committed, so the empty "
+                                    f"diff is accepted as a no-op re-run.",
+                                    task_id=task.id,
+                                    data={"attempt": attempt + 1},
+                                )
+                            print(
+                                f"Empty output accepted (prior commit "
+                                f"exists): task [{task.id}]"
+                            )
+                            # fall through to the completion path —
+                            # no continue, no retry
                         else:
                             # 2026-09-11:
                             # empty-diff is a real failure, NOT a soft
@@ -10131,6 +10258,10 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             # above; this branch only runs when the
                             # declared files do NOT exist on disk, i.e.
                             # the subagent produced nothing of value.
+                            # 2026-12-22: and when the task has no prior
+                            # ``[task-id]`` commit either — a task that
+                            # already committed its deliverable is a
+                            # no-op re-run, handled by the branch above.
                             # The old behaviour was warn + fall through,
                             # which let ``git_manager.commit`` emit an
                             # empty commit + mark the task completed —
@@ -12160,7 +12291,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         except OSError:
             return False
 
-    def _task_has_prior_commit(self, task: SubTask, project_dir) -> bool:
+    def _task_has_prior_commit(self, task: SubTask, project_dir=None) -> bool:
         """Return True when git history already contains a ``[task-id]``
         checkpoint commit for this task (i.e. its deliverable was committed
         in a previous attempt).
@@ -12169,9 +12300,16 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         pass the empty-output gate, while a first-run task that produced
         nothing is still blocked.
 
+        The answer comes from the repository's HISTORY, never from the
+        attempt baseline: a re-run after a reset is judged by the commits
+        that are still in the history, so the verdict survives both a new
+        baseline and a dirty-tree reset.
+
         Args:
             task: The :class:`SubTask` being checked.
-            project_dir: The repo to inspect (``Path`` or ``None``).
+            project_dir: The repo to inspect (``Path`` or ``None``).  When
+                ``None``, the task's own ``project_dir`` is used, falling
+                back to the agent's.
 
         Returns:
             True iff a commit whose message starts with ``[task-<id> ]``
@@ -12179,6 +12317,12 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         """
         import subprocess
 
+        if project_dir is None:
+            project_dir = (
+                Path(task.project_dir)
+                if getattr(task, "project_dir", None)
+                else self.project_dir
+            )
         if not project_dir or not Path(project_dir).exists():
             return False
         try:
@@ -13005,6 +13149,66 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             if path:
                 paths.append(path)
         return paths
+
+    def _changed_paths_since_baseline(self, task, baseline) -> list[str]:
+        """The deliverable paths this task produced, committed or not.
+
+        :meth:`_changed_paths_since` answers "what differs from the
+        baseline" — which includes what was committed during the attempt,
+        because ``git diff <baseline>`` compares the *working tree* with
+        that commit.  This method is the same question with the
+        exclusions the empty-diff gate owns applied to the answer:
+
+        * the runtime's own bookkeeping (``plans/``, ``tmp/``, ``.pdt/``,
+          ``*.lock``, ``*.log``) is never a deliverable — see
+          :func:`_is_runtime_artifact`;
+        * ``tasks.json`` / ``tasks.lock`` are the plan's own state, and
+          :meth:`git_manager.GitManager.get_changed_files` has always
+          excluded them, so they are excluded here too — a plan that
+          rewrote its own task file is not a task that changed a file.
+
+        Without this, a sub-agent that commits its own deliverable
+        (``git commit`` inside the attempt) leaves the working tree clean
+        and is reported by the executor as having produced nothing at
+        all: the deliverable is in the history, and the empty-diff gate
+        cannot see it.
+
+        The baseline is the TASK's baseline — the one
+        :meth:`_capture_attempt_baseline` recorded and hands back on
+        every attempt — so the answer covers the task's whole life, not
+        one attempt's.  That is the same comparison the undeclared-write
+        gate makes (:meth:`_undeclared_writes_this_attempt`), and it is
+        the right one here: the question the empty-diff gate asks is
+        "did this task produce a deliverable at all", and a deliverable
+        committed by an earlier attempt is still the task's deliverable.
+
+        Args:
+            task: The :class:`SubTask` being judged.
+            baseline: The commit the attempt started from.
+
+        Returns:
+            The repo-relative paths that changed, de-duplicated, in
+            first-seen order.  ``[]`` when there is no baseline, when the
+            repository cannot be read, or when nothing changed.
+        """
+        if not baseline:
+            return []
+        changed: list[str] = []
+        seen: set[str] = set()
+        for raw in self._changed_paths_since(task, baseline):
+            path = (raw or "").strip()
+            if not path:
+                continue
+            norm = _normalise_repo_path(path)
+            if not norm or norm in seen:
+                continue
+            if norm in _PLAN_STATE_FILES:
+                continue
+            if _is_runtime_artifact(norm):
+                continue
+            seen.add(norm)
+            changed.append(norm)
+        return changed
 
     def _paths_owned_by_other_tasks(self, task, baseline, paths) -> set[str]:
         """The subset of ``paths`` demonstrably written by other tasks.

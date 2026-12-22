@@ -292,6 +292,35 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The empty-diff gate now counts a deliverable the sub-agent COMMITTED, and
+  a task that already committed may re-run with an empty diff
+  (`backend/agent.py`).**
+  `git_manager.get_changed_files()` reports the *working tree*
+  (`index.diff(None)` plus `untracked_files`), so a sub-agent that ran
+  `git commit` itself left the tree clean and the executor concluded "this
+  task produced nothing" — while the deliverable sat in the history all
+  along. The change set is therefore counted a second time, from the
+  attempt's baseline, so a commit counts as the change it is. The exclusions
+  stay the ones the gate already owned: the runtime's own bookkeeping
+  (`plans/`, `tmp/`, `.pdt/`, `*.lock`, `*.log`) and the plan's `tasks.json` /
+  `tasks.lock` are never a deliverable.
+  Separately, a task that already has a `[task-id]` checkpoint commit may
+  re-run with an empty diff — that is a legitimate no-op re-run, because the
+  commit IS the durable record that the work was done, and that record stays
+  true after a reset and a fresh baseline. Without a prior commit nothing
+  changes: an empty diff on a first-run task is still a failure.
+  **A refused-write marker now belongs to the attempt that made it.** The
+  Edit/Write guard records every refused path in a per-TASK file and the
+  executor reads that file back when it classifies a failure, so a marker
+  left by attempt 1 was read back as attempt 2's own fact and the task was
+  reported as an undeclared write it never made — with the retry hint
+  pointing at the wrong mistake. The marker is dropped at the start of every
+  attempt, before the sub-agent runs, so the only refusal a classification can
+  see is the current attempt's.
+  New tests: `backend/tests/unit/test_empty_diff_sees_committed_work.py`.
+  `docs/framework-map/annotations.json` and `docs/framework-map/graph.json`
+  are updated for the line references this change moved.
+
 - **A `files_to_modify` entry may name a directory, and it is read as a
   claim on that subtree (`backend/agent.py`, `backend/file_claims.py`,
   `backend/coding_tool.py`, `backend/file_lock_broker.py`,

@@ -214,6 +214,29 @@
 
 ### 判定语义变更
 
+- **empty-diff 闸门现在会数出子 agent 已经**提交**的交付物；已经提交过的任务
+  可以带着空 diff 重跑（`backend/agent.py`）。**
+  `git_manager.get_changed_files()` 报的是**工作区**（`index.diff(None)` 加上
+  `untracked_files`），所以一个自己跑了 `git commit` 的子 agent 会把工作区留得
+  干干净净，执行器于是得出「这个任务什么都没产出」的结论 —— 而交付物一直躺在
+  历史里。因此改动集现在会**再数一遍**：从本次 attempt 的基线算起，提交也算它
+  本该算的那一次改动。排除规则仍是闸门原本就有的那几条：运行时自己的账本
+  （`plans/`、`tmp/`、`.pdt/`、`*.lock`、`*.log`）以及计划的
+  `tasks.json` / `tasks.lock` 永远不算交付物。
+  另外，已经有 `[task-id]` checkpoint commit 的任务可以带着空 diff 重跑 ——
+  那是一次合法的 no-op 重跑，因为那个 commit **就是**「活已经干完」的持久记录，
+  而且 reset 之后、换了新基线之后它依然成立。没有 prior commit 时行为一字不改：
+  首次运行任务的空 diff 仍然是失败。
+  **被拒写的 marker 现在归属于做出它的那一次 attempt。** Edit/Write 闸门把每一次
+  被拒的路径记在一个**按任务**命名的文件里，执行器在给失败分类时再把它读回来；
+  于是 attempt 1 留下的 marker 会被当成 attempt 2 自己的事实读回去，这个任务被
+  报成一个它从未犯过的未声明写入 —— 重试提示还指向了另一次尝试的错误。现在这个
+  marker 在每次 attempt 开始时、在子 agent 跑之前就被丢掉，所以分类能读到的只有
+  当前这一次 attempt 的拒绝。
+  新增测试：`backend/tests/unit/test_empty_diff_sees_committed_work.py`。
+  `docs/framework-map/annotations.json` 与 `docs/framework-map/graph.json`
+  同步更新了这次改动挪动的行号引用。
+
 - **`files_to_modify` 的条目可以写目录，并且被读作对该子树的声明
   （`backend/agent.py`、`backend/file_claims.py`、`backend/coding_tool.py`、
   `backend/file_lock_broker.py`、`backend/verification_rules.py`）。**
