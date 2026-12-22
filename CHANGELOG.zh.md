@@ -54,6 +54,40 @@
 
 ### 修复
 
+- **计划详情页的「验证进度」与飞书卡片说同一件事
+  （`frontend/app.js`、`frontend/index.html`）。**
+  2026-12-22 运营反馈：页面的进展不如飞书卡片完整 —— 页面只有三个 badge 的进度
+  条，加九十一个图标全是同一个圆点的验证点；卡片却有当前轮次、正在验证的 VP、
+  带计数的总进度条、当前并行验证列表、最近完成的 VP 和复用判断。
+  **页面现在画的是卡片自己的那一块** —— 计划详情文档里的 `verification` 段，与
+  飞书卡片出自同一个 builder —— 而不是自己另写一条进度条。「总进度」只有一份
+  措辞，就是卡片那份。
+  **每个验证点画的是它的轮次给它的图标**（completed → ✅、running → 🔄、
+  failed → ❌、skipped → ⏭、pending → ⏳）：点清单是计划自己的定义，状态属于
+  轮次，两者按 id 合起来。
+
+- **末位是 0 的计数是计数，不是零
+  （`backend/notifications/cards.py`）。**
+  2026-12-22 运营反馈：飞书卡片与调度页在同一个验证轮上对不上 —— 页面说得出
+  已经过了多少个验证点，卡片对这件事却什么都没说。卡片的进度条过滤掉了所有
+  末位字符是 "0" 的计数：于是计数 70 **一个**完成计数都不渲染，在跑计数 30
+  同样不渲染。过滤现在问的是**计数本身**：真正的零仍然隐藏（`⏭0`、`📋0` 不
+  出现），只是末位是 0 的计数（10、20、30、70、80……）照常显示。
+  **卡片与页面读的是同一个 builder**，所以这是一次**同源修正**：两个界面再也不会
+  在计数上各说各话。
+
+- **卡片跟住验证轮，而不是等五分钟
+  （`backend/notifications/feishu_notifier.py`）。**
+  2026-12-22 同一个验证轮暴露了另一半的差距：页面一个一个地数着验证点过去，
+  卡片却要晚好几分钟才追上。通知器里唯一的进度 watch 看的是**执行器**的状态：
+  验证轮跑起来的时候执行器是闲的（轮次在判 verdict、在跑验证点），那份状态不动，
+  于是没有刷新被排上，卡片就一直停在轮次上一次画的内容，直到 stale watchdog
+  五分钟后重画一遍。**新的 watch 盯的是轮次自己的进度**
+  （`/api/verification/{id}/progress` —— 卡片就是拿它渲染的），它一动就排一次刷新：
+  卡片的延迟由通知器的最小间隔（60 秒）兜底，而不是 watchdog 的五分钟。
+  这同样是**同源修正**：watch 读的就是卡片渲染的那个端点，卡片不可能显示一个端点
+  已经走过去的轮次。
+
 - **调度读路径不再把同一份状态反复读一遍
   （`backend/process_ledger.py`、`backend/plan_scheduler/engine.py`、
   `backend/plan_scheduler/capacity.py`、`backend/routes/scheduler.py`、
@@ -1865,11 +1899,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3119`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3134`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3221`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3236`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

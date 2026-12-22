@@ -1564,14 +1564,15 @@ function setVerificationBadge(status) {
     badge.className = `verification-badge ${cssStatus}`;
 }
 
-function renderVerificationPoints(points) {
-    const container = $("#verification-points-list");
-    if (!points || !points.length) {
-        container.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无验证点</div>';
-        return;
-    }
+/** The icon a verification point draws.
 
+    The vocabulary is the round's: ``completed``, ``running``,
+    ``failed``, ``skipped``, ``pending``.  ``passed`` is the older word
+    for the same thing and still draws the tick.  A point the round has
+    no word for draws the plain dot — the page does not guess. */
+function verificationPointIcon(status) {
     const icons = {
+        completed: "✅",
         passed: "✅",
         failed: "❌",
         running: "🔄",
@@ -1579,12 +1580,43 @@ function renderVerificationPoints(points) {
         skipped: "⏭️",
         partial: "⚠️",
     };
+    return icons[status] || "•";
+}
+
+/** The plan's verification points, each carrying the round's status.
+
+    The point LIST is the plan's own definition — the ids and the
+    titles — and the STATUS of a point belongs to the round that runs
+    it.  Neither half carries both: the definition has no status (so
+    every point drew the same dot), and the round's progress has the
+    status but not the point's own title and method.
+
+    So the two are joined here, by id.  A point the round does not
+    know keeps whatever status it came with. */
+function verificationPointsWithStatus(points, vps) {
+    if (!Array.isArray(points)) return points;
+    const statusById = new Map();
+    (Array.isArray(vps) ? vps : []).forEach((vp) => {
+        if (vp && vp.id) statusById.set(String(vp.id), vp.status || "");
+    });
+    return points.map((p) => ({
+        ...p,
+        status: statusById.get(String(p.id)) || p.status,
+    }));
+}
+
+function renderVerificationPoints(points) {
+    const container = $("#verification-points-list");
+    if (!points || !points.length) {
+        container.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无验证点</div>';
+        return;
+    }
 
     container.innerHTML = points
         .map(
             (p) => `
         <div class="verification-point" data-vp-id="${escapeHtml(p.id)}">
-            <div class="verification-point-icon">${escapeHtml(icons[p.status] || "•")}</div>
+            <div class="verification-point-icon">${escapeHtml(verificationPointIcon(p.status))}</div>
             <div class="verification-point-body">
                 <div class="verification-point-title">${escapeHtml(p.title || "")}</div>
                 <div class="verification-point-id">${escapeHtml(p.id)}</div>
@@ -1600,20 +1632,12 @@ function renderVerificationPoints(points) {
 
 function updateVerificationPointsProgress(points) {
     if (!points || !points.length) return;
-    const icons = {
-        passed: "✅",
-        failed: "❌",
-        running: "🔄",
-        pending: "⏳",
-        skipped: "⏭️",
-        partial: "⚠️",
-    };
     points.forEach((p) => {
         const el = $(`.verification-point[data-vp-id="${p.id}"]`);
         if (!el) return;
         const iconEl = el.querySelector(".verification-point-icon");
         const bar = el.querySelector(".verification-point-progress-bar");
-        if (iconEl) iconEl.textContent = icons[p.status] || "•";
+        if (iconEl) iconEl.textContent = verificationPointIcon(p.status);
         if (bar) bar.style.width = `${p.progress || 0}%`;
     });
 }
@@ -1737,6 +1761,27 @@ function updateVerificationVisibility(status) {
     }
 }
 
+/** The verification section of the plan's detail document.
+
+    The plan's detail document (``GET /api/scheduler/plan/{id}/detail``)
+    answers with the sections a panel draws, and its ``verification``
+    section is the very block the Feishu card renders under
+    「🔍 verification 状态」 — the same builder, the same wording, the
+    same counts.
+
+    The plan page draws that block instead of writing a progress bar of
+    its own, so the page and the card cannot drift apart: there is one
+    wording for "总进度", and it is the card's.
+
+    Returns ``null`` when the document carries no verification section —
+    the plan never ran verification, or the document could not be read.
+    In that case the page falls back to what it drew before. */
+function verificationCardSection(detail) {
+    const sections = detail && Array.isArray(detail.sections) ? detail.sections : [];
+    const section = sections.find((s) => s && s.kind === "verification");
+    return section && typeof section === "object" ? section : null;
+}
+
 function renderVerificationPanel(data) {
     if (!data) return;
 
@@ -1754,36 +1799,65 @@ function renderVerificationPanel(data) {
     updateVerificationVisibility(status);
     updateVerificationActions(status);
 
-    if (status === "running" && data.verification_points) {
-        const container = $("#verification-points-list");
-        const existingIds = new Set(
-            Array.from(container.querySelectorAll(".verification-point")).map((el) => el.dataset.vpId)
-        );
-        const newIds = new Set(data.verification_points.map((p) => p.id));
-        const idsChanged =
-            existingIds.size !== newIds.size ||
-            !Array.from(newIds).every((id) => existingIds.has(id));
+    if (status === "running") {
+        // 2026-12-22: the card's own verification block is on screen
+        // now, and it names the failed VPs — and why they failed — in
+        // the card's own words.  While it is there, the page does not
+        // draw a second wording for the same VPs.
+        const cardSection = verificationCardSection(data.plan_detail);
+        const cardDetail = $("#verification-card-detail");
+        if (cardDetail) {
+            cardDetail.innerHTML = cardSection ? schedulerSectionHtml(cardSection) : "";
+        }
 
         // 2026-08-25: surface failed/skipped VPs as a dedicated
         // detail panel above the points list. The list itself
         // already shows per-VP icons, but the user explicitly
         // wanted a structured view of "exactly which VP failed
         // and what was it" — mirrors the task panel treatment.
+        //
+        // 2026-12-22: these two panels are what the page draws when
+        // the card's block is not available (the detail document could
+        // not be read), so a failed read costs the page nothing it
+        // used to show.
         const failedVps = (data.vps || []).filter((v) => v.status === "failed");
         const skippedVps = (data.vps || []).filter((v) => v.status === "skipped");
         const vpCountsContainer = $("#verification-counts-detail");
         if (vpCountsContainer) {
+            const fallbackPanels = cardSection
+                ? ""
+                : [
+                      renderStatusDetailPanel("failed", "失败的验证点", failedVps),
+                      renderStatusDetailPanel("skipped", "跳过的验证点", skippedVps),
+                  ].join("");
             vpCountsContainer.innerHTML = [
                 renderProgressView(data.progress_view),
-                renderStatusDetailPanel("failed", "失败的验证点", failedVps),
-                renderStatusDetailPanel("skipped", "跳过的验证点", skippedVps),
+                fallbackPanels,
             ].join("");
         }
 
-        if (container.children.length === 0 || !window.verificationState || idsChanged) {
-            renderVerificationPoints(data.verification_points);
-        } else {
-            updateVerificationPointsProgress(data.verification_points);
+        // The points are the plan's own definition; their status is the
+        // round's.  Joined by id, so a point draws the tick its round
+        // gave it instead of the same dot as every other point.
+        if (data.verification_points) {
+            const container = $("#verification-points-list");
+            const existingIds = new Set(
+                Array.from(container.querySelectorAll(".verification-point")).map((el) => el.dataset.vpId)
+            );
+            const newIds = new Set(data.verification_points.map((p) => p.id));
+            const idsChanged =
+                existingIds.size !== newIds.size ||
+                !Array.from(newIds).every((id) => existingIds.has(id));
+
+            const points = verificationPointsWithStatus(
+                data.verification_points,
+                data.vps,
+            );
+            if (container.children.length === 0 || !window.verificationState || idsChanged) {
+                renderVerificationPoints(points);
+            } else {
+                updateVerificationPointsProgress(points);
+            }
         }
     }
 
@@ -1809,6 +1883,26 @@ function renderVerificationPanel(data) {
     }
 }
 
+/** The plan's detail document — the card's own sections for this plan.
+
+    ``GET /api/scheduler/plan/{id}/detail`` answers with the sections a
+    panel draws, and the ``verification`` section among them is the very
+    block the Feishu card renders.  The plan page draws that block
+    rather than writing a progress bar of its own, so the page and the
+    card cannot drift apart.
+
+    A document that cannot be read is not a failure of the page: the
+    verification area falls back to what it drew before, and the next
+    tick tries again. */
+async function fetchPlanDetail(planId) {
+    if (!planId) return null;
+    try {
+        return await api(`/scheduler/plan/${encodeURIComponent(planId)}/detail`);
+    } catch {
+        return null;
+    }
+}
+
 async function fetchVerificationStatus() {
     if (!currentPlanId) return;
     try {
@@ -1819,10 +1913,16 @@ async function fetchVerificationStatus() {
         //
         // The plan's own progress is not read from either of them: it
         // comes from the plan status snapshot, already formatted.
-        const [statusResp, progressResp, progressView] = await Promise.all([
+        //
+        // 2026-12-22: the plan's detail document comes along too.  It
+        // carries the card's own verification section, and that section
+        // is what the page draws for the round's progress — the page
+        // writes no second "总进度" of its own.
+        const [statusResp, progressResp, progressView, planDetail] = await Promise.all([
             api(`/verification/${currentPlanId}/status`),
             api(`/verification/${currentPlanId}/progress`).catch(() => null),
             fetchProgressView(currentPlanId),
+            fetchPlanDetail(currentPlanId),
         ]);
         // Runtime overlays (preferred over /status's static fields):
         const data = Object.assign({}, statusResp);
@@ -1840,6 +1940,8 @@ async function fetchVerificationStatus() {
         // The progress view — the server's formatted progress. The
         // panel renders it; it does not count the points again.
         data.progress_view = progressView;
+        // The plan's detail document — the card's own sections.
+        data.plan_detail = planDetail;
         window.verificationState = data;
         renderVerificationPanel(data);
     } catch (e) {
@@ -1957,7 +2059,13 @@ async function resumeVerificationPanel(planId, progressView = null) {
     const shouldShowPanel = isVerificationPhase || canStartVerification;
 
     try {
-        const data = await api(`/verification/${planId}/status`);
+        // The plan's detail document comes along: it carries the card's
+        // own verification section, so the first paint of the panel is
+        // already the card's wording and not the fallback.
+        const [data, planDetail] = await Promise.all([
+            api(`/verification/${planId}/status`),
+            fetchPlanDetail(planId),
+        ]);
         const status = data.verification_status || data.status || "not_started";
 
         // KEY FIX: Don't hide panel when canStartVerification is true
@@ -1971,6 +2079,8 @@ async function resumeVerificationPanel(planId, progressView = null) {
         // The plan's progress is the server's formatted view — carried
         // in, never counted here.
         data.progress_view = progressView;
+        // The card's own sections for this plan.
+        data.plan_detail = planDetail;
         window.verificationState = data;
         renderVerificationPanel(data);
         if (status === "running") {

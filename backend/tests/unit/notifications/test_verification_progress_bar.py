@@ -12,6 +12,12 @@ view of how many VPs have completed vs how many remain.
 Previously the bar was gated behind ``if not is_terminal`` so terminal
 plans only rendered the "📈 总结：..." text line without the bar,
 forcing operators to mentally parse "通过 41 失败 1 跳过 0 总计 42".
+
+The counts on that bar (and on the task summary next to it) are
+filtered by VALUE: a real zero is dropped, a count that merely ends in
+a zero digit (70, 30, 20 …) is shown.  The filter used to look at the
+rendered chip's last character, which dropped those counts as well — so
+a round that had completed 70 VPs showed no completed count at all.
 """
 
 from __future__ import annotations
@@ -20,7 +26,12 @@ from typing import Any, Dict
 
 import pytest
 
-from notifications.cards import build_card
+from notifications.cards import (
+    _task_summary_section,
+    _verification_sections,
+    build_card,
+    build_progress_sections,
+)
 from status_payload import status_from
 
 
@@ -262,3 +273,190 @@ def test_running_verification_renders_progress_bar() -> None:
         f"running verification must NOT show '📈 总结' (terminal-only); "
         f"got section: {section_text!r}"
     )
+
+
+# --- 3. a count that ENDS in a zero digit is a count, not a zero ---
+#
+# The card used to drop every chip whose last character was "0", so a
+# round that had completed 70 VPs rendered NO ✅ count at all: the
+# operator was told nothing about how many had already passed — on the
+# card and on the page, because the page reads the same builder.
+#
+# The filter now asks the COUNT.  A real zero is still hidden; a count
+# that merely ends in a zero digit is shown.
+
+
+def _counts_progress(**counts: int) -> Dict[str, Any]:
+    """A running round's progress payload with the given counts."""
+    payload: Dict[str, Any] = {
+        "plan_id": "test-plan",
+        "verification_status": "running",
+        "verification_round": 2,
+        "max_rounds": 5,
+        "current_vp": None,
+        "activity": {"kind": "planning", "label": "规划中", "vp_id": None},
+        "completed_vps": [],
+        "failed_vps": [],
+        "skipped_vps": [],
+        "pending_vps": [],
+        "vps": [],
+        "layer_summaries": {},
+        "counts": {
+            "completed": 0, "failed": 0, "skipped": 0,
+            "in_progress": 0, "pending": 0, "total": 100,
+        },
+    }
+    payload["counts"].update(counts)
+    return payload
+
+
+def _elements_text(elements: Any) -> str:
+    """Every rendered line of a section, joined."""
+    chunks: list[str] = []
+    for e in elements or []:
+        if not isinstance(e, dict):
+            continue
+        text = e.get("text")
+        if isinstance(text, dict):
+            chunks.append(str(text.get("content") or ""))
+    return "\n".join(chunks)
+
+
+def test_verification_bar_shows_a_count_that_ends_in_zero() -> None:
+    """``✅70`` and ``⏳30`` are counts — they must survive.
+
+    A count of 70 is not a zero; dropping it told the operator that
+    nothing had passed yet.
+    """
+    progress = _counts_progress(completed=70, in_progress=30, total=100)
+
+    text = _elements_text(_verification_sections(progress, False))
+
+    assert "✅70" in text, (
+        f"a completed count of 70 must be shown; got section: {text!r}"
+    )
+    assert "⏳30" in text, (
+        f"an in-progress count of 30 must be shown; got section: {text!r}"
+    )
+    # A REAL zero is still hidden.
+    assert "❌0" not in text, f"a zero count must stay hidden; got: {text!r}"
+    assert "⏭0" not in text, f"a zero count must stay hidden; got: {text!r}"
+    assert "📋0" not in text, f"a zero count must stay hidden; got: {text!r}"
+
+
+def test_layer_progress_shows_a_count_that_ends_in_zero() -> None:
+    """The per-layer bar filters its counts the same way."""
+    progress = _counts_progress(completed=20, in_progress=10, total=30)
+    progress["layer_summaries"] = {
+        "L1": {
+            "total": 30, "completed": 20, "failed": 0,
+            "skipped": 0, "in_progress": 10,
+        },
+    }
+
+    text = _elements_text(_verification_sections(progress, False))
+
+    assert "✅20" in text, (
+        f"a layer's completed count of 20 must be shown; got: {text!r}"
+    )
+    assert "⏳10" in text, (
+        f"a layer's in-progress count must be shown; got: {text!r}"
+    )
+    assert "❌0" not in text, f"a zero count must stay hidden; got: {text!r}"
+    assert "⏭0" not in text, f"a zero count must stay hidden; got: {text!r}"
+
+
+def test_task_summary_shows_a_count_that_ends_in_zero() -> None:
+    """The execution task summary filters its counts the same way."""
+    elements = _task_summary_section({
+        "total": 40, "completed": 20, "in_progress": 0,
+        "pending": 20, "failed": 0, "skipped": 0,
+    })
+
+    text = _elements_text(elements)
+
+    assert "✅20" in text, (
+        f"a completed count of 20 must be shown; got: {text!r}"
+    )
+    assert "📋20" in text, (
+        f"a pending count of 20 must be shown; got: {text!r}"
+    )
+    assert "⏳0" not in text, f"a zero count must stay hidden; got: {text!r}"
+    assert "❌0" not in text, f"a zero count must stay hidden; got: {text!r}"
+    assert "⏭0" not in text, f"a zero count must stay hidden; got: {text!r}"
+
+
+def test_card_shows_the_counts_that_end_in_zero() -> None:
+    """The card is a production entry: the counts must survive there."""
+    summary = _summary()
+    summary["tasks"] = {
+        "total": 40, "completed": 20, "failed": 0, "pending": 20,
+        "in_progress": 0, "skipped": 0,
+    }
+    verification = _verification_progress_running()
+    verification["counts"] = {
+        "completed": 70, "failed": 0, "skipped": 0,
+        "in_progress": 30, "pending": 0, "total": 100,
+    }
+
+    card = build_card(
+        "test-plan",
+        status_from(summary, verification=verification, plan_id="test-plan"),
+        summary,
+        execution_progress={"tasks": []},
+        verification_progress=verification,
+    )
+
+    text = "\n".join(
+        str(e.get("text", {}).get("content", ""))
+        for e in card.get("elements", [])
+        if isinstance(e, dict) and isinstance(e.get("text"), dict)
+    )
+    assert "✅70" in text, f"the card must show the completed count; got: {text!r}"
+    assert "⏳30" in text, f"the card must show the in-progress count; got: {text!r}"
+    assert "✅20" in text, f"the card must show the task count; got: {text!r}"
+    assert "⏭0" not in text, f"a zero count must stay hidden; got: {text!r}"
+    assert "📋0" not in text, f"a zero count must stay hidden; got: {text!r}"
+
+
+def test_progress_panel_shows_the_counts_that_end_in_zero() -> None:
+    """The scheduler page is the other production entry — it reads the
+    SAME builders, so it must show the same counts."""
+    payload: Dict[str, Any] = {
+        "plan_id": "test-plan",
+        "current_phase": "verification_running",
+        "summary": {
+            "state": {"current_phase": "verification_running"},
+            "tasks": {
+                "total": 40, "completed": 20, "failed": 0, "pending": 20,
+                "in_progress": 0, "skipped": 0,
+            },
+        },
+        "execution": {"tasks": []},
+        "verification": _counts_progress(
+            completed=70, in_progress=30, total=100,
+        ),
+    }
+
+    sections = build_progress_sections(payload)
+
+    task_progress = next(
+        s for s in sections if s.get("kind") == "task_progress"
+    )
+    assert "✅20" in task_progress["text"], (
+        f"the panel must show the completed task count; got: "
+        f"{task_progress['text']!r}"
+    )
+
+    verification = next(
+        s for s in sections if s.get("kind") == "verification"
+    )
+    text = verification["text"]
+    assert "✅70" in text, (
+        f"the panel must show the completed VP count; got: {text!r}"
+    )
+    assert "⏳30" in text, (
+        f"the panel must show the in-progress VP count; got: {text!r}"
+    )
+    assert "⏭0" not in text, f"a zero count must stay hidden; got: {text!r}"
+    assert "📋0" not in text, f"a zero count must stay hidden; got: {text!r}"

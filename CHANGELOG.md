@@ -68,6 +68,54 @@ and this project adheres to
 
 ### Fixed
 
+- **The plan page's verification progress says what the card says
+  (`frontend/app.js`, `frontend/index.html`).**
+  On 2026-12-22 the operator reported that the page's progress was less
+  complete than the Feishu card's: the page showed a three-badge strip
+  and ninety-one verification points whose icon was the same dot for
+  every one of them, while the card showed the round, the VP in flight,
+  the progress bar with its counts, the parallel verification list, the
+  recently finished VPs and the reuse judgement.
+  **The page now draws the card's own block** — the `verification`
+  section of the plan's detail document, which the same builder
+  produces for the Feishu card — instead of writing a progress bar of
+  its own. One wording for 「总进度」, and it is the card's.
+  **Every verification point now draws the icon its round gave it**
+  (completed → ✅, running → 🔄, failed → ❌, skipped → ⏭, pending → ⏳):
+  the point list is the plan's own definition and the status belongs to
+  the round, so the two are joined by id.
+
+- **A count that ends in a zero digit is a count, not a zero
+  (`backend/notifications/cards.py`).**
+  On 2026-12-22 the operator reported that the Feishu card and the
+  scheduler page disagreed about a running verification round: the page
+  said how many verification points had passed, and the card said
+  nothing about it. The card's progress bars dropped every chip whose
+  last character was "0" — so a count of 70 rendered **no** completed
+  count at all, and a count of 30 in flight rendered no in-flight count
+  either. The filter now asks the COUNT: a real zero is still hidden
+  (`⏭0` and `📋0` never appear), and a count that merely ends in a zero
+  digit (10, 20, 30, 70, 80 …) is shown. **The card and the page read
+  the same builder**, so this is one same-source fix: the two surfaces
+  cannot disagree about a count any more.
+
+- **The card follows a verification round instead of waiting five
+  minutes for it (`backend/notifications/feishu_notifier.py`).**
+  On 2026-12-22 the same round showed the other half of the gap: the
+  page counted the verification points as they passed, and the card
+  caught up minutes later. The notifier's only progress watch watched
+  the EXECUTOR's state, so while a verification round ran — executor
+  idle, round judging verdicts and running verification points — that
+  state did not move, no refresh was scheduled, and the card kept
+  whatever the round last painted until the stale watchdog repainted it
+  five minutes later. **A new watch polls the round's own progress**
+  (`/api/verification/{id}/progress` — the payload the card is built
+  from) and schedules a refresh when it moves, so the card's latency is
+  bounded by the notifier's min-interval (60 s) instead of the stale
+  watchdog's five minutes. Same-source fix again: the watch reads the
+  endpoint the card renders, so the card cannot show a round the
+  endpoint has already moved past.
+
 - **The scheduler's read path stopped reading the same state again and again
   (`backend/process_ledger.py`, `backend/plan_scheduler/engine.py`,
   `backend/plan_scheduler/capacity.py`, `backend/routes/scheduler.py`,
@@ -2639,10 +2687,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3119`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3134`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3221`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3236`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

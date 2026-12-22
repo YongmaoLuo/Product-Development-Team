@@ -540,6 +540,22 @@ def _telegram_channel_provisioned_any() -> bool:
 _LARK_BOLD = "**"
 
 
+def _sorted_ids(raw: Any) -> Tuple[str, ...]:
+    """A verdict list as a sorted tuple of ids.
+
+    The endpoint hands the lists back as a list of VP ids, but a dict
+    entry is tolerated (the card's own reader accepts either shape).
+    The tuple is SORTED so a payload that comes back in a different
+    order does not read as progress.
+    """
+    if not isinstance(raw, list):
+        return ()
+    return tuple(sorted(
+        str(item.get("id") or "") if isinstance(item, dict) else str(item)
+        for item in raw
+    ))
+
+
 def _escape_lark_text(content: str) -> str:
     """Escape one lark_md/plain_text run for a MarkdownV2 body.
 
@@ -770,6 +786,17 @@ class FeishuNotifier:
         # Counter: synthetic events enqueued by the watch (surfaced
         # in /api/debug/notifications).
         self._exec_watch_refreshes = 0
+        # 2026-12-22 (the card lagged the round by minutes): the exec
+        # watch only sees the EXECUTOR's state, so while a verification
+        # round runs — executor idle, round judging and running VPs —
+        # the execution fingerprint does not move and the card keeps
+        # whatever the round last painted.  The stale watchdog was the
+        # only thing that could repaint it, and it waits five minutes.
+        # This watch polls the ROUND's own progress instead, so the card
+        # follows the round at the min-interval's pace.
+        # plan_id -> the verification fingerprint last observed.
+        self._verif_watch: Dict[str, Tuple[Any, ...]] = {}
+        self._verif_watch_refreshes = 0
         self._stale_refreshes = 0
         # 2026-11-30: the plans whose held push is waiting on disk
         # (a push the min-interval gate deferred before the last
@@ -947,6 +974,7 @@ class FeishuNotifier:
             tick_start = time.time()
             try:
                 self._watch_execution_progress()
+                self._watch_verification_progress()
                 self._watch_stale_cards()
                 self._drain_and_push()
                 # 2026-11-30: the plans whose update the min-interval
@@ -1156,6 +1184,138 @@ class FeishuNotifier:
                 plan_id=plan_id,
                 payload={"sub_kind": "exec_progress_watch"},
             ))
+
+    def _watch_verification_progress(self) -> None:
+        """Detect verification-round progress by polling each active
+        plan's verification progress.
+
+        2026-12-22 (the card lagged the round by minutes): the exec
+        watch above sees the EXECUTOR's state only.  While a
+        verification round runs — the executor idle, the round
+        judging verdicts and running VPs — that state does not move,
+        so the exec watch has nothing to report and the card keeps
+        whatever the round last painted.  The stale watchdog was the
+        only thing left that could repaint it, and it waits five
+        minutes: the operator watched the page count the VPs pass
+        while the card still showed the count from before the round
+        warmed up.
+
+        The round's own state IS readable — ``/api/verification/{id}/
+        progress`` — and the card is built from exactly that payload
+        (the plan-status payload embeds the same handler's answer), so
+        polling it and enqueuing a refresh when it MOVES brings the
+        card up to the round's pace.  The existing min-interval (60 s)
+        and fingerprint-dedup gates keep an unchanged card from being
+        pushed, so the cost is one rebuild per minute while the round
+        runs, and nothing at all when it does not.
+
+        First sight of a plan records the baseline WITHOUT enqueuing —
+        the startup sweep already pushed one fresh card per active
+        plan; a baseline enqueue would double it.
+        """
+        try:
+            plan_ids = list_active_plan_ids()
+        except Exception:
+            logger.exception(
+                "[feishu_notifier] verif watch: list_active_plan_ids failed"
+            )
+            return
+        for plan_id in plan_ids:
+            try:
+                progress = fetch_verification_progress(
+                    plan_id, base_url=self._backend_base,
+                )
+                sig = self._verification_state_fingerprint(progress)
+                if sig is None:
+                    # The round has not started yet (the endpoint
+                    # answers 404 for that) — retry next tick.
+                    continue
+            except Exception:
+                # Unreadable progress — next tick retries.  Never let
+                # the watch kill the tick.
+                continue
+            prev = self._verif_watch.get(plan_id)
+            self._verif_watch[plan_id] = sig
+            if prev is None or prev == sig:
+                continue
+            self._verif_watch_refreshes += 1
+            logger.info(
+                "[feishu_notifier] verif watch: round state changed for "
+                "plan=%s — scheduling card refresh", plan_id,
+            )
+            self._enqueue_event(StateEvent(
+                kind=KIND_PLAN_PHASE_CHANGED,
+                plan_id=plan_id,
+                payload={"sub_kind": "verif_progress_watch"},
+            ))
+
+    @staticmethod
+    def _verification_state_fingerprint(
+        progress: Optional[Dict[str, Any]],
+    ) -> Optional[Tuple[Any, ...]]:
+        """Reduce a verification progress payload to what the card reads.
+
+        Returns ``None`` when the payload carries no verification state
+        at all (nothing to compare), otherwise a comparable tuple of the
+        facts the card renders: the round's status and number, the
+        aggregate counts, the VP in flight, the per-VP statuses, the
+        round's activity, the three verdict lists and the cross-round
+        reuse judgement.
+
+        The verdict lists are compared as SORTED tuples of their ids:
+        the endpoint may hand them back in a different order, and an
+        order change is not progress — but a VP moving from "completed"
+        to "failed" is, and a length-only comparison would miss it.
+        """
+        if not isinstance(progress, dict) or not progress:
+            return None
+        counts = progress.get("counts")
+        counts_sig = tuple(sorted(
+            (str(k), int(v)) for k, v in counts.items()
+            if isinstance(v, int)
+        )) if isinstance(counts, dict) else ()
+        vps = progress.get("vps")
+        vp_pairs = tuple(sorted(
+            (str(v.get("id")), str(v.get("status") or ""))
+            for v in (vps if isinstance(vps, list) else [])
+            if isinstance(v, dict) and v.get("id")
+        ))
+        current = progress.get("current_vp")
+        if isinstance(current, dict):
+            current_id = str(current.get("id") or "")
+        else:
+            current_id = str(current or "")
+        activity = progress.get("activity")
+        activity_sig = (
+            (
+                str(activity.get("kind") or ""),
+                str(activity.get("vp_id") or ""),
+                str(activity.get("label") or ""),
+            )
+            if isinstance(activity, dict) else ("", "", "")
+        )
+        reuse = progress.get("reuse")
+        reuse_counts = reuse.get("counts") if isinstance(reuse, dict) else None
+        reuse_sig = tuple(sorted(
+            (str(k), int(v)) for k, v in reuse_counts.items()
+            if isinstance(v, int)
+        )) if isinstance(reuse_counts, dict) else ()
+        try:
+            round_no = int(progress.get("verification_round") or 0)
+        except (TypeError, ValueError):
+            round_no = 0
+        return (
+            str(progress.get("verification_status") or ""),
+            round_no,
+            counts_sig,
+            current_id,
+            vp_pairs,
+            activity_sig,
+            _sorted_ids(progress.get("completed_vps")),
+            _sorted_ids(progress.get("failed_vps")),
+            _sorted_ids(progress.get("skipped_vps")),
+            reuse_sig,
+        )
 
     def _maybe_rotate_card_for_restart(
         self, plan_id: str, progress: Any,
@@ -2408,6 +2568,7 @@ class FeishuNotifier:
                 "deduped": self._deduped,
                 "empty_skipped": self._empty_skipped,
                 "exec_watch_refreshes": self._exec_watch_refreshes,
+                "verif_watch_refreshes": self._verif_watch_refreshes,
                 "stale_refreshes": self._stale_refreshes,
                 "pushes_ok": self._pushes_ok,
                 "pushes_failed": self._pushes_failed,
