@@ -232,8 +232,8 @@
   **失败复盘现在说清真正发生了什么**（`backend/failure_review.py`）：
   `base_drift_conflicts` 这一类停驻有自己的 suggestion —— 已有的修复任务、或者
   用尽的额度、或者「人工解冲突后重跑」—— 不再用那句兜底句（它让人去重跑一轮
-  不可能通过的验证）。复盘还会在报告只有 `_metadata.current_round` 时用它取轮次
-  （验证写的就是这个字段），复盘不再被记到第 0 轮上。
+  不可能通过的验证）。复盘还会在报告带有 `_metadata.round` 时优先用它，缺失时回退
+  `_metadata.current_round`（验证写的是后者），复盘不再被记到第 0 轮上。
 - **empty-diff 闸门现在会数出子 agent 已经**提交**的交付物；已经提交过的任务
   可以带着空 diff 重跑（`backend/agent.py`）。**
   `git_manager.get_changed_files()` 报的是**工作区**（`index.diff(None)` 加上
