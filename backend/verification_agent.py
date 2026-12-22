@@ -230,7 +230,10 @@ from verification_ac_coverage import (  # noqa: E402
 # —— 本轮 HEAD、上一轮 HEAD、变更集（diff ∪ 脏文件）。复用判定要吃的
 # ``changed`` 就是它算出来的，口径仍然只有这一处。
 from verification_round_scope import (  # noqa: E402
+    COVERS_MISSING_REASON,
     changed_files,
+    covers_area_known,
+    covers_path_not_found,
     covers_paths_for_files,
     current_head_sha,
     load_round_scope,
@@ -953,6 +956,44 @@ class ApiTestSchemaViolation(RuntimeError):
         self.violations: List[Dict[str, Any]] = list(violations or [])
 
 
+class CoversPathsContractError(ValueError):
+    """生成端的一条验证点**没有可用的范围** —— 计划因此不落盘。
+
+    2026-12-20（缺陷 3）：生成端此前允许产出 ``covers_paths=[]`` 的验证点
+    （作者没声明、任务也派生不出时写一个空列表了事）。那条验证点于是**永远**
+    没有范围 —— 读侧把"没有范围"当成"每轮重跑"，于是它既不参与跨轮复用，
+    也看不出"为什么没复用"。某次长跑目标计划的 93 条验证点里有 28 条落在
+    这条路上。
+
+    新契约是 **fail closed**：新计划里每条验证点都必须带非空范围 ——
+    作者声明优先，其次由 ``source_task_ids`` 对应任务的 ``files_to_modify``
+    推导目录前缀；两者皆无（或者声明的形状认不出来、路径越出项目树）就在
+    **持久化前**拒绝：抛这个异常，计划**不落盘**。
+
+    与 :class:`ApiTestSchemaViolation` 同一性质：一份计划带着"注定跑不成
+    / 注定判不了"的缺陷时，**拒绝落盘**比"落一份看起来能跑的"更诚实。
+    区别在于缺陷的种类 —— 那一条是"运行器认不出断言"，这一条是"这条验证点
+    根本没有范围"。
+
+    ``reason`` 沿用读侧的契约（:data:`verification_round_scope.
+    COVERS_MISSING_REASON`，逐字 ``covers_missing``）：范围缺失与范围形状
+    认不出来在读侧是同一件事，在生成侧也是同一件事。
+    """
+
+    #: 原因标识：与读侧逐字一致（``covers_missing``）。
+    reason = COVERS_MISSING_REASON
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        vp_ids: Optional[List[str]] = None,
+    ) -> None:
+        super().__init__(message)
+        #: 缺范围的验证点 id（调用方不必重走一遍计划就能知道是谁）。
+        self.vp_ids: List[str] = list(vp_ids or [])
+
+
 class VerificationBranchPlanError(RuntimeError):
     """验证分支的机器计划读不出来，或结构上不是一份计划。
 
@@ -1494,7 +1535,43 @@ def _load_task_rows(plan_dir: Any) -> List[Dict[str, Any]]:
         return []
 
 
-def _authored_covers_paths(value: Any) -> List[str]:
+def _prefix_outside_tree(prefix: str) -> bool:
+    """这个前缀是不是落在**项目树之外**（绝对路径 / 越级 ``..``）。
+
+    范围是"这条验证点管哪一片文件"的声明，因此它必须是项目树内的**相对**
+    前缀：绝对路径（``/etc/passwd``、``C:\\repo\\x``）与越级路径
+    （``../outside``）都不是范围 —— 它们要么根本不在树里，要么会越出树。
+
+    树外的路径同样**匹配不到**任何变更路径（变更集永远是树内相对路径），
+    于是它只是一条永远匹配不上的范围：看起来"声明了范围"，实际上等于
+    "没有范围"。把它判成非法，比留着它更能说清事实。
+    """
+    if not prefix:
+        return True
+    text = str(prefix).strip().replace("\\", "/")
+    if not text:
+        return True
+    if text.startswith("/"):
+        return True
+    if text.startswith("~"):
+        return True
+    if re.match(r"^[A-Za-z]:", text):
+        return True
+    return any(part == ".." for part in text.split("/"))
+
+
+#: 严格检查里"项目树根"的**兜底**：本模块所在的项目根（``backend/`` 的上一
+#: 级）。调用方给了树根就用它的；没给时用这个 —— 进程就跑在这棵树上，比
+#: "猜当前工作目录"稳（当前工作目录可能是任何地方）。
+_DEFAULT_COVERS_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _authored_covers_paths(
+    value: Any,
+    *,
+    strict: bool = False,
+    project_root: Any = None,
+) -> List[str]:
     """验证点**自己声明**的范围 → 归一化且去重后的前缀列表。
 
     声明的形状是目录前缀的列表（``list[str]``）；裸字符串也认（当成单个
@@ -1502,15 +1579,98 @@ def _authored_covers_paths(value: Any) -> List[str]:
     斜杠、去掉尾斜杠与 ``./`` 前缀）—— 同一片代码因此只有一种写法。
 
     归一化后为空 → 这条验证点**没有声明**范围（调用方退回派生逻辑）。
+
+    :param strict: 畸形输入怎么办。
+
+        * ``False``（存量读取路径）：形状认不出来 / 越界的条目**丢掉**，
+          当成"没声明"。存量计划不许因为一条畸形声明就整个读不出来。
+        * ``True``（生成路径）：畸形输入是**计划缺陷**，抛
+          :class:`CoversPathsContractError` —— 形状认不出来（数字、字典…）
+          与"越出项目树"在读侧是同一件事（缺范围），在生成侧就不该被
+          悄悄当成"作者没声明"。
+    :param project_root: 项目树根（**可选**）。给了它，"这条范围指向的路径
+        在不在树里"就答得出来 → 指向**不存在**路径的范围按非法处理
+        （2026-12-21，见 :func:`verification_round_scope.covers_path_not_found`）。
+
+        没给 → 用本模块所在的项目根（:data:`_DEFAULT_COVERS_PROJECT_ROOT`）
+        —— 进程就跑在这棵树上，比"猜当前工作目录"稳。
     """
-    if isinstance(value, str):
-        raw: List[str] = [value]
+    if value is None:
+        raw: List[str] = []
+    elif isinstance(value, str):
+        raw = [value]
     elif isinstance(value, (list, tuple)):
-        raw = [item for item in value if isinstance(item, str)]
-    else:
         raw = []
+        for item in value:
+            if not isinstance(item, str):
+                if strict:
+                    raise CoversPathsContractError(
+                        "covers_paths 的形状认不出来："
+                        f"列表里有一项不是字符串（{type(item).__name__}）",
+                    )
+                continue
+            raw.append(item)
+    else:
+        if strict:
+            raise CoversPathsContractError(
+                "covers_paths 的形状认不出来："
+                f"{type(value).__name__}（只认列表或单个字符串）",
+            )
+        raw = []
+
     normalised = normalise_prefix(raw)
-    return list(normalised) if isinstance(normalised, tuple) else [normalised]
+    prefixes = list(normalised) if isinstance(normalised, tuple) else [normalised]
+
+    legal: List[str] = []
+    for prefix in prefixes:
+        if not prefix:
+            continue
+        if _prefix_outside_tree(prefix):
+            if strict:
+                raise CoversPathsContractError(
+                    f"covers_paths 越出项目树：{prefix!r}",
+                )
+            logger.warning(
+                "[Verification] dropped out-of-tree covers prefix: %r",
+                prefix,
+            )
+            continue
+        legal.append(prefix)
+
+    # 2026-12-21（缺陷 3 · 第三种形态）：声明的范围指向**树内不存在的路径**
+    # → 判为非法，与越界路径同一条路。
+    #
+    # 这样的范围永远匹配不上任何变更路径 —— 它等于"没有范围"，只是**看
+    # 起来像**声明过。作者声明的范围是最权威的一条来源（优先于任务派生），
+    # 让一条空转的范围走"优先"那条路，等于把计划缺陷写进新计划。
+    #
+    # 存在性判定用读侧**同一份**实现（``verification_round_scope.
+    # covers_path_not_found``）：生成端与读侧读到的是同一个事实。
+    #
+    # **只判"树认识的那个区域"**：路径的一级区域（``backend``、``frontend``…）
+    # 在树根下都没有时，"它在不在树里"这个问题答不出来 —— 那个区域可能正是
+    # 这次要新建的模块，替树猜它"不存在"等于卡掉一份正常的计划。区域已知
+    # 时才判（``covers_area_known``）；读侧不依赖这条判定：读侧只要路径不在
+    # 树里就 fail closed（宁可重跑，不复用空转的范围）。
+    if strict and legal:
+        root = (
+            project_root if project_root is not None
+            else _DEFAULT_COVERS_PROJECT_ROOT
+        )
+        missing = covers_path_not_found(legal, project_root=root)
+        if missing is not None:
+            if covers_area_known([missing], project_root=root):
+                raise CoversPathsContractError(
+                    "covers_paths 指向项目树里不存在的路径："
+                    f"{missing!r}（path_not_found）",
+                )
+            logger.warning(
+                "[Verification] covers prefix %r points into an area the "
+                "project tree does not have — existence is not decidable "
+                "at generation time (kept as authored)",
+                missing,
+            )
+    return legal
 
 
 def _attach_covers_paths(
@@ -1518,6 +1678,8 @@ def _attach_covers_paths(
     task_rows: Optional[List[Dict[str, Any]]],
     *,
     create_empty: bool = True,
+    strict: bool = False,
+    project_root: Any = None,
 ) -> List[Dict[str, Any]]:
     """给每条验证点确定 ``covers_paths``（就地写回，返回同一个列表）。
 
@@ -1535,6 +1697,13 @@ def _attach_covers_paths(
           ``tests/unit/test_plan_completeness.py::test_reused_plan_gets_the_gap_annotated``）。
           派生不出范围时就不动那条验证点：读侧把"没有范围"当成"每轮重跑"
           （安全的一侧），不需要那个空键。
+    :param strict: 作者声明的形状认不出来 / 越界时，是**报错**（生成路径）
+        还是丢掉当成"没声明"（存量读取路径）。见 :func:`_authored_covers_paths`。
+    :param project_root: 项目树根（**可选**）。透传给作者声明的检查 ——
+        声明的范围指向树内**不存在**的路径时判为非法（2026-12-21）。
+        **只作用于作者声明**：派生出来的范围来自任务的 ``files_to_modify``，
+        那些文件可能还没被创建（计划里的文件就是还没写的），拿存在性去卡
+        它们等于卡掉正常的计划。
 
     优先级（三条，都往安全的一侧偏）：
 
@@ -1574,7 +1743,9 @@ def _attach_covers_paths(
         if not isinstance(vp, dict):
             continue
         # 1. 作者自己声明的范围优先：保留它，只归一化去重。
-        authored = _authored_covers_paths(vp.get("covers_paths"))
+        authored = _authored_covers_paths(
+            vp.get("covers_paths"), strict=strict, project_root=project_root,
+        )
         if authored:
             vp["covers_paths"] = authored
             continue
@@ -1592,10 +1763,32 @@ def _attach_covers_paths(
         # ``verification_round_scope.SHARED_SURFACE_PREFIXES`` 里目录项的
         # 写法一致；读侧 ``normalise_prefix`` 会把尾斜杠归一化掉，两种写法
         # 都认。
-        derived = [f"{prefix}/" for prefix in covers_paths_for_files(files)]
+        derived = [
+            f"{prefix}/"
+            for prefix in covers_paths_for_files(files)
+            if not _prefix_outside_tree(prefix)
+        ]
         if derived or create_empty or "covers_paths" in vp:
             vp["covers_paths"] = derived
     return plan
+
+
+def _require_non_empty_covers_paths(plan: Any) -> List[str]:
+    """哪些验证点**没有**非空范围（返回它们的 id；空列表 = 全部齐备）。
+
+    这是生成端的落盘闸门：一条没有范围的验证点既不能参与跨轮复用（读侧
+    按"没有范围"处理），也看不出"为什么没复用"——所以它不该被写进新计划。
+
+    判据与读侧（:func:`verification_round_scope.covers_missing_reason`）同
+    源：范围缺失、空范围、范围形状认不出来，都是"缺范围"。
+    """
+    missing: List[str] = []
+    for vp in plan or []:
+        if not isinstance(vp, dict):
+            continue
+        if not _authored_covers_paths(vp.get("covers_paths")):
+            missing.append(str(vp.get("id") or "<no-id>"))
+    return missing
 
 
 def _fill_covers_paths_from_text(
@@ -1614,7 +1807,9 @@ def _fill_covers_paths_from_text(
 
     * 只补**缺键或值为空**的 VP；已有非空 ``covers_paths`` 一律不动
       （``fill_empty=True`` 的语义；存量回填默认的「已有键含空列表不动」
-      由 ``fill_empty=False`` 保留）。
+      由 ``fill_empty=False`` 保留）。2026-12-20（缺陷 3）把这条口径**写
+      死在调用点上**：只有"缺键 / 值为空"的验证点会交给推断器，别人的非空
+      范围它根本看不见 —— "只填空不覆盖"因此不依赖推断器自己的口径。
     * repo 布局来自 ``discover_repo_paths``；仓库根用 plan 的
       ``tasks.json`` 里的 ``project_dir``、显式 ``project_dir``，或从
       ``plan_dir`` 往上找 ``.git``（``resolve_plan_repo_root``，**不退回
@@ -1640,8 +1835,18 @@ def _fill_covers_paths_from_text(
         if not repo_paths:
             return 0
         rows = task_rows if task_rows is not None else _load_task_rows(plan_dir)
+        # 只把"缺键 / 值为空"的验证点交给推断器：已有非空范围的验证点
+        # 压根不进推断器（作者声明优先），"只填空不覆盖"是调用点保证的，
+        # 不是推断器口径碰巧对上的。
+        targets = [
+            vp for vp in points
+            if isinstance(vp, dict)
+            and not _authored_covers_paths(vp.get("covers_paths"))
+        ]
+        if not targets:
+            return 0
         written = backfill_plan_covers(
-            points, repo_paths, task_rows=rows, fill_empty=True,
+            targets, repo_paths, task_rows=rows, fill_empty=True,
         )
         return len(written)
     except Exception as exc:  # noqa: BLE001 — 推断失败绝不阻断主流程
@@ -3355,7 +3560,12 @@ def _entry_is_infrastructure_unresolved(entry: Any) -> bool:
 STATUS_INCONCLUSIVE = "INCONCLUSIVE"
 
 
-def _derive_overall_status(entries: Any, deviations: Any = None) -> str:
+def _derive_overall_status(
+    entries: Any,
+    deviations: Any = None,
+    *,
+    expected_ids: Optional[Any] = None,
+) -> str:
     """The round's verdict, derived from the round's entries.
 
     **One** derivation, two call sites: where the report is built, and
@@ -3424,14 +3634,41 @@ def _derive_overall_status(entries: Any, deviations: Any = None) -> str:
     out of scope here.  An entry that is not a dict, or that carries
     no status, takes part in no tier at all.
 
+    **A truncated verdict set is not a passed round** (2026-12-20,
+    defect 5).  The derivation reads the entries and calls the round
+    PASSED when nothing in them says otherwise — so a set that lost
+    entries on the way (the four FAILED verdicts that went missing
+    between the judgment batches and the report) was read as a green
+    round over a red deliverable.  ``expected_ids`` says how many
+    points the round was supposed to judge: when the entries do not
+    cover them, the round did not judge everything it was asked to
+    judge, and the verdict is ``SKIPPED`` (unjudged) — never
+    ``PASSED``.  The judgment merge refuses a short merge outright
+    (:class:`JudgmentMergeIncomplete`), so this is the second line of
+    defence, not the first.
+
     Args:
         entries: The round's result entries.
         deviations: The round's requirement deviations (the report's
             ``requirement_deviations`` list).  ``None`` means "the
             caller knows of none" — the behaviour every caller had
             before this parameter existed.
+        expected_ids: The ids the round was supposed to judge.  ``None``
+            means "the caller does not know" — the behaviour every
+            caller had before this parameter existed.
     """
+    expected: Set[str] = set()
+    if expected_ids is not None:
+        expected = {
+            str(vp_id).strip()
+            for vp_id in expected_ids
+            if str(vp_id).strip()
+        }
     if not isinstance(entries, (list, tuple)):
+        # A round that was supposed to judge something and judged
+        # nothing at all did not come back passed.
+        if expected:
+            return "SKIPPED"
         return "PASSED"
     statuses: List[str] = []
     unjudged = False
@@ -3450,6 +3687,16 @@ def _derive_overall_status(entries: Any, deviations: Any = None) -> str:
             or _entry_is_infrastructure_unresolved(entry)
         ):
             unjudged = True
+    if expected:
+        judged = {
+            str(entry.get("id") or "").strip()
+            for entry in entries
+            if isinstance(entry, dict)
+        }
+        if not expected.issubset(judged):
+            # The round's verdict set is short: the round did not judge
+            # everything, so it does not get to call itself passed.
+            unjudged = True
     if any(status == "FAILED" for status in statuses):
         return "FAILED"
     if any(status == "PARTIAL" for status in statuses):
@@ -3464,6 +3711,350 @@ def _derive_overall_status(entries: Any, deviations: Any = None) -> str:
         # same reason DEFERRED does not make one.
         return "SKIPPED"
     return "PASSED"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-20 — judgment prompt sharding (defect 5)
+# ---------------------------------------------------------------------------
+#
+# A round whose results add up to ~540K characters used to go out as
+# ONE judgment prompt.  The compact layer's Layer 3 (last-resort hard
+# truncation — ``CodingTool.MAX_PROMPT_TOKENS * 3`` characters) cut the
+# middle out of it, and the four FAILED entries that lived there went
+# with it: the round came back green over a red deliverable.
+#
+# The fix shards the round's results over several prompts.  The rule
+# is deliberately not "everything gets cut equally": the entries that
+# decide the round (FAILED / DEFERRED) go out whole, always; the rest
+# may be summarized when a single one of them is bigger than the whole
+# budget.
+
+#: The statuses whose entries must reach the judgment LLM **whole**.
+#:
+#: A FAILED entry is the round's red light and a DEFERRED entry is the
+#: round's unjudged verdict; both decide the round, and both used to
+#: disappear when the prompt outgrew the compact layer's budget.
+JUDGMENT_MUST_INCLUDE_STATUSES = frozenset({"FAILED", "DEFERRED"})
+
+#: One judgment prompt's character budget — the compact layer's own
+#: budget (``CodingTool.MAX_PROMPT_TOKENS`` tokens at the framework's
+#: 3-chars-per-token estimate), so a prompt that stays under it is
+#: never truncated.
+#:
+#: The ceiling lives on the concrete tool class: ``ClaudeCodingTool``
+#: is where ``_compact_prompt`` reads it from (``backend/coding_tool.py``),
+#: and the ``CodingTool`` ABC does not define one.
+JUDGMENT_PROMPT_CHAR_BUDGET = ClaudeCodingTool.MAX_PROMPT_TOKENS * 3
+
+#: The margin left for the separators and the estimation error.
+_JUDGMENT_PROMPT_HEADROOM_CHARS = 4096
+
+
+def _judgment_result_block(result: Mapping[str, Any]) -> str:
+    """The prompt block for one execution result.
+
+    The very text :meth:`Orchestrator._build_judgment_prompt` has always
+    rendered, isolated so the sharding can measure one entry without
+    rendering the whole prompt.
+    """
+    vp_id = result.get("id", "unknown")
+    status = result.get("status", "UNKNOWN")
+    actual = result.get("actual_result", "")
+    evidence = result.get("evidence", "")
+    return (
+        f"### {vp_id}: {status}\n"
+        f"- 实际结果: {actual}\n"
+        f"- 判定依据: {_render_evidence_for_prompt(evidence)}\n"
+    )
+
+
+def _summarize_to_budget(text: str, budget: int) -> str:
+    """Clip ``text`` so the result — annotation included — fits ``budget``.
+
+    The annotation is part of the clip: a summary that says how much
+    was left out, and is itself longer than the budget it was supposed
+    to fit in, is no summary at all.
+    """
+    if len(text) <= budget:
+        return text
+    limit = max(0, budget - 64)
+    while limit > 0:
+        candidate = _truncate_annotated(text, limit, label="判定正文")
+        if len(candidate) <= budget:
+            return candidate
+        limit -= 32
+    return _truncate_annotated(text, 0, label="判定正文")
+
+
+def _shard_judgment_items(
+    items: List[Mapping[str, Any]],
+    budget_chars: int,
+) -> List[List[Dict[str, Any]]]:
+    """Split the round's judgment items into prompt-sized batches.
+
+    The rule (2026-12-20, defect 5):
+
+      * a **must-include** item (:data:`JUDGMENT_MUST_INCLUDE_STATUSES`
+        — FAILED / DEFERRED) is never truncated: its text goes out
+        whole, and an item bigger than the whole budget takes a batch
+        of its own rather than a cut;
+      * an item that does not fit the current batch starts the next
+        one;
+      * an item bigger than the whole budget that is *not*
+        must-include is summarized — the head of its text plus a note
+        that says how much was left out — so one huge passing entry
+        cannot push the round's failures out of the prompt.
+
+    A round that fits the budget comes back as **one** batch holding
+    every item in order: the pre-sharding path, unchanged.
+
+    Args:
+        items: the round's items.  Each carries an ``id``, a ``status``
+            and the ``text`` that goes into the prompt.
+        budget_chars: the characters one batch may use.
+
+    Returns:
+        The batches, in item order.  An empty input has no batch.
+    """
+    if not items:
+        return []
+    budget = max(0, int(budget_chars))
+
+    sized: List[Tuple[Mapping[str, Any], str, int, bool]] = []
+    total = 0
+    for item in items:
+        text = str(item.get("text") or "")
+        status = str(item.get("status") or "").strip().upper()
+        size = len(text)
+        sized.append(
+            (item, text, size, status in JUDGMENT_MUST_INCLUDE_STATUSES)
+        )
+        total += size
+    if total <= budget:
+        return [[dict(item) for item in items]]
+
+    batches: List[List[Dict[str, Any]]] = []
+    current: List[Dict[str, Any]] = []
+    current_size = 0
+    for item, text, size, must_include in sized:
+        payload = dict(item)
+        if size > budget:
+            if must_include:
+                # Never cut a must-include item: it goes out whole, in
+                # a batch of its own.
+                if current:
+                    batches.append(current)
+                    current = []
+                    current_size = 0
+                batches.append([payload])
+                continue
+            # Not must-include: a summary keeps the round's failures in
+            # the prompt.
+            payload["text"] = _summarize_to_budget(text, budget)
+            size = len(payload["text"])
+        if current and current_size + size > budget:
+            batches.append(current)
+            current = []
+            current_size = 0
+        current.append(payload)
+        current_size += size
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _merge_judgment_reports(
+    reports: List[Mapping[str, Any]],
+    owned_ids: Optional[List[List[str]]] = None,
+) -> Dict[str, Any]:
+    """Merge the per-batch judgment reports into the round's report.
+
+    The entries are the evidence (R4): the merged verdict is derived
+    from the merged entries, never taken from one batch's own summary
+    — a batch that saw only passing entries knows nothing about the
+    batch that saw the failures.
+
+    ``owned_ids`` says which results each report was asked about.  An
+    entry about a result another batch owns is that batch's business:
+    it is dropped here, so one criterion is judged once, by the batch
+    that carries its result.
+    """
+    owners: Dict[str, int] = {}
+    for index, ids in enumerate(owned_ids or []):
+        for vp_id in ids or []:
+            owners.setdefault(str(vp_id), index)
+
+    merged: Dict[str, Any] = {}
+    entries: List[Dict[str, Any]] = []
+    deviations: List[Any] = []
+    seen: Set[str] = set()
+
+    for index, report in enumerate(reports or []):
+        if not isinstance(report, Mapping):
+            continue
+        for key, value in report.items():
+            if key in (
+                "verification_results",
+                "requirement_deviations",
+                "overall_status",
+            ):
+                continue
+            merged.setdefault(key, value)
+        for entry in report.get("verification_results") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            vp_id = str(entry.get("id"))
+            owner = owners.get(vp_id)
+            if owner is not None and owner != index:
+                continue
+            if vp_id in seen:
+                continue
+            seen.add(vp_id)
+            entries.append(dict(entry))
+        for deviation in report.get("requirement_deviations") or []:
+            if not isinstance(deviation, Mapping):
+                deviations.append(deviation)
+                continue
+            named = str(deviation.get("verification_point_id") or "")
+            owner = owners.get(named)
+            if owner is not None and owner != index:
+                continue
+            deviations.append(dict(deviation))
+
+    merged["verification_results"] = entries
+    merged["requirement_deviations"] = deviations
+    # The derivation is told what the round was supposed to judge: a
+    # verdict set that does not cover it is not a passed round
+    # (2026-12-20, defect 5).
+    expected_ids = [
+        str(vp_id)
+        for ids in (owned_ids or [])
+        for vp_id in (ids or [])
+    ]
+    merged["overall_status"] = _derive_overall_status(
+        entries, deviations, expected_ids=expected_ids or None,
+    )
+    return merged
+
+
+class JudgmentMergeIncomplete(Exception):
+    """The judgment batches did not come back with the round's verdicts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_ids: Optional[Iterable[str]] = None,
+        duplicate_ids: Optional[Iterable[str]] = None,
+        unknown_ids: Optional[Iterable[str]] = None,
+        expected_count: int = 0,
+        actual_count: int = 0,
+        merge_evidence: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.missing_ids = list(missing_ids or [])
+        self.duplicate_ids = list(duplicate_ids or [])
+        self.unknown_ids = list(unknown_ids or [])
+        self.expected_count = int(expected_count)
+        self.actual_count = int(actual_count)
+        # What the merge did, in the shape the degraded report carries.
+        # The caller fills it in once it knows the round's batches.
+        self.merge_evidence: Optional[Dict[str, Any]] = (
+            dict(merge_evidence) if merge_evidence else None
+        )
+
+    def evidence(self) -> Dict[str, Any]:
+        """What went missing — the shape the degraded report carries."""
+        return {
+            "missing_ids": list(self.missing_ids),
+            "duplicate_ids": list(self.duplicate_ids),
+            "unknown_ids": list(self.unknown_ids),
+            "expected_count": self.expected_count,
+            "actual_count": self.actual_count,
+        }
+
+
+def _merge_judgment_verdicts(
+    results: Iterable[Any],
+    expected_ids: Iterable[str],
+) -> Dict[str, Any]:
+    """Merge the batches' verdicts into the round's verdict set — or refuse.
+
+    2026-12-20 (defect 5, the merge side): a round judged in several
+    prompts merges the batches back into one verdict set.  A merge that
+    comes back **short** — a verdict that never arrived, an id that
+    arrived twice, an id the round never asked about — is a verdict over
+    part of the evidence, and it is exactly how a round comes back green
+    over a deliverable whose four FAILED entries went missing.
+
+    So the merge is checked before the report is sealed:
+
+      * one verdict per result of the round — a verdict that never came
+        back is **missing**;
+      * no id twice — one criterion judged twice is not a verdict the
+        merge may resolve by picking one of the two;
+      * no id the round never asked about — a verdict about a criterion
+        the round did not judge is not this round's evidence.
+
+    Args:
+        results: The verdicts that came back, in the order they came.
+        expected_ids: The ids the round asked about, in order.
+
+    Returns:
+        The merged verdict set: ``{vp_id: entry}``, in the round's own
+        order — not in the order the verdicts happened to arrive in.
+
+    Raises:
+        JudgmentMergeIncomplete: the merge is not whole.  The exception
+            carries what went missing, so the caller can name it.
+    """
+    expected = [str(vp_id).strip() for vp_id in (expected_ids or [])]
+    expected_set = set(expected)
+
+    merged: Dict[str, Any] = {}
+    duplicate_ids: List[str] = []
+    unknown_ids: List[str] = []
+    for result in results or []:
+        if not isinstance(result, Mapping):
+            continue
+        vp_id = str(result.get("id") or "").strip()
+        if not vp_id:
+            continue
+        if vp_id not in expected_set:
+            # A verdict about a criterion the round never asked about.
+            if vp_id not in unknown_ids:
+                unknown_ids.append(vp_id)
+            continue
+        if vp_id in merged:
+            # One criterion, judged twice: the merge does not get to
+            # pick one of the two.
+            if vp_id not in duplicate_ids:
+                duplicate_ids.append(vp_id)
+            continue
+        merged[vp_id] = dict(result)
+
+    missing_ids = [vp_id for vp_id in expected if vp_id not in merged]
+
+    if duplicate_ids or unknown_ids or missing_ids:
+        raise JudgmentMergeIncomplete(
+            "judgment merge is incomplete: {missing} of {expected} verdicts "
+            "never came back (missing={missing_ids}, duplicated={duplicate_ids}, "
+            "unknown={unknown_ids}); {actual} verdicts came back".format(
+                missing=len(missing_ids),
+                expected=len(expected),
+                missing_ids=", ".join(missing_ids) or "-",
+                duplicate_ids=", ".join(duplicate_ids) or "-",
+                unknown_ids=", ".join(unknown_ids) or "-",
+                actual=len(merged),
+            ),
+            missing_ids=missing_ids,
+            duplicate_ids=duplicate_ids,
+            unknown_ids=unknown_ids,
+            expected_count=len(expected),
+            actual_count=len(merged),
+        )
+
+    return {vp_id: merged[vp_id] for vp_id in expected}
 
 
 def _drop_unasked_verdicts(
@@ -7683,7 +8274,8 @@ class Orchestrator:
                 _points = plan_data.get("verification_points")
                 if isinstance(_points, list):
                     plan_data["verification_points"] = _attach_covers_paths(
-                        _points, task_rows,
+                        _points, task_rows, strict=True,
+                        project_root=self.project_dir,
                     )
                     # 2026-12-19：生成路径上 ``create_empty=True`` 让每条 VP
                     # 都带 ``covers_paths``（可能是空列表）。作者没声明、任务
@@ -7701,6 +8293,29 @@ class Orchestrator:
                             "[Verification] filled covers_paths from VP text "
                             "for %d verification point(s)",
                             _filled_scope,
+                        )
+                    # 2026-12-20（缺陷 3）：**生成端强制非空范围**。
+                    #
+                    # 顺序：作者声明 → 任务派生 → 文本推断 → 落盘闸门。
+                    # 三条来源都给不出范围的验证点**不落盘**：一条没有范围
+                    # 的验证点既不能参与跨轮复用（读侧按"没有范围"处理），
+                    # 也看不出"为什么没复用"——把它写进新计划，等于把一个
+                    # 计划缺陷藏进一份看起来能跑的计划里。
+                    #
+                    # 拒绝而不是"补一个空列表"：空列表与"没有范围"在读侧是
+                    # 同一件事，区别只在于它看起来像声明过。
+                    _missing_covers = _require_non_empty_covers_paths(
+                        plan_data["verification_points"],
+                    )
+                    if _missing_covers:
+                        raise CoversPathsContractError(
+                            "生成的计划里有验证点没有可用的范围"
+                            f"（{len(_missing_covers)} 条）："
+                            f"{', '.join(_missing_covers)}"
+                            " —— 作者声明优先，其次由 source_task_ids "
+                            "对应任务的 files_to_modify 推导目录前缀；"
+                            "两者皆无的验证点不落盘。",
+                            vp_ids=_missing_covers,
                         )
 
                 # Save plan
@@ -7744,6 +8359,14 @@ class Orchestrator:
                 # the LLM produced and which the runner rejects (a
                 # downstream of the 2026-09-27 contract: the framework
                 # refuses to ship an unjudgeable plan).
+                raise
+            except CoversPathsContractError:
+                # Hard gate (2026-12-20, 缺陷 3): a plan whose verification
+                # points have no usable scope must NOT be persisted and must
+                # NOT fall back to the minimal plan — the minimal plan says
+                # "planning failed" and hides WHICH points were unscoped.
+                # The caller gets the reason (covers_missing) and the ids of
+                # the offending points instead.
                 raise
             except Exception as e:
                 # The typed quota signal is NOT "something went wrong
@@ -10129,6 +10752,21 @@ class Orchestrator:
             self._defer_evidence_check(vp_id, vp, verdict, method)
             return verdict
 
+        # 2026-12-21（VP-030）：占位符不能作为通过的文字依据。citations
+        # 逐条核对通过时，两段文字被渲染成可核对的原文；核对不通过时按
+        # fail closed 处理 —— 不记 PASSED，写明「结论无依据」。
+        #
+        # 它跑在 ``apply_to_verdict`` **之前**：那一闸只把「依据核对不
+        # 通过」的 PASSED 改判 FAILED，而占位符的结论在它眼里是「核对通过
+        # 的」（citations 解得开）—— 顺序反了，占位符就会原样落进报告。
+        #
+        # 2026-12-22（VP-030 第 2 轮）：它还跑在**陈旧产物**那条早退
+        # **之前**。陈旧只该压制「用这份引用渲染」那一支（那份引用属于
+        # 上一次尝试）；它压不住「没有依据 → 不得记 PASSED」那一支 ——
+        # 原来这里先早退，两段都是占位符的结论连 fail closed 都走不到，
+        # 仍然是 PASSED。
+        guarded = self._apply_placeholder_prose_guard(vp, verdict)
+
         # 2026-11-19（VP-043 根因）：本轮之前写的产物**不是本轮的结论**。
         # 验证点的产物目录跨轮复用，框架读到的那个文件可能是上一次尝试
         # 留下的 —— 拿它跟当前的树逐条比对，比出来的是"树动了"，不是
@@ -10151,7 +10789,7 @@ class Orchestrator:
                     "status": (verdict or {}).get("status"),
                 },
             )
-            return verdict
+            return guarded
 
         try:
             from verification_evidence import apply_to_verdict
@@ -10160,11 +10798,11 @@ class Orchestrator:
                 "[verification_evidence] unavailable (%s); skipping the "
                 "evidence check for %s", exc, vp_id,
             )
-            return verdict
+            return guarded
 
         try:
             checked = apply_to_verdict(
-                verdict, method, self.plan_dir, self.project_dir, vp_id,
+                guarded, method, self.plan_dir, self.project_dir, vp_id,
                 vp=vp,
             )
         except Exception:  # pragma: no cover - apply never raises
@@ -10195,6 +10833,144 @@ class Orchestrator:
         return self._apply_subject_check(
             vp, checked if checked is not None else verdict,
         )
+
+    def _apply_placeholder_prose_guard(
+        self, vp: Optional[dict], verdict: dict,
+        round_started_at: Optional[str] = None,
+    ) -> dict:
+        """A conclusion whose text is a placeholder is not a conclusion.
+
+        2026-12-21（VP-030 第 1 轮）：一轮 ``code_review`` 交回 PASSED，
+        ``actual_result`` 与 ``evidence`` 两段却都是 ``...`` —— 报告里的
+        结论无字可依，验证者判「证据缺失」。而同一轮的 ``citations.json``
+        完整、逐条核对通过：依据已经在框架手里，只是没有写进报告。
+
+        这一闸把占位符换成**可核对的原文**：citations 逐条核对通过时，两段
+        文字被渲染成每条带 ``file:line`` 与逐字 snippet 的引用；核对不通过
+        （或 citations 缺失）时按 fail closed 处理 —— 不记 PASSED，记录里
+        写明「结论无依据」，让问题可见而不是被占位符吞掉。
+
+        判定在 :mod:`verification_evidence` 里，窄到只认「整串不剩一个
+        信息字符」的形态：长句里的省略号、以省略号结尾的正常理由、含
+        ``…`` 的真实表述都放过。
+
+        **基线是产出这条结论的那一轮**（2026-12-22，VP-030 第 2 轮）：
+        本轮的结论用本轮的起点；**复用**来的结论用它自己那一轮的起点 ——
+        那份 citations 属于那一轮，拿本轮的起点去量它，每一条复用结论都
+        会被判成陈旧，一份完好的依据就这样被扔掉。见
+        :meth:`_placeholder_guard_baseline`。
+
+        Never raises: 这一闸失败时结论原样保留。
+        """
+        if not isinstance(verdict, dict):
+            return verdict
+        method = ""
+        vp_id = str(verdict.get("id") or "unknown")
+        if isinstance(vp, dict):
+            method = str(
+                vp.get("verification_method") or vp.get("method") or ""
+            ).strip()
+            vp_id = str(vp.get("id") or vp_id)
+        if not method:
+            # The re-run path hands this a vp **id** only.  The method
+            # lives in the round's own vp table — without it the gate
+            # would not know whether this point owes checkable
+            # citations at all.
+            known = (getattr(self, "_executor_vps_by_id", None) or {}).get(
+                vp_id,
+            )
+            if isinstance(known, dict):
+                vp = known
+                method = str(
+                    known.get("verification_method")
+                    or known.get("method") or ""
+                ).strip()
+        if not method:
+            return verdict
+        plan_dir = getattr(self, "plan_dir", None)
+        project_dir = getattr(self, "project_dir", None)
+        if plan_dir is None or project_dir is None:
+            return verdict
+        try:
+            from verification_evidence import (
+                apply_placeholder_prose_guard_to_verdict,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "[verification_evidence] unavailable (%s); skipping the "
+                "placeholder guard for %s", exc, vp_id,
+            )
+            return verdict
+        baseline = (
+            round_started_at
+            if round_started_at is not None
+            else self._placeholder_guard_baseline(verdict)
+        )
+        try:
+            return apply_placeholder_prose_guard_to_verdict(
+                verdict, method, plan_dir, project_dir, vp_id, vp=vp,
+                round_started_at=baseline,
+            )
+        except Exception:  # pragma: no cover - the guard never raises
+            logger.exception(
+                "[verification_evidence] placeholder guard crashed for %s",
+                vp_id,
+            )
+            return verdict
+
+    def _placeholder_guard_baseline(
+        self, verdict: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[str]:
+        """The start of the round that produced ``verdict``.
+
+        2026-12-22（VP-030 第 2 轮）：守卫判断「产物是不是本轮写的」时，
+        基线必须是**产出这条结论的那一轮**：
+
+        * 本轮真跑的结论 → 本轮的起点（``_round_started_at``）；
+        * **复用**来的结论（账本里的 ``reused_from_round``）→ 产出它的那
+          一轮的起点。那份 citations 属于那一轮，拿本轮的起点去量它，
+          每一条复用结论都会被判成陈旧，一份完好的依据就这样被扔掉。
+
+        源轮次的起点标记在那一轮结束时会被收掉（见
+        :meth:`_clear_round_started_at`），所以常常取不到。取不到时**不判
+        陈旧**：这条结论本来就明确记着「复用自第几轮」，它的引用属于那
+        一轮 —— 拿一个取不到的基线去否掉它，否掉的是一份好依据。
+        """
+        reused_from = None
+        if isinstance(verdict, Mapping):
+            reused_from = self._reused_from_round(verdict)
+        if reused_from:
+            return self._round_started_at_of_round(reused_from)
+        return getattr(self, "_round_started_at", None)
+
+    def _round_started_at_of_round(self, round_number: Optional[int]) -> Optional[str]:
+        """The start stamp recorded on disk for ``round_number``.
+
+        The marker is the same one :meth:`_record_round_started_at` writes
+        (``vp_write_scope/rounds/round-<n>.started``).  ``None`` when the
+        round never recorded one — or when the round has ended and taken
+        its marker with it.
+        """
+        try:
+            number = int(round_number) if round_number is not None else 0
+        except (TypeError, ValueError):
+            return None
+        if number <= 0:
+            return None
+        plan_dir = getattr(self, "plan_dir", None)
+        if plan_dir is None:
+            return None
+        marker = (
+            Path(plan_dir) / "vp_write_scope" / "rounds"
+            / f"round-{number}.started"
+        )
+        try:
+            if not marker.is_file():
+                return None
+            existing = marker.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return existing or None
 
     def _apply_subject_check(self, vp: dict, verdict: dict) -> dict:
         """Downgrade a verdict that answered a different question.
@@ -13405,6 +14181,11 @@ class Orchestrator:
             "actual_result": actual_result,
             "evidence": evidence,
         }
+        # 2026-12-21（VP-030）：占位符不能作为通过的文字依据 —— 这一条
+        # 投影是重跑/二次看的结论进报告的最后一道门，与
+        # ``_apply_evidence_check`` 那一道同源（判定都在
+        # ``verification_evidence`` 里，窄到只认「整串不剩一个信息字符」）。
+        entry = self._apply_placeholder_prose_guard(vp, entry)
         # 2026-11-02: the machine-written set of failing cases travels
         # with the entry, so the report and the artifact say the same
         # thing about which cases failed.
@@ -14300,13 +15081,13 @@ class Orchestrator:
                     if isinstance(raw, dict):
                         result = raw
                     else:
-                        result = self._verdict_to_result(vp_id, raw)
+                        result = self._guarded_verdict_to_result(vp_id, raw, vp)
                 elif callable(executor_sync) and type(executor_sync).__name__ == "function":
                     raw = await executor_sync(vp)
                     if isinstance(raw, dict):
                         result = raw
                     else:
-                        result = self._verdict_to_result(vp_id, raw)
+                        result = self._guarded_verdict_to_result(vp_id, raw, vp)
                 else:
                     # Canonical sub-agent path.
                     # NOTE: NO ``asyncio.wait_for`` here. Per-VP
@@ -14316,7 +15097,7 @@ class Orchestrator:
                     # in ``coding_tool._total_timer`` catches hung
                     # subprocesses via ``HardTimeoutError``.
                     verdict = await self._delegate_to_sub_agent(vp, method, vp_id)
-                    result = self._verdict_to_result(vp_id, verdict)
+                    result = self._guarded_verdict_to_result(vp_id, verdict, vp)
                     # 2026-11-06（VP-015 根因 · 层五配套）：机器写出的失败
                     # 集合有**自己的一条路**。以前只有 ``_failed_case_ids_from_
                     # evidence`` —— 那条路读的是**给 LLM 看的证据文本**里的
@@ -14985,6 +15766,28 @@ class Orchestrator:
                 paths.append(text)
         return paths
 
+    def _guarded_verdict_to_result(
+        self, vp_id: str, verdict: Verdict, vp: Optional[dict] = None,
+    ) -> dict:
+        """The canonical projection **plus** the placeholder guard.
+
+        2026-12-22（VP-030 第 2 轮）：``_verdict_to_result`` 是子 agent
+        判决进结果字典的**规范投影** —— 报告里的两段文字（``actual_result``
+        与 ``evidence``）就是从它出来的。原来那两道占位符闸挂在
+        ``_apply_evidence_check`` 与 ``_project_verdict_to_result`` 上，
+        投影本身不带：一份占位符的结论从这条路出去，报告里就还是
+        占位符。
+
+        所以这道投影自己就带着那道闸 —— 结论从哪条路进来都一样，报告里
+        的文字不许是占位符。
+
+        ``_verdict_to_result`` 本身保持静态（它不读任何实例状态，测试与
+        事件载荷都按类方法调它）；带闸的那一层在这里，闸需要计划目录、
+        项目目录与本轮起点 —— 都是实例状态。
+        """
+        result = self._verdict_to_result(vp_id, verdict)
+        return self._apply_placeholder_prose_guard(vp, result)
+
     @staticmethod
     def _verdict_to_result(vp_id: str, verdict: Verdict) -> dict:
         """Map a :class:`Verdict` to the legacy result-dict shape.
@@ -15576,8 +16379,14 @@ class Orchestrator:
         # ``status="SPLIT" + child_results=[...]`` envelope.
         execution_results = self._aggregate_split_vps(execution_results)
 
-        # Generate report using LLM
-        prompt = self._build_judgment_prompt(execution_results)
+        # Generate report using LLM.
+        #
+        # 2026-12-20 (defect 5): the round's results go out in ONE
+        # prompt when they fit the budget and in SEVERAL when they do
+        # not.  A 540K-char prompt used to reach the compact layer,
+        # whose Layer 3 cut the middle out of it — and the four FAILED
+        # entries that lived there went with it.
+        judgment_batches = self._judgment_batches(execution_results)
 
         for attempt in range(retry_llm):
             # 2026-09-14: keep the round log fresh while the judgment LLM
@@ -15591,11 +16400,7 @@ class Orchestrator:
             # smaller number.
             self._judgment_heartbeat("report_judgment")
             try:
-                report_data = self._query_with_heartbeat(
-                    prompt=prompt,
-                    system_instruction=VERIFICATION_JUDGMENT_SYSTEM_PROMPT,
-                    phase="judgment",
-                )
+                report_data = self._query_judgment_prompts(judgment_batches)
 
                 # Validate structure
                 required_fields = ["overall_status", "verification_results"]
@@ -15949,12 +16754,46 @@ class Orchestrator:
                     report_data, self._defined_vp_ids(),
                 )
 
+                # 2026-12-21（缺陷 3）：把「缺范围原因」带进**报告** ——
+                # 执行器记下的原因此前只活在日志里，报告构建链没人读它，
+                # 报告看上去一切正常，"这条验证点没有可用范围"这个计划缺
+                # 陷就查不到。信封里带了原因就带进报告（没有就不带：旧报告
+                # 逐字节不变）。
+                _covers_reasons = execution_results.get("covers_missing_reasons")
+                if isinstance(_covers_reasons, dict) and _covers_reasons:
+                    report_data["covers_missing_reasons"] = {
+                        str(k): str(v) for k, v in _covers_reasons.items()
+                    }
+
                 # Save report using persistence manager
                 self.persistence.update_report(report_data)
 
                 print(f"[Verification] Generated report: {report_data['overall_status']}")
                 return report_data
 
+            except JudgmentMergeIncomplete as merge_error:
+                # 2026-12-20 (defect 5, the merge side): the batches did
+                # not come back with the round's verdicts — one never
+                # arrived, one arrived twice, or one was about a
+                # criterion the round never asked about.
+                #
+                # The round does not seal a partial judgment: a report
+                # built on the verdicts that happened to survive is a
+                # report about part of the evidence, and part of the
+                # evidence is what the four FAILED entries were.  So the
+                # round falls back to the deterministic report built from
+                # the executor's own results — whole, and the round's own
+                # account of what ran — and the evidence of what went
+                # missing travels with it.
+                print(
+                    "[Verification] the judgment merge is incomplete — "
+                    "the round's verdict set does not cover the round's "
+                    f"results: {merge_error}"
+                )
+                return self._persist_fallback_report(
+                    execution_results,
+                    merge_evidence=getattr(merge_error, "merge_evidence", None),
+                )
             except ApiError as e:
                 # 2026-12-12 — the same rule as the plan generation above:
                 # a provider chain that ran out of budget is not a reason
@@ -16018,8 +16857,18 @@ class Orchestrator:
 
         return self._persist_fallback_report(execution_results)
 
-    def _build_judgment_prompt(self, execution_results: dict) -> str:
-        """Build prompt for verification report generation."""
+    def _build_judgment_prompt(
+        self,
+        execution_results: dict,
+        result_blocks: Optional[List[str]] = None,
+    ) -> str:
+        """Build prompt for verification report generation.
+
+        ``result_blocks`` carries the already-rendered blocks for the
+        results this prompt is about.  ``None`` renders every result in
+        the envelope — the single-prompt path, byte for byte what it
+        was before a round could be sharded.
+        """
         verification_points = execution_results.get("verification_points", [])
         execution_results_list = execution_results.get("execution_results", [])
 
@@ -16036,20 +16885,331 @@ class Orchestrator:
 
         parts.append("## 执行结果\n\n")
 
-        for result in execution_results_list:
-            vp_id = result.get("id", "unknown")
-            status = result.get("status", "UNKNOWN")
-            actual = result.get("actual_result", "")
-            evidence = result.get("evidence", "")
-
-            parts.append(f"### {vp_id}: {status}")
-            parts.append(f"- 实际结果: {actual}")
-            parts.append(
-                f"- 判定依据: {_render_evidence_for_prompt(evidence)}"
-            )
-            parts.append("")
+        if result_blocks is None:
+            result_blocks = [
+                _judgment_result_block(result)
+                for result in execution_results_list
+            ]
+        parts.extend(result_blocks)
 
         return "\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # 2026-12-20 — judgment prompt sharding (defect 5)
+    # ------------------------------------------------------------------
+    #
+    # A round whose results add up to ~540K characters used to go out
+    # as one prompt, and the compact layer's Layer 3 cut the middle out
+    # of it: the four FAILED entries that lived there went with it, and
+    # the round came back green over a red deliverable.
+    #
+    # So the round's results are sharded over several prompts, each
+    # within the budget — and the entries that decide the round
+    # (FAILED / DEFERRED) are never the ones that get cut.
+
+    def _judgment_prompts(self, execution_results: dict) -> List[str]:
+        """The judgment prompts this round needs."""
+        return [
+            prompt for prompt, _ids in self._judgment_batches(execution_results)
+        ]
+
+    def _judgment_batches(
+        self, execution_results: dict,
+    ) -> List[Tuple[str, List[str]]]:
+        """The judgment prompts this round needs, each with the ids it carries.
+
+        A round whose results fit the budget gets **one** prompt — the
+        one this method built before the sharding existed, byte for
+        byte, with every result in it.  A round that does not fit gets
+        several, each carrying a slice of the results: the FAILED and
+        DEFERRED ones whole, the rest summarized only when a single one
+        of them is bigger than the whole budget.
+        """
+        results = list(execution_results.get("execution_results", []) or [])
+        blocks = [_judgment_result_block(result) for result in results]
+        items = [
+            {
+                "id": str(result.get("id", "unknown")),
+                "status": str(result.get("status", "UNKNOWN")),
+                "text": block,
+            }
+            for result, block in zip(results, blocks)
+        ]
+        if not items:
+            return [(self._build_judgment_prompt(execution_results), [])]
+
+        budget = (
+            JUDGMENT_PROMPT_CHAR_BUDGET
+            - self._judgment_prompt_overhead(execution_results)
+        )
+        batches = _shard_judgment_items(items, budget)
+        if len(batches) <= 1:
+            # In budget: the old path, the old prompt.
+            sharded = [(
+                self._build_judgment_prompt(execution_results),
+                [str(item.get("id")) for item in items],
+            )]
+        else:
+            sharded = []
+            for batch in batches:
+                sharded.append((
+                    self._build_judgment_prompt(
+                        execution_results,
+                        result_blocks=[
+                            str(item.get("text", "")) for item in batch
+                        ],
+                    ),
+                    [str(item.get("id")) for item in batch],
+                ))
+
+        # The sharding must not lose a result: every id of the round goes
+        # out exactly once.  A lost id is a lost verdict, and a lost
+        # FAILED verdict is the incident this fix exists for — so the
+        # round says so here, where it can still be loud, instead of
+        # reporting on the results that happened to survive.
+        carried = [vp_id for _prompt, ids in sharded for vp_id in ids]
+        expected = [str(result.get("id", "unknown")) for result in results]
+        if sorted(carried) != sorted(expected):
+            raise ValueError(
+                "judgment sharding lost results: {} of {} ids went out".format(
+                    len(carried), len(expected)
+                )
+            )
+        return sharded
+
+    def _judgment_prompt_overhead(self, execution_results: dict) -> int:
+        """The characters one judgment prompt spends before its results.
+
+        The plan section and the system instruction are in every prompt,
+        so they are paid for in every prompt: the budget the results
+        get is what is left of the ceiling.
+        """
+        plan_section = len(
+            self._build_judgment_prompt(execution_results, result_blocks=[])
+        )
+        return (
+            plan_section
+            + len(VERIFICATION_JUDGMENT_SYSTEM_PROMPT or "")
+            + _JUDGMENT_PROMPT_HEADROOM_CHARS
+        )
+
+    def _query_judgment_prompts(
+        self, batches: List[Tuple[str, List[str]]],
+    ) -> Dict[str, Any]:
+        """Ask the judgment LLM for this round's report.
+
+        One call for a round that fits the budget; one call per batch
+        for a round that does not, merged back into one report.
+
+        A round that fits the budget keeps the path it had — one call,
+        one report, the report the framework built before the sharding
+        existed.  The verdict set is checked before the report is
+        sealed: the merge for a sharded round, the single-batch gate
+        for a round judged in one prompt.
+        """
+        parts: List[Mapping[str, Any]] = []
+        for prompt, _ids in batches:
+            part = self._query_with_heartbeat(
+                prompt=prompt,
+                system_instruction=VERIFICATION_JUDGMENT_SYSTEM_PROMPT,
+                phase="judgment",
+            )
+            if not isinstance(part, Mapping):
+                raise ValueError("Judgment response is not an object")
+            for field in ("overall_status", "verification_results"):
+                if field not in part:
+                    raise ValueError(f"Missing required field: {field}")
+            parts.append(part)
+
+        if len(parts) == 1:
+            return self._seal_single_batch_judgment(parts[0], batches)
+        return self._merge_judgment_parts(parts, batches)
+
+    # ------------------------------------------------------------------
+    # 2026-12-20 — judgment merge completeness (defect 5, the merge side)
+    # ------------------------------------------------------------------
+    #
+    # The round's results go out in several prompts when they do not
+    # fit the budget, and the batches come back as several verdict
+    # sets.  The merge is where a verdict can go missing — and a verdict
+    # that goes missing is a verdict nobody reads: the round's four
+    # FAILED entries went missing exactly this way, and the round came
+    # back green over a red deliverable.
+    #
+    # So the merge is checked before the report is sealed: the verdict
+    # set must cover the round's results exactly, and a merge that does
+    # not is refused — the round falls back to the deterministic report
+    # built from the executor's own results, with the evidence of what
+    # went missing travelling with it.
+
+    def _judgment_merge_candidates(
+        self,
+        parts: List[Mapping[str, Any]],
+        owned: List[List[str]],
+    ) -> List[Dict[str, Any]]:
+        """The verdicts each batch owns, with the foreign ones taken out.
+
+        A verdict about a result **another** batch owns is that batch's
+        business: it is dropped here, exactly as the merge has always
+        dropped it, so one criterion is judged once — by the batch that
+        carries its result.  Everything else is kept as it came, so a
+        verdict that arrived twice is still visible to the merge, which
+        refuses it rather than picking one of the two.
+        """
+        owners: Dict[str, int] = {}
+        for index, ids in enumerate(owned or []):
+            for vp_id in ids or []:
+                owners.setdefault(str(vp_id), index)
+
+        candidates: List[Dict[str, Any]] = []
+        for index, part in enumerate(parts or []):
+            if not isinstance(part, Mapping):
+                continue
+            for entry in part.get("verification_results") or []:
+                if not isinstance(entry, Mapping):
+                    continue
+                vp_id = str(entry.get("id") or "").strip()
+                owner = owners.get(vp_id)
+                if owner is not None and owner != index:
+                    # Another batch's criterion — that batch judges it.
+                    continue
+                candidates.append(dict(entry))
+        return candidates
+
+    def _merge_judgment_parts(
+        self,
+        parts: List[Mapping[str, Any]],
+        batches: List[Tuple[str, List[str]]],
+    ) -> Dict[str, Any]:
+        """Merge the batches' verdicts into the round's verdict set.
+
+        The merge is checked before the report is sealed: it must come
+        back whole — one verdict per result of the round, no id twice,
+        no id the round never asked about.  A merge that comes back
+        short is refused (:class:`JudgmentMergeIncomplete`) and the
+        round does not seal a partial judgment: it falls back to the
+        deterministic report built from the executor's own results.
+        """
+        owned = [list(ids or []) for _prompt, ids in batches]
+        expected_ids = [vp_id for ids in owned for vp_id in ids]
+        candidates = self._judgment_merge_candidates(parts, owned)
+
+        try:
+            merged_verdicts = _merge_judgment_verdicts(candidates, expected_ids)
+        except JudgmentMergeIncomplete as incomplete:
+            evidence = self._judgment_merge_evidence(
+                batches=batches,
+                merge_result="incomplete",
+                verdict_count=0,
+                **incomplete.evidence(),
+            )
+            incomplete.merge_evidence = evidence
+            self._log_judgment_merge(evidence)
+            raise
+
+        evidence = self._judgment_merge_evidence(
+            batches=batches,
+            merge_result="complete",
+            verdict_count=len(merged_verdicts),
+            expected_count=len(expected_ids),
+            actual_count=len(merged_verdicts),
+            missing_ids=[],
+            duplicate_ids=[],
+            unknown_ids=[],
+        )
+        self._log_judgment_merge(evidence)
+
+        merged = _merge_judgment_reports(parts, owned)
+        # The verdict set the merge checked is the one the report
+        # carries — not the one that happened to survive the merge.
+        entries = list(merged_verdicts.values())
+        merged["verification_results"] = entries
+        merged["overall_status"] = _derive_overall_status(
+            entries,
+            merged.get("requirement_deviations"),
+            expected_ids=expected_ids or None,
+        )
+        # The merge's own record travels with the report: how many
+        # batches the round was judged in, which verification points
+        # each batch carried, and whether the merge came back whole.
+        merged["judgment_merge"] = evidence
+        return merged
+
+    def _judgment_merge_evidence(
+        self,
+        *,
+        batches: List[Tuple[str, List[str]]],
+        merge_result: str,
+        verdict_count: int,
+        expected_count: int,
+        actual_count: int,
+        missing_ids: Optional[List[str]] = None,
+        duplicate_ids: Optional[List[str]] = None,
+        unknown_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """What the merge did — the three facts an operator needs.
+
+        How many batches the round was judged in, which verification
+        points each batch carried, and whether the merge came back
+        whole.  The last one is what turns "the round was green" into
+        "the round was green over 78 of 82 verdicts".
+
+        Only ids and counts are recorded: the verdicts' own text never
+        leaves the report, so the record cannot carry the round's
+        evidence into a log file.
+        """
+        return {
+            "batch_count": len(batches or []),
+            "batch_vp_ids": [
+                [str(vp_id) for vp_id in (ids or [])]
+                for _prompt, ids in (batches or [])
+            ],
+            "merge_result": str(merge_result),
+            "verdict_count": int(verdict_count),
+            "expected_count": int(expected_count),
+            "actual_count": int(actual_count),
+            "missing_ids": [str(vp_id) for vp_id in (missing_ids or [])],
+            "duplicate_ids": [str(vp_id) for vp_id in (duplicate_ids or [])],
+            "unknown_ids": [str(vp_id) for vp_id in (unknown_ids or [])],
+        }
+
+    def _log_judgment_merge(self, evidence: Mapping[str, Any]) -> None:
+        """Say what the merge did — where an operator can read it.
+
+        The line carries ids and counts only (see
+        :meth:`_judgment_merge_evidence`), so it can be written to the
+        round log without carrying the round's evidence with it.
+        """
+        batch_ids = "|".join(
+            ",".join(str(vp_id) for vp_id in ids)
+            for ids in (evidence.get("batch_vp_ids") or [])
+        )
+        message = (
+            "judgment_merge batch_count={batch_count} "
+            "batch_vp_ids={batch_ids} merge_result={merge_result} "
+            "verdict_count={verdict_count} expected_count={expected_count} "
+            "actual_count={actual_count} missing_ids={missing_ids} "
+            "duplicate_ids={duplicate_ids} unknown_ids={unknown_ids}"
+        ).format(
+            batch_count=evidence.get("batch_count"),
+            batch_ids=batch_ids or "-",
+            merge_result=evidence.get("merge_result"),
+            verdict_count=evidence.get("verdict_count"),
+            expected_count=evidence.get("expected_count"),
+            actual_count=evidence.get("actual_count"),
+            missing_ids=",".join(evidence.get("missing_ids") or []) or "-",
+            duplicate_ids=",".join(evidence.get("duplicate_ids") or []) or "-",
+            unknown_ids=",".join(evidence.get("unknown_ids") or []) or "-",
+        )
+        print(f"[Verification] {message}")
+        try:
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                _EventLoggerShim(logger).info(
+                    "judgment_merge", message, data=dict(evidence),
+                )
+        except Exception:  # noqa: BLE001 — the log is a side channel
+            pass
 
     # ------------------------------------------------------------------
     # 2026-11-02 — one heartbeat for both long LLM phases
@@ -16180,7 +17340,11 @@ class Orchestrator:
         # round.
         return self._attach_failed_assertions(report, execution_results)
 
-    def _persist_fallback_report(self, execution_results: dict) -> dict:
+    def _persist_fallback_report(
+        self,
+        execution_results: dict,
+        merge_evidence: Optional[Dict[str, Any]] = None,
+    ) -> dict:
         """Build the minimal report AND write it to disk.
 
         2026-09-14 (Bug B) — ``_generate_minimal_report`` returns its
@@ -16207,11 +17371,56 @@ class Orchestrator:
         """
         report = self._generate_minimal_report(execution_results)
 
+        # 2026-12-20 (defect 5): the degraded report says WHICH
+        # verdicts never came back.  A fallback report that does not say
+        # so is indistinguishable from a round that judged everything
+        # and found nothing wrong — and the reader has no way to tell
+        # the two apart.  The evidence travels with the report it
+        # degraded into.
+        if merge_evidence:
+            report["judgment_merge"] = dict(merge_evidence)
+            if str(merge_evidence.get("merge_result") or "") == "incomplete":
+                # The round's judgment was **refused**: the verdicts the
+                # batches came back with did not cover the round's
+                # results.  The report the round falls back to is the
+                # executor's own — whole, and authoritative — so the
+                # round's verdict is the executor's verdict (a FAILED
+                # result is still a failure, and it lands on the
+                # verification status).  This is the fallback path's
+                # contract, unchanged: the executor's results decide,
+                # whether the judgment call failed or came back short.
+                #
+                # What changed is that the refusal is never **silent**:
+                # a report that does not say so is indistinguishable
+                # from a round the judge wrote in full, and the reader
+                # has no way to tell "nothing was wrong" from "the
+                # verdict set never came back whole".  So the summary
+                # says the judgment was refused and the evidence names
+                # the verdicts that are missing.
+                missing_ids = [
+                    str(vp_id) for vp_id in (merge_evidence.get("missing_ids") or [])
+                ]
+                report["summary"] = (
+                    f"{report.get('summary', '')}；判定合并被拒：判决集合未覆盖"
+                    f"本轮结果（应有 {merge_evidence.get('expected_count')} 条，"
+                    f"实到 {merge_evidence.get('actual_count')} 条，"
+                    f"缺 {', '.join(missing_ids) if missing_ids else '-'}）"
+                )
+
         # 2026-12-07：同一条写边界契约（见 :func:`_confirmed_defects`）——
         # 降级报告走的也是 ``update_report``，读者读的是同一份名单。
         report["confirmed_defects"] = _confirmed_defects(
             report, self._defined_vp_ids(),
         )
+
+        # 2026-12-21（缺陷 3）：降级报告同样带「缺范围原因」—— 原因只在
+        # 正常路径上出现，降级路径上就丢了，等于"报告没写原因"这件事本身
+        # 也只在部分轮次可见。
+        _covers_reasons = execution_results.get("covers_missing_reasons")
+        if isinstance(_covers_reasons, dict) and _covers_reasons:
+            report["covers_missing_reasons"] = {
+                str(k): str(v) for k, v in _covers_reasons.items()
+            }
 
         # ``rounds`` is owned by ``snapshot_round_results``; a bare
         # overwrite would drop every earlier round's audit trail.
@@ -16235,10 +17444,15 @@ class Orchestrator:
             )
         else:
             logging.getLogger(__name__).warning(
-                "fallback_report_persisted: Phase 3 judgment failed for "
-                "all attempts; wrote the deterministic minimal report "
-                "(%s) from execution_results so downstream repair "
-                "generation sees this round's verdicts",
+                "fallback_report_persisted: Phase 3 judgment %s; wrote the "
+                "deterministic minimal report (%s) from execution_results "
+                "so downstream repair generation sees this round's verdicts",
+                (
+                    "merge was refused (the verdict set did not cover the "
+                    "round's results)"
+                    if merge_evidence
+                    else "failed for all attempts"
+                ),
                 report.get("overall_status"),
             )
         return report
@@ -17451,6 +18665,12 @@ class Orchestrator:
             # 因上一轮的 VP-009 FAILED 被判 DEFERRED，而本轮 VP-009 实际
             # PASSED）不带轮次戳就分不出来。
             round_no=self._agent_round_no(),
+            # 2026-12-21（缺陷 3 · 第三种形态）：把**项目树根**告诉执行器 ——
+            # 范围（``covers_paths``）是相对项目树的路径，"这条范围指向的
+            # 路径在不在树里"只有对着树才答得出来。给了它，执行器就多判一
+            # 条：范围指向树内**不存在**的路径 → 拒绝复用，且原因读得出
+            # （``covers_missing:path_not_found:…``）。
+            project_dir=self.project_dir,
         )
 
     def _agent_round_no(self) -> Optional[int]:
@@ -21513,6 +22733,16 @@ class Orchestrator:
                 # 来源轮次，报告不该替它猜一个。
                 REUSED_FROM_ROUND_FIELD: self._reused_from_round(v),
             }
+            # 2026-12-22（VP-030 第 2 轮）：占位符不能作为通过的文字依据
+            # —— 这一条**信封**也是一条路，而且是复用结论唯一的那条路：
+            # 报告读的就是它（``execution_results``）。
+            #
+            # 基线由条目自己带着：复用来的结论用它自己那一轮的起点（那份
+            # citations 属于那一轮），本轮真跑的用本轮的起点。见
+            # ``_placeholder_guard_baseline``。
+            result = self._apply_placeholder_prose_guard(
+                plan_vps_by_id.get(str(vp_id)), result,
+            )
             # 2026-10-24（api_test 的分类不能在这里丢掉）：裁决里带的
             # failure_class / failure_class_source 是四分类判定的结果 ——
             # "环境不可达"（infra）与"交付物坏了"（deliverable_defect）
@@ -21615,6 +22845,20 @@ class Orchestrator:
             # 还原判据与投影层共用同一份答案，不必从账本的残余里反推。
             "deferred_vp_ids": sorted(deferred_gate_ids),
         }
+
+        # 2026-12-21（缺陷 3）：把执行器的「缺范围原因」**带进信封** ——
+        # 拒绝原因此前只落在执行日志里，报告构建链无人读它，报告看上去
+        # 一切正常，"这条验证点没有可用范围"这个计划缺陷就查不到。
+        #
+        # 空的时候**不带这个键**：存量信封的形状不许因为多一个空键而变样
+        # （旧报告逐字节不变）。
+        _covers_reasons = getattr(executor, "covers_missing_reasons", None)
+        if callable(_covers_reasons):
+            _reasons = _covers_reasons()
+            if isinstance(_reasons, dict) and _reasons:
+                execution_results["covers_missing_reasons"] = {
+                    str(k): str(v) for k, v in _reasons.items()
+                }
 
         # Persist to SQLite (``plan_verification.execution_results``)
         # so Phase 3 can reload from there. The legacy on-disk cache at
@@ -21741,6 +22985,170 @@ class Orchestrator:
             return None
         envelope = row.get("execution_results")
         return envelope if isinstance(envelope, dict) else None
+
+    # ------------------------------------------------------------------
+    # 2026-12-22 — judgment completeness on the single-batch path
+    # ------------------------------------------------------------------
+    #
+    # Defect 5 has two halves.  The sharded half is closed by the merge
+    # gate (:meth:`_merge_judgment_parts`): a round judged in several
+    # prompts merges the batches back into one verdict set, and a merge
+    # that comes back **short** is refused before the report is sealed.
+    #
+    # The single-batch half had no gate at all.  A round that fits the
+    # budget is judged in **one** prompt, and the payload it came back
+    # with was sealed as it was: the round's own ids were never
+    # compared with the verdicts that came back.  So a judge that
+    # answered three of the round's four results sealed a three-verdict
+    # report, said PASSED, and the FAILED result that went missing went
+    # with it — the same defect, the same incident, one path over.
+    #
+    # The two methods below are that path's gate.  They live at the end
+    # of the class on purpose: the framework map pins a line number
+    # into this file (``docs/framework-map/annotations.json``), and
+    # every line added above that anchor would move it.
+
+    def _single_batch_verdict_coverage(
+        self,
+        part: Mapping[str, Any],
+        expected_ids: Iterable[str],
+    ) -> Tuple[List[str], List[str], int]:
+        """Which expected verdicts never came back, and which came back twice.
+
+        This is the merge's twin (:func:`_merge_judgment_verdicts`),
+        with one rule deliberately left out: a verdict about a criterion
+        the round **never asked about** is not a missing verdict.  It is
+        dropped further up the chain (:func:`_drop_unasked_verdicts` —
+        the 2026-12-15 production incident), and refusing the round
+        here instead would overturn that decision.
+
+        Args:
+            part: The judgment layer's payload for the round.
+            expected_ids: The ids the round asked about, in order.
+
+        Returns:
+            ``(missing_ids, duplicate_ids, actual_count)`` — the ids the
+            round was supposed to judge and got no verdict for, the ids
+            that came back twice, and how many of the round's ids came
+            back at all.
+        """
+        expected = [str(vp_id).strip() for vp_id in (expected_ids or [])]
+        expected_set = set(expected)
+
+        seen: Set[str] = set()
+        duplicate_ids: List[str] = []
+        entries = (
+            part.get("verification_results") if isinstance(part, Mapping) else None
+        )
+        for entry in entries or []:
+            if not isinstance(entry, Mapping):
+                continue
+            vp_id = str(entry.get("id") or "").strip()
+            if not vp_id or vp_id not in expected_set:
+                # A verdict about a criterion the round never asked
+                # about: dropped further up, not a missing verdict here.
+                continue
+            if vp_id in seen:
+                # One criterion, judged twice: the round does not get to
+                # pick one of the two.
+                if vp_id not in duplicate_ids:
+                    duplicate_ids.append(vp_id)
+                continue
+            seen.add(vp_id)
+
+        missing_ids = [vp_id for vp_id in expected if vp_id not in seen]
+        return missing_ids, duplicate_ids, len(seen)
+
+    def _seal_single_batch_judgment(
+        self,
+        part: Mapping[str, Any],
+        batches: List[Tuple[str, List[str]]],
+    ) -> Dict[str, Any]:
+        """The single-batch path's completeness gate — the merge's twin.
+
+        A round that fits the budget is judged in **one** prompt, and
+        the payload it comes back with used to be sealed as it was.  The
+        round's own count of results was never compared with the
+        verdicts that came back, so a judge that answered three of the
+        round's four results sealed a three-verdict report, said
+        PASSED, and the FAILED result that went missing went with it.
+
+        The gate is the merge's twin: the ids the batch carried are
+        compared, **one by one**, with the ids the judge answered
+        about.  A verdict that never came back — or an id that came
+        back twice and padded the count — is not a verdict set the
+        round may seal, so the merge is refused
+        (:class:`JudgmentMergeIncomplete`) and the round falls back to
+        the executor's own results — whole, and authoritative — with the
+        evidence of what went missing travelling with it.
+
+        Two contracts this gate must not break:
+
+          * a criterion the round **never asked about** is dropped
+            further up the chain (:func:`_drop_unasked_verdicts` — the
+            2026-12-15 production incident), so an invented id is not a
+            missing verdict and the gate does not refuse the round
+            because of it;
+          * a round with no results at all has nothing to cover, so the
+            gate does not run (the old behaviour is unchanged).
+
+        The check runs **before** the report is sealed: when the verdict
+        set is whole the payload is returned unchanged, so a complete
+        round's report is byte for byte what it was.
+
+        Returns:
+            The judgment layer's payload, unchanged — the report the
+            round seals.
+
+        Raises:
+            JudgmentMergeIncomplete: the verdict set does not cover the
+                round's results.  The round falls back to the executor's
+                own results, with the evidence of what went missing
+                travelling with the degraded report.
+        """
+        owned = [list(ids or []) for _prompt, ids in batches]
+        expected_ids = [vp_id for ids in owned for vp_id in ids]
+        if not expected_ids:
+            # The round asked about nothing: there is nothing to cover.
+            return dict(part)
+
+        missing_ids, duplicate_ids, actual_count = self._single_batch_verdict_coverage(
+            part, expected_ids,
+        )
+        if not missing_ids and not duplicate_ids:
+            # The verdict set covers the round's results: seal it as it
+            # was, byte for byte.
+            return dict(part)
+
+        error = JudgmentMergeIncomplete(
+            "judgment merge is incomplete: {missing} of {expected} verdicts "
+            "never came back (missing={missing_ids}, duplicated={duplicate_ids}); "
+            "{actual} verdicts came back".format(
+                missing=len(missing_ids),
+                expected=len(expected_ids),
+                missing_ids=", ".join(missing_ids) or "-",
+                duplicate_ids=", ".join(duplicate_ids) or "-",
+                actual=actual_count,
+            ),
+            missing_ids=missing_ids,
+            duplicate_ids=duplicate_ids,
+            unknown_ids=[],
+            expected_count=len(expected_ids),
+            actual_count=actual_count,
+        )
+        evidence = self._judgment_merge_evidence(
+            batches=batches,
+            merge_result="incomplete",
+            verdict_count=0,
+            expected_count=len(expected_ids),
+            actual_count=actual_count,
+            missing_ids=missing_ids,
+            duplicate_ids=duplicate_ids,
+            unknown_ids=[],
+        )
+        error.merge_evidence = evidence
+        self._log_judgment_merge(evidence)
+        raise error
 
 
 # 2026-11-06（本轮起点）：把"这一轮结束了"接在轮次方法上。

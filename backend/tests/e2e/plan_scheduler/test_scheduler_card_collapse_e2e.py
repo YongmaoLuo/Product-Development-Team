@@ -246,17 +246,21 @@ def browser_executable():
 def detail_requests(log):
     """The detail requests the page made, in the order it made them.
 
-    A request is a detail request when its path is the plan's own
-    status endpoint — ``/api/plan/<id>/status``.  That is the one
-    endpoint the card's detail is read from: the server formats the
-    plan's progress into a ``progress_view`` there, and the page lays
-    that one answer out.  The query string is dropped first, so a
-    request that carried one is still counted as what it is.
+    A request is a detail request when its path is the **plan-scoped
+    detail endpoint** — ``/api/scheduler/plan/<id>/detail``.  That is
+    the one endpoint the card's detail is read from: the server formats
+    the plan's progress into sections there, and the page lays that one
+    answer out.  The query string is dropped first, so a request that
+    carried one is still counted as what it is.
+
+    2026-12-21（repair-13）：这个端点是**现在**的那一个。老的
+    ``/api/plan/<id>/status`` 是计划详情页的快照，不是调度卡片读细节的
+    入口 —— 拿它当「细节请求」，卡片展开时数出来的永远是 0。
     """
     found = []
     for entry in log:
         path = entry["url"].split("?")[0]
-        if "/api/plan/" in path and path.endswith("/status"):
+        if "/api/scheduler/plan/" in path and path.endswith("/detail"):
             found.append(entry)
     return found
 
@@ -652,7 +656,7 @@ def test_card_collapse_flow(card_world):
         f"{_detail_urls(at_expand)!r}"
     )
     assert _detail_urls(at_expand)[0].endswith(
-        f"/api/plan/{opened}/status"
+        f"/api/scheduler/plan/{opened}/detail"
     ), (
         "the detail that was asked for is not the one of the card that "
         f"was opened: {_detail_urls(at_expand)[0]!r} for "

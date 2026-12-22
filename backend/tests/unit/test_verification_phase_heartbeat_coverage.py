@@ -62,11 +62,20 @@ def _short_progress_interval(monkeypatch):
 
 
 def _plan_payload() -> dict:
-    """A plan the planning phase accepts without a regeneration round."""
+    """A plan the planning phase accepts without a regeneration round.
+
+    2026-12-22: the point declares the scope it covers.  The generator
+    refuses to persist a point without a usable scope, and the authored
+    declaration is its first-priority source.  The fixture's project tree is
+    an empty temp dir, so ``backend/`` is a level-one area the tree does not
+    have: existence is not decidable there and the declaration is kept as
+    authored.
+    """
     return {
         "verification_points": [
             {
                 "id": "VP-001",
+                "covers_paths": ["backend"],
                 "title": "Verification point 1",
                 "related_prd_criteria": "Relevant PRD criterion",
                 "verification_method": "code_review",

@@ -273,10 +273,17 @@ class TestStateTransitions:
             ]
 
             # Step 1: start verification cycle (round 1)
+            #
+            # 2026-12-21 (PRD decision point 0 / VP-027 migration): the
+            # round has ONE authority (``plan_verification.round``) and it
+            # names the round that is IN FLIGHT.  The caller named round 1,
+            # so the authority carries round 1 — the old contract kept the
+            # counter on the PREVIOUS round while the next one ran, and the
+            # repair path was the thing that moved it.
             orch.start_verification_cycle(round_number=1)
             ps = PlanState(temp_plan_dir)
             assert ps.get_current_phase() == "verification_running"
-            assert ps.get_verification_round() == 0
+            assert ps.get_verification_round() == 1
 
             # Step 2: check cycle conditions -> should enter repair
             result = orch.check_cycle_conditions(report)
@@ -299,7 +306,9 @@ class TestStateTransitions:
             # ``PlanState.start_repair_execution``), not
             # ``verification_repairing → verification_rerunning`` — the repair
             # tasks genuinely run in the executor, so the phase vocabulary
-            # reflects that. The round counter is bumped by the same call.
+            # reflects that. The repair path does NOT advance the round
+            # counter any more (PRD decision point 0): the counter names the
+            # round, and the repair does not name one.
             orch.confirm_repair_and_rerun()
             ps = PlanState(temp_plan_dir)
             assert ps.get_current_phase() == "executing"
@@ -309,7 +318,7 @@ class TestStateTransitions:
             orch.start_verification_cycle(round_number=2)
             ps = PlanState(temp_plan_dir)
             assert ps.get_current_phase() == "verification_running"
-            assert ps.get_verification_round() == 1
+            assert ps.get_verification_round() == 2
 
     # ------------------------------------------------------------------
     # Scenario B — 2026-09-12: chain must NOT terminate on the
@@ -810,7 +819,21 @@ class TestBoundaryConditions:
     def test_verification_round_increments_from_0_to_max(
         self, temp_plan_dir, temp_project_dir, mock_coding_tool
     ):
-        """Round increments 0 -> 1 -> 2 and continues past max_rounds=3 (soft limit)."""
+        """Round increments 0 -> 1 -> 2 and continues past max_rounds=3 (soft limit).
+
+        2026-12-21 (PRD decision point 0 / VP-027 migration): the round has
+        ONE authority (``plan_verification.round``), and the caller that
+        NAMES the round is the one that writes it.  The orchestrator names
+        the round it runs (``start_verification_cycle(round_number=N)``),
+        so N is what the counter carries while that round runs, and the
+        next round is derived from the counter alone (``counter + 1``).
+
+        The old contract had the counter advanced by the REPAIR path
+        ("the repair starts pushing the counter"), so the second round's
+        expectation of 2 came out as 1: the round the caller named was
+        never written back to the authority, and the counter kept
+        describing the round before it.
+        """
         _write_plan_state(temp_plan_dir, phase="executing",
                           verification_round=0, max_rounds=3)
 
@@ -828,14 +851,16 @@ class TestBoundaryConditions:
                 "requirement_deviations": [],
             }
 
-            # Round 0 -> failure -> repair -> rerun -> round 1
+            # Round 1: the caller names round 1 -> the counter carries it
             orch.start_verification_cycle(round_number=1)
             orch.check_cycle_conditions(failed_report)
             orch.confirm_repair_and_rerun()
             ps = PlanState(temp_plan_dir)
-            assert ps.get_verification_round() == 1
+            assert ps.get_verification_round() == 1, (
+                "the named round is what the single authority carries"
+            )
 
-            # Round 1 -> failure -> repair -> rerun -> round 2
+            # Round 2: same, and the counter advances monotonically 1 -> 2
             orch.start_verification_cycle(round_number=2)
             orch.check_cycle_conditions({
                 "overall_status": "FAILED",
@@ -848,14 +873,31 @@ class TestBoundaryConditions:
             ps = PlanState(temp_plan_dir)
             assert ps.get_verification_round() == 2
 
-            # Round 2 -> failure -> soft max_rounds, loop continues to repair
-            orch.start_verification_cycle(round_number=3)
+            # The next round is derived from the counter ALONE: counter + 1.
+            ps = PlanState(temp_plan_dir)
+            next_round = ps.get_verification_round() + 1
+            assert next_round == 3
+            orch.start_verification_cycle(round_number=next_round)
+            ps = PlanState(temp_plan_dir)
+            assert ps.get_verification_round() == next_round
+
+            # Round 3: failure -> soft max_rounds, loop continues to repair
             result = orch.check_cycle_conditions(failed_report)
             # With soft max_rounds limit, loop continues (no stop_reason)
             assert result["stop_reason"] is None
             assert result["status"] == "verification_failed"
             ps = PlanState(temp_plan_dir)
-            assert ps.get_verification_round() == 2  # unchanged (repair doesn't increment)
+            assert ps.get_verification_round() == 3, (
+                "the repair path does not advance the counter any further"
+            )
+
+            # A PLACEHOLDER round (the signature's default) must not write a
+            # higher counter down: the counter only ever moves forward.
+            orch.start_verification_cycle()
+            ps = PlanState(temp_plan_dir)
+            assert ps.get_verification_round() == 3, (
+                "a placeholder round must not lower the authoritative counter"
+            )
 
     def test_round_number_passed_to_verification_agent(
         self, temp_plan_dir, temp_project_dir, mock_coding_tool
@@ -1024,7 +1066,12 @@ class TestPersistence:
 
             raw = _read_state(temp_plan_dir)
             # Soft max_rounds: loop continues, enters repair mode
-            assert raw["verification"]["round"] == 2
+            #
+            # 2026-12-21 (PRD decision point 0 / VP-027 migration): the
+            # counter names the round that is in flight, and the caller
+            # named round 3 — so the authority carries 3, not the 2 the
+            # round before it left behind.
+            assert raw["verification"]["round"] == 3
             assert raw["verification"]["stop_reason"] is None  # No stop - continues
             assert raw["verification"]["status"] == "failed"
             assert raw["current_phase"] == "verification_repairing"
@@ -1137,7 +1184,10 @@ class TestPersistence:
             assert raw["verification"]["stop_reason"] == "user_stopped"
             assert raw["verification"]["status"] == "loop_stopped"
             assert raw["current_phase"] == "verification_loop_stopped"
-            assert raw["verification"]["round"] == 1  # unchanged
+            # 2026-12-21 (PRD decision point 0 / VP-027 migration): the
+            # counter names the round that was in flight — the caller named
+            # round 2, and stopping the loop does not rename it.
+            assert raw["verification"]["round"] == 2
 
     def test_persistence_after_verification_passed(
         self, temp_plan_dir, temp_project_dir, mock_coding_tool
@@ -1164,7 +1214,11 @@ class TestPersistence:
             assert raw["verification"]["status"] == "passed"
             assert raw["current_phase"] == "verification_passed"
             assert raw["verification"]["stop_reason"] is None
-            assert raw["verification"]["round"] == 0
+            # 2026-12-21 (PRD decision point 0 / VP-027 migration): the
+            # counter names the round that ran — the caller named round 1,
+            # so a passing round 1 leaves the authority on 1 (the old
+            # contract left it on 0, the round before).
+            assert raw["verification"]["round"] == 1
 
 
 # =============================================================================

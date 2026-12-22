@@ -2323,7 +2323,7 @@ half the readers never see.*
   forward, because this branch's contract won the merge. A green gate there
   is not the element coming back.**
 
-  - *This branch's side —* `backend/verification_loop.py:1715`
+  - *This branch's side —* `backend/verification_loop.py:1816`
     (`_update_plan_state_to_terminal`) is not in the merged tree. It wrote the
     round's terminal verdict into `plan_routing.verification` outside the state
     authority. **Not restored**: restoring it would write
@@ -2342,7 +2342,7 @@ half the readers never see.*
     write to the authoritative `plan_verification` row:
     `_persist_verification_terminal` (in `backend/verification_loop.py`)
     hands that verdict to
-    `backend/state_machine/repositories/verification_repository.py:522`
+    `backend/state_machine/repositories/verification_repository.py:578`
     (`complete_round`) — the round's terminal state is recorded on that
     row there, and that file's bytes are the ones the pin table below
     freezes (`backend/tests/static_gates/test_verification_mode_scope_gates.py`),
@@ -2465,7 +2465,7 @@ half the readers never see.*
     the bytes now pinned are the ones without it. **The baselines have moved
     forward, and that is not the element coming back**: both pins hold the
     file's sha256 as it stands today
-    (`071367d4b5d918991ca8cb1cfe19107ef20847a23e805d8254adb0e82a80bd4b`;
+    (`61e6ae2b6086419b6c0f28235c65adac893b6745191e1392cf82045c7d4ad354`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
     `backend/tests/static_gates/test_verification_mode_scope_gates.py:3110`

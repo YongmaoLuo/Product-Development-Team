@@ -3493,10 +3493,14 @@ def wait_until_ready(
     service (see :func:`_take_data_plane`).
 
     ``timeout_seconds`` is a **declared** budget: it is what the
-    caller asked for, and it is measured against this host before the
-    wait runs on it (see :func:`readiness_budget_seconds`).
+    caller asked for, and it is measured against this host -- once, and
+    under a ceiling -- before the wait runs on it (see
+    :func:`_readiness_wait_budget_seconds`).
     """
-    budget = readiness_budget_seconds(timeout_seconds) if timeout_seconds else None
+    budget = (
+        _readiness_wait_budget_seconds(timeout_seconds)
+        if timeout_seconds else None
+    )
     ready, evidence = _wait_ready_with_evidence(decl, budget)
     _remember_data_plane(decl.port, evidence)
     return ready
@@ -3770,11 +3774,36 @@ def wait_until_ready_with_evidence(
     its evidence handed back instead of published.
 
     ``timeout_seconds`` is a **declared** budget, and it is measured
-    against this host before the wait runs on it (see
-    :func:`readiness_budget_seconds`).
+    against this host -- once, and under a ceiling -- before the wait
+    runs on it (see :func:`_readiness_wait_budget_seconds`).
     """
-    budget = readiness_budget_seconds(timeout_seconds) if timeout_seconds else None
+    budget = (
+        _readiness_wait_budget_seconds(timeout_seconds)
+        if timeout_seconds else None
+    )
     return _wait_ready_with_evidence(decl, budget)
+
+
+def _ready_load_factor() -> float:
+    """The factor the host's load contributes to a readiness deadline.
+
+    ``1.0`` on a host with capacity to spare, the load average over
+    the number of cpus on a busier one, and never more than
+    :data:`_READY_TIMEOUT_MAX_FACTOR` -- a load that keeps growing must
+    not turn the wait into a hang.
+
+    Never raises: a host that cannot report a load average contributes
+    nothing.
+    """
+    try:
+        load = os.getloadavg()[0]
+    except (OSError, AttributeError):  # pragma: no cover - no load on Windows
+        return 1.0
+    cpus = os.cpu_count() or 1
+    if load <= cpus:
+        # The host has capacity to spare: the load adds nothing.
+        return 1.0
+    return min(load / cpus, _READY_TIMEOUT_MAX_FACTOR)
 
 
 def _adaptive_ready_timeout(declared: float) -> float:
@@ -3796,15 +3825,77 @@ def _adaptive_ready_timeout(declared: float) -> float:
     Never raises: a host that cannot report a load average keeps the
     declared bound.
     """
+    return float(declared) * _ready_load_factor()
+
+
+def _readiness_budget_ceiling(declared: float) -> float:
+    """The upper bound a declared readiness budget may be widened to.
+
+    The ceiling is the one number a readiness wait is not allowed to
+    pass, however slow the host it runs on: a declared budget may be
+    widened -- that is what :func:`_readiness_wait_budget_seconds`
+    does -- but never past :data:`_READY_TIMEOUT_MAX_FACTOR` times
+    what the caller declared.
+
+    It is a **named point** of its own, not a number buried in the
+    calculation: a bound that only exists inside an expression is a
+    bound no review can cite by name, and a second copy of the same
+    number is free to drift away from the one in force.  Everything
+    that bounds a readiness deadline asks this point.
+
+    Never raises: a declared budget that is not a number contributes
+    no ceiling, and a budget that is not positive is not widened at
+    all (see :func:`_readiness_wait_budget_seconds`).
+    """
     try:
-        load = os.getloadavg()[0]
-    except (OSError, AttributeError):  # pragma: no cover - no load on Windows
-        return declared
-    cpus = os.cpu_count() or 1
-    if load <= cpus:
-        # The host has capacity to spare: the declared bound stands.
-        return declared
-    return declared * min(load / cpus, _READY_TIMEOUT_MAX_FACTOR)
+        value = float(declared)
+    except (TypeError, ValueError):
+        return 0.0
+    if value <= 0:
+        return value
+    return value * _READY_TIMEOUT_MAX_FACTOR
+
+
+def _readiness_wait_budget_seconds(declared: float) -> float:
+    """The one wall-clock budget a readiness wait may run on.
+
+    The caller's declared budget is a **ceiling**, not a suggestion.
+    The wait may be widened to meet a slow host -- the host's timing
+    skew and the host's load are two reasons for that -- but the two
+    are folded into **one** factor here, and this is the only place
+    they are applied.
+
+    They used to be applied one after the other, once per layer of the
+    readiness path (the wrapper, then the internal waiter), and each
+    layer adjusted a number that had already been adjusted: a
+    1-second budget was waited out for 24 seconds, and a service that
+    answered at 3.2s was reported as ready.  A manager that waits
+    longer than the caller allowed has answered a question nobody
+    asked.
+
+    The deadline therefore sits between the declared budget and
+    :func:`_readiness_budget_ceiling` -- never shorter (the declared
+    value is the floor the caller asked for), never longer (the
+    ceiling is what keeps a slow host from turning a late service
+    into an accepted one).
+    """
+    try:
+        value = float(declared)
+    except (TypeError, ValueError):
+        return 0.0
+    if value <= 0:
+        return value
+    # The host's load widens a declared budget on its own (see
+    # :func:`_adaptive_ready_timeout`, whose factor this is), and the
+    # host's timing skew widens it on its own; the two are applied to
+    # the **declared** budget together, once, and the product is what
+    # the ceiling applies to.
+    load_factor = _adaptive_ready_timeout(1.0)
+    factor = host_timing_skew() * load_factor
+    widened = value * max(1.0, factor)
+    ceiling = _readiness_budget_ceiling(value)
+    # The declared value is the floor: a widening never shortens it.
+    return max(value, min(widened, ceiling))
 
 
 def _wait_ready_with_evidence(
@@ -3857,23 +3948,25 @@ def _wait_ready_with_evidence(
     records, so "it came up" and "it came up serving data" stay two
     separately readable facts.
 
-    ``timeout_seconds`` is the **budget** the wait runs on — the
-    declared timeout already measured against this host by the caller
-    (see :func:`readiness_budget_seconds`).  ``None`` means "no budget
-    was given", and the declaration's own timeout is measured here
-    instead.
+    ``timeout_seconds`` is the **effective** budget the wait runs on:
+    the declared timeout, widened once against this host and capped
+    (see :func:`_readiness_wait_budget_seconds`).  ``None`` means "no
+    budget was given", and the declaration's own timeout is measured
+    here instead — the same way, and the same once.
     """
     timeout = (
         float(timeout_seconds)
         if timeout_seconds is not None
-        else readiness_budget_seconds(decl.ready_timeout_seconds)
+        else _readiness_wait_budget_seconds(decl.ready_timeout_seconds)
     )
     started = time.monotonic()
     # The wall clock is the *bound*, not the verdict: inside it, the
-    # verdict is the service's own answer (see the docstring).  A
-    # loaded host widens the bound, because a declared timeout is a
-    # promise made about an idle machine.
-    deadline = started + _adaptive_ready_timeout(timeout)
+    # verdict is the service's own answer (see the docstring).  The
+    # bound is the budget the caller asked for, widened once against
+    # this host and capped — it is **not** widened again here: a
+    # number that is adjusted once per layer of this path multiplies
+    # out into a deadline nobody asked for.
+    deadline = started + timeout
     expected_rows = _expected_routing_rows()
     evidence = DataPlaneEvidence()
     # The child, when the wait runs inside :func:`start_service`.  It is

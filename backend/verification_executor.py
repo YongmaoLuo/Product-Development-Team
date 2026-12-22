@@ -153,6 +153,8 @@ from verification_phases import (
 # 执行器与编排器引用同一个模块，两侧的说法不可能分叉（口径分叉正是"上一轮
 # PASSED 被当成本轮已完成"这个缺陷的成因）。判定内核是纯函数，不读盘不调模型。
 from verification_round_scope import (
+    COVERS_MISSING_REASON,
+    covers_missing_reason,
     is_shared_surface,
     load_round_scope,
     may_reuse,
@@ -478,13 +480,35 @@ VERDICT_ROUND_FIELD = "round"
 #:
 #: 复用是例外（默认每轮真跑），例外必须留痕：账本与报告据此把"本轮真跑"与
 #: "从上一轮拿来的"分开列（见 :meth:`VerificationExecutor._seed_reused_verdicts`）。
+#:
+#: 2026-12-20（缺陷 2）：这个标记同时是**复用计数的唯一读数** —— 账本里
+#: ``reused_from_round`` 为正数的条数就是「本轮没真跑、直接拿了上一轮结论」
+#: 的条数。它曾经恒为 0（1818 条 verdict 全 0），因为跨轮结论根本没进到
+#: 执行器的轮次作用域表里。
 REUSED_FROM_ROUND_FIELD = "reused_from_round"
+
+#: 仓库 ``summary`` 里**跨轮历史**那一项的键名。
+#:
+#: worker 的 ``FactVerifRepo.summary`` 把两样东西分开给：``verdicts`` 是
+#: **本轮视图**（本轮已经得出的结论），``all_verdicts`` 是**跨轮历史**
+#: （每一轮的结论，各带它自己的轮次戳）。执行器要按轮入桶，靠的是后者 ——
+#: 少了它，上一轮的结论根本进不了轮次作用域表（``_verdicts_by_round`` 只有
+#: 本轮那一个桶），跨轮复用永远是 0。
+ALL_VERDICTS_SUMMARY_KEY = "all_verdicts"
 
 #: 裁决里带"它负责哪一片"（``covers_paths``）的字段名。
 #:
 #: 范围是**框架**从任务声明派生的（见
 #: :func:`verification_round_scope.covers_paths_for_files`），不是模型自由发明的
 #: —— 范围如果由模型说了算，复用判据随之失效。
+#:
+#: 2026-12-20（缺陷 3）：这个字段**缺失或为空**时，读侧一律 fail closed ——
+#: 复用被拒绝，且拒绝的原因读得出来（:data:`COVERS_MISSING_REASON` =
+#: ``covers_missing``，由 :func:`verification_round_scope.covers_missing_reason`
+#: 给出）。缺范围不再被静默降级成"每轮重跑"。
+#:
+#: 存量 ``verification_plan.json`` **不回填**：读侧按缺范围处理，盘上的文件
+#: 一个字节都不许改。
 COVERS_PATHS_FIELD = "covers_paths"
 
 
@@ -616,6 +640,38 @@ def verdict_round_no(verdict: Any) -> int:
     return round_no if round_no > 0 else 0
 
 
+def verdict_entries(raw: Any) -> List[Tuple[str, Dict[str, Any]]]:
+    """一份裁决集合 → ``(vp_id, 裁决)`` 的序列。
+
+    两种形状都认：列表（每条带 ``vp_id`` —— 状态库与 worker 都是这个形状）
+    与字典（``{vp_id: 裁决}`` —— 旧的 state 文件是这个形状）。
+
+    轮次戳**不重写**：每条裁决带着它自己的 ``round`` 进表（见
+    :meth:`VerificationExecutor._adopt_loaded_verdicts`）。重写等于把上一轮
+    的结论说成这一轮的 —— 那一轮的结论就再也分不出来了。
+
+    返回**序列**而不是字典是有意的：同一个 VP 在两轮各有一条结论时，字典
+    形状会把其中一条挤掉，而挤掉的那条正是复用判据要的输入。
+    """
+    entries: List[Tuple[str, Dict[str, Any]]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            vp_id = str(item.get("vp_id") or "").strip()
+            if not vp_id:
+                continue
+            entries.append((vp_id, item))
+        return entries
+    if isinstance(raw, dict):
+        for raw_id, verdict in raw.items():
+            vp_id = str(raw_id or "").strip()
+            if not vp_id or not isinstance(verdict, dict):
+                continue
+            entries.append((vp_id, verdict))
+    return entries
+
+
 def keeps_previous_conclusion(previous: Any, incoming: Any) -> bool:
     """新来的一条裁决**不**顶掉前一条吗？—— 唯一的例外是「跨轮的延后记号」。
 
@@ -704,6 +760,38 @@ def _prefix_list(value: Any) -> Tuple[str, ...]:
         item.strip() for item in value
         if isinstance(item, str) and item.strip()
     )
+
+
+def _evidence_as_dict(evidence: Any) -> Dict[str, Any]:
+    """裁决的证据 → 一份 dict（**形状不由执行器说了算**）。
+
+    账本是**父侧**写的（worker 发出的裁决原样进库），执行器从账本读到的
+    证据未必是 dict。一条字符串证据会让 ``dict(evidence)`` 抛
+    ``ValueError``，整轮验证随之崩掉 —— 那一轮的验证点全被记成
+    ``FAILED``，理由是「执行器抛了异常」，真正的原因埋在那一行里。
+
+    证据的**形状**不该决定这一轮的命运：文本落成 ``{"text": ...}``，
+    其它能序列化的形状原样收进 ``{"value": ...}``。于是账本里的形状仍是
+    契约要求的那一份（``evidence`` 是 dict，见
+    :meth:`VerificationExecutor._validate_verdict`）。
+
+    Args:
+        evidence: 读到的证据（任何形状）。
+
+    Returns:
+        一份 dict 形状的证据。
+    """
+    if isinstance(evidence, dict):
+        return dict(evidence)
+    if isinstance(evidence, str):
+        return {"text": evidence}
+    if evidence is None:
+        return {}
+    if isinstance(evidence, (list, tuple)):
+        return {"value": list(evidence)}
+    if isinstance(evidence, (bool, int, float)):
+        return {"value": evidence}
+    return {"value": str(evidence)}
 
 
 def _reference_key(text: Any) -> str:
@@ -863,11 +951,23 @@ class VerificationExecutor(BaseExecutor):
         topic_relevance_llm_batch: Optional[Callable[..., Any]] = None,
         round_no: Optional[int] = None,
         plan_mode: Optional[str] = None,
+        project_dir: Optional[Any] = None,
     ) -> None:
         self.verification_plan = verification_plan
         self.plan_id = plan_id
         self.plan_dir = Path(plan_dir)
         self.sub_agent_runner = sub_agent_runner
+
+        # 2026-12-21（缺陷 3 · 第三种形态）：**项目树根**。
+        #
+        # 范围（``covers_paths``）是相对项目树的路径，所以"这条范围指向的
+        # 路径在不在树里"这件事只有对着树才答得出来。给了树根，执行器就
+        # 多判一条：范围指向树内**不存在**的路径 → 拒绝复用，且原因读得
+        # 出来（``covers_missing:path_not_found:…``）。没给 → 答不了这个
+        # 问题，不做存在性判定（内核不替调用方猜树长什么样）。
+        self.project_dir: Optional[Path] = (
+            Path(str(project_dir)) if project_dir else None
+        )
 
         # 2026-11-18（计划级 mode）：成本门按**计划**的 mode 分流。给了就
         # 用给的；没给就去这个**计划**的状态行里读（``read_plan_mode``）——
@@ -911,6 +1011,22 @@ class VerificationExecutor(BaseExecutor):
         # （``covers_paths``）。读一次就够（计划在一轮里不变），所以这里缓存。
         # ``None`` = 还没读过。
         self._disk_covers_cache: Optional[Dict[str, Tuple[str, ...]]] = None
+
+        # 2026-12-20（缺陷 3）：缺范围的验证点 → 原因（``vp_id`` →
+        # ``covers_missing``）。
+        #
+        # 缺范围此前被静默降级成"每轮重跑"：读侧只看得见"没复用"，看不见
+        # "为什么没复用"。这张表把原因留着，可读（:meth:`covers_missing_reasons`）
+        # —— 报告与诊断据此把它当成**计划缺陷**说出来，而不是混进"重跑"里。
+        self._covers_missing_reasons: Dict[str, str] = {}
+
+        # 2026-12-21（缺陷 2）：本轮**复用了**哪些结论（``vp_id`` → 来源轮次）。
+        #
+        # 复用是例外（默认每轮真跑），例外必须留痕：这张表把「本轮真跑」与
+        # 「从更早的一轮拿来的」分开列（可读副本见
+        # :meth:`reused_verdict_sources`）。它曾经恒为空 —— 跨轮结论根本没进
+        # 到执行器的轮次作用域表里，复用计数因此永远是 0。
+        self._reused_verdict_sources: Dict[str, int] = {}
 
         # 2026-10-27：``reset_state()`` 之后的**那一轮**不许装载裁决。
         #
@@ -1669,7 +1785,7 @@ class VerificationExecutor(BaseExecutor):
                     "worker_id": "executor",
                     "seq": self._verdict_seq,
                     "reasons": list(verdict.get("reasons", []) or []),
-                    "evidence": dict(verdict.get("evidence", {}) or {}),
+                    "evidence": _evidence_as_dict(verdict.get("evidence")),
                     # 出处必须一起落库：否则重启后从 DB 水合回来的结论
                     # 又变成"没有指纹"，下一轮全被作废，C 就白做了。
                     verdict_provenance.FINGERPRINT_FIELD: verdict.get(
@@ -1943,10 +2059,9 @@ class VerificationExecutor(BaseExecutor):
                 row = None
             if isinstance(row, dict):
                 runtime_state = row.get("runtime_state") or {}
-                verdicts_raw = row.get("verdicts") or {}
                 progress_state = row.get("progress_state") or {}
                 self._pending_vps = list(runtime_state.get("pending_vps", []))
-                # 2026-08-25: normalise to ``{vp_id: {status, ...}}`` dict.
+                # 2026-08-25: normalise to ``(vp_id, verdict)`` 的序列。
                 # ``VerificationRepository.append_verdict`` stores
                 # verdicts as a **list** of verdict dicts
                 # (each with a ``vp_id`` key), but the executor's
@@ -1961,17 +2076,12 @@ class VerificationExecutor(BaseExecutor):
                 # silently re-runs every VP from scratch (the
                 # resume path is non-functional). Convert both
                 # legacy list shape and current dict shape into
-                # the in-memory dict.
-                if isinstance(verdicts_raw, list):
-                    loaded: List[Tuple[Any, Any]] = [
-                        (v.get("vp_id"), v)
-                        for v in verdicts_raw
-                        if isinstance(v, dict) and v.get("vp_id")
-                    ]
-                elif isinstance(verdicts_raw, dict):
-                    loaded = list(verdicts_raw.items())
-                else:
-                    loaded = []
+                # the in-memory entries.
+                #
+                # 2026-12-20（缺陷 2）：还要把**跨轮历史**接住 ——
+                # ``summary`` 的 ``verdicts`` 只是本轮视图，历史那一份在
+                # ``all_verdicts`` 里（见 :meth:`_loaded_verdict_entries`）。
+                loaded = self._loaded_verdict_entries(row)
                 # 2026-11-05: 轮次作用域 —— 折叠成 ``{vp_id: v}`` 会把先写
                 # 的那条弄丢，于是同一个 VP 在两轮各有一条结论时，分不出
                 # 哪条属于哪一轮。``_adopt_loaded_verdicts`` 两份表一起建：
@@ -3205,7 +3315,7 @@ class VerificationExecutor(BaseExecutor):
                 self.plan_id,
             )
             return
-        for vp_id, verdict in self._stored_verdicts().items():
+        for vp_id, verdict in self._stored_verdicts():
             key = str(vp_id)
             if not key.strip():
                 continue
@@ -3216,36 +3326,68 @@ class VerificationExecutor(BaseExecutor):
             else:
                 self._verdicts[key] = verdict
 
-    def _stored_verdicts(self) -> Dict[str, Any]:
-        """持久化存储里的裁决表（SQLite 优先，否则旧的 state 文件）。
+    def _loaded_verdict_entries(
+        self, row: Any,
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        """仓库 ``summary`` 里的裁决 → ``(vp_id, 裁决)`` 序列（**含跨轮历史**）。
+
+        ``summary`` 给两样东西：``verdicts`` 是**本轮视图**（本轮已经得出
+        的结论），``all_verdicts`` 是**跨轮历史**（每一轮的结论，各带它自
+        己的轮次戳）。**两份都要** —— 历史那一份是复用判据的输入：少了它，
+        上一轮的结论进不了轮次作用域表（``_verdicts_by_round`` 只有本轮那
+        一个桶），``_seed_reused_verdicts`` 永远读到空桶，跨轮复用永远是 0
+        （2026-12-20 缺陷 2：1818 条 verdict 的复用计数全为 0）。
+
+        历史在前、本轮视图在后：同一个 VP 两边都有时，后写的（本轮那份）赢。
+        """
+        if not isinstance(row, dict):
+            return []
+        entries: List[Tuple[str, Dict[str, Any]]] = []
+        entries.extend(verdict_entries(row.get(ALL_VERDICTS_SUMMARY_KEY)))
+        entries.extend(verdict_entries(row.get("verdicts")))
+        return entries
+
+    def _stored_verdicts(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """持久化存储里的裁决 → ``(vp_id, 裁决)`` 序列（**含跨轮历史**）。
 
         与 :meth:`_load_or_init_state` 的两个分支读的是同一份东西 —— 形状
-        也一样：SQLite 那边可能是 list（每条带 ``vp_id``），旧 state 文件
-        那边是 ``{vp_id: verdict}``。
+        也一样：状态库那边可能是 list（每条带 ``vp_id``）或 dict，仓库那边
+        还多一份跨轮历史（``all_verdicts``），旧的 state 文件那边另有一份
+        轮次作用域表（``verdict_rounds``）。
+
+        返回**序列**而不是字典：同一个 VP 在两轮各有一条结论时，字典形状会
+        把其中一条挤掉 —— 挤掉的那条正是复用判据要的输入。
+
+        名字与判定面清单（``docs/judgment_points.json``）里钉住的那个
+        一致：清单按**函数名**索引判定面，源码改名而清单不改，判定面的
+        入口就会在清单校验里断掉（名字是清单与源码之间的契约，不是源码
+        内部的自由）。
         """
         if self.verif_repo is not None:
             try:
                 row = self.verif_repo.summary(self.plan_id)
             except Exception:  # noqa: BLE001 - 存储读不到不是致命的
-                return {}
-            if not isinstance(row, dict):
-                return {}
-            raw = row.get("verdicts") or {}
-            if isinstance(raw, list):
-                return {
-                    str(v.get("vp_id")): v
-                    for v in raw
-                    if isinstance(v, dict) and v.get("vp_id")
-                }
-            if isinstance(raw, dict):
-                return dict(raw)
-            return {}
+                row = None
+            return self._loaded_verdict_entries(row)
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {}
-        verdicts = data.get("verdicts") if isinstance(data, dict) else None
-        return dict(verdicts) if isinstance(verdicts, dict) else {}
+            return []
+        if not isinstance(data, dict):
+            return []
+        entries = verdict_entries(data.get("verdicts"))
+        rounds = data.get("verdict_rounds")
+        if isinstance(rounds, dict):
+            for round_key, verdicts in rounds.items():
+                try:
+                    round_no = int(round_key)
+                except (TypeError, ValueError):
+                    continue
+                for vp_id, verdict in verdict_entries(verdicts):
+                    stamped = dict(verdict)
+                    stamped.setdefault(VERDICT_ROUND_FIELD, round_no)
+                    entries.append((vp_id, stamped))
+        return entries
 
     def _topic_relevance_criteria(self) -> List[Dict[str, str]]:
         """本计划的判据表 —— 主题判定拿它当「这个计划到底要什么」的权威。
@@ -3807,6 +3949,10 @@ class VerificationExecutor(BaseExecutor):
         任何一条判据答不上来（没有本轮的轮次作用域记录、上一轮没有
         ``head_sha``、轮次未知、上一轮根本没跑过）→ **一条都不复用**：
         全量重跑是安全的一侧。
+
+        2026-12-20（缺陷 3）：判据 2（缺范围）**单独**答一次并把原因留下
+        （``covers_missing``）—— 缺范围是**计划缺陷**，不能与"范围与变更集
+        相交"混成一句"不复用"（见 :meth:`_covers_missing_reason_for_vp`）。
         """
         current = self._verdict_round_no()
         if current <= 0:
@@ -3840,15 +3986,40 @@ class VerificationExecutor(BaseExecutor):
                     self._verdicts.pop(vp_id, None)
                 continue
             covers = self._covers_paths_for_vp(vp_id, verdict)
+            status = str(verdict.get("status") or "")
+            missing = covers_missing_reason(
+                status, covers, changed, shared_hit,
+                project_root=self.project_dir,
+            )
+            if missing is not None:
+                # 缺范围（含"范围指向树内不存在的路径"）→ 拒绝复用，且**原
+                # 因留痕**（fail closed，不是静默回退成"普通重跑"）。
+                self._record_covers_missing(vp_id, missing)
+                continue
             if not may_reuse(
-                str(verdict.get("status") or ""), covers, changed, shared_hit,
+                status, covers, changed, shared_hit,
+                project_root=self.project_dir,
             ):
+                continue
+            # 2026-12-21（缺陷 2）：本轮**自己**已经得出的结论不许被复用盖掉
+            # —— 复用是「这一轮没跑，拿更早一轮的来」，这一轮跑过的不需要。
+            current_entry = self._current_round_bucket().get(vp_id)
+            already_seeded = (
+                isinstance(current_entry, dict)
+                and current_entry.get(REUSED_FROM_ROUND_FIELD) == prev_round
+            )
+            if isinstance(current_entry, dict) and not already_seeded:
                 continue
             seeded = dict(verdict)
             seeded[VERDICT_ROUND_FIELD] = current
             seeded[REUSED_FROM_ROUND_FIELD] = prev_round
             self._store_verdict(vp_id, seeded)
             reused.add(vp_id)
+            self._reused_verdict_sources[str(vp_id)] = prev_round
+            if not already_seeded:
+                # 只落一次账：播种一轮里跑两遍（构造时一次、开跑时一次），
+                # 落两遍就意味着复用计数翻倍。
+                self._persist_reused_verdict(vp_id, seeded)
         if reused:
             logger.info(
                 "[verification_executor] round %s reuses %s verdict(s) from "
@@ -3866,6 +4037,58 @@ class VerificationExecutor(BaseExecutor):
         if current <= 1:
             return set()
         return self._seed_reused_verdicts(current - 1)
+
+    def _persist_reused_verdict(
+        self, vp_id: str, verdict: Dict[str, Any],
+    ) -> None:
+        """把复用的结论写进账本 —— 复用因此**可数**。
+
+        账本是父侧写的（worker 发出的裁决事实原样进库），所以「这一轮复用
+        了几条」必须能从**账本**里读出来，而不是只活在执行器的内存里。
+        ``reused_from_round`` 是复用计数的唯一读数（生产上它曾经恒为 0：
+        2385 条 verdict 全 0，因为跨轮结论根本没进到轮次作用域表里）。
+
+        写的形状与 :meth:`record_verdict` 落库的那一份一致（出处、轮次、
+        范围都在），另加复用来源 —— 读侧据此把「本轮真跑」与「复用」分开。
+        """
+        if self.verif_repo is None:
+            return
+        self._verdict_seq += 1
+        payload = {
+            "vp_id": str(vp_id),
+            "status": str(verdict.get("status") or ""),
+            "worker_id": "executor",
+            "seq": self._verdict_seq,
+            "reasons": list(verdict.get("reasons", []) or []),
+            "evidence": _evidence_as_dict(verdict.get("evidence")),
+            verdict_provenance.FINGERPRINT_FIELD: verdict.get(
+                verdict_provenance.FINGERPRINT_FIELD, "",
+            ),
+            DEFINITION_FINGERPRINT_FIELD: verdict.get(
+                DEFINITION_FINGERPRINT_FIELD, "",
+            ),
+            VERDICT_ROUND_FIELD: verdict.get(VERDICT_ROUND_FIELD, 0),
+            COVERS_PATHS_FIELD: list(verdict.get(COVERS_PATHS_FIELD) or []),
+            REUSED_FROM_ROUND_FIELD: verdict.get(REUSED_FROM_ROUND_FIELD, 0),
+        }
+        try:
+            self.verif_repo.append_verdict(self.plan_id, payload)
+        except Exception:  # noqa: BLE001 — 写不进账本不是致命的
+            logger.warning(
+                "[verification_executor] the reused verdict could not be "
+                "written to the ledger (vp_id=%s)",
+                vp_id,
+                exc_info=True,
+            )
+
+    def reused_verdict_sources(self) -> Dict[str, int]:
+        """本轮**复用了**哪些结论（``vp_id`` → 来源轮次号）。
+
+        可读副本：调用方（报告、诊断、API）据此把「这一轮复用了什么」说
+        出来 —— 与 :meth:`covers_missing_reasons` 同一套做法（拒绝复用要读
+        得出来，复用了什么也要读得出来）。
+        """
+        return dict(self._reused_verdict_sources)
 
     def _reuse_scope(
         self, current_round: int,
@@ -3920,7 +4143,16 @@ class VerificationExecutor(BaseExecutor):
         * **盘上计划里的** —— ``verification_plan.json``（执行器拿到的是
           **转换后**的计划形状，范围字段在转换里没有带过来）。
 
-        一个来源都没有 → 空范围 → 每轮重跑（安全的一侧）。
+        一个来源都没有 → 空范围 → **fail closed**：不复用，且原因读得出来
+        （``covers_missing``，见 :meth:`_covers_missing_reason_for_vp`）。
+
+        2026-12-20（缺陷 3）：读不出来的形状（数字、字典…）按"没有范围"
+        处理 —— 范围只用来**缩小**复用的可能，认不出来时一律拒绝复用。
+
+        2026-12-21（缺陷 3 · 第三种形态）：范围**指向树内不存在的路径**时
+        同样按"没有可用的范围"处理 —— 存在性判定由判定内核做（它知道
+        项目树根，见 :meth:`_covers_missing_reason_for_vp`），本方法只负责
+        把三个来源的范围并起来。
         """
         prefixes: List[str] = []
         if isinstance(verdict, dict):
@@ -3935,6 +4167,65 @@ class VerificationExecutor(BaseExecutor):
         normalised = normalise_prefix(prefixes)
         return normalised if isinstance(normalised, tuple) else (normalised,)
 
+    def _covers_missing_reason_for_vp(
+        self,
+        vp_id: str,
+        verdict: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """这个验证点**缺范围**吗？缺 → ``covers_missing``；不缺 → ``None``。
+
+        范围来自三个来源的并集（见 :meth:`_covers_paths_for_vp`）；三个来源
+        都答不出来 → 缺范围。判定走判定内核（:func:`covers_missing_reason`），
+        执行器不自己另立一套口径。
+
+        2026-12-20（缺陷 3）：这是"为什么这条结论没被复用"里**缺范围**那一种
+        的答案。它与"范围与变更集相交"必须能分开 —— 否则缺范围这个计划缺陷
+        被静默降级成"每轮重跑"，从日志与报告里读不出来。
+
+        2026-12-21（缺陷 3 · 第三种形态）：范围**指向树内不存在的路径**时，
+        原因读作 ``covers_missing:path_not_found:<path>`` —— 口径与缺范围
+        同源（都以 ``covers_missing`` 开头），细节可读。项目树根由
+        ``project_dir`` 给出；没给就答不了这个问题，不做存在性判定。
+        """
+        covers = self._covers_paths_for_vp(vp_id, verdict)
+        status = str((verdict or {}).get("status") or "")
+        return covers_missing_reason(
+            status, covers, (), False, project_root=self.project_dir,
+        )
+
+    def covers_missing_reasons(self) -> Dict[str, str]:
+        """缺范围的验证点 → 原因（``vp_id`` → ``covers_missing``）。
+
+        可读副本：调用方（报告、诊断、API）据此把"缺范围"当成**计划缺陷**
+        说出来，而不是让它混在"这轮重跑了"里。
+        """
+        return dict(self._covers_missing_reasons)
+
+    def _record_covers_missing(self, vp_id: str, reason: str) -> None:
+        """记下"这条验证点没有可用的范围"这件事，并让日志里能读到原因。
+
+        同一个验证点只记一次、只喊一次 —— 复用判定与盖章都会走到这里，
+        每轮每条都喊一遍只是噪声。
+
+        2026-12-21（缺陷 3 · 第三种形态）：``reason`` 不再只有"没声明范围"
+        一种 —— 范围**指向树内不存在的路径**时是
+        ``covers_missing:path_not_found:<path>``。日志里两种都说得清。
+
+        2026-12-21（repair-13）：**原因写在前面**。这条日志是「拒绝复用」
+        在**服务器侧**唯一的现场（计划侧的事件日志在另一条路上），读它
+        的人按 ``covers_missing`` 找，然后要能在同一段文字里读到被拒的
+        那条验证点 —— 所以标记在前、编号在后。
+        """
+        key = str(vp_id)
+        first = key not in self._covers_missing_reasons
+        self._covers_missing_reasons[key] = reason
+        if first:
+            logger.warning(
+                "[covers_missing] verification point %s declares no "
+                "usable covers_paths — reuse refused (reason=%s)",
+                key, reason,
+            )
+
     def _disk_plan_covers_paths(self) -> Dict[str, Tuple[str, ...]]:
         """盘上计划（``verification_plan.json``）里每个验证点的范围。
 
@@ -3942,7 +4233,9 @@ class VerificationExecutor(BaseExecutor):
         ``verification_agent._attach_covers_paths``）；执行器拿到的是转换后的
         形状，那份没有范围字段 —— 所以要回盘上取。
 
-        读不到 → 空表：没有范围的验证点每轮重跑（安全的一侧）。
+        读不到 → 空表：没有范围的验证点按**缺范围**处理（fail closed），
+        原因读得出来（``covers_missing``）。**只读**：盘上的计划一个字都不许
+        改 —— 存量计划不回填（2026-12-20，缺陷 3）。
         """
         if self._disk_covers_cache is not None:
             return self._disk_covers_cache
@@ -3951,7 +4244,22 @@ class VerificationExecutor(BaseExecutor):
             raw = json.loads(
                 (self.plan_dir / _PLAN_FILENAME).read_text(encoding="utf-8")
             )
-        except (OSError, ValueError, TypeError):
+        except FileNotFoundError:
+            # 盘上没有这份文件是常态（执行器拿到的是转换后的计划）—— 不是
+            # 缺陷，只是"这份计划里没有范围可读"。
+            logger.info(
+                "[verification_executor] no %s on disk — scopes come from the "
+                "plan only (reason=%s)",
+                _PLAN_FILENAME, COVERS_MISSING_REASON,
+            )
+            raw = None
+        except (OSError, ValueError, TypeError) as exc:
+            # 读不出来 / 解析不了 → 按"没有范围"处理，并说清楚是读的问题。
+            logger.warning(
+                "[verification_executor] %s unreadable (%s) — scopes treated "
+                "as missing (reason=%s)",
+                _PLAN_FILENAME, exc, COVERS_MISSING_REASON,
+            )
             raw = None
         if isinstance(raw, dict):
             points = raw.get("verification_points")
@@ -3977,8 +4285,22 @@ class VerificationExecutor(BaseExecutor):
         范围必须**落库**（``record_verdict`` / ``_record_result`` 一起写）——
         否则重启后从 DB 水合回来的结论不带范围，下一轮就答不出"这条结论负责
         哪一片"，复用永远不成立。
+
+        2026-12-20（缺陷 3）：盖不上范围（= 缺范围）时**不静默** —— 原因
+        记下来并进日志（``covers_missing``），读侧据此把它当成计划缺陷说出
+        来，而不是让它混进"每轮重跑"里。裁决本身**不动**：它没有范围可盖，
+        也不该被塞一个空列表冒充有范围。
+
+        2026-12-21（缺陷 3 · 第三种形态）：范围**指向树内不存在的路径**
+        时原因也记下来（``covers_missing:path_not_found:…``）—— 那条范围
+        永远匹配不上任何变更路径，它等于"没有范围"。原因由判定内核给
+        （见 :meth:`_covers_missing_reason_for_vp`），执行器不自己另立一套
+        口径；裁决上盖的仍是作者声明的那份范围（事实照实记）。
         """
         covers = self._covers_paths_for_vp(vp_id)
+        reason = self._covers_missing_reason_for_vp(vp_id)
+        if reason is not None:
+            self._record_covers_missing(vp_id, reason)
         if not covers:
             return verdict
         stamped = dict(verdict)
@@ -3991,6 +4313,15 @@ class VerificationExecutor(BaseExecutor):
         ``entries`` 是 ``(vp_id, 裁决)`` 的序列，**按存储顺序**给（旧的
         在前）：同一个 VP 出现多次时，后来的覆盖先来的（与历史行为
         一致），而轮次作用域表把每一条都按它自己的轮次留下。
+
+        轮次从**裁决自己身上的** ``round`` 字段读（:meth:`_store_verdict`
+        → :func:`verdict_round_no`）：历史轮那一条留在历史轮那一个桶里，
+        **绝不**被盖成当前轮 —— 盖了就分不出「哪条属于哪一轮」，复用判据
+        也就没有输入了（没有 ``round`` 字段的旧数据进 0 号桶，条目本身不丢）。
+
+        2026-12-20（缺陷 2）：这里入桶的是**跨轮历史 + 本轮视图**两份
+        （见 :meth:`_loaded_verdict_entries`）—— 上一轮的那一个桶因此不再
+        是空的，``_seed_reused_verdicts`` 才读得到东西。
         """
         self._verdicts = {}
         self._verdicts_by_round = {}
@@ -4004,6 +4335,9 @@ class VerificationExecutor(BaseExecutor):
 
         JSON 的键只能是字符串，所以轮次号落盘时是 ``"2"`` 这样的文本，
         这里还原成 ``int``。
+
+        表里的轮次号就是**它自己的轮次**：条目上盖同一个戳，桶里的东西才
+        带着「我属于第几轮」—— 读侧（``_verdict_round_of``）问的就是这个。
         """
         if not isinstance(raw, dict):
             return
@@ -4017,7 +4351,9 @@ class VerificationExecutor(BaseExecutor):
             bucket = self._verdicts_by_round.setdefault(round_no, {})
             for vp_id, verdict in verdicts.items():
                 if isinstance(verdict, dict):
-                    bucket.setdefault(vp_id, dict(verdict))
+                    entry = dict(verdict)
+                    entry.setdefault(VERDICT_ROUND_FIELD, round_no)
+                    bucket.setdefault(vp_id, entry)
 
     # Round isolation (2026-11-02)
     # ------------------------------------------------------------------

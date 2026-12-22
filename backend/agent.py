@@ -3779,6 +3779,51 @@ def _detach_refiner_probe(refiner: Any, probe: Optional[_RefinerReplyProbe]) -> 
         pass
 
 
+def _quota_wait_seconds(value: Any) -> float:
+    """A quota wait as a non-negative number of seconds.
+
+    A wait nobody can read is no wait at all.  The marker has to be
+    written even when the number is malformed — a marker that raises is
+    a run that crashes instead of parking, and the crash happens on the
+    one path that is *supposed* to stop the run gently.
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return 0.0
+    if seconds < 0.0:
+        return 0.0
+    return seconds
+
+
+def _quota_wait_is_measured(value: Any) -> bool:
+    """Was the wait actually measured?
+
+    The mirror of the verification side's own judgement
+    (``verification_loop._quota_wait_is_measured``): a word where a
+    number belonged, a negative number, a NaN and a missing value are
+    all waits nobody measured.
+
+    The number that goes into the marker cannot say this by itself: a
+    normalised zero is both "the provider asked for no wait" and
+    "nobody managed to read a wait", and only the first of the two may
+    revive a run.  So the marker says which of the two it was, and the
+    reader keeps the plan parked when the answer is "nobody measured
+    it".
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return False
+    if seconds != seconds:  # NaN is the only number unequal to itself
+        return False
+    return seconds >= 0.0
+
+
 class AutonomousAgent:
     """Configurable autonomous agent for various task types."""
 
@@ -7972,6 +8017,22 @@ class AutonomousAgent:
                 getattr(exc, "needs_manual_topup", False)
             ),
             "waited_sec": float(getattr(exc, "waited_sec", 0.0) or 0.0),
+            # How long the provider's room stays gone.  This is the
+            # floor under the revival: the plan may not be woken
+            # before the wait runs out, so the number has to survive
+            # the round trip — into the marker, out of it again, and
+            # into the sweep that reads it back.
+            "wait_sec": _quota_wait_seconds(getattr(exc, "wait_sec", 0.0)),
+            # Whether that wait was measured at all.  The number above
+            # cannot say it: a normalised zero is both "the provider
+            # asked for no wait" and "nobody managed to read a wait",
+            # and only the first of the two may revive a run.  The
+            # reader keeps the plan parked when the answer is "nobody
+            # measured it" — a wait of unknown length is not a wait of
+            # no length.
+            "wait_known": _quota_wait_is_measured(
+                getattr(exc, "wait_sec", None)
+            ),
             # What each provider's meter said when the wait ran out.
             # The marker says the chain ran dry; the readings say WHO
             # was dry.  Without them the explanation of a park is a

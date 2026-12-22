@@ -316,3 +316,57 @@ def test_selection_is_sorted_by_plan_id():
     assert [entry.plan_id for entry in select_parked_plans(
         execution_rows, verification_rows
     )] == ["p1", "p2", "p3"]
+
+
+# ---------------------------------------------------------------------------
+# The wait a plan recorded
+# ---------------------------------------------------------------------------
+
+
+def test_parked_plan_carries_wait_sec_and_parked_at():
+    """The plan carries the wait it recorded, and the moment it parked.
+
+    A plan that recorded no wait carries the defaults — no window, and
+    the sweep answers it the way it answered it before the rule
+    existed.  A plan that did record one carries both halves: how long
+    the wait is, and the moment it counts from.  The window is
+    ``parked_at + wait_sec``, so one half without the other is not a
+    window at all.
+    """
+    default = ParkedPlan(
+        plan_id="p1",
+        kind="verification",
+        round=1,
+        reason="waiting_for_quota",
+    )
+
+    assert default.wait_sec == 0.0
+    assert default.parked_at is None
+
+    recorded = ParkedPlan(
+        plan_id="p1",
+        kind="verification",
+        round=1,
+        reason="waiting_for_quota",
+        wait_sec=60.0,
+        parked_at=1000.0,
+    )
+
+    assert recorded.wait_sec == 60.0
+    assert recorded.parked_at == 1000.0
+
+
+def test_a_selected_plan_carries_no_window_the_row_did_not_record():
+    """A row that carries no wait produces a plan with no window.
+
+    The window is the plan's own record of how long the provider's
+    room stays gone.  A row that says nothing about it produces a plan
+    that says nothing about it, and the sweep answers that plan the
+    way it answered every parked plan before the rule existed.
+    """
+    selected = select_parked_plans(
+        [_execution_row("p9")], [_verification_row("p8")]
+    )
+
+    assert [plan.wait_sec for plan in selected] == [0.0, 0.0]
+    assert [plan.parked_at for plan in selected] == [None, None]

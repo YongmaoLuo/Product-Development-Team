@@ -67,6 +67,7 @@ from tests.fixtures.verification_mode import (  # noqa: E402
     MACHINE_PLAN,
 )
 from verification_agent import (  # noqa: E402
+    CoversPathsContractError,
     VerificationAgent,
     VerificationBranchPlanError,
 )
@@ -599,8 +600,60 @@ def test_none_keeps_llm_phase1_semantics(
     no_plan_dir: Path,
     probes: _Probes,
 ) -> None:
-    """NONE：走既有的 LLM Phase-1 生成路径，问一次模型。"""
+    """NONE：走既有的 LLM Phase-1 生成路径，问一次模型；范围缺失就不落盘。
+
+    2026-12-21（PRD 决策 5 / VP-027 迁移）：生成端对「范围」是 **fail closed**
+    的 —— 一条验证点没有可用的覆盖范围时，生成端**不落盘**，抛
+    :class:`CoversPathsContractError`。
+
+    旧契约是「模型给什么就存什么」：没有范围的验证点照样写进机器计划，于是
+    「这一条没有范围」这件事被藏进一份看起来能跑的计划里 —— 读侧拿它去判
+    跨轮复用时，只知道「不能复用」，说不出「为什么」。新的契约把这件事摆到
+    台面上：Phase-1 照旧问一次模型，给不出范围的那些验证点不落盘。
+
+    LLM Phase-1 这条路本身没变：模型被问了 ``一次``，问完之后才谈落盘。
+    """
     tool = _ScriptedTool()
+    agent = _agent(no_plan_dir, tool, probes)
+
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        agent.generate_verification_plan()
+
+    # LLM Phase-1 照旧走：模型被问了一次。
+    assert len(tool.calls) == 1, (
+        f"没有计划时应当问一次模型，实际调用 {len(tool.calls)} 次"
+    )
+    assert probes.count("loader") == 0, probes.calls
+    # 拒的是「范围给不出来」这件事，而且说得出是哪一条。
+    assert "VP-001" in str(excinfo.value)
+    # 机器计划不落盘。
+    assert not (no_plan_dir / MACHINE_PLAN_FILENAME).exists(), (
+        "范围给不出来的验证点不许落盘"
+    )
+
+
+def test_none_with_declared_covers_lands_the_llm_phase1_plan(
+    no_plan_dir: Path,
+    probes: _Probes,
+) -> None:
+    """NONE：模型声明了范围 → 机器计划照旧落盘。
+
+    fail closed 拒的是「范围给不出来」，不是「模型给的计划」：模型声明了
+    范围的正向路径必须原样走通（Phase-1 问一次模型、范围归一化、落盘）。
+    """
+    tool = _ScriptedTool(payload={
+        "verification_points": [
+            {
+                "id": "VP-001",
+                "title": "模型生成的验证点",
+                "related_prd_criteria": "C1: 与审核无关",
+                "verification_method": "code_review",
+                "priority": "medium",
+                "expected_result": "模型说了算",
+                "covers_paths": ["src/"],
+            },
+        ],
+    })
     agent = _agent(no_plan_dir, tool, probes)
 
     plan = agent.generate_verification_plan()
@@ -610,6 +663,7 @@ def test_none_keeps_llm_phase1_semantics(
     )
     assert probes.count("loader") == 0, probes.calls
     assert [vp["id"] for vp in plan["verification_points"]] == ["VP-001"]
+    assert plan["verification_points"][0]["covers_paths"] == ["src"]
     assert (no_plan_dir / MACHINE_PLAN_FILENAME).exists()
 
 

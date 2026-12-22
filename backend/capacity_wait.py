@@ -503,11 +503,34 @@ def quota_wait_event_data(
 # for one plan — one of them claiming the plan is waiting for capacity
 # when it is not.
 
-#: The fields a capacity marker carries.  A detail that parses into an
-#: object with NONE of them is not a capacity fact: it is some other
-#: reason the run stopped, and the slot says so.
+#: The fields a capacity marker carries — **the writer's field set**.
+#:
+#: The marker is written by one function
+#: (``agent._stop_reason_for_quota_wait``), and this is the list of what
+#: it writes: which providers had no capacity, whether a human has to
+#: top up, how long the run waited, how long the provider's room stays
+#: gone (``wait_sec``), whether that wait was measured at all
+#: (``wait_known``), what each provider's meter said (``readings``), and
+#: when the run gave up (``at``).
+#:
+#: A detail that parses into an object with NONE of them is not a
+#: capacity fact: it is some other reason the run stopped, and the slot
+#: says so.  A detail that parses into an object with ANY of them IS a
+#: capacity fact — including one that carries only the wait side, which
+#: is a marker the writer really produces.
+#:
+#: This table is the **only** one.  Every reader that asks "is this a
+#: capacity fact?" asks it here, so the question has one answer; a
+#: reader that keeps its own copy is a reader that is free to drift, and
+#: a marker it does not recognise is a fact the product produced that
+#: it answers "no" about.
+#:
+#: The set may only ever WIDEN.  A key that drops out would turn a
+#: marker the writer produced back into an unreadable detail, and an
+#: unreadable detail is never a fact anybody may revive a plan on.
 CAPACITY_MARKER_KEYS = frozenset({
-    "providers", "needs_manual_topup", "waited_sec", "at",
+    "providers", "needs_manual_topup", "waited_sec", "wait_sec",
+    "wait_known", "readings", "at",
 })
 
 

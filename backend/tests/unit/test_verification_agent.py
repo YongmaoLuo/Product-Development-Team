@@ -23,8 +23,10 @@ method.
 """
 
 import json
+import os
 import tempfile
 import shutil
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -33,7 +35,7 @@ import pytest
 from verification_agent import VerificationAgent
 
 
-from verification_subagent import SUPPORTED_METHODS
+from verification_subagent import SUPPORTED_METHODS, Verdict
 
 VALID_METHODS = set(SUPPORTED_METHODS)
 VALID_PRIORITIES = {"high", "medium", "low"}
@@ -124,6 +126,14 @@ def _build_plan_payload(*, methods, priorities):
     for idx, (method, priority) in enumerate(zip(methods, priorities), start=1):
         vp = {
             "id": f"VP-{idx:03d}",
+            # 2026-12-22: the generator refuses to persist a verification
+            # point without a usable scope (author-declared ``covers_paths``
+            # first, then the task list, then the point's own text).  This
+            # fixture authors the scope explicitly — the tree is an empty
+            # temp dir, so ``backend/`` is a level-one area the tree does
+            # not have: existence is not decidable at generation time and
+            # the declaration is kept as authored.
+            "covers_paths": ["backend"],
             "title": f"Verification point {idx}",
             "related_prd_criteria": "Relevant PRD criterion",
             "verification_method": method,
@@ -466,3 +476,294 @@ def test_a_typo_method_is_retired(
     [vp] = plan["verification_points"]
     assert vp.get("obsolete") is True
     assert "not one of" in vp.get("obsolete_reason", "")
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 — VP-030: a placeholder is not a conclusion
+# ---------------------------------------------------------------------------
+#
+# A ``code_review`` round handed back a PASSED whose two report segments
+# (``actual_result`` and ``evidence``) were both ``...``: the report held
+# a conclusion nobody could re-check, while the round's ``citations.json``
+# was complete and resolved line by line.  The basis was already in the
+# framework's hands — it just never reached the report.
+#
+# The gate: a placeholder may not be the textual basis of a pass.  With
+# citations that resolve, the two segments are rendered as checkable
+# citations; without them, the point is not recorded as a pass.
+
+
+def test_a_code_review_passed_with_placeholder_prose_is_recorded_with_citable_evidence_in_the_orchestrator(
+    verification_agent, temp_plan_dir, temp_project_dir,
+):
+    (temp_project_dir / "gate.py").write_text(
+        "def test_gate():\n    assert True\n", encoding="utf-8",
+    )
+    artifact_dir = temp_plan_dir / "vp_artifacts" / "VP-030"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "citations.json").write_text(
+        json.dumps({
+            "citations": [{
+                "file": "gate.py", "line": 1,
+                "snippet": "def test_gate():",
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    vp = {"id": "VP-030", "verification_method": "code_review"}
+    verdict = {
+        "id": "VP-030",
+        "status": "PASSED",
+        "reasons": ["..."],
+        "actual_result": "...",
+        "evidence": {"details": "...", "raw": ["..."]},
+    }
+
+    checked = verification_agent._apply_evidence_check(vp, verdict)
+
+    # The conclusion stands — its basis resolves.
+    assert checked["status"] == "PASSED"
+    # Both segments now carry the citation a reviewer can re-check.
+    assert "gate.py:1" in checked["actual_result"]
+    assert "def test_gate():" in checked["actual_result"]
+    assert "gate.py:1" in checked["evidence"]["details"]
+    assert "..." not in checked["actual_result"]
+    assert "..." not in checked["evidence"]["details"]
+
+
+def test_a_code_review_passed_with_placeholder_prose_is_recorded_with_citable_evidence_in_the_rerun_projection(
+    verification_agent, temp_plan_dir, temp_project_dir,
+):
+    # The re-run path never goes through ``_apply_evidence_check`` — the
+    # verdict it projects comes straight off the re-run.  The projection is
+    # therefore the last gate before such a verdict reaches the report,
+    # and it has to be able to answer "is this point a code review?"
+    # from the round's own vp table: the re-run hands it a vp id only.
+    (temp_project_dir / "gate.py").write_text(
+        "def test_gate():\n    assert True\n", encoding="utf-8",
+    )
+    artifact_dir = temp_plan_dir / "vp_artifacts" / "VP-030"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "citations.json").write_text(
+        json.dumps({
+            "citations": [{
+                "file": "gate.py", "line": 1,
+                "snippet": "def test_gate():",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    verification_agent._executor_vps_by_id = {
+        "VP-030": {"id": "VP-030", "verification_method": "code_review"},
+    }
+    verdict = {
+        "id": "VP-030",
+        "status": "PASSED",
+        "reasons": ["..."],
+        "actual_result": "...",
+        "evidence": {"details": "...", "raw": ["..."]},
+    }
+
+    entry = verification_agent._project_verdict_to_result("VP-030", verdict)
+
+    assert entry["status"] == "PASSED"
+    assert "gate.py:1" in entry["actual_result"]
+    assert "def test_gate():" in entry["actual_result"]
+    assert "..." not in entry["actual_result"]
+    # The evidence segment is a serialized fragment on this path — the
+    # placeholder must not survive inside it either.
+    assert "..." not in entry["evidence"]
+    assert "gate.py:1" in entry["evidence"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-22 — VP-030 第 2 轮: the reused conclusion and the projection
+# ---------------------------------------------------------------------------
+#
+# 第 1 轮的修复把占位符那一闸挂在了两条路上（``_apply_evidence_check``
+# 与 ``_project_verdict_to_result``）。本轮的报告仍然写着占位符，读代码
+# 找到两条没被覆盖的路：
+#
+#   1. **复用来的结论**（``reused_from_round``）走的是
+#      ``_build_execution_results_from_executor`` —— 报告的信封，两条路上
+#      都没有它。而且它自带的 citations 属于**产出它的那一轮**，拿本轮
+#      的起点去量它，每一条复用结论都会被判成陈旧。
+#   2. **子 agent 判决的规范投影**（``_verdict_to_result``）自己也不带
+#      那道闸 —— 报告里的两段文字就是从它出来的。
+
+
+class _StubExecutor:
+    """The executor's verdict table, without the executor."""
+
+    def __init__(self, verdicts):
+        self._verdicts = verdicts
+
+    def collect_verdicts(self):
+        return [dict(v) for v in self._verdicts]
+
+    def _plan_retired_vps(self):
+        return {}
+
+
+def _code_review_plan() -> dict:
+    return {
+        "verification_points": [{
+            "id": "VP-030",
+            "title": "vp 30",
+            "verification_method": "code_review",
+            "priority": "high",
+            "expected_result": "四层判据齐全",
+        }],
+    }
+
+
+def _iso(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def _write_citations_at(plan_dir: Path, vp_id: str, citations, epoch: float):
+    from verification_evidence import CITATIONS_FILENAME, artifact_dir_for
+
+    directory = artifact_dir_for(plan_dir, vp_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / CITATIONS_FILENAME
+    target.write_text(
+        json.dumps({"citations": citations}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    os.utime(target, (epoch, epoch))
+    return target
+
+
+def _write_round_start(plan_dir: Path, round_number: int, stamp: str):
+    marker = (
+        plan_dir / "vp_write_scope" / "rounds" / f"round-{round_number}.started"
+    )
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(stamp + "\n", encoding="utf-8")
+    return marker
+
+
+def _placeholder_executor_verdict(reused_from_round=None) -> dict:
+    """The shape VP-030 produced: a PASSED whose text says nothing."""
+    from verification_executor import REUSED_FROM_ROUND_FIELD
+
+    verdict = {
+        "vp_id": "VP-030",
+        "status": "PASSED",
+        "reasons": ["..."],
+        "evidence": {"details": "...", "raw": ["..."]},
+    }
+    if reused_from_round is not None:
+        verdict[REUSED_FROM_ROUND_FIELD] = reused_from_round
+    return verdict
+
+
+def _envelope_entry(envelope: dict, vp_id: str = "VP-030") -> dict:
+    for entry in envelope["execution_results"]:
+        if entry["id"] == vp_id:
+            return entry
+    raise AssertionError(f"{vp_id} is not in the envelope")
+
+
+def test_a_reused_code_review_verdict_with_placeholder_prose_is_rendered_from_its_own_round(
+    verification_agent, temp_plan_dir, temp_project_dir,
+):
+    # The conclusion is **reused**: it was produced in round 3, and this
+    # round did not run the point at all.  Its citations were written in
+    # round 3 — an hour ago, while this round started just now.
+    #
+    # The guard has to judge that conclusion against **the round that
+    # produced it**: judged against this round's start, every reused
+    # conclusion would look stale and a perfectly good basis would be
+    # thrown away.
+    (temp_project_dir / "gate.py").write_text(
+        "def test_gate():\n    assert True\n", encoding="utf-8",
+    )
+    _write_round_start(temp_plan_dir, 3, _iso(time.time() - 7200))
+    _write_citations_at(temp_plan_dir, "VP-030", [{
+        "file": "gate.py", "line": 1, "snippet": "def test_gate():",
+    }], time.time() - 3600)
+
+    envelope = verification_agent._build_execution_results_from_executor(
+        _code_review_plan(),
+        _StubExecutor([_placeholder_executor_verdict(reused_from_round=3)]),
+    )
+    entry = _envelope_entry(envelope)
+
+    # The conclusion keeps its own round's citations as its basis — they
+    # are rendered into text a reviewer can re-check.
+    assert entry["status"] == "PASSED"
+    assert "gate.py:1" in entry["actual_result"]
+    assert "def test_gate():" in entry["actual_result"]
+    assert "..." not in entry["actual_result"]
+
+
+def test_a_code_review_verdict_of_this_round_with_placeholder_prose_is_not_recorded_as_passed(
+    verification_agent, temp_plan_dir, temp_project_dir,
+):
+    # The negative control for the test above: **the same artifact**, but
+    # the conclusion is this round's own.  Then the citations belong to an
+    # earlier attempt, they may not be rendered as this round's basis —
+    # and a conclusion whose two segments say nothing may never be
+    # recorded as a pass.
+    (temp_project_dir / "gate.py").write_text(
+        "def test_gate():\n    assert True\n", encoding="utf-8",
+    )
+    _write_citations_at(temp_plan_dir, "VP-030", [{
+        "file": "gate.py", "line": 1, "snippet": "def test_gate():",
+    }], time.time() - 3600)
+
+    envelope = verification_agent._build_execution_results_from_executor(
+        _code_review_plan(),
+        _StubExecutor([_placeholder_executor_verdict()]),
+    )
+    entry = _envelope_entry(envelope)
+
+    assert entry["status"] != "PASSED"
+    assert "结论无依据" in entry["actual_result"]
+    assert "gate.py:1" not in entry["actual_result"]
+
+
+def test_the_canonical_projection_renders_a_placeholder_verdict_from_its_citations(
+    verification_agent, temp_plan_dir, temp_project_dir,
+):
+    # The canonical projection (``_verdict_to_result``) is where the
+    # sub-agent's verdict becomes the two report segments.  It carries the
+    # placeholder guard itself — the report's text may not be a
+    # placeholder, whichever road the verdict came in on.
+    (temp_project_dir / "gate.py").write_text(
+        "def test_gate():\n    assert True\n", encoding="utf-8",
+    )
+    _write_citations_at(temp_plan_dir, "VP-030", [{
+        "file": "gate.py", "line": 1, "snippet": "def test_gate():",
+    }], time.time())
+    verdict = Verdict(verdict="PASSED", reasons=["..."], evidence=["..."])
+
+    entry = verification_agent._guarded_verdict_to_result(
+        "VP-030", verdict,
+        {"id": "VP-030", "verification_method": "code_review"},
+    )
+
+    assert entry["status"] == "PASSED"
+    assert "gate.py:1" in entry["actual_result"]
+    assert "def test_gate():" in entry["actual_result"]
+    assert "..." not in entry["actual_result"]
+
+
+def test_the_canonical_projection_fails_closed_without_citable_evidence(
+    verification_agent, temp_plan_dir, temp_project_dir,
+):
+    # The negative control: no citations at all → the conclusion has no
+    # basis and is not recorded as a pass.
+    verdict = Verdict(verdict="PASSED", reasons=["..."], evidence=["..."])
+
+    entry = verification_agent._guarded_verdict_to_result(
+        "VP-030", verdict,
+        {"id": "VP-030", "verification_method": "code_review"},
+    )
+
+    assert entry["status"] != "PASSED"
+    assert "结论无依据" in entry["actual_result"]
+    assert "..." not in entry["actual_result"]

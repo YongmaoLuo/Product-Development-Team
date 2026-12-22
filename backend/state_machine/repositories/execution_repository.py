@@ -406,6 +406,21 @@ class ExecutionRepository:
         explicit phase to satisfy ``NOT NULL``, so it upserts on the
         run-state columns alone.)
 
+        2026-12-20: the ``stop_reason`` column and this method are one
+        contract.  A reason belongs to the run that wrote it, so the
+        write that says "a run has started" (``exec_status='running'``)
+        has to CLEAR the column in the same breath:
+        ``update_fields(plan_id, exec_status='running',
+        stop_reason=None)``.  ``update_status`` cannot do it — its
+        ``stop_reason=None`` means "leave the column as it is" — so a
+        caller that wants a clean row has to say ``stop_reason=None``
+        HERE, explicitly.  A row that keeps the previous run's reason
+        (``server_shutdown``, ``waiting_for_quota``) answers "why did
+        this run stop?" with the previous run's answer, and the
+        shutdown predicate
+        (``routes.execution._is_a_shutdown_parked_run``) cannot tell a
+        parked run from a running one whose row still remembers a park.
+
         Raises
         ------
         PlanNotFoundError
@@ -530,6 +545,30 @@ class ExecutionRepository:
         for a different reason, and every reader of the column read a
         stale explanation for a finished run.
 
+        2026-12-20: the same rule in the other direction is what makes
+        this method usable for the shutdown park.  A run the SERVER
+        took down is written as the PAIR ``('stopped',
+        'server_shutdown')`` — that pair is the one shape
+        ``routes.execution._is_a_shutdown_parked_run`` recognises, and
+        the startup reconcile needs both halves of it to move the plan
+        back into the waiting set.  So a caller that ends a round with
+        a reason of its own passes it here (``stop_reason=...``) and
+        the status and the reason land together; a caller that wants
+        the column CLEARED cannot say so through this method (``None``
+        means "leave it").
+
+        2026-12-22: the clear has ONE sanctioned door, and it is not
+        this method.  :meth:`clear_stop_reason_if` takes a reason off
+        the row, but only when the column actually holds that reason —
+        the ``server_shutdown`` of a parked run must not survive into
+        a later normal round, while a reason with a different meaning
+        (the startup reconcile's ``startup_reconcile``) must survive a
+        normal round that has no reason of its own.  :meth:`update_fields`
+        with an explicit ``stop_reason=None`` still clears the column
+        UNCONDITIONALLY; that is a blunt instrument, kept for the
+        callers that really mean "this row has no reason at all", and
+        it is NOT how a normal round says "I have nothing to report".
+
         2026-09-19: this used to call
         ``update_phase(plan_id, current_phase="executing", ...)``, which
         made every status write stamp ``current_phase='executing'`` on
@@ -580,6 +619,161 @@ class ExecutionRepository:
         if stop_reason is not None:
             fields["stop_reason"] = stop_reason
         self.update_fields(plan_id, **fields)
+
+    def clear_stop_reason_if(
+        self,
+        plan_id: str,
+        *,
+        reason: str,
+        exec_status: Optional[str] = None,
+        create_if_missing: bool = False,
+        **fields: Any,
+    ) -> None:
+        """Clear ``stop_reason`` — but ONLY if it currently holds ``reason``.
+
+        The one sanctioned way to take a reason OFF the row.
+
+        ``update_status``'s ``stop_reason=None`` means "leave the column
+        exactly as it is", and that contract is load-bearing: a caller
+        with no reason to report must not overwrite the reason another
+        writer left there (the startup reconcile's
+        ``startup_reconcile`` survives a clean exit that way).  So the
+        column cannot be cleared through ``update_status`` at all.
+
+        :meth:`update_fields` with an explicit ``stop_reason=None``
+        *can* clear it, but it clears it unconditionally — and that is
+        too much: the column carries reasons with different meanings.
+        ``server_shutdown`` names the PARK state ("the server took this
+        run down"), so it must not survive into a later, normal round:
+        a row that says ``completed`` with ``server_shutdown`` on it
+        reports a shutdown for a run that was never shut down.  But a
+        reason that belongs to a different semantic — the startup
+        reconcile's ``startup_reconcile`` — is not the park state, and
+        erasing it would break the contract above.
+
+        So the clear is NARROWED by reason: the column goes to NULL
+        only when it currently holds ``reason``.  Every other value is
+        left untouched, and the status/other columns are written
+        either way.
+
+        ``exec_status`` (when given) is written together with the
+        clear, and the terminal-status rule applies to it exactly as in
+        :meth:`update_fields` — a terminal status takes ``exec_pid``
+        with it.
+
+        A call with no ``exec_status`` and no ``fields`` is a
+        **clear-only** write: the reason comes off the row and nothing
+        else changes.  That is the shape a caller wants when the
+        status has already been persisted by somebody else — the
+        watcher writes its verdict through ``update_status`` (whose
+        ``stop_reason=None`` means "leave the column alone"), and only
+        then takes the park reason off the row.
+
+        ``create_if_missing`` mirrors :meth:`update_fields`: a missing
+        row is INSERTed (with a NULL ``stop_reason``) instead of
+        raising.
+
+        Raises
+        ------
+        PlanNotFoundError
+            If no row exists for ``plan_id`` and ``create_if_missing``
+            is False.
+        ValueError
+            If ``exec_status`` is not a recognised execution status, if
+            ``fields`` names an unknown column, or if ``fields`` tries
+            to write ``stop_reason`` (this method owns that column).
+        """
+        if "updated_at" in fields:
+            fields.pop("updated_at")
+        if "stop_reason" in fields:
+            raise ValueError(
+                "stop_reason is owned by clear_stop_reason_if; "
+                "use update_fields to write a reason of your own"
+            )
+        for key in fields:
+            if key not in _WRITEABLE_COLUMNS:
+                raise ValueError(
+                    f"unknown field {key!r}; must be one of "
+                    f"{sorted(_WRITEABLE_COLUMNS)}"
+                )
+        if exec_status is not None:
+            recognised = {
+                "not_started",
+                "running",
+                "completed",
+                "failed",
+                "stopped",
+                "waiting_for_quota",
+            }
+            if exec_status not in recognised:
+                raise ValueError(
+                    f"unknown execution status {exec_status!r}; must be one of "
+                    f"{sorted(recognised)}"
+                )
+            fields["exec_status"] = exec_status
+        # A terminal status means there is no executor process any
+        # more, so ``exec_pid`` goes back to NULL — the same rule
+        # :meth:`update_fields` applies.
+        if fields.get("exec_status") in _TERMINAL_EXEC_STATUSES:
+            fields["exec_pid"] = None
+        encoded = self._encode_fields(fields)
+
+        assignments = [
+            "stop_reason = CASE WHEN stop_reason = ? THEN NULL "
+            "ELSE stop_reason END",
+            *([f"{col} = ?" for col in encoded]),
+            "updated_at = ?",
+        ]
+        values: list[Any] = [reason, *encoded.values(), _now_iso(), plan_id]
+        with self._txn() as c:
+            if create_if_missing:
+                columns = ("plan_id", *encoded.keys(), "updated_at")
+                placeholders = ", ".join("?" for _ in columns)
+                # The INSERT branch leaves ``stop_reason`` at its
+                # column default (NULL) — a row that did not exist has
+                # no reason to keep.  The DO UPDATE branch is the
+                # narrowed clear: only the row that ALREADY holds
+                # ``reason`` loses it.
+                conflict_updates = ", ".join(
+                    [
+                        "stop_reason = CASE WHEN "
+                        "plan_execution.stop_reason = ? THEN NULL "
+                        "ELSE plan_execution.stop_reason END",
+                        *(f"{col} = excluded.{col}" for col in encoded),
+                        "updated_at = excluded.updated_at",
+                    ]
+                )
+                c.execute(
+                    f"INSERT INTO plan_execution ({', '.join(columns)}) "
+                    f"VALUES ({placeholders}) "
+                    f"ON CONFLICT(plan_id) DO UPDATE SET {conflict_updates}",
+                    (plan_id, *encoded.values(), _now_iso(), reason),
+                )
+            else:
+                cur = c.execute(
+                    f"UPDATE plan_execution SET {', '.join(assignments)} "
+                    f"WHERE plan_id = ?",
+                    values,
+                )
+                if cur.rowcount == 0:
+                    raise PlanNotFoundError(plan_id)
+
+        # State-change hook.  Fires AFTER the SQLite _txn commits;
+        # failures never roll back the write (publish_safe swallows).
+        try:
+            from notifications.state_events import (
+                KIND_TASK_STATE_CHANGED,
+                publish_safe,
+            )
+            publish_safe(
+                KIND_TASK_STATE_CHANGED,
+                plan_id,
+                sub_kind="clear_stop_reason_if",
+                exec_status=fields.get("exec_status"),
+            )
+        except Exception:
+            # Best-effort — never raise into the executor's hot path.
+            pass
 
     def update_task_progress(
         self, plan_id: str, progress: dict[str, Any]

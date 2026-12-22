@@ -437,6 +437,14 @@ def test_api_schema_violations_free_other_methods(tmp_path):
         "verification_points": [
             {
                 "id": "VP-001",
+                # 2026-12-22: the point declares the scope it covers — the
+                # generator refuses to persist a point without a usable
+                # scope, and the authored declaration is its first-priority
+                # source.  The fixture's project tree is an empty temp dir,
+                # so ``backend/`` is a level-one area the tree does not
+                # have: existence is not decidable there and the
+                # declaration is kept as authored.
+                "covers_paths": ["backend"],
                 "title": "valid api_test",
                 "verification_method": "api_test",
                 "request": {"method": "GET",

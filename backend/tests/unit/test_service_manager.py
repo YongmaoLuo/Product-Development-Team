@@ -6101,6 +6101,429 @@ def test_the_readiness_wait_runs_on_the_scaled_budget(monkeypatch):
     assert seen["timeout"] == pytest.approx(READY_TIMEOUT_SECONDS * 3.0), seen
 
 
+# ---------------------------------------------------------------------------
+# The declared readiness budget is a ceiling, and it is widened once
+# ---------------------------------------------------------------------------
+#
+# The caller's declared budget is what the caller asked for.  The
+# manager may widen it to meet a slow host -- but it may widen it
+# **once**, and never past a ceiling.
+#
+# Three widenings used to be folded into each other on the way to the
+# deadline: the host's timing skew (up to 8x), the host's load (up to
+# 3x), and the production path handing the wrapper a budget that had
+# already been adjusted once.  A 1-second budget could therefore be
+# waited out for 24 seconds, and a service that answered at 3.2s was
+# reported as ready -- the manager had answered a question nobody
+# asked.
+
+
+def _saturated_host(monkeypatch):
+    """Make this host as busy as a host is allowed to look."""
+    monkeypatch.setattr(os, "getloadavg", lambda: (1000.0, 1000.0, 1000.0))
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+
+
+#: The declared budget the readiness-ceiling cases work with.
+#:
+#: A tenth of a second: small enough that the cases stay fast, and
+#: small enough that a deadline three times too wide is still a
+#: visible difference.  It is a **literal on purpose** -- these cases
+#: are about a wait that has to *fail*, and a budget that grew with
+#: the host's load would make the case wait longer the busier the
+#: host is, which is the opposite of what it is about.
+_CEILING_BUDGET_SECONDS = 0.1
+
+#: The declared budget the "the widening never shortens" case works
+#: with: a service that answers well inside it has to be ready.
+_FLOOR_BUDGET_SECONDS = 0.2
+
+
+def _answers_after(monkeypatch, seconds: float):
+    """A service that answers -- but only once *seconds* have passed."""
+    def _answering(decl):
+        time.sleep(seconds)
+        return True
+
+    monkeypatch.setattr(sm, "_service_is_answering", _answering)
+    monkeypatch.setattr(
+        sm, "data_plane_evidence", lambda port: sm.DataPlaneEvidence(),
+    )
+
+
+def _never_answers(monkeypatch):
+    """A service that never answers -- so the wait runs to its deadline.
+
+    The wait ends for exactly three reasons: the service answers, the
+    child dies, or the deadline passes.  With no answer and no child,
+    the deadline is the only thing that can end the wait -- which
+    makes the wait's own duration a reading of the deadline it used.
+    """
+    monkeypatch.setattr(sm, "_service_is_answering", lambda decl: False)
+
+
+def _tight_poll(monkeypatch):
+    """Ask the wait to poll often, so its deadline is read tightly.
+
+    The poll interval is how late the waiter can notice that its own
+    deadline has passed: it overshoots by up to one interval.  Polling
+    every ten milliseconds keeps that overshoot far below the
+    tolerance the assertions below use -- so what they measure is the
+    deadline, and not the polling.
+    """
+    monkeypatch.setattr(sm, "_READY_POLL_INTERVAL", 0.01)
+
+
+def _observe_the_internal_wait(monkeypatch) -> dict:
+    """Wrap the internal readiness waiter in a spy that **delegates**.
+
+    The spy records the budget the wrapper handed down and then runs
+    the **real** waiter, so the deadline that shows up in the evidence
+    is the one the production code actually ran on.
+
+    A spy that *replaced* the waiter would only ever see the number
+    the wrapper handed down -- which is a different fact, and is
+    exactly what a second widening inside the waiter slips past: the
+    wrapper's number stays correct while the deadline the waiter used
+    grows underneath it.
+    """
+    seen: dict = {}
+    original = sm._wait_ready_with_evidence
+
+    def _spy(decl, timeout_seconds=None):
+        seen["timeout"] = timeout_seconds
+        ready, evidence = original(decl, timeout_seconds)
+        seen["ready"] = ready
+        seen["evidence"] = evidence
+        return ready, evidence
+
+    monkeypatch.setattr(sm, "_wait_ready_with_evidence", _spy)
+    return seen
+
+
+def test_the_readiness_deadline_never_exceeds_three_times_the_declared_budget(
+    monkeypatch,
+):
+    """The declared budget is a ceiling, not a suggestion.
+
+    The host may stretch a second into eight, and the host may be so
+    busy that one poll costs a whole second -- but the wait still runs
+    on at most three times the budget the caller declared.  A service
+    that answers after that is late, and a manager that calls it ready
+    has answered a question nobody asked.
+    """
+    monkeypatch.setenv(sm.HOST_TIMING_SKEW_ENV, "8.0")
+    _saturated_host(monkeypatch)
+    _answers_after(monkeypatch, 0.5)
+
+    decl = _decl(ready_timeout_seconds=_CEILING_BUDGET_SECONDS)
+    ready, _evidence = sm.wait_until_ready_with_evidence(
+        decl, timeout_seconds=_CEILING_BUDGET_SECONDS,
+    )
+
+    assert ready is False, (
+        "a service that answered 0.5s into a 0.1s budget was reported as "
+        "ready: the budget is the caller's, and the deadline may not "
+        f"exceed {sm._READY_TIMEOUT_MAX_FACTOR}x it"
+    )
+
+
+def test_the_readiness_budget_is_widened_once_on_the_whole_path(monkeypatch):
+    """The budget is adjusted once -- not once per layer of the path.
+
+    The host's timing skew and the host's load are two widenings of
+    the same number.  Applied one after the other they multiply: a
+    host twice as slow, on a host three times as busy as it is wide,
+    waited 0.6s for a 0.1s budget while the caller was told 0.1s.
+    The wait is widened against the **declared** budget, once.
+    """
+    monkeypatch.setenv(sm.HOST_TIMING_SKEW_ENV, "2.0")
+    _saturated_host(monkeypatch)
+    _answers_after(monkeypatch, 0.4)
+
+    decl = _decl(ready_timeout_seconds=_CEILING_BUDGET_SECONDS)
+    ready, _evidence = sm.wait_until_ready_with_evidence(
+        decl, timeout_seconds=_CEILING_BUDGET_SECONDS,
+    )
+
+    assert ready is False, (
+        "the readiness budget was widened twice: the host's timing skew "
+        "and the host's load were both applied to the same number, and "
+        "a service that answered 0.4s into a 0.1s budget was reported "
+        "as ready"
+    )
+
+
+def test_the_declaration_s_own_budget_obeys_the_same_ceiling(monkeypatch):
+    """A wait that is given no budget uses the declaration's.
+
+    The declaration's ``ready_timeout_seconds`` is a declared budget
+    like any other, and it is the one the wait falls back on when the
+    caller names none.  It gets the same ceiling.
+    """
+    monkeypatch.setenv(sm.HOST_TIMING_SKEW_ENV, "2.0")
+    _saturated_host(monkeypatch)
+    _answers_after(monkeypatch, 0.4)
+
+    decl = _decl(ready_timeout_seconds=_CEILING_BUDGET_SECONDS)
+    ready, _evidence = sm.wait_until_ready_with_evidence(decl)
+
+    assert ready is False, (
+        "the declaration's own readiness budget was widened past the "
+        "ceiling: a service that answered 0.4s into a 0.1s declared "
+        "budget was reported as ready"
+    )
+
+
+def test_the_readiness_deadline_is_never_shorter_than_the_declared_budget(
+    monkeypatch,
+):
+    """The widening never shortens the budget.
+
+    The declared value is the floor the caller asked for: a host that
+    keeps time and has capacity to spare gives the wait exactly what
+    was declared -- and a service that answers inside that budget is
+    ready.
+    """
+    monkeypatch.setenv(sm.HOST_TIMING_SKEW_ENV, "1.0")
+    monkeypatch.setattr(os, "getloadavg", lambda: (0.5, 0.5, 0.5))
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    _answers_after(monkeypatch, 0.05)
+
+    decl = _decl(ready_timeout_seconds=_FLOOR_BUDGET_SECONDS)
+    ready, _evidence = sm.wait_until_ready_with_evidence(
+        decl, timeout_seconds=_FLOOR_BUDGET_SECONDS,
+    )
+
+    assert ready is True, (
+        "a service that answered 0.05s into a 0.2s budget must be ready: "
+        "the widening may grow the budget, it may not shrink it"
+    )
+
+
+def test_the_wrapper_hands_the_wait_a_budget_that_is_already_capped(
+    monkeypatch,
+):
+    """The number the wait is given is the deadline it will keep.
+
+    The wrapper hands the internal wait the **effective** budget: the
+    declared one, widened once and capped.  A number that is handed
+    down still to be widened is how the same budget came to be
+    adjusted three times over.
+    """
+    seen: dict = {}
+
+    def _fake_wait(decl, timeout_seconds=None):
+        seen["timeout"] = timeout_seconds
+        return True, None
+
+    monkeypatch.setenv(sm.HOST_TIMING_SKEW_ENV, "8.0")
+    _saturated_host(monkeypatch)
+    monkeypatch.setattr(sm, "_wait_ready_with_evidence", _fake_wait)
+    decl = _decl(ready_timeout_seconds=READY_TIMEOUT_SECONDS)
+    sm.wait_until_ready(decl, float(READY_TIMEOUT_SECONDS))
+
+    assert seen["timeout"] == pytest.approx(
+        READY_TIMEOUT_SECONDS * sm._READY_TIMEOUT_MAX_FACTOR,
+    ), seen
+
+
+# ---------------------------------------------------------------------------
+# The deadline the waiter itself runs on
+# ---------------------------------------------------------------------------
+#
+# The wrapper hands the internal waiter a budget, and the waiter turns
+# that budget into a deadline.  Two facts have to hold at once: the
+# number handed down is the capped budget, and the deadline the waiter
+# used is *that* number -- not a wider one it derived for itself.
+#
+# The second fact is the one that is easy to fake.  Watching only the
+# number the wrapper hands down says nothing about the deadline the
+# waiter used, and a waiter that widens the budget once more -- once
+# more against the host's load -- keeps that number correct while the
+# deadline underneath it grows.  So the tests below watch the waiter
+# run, and read the deadline off the evidence it leaves behind.
+
+#: How much later than the deadline the waiter may notice it.
+#:
+#: The waiter polls, so it notices its deadline at the next poll, not
+#: at the deadline.  The tolerance covers that one poll -- and only
+#: that: it is far smaller than the distance to the next interesting
+#: deadline, so a deadline that was widened again cannot hide inside
+#: it.
+_DEADLINE_TOLERANCE_SECONDS = 0.15
+
+
+def test_the_readiness_deadline_never_exceeds_the_declared_budget_times_the_ceiling(
+    monkeypatch,
+):
+    """The deadline the waiter runs on is the declared budget, capped.
+
+    The host's timing skew (up to 8x) and the host's load (up to 3x)
+    are two reasons to widen a budget -- and applied one after the
+    other they multiply into 24x.  The wait may run on at most
+    :data:`_READY_TIMEOUT_MAX_FACTOR` times the budget the caller
+    declared, and it is the waiter's **own** deadline that has to say
+    so.
+    """
+    monkeypatch.setenv(sm.HOST_TIMING_SKEW_ENV, "8.0")
+    _saturated_host(monkeypatch)
+    _tight_poll(monkeypatch)
+    _never_answers(monkeypatch)
+    seen = _observe_the_internal_wait(monkeypatch)
+
+    declared = _CEILING_BUDGET_SECONDS
+    decl = _decl(ready_timeout_seconds=declared)
+    ready, evidence = sm.wait_until_ready_with_evidence(
+        decl, timeout_seconds=declared,
+    )
+
+    cap = declared * sm._READY_TIMEOUT_MAX_FACTOR
+    assert ready is False, "the service never answered, so it is not ready"
+    assert seen["timeout"] == pytest.approx(cap), (
+        f"the budget handed to the waiter was not the capped one: {seen}"
+    )
+    assert evidence.waited_seconds is not None, (
+        f"the waiter left no record of how long it waited: {seen}"
+    )
+    assert evidence.waited_seconds <= cap + _DEADLINE_TOLERANCE_SECONDS, (
+        f"the waiter ran on {evidence.waited_seconds}s for a budget of "
+        f"{cap}s: the deadline was widened past the ceiling"
+    )
+
+
+def test_the_readiness_deadline_is_the_declared_budget_on_a_quiet_host(
+    monkeypatch,
+):
+    """A host that keeps time and has room is given exactly what it declared.
+
+    Nothing has to be widened for such a host -- neither its timing nor
+    its load -- so the wait runs on the declared budget, and the
+    waiter's own deadline says the same thing.
+    """
+    monkeypatch.delenv(sm.HOST_TIMING_SKEW_ENV, raising=False)
+    monkeypatch.setenv(sm.HOST_TIMING_MEASURABLE_ENV, "1")
+    monkeypatch.setattr(os, "getloadavg", lambda: (0.5, 0.5, 0.5))
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    _tight_poll(monkeypatch)
+    _never_answers(monkeypatch)
+    seen = _observe_the_internal_wait(monkeypatch)
+
+    declared = _FLOOR_BUDGET_SECONDS
+    decl = _decl(ready_timeout_seconds=declared)
+    ready, evidence = sm.wait_until_ready_with_evidence(
+        decl, timeout_seconds=declared,
+    )
+
+    assert ready is False, "the service never answered, so it is not ready"
+    assert seen["timeout"] == pytest.approx(declared), (
+        f"a quiet host was given a budget other than the declared one: {seen}"
+    )
+    assert evidence.waited_seconds is not None, (
+        f"the waiter left no record of how long it waited: {seen}"
+    )
+    assert evidence.waited_seconds <= declared + _DEADLINE_TOLERANCE_SECONDS, (
+        f"the waiter ran on {evidence.waited_seconds}s for a declared "
+        f"budget of {declared}s: the deadline was widened on a quiet host"
+    )
+    assert evidence.waited_seconds >= declared - _DEADLINE_TOLERANCE_SECONDS, (
+        f"the waiter ran on {evidence.waited_seconds}s for a declared "
+        f"budget of {declared}s: the deadline was shortened"
+    )
+
+
+def test_the_readiness_budget_is_adjusted_exactly_once(monkeypatch):
+    """The budget is adjusted once -- and the waiter runs on that number.
+
+    The wrapper hands the internal waiter a budget that has already
+    been widened against this host and capped.  The waiter must run on
+    **that** number: a waiter that widens it once more -- once more
+    against the host's load -- turns a 0.6s budget into a 1.8s wait,
+    and a service that answers late is reported as ready.
+
+    So both ends of the handoff are watched: the number the wrapper
+    hands down, and the deadline the waiter itself ran on.  The second
+    one is what a spy that *replaced* the waiter could never have
+    seen.
+    """
+    monkeypatch.delenv(sm.HOST_TIMING_SKEW_ENV, raising=False)
+    monkeypatch.setenv(sm.HOST_TIMING_MEASURABLE_ENV, "1")
+    _saturated_host(monkeypatch)
+    _tight_poll(monkeypatch)
+    _never_answers(monkeypatch)
+    seen = _observe_the_internal_wait(monkeypatch)
+
+    declared = _FLOOR_BUDGET_SECONDS
+    decl = _decl(ready_timeout_seconds=declared)
+    ready, evidence = sm.wait_until_ready_with_evidence(
+        decl, timeout_seconds=declared,
+    )
+
+    budget = declared * sm._READY_TIMEOUT_MAX_FACTOR
+    assert ready is False, "the service never answered, so it is not ready"
+    # (a) the number handed down is the capped budget ...
+    assert seen["timeout"] == pytest.approx(budget), (
+        f"the budget handed to the waiter was not the capped one: {seen}"
+    )
+    # (b) ... and the deadline the waiter used is that same number.
+    assert evidence.waited_seconds is not None, (
+        f"the waiter left no record of how long it waited: {seen}"
+    )
+    assert evidence.waited_seconds <= budget + _DEADLINE_TOLERANCE_SECONDS, (
+        f"the waiter ran on {evidence.waited_seconds}s for a budget of "
+        f"{budget}s: the budget was adjusted a second time inside the "
+        f"waiter"
+    )
+    assert evidence.waited_seconds >= budget - _DEADLINE_TOLERANCE_SECONDS, (
+        f"the waiter ran on {evidence.waited_seconds}s for a budget of "
+        f"{budget}s: the deadline was shortened"
+    )
+
+
+def test_the_readiness_budget_ceiling_is_a_named_point(monkeypatch):
+    """The ceiling is a point a review can point at.
+
+    The upper bound of a declared readiness budget used to live
+    inline inside the calculation, so "the ceiling" was a number
+    buried in an expression -- something no review could cite by
+    name, and something a second copy of the same bound could
+    quietly drift away from.
+
+    So the bound is a named point of its own, and two things are
+    checked here: what that point answers, and that the calculation
+    actually consults it.  A named point that answers the right
+    number but is not the one the deadline is bounded by would pin
+    nothing at all -- so the second half of this case lowers the
+    named point and watches the deadline follow it down.
+    """
+    declared = _CEILING_BUDGET_SECONDS
+
+    assert sm._readiness_budget_ceiling(declared) == pytest.approx(
+        declared * sm._READY_TIMEOUT_MAX_FACTOR,
+    ), "the named ceiling is not the declared budget times the max factor"
+
+    # A host whose timing skew (8x) and load (3x) both want to widen
+    # the budget -- 24x, far past the ceiling -- still gets the
+    # declared budget times the max factor, and nothing more.
+    monkeypatch.setenv(sm.HOST_TIMING_SKEW_ENV, "8.0")
+    _saturated_host(monkeypatch)
+
+    assert sm._readiness_wait_budget_seconds(declared) == pytest.approx(
+        sm._readiness_budget_ceiling(declared),
+    ), "the effective deadline is not bounded by the named ceiling"
+
+    # And the named point is the one the deadline is bounded by: a
+    # ceiling lowered to another number lowers the deadline with it.
+    # A calculation carrying its own copy of the bound would answer
+    # the same as above and ignore this.
+    monkeypatch.setattr(
+        sm, "_readiness_budget_ceiling", lambda value: value * 1.5,
+    )
+    assert sm._readiness_wait_budget_seconds(declared) == pytest.approx(
+        declared * 1.5,
+    ), "the effective deadline ignores the named ceiling"
+
+
 def test_a_stop_never_signals_a_group_the_target_does_not_lead(
     tmp_path: Path, monkeypatch,
 ):
