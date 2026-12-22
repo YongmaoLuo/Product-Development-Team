@@ -293,11 +293,16 @@ def test_sibling_vp_keeps_progressing_while_a_rebuild_runs(
     arrivals: List[Dict[str, Any]] = []
 
     async def recording_run_once(self, key, factory):
+        # Record whether the rebuild had already FINISHED at the moment
+        # this VP reached the rebuild branch.  ``rebuild_started`` is
+        # NOT usable here: it is set by the rebuild thread, and with the
+        # shared freshness scan both VPs leave the check in the same
+        # loop turn — the sibling can reach ``run_once`` before the
+        # worker thread has set the event (observed on a 2-vCPU CI
+        # runner).  "Still in flight" is the property this test is
+        # about: the rebuild has not finished when the sibling arrives.
         arrivals.append({
-            "rebuild_running": (
-                probe.rebuild_started.is_set()
-                and not probe.rebuild_finished.is_set()
-            ),
+            "rebuild_finished": probe.rebuild_finished.is_set(),
         })
         return await original_run_once(self, key, factory)
 
@@ -363,11 +368,11 @@ def test_sibling_vp_keeps_progressing_while_a_rebuild_runs(
         f"both VPs must reach the rebuild branch (they share one stale "
         f"verdict); got {arrivals}"
     )
-    assert any(a["rebuild_running"] for a in arrivals), (
-        "no VP reached the rebuild branch while the rebuild was RUNNING — "
-        "the sibling was only scheduled after the build returned, which is "
-        "exactly the freeze this file is about. arrivals="
-        f"{arrivals}"
+    assert any(not a["rebuild_finished"] for a in arrivals[1:]), (
+        "the sibling VP reached the rebuild branch only AFTER the rebuild "
+        "had FINISHED — it was not scheduled while the build was in "
+        "flight, which is exactly the freeze this file is about. "
+        f"arrivals={arrivals}"
     )
     # The shared verdict is stale and the rebuild failed, so no VP may
     # reach its downstream sub-agent on a stale binary.
