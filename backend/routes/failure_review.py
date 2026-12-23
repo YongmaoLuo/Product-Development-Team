@@ -128,15 +128,14 @@ def get_failure_review(plan_id: str) -> Dict[str, Any]:
         raise HTTPException(404, REVIEW_NOT_FOUND_DETAIL)
 
     decision_id = str(review.get("decision_id") or "")
-    if decision_id:
-        state = _core.failure_review_state(plan_id, decision_id)
-        if state in (
-            _core.REVIEW_SETTLED,
-            _core.REVIEW_STALE,
-            _core.REVIEW_MISSING,
-            _core.REVIEW_FOREIGN,
-        ):
-            raise HTTPException(404, REVIEW_NOT_FOUND_DETAIL)
+    state = _core.failure_review_state(plan_id, decision_id)
+    if state in (
+        _core.REVIEW_SETTLED,
+        _core.REVIEW_STALE,
+        _core.REVIEW_MISSING,
+        _core.REVIEW_FOREIGN,
+    ):
+        raise HTTPException(404, REVIEW_NOT_FOUND_DETAIL)
 
     # ``read_review`` only answers with a record that carries all four
     # fields, so the reads below cannot fail on a missing key.

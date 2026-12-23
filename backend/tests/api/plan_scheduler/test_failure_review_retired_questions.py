@@ -46,6 +46,7 @@ import server  # noqa: E402
 from config_paths import resolve_state_db_path  # noqa: E402
 from failure_review import (  # noqa: E402
     FAILURE_REVIEW_FILENAME,
+    FAILURE_REVIEW_SOURCE,
     announce_failure,
 )
 from hitl.store import HitlStore  # noqa: E402
@@ -129,14 +130,54 @@ def _phase_in_db(plan_id: str) -> Optional[str]:
     return None if row is None else str(row[0])
 
 
+def _legacy_review_row(plan_id: str, plan_dir: Path, *, round: int = 1) -> str:
+    """A pending failure-review **decision**, the way the announcement used to write it.
+
+    2026-12-22: the announcement is a **record**, not a decision — it no
+    longer creates a pending HITL row.  The retirement machinery still
+    has to settle the rows that exist (the ones written before that
+    change), so the row is planted here and the sidecar is pointed at it.
+
+    The sidecar is rewritten with the row's own ``created_at``, because
+    the row is what the panel shows and the two must say the same thing.
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+
+    sidecar = plan_dir / FAILURE_REVIEW_FILENAME
+    record = json.loads(sidecar.read_text(encoding="utf-8"))
+    decision = create_decision(
+        DecisionRequest(
+            plan_id=plan_id,
+            source=FAILURE_REVIEW_SOURCE,
+            round=round,
+            question=str(record.get("question") or ""),
+            options=["ack"],
+            default_option="ack",
+        ),
+        plan_dir,
+        settle_unrouted=False,
+    )
+    record["decision_id"] = decision.decision_id
+    record["created_at"] = decision.created_at
+    sidecar.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    return decision.decision_id
+
+
 def _announce(plans_root: Path, *, phase: str = "failed") -> str:
-    """Announce the plan's failure, the way the workflow announces it."""
+    """Announce the plan's failure, the way the workflow announces it.
+
+    2026-12-22: the announcement no longer creates the decision — the
+    failure review is a **record**.  The row this file's tests retire is
+    planted the way the announcement used to write it, because that is
+    what the rows that already exist look like.
+    """
     plan_dir = plans_root / PLAN_ID
     plan_dir.mkdir(parents=True, exist_ok=True)
     _set_phase(PLAN_ID, phase)
-    decision_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
-    assert decision_id, "the failure must be announced as a decision"
-    return decision_id
+    record_id = announce_failure(PLAN_ID, plan_dir=plan_dir, round=1)
+    assert record_id, "the failure must be announced"
+    return _legacy_review_row(PLAN_ID, plan_dir, round=1)
 
 
 def _retire(plans_root: Path) -> str:

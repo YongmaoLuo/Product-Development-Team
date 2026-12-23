@@ -354,16 +354,20 @@ def test_a_run_that_is_not_running_announces_nothing(monkeypatch) -> None:
     )
 
 
-def test_the_announcement_leaves_a_sidecar_and_a_pending_decision(
+def test_the_announcement_leaves_a_sidecar_and_no_decision(
     isolated_plans_dir, monkeypatch
 ) -> None:
-    """真的走一遍：失败复盘落 ``failure_review.json``，决策是 pending。"""
+    """真的走一遍：失败复盘落 ``failure_review.json``，**不建**待答决策。
+
+    失败复盘不再是一条要人回答的 HITL 决策 —— 它只留下一份记录。
+    留一条只有一个 ``ack`` 选项的待答决策，会把一个不需要人做任何事
+    的失败挂在待答表里永远等下去。
+    """
     import server  # noqa: F401  — 先 wiring，routes.execution 才能 import
     import verification_loop
     from routes import execution as routes_execution
 
     from config_paths import resolve_state_db_path
-    from hitl.models import DecisionStatus
     from hitl.store import HitlStore
 
     monkeypatch.setattr(
@@ -383,5 +387,7 @@ def test_the_announcement_leaves_a_sidecar_and_a_pending_decision(
             for decision in store.list_by_plan(plan_id)
             if decision.source == "failure_review"
         ]
-    assert len(decisions) == 1, decisions
-    assert decisions[0].status == DecisionStatus.PENDING.value, decisions[0]
+    assert decisions == [], (
+        "the failure review created a HITL decision — it is a record, "
+        "not a question anybody has to answer"
+    )

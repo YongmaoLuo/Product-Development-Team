@@ -2789,8 +2789,41 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
     # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里最后一个
     # sha256 —— 是 `6ecdefa5ddfc643e4108c42fe6e4daa549eb8c1edc8049dba505d6c5dc913493`。
+    #
+    # 2026-12-22（同一次修复生成失败只问一条 HITL）：本次改动落在
+    # `backend/verification_loop.py` 的三处 ——
+    # `_ask_human_about_unusable_repair` 与 `_ask_human_about_dead_end_without_repair`
+    # 各多带一个 `question_family=REPAIR_UNUSABLE_QUESTION_FAMILY`（这两个提问点与
+    # orchestrator 的内容提问点、预算尾巴是**同一个修复生成事件**的四个视角：同一轮
+    # 里已经有开着的问题时，后来的视角不再问）；
+    # `_ask_human_about_repair_budget_exhausted` 多一个 `round_number` 形参，建决策
+    # 之前先查「这个计划这一轮是否已经有开着的问题」，并把那一轮写进决策行。
+    #
+    # 预算尾巴自己不知道轮次（它跑在循环结束之后），轮次由循环里新记的
+    # `_last_repair_generation_round` 带过来 —— 那是失败生成发生的那一轮，也就是
+    # 「同一个事件」的那一轮。原有的分支、顺序、以及那条被源码钉着的尾句
+    # （`_record_terminal("loop_stopped", "max_rounds_reached")`）一字未动。
+    #
+    # 改动该文件的提交清单因此新增一条（由 37 条增至 `共 38 条`），最新一条按本
+    # gate 的配对写法记为 `52a2d92b → dd850429d847`，与现钉值一致。前移的前后两端
+    # 都记在这里：基线由
+    # `6ecdefa5ddfc643e4108c42fe6e4daa549eb8c1edc8049dba505d6c5dc913493`（上一次
+    # 前移后的批准态）移到
+    # `dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3`。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到本次提交态哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里最后一个
+    # sha256 —— 是
+    # `dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3`。
+    #
+    # 这条记录住在**它所记的那次改动之后**的那个提交里 —— 写下记录的那一刻算不出
+    # 自己的提交号（提交号取决于内容，而内容里写着提交号），所以记录只能写在它
+    # 所记的那个提交之后；随后的 amend 改的是**本门禁文件**（账本、钉值与这段
+    # 记录），不改 `backend/verification_loop.py`，所以最终的单提交与它所记的
+    # `52a2d92b` 在该文件上逐字节相同 —— 两者同为上面那个
+    # `dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3`。
     "backend/verification_loop.py": (
-        "6ecdefa5ddfc643e4108c42fe6e4daa549eb8c1edc8049dba505d6c5dc913493"
+        "dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3"
     ),
 }
 
@@ -3885,7 +3918,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
-    "bf5c9273", "0a600d82",
+    "52a2d92b", "bf5c9273", "0a600d82",
     "71e34257", "58625558",
     "151c2eeb",
     "d1816432",

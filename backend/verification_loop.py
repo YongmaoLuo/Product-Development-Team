@@ -8143,6 +8143,7 @@ def _ask_human_about_unusable_repair(
     from verification.orchestrator import (
         REPAIR_UNUSABLE_DEFAULT_OPTION,
         REPAIR_UNUSABLE_OPTIONS,
+        REPAIR_UNUSABLE_QUESTION_FAMILY,
     )
 
     asker = getattr(orch, "_ask_a_human_about", None)
@@ -8181,6 +8182,12 @@ def _ask_human_about_unusable_repair(
             default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
             vp_id=None,
             check_open_question=False,
+            # 2026-12-22 — this question and the orchestrator's content
+            # question and the dead-end question are four views of ONE
+            # repair-generation event.  The family guard keeps the event
+            # to one question: while that question is open, this one is
+            # not asked again.
+            question_family=REPAIR_UNUSABLE_QUESTION_FAMILY,
             audit_event="verification_repair_unusable_decision_failed",
         ) or "")
     except Exception:  # noqa: BLE001 — a question is not a verdict
@@ -8212,6 +8219,7 @@ def _ask_human_about_dead_end_without_repair(
     from verification.orchestrator import (
         REPAIR_UNUSABLE_DEFAULT_OPTION,
         REPAIR_UNUSABLE_OPTIONS,
+        REPAIR_UNUSABLE_QUESTION_FAMILY,
     )
 
     asker = getattr(orch, "_ask_a_human_about", None)
@@ -8242,6 +8250,13 @@ def _ask_human_about_dead_end_without_repair(
             default_option="terminate_plan",
             vp_id=None,
             check_open_question=False,
+            # 2026-12-22 — one event, one question.  This branch, the
+            # orchestrator's content question and the loop's
+            # unusable-repair question are three views of the same
+            # repair-generation event, so the event reaches a human once.
+            # The event still reaches a human: this question is asked
+            # whenever no question of the family is open yet.
+            question_family=REPAIR_UNUSABLE_QUESTION_FAMILY,
             audit_event="verification_dead_end_decision_failed",
         ) or "")
     except Exception:  # noqa: BLE001 — a question is not a verdict
@@ -8255,6 +8270,7 @@ def _ask_human_about_dead_end_without_repair(
 
 def _ask_human_about_repair_budget_exhausted(
     plan_dir: Path, max_rounds: int, error: str, kind: Optional[str] = None,
+    round_number: Optional[int] = None,
 ) -> str:
     """Ask a human when the round budget ran out on a failing generator.
 
@@ -8265,6 +8281,19 @@ def _ask_human_about_repair_budget_exhausted(
     writer of ``plan_decisions``, so the question lands in the same table
     and reaches the operator through the same outlet. No notification code
     is added here.
+
+    2026-12-22 — **one event, one question.**  This tail is the fourth
+    view of the same repair-generation event the other three ask points
+    are views of, and it is the one that fires **after** them: by the
+    time the budget is spent, the round has already asked. So this
+    question is asked only when the family has no open question yet.
+
+    The question also carries the **round** the failed generation
+    belonged to (``round_number``).  The tail runs after the loop is over
+    and does not know a round of its own, so the round is the one the
+    failing generation happened in — that is what makes "the same round"
+    a fact rather than a guess, and it is what lets the family's guard
+    recognise the earlier question as the same event.
 
     Fail-open: a decision that cannot be created is logged and the
     terminal write proceeds. It is never swallowed silently.
@@ -8278,7 +8307,17 @@ def _ask_human_about_repair_budget_exhausted(
         REPAIR_UNUSABLE_DEFAULT_OPTION,
         REPAIR_UNUSABLE_OPTIONS,
         VERIFICATION_DECISION_SOURCE,
+        has_open_repair_generation_question,
     )
+
+    plan_id = Path(plan_dir).name
+    if has_open_repair_generation_question(plan_id, round_number):
+        _server.logger.info(
+            "[repair-hitl] plan=%s: the repair-generation question for "
+            "round %s is still open — the budget tail does not ask again",
+            plan_id, round_number,
+        )
+        return ""
 
     shape = (
         "the model answered with a reply that could not be turned into a "
@@ -8293,8 +8332,9 @@ def _ask_human_about_repair_budget_exhausted(
         f"should happen to this plan?"
     )
     request = DecisionRequest(
-        plan_id=Path(plan_dir).name,
+        plan_id=plan_id,
         source=VERIFICATION_DECISION_SOURCE,
+        round=round_number,
         question=question,
         options=list(REPAIR_UNUSABLE_OPTIONS),
         default_option=REPAIR_UNUSABLE_DEFAULT_OPTION,
@@ -8305,7 +8345,7 @@ def _ask_human_about_repair_budget_exhausted(
         _server.logger.exception(
             "[repair-hitl] could not ask about the exhausted repair "
             "budget for plan=%s — the terminal write proceeds as before",
-            Path(plan_dir).name,
+            plan_id,
         )
         return ""
     return str(getattr(decision, "decision_id", "") or "")
@@ -16645,6 +16685,13 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
         # anybody, which is the shape the 4-VP incident ended in.
         _last_repair_generation_error: Optional[str] = None
         _last_repair_generation_kind: Optional[str] = None
+        # 2026-12-22 — the round that failing generation happened in.
+        # The budget-exhausted tail runs after the loop is over and does
+        # not know a round of its own, so the round is remembered here:
+        # it is what makes "the same event" a fact rather than a guess,
+        # and it is what lets the question about this event recognise the
+        # earlier question about the same event as the same one.
+        _last_repair_generation_round: Optional[int] = None
 
         for round_num in range(start_round, max_rounds + 1):
             print(f"[Auto-Verification] Round {round_num}/{max_rounds}")
@@ -17418,6 +17465,7 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                         _last_repair_generation_kind = result.get(
                             "repair_generation_error_kind"
                         )
+                        _last_repair_generation_round = round_num
                         _repair_generation_failed(plan_id, _gen_error)
                         # 2026-09-17: "生成失败也是要重试的，
                         # 给一个重试的机会，跟任何的任务一样". A generation
@@ -17802,6 +17850,10 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
         _ask_human_about_repair_budget_exhausted(
             plan_dir, max_rounds,
             _last_repair_generation_error, _last_repair_generation_kind,
+            # 2026-12-22 — the round the failing generation happened in.
+            # The tail runs after the loop is over, so this is the only
+            # way it knows which event it is about.
+            _last_repair_generation_round,
         )
     # 2026-12-17: 这条尾巴上**不需要**再清一次活跃阶段。
     #

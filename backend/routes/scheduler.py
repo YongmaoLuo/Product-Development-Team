@@ -1787,20 +1787,19 @@ def _failure_review_payload(plan_id: str) -> Optional[Dict[str, Any]]:
         return None
 
     decision_id = str(review.get("decision_id") or "")
-    if decision_id:
-        state = failure_review_state(plan_id, decision_id)
-        if state in (
-            REVIEW_SETTLED,
-            REVIEW_STALE,
-            REVIEW_MISSING,
-            REVIEW_FOREIGN,
-        ):
-            # The question is not asked any more (settled), or it is
-            # about a state the plan has left (stale), or there is no
-            # such question (missing), or it is somebody else's question
-            # (foreign).  Either way it must not be handed out as
-            # something to answer.
-            return None
+    state = failure_review_state(plan_id, decision_id)
+    if state in (
+        REVIEW_SETTLED,
+        REVIEW_STALE,
+        REVIEW_MISSING,
+        REVIEW_FOREIGN,
+    ):
+        # The question is not asked any more (settled), or it is
+        # about a state the plan has left (stale), or there is no
+        # such question (missing), or it is somebody else's question
+        # (foreign).  Either way it must not be handed out as
+        # something to answer.
+        return None
 
     # ``read_review`` only answers with a record that carries all four
     # fields, so the reads below cannot fail on a missing key.  A field

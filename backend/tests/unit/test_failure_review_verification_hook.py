@@ -206,14 +206,15 @@ def test_the_announcement_sees_the_terminal_phase(monkeypatch) -> None:
 
 
 def test_a_terminal_failure_is_announced_for_real(isolated_plans_dir) -> None:
-    """终态失败真的被宣告：落旁路记录、建一条待答决策。
+    """终态失败真的被宣告：落旁路记录、**不建**待答决策。
 
     This is the production path, not a stub: the announcement goes
     through ``failure_review.announce_failure`` and therefore through
     the shared terminal-failure rule.
+
+    失败复盘是一条**记录**，不是一条要人回答的决策：待答表里不再有它。
     """
     from config_paths import resolve_state_db_path
-    from hitl.models import DecisionStatus
     from hitl.store import HitlStore
 
     plan_id = "p-real"
@@ -240,8 +241,10 @@ def test_a_terminal_failure_is_announced_for_real(isolated_plans_dir) -> None:
             for decision in store.list_by_plan(plan_id)
             if decision.source == "failure_review"
         ]
-    assert len(decisions) == 1, decisions
-    assert decisions[0].status == DecisionStatus.PENDING.value, decisions[0]
+    assert decisions == [], (
+        "the terminal failure created a HITL decision — the failure review "
+        "is a record, not a question anybody has to answer"
+    )
 
 
 # ---------------------------------------------------------------------------

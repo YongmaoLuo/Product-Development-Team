@@ -60,6 +60,7 @@ if str(_BACKEND_DIR) not in sys.path:
 from config_paths import resolve_state_db_path  # noqa: E402
 from failure_review import (  # noqa: E402
     FAILURE_REVIEW_FILENAME,
+    FAILURE_REVIEW_SOURCE,
     announce_failure,
     is_failure_terminal_phase,
 )
@@ -127,13 +128,48 @@ def _current_phase(plan_id: str) -> Optional[str]:
 def _announce(
     plan_id: str, plans_root: Path, *, round: int = 1, phase: str = "failed"
 ) -> str:
-    """Announce the plan's failure, the way the workflow announces it."""
+    """Announce the plan's failure, the way the workflow announces it.
+
+    2026-12-22: the announcement is a **record**, not a decision — the
+    return value is the record's id.
+    """
     plan_dir = plans_root / plan_id
     plan_dir.mkdir(parents=True, exist_ok=True)
     _set_phase(plan_id, phase)
-    decision_id = announce_failure(plan_id, plan_dir=plan_dir, round=round)
-    assert decision_id, "the failure must be announced as a decision"
-    return decision_id
+    record_id = announce_failure(plan_id, plan_dir=plan_dir, round=round)
+    assert record_id, "the failure must be announced"
+    return record_id
+
+
+def _review_row(
+    plan_id: str, plans_root: Path, *, round: int = 1, phase: str = "failed"
+) -> str:
+    """A pending failure-review **decision** for the plan.
+
+    2026-12-22: the announcement no longer creates one.  The retirement
+    machinery still has to settle the rows that exist — the ones written
+    before that change — so the row is written here the way the
+    announcement used to write it.
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+
+    plan_dir = plans_root / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _set_phase(plan_id, phase)
+    decision = create_decision(
+        DecisionRequest(
+            plan_id=plan_id,
+            source=FAILURE_REVIEW_SOURCE,
+            round=round,
+            question="[failure_review] 验证失败：登录接口 500",
+            options=["ack"],
+            default_option="ack",
+        ),
+        plan_dir,
+        settle_unrouted=False,
+    )
+    return decision.decision_id
 
 
 def _decision(decision_id: str) -> Any:
@@ -179,7 +215,7 @@ def test_the_transition_path_retires_the_review(plans_root: Path) -> None:
     这是 ``failed → queued`` 的形状 —— 生命周期门面的 ``requeue_plan`` 走的就是
     它：一条失败的计划被重新排队，它关于那次失败的复核就在这一刻过期了。
     """
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="failed")
     assert _decision(decision_id).status == "pending"
 
     plan_dir = plans_root / PLAN_ID
@@ -196,7 +232,7 @@ def test_the_forced_write_path_retires_the_review(plans_root: Path) -> None:
     ``failed`` / ``verification_loop_stopped`` 里拉出来。旧实现不退役，于是
     那条复核一直 pending，计划一直 ``hitl_pending``。
     """
-    decision_id = _announce(
+    decision_id = _review_row(
         PLAN_ID, plans_root, phase="verification_loop_stopped",
     )
     assert _decision(decision_id).status == "pending"
@@ -220,7 +256,7 @@ def test_the_routing_cas_path_retires_the_review(plans_root: Path) -> None:
     reset``（操作员把验证状态硬复位的那扇门），它把一条 ``stopped`` 的
     计划拨回 ``verification`` —— 于是那条 ``stopped`` 的失败复核过期了。
     """
-    decision_id = _announce(PLAN_ID, plans_root, phase="stopped")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="stopped")
     assert _decision(decision_id).status == "pending"
 
     from fastapi.testclient import TestClient
@@ -308,7 +344,7 @@ def test_the_scheduler_readoption_retires_the_review(plans_root: Path) -> None:
     from state_machine.db.connection import open as open_db
     from state_machine.db.schema import migrate
 
-    decision_id = _announce(PLAN_ID, plans_root, phase="stopped")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="stopped")
     assert _decision(decision_id).status == "pending"
 
     plan_dir = plans_root / PLAN_ID
@@ -361,7 +397,7 @@ def test_a_phase_write_that_did_not_land_does_not_retire_the_review(
         RoutingRepository,
     )
 
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="failed")
 
     def _refused(self, *args, **kwargs):
         raise ConflictError(
@@ -399,7 +435,7 @@ def test_the_retired_review_is_settled_and_not_answerable(
     """
     from hitl import service as hitl_service
 
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="failed")
     plan_dir = plans_root / PLAN_ID
     PlanState(plan_dir).force_set_phase("queued")
 
@@ -434,7 +470,7 @@ def test_a_failed_retirement_keeps_the_review_visible(
     from hitl import store as store_module
     from routes import scheduler
 
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="failed")
     _set_phase(PLAN_ID, "completed")
 
     def _refused(self, decision_id, note=""):
@@ -470,7 +506,7 @@ def test_a_legacy_plan_id_does_not_retire_another_plans_question(
     状态就是文件里的那个 —— 也就是说，文件里那个 plan_id 正是会被用的那个。
     """
     # A question about the **other** plan, announced properly.
-    other_decision = _announce(OTHER_PLAN_ID, plans_root, phase="failed")
+    other_decision = _review_row(OTHER_PLAN_ID, plans_root, phase="failed")
     assert _decision(other_decision).status == "pending"
 
     # This plan is a legacy plan: its state lives in the file, and the
@@ -503,7 +539,7 @@ def test_a_phase_with_stray_whitespace_is_still_a_failure_phase(
     读侧与通告侧都 ``strip``，退役侧原来用裸集合成员判断 —— ``' failed '``
     在读侧算失败、在退役侧不算，于是退役不触发。
     """
-    decision_id = _announce(PLAN_ID, plans_root, phase=" failed ")
+    decision_id = _review_row(PLAN_ID, plans_root, phase=" failed ")
     assert is_failure_terminal_phase(" failed ") is True
 
     from fastapi.testclient import TestClient
@@ -613,7 +649,7 @@ def test_the_execution_start_path_retires_the_review(
     project_dir = tmp_path / "project"
     project_dir.mkdir()
 
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="failed")
     assert _decision(decision_id).status == "pending"
     assert _has_pending_decision(PLAN_ID) is True
 
@@ -652,7 +688,7 @@ def test_the_rewind_path_retires_the_review(plans_root: Path) -> None:
     计划回退到 ``prd_generation``：``PlanState.reset_to`` 是一次相位写，旧
     实现不退役 —— 那条复核一直 pending，计划一直 ``hitl_pending``。
     """
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="failed")
     assert _decision(decision_id).status == "pending"
 
     plan_dir = plans_root / PLAN_ID
@@ -670,7 +706,7 @@ def test_a_rewind_that_did_not_land_does_not_retire_the_review(
     写没落库时库里还停在 ``failed``，读侧却把问题藏起来 —— 问题凭空消失，
     而且没有闸门挡着计划。退役只发生在写**确实落库**之后。
     """
-    decision_id = _announce(PLAN_ID, plans_root, phase="failed")
+    decision_id = _review_row(PLAN_ID, plans_root, phase="failed")
 
     plan_dir = plans_root / PLAN_ID
     state = PlanState(plan_dir)
