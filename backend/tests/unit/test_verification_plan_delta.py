@@ -187,6 +187,7 @@ def test_applied_vps_land_in_phase_one_with_audit_fields() -> None:
         "add": [{
             "title": "新行为验收", "reason": "repair-r1-02 引入",
             "verification_method": "code_review",
+            "expected_result": "审查对象：tests/security/example.py —— 判据",
             "test_command": "pytest tests/test_x.py -k test_y",
         }],
     }, plan)
@@ -206,8 +207,10 @@ def test_multiple_additions_get_distinct_ids() -> None:
     delta = parse_delta_payload({
         "add": [
             {"title": "a", "reason": "r1", "verification_method": "code_review",
+             "expected_result": "审查对象：tests/security/example_a.py —— 判据",
              "test_command": "pytest a"},
             {"title": "b", "reason": "r2", "verification_method": "code_review",
+             "expected_result": "审查对象：tests/security/example_b.py —— 判据",
              "test_command": "pytest b"},
         ],
     }, plan)
@@ -351,7 +354,8 @@ def test_allocator_never_emits_definitionless_id() -> None:
             {"title": "方法已退休的条目", "reason": "依据",
              "verification_method": "automated_test"},
             {"title": "完整的新增", "reason": "依据",
-             "verification_method": "code_review"},
+             "verification_method": "code_review",
+             "expected_result": "审查对象：tests/security/example.py —— 判据"},
         ],
         "obsolete": [],
     }, plan)
@@ -594,6 +598,7 @@ def test_added_vp_without_the_optional_execution_fields_stays_clean() -> None:
             "title": "代码审查",
             "reason": "本轮新增了批处理路径",
             "verification_method": "code_review",
+            "expected_result": "审查对象：tests/security/example.py —— 判据",
         }],
         "obsolete": [],
     }, plan), 5)
@@ -873,9 +878,11 @@ def test_round_two_delta_allocates_fresh_ids() -> None:
         round3,
         parse_delta_payload({"add": [
             {"title": "第一轮新增 A", "reason": "依据",
-             "verification_method": "code_review"},
+             "verification_method": "code_review",
+             "expected_result": "审查对象：tests/security/example_a.py —— 判据"},
             {"title": "第一轮新增 B", "reason": "依据",
-             "verification_method": "code_review"},
+             "verification_method": "code_review",
+             "expected_result": "审查对象：tests/security/example_b.py —— 判据"},
         ]}, round3),
         round_number=3,
     )
@@ -888,7 +895,8 @@ def test_round_two_delta_allocates_fresh_ids() -> None:
         round4,
         parse_delta_payload({"add": [
             {"title": "第二轮新增 C", "reason": "依据",
-             "verification_method": "code_review"},
+             "verification_method": "code_review",
+             "expected_result": "审查对象：tests/security/example_c.py —— 判据"},
         ]}, round4, reserved_ids=reserved),
         round_number=4,
         reserved_ids=reserved,
@@ -917,7 +925,8 @@ def test_delta_state_persists_allocated_vp_ids(tmp_path: Path) -> None:
         plan,
         parse_delta_payload(
             {"add": [{"title": "x", "reason": "依据",
-                      "verification_method": "code_review"}]},
+                      "verification_method": "code_review",
+                      "expected_result": "审查对象：tests/security/example_x.py —— 判据"}]},
             plan,
         ),
         round_number=3,
@@ -936,7 +945,8 @@ def test_delta_state_persists_allocated_vp_ids(tmp_path: Path) -> None:
         plan2,
         parse_delta_payload(
             {"add": [{"title": "y", "reason": "依据",
-                      "verification_method": "code_review"}]}, plan2,
+                      "verification_method": "code_review",
+                      "expected_result": "审查对象：tests/security/example_y.py —— 判据"}]}, plan2,
             reserved_ids=reserved,
         ),
         round_number=4,
@@ -977,6 +987,13 @@ def test_agent_delta_allocates_fresh_ids_across_rounds(tmp_path: Path) -> None:
 
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir()
+    # 2026-12-23：增量新增的 code_review 必须点名一个**仓库里真实存在**的
+    # 审查对象文件 —— 代理的 project_dir 就是 tmp_path，所以那个文件得真的
+    # 在那儿。
+    (tmp_path / "tests" / "security").mkdir(parents=True)
+    (tmp_path / "tests" / "security" / "example.py").write_text(
+        "# reviewed\n", encoding="utf-8",
+    )
     base = _plan(*[_vp(f"VP-{i:03d}") for i in range(1, 21)])
     plan_file = plan_dir / "verification_plan.json"
     plan_file.write_text(
@@ -995,6 +1012,9 @@ def test_agent_delta_allocates_fresh_ids_across_rounds(tmp_path: Path) -> None:
                     "title": "新增行为的验收",
                     "reason": "本轮新增了任务，当前没有 VP 覆盖它",
                     "verification_method": "code_review",
+                    "expected_result": (
+                        "审查对象：tests/security/example.py —— 判据"
+                    ),
                 }],
                 "obsolete": [],
             }
@@ -1188,8 +1208,17 @@ def test_apply_delta_rejects_full_ci_addition_without_ci_entry() -> None:
 def test_definition_gaps_existing_rules_unchanged() -> None:
     """加 ci_entry 这条判据**不能误伤**原有规则。
 
-    空标题、非法 method 照旧是 gap；api_test / code_review、以及给了入口的
-    full_ci 照旧是完整定义（gaps == []）。
+    空标题、非法 method 照旧是 gap；api_test、以及给了入口的 full_ci 照旧是
+    完整定义（gaps == []）。
+
+    ``code_review`` 自 2026-12-23 起多了一条：它的 ``expected_result`` 必须
+    点名审查对象文件（见下面那条新规则）。所以这里的 ``code_review`` 夹具
+    带着一条**点名到位**的判据 —— 它断言的是"别的规则没有误伤它"，不是"它
+    没有别的规则"。
+
+    ``require_code_review_target=True`` 是**开着**的：不打开的话，``code_review``
+    这一支的 ``gaps == []`` 就是白纸一句（规则 1 没跑，断言恒真），这条用例
+    什么也没钉住。
     """
     from verification_plan_delta import vp_definition_gaps
 
@@ -1210,7 +1239,8 @@ def test_definition_gaps_existing_rules_unchanged() -> None:
     for method in ("api_test", "code_review"):
         gaps = vp_definition_gaps({
             "id": "VP-902", "title": "一条普通验证点", "verification_method": method,
-        })
+            "expected_result": "审查对象：tests/security/example.py —— ① 判据",
+        }, require_code_review_target=True)
         assert gaps == [], (
             f"{method} needs no extra payload; got {gaps!r}"
         )
@@ -1373,4 +1403,492 @@ def test_a_repo_relative_entry_covering_the_named_script_still_lands() -> None:
     )
     assert new_vp["expected_result"] == "run_tests.sh 全绿", (
         "the declared criterion must survive the delta"
+    )
+
+
+# ---------------------------------------------------------------------------
+# code_review 的审查对象（2026-12-23）
+# ---------------------------------------------------------------------------
+#
+# 缺陷：增量新增的 code_review 验证点，``expected_result`` 里没有点名真正被
+# 审查的仓库文件（只写了函数名、``<fake>/...`` 占位路径，以及判据括号里顺带
+# 提到的工具脚本）。对题检查只以 ``expected_result`` 里**仓库中真实存在**的
+# 路径作为「审查对象」—— 于是那个工具脚本被当成了审查对象，裁决没写它的
+# 名字就被改判 FAILED。
+#
+# 修法在生成侧：不允许一条 code_review 的 expected_result 不点名审查对象
+# 文件。
+#
+# 生效面（2026-12-23 收窄）：这条规则**只在"新增 VP"的判据校验里**跑 ——
+# ``vp_definition_gaps(..., require_code_review_target=True)``，由
+# ``apply_delta`` 打开。分派护栏（``verification_agent.vp_dispatch_gaps``）
+# 走默认（关）：它校验的是**既有计划里的条目**，在那里跑这条规则等于追溯
+# 否决老计划（散文判据的旧 code_review VP 会被整批判成 criterion_defect）。
+
+#: 那条被误判的验证点（VP-042 形状）。
+VP_042_EXPECTED_RESULT = (
+    "审查权限隔离是否生效；判据⑤：工具脚本 scripts/ci/check_skips.py 也要看"
+)
+VP_042_TARGET_PATH = "tests/security/test_db_permissions.py"
+
+#: 一条 2026-12-23 之前写下的**散文**判据：没有点名任何仓库文件路径。
+#:
+#: 这就是既有计划里 code_review VP 的常见形状（content-hub 那份计划 22 条
+#: code_review 里有 18 条是它）。它必须**继续可分派** —— 规则只约束生成侧。
+LEGACY_PROSE_EXPECTED_RESULT = (
+    "citations.json 给出凭据服务的保存/查询实现出处：保存接口的响应体只含平台、"
+    "凭据类型、脱敏摘要、状态与更新时间，不含提交的明文 secret"
+)
+
+
+def _code_review_vp(expected_result: str = VP_042_EXPECTED_RESULT, **extra):
+    vp = {
+        "id": "VP-042",
+        "title": "数据库权限隔离",
+        "verification_method": "code_review",
+        "expected_result": expected_result,
+        "related_prd_criteria": VP_042_TARGET_PATH,
+    }
+    vp.update(extra)
+    return vp
+
+
+def test_a_code_review_point_that_names_no_review_target_is_a_gap() -> None:
+    """只写函数名/常量名 —— 没有点名审查对象文件。
+
+    这条判据跑起来时，框架不知道"这次到底审了谁"：对题检查会拿判据里恰好
+    存在的那个文件当审查对象，裁决没写它的名字就被改判 FAILED。
+
+    ``require_code_review_target=True`` —— 这条规则**只在生成侧**跑（见本节
+    顶上那段）。不传它就是默认关闭，判据不算 gap。
+    """
+    from verification_plan_delta import (
+        VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
+        vp_definition_gaps,
+    )
+
+    gaps = vp_definition_gaps(
+        _code_review_vp("check_db_permissions() 里的 DB_ROLE 判断是否正确"),
+        require_code_review_target=True,
+    )
+
+    assert any(
+        gap.startswith(VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET)
+        for gap in gaps
+    ), (
+        "a code_review criterion that names no review target is a gap; "
+        f"got {gaps!r}"
+    )
+
+
+def test_a_placeholder_path_is_not_a_review_target() -> None:
+    """``<fake>/...`` 这类仓库里不存在的占位路径不算点名。
+
+    正控：把同一个路径换成真实存在的仓库文件，同一条判据就完整了。
+    """
+    from verification_plan_delta import (
+        VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
+        vp_definition_gaps,
+    )
+
+    gaps = vp_definition_gaps(
+        _code_review_vp(
+            "审查对象：<fake>/tests/security/test_db_permissions.py —— ① 权限隔离",
+        ),
+        require_code_review_target=True,
+    )
+
+    assert any(
+        gap.startswith(VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET)
+        for gap in gaps
+    ), (
+        "a placeholder path is not a review target; got "
+        f"{gaps!r}"
+    )
+
+    # 正控：同样的形状，路径是真的。
+    ok = vp_definition_gaps(
+        _code_review_vp(
+            "审查对象：tests/security/test_db_permissions.py —— ① 权限隔离",
+        ),
+        require_code_review_target=True,
+    )
+    assert ok == [], (
+        f"naming a real repo path is a complete definition; got {ok!r}"
+    )
+
+
+def test_the_vp_042_shape_is_refused_when_it_names_only_a_tool_script() -> None:
+    """VP-042 形状：判据里顺带提到的工具脚本被当成了审查对象。
+
+    它**真实存在**，所以只按"点名了一个仓库路径"来判是拦不住它的 —— 真正
+    拦住它的是第二条规则：审查对象必须落在**本轮改动范围**内。
+    """
+    from verification_plan_delta import (
+        VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
+        vp_definition_gaps,
+    )
+
+    gaps = vp_definition_gaps(
+        _code_review_vp(),
+        target_paths=[VP_042_TARGET_PATH],
+        require_code_review_target=True,
+    )
+
+    assert any(
+        gap.startswith(VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET)
+        for gap in gaps
+    ), (
+        "naming a file this round did not touch is a gap; got "
+        f"{gaps!r}"
+    )
+    assert any("本轮改动" in gap for gap in gaps), (
+        f"the gap must say the target is out of this round's scope; got "
+        f"{gaps!r}"
+    )
+
+
+def test_the_vp_042_shape_passes_once_it_names_the_changed_file() -> None:
+    """正控：点名本轮真的改了的那个文件，这条判据就完整了。"""
+    from verification_plan_delta import vp_definition_gaps
+
+    gaps = vp_definition_gaps(
+        _code_review_vp(
+            "审查对象：tests/security/test_db_permissions.py —— ① 权限隔离",
+        ),
+        target_paths=[VP_042_TARGET_PATH],
+        require_code_review_target=True,
+    )
+
+    assert gaps == [], (
+        f"naming the file this round changed is a complete definition; got "
+        f"{gaps!r}"
+    )
+
+
+def test_without_target_paths_only_the_first_rule_applies() -> None:
+    """没给本轮改动范围时，只跑第一条规则 —— 第二条需要"本轮改了什么"。
+
+    规则 1（点名审查对象）与规则 2（审查对象落在本轮改动范围内）不是一回事：
+    规则 2 的前提是调用方知道本轮改了哪些文件，没给 ``target_paths`` 时它
+    就没有依据，不该拦。
+
+    规则 1 仍然跑 —— 它是**生成侧**的约束（``require_code_review_target``）。
+    """
+    from verification_plan_delta import vp_definition_gaps
+
+    # 规则 2 不跑：点名了真实存在的路径，但没给本轮改动范围 → 不是 gap。
+    ok = vp_definition_gaps(
+        _code_review_vp(
+            "审查对象：tests/security/test_db_permissions.py —— ① 权限隔离",
+        ),
+        require_code_review_target=True,
+    )
+    assert ok == [], (
+        "without target_paths rule 2 does not apply, and rule 1 is "
+        f"satisfied here; got {ok!r}"
+    )
+
+    # 规则 1 仍然跑：点不到名 → 还是 gap。
+    gaps = vp_definition_gaps(
+        _code_review_vp("check_db_permissions() 里的 DB_ROLE 判断是否正确"),
+        require_code_review_target=True,
+    )
+    assert any(
+        "code_review_no_review_target" in gap for gap in gaps
+    ), (
+        "without target_paths rule 1 still applies; got "
+        f"{gaps!r}"
+    )
+
+
+def test_a_review_target_that_does_not_exist_in_the_repo_is_not_a_target(
+    tmp_path: Path,
+) -> None:
+    """给了仓库根时，点名的路径必须在仓库里**真实存在**。
+
+    正控：同一个路径在仓库里真的存在，同一条判据就完整了。
+    """
+    from verification_plan_delta import vp_definition_gaps
+
+    repo = tmp_path / "repo"
+    (repo / "tests" / "security").mkdir(parents=True)
+    (repo / "tests" / "security" / "test_db_permissions.py").write_text(
+        "# real\n", encoding="utf-8",
+    )
+
+    missing = vp_definition_gaps(
+        _code_review_vp(
+            "审查对象：tests/security/test_not_there.py —— ① 权限隔离",
+        ),
+        repo_root=repo,
+        require_code_review_target=True,
+    )
+    assert missing, (
+        "a path that does not exist in the repo is not a review target; got "
+        f"{missing!r}"
+    )
+
+    present = vp_definition_gaps(
+        _code_review_vp(
+            "审查对象：tests/security/test_db_permissions.py —— ① 权限隔离",
+        ),
+        repo_root=repo,
+        require_code_review_target=True,
+    )
+    assert present == [], (
+        f"a path that exists in the repo is a review target; got {present!r}"
+    )
+
+
+def test_apply_delta_refuses_a_code_review_point_with_no_review_target() -> None:
+    """点不到名的 code_review —— 连号都拿不到（发号之前拦下）。
+
+    与"缺 ci_entry 的 full_ci"同级：定义不完整就不该占号（占了号却不落进
+    计划的占位，就是分配账本上的一个洞）。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "数据库权限隔离审查",
+            "reason": "repair-r1-02 改了权限校验，需要审一遍",
+            "verification_method": "code_review",
+            "expected_result": VP_042_EXPECTED_RESULT,
+        }],
+        "obsolete": [],
+    }, plan)
+
+    summary = apply_delta(
+        plan, delta, round_number=2,
+        target_paths=[VP_042_TARGET_PATH],
+    )
+
+    assert summary["added"] == [], (
+        "a code_review point that names no review target must not land in "
+        f"the plan; got {summary!r}"
+    )
+    assert [vp["id"] for vp in plan["verification_points"]] == ["VP-001"], (
+        "a refused addition must not consume a VP id"
+    )
+    assert summary["allocated_vp_ids"] == [], (
+        "the id ledger must not record an id that was never handed out"
+    )
+    assert len(summary["rejected_definitionless"]) == 1, (
+        f"the rejection must leave a trace; got "
+        f"{summary['rejected_definitionless']!r}"
+    )
+    gaps = summary["rejected_definitionless"][0]["gaps"]
+    assert any("审查对象" in gap for gap in gaps), (
+        f"the rejection must say the review target is missing; got {gaps!r}"
+    )
+
+
+def test_apply_delta_lands_a_code_review_point_that_names_the_target() -> None:
+    """正控：点名到位的 code_review 照旧拿号落进计划。
+
+    新规则不许把合法的判据也拒掉 —— 拒掉合法的增量，计划就永远长不出该长
+    的验证点。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "数据库权限隔离审查",
+            "reason": "repair-r1-02 改了权限校验，需要审一遍",
+            "verification_method": "code_review",
+            "expected_result": (
+                "审查对象：tests/security/test_db_permissions.py —— ① 权限隔离"
+            ),
+        }],
+        "obsolete": [],
+    }, plan)
+
+    summary = apply_delta(
+        plan, delta, round_number=2,
+        target_paths=[VP_042_TARGET_PATH],
+    )
+
+    assert len(summary["added"]) == 1, (
+        f"a code_review addition that names its target is runnable; got "
+        f"{summary!r}"
+    )
+    new_vp = plan["verification_points"][-1]
+    assert new_vp["verification_method"] == "code_review"
+    assert VP_042_TARGET_PATH in new_vp["expected_result"]
+
+
+def test_the_other_methods_are_not_touched_by_the_review_target_rule() -> None:
+    """api_test / full_ci 不受新规则影响。
+
+    负控：新规则只对 code_review 生效 —— 别的方法的判据里没有仓库路径，
+    也不该因此被判成 gap。开关**打开**着（生成侧就是这个状态）。
+    """
+    from verification_plan_delta import vp_definition_gaps
+
+    api = vp_definition_gaps({
+        "id": "VP-101", "title": "一条接口验收", "verification_method": "api_test",
+        "request": {"method": "GET", "url": "http://x/y"},
+        "assertions": [{"name": "状态码", "status": 200}],
+    }, target_paths=[VP_042_TARGET_PATH], require_code_review_target=True)
+    assert api == [], f"api_test is untouched by the review-target rule; got {api!r}"
+
+    ci = vp_definition_gaps({
+        "id": "VP-102", "title": "整仓门禁", "verification_method": "full_ci",
+        "ci_entry": LOCAL_CI_ENTRY,
+    }, target_paths=[VP_042_TARGET_PATH], require_code_review_target=True)
+    assert ci == [], f"full_ci is untouched by the review-target rule; got {ci!r}"
+
+
+def test_a_legacy_prose_code_review_point_is_not_retroactively_refused() -> None:
+    """旧计划里的散文判据**不追溯**否决 —— 但新增时仍被拒。
+
+    这条规则的目标是**生成侧**：新生成的 ``code_review`` 必须点名审查对象。
+    它一旦在**分派护栏**上生效（``vp_dispatch_gaps`` 走的是同一个判据），
+    就会把既有计划里的旧式散文 VP 整批判成 BLOCKED / criterion_defect ——
+    content-hub 那份计划 22 条 code_review 里有 18 条是散文判据。
+
+    负控：分派不被拦（默认判据 + 真正的分派护栏）。
+    正控：同一条 VP 走 ``apply_delta`` 新增时仍被拒（生成侧仍拦）。
+    """
+    from verification_agent import vp_dispatch_gaps
+    from verification_plan_delta import (
+        VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
+        apply_delta,
+        parse_delta_payload,
+        vp_definition_gaps,
+    )
+
+    legacy = _code_review_vp(LEGACY_PROSE_EXPECTED_RESULT)
+
+    # 负控（分派路径）：默认判据不跑规则 1。
+    assert vp_definition_gaps(dict(legacy)) == [], (
+        "the default judgement must not refuse a legacy prose code_review; "
+        f"got {vp_definition_gaps(dict(legacy))!r}"
+    )
+
+    # 负控（真正的分派护栏）：老计划里的旧 VP 照常可分派。
+    dispatch_gaps = vp_dispatch_gaps(
+        dict(legacy), {"VP-042": dict(legacy)},
+    )
+    assert dispatch_gaps == [], (
+        "the dispatch guard must not refuse a legacy prose code_review; "
+        f"got {dispatch_gaps!r}"
+    )
+
+    # 正控（生成侧）：同一条判据**新增**时仍被拒 —— 它连号都拿不到。
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "凭据服务审查",
+            "reason": "本轮改了凭据服务，需要审一遍",
+            "verification_method": "code_review",
+            "expected_result": LEGACY_PROSE_EXPECTED_RESULT,
+        }],
+        "obsolete": [],
+    }, plan)
+
+    summary = apply_delta(plan, delta, round_number=2)
+
+    assert summary["added"] == [], (
+        "a newly added code_review must still name its review target; "
+        f"got {summary!r}"
+    )
+    assert summary["allocated_vp_ids"] == [], (
+        "a refused addition must not consume a VP id"
+    )
+    assert len(summary["rejected_definitionless"]) == 1, (
+        f"the rejection must leave a trace; got "
+        f"{summary['rejected_definitionless']!r}"
+    )
+    gaps = summary["rejected_definitionless"][0]["gaps"]
+    assert any(
+        gap.startswith(VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET)
+        for gap in gaps
+    ), (
+        f"the rejection must name the missing review target; got {gaps!r}"
+    )
+
+
+def test_build_delta_prompt_shows_the_files_to_modify_of_the_new_tasks() -> None:
+    """任务清单里必须带 ``files_to_modify``。
+
+    增量 LLM 看不见本轮改了哪个文件，就只能猜 —— 或者写一个 ``<fake>/...``
+    占位路径。"点名审查对象"这条硬规则无从遵守。
+    """
+    from verification_plan_delta import build_delta_prompt
+
+    prompt = build_delta_prompt(
+        _plan(),
+        [{
+            "id": "repair-r1-02",
+            "title": "修权限隔离",
+            "description": "把权限校验补上",
+            "files_to_modify": [
+                "tests/security/test_db_permissions.py",
+                "backend/security.py",
+            ],
+        }],
+        [],
+        round_number=2,
+    )
+
+    assert "files_to_modify" in prompt, prompt[-1500:]
+    assert "tests/security/test_db_permissions.py" in prompt, prompt[-1500:]
+    assert "backend/security.py" in prompt, prompt[-1500:]
+
+
+def test_build_delta_prompt_tolerates_a_task_without_files_to_modify() -> None:
+    """任务没声明 ``files_to_modify`` 时不报错 —— 只是少一列。"""
+    from verification_plan_delta import build_delta_prompt
+
+    prompt = build_delta_prompt(
+        _plan(),
+        [{"id": "repair-r1-02", "title": "修权限隔离", "description": "补上校验"}],
+        [],
+        round_number=2,
+    )
+
+    assert "repair-r1-02" in prompt
+    assert "修权限隔离" in prompt
+
+
+def test_the_delta_system_prompt_states_the_code_review_review_target_rule() -> None:
+    """增量提示词必须教这条规则 —— 模型看不到的规则不会被遵守。"""
+    from verification_plan_delta import DELTA_SYSTEM_PROMPT
+
+    assert "code_review" in DELTA_SYSTEM_PROMPT
+    assert "审查对象" in DELTA_SYSTEM_PROMPT, (
+        "the delta prompt must tell the model to name the review target"
+    )
+    # 负向约束也要写进去：占位路径与"顺带提到的工具脚本"都不算点名。
+    assert "占位" in DELTA_SYSTEM_PROMPT, (
+        "the delta prompt must say a placeholder path is not a review target"
+    )
+    assert "顺带" in DELTA_SYSTEM_PROMPT, (
+        "the delta prompt must say a tool script mentioned in passing is not "
+        "a review target"
+    )
+    # 示例的形状：JSON schema 里的 expected_result 必须点名审查对象。
+    assert '"expected_result": "审查对象：' in DELTA_SYSTEM_PROMPT, (
+        "the JSON example must show the named-review-target shape"
+    )
+
+
+def test_the_verification_plan_system_prompt_states_the_same_rule() -> None:
+    """初始计划路径（``prompts.py``）必须说同一件事。
+
+    两条生成路径（初始计划 / 增量）产出的是同一种验证点 —— 规则不一样，
+    就会出现"初始计划写对了、增量写错了"的缝。
+    """
+    from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
+
+    assert "code_review" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "审查对象" in VERIFICATION_PLAN_SYSTEM_PROMPT, (
+        "the plan prompt must tell the model to name the review target"
+    )
+    assert "占位" in VERIFICATION_PLAN_SYSTEM_PROMPT, (
+        "the plan prompt must say a placeholder path is not a review target"
     )

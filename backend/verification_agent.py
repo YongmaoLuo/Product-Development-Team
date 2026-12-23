@@ -417,6 +417,13 @@ def vp_dispatch_gaps(
         )
         return gaps
     from verification_plan_delta import vp_definition_gaps
+    # 2026-12-23：``require_code_review_target`` **不传**（默认关）。
+    #
+    # 那条规则（``code_review`` 的 ``expected_result`` 必须点名审查对象文件）
+    # 是**生成侧**约束，由 ``apply_delta`` 在发号之前打开。在这里打开等于
+    # **追溯**否决既有计划：一条 2026-12-23 之前写下的散文判据（"citations.json
+    # 给出……出处"）会被整批判成 BLOCKED / criterion_defect，把老计划打死。
+    # 那些旧 VP 本来就因为 ``_expected_paths`` 为空而跳过对题检查，不会误判。
     gaps.extend(vp_definition_gaps(entry))
     return gaps
 
@@ -4002,6 +4009,11 @@ class JudgmentChunkInvalid(Exception):
     The reason is carried, not just the message: the second ask tells
     the model **what** was wrong with the first answer, so the second
     answer can be right.
+
+    ``raw_snippet`` carries the **original answer** (truncated) so a
+    failure can be located without re-running the round: "the model
+    answered with a bare verdict" and "the model answered with
+    ``{"id": ...}``" are the same failure only if you can see the answer.
     """
 
     def __init__(
@@ -4014,6 +4026,7 @@ class JudgmentChunkInvalid(Exception):
         invented_ids: Optional[Iterable[str]] = None,
         duplicate_ids: Optional[Iterable[str]] = None,
         document: Optional[Mapping[str, Any]] = None,
+        raw_snippet: str = "",
     ) -> None:
         super().__init__(message)
         self.reason = str(reason or message)
@@ -4028,6 +4041,7 @@ class JudgmentChunkInvalid(Exception):
         self.document: Optional[Dict[str, Any]] = (
             dict(document) if isinstance(document, Mapping) else None
         )
+        self.raw_snippet = str(raw_snippet or "")
 
 
 class JudgmentChunkFailed(Exception):
@@ -4037,6 +4051,9 @@ class JudgmentChunkFailed(Exception):
     deterministic report built from the executor's own results — whole,
     and authoritative — with the evidence of what went missing
     travelling with it (the same shape the merge refusal carries).
+
+    ``raw_snippet`` is the last answer this chunk produced (truncated),
+    so the failure can be located after the fact.
     """
 
     def __init__(
@@ -4049,6 +4066,7 @@ class JudgmentChunkFailed(Exception):
         duplicate_ids: Optional[Iterable[str]] = None,
         entries: Optional[Iterable[Mapping[str, Any]]] = None,
         merge_evidence: Optional[Dict[str, Any]] = None,
+        raw_snippet: str = "",
     ) -> None:
         super().__init__(message)
         self.chunk_ids = [str(vp_id) for vp_id in (chunk_ids or [])]
@@ -4059,6 +4077,7 @@ class JudgmentChunkFailed(Exception):
         self.merge_evidence: Optional[Dict[str, Any]] = (
             dict(merge_evidence) if merge_evidence else None
         )
+        self.raw_snippet = str(raw_snippet or "")
 
 
 def _chunk_judgment_items(
@@ -4109,6 +4128,87 @@ def _chunk_judgment_items(
     if current:
         chunks.append(current)
     return chunks
+
+
+#: How much of a bad answer is kept for the record.
+#:
+#: A chunk that never came back whole is a fact the operator has to be able
+#: to locate later — but the answer itself can be tens of kilobytes, and a
+#: log line that carries all of it is unreadable.  A truncated snippet is
+#: the compromise: enough to see the **shape** of what came back (a bare
+#: verdict? a truncated document? a wall of prose?), not enough to flood
+#: the log.
+JUDGMENT_CHUNK_RAW_SNIPPET_LIMIT = 800
+
+
+def _raw_snippet(value: Any, limit: int = JUDGMENT_CHUNK_RAW_SNIPPET_LIMIT) -> str:
+    """A short, printable excerpt of an answer that failed the contract.
+
+    ``repr`` of the answer, truncated to ``limit`` characters.  The
+    truncation is on the **whole** string (the result never exceeds the
+    limit), so a caller can rely on the length.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 - a bad answer must not raise here
+        text = "<unrepresentable answer>"
+    if len(text) > limit:
+        return text[: max(0, limit - 1)] + "…"
+    return text
+
+
+def _normalize_judgment_chunk_answer(
+    response: Any,
+    chunk_ids: Iterable[str],
+) -> Tuple[Any, bool]:
+    """Wrap the reasonable variants of one answer into a chunk document.
+
+    A chunk is asked for one JSON **document** carrying its verdicts, but
+    the same answer arrives in more than one shape.  Two of them are the
+    same answer wearing different clothes:
+
+    * a **bare verdict** — ``{"id": ..., "status": ..., ...}`` instead of
+      ``{"verification_results": [ ... ]}``.  This is what a truncated
+      answer gets cut down to, and it is also what a model writes when it
+      answers the one verdict it was asked about and forgets the envelope.
+    * a **top-level array** — ``[ {...}, {...} ]``: the verdicts, without
+      the wrapper.
+
+    Both are wrapped into the document shape and then checked by the
+    ordinary rules (ids covered, statuses known, fields of the right
+    type).  A bare verdict is only accepted when the chunk asked about
+    **exactly one** id and the answer is about **that** id — a bare
+    verdict for a multi-id chunk is the truncated-answer shape, and
+    accepting it would silently drop the other ids.
+
+    Returns:
+        ``(answer, wrapped)`` — the answer to check, and whether it was
+        wrapped.  A wrapped answer carries no extra top-level fields of
+        its own, so nothing extra travels with it into the report.
+    """
+    expected = [str(vp_id) for vp_id in (chunk_ids or [])]
+
+    if isinstance(response, Mapping):
+        if "verification_results" in response:
+            return response, False
+        # A bare verdict: it names an id and a status.
+        if "id" in response and "status" in response:
+            answer_id = str(response.get("id") or "").strip().upper()
+            if len(expected) == 1 and answer_id == expected[0].strip().upper():
+                return {"verification_results": [dict(response)]}, True
+        return response, False
+
+    if isinstance(response, list):
+        if all(
+            isinstance(item, Mapping) and "id" in item
+            for item in response
+        ):
+            return {
+                "verification_results": [dict(item) for item in response],
+            }, True
+        return response, False
+
+    return response, False
 
 
 def _validate_judgment_chunk(
@@ -4165,6 +4265,17 @@ def _validate_judgment_chunk(
     # entry from a real one — the same rule the report layer reads.
     scope_known = bool(scope)
 
+    # 2026-12-23：形状归一化在**校验之前**。
+    #
+    # 裸 verdict（``{"id": ..., "status": ...}``）与顶层数组是"同一种答案的
+    # 合理变体" —— 它们与 chunk 文档说的是同一件事，只是没带信封。归一化把
+    # 它们包成 chunk 文档，之后的 id / status / 字段类型规则**一条都不改**。
+    #
+    # 片段留痕用的是**原始**回答（归一化之前）：留痕的用途是"当时到底回来
+    # 了什么"，包起来之后就看不到那个形状了。
+    raw_snippet = _raw_snippet(response)
+    response, wrapped = _normalize_judgment_chunk_answer(response, expected)
+
     if not isinstance(response, Mapping):
         raise JudgmentChunkInvalid(
             "judgment chunk answer is not a JSON object (got {})".format(
@@ -4172,6 +4283,7 @@ def _validate_judgment_chunk(
             ),
             reason="答案的顶层必须是一个 JSON 对象",
             chunk_ids=expected,
+            raw_snippet=raw_snippet,
         )
 
     raw_entries = response.get("verification_results")
@@ -4179,8 +4291,9 @@ def _validate_judgment_chunk(
     # answered with something else — a **verdict** where a chunk
     # document was asked for (``{"id": ..., "status": ..., "raw": ...}``)
     # — is not a chunk document, and none of its keys travel with the
-    # report.
-    carries_verdicts = "verification_results" in response
+    # report.  (A bare verdict for a **single-id** chunk is the one
+    # exception: it is wrapped by the normalization above.)
+    carries_verdicts = ("verification_results" in response) and not wrapped
     if raw_entries is None and not expected:
         # A chunk with nothing to judge may answer with a document that
         # carries no verdicts at all: there is no verdict to lose.
@@ -4190,6 +4303,7 @@ def _validate_judgment_chunk(
             "judgment chunk answer has no 'verification_results' array",
             reason="答案必须带一个 verification_results 数组",
             chunk_ids=expected,
+            raw_snippet=raw_snippet,
         )
 
     deviations = response.get("requirement_deviations")
@@ -4205,6 +4319,7 @@ def _validate_judgment_chunk(
                 "object: {}".format(raw),
                 reason="verification_results 的每一项都必须是一个 JSON 对象",
                 chunk_ids=expected,
+                raw_snippet=raw_snippet,
             )
         vp_id = str(raw.get("id") or "").strip()
         if not vp_id:
@@ -4212,6 +4327,7 @@ def _validate_judgment_chunk(
                 "judgment chunk answer carries a verdict with no id",
                 reason="每一条判定都必须写明它判的是哪个 id",
                 chunk_ids=expected,
+                raw_snippet=raw_snippet,
             )
         status = str(raw.get("status") or "").strip().upper()
         if vp_id in allowed and status not in JUDGMENT_CHUNK_ALLOWED_STATUSES:
@@ -4229,6 +4345,7 @@ def _validate_judgment_chunk(
                     )
                 ),
                 chunk_ids=expected,
+                raw_snippet=raw_snippet,
             )
         entry = dict(raw)
         entry["id"] = vp_id
@@ -4247,6 +4364,7 @@ def _validate_judgment_chunk(
                     "{}".format(field, vp_id),
                     reason="{} 必须是一段文字".format(field),
                     chunk_ids=expected,
+                    raw_snippet=raw_snippet,
                 )
         entries.append(entry)
         seen.append(vp_id)
@@ -4283,6 +4401,7 @@ def _validate_judgment_chunk(
             chunk_ids=expected,
             duplicate_ids=duplicates,
             document=document,
+            raw_snippet=raw_snippet,
         )
     if missing:
         raise JudgmentChunkInvalid(
@@ -4293,6 +4412,7 @@ def _validate_judgment_chunk(
             chunk_ids=expected,
             missing_ids=missing,
             document=document,
+            raw_snippet=raw_snippet,
         )
     if invented:
         raise JudgmentChunkInvalid(
@@ -4302,6 +4422,7 @@ def _validate_judgment_chunk(
             chunk_ids=expected,
             invented_ids=invented,
             document=document,
+            raw_snippet=raw_snippet,
         )
 
     if scope_known:
@@ -8294,6 +8415,7 @@ class Orchestrator:
                 merge_allocated_ids,
                 parse_delta_payload,
                 save_delta_state,
+                task_files_to_modify,
             )
 
             state = load_delta_state(self.plan_dir)
@@ -8342,6 +8464,18 @@ class Orchestrator:
                 return {}
 
             acceptance = collect_acceptance(self.plan_dir)
+            # 2026-12-23：本轮新增任务改过的文件（``files_to_modify`` 的并集）。
+            #
+            # 它是"这次到底改了谁"的唯一事实，也是 ``code_review`` 审查对象
+            # 的**范围**：一条 ``code_review`` 的 ``expected_result`` 必须点名
+            # 一个**本轮真的改了**的仓库文件 —— 点名了判据括号里顺带提到的
+            # 工具脚本，对题检查会拿那个脚本当审查对象，裁决没写它的名字就被
+            # 改判 FAILED。
+            target_paths: List[str] = []
+            for task in new_tasks:
+                for path in task_files_to_modify(task):
+                    if path not in target_paths:
+                        target_paths.append(path)
             raw = self.coding_tool.query_json(
                 prompt=build_delta_prompt(
                     plan_data, new_tasks, acceptance, round_number,
@@ -8371,6 +8505,8 @@ class Orchestrator:
                     expected_digest=expected_digest,
                     avoid_ids=avoid_ids,
                     reserved_ids=reserved,
+                    target_paths=target_paths,
+                    repo_root=self.project_dir,
                 )
             except PlanDeltaPersistError as exc:
                 # 这次增量**没有**落盘（写失败，或计划在评估期间被外部改写）。
@@ -18131,6 +18267,12 @@ class Orchestrator:
         ask = prompt
         last_error: Optional[JudgmentChunkInvalid] = None
         last_entries: List[Dict[str, Any]] = []
+        # 2026-12-23：这一块**最后一次**回来的原始回答（截断）。
+        #
+        # 判据层拿到的是"形状不对"的信号，光有信号定位不了问题 —— 得看得见
+        # 当时到底回来了什么（裸 verdict？截断的文档？一大段散文？）。片段
+        # 跟着失败一路带到顶层日志，排查时不必复跑整轮。
+        last_snippet: str = ""
 
         for attempt in range(max(1, JUDGMENT_CHUNK_MAX_ATTEMPTS)):
             try:
@@ -18143,11 +18285,13 @@ class Orchestrator:
                 # The answer was not JSON at all — a truncation the
                 # local repair could not close.  It is **this chunk's**
                 # problem, not the round's: the chunk is asked again.
+                last_snippet = _raw_snippet(getattr(exc, "doc", "") or exc)
                 last_error = JudgmentChunkInvalid(
                     "judgment chunk answer was not parseable JSON: "
                     "{}".format(exc),
                     reason="答案不是可解析的 JSON",
                     chunk_ids=chunk_ids,
+                    raw_snippet=last_snippet,
                 )
                 last_entries = []
             else:
@@ -18157,6 +18301,7 @@ class Orchestrator:
                     )
                 except JudgmentChunkInvalid as exc:
                     last_error = exc
+                    last_snippet = exc.raw_snippet or _raw_snippet(response)
                     last_entries = list(
                         (exc.document or {}).get("verification_results") or []
                     )
@@ -18190,14 +18335,17 @@ class Orchestrator:
                 )
 
         raise JudgmentChunkFailed(
-            "judgment chunk never came back whole: {}".format(
+            "judgment chunk never came back whole: {}{}".format(
                 last_error if last_error is not None else "unknown",
+                "（原始回答片段：{}）".format(last_snippet)
+                if last_snippet else "",
             ),
             chunk_ids=chunk_ids,
             missing_ids=list(last_error.missing_ids) if last_error else [],
             invented_ids=list(last_error.invented_ids) if last_error else [],
             duplicate_ids=list(last_error.duplicate_ids) if last_error else [],
             entries=last_entries,
+            raw_snippet=last_snippet,
         )
 
     def _query_judgment_prompts(
