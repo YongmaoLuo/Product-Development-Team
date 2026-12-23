@@ -982,6 +982,7 @@ def test_chain4_judgment_82_results_complete(state_db, plan_dir):
     assert sorted(carried) == sorted(result["id"] for result in results), (
         "every id must go out exactly once"
     )
+    chunks = agent._judgment_chunks(loaded)
 
     report = agent.generate_verification_report()
 
@@ -1017,8 +1018,8 @@ def test_chain4_judgment_82_results_complete(state_db, plan_dir):
     assert merge["actual_count"] == RESULT_COUNT, (
         f"the merge must come back with every result (got {merge!r})"
     )
-    assert merge["batch_count"] == len(batches), (
-        f"the merge must record how many batches the round was judged in "
+    assert merge["batch_count"] == len(chunks), (
+        f"the merge must record how many chunks the round was judged in "
         f"(got {merge!r})"
     )
 

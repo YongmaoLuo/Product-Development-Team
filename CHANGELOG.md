@@ -373,6 +373,51 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification round is judged in small blocks, and the framework
+  assembles the report (`backend/verification_agent.py`,
+  `backend/prompts.py`).**
+  The round's 98 results used to go out as three batches (48 / 39 / 11),
+  and each batch asked the model for **one whole report**. One answer of
+  37-59KB of characters is past the output token limit: two of the three
+  runs hit it, the CLI resumed, and the resumed half was concatenated onto
+  the truncated first half. The parser then cut the first *inner* object it
+  could pair up out of that broken document, so the round received a single
+  verdict (`{"id", "status", "actual_result", "evidence"}`) where it expected
+  a report — and three rounds in a row died on
+  `Missing required field: overall_status` and fell back to a deterministic
+  report.
+  **The model is now asked for one small block at a time, and the framework
+  assembles the JSON.** The round's results are cut into chunks of at most
+  four verification points (`JUDGMENT_CHUNK_MAX_ITEMS`, with a character
+  budget and a retry budget beside it — all three are named constants), each
+  chunk is asked on its own, and each chunk's answer is checked on its own:
+  its top level must be the chunk document, its ids must be exactly the
+  chunk's ids, and each verdict's status must be one the framework knows.
+  The report's outer layer — `overall_status`, `summary` and the roll-up of
+  the requirement deviations — is now **computed by the framework** from the
+  entries (the same derivation the accounting layer uses, so the entries
+  stay the evidence); the model is asked for verdicts, not for a verdict
+  about the verdicts.
+  **A bad block costs that block.** A chunk that comes back truncated,
+  malformed, short of the ids it was asked about, or carrying a made-up
+  status is asked again **by itself**, with the reason in the second ask;
+  the chunks that already came back whole keep their verdicts, and the
+  round is not started over. Only when that chunk's own retries are
+  exhausted does the round fall back to the deterministic report built from
+  the executor's own results — whole, and with the evidence of what never
+  came back travelling with it. A truncated-and-resumed answer (the
+  concatenation the CLI produces) is no longer mistaken for a valid one: it
+  fails the chunk's shape check, and the chunk is asked again.
+  **The existing guardrails keep their semantics**: `_drop_unasked_verdicts`
+  still drops a criterion the round never asked about (the chunk is asked
+  again first, and an id that keeps coming back is dropped rather than
+  thrown away with the round), the verdict-set completeness check still
+  refuses a short set, and `_seal_single_batch_judgment` /
+  `_merge_judgment_parts` / `_derive_overall_status` /
+  `_attach_failed_assertions` / `_persist_fallback_report` are unchanged.
+  The judgment prompt's **rules and evidence rules are unchanged**; only its
+  output format is rewritten for the new protocol.
+
 - **A verification round's progress reaches the database while the round is
   still running, and the cross-round reuse judgement is a stage of its own
   (`backend/routes/verification.py`, `backend/executor_facts.py`,
