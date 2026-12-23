@@ -64,6 +64,9 @@ pytestmark = pytest.mark.integration
 # Helpers
 # ---------------------------------------------------------------------------
 
+#: 那条被审查的仓库文件（2026-12-23 起，code_review 必须点名它）。
+REVIEW_TARGET = "tests/security/example.py"
+
 
 def _vp(vp_id: str, **extra: Any) -> Dict[str, Any]:
     """一条最小可用的 VP。
@@ -71,13 +74,16 @@ def _vp(vp_id: str, **extra: Any) -> Dict[str, Any]:
     方法用 ``code_review``：它在 ``SUPPORTED_METHODS`` 里，但不像 ``api_test``
     那样要过 request/assertions 的 schema —— 于是本模块测的是"增量能不能
     落盘"，而不是"增量会不会被 api schema 门禁挑掉"。
+
+    2026-12-23：``code_review`` 的 ``expected_result`` 必须点名**审查对象
+    文件**（仓库里真实存在、相对仓库根）—— 否则它在发号之前就拿不到号。
     """
     vp: Dict[str, Any] = {
         "id": vp_id,
         "title": f"验证点 {vp_id}",
         "verification_method": "code_review",
         "related_prd_criteria": "验收标准 1",
-        "expected_result": "审查通过",
+        "expected_result": f"审查对象：{REVIEW_TARGET} —— 审查通过",
         "verification_phase": 1,
     }
     vp.update(extra)
@@ -133,7 +139,7 @@ def _replacement_payload(replacement_for: str = "VP-001") -> Dict[str, Any]:
             "title": "替换判据：审查新接口的鉴权分支",
             "verification_method": "code_review",
             "related_prd_criteria": "验收标准 1",
-            "expected_result": "审查通过",
+            "expected_result": f"审查对象：{REVIEW_TARGET} —— 审查通过",
             "reason": f"替换 {replacement_for}：原判据与实现不一致",
             "replacement_for": replacement_for,
         }],
@@ -236,6 +242,12 @@ def _seed_plan_dir(tmp_path: Path) -> tuple[Path, Path]:
     plan_dir.mkdir(parents=True, exist_ok=True)
     project_dir = tmp_path / "project"
     project_dir.mkdir(parents=True, exist_ok=True)
+    # 2026-12-23：增量新增的 code_review 必须点名一个**仓库里真实存在**的
+    # 审查对象文件 —— 代理的 project_dir 就是这里，所以那个文件得真的在。
+    (project_dir / "tests" / "security").mkdir(parents=True, exist_ok=True)
+    (project_dir / "tests" / "security" / "example.py").write_text(
+        "# reviewed\n", encoding="utf-8",
+    )
 
     _write_plan(plan_dir, {
         "plan_id": "p-1",

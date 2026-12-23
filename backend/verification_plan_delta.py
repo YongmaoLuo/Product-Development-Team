@@ -163,6 +163,26 @@ VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH = (
     "vp_definition_gap_code_ci_entry_semantic_mismatch"
 )
 
+#: 2026-12-23：``code_review`` 的 ``expected_result`` 没有点名**审查对象文件**。
+#:
+#: 对题检查（``verification_evidence.verdict_subject_mismatch``）只以
+#: ``expected_result`` 里**仓库中真实存在**的路径作为「这次到底审了谁」——
+#: ``covers_paths`` 只是范围，不是权威数据源。于是判据里只写了函数名、
+#: ``<fake>/...`` 占位路径、或者在判据括号里顺带提到的工具脚本时，那条工具
+#: 脚本就被当成了审查对象，裁决没写它的名字就被改判 FAILED。
+#:
+#: 修法在**生成侧**：一条 ``code_review`` 的 ``expected_result`` 必须点名审查
+#: 对象文件路径。判据写不出来（点不到名）就不该发号 —— 与"缺 ci_entry 的
+#: ``full_ci``"同级。
+#:
+#: 生效面：**只在"新增 VP"的判据校验里**（``vp_definition_gaps`` 的
+#: ``require_code_review_target=True``，由 :func:`apply_delta` 打开）。
+#: 分派护栏（:func:`verification_agent.vp_dispatch_gaps`）走默认（关）——
+#: 它校验的是既有计划里的条目，在那里跑这条规则等于追溯否决老计划。
+VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET = (
+    "vp_definition_gap_code_code_review_no_review_target"
+)
+
 #: 全部 gap code —— 供"每条 gap 都带一个已知 code"这类自检用。
 VP_DEFINITION_GAP_CODES: FrozenSet[str] = frozenset({
     VP_DEFINITION_GAP_CODE_MISSING_TITLE,
@@ -171,6 +191,7 @@ VP_DEFINITION_GAP_CODES: FrozenSet[str] = frozenset({
     VP_DEFINITION_GAP_CODE_CI_ENTRY_MISSING,
     VP_DEFINITION_GAP_CODE_CI_ENTRY_ABSOLUTE_PATH,
     VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH,
+    VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
 })
 
 #: 增量新增的条目里，**原样**搬进新 VP 的可选字段（骨架之外的判据载荷）。
@@ -269,6 +290,24 @@ def collect_new_tasks(
     all_ids = [str(t.get("id")) for t in tasks if t.get("id") is not None]
     fresh = [t for t in tasks if str(t.get("id")) not in seen]
     return fresh, all_ids
+
+
+def task_files_to_modify(task: Dict[str, Any]) -> List[str]:
+    """一个任务声明的 ``files_to_modify``（字符串、去重、保序）。
+
+    字段缺失、为空、不是列表、里面有非字符串 —— 都**不报错**，只是拿不到
+    路径。一条任务没有声明改动文件时，"审查对象必须是本轮改的文件"这件事
+    就没有依据，框架不该因此崩掉。
+    """
+    raw = (task or {}).get("files_to_modify")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    paths: List[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if text and text not in paths:
+            paths.append(text)
+    return paths
 
 
 def collect_acceptance(plan_dir: Path) -> List[str]:
@@ -408,7 +447,13 @@ def _absolute_script_tokens(command: str) -> List[str]:
     return tokens
 
 
-def vp_definition_gaps(vp: Dict[str, Any]) -> List[str]:
+def vp_definition_gaps(
+    vp: Dict[str, Any],
+    *,
+    target_paths: Optional[Iterable[str]] = None,
+    repo_root: Optional[Any] = None,
+    require_code_review_target: bool = False,
+) -> List[str]:
     """这条 VP 还差什么才能算一条**完整**的定义（空列表 = 完整）。
 
     "完整"是执行器能判它的最低要求：**有标题**（说清要断言什么），
@@ -458,6 +503,31 @@ def vp_definition_gaps(vp: Dict[str, Any]) -> List[str]:
 
     只读词汇表，不改任何东西 —— VP 的声明字段不可变：判据写错或缺失时由
     操作者重新表达，执行器不替它发明。
+
+    ``target_paths`` 与 ``repo_root`` 是 **2026-12-23** 加的两个可选参数 ——
+    签名向后兼容（不传就还是那一个参数）：
+
+    * ``target_paths`` —— 本轮新增任务的 ``files_to_modify`` 并集。给了它，
+      ``code_review`` 的审查对象还必须**落在本轮改动范围内**（见
+      :func:`_code_review_target_gaps` 的规则 2）。不给就不跑规则 2。
+    * ``repo_root`` —— 仓库根。给了它，``code_review`` 点名的路径还必须在
+      仓库里**真实存在**（规则 1）。不给就只认路径形状。
+
+    ``require_code_review_target``（2026-12-23，默认 ``False``）是**规则 1
+    本身的开关**：它管的是"code_review 的 ``expected_result`` 必须点名审查
+    对象文件"这条**生成侧**约束要不要跑。
+
+    * **只有新增 VP 的判据校验会把它打开**（:func:`apply_delta` 传
+      ``True``）—— 新生成的 ``code_review`` 必须点名审查对象，写不出来就
+      不该发号。
+    * **分派护栏不打开它**（:func:`verification_agent.vp_dispatch_gaps` 走
+      默认）。它校验的是**既有计划里的条目**：把规则 1 用在那里等于**追溯**
+      否决老计划 —— 一条 2026-12-23 之前写下的散文判据（"citations.json
+      给出……出处"）会被整批判成 BLOCKED / criterion_defect，把老计划打死。
+      这些旧 VP 本来就因为 ``_expected_paths`` 为空而跳过对题检查，不会
+      误判。
+
+    所以这条规则的生效面是**生成侧**，不是"所有 code_review"。
     """
     from verification_subagent import SUPPORTED_METHODS
 
@@ -531,6 +601,28 @@ def vp_definition_gaps(vp: Dict[str, Any]) -> List[str]:
             # 审计**fail-open**（失败/超时/拿不准都不拦），只有明确判
             # ``consistent: false`` 且带引用才产出 gap
             # （:data:`VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH`）。
+    elif method == "code_review":
+        # 2026-12-23：审查对象必须由 ``expected_result`` 点名 ——
+        # **只在"新增 VP"的判据校验里生效**（``require_code_review_target``）。
+        #
+        # 判据是验收判据 —— 它说审的是谁，框架就按它对题。点名不到位时，
+        # 对题检查会拿判据里**恰好存在**的那个文件（往往是判据括号里顺带提到
+        # 的工具脚本）当审查对象，于是裁决没写那个名字就被改判 FAILED。
+        # 与"缺 ci_entry 的 full_ci"同级：点不到名就不该发号。
+        #
+        # 为什么**不**在分派护栏上跑这条规则：分派护栏
+        # （``verification_agent.vp_dispatch_gaps``）校验的是**既有计划里
+        # 的条目**。在那里跑等于**追溯**否决老计划 —— 一条 2026-12-23 之前
+        # 写下的散文判据（"citations.json 给出……出处"）会被整批判成
+        # BLOCKED / criterion_defect，把老计划打死。那些旧 VP 本来就因为
+        # ``_expected_paths`` 为空而跳过对题检查，不会误判。
+        #
+        # 目标只约束**生成侧**（新生成的 code_review 必须点名审查对象），
+        # 不追溯否决既有 plan 的旧 VP。
+        if require_code_review_target:
+            gaps.extend(_code_review_target_gaps(
+                vp, target_paths=target_paths, repo_root=repo_root,
+            ))
     return gaps
 
 
@@ -596,6 +688,156 @@ def _api_test_assertion_gaps(vp: Dict[str, Any]) -> List[str]:
                 VP_DEFINITION_GAP_CODE_API_TEST_ASSERTION,
                 f"assertions[{index}].{reason}",
             ))
+    return gaps
+
+
+# ---------------------------------------------------------------------------
+# code_review 的审查对象（2026-12-23）
+# ---------------------------------------------------------------------------
+#
+# 审查对象由 ``expected_result`` 点名 —— 判据是验收判据，它说审的是谁，框架
+# 就按它对题。``covers_paths`` 只是**范围**（这条 VP 管哪一片代码），不是
+# 权威数据源，所以生成侧必须把审查对象写进判据本身。
+#
+# 下面这套抽取只认**仓库相对**的文件路径形状：带目录、带扩展名
+# （``tests/security/test_db_permissions.py``、``scripts/ci/check_skips.py``）。
+# 不算的：
+#
+# * ``<fake>/...`` 这类**占位路径** —— 尖括号里不是真文件；
+# * 裸文件名（``x.py``）—— 没有目录，说不清是仓库里的哪个文件；
+# * 绝对路径（``/usr/lib/x.py``）—— 那是某台机器上的路径。
+#
+# 抽取逻辑是独立的一份小实现，**不 import** ``verification_evidence``：那个
+# 模块是**读侧**（对题检查），本模块是**写侧**（判据校验），两者各自演进 ——
+# 让写侧依赖读侧，会把一条读侧的改动变成写侧的改动，也把一个本不该有的依赖
+# 引进判据下发这条路。
+_REVIEW_TARGET_RUN_RE = re.compile(r"[A-Za-z0-9_.\-/<>]+")
+_REVIEW_TARGET_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
+
+
+def _review_target_paths(text: str) -> List[str]:
+    """``text`` 里点名的**仓库相对**文件路径（去重、保序）。
+
+    形状是"带目录、带扩展名"的路径（见上面的说明）。下面这些**不算**：
+
+    * ``<fake>/...`` 之类的占位路径（整段含尖括号 → 丢掉）；
+    * 裸文件名（没有目录）；
+    * 绝对路径与带 ``..`` 的路径（不是仓库相对路径）。
+    """
+    paths: List[str] = []
+    for match in _REVIEW_TARGET_RUN_RE.finditer(text or ""):
+        candidate = match.group(0).strip().rstrip(".-")
+        while candidate.startswith("./"):
+            candidate = candidate[2:]
+        if not candidate or candidate.startswith("/"):
+            continue
+        segments = candidate.split("/")
+        if any("<" in segment or ">" in segment for segment in segments):
+            continue
+        if any(segment in ("", ".", "..") for segment in segments):
+            continue
+        if len(segments) < 2:
+            continue
+        if not _REVIEW_TARGET_EXT_RE.search(segments[-1]):
+            continue
+        if candidate not in paths:
+            paths.append(candidate)
+    return paths
+
+
+def _normalize_repo_path(value: Any) -> str:
+    """一条路径的**比较用**写法：统一 ``/``、去首尾 ``./`` 与末尾 ``/``。"""
+    text = str(value or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.rstrip("/")
+
+
+def _path_hits_target(named: str, target: str) -> bool:
+    """``named`` 点名的文件算不算命中 ``target``（本轮改动的文件）。
+
+    命中 = 两条路径**相等**，或者一条是另一条的**目录前缀**（点名了目录下的
+    文件，或点名了目录本身）。
+    """
+    left = _normalize_repo_path(named).lower()
+    right = _normalize_repo_path(target).lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return left.startswith(right + "/") or right.startswith(left + "/")
+
+
+def _repo_path_exists(repo_root: Any, relative: str) -> bool:
+    """``relative`` 是不是 ``repo_root`` 下**真实存在**的文件。"""
+    if repo_root is None:
+        return False
+    try:
+        root = Path(str(repo_root)).resolve()
+        target = (root / relative).resolve()
+        target.relative_to(root)
+    except (ValueError, OSError, RuntimeError, TypeError):
+        return False
+    return target.exists()
+
+
+def _code_review_target_gaps(
+    vp: Dict[str, Any],
+    *,
+    target_paths: Optional[Iterable[str]] = None,
+    repo_root: Optional[Any] = None,
+) -> List[str]:
+    """``code_review`` 的 ``expected_result`` 有没有点名审查对象文件。
+
+    两条规则：
+
+    1. **点名**：``expected_result`` 里至少有一个仓库相对的文件路径
+       （``tests/security/test_db_permissions.py`` 这种形状）。给了
+       ``repo_root`` 时，那条路径还必须在仓库里**真实存在** —— 写一个不存在的
+       路径不算点名。
+    2. **点在范围内**：调用方给了 ``target_paths``（本轮新增任务的
+       ``files_to_modify`` 并集）时，点名的路径里至少有一个要**落在本轮改动
+       范围内**。点了一个真实存在、但本轮根本没改的文件，等于审错了对象。
+
+    没有 ``target_paths`` 时只跑规则 1 —— 规则 2 需要"本轮改了什么"这个
+    事实，没有它就不该拦。
+    """
+    gaps: List[str] = []
+    named = _review_target_paths(str(vp.get("expected_result") or ""))
+    if repo_root is not None:
+        named = [
+            path for path in named if _repo_path_exists(repo_root, path)
+        ]
+    if not named:
+        gaps.append(_gap(
+            VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
+            "code_review 的 expected_result 必须点名审查对象文件路径"
+            "（仓库内、相对仓库根的真实文件，形如"
+            "「审查对象：tests/security/example.py」）；"
+            "只写函数名/常量名、<占位>/... 这类不存在的路径，"
+            "或在判据括号里顺带提到某个工具脚本，都不算点名审查对象",
+        ))
+        return gaps
+
+    targets = [
+        str(target).strip()
+        for target in (target_paths or [])
+        if str(target or "").strip()
+    ]
+    if not targets:
+        return gaps
+    if not any(
+        _path_hits_target(path, target)
+        for path in named
+        for target in targets
+    ):
+        gaps.append(_gap(
+            VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
+            "code_review 的 expected_result 点名的审查对象不在本轮改动范围内："
+            "点名了 {}，本轮改动的是 {}".format(
+                "、".join(named), "、".join(targets),
+            ),
+        ))
     return gaps
 
 
@@ -710,6 +952,25 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
     把它整条拒掉（"缺 ci_entry"），连一个 id 都拿不到。写一条对项目 CI
     适配脚本的调用（例如 `bash scripts/ci_gate.sh`），不要写内联复合命令。
 
+11. **`code_review` 的 `expected_result` 必须点名审查对象文件**。一条
+    `code_review` 的 `expected_result` 要**以审查对象开头**：先写清被审查的
+    **仓库内文件路径**（相对仓库根，取自本轮新增任务的 `files_to_modify`），
+    再写逐条判据。例如：
+
+    `"expected_result": "审查对象：tests/security/example.py —— ① …；② …"`
+
+    下面这些**都不算**点名审查对象：
+
+    - 只写函数名 / 常量名（`check_db_permissions()`、`DB_ROLE`）；
+    - `<fake>/...` 这类**仓库里根本不存在的占位路径**；
+    - 在判据的括号里**顺带提到**某个工具脚本（`scripts/ci/check_skips.py`）。
+
+    框架只以 `expected_result` 里点名的**仓库中真实存在的文件**作为「这次
+    到底审了谁」—— 点错了对象，裁决就会因为"没提到那个文件"而被改判
+    FAILED。审查对象必须是**仓库里真实存在**、且属于**本轮改动范围**的
+    文件；点不到名（或点名了本轮根本没改的文件）的 `code_review`，它连 id
+    都拿不到。
+
 输出必须是**纯 JSON**（不要 markdown 代码块）：
 
 {{
@@ -720,7 +981,7 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
       "verification_method": "api_test|code_review|ui_validation|e2e|full_ci",
       "verification_phase": 1,
       "priority": "medium",
-      "expected_result": "预期结果",
+      "expected_result": "审查对象：tests/security/example.py —— 逐条判据写在这里",  // code_review 的形状：必须点名审查对象文件
       "reason": "为什么现在需要新增它（依据）",
       "request": {{                      // api_test 必填
         "method": "GET",
@@ -785,10 +1046,20 @@ def build_delta_prompt(
             # 2026-10-24：描述**不再截断**。描述是「新增必须有依据」的依据
             # 来源：截断到 200 字，增量 LLM 只能猜一个请求规格出来，而不是照
             # 着任务真正要求的接口写 —— 于是新增的 api_test 拿不到判据载荷。
-            lines.append(
+            #
+            # 2026-12-23：带上 ``files_to_modify``。一条 `code_review` 的
+            # `expected_result` 必须点名**审查对象文件**，而审查对象就是本轮
+            # 改的那个文件 —— 增量 LLM 看不见它，就只能猜（或者写一个
+            # `<fake>/...` 占位路径）。任务清单里没有这一列时，"点名审查
+            # 对象"这条硬规则根本无从遵守。
+            line = (
                 f"- {task.get('id')}｜{str(task.get('title', ''))[:80]}"
                 f"｜{str(task.get('description', ''))}"
             )
+            files = task_files_to_modify(task)
+            if files:
+                line += "｜files_to_modify: {}".format(", ".join(files))
+            lines.append(line)
     else:
         lines.append("（无）")
     lines.append("")
@@ -928,6 +1199,8 @@ def apply_delta(
     reserved_ids: Optional[Iterable[str]] = None,
     *,
     avoid_ids: Iterable[str] = (),
+    target_paths: Optional[Iterable[str]] = None,
+    repo_root: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """就地应用增量，返回可写日志的摘要。
 
@@ -949,6 +1222,16 @@ def apply_delta(
     不落进计划，也不占掉一个 id。理由见 :func:`vp_definition_gaps`：号已经
     发出去了、条目却被整条丢掉，会在分配账本上留下一个"有 id、无定义"的
     占位，而执行器对这种条目没有分派前校验，会按缺省方法把它派出去。
+
+    ``target_paths``（本轮新增任务的 ``files_to_modify`` 并集）与
+    ``repo_root`` 透传给 :func:`vp_definition_gaps` —— 2026-12-23 起，
+    ``code_review`` 的审查对象必须点名**本轮真的改了**的那个文件。
+
+    这是**生成侧**的入口，所以 ``vp_definition_gaps`` 的
+    ``require_code_review_target`` 在这里恒为 ``True``：**新生成**的
+    ``code_review`` 必须点名审查对象，写不出来就拿不到号。分派护栏
+    （:func:`verification_agent.vp_dispatch_gaps`）不走这条路，它校验既有
+    计划里的条目，那条规则在它那里保持关闭（不追溯否决老计划）。
     """
     points = plan_data.setdefault("verification_points", [])
     summary: Dict[str, Any] = {
@@ -1006,7 +1289,20 @@ def apply_delta(
         # 分派前校验 —— 它按缺省方法把这条空壳派给了 coding tool，整轮取消
         # 后被记成 FAILED。缺定义的条目现在连号都拿不到：它既不落进计划，
         # 也不占掉一个 id。
-        gaps = vp_definition_gaps(vp)
+        # 2026-12-23：**新增** VP 走生成侧约束 ——
+        # ``code_review`` 的 ``expected_result`` 必须点名审查对象文件。
+        #
+        # ``require_code_review_target=True`` 是这条规则**唯一**的开关：
+        # 分派护栏（``verification_agent.vp_dispatch_gaps``）走的是同一个
+        # 判据，但它校验的是**既有计划里的条目**，在那里跑这条规则等于
+        # 追溯否决老计划（散文判据的旧 code_review VP 会被整批判成
+        # criterion_defect）。这里只管**新生成**的条目。
+        gaps = vp_definition_gaps(
+            vp,
+            target_paths=target_paths,
+            repo_root=repo_root,
+            require_code_review_target=True,
+        )
         if gaps:
             summary["rejected_definitionless"].append({
                 "title": vp["title"],
@@ -1150,6 +1446,8 @@ def apply_delta_persisted(
     expected_digest: Optional[str] = None,
     avoid_ids: Iterable[str] = (),
     reserved_ids: Optional[Iterable[str]] = None,
+    target_paths: Optional[Iterable[str]] = None,
+    repo_root: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """把一次增量**原子地**落到 ``plan_file``；失败时内存不领先磁盘。
 
@@ -1197,6 +1495,16 @@ def apply_delta_persisted(
         reserved_ids: 历轮分配出去、但不在计划里的 id（占位集合）。与
             ``avoid_ids`` 取并集 —— 两者说的是同一件事的两种读法：占位用来
             拒绝"复用旧号"，账本用来避开"发过的号"。
+        target_paths: 本轮新增任务的 ``files_to_modify`` 并集。透传给
+            :func:`vp_definition_gaps`：``code_review`` 的审查对象必须点名
+            **本轮真的改了**的那个文件（2026-12-23）。
+        repo_root: 仓库根。透传给 :func:`vp_definition_gaps`：`code_review`
+            点名的路径必须在仓库里真实存在。
+
+    这里**不需要**（也不提供）"要不要点名审查对象"的开关：``apply_delta``
+    是**新增 VP 的入口**，那条生成侧约束在它里面恒为开。分派护栏
+    （:func:`verification_agent.vp_dispatch_gaps`）不走这里，它校验既有计划
+    里的条目，那条规则在它那里保持关闭（不追溯否决老计划）。
 
     Returns:
         可写日志的摘要（与 :func:`apply_delta` 同一个形状）：``added`` /
@@ -1224,6 +1532,7 @@ def apply_delta_persisted(
         summary = apply_delta(
             candidate, delta, round_number, avoid_ids=avoid,
             reserved_ids=reserved_ids,
+            target_paths=target_paths, repo_root=repo_root,
         )
     except Exception as exc:
         raise PlanDeltaPersistError(f"应用增量失败：{exc}") from exc

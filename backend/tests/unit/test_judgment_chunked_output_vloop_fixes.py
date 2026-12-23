@@ -58,6 +58,7 @@ from verification_agent import (  # noqa: E402
     JUDGMENT_CHUNK_ALLOWED_STATUSES,
     JUDGMENT_CHUNK_MAX_ATTEMPTS,
     JUDGMENT_CHUNK_MAX_ITEMS,
+    JudgmentChunkFailed,
     JudgmentChunkInvalid,
     Orchestrator,
     _validate_judgment_chunk,
@@ -550,13 +551,45 @@ def test_the_truncated_plus_resumed_answer_is_not_read_as_a_chunk(
     assert ids == ["VP-001", "VP-002"], ids
 
 
-def test_a_verdict_shaped_document_is_not_a_chunk_document():
-    """The inner object is not a chunk answer.
+def test_a_verdict_shaped_document_is_normalized_into_a_chunk_document():
+    """The inner object is a verdict **about the one id the chunk asked**.
 
     ``{"id": ..., "status": ..., "actual_result": ..., "evidence": ...}``
-    is a **verdict**, not the chunk document that carries verdicts.  The
-    chunk contract is about the document's top level, so this is a bad
-    chunk — not a chunk with one verdict in it.
+    is a verdict, and a chunk that asked about **exactly one** id can be
+    answered by exactly that verdict.  It is the same answer as the chunk
+    document, without the envelope — so it is normalized into one and
+    checked by the ordinary rules (the id must be the chunk's, the status
+    must be known, the fields must be text).
+    """
+    inner = {
+        "id": "VP-001",
+        "status": "PASSED",
+        "actual_result": "ok",
+        "evidence": "log line",
+    }
+
+    document = _validate_judgment_chunk(inner, ["VP-001"])
+
+    entries = document["verification_results"]
+    assert len(entries) == 1, entries
+    assert entries[0]["id"] == "VP-001", entries
+    assert entries[0]["status"] == "PASSED", entries
+    # The verdict's own fields survive the normalization.
+    assert entries[0]["actual_result"] == "ok", entries
+    assert entries[0]["evidence"] == "log line", entries
+
+
+def test_a_bare_verdict_for_a_multi_id_chunk_is_still_a_bad_chunk():
+    """A multi-id chunk is not answered by one bare verdict.
+
+    A chunk that carries several ids needs a verdict for **each** of
+    them.  A bare verdict is what a truncated answer gets cut down to,
+    and accepting it for a multi-id chunk would silently drop the other
+    ids — the round would seal a judgment about part of its evidence.
+
+    This is the negative control the truncated-and-resumed answer relies
+    on: that answer parses into a bare verdict, and the chunk it belongs
+    to carries two ids, so it must be refused.
     """
     inner = {
         "id": "VP-001",
@@ -566,10 +599,150 @@ def test_a_verdict_shaped_document_is_not_a_chunk_document():
     }
 
     with pytest.raises(JudgmentChunkInvalid) as excinfo:
+        _validate_judgment_chunk(inner, ["VP-001", "VP-002"])
+
+    assert excinfo.value.chunk_ids == ["VP-001", "VP-002"]
+    assert "verification_results" in excinfo.value.reason
+
+
+def test_a_bare_verdict_about_another_id_is_a_bad_chunk():
+    """A bare verdict for an id the chunk did not ask about is refused."""
+    inner = {
+        "id": "VP-009",
+        "status": "PASSED",
+        "actual_result": "ok",
+        "evidence": "log line",
+    }
+
+    with pytest.raises(JudgmentChunkInvalid) as excinfo:
         _validate_judgment_chunk(inner, ["VP-001"])
 
-    assert excinfo.value.chunk_ids == ["VP-001"]
     assert "verification_results" in excinfo.value.reason
+
+
+def test_a_bare_verdict_without_a_status_is_a_bad_chunk():
+    """Without a status there is no verdict to normalize — the chunk is bad."""
+    inner = {"id": "VP-001", "actual_result": "ok", "evidence": "log line"}
+
+    with pytest.raises(JudgmentChunkInvalid) as excinfo:
+        _validate_judgment_chunk(inner, ["VP-001"])
+
+    assert "verification_results" in excinfo.value.reason
+
+
+def test_a_bare_verdict_with_a_made_up_status_is_a_bad_chunk():
+    """The status vocabulary is unchanged by the normalization.
+
+    A bare verdict is wrapped and then checked by the ordinary rules —
+    a status the framework does not know is still a bad chunk.
+    """
+    inner = {
+        "id": "VP-001", "status": "PASS",
+        "actual_result": "ok", "evidence": "log line",
+    }
+
+    with pytest.raises(JudgmentChunkInvalid) as excinfo:
+        _validate_judgment_chunk(inner, ["VP-001"])
+
+    assert "PASS" in str(excinfo.value)
+
+
+def test_a_top_level_array_is_normalized_into_a_chunk_document():
+    """The verdicts without the wrapper are the same answer.
+
+    ``[ {...}, {...} ]`` is what a model writes when it answers with the
+    verdicts and forgets the envelope.  It is wrapped into the document
+    shape and checked by the ordinary rules.
+    """
+    payload = _verdicts(["VP-001", "VP-002"])
+
+    document = _validate_judgment_chunk(payload, ["VP-001", "VP-002"])
+
+    entries = document["verification_results"]
+    assert [entry["id"] for entry in entries] == ["VP-001", "VP-002"], entries
+    assert all(entry["status"] == "PASSED" for entry in entries), entries
+
+
+def test_an_empty_array_for_a_chunk_with_ids_is_a_bad_chunk():
+    """An empty array is not "no verdict" — it is a missing one.
+
+    The chunk was asked about ids; an empty array answers none of them,
+    so the missing rule applies.
+    """
+    with pytest.raises(JudgmentChunkInvalid) as excinfo:
+        _validate_judgment_chunk([], ["VP-001"])
+
+    assert excinfo.value.missing_ids == ["VP-001"]
+
+
+def test_an_empty_array_for_a_chunk_with_nothing_to_judge_is_fine():
+    """A chunk with no ids has no verdict to lose — an empty array is legal."""
+    document = _validate_judgment_chunk([], [])
+
+    assert document["verification_results"] == [], document
+
+
+def test_a_list_that_is_not_a_list_of_verdicts_is_a_bad_chunk():
+    """Not every array is an array of verdicts."""
+    with pytest.raises(JudgmentChunkInvalid):
+        _validate_judgment_chunk(["not", "a", "chunk"], ["VP-001"])
+
+
+def test_the_failed_chunk_carries_the_raw_answer_snippet(tmp_path: Path):
+    """A chunk that never came back whole leaves its last answer behind.
+
+    "the answer was the wrong shape" is not enough to locate the problem
+    — the operator has to see **what came back**.  The snippet is the
+    original answer, truncated, so the log stays readable.
+    """
+    envelope = _envelope(_results(8, failed=("VP-002",)))
+
+    def _answer(ids: List[str], attempt: int) -> Dict[str, Any]:
+        if ids == ["VP-005", "VP-006", "VP-007", "VP-008"]:
+            # Never whole: one id never answered.
+            return {"verification_results": _verdicts(ids)[:2]}
+        return {"verification_results": _verdicts(ids)}
+
+    tool = _ChunkTool(_answer)
+    agent = _make_agent(tmp_path, tool)
+
+    # The chunk that carries the four ids — asked with its **real** prompt,
+    # so the fake coding tool sees the ids it is supposed to answer for.
+    chunks = agent._judgment_chunks(envelope)
+    prompt, ids = next(
+        (prompt, ids) for prompt, ids in chunks
+        if ids == ["VP-005", "VP-006", "VP-007", "VP-008"]
+    )
+
+    with pytest.raises(JudgmentChunkFailed) as excinfo:
+        agent._query_judgment_chunk(prompt, list(ids))
+
+    failure = excinfo.value
+    assert failure.raw_snippet, (
+        "a failed chunk must leave the raw answer behind"
+    )
+    assert len(failure.raw_snippet) <= 800, len(failure.raw_snippet)
+    assert "VP-005" in failure.raw_snippet, failure.raw_snippet
+    # And the snippet is visible in the message the top level logs.
+    assert failure.raw_snippet in str(failure), str(failure)
+
+
+def test_a_well_formed_chunk_carries_no_snippet():
+    """The success path leaves nothing behind — there is nothing to find."""
+    document = _validate_judgment_chunk(
+        {"verification_results": _verdicts(["VP-001"])}, ["VP-001"],
+    )
+
+    assert "raw_snippet" not in document, document
+
+
+def test_the_raw_snippet_is_truncated_to_a_readable_size():
+    """A huge answer must not flood the log."""
+    from verification_agent import _raw_snippet
+
+    snippet = _raw_snippet({"verification_results": ["x" * 10000]})
+
+    assert len(snippet) <= 800, len(snippet)
 
 
 def test_a_document_without_the_verdicts_array_is_a_bad_chunk():

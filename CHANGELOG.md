@@ -373,6 +373,46 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A `code_review` verification point must name the file it reviews, and
+  the judgment chunk's answer is normalized before it is checked
+  (`backend/verification_plan_delta.py`, `backend/verification_agent.py`).**
+  Two contract holes on the judgment surface, closed by the same shape of
+  fix — the thing has to say what it is about, and a wrong answer is
+  refused **before** it can be sealed.
+  **The review target belongs to the criterion.** The subject check reads
+  the review target from `expected_result` — the only repository file the
+  criterion names and that really exists — so a `code_review` point whose
+  criterion names nothing but a function name, a `<fake>/...` placeholder,
+  or a tool script mentioned in passing had the *tool script* taken for the
+  review target, and a verdict that did not mention it was re-judged
+  FAILED. `covers_paths` is the point's **scope**, not the authority on
+  what was reviewed, so the fix is on the generating side: when a
+  `code_review` point is **added**, `vp_definition_gaps()` now refuses
+  one whose `expected_result` names no repository path at all
+  (`vp_definition_gap_code_code_review_no_review_target`), and — when the
+  round's changed files are known — refuses one that names a file this
+  round did not touch. The refusal is scoped to **generation**: the
+  dispatch guard keeps its old behaviour for the points already in a
+  plan, so a criterion written before this rule is not retroactively
+  refused. The delta prompt and the initial plan prompt both
+  teach the shape ("review target: `tests/security/example.py` — …"), and the
+  delta
+  prompt's task list now carries each new task's `files_to_modify`, so the
+  model can name the file it is supposed to be reviewing. A point that
+  cannot name its review target never gets an id: it is refused **before**
+  the id is handed out, like a `full_ci` point without a `ci_entry`.
+  **An answer in another shape is the same answer.** A chunk document was
+  asked for, but a model can answer with a bare verdict
+  (`{"id": ..., "status": ...}`) or with the verdicts as a top-level
+  array. Both are normalized into the document shape and then checked by
+  the ordinary rules; a bare verdict is accepted only for a chunk that
+  asked about **exactly one** id and is about **that** id, so the
+  truncated-answer shape (one verdict standing in for several ids) is
+  still refused. **A chunk that never came back whole leaves its last
+  answer behind**: the failure carries a truncated excerpt of the raw
+  answer (at most 800 characters), so the log says *what came back*, not
+  just that something did not.
+
 - **The in-flight and requeue status vocabularies lose the two words the
   persisted column never carried (`backend/verification_loop.py`,
   `backend/server.py`, `backend/shutdown_checkpoint.py`).**

@@ -392,7 +392,12 @@ def _disposition(*, obsolete=("VP-001",), keep=("VP-002",), added=True):
                 "verification_method": "code_review",
                 "verification_phase": 1,
                 "priority": "high",
-                "expected_result": "契约变更只覆盖它自己的判据",
+                "expected_result": (
+                    # 2026-12-23：``code_review`` 的判据必须点名**审查对象
+                    # 文件** —— 判据点不到名，它连 id 都拿不到。
+                    "审查对象：backend/contracts/access_control.py —— "
+                    "契约变更只覆盖它自己的判据"
+                ),
                 "reason": "补上被整树门禁吞掉的那条判据",
                 "covers_paths": ["backend"],
             }
