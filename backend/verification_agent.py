@@ -3839,6 +3839,25 @@ JUDGMENT_MISSING_FIELD_TEXT = {
     "evidence": "（判定层未给出判定依据）",
 }
 
+#: The top-level fields of a chunk document the **framework** owns.
+#:
+#: ``verification_results`` and ``requirement_deviations`` are the
+#: document's own shape — the framework normalizes both of them.  The
+#: other two are the round's verdict and the round's summary: the
+#: verdict is **derived** from the entries and the summary is written by
+#: the framework, so a model that writes them does not change them.
+#:
+#: Every **other** top-level key the model wrote travels with the
+#: document into the report — the single-report path kept those extras
+#: (and the merge still does, :func:`_merge_judgment_reports`), and
+#: something downstream may read them.
+JUDGMENT_CHUNK_FRAMEWORK_FIELDS = frozenset({
+    "verification_results",
+    "requirement_deviations",
+    "overall_status",
+    "summary",
+})
+
 
 def _judgment_result_block(result: Mapping[str, Any]) -> str:
     """The prompt block for one execution result.
@@ -4128,7 +4147,9 @@ def _validate_judgment_chunk(
 
     Returns:
         The normalized chunk document: ``verification_results`` and
-        ``requirement_deviations``.
+        ``requirement_deviations``, plus the model's own extra top-level
+        fields (see :data:`JUDGMENT_CHUNK_FRAMEWORK_FIELDS` for the two
+        the framework owns and writes itself).
 
     Raises:
         JudgmentChunkInvalid: the answer is not a chunk document, or
@@ -4152,6 +4173,12 @@ def _validate_judgment_chunk(
         )
 
     raw_entries = response.get("verification_results")
+    # Did the answer carry the verdicts array at all?  A chunk that
+    # answered with something else — a **verdict** where a chunk
+    # document was asked for (``{"id": ..., "status": ..., "raw": ...}``)
+    # — is not a chunk document, and none of its keys travel with the
+    # report.
+    carries_verdicts = "verification_results" in response
     if raw_entries is None and not expected:
         # A chunk with nothing to judge may answer with a document that
         # carries no verdicts at all: there is no verdict to lose.
@@ -4233,6 +4260,17 @@ def _validate_judgment_chunk(
         "verification_results": entries,
         "requirement_deviations": deviations,
     }
+    if carries_verdicts:
+        # The model's own extra top-level fields travel with the chunk
+        # into the report: the single-report path kept them, and the
+        # merge keeps them too (:func:`_merge_judgment_reports`).  The
+        # two fields the framework owns are not the model's to write —
+        # the verdict is derived from the entries and the summary is
+        # written by the framework.
+        for key, value in response.items():
+            if key in JUDGMENT_CHUNK_FRAMEWORK_FIELDS:
+                continue
+            document[str(key)] = value
 
     if duplicates:
         raise JudgmentChunkInvalid(

@@ -23,6 +23,8 @@ Covers:
   * the assembly — the chunks' verdicts become the round's report, and
     the outer verdict is **derived** by the framework, not taken from
     the model;
+  * the extras — the model's own top-level fields travel into the
+    report, and the two the framework owns stay the framework's;
   * the per-chunk retry — a bad chunk is asked again **by itself**,
     and the chunks that came back whole keep their verdicts;
   * the exhausted chunk — the round falls back to the deterministic
@@ -347,6 +349,67 @@ def test_the_requirements_deviations_of_every_chunk_are_collected(tmp_path: Path
     # A deviation is a deviation of the deliverable, so the round is
     # not a passed round (the derivation reads the deviations).
     assert report["overall_status"] == "PARTIAL", report["overall_status"]
+
+
+def test_the_chunks_extra_fields_land_in_the_report(tmp_path: Path):
+    """The model's own extra top-level fields travel with the chunk.
+
+    The chunk protocol asks for verdicts, not for a report about the
+    verdicts — but a model that volunteers extra fields
+    (``confidence_score``, ``recommendation``) wrote them about the
+    round, and something downstream may read them.  The old
+    single-report path kept them and the merge still does
+    (:func:`_merge_judgment_reports`), so the chunk path must not drop
+    them on the way into the report.
+
+    The two fields the **framework** owns are not the model's to write:
+    the round's verdict is derived from the entries and the round's
+    summary is written by the framework — so a model that volunteers
+    them does not change them.
+    """
+    envelope = _envelope(_results(8, failed=("VP-002",)))
+
+    def _answer(ids: List[str], attempt: int) -> Dict[str, Any]:
+        return {
+            # The round's verdict and its summary — volunteered anyway.
+            "overall_status": "PASSED",
+            "summary": "the model says everything is fine",
+            # The model's own extra fields.
+            "confidence_score": 0.95,
+            "recommendation": "ready for deployment",
+            "verification_results": [
+                {
+                    "id": vp_id,
+                    "status": "FAILED" if vp_id == "VP-002" else "PASSED",
+                    "actual_result": "result of {}".format(vp_id),
+                    "evidence": "log line",
+                }
+                for vp_id in ids
+            ],
+        }
+
+    tool = _ChunkTool(_answer)
+    agent = _make_agent(tmp_path, tool)
+
+    report = agent.generate_verification_report(envelope)
+
+    # The round really was judged in several chunks, so this is the
+    # merge path — the one that dropped the extras.
+    assert len(tool.calls) > 1, tool.calls
+
+    # The extra fields survive the chunking and the merge.
+    assert report.get("confidence_score") == 0.95, report.get("confidence_score")
+    assert report.get("recommendation") == "ready for deployment", (
+        report.get("recommendation")
+    )
+
+    # And the two fields the framework owns are the framework's: the
+    # round has a FAILED entry, so the verdict is FAILED — not the
+    # model's PASSED — and the summary is the framework's own account of
+    # the entries it assembled.
+    assert report["overall_status"] == "FAILED", report["overall_status"]
+    assert "the model says everything is fine" not in report.get("summary", "")
+    assert "FAILED" in report.get("summary", ""), report.get("summary")
 
 
 # ---------------------------------------------------------------------------
