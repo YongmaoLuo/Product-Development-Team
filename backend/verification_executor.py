@@ -154,10 +154,13 @@ from verification_phases import (
 # PASSED 被当成本轮已完成"这个缺陷的成因）。判定内核是纯函数，不读盘不调模型。
 from verification_round_scope import (
     COVERS_MISSING_REASON,
+    changed_files,
     covers_missing_reason,
+    current_head_sha,
     is_shared_surface,
-    load_round_scope,
+    load_round_scopes,
     may_reuse,
+    merge_change_sets,
     normalise_prefix,
 )
 
@@ -4014,39 +4017,46 @@ class VerificationExecutor(BaseExecutor):
         )
 
     def _seed_reused_verdicts(self, prev_round: int) -> Set[str]:
-        """把上一轮**可以复用**的结论搬进本轮（返回复用的验证点 id）。
+        """把**那一轮**可以复用的结论搬进本轮（返回复用的验证点 id）。
 
         四条判据（全在 :func:`verification_round_scope.may_reuse` 里）：
 
-        1. 上一轮该验证点是 ``PASSED``；
+        1. 那一轮该验证点是 ``PASSED``；
         2. 该验证点声明了非空的范围（``covers_paths``）；
         3. 本轮变更集与那个范围**不相交**；
         4. 本轮变更集不碰任何**共享面**。
 
         搬进来的结论以**本轮**的轮次号重新写入，并附
-        ``reused_from_round=<上一轮号>``：不重新盖戳的话，
+        ``reused_from_round=<来源轮号>``：不重新盖戳的话，
         :meth:`_current_round_verdicts` 会把它当历史轮排除 —— 本轮视图里就
         没有它，复用等于没发生。
 
-        任何一条判据答不上来（没有本轮的轮次作用域记录、上一轮没有
-        ``head_sha``、轮次未知、上一轮根本没跑过）→ **一条都不复用**：
+        任何一条判据答不上来（没有本轮的轮次作用域记录、那一轮没有
+        ``head_sha``、轮次未知、那一轮根本没跑过）→ **一条都不复用**：
         全量重跑是安全的一侧。
 
         2026-12-20（缺陷 3）：判据 2（缺范围）**单独**答一次并把原因留下
         （``covers_missing``）—— 缺范围是**计划缺陷**，不能与"范围与变更集
         相交"混成一句"不复用"（见 :meth:`_covers_missing_reason_for_vp`）。
+
+        2026-12-23（缺陷 4）：``prev_round`` 不再是"上一轮"这个固定角色，
+        它是**候选轮次**—— 见 :meth:`_reuse_candidate_rounds`。本方法仍然
+        只搬**一轮**的结论（判据的落地点），"扫哪几轮"由
+        :meth:`_seed_reused_verdicts_for_current_round` 决定。
         """
         current = self._verdict_round_no()
         if current <= 0:
             # 轮次未知：没有"本轮"可言，复用无从落地。
             return set()
-        if prev_round <= 0 or prev_round >= current:
+        if prev_round <= 0 or prev_round == current:
+            # 本轮自己的结论不来自复用；轮次未知也不谈复用。
             return set()
         previous = self._verdicts_by_round.get(prev_round)
         if not previous:
             return set()
-        scope = self._reuse_scope(current)
+        scope = self._reuse_change_set(prev_round, current)
         if scope is None:
+            # 这一轮没有可用的基线 → 跳过它（安全的一侧）。
             return set()
         changed, shared_hit = scope
 
@@ -4110,15 +4120,166 @@ class VerificationExecutor(BaseExecutor):
             )
         return reused
 
-    def _seed_reused_verdicts_for_current_round(self) -> Set[str]:
-        """按当前轮次复用上一轮的结论（``_seed_reused_verdicts`` 的入口）。
+    def _reuse_candidate_rounds(self, current: int) -> List[int]:
+        """这一轮可以复用结论的**候选轮次** —— 轮号从高到低。
 
-        上一轮 = 当前轮 − 1。第一轮没有上一轮 → 一条都不复用。
+        2026-12-23（缺陷 4）。来源曾经只有 ``current - 1`` 一轮，于是
+        「轮次计数器被重置」这件事把更早几轮的结论一次性作废：2026-12-23
+        的 content-hub 现场，计数器回到 1，而 2、3 两轮的结论都还在盘上
+        （第 3 轮 42 条全 PASSED）—— 复用判据却只看得见「第 0 轮」，于是
+        42 个验证点全部重派。
+
+        现在来源是**所有**别的轮次（``_verdicts_by_round`` 里全部），按轮号
+        **从高到低**扫：轮号越大的结论离现在越近，先试它。轮号**可以大于**
+        本轮 —— 计数器被重置之后，本轮的编号（1）比盘上已有的轮次（2、3）
+        小，那正是「更早跑出来的东西也该算数」的现场。
+
+        本轮自己（``current``）不在候选里：本轮跑出来的结论不需要复用。
+        """
+        return sorted(
+            (
+                round_no
+                for round_no in self._verdicts_by_round
+                if round_no > 0 and round_no != current
+            ),
+            reverse=True,
+        )
+
+    def _reuse_scope_records(self) -> Dict[int, Dict[str, Any]]:
+        """盘上**每一轮**的轮次作用域记录（轮次号 → 那一轮的记录）。"""
+        try:
+            return load_round_scopes(self.plan_dir)
+        except Exception:  # noqa: BLE001 -- 读不到记录不是致命的
+            logger.warning(
+                "[verification_executor] the round scopes could not be read "
+                "(plan_id=%s) — no conclusion is reused",
+                self.plan_id,
+            )
+            return {}
+
+    def _candidate_head_sha(
+        self,
+        candidate: int,
+        records: Dict[int, Dict[str, Any]],
+    ) -> Optional[str]:
+        """候选轮次测量的那个 commit。
+
+        两条来源，按这个顺序：
+
+        * 候选轮次**自己**的记录里的 ``head_sha``；
+        * **下一轮**记录里的 ``prev_head_sha`` —— 那是同一个 commit，只是
+          由后一轮记下来的（下一轮知道上一轮测的是哪棵树）。
+
+        两条都没有 → ``None`` = 不知道 = 这个候选轮次**跳过**（安全的一侧）。
+        """
+        own = records.get(candidate)
+        if isinstance(own, dict):
+            head = own.get("head_sha")
+            if isinstance(head, str) and head.strip():
+                return head.strip()
+        following = records.get(candidate + 1)
+        if isinstance(following, dict):
+            prev = following.get("prev_head_sha")
+            if isinstance(prev, str) and prev.strip():
+                return prev.strip()
+        return None
+
+    def _candidate_change_set(
+        self,
+        candidate: int,
+        current: int,
+        records: Dict[int, Dict[str, Any]],
+    ) -> Optional[Tuple[Tuple[str, ...], bool]]:
+        """候选轮次的结论要对着**哪个变更集**判。
+
+        两份，缺一不可：
+
+        * **盘上记着的**那些轮次（候选之后跑过的轮次）的变更集。这与老口径
+          同一份：当候选就是 ``current - 1`` 时，它恰好是本轮自己那条记录
+          里的 ``changed`` —— 普通场景（只有上一轮有结论）的结果因此**完全
+          不变**。
+        * **现场算出来的**那份：从候选轮次自己记下的 commit 到**当前 HEAD**
+          的 diff ∪ 工作区的脏文件（:func:`verification_round_scope.changed_files`
+          —— 口径只有这一处）。结论要现在还算数，就得看从它那棵树到现在这
+          棵树之间改了什么。
+
+        候选轮次没有可知的 commit → ``None``（跳过这个候选轮次）。
+        """
+        head = self._candidate_head_sha(candidate, records)
+        if not head:
+            return None
+        recorded: List[str] = []
+        for round_no, record in records.items():
+            if round_no <= candidate:
+                continue
+            raw = record.get("changed") if isinstance(record, dict) else None
+            for path in (raw or ()):
+                if isinstance(path, str) and path.strip():
+                    recorded.append(path)
+        live: Tuple[str, ...] = ()
+        if self.project_dir is not None:
+            # 问得到就现场算，问不到（不是仓库 / 没装 git / git 太久）就用盘上
+            # 记着的那份。问不到**不是**「这一轮全量重跑」的理由 —— 盘上的
+            # 变更集仍然是事实，只是它比现场旧一点。
+            current_head = current_head_sha(self.project_dir)
+            live = changed_files(self.project_dir, head, current_head)
+        changed = merge_change_sets(recorded, live)
+        shared_hit = any(is_shared_surface(path) for path in changed)
+        return changed, shared_hit
+
+    def _reuse_change_sets(
+        self,
+        current: int,
+    ) -> Dict[int, Optional[Tuple[Tuple[str, ...], bool]]]:
+        """每个候选轮次的变更集（算一次，全轮共用）。
+
+        算一次是因为它贵：现场那份要问 git。缓存的键是（轮次号，候选轮次
+        列表）—— 候选列表变了（又装载进了一轮的结论）缓存就作废。
+        """
+        candidates = tuple(self._reuse_candidate_rounds(current))
+        cached = getattr(self, "_reuse_change_sets_cache", None)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 3
+            and cached[0] == current
+            and cached[1] == candidates
+        ):
+            return cached[2]
+        records = self._reuse_scope_records()
+        sets: Dict[int, Optional[Tuple[Tuple[str, ...], bool]]] = {}
+        for candidate in candidates:
+            sets[candidate] = self._candidate_change_set(candidate, current, records)
+        self._reuse_change_sets_cache = (current, candidates, sets)
+        return sets
+
+    def _reuse_change_set(
+        self,
+        candidate: int,
+        current: int,
+    ) -> Optional[Tuple[Tuple[str, ...], bool]]:
+        """一个候选轮次的变更集（``None`` = 这个候选轮次跳过）。"""
+        return self._reuse_change_sets(current).get(candidate)
+
+    def _seed_reused_verdicts_for_current_round(self) -> Set[str]:
+        """按当前轮次复用**更早各轮**的结论。
+
+        2026-12-23（缺陷 4）。来源曾经只有「上一轮」一轮
+        （``current - 1``），而「上一轮」在计数器被重置之后根本不是「更早
+        跑出来的东西」—— 第 1 轮看不到第 2、3 轮的结论，于是那些结论全部
+        作废、全部重派。
+
+        现在扫的是**所有**别的轮次（:meth:`_reuse_candidate_rounds`），按轮号
+        从高到低：每条验证点取**第一个**通过判据的轮次作为它的来源，判据
+        一个字都没改。
         """
         current = self._verdict_round_no()
-        if current <= 1:
+        if current <= 0:
+            # 轮次未知：没有"本轮"可言，复用无从落地。
             return set()
-        return self._seed_reused_verdicts(current - 1)
+        reused: Set[str] = set()
+        for candidate in self._reuse_candidate_rounds(current):
+            reused |= self._seed_reused_verdicts(candidate)
+        return reused
 
     # ------------------------------------------------------------------
     # 复用判断（reuse preflight）—— 一个归一化的轮级阶段
@@ -4159,18 +4320,22 @@ class VerificationExecutor(BaseExecutor):
         就会让读侧数出两个判断。这一轮以**开跑时**这次为准 —— 那一刻移除集
         已经就位，被移除的验证点不该出现在判断里。
 
-        第一轮没有上一轮：一条都不复用，但判断**照样产出**（全部
+        第一轮没有更早的轮次：一条都不复用，但判断**照样产出**（全部
         ``no_previous_round``）—— 「没判」与「判了，一条都没复用」是两件事，
         前者读起来像坏了。
+
+        2026-12-23（缺陷 4）：``prev_round`` 留作**兼容字段** —— 它的值仍是
+        「本轮 − 1」（没有更早的轮次时是 0），但它**不再**是「结论来自哪一轮」
+        的答案：来源轮次现在逐条写在 ``decisions[].reused_from_round`` 里
+        （一个验证点可能来自第 4 轮，另一个来自第 2 轮）。
         """
         current = self._verdict_round_no()
         prev_round = current - 1 if current > 1 else 0
 
-        # 复用本身：判据一个字都没改，只是现在它顺带产出一份判断。
+        # 复用本身：判据一个字都没改，只是现在扫的候选轮次多了。
         reused = self._seed_reused_verdicts_for_current_round()
 
-        previous = self._verdicts_by_round.get(prev_round) if prev_round > 0 else None
-        scope = self._reuse_scope(current) if current > 0 else None
+        candidates = self._reuse_candidate_rounds(current)
         current_bucket = self._current_round_bucket()
 
         decisions: List[Dict[str, Any]] = []
@@ -4188,9 +4353,7 @@ class VerificationExecutor(BaseExecutor):
             decision, reason, source = self._reuse_decision(
                 vp_id,
                 current=current,
-                prev_round=prev_round,
-                previous=previous,
-                scope=scope,
+                candidates=candidates,
                 current_bucket=current_bucket,
                 reused=reused,
             )
@@ -4224,66 +4387,83 @@ class VerificationExecutor(BaseExecutor):
         vp_id: str,
         *,
         current: int,
-        prev_round: int,
-        previous: Optional[Dict[str, Dict[str, Any]]],
-        scope: Optional[Tuple[Tuple[str, ...], bool]],
+        candidates: Sequence[int],
         current_bucket: Dict[str, Dict[str, Any]],
         reused: Set[str],
     ) -> Tuple[str, str, Optional[int]]:
         """这一条验证点的复用判断：``(decision, reason, source_round)``。
 
-        判定顺序与 :meth:`_seed_reused_verdicts` **一致** —— 先看上一轮有
-        没有这条、状态是什么，再看范围，再看共享面，再看范围与变更集是否
-        相交，最后才是复用。
+        判定顺序与 :meth:`_seed_reused_verdicts` **一致** —— 先看那一轮有没有
+        这条、状态是什么，再看范围，再看共享面，再看范围与变更集是否相交，
+        最后才是复用。
 
         「范围与变更集相交」这一条**不另写一份判定**：它由
         :func:`verification_round_scope.may_reuse` 回答。走到这一步时，
         状态已是 PASSED、范围齐全、也没命中共享面 —— 于是内核说不复用，
         就只可能是范围与变更集相交。口径只有一份，不会分叉。
-        """
-        # 没有上一轮 —— 第一轮，或轮次未知。
-        if current <= 1 or prev_round <= 0 or prev_round >= current:
-            return "rerun", REUSE_REASON_NO_PREVIOUS_ROUND, None
-        # 没有本轮的轮次作用域记录 —— 不知道变了什么，一律重跑。
-        if scope is None:
-            return "rerun", REUSE_REASON_NO_ROUND_SCOPE, None
-        # 上一轮的裁决表里没有这条。
-        verdict = previous.get(vp_id) if isinstance(previous, dict) else None
-        if not isinstance(verdict, dict):
-            return "rerun", REUSE_REASON_PREV_VERDICT_MISSING, None
-        # 上一轮不是 PASSED。
-        status = str(verdict.get("status") or "")
-        if status.strip() != "PASSED":
-            return "rerun", REUSE_REASON_PREV_NOT_PASSED, None
 
-        changed, shared_hit = scope
-        covers = self._covers_paths_for_vp(vp_id, verdict)
-        # 缺范围 —— 原因**照抄**判定内核的原文
-        # （``covers_missing`` 或 ``covers_missing:path_not_found:<path>``）。
-        missing = covers_missing_reason(
-            status, covers, changed, shared_hit,
-            project_root=self.project_dir,
-        )
-        if missing is not None:
-            return "rerun", missing, None
-        # 共享面 —— 几乎所有结论都可能失效。
-        if shared_hit:
-            return "rerun", REUSE_REASON_SHARED_SURFACE, None
-        # 范围与变更集相交（由判定内核回答，口径只有一份）。
-        if not may_reuse(
-            status, covers, changed, shared_hit,
-            project_root=self.project_dir,
-        ):
-            return "rerun", REUSE_REASON_CHANGED_INTERSECT, None
-        # 本轮自己已经有结论了 —— 不派发，也不复用。
-        entry = current_bucket.get(vp_id)
-        if isinstance(entry, dict) and not entry.get(REUSED_FROM_ROUND_FIELD):
+        2026-12-23（缺陷 4）：候选轮次是**所有**别的轮次，按轮号**从高到低**
+        扫，第一个通过判据的轮次就是这条验证点的来源。判据本身一个字都没改
+        —— 改的只是「去哪些轮次找」，以及「每条验证点可以来自不同的轮次」。
+        """
+        if current <= 0 or not candidates:
+            # 没有本轮，或没有更早的轮次。
+            return "rerun", REUSE_REASON_NO_PREVIOUS_ROUND, None
+
+        scope_reason: Optional[str] = None
+        verdict_reason: Optional[str] = None
+        for candidate in candidates:
+            scope = self._reuse_change_set(candidate, current)
+            if scope is None:
+                # 这个候选轮次没有可知的基线 → 跳过它（安全的一侧）。
+                scope_reason = scope_reason or REUSE_REASON_NO_ROUND_SCOPE
+                continue
+            changed, shared_hit = scope
+            # 那一轮的裁决表里没有这条。
+            verdict = self._verdicts_by_round.get(candidate, {}).get(vp_id)
+            if not isinstance(verdict, dict):
+                verdict_reason = verdict_reason or REUSE_REASON_PREV_VERDICT_MISSING
+                continue
+            # 那一轮不是 PASSED。
+            status = str(verdict.get("status") or "")
+            if status.strip() != "PASSED":
+                verdict_reason = verdict_reason or REUSE_REASON_PREV_NOT_PASSED
+                continue
+
+            covers = self._covers_paths_for_vp(vp_id, verdict)
+            # 缺范围 —— 原因**照抄**判定内核的原文
+            # （``covers_missing`` 或 ``covers_missing:path_not_found:<path>``）。
+            missing = covers_missing_reason(
+                status, covers, changed, shared_hit,
+                project_root=self.project_dir,
+            )
+            if missing is not None:
+                verdict_reason = verdict_reason or missing
+                continue
+            # 共享面 —— 几乎所有结论都可能失效。
+            if shared_hit:
+                verdict_reason = verdict_reason or REUSE_REASON_SHARED_SURFACE
+                continue
+            # 范围与变更集相交（由判定内核回答，口径只有一份）。
+            if not may_reuse(
+                status, covers, changed, shared_hit,
+                project_root=self.project_dir,
+            ):
+                verdict_reason = verdict_reason or REUSE_REASON_CHANGED_INTERSECT
+                continue
+            # 本轮自己已经有结论了 —— 不派发，也不复用。
+            entry = current_bucket.get(vp_id)
+            if isinstance(entry, dict) and not entry.get(REUSED_FROM_ROUND_FIELD):
+                return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+            # 复用。
+            if vp_id in reused:
+                return "reused", REUSE_REASON_REUSED_FROM_ROUND, candidate
+            # 到这里判据全都成立却没复用 —— 只可能是本轮已经落过账。
             return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
-        # 复用。
-        if vp_id in reused:
-            return "reused", REUSE_REASON_REUSED_FROM_ROUND, prev_round
-        # 到这里判据全都成立却没复用 —— 只可能是本轮已经落过账。
-        return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+        # 一轮都没通过：说出**为什么**。轮次有结论但答不上来（缺范围 / 状态
+        # 不对 / 相交）说的是结论本身的原因；连基线都没有说的是「不知道变了
+        # 什么」—— 两者都不是「没判」。
+        return "rerun", verdict_reason or scope_reason or REUSE_REASON_NO_PREVIOUS_ROUND, None
 
     def _emit_reuse_preflight(self, payload: Dict[str, Any]) -> None:
         """把复用判断说出去：一次账本，一次轮次日志。
@@ -4379,43 +4559,6 @@ class VerificationExecutor(BaseExecutor):
         得出来，复用了什么也要读得出来）。
         """
         return dict(self._reused_verdict_sources)
-
-    def _reuse_scope(
-        self, current_round: int,
-    ) -> Optional[Tuple[Tuple[str, ...], bool]]:
-        """本轮复用的两个输入：变更集 + 共享面命中。
-
-        ``None`` = **不知道变了什么** → 全量重跑。口径在
-        :mod:`verification_round_scope`（读记录的人与写记录的人是同一份）。
-
-        两个 sha 缺一个都不行：上一轮没有 ``head_sha`` → 变更集算不出来；
-        本轮没有 ``head_sha`` → 同样算不出来。变更集为空在这里是"什么都没
-        变"（两个 sha 都在、diff 为空、工作区干净），不是"不知道"——
-        记录里没有 ``changed`` 键且两个 sha 齐全才是这一种。
-        """
-        try:
-            record = load_round_scope(self.plan_dir, current_round)
-        except Exception:  # noqa: BLE001 — 读不到记录不是致命的
-            logger.warning(
-                "[verification_executor] round scope unreadable (round=%s) — "
-                "full re-run", current_round,
-            )
-            return None
-        if not isinstance(record, dict):
-            return None
-        prev_head_sha = record.get("prev_head_sha")
-        head_sha = record.get("head_sha")
-        if not isinstance(prev_head_sha, str) or not prev_head_sha.strip():
-            return None
-        if not isinstance(head_sha, str) or not head_sha.strip():
-            return None
-        raw_changed = record.get("changed")
-        changed = tuple(
-            path for path in (raw_changed or ())
-            if isinstance(path, str) and path.strip()
-        )
-        shared_hit = any(is_shared_surface(path) for path in changed)
-        return changed, shared_hit
 
     def _covers_paths_for_vp(
         self,

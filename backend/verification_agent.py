@@ -241,6 +241,8 @@ from verification_round_scope import (  # noqa: E402
     covers_paths_for_files,
     current_head_sha,
     load_round_scope,
+    load_round_scopes,
+    nearest_known_head,
     normalise_prefix,
     record_round_scope,
 )
@@ -10064,6 +10066,18 @@ class Orchestrator:
         空在这里意味着**"不知道变了什么"**而不是"什么都没变"，读记录的人
         必须按前者处理（未知 → 全量重跑）。
 
+        2026-12-23（缺陷 4）：基线现在有三条来源，按"最靠得住"排序：
+
+        1. **这一轮自己的记录里已经带着的基线** —— 保留它。一次重写不该把
+           一份已经算好的基线抹成"没有基线"：那会让这一轮从"变更集算得出"
+           退回到"全量重跑"，而且是在没有人要求换基线的情况下退回去。
+        2. 上一轮（N−1）记录里的 ``head_sha``。
+        3. **就近回落** —— 轮号小于 N 的最近一个知道自己 commit 的轮次。
+           上一轮没有记录不再等于"不知道变了什么"：盘上更早几轮的 commit
+           还在，变更集照样算得出来（算出来的范围更宽，判定因此更保守）。
+
+        三条都没有 → 基线保持未知（``None``）→ 全量重跑。安全的一侧。
+
         记录失败不得阻断轮次启动：作用域记录是复用判据的**输入**，缺了它
         只是"下一轮全量跑"，不是"这一轮跑不起来"。
         """
@@ -10071,12 +10085,27 @@ class Orchestrator:
             repo_root = Path(self.project_dir)
             head_sha = current_head_sha(repo_root)
 
-            previous = load_round_scope(self.plan_dir, round_number - 1)
             prev_head_sha: Optional[str] = None
-            if isinstance(previous, dict):
-                candidate = previous.get("head_sha")
-                if isinstance(candidate, str) and candidate.strip():
-                    prev_head_sha = candidate.strip()
+
+            # 2026-12-23（缺陷 4）：这一轮自己的记录已经带着基线 → 留着它。
+            existing = load_round_scope(self.plan_dir, round_number)
+            if isinstance(existing, dict):
+                kept = existing.get("prev_head_sha")
+                if isinstance(kept, str) and kept.strip():
+                    prev_head_sha = kept.strip()
+
+            if prev_head_sha is None:
+                previous = load_round_scope(self.plan_dir, round_number - 1)
+                if isinstance(previous, dict):
+                    candidate = previous.get("head_sha")
+                    if isinstance(candidate, str) and candidate.strip():
+                        prev_head_sha = candidate.strip()
+
+            if prev_head_sha is None:
+                # 就近回落：轮号小于本轮的、最近一个知道自己 commit 的轮次。
+                prev_head_sha = nearest_known_head(
+                    load_round_scopes(self.plan_dir), round_number,
+                )
 
             changed: Tuple[str, ...] = ()
             if head_sha and prev_head_sha:

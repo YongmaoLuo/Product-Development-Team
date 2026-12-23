@@ -6461,6 +6461,19 @@ def _sweep_process_ledgers(
 #: deliberately sticky: the process that sets it is on its way out.
 _shutdown_in_progress: bool = False
 
+#: The verification rounds this shutdown ended (2026-12-23).
+#:
+#: The twin of the execution side's per-record marker
+#: (:data:`SHUTDOWN_INTERRUPTED_FIELD`), kept as a set of plan ids
+#: because a delegated round — the one that runs in a child process —
+#: may have no legacy round record at all: its facts live in the
+#: handle table.
+#:
+#: Runtime state: in memory, for the life of this process, never
+#: written to disk.  The next boot learns the same thing from the
+#: checkpoint the shutdown left behind.
+_verification_shutdown_interrupted_plans: set[str] = set()
+
 
 #: The field the shutdown writes into the execution record of a plan it
 #: interrupts.  The process-level flag answers "is this server going
@@ -6521,6 +6534,43 @@ def _shutdown_interrupted(plan_id: str) -> bool:
     return bool(state.get(SHUTDOWN_INTERRUPTED_FIELD))
 
 
+def _mark_verification_shutdown_interrupted(plan_id: str) -> None:
+    """Record that the shutdown ended this plan's verification round.
+
+    2026-12-23.  The execution side has had this marker since
+    2026-09-23; the verification side had none, and the asymmetry cost
+    a plan its verdict: a verification round the shutdown killed was
+    judged a **crash** by the writer that saw the dead worker, and the
+    crash verdict (``post_repair_verification_crashed``) landed on a
+    round the server took down with it.
+
+    The marker is a set of plan ids — per plan by construction, so a
+    plan the shutdown never touched is unaffected.  It is a runtime
+    marker: in memory, for the life of this process, never written to
+    disk.  The next boot learns the same thing from the checkpoint the
+    shutdown left behind.
+
+    It is a set and not a field on the plan's own record because a
+    DELEGATED round (the one that runs in a child process) may have no
+    legacy record at all: its facts live in the handle table.  The set
+    names the plan either way.
+    """
+    _verification_shutdown_interrupted_plans.add(plan_id)
+
+
+def _verification_shutdown_interrupted(plan_id: str) -> bool:
+    """True when the shutdown ended *this* plan's verification round.
+
+    The verification twin of :func:`_shutdown_interrupted`, and it
+    answers the same question with the same two facts: the server is
+    going down (the process-level flag), and this plan is among the
+    verification work the shutdown took down (the per-plan marker).
+    """
+    if not _is_shutting_down():
+        return False
+    return plan_id in _verification_shutdown_interrupted_plans
+
+
 def _begin_shutdown() -> None:
     """Mark this process as shutting down.
 
@@ -6532,12 +6582,37 @@ def _begin_shutdown() -> None:
     so each one is marked as well: the mark is what a verdict path
     reads to tell "the server took this down" from "this died on its
     own", and it has to be on the record before the first kill.
+
+    2026-12-23: the verification side is marked too.  A verification
+    round the shutdown kills is **interrupted**, not crashed, and the
+    writer that judges the dead worker cannot tell the two apart
+    without this mark — so it wrote a crash verdict on a round the
+    server took down with it.
+
+    The plans marked here are the ones with a verification round in
+    flight: the legacy round record says ``running`` / ``repairing`` /
+    ``rerunning``, or the plan holds a live verification HANDLE (the
+    delegated round — its child process is the round).  The second one
+    matters because a delegated round's facts live in the handle table,
+    and the legacy record can lag behind the round that is actually
+    running.
     """
     global _shutdown_in_progress
     _shutdown_in_progress = True
     for plan_id, state in list(_execution_state.items()):
         if isinstance(state, dict) and state.get("status") == "running":
             _mark_shutdown_interrupted(plan_id)
+    for plan_id, state in list(_verification_legacy_state.items()):
+        if (
+            isinstance(state, dict)
+            and state.get("verification_status") in _VERIFICATION_IN_FLIGHT_STATUSES
+        ):
+            _mark_verification_shutdown_interrupted(plan_id)
+    for plan_id in list(_verification_state.keys()):
+        # A delegated round: the plan holds a live verification handle,
+        # so its round is in flight even if the legacy record does not
+        # say so yet.
+        _mark_verification_shutdown_interrupted(plan_id)
 
 
 def _reset_shutdown_flag() -> None:
@@ -6548,9 +6623,14 @@ def _reset_shutdown_flag() -> None:
     that drives the shutdown path, though, would otherwise leave the
     flag set for the rest of the session, and every later test would
     read its dead processes as "interrupted by a shutdown".
+
+    The per-plan marks go with it: they answer the same question about
+    the same plans, and a mark left behind by one test would excuse a
+    crash in the next one.
     """
     global _shutdown_in_progress
     _shutdown_in_progress = False
+    _verification_shutdown_interrupted_plans.clear()
 
 
 def _stand_down_shutdown_interrupted_plans() -> None:

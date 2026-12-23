@@ -275,7 +275,6 @@ def test_current_head_sha_none_when_git_cannot_answer(tmp_path):
     plain.mkdir()
     assert current_head_sha(plain) is None
 
-
 def test_current_head_sha_reads_head_of_a_repo(tmp_path):
     """仓库里读得出 HEAD。"""
     repo = _make_repo(tmp_path)
@@ -324,3 +323,104 @@ def test_start_verification_round_records_scope(tmp_path):
     assert scope["head_sha"] == second
     assert scope["prev_head_sha"] == first
     assert "b.py" in scope["changed"]
+
+
+# ---------------------------------------------------------------------------
+# 补充（2026-12-23，缺陷 4）：基线的就近回落与幂等保留
+# ---------------------------------------------------------------------------
+#
+# 基线（``prev_head_sha``）曾经只认 N−1 那一轮。N−1 没有记录时，基线就是
+# ``None`` —— "不知道变了什么" —— 于是这一轮从"变更集算得出"退回到"全量
+# 重跑"。可盘上更早几轮的 commit 还在：就近回落能把它算出来，而算出来的
+# 范围更宽，判定因此更保守。
+
+
+def test_the_baseline_falls_back_to_the_nearest_known_head(tmp_path):
+    """N−1 没有记录 → 基线取"轮号小于 N 的最近一个知道自己 commit 的轮次"。"""
+    plan_dir = tmp_path / "plan"
+
+    record_round_scope(plan_dir, 1, head_sha="head-of-round-1")
+    # 第 2 轮没有记录：基线应当就近回落到第 1 轮。
+    record_round_scope(plan_dir, 3, head_sha="head-of-round-3")
+
+    scope = load_round_scope(plan_dir, 3)
+    assert scope is not None
+    assert scope["prev_head_sha"] == "head-of-round-1", (
+        "the baseline must fall back to the nearest round below that knows "
+        f"its commit: {scope!r}"
+    )
+
+
+def test_an_existing_baseline_is_kept(tmp_path):
+    """这一轮已经有基线 → 重写时**保留**它（幂等）。
+
+    一次重写不该把一份算好的基线抹成"没有基线"：没人要求换基线，而基线一
+    丢，这一轮就从"变更集算得出"退回到"全量重跑"。
+    """
+    plan_dir = tmp_path / "plan"
+
+    record_round_scope(
+        plan_dir, 2, head_sha="head-of-round-2", prev_head_sha="the-baseline",
+    )
+    # 不给基线地重写一次。
+    record_round_scope(plan_dir, 2, head_sha="head-of-round-2")
+
+    scope = load_round_scope(plan_dir, 2)
+    assert scope is not None
+    assert scope["prev_head_sha"] == "the-baseline", (
+        f"an existing baseline must survive a rewrite: {scope!r}"
+    )
+
+
+def test_an_explicit_baseline_wins_over_the_fallback(tmp_path):
+    """调用方明确给了基线 → 以调用方为准（回落只是兜底）。"""
+    plan_dir = tmp_path / "plan"
+
+    record_round_scope(plan_dir, 1, head_sha="head-of-round-1")
+    record_round_scope(
+        plan_dir, 2, head_sha="head-of-round-2", prev_head_sha="explicit",
+    )
+
+    scope = load_round_scope(plan_dir, 2)
+    assert scope is not None
+    assert scope["prev_head_sha"] == "explicit"
+
+
+def test_the_agent_falls_back_to_the_nearest_known_head(tmp_path):
+    """轮次开始时记作用域的那一步：上一轮没记录 → 就近回落，变更集算得出。
+
+    这是生产上写记录的那一处（``VerificationAgent._record_round_scope``）：
+    上一轮没有记录时，它过去把基线留成 ``None``、变更集留成空的，于是这一
+    轮从"变更集算得出"退回到"全量重跑"。
+    """
+    from verification_agent import VerificationAgent
+
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    project_dir = _make_repo(tmp_path)
+    (project_dir / "a.py").write_text("print(1)\n", encoding="utf-8")
+    first = _commit_all(project_dir, "first")
+
+    agent = VerificationAgent(
+        plan_dir=plan_dir, project_dir=project_dir, coding_tool=None,
+    )
+    # 第 1 轮记下自己的 commit。
+    agent.start_verification_round(1)
+
+    (project_dir / "b.py").write_text("print(2)\n", encoding="utf-8")
+    second = _commit_all(project_dir, "second")
+
+    # 第 3 轮：第 2 轮没有记录 → 基线就近回落到第 1 轮，变更集因此算得出。
+    agent.start_verification_round(3)
+
+    scope = load_round_scope(plan_dir, 3)
+    assert scope is not None
+    assert scope["head_sha"] == second
+    assert scope["prev_head_sha"] == first, (
+        "the baseline must fall back to the nearest known head: "
+        f"{scope!r}"
+    )
+    assert "b.py" in scope["changed"], (
+        "the change set must be computable again: "
+        f"{scope!r}"
+    )
