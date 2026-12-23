@@ -5013,23 +5013,30 @@ _TERMINAL_TASK_STATUSES = EXECUTOR_TERMINAL_TASK_STATUSES
 
 
 #: ``verification_status`` values that mean the verification workflow is
-#: still driving the plan: an ordinary round, a repair execution spawned
-#: by the auto-loop, or a re-run after repair.  Anything else (``passed``
+#: still driving the plan: an ordinary round.  Anything else (``passed``
 #: / ``failed`` / ``loop_stopped`` / ``not_started``) is a resting state,
 #: even though the record stays in the dict.
 #:
-#: 2026-11-14: these are the **legacy** vocabulary — the one the in-process
-#: round (a thread, with no exit status to read) still has to give.  A
-#: delegated round is never asked this question: its answer comes from
-#: ``poll()``.
+#: 2026-11-14: this used to be a **legacy** vocabulary -- the one the
+#: in-process round (a thread, with no exit status to read) still has to
+#: give.  A delegated round is never asked this question: its answer comes
+#: from ``poll()``.
 #:
 #: 2026-11-20: the liveness question is no longer answered by these
-#: words at all — the legacy round is answered by its thread
+#: words at all -- the legacy round is answered by its thread
 #: (:func:`_is_legacy_verification_in_flight`).  The words stay because
-#: the shutdown checkpoint writes one for every round it finds in one of
-#: them (``backend/shutdown_checkpoint.py`` keeps its own copy of the
-#: list).
-_VERIFICATION_IN_FLIGHT_STATUSES = ("running", "repairing", "rerunning")
+#: the shutdown checkpoint writer reads them off the plan's own record
+#: (``backend/shutdown_checkpoint.py`` keeps its own copy of the list).
+#:
+#: 2026-12-23: ``repairing`` and ``rerunning`` are gone.  They were the
+#: legacy in-flight words of an earlier design, but no writer puts them
+#: into ``verification_status`` any more -- the repair phase keeps the
+#: round's own verdict and the next round says ``running``.  The persisted
+#: column's closed vocabulary
+#: (``state_machine.repositories.verification_repository._VERIFICATION_STATUSES``)
+#: does not contain them either, so a set that named them could only ever
+#: match against the in-memory record, never against the row.
+_VERIFICATION_IN_FLIGHT_STATUSES = ("running",)
 
 
 # ---------------------------------------------------------------------------
@@ -6590,8 +6597,8 @@ def _begin_shutdown() -> None:
     server took down with it.
 
     The plans marked here are the ones with a verification round in
-    flight: the legacy round record says ``running`` / ``repairing`` /
-    ``rerunning``, or the plan holds a live verification HANDLE (the
+    flight: the legacy round record says ``running``, or the plan holds a
+    live verification HANDLE (the
     delegated round — its child process is the round).  The second one
     matters because a delegated round's facts live in the handle table,
     and the legacy record can lag behind the round that is actually

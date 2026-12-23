@@ -268,6 +268,25 @@
 
 ### 判定语义变更
 
+- **在飞词表与重排队词表去掉了两个持久列从来就没带过的词
+  （`backend/verification_loop.py`、`backend/server.py`、
+  `backend/shutdown_checkpoint.py`）。**
+  `repairing` 与 `rerunning` 是更早一代设计里的在飞词。今天再没有代码把它们写进
+  `verification_status` —— 修复相位保留那一轮自己的判词、下一轮说的是 `running`
+  —— 库在持久列上强制的那套封闭词表（`_VERIFICATION_STATUSES`）里也没有
+  这两个词。于是启动时（状态是从行上读下来的）重排队集合里的这两个成员永远不可能
+  命中：它们是一个活集合里的死词。现在在飞集合只剩 `running`，重排队集合是
+  `running` / `failed`，而**任何可达状态的答案都没有变**：说 `running` 的行与说
+  `failed` 的行照旧被重排队。
+  **形式化协议模型现在说的是代码真正在用的那套规则。** 模型逐词说着产品那套封闭
+  的状态词表。启动扫描只在「有东西可恢复」的时候才把一轮的内存记录恢复出来 ——
+  计划自己的 runtime state，或者那份证明这一轮被打断的关停检查点；两样都没有的
+  `running` 行是被有意放过的，因为一行在计划正做别的事时还说着 `running`，它不是
+  一轮活着的轮次。写终态的那一侧只认**持久**的证据 —— 盘上那份新鲜的验证关停检查点
+  —— 而不认进程内的标记：标记随进程一起没了，它守着的那次写入却活得比它久。对拍
+  那一份测试现在断言两侧**一致**（恢复与崩溃写手都是），而不是把两者之间的差异
+  钉住。
+
 - **被服务器一起带走的验证轮是「被中断」，不是「崩溃」—— 而把它放回队列的启动恢复
   现在真的跑起来了（`backend/verification_loop.py`、
   `backend/routes/verification.py`、`backend/server.py`）。**
@@ -2002,11 +2021,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3226`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3229`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3328`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3331`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

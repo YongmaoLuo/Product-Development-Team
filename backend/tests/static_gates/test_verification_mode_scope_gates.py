@@ -2862,27 +2862,30 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     #   被覆写。派发时 `resume` 多了 `or resumed_round`：续跑的那一轮（哪怕它是
     #   第 1 轮）会拿回自己已经得出的结论，不再把跑过的验证点重派一遍。
     #
-    # 改动该文件的提交清单因此新增一条（由 38 条增至 `共 39 条`），最新一条按本
-    # gate 的配对写法记为 `7f9dfbe4 → 9069870f3cd9`，与现钉值一致。前移的前后
+    # 改动该文件的提交清单因此新增一条（由 39 条增至 `共 40 条`），最新一条按本
+    # gate 的配对写法记为 `fec081a8 → ddfbcb80f85f`，与现钉值一致。前移的前后
     # 两端都记在这里：基线由
     # `dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3`（上一次
     # 前移后的批准态）经
     # `b08f88f050b268e696bdd54b12c8c2a9b14d98d60790aa300c64fd83e9da2e0a`
-    # （2026-12-23 缺陷 1/2 那次前移后的批准态）移到
-    # `9069870f3cd9f0e25edf741ae833b1b20ad2b09956d4a9cd2cdd7679c40f22ec`。
+    # （2026-12-23 缺陷 1/2 那次前移后的批准态）与
+    # `9069870f3cd9f0e25edf741ae833b1b20ad2b09956d4a9cd2cdd7679c40f22ec`
+    # （2026-12-23 故障恢复那次前移后的批准态）移到
+    # `ddfbcb80f85f9ce556ccecbd6bfee3eb0bd955759099ce90f468b9538af3e1d4`。
     #
     # **这条记录写在它所记的那个提交之后**：写下记录的那一刻算不出自己的提交号
     # （提交号取决于内容，而内容里写着提交号），所以记录只能后写。随后的 amend 改的
     # 是**本门禁文件**（账本、钉值与这段记录），不改 `backend/verification_loop.py`，
-    # 所以最终提交与它所记的 `7f9dfbe4` 在该文件上逐字节相同 —— 两者同为下面那个
-    # sha256；本 gate 的配对写法（最新一条 → 钉值）因此仍然是绿的。
+    # 所以最终提交与它所记的 `fec081a8` 在该文件上逐字节相同 —— 两者同为下面那个
+    # sha256（账本里前一条 `7f9dfbe4` 产出的字节仍是上一段所列的 `9069870f…`）；
+    # 本 gate 的配对写法（最新一条 → 钉值）因此仍然是绿的。
     #
     # 按本 gate 的既定流程把冻结基线前移到当前字节的哈希 ——
     # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里最后一个
     # sha256 —— 是
-    # `9069870f3cd9f0e25edf741ae833b1b20ad2b09956d4a9cd2cdd7679c40f22ec`。
+    # `ddfbcb80f85f9ce556ccecbd6bfee3eb0bd955759099ce90f468b9538af3e1d4`。
     "backend/verification_loop.py": (
-        "9069870f3cd9f0e25edf741ae833b1b20ad2b09956d4a9cd2cdd7679c40f22ec"
+        "ddfbcb80f85f9ce556ccecbd6bfee3eb0bd955759099ce90f468b9538af3e1d4"
     ),
 }
 
@@ -3979,7 +3982,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 R10_LEDGER_COMMITS: tuple[str, ...] = (
     # 2026-12-23：最新一条是改 `backend/verification_loop.py` 的那个提交（见钉值旁
     # 那段记录）。
-    "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
+    "fec081a8", "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
     "71e34257", "58625558",
     "151c2eeb",
     "d1816432",

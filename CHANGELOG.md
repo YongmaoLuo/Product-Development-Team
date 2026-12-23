@@ -373,6 +373,34 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The in-flight and requeue status vocabularies lose the two words the
+  persisted column never carried (`backend/verification_loop.py`,
+  `backend/server.py`, `backend/shutdown_checkpoint.py`).**
+  `repairing` and `rerunning` were the legacy in-flight words of an
+  earlier design. Nothing writes them into `verification_status` any
+  more — the repair phase keeps the round's own verdict and the next
+  round says `running` — and the closed vocabulary the repository
+  enforces on the persisted column (`_VERIFICATION_STATUSES`) does not
+  contain them either. So at boot, where the status is read off the row,
+  those two members of the requeue set could never match: they were dead
+  words in a live set. The in-flight set is now `running` alone and the
+  requeue set is `running` / `failed`, and **no reachable state changes
+  its answer**: a row that says `running` and a row that says `failed`
+  are requeued exactly as before.
+  **The formal protocol model now states the rules the code actually
+  applies.** The model speaks the product's closed status vocabulary word
+  for word. The startup scan restores a round's in-memory record only
+  from what there is to restore it from — the plan's runtime state, or
+  the shutdown checkpoint that proves the round was interrupted — and a
+  `running` row with neither is left alone on purpose, because a row
+  that says `running` while the plan is doing something else is not a
+  live round. The terminal writer reads the **durable** evidence — the
+  fresh verification shutdown checkpoint on disk — and not the
+  in-process mark, which dies with the process while the write it guards
+  outlives it. The conformance test now asserts that the two sides
+  **agree**, on the recovery and on the crash writer alike, instead of
+  pinning a difference between them.
+
 - **A verification round the server takes down with it is INTERRUPTED, not
   crashed — and the startup recovery that requeues it now actually runs
   (`backend/verification_loop.py`, `backend/routes/verification.py`,
@@ -2846,10 +2874,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3226`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3229`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3328`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3331`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

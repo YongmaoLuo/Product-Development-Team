@@ -41,12 +41,14 @@ question is about an exit status.
 
 How a disagreement is handled
 ------------------------------
-A disagreement between the model and the code is **not** a thing to
-paper over: neither the model nor the production code is adjusted to
-make the two agree.  Where the two differ, the difference is pinned by a
-test that states BOTH answers (so it cannot rot unnoticed) and it is
-reported.  The divergences found while writing this file are listed in
-``test_the_known_divergences_between_the_model_and_the_code``.
+A disagreement between the model and the code is a **failure**: the two
+answers have to be the same answer, and the comparison is what says so.
+There is no list of known differences any more -- every decision the two
+sides make is compared, including the one where the code is deliberately
+more conservative than a model with no notion of a stale row (a
+``running`` row the startup scan leaves alone, because there is nothing
+to rebuild it from).  That case is compared too, so the difference
+cannot rot unnoticed.
 """
 
 from __future__ import annotations
@@ -323,11 +325,18 @@ def _model_shutdown_evidence(state: vpm.ModelState) -> bool:
     """The model's answer to "did the server's own shutdown end this round?".
 
     Two proofs, either one enough: the in-process per-plan mark, and the
-    fresh verification checkpoint on disk.
+    fresh verification checkpoint on disk.  The model spells the second
+    one :attr:`durable_shutdown_evidence`; the first one is the mark the
+    shutdown left on the plan's own record.
+
+    This is the WORKER-EXIT side's question, and it is a different
+    question from the one the terminal writer asks: the writer reads the
+    durable evidence only (see
+    :attr:`vpm.ModelState.durable_shutdown_evidence`).
     """
     return bool(
-        state.shutdown_evidence
-        or (state.checkpoint_is_verification_shutdown and state.checkpoint_is_fresh)
+        state.verification_shutdown_mark
+        or state.durable_shutdown_evidence
     )
 
 
@@ -369,6 +378,13 @@ _BOOT_CASES: Dict[str, Dict[str, Any]] = {
     "a_stale_checkpoint_leaves_the_plan_alone": {
         "status": "failed",
         "stop_reason": CRASH_REASON,
+        "kind": "verification",
+        "reason": SHUTDOWN_STOP_REASON,
+        "fresh": False,
+    },
+    "a_stale_checkpoint_leaves_a_running_row_alone": {
+        "status": "running",
+        "stop_reason": None,
         "kind": "verification",
         "reason": SHUTDOWN_STOP_REASON,
         "fresh": False,
@@ -1053,20 +1069,18 @@ def test_a_rewrite_keeps_the_baseline_the_round_already_has(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_the_known_divergences_between_the_model_and_the_code(env):
-    """The first divergence: the in-memory rebuild.
+def test_the_startup_recovery_leaves_a_stale_row_alone_on_both_sides(env):
+    """The conservative half of the startup scan, on both sides.
 
-    The model rebuilds a ``running`` round's in-memory record at every
-    boot, because its state has no notion of a stale row.  The code
-    rebuilds one only when the plan has a runtime state to rebuild or a
-    fresh shutdown checkpoint to requeue -- deliberately, because a row
-    that says ``running`` while the plan is executing is a stale row, not
-    a live round.
+    A row that says ``running`` while the plan carries no runtime state
+    and no shutdown checkpoint is a STALE row: a row that says "running"
+    while the plan is doing something else.  The code leaves it alone on
+    purpose -- it is not a live round -- and the model says the same
+    thing.
 
-    So the model calls a shape the code leaves alone a zombie (P4), and
-    the code leaves it alone on purpose.  Both answers are stated here so
-    the difference cannot rot unnoticed; neither side is adjusted to
-    match the other.
+    Both answers are the same answer, and both are "not rebuilt": the
+    model does not rebuild a round it has nothing to rebuild it from,
+    and the code does not either.
     """
     started_at, _paused_at = _stamps(fresh=True)
     _seed_row(env["db_path"], PLAN_ID, "running", started_at=started_at)
@@ -1081,64 +1095,97 @@ def test_the_known_divergences_between_the_model_and_the_code(env):
         run_started_at=1,
     )
 
-    assert real["rebuilt"] is False, (
-        "the code no longer rebuilds a running round without a runtime "
-        "state or a fresh shutdown checkpoint: %r" % (real,)
-    )
-    assert prediction["rebuilt"] is True, (
-        "the model rebuilt the round: %r" % (prediction,)
+    assert prediction["rebuilt"] is real["rebuilt"] is False, (
+        "the model and the code disagree about the in-memory rebuild: "
+        "\n  model: %r\n  code:  %r" % (prediction, real)
     )
     assert real["phase"] == prediction["phase"] == "verification_running"
 
 
-def test_the_crash_writer_evidence_is_not_the_same_fact_in_both(env):
-    """The second divergence: the two sides prove "the shutdown ended this
-    round" with different evidence.
+def test_the_crash_writer_reads_the_same_evidence_on_both_sides(env):
+    """The terminal writer's evidence, read the same way on both sides.
 
-    The model's terminal writer knows ONE proof -- the in-process per-plan
-    mark.  The production terminal writer knows another -- the fresh
-    checkpoint on disk (or the row's own parked verdict); the in-process
-    mark is what the production code uses to classify a dead WORKER, not
-    to refuse a terminal.
+    The writer asks one question -- "did the server's own shutdown end
+    this round?" -- and the evidence it accepts is the DURABLE one: the
+    fresh verification shutdown checkpoint on disk.  The in-process
+    per-plan mark is not part of that refusal: it dies with the process,
+    while the write it guards outlives it.
 
-    The two agree on the incident's shape (a shutdown that marked the
-    plan and left a fresh checkpoint) and differ on the corners:
+    The two corners say the same thing on both sides:
 
-    * a marked plan whose checkpoint is stale: the model refuses, the
-      code writes -- the code cannot prove an interruption from a stale
-      checkpoint, and the mark it does have is not the evidence its
-      terminal writer reads;
-    * an unmarked plan with a fresh checkpoint: the model writes, the
-      code refuses -- the checkpoint proves it, and the model's writer
-      does not read the checkpoint at all.
+    * an UNMARKED plan with a FRESH checkpoint: the checkpoint proves
+      the interruption, so both sides refuse to write;
+    * a MARKED plan with a STALE checkpoint: the checkpoint cannot prove
+      it, and the mark is not the evidence this writer reads, so both
+      sides write.
     """
+    fresh_id = PLAN_ID + "-fresh"
+    stale_id = PLAN_ID + "-stale"
+
+    # -- corner one: no mark, a fresh checkpoint -------------------------
     started_at, paused_at = _stamps(fresh=True)
-    _seed_row(env["db_path"], PLAN_ID, "running", started_at=started_at)
-    _write_checkpoint(_plan_dir(env, PLAN_ID), paused_at=paused_at)
-    server_mod._verification_legacy_state[PLAN_ID] = {
+    _seed_row(env["db_path"], fresh_id, "running", started_at=started_at)
+    _write_checkpoint(_plan_dir(env, fresh_id), paused_at=paused_at)
+
+    real_fresh = _real_crash_terminal(env, fresh_id)
+    model_fresh = _model_crash_terminal(
+        _model_state(
+            verification_status="running",
+            checkpoint=vpm.Checkpoint(
+                kind=vpm.VERIFICATION_CHECKPOINT_KIND,
+                reason=vpm.SHUTDOWN_STOP_REASON,
+                paused_at=2,
+            ),
+            run_started_at=1,
+            shutdown_flag=True,
+            verification_shutdown_mark=False,
+            worker=vpm.WORKER_EXITED_SHUTDOWN,
+        )
+    )
+
+    assert real_fresh is False, (
+        "the real writer wrote the crash verdict over a round a fresh "
+        "shutdown checkpoint proves was interrupted"
+    )
+    assert model_fresh is False, (
+        "the model wrote the crash verdict over a round a fresh shutdown "
+        "checkpoint proves was interrupted"
+    )
+    assert model_fresh == real_fresh
+
+    # -- corner two: the mark, a stale checkpoint ------------------------
+    started_at, paused_at = _stamps(fresh=False)
+    _seed_row(env["db_path"], stale_id, "running", started_at=started_at)
+    _write_checkpoint(_plan_dir(env, stale_id), paused_at=paused_at)
+    server_mod._verification_legacy_state[stale_id] = {
         "verification_status": "running",
         "verification_round": ROUND_N,
         "started_at": started_at,
     }
+    server_mod._begin_shutdown()
 
-    # The code refuses: the fresh checkpoint proves the interruption.
-    assert _real_crash_terminal(env, PLAN_ID) is False
+    real_stale = _real_crash_terminal(env, stale_id)
+    model_stale = _model_crash_terminal(
+        _model_state(
+            verification_status="running",
+            checkpoint=vpm.Checkpoint(
+                kind=vpm.VERIFICATION_CHECKPOINT_KIND,
+                reason=vpm.SHUTDOWN_STOP_REASON,
+                paused_at=0,
+            ),
+            run_started_at=1,
+            shutdown_flag=True,
+            verification_shutdown_mark=True,
+            worker=vpm.WORKER_EXITED_SHUTDOWN,
+        )
+    )
 
-    # The model, asked the same question with the mark missing, writes.
-    model_state = _model_state(
-        verification_status="running",
-        checkpoint=vpm.Checkpoint(
-            kind=vpm.VERIFICATION_CHECKPOINT_KIND,
-            reason=vpm.SHUTDOWN_STOP_REASON,
-            paused_at=2,
-        ),
-        run_started_at=1,
-        shutdown_flag=True,
-        verification_shutdown_mark=False,
-        worker=vpm.WORKER_EXITED_SHUTDOWN,
+    assert real_stale is True, (
+        "the real writer dropped the crash verdict of a round whose "
+        "checkpoint cannot prove the interruption"
     )
-    assert _model_crash_terminal(model_state) is True, (
-        "the model stopped writing the crash verdict for a round it can "
-        "prove the shutdown ended -- the model's evidence and the code's "
-        "are not the same fact"
+    assert model_stale is True, (
+        "the model dropped the crash verdict of a round whose checkpoint "
+        "cannot prove the interruption"
     )
+    assert model_stale == real_stale

@@ -279,7 +279,13 @@ def test_a_failing_plan_dir_lookup_is_reported_not_raised(tmp_path):
 
 
 def test_only_in_flight_verification_statuses_are_checkpointed(tmp_path):
-    """Only the three in-flight verification statuses are written."""
+    """Only the in-flight verification status is written.
+
+    The in-flight word is the one a live round actually carries --
+    ``running``.  The legacy words of an earlier design (``repairing`` /
+    ``rerunning``) are in no vocabulary the persisted column accepts, so
+    a record that names one is not a live round and gets no checkpoint.
+    """
     verification_state = {
         "v1": {"verification_status": "running", "verification_round": 1},
         "v2": {"verification_status": "repairing", "verification_round": 2},
@@ -295,8 +301,8 @@ def test_only_in_flight_verification_statuses_are_checkpointed(tmp_path):
         interruption_for=_no_interruption,
     )
 
-    assert result["written"] == ["v1", "v2", "v3"]
-    for plan_id in ("v4", "v5"):
+    assert result["written"] == ["v1"]
+    for plan_id in ("v2", "v3", "v4", "v5"):
         assert read_pause_checkpoint(tmp_path / plan_id) is None
 
 
