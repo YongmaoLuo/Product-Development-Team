@@ -653,7 +653,16 @@ VP_DEFINITION_CI_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收判据审�
 #: moving the inline definition out of that module prevents drift
 #: between the caller's :func:`.format` and the actual instruction
 #: text the LLM sees.
-VERIFICATION_JUDGMENT_SYSTEM_PROMPT = """你是一位资深 QA 工程师。你的任务是基于验证执行结果，判定每个验证点的通过状态，并生成整体验证报告。
+#:
+#: 2026-12-23: the prompt no longer asks for ``overall_status`` or
+#: ``summary``.  The judgment layer answers **one chunk at a time**
+#: (:func:`verification_agent._judgment_chunks`), and the framework
+#: assembles the round's report — the outer verdict is derived from
+#: the entries (:func:`verification_agent._derive_overall_status`).
+#: Asking one model for one whole round's report is what put the round
+#: past the output token limit, and the report it came back with was
+#: cut down to an inner object the framework could not read.
+VERIFICATION_JUDGMENT_SYSTEM_PROMPT = """你是一位资深 QA 工程师。你的任务是基于验证执行结果，判定每个验证点的通过状态。整轮的报告由**框架**拼装 —— 你只交逐条判定。
 
 请分析以下验证计划和执行结果，判定每个验证点是：
 - PASSED: 验证通过，满足预期结果
@@ -697,8 +706,6 @@ VERIFICATION_JUDGMENT_SYSTEM_PROMPT = """你是一位资深 QA 工程师。你�
 
 输出格式（纯 JSON）：
 {
-  "overall_status": "PASSED|FAILED|PARTIAL",
-  "summary": "整体验证结果摘要",
   "verification_results": [
     {
       "id": "VP-001",
@@ -716,6 +723,20 @@ VERIFICATION_JUDGMENT_SYSTEM_PROMPT = """你是一位资深 QA 工程师。你�
     }
   ]
 }
+
+**输出契约（2026-12-23，必须遵守）**
+
+这一次给你的不是整轮，而是**一块**（一小批验证点）。框架按块收、按块拼：
+
+- `verification_results` 必须**恰好**覆盖这次提示里给出的每一个 id，每个 id **一条**，
+  **不要多也不要少**。写了提示里没有的 id，框架会把它丢掉；漏了提示里有的 id，
+  **这一块会被重问**，整轮跟着退。
+- **不要**输出 `overall_status`，**不要**输出 `summary` —— 整轮的结论与摘要由**框架**
+  从逐条判定里算出来（同一份派生，条目才是证据）。你给的整体判词只会被丢掉。
+- 只回答**这一块**里的 id。这一块的提示里没有的验证点，不在这一块的账上。
+- 输出必须是**一个完整**的 JSON 对象：不要在 JSON 前后加解释文字，不要用 markdown
+  代码块包裹。一长串 JSON 只要有一个标点写错就要全部重来 —— 所以宁可短、宁可分块，
+  也不要在一块里塞很多东西。**被截断的回复会被当成坏块重问。**
 
 **证据规范（2026-10-06，必须遵守）**
 

@@ -83,6 +83,10 @@ from verification_cancel import VerificationCancelled
 # none、执行器按 llm_quota 拦"这种事会以最难查的方式出现。
 from verification_executor import (
     VerificationExecutor,
+    # 2026-12-23（判定输出分块）：判定层校验每一块的回答时用的**状态词表**，
+    # 从执行侧借 —— 执行器的账本认这些词，判定层就不许写别的词。写第二份，
+    # 迟早漂成「判定层说了一个执行器不认的状态」。
+    ALLOWED_STATUSES,
     COST_FIELD,
     COST_LLM_QUOTA,
     COST_NONE,
@@ -3768,6 +3772,74 @@ JUDGMENT_PROMPT_CHAR_BUDGET = ClaudeCodingTool.MAX_PROMPT_TOKENS * 3
 _JUDGMENT_PROMPT_HEADROOM_CHARS = 4096
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-23 — judgment output chunking (the "small blocks" fix)
+# ---------------------------------------------------------------------------
+#
+# The incident this exists for: a round's 98 results went out as three
+# batches (48 / 39 / 11), and each batch asked the model for **one whole
+# report**.  One answer of 37-59KB of characters is past the output
+# token limit: two of the three runs hit it, the CLI resumed, and
+# ``coding_tool``'s ``result_text += block["text"]`` concatenated the
+# truncated first half with the complete second one.  The parser then
+# cut out the first *inner* object it could pair up
+# (``utils.json_repair._extract_json_slice``), so the round received
+# ``{"id": ..., "status": ..., "actual_result": ..., "evidence": ...}``
+# where it expected a report — and three rounds in a row died on
+# ``Missing required field: overall_status``.
+#
+# The fix, in one line: the model answers **one small
+# block at a time**, and the **framework** assembles the JSON.  A block
+# that comes back broken costs that block and nothing else.
+
+#: How many verification points one judgment **chunk** may carry.
+#:
+#: This is what bounds the model's **answer**, which is the thing that
+#: went wrong: a chunk of four results answers in a few kilobytes —
+#: far below the output token limit — so a punctuation slip costs one
+#: chunk instead of the whole round.
+JUDGMENT_CHUNK_MAX_ITEMS = 4
+
+#: How many characters of execution-result text one judgment chunk may
+#: carry.  The second bound on the same thing: a chunk's answer is
+#: about as long as the evidence it was given, so a chunk carrying one
+#: huge result is split even when it carries few ids.
+JUDGMENT_CHUNK_MAX_RESULT_CHARS = 6000
+
+#: How many times one bad chunk is asked again before the round gives
+#: up on it.
+#:
+#: The retry is **per chunk**: the chunks that already came back whole
+#: keep their verdicts, and the round is not started over because one
+#: chunk was bad.
+JUDGMENT_CHUNK_MAX_ATTEMPTS = 2
+
+#: The statuses a chunk's answer may carry.
+#:
+#: The framework's own vocabulary: the executor's ledger
+#: (:data:`verification_executor.ALLOWED_STATUSES` — borrowed, not
+#: written a second time) plus ``PARTIAL``, the judgment layer's own
+#: word.  A status outside this set is one the model made up, and a
+#: made-up status is a chunk that has to be asked again.
+JUDGMENT_CHUNK_ALLOWED_STATUSES = frozenset(
+    set(ALLOWED_STATUSES) | {"PARTIAL"}
+)
+
+#: What the framework writes into a verdict field the model left out.
+#:
+#: The framework guarantees the **shape** of the record it assembles
+#: ("JSON 的格式由框架来保证"): a verdict that comes back without an
+#: ``actual_result`` or an ``evidence`` still lands in the report with
+#: both fields present, and the placeholder says out loud that the
+#: judgment layer did not write them.  A verdict that is *short of the
+#: ids it was asked about* is a different thing — that one is asked
+#: again (see :func:`_validate_judgment_chunk`).
+JUDGMENT_MISSING_FIELD_TEXT = {
+    "actual_result": "（判定层未给出实际结果）",
+    "evidence": "（判定层未给出判定依据）",
+}
+
+
 def _judgment_result_block(result: Mapping[str, Any]) -> str:
     """The prompt block for one execution result.
 
@@ -3879,6 +3951,415 @@ def _shard_judgment_items(
     if current:
         batches.append(current)
     return batches
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-23 — the judgment chunk contract
+# ---------------------------------------------------------------------------
+#
+# A chunk is the unit one LLM call judges.  The model answers with a
+# **small** JSON document — the verdicts for the ids the chunk carries,
+# and nothing else — and the framework assembles the round's report out
+# of those documents.  Three things follow from that, and all three are
+# checked here:
+#
+#   * the document's **top level** must be the chunk document.  A reply
+#     whose top level is something else (the inner
+#     ``{"id", "status", ...}`` object a truncated answer gets cut down
+#     to) is not a chunk answer, and it is not accepted as one;
+#   * the ids it carries must be **exactly** the chunk's ids — none
+#     invented, none missing;
+#   * each verdict's **status** must be one the framework knows.
+#
+# A chunk that breaks any of these is **asked again**, with the reason
+# — and only that chunk is asked again.
+
+
+class JudgmentChunkInvalid(Exception):
+    """One judgment chunk's answer did not match the chunk contract.
+
+    The reason is carried, not just the message: the second ask tells
+    the model **what** was wrong with the first answer, so the second
+    answer can be right.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "",
+        chunk_ids: Optional[Iterable[str]] = None,
+        missing_ids: Optional[Iterable[str]] = None,
+        invented_ids: Optional[Iterable[str]] = None,
+        duplicate_ids: Optional[Iterable[str]] = None,
+        document: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = str(reason or message)
+        self.chunk_ids = [str(vp_id) for vp_id in (chunk_ids or [])]
+        self.missing_ids = [str(vp_id) for vp_id in (missing_ids or [])]
+        self.invented_ids = [str(vp_id) for vp_id in (invented_ids or [])]
+        self.duplicate_ids = [str(vp_id) for vp_id in (duplicate_ids or [])]
+        # The chunk as far as it could be read.  The round's own
+        # guardrail for an invented criterion (:func:`_drop_unasked_verdicts`)
+        # drops it rather than refusing the round, so the entries have
+        # to travel with the error.
+        self.document: Optional[Dict[str, Any]] = (
+            dict(document) if isinstance(document, Mapping) else None
+        )
+
+
+class JudgmentChunkFailed(Exception):
+    """One judgment chunk never came back whole.
+
+    The round does not seal a partial judgment: it falls back to the
+    deterministic report built from the executor's own results — whole,
+    and authoritative — with the evidence of what went missing
+    travelling with it (the same shape the merge refusal carries).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        chunk_ids: Optional[Iterable[str]] = None,
+        missing_ids: Optional[Iterable[str]] = None,
+        invented_ids: Optional[Iterable[str]] = None,
+        duplicate_ids: Optional[Iterable[str]] = None,
+        entries: Optional[Iterable[Mapping[str, Any]]] = None,
+        merge_evidence: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.chunk_ids = [str(vp_id) for vp_id in (chunk_ids or [])]
+        self.missing_ids = [str(vp_id) for vp_id in (missing_ids or [])]
+        self.invented_ids = [str(vp_id) for vp_id in (invented_ids or [])]
+        self.duplicate_ids = [str(vp_id) for vp_id in (duplicate_ids or [])]
+        self.entries = [dict(entry) for entry in (entries or [])]
+        self.merge_evidence: Optional[Dict[str, Any]] = (
+            dict(merge_evidence) if merge_evidence else None
+        )
+
+
+def _chunk_judgment_items(
+    items: List[Mapping[str, Any]],
+    max_items: int,
+    max_chars: int,
+) -> List[List[Dict[str, Any]]]:
+    """Cut one input-budget batch into output-sized chunks.
+
+    The rule is the sharding rule's smaller sibling: a chunk holds at
+    most ``max_items`` items and at most ``max_chars`` characters of
+    text, and an item that does not fit the current chunk starts the
+    next one.
+
+    An item bigger than ``max_chars`` is **not** cut — it takes a chunk
+    of its own.  Cutting a result is the defect the whole sharding
+    exists to prevent (a truncated FAILED entry is a failure nobody can
+    read), and the batch-level sharding has already summarized the
+    oversized entries that may be summarized.
+
+    Args:
+        items: the batch's items (id, status, text).
+        max_items: how many items one chunk may carry.
+        max_chars: how many characters of text one chunk may carry.
+
+    Returns:
+        The chunks, in item order.  An empty input has no chunk.
+    """
+    if not items:
+        return []
+    limit_items = max(1, int(max_items))
+    limit_chars = max(1, int(max_chars))
+
+    chunks: List[List[Dict[str, Any]]] = []
+    current: List[Dict[str, Any]] = []
+    current_chars = 0
+    for item in items:
+        payload = dict(item)
+        size = len(str(payload.get("text") or ""))
+        if current and (
+            len(current) >= limit_items or current_chars + size > limit_chars
+        ):
+            chunks.append(current)
+            current = []
+            current_chars = 0
+        current.append(payload)
+        current_chars += size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _validate_judgment_chunk(
+    response: Any,
+    chunk_ids: Iterable[str],
+    scope_ids: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Check one chunk's answer against the chunk contract.
+
+    The answer is the model's own document, and the framework reads it
+    here: its top level, the ids it carries, and each verdict's
+    status.  What comes back is the **normalized** chunk — the verdicts
+    the framework is willing to assemble, with the fields the report
+    needs guaranteed present.
+
+    The id rules, and the two sets they are read against:
+
+      * ``chunk_ids`` — the ids **this chunk** was asked about.  They
+        must be covered exactly: a verdict that never came back is a
+        missing verdict, and one that came back twice is not a verdict
+        set the framework may assemble.
+      * ``scope_ids`` — the round's own scope (see
+        :func:`_judgment_round_scope`).  A verdict about a criterion
+        **outside** the scope is one the judgment layer invented, and
+        an invented criterion is the 2026-12-15 production incident.
+        A verdict about a criterion **inside** the scope but outside
+        this chunk is the round's business, not this chunk's: another
+        chunk owns it, or it is a gate the round never dispatched — the
+        merge and the report layer decide what happens to it.
+
+    Args:
+        response: the model's answer (whatever the coding tool parsed
+            out of the reply).
+        chunk_ids: the ids this chunk was asked about.
+        scope_ids: the round's scope.  ``None`` (or an empty scope)
+            means the scope is unknown, and then nothing can be told
+            apart from an invented entry.
+
+    Returns:
+        The normalized chunk document: ``verification_results`` and
+        ``requirement_deviations``.
+
+    Raises:
+        JudgmentChunkInvalid: the answer is not a chunk document, or
+            it does not cover the chunk's ids, or it carries a status
+            the framework does not know.
+    """
+    expected = [str(vp_id) for vp_id in (chunk_ids or [])]
+    allowed = set(expected)
+    scope = {str(vp_id) for vp_id in (scope_ids or [])}
+    # An unknown scope (no plan, no ledger) cannot tell an invented
+    # entry from a real one — the same rule the report layer reads.
+    scope_known = bool(scope)
+
+    if not isinstance(response, Mapping):
+        raise JudgmentChunkInvalid(
+            "judgment chunk answer is not a JSON object (got {})".format(
+                type(response).__name__,
+            ),
+            reason="答案的顶层必须是一个 JSON 对象",
+            chunk_ids=expected,
+        )
+
+    raw_entries = response.get("verification_results")
+    if raw_entries is None and not expected:
+        # A chunk with nothing to judge may answer with a document that
+        # carries no verdicts at all: there is no verdict to lose.
+        raw_entries = []
+    if not isinstance(raw_entries, list):
+        raise JudgmentChunkInvalid(
+            "judgment chunk answer has no 'verification_results' array",
+            reason="答案必须带一个 verification_results 数组",
+            chunk_ids=expected,
+        )
+
+    deviations = response.get("requirement_deviations")
+    if not isinstance(deviations, list):
+        deviations = []
+
+    entries: List[Dict[str, Any]] = []
+    seen: List[str] = []
+    for raw in raw_entries:
+        if not isinstance(raw, Mapping):
+            raise JudgmentChunkInvalid(
+                "judgment chunk answer carries a verdict that is not an "
+                "object: {}".format(raw),
+                reason="verification_results 的每一项都必须是一个 JSON 对象",
+                chunk_ids=expected,
+            )
+        vp_id = str(raw.get("id") or "").strip()
+        if not vp_id:
+            raise JudgmentChunkInvalid(
+                "judgment chunk answer carries a verdict with no id",
+                reason="每一条判定都必须写明它判的是哪个 id",
+                chunk_ids=expected,
+            )
+        status = str(raw.get("status") or "").strip().upper()
+        if vp_id in allowed and status not in JUDGMENT_CHUNK_ALLOWED_STATUSES:
+            # A verdict about one of **this chunk's** ids has to carry a
+            # status the framework knows.  A verdict about another
+            # criterion is not judged here at all — it belongs to
+            # another chunk, or to the round's own gates, and its status
+            # is none of this chunk's business.
+            raise JudgmentChunkInvalid(
+                "judgment chunk answer carries an unknown status {!r} "
+                "for {}".format(status, vp_id),
+                reason=(
+                    "状态只能是 {} 之一".format(
+                        " / ".join(sorted(JUDGMENT_CHUNK_ALLOWED_STATUSES)),
+                    )
+                ),
+                chunk_ids=expected,
+            )
+        entry = dict(raw)
+        entry["id"] = vp_id
+        entry["status"] = status
+        for field, placeholder in JUDGMENT_MISSING_FIELD_TEXT.items():
+            value = entry.get(field)
+            if value is None:
+                # The framework guarantees the shape of the record it
+                # assembles: a verdict that came back without this
+                # field still lands with it, and the placeholder says
+                # out loud that the judgment layer did not write it.
+                entry[field] = placeholder
+            elif not isinstance(value, str):
+                raise JudgmentChunkInvalid(
+                    "judgment chunk answer carries a non-text {} for "
+                    "{}".format(field, vp_id),
+                    reason="{} 必须是一段文字".format(field),
+                    chunk_ids=expected,
+                )
+        entries.append(entry)
+        seen.append(vp_id)
+
+    missing = [vp_id for vp_id in expected if vp_id not in set(seen)]
+    duplicates = sorted({vp_id for vp_id in seen if seen.count(vp_id) > 1})
+    invented = [
+        vp_id for vp_id in seen
+        if scope_known and vp_id not in scope
+    ]
+
+    document = {
+        "verification_results": entries,
+        "requirement_deviations": deviations,
+    }
+
+    if duplicates:
+        raise JudgmentChunkInvalid(
+            "judgment chunk answer carries {} id(s) twice: {}".format(
+                len(duplicates), ", ".join(duplicates),
+            ),
+            reason="同一个 id 不能判两次",
+            chunk_ids=expected,
+            duplicate_ids=duplicates,
+            document=document,
+        )
+    if missing:
+        raise JudgmentChunkInvalid(
+            "judgment chunk answer is short of {} id(s): {}".format(
+                len(missing), ", ".join(missing),
+            ),
+            reason="这一块必须覆盖它被问到的每个 id",
+            chunk_ids=expected,
+            missing_ids=missing,
+            document=document,
+        )
+    if invented:
+        raise JudgmentChunkInvalid(
+            "judgment chunk answer carries {} id(s) this round never asked "
+            "about: {}".format(len(invented), ", ".join(invented)),
+            reason="只能判定这一轮问过的 id",
+            chunk_ids=expected,
+            invented_ids=invented,
+            document=document,
+        )
+
+    if scope_known:
+        # The chunk keeps **its own** verdicts.  A verdict about another
+        # criterion is the round's business: another chunk owns it, or
+        # it is a gate the round never dispatched (the report layer
+        # restores that one from the ledger).  The merge refuses a
+        # verdict about a criterion the round's results do not cover, so
+        # a chunk that kept them would take the whole round down.
+        document["verification_results"] = [
+            entry for entry in entries
+            if str(entry.get("id")) in allowed
+        ]
+
+    return document
+
+
+def _drop_invented_chunk_verdicts(
+    document: Mapping[str, Any],
+    chunk_ids: Iterable[str],
+) -> Dict[str, Any]:
+    """The chunk's own verdicts, without the ones about other criteria.
+
+    The 2026-12-15 production incident decided what happens to a
+    criterion the judgment layer invented on its own: it is **dropped**
+    (:func:`_drop_unasked_verdicts`), because one retired criterion's
+    stale verdict must not decide the round.  A chunk is asked again
+    when it invents one — but a model that keeps inventing must not
+    cost the round its other verdicts, so the invented ones are dropped
+    and the chunk's own verdicts are kept.
+    """
+    allowed = {str(vp_id) for vp_id in (chunk_ids or [])}
+    entries = [
+        dict(entry)
+        for entry in (document.get("verification_results") or [])
+        if isinstance(entry, Mapping)
+        and str(entry.get("id") or "") in allowed
+    ]
+    return {
+        "verification_results": entries,
+        "requirement_deviations": list(
+            document.get("requirement_deviations") or []
+        ),
+    }
+
+
+def _judgment_chunk_retry_hint(error: JudgmentChunkInvalid) -> str:
+    """What the second ask says about the first answer.
+
+    The reason travels with the second ask: a model that is told
+    *what* was wrong with its first answer can fix it, and a model
+    that is only asked again tends to answer the same way.
+    """
+    ids = ", ".join(error.chunk_ids) or "-"
+    return (
+        "\n\n---\n"
+        "你上一条回复**不符合这一块的契约**：{reason}。\n"
+        "请**只**重新输出这一块的 JSON（一个 JSON 对象），"
+        "verification_results 必须**恰好**覆盖下面这些 id，每个 id 一条，"
+        "不要多也不要少：\n"
+        "{ids}\n"
+        "不要输出整体结论 —— overall_status 与 summary 由框架计算，"
+        "不由你给出；也不要写这一块以外的 id。\n"
+    ).format(reason=error.reason or str(error), ids=ids)
+
+
+def _judgment_summary(
+    entries: Any,
+    deviations: Any,
+    overall_status: str,
+) -> str:
+    """The round's summary — the framework's, not the model's.
+
+    The judgment LLM used to write it, and it wrote it per batch: each
+    batch had seen only its own results, so the summary was the summary
+    of a slice.  The framework assembles the round's report, so the
+    framework writes the round's summary — from the entries it
+    assembled.
+    """
+    counts: Dict[str, int] = {}
+    for entry in entries or []:
+        if not isinstance(entry, Mapping):
+            continue
+        status = str(entry.get("status") or "").strip().upper()
+        if not status:
+            continue
+        counts[status] = counts.get(status, 0) + 1
+    total = sum(counts.values())
+    breakdown = " / ".join(
+        "{} {}".format(status, counts[status]) for status in sorted(counts)
+    ) or "无"
+    text = (
+        "判定完成：共 {total} 条验证点（{breakdown}）；整体结论 {status}。"
+    ).format(total=total, breakdown=breakdown, status=overall_status)
+    deviation_count = len(deviations) if isinstance(deviations, list) else 0
+    if deviation_count:
+        text += " 需求偏离 {n} 条。".format(n=deviation_count)
+    return text
 
 
 def _merge_judgment_reports(
@@ -4142,42 +4623,7 @@ def _drop_unasked_verdicts(
     points = execution_results.get("verification_points") or []
     results = execution_results.get("execution_results") or []
 
-    judged: Set[str] = set()
-
-    def _add(entry: Any) -> None:
-        """The ids an envelope entry speaks about.
-
-        Three of them: the entry's own id, the clauses it was split into
-        (a split parent's aggregation rolls the clauses up into the
-        parent, and the per-clause deviation names the clause — not the
-        parent), and the criteria the entry's own deviations name.
-        """
-        if not isinstance(entry, dict):
-            return
-        vp_id = str(entry.get("id") or "").strip()
-        if vp_id:
-            judged.add(vp_id)
-        children = entry.get("child_results")
-        if isinstance(children, (list, tuple)):
-            for child in children:
-                _add(child)
-        deviations = entry.get("requirement_deviations")
-        if isinstance(deviations, (list, tuple)):
-            for deviation in deviations:
-                if not isinstance(deviation, dict):
-                    continue
-                named = str(
-                    deviation.get("verification_point_id") or ""
-                ).strip()
-                if named:
-                    judged.add(named)
-
-    for point in points:
-        _add(point)
-    for entry in results:
-        _add(entry)
-    for deviation in (execution_results.get("requirement_deviations") or []):
-        _add({"id": deviation.get("verification_point_id")})
+    judged = _judgment_round_scope(execution_results)
 
     if not judged:
         # The round's scope is unknown (no plan, no ledger): nothing can
@@ -4217,6 +4663,66 @@ def _drop_unasked_verdicts(
         report_data["requirement_deviations"] = kept_deviations
 
     return report_data, sorted(set(dropped))
+
+
+def _judgment_round_scope(execution_results: dict) -> Set[str]:
+    """The round's own account of what it judged — its **scope**.
+
+    The scope is the envelope's points **and** its results (plus the
+    clauses a split point was split into and the criteria the envelope's
+    own deviations name).  It is the one answer to "which criteria does
+    this round speak about", and it is read in two places: the layer
+    that drops the criteria the judgment layer invented
+    (:func:`_drop_unasked_verdicts`) and the layer that checks a
+    chunk's answer (:func:`_validate_judgment_chunk`).  Both read the
+    same scope, so a criterion one of them calls invented is invented for
+    both.
+
+    An **empty** scope means the round's account is unknown (no plan, no
+    ledger): an unknown scope cannot tell an invented entry from a real
+    one, and nothing is dropped.
+    """
+    points = execution_results.get("verification_points") or []
+    results = execution_results.get("execution_results") or []
+
+    judged: Set[str] = set()
+
+    def _add(entry: Any) -> None:
+        """The ids an envelope entry speaks about.
+
+        Three of them: the entry's own id, the clauses it was split into
+        (a split parent's aggregation rolls the clauses up into the
+        parent, and the per-clause deviation names the clause — not the
+        parent), and the criteria the entry's own deviations name.
+        """
+        if not isinstance(entry, dict):
+            return
+        vp_id = str(entry.get("id") or "").strip()
+        if vp_id:
+            judged.add(vp_id)
+        children = entry.get("child_results")
+        if isinstance(children, (list, tuple)):
+            for child in children:
+                _add(child)
+        deviations = entry.get("requirement_deviations")
+        if isinstance(deviations, (list, tuple)):
+            for deviation in deviations:
+                if not isinstance(deviation, dict):
+                    continue
+                named = str(
+                    deviation.get("verification_point_id") or ""
+                ).strip()
+                if named:
+                    judged.add(named)
+
+    for point in points:
+        _add(point)
+    for entry in results:
+        _add(entry)
+    for deviation in (execution_results.get("requirement_deviations") or []):
+        _add({"id": deviation.get("verification_point_id")})
+
+    return judged
 
 
 def _has_requirement_deviations(deviations: Any) -> bool:
@@ -16735,7 +17241,16 @@ class Orchestrator:
         # not.  A 540K-char prompt used to reach the compact layer,
         # whose Layer 3 cut the middle out of it — and the four FAILED
         # entries that lived there went with it.
-        judgment_batches = self._judgment_batches(execution_results)
+        #
+        # 2026-12-23: the round is judged in **chunks** — a handful of
+        # results per call — because the thing that went wrong on that
+        # day was not the prompt's size but the **answer's**: one batch
+        # of 48 results asked for one whole report, the answer ran past
+        # the output token limit, and the CLI's resume concatenated the
+        # truncated first half with the complete second one.  The chunks
+        # are built from the same input-budget batches, so the input
+        # sharding (the FAILED and DEFERRED entries whole) is unchanged.
+        judgment_chunks = self._judgment_chunks(execution_results)
 
         for attempt in range(retry_llm):
             # 2026-09-14: keep the round log fresh while the judgment LLM
@@ -16749,7 +17264,7 @@ class Orchestrator:
             # smaller number.
             self._judgment_heartbeat("report_judgment")
             try:
-                report_data = self._query_judgment_prompts(judgment_batches)
+                report_data = self._query_judgment_prompts(judgment_chunks)
 
                 # Validate structure
                 required_fields = ["overall_status", "verification_results"]
@@ -17143,6 +17658,34 @@ class Orchestrator:
                     execution_results,
                     merge_evidence=getattr(merge_error, "merge_evidence", None),
                 )
+            except JudgmentChunkFailed as chunk_error:
+                # 2026-12-23: one chunk never came back whole — its
+                # answer was truncated, malformed, short of the ids it
+                # was asked about, or carried a status the framework
+                # does not know, and asking it again did not fix it.
+                #
+                # The round does not seal a partial judgment: the
+                # chunks that did come back whole are not a report —
+                # they are a report about part of the evidence.  So the
+                # round falls back to the deterministic report built from
+                # the executor's own results — whole, and authoritative
+                # — and the evidence of what went missing travels with
+                # it, in the same shape the merge refusal carries.
+                #
+                # This arm is **before** the generic one on purpose: a
+                # chunk that ran out of retries must not start the
+                # round over (the other chunks' verdicts are already
+                # paid for), and it must not be mistaken for a provider
+                # error worth the whole retry budget.
+                print(
+                    "[Verification] a judgment chunk never came back whole — "
+                    "the round's verdict set does not cover the round's "
+                    f"results: {chunk_error}"
+                )
+                return self._persist_fallback_report(
+                    execution_results,
+                    merge_evidence=getattr(chunk_error, "merge_evidence", None),
+                )
             except ApiError as e:
                 # 2026-12-12 — the same rule as the plan generation above:
                 # a provider chain that ran out of budget is not a reason
@@ -17210,6 +17753,7 @@ class Orchestrator:
         self,
         execution_results: dict,
         result_blocks: Optional[List[str]] = None,
+        points: Optional[List[str]] = None,
     ) -> str:
         """Build prompt for verification report generation.
 
@@ -17217,12 +17761,26 @@ class Orchestrator:
         results this prompt is about.  ``None`` renders every result in
         the envelope — the single-prompt path, byte for byte what it
         was before a round could be sharded.
+
+        ``points`` narrows the **plan section** to the verification
+        points this prompt is about.  ``None`` renders the whole plan.
+        The narrowing is what keeps a chunk's answer small: a model
+        that sees the round's ninety-eight points answers about ninety-
+        eight points, and that answer is the size that ran past the
+        output token limit.
         """
         verification_points = execution_results.get("verification_points", [])
         execution_results_list = execution_results.get("execution_results", [])
 
         # Format results for LLM
         parts = ["## 验证计划\n\n"]
+
+        if points is not None:
+            wanted = {str(vp_id) for vp_id in points}
+            verification_points = [
+                vp for vp in verification_points
+                if str(vp.get("id", "")) in wanted
+            ]
 
         for vp in verification_points:
             parts.append(f"### {vp.get('id')}: {vp.get('title', '')}")
@@ -17257,10 +17815,43 @@ class Orchestrator:
     # (FAILED / DEFERRED) are never the ones that get cut.
 
     def _judgment_prompts(self, execution_results: dict) -> List[str]:
-        """The judgment prompts this round needs."""
+        """The judgment prompts this round needs.
+
+        The round's prompts are its **chunks**: one prompt per chunk,
+        each carrying a handful of results (see :meth:`_judgment_chunks`).
+        """
         return [
-            prompt for prompt, _ids in self._judgment_batches(execution_results)
+            prompt for prompt, _ids in self._judgment_chunks(execution_results)
         ]
+
+    def _judgment_batch_items(
+        self, execution_results: dict,
+    ) -> List[List[Dict[str, Any]]]:
+        """The round's results, grouped into input-budget batches.
+
+        The groups are the batches' **contents** — the id, the status
+        and the text that goes into the prompt — rather than the
+        prompts themselves.  :meth:`_judgment_batches` renders them into
+        prompts; :meth:`_judgment_chunks` cuts them into chunks.  Both
+        read the same grouping, so the two layers cannot drift apart on
+        which results travel together.
+        """
+        results = list(execution_results.get("execution_results", []) or [])
+        items = [
+            {
+                "id": str(result.get("id", "unknown")),
+                "status": str(result.get("status", "UNKNOWN")),
+                "text": _judgment_result_block(result),
+            }
+            for result in results
+        ]
+        if not items:
+            return []
+        budget = (
+            JUDGMENT_PROMPT_CHAR_BUDGET
+            - self._judgment_prompt_overhead(execution_results)
+        )
+        return _shard_judgment_items(items, budget)
 
     def _judgment_batches(
         self, execution_results: dict,
@@ -17275,28 +17866,15 @@ class Orchestrator:
         of them is bigger than the whole budget.
         """
         results = list(execution_results.get("execution_results", []) or [])
-        blocks = [_judgment_result_block(result) for result in results]
-        items = [
-            {
-                "id": str(result.get("id", "unknown")),
-                "status": str(result.get("status", "UNKNOWN")),
-                "text": block,
-            }
-            for result, block in zip(results, blocks)
-        ]
-        if not items:
+        batches = self._judgment_batch_items(execution_results)
+        if not batches:
             return [(self._build_judgment_prompt(execution_results), [])]
 
-        budget = (
-            JUDGMENT_PROMPT_CHAR_BUDGET
-            - self._judgment_prompt_overhead(execution_results)
-        )
-        batches = _shard_judgment_items(items, budget)
         if len(batches) <= 1:
             # In budget: the old path, the old prompt.
             sharded = [(
                 self._build_judgment_prompt(execution_results),
-                [str(item.get("id")) for item in items],
+                [str(item.get("id")) for item in batches[0]],
             )]
         else:
             sharded = []
@@ -17342,37 +17920,331 @@ class Orchestrator:
             + _JUDGMENT_PROMPT_HEADROOM_CHARS
         )
 
-    def _query_judgment_prompts(
-        self, batches: List[Tuple[str, List[str]]],
-    ) -> Dict[str, Any]:
-        """Ask the judgment LLM for this round's report.
+    # ------------------------------------------------------------------
+    # 2026-12-23 — judgment output chunking
+    # ------------------------------------------------------------------
+    #
+    # The input budget and the **output** budget are two different
+    # things, and only the first one was ever bounded.  A round's 98
+    # results went out as three batches of 48 / 39 / 11, and each batch
+    # asked the model for one whole report — an answer of 37-59KB of
+    # characters.  That answer does not fit the output token limit: two
+    # of the three rounds hit it, the CLI resumed, and the resumed half
+    # was concatenated onto the truncated first half (see
+    # ``backend/coding_tool.py``'s ``result_text += block["text"]``).
+    # The parser then cut the first *inner* object it could pair up out
+    # of the broken document, so the round received
+    # ``{"id": ..., "status": ..., "actual_result": ..., "evidence": ...}``
+    # where it expected a report — and three rounds in a row died on
+    # ``Missing required field: overall_status``.
+    #
+    # So the round is judged in **chunks**: a handful of results per
+    # call, each call answering with a small document, and the
+    # framework assembling the report out of the answers.  A chunk that
+    # comes back broken costs that chunk — not the round.
 
-        One call for a round that fits the budget; one call per batch
-        for a round that does not, merged back into one report.
+    def _judgment_chunks(
+        self, execution_results: dict,
+    ) -> List[Tuple[str, List[str]]]:
+        """The judgment chunks this round needs, each with the ids it carries.
 
-        A round that fits the budget keeps the path it had — one call,
-        one report, the report the framework built before the sharding
-        existed.  The verdict set is checked before the report is
-        sealed: the merge for a sharded round, the single-batch gate
-        for a round judged in one prompt.
+        The round's results are first grouped into input-budget batches
+        (:meth:`_judgment_batches` — the FAILED and DEFERRED ones whole,
+        the rest summarized only when one of them is bigger than the
+        whole budget), and each batch is then cut into chunks: at most
+        :data:`JUDGMENT_CHUNK_MAX_ITEMS` results and at most
+        :data:`JUDGMENT_CHUNK_MAX_RESULT_CHARS` characters of text.
+
+        The chunk is what bounds the model's **answer**, which is the
+        thing that went wrong on 2026-12-23.  A chunk of a few results
+        answers in a few kilobytes — far below the output token limit —
+        so a punctuation slip costs one chunk instead of the whole
+        round.
+
+        The chunking must not lose a result: every id of the round goes
+        out exactly once, exactly as the input sharding guarantees.
         """
-        parts: List[Mapping[str, Any]] = []
-        for prompt, _ids in batches:
-            part = self._query_with_heartbeat(
-                prompt=prompt,
-                system_instruction=VERIFICATION_JUDGMENT_SYSTEM_PROMPT,
-                phase="judgment",
-            )
-            if not isinstance(part, Mapping):
-                raise ValueError("Judgment response is not an object")
-            for field in ("overall_status", "verification_results"):
-                if field not in part:
-                    raise ValueError(f"Missing required field: {field}")
-            parts.append(part)
+        batches = self._judgment_batch_items(execution_results)
+        if not batches:
+            # A round with no results: one prompt, one call — the
+            # behaviour the round had before the chunking.
+            return [(self._build_judgment_prompt(execution_results), [])]
 
-        if len(parts) == 1:
-            return self._seal_single_batch_judgment(parts[0], batches)
-        return self._merge_judgment_parts(parts, batches)
+        groups: List[List[Dict[str, Any]]] = []
+        for batch in batches:
+            groups.extend(
+                _chunk_judgment_items(
+                    batch,
+                    JUDGMENT_CHUNK_MAX_ITEMS,
+                    JUDGMENT_CHUNK_MAX_RESULT_CHARS,
+                )
+            )
+
+        chunks: List[Tuple[str, List[str]]] = []
+        for group in groups:
+            chunk_ids = [str(item.get("id")) for item in group]
+            chunks.append((
+                self._judgment_chunk_prompt(
+                    execution_results,
+                    result_blocks=[
+                        str(item.get("text", "")) for item in group
+                    ],
+                    chunk_ids=chunk_ids,
+                    chunk_count=len(groups),
+                ),
+                chunk_ids,
+            ))
+
+        carried = [vp_id for _prompt, ids in chunks for vp_id in ids]
+        expected = [
+            str(result.get("id", "unknown"))
+            for result in execution_results.get("execution_results", []) or []
+        ]
+        if sorted(carried) != sorted(expected):
+            raise ValueError(
+                "judgment chunking lost results: {} of {} ids went out".format(
+                    len(carried), len(expected)
+                )
+            )
+        return chunks
+
+    def _judgment_chunk_prompt(
+        self,
+        execution_results: dict,
+        result_blocks: List[str],
+        chunk_ids: List[str],
+        chunk_count: int,
+    ) -> str:
+        """The prompt for one chunk, naming the ids this chunk answers.
+
+        The plan section of the prompt is narrowed to **this chunk's**
+        verification points.  It used to list the round's whole plan, and
+        a model that reads that as its work list answers about every
+        point of the round — an answer of ninety-eight entries, which is
+        the size that ran past the output token limit.  The chunk's own
+        ids are named as well, so there is nothing left to guess.
+
+        A round that fits in one chunk keeps the prompt it had: there
+        is nothing to disambiguate, and the report the framework builds
+        is the one it built before the chunking.
+        """
+        prompt = self._build_judgment_prompt(
+            execution_results,
+            result_blocks=result_blocks,
+            points=chunk_ids,
+        )
+        if chunk_count <= 1:
+            return prompt
+        return prompt + (
+            "\n## 本块要判的验证点\n\n"
+            "这一轮分成了 {count} 块，**这一块**只判上面这些 id：\n\n"
+            "{ids}\n\n"
+            "其余的验证点**不在这一块的账上** —— 不要替它们写判定，"
+            "也不要在回答里提到它们。\n"
+        ).format(count=chunk_count, ids=", ".join(chunk_ids))
+
+    def _query_judgment_chunk(
+        self,
+        prompt: str,
+        chunk_ids: List[str],
+        scope_ids: Optional[Iterable[str]] = None,
+    ) -> Mapping[str, Any]:
+        """Ask for one chunk's verdicts, and check them against the chunk.
+
+        The chunk is asked **again** when its answer is bad — not
+        parseable, not shaped like a chunk document, short of the ids it
+        was asked about, or carrying a status the framework does not
+        know — and the reason travels with the second ask, so the model
+        is told what to fix.
+
+        Only this chunk is asked again.  The chunks that already came
+        back whole keep their verdicts: the round is not started over
+        because one chunk was bad.
+        """
+        ask = prompt
+        last_error: Optional[JudgmentChunkInvalid] = None
+        last_entries: List[Dict[str, Any]] = []
+
+        for attempt in range(max(1, JUDGMENT_CHUNK_MAX_ATTEMPTS)):
+            try:
+                response = self._query_with_heartbeat(
+                    prompt=ask,
+                    system_instruction=VERIFICATION_JUDGMENT_SYSTEM_PROMPT,
+                    phase="judgment",
+                )
+            except json.JSONDecodeError as exc:
+                # The answer was not JSON at all — a truncation the
+                # local repair could not close.  It is **this chunk's**
+                # problem, not the round's: the chunk is asked again.
+                last_error = JudgmentChunkInvalid(
+                    "judgment chunk answer was not parseable JSON: "
+                    "{}".format(exc),
+                    reason="答案不是可解析的 JSON",
+                    chunk_ids=chunk_ids,
+                )
+                last_entries = []
+            else:
+                try:
+                    return _validate_judgment_chunk(
+                        response, chunk_ids, scope_ids,
+                    )
+                except JudgmentChunkInvalid as exc:
+                    last_error = exc
+                    last_entries = list(
+                        (exc.document or {}).get("verification_results") or []
+                    )
+                    if (
+                        exc.reason and not exc.missing_ids
+                        and not exc.duplicate_ids and exc.invented_ids
+                        and attempt >= max(1, JUDGMENT_CHUNK_MAX_ATTEMPTS) - 1
+                    ):
+                        # The model keeps answering about criteria this
+                        # round never asked about.  The round's own
+                        # guardrail decides what happens to an invented
+                        # criterion — it is **dropped**
+                        # (:func:`_drop_unasked_verdicts`), not a reason
+                        # to throw the round away.  So the chunk is taken
+                        # without them, and the round says so.
+                        print(
+                            "[Verification] the judgment layer keeps writing "
+                            "verdicts for criteria this round never asked "
+                            "about — dropped: "
+                            + ", ".join(exc.invented_ids)
+                        )
+                        return _drop_invented_chunk_verdicts(
+                            exc.document or {}, chunk_ids,
+                        )
+            if attempt < max(1, JUDGMENT_CHUNK_MAX_ATTEMPTS) - 1:
+                ask = prompt + _judgment_chunk_retry_hint(
+                    last_error or JudgmentChunkInvalid(
+                        "judgment chunk answer was rejected",
+                        chunk_ids=chunk_ids,
+                    )
+                )
+
+        raise JudgmentChunkFailed(
+            "judgment chunk never came back whole: {}".format(
+                last_error if last_error is not None else "unknown",
+            ),
+            chunk_ids=chunk_ids,
+            missing_ids=list(last_error.missing_ids) if last_error else [],
+            invented_ids=list(last_error.invented_ids) if last_error else [],
+            duplicate_ids=list(last_error.duplicate_ids) if last_error else [],
+            entries=last_entries,
+        )
+
+    def _query_judgment_prompts(
+        self, chunks: List[Tuple[str, List[str]]],
+    ) -> Dict[str, Any]:
+        """Ask the judgment LLM for this round's verdicts — one chunk at a time.
+
+        Every chunk is asked on its own, and every chunk is checked on
+        its own: a chunk whose answer is truncated, malformed, short of
+        the ids it was asked about, or carrying a status the framework
+        does not know is **asked again**, with the reason, and the
+        chunks that already came back whole keep their verdicts.  The
+        round is not started over because one chunk was bad — that is
+        the whole point of the chunking.
+
+        The round's report is assembled by the **framework**: the
+        entries are the chunks' entries, the outer verdict is derived
+        from them (:func:`_derive_overall_status`), and the summary is
+        written here.  The model is asked for verdicts, not for a
+        verdict about the verdicts.
+
+        The verdict set is checked before the report is sealed: the
+        merge for a multi-chunk round, the single-batch gate for a round
+        judged in one chunk.
+        """
+        parts: List[Optional[Mapping[str, Any]]] = []
+        failures: List[JudgmentChunkFailed] = []
+        for prompt, ids in chunks:
+            try:
+                parts.append(self._query_judgment_chunk(prompt, list(ids)))
+            except JudgmentChunkFailed as failure:
+                # The chunk is recorded and the round goes on to the
+                # next one: the other chunks were going to be asked
+                # anyway, and their verdicts are what the round's
+                # evidence is built from.  The round's verdict set is
+                # checked once every chunk has been asked.
+                failures.append(failure)
+                parts.append(None)
+
+        if failures:
+            # The round's evidence: which verdicts never came back, and
+            # how many the round was supposed to have.  It travels with
+            # the degraded report, in the shape the merge refusal
+            # carries.
+            raise self._judgment_chunk_failure(failures, parts, chunks)
+
+        sealed_parts = [part for part in parts if part is not None]
+        if len(sealed_parts) == 1:
+            merged = self._seal_single_batch_judgment(sealed_parts[0], chunks)
+        else:
+            merged = self._merge_judgment_parts(sealed_parts, chunks)
+
+        expected_ids = [vp_id for _prompt, ids in chunks for vp_id in ids]
+        merged["overall_status"] = _derive_overall_status(
+            merged.get("verification_results", []),
+            merged.get("requirement_deviations"),
+            expected_ids=expected_ids or None,
+        )
+        merged["summary"] = _judgment_summary(
+            merged.get("verification_results", []),
+            merged.get("requirement_deviations"),
+            merged["overall_status"],
+        )
+        return merged
+
+    def _judgment_chunk_failure(
+        self,
+        failures: List[JudgmentChunkFailed],
+        parts: List[Optional[Mapping[str, Any]]],
+        chunks: List[Tuple[str, List[str]]],
+    ) -> JudgmentChunkFailed:
+        """The chunk failure, carrying the round's evidence of what is missing.
+
+        The chunk that failed is not the whole of what is missing: the
+        round was supposed to judge every id it was asked about, and the
+        evidence says which ones never came back — the same shape the
+        merge refusal carries, so the degraded report reads the same
+        either way.
+        """
+        expected_ids = [vp_id for _prompt, ids in chunks for vp_id in ids]
+        came_back: List[str] = []
+        for part in parts:
+            if not part:
+                continue
+            for entry in (part.get("verification_results") or []):
+                if isinstance(entry, Mapping):
+                    came_back.append(str(entry.get("id") or ""))
+        for failure in failures:
+            came_back.extend(
+                str(entry.get("id") or "") for entry in (failure.entries or [])
+            )
+        seen = set(came_back)
+        missing_ids = [
+            vp_id for vp_id in expected_ids if vp_id not in seen
+        ]
+        unknown_ids: List[str] = []
+        duplicate_ids: List[str] = []
+        for failure in failures:
+            unknown_ids.extend(failure.invented_ids or [])
+            duplicate_ids.extend(failure.duplicate_ids or [])
+        evidence = self._judgment_merge_evidence(
+            batches=chunks,
+            merge_result="incomplete",
+            verdict_count=0,
+            expected_count=len(expected_ids),
+            actual_count=len(seen),
+            missing_ids=missing_ids,
+            duplicate_ids=duplicate_ids,
+            unknown_ids=unknown_ids,
+        )
+        self._log_judgment_merge(evidence)
+        first = failures[0]
+        first.merge_evidence = evidence
+        return first
 
     # ------------------------------------------------------------------
     # 2026-12-20 — judgment merge completeness (defect 5, the merge side)
