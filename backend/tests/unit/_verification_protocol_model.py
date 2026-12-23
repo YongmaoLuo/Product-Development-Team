@@ -39,10 +39,11 @@ What the model is (and is not)
   production modules -- the vocabulary constants below are *copies*, and
   ``test_verification_protocol_model.py`` pins them against the real ones
   so a copy cannot drift unnoticed.
-* It is **not** a conformance test.  The production code in this tree still
-  has both defects (the two fixes live on ``fix/verification-shutdown-resume``),
-  so nothing here asserts what the production code does today.  The model
-  describes the protocol the fix is supposed to deliver.
+* It is **not** the conformance test.  The conformance side lives in
+  ``test_verification_protocol_conformance.py``, where the model's own
+  answer is computed next to the production code's, on the same facts.
+  What this file holds is the protocol: the rules the code is held to,
+  and the mutations that prove those rules still have teeth.
 * It is pure standard library, and it is collected by nobody: the leading
   underscore keeps pytest from treating it as a test module.
 
@@ -70,6 +71,15 @@ process boundary:
     coarse for a verdict (see ``server._shutdown_interrupted``'s own
     docstring): it would excuse every dead process in the process,
     including plans the shutdown never touched.
+
+``durable_shutdown_evidence``
+    The proof that OUTLIVES the process: the fresh verification shutdown
+    checkpoint on disk.  It is a different fact from the mark, and the
+    production code keeps them apart on purpose -- the worker-exit side
+    reads either of them
+    (``verification_loop._verification_shutdown_evidence``), while the
+    TERMINAL writer reads only the durable one
+    (``verification_loop._refuse_shutdown_interrupted_terminal``).
 
 ``stop_reason``
     Where a terminal state came from.  ``post_repair_verification_crashed``
@@ -144,34 +154,37 @@ PHASES: FrozenSet[str] = frozenset({
 
 #: The verification status words the model speaks.
 #:
-#: ``pending`` is in here because the recovery path writes it: a row whose
-#: erroneous terminal is cleared goes back to ``pending``
-#: (``verification_loop._clear_shutdown_interrupted_terminal``).  The three
-#: words ``repairing`` / ``rerunning`` / ``loop_stopped`` are the *legacy*
-#: in-flight vocabulary; see the alignment test for what that means.
+#: This is the CLOSED vocabulary the persisted column enforces
+#: (``state_machine.repositories.verification_repository._VERIFICATION_STATUSES``),
+#: copied word for word: ``pending`` is in here because the recovery path
+#: writes it (a row whose erroneous terminal is cleared goes back to
+#: ``pending`` -- ``verification_loop._clear_shutdown_interrupted_terminal``),
+#: and ``waiting_for_quota`` because the quota wait parks a round there.
+#:
+#: The legacy in-flight words ``repairing`` / ``rerunning`` are NOT here:
+#: they are not in the closed vocabulary, and nothing writes them into
+#: ``verification_status`` any more -- the repair phase keeps the round's
+#: own verdict and the next round says ``running``.
 VERIFICATION_STATUSES: FrozenSet[str] = frozenset({
     "not_started",
     "pending",
     "running",
-    "repairing",
-    "rerunning",
+    "verifying",
+    "passed",
     "failed",
     "loop_stopped",
-    "passed",
     "waiting_for_quota",
 })
 
 #: The statuses that mean "the verification loop is still cycling".
 #: Mirrors ``server._VERIFICATION_IN_FLIGHT_STATUSES``.
-IN_FLIGHT_STATUSES: FrozenSet[str] = frozenset({"running", "repairing", "rerunning"})
+IN_FLIGHT_STATUSES: FrozenSet[str] = frozenset({"running"})
 
 #: The statuses the startup scan requeues when a fresh shutdown checkpoint
 #: proves the server went down under the round.  Mirrors
 #: ``verification_loop._VERIFICATION_SHUTDOWN_REQUEUE_STATUSES``.
 SHUTDOWN_REQUEUE_STATUSES: FrozenSet[str] = frozenset({
     "running",
-    "repairing",
-    "rerunning",
     "failed",
 })
 
@@ -312,8 +325,28 @@ class ModelState:
         per-plan mark says "and it took *this* plan with it".  Both are
         needed: the flag alone would excuse every dead process in the
         process, including plans the shutdown never touched.
+
+        This is the evidence the WORKER-EXIT side reads
+        (``verification_loop._verification_shutdown_evidence``): it is
+        asked "did the server's own shutdown end this round?", and the
+        in-process mark is one of the two answers it accepts.
         """
         return self.shutdown_flag and self.verification_shutdown_mark
+
+    @property
+    def durable_shutdown_evidence(self) -> bool:
+        """Is there evidence ON DISK that the shutdown took this round down?
+
+        The fresh verification shutdown checkpoint on disk.  It is the
+        only evidence that outlives the process, and it is the only one
+        the TERMINAL writer reads
+        (``verification_loop._refuse_shutdown_interrupted_terminal`` ->
+        ``_verification_shutdown_interrupted`` -> the checkpoint branch of
+        ``is_shutdown_interrupted``): the in-process per-plan mark is NOT
+        part of that refusal, because a mark dies with the process and
+        the write it guards outlives it.
+        """
+        return self.checkpoint_is_verification_shutdown and self.checkpoint_is_fresh
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +359,7 @@ class ModelConfig:
     """The protocol's parameters.  Each field is a switch the mutation
     tests turn to reproduce a known defect.
 
-    The defaults are the protocol the fix is supposed to deliver.
+    The defaults are the protocol the production code applies today.
     """
 
     #: The startup scan may only read a plan whose row carries a runtime
@@ -348,11 +381,18 @@ class ModelConfig:
     #: The terminal writer asks whether the operator stopped the round.
     crash_writer_checks_operator_cancel: bool = True
 
-    #: The shutdown marks the *verification* side per plan, not only the
-    #: execution side (``server._begin_shutdown`` marks the execution
-    #: record today).  ``False`` leaves the writer without a per-plan
-    #: proof, which is the same defect seen from the other side.
-    shutdown_marks_verification: bool = True
+    #: The shutdown's checkpoint sweep covers the VERIFICATION side: it
+    #: leaves the in-flight verification plan the checkpoint on disk
+    #: (``backend/shutdown_checkpoint.py``), which is the durable evidence
+    #: the terminal writer reads.  ``False`` leaves the writer without any
+    #: proof that the shutdown took the round down, so the round the
+    #: shutdown killed is written out as a crash.
+    #:
+    #: The per-plan MARK is a separate mechanism (it lives in
+    #: ``server._begin_shutdown``), and the two are separate on purpose:
+    #: the mark says the shutdown took this plan down, the checkpoint is
+    #: the proof that outlives the process.
+    shutdown_writes_verification_checkpoint: bool = True
 
     #: The terminal writer reads the run's start stamp through the loader
     #: that needs a runtime blob.  ``False`` is correct: the writer's
@@ -455,6 +495,9 @@ class Model:
         """A verification round starts: the run's start stamp is written."""
         if s.boot_state != BOOT_UP or s.worker != WORKER_IDLE:
             return None
+        if s.shutdown_flag:
+            # The server is on its way out: it starts no new round.
+            return None
         if s.phase not in _ROUND_START_PHASES:
             return None
         now = s.now + 1
@@ -540,33 +583,52 @@ class Model:
         )
 
     def _do_start_repair(self, s: ModelState) -> Optional[ModelState]:
-        """The auto-loop starts a repair execution for the failed round."""
+        """The auto-loop starts a repair execution for the failed round.
+
+        The PHASE says what the plan is doing (``verification_repairing``);
+        the STATUS says what the row carries.  The row still carries the
+        round's own verdict while the repair runs -- the repair is the
+        executor's work, and nothing rewrites the round's verdict until the
+        next round starts (``VerificationRepository.init_round``).
+
+        The words ``repairing`` / ``rerunning`` are in no vocabulary the
+        persisted column accepts, so the model does not speak them: the
+        repair phase is a ``failed`` row, and the next round is a
+        ``running`` one.
+        """
         if s.boot_state != BOOT_UP or s.worker != WORKER_IDLE:
+            return None
+        if s.shutdown_flag:
+            # The server is on its way out: it starts no new cycle.
             return None
         if s.phase != "verification_failed" or s.verification_status != "failed":
             return None
-        now = s.now + 1
         return replace(
             s,
             phase="verification_repairing",
-            verification_status="repairing",
             stop_reason=None,
             worker=WORKER_RUNNING,
-            run_started_at=now,
-            now=now,
         )
 
     def _do_start_rerun(self, s: ModelState) -> Optional[ModelState]:
-        """The repair finished and the verification runs again."""
+        """The repair finished and the verification runs again.
+
+        The next round starts the way every round starts: the row goes
+        back to ``running`` and the run's start stamp is rewritten
+        (``init_round``).
+        """
         if s.boot_state != BOOT_UP or s.worker != WORKER_IDLE:
             return None
-        if s.phase != "verification_repairing" or s.verification_status != "repairing":
+        if s.shutdown_flag:
+            # The server is on its way out: it starts no new round.
+            return None
+        if s.phase != "verification_repairing" or s.verification_status != "failed":
             return None
         now = s.now + 1
         return replace(
             s,
             phase="verification_running",
-            verification_status="rerunning",
+            verification_status="running",
             stop_reason=None,
             worker=WORKER_RUNNING,
             run_started_at=now,
@@ -632,8 +694,16 @@ class Model:
         return replace(s, worker=WORKER_EXITED_CRASH)
 
     def _do_worker_exit_after_shutdown(self, s: ModelState) -> Optional[ModelState]:
-        """The server's own SIGTERM ended the worker."""
+        """The server's own SIGTERM ended the worker.
+
+        The operator's stop ends the round first when it came first: the
+        operator's stop kills the worker itself, so the exit that follows
+        belongs to the operator, not to the shutdown -- whichever signal
+        the process happens to see last.
+        """
         if s.worker != WORKER_RUNNING or not s.shutdown_flag:
+            return None
+        if s.operator_cancel:
             return None
         return replace(s, worker=WORKER_EXITED_SHUTDOWN)
 
@@ -651,29 +721,40 @@ class Model:
         Two things happen: the process-level flag goes up, and the
         checkpoint sweep writes a checkpoint for the plan if it was still
         in flight.  The sweep's rule is the status word it reads
-        (``running`` / ``repairing`` / ``rerunning`` for a verification, an
-        execution in flight for the execution side), so a plan that was
-        not running gets no checkpoint -- and the ``kind`` it gets is the
-        one the plan was doing.
+        (``running`` for a verification, an execution in flight for the
+        execution side), so a plan that was not running gets no
+        checkpoint -- and the ``kind`` it gets is the one the plan was
+        doing.
+
+        The per-plan mark goes up with it: the shutdown took *this* plan
+        down, and that is a fact about this plan, not about the process.
+        The mark covers the plans that were in flight; the CHECKPOINT is
+        the sweep's own half of that coverage, and the two live in
+        different modules -- so one of them can be missing while the other
+        is there.
         """
         if s.boot_state != BOOT_UP or s.shutdown_flag:
             return None
-        if s.verification_status in IN_FLIGHT_STATUSES:
+        in_flight = s.verification_status in IN_FLIGHT_STATUSES
+        if in_flight and self.config.shutdown_writes_verification_checkpoint:
             kind = VERIFICATION_CHECKPOINT_KIND
         elif s.phase == "executing":
             kind = EXECUTION_CHECKPOINT_KIND
         else:
             kind = None
         now = s.now + 1
+        # The sweep only writes for the plans it finds in flight; a plan
+        # it does not cover keeps the checkpoint it already had (the
+        # operator's own stop, say).  The sweep does not erase it.
         checkpoint = (
             Checkpoint(kind=kind, reason=SHUTDOWN_STOP_REASON, paused_at=now)
             if kind is not None
-            else None
+            else s.checkpoint
         )
         return replace(
             s,
             shutdown_flag=True,
-            verification_shutdown_mark=self.config.shutdown_marks_verification,
+            verification_shutdown_mark=in_flight,
             checkpoint=checkpoint,
             now=now,
         )
@@ -697,6 +778,13 @@ class Model:
         3. anything else -> the worker really died.  The writer writes the
            crash terminal: ``failed`` + ``post_repair_verification_crashed``.
 
+        The evidence branch reads the DURABLE evidence -- the fresh
+        verification shutdown checkpoint on disk -- and not the in-process
+        per-plan mark.  That is what the production terminal writer reads
+        (``_refuse_shutdown_interrupted_terminal``), and the difference
+        matters: the mark dies with the process, while the write it
+        guards outlives it.
+
         The writer's evidence has to be readable to be believed.  When the
         protocol routes that evidence through the loader that needs a
         runtime blob, a plan without one cannot prove anything -- which is
@@ -709,7 +797,7 @@ class Model:
         }:
             return None
 
-        evidence = s.shutdown_evidence
+        evidence = s.durable_shutdown_evidence
         if self.config.writer_evidence_requires_runtime_state and not s.runtime_state_present:
             # The evidence cannot be read: the reader needed a runtime
             # blob the normal flow never writes.
@@ -768,18 +856,27 @@ class Model:
         one question that decides the plan's fate: *did the server go down
         under this round?*
 
-        * The row has to be READABLE.  If the scan may only read rows that
-          carry a runtime blob, a plan without one is invisible -- the
-          checkpoint is on disk and nobody looks at it.  That is the
-          2026-12-23 incident.
+        * The row has to be READABLE.  The scan reads the plan's own
+          runtime state first; when that answers nothing, the row is read
+          again through the reader that does not depend on the optional
+          column -- but only when the plan carries a shutdown checkpoint
+          to look for.  A scan that may only read rows that carry a
+          runtime blob makes a plan without one invisible, checkpoint
+          included: that is the 2026-12-23 incident.
         * If the row says the round was in flight (or was left ``failed``
           by a second writer racing the shutdown) and the checkpoint is a
           FRESH verification checkpoint written by a shutdown, the plan
           goes back to the queue -- and the erroneous terminal is cleared
           with it, because a row that still says ``failed`` is what the
           next boot re-matches.
-        * Otherwise a ``running`` round is restored into memory (marked as
-          recovered), and every other status is left alone.
+        * A ``running`` round is restored into memory (marked as
+          recovered) when the scan has something to restore it FROM: the
+          plan's runtime state, or the shutdown checkpoint that proves
+          the round was interrupted.  A ``running`` row with neither is a
+          STALE row -- a row that says ``running`` while the plan is
+          doing something else -- and the scan leaves it alone on
+          purpose.
+        * Every other status is left alone.
         """
         if s.boot_state != BOOT_DOWN:
             return None
@@ -790,9 +887,9 @@ class Model:
         stop_reason = s.stop_reason
         new_status = status
 
-        readable = not (
-            self.config.recovery_reads_requiring_runtime_state
-            and not s.runtime_state_present
+        readable = s.runtime_state_present or (
+            s.checkpoint_is_verification_shutdown
+            and not self.config.recovery_reads_requiring_runtime_state
         )
         if readable:
             shutdown_interrupted = (
@@ -806,9 +903,15 @@ class Model:
                     # The erroneous terminal goes with the requeue.
                     new_status = "pending"
                     stop_reason = None
-            if status == "running":
-                # A running round is restored into memory, exactly as the
-                # startup scan restores it.
+                if status == "running":
+                    # The interrupted round is restored into memory as
+                    # well: the round that was in flight is still the
+                    # plan's round, and the queue is where it waits.
+                    rebuilt = True
+            elif s.runtime_state_present and status == "running":
+                # A running round with a runtime state to restore it
+                # from is restored into memory, exactly as the startup
+                # scan restores it.
                 rebuilt = True
 
         return replace(
@@ -939,14 +1042,25 @@ def p2_no_crash_terminal_after_shutdown(
     interrupted, not broken, and writing the crash terminal says the
     opposite.
 
+    The premise is the shutdown's own per-plan proof: the worker's exit
+    was the shutdown's kill, and the plan carries the mark that says the
+    shutdown took **this** plan down.  The writer proves the interruption
+    with the DURABLE evidence instead (the fresh verification shutdown
+    checkpoint on disk), and the two coincide in a correct protocol: the
+    shutdown covers exactly the plans it marks, and it covers them with a
+    checkpoint.  A plan the shutdown did not take down -- a repair cycle
+    the sweep never covered -- is not this invariant's business, exactly
+    as it is not the writer's.
+
     A crash that happened BEFORE the shutdown is not this invariant's
-    business -- that round really did die (P3 covers it).
+    business either -- that round really did die (P3 covers it), and its
+    worker did not exit as the shutdown's kill.
     """
     if not after.has_crash_terminal:
         return None
     if before.has_crash_terminal:
         return None
-    if before.worker == WORKER_EXITED_SHUTDOWN:
+    if before.worker == WORKER_EXITED_SHUTDOWN and before.shutdown_evidence:
         return (
             "P2: the crash terminal %r was written after the shutdown "
             "ended the round (worker=%r)"
@@ -986,6 +1100,14 @@ def p4_no_zombie_in_flight(state: ModelState, model: Model) -> Optional[str]:
     record rebuilt or have been requeued.  A plan that is neither is a
     plan the scheduler believes is live and that nothing is running: the
     verification_running-for-ever plan the recovery scan was written for.
+
+    The premise is the scan's own: the scan rebuilds a round it has
+    something to rebuild it FROM -- the plan's runtime state, or the
+    shutdown checkpoint that proves the round was interrupted.  A
+    ``running`` row with neither is a STALE row, and the production scan
+    leaves it alone on purpose: a row that says ``running`` while the
+    plan is doing something else is not a live round.  Such a row is not
+    a zombie; it is a row nobody touched.
     """
     if state.boot_state not in {BOOT_SCANNED, BOOT_RECONCILED}:
         return None
@@ -994,6 +1116,13 @@ def p4_no_zombie_in_flight(state: ModelState, model: Model) -> Optional[str]:
     if state.verification_status != "running":
         return None
     if state.memory_state_rebuilt:
+        return None
+    if not (
+        state.runtime_state_present
+        or (state.checkpoint_is_verification_shutdown and state.checkpoint_is_fresh)
+    ):
+        # Nothing to rebuild the round from: the scan leaves the stale
+        # row alone, and that is not a zombie.
         return None
     return (
         "P4: a zombie in-flight plan survived the boot (phase=%r, "

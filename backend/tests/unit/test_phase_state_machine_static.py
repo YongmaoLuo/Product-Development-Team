@@ -22,7 +22,7 @@ Every assertion here is read off the real tables rather than off an
 expectation, and where the tables and the expectation disagree, the
 tables win and the disagreement is reported (see
 ``test_the_products_terminal_phases_are_not_the_phases_without_a_forward_edge``
-and ``test_the_requeue_set_reaches_two_words_the_persisted_column_cannot_carry``).
+and ``test_the_requeue_set_says_only_words_the_persisted_column_can_carry``).
 
 These are read-only checks: the modules are imported and their tables are
 read.  Nothing here writes a phase, a row or a file.
@@ -366,9 +366,8 @@ def test_the_requeue_statuses_cover_every_in_flight_status():
     for.
 
     The writer stamps a checkpoint for every plan whose verification
-    status is one of the three in-flight words; if the reader did not
-    cover the same three, the checkpoints for the other two would never
-    be consumed.
+    status is one of the in-flight words; if the reader did not cover
+    the same one, the checkpoints for the other would never be consumed.
     """
     in_flight = set(server._VERIFICATION_IN_FLIGHT_STATUSES)
     requeue = set(verification_loop._VERIFICATION_SHUTDOWN_REQUEUE_STATUSES)
@@ -428,35 +427,27 @@ def test_the_checkpoint_kind_is_the_same_string_on_both_sides():
     assert re.search(r'"verification"', writer)
 
 
-def test_the_requeue_set_reaches_two_words_the_persisted_column_cannot_carry():
-    """FINDING (2026-12-23): two members of the requeue set are not in
-    the vocabulary the persisted column accepts.
+def test_the_requeue_set_says_only_words_the_persisted_column_can_carry():
+    """The requeue set says only words the persisted column can carry.
 
     ``verification_loop._VERIFICATION_SHUTDOWN_REQUEUE_STATUSES`` covers
-    ``running`` / ``repairing`` / ``rerunning`` / ``failed``.  The
-    repository enforces a CLOSED vocabulary on the column
-    (``_VERIFICATION_STATUSES``), and that vocabulary does not contain
-    ``repairing`` or ``rerunning``.
+    ``running`` / ``failed``.  The repository enforces a CLOSED vocabulary
+    on the column (``_VERIFICATION_STATUSES``), and every member of the
+    requeue set is one of its words -- so at boot, where the status is
+    read off the ROW, every member of the set can actually match.
 
-    So at boot -- where the status is read off the ROW -- those two
-    members can never match: only ``running`` and ``failed`` are
-    reachable.  The other two are live only in the in-memory record,
-    which is where the shutdown checkpoint writer reads them from.
-
-    The assertion pins the disagreement exactly, so the finding cannot
-    rot unnoticed: it fails the moment either side moves.
+    The legacy in-flight words (``repairing`` / ``rerunning``) used to sit
+    in the set and could never match a row: nothing writes them into
+    ``verification_status`` any more, and the closed vocabulary does not
+    carry them either.  They are gone from both sides now.
     """
     requeue = set(verification_loop._VERIFICATION_SHUTDOWN_REQUEUE_STATUSES)
     persisted = set(PERSISTED_VERIFICATION_STATUSES)
-    assert requeue - persisted == {"repairing", "rerunning"}, (
-        "the gap between the requeue set and the persisted vocabulary "
-        "changed: %r" % (sorted(requeue - persisted),)
+    assert requeue == {"running", "failed"}, (
+        "the requeue set is not the set the production code uses: %r"
+        % (sorted(requeue),)
     )
-    assert persisted - requeue == {
-        "loop_stopped",
-        "not_started",
-        "passed",
-        "pending",
-        "verifying",
-        "waiting_for_quota",
-    }
+    assert requeue <= persisted, (
+        "the requeue set names words the persisted vocabulary does not "
+        "carry: %r" % (sorted(requeue - persisted),)
+    )

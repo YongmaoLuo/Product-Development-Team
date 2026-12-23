@@ -95,10 +95,17 @@ DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS = 5.0
 
 #: ``verification_status`` values that mean the verification loop is
 #: still cycling. Identical to ``server._VERIFICATION_IN_FLIGHT_STATUSES``
-#: — the same three words, no fourth spelling invented here, because a
+#: — the same one word, no second spelling invented here, because a
 #: status this module does not recognise is a plan whose checkpoint
 #: would say "running" about something that is not.
-_VERIFICATION_IN_FLIGHT_STATUSES = ("running", "repairing", "rerunning")
+#:
+#: 2026-12-23: ``repairing`` and ``rerunning`` are gone.  Nothing writes
+#: them into ``verification_status`` any more — the repair phase keeps the
+#: round's own verdict and the next round says ``running`` — and the
+#: persisted column's closed vocabulary does not contain them, so a set
+#: that named them could only ever match against the in-memory record,
+#: never against the row.
+_VERIFICATION_IN_FLIGHT_STATUSES = ("running",)
 
 #: Plans this process has already written a shutdown checkpoint for.
 #: Module state on purpose: the lifespan shutdown and the ``atexit``

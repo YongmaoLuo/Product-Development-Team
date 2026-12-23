@@ -14,10 +14,13 @@ whose verification was interrupted by the shutdown therefore stayed at
 ``verification_running`` for ever: the scheduler could not see it, and
 nothing could pick the round up again.
 
-The writer side covers three in-flight statuses -- ``running``,
-``repairing`` and ``rerunning`` (``server._VERIFICATION_IN_FLIGHT_STATUSES``)
--- so the reader side has to cover the same three.  Otherwise the
-checkpoints written for the other two statuses would never be consumed.
+The writer side covers one in-flight status -- ``running``
+(``server._VERIFICATION_IN_FLIGHT_STATUSES``) -- so the reader side has to
+cover the same one.  The legacy in-flight words of an earlier design
+(``repairing`` / ``rerunning``) are gone: nothing writes them into
+``verification_status`` any more, and the persisted column's closed
+vocabulary does not carry them either, so a row that names one is not a
+live round.
 
 What these tests pin
 --------------------
@@ -25,9 +28,9 @@ What these tests pin
 * the round the plan had reached survives the requeue;
 * no checkpoint, or a stale one, leaves the existing recovery exactly as
   it was: the phase untouched and the ``running`` entry still recovered;
-* the same two cases for a ``repairing`` round -- requeued when the
-  checkpoint is fresh, left alone when it is stale, and never given an
-  in-memory entry (only a ``running`` round was ever loaded into memory).
+* a row naming one of the retired in-flight words is left alone --
+  fresh checkpoint or stale -- and never given an in-memory entry (only
+  a ``running`` round was ever loaded into memory).
 
 The phase assertions read the real ``plan_routing`` row back through
 :class:`plan_state.PlanState`, so they say what a reader of the plan
@@ -325,8 +328,15 @@ def test_a_stale_verification_checkpoint_keeps_the_existing_recovery(
     assert registry[plan_id]["verification_round"] == 3
 
 
-def test_a_shutdown_interrupted_repairing_round_is_requeued(tmp_path, recover):
-    """``repairing`` is in flight too: it is requeued, but not loaded."""
+def test_a_repairing_round_is_not_requeued(tmp_path, recover):
+    """``repairing`` is not in flight any more: it is left alone.
+
+    The word was retired with the rest of the legacy in-flight
+    vocabulary: nothing writes it into ``verification_status`` any more,
+    and the persisted column's closed vocabulary does not carry it.  A
+    row that names it is not a live round, so a shutdown checkpoint --
+    fresh or not -- requeues nothing.
+    """
     plan_id = "verify-requeue-repairing"
     plans_dir = tmp_path / "plans"
     plan_dir = _seed_plan(plans_dir, plan_id, "verification_repairing")
@@ -339,20 +349,18 @@ def test_a_shutdown_interrupted_repairing_round_is_requeued(tmp_path, recover):
         _runtime_state("repairing", started_at),
     )
 
-    assert PlanState(plan_dir).get_current_phase() == "queued"
+    assert PlanState(plan_dir).get_current_phase() == "verification_repairing"
     assert plan_id not in registry, (
         "only a running round is loaded into memory; a repairing round "
-        "is requeued and nothing else"
+        "is not a live round at all"
     )
 
 
-def test_a_shutdown_interrupted_rerunning_round_is_requeued(tmp_path, recover):
-    """``rerunning`` is the third in-flight status: it is requeued too.
+def test_a_rerunning_round_is_not_requeued(tmp_path, recover):
+    """``rerunning`` is the other retired word: it is left alone too.
 
-    The writer side stamps a checkpoint for all three in-flight
-    statuses, so the reader side has to recognise all three -- otherwise
-    the checkpoints written for the two that are not ``running`` would
-    never be consumed.
+    Both legacy words used to be in flight, so the reader had to cover
+    them; neither is written any more, so neither is in the requeue set.
     """
     plan_id = "verify-requeue-rerunning"
     plans_dir = tmp_path / "plans"
@@ -366,7 +374,7 @@ def test_a_shutdown_interrupted_rerunning_round_is_requeued(tmp_path, recover):
         _runtime_state("rerunning", started_at),
     )
 
-    assert PlanState(plan_dir).get_current_phase() == "queued"
+    assert PlanState(plan_dir).get_current_phase() == "verification_repairing"
     assert plan_id not in registry
 
 

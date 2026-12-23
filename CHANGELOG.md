@@ -373,6 +373,34 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The in-flight and requeue status vocabularies lose the two words the
+  persisted column never carried (`backend/verification_loop.py`,
+  `backend/server.py`, `backend/shutdown_checkpoint.py`).**
+  `repairing` and `rerunning` were the legacy in-flight words of an
+  earlier design. Nothing writes them into `verification_status` any
+  more — the repair phase keeps the round's own verdict and the next
+  round says `running` — and the closed vocabulary the repository
+  enforces on the persisted column (`_VERIFICATION_STATUSES`) does not
+  contain them either. So at boot, where the status is read off the row,
+  those two members of the requeue set could never match: they were dead
+  words in a live set. The in-flight set is now `running` alone and the
+  requeue set is `running` / `failed`, and **no reachable state changes
+  its answer**: a row that says `running` and a row that says `failed`
+  are requeued exactly as before.
+  **The formal protocol model now states the rules the code actually
+  applies.** The model speaks the product's closed status vocabulary word
+  for word. The startup scan restores a round's in-memory record only
+  from what there is to restore it from — the plan's runtime state, or
+  the shutdown checkpoint that proves the round was interrupted — and a
+  `running` row with neither is left alone on purpose, because a row
+  that says `running` while the plan is doing something else is not a
+  live round. The terminal writer reads the **durable** evidence — the
+  fresh verification shutdown checkpoint on disk — and not the
+  in-process mark, which dies with the process while the write it guards
+  outlives it. The conformance test now asserts that the two sides
+  **agree**, on the recovery and on the crash writer alike, instead of
+  pinning a difference between them.
+
 - **A verification round the server takes down with it is INTERRUPTED, not
   crashed — and the startup recovery that requeues it now actually runs
   (`backend/verification_loop.py`, `backend/routes/verification.py`,

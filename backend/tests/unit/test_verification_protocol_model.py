@@ -41,11 +41,11 @@ Three layers of tests, in the order they matter:
 
 What these tests are NOT
 ------------------------
-They are not conformance tests.  Both defects are still in this tree
-(the fix lives on ``fix/verification-shutdown-resume``), so nothing here
-asserts what the production code does today.  These tests assert what
-the protocol is supposed to be -- which is what makes them safe to land
-before the fix does.
+They are not the conformance test.  The conformance side lives in
+``test_verification_protocol_conformance.py``, where the model's own
+answer is computed next to the production code's, on the same facts.
+These tests assert what the protocol is -- and that the model's rules
+still have teeth, by breaking each of them on purpose.
 """
 
 from __future__ import annotations
@@ -229,6 +229,12 @@ def test_no_zombie_in_flight_survives_the_boot(correct_states):
     The scan either restores the round's in-memory record or requeues the
     plan -- there is no third outcome in which a plan claims to be
     running and nothing is running it.
+
+    The premise is the scan's own: a ``running`` row is only the scan's
+    business when the scan has something to rebuild the round FROM -- the
+    plan's runtime state, or the shutdown checkpoint that proves the
+    round was interrupted.  A ``running`` row with neither is a stale
+    row, and the production scan leaves it alone on purpose.
     """
     zombies = [
         state
@@ -237,6 +243,13 @@ def test_no_zombie_in_flight_survives_the_boot(correct_states):
         and state.phase == "verification_running"
         and state.verification_status == "running"
         and not state.memory_state_rebuilt
+        and (
+            state.runtime_state_present
+            or (
+                state.checkpoint_is_verification_shutdown
+                and state.checkpoint_is_fresh
+            )
+        )
     ]
     assert not zombies, (
         "a zombie in-flight plan survived the boot: %r" % (zombies[0],)
@@ -429,7 +442,7 @@ def test_the_mutation_that_drops_failed_from_the_requeue_set_breaks_p1():
     back to the queue instead of staying failed.
     """
     result = _mutant(
-        recovery_requeue_statuses=frozenset({"running", "repairing", "rerunning"})
+        recovery_requeue_statuses=frozenset({"running"})
     )
     assert "P1" in result.violated(), (
         "the model did not notice a scan that leaves a 'failed' plan "
@@ -440,17 +453,18 @@ def test_the_mutation_that_drops_failed_from_the_requeue_set_breaks_p1():
     assert trace[-1] == "boot_recover_scan"
 
 
-def test_the_mutation_that_leaves_the_verification_side_unmarked_breaks_p2():
-    """The shutdown has to mark the VERIFICATION side per plan.
+def test_the_mutation_that_leaves_the_verification_side_without_a_checkpoint_breaks_p2():
+    """The shutdown's sweep has to cover the VERIFICATION side.
 
-    ``server._begin_shutdown`` marks the execution record today; a
-    writer that may only consult the process-level flag would excuse
-    every dead process in the process, including plans the shutdown never
-    touched.  The per-plan mark is what makes the verdict this plan's.
+    ``server._begin_shutdown`` marks the verification record per plan, and
+    the checkpoint sweep leaves that plan the checkpoint on disk.  The
+    checkpoint is the DURABLE evidence the terminal writer reads: without
+    it the writer has no proof that the shutdown took the round down, and
+    the round the shutdown killed is written out as a crash.
     """
-    result = _mutant(shutdown_marks_verification=False)
+    result = _mutant(shutdown_writes_verification_checkpoint=False)
     assert "P2" in result.violated(), (
-        "the model did not notice that the writer has no per-plan proof "
+        "the model did not notice that the writer has no durable proof "
         "that the shutdown took this plan down"
     )
     trace = result.trace_for("P2")
@@ -499,8 +513,8 @@ def test_every_invariant_has_a_mutation_that_breaks_it():
         {"recovery_reads_requiring_runtime_state": True},
         {"crash_writer_checks_shutdown": False},
         {"writer_evidence_requires_runtime_state": True},
-        {"recovery_requeue_statuses": frozenset({"running", "repairing", "rerunning"})},
-        {"shutdown_marks_verification": False},
+        {"recovery_requeue_statuses": frozenset({"running"})},
+        {"shutdown_writes_verification_checkpoint": False},
         {"crash_writer_checks_operator_cancel": False},
         {"crash_writer_suppresses_genuine_crashes": True},
     ):
@@ -555,30 +569,31 @@ def test_the_models_shutdown_reason_is_the_products_shutdown_reason():
     assert vpm.SHUTDOWN_STOP_REASON == server.SHUTDOWN_STOP_REASON
 
 
-def test_the_models_statuses_are_words_the_product_knows():
-    """Every status word the model speaks is one the product writes.
+def test_the_models_statuses_are_the_products_statuses():
+    """The model's status vocabulary IS the product's closed vocabulary.
 
-    The product has two vocabularies: the CLOSED one the repository
-    enforces on the persisted column, and the LEGACY in-flight one the
-    in-memory record uses (``repairing`` / ``rerunning``).  The model
-    speaks the union, because the shutdown checkpoint writer and the
-    requeue set are written in the legacy vocabulary.
+    The repository enforces a CLOSED vocabulary on the persisted column
+    (``_VERIFICATION_STATUSES``), and the model speaks it word for word.
+    That is what keeps the model from naming a status the row could not
+    carry -- and what retired the legacy in-flight words
+    (``repairing`` / ``rerunning``), which are in no vocabulary the
+    column accepts.
     """
     from state_machine.repositories.verification_repository import (
         _VERIFICATION_STATUSES,
     )
 
-    legacy_in_flight = {"repairing", "rerunning"}
-    known = set(_VERIFICATION_STATUSES) | legacy_in_flight
-    unknown = vpm.VERIFICATION_STATUSES - known
-    assert not unknown, "the model uses statuses the product does not know: %r" % (
-        sorted(unknown),
+    assert vpm.VERIFICATION_STATUSES == set(_VERIFICATION_STATUSES), (
+        "the model and the product disagree about the status vocabulary: "
+        "%r" % (sorted(
+            vpm.VERIFICATION_STATUSES ^ set(_VERIFICATION_STATUSES),
+        ),)
     )
 
 
 def test_the_models_requeue_set_covers_every_in_flight_status():
     """The scan has to cover the statuses the writer writes checkpoints
-    for -- otherwise the checkpoints for the other two are never
+    for -- otherwise the checkpoints for the other one is never
     consumed."""
     assert vpm.IN_FLIGHT_STATUSES <= vpm.SHUTDOWN_REQUEUE_STATUSES
     assert "failed" in vpm.SHUTDOWN_REQUEUE_STATUSES
@@ -619,22 +634,18 @@ def test_the_crash_terminal_is_the_pair_the_writer_writes():
     assert vpm.CRASH_TERMINAL_PHASE == "failed"
 
 
-def test_the_two_requeue_vocabularies_disagree_about_two_words():
-    """FINDING (2026-12-23): two members of the requeue set are not in the
-    vocabulary the persisted column accepts.
+def test_the_two_requeue_vocabularies_agree_about_every_word():
+    """The requeue set says only words the persisted column can carry.
 
     ``verification_loop._VERIFICATION_SHUTDOWN_REQUEUE_STATUSES`` covers
-    ``running`` / ``repairing`` / ``rerunning`` / ``failed``.  The
-    repository enforces a CLOSED vocabulary on the column
-    (``_VERIFICATION_STATUSES``), and that vocabulary does not contain
-    ``repairing`` or ``rerunning``.  So at boot -- where the status is
-    read off the ROW -- those two members can never match: only
-    ``running`` and ``failed`` are reachable.  The other two are live
-    only in the in-memory record, which is where the shutdown checkpoint
-    writer reads them from.
+    ``running`` / ``failed``.  The repository enforces a CLOSED vocabulary
+    on the column (``_VERIFICATION_STATUSES``), and every member of the
+    requeue set is one of its words -- so at boot, where the status is
+    read off the ROW, every member of the set can actually match.
 
-    The assertion pins the disagreement exactly: it fails the moment
-    either side moves, so the finding cannot rot unnoticed.
+    The legacy in-flight words (``repairing`` / ``rerunning``) used to sit
+    in the set and could never match a row: they are gone from both
+    sides now.
     """
     import verification_loop
     from state_machine.repositories.verification_repository import (
@@ -643,9 +654,11 @@ def test_the_two_requeue_vocabularies_disagree_about_two_words():
 
     requeue = set(verification_loop._VERIFICATION_SHUTDOWN_REQUEUE_STATUSES)
     persisted = set(_VERIFICATION_STATUSES)
-    assert requeue - persisted == {"repairing", "rerunning"}, (
-        "the gap between the requeue set and the persisted vocabulary "
-        "changed: %r" % (sorted(requeue - persisted),)
+    assert requeue == {"running", "failed"}, (
+        "the requeue set is not the set the production code uses: %r"
+        % (sorted(requeue),)
     )
-    assert persisted - requeue == {"pending", "not_started", "verifying",
-                                   "waiting_for_quota", "passed", "loop_stopped"}
+    assert requeue <= persisted, (
+        "the requeue set names words the persisted vocabulary does not "
+        "carry: %r" % (sorted(requeue - persisted),)
+    )

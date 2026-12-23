@@ -1134,19 +1134,25 @@ def _requeue_shutdown_interrupted_verification(plan_id: str, plan_dir: Path) -> 
 
 
 #: The verification statuses the shutdown path stamps a checkpoint for
-#: (``server._VERIFICATION_IN_FLIGHT_STATUSES``: ``running``,
-#: ``repairing`` and ``rerunning``) PLUS the terminal status a second
-#: verdict writer leaves behind when the shutdown interrupts the round
-#: (2026-11-13, VP-027).
+#: (``server._VERIFICATION_IN_FLIGHT_STATUSES``: ``running``) PLUS the
+#: terminal status a second verdict writer leaves behind when the
+#: shutdown interrupts the round (2026-11-13, VP-027).
 #:
-#: The fourth word is not an in-flight status: the checkpoint was
+#: The second word is not an in-flight status: the checkpoint was
 #: written while the round WAS in flight, and the writer that was
 #: racing the shutdown stamped ``failed`` over it afterwards.  The
 #: checkpoint still proves the round was interrupted, so the plan goes
 #: back to the queue rather than staying failed.
-_VERIFICATION_SHUTDOWN_REQUEUE_STATUSES = frozenset(
-    {"running", "repairing", "rerunning", "failed"}
-)
+#:
+#: 2026-12-23: ``repairing`` and ``rerunning`` are gone.  They were
+#: the legacy in-flight words of an earlier design, but nothing writes
+#: them into ``verification_status`` any more, and the persisted
+#: column's CLOSED vocabulary
+#: (``state_machine.repositories.verification_repository._VERIFICATION_STATUSES``)
+#: does not contain them -- so at boot, where the status is read off
+#: the ROW, they could never match.  They were dead words in a live
+#: set, and the set now says only what the row can actually carry.
+_VERIFICATION_SHUTDOWN_REQUEUE_STATUSES = frozenset({"running", "failed"})
 
 
 def _verification_run_started_at(plan_id: str) -> Optional[str]:
@@ -1504,10 +1510,10 @@ def _recover_verification_states(plans_dir: Path) -> None:
     2026-10-29: a plan whose verification was interrupted by the
     server going down is put back in the queue instead.  The shutdown
     path writes a checkpoint for every plan that was still in flight
-    (``backend/shutdown_checkpoint.py``) and the writer covers the three
-    in-flight statuses -- ``running``, ``repairing`` and ``rerunning``
-    (the same three words as ``server._VERIFICATION_IN_FLIGHT_STATUSES``)
-    -- so the reader has to cover the same three.  Without this a plan
+    (``backend/shutdown_checkpoint.py``) and the writer covers the one
+    in-flight status -- ``running``
+    (the same word as ``server._VERIFICATION_IN_FLIGHT_STATUSES``)
+    -- so the reader has to cover the same one.  Without this a plan
     whose round was interrupted stayed at ``verification_running`` for
     ever: the scheduler never saw it, and nothing could pick it up.
 
@@ -1567,7 +1573,7 @@ def _recover_verification_states(plans_dir: Path) -> None:
             if data is None:
                 continue
         status = data.get("verification_status")
-        # The same three words the writer side stamps a checkpoint for,
+        # The same word the writer side stamps a checkpoint for,
         # plus the terminal a SECOND verdict writer can leave behind
         # when the shutdown interrupts the round (2026-11-13, VP-027):
         # the checkpoint was written while the round was in flight, and
