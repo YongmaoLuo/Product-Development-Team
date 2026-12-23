@@ -135,7 +135,7 @@
     "exec-agents": {
       "label": "并行任务 Agent",
       "stage": "execution",
-      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7337）。",
+      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7986）。",
       "file": "backend/provider_concurrency.py",
       "line": 52,
       "anchor": "DEFAULT_GLOBAL_LIMIT"
@@ -159,7 +159,7 @@
     "ver-round": {
       "label": "验证轮次",
       "stage": "verification",
-      "desc": "一轮 = first_pass + 至多一次 recheck（backend/verification_orchestrator.py:163）。轮数上限默认 4 轮（backend/server.py:834）。",
+      "desc": "一轮 = first_pass + 至多一次 recheck（backend/verification_orchestrator.py:163）。轮数上限默认 4 轮（backend/server.py:935）。",
       "file": "backend/verification_orchestrator.py",
       "line": 163,
       "anchor": "def run_two_phase_round"
@@ -177,7 +177,7 @@
       "stage": "verification",
       "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:18997）。",
       "file": "backend/verification_agent.py",
-      "line": 18997,
+      "line": 19026,
       "anchor": "max_parallel=0"
     },
     "ver-verdicts": {
@@ -185,15 +185,15 @@
       "stage": "verification",
       "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:219）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
       "file": "backend/verification_executor.py",
-      "line": 219,
+      "line": 222,
       "anchor": "ALLOWED_STATUSES"
     },
     "ver-repair": {
       "label": "修复回流",
       "stage": "verification",
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9704），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:9941），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "file": "backend/verification_loop.py",
-      "line": 9704,
+      "line": 9941,
       "anchor": "def _get_pending_repair_tasks"
     }
   },

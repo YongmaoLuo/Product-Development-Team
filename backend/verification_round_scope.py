@@ -75,7 +75,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from utils.atomic_io import atomic_write_json
 
@@ -93,8 +93,10 @@ __all__ = [
     "current_head_sha",
     "is_shared_surface",
     "load_round_scope",
+    "load_round_scopes",
     "may_reuse",
     "merge_change_sets",
+    "nearest_known_head",
     "normalise_prefix",
     "parse_porcelain",
     "record_round_scope",
@@ -687,6 +689,44 @@ def _read_document(path: Path) -> Dict[str, Any]:
     return document
 
 
+def nearest_known_head(rounds: Mapping[Any, Any], number: int) -> Optional[str]:
+    """The nearest round below ``number`` that knows its own commit.
+
+    2026-12-23 (defect 4).  A round's baseline (``prev_head_sha``) used to
+    come from round N-1 **only**.  When N-1 was missing (or knew no commit)
+    the baseline was ``None`` — "unknown" — and the round's own record was
+    written without one, which makes every later reader fall back to a
+    full re-run.  But the commits of the rounds below are still on disk: the
+    nearest round below N that knows its commit is just as good a baseline
+    (it is the same tree, a few commits earlier), and it keeps the change
+    set computable instead of throwing it away.
+
+    ``rounds`` is the record table — either the raw ``{"<n>": {...}}`` shape
+    the document holds or the decoded ``{n: {...}}`` shape
+    :func:`load_round_scopes` returns.  Both are accepted: the key is the
+    round number either way.
+
+    Returns ``None`` when no round below N knows its commit — the baseline
+    stays unknown, which is the safe side (a full re-run).
+    """
+    heads: Dict[int, str] = {}
+    for key, record in (rounds or {}).items():
+        try:
+            round_no = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        head = record.get("head_sha")
+        if isinstance(head, str) and head.strip():
+            heads[round_no] = head.strip()
+    for candidate in range(int(number) - 1, 0, -1):
+        head = heads.get(candidate)
+        if head:
+            return head
+    return None
+
+
 def record_round_scope(
     plan_dir,
     round_number: int,
@@ -711,6 +751,17 @@ def record_round_scope(
     **原子写**：整份文档写到临时文件再 ``os.replace`` 换过去（走
     :func:`utils.atomic_io.atomic_write_json`），所以读者要么看到旧文档，
     要么看到新文档，不会看到半截 JSON。
+
+    2026-12-23（缺陷 4）：基线的来源有两条路。
+
+    * **就近回落** —— 上一轮（N−1）不在记录里、或它没有 ``head_sha`` 时，
+      基线取「轮号小于 N 的最近一个知道自己 commit 的轮次」（见
+      :func:`nearest_known_head` 的说明）。一个都没有 → 基线保持未知
+      （``None``），读侧因此全量重跑 —— 安全的一侧。
+    * **幂等保留** —— 这一轮（N）的记录**已经带着基线**、而这次调用没给
+      基线时，旧基线**留着**：一次重写不该把一份已经算好的基线抹成
+      「没有基线」，那会让这一轮从「可算变更集」退回到「全量重跑」。
+      明确给了 ``prev_head_sha`` 的调用照旧以调用方为准。
     """
     number = int(round_number)
     path = scope_file_path(plan_dir)
@@ -722,12 +773,24 @@ def record_round_scope(
         document["rounds"] = rounds
 
     if prev_head_sha is None:
-        # 上一轮的 head_sha 是这一轮 prev_head_sha 的唯一来源。
+        # 2026-12-23（缺陷 4）：这一轮自己的记录已经带着基线 → 留着它。
+        # 「重写一次就把基线抹掉」会让这一轮退化成全量重跑，而调用方
+        # 并没有要求换基线。
+        existing = rounds.get(str(number))
+        if isinstance(existing, dict):
+            kept = existing.get("prev_head_sha")
+            if isinstance(kept, str) and kept.strip():
+                prev_head_sha = kept.strip()
+    if prev_head_sha is None:
+        # 上一轮的 head_sha 是这一轮 prev_head_sha 的唯一来源；上一轮不在
+        # 记录里 → 就近回落（2026-12-23，缺陷 4）。
         previous = rounds.get(str(number - 1))
         if isinstance(previous, dict):
             candidate = previous.get("head_sha")
             if isinstance(candidate, str) and candidate.strip():
                 prev_head_sha = candidate.strip()
+        if prev_head_sha is None:
+            prev_head_sha = nearest_known_head(rounds, number)
 
     entry: Dict[str, Any] = {"round": number, "head_sha": head_sha}
     if prev_head_sha is not None:
@@ -770,3 +833,47 @@ def load_round_scope(plan_dir, round_number: int) -> Optional[Dict[str, Any]]:
     if not isinstance(entry, dict):
         return None
     return entry
+
+
+def load_round_scopes(plan_dir) -> Dict[int, Dict[str, Any]]:
+    """读回**每一轮**的轮次作用域（轮次号 → 那一轮的记录）。
+
+    2026-12-23（缺陷 4）。:func:`load_round_scope` 一次问一轮，而复用判据
+    现在要问的是「**哪些**轮次」—— 轮次计数器被重置之后（2026-12-23 的
+    content-hub 现场：计数器回到 1，而 2、3 两轮都还在盘上），「本轮」这个
+    数字不再是最新的那个轮次号，按数字区间扫就会漏掉真正的候选轮次。
+
+    所以这里给出**整张表**：读的人自己决定哪些轮次是候选，顺序由读的人
+    定（复用判据按轮号从高到低）。
+
+    读不出来（文件不存在 / JSON 坏了 / 没有 ``rounds`` 键）→ 空字典：
+    「一条记录都没有」和「记录坏了」在复用判据那里是同一件事 —— 没有基线，
+    一律不复用。
+
+    与 :func:`load_round_scope` 一样**不做跨轮回落**：表里没有的那一轮就是
+    没有，别的轮次不顶替它。
+    """
+    path = scope_file_path(plan_dir)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    try:
+        document = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(document, dict):
+        return {}
+    rounds = document.get("rounds")
+    if not isinstance(rounds, dict):
+        return {}
+    out: Dict[int, Dict[str, Any]] = {}
+    for key, entry in rounds.items():
+        try:
+            number = int(key)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0 or not isinstance(entry, dict):
+            continue
+        out[number] = entry
+    return out

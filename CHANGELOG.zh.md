@@ -268,6 +268,62 @@
 
 ### 判定语义变更
 
+- **被服务器一起带走的验证轮是「被中断」，不是「崩溃」—— 而把它放回队列的启动恢复
+  现在真的跑起来了（`backend/verification_loop.py`、
+  `backend/routes/verification.py`、`backend/server.py`）。**
+  后端被 SIGTERM 时还在跑的验证轮是**被放下**，不是**坏了**：它对产品什么也没说，
+  而崩溃终态（`failed` / `post_repair_verification_crashed`）是一个关于产品的
+  终局回答。过去这个终态照样会被写下去 —— 因为 worker 的退出码只要不是**操作员**
+  停的就被读成「failed」，而「服务器自己把它杀了」根本不在那个写终态的人认识的
+  答案里。
+  **worker 的退出码现在对着关停来分类。** 服务器正在关停时（或者计划带着一份新鲜
+  的 `server_shutdown` 验证检查点时）的非零退出码是**一次中断**，这一轮不写任何
+  终态就结束。操作员的停止保留自己的词，服务器的关停也有自己的词，两者往上走
+  时仍然分得开。
+  **写崩溃终态的那几处现在会先问「这一轮是不是被中断了」。** 修复后回调的兜底
+  except、纯拆分链的兜底 except、主循环的兜底 except 都先问再写：真崩了的轮次
+  仍然以 `failed` 收场、用它自己的原因 —— 这道闸是单向的，它只能放过它**能证明**
+  的关停。
+  **验证侧现在带着与执行侧（2026-09-23 起）一样的关停证据。**
+  `server._begin_shutdown()` 会给每一个当时在飞的验证轮打上标记，计划自己的记录
+  于是能回答「服务器是不是在这一轮底下走的」—— 那个判断死掉 worker 的人要用的
+  就是这个答案。跨重启则由盘上的检查点作证。
+  **启动恢复现在读计划自己那一行。** 过去它是通过一个读端读那一行的，而那个读端
+  对每个 `runtime_state` 可选列为 NULL 的计划都答 `None` —— 生产上这一列对**每个**
+  计划都是 NULL，因为正常验证路径上没有任何代码写它。于是扫描跳过了每一个计划，
+  它承载的两条恢复（关停重排队，以及「把竞态写手留下的 `failed` 收回来」）在生产
+  上一次都没跑过。现在这一行自己的状态与起始时间戳由一个**不依赖那一列**的读端
+  读出，于是一份新鲜的 `server_shutdown` 检查点会把计划放回队列，并顺手收走那个
+  错误的崩溃终态。既没有 runtime state 也没有检查点的计划**仍然不会被读进内存**
+  —— 这一条行为没有变。
+
+- **自动验证入口现在续跑它该跑的那一轮，而复用判断能看见**所有**更早的轮次 ——
+  不只是紧挨着的那一轮（`backend/verification_loop.py`、
+  `backend/verification_executor.py`、`backend/verification_round_scope.py`、
+  `backend/verification_agent.py`）。**
+  自动入口（「执行完了 → 去验证」那条交接）过去**永远**从第 1 轮开始：只有手动
+  的 `POST /api/verification/{id}/start` 才会去问「该跑哪一轮」。于是被服务器
+  自己的关停打断的第 3 轮回来时成了「第 1 轮」：`init_round(round_n=1)` 把
+  `plan_verification.round` 覆写成 1（3 → 1），复用判断于是去找「第 0 轮」、
+  什么也没找到，42 个验证点对着已经验过三遍的树全部重派。
+  **两个入口现在用同一套办法问同一个问题。** 自动入口通过
+  `routes.verification._resolve_start_round`（手动入口的那套判断）解析自己的
+  轮次：被打断或被挂起的轮次（`running` / `loop_stopped` /
+  `waiting_for_quota`）**原地**续跑，一份真实的检查点续跑它指名的那一轮，而真的
+  跑完的轮次由下一轮接上。从没验过的计划仍然从第 1 轮开始，计划自己那一行的轮次
+  也不再被覆写。
+  **续跑的那一轮会拿回自己已经得出的结论。** 父侧把裁决交给 worker 的那份交接
+  现在带着续跑这一轮自己的裁决，于是这一轮里已经有结论的验证点不会被重派。
+  **复用的来源是本轮之外的**每一轮** —— 不只是 `current - 1`。** 候选轮次按轮号
+  **从高到低**扫，每一轮对着**它自己**记下的 commit（那一轮记录里的 `head_sha`）
+  到当前 HEAD 的变更集判；第一个通过判据的轮次就是来源，账本会写明它
+  （`reused_from_round`）。不知道自己 commit 的候选轮次被跳过 —— 安全的一侧是重跑。
+  判据本身一个字没改：PASSED、范围可用、与变更集不相交、不命中共享面。
+  **一轮的基线回落到「轮号小于它、且知道自己 commit 的最近一轮」。** 基线过去只认
+  N−1 那一轮，于是 N−1 没有记录时变更集就成了「不知道」（「什么都没变」与
+  「不知道」不是一回事），读的人一律退回全量重跑。已经记在案的基线在重写时留着，
+  变更集从它重新算一遍。
+
 - **验证轮改成**一块一块**地判定，报告由框架拼装
   （`backend/verification_agent.py`、`backend/prompts.py`）。**
   这一轮 98 条结果过去被切成 3 批（48 / 39 / 11）发出去，每批都向模型要**一整份
@@ -1832,7 +1888,7 @@
   未恢复的；挨着它的*门禁*则可能因为本分支的合同在合并中胜出而转绿、或者
   冻结基线被前移。那边的门禁转绿并不等于元素回来了。**
 
-  - *本分支侧 ——* `backend/verification_loop.py:1816`
+  - *本分支侧 ——* `backend/verification_loop.py:2053`
     （`_update_plan_state_to_terminal`）不在合并后的树里。它把轮次的终态判决
     写在状态权威之外的 `plan_routing.verification` 上。**不恢复**：恢复它等于
     在 `state_authority.apply` / `bootstrap_plan` 之外写 `plan_routing.verification`，
@@ -1946,11 +2002,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3167`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3226`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3269`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3328`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

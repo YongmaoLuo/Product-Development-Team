@@ -192,6 +192,31 @@ from verification_worker import (  # noqa: F401
 )
 
 
+class VerificationInterruptedByShutdown(VerificationCancelled):
+    """The round was interrupted by the server's own shutdown.
+
+    2026-12-23 (the content-hub incident).  The server was SIGTERM'd
+    while a verification round was in flight; the worker died with it,
+    and the writer that judged the dead worker wrote a **crash** verdict
+    (``failed`` / ``post_repair_verification_crashed``) on a round the
+    server had simply taken down with it.
+
+    An interruption is not a crash, and the two resume differently: a
+    crash is a verdict about the product, while an interruption is work
+    that is still owed.  So the round that the shutdown ended raises
+    THIS type — a :class:`VerificationCancelled`, because every layer
+    above a cancellation already knows what an interruption means (no
+    terminal record, no repair tasks, no retry), and its own type,
+    because the layers that have to choose between "the operator
+    stopped this" and "the server went down" cannot tell them apart
+    from the parent class alone.
+    """
+
+    def __init__(self, plan_id: str, message: Optional[str] = None):
+        super().__init__(plan_id, message)
+        self.reason = "server_shutdown"
+
+
 #: The wall-clock cap for ONE verification LLM query (2026-11-01).
 #:
 #: The heartbeat (task 8) makes a waiting dispatch VISIBLE — one
@@ -876,12 +901,17 @@ def _supersede_prior_round_repairs(
             pass
 
 
-def _load_verification_runtime_state(plan_id: str) -> Optional[Dict[str, Any]]:
-    """Load persisted verification runtime state from the state-machine repo.
+def _read_verification_record(plan_id: str) -> Optional[Dict[str, Any]]:
+    """The plan's own ``plan_verification`` row, as the repository reads it.
 
-    Returns ``None`` when the state-machine store has no record for
-    ``plan_id`` (caller should treat the plan as having no
-    in-progress verification).
+    The row is the plan's own record of its verification round: the
+    status the round ended (or is still in), the round it had reached,
+    and the stamp the round started at.  It is the fact the startup
+    recovery needs and the fact the shutdown check compares against.
+
+    Returns ``None`` when the store has no row for ``plan_id``, or when
+    the row could not be read — both mean "this plan has no verification
+    row to answer with".
     """
     try:
         from state_machine.db.connection import open as open_db
@@ -925,9 +955,15 @@ def _load_verification_runtime_state(plan_id: str) -> Optional[Dict[str, Any]]:
             conn.close()
     if record is None:
         return None
-    runtime = record.get("runtime_state")
-    if not runtime:
-        return None
+    return record
+
+
+def _verification_row_facts(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The round's own facts, read off a ``plan_verification`` row.
+
+    One shape for both readers below, so a caller that has the row's
+    facts does not care which reader produced them.
+    """
     return {
         "verification_status": record.get("verification_status"),
         "verification_round": record.get("round"),
@@ -937,6 +973,57 @@ def _load_verification_runtime_state(plan_id: str) -> Optional[Dict[str, Any]]:
         "updated_at": record.get("updated_at"),
         "verification_stop_reason": record.get("verification_stop_reason"),
     }
+
+
+def _load_verification_runtime_state(plan_id: str) -> Optional[Dict[str, Any]]:
+    """Load persisted verification runtime state from the state-machine repo.
+
+    Returns ``None`` when the state-machine store has no record for
+    ``plan_id`` (caller should treat the plan as having no
+    in-progress verification).
+
+    2026-12-23: this reader is still gated on the optional
+    ``runtime_state`` column, and that gate is what it has always been
+    for — it answers "is there an in-memory round to rebuild?".  It is
+    NOT the reader for "what does the plan's own row say?": that is
+    :func:`_load_verification_row_state`, and the two must not be
+    collapsed into one (see the note there).
+    """
+    record = _read_verification_record(plan_id)
+    if record is None:
+        return None
+    runtime = record.get("runtime_state")
+    if not runtime:
+        return None
+    return _verification_row_facts(record)
+
+
+def _load_verification_row_state(plan_id: str) -> Optional[Dict[str, Any]]:
+    """The plan's own verification row — whatever ``runtime_state`` says.
+
+    2026-12-23 (the content-hub incident).  The startup recovery scan
+    used to read the plan's row through
+    :func:`_load_verification_runtime_state`, and that reader answers
+    ``None`` for every plan whose ``runtime_state`` column is NULL —
+    which, in production, is **every** plan: nothing on the normal
+    verification path writes that column (only the quota park does).
+    So the scan never saw a single plan, and the two recoveries it
+    carries (the 2026-10-29 shutdown requeue and the 2026-11-13
+    "failed" + fresh-checkpoint recovery) had never run once in
+    production.
+
+    The gate belongs to the *runtime state* reader, not to the row:
+    "the row exists" and "the row carries a runtime state" are two
+    different questions, and only the second one is about rebuilding an
+    in-memory round.  This reader answers the first one, so a caller
+    that needs the row's status and start stamp (the shutdown check
+    needs both) can ask for them without going through a column that
+    nothing writes.
+    """
+    record = _read_verification_record(plan_id)
+    if record is None:
+        return None
+    return _verification_row_facts(record)
 
 
 def _init_verification_state(
@@ -1077,6 +1164,16 @@ def _verification_run_started_at(plan_id: str) -> Optional[str]:
     proven fresh, and the caller must treat the round as crashed rather
     than as interrupted (the conservative direction -- see
     :func:`shutdown_checkpoint.is_shutdown_interrupted`).
+
+    2026-12-23: the row is read through
+    :func:`_load_verification_row_state` -- the reader that does not
+    depend on the optional ``runtime_state`` column.  The runtime-state
+    reader answered ``None`` for every plan whose column is NULL, so
+    the freshness of a checkpoint could never be proven in production
+    and the write-time guard
+    (:func:`_refuse_shutdown_interrupted_terminal`) never fired.  The
+    runtime-state reader is still tried first, so a caller that
+    replaced it keeps its answer.
     """
     state = _server._verification_state.get(plan_id)
     if isinstance(state, dict):
@@ -1091,6 +1188,15 @@ def _verification_run_started_at(plan_id: str) -> Optional[str]:
             "read plan=%s", plan_id,
         )
         record = None
+    if not isinstance(record, dict):
+        try:
+            record = _load_verification_row_state(plan_id)
+        except Exception:  # noqa: BLE001 -- an unreadable row is "unknown"
+            _server.logger.exception(
+                "[verification_shutdown] the run's start stamp could not be "
+                "read from the plan's own row plan=%s", plan_id,
+            )
+            record = None
     if isinstance(record, dict):
         return record.get("started_at")
     return None
@@ -1203,6 +1309,62 @@ def _verification_shutdown_interrupted(
         return False
 
 
+def _verification_shutdown_evidence(
+    plan_id: str, plan_dir: Optional[Path] = None,
+) -> bool:
+    """Did the server's own shutdown end this round?
+
+    2026-12-23 (the content-hub incident).  Two answers, and either one
+    is enough:
+
+    * the IN-PROCESS mark the shutdown left on the plan's own
+      verification record
+      (``server._mark_verification_shutdown_interrupted``) — it is on
+      the record from the moment the shutdown flag goes up, and it is
+      what a writer that judges a dead worker reads;
+    * the CHECKPOINT on disk — the same evidence the next boot reads,
+      and the only one that outlives this process.
+
+    Both are answers about **this plan**.  The process-level flag
+    ("is this server going down?") is deliberately NOT one of them: it
+    says the server is going away, not that *this* plan was among the
+    work it took down, so a round that really crashed while some OTHER
+    plan's shutdown was tearing down would be excused by it — and a
+    crash verdict that depends on an unrelated plan's teardown is not a
+    verdict at all.
+
+    Never raises: this runs on the write path, where an exception would
+    cost the plan its verdict.
+    """
+    try:
+        if _server._verification_shutdown_interrupted(plan_id):
+            return True
+    except Exception:  # noqa: BLE001 -- an unreadable mark is no proof
+        _server.logger.exception(
+            "[verification_shutdown] the in-process shutdown mark could "
+            "not be read plan=%s", plan_id,
+        )
+    # The checkpoint is a file read; the run's start stamp behind it is a
+    # database read.  The file is looked at first, so a round that
+    # crashed on its own — the common case on this path — costs a file
+    # read and not a database one.
+    try:
+        if plan_dir is None:
+            plan_dir = _server._plan_dir(plan_id)
+    except Exception:  # noqa: BLE001 -- a bad plan id names no round
+        plan_dir = None
+    if plan_dir is not None and _has_shutdown_checkpoint(plan_dir):
+        try:
+            if _verification_shutdown_interrupted(plan_id, plan_dir):
+                return True
+        except Exception:  # noqa: BLE001 -- an unreadable checkpoint is no proof
+            _server.logger.exception(
+                "[verification_shutdown] the shutdown evidence could not be "
+                "read plan=%s", plan_id,
+            )
+    return False
+
+
 def _refuse_shutdown_interrupted_terminal(plan_id: str, status: str) -> bool:
     """Refuse a terminal verdict the shutdown has already invalidated.
 
@@ -1298,6 +1460,39 @@ def _clear_shutdown_interrupted_terminal(plan_id: str) -> None:
         )
 
 
+def _has_shutdown_checkpoint(plan_dir: Path) -> bool:
+    """Does this plan carry a checkpoint the shutdown could have written?
+
+    The cheap half of the shutdown question: the checkpoint's own
+    ``reason`` and ``kind``.  Whether it is FRESH — whether its
+    ``paused_at`` is not older than the run it claims to have ended —
+    is the other half, and that one needs the run's start stamp, so it
+    is answered by
+    :func:`shutdown_checkpoint.is_shutdown_interrupted` with the row's
+    facts in hand.
+
+    This half answers "no" for a checkpoint somebody wrote on purpose
+    (``user_requested``) and for one that belongs to the execution
+    side (``kind="execution"``): neither says the server went down
+    under a verification round.
+
+    Never raises: this runs on the recovery path, where an exception
+    would cost every plan its recovery.
+    """
+    from pause_state import read_pause_checkpoint
+
+    try:
+        checkpoint = read_pause_checkpoint(plan_dir)
+    except Exception:  # noqa: BLE001 — an unreadable checkpoint is no proof
+        return False
+    if not isinstance(checkpoint, dict):
+        return False
+    return (
+        checkpoint.get("reason") == SHUTDOWN_STOP_REASON
+        and checkpoint.get("kind") == "verification"
+    )
+
+
 def _recover_verification_states(plans_dir: Path) -> None:
     """Restore ``_verification_state[plan_id]`` from disk on startup.
 
@@ -1323,6 +1518,34 @@ def _recover_verification_states(plans_dir: Path) -> None:
     no checkpoint, or with one from an earlier run, keeps the recovery
     it had before: its phase stays where it is, and only a ``running``
     round is loaded into memory.
+
+    2026-12-23 (the content-hub incident): the scan used to read the
+    plan's own row through :func:`_load_verification_runtime_state`,
+    and that reader answers ``None`` for every plan whose
+    ``runtime_state`` column is NULL -- which, in production, is every
+    plan (nothing on the normal verification path writes that column).
+    So the scan skipped every plan and neither recovery above had ever
+    run in production: a round the server took down with it kept the
+    crash terminal the racing writer had stamped on it.
+
+    The two questions are now separate:
+
+    * "does this plan have an in-memory round to rebuild?" is answered
+      by the runtime-state reader, and it keeps its gate.  A plan with
+      no runtime state is not loaded into memory -- that is the
+      behaviour this scan has always had, and a plan whose row says
+      ``running`` while its phase says ``executing`` must not suddenly
+      appear as a live verification because of this fix;
+    * "what does the plan's own row say?" is answered by
+      :func:`_load_verification_row_state`, which does not depend on
+      the optional column.  The shutdown decision needs exactly that:
+      the row's status and the stamp the round started at.
+
+    The row is read a second time only for a plan that carries a
+    shutdown checkpoint -- the checkpoint is the only reason to look,
+    and the scan's per-plan connection budget
+    (``tests/unit/test_recovery_closes_its_connections.py``) is
+    measured over a tree of empty plan directories.
     """
     if not plans_dir.exists():
         return
@@ -1331,9 +1554,18 @@ def _recover_verification_states(plans_dir: Path) -> None:
     for plan_dir in plans_dir.iterdir():
         if not plan_dir.is_dir():
             continue
-        data = _server._load_verification_runtime_state(plan_dir.name)
+        runtime = _server._load_verification_runtime_state(plan_dir.name)
+        data = runtime
         if data is None:
-            continue
+            # No runtime state: there is no in-memory round to rebuild.
+            # The row may still say the shutdown interrupted this plan,
+            # though, and that question does not need the runtime state
+            # -- it needs the row's own status and start stamp.
+            if not _has_shutdown_checkpoint(plan_dir):
+                continue
+            data = _load_verification_row_state(plan_dir.name)
+            if data is None:
+                continue
         status = data.get("verification_status")
         # The same three words the writer side stamps a checkpoint for,
         # plus the terminal a SECOND verdict writer can leave behind
@@ -1363,6 +1595,11 @@ def _recover_verification_states(plans_dir: Path) -> None:
                 # A non-running round never had an in-memory entry, so
                 # the requeue is the whole recovery action for it.
                 continue
+        elif runtime is None:
+            # No runtime state and no shutdown evidence: there is no
+            # in-memory round to rebuild.  This is the behaviour this
+            # scan has always had for such a plan, and it stays.
+            continue
         if status != "running":
             continue
         # In-memory state always carries the orchestrator + thread
@@ -11813,6 +12050,20 @@ def _dispatch_round_in_child(
             f"the verification round of plan {plan_id} was interrupted by "
             f"the operator stop (worker exit code {exit_code})"
         )
+    if status == "interrupted_by_shutdown":
+        # 2026-12-23: the SERVER's own shutdown killed the worker.  The
+        # round was interrupted, not crashed — it said nothing about the
+        # product, and the crash verdict below would be a terminal
+        # answer about a round that was merely put down.  The typed
+        # signal is its own type so the layers above can tell the
+        # server's shutdown from the operator's stop; both are
+        # ``VerificationCancelled``, so every arm that already knows
+        # what an interruption means keeps meaning it.
+        raise VerificationInterruptedByShutdown(
+            plan_id,
+            f"the verification round of plan {plan_id} was interrupted by "
+            f"the server's shutdown (worker exit code {exit_code})",
+        )
     if status == "quota_exhausted":
         # 2026-12-12: the child stopped because the provider chain ran
         # out of budget.  The typed signal has to CROSS the process
@@ -15071,7 +15322,57 @@ def _end_round_instance(
         )
 
 
-def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: int = 1) -> _VerificationLoopOutcome:
+def _resolve_auto_start_round(
+    plan_id: str, plan_dir: Path,
+) -> Tuple[int, bool]:
+    """The round the AUTOMATIC verification entry runs, and whether it resumes one.
+
+    2026-12-23 (the content-hub incident, defect 3).  The automatic entry
+    (execution finished → verify) used to start at round **1**, always:
+    ``_run_auto_verification_loop_inner``'s ``start_round`` defaulted to 1
+    and only the manual ``/api/verification/{id}/start`` endpoint ever
+    asked :func:`routes.verification._resolve_start_round` which round
+    to run.  So a plan whose verification round 3 was interrupted by the
+    server's own shutdown came back from the next boot as **round 1**:
+    ``init_round(round_n=1)`` overwrote ``plan_verification.round`` (3 →
+    1), the reuse judgement then looked at "round 0" and found nothing to
+    reuse, and all 42 verification points were dispatched again against a
+    tree that had already been verified three times.
+
+    The two entries answer the SAME question — "which round does this
+    start run?" — so they must answer it with the SAME judgment.  This
+    function is that judgment's reader on the automatic side: it collects
+    the two traces the judgment reads (the plan's own row and the pause
+    checkpoint) and hands them to
+    :func:`routes.verification._resolve_start_round` — the very function
+    the manual endpoint uses.  One implementation, two callers: a second
+    copy of the rules is a second answer to the same question, and the
+    two answers drifted (that drift is the defect).
+
+    The import is late on purpose: ``routes.verification`` imports this
+    module back (the same late-import pattern the rest of this module
+    uses for the routes layer).
+
+    Never raises: an unreadable row or checkpoint means "no interrupted
+    round is proven", and the caller then falls back to the counter.
+
+    Returns ``(round, resumed)``.
+    """
+    try:
+        from routes import verification as routes_verification
+
+        row = _read_verification_record(plan_id)
+        checkpoint = routes_verification._read_verification_checkpoint(plan_dir)
+        return routes_verification._resolve_start_round(row, checkpoint)
+    except Exception:  # noqa: BLE001 — an unreadable trace is no trace
+        _server.logger.exception(
+            "[verification_loop] the start round of plan %s could not be "
+            "resolved", plan_id,
+        )
+        return 1, False
+
+
+def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None) -> _VerificationLoopOutcome:
     """Thin lifecycle wrapper around :func:`_run_auto_verification_loop_inner`.
 
     The inner loop has a dozen ``return`` paths (passed, failed,
@@ -16282,6 +16583,41 @@ def _make_repair_on_complete(
                     # resident" half of the finding.
                     _instance_terminal = True
                     return
+                # 2026-12-23 — an INTERRUPTED round is not a crashed
+                # one, and this arm used to write the crash verdict for
+                # both interruptions the round can end in:
+                #
+                # * the operator stopped the plan
+                #   (``VerificationCancelled``);
+                # * the SERVER's own shutdown killed the worker
+                #   (``VerificationInterruptedByShutdown``, and the
+                #   shutdown evidence itself).
+                #
+                # A crash verdict says something about the product —
+                # "this round broke" — and a round that was merely put
+                # down said nothing about the product at all.  Writing
+                # ``failed`` / ``post_repair_verification_crashed`` for
+                # one of them is a terminal answer to a question nobody
+                # asked, and it costs the plan the round: the next
+                # boot's recovery scan finds a fresh shutdown checkpoint
+                # and a row that says "failed", and has to take the
+                # verdict back again.
+                #
+                # So no verdict is written here.  The round stays
+                # unfinished, the checkpoint the shutdown left behind
+                # stays the evidence, and the next boot's recovery scan
+                # owns what happens to the plan.
+                if isinstance(_exc, VerificationCancelled) or (
+                    _verification_shutdown_evidence(plan_id)
+                ):
+                    _server.logger.warning(
+                        "[repair_async] the post-repair round was "
+                        "INTERRUPTED, not crashed plan=%s (%s) — no crash "
+                        "verdict is written; the shutdown checkpoint and "
+                        "the next boot own the round",
+                        plan_id, type(_exc).__name__,
+                    )
+                    return
                 _server.logger.exception(
                     "[repair_async] post-repair verification "
                     "crashed plan=%s",
@@ -16301,6 +16637,20 @@ def _make_repair_on_complete(
                 # 2026-12-12 (review round 2, finding 6): the park ends
                 # the round — see the arm above for the whole argument.
                 _instance_terminal = True
+                return
+            # 2026-12-23 — the same rule as the inner arm: an
+            # interrupted round gets no crash verdict.  The outer arm
+            # is the one that catches what the inner arm let through,
+            # so it has to ask the same question.
+            if isinstance(_outer_exc, VerificationCancelled) or (
+                _verification_shutdown_evidence(plan_id)
+            ):
+                _server.logger.warning(
+                    "[repair_async] the post-repair callback was "
+                    "INTERRUPTED, not crashed plan=%s (%s) — no crash "
+                    "verdict is written",
+                    plan_id, type(_outer_exc).__name__,
+                )
                 return
             _server.logger.exception(
                 "[repair_async] _on_repair_complete crashed "
@@ -16348,7 +16698,7 @@ def _make_repair_on_complete(
     return _on_repair_complete
 
 
-def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: int = 1, outcome: Optional[_VerificationLoopOutcome] = None, round_token: str = ""):
+def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None, outcome: Optional[_VerificationLoopOutcome] = None, round_token: str = ""):
     """Run verification loop automatically after execution completes.
 
     Handles the full verification-repair-retry cycle without user intervention:
@@ -16364,8 +16714,18 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
 
     ``start_round`` lets callers (typically the manual ``/start`` endpoint)
     enter the loop at a round other than 1 — e.g. ``start_round=2`` will
-    skip Round 1's cycle and go straight to Round 2. Defaults to 1 (the
-    post-execution auto-trigger case). All other loop invariants
+    skip Round 1's cycle and go straight to Round 2.
+
+    ``start_round=None`` (the default) means "the entry did not choose a
+    round": the round is then resolved from the plan's own row and its
+    pause checkpoint by :func:`_resolve_auto_start_round` — the SAME
+    judgment the manual ``/start`` endpoint uses
+    (:func:`routes.verification._resolve_start_round`).  That is the
+    2026-12-23 fix (defect 3): the automatic entry used to start at
+    round 1 no matter what, so a round the server's own shutdown had
+    interrupted came back as "round 1" — its number overwritten
+    (``init_round(round_n=1)``), its verdicts ignored, and all of its
+    verification points dispatched again.  All other loop invariants
     (``init_round`` idempotency, ``same_failure_repeated`` tracking,
     ``_persist_verification_terminal`` delegation) are unchanged.
 
@@ -16392,6 +16752,32 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
 
     if outcome is None:
         outcome = _VerificationLoopOutcome()
+
+    # 2026-12-23 (defect 3, the content-hub incident): the automatic entry
+    # resolves its round with the SAME judgment the manual ``/start``
+    # endpoint uses (:func:`routes.verification._resolve_start_round`).
+    #
+    # It used to start at round 1 no matter what, so a round the server's
+    # own shutdown had interrupted came back as "round 1": the number was
+    # overwritten (``init_round(round_n=1)``), the round's own verdicts
+    # were ignored, and every verification point was dispatched again.
+    #
+    # An explicit ``start_round`` still wins — that is what the manual
+    # endpoint passes, and it has already made the decision with the same
+    # judgment.  Only "the entry did not choose" (``None``) is resolved
+    # here, so there is exactly ONE place that decides.
+    resumed_round = False
+    if start_round is None:
+        start_round, resumed_round = _resolve_auto_start_round(plan_id, plan_dir)
+    if start_round is None or start_round <= 0:
+        # A round number is a positive integer; anything else means the
+        # judgment could not name one, and the first round is the safe
+        # answer (a fresh plan starts there anyway).
+        start_round = 1
+    _server.logger.info(
+        "[verification_loop] the automatic entry runs round %s "
+        "plan=%s (resumed=%s)", start_round, plan_id, resumed_round,
+    )
 
     print(f"[Auto-Verification] Starting verification loop for {plan_id} (max_rounds={max_rounds}, tool={tool})")
 
@@ -16772,9 +17158,19 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 # what starts the services and seeds the fixture, and two
                 # rounds doing that at once is what produced the 2026-10-24
                 # incident.
+                #
+                # 2026-12-23 (defect 3): a round that is a RESUME hands its
+                # own verdicts back to itself, whatever its number is.
+                # ``round_num > 1`` used to be the whole rule, so an
+                # interrupted **round 1** was resumed as if it were a fresh
+                # round: its sidecar was cleared and its own conclusions
+                # were not handed over, so it re-ran every verification
+                # point it had already answered.  ``resumed_round`` is the
+                # entry's own answer to "is this round a resume?" — and the
+                # entry that resolved it is the one that knows.
                 report, _round_conflict = _dispatch_verification_round(
                     plan_id, plan_dir, orch, round_num,
-                    resume=(round_num > 1),
+                    resume=(round_num > 1) or resumed_round,
                     project_dir=project_dir,
                     tool_type=tool,
                     round_token=round_token,
@@ -17712,7 +18108,21 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                         _split_state["updated_at"] = datetime.now().isoformat()
                     try:
                         _on_repair_complete(0)
-                    except Exception:
+                    except Exception as _split_exc:
+                        # 2026-12-23 — an interrupted chain is not a
+                        # crashed one (same rule as the post-repair arm
+                        # below): the server's own shutdown ending the
+                        # round must not leave a crash verdict behind.
+                        if isinstance(_split_exc, VerificationCancelled) or (
+                            _verification_shutdown_evidence(plan_id)
+                        ):
+                            _server.logger.warning(
+                                "[Auto-Verification] the pure-split chain "
+                                "was INTERRUPTED, not crashed plan=%s (%s) — "
+                                "no crash verdict is written",
+                                plan_id, type(_split_exc).__name__,
+                            )
+                            return
                         _server.logger.exception(
                             "[Auto-Verification] pure-split chain crashed "
                             "plan=%s", plan_id,
@@ -17803,6 +18213,21 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 print(f"[Auto-Verification] Round {round_num}: Exception - {e}")
                 import traceback
                 traceback.print_exc()
+                # 2026-12-23 — an INTERRUPTED round is not a crashed one.
+                # The server's own shutdown ends a round the same way the
+                # operator's stop does: the round said nothing about the
+                # product, so a crash verdict about it is a terminal answer
+                # to a question nobody asked.  The same rule as the
+                # post-repair arm above.
+                if isinstance(e, VerificationCancelled) or (
+                    _verification_shutdown_evidence(plan_id)
+                ):
+                    _server.logger.warning(
+                        "[Auto-Verification] Round %d was INTERRUPTED, not "
+                        "crashed plan=%s (%s) — no crash verdict is written",
+                        round_num, plan_id, type(e).__name__,
+                    )
+                    return
                 # 2026-09-07: removed the inline ``ps.transition_to``
                 # calls — when the orchestrator already advanced the plan
                 # to ``verification_failed`` / ``verification_repairing``

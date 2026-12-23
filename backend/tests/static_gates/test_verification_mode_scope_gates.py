@@ -2822,8 +2822,67 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 记录），不改 `backend/verification_loop.py`，所以最终的单提交与它所记的
     # `52a2d92b` 在该文件上逐字节相同 —— 两者同为上面那个
     # `dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3`。
+    #
+    # 2026-12-23（验证轮被服务器关停打断：那是「被中断」，不是「崩溃」）：本次改动
+    # 落在 `backend/verification_loop.py` 的四处 ——
+    #
+    # * `_read_verification_record` / `_load_verification_row_state`：新增一个**不依赖**
+    #   可选列 `runtime_state` 的读端。原来启动恢复扫描是通过
+    #   `_load_verification_runtime_state` 读计划自己那一行的，而那个读端对
+    #   `runtime_state` 为 NULL 的计划一律答 `None` —— 生产上这一列对**每个**计划都是
+    #   NULL（正常验证路径上没有任何代码写它），于是扫描跳过了每一个计划，它承载的
+    #   两条恢复（关停重排队、「把竞态写手留下的 `failed` 收回来」）在生产上一次都没
+    #   跑过。扫描现在用行级事实判断检查点，而「有没有内存态可重建」仍由原来的读端
+    #   把关（`runtime_state` 为 NULL 且无检查点的计划**仍不读进内存**）。
+    # * `_verification_run_started_at`：起止时间戳的兜底读端也换成行级读端，于是
+    #   「检查点是否新鲜」在生产上第一次能被证明，写终态那一侧的闸
+    #   （`_refuse_shutdown_interrupted_terminal`）也第一次真的会拦。
+    # * `_verification_shutdown_evidence`：新增「这一轮是不是被服务器自己的关停打断
+    #   了」的判据 —— 进程内的 per-plan 标记（`server._mark_verification_shutdown_interrupted`
+    #   留下的）与盘上的新鲜 `server_shutdown` 检查点。**进程级标志本身不算证据**：
+    #   它说的是「这个服务器要走了」，不是「这个计划在它带走的活儿里」。
+    # * 崩溃终态的写入口（修复后回调、纯拆分链、主循环）现在先问「这一轮是不是被
+    #   中断了」；真崩了的轮次仍然以 `failed` / 自己的原因收场。
+    #
+    # 2026-12-23（缺陷 3：自动验证入口续跑它该跑的那一轮）：同一场事故的另一半 ——
+    # 服务器自己带走的那一轮回来时成了「第 1 轮」。本次改动落在
+    # `backend/verification_loop.py` 的两处 ——
+    #
+    # * `_resolve_auto_start_round`：新增「自动入口该跑哪一轮」的读端。它读计划
+    #   自己那一行与盘上的检查点，然后交给 `routes.verification._resolve_start_round`
+    #   —— **手动 `/start` 用的那一份判断**。两个入口问的是同一个问题，就必须用
+    #   同一套判据；两份拷贝就是两个答案，而它们已经漂开了（这正是缺陷本身）。
+    #   导入是**后置**的，与本模块其余几处对 `routes.verification` 的用法一致。
+    # * `_run_auto_verification_loop` / `_run_auto_verification_loop_inner`：
+    #   `start_round` 的默认值由 `1` 改成 `None`，含义是「这个入口没有挑轮次」。
+    #   `None` 时才由上面那个读端解析；显式给了轮次的调用方（手动 `/start`）不受
+    #   影响，它已经用同一套判断做过了决定。于是：被打断/被挂起的轮次原地续跑，
+    #   真的跑完的轮次由下一轮接上，从没验过的计划仍然从第 1 轮开始，而
+    #   `init_round(round_n=...)` 收到的**不再是 1** —— 计划自己那一行的轮次不再
+    #   被覆写。派发时 `resume` 多了 `or resumed_round`：续跑的那一轮（哪怕它是
+    #   第 1 轮）会拿回自己已经得出的结论，不再把跑过的验证点重派一遍。
+    #
+    # 改动该文件的提交清单因此新增一条（由 38 条增至 `共 39 条`），最新一条按本
+    # gate 的配对写法记为 `7f9dfbe4 → 9069870f3cd9`，与现钉值一致。前移的前后
+    # 两端都记在这里：基线由
+    # `dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3`（上一次
+    # 前移后的批准态）经
+    # `b08f88f050b268e696bdd54b12c8c2a9b14d98d60790aa300c64fd83e9da2e0a`
+    # （2026-12-23 缺陷 1/2 那次前移后的批准态）移到
+    # `9069870f3cd9f0e25edf741ae833b1b20ad2b09956d4a9cd2cdd7679c40f22ec`。
+    #
+    # **这条记录写在它所记的那个提交之后**：写下记录的那一刻算不出自己的提交号
+    # （提交号取决于内容，而内容里写着提交号），所以记录只能后写。随后的 amend 改的
+    # 是**本门禁文件**（账本、钉值与这段记录），不改 `backend/verification_loop.py`，
+    # 所以最终提交与它所记的 `7f9dfbe4` 在该文件上逐字节相同 —— 两者同为下面那个
+    # sha256；本 gate 的配对写法（最新一条 → 钉值）因此仍然是绿的。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到当前字节的哈希 ——
+    # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里最后一个
+    # sha256 —— 是
+    # `9069870f3cd9f0e25edf741ae833b1b20ad2b09956d4a9cd2cdd7679c40f22ec`。
     "backend/verification_loop.py": (
-        "dd850429d8476b6207aa7c10ec236dc72d8e87a44b31ced6f60a9f76ada4f6b3"
+        "9069870f3cd9f0e25edf741ae833b1b20ad2b09956d4a9cd2cdd7679c40f22ec"
     ),
 }
 
@@ -3918,7 +3977,9 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
-    "52a2d92b", "bf5c9273", "0a600d82",
+    # 2026-12-23：最新一条是改 `backend/verification_loop.py` 的那个提交（见钉值旁
+    # 那段记录）。
+    "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
     "71e34257", "58625558",
     "151c2eeb",
     "d1816432",

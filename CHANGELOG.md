@@ -373,6 +373,87 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification round the server takes down with it is INTERRUPTED, not
+  crashed — and the startup recovery that requeues it now actually runs
+  (`backend/verification_loop.py`, `backend/routes/verification.py`,
+  `backend/server.py`).**
+  A round that is in flight when the backend is SIGTERM'd is **put down**,
+  not broken: it said nothing about the product, and a crash verdict
+  (`failed` / `post_repair_verification_crashed`) is a terminal answer
+  about the product. That verdict used to be written anyway, because the
+  worker's exit was read as "failed" whenever the *operator* had not
+  stopped the plan — the server's own kill was not one of the answers the
+  writer knew about.
+  **The worker's exit is now classified against the shutdown.** A non-zero
+  exit while the server is going down (or while the plan carries a fresh
+  `server_shutdown` verification checkpoint) is an **interruption**, and the
+  round ends without a terminal verdict. The operator's stop keeps its own
+  word and the shutdown's has its own, so the two are still told apart on
+  the way up.
+  **The crash verdict is now refused while the interruption is unaccounted
+  for.** The post-repair callback's catch-all, the pure-split chain's
+  catch-all and the main loop's catch-all ask the question before they
+  write: was this round interrupted? A round that really crashed still ends
+  as `failed` with its own reason — the guard is one-sided, and it may only
+  excuse a shutdown it can **prove**.
+  **The verification side now carries the same shutdown evidence the
+  execution side has carried since 2026-09-23.** `server._begin_shutdown()`
+  marks every verification round that was in flight, and the plan's own
+  record answers "did the server go down under this round?" for the writer
+  that judges the dead worker. Across a restart, the checkpoint on disk is
+  the evidence.
+  **The startup recovery reads the plan's own row.** It used to read it
+  through a reader that answers `None` for every plan whose optional
+  `runtime_state` column is NULL — and in production that column is NULL
+  for **every** plan, because nothing on the normal verification path
+  writes it. So the scan skipped every plan, and both recoveries it
+  carries (the shutdown requeue and the "a `failed` the racing writer left
+  behind" recovery) had never run once in production. The row's own status
+  and start stamp now come from a reader that does not depend on that
+  column, so a fresh `server_shutdown` checkpoint requeues the plan and
+  takes the erroneous crash terminal with it. A plan with no runtime state
+  and no checkpoint is still **not** loaded into memory — that behaviour is
+  unchanged.
+
+- **The automatic verification entry resumes the round it was given, and
+  the reuse judgement reaches every earlier round — not only the one above
+  it (`backend/verification_loop.py`, `backend/verification_executor.py`,
+  `backend/verification_round_scope.py`, `backend/verification_agent.py`).**
+  The automatic entry (the "execution finished → verify" hand-off) started at
+  **round 1**, always: only the manual `POST /api/verification/{id}/start`
+  endpoint ever asked which round to run. So a plan whose verification round
+  3 had been interrupted by the server's own shutdown came back as "round 1":
+  `init_round(round_n=1)` overwrote `plan_verification.round` (3 → 1), the
+  reuse judgement then looked for "round 0" and found nothing to reuse, and
+  all 42 verification points were dispatched again against a tree that had
+  already been verified three times.
+  **Both entries now ask the same question the same way.** The automatic
+  entry resolves its round through `routes.verification._resolve_start_round`
+  — the manual entry's judgment — so an interrupted or parked round
+  (`running` / `loop_stopped` / `waiting_for_quota`) is resumed **in place**,
+  a genuine checkpoint resumes the round it names, and a round that really
+  finished is followed by the next one. A plan that has never been verified
+  still starts at round 1, and the plan's own round number is no longer
+  overwritten.
+  **A resumed round gets its own conclusions back.** The handover that
+  carries the parent's verdicts to the worker includes the resumed round's
+  own verdicts, so a verification point that already has a conclusion in
+  that round is not dispatched again.
+  **The reuse source is every round other than this one — not only
+  `current - 1`.** The candidates are scanned from the highest round number
+  down, and each is judged against **its own** commit (that round's recorded
+  `head_sha`) up to the current HEAD; the first candidate that passes the
+  criteria is the source, and the ledger names it (`reused_from_round`). A
+  candidate with no known commit is skipped — the safe side is a re-run.
+  The criteria themselves did not change: PASSED, a usable `covers_paths`,
+  disjoint from the change set, no shared surface.
+  **A round's baseline falls back to the nearest round below that knows its
+  commit.** The baseline used to come from round N-1 only, so a missing N-1
+  record left the change set unknown ("nothing changed" is not "unknown")
+  and every later reader fell back to a full re-run. A baseline that is
+  already on record survives a rewrite, and the change set is computed from
+  it again.
+
 - **A verification round is judged in small blocks, and the framework
   assembles the report (`backend/verification_agent.py`,
   `backend/prompts.py`).**
@@ -2620,7 +2701,7 @@ half the readers never see.*
   forward, because this branch's contract won the merge. A green gate there
   is not the element coming back.**
 
-  - *This branch's side —* `backend/verification_loop.py:1816`
+  - *This branch's side —* `backend/verification_loop.py:2053`
     (`_update_plan_state_to_terminal`) is not in the merged tree. It wrote the
     round's terminal verdict into `plan_routing.verification` outside the state
     authority. **Not restored**: restoring it would write
@@ -2765,10 +2846,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3167`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3226`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3269`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3328`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

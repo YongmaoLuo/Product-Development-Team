@@ -8333,6 +8333,38 @@ def _round_was_cancelled(plan_id: str) -> bool:
         return False
 
 
+def _round_was_interrupted_by_shutdown(plan_id: str, plan_dir: Any = None) -> bool:
+    """Whether the server's own shutdown ended this round.
+
+    2026-12-23 (the content-hub incident).  The worker's exit used to
+    be read as a crash unless the OPERATOR had stopped the plan, and
+    the crash verdict landed on a round the server had taken down with
+    it: ``failed`` / ``post_repair_verification_crashed`` on a plan
+    whose verification round was still in flight.
+
+    The answer lives in :func:`verification_loop._verification_shutdown_evidence`
+    — the in-process mark the shutdown leaves on the plan's own
+    verification record, and the checkpoint on disk.  The import is
+    lazy for the same reason the other lazy imports here are:
+    ``verification_loop`` reaches back into this module.
+
+    Never raises: this runs on the verdict path, where an exception
+    would cost the round its verdict.
+    """
+    try:
+        import verification_loop
+
+        return bool(
+            verification_loop._verification_shutdown_evidence(plan_id, plan_dir)
+        )
+    except Exception:  # noqa: BLE001 — an unreadable mark says "not proven"
+        _server.logger.exception(
+            "[verification] the shutdown evidence could not be read "
+            "plan=%s; treating the round as crashed", plan_id,
+        )
+        return False
+
+
 def run_verification_round_in_child(
     plan_id: str,
     plan_dir: Any,
@@ -8364,8 +8396,11 @@ def run_verification_round_in_child(
 
     * ``status`` — ``"round_finished"`` (the child measured and
       stopped), ``"interrupted"`` (the operator stopped the plan),
-      ``"failed"`` (the child died on its own) or ``"running"`` (the
-      budget ran out and the child has not said anything yet);
+      ``"interrupted_by_shutdown"`` (2026-12-23: the server's own
+      shutdown killed the child), ``"failed"`` (the child died on its
+      own), ``"quota_exhausted"`` (the provider chain ran out of
+      budget) or ``"running"`` (the budget ran out and the child has
+      not said anything yet);
     * ``report`` — what the child measured (it arrives as a **fact**);
     * ``exit_code`` — the child's own status: the fact.
     """
@@ -8494,6 +8529,23 @@ def run_verification_round_in_child(
                     "[verification] the round was interrupted by the "
                     "operator's stop plan=%s round=%s", plan_id,
                     round_number,
+                )
+            elif _round_was_interrupted_by_shutdown(plan_id, plan_dir):
+                # 2026-12-23: the SERVER's own shutdown killed the
+                # worker.  That is an INTERRUPTION, not a crash: the
+                # round never said anything about the product, and the
+                # crash verdict the caller writes for a failed round
+                # (``post_repair_verification_crashed``) is a terminal
+                # answer about a round that was merely put down.
+                #
+                # The status says which interruption it was, so the
+                # caller can tell the server's shutdown from the
+                # operator's stop — the two resume differently.
+                status = "interrupted_by_shutdown"
+                _server.logger.warning(
+                    "[verification] the round was interrupted by the "
+                    "server's shutdown plan=%s round=%s exit_code=%s",
+                    plan_id, round_number, exit_code,
                 )
 
         # The round is over: its handle goes away, so nobody reads a
@@ -8978,6 +9030,20 @@ def reap_verification_round(
         _server.logger.warning(
             "[verification] the delegated round was interrupted by the "
             "operator's stop plan=%s exit_code=%s", plan_id, exit_status,
+        )
+    elif status == "failed" and _round_was_interrupted_by_shutdown(
+        plan_id, plan_dir,
+    ):
+        # 2026-12-23: the SERVER's own shutdown killed the worker.  The
+        # round was interrupted, not failed — it said nothing about the
+        # product, and the terminal write below would answer for a round
+        # that was merely put down.  The checkpoint the shutdown left
+        # behind and the next boot's recovery scan own the plan.
+        status = "interrupted"
+        outcome["status"] = status
+        _server.logger.warning(
+            "[verification] the delegated round was interrupted by the "
+            "server's shutdown plan=%s exit_code=%s", plan_id, exit_status,
         )
     dead_round = _server._round_is_invalidated(plan_id, round_token)
     if dead_round:
