@@ -2086,11 +2086,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3248`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3240`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3350`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3342`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
