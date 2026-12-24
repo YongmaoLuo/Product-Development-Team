@@ -12,6 +12,35 @@ and this project adheres to
 
 ### Added
 
+- **A verification point's criterion can be corrected over REST
+  (`backend/routes/phases.py`).**
+  `POST /api/verification-plan/{plan_id}/delta` lets an operator **void one
+  verification point and add its replacement** on the machine verification plan
+  (`verification_plan.json`) — the same two actions the round's automatic delta
+  evaluation already performs, but with the operator saying *which* point is
+  wrong and *what* the correct criterion is, instead of waiting for the model
+  to work that out.
+  The semantics are **not** re-implemented here: parsing and application both
+  go through `verification_plan_delta`'s existing `parse_delta_payload` /
+  `apply_delta_persisted` — the same contract, the same guardrails and the
+  same id ledger as the automatic path. So only `add` / `obsolete` are
+  accepted, **modifying an existing verification point is refused** and
+  recorded (`rejected_modifications`), an addition without a `reason` is
+  refused, voiding **marks** a point (`obsolete` / `obsolete_reason` /
+  `obsoleted_round`) instead of deleting it, and the write is atomic — a plan
+  changed underneath the delta aborts it rather than overwriting the other
+  party's edit.
+  A new point still passes the **definition** guardrail, so a `code_review`
+  whose criterion does not name a repository file is refused
+  (`rejected_definitionless`) and does not even take an id.
+  **A running verification round refuses the change** (409
+  `verification_round_running`): the plan on disk is that round's subject, and
+  replacing it mid-round would make this round and the next verify two
+  different sets of things.
+  A missing working tree **fails open** (the shape check only): refusing the
+  whole request over a checkout the operator has not configured would turn
+  "the criterion is incomplete" into "nothing can be done at all".
+
 - **The verification plan can be generated ahead of the round
   (`backend/routes/phases.py`, `backend/verification_agent.py`).**
   `POST /api/tasks/{plan_id}/verification-plan/generate` generates the machine
@@ -67,6 +96,34 @@ and this project adheres to
   nor a recorded checkout still answers 400 `missing_project_dir`.
 
 ### Fixed
+
+- **The cross-round handover no longer throws away the rounds it needs
+  (`backend/routes/verification.py`).**
+  The Feishu card read 「复用判断：复用 0 条」 on every round, and every
+  verification point was dispatched again. The cause was in the **handover**,
+  not in the reuse judgement: `routes.verification._write_worker_resume_verdicts`
+  dropped every verdict whose round number was **greater** than the current
+  round's, on the assumption that a later round cannot be an earlier
+  conclusion.
+  That assumption breaks once the round counter is reset. `reset_rounds` sends
+  the counter back to 1 while rounds 2, 3 and 4 are still on disk — so their
+  conclusions *are* earlier conclusions, and their round numbers being
+  larger only says the counter was reset. On 2026-12-24 the content-hub plan
+  ran exactly that shape: `reuse_preflight_judged` reported
+  `round=1, prev_round=0, counts={total: 50, reused: 0, rerun: 50}`, every
+  point judged `no_previous_round`, while `plan_verification.verdicts` held
+  243 verdicts across rounds 1–4 (42 PASSED in each of rounds 3 and 4). The
+  handover had dropped rounds 2, 3 and 4 on the way to the worker, so the
+  worker's cross-round history was empty and the executor's round-scoped
+  table held only the current round.
+  The executor's own candidate list has been "**every round other than the
+  current one**, highest round first" since the 2026-12-23 fix — the
+  handover now matches it. A verdict whose round cannot be read is still
+  skipped (it cannot be attributed to a round), the current round's own
+  verdicts are still withheld from a fresh round and still handed over on a
+  resume, and every other round — smaller **or** larger — is handed over with
+  its original round stamp and the latest verdict per verification point
+  within that round.
 
 - **The plan page's verification progress says what the card says
   (`frontend/app.js`, `frontend/index.html`).**
