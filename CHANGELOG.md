@@ -436,20 +436,20 @@ and this project adheres to
   `backend/routes/verification.py`).**
   After the shutdown checkpoint began covering delegated rounds (the previous
   change), the restart recovery still did not resume the round: the recovered
-  record is a **ghost** (``verification_status=running``, ``recovered=True``,
+  record is a **ghost** (`verification_status=running`, `recovered=True`,
   no live thread) and the automatic entry's duplicate-start guard read only the
   status, skipped the round, and left it owned by nobody while an empty executor
-  exit stamped the plan ``completed``. The manual ``/start`` route had demoted
-  exactly this ghost to ``pending`` since 2026-10-20; the automatic route now
+  exit stamped the plan `completed`. The manual `/start` route had demoted
+  exactly this ghost to `pending` since 2026-10-20; the automatic route now
   does the same, and a **refusal** (a genuinely live round already owning the
-  plan) sets ``outcome.refused`` so the plan is not promoted to ``completed``
-  underneath the round that owns it. The ``resumed`` answer the manual route
+  plan) sets `outcome.refused` so the plan is not promoted to `completed`
+  underneath the round that owns it. The `resumed` answer the manual route
   made is carried across the hand-over instead of being dropped, so an
   interrupted **round 1** is not dispatched as a fresh round. And a conclusion
-  already recorded in this round now says ``already_concluded_this_round``
+  already recorded in this round now says `already_concluded_this_round`
   before any earlier round is consulted (gated by the definition fingerprint,
   so a rewritten point is still asked again), instead of being reported as
-  ``prev_verdict_missing`` / ``changed_intersect`` and re-dispatched.
+  `prev_verdict_missing` / `changed_intersect` and re-dispatched.
 
 - **A delegated verification round now gets a shutdown checkpoint, and a
   judgment chunk's conclusion is kept on disk (`backend/verification_agent.py`,
