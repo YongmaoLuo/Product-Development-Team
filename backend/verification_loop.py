@@ -15378,7 +15378,7 @@ def _resolve_auto_start_round(
         return 1, False
 
 
-def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None) -> _VerificationLoopOutcome:
+def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None, resumed: Optional[bool] = None) -> _VerificationLoopOutcome:
     """Thin lifecycle wrapper around :func:`_run_auto_verification_loop_inner`.
 
     The inner loop has a dozen ``return`` paths (passed, failed,
@@ -15418,6 +15418,12 @@ def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path,
     BLOCKED(round_conflict) and dispatches nothing. The lease's
     ``round_token`` IS this loop's service-owner token, so the lease,
     the ledger and the round's pin (VP-004) all name the same round.
+
+    2026-12-24: ``resumed`` is the caller's "this round is a resume"
+    answer, carried into the inner loop (see
+    :func:`_run_auto_verification_loop_inner`).  It is what a caller
+    that resolved the round itself knows and the entry cannot work out
+    on its own.
     """
     outcome = _VerificationLoopOutcome()
     owner_token = _server._new_service_owner_token("verification_loop")
@@ -15464,6 +15470,7 @@ def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path,
             max_rounds=max_rounds, tool=tool, start_round=start_round,
             outcome=outcome,
             round_token=round_token,
+            resumed=resumed,
         )
     finally:
         # The loop closes the round itself; this is the backstop for the
@@ -15514,6 +15521,20 @@ def _settle_phase_after_verification_loop(
     a hand-off, and crashing the executor watcher over it would be a
     worse regression than the one this guard fixes, so ``None`` keeps
     the pre-existing "assume it ended" behaviour.
+
+    2026-12-24 (the boot-299 incident): a plan whose verification round
+    is **still in flight** must not be stamped ``completed``.  The
+    executor that exited here had nothing to do (the round it was
+    supposed to continue had been recovered from disk as a ghost), the
+    automatic entry therefore skipped, and this fallback — "the loop
+    returned, the phase is ``executing``, so the plan is done" — wrote
+    ``completed`` onto a plan whose round was waiting to be resumed.
+
+    The loop says so itself: a duplicate start that dispatches nothing
+    is a **refusal** (:attr:`_VerificationLoopOutcome.refused`), and a
+    refusal is not terminal — so the caller never gets here.  A refusal
+    that is not terminal is what keeps the plan from being parked
+    underneath the round that actually owns it.
     """
     if outcome is not None and not outcome.terminal:
         return
@@ -16704,7 +16725,7 @@ def _make_repair_on_complete(
     return _on_repair_complete
 
 
-def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None, outcome: Optional[_VerificationLoopOutcome] = None, round_token: str = ""):
+def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None, outcome: Optional[_VerificationLoopOutcome] = None, round_token: str = "", resumed: Optional[bool] = None):
     """Run verification loop automatically after execution completes.
 
     Handles the full verification-repair-retry cycle without user intervention:
@@ -16734,6 +16755,16 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
     verification points dispatched again.  All other loop invariants
     (``init_round`` idempotency, ``same_failure_repeated`` tracking,
     ``_persist_verification_terminal`` delegation) are unchanged.
+
+    ``resumed`` is the CALLER's answer to "is this round a resume?" —
+    it is passed when the caller resolved the round itself (the manual
+    ``/start`` endpoint, which asks
+    :func:`routes.verification._resolve_start_round` and gets both the
+    round and that answer).  ``None`` means "the entry did not choose":
+    the entry then resolves the round AND the answer together, as it
+    always did.  See the 2026-12-24 note in the body: without it an
+    interrupted **round 1** was dispatched as a fresh round and
+    re-answered the verification points it had already answered.
 
     ``outcome`` is the wrapper's hand-off record (2026-09-23). The two
     repair-dispatch exits below set ``handed_off`` on it; every other
@@ -16775,6 +16806,23 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
     resumed_round = False
     if start_round is None:
         start_round, resumed_round = _resolve_auto_start_round(plan_id, plan_dir)
+    elif resumed is not None:
+        # 2026-12-24 (the content-hub incident): the caller resolved the
+        # round ITSELF — the manual ``/start`` endpoint asks
+        # ``routes.verification._resolve_start_round`` and knows both the
+        # round and whether that round is an interrupted one being
+        # resumed.  It used to hand over the round NUMBER only, so this
+        # entry's own answer ("is this round a resume?") came out False
+        # and the round was dispatched as a FRESH one
+        # (``resume=(round_num > 1) or resumed_round``): an interrupted
+        # **round 1** was re-run from scratch, and the verification points
+        # it had already answered were dispatched all over again.
+        #
+        # The entry that resolved the round is the one that knows, so its
+        # answer is taken as given — the same judgment the manual
+        # endpoint made, carried across the seam instead of dropped at
+        # it.
+        resumed_round = bool(resumed)
     if start_round is None or start_round <= 0:
         # A round number is a positive integer; anything else means the
         # judgment could not name one, and the first round is the safe
@@ -16792,9 +16840,51 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
     with _server._verification_lock:
         existing = _server._legacy_round_record(plan_id)
         if existing and existing.get("verification_status") == "running":
-            print(f"[Auto-Verification] Verification already running for {plan_id}, skipping duplicate auto-start")
-            return
-        _init_verification_state(plan_id, max_rounds)
+            # 2026-12-24 (the boot-299 incident): a RECOVERED entry is a
+            # **ghost** — the process that was running the round is gone,
+            # and the entry says "running" only because the row it was
+            # rebuilt from said so.  The manual route has demoted such an
+            # entry to "pending" since 2026-10-20 (``routes.verification``:
+            # ``_fresh_vs["verification_status"] = "pending"``); the
+            # automatic route did not.  So the ghost kept this guard shut,
+            # the round nobody was running never started, and the plan sat
+            # there with nothing running it (2026-12-24: five plans'
+            # interrupted rounds skipped, four of them re-verified from
+            # scratch afterwards).
+            #
+            # The demotion is the manual route's, word for word: the round
+            # this start is about to run IS the running one, so the field
+            # that says "running" is the one that lies.  A LIVE round (a
+            # real thread, no ``recovered`` marker) still skips — that
+            # guard is the duplicate-start guard and it stays.
+            if existing.get("recovered") is True and existing.get("thread") is None:
+                existing["verification_status"] = "pending"
+                existing["repair_tasks"] = []
+                existing.pop("stop_reason", None)
+                existing.pop("repair_generation_error", None)
+                _server.logger.info(
+                    "[verification_loop] the recovered round of plan %s is a "
+                    "ghost (recovered, no live thread) — resuming it instead "
+                    "of skipping the duplicate auto-start",
+                    plan_id,
+                )
+            else:
+                # A live round owns the plan and this run dispatched
+                # nothing: that is a **refusal**, not an ending
+                # (:class:`_VerificationLoopOutcome`).  The plan's
+                # verification workflow is still running — it is just not
+                # THIS run — so the caller must not promote the plan to
+                # ``completed`` and park it underneath the round that
+                # actually owns it (2026-12-24: the boot-299 incident —
+                # an empty executor's exit stamped ``completed`` on a
+                # plan whose interrupted round was waiting to be
+                # resumed).
+                if outcome is not None:
+                    outcome.refused = True
+                print(f"[Auto-Verification] Verification already running for {plan_id}, skipping duplicate auto-start")
+                return
+        else:
+            _init_verification_state(plan_id, max_rounds)
 
     # 2026-12-01: the tool this run uses is written onto the state, so
     # the round the close gate starts (the base was merged in, so the
