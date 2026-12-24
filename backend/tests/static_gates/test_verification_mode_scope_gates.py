@@ -2884,8 +2884,19 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里最后一个
     # sha256 —— 是
     # `ddfbcb80f85f9ce556ccecbd6bfee3eb0bd955759099ce90f468b9538af3e1d4`。
+    # 2026-12-24：修「post-repair 回调漏判 repair_generation_error」与「有失败但零
+    # 修复任务不再路由去 executing 排空、改问人 + 终态 failures_without_repair_tasks」
+    # 改了 `backend/verification_loop.py` —— `_on_repair_complete` 按主循环同样的顺序
+    # （先合并 DB 里 pending 的 RP-* 任务）补上 generation-error 分支（记
+    # `repair_generation_failed`、`empty_parse` 时问人、预算用尽问人并写
+    # `loop_stopped` / `max_rounds_reached`、否则重入下一轮重试），并把 else 死路
+    # 对齐主循环。按本 gate 的既定流程把冻结基线前移到本分支的批准态
+    # （`shasum -a 256 backend/verification_loop.py` 实测值，由 `ddfbcb80…` 前移）。
+    # 改动该文件的提交清单因此新增一条（由 40 条增至 `共 41 条`），最新一条按本 gate
+    # 的配对写法记为 `9e52889a → cb1345453b32`，与现钉值一致；前移后的全值是
+    # `cb1345453b326ab892156f1240d71f6be7843a551ba14b0b9273dc2ec15f8f48`。
     "backend/verification_loop.py": (
-        "ddfbcb80f85f9ce556ccecbd6bfee3eb0bd955759099ce90f468b9538af3e1d4"
+        "cb1345453b326ab892156f1240d71f6be7843a551ba14b0b9273dc2ec15f8f48"
     ),
 }
 
@@ -3982,7 +3993,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 R10_LEDGER_COMMITS: tuple[str, ...] = (
     # 2026-12-23：最新一条是改 `backend/verification_loop.py` 的那个提交（见钉值旁
     # 那段记录）。
-    "fec081a8", "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
+    "9e52889a", "fec081a8", "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
     "71e34257", "58625558",
     "151c2eeb",
     "d1816432",
