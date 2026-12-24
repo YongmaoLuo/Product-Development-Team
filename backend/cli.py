@@ -347,6 +347,10 @@ Examples:
     verification_verify_parser = verification_subparsers.add_parser(
         'verify', help='Start the verification run for a plan')
     verification_verify_parser.add_argument('plan_id', help='Plan id')
+    verification_verify_parser.add_argument(
+        '--reopen-completed', action='store_true',
+        help='Explicitly re-open a plan whose phase is completed/archived '
+             '(the endpoint refuses it by default with 409 plan_completed)')
 
     return parser
 
@@ -1837,16 +1841,23 @@ def cmd_verification_plan_refine(plan_id: str, feedback: str) -> Dict:
     return payload
 
 
-def cmd_verification_verify(plan_id: str) -> Dict:
+def cmd_verification_verify(plan_id: str, reopen_completed: bool = False) -> Dict:
     """Start the verification run; return the server's answer.
 
     The body is empty on purpose. The endpoint owns its defaults — the
     round budget, whether the run may repair and re-execute — and a CLI
     that filled them in would be pinning values the operator never
     asked for, on the one path where a wrong value costs a whole run.
+
+    The one thing the CLI does send is the explicit opt-in that lets a
+    closed (``completed`` / ``archived``) plan be re-opened: the
+    endpoint refuses those by default with 409 ``plan_completed``, and
+    ``--reopen-completed`` is the operator saying "yes, reopen it".
+    Without the flag the body stays empty.
     """
+    body = {"reopen_completed": True} if reopen_completed else {}
     payload = _api_request(
-        "POST", "/api/verification/{}/start".format(plan_id), {}
+        "POST", "/api/verification/{}/start".format(plan_id), body
     )
     _emit_result("verification verify", plan_id, payload)
     return payload
@@ -1905,7 +1916,10 @@ def handle_verification_command(args) -> int:
     command = getattr(args, "verification_command", None)
     try:
         if command == 'verify':
-            cmd_verification_verify(args.plan_id)
+            cmd_verification_verify(
+                args.plan_id,
+                reopen_completed=bool(getattr(args, 'reopen_completed', False)),
+            )
             return 0
     except ApiCommandError as exc:
         print("error: {}".format(exc), file=sys.stderr)
