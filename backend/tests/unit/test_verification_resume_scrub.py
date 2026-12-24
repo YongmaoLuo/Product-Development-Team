@@ -43,10 +43,13 @@ Fixes pinned here:
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import server as _server_mod
+from plan_state import PlanState
 
 
 class TestRecoverVerificationStateScrub(unittest.TestCase):
@@ -68,24 +71,25 @@ class TestRecoverVerificationStateScrub(unittest.TestCase):
             ],
             "updated_at": "2026-09-13T02:00:00",
         }
-        with mock.patch.object(
-            _server_mod, "_load_verification_runtime_state",
-            return_value=stale,
-        ), mock.patch.object(
-            _server_mod, "_verification_legacy_state", {},
-        ) as _vs, mock.patch.object(
-            _server_mod, "PLANS_DIR",
-        ) as _plans:
-            # ``plans.iterdir()`` must yield at least one directory;
-            # the plan_id comes from the directory name. NOTE:
-            # ``Mock(name=...)`` sets the mock's repr-name, not a
-            # ``.name`` attribute — assign the attribute explicitly.
-            _dir = mock.Mock()
-            _dir.is_dir.return_value = True
-            _dir.name = plan_id
-            _plans.exists.return_value = True
-            _plans.iterdir.return_value = [_dir]
-            _server_mod._recover_verification_states(_plans)
+        with tempfile.TemporaryDirectory() as td:
+            # 2026-12-24 (terminal-state guards): recovery reads the
+            # plan's phase and fails closed unless it is whitelisted, so
+            # the fixture is a real plan directory sitting on
+            # ``verification_running`` (the interrupted round's phase).
+            plan_dir = Path(td) / plan_id
+            plan_dir.mkdir()
+            PlanState(plan_dir).force_set_phase("verification_running")
+            with mock.patch.object(
+                _server_mod, "_load_verification_runtime_state",
+                return_value=stale,
+            ), mock.patch.object(
+                _server_mod, "_verification_legacy_state", {},
+            ) as _vs, mock.patch.object(
+                _server_mod, "PLANS_DIR",
+            ) as _plans:
+                _plans.exists.return_value = True
+                _plans.iterdir.return_value = [plan_dir]
+                _server_mod._recover_verification_states(_plans)
 
         recovered = _vs.get(plan_id)
         self.assertIsNotNone(recovered, "plan must be recovered")
@@ -98,21 +102,22 @@ class TestRecoverVerificationStateScrub(unittest.TestCase):
     def test_recovery_ignores_non_running_state(self):
         """Terminal persisted states are NOT loaded into memory."""
         plan_id = "plan-terminal-not-recovered"
-        with mock.patch.object(
-            _server_mod, "_load_verification_runtime_state",
-            return_value={"verification_status": "failed",
-                          "repair_tasks": [{"id": "R2-1"}]},
-        ), mock.patch.object(
-            _server_mod, "_verification_legacy_state", {},
-        ) as _vs, mock.patch.object(
-            _server_mod, "PLANS_DIR",
-        ) as _plans:
-            _plans.exists.return_value = True
-            _dir = mock.Mock()
-            _dir.is_dir.return_value = True
-            _dir.name = plan_id
-            _plans.iterdir.return_value = [_dir]
-            _server_mod._recover_verification_states(_plans)
+        with tempfile.TemporaryDirectory() as td:
+            plan_dir = Path(td) / plan_id
+            plan_dir.mkdir()
+            PlanState(plan_dir).force_set_phase("verification_running")
+            with mock.patch.object(
+                _server_mod, "_load_verification_runtime_state",
+                return_value={"verification_status": "failed",
+                              "repair_tasks": [{"id": "R2-1"}]},
+            ), mock.patch.object(
+                _server_mod, "_verification_legacy_state", {},
+            ) as _vs, mock.patch.object(
+                _server_mod, "PLANS_DIR",
+            ) as _plans:
+                _plans.exists.return_value = True
+                _plans.iterdir.return_value = [plan_dir]
+                _server_mod._recover_verification_states(_plans)
 
         self.assertNotIn(plan_id, _vs)
 

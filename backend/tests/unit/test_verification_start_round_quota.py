@@ -227,9 +227,12 @@ def test_the_source_phase_set_only_grew_by_the_parked_phase():
         "the start endpoint's source phases lost a phase: "
         f"{sorted(previous - phases)}"
     )
-    assert phases - previous == {"waiting_for_quota", "queued"}, (
+    assert phases - previous == {"waiting_for_quota", "queued", "archived"}, (
         "the start endpoint's source phases grew by more than the "
-        f"parked phases: {sorted(phases - previous)}"
+        "parked phases: "
+        f"{sorted(phases - previous)} (2026-12-24: ``archived`` joins "
+        "``completed`` as a closed phase reachable only behind "
+        "``reopen_completed=true``)"
     )
 
 
@@ -387,7 +390,11 @@ _START_SOURCE = inspect.getsource(start_verification)
 # The NAMES are read out of the source; only the COUNT is stated here,
 # because the count is the contract ("every combination of them has to
 # be equal on both sides").
-_EXPECTED_CONDITIONAL_COUNT = 4
+# 2026-12-24: the fifth conditional is ``_reopen_completed`` — the
+# closed phases ``completed`` / ``archived`` join both source sets only
+# when the request explicitly opts in (see ``tests/unit/
+# test_terminal_plan_guards.py``).
+_EXPECTED_CONDITIONAL_COUNT = 5
 
 # A phase name that exists nowhere in the endpoint.  It is only ever
 # used to build the negative control below — a synthetic marker, not a

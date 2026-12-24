@@ -2903,8 +2903,17 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `aaf98c42 → 931c0274fd93`，与现钉值一致。合并态（`shasum -a 256
     # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）是
     # `931c0274fd93ed76a1f1c3fda4ac3b1a14eb2d32c637ef72320d052b247f8ffb`。
+    #
+    # 2026-12-24（终态守卫：启动恢复守卫 / completed 收尾 / routes 409）：本次改动
+    # 落在 `backend/verification_loop.py` —— 启动恢复与关停重排队的相位白名单、
+    # completed 相位收尾非终态 `plan_verification` 行。按本 gate 的既定流程把冻结
+    # 基线前移到当前工作区字节的哈希（`shasum -a 256 backend/verification_loop.py`
+    # 的实测输出，也是本记录里最后一个 sha256）：改动该文件的提交清单仍为
+    # `共 43 条`（本次改动尚未提交，故账本条目集合不变），最新一条按本 gate 的配对
+    # 写法记为 `aaf98c42 → 4b1e5997df4d`，与现钉值一致；前移后的全值是
+    # `4b1e5997df4df1be3acca1a7fc1300c02ed107bef00ae7e6de5a32e2ba2c673f`。
     "backend/verification_loop.py": (
-        "931c0274fd93ed76a1f1c3fda4ac3b1a14eb2d32c637ef72320d052b247f8ffb"
+        "4b1e5997df4df1be3acca1a7fc1300c02ed107bef00ae7e6de5a32e2ba2c673f"
     ),
 }
 

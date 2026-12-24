@@ -87,7 +87,11 @@ DEV_SOURCE_PHASES: Tuple[str, ...] = (
     "verification_failed",
     "verification_loop_stopped",
     "verification_passed",
-    "completed",
+    # 2026-12-24 (terminal-state guards): ``completed`` is no longer in
+    # the default tuple — a closed plan is refused with 409
+    # ``plan_completed`` unless the body sends ``reopen_completed=true``;
+    # the opt-in path is pinned in
+    # ``tests/unit/test_terminal_plan_guards.py``.
     "failed",
     "stopped",
     "verification_repairing",

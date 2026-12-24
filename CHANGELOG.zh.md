@@ -72,6 +72,18 @@
 
 ### 修复
 
+- **已经收尾的计划不会再被恢复逻辑重新排队、也不会被误 reopen
+  （`backend/verification_loop.py`、`backend/routes/verification.py`、
+  `backend/server.py`）。**
+  开机恢复在重新排队关机 checkpoint 前先读计划相位，相位读不出来时按失败关闭
+  处理；只有 `verification_running` / `verification_repairing` /
+  `verification_rerunning` / `queued` 允许重新排队，终态计划不再被当作恢复中的
+  运行行加载。相位落到 `completed` 时，仍非终态的 `plan_verification` 行会按
+  语义结论收尾，不再一直挂成运行中。`reset_rounds` 与 `start` 对 `completed` /
+  `archived` 计划默认返回 409 `plan_completed`，只有在显式发送
+  `reopen_completed=true` 时才放行；准入判断与路由 CAS 里那条无条件的
+  `completed` 来源相位已移除。
+
 - **跨轮交接不再把需要的轮次扔掉（`backend/routes/verification.py`）。**
   飞书卡片每一轮都显示「复用判断：复用 0 条」，每一轮验证点都被重新派了一遍。
   根因在**交接**这一侧，不在复用判据：`routes.verification._write_worker_resume_verdicts`

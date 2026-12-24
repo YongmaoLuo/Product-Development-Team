@@ -269,6 +269,13 @@ def test_a_failing_requeue_does_not_stop_the_recovery(tmp_path, recover, monkeyp
         def __init__(self, plan_dir):
             self._plan_dir = plan_dir
 
+        def get_current_phase(self):
+            # The terminal-state guard reads the phase through the
+            # PlanState object it writes with; the stand-in delegates
+            # the read so the sweep reaches ``force_set_phase`` (where
+            # the failure under test is injected).
+            return real_plan_state(self._plan_dir).get_current_phase()
+
         def force_set_phase(self, phase):
             if Path(self._plan_dir).name == broken_id:
                 raise RuntimeError("this plan's phase cannot be written")
@@ -550,7 +557,12 @@ def test_the_recovery_scan_requeues_a_plan_the_second_writer_failed(
     """
     plan_id = "verify-requeue-second-writer"
     plans_dir = tmp_path / "plans"
-    plan_dir = _seed_plan(plans_dir, plan_id, "failed")
+    # 2026-12-24 (terminal-state guards): the PHASE must be a whitelisted
+    # in-flight phase for startup recovery to touch the plan at all — a
+    # phase of ``failed`` is terminal and is skipped fail-closed.  This
+    # test is about the plan_verification ROW's stale ``failed``, so the
+    # phase stays at the interrupted round's ``verification_running``.
+    plan_dir = _seed_plan(plans_dir, plan_id, "verification_running")
     started_at, paused_at = _stamps(fresh=True)
     _write_shutdown_checkpoint(plan_dir, paused_at=paused_at)
     _seed_verification_row(plan_id, "failed", started_at)
@@ -693,7 +705,11 @@ def test_the_recovery_does_not_write_the_retired_mirror_column(
     """
     plan_id = "verify-requeue-mirror-untouched"
     plans_dir = tmp_path / "plans"
-    plan_dir = _seed_plan(plans_dir, plan_id, "failed")
+    # 2026-12-24 (terminal-state guards): a ``failed`` PHASE is terminal
+    # and skipped fail-closed; the interrupted round's phase is what the
+    # recovery whitelist admits.  The row's stale ``failed`` is still the
+    # thing this test puts back to ``pending``.
+    plan_dir = _seed_plan(plans_dir, plan_id, "verification_running")
     started_at, paused_at = _stamps(fresh=True)
     _write_shutdown_checkpoint(plan_dir, paused_at=paused_at)
     _seed_verification_row(plan_id, "failed", started_at)

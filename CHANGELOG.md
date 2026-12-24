@@ -97,6 +97,20 @@ and this project adheres to
 
 ### Fixed
 
+- **A finished plan can no longer be requeued by recovery or re-opened by
+  accident (`backend/verification_loop.py`, `backend/routes/verification.py`,
+  `backend/server.py`).**
+  Startup recovery now reads the plan phase before requeueing a shutdown
+  checkpoint and fails closed when the phase is unreadable; only
+  `verification_running` / `verification_repairing` / `verification_rerunning`
+  / `queued` may be requeued, and terminal plans are no longer loaded back as
+  recovered running rows. When a phase lands on `completed`, a still-running
+  `plan_verification` row is settled to its terminal verdict instead of
+  remaining live. `reset_rounds` and `start` now answer 409 `plan_completed`
+  for `completed` and `archived` plans unless the request explicitly sends
+  `reopen_completed=true`; the unconditional `completed` source phase is gone
+  from both admission and the routing CAS.
+
 - **The cross-round handover no longer throws away the rounds it needs
   (`backend/routes/verification.py`).**
   The Feishu card read 「复用判断：复用 0 条」 on every round, and every
