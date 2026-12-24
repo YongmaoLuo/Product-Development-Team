@@ -398,6 +398,25 @@ and this project adheres to
   the model again; a changed result changes the prompt hash and therefore
   does not hit, and another round's entry is not used.
 
+- **A judgment chunk's question is now asked in a session that survives the
+  process that asked it (`backend/verification_agent.py`).**
+  The chunk cache above saves a chunk that came back **whole**; it cannot
+  save one that was still being asked, so a chunk interrupted mid-question
+  had to be asked from nothing again — and on 2026-12-23 one chunk was
+  still running when the SIGTERM arrived.
+  The chunk's question now goes out inside a session whose id is kept in the
+  plan's own sidecar (`.pdt-sessions.json`), through the last two of the
+  stages the executor uses for a task (`agent._make_task_session`): a
+  recorded id names a session that exists and is re-opened (`--resume`),
+  and with nothing recorded the id is **pinned** (derived from the plan,
+  the round and the chunk's prompt hash) and written down **before** the
+  dispatch, so the process that comes next finds it. The key is
+  `judgment:<round>:<sha256(prompt)[:16]>`, so two chunks of one round get
+  two sessions, another round gets its own, and a chunk whose results
+  changed gets a new one. The verdict set is unchanged: a chunk that comes
+  back whole is still checked against the chunk contract by
+  `_validate_judgment_chunk` before it is used.
+
 - **A `code_review` verification point must name the file it reviews, and
   the judgment chunk's answer is normalized before it is checked
   (`backend/verification_plan_delta.py`, `backend/verification_agent.py`).**
