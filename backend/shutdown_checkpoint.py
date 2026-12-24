@@ -28,10 +28,20 @@ whatever it raises takes the rest of the teardown with it.
 * **Per-plan isolation.** One plan's failure is one plan's failure. The
   other plans still get their checkpoints, because a broken plan must
   not cost a healthy plan its resume point.
-* **Bounded.** The whole sweep gets :data:`DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS`
-  seconds. Past that, the remaining plans are left alone and the sweep
-  stops — a shutdown that hangs is worse than a shutdown that loses one
-  plan's checkpoint.
+* **Bounded, but only as a ceiling.** The sweep keeps writing until every
+  plan that was in flight has its checkpoint on disk. The minute
+  (:data:`DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS`) is the ceiling, not
+  the target: only ``elapsed > budget_seconds`` leaves the remaining
+  plans alone, and the sweep returns as soon as it is done — it never
+  sleeps to fill the budget. The ceiling is high because the cost of
+  exceeding it is not a slow shutdown but a *lost* one: a plan with no
+  checkpoint is a plan whose work in flight the next restart cannot
+  resume. 60s is where this repo's other stop budgets already sit
+  (``cli.py::_STOP_GRACE_MAX_SECONDS`` and
+  ``coding_tool.py::_PLAN_STOP_BUDGET_MAX_SECONDS`` are both 60.0), and
+  it fits inside the supervisor's graceful-shutdown honour window
+  (``autonomous-coding/tools/supervisor.py::GRACEFUL_SHUTDOWN_HONOR_SECONDS
+  = 120.0``).
 * **Idempotent per process.** The lifespan shutdown and the ``atexit``
   hook both call this. A plan already stamped by this process is not
   stamped again, so the second call cannot overwrite the first
@@ -87,11 +97,24 @@ logger = logging.getLogger(__name__)
 #: tell "the server went away" from "someone pressed stop".
 SHUTDOWN_STOP_REASON = "server_shutdown"
 
-#: How long the whole sweep may take before the remaining plans are
-#: left alone. The shutdown path is on the critical path of the process
-#: going away; a checkpoint is a resume optimisation, not a reason to
-#: delay the exit.
-DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS = 5.0
+#: The ceiling on the whole sweep — the point past which the remaining
+#: plans are left alone. It is a ceiling, not a target: the sweep keeps
+#: writing until every plan that was in flight has its checkpoint on
+#: disk, and returns as soon as it is done. It never sleeps to fill the
+#: budget. Only ``elapsed > budget_seconds`` abandons a plan, and a plan
+#: abandoned there loses its resume point for good — the work in flight
+#: is then lost silently on the next restart.
+#:
+#: 2026-12-24: this was 5.0, and 5.0 was not enough. The sweep gave up
+#: after 6.836s of a 5.000s budget, so the plans still in flight got no
+#: checkpoint at all and the restart found them with no resume point.
+#: The ceiling now matches the stop budgets this repo already ships —
+#: ``cli.py::_STOP_GRACE_MAX_SECONDS`` and
+#: ``coding_tool.py::_PLAN_STOP_BUDGET_MAX_SECONDS`` are both 60.0 —
+#: and 60s stays inside the supervisor's graceful-shutdown honour
+#: window (``autonomous-coding/tools/supervisor.py::
+#: GRACEFUL_SHUTDOWN_HONOR_SECONDS = 120.0``).
+DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS = 60.0
 
 #: ``verification_status`` values that mean the verification loop is
 #: still cycling. Identical to ``server._VERIFICATION_IN_FLIGHT_STATUSES``

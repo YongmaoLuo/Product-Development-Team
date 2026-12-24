@@ -22,7 +22,9 @@ What these tests pin
   ``verification_round``;
 * **isolation** -- one plan's failure does not cost the other plans
   their checkpoints, and the whole sweep never raises;
-* **budget** -- the sweep gives up rather than delaying the shutdown;
+* **budget** -- the sweep gives up rather than delaying the shutdown,
+  and the shipped ceiling is high enough that every in-flight plan is
+  written before the ceiling is reached;
 * **idempotence** -- the lifespan shutdown and the atexit hook both
   call the writer, and the second call must not stamp a second
   checkpoint over the first.
@@ -153,11 +155,15 @@ def test_one_failed_write_does_not_stop_the_others(tmp_path, monkeypatch):
 
 
 def test_budget_exhaustion_stops_writing_without_raising(tmp_path):
-    """Past the budget the sweep stops -- and it never raises."""
+    """Past the budget the sweep stops -- and it never raises.
+
+    The fake clock burns more than the shipped ceiling per plan, so the
+    exhaustion branch is reached whatever the ceiling happens to be.
+    """
     clock = {"now": 0.0}
 
     def monotonic():
-        clock["now"] += 10.0
+        clock["now"] += DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS + 10.0
         return clock["now"]
 
     result = write_shutdown_checkpoints(
@@ -170,6 +176,53 @@ def test_budget_exhaustion_stops_writing_without_raising(tmp_path):
 
     assert result == {"written": [], "failed": []}
     assert read_pause_checkpoint(tmp_path / "p1") is None
+
+
+def test_every_in_flight_plan_is_written_within_the_default_budget(
+    tmp_path, caplog
+):
+    """Six in-flight plans all get their checkpoint inside the budget.
+
+    The clock is fake and costs 1.5 seconds per plan, so the whole
+    sweep costs nine. The old five-second ceiling gave up before the
+    fourth plan -- which is how the 2026-12-24 shutdown lost the resume
+    point of the work that was still in flight. The shipped ceiling is a
+    minute, nine seconds fits inside it, and all six plans are written.
+
+    The budget under test is the *default* one: this test says nothing
+    about a budget passed in by hand, it says the ceiling the module
+    ships is high enough for the sweep to finish.
+    """
+    clock = {"now": 0.0}
+
+    def monotonic():
+        clock["now"] += 1.5
+        return clock["now"]
+
+    plan_ids = ["p1", "p2", "p3", "p4", "p5", "p6"]
+
+    with caplog.at_level(logging.WARNING, logger="shutdown_checkpoint"):
+        result = write_shutdown_checkpoints(
+            {
+                plan_id: {"status": "running", "project_dir": "/w/" + plan_id}
+                for plan_id in plan_ids
+            },
+            {},
+            plan_dir_for=_plan_dir_for(tmp_path, *plan_ids),
+            interruption_for=_no_interruption,
+            monotonic=monotonic,
+        )
+
+    assert result["failed"] == []
+    assert result["written"] == plan_ids
+    for plan_id in plan_ids:
+        checkpoint = read_pause_checkpoint(tmp_path / plan_id)
+        assert checkpoint is not None, plan_id
+        assert checkpoint["reason"] == SHUTDOWN_STOP_REASON
+    assert not any(
+        "shutdown_checkpoint_budget_exhausted" in record.message
+        for record in caplog.records
+    )
 
 
 def test_a_plan_written_once_is_not_rewritten(tmp_path, monkeypatch):
@@ -306,9 +359,15 @@ def test_only_in_flight_verification_statuses_are_checkpointed(tmp_path):
         assert read_pause_checkpoint(tmp_path / plan_id) is None
 
 
-def test_the_default_budget_is_five_seconds():
-    """The shipped budget is the one the architecture decision named."""
-    assert DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS == 5.0
+def test_the_default_budget_is_sixty_seconds():
+    """The shipped budget is the ceiling the stop paths already use.
+
+    One minute: high enough that every plan that was in flight gets its
+    checkpoint written before the ceiling is reached, and the same
+    ceiling this repo's stop paths already ship -- ``cli.py`` and
+    ``coding_tool.py`` both cap at 60.0.
+    """
+    assert DEFAULT_SHUTDOWN_CHECKPOINT_BUDGET_SECONDS == 60.0
     assert SHUTDOWN_STOP_REASON == "server_shutdown"
 
 
