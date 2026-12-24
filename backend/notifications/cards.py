@@ -143,15 +143,30 @@ def _decrement_counts(
 ) -> Dict[str, Any]:
     """Subtract ``dropped`` statuses from a counts dict, clamped at zero.
 
-    ``total`` moves by the full number of dropped rows; a status key that
-    the payload does not carry is ignored rather than invented.
+    ``total`` moves by the number of dropped rows **the counts actually
+    carried**; a status key that the payload does not carry is ignored
+    rather than invented.
+
+    2026-12-24: that qualification is load-bearing.  The summary
+    endpoint does not count ``superseded`` / ``voided`` rows as work
+    (they are not work — see ``plan_status.NOT_WORK_TASK_STATUSES``),
+    so a dropped row with one of those statuses was never part of the
+    total the summary reported.  Subtracting it anyway took the total
+    BELOW the number of rows the counts described, and the card's
+    progress bar rendered more finished tasks than it had tasks
+    ("50/41").  A dropped row is subtracted from the total only when
+    the counts dict carries its status — the counts dict is what
+    declares which statuses it counted.
     """
     out = dict(counts)
     for status, n in dropped.items():
         if status in out and isinstance(out[status], int):
             out[status] = max(0, out[status] - n)
     if isinstance(out.get("total"), int):
-        out["total"] = max(0, out["total"] - sum(dropped.values()))
+        counted = sum(
+            n for status, n in dropped.items() if status in out
+        )
+        out["total"] = max(0, out["total"] - counted)
     return out
 
 

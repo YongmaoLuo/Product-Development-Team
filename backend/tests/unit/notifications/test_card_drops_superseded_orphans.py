@@ -142,6 +142,39 @@ def test_counts_never_go_negative():
     assert new_summary["tasks"]["total"] == 0
 
 
+def test_rows_that_were_never_counted_are_not_subtracted_from_the_total():
+    """A ``superseded`` / ``voided`` row is not work, so the summary never
+    counted it — and dropping it must not subtract it a second time.
+
+    2026-12-24: the summary endpoint stopped counting not-work rows in
+    ``total`` (they are not work — the dispatcher refuses to schedule
+    them).  The helper used to subtract every dropped row from ``total``
+    anyway, which took the total BELOW the number of rows the counts
+    described: a 50-task plan whose ledger held three superseded rows
+    rendered "50/47 完成" — more finished tasks than it had tasks.
+
+    The counts dict declares which statuses it counted, so a dropped row
+    is subtracted from the total only when the counts carry its status.
+    """
+    summary = _summary({"total": 50, "completed": 50})
+    progress = {
+        "tasks": [
+            _task("live-1", "completed"),
+            _task("parent-a", "superseded", _origin="db_orphan_terminal"),
+            _task("parent-b", "voided", _origin="db_orphan_terminal"),
+            _task("live-2", "completed"),
+        ],
+    }
+
+    new_summary, new_progress = drop_terminal_db_orphans(summary, progress)
+
+    # The rows are still gone from the list the card renders...
+    assert [t["id"] for t in new_progress["tasks"]] == ["live-1", "live-2"]
+    # ...but the total still describes the rows that were counted.
+    assert new_summary["tasks"]["total"] == 50
+    assert new_summary["tasks"]["completed"] == 50
+
+
 # ---------------------------------------------------------------------------
 # End to end through the card builder — the operator-visible contract
 # ---------------------------------------------------------------------------

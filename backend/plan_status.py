@@ -81,7 +81,16 @@ import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Tuple,
+)
 
 import process_identity
 
@@ -1345,6 +1354,66 @@ def _read_disk_task_ids(plan_id: str) -> Optional[set]:
     }
 
 
+#: Task statuses that are **not work**.
+#:
+#: ``superseded`` — the dispatcher refuses to schedule the row and its
+#: work now belongs to the children that took it over.
+#: ``voided`` — the premise was revoked, so it will never run.
+#:
+#: Neither may reach ``total`` and neither gets a bucket: a task the
+#: plan will never run is not a phase the plan spent.  The status
+#: buckets are the five phases a plan passes through, and a voided task
+#: is a decision, not a phase.
+#:
+#: 2026-12-24: the summary endpoint counted these rows in ``total``
+#: while giving them no bucket, so a plan whose tasks were all
+#: superseded or voided read as "149/150 done" — and the card's
+#: terminal branch (``completed + failed + skipped >= total``) read
+#: that as a FAILURE.  See :func:`count_task_statuses`.
+NOT_WORK_TASK_STATUSES = frozenset({"superseded", "voided"})
+
+
+def count_task_statuses(
+    rows: Iterable[Tuple[str, str]],
+) -> Dict[str, int]:
+    """Count ``(task_id, status)`` rows the way the card counts them.
+
+    One rule, two callers.  ``_task_counts`` (the status endpoint) and
+    ``/api/plan/{id}/summary`` (the card's source) used to answer
+    differently about the same plan, and the card reads the summary —
+    so the two answers became two different verdicts about the same
+    finished plan.
+
+    The rules:
+
+    * a status is normalised the same way everywhere — stripped, lower
+      cased, and an empty status means ``pending``;
+    * ``superseded`` / ``voided`` rows are not work (see
+      :data:`NOT_WORK_TASK_STATUSES`): they enter no bucket and are
+      **not** part of ``total``;
+    * ``skipped`` is a bucket of its own — a task that was deliberately
+      not run is a finished task, and a plan whose only unfinished
+      business was skipped IS finished;
+    * ``total`` counts the rows that were counted, not the rows that
+      were read.
+
+    The buckets come from ``server._STATUS_TASK_KEYS`` so the status
+    object and the summary carry the same five keys.
+    """
+    import server as _server
+
+    counts: Dict[str, int] = {key: 0 for key in _server._STATUS_TASK_KEYS}
+    counts["total"] = 0
+    for _task_id, status in rows:
+        st = str(status or "").strip().lower() or "pending"
+        if st in NOT_WORK_TASK_STATUSES:
+            continue
+        if st in counts:
+            counts[st] += 1
+        counts["total"] += 1
+    return counts
+
+
 def _task_counts(
     rows: Dict[str, Dict[str, Any]], disk_ids: Optional[set] = None,
 ) -> Dict[str, int]:
@@ -1363,14 +1432,17 @@ def _task_counts(
       orphans". The card already drops these (``drop_terminal_db_orphans``);
       counting them here would put the status object's ``total`` out of
       step with the progress bar rendered right below the same header.
+
+    The counting itself is :func:`count_task_statuses` — the same
+    function the summary endpoint uses, so the two cannot drift apart
+    again.
     """
     import server as _server
 
-    counts = {key: 0 for key in _server._STATUS_TASK_KEYS}
-    counts["total"] = 0
+    counted: List[Tuple[str, str]] = []
     for task_id, row in rows.items():
         status = str(row.get("status") or "").strip().lower() or "pending"
-        if status in ("superseded", "voided"):
+        if status in NOT_WORK_TASK_STATUSES:
             continue
         if (
             disk_ids is not None
@@ -1378,10 +1450,8 @@ def _task_counts(
             and status in _server._TERMINAL_TASK_STATUSES
         ):
             continue
-        if status in counts:
-            counts[status] += 1
-        counts["total"] += 1
-    return counts
+        counted.append((task_id, status))
+    return count_task_statuses(counted)
 
 
 def _artifact_status(
