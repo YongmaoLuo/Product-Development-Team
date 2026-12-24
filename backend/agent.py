@@ -13510,6 +13510,139 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             other.add(norm)
         return other
 
+    def _paths_inherited_from_merge(self, task, baseline, paths) -> set[str]:
+        """The changed paths a MERGE brought in, rather than the task wrote.
+
+        Why this method exists
+        ----------------------
+        A task that merges another branch into its own does not write
+        every file the merge changes.  ``git merge`` carries the other
+        branch's commits into this branch's history, so the working tree
+        now differs from the attempt's baseline in files this task never
+        opened — the upstream branch's own work since the two branches
+        diverged.  The undeclared-write gate compares "what differs from
+        the baseline" with "what the task declared", so without this
+        filter those inherited files are judged as the task's undeclared
+        writes: the task is failed for a merge it was asked to make, and
+        the rollback then checks the upstream's files back to the
+        baseline content, leaving the working tree out of step with the
+        merge commit that is now ``HEAD``.
+
+        What is excluded, and what is not
+        ---------------------------------
+        A path is excluded only when BOTH of these hold:
+
+        * the upstream side of the merge really did change it since the
+          two branches diverged — the upstream parent's tree is
+          compared against the merge base, so a path the upstream never
+          touched is not "inherited" at all; and
+        * its content in the working tree is **exactly** the upstream
+          parent's content (``git diff --quiet`` against that parent).
+
+        The second condition is what keeps the task's own work visible:
+        anything the task edited on top of the merge has content that
+        differs from the upstream parent, so it stays in the change set
+        and is judged exactly as before.
+
+        Which side is which
+        -------------------
+        A merge commit has two parents: the side this branch was on and
+        the side that was merged in.  A parent is *our* side when the
+        attempt's baseline is an ancestor of it
+        (``git merge-base --is-ancestor``); a parent that the baseline
+        is NOT an ancestor of is the side that came in.  A merge whose
+        parents do not split that way is not one this filter can reason
+        about, and it is skipped.
+
+        Conservative: every git call that fails, times out or answers
+        with a non-zero status leaves the path in the change set — a
+        filter that could not answer must not excuse anything, and it
+        never raises.
+        """
+        if not baseline or not paths:
+            return set()
+        project_dir = getattr(task, "project_dir", None) or self.project_dir
+        if not project_dir:
+            return set()
+
+        wanted: set[str] = set()
+        for raw in paths:
+            norm = _normalise_repo_path(raw)
+            if norm:
+                wanted.add(norm)
+        if not wanted:
+            return set()
+
+        def _git(*args: str):
+            """Run git in the project dir; ``None`` when it cannot answer."""
+            try:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=str(project_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except Exception:
+                return None
+
+        merges = _git("rev-list", "--merges", f"{baseline}..HEAD", "--")
+        if merges is None or merges.returncode != 0:
+            return set()
+
+        inherited: set[str] = set()
+        for raw_merge in (merges.stdout or "").splitlines():
+            merge = raw_merge.strip()
+            if not merge:
+                continue
+            parents_line = _git("rev-list", "--parents", "-n", "1", merge)
+            if parents_line is None or parents_line.returncode != 0:
+                continue
+            tokens = (parents_line.stdout or "").split()
+            if len(tokens) < 2:
+                continue
+            own_parents: list[str] = []
+            upstream_parents: list[str] = []
+            for parent in tokens[1:]:
+                probe = _git("merge-base", "--is-ancestor", baseline, parent)
+                if probe is None:
+                    continue
+                if probe.returncode == 0:
+                    own_parents.append(parent)
+                elif probe.returncode == 1:
+                    upstream_parents.append(parent)
+                # Any other status means git could not answer: the
+                # parent belongs to neither side, and is left out of
+                # both.
+            if not own_parents or not upstream_parents:
+                continue
+            own_parent = own_parents[0]
+            for upstream_parent in upstream_parents:
+                merge_base = _git("merge-base", own_parent, upstream_parent)
+                if merge_base is None or merge_base.returncode != 0:
+                    continue
+                base = (merge_base.stdout or "").strip()
+                if not base:
+                    continue
+                incoming = _git(
+                    "diff", "--name-only", base, upstream_parent, "--"
+                )
+                if incoming is None or incoming.returncode != 0:
+                    continue
+                for raw_path in (incoming.stdout or "").splitlines():
+                    norm = _normalise_repo_path(raw_path.strip())
+                    if not norm or norm not in wanted:
+                        continue
+                    same = _git("diff", "--quiet", upstream_parent, "--", norm)
+                    if same is None or same.returncode != 0:
+                        # The content is not the upstream parent's (or git
+                        # could not say): the task's own edit on top of
+                        # the merge stays in the change set.
+                        continue
+                    inherited.add(norm)
+        return inherited
+
     def _undeclared_writes_this_attempt(self, task, baseline) -> list[str]:
         """The paths this attempt changed that the task never declared.
 
@@ -13519,6 +13652,18 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         declaration disables the check entirely). This method supplies
         the two inputs and nothing else: the real change set, and the
         task's declaration.
+
+        Two exclusions are applied to the change set before the rule
+        runs, and both of them are about **who wrote the change**:
+
+        * a path another task demonstrably owns is excluded — see
+          :meth:`_paths_owned_by_other_tasks`; and
+        * a path a MERGE brought in is excluded — the upstream branch's
+          own changes came along with the merge, and the task did not
+          write them.  See :meth:`_paths_inherited_from_merge` for what
+          "came along with the merge" means exactly: only content that
+          is still the upstream parent's content is excused, so the
+          task's own edits on top of the merge stay in the change set.
 
         ``[]`` when there is no baseline to compare against.
         """
@@ -13536,8 +13681,21 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 task_id=task.id,
                 data={"paths": sorted(other)[:20]},
             )
+        inherited = self._paths_inherited_from_merge(task, baseline, changed)
+        if inherited and self.logger:
+            self.logger.info(
+                "task_undeclared_write_inherited_from_merge",
+                (
+                    f"Task [{task.id}]: {len(inherited)} changed path(s) came "
+                    f"in with a merge from another branch; they are not "
+                    f"counted as this task's undeclared writes."
+                ),
+                task_id=task.id,
+                data={"paths": sorted(inherited)[:20]},
+            )
+        excluded = other | inherited
         return excess_declared_paths(
-            [p for p in changed if _normalise_repo_path(p) not in other],
+            [p for p in changed if _normalise_repo_path(p) not in excluded],
             _declared_modification_files(task),
             file_claims.dir_probe(self.project_dir),
         )
