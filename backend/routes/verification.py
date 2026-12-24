@@ -7368,6 +7368,30 @@ def _write_worker_resume_verdicts(
     轮次号**原样保留**：它是「哪条属于哪一轮」的钥匙，盖成当前轮，上一轮
     的结论就分不出来了（它会看起来像这一轮自己跑出来的）。
 
+    交出去的是**除本轮之外**的每一轮（2026-12-24）
+    --------------------------------------------
+    轮次计数器可以被 ``reset_rounds`` **重置**：重置之后本轮的编号（1）比
+    盘上已有的轮次（2、3、4）**小**。于是「轮号大于本轮 = 更晚」的读法
+    在重置之后是反的 —— 那些轮次是**更早跑出来**的结论。
+
+    这里的口径因此与执行器那一侧一致
+    （``verification_executor._reuse_candidate_rounds``：候选轮次是**所有
+    ≠ current** 的轮次，按轮号降序扫）：
+
+    * 轮次读不出来 / 读出来是 0 → 分不出它属于哪一轮，**不交出去**；
+    * 本轮自己（``round == wanted_round``）→ 一轮**不是**续跑时**不交出去**
+      （它自己什么都还没跑，本轮的那一份它没有）；续跑时交出去
+      （``include_current_round=True``：续跑的是被中断的那一轮，它自己
+      已经跑出来的那部分必须回到它手里）；
+    * **其余每一轮**（轮号比本轮小**或**比本轮大）→ **全部交出去**，
+      各自保留它原来的轮次戳与同轮最新一条。
+
+    丢掉的不是「更晚的结论」，是**复用判据的输入**：交接侧把比当前轮大
+    的轮次丢掉，执行器的轮次作用域表里就只剩本轮那一个桶，每一条验证点
+    都判成 ``no_previous_round`` —— 复用恒为 0，整轮全量重派
+    （2026-12-24 content-hub 现场：50 个验证点全部重派，而盘上第 3、4 轮
+    各有 42 条 PASSED 的结论）。
+
     Returns the sidecar path, or ``None`` when there is nothing to hand
     over (no sandbox, no row, or the read/write failed) — the round then
     re-runs its verification points, which is the safe direction.
@@ -7409,12 +7433,28 @@ def _write_worker_resume_verdicts(
             entry_round = int(entry.get("round"))
         except (TypeError, ValueError):
             continue
-        if entry_round <= 0 or entry_round > wanted_round:
+        if entry_round <= 0:
             # 轮次读不出来 / 读出来是 0 → 分不出它属于哪一轮，不交出去。
-            # 比当前轮还晚 → 不是「更早的结论」，也不交出去。
             continue
         if entry_round == wanted_round and not include_current_round:
             continue
+        # 轮次号**大于**当前轮的那几条**也交出去**（2026-12-24）。
+        #
+        # 旧口径是「比当前轮晚 → 不是更早的结论 → 丢掉」。那个假设在
+        # 轮次计数器被 ``reset_rounds`` 重置之后就不成立了：计数器回到 1，
+        # 而盘上留着第 2、3、4 轮的结论 —— 那些是**更早跑出来**的东西，
+        # 轮号大只是因为计数器被重置过。
+        #
+        # 执行器那一侧的口径早就是「所有 ≠ current 的轮次」
+        # （``verification_executor._reuse_candidate_rounds``，2026-12-23
+        # 缺陷 4）：轮号从高到低扫，轮号可以大于本轮。交接侧这里丢轮，
+        # 等于把执行器要的输入在**交给它之前**就杀掉了 —— worker 的
+        # 跨轮历史为空 → 轮次作用域表里没有别的轮 → 复用判据每一条都
+        # 判成 ``no_previous_round`` → 复用恒为 0（2026-12-24
+        # content-hub 现场：50 个验证点全量重派）。
+        #
+        # 所以这里与那一侧对齐：**除本轮自己之外**的每一轮都交出去，
+        # 各自保留它原来的轮次戳与同轮最新一条。
         vp_id = str(entry.get("vp_id") or "")
         if not vp_id:
             continue

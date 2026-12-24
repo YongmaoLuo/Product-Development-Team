@@ -4270,3 +4270,471 @@ def refine_verification_plan(plan_id: str, req: _server.RefineRequest = None):
         "doc_sha256": new_sha,
         "items": _verification_plan_review_payload(plan_dir, parsed),
     }
+
+
+# ---------------------------------------------------------------------------
+# 验证计划的增量：作废一条 + 新增一条（走 REST）
+# ---------------------------------------------------------------------------
+#
+# 为什么需要这个入口
+# ----------------
+# 机器验证计划（``verification_plan.json``）里有一条验证点的**判据写错了**
+# （请求规格漏了必需的请求头、断言写成了不存在的字段……），这一条就永远跑不
+# 出结论 —— 它的失败读起来像产品缺陷，修复环围着一条不成立的判据转圈。
+#
+# 框架内**已经有**一条路能处理它：每轮验证开始前的增量评估
+# （``verification_agent._maybe_evaluate_plan_delta``）—— **作废**掉那条写
+# 错的，再**新增**一条表达正确的。这条路是自动的，但它是**模型**去判断该改
+# 什么；操作者已经知道哪一条错了、错在哪儿、正确的写法是什么的时候，还要
+# 等模型自己看出来，是一种不必要的延迟与不确定性。
+#
+# 所以这里开一个 REST 入口，让操作者**按正常的 REST 流程**做同一件事：
+# ``POST /api/verification-plan/{plan_id}/delta``，body 里写清楚「作废哪一条、
+# 为什么」「新增哪一条、为什么」。
+#
+# 语义**不重写**
+# ------------
+# 这个入口**不另写一套计划改写逻辑**：它解析与应用都走
+# :mod:`verification_plan_delta` 的既有实现
+# （``parse_delta_payload`` / ``apply_delta_persisted``），与自动增量评估
+# **同一份**语义、同一份护栏、同一份发号账本。因此：
+#
+# * 只允许 ``add`` / ``obsolete``，**修改已有验证点一律拒绝**并留痕
+#   （``rejected_modifications``）；
+# * 新增必须有 ``reason``（缺了就拒）；
+# * 作废是**标记**不是删除（``obsolete`` / ``obsolete_reason`` /
+#   ``obsoleted_round``）；
+# * 落盘是**原子**的（深拷贝 → 校验 → 原子替换 → 写成功才让内存生效），
+#   计划在评估期间被别人改过就放弃这一轮增量，不覆盖别人的改动；
+# * 新增的验证点同样要过**定义完整性**护栏（``code_review`` 必须点名审查
+#   对象文件）—— 缺定义的条目**连号都拿不到**，不落进计划、也不占掉一个 id。
+#
+# 验证轮在跑的时候不给换
+# ----------------------
+# 盘上那份机器计划是**这一轮**的验证对象：在它跑的时候把它换掉，这一轮与下
+# 一轮验的就不是同一批东西了。所以验证轮在跑时 → 409
+# ``verification_round_running``（与
+# ``POST /api/tasks/{plan_id}/verification-plan/generate`` 同一道门）。
+#
+# 工作树拿不到就**放行**（fail-open）
+# ----------------------------------
+# ``repo_root`` 是 ``code_review`` 那条护栏**规则 1**（点名的路径必须在仓库
+# 里真实存在）的输入。拿不到仓库根时**不**拒这个请求 —— 只跑规则 1 的形状
+# 检查（点名一个仓库相对路径），把「这个文件在不在仓库里」这道更严的检查
+# 降级为形状检查。理由：这条入口的**主要**用途是作废一条写错的判据并新增
+# 一条正确的；为一个操作者没配的工作树把整件事拒掉，是把「判据不全」变成
+# 「什么都做不了」。给了 ``project_dir``（或计划自己有关联 checkout）时规则
+# 1 的完整形态才生效。
+
+
+class VerificationPlanDeltaRequest(BaseModel):
+    """``POST /api/verification-plan/{plan_id}/delta``'s body.
+
+    两个动作，与任务侧的 ``verification_plan_delta`` 契约同形（见
+    :mod:`verification_plan_delta`）：
+
+      * ``add``     —— 新增一条验证点。必须带 ``title`` 与 ``reason``
+        （"新增必须有依据"）；``verification_method`` /
+        ``verification_phase`` / ``priority`` / ``expected_result`` /
+        ``related_prd_criteria`` / ``covers_paths`` 等字段按
+        :func:`verification_plan_delta.apply_delta` 的口径取用。
+      * ``obsolete`` —— 作废一条已有验证点（``id`` + ``reason``）。**标记**
+        不删除，原条目自己的字段一个字都不动。
+
+    试图**修改**已有验证点（在 ``add`` 里复用它的 id）会被拒绝并记进
+    ``rejected_modifications``，不会被执行。
+
+    ``round`` 是写进 ``added_round`` / ``obsoleted_round`` 的**审计轮次**。
+    省略或给 0 时取计划当前的轮次（``plan_verification.round``），再退不到
+    就用 1。
+
+    ``target_paths`` 是**本轮改动的文件**的并集（任务的 ``files_to_modify``）。
+    给了它，``code_review`` 点名的审查对象必须**落在本轮改动范围内**；
+    不给就只跑「点名」这一条规则。
+
+    ``project_dir`` 是仓库根。显式给的**优先于**计划自己关联的那棵 checkout
+    （``plan_execution.project_dir``）。它只用于「点名的路径必须在仓库里真实
+    存在」这条检查 —— 拿不到就降级为形状检查，**不**拒绝请求。
+    """
+
+    add: List[Dict[str, Any]] = []
+    obsolete: List[Dict[str, Any]] = []
+    round: int = 0
+    target_paths: Optional[List[str]] = None
+    project_dir: Optional[str] = None
+
+
+def _verification_plan_delta_round(plan_id: str, requested: int) -> int:
+    """这次增量该记在哪一轮（写进 ``added_round`` / ``obsoleted_round``）。
+
+    请求体给了就以它为准；没给（或给了 0）就取计划当前的轮次
+    （``plan_verification.round``）；再取不到就用 1。
+
+    ``plan_verification.round`` 那一列存的是**已完成轮数**
+    （``reset_rounds`` 写的是 ``restart_at_round - 1``，见
+    :func:`routes.verification.reset_rounds`），所以它是 0 时不代表"第 0 轮"，
+    而是"还没有轮跑过" —— 那正是退到 1 的场合。
+
+    读不出来不是致命的：那一列读不到时用 1，审计轮次是"记在哪一轮"的
+    标注，不是判据本身。
+    """
+    try:
+        requested_round = int(requested or 0)
+    except (TypeError, ValueError):
+        requested_round = 0
+    if requested_round > 0:
+        return requested_round
+    try:
+        conn, _routing, verification = _server._open_verification_state()
+    except Exception:  # noqa: BLE001 — 读不到轮次不是致命的
+        return 1
+    try:
+        row = verification.summary(plan_id) or {}
+        current = int(row.get("round") or 0)
+    except Exception:  # noqa: BLE001 — 读不到轮次不是致命的
+        current = 0
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — 关不上不是致命的
+            pass
+    return current if current > 0 else 1
+
+
+@router.post("/api/verification-plan/{plan_id}/delta")
+def apply_verification_plan_delta(
+    plan_id: str,
+    req: Optional[VerificationPlanDeltaRequest] = None,
+):
+    """作废一条验证点 + 新增一条（操作者驱动的增量）。
+
+    Args:
+        plan_id: 计划 id。
+        req: ``{"add": [...], "obsolete": [...], "round": 0,
+            "target_paths": [...], "project_dir": "..."}``。两个列表都可以
+            为空，但**不能同时为空**（空增量 → 400，什么都不做）。
+
+    Returns:
+        200 ``{"plan_id", "added", "obsoleted", "rejected_additions",
+        "rejected_obsoletes", "rejected_modifications",
+        "rejected_definitionless", "allocated_vp_ids", "is_empty"}``。
+
+        ``added`` / ``obsoleted`` 描述的是**落盘后**还站得住的那些条目
+        （与 :func:`verification_plan_delta.apply_delta` 的摘要同形）。
+        ``rejected_*`` 是被拒的条目与原因 —— **如实返回**：一条判据写错的
+        验证点被护栏挡下来时，操作者必须看得见"它被挡了、为什么"，而不是
+        看见一个安静的 200。响应里**没有**任何绝对路径。
+
+    Raises:
+        HTTPException: 400 ``Invalid plan id``（计划 id 非法或指向计划根
+            之外）；404 ``plan_not_found``（计划目录不存在）；404
+            ``verification_plan_not_found``（目录在，机器验证计划不在）；
+            409 ``verification_round_running``（验证轮正在跑）；400
+            ``empty_delta``（两个列表都空）；400 ``delta_rejected``（解析
+            阶段就拒了条目 —— **一个字节都不落盘**）；409
+            ``plan_changed_during_delta``（计划在评估期间被改写）；500
+            ``verification_plan_delta_failed``（落盘失败）。
+    """
+    plan_id = _server._validated_plan_id(plan_id)
+    plan_dir = _server._plan_dir(plan_id)
+    if not _plan_dir_inside_plans_root(plan_dir):
+        raise HTTPException(
+            400,
+            {
+                "error": "Invalid plan id",
+                "detail": "plan id 指向的目录不在计划根目录之内。",
+                "plan_id": plan_id,
+            },
+        )
+    if not plan_dir.exists():
+        raise HTTPException(
+            404,
+            {
+                "error": "plan_not_found",
+                "detail": "Plan not found",
+                "plan_id": plan_id,
+            },
+        )
+
+    # 归档的计划是只读的：任何写入口都要对它答 410。
+    archived = _server._archived_plan_response(plan_dir)
+    if archived is not None:
+        return archived
+
+    plan_file = plan_dir / MACHINE_PLAN_FILENAME
+    if not plan_file.is_file():
+        raise HTTPException(
+            404,
+            {
+                "error": "verification_plan_not_found",
+                "detail": "机器验证计划不存在（先生成它，才能对它作废/新增）。",
+                "plan_id": plan_id,
+                "verification_plan_path": MACHINE_PLAN_FILENAME,
+            },
+        )
+
+    # 门 —— 验证轮在跑的时候不给换计划。
+    #
+    # 两道判据取并集：租约（``verification_round.lock``）是**跨进程**的证据
+    # （一轮跑在另一个后端进程里，或者跑在后端重启之前 —— 见
+    # ``routes.verification._round_lease_state``）；``_executor_is_running``
+    # 是**本进程**看见的活儿（这一轮就在这个后端里跑着：它的 handle 在，
+    # 或者相位是 ``verification_running``）。两者都是既有判据，不新造一套。
+    lease = None
+    try:
+        from routes.verification import _round_lease_state
+
+        lease = _round_lease_state(plan_dir)
+    except Exception:  # noqa: BLE001 — 租约读不到就靠下面那道判据
+        lease = None
+    lease_blocks = bool(lease and lease.get("blocking"))
+    if lease_blocks or _server._executor_is_running(plan_id):
+        raise HTTPException(
+            409,
+            {
+                "error": "verification_round_running",
+                "detail": (
+                    "验证轮正在跑：盘上那份机器计划是这一轮的验证对象，"
+                    "不能在它跑的时候换掉。"
+                ),
+                "plan_id": plan_id,
+            },
+        )
+
+    body = req or VerificationPlanDeltaRequest()
+
+    # 读盘 → 记摘要 → 解析。**读的是原始字节**：摘要要算的就是这一份
+    # 字节的哈希（写盘前复核用）。
+    try:
+        raw = plan_file.read_bytes()
+    except OSError:
+        raise HTTPException(
+            500,
+            {
+                "error": "verification_plan_unreadable",
+                "detail": "机器验证计划读不出来。",
+                "plan_id": plan_id,
+            },
+        )
+    import hashlib as _hashlib
+    import json as _json
+
+    digest = _hashlib.sha256(raw).hexdigest()
+    try:
+        plan_data = _json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(
+            500,
+            {
+                "error": "verification_plan_unreadable",
+                "detail": "机器验证计划不是可读的 JSON。",
+                "plan_id": plan_id,
+            },
+        )
+    if not isinstance(plan_data, dict):
+        raise HTTPException(
+            500,
+            {
+                "error": "verification_plan_unreadable",
+                "detail": "机器验证计划不是一个计划对象。",
+                "plan_id": plan_id,
+            },
+        )
+
+    from verification_plan_delta import (
+        PlanChangedDuringDelta,
+        PlanDeltaPersistError,
+        # 增量状态文件名（发号账本住在里面）。私有常量，但**只有这一处**
+        # 需要知道它 —— 公开接口是 ``load_delta_state`` / ``save_delta_state``
+        # （那两个不知道文件名，也不该知道）。
+        _DELTA_STATE_FILENAME,
+        allocated_vp_ids,
+        apply_delta_persisted,
+        load_delta_state,
+        merge_allocated_ids,
+        parse_delta_payload,
+        save_delta_state,
+    )
+
+    # 历轮分配出去的号（**发号账本**）：既用来拒绝"复用旧号"，也用来避开
+    # "发过的号"。增量状态文件不在时是空的 —— 那是"没有过账"，不是错误。
+    state = load_delta_state(plan_dir)
+    reserved = allocated_vp_ids(state)
+    avoid_ids = list(state.get("allocated_vp_ids") or [])
+
+    delta = parse_delta_payload(
+        {"add": list(body.add or []), "obsolete": list(body.obsolete or [])},
+        plan_data,
+        reserved_ids=reserved,
+    )
+
+    # 解析阶段就拒掉的条目 → **整个请求被拒**，一个字节都不落盘。
+    #
+    # 理由：这批条目里有"想改已有验证点"（``rejected_modifications``）——
+    # 那是在试图做一件这条入口明确不做的事。把它与真正该做的那几条混在
+    # 一次请求里落盘，等于让一条越界的指令搭一趟顺风车。调用方把被拒的
+    # 条目拿走、改好再单独提交即可。
+    rejected = {
+        "rejected_additions": list(delta.rejected_additions),
+        "rejected_obsoletes": list(delta.rejected_obsoletes),
+        "rejected_modifications": list(delta.rejected_modifications),
+    }
+    if any(rejected.values()):
+        raise HTTPException(
+            400,
+            {
+                "error": "delta_rejected",
+                "detail": (
+                    "这次增量里有条目被拒，没有落盘。拒绝明细在 "
+                    "rejected_additions / rejected_obsoletes / "
+                    "rejected_modifications 里。"
+                ),
+                "plan_id": plan_id,
+                **rejected,
+            },
+        )
+
+    if delta.is_empty:
+        raise HTTPException(
+            400,
+            {
+                "error": "empty_delta",
+                "detail": (
+                    "verification_plan_delta 要求 'add' 或 'obsolete' 至少"
+                    "有一项非空。"
+                ),
+                "plan_id": plan_id,
+            },
+        )
+
+    round_number = _verification_plan_delta_round(plan_id, body.round)
+
+    # 工作树：显式给的优先于计划自己关联的那棵 checkout。拿不到就 None ——
+    # 护栏降级成形状检查，**不**拒绝请求（见本函数上面的说明）。
+    repo_root: Optional[Path] = None
+    explicit_project_dir = str(body.project_dir or "").strip()
+    if explicit_project_dir:
+        candidate = Path(explicit_project_dir).expanduser()
+        if not candidate.is_absolute():
+            raise HTTPException(
+                400,
+                {
+                    "error": "invalid_project_dir",
+                    "detail": (
+                        "project_dir 必须是绝对路径：相对路径会在 server 进程的"
+                        "工作目录上 resolve 成另一棵合法目录 —— 那不是调用方说"
+                        "的那棵。"
+                    ),
+                    "plan_id": plan_id,
+                },
+            )
+        if not candidate.is_dir():
+            raise HTTPException(
+                400,
+                {
+                    "error": "invalid_project_dir",
+                    "detail": (
+                        "project_dir is not a usable working directory: it "
+                        "does not exist or is not a directory."
+                    ),
+                    "plan_id": plan_id,
+                },
+            )
+        repo_root = candidate
+    else:
+        try:
+            associated = _server._get_project_dir(plan_id)
+        except Exception:  # noqa: BLE001 — 拿不到就降级
+            associated = None
+        if associated:
+            repo_root = Path(associated)
+
+    target_paths = [
+        str(path).strip()
+        for path in (body.target_paths or [])
+        if str(path or "").strip()
+    ]
+
+    try:
+        summary = apply_delta_persisted(
+            plan_file,
+            plan_data,
+            delta,
+            round_number,
+            expected_digest=digest,
+            avoid_ids=avoid_ids,
+            reserved_ids=reserved,
+            target_paths=target_paths or None,
+            repo_root=repo_root,
+        )
+    except PlanChangedDuringDelta:
+        # 计划在这次增量期间被改过 —— 放弃这一轮，不覆盖别人的改动。
+        raise HTTPException(
+            409,
+            {
+                "error": "plan_changed_during_delta",
+                "detail": (
+                    "机器验证计划在这次增量期间被改写，已放弃本次增量"
+                    "（没有落盘）。重读计划后再提交。"
+                ),
+                "plan_id": plan_id,
+            },
+        )
+    except PlanDeltaPersistError:
+        # 落盘失败：磁盘与内存都还是原样。**不把异常原文回显** —— 那里面
+        # 带着本机绝对路径。
+        _server.logger.exception(
+            "[verification-plan-delta] plan %s: the delta did not land",
+            plan_id,
+        )
+        raise HTTPException(
+            500,
+            {
+                "error": "verification_plan_delta_failed",
+                "detail": "这次增量没有落盘（计划文件保持原样）。",
+                "plan_id": plan_id,
+            },
+        )
+
+    # 发号账本：本次发出去的号并进增量状态文件。
+    #
+    # ``apply_delta_persisted`` 只往**已经存在**的状态文件里并（那个文件归
+    # 调用方所有），所以这里自己并一次 —— 状态文件不存在时也把它建出来，
+    # 否则下一轮会重新拿到同一个号（那个号已经在 SQLite 里有过裁决了）。
+    # ``seen_task_ids`` 原样带着走：那是"看过哪些任务"的记忆，不是这里
+    # 的东西。
+    #
+    # **什么时候写这个文件**：只有真的有东西要记的时候。
+    #
+    # * 发出去过号 → 一定要记（这是账本存在的理由）。
+    # * 只作废、不新增 → 账本没有变化，但状态文件**已经存在**时把
+    #   ``round`` 同步过去（那是往一份已有的文件里合并，不是凭空造一个
+    #   文件）。
+    # * 什么都没发生（护栏把新增整条拒了）→ **不碰它**：一个字节都没改
+    #   的计划，不该留下一份新文件。
+    next_state = dict(state)
+    next_state["allocated_vp_ids"] = merge_allocated_ids(state, summary)
+    next_state["round"] = round_number
+    issued = list(summary.get("allocated_vp_ids") or [])
+    if issued or (plan_dir / _DELTA_STATE_FILENAME).is_file():
+        save_delta_state(plan_dir, next_state)
+
+    allocated = list(next_state["allocated_vp_ids"])
+    return {
+        "plan_id": plan_id,
+        "added": list(summary.get("added") or []),
+        "obsoleted": list(summary.get("obsoleted") or []),
+        "rejected_additions": list(summary.get("rejected_additions") or []),
+        "rejected_obsoletes": list(summary.get("rejected_obsoletes") or []),
+        "rejected_modifications": list(
+            summary.get("rejected_modifications") or []
+        ),
+        # 护栏在**落盘之前**剔掉的条目（缺完整定义、``code_review`` 没点名
+        # 审查对象……）。它们没落进计划，也没占掉一个号 —— 但必须如实
+        # 返回：操作者要看得见"这一条被挡了、为什么"。
+        "rejected_definitionless": list(
+            summary.get("rejected_definitionless") or []
+        ),
+        "allocated_vp_ids": allocated,
+        "is_empty": bool(delta.is_empty),
+    }

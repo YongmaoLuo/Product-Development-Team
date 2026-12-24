@@ -153,13 +153,14 @@ def _config(
     sidecar: Optional[Path],
     *,
     resume: bool,
+    round_no: int = ROUND_N,
 ) -> verification_worker.WorkerConfig:
     env = {
         verification_worker.ENV_PLAN_ID: PLAN_ID,
         verification_worker.ENV_EPOCH: "1",
         verification_worker.ENV_TOKEN: "token-resume",
         verification_worker.ENV_PLAN_DIR: str(plan_dir),
-        verification_worker.ENV_ROUND: str(ROUND_N),
+        verification_worker.ENV_ROUND: str(round_no),
         verification_worker.ENV_RESUME: "1" if resume else "0",
     }
     if sidecar is not None:
@@ -665,4 +666,271 @@ def test_cross_round_history_keeps_original_round(tmp_path: Path) -> None:
     )
     assert all(v["round"] == ROUND_N for v in current_view), (
         f"every entry of the current-round view is this round's: {current_view!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The reset-counter handover (2026-12-24)
+# ---------------------------------------------------------------------------
+#
+# 轮次计数器可以被 ``reset_rounds`` **重置**：重置之后本轮的编号（1）比盘上
+# 已有轮次（2、3、4）**小**。于是「轮号大于本轮 = 更晚」的读法在重置之后
+# 是反的 —— 那些轮次是**更早跑出来**的结论。
+#
+# 交接侧以前按「比当前轮大 → 丢掉」处理，于是第 2/3/4 轮的结论**在交给
+# worker 之前**就没了：worker 的跨轮历史为空 → 执行器的轮次作用域表里只剩
+# 本轮那一个桶 → 复用判据每一条都判成 ``no_previous_round`` → 复用恒为 0
+# （2026-12-24 content-hub 现场：50 个验证点全量重派，而盘上第 3、4 轮各
+# 有 42 条 PASSED 的结论）。
+#
+# 执行器那一侧的口径早就是「所有 ≠ current 的轮次」
+# （``verification_executor._reuse_candidate_rounds``）。这里钉的是交接侧
+# 与它**一致**。
+
+
+#: 重置后的当前轮（计数器回到 1）。
+RESET_ROUND = 1
+
+#: 盘上还在的、更早跑出来的几轮。
+HISTORY_ROUNDS = (2, 3, 4)
+
+
+def _history_verdict(vp_id: str, status: str, *, round_no: int) -> Dict[str, Any]:
+    """一条**历史轮**的结论（复位现场那几轮）。
+
+    不带 ``definition_fingerprint`` —— 本文件这一节测的是「交接有没有把
+    那些轮次交出去」，指纹是**本轮视图**（续跑跳过集）用的，与此无关。
+    """
+    return {
+        "vp_id": vp_id,
+        "status": status,
+        "reasons": [f"{status} in round {round_no}"],
+        "evidence": {},
+        "round": round_no,
+    }
+
+
+def _seed_reset_counter_state_db(db_path: Path) -> None:
+    """盘上留着第 2、3、4 轮的结论，外加重置**之前**第 1 轮的那几条。
+
+    第 1 轮那几条是重置前跑出来的 —— 它们属于「重置前的第 1 轮」，与重置后
+    的第 1 轮**不是同一轮**。这一轮是 fresh 的（本轮自己什么都还没跑），
+    所以它们不该被当成「本轮的结论」交出去。
+    """
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        repo = VerificationRepository(conn)
+        repo.insert(PLAN_ID, "running", round=RESET_ROUND, max_rounds=4)
+        repo.append_verdict(
+            PLAN_ID, _history_verdict("VP-OLD-1", "PASSED", round_no=1),
+        )
+        for round_no in HISTORY_ROUNDS:
+            repo.append_verdict(
+                PLAN_ID,
+                _history_verdict(
+                    f"VP-R{round_no}", "PASSED", round_no=round_no,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _reset_counter_sidecar(tmp_path: Path) -> Path:
+    """父侧真的写一次交接（重置后的现场）。"""
+    db_path = tmp_path / "state.db"
+    _seed_reset_counter_state_db(db_path)
+    sidecar = routes_verification._write_worker_resume_verdicts(
+        str(db_path),
+        PLAN_ID,
+        RESET_ROUND,
+        include_current_round=False,
+    )
+    assert sidecar, "the parent must hand the verdicts over"
+    return Path(sidecar)
+
+
+def test_the_handover_carries_the_rounds_above_the_current_one(
+    tmp_path: Path,
+) -> None:
+    """轮号比当前轮**大**的那些轮，交接必须带上。
+
+    这是复位现场的形状：计数器回到 1，盘上留着第 2、3、4 轮的结论。那些
+    结论是**更早跑出来**的 —— 轮号大只是因为计数器被重置过。交接把它们
+    丢掉，复用判据就永远读不到任何东西（复用恒为 0）。
+    """
+    sidecar = _reset_counter_sidecar(tmp_path)
+    handed = json.loads(sidecar.read_text(encoding="utf-8"))
+
+    assert {(v["vp_id"], int(v["round"])) for v in handed} == {
+        (f"VP-R{round_no}", round_no) for round_no in HISTORY_ROUNDS
+    }, (
+        "the handover must carry every round other than the current one — "
+        f"including the rounds whose number is HIGHER than the current "
+        f"round's: {handed!r}"
+    )
+    assert all(int(v["round"]) != RESET_ROUND for v in handed), (
+        "a fresh round has concluded nothing itself — the handover must not "
+        f"carry this round's own verdicts: {handed!r}"
+    )
+
+
+def test_the_worker_history_carries_the_rounds_above_the_current_one(
+    tmp_path: Path,
+) -> None:
+    """worker 的跨轮历史里有第 2/3/4 轮，本轮视图是空的。
+
+    两份视图仍然分开：历史是**每一轮**的结论（本轮视图空），本轮视图是
+    **这一轮**的结论（这一轮自己还没跑，所以空）。混起来就成了「上一轮替
+    本轮说话」。
+    """
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    sidecar = _reset_counter_sidecar(tmp_path)
+
+    config = _config(plan_dir, sidecar, resume=False, round_no=RESET_ROUND)
+    emitter = executor_facts.FactEmitter(plan_dir, config.epoch, config.seq_start)
+    context = verification_worker.WorkerContext(config=config, emitter=emitter)
+    repo = verification_worker.FactVerifRepo(context)
+
+    history = repo._load_all_verdicts()
+    assert {int(v["round"]) for v in history} == set(HISTORY_ROUNDS), (
+        "the cross-round history must reach the worker with every round but "
+        f"the current one: {history!r}"
+    )
+
+    summary = repo.summary(PLAN_ID)
+    assert {int(v["round"]) for v in summary["all_verdicts"]} == set(
+        HISTORY_ROUNDS
+    ), (
+        "the summary's cross-round history must carry the higher rounds: "
+        f"{summary['all_verdicts']!r}"
+    )
+    assert summary["verdicts"] == [], (
+        "a fresh round starts with an empty current-round view: "
+        f"{summary['verdicts']!r}"
+    )
+    assert repo._load_resume_verdicts() == [], (
+        "the current-round view must not leak another round's verdict: "
+        f"{repo._load_resume_verdicts()!r}"
+    )
+
+
+def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
+    """端到端：计数器被重置之后，复用**非零**。
+
+    走的是真的接缝：状态库 → 父侧交接 → worker 读 → 执行器按轮入桶 → 复用
+    播种 → 复用判断。这一格原来是「每一条都判成 ``no_previous_round``、
+    复用 0 条」—— 也就是飞书卡片上那个「复用判断：复用 0 条」。
+    """
+    from verification_round_scope import record_round_scope
+
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+
+    # 计划必须**定义**这些验证点：计划没定义的 id，它的裁决会被当成孤儿
+    # 隔离掉，那测的就不是轮次作用域了。
+    plan = {
+        "plan_id": PLAN_ID,
+        "vps": [
+            {
+                "id": f"VP-R{round_no}",
+                "title": f"验证点 VP-R{round_no}",
+                "related_prd_criteria": ["AC-001"],
+                "verification_method": "api_test",
+                "verification_phase": 1,
+                "priority": "medium",
+                "expected_result": "通过",
+                "covers_paths": ["backend/verification/"],
+            }
+            for round_no in HISTORY_ROUNDS
+        ],
+        "criteria": [{"id": "AC-001", "text": "系统可用"}],
+    }
+
+    # 每一轮的作用域记录（HEAD / 上一轮 HEAD / 变更集）。本轮改到的文件与
+    # 验证点声明的范围**不相交**，也不命中共享面 —— 所以复用判据答"可以
+    # 复用"，答案只由"历史有没有到达"决定。
+    for round_no in (1, 2, 3, 4):
+        record_round_scope(
+            plan_dir,
+            round_no,
+            head_sha=f"sha-of-round-{round_no}",
+            prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
+            changed=("backend/server.py",),
+        )
+
+    db_path = tmp_path / "state.db"
+    _seed_reset_counter_state_db(db_path)
+    sidecar = routes_verification._write_worker_resume_verdicts(
+        str(db_path), PLAN_ID, RESET_ROUND, include_current_round=False,
+    )
+    assert sidecar
+
+    env = {
+        verification_worker.ENV_PLAN_ID: PLAN_ID,
+        verification_worker.ENV_EPOCH: "1",
+        verification_worker.ENV_TOKEN: "token-reset-counter",
+        verification_worker.ENV_PLAN_DIR: str(plan_dir),
+        verification_worker.ENV_ROUND: str(RESET_ROUND),
+        verification_worker.ENV_RESUME: "0",
+        verification_worker.ENV_RESUME_VERDICTS: str(sidecar),
+    }
+    config = verification_worker.WorkerConfig.from_env(env)
+    emitter = executor_facts.FactEmitter(plan_dir, config.epoch, config.seq_start)
+    context = verification_worker.WorkerContext(config=config, emitter=emitter)
+    repo = verification_worker.FactVerifRepo(context)
+
+    async def _runner(vp: Dict[str, Any]) -> Dict[str, Any]:
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    executor = verification_executor.VerificationExecutor(
+        verification_plan=plan,
+        plan_id=PLAN_ID,
+        plan_dir=plan_dir,
+        sub_agent_runner=_runner,
+        verif_repo=repo,
+        round_no=RESET_ROUND,
+    )
+
+    # 前置条件：历史真的到了执行器（否则下面的断言是空转）。
+    #
+    # 断言的是**包含**，不是相等：执行器的构造器里已经跑过一次复用播种，
+    # 播种会把复用的结论以**本轮**的轮次号写回 —— 所以本轮那一个桶本来
+    # 就存在。它要证明的是**历史那几轮**也在桶里。
+    assert set(HISTORY_ROUNDS) <= set(executor._verdicts_by_round), (
+        "the higher rounds must reach the executor's round buckets — "
+        f"buckets: {sorted(executor._verdicts_by_round)}"
+    )
+    for round_no in HISTORY_ROUNDS:
+        assert f"VP-R{round_no}" in executor._verdicts_by_round[round_no], (
+            f"round {round_no}'s conclusion must reach the executor — "
+            f"buckets: {sorted(executor._verdicts_by_round)}"
+        )
+
+    payload = executor._run_reuse_preflight()
+
+    assert payload["counts"]["reused"] > 0, (
+        "the reuse judgement must find something to reuse after the round "
+        f"counter was reset — counts: {payload['counts']!r}"
+    )
+    assert payload["counts"]["reused"] == len(HISTORY_ROUNDS), (
+        f"every one of the historical rounds' points is reusable: "
+        f"{payload['counts']!r}"
+    )
+    assert set(payload["reused"]) == {f"VP-R{round_no}" for round_no in HISTORY_ROUNDS}, (
+        f"the reused points must come from the historical rounds: "
+        f"{payload['reused']!r}"
+    )
+    # 复用来源轮次**逐条**写在判断里（``prev_round`` 只是兼容字段）。
+    sources = {
+        entry["vp_id"]: entry.get("reused_from_round")
+        for entry in payload["decisions"]
+    }
+    assert sources == {
+        f"VP-R{round_no}": round_no for round_no in HISTORY_ROUNDS
+    }, (
+        "each reused point must name the round its conclusion came from: "
+        f"{sources!r}"
     )
