@@ -474,6 +474,8 @@ and this project adheres to
   back whole is still checked against the chunk contract by
   `_validate_judgment_chunk` before it is used.
 
+- **A failed repair-task generation on the post-repair path is retried, not drained (`backend/verification_loop.py`).** When the repair generator broke (a provider call timed out or returned nothing usable) while failures were pending, the orchestrator reported `repair_generation_error` with an empty task list. The main loop had always told that apart from "nothing to repair" — record `repair_generation_failed`, ask a human on `empty_parse`, retry in the next round — but the post-repair callback `_on_repair_complete` read only `repair_tasks`, so a generation failure took the "no repair tasks — routing to executing to drain" dead end: the executor found nothing, the chain looped back, and the round budget ran out under `max_rounds_reached`. The callback now makes the same distinction, in the main loop's own order (pending RP-* repair tasks from the DB are merged first): it records the failure, asks on `empty_parse`, asks before a budget-exhausted terminal, and otherwise re-enters the next round to retry the generation. The same callback's dead end is aligned too: a round that really has failed points but zero repair tasks (and no generation error) now asks a human and closes as `failures_without_repair_tasks` instead of routing to `executing` to drain.
+
 - **A `code_review` verification point must name the file it reviews, and
   the judgment chunk's answer is normalized before it is checked
   (`backend/verification_plan_delta.py`, `backend/verification_agent.py`).**
@@ -3015,10 +3017,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3229`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3240`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3331`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3342`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

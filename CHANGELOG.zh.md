@@ -334,6 +334,8 @@
   另一个会话，结果变了的那块也是新的。裁决口径没变：整块回来的块仍然要先过
   `_validate_judgment_chunk` 才被采用。
 
+- **post-repair 回调在 repair-task 生成失败时下一轮重试，不再当成「没有要修的」排空（`backend/verification_loop.py`）。** 修复任务生成器出故障（provider 调用超时或返回不可用内容）且仍有失败项时，orchestrator 会在结果里报 `repair_generation_error`、任务列表为空。主循环一直分得清「生成失败」与「没有要修的」—— 记 `repair_generation_failed`、`empty_parse` 时问人、下一轮重试 —— 但 post-repair 回调 `_on_repair_complete` 只读 `repair_tasks`，于是生成失败掉进「no repair tasks — routing to executing to drain」死路：执行器空转，回到回调，轮次预算用尽后以 `max_rounds_reached` 收尾。回调现在按与主循环相同的顺序（先合并 DB 里 pending 的 RP-* 修复任务）做同样的区分：记录失败、`empty_parse` 问人、预算用尽前先问人再写终态，否则重入下一轮重试生成。同一回调的死路也一并对齐：本轮确有失败项却没有任何修复任务（且不是生成失败）时，改为问人并以 `failures_without_repair_tasks` 收尾，不再路由去 executing 排空。
+
 - **一条 `code_review` 验证点必须点名它审的文件，判定块的答案在检查之前先归一化
   （`backend/verification_plan_delta.py`、`backend/verification_agent.py`）。**
   判定面上两处契约漏洞，用同一种修法补上 —— 这件事得说清它**关于什么**，而一份
@@ -2114,11 +2116,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3229`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3240`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3331`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3342`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
