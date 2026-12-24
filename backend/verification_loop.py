@@ -1083,7 +1083,83 @@ def _init_verification_state(
         }
 
 
-def _requeue_shutdown_interrupted_verification(plan_id: str, plan_dir: Path) -> None:
+#: The plan phases the startup recovery is allowed to requeue.
+#:
+#: 2026-12-24 (the terminal-state incident): the recovery used to requeue
+#: on the strength of the ``plan_verification`` row alone -- "the row says
+#: running/failed and the shutdown checkpoint is fresh" -- and never looked
+#: at the plan's own phase.  A plan that had ALREADY been closed (phase
+#: ``completed``, its finishing stage done and merged) kept a ``running``
+#: row from an interrupted round, and every boot dragged it back to
+#: ``queued``: the scheduler picked it up, a verification round ran on a
+#: finished plan, and the plan never stopped being restarted.
+#:
+#: The phase is the authority on "is this plan still work in flight?", so
+#: the requeue is allowed ONLY for the phases that mean exactly that:
+#:
+#: * ``verification_running`` -- a round was in flight;
+#: * ``verification_repairing`` -- the repair half of the loop was;
+#: * ``verification_rerunning`` -- the RETIRED spelling of
+#:   ``verification_repairing`` (removed from the vocabulary on 2026-10-22).
+#:   The read path normalises it (see ``plan_state.LEGACY_PHASE_ALIASES``),
+#:   so a live row never carries it -- it is listed here so a stand-in that
+#:   hands back the raw value still lands on the right side of the gate;
+#: * ``queued`` -- the plan is already waiting, so there is nothing to
+#:   repair (the requeue happened on an earlier boot).
+#:
+#: Everything else is refused, and the refusal is FAIL CLOSED: a phase
+#: that cannot be read, or one nobody recognises, is treated as "not
+#: requeueable".  A terminal phase (``completed`` / ``failed`` / ``stopped``
+#: / ``archived``) is a plan that is done, parked on purpose, or put away
+#: -- none of them is work waiting to be picked up, and requeueing them is
+#: how a finished plan gets resurrected.
+_VERIFICATION_RECOVERY_REQUEUE_PHASES = frozenset({
+    "verification_running",
+    "verification_repairing",
+    "verification_rerunning",
+    "queued",
+})
+
+
+def _plan_current_phase(plan_dir: Path) -> Optional[str]:
+    """The plan's current phase, or ``None`` when it cannot be read.
+
+    The phase is read from the plan's own routing row (the same
+    ``PlanState`` the phase writes go to), so the reader and the writer
+    cannot disagree about which phase the plan is on.
+
+    ``None`` means "unknown": the read raised, the object does not know
+    how to answer, or it answered with something that is not a phase
+    name.  Every caller treats ``None`` as "do not act" -- the direction
+    that cannot resurrect a plan.
+    """
+    try:
+        state = _server.PlanState(plan_dir)
+        read_phase = getattr(state, "get_current_phase", None)
+        if not callable(read_phase):
+            return None
+        phase = read_phase()
+    except Exception:  # noqa: BLE001 -- an unreadable phase is "unknown"
+        _server.logger.exception(
+            "[verification_recovery] the plan's phase could not be read "
+            "plan=%s", getattr(plan_dir, "name", plan_dir),
+        )
+        return None
+    if not isinstance(phase, str) or not phase.strip():
+        return None
+    # A phase nobody recognises is the same answer as a phase that could
+    # not be read: neither is evidence that the plan is work in flight.
+    # (A retired spelling that the read path may still hand back -- e.g.
+    # ``verification_rerunning`` -- is a known phase under its alias.)
+    if (
+        phase not in plan_state.VALID_PHASES
+        and phase not in plan_state.LEGACY_PHASE_ALIASES
+    ):
+        return None
+    return phase
+
+
+def _requeue_shutdown_interrupted_verification(plan_id: str, plan_dir: Path) -> bool:
     """Put a plan whose verification the shutdown interrupted back in the queue.
 
     The plan's phase is what the scheduler reads, so a plan the server
@@ -1092,6 +1168,19 @@ def _requeue_shutdown_interrupted_verification(plan_id: str, plan_dir: Path) -> 
     every operator looking at the plan list.  Moving it to ``queued``
     says "this is work that is waiting to be picked up again", which is
     what it is: the round is not lost, it is waiting.
+
+    **The plan's phase decides whether the requeue happens at all**
+    (2026-12-24).  The evidence the caller brings -- a ``running`` /
+    ``failed`` row and a fresh shutdown checkpoint -- says the server
+    went down under a round; it says NOTHING about whether the plan is
+    still work.  A plan that has already been closed sits on the very
+    same evidence (a stale ``running`` row from an interrupted round
+    plus a checkpoint that is still fresh), and requeueing it is how a
+    finished plan comes back to life on every boot.  So the phase is
+    read first and only the phases in
+    :data:`_VERIFICATION_RECOVERY_REQUEUE_PHASES` are requeued; a
+    terminal phase (or a phase nobody can read) is skipped with a
+    warning.
 
     The phase is moved with ``force_set_phase`` because the transition
     tables do not know about this edge (the plan is coming *back* from
@@ -1113,24 +1202,44 @@ def _requeue_shutdown_interrupted_verification(plan_id: str, plan_dir: Path) -> 
     row (so the row's version moves for nothing).  A plan that is
     ALREADY waiting has nothing to repair, so the second call writes
     nothing at all.
+
+    Returns:
+        ``True`` when the plan is (now) waiting in the queue -- either
+        because this call put it there or because it was already there.
+        ``False`` when the requeue was skipped: the plan is not in a
+        phase the recovery may requeue.
     """
-    entry = _server._legacy_round_record(plan_id)
-    if isinstance(entry, dict):
-        entry["resumed_from_shutdown"] = True
     try:
         state = _server.PlanState(plan_dir)
-        # The phase is read from the SAME object the write goes to, and
-        # a stand-in for it may model only the write (a plan state that
-        # blows up on write).  An unknown phase is not "already
-        # queued", so the write goes ahead.
+        # The phase is read from the SAME object the write goes to, so
+        # the reader and the writer cannot be two different views of the
+        # plan.  A phase that cannot be read is NOT "already queued" and
+        # it is NOT "safe to requeue" either: the gate fails closed and
+        # the plan is left alone.
         read_phase = getattr(state, "get_current_phase", None)
-        if callable(read_phase) and read_phase() == "queued":
+        phase = read_phase() if callable(read_phase) else None
+        if not isinstance(phase, str) or phase not in _VERIFICATION_RECOVERY_REQUEUE_PHASES:
+            _server.logger.warning(
+                "[verification_recovery] skipped requeue plan=%s phase=%s -- "
+                "the plan is not in a phase the recovery may requeue",
+                plan_id, phase,
+            )
+            return False
+        # The plan really is work in flight (or already queued): only now
+        # is the in-memory marker allowed to say "resumed from shutdown".
+        # A skipped (terminal / unreadable) plan must not get it.
+        entry = _server._legacy_round_record(plan_id)
+        if isinstance(entry, dict):
+            entry["resumed_from_shutdown"] = True
+        if phase == "queued":
             # Already in the waiting set: the requeue already happened.
-            return
+            return True
         state.force_set_phase("queued")
+        return True
     except Exception:
         _server.logger.exception(
             "[verification_recovery] requeue failed plan=%s", plan_id)
+        return False
 
 
 #: The verification statuses the shutdown path stamps a checkpoint for
@@ -1552,6 +1661,30 @@ def _recover_verification_states(plans_dir: Path) -> None:
     and the scan's per-plan connection budget
     (``tests/unit/test_recovery_closes_its_connections.py``) is
     measured over a tree of empty plan directories.
+
+    2026-12-24 (the terminal-state incident): **the plan's phase
+    decides whether this scan touches the plan at all.**  The scan used
+    to read the row and the checkpoint and nothing else, so a plan that
+    had already been closed -- phase ``completed``, its finishing stage
+    done and merged -- but still carried a ``running`` row from a round
+    that was interrupted days earlier was treated as a crashed round on
+    every single boot: it was requeued, the scheduler picked it up, and
+    a verification round ran on a plan that was already merged.
+
+    Two writes are now gated on the phase:
+
+    * the requeue (:func:`_requeue_shutdown_interrupted_verification`),
+      which only moves a plan that is still work -- the phases in
+      :data:`_VERIFICATION_RECOVERY_REQUEUE_PHASES`;
+    * the recovered in-memory entry, which says "this round died, start
+      it again".  A plan whose phase is terminal does not get one: it is
+      not a crashed round, and the ``/start`` endpoint reads that marker
+      to admit a second round on it.
+
+    A phase that cannot be read is treated as "unknown" and the plan is
+    left alone -- the gate fails closed, because the cost of a wrong
+    "requeue" is a finished plan running again, and the cost of a wrong
+    "skip" is one plan that waits for an operator.
     """
     if not plans_dir.exists():
         return
@@ -1590,13 +1723,21 @@ def _recover_verification_states(plans_dir: Path) -> None:
             )
         )
         if shutdown_interrupted:
-            _requeue_shutdown_interrupted_verification(plan_dir.name, plan_dir)
-            if status == "failed":
-                # The erroneous terminal has to go WITH the requeue: a
-                # row that still says "failed" is what the next boot
-                # re-matches (the checkpoint is still fresh), so the
-                # plan would be requeued again and again, for ever.
-                _clear_shutdown_interrupted_terminal(plan_dir.name)
+            # 2026-12-24 (the terminal-state incident): the requeue is
+            # allowed only for a plan that is still work -- see
+            # :func:`_requeue_shutdown_interrupted_verification`.  The
+            # helper answers "is the plan in the queue now?", and the
+            # erroneous terminal is only taken back when the answer is
+            # yes: a plan that was NOT requeued keeps its row exactly as
+            # it is (clearing it would leave a closed plan with a
+            # ``pending`` row -- a second shape of the same split-brain).
+            if _requeue_shutdown_interrupted_verification(plan_dir.name, plan_dir):
+                if status == "failed":
+                    # The erroneous terminal has to go WITH the requeue: a
+                    # row that still says "failed" is what the next boot
+                    # re-matches (the checkpoint is still fresh), so the
+                    # plan would be requeued again and again, for ever.
+                    _clear_shutdown_interrupted_terminal(plan_dir.name)
             if status != "running":
                 # A non-running round never had an in-memory entry, so
                 # the requeue is the whole recovery action for it.
@@ -1607,6 +1748,25 @@ def _recover_verification_states(plans_dir: Path) -> None:
             # scan has always had for such a plan, and it stays.
             continue
         if status != "running":
+            continue
+        # 2026-12-24 (the terminal-state incident): a plan whose phase is
+        # TERMINAL is not a crashed round waiting to be resumed -- it is a
+        # plan that is done (or put away, or parked on purpose).  Loading
+        # its ``running`` row as a RECOVERED verification says "this round
+        # died, start it again", and that is exactly the sentence the
+        # ``/start`` endpoint reads to admit a second round on a finished
+        # plan.  The row stays where it is; the plan is left alone.
+        #
+        # A phase that cannot be read is treated the same way (fail
+        # closed): an unknown phase is not evidence that the plan is
+        # still work.
+        _recovery_phase = _plan_current_phase(plan_dir)
+        if _recovery_phase is None or _recovery_phase in plan_state.TERMINAL_PHASES:
+            _server.logger.warning(
+                "[verification_recovery] skipped recovery plan=%s phase=%s -- "
+                "the plan is not in a phase that owns a running verification",
+                plan_dir.name, _recovery_phase,
+            )
             continue
         # In-memory state always carries the orchestrator + thread
         # keys (the start handler creates them), but a recovered plan
@@ -8074,13 +8234,21 @@ def _persist_verification_terminal(
                 # the attempt is audited with both generations.
                 ps.executor_epoch = _resolved_epoch
                 target = _routing_target
+                _phase_written = False
                 try:
                     ps.transition_to(target)
+                    _phase_written = True
+                    _server.logger.info(
+                        "[verification_terminal] step3 OK plan=%s "
+                        "target=%s (via transition_to)",
+                        plan_id, target,
+                    )
                 except ValueError:
                     # Plan is already in a terminal state — the previous
                     # SQL UPDATE would silently overwrite current_phase
                     # here. force_set_phase makes the intent explicit.
                     ps.force_set_phase(target)
+                    _phase_written = True
                 except _RoutingConflict as exc:
                     _server.logger.warning(
                         "[verification_terminal] step3 REFUSED plan=%s "
@@ -8088,11 +8256,17 @@ def _persist_verification_terminal(
                         "the current one (%s)",
                         plan_id, target, exc,
                     )
-                else:
-                    _server.logger.info(
-                        "[verification_terminal] step3 OK plan=%s "
-                        "target=%s (via transition_to)",
-                        plan_id, target,
+                if _phase_written and target == "completed":
+                    # 2026-12-24: step 1 (the row) and step 3 (the
+                    # phase) are two writes, and step 1 is
+                    # best-effort: a row write that failed left the
+                    # row saying ``running`` while this step moved
+                    # the plan to ``completed``.  The settle closes
+                    # that gap -- and it is a no-op whenever step 1
+                    # did land the verdict.  It runs for the forced
+                    # write too: both leave the phase at ``completed``.
+                    _settle_verification_row_for_completed_phase(
+                        plan_id, source="_persist_verification_terminal",
                     )
     except Exception as e:
         _server.logger.exception(
@@ -10536,6 +10710,14 @@ def _settle_postprocess_phase(
         terminal = (report or {}).get("terminal_status")
     if terminal == TERMINAL_STATUS_COMPLETED:
         _server._record_verification_terminal(plan_id, "passed", None)
+        # 2026-12-24: the finishing stage's own terminal exit.  The row
+        # write above is best-effort and the phase write that follows it
+        # is not: if the row write failed, the plan would land at
+        # ``completed`` with a row that still says ``running``.  The
+        # settle closes that gap.
+        _settle_verification_row_for_completed_phase(
+            plan_id, source="_settle_postprocess_phase",
+        )
         return
     if terminal != TERMINAL_STATUS_FAILED:
         if crashed is None:
@@ -10641,6 +10823,14 @@ def _give_back_postprocess_phase(plan_id: str, target_phase: str) -> bool:
             conn.close()
         except Exception:  # noqa: BLE001 — a closed handle is not a failure
             pass
+    if moved and target_phase == "completed":
+        # 2026-12-24: this path writes the PHASE and nothing else -- the
+        # round's row is not touched by the give-back, so a row that
+        # still says ``running`` stays ``running`` on a plan that now
+        # says ``completed``.  The settle closes that gap.
+        _settle_verification_row_for_completed_phase(
+            plan_id, source="_give_back_postprocess_phase",
+        )
     return bool(moved)
 
 
@@ -10948,6 +11138,16 @@ def _handle_passed_round(
     _server._record_verification_terminal(
         plan_id, "passed", None, round_token=round_token,
     )
+    # 2026-12-24: the phase and the row are two writes by two writers,
+    # and the row write above can be REFUSED (a round that was written
+    # off, a generation that was superseded, a shutdown that interrupted
+    # the round).  A refused row write with a landed phase write leaves
+    # the plan at ``completed`` and its row still saying ``running`` --
+    # the shape the startup recovery then mistakes for a crashed round.
+    # The settle closes that gap.
+    _settle_verification_row_for_completed_phase(
+        plan_id, source="_handle_passed_round",
+    )
     print(f"[Auto-Verification] Round {round_num}: PASSED")
     return False
 
@@ -11018,6 +11218,155 @@ def _record_verification_terminal(
         phase_target=phase_target,
         publish_closed=publish_closed,
     )
+
+
+#: The verification statuses that END a round.  A row in one of them is
+#: a finished round: it carries a verdict, and nothing more is owed.
+#:
+#: 2026-12-24: the same three words the repository's own
+#: ``_TERMINAL_VERIFICATION_STATUSES`` names
+#: (``state_machine.repositories.verification_repository``), which is
+#: the owner of the closed vocabulary.  They are mirrored here rather
+#: than imported at module scope to keep the import graph unchanged; a
+#: unit test pins the two equal so the copy cannot drift.
+_VERIFICATION_TERMINAL_STATUSES = frozenset({"passed", "failed", "loop_stopped"})
+
+
+def _credible_verdict_from_row(row: Mapping) -> Optional[str]:
+    """The verdict the row already carries, when it carries a credible one.
+
+    A row that is not terminal can still hold the envelope of a verdict
+    that was written and whose column write was lost — that is the shape
+    ``repair_stale_terminal_state`` exists for.  When the envelope says
+    which writer wrote it (``recorded_by ==
+    "_persist_verification_terminal"``), the verdict in it is the round's
+    own, and it is reported as it is instead of being overwritten with a
+    guess.
+
+    ``None`` when the row carries no credible verdict: the caller then
+    falls back to the plan-level answer.
+    """
+    if not isinstance(row, Mapping):
+        return None
+    results = row.get("results")
+    if not isinstance(results, Mapping):
+        return None
+    if results.get("recorded_by") != "_persist_verification_terminal":
+        # An envelope nobody wrote through the terminal writer is not a
+        # verdict this helper may report.
+        return None
+    status = results.get("status")
+    if status in _VERIFICATION_TERMINAL_STATUSES:
+        return status
+    return None
+
+
+def _settle_verification_row_for_completed_phase(
+    plan_id: str, *, source: str,
+) -> Optional[str]:
+    """A plan that says ``completed`` must not leave its verification row running.
+
+    2026-12-24 (the terminal-state incident).  The plan's phase and the
+    ``plan_verification`` row are written by DIFFERENT writers, on
+    DIFFERENT moments, and nothing made them agree:
+
+    * the finishing stage's give-back
+      (:func:`_give_back_postprocess_phase`) moves the phase to
+      ``completed`` and writes NOTHING to the row;
+    * the post-loop fallback
+      (:func:`_settle_phase_after_verification_loop`) does the same;
+    * the terminal write (:func:`_persist_verification_terminal`) writes
+      the row in step 1 and the phase in step 3 — and step 1 is
+      best-effort, so a failed row write still leaves the phase at
+      ``completed``.
+
+    So a plan could end up at ``completed`` with a row that still says
+    ``running``.  That row is what the startup recovery reads, so the
+    next boot requeued the plan and the scheduler ran another
+    verification round on a plan that was already merged.
+
+    This helper closes that gap: when the plan's phase says
+    ``completed`` and the row is still open (``running`` / ``pending`` /
+    ``not_started``), the row is settled to a terminal verdict.
+
+    Three rules:
+
+    * **The phase is the gate.**  A plan whose verification is really
+      running is NOT at ``completed`` — it is at ``verification_running``
+      or ``verification_repairing`` — so a round that owns the plan is
+      never stamped over.  The phase is read FRESH, right before the
+      write, so a plan that was reopened in the meantime is left alone.
+    * **The verdict is the plan's own.**  A row that already carries a
+      credible verdict keeps it; otherwise the answer is ``passed`` —
+      the plan reached ``completed``, which is what a passed round
+      earns.  (``failed`` is never invented: a plan that failed is at
+      the ``failed`` phase, not at ``completed``.)
+    * **The write is idempotent and narrow.**  A row that is already
+      terminal is left exactly as it is, and only
+      ``verification_status`` is written — the round's results envelope,
+      its verdicts and its stop reason are NOT touched.
+
+    The write goes through the repository
+    (:meth:`VerificationRepository.set_state`), never through raw SQL:
+    the repository owns the closed status vocabulary and the
+    transaction.
+
+    Returns:
+        The status written, or ``None`` when nothing was written (no
+        row, an already-terminal row, a phase that is not
+        ``completed``, or a write that failed).
+    """
+    try:
+        plan_dir = _server._plan_dir(plan_id)
+    except Exception:  # noqa: BLE001 — a bad plan id names no round
+        return None
+    phase = _plan_current_phase(plan_dir)
+    if phase != "completed":
+        # The plan is not a finished plan (or its phase cannot be read):
+        # there is nothing to settle, and the row belongs to whoever owns
+        # the plan's work.
+        return None
+    status: Optional[str] = None
+    verdict: Optional[str] = None
+    try:
+        from state_machine.db.connection import open as _open_db
+        from state_machine.db.schema import migrate as _migrate
+        from state_machine.repositories.verification_repository import (
+            VerificationRepository as _VerifRepo,
+        )
+
+        conn = _open_db(_server._state_db_path())
+        try:
+            _migrate(conn)
+            repo = _VerifRepo(conn)
+            row = repo.current(plan_id)
+            if row is None:
+                # No row: the plan never had a verification round of its
+                # own.  Inventing one would write a round nobody chose.
+                return None
+            status = row.get("verification_status")
+            if status in _VERIFICATION_TERMINAL_STATUSES:
+                # Already settled: the idempotent answer.
+                return None
+            verdict = _credible_verdict_from_row(row) or "passed"
+            repo.set_state(plan_id, status=verdict)
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 — a closed handle is not a failure
+                pass
+    except Exception:
+        _server.logger.exception(
+            "[verification_terminal] the completed plan's verification row "
+            "could not be settled plan=%s source=%s", plan_id, source,
+        )
+        return None
+    _server.logger.warning(
+        "[verification_terminal] plan=%s phase=completed but the "
+        "verification row still said %s — settled it to %s (source=%s)",
+        plan_id, status, verdict, source,
+    )
+    return verdict
 
 
 #: 2026-11-10: the round-verdict vocabulary, and the spellings that
@@ -15541,6 +15890,13 @@ def _settle_phase_after_verification_loop(
     ps = _server.PlanState(plan_dir)
     if ps.get_current_phase() == "executing":
         ps.transition_to("completed")
+        # 2026-12-24: this fallback writes the PHASE and nothing else.
+        # A plan that lands at ``completed`` with a row that still says
+        # ``running`` is the shape the startup recovery mistakes for a
+        # crashed round — the settle closes that gap.
+        _settle_verification_row_for_completed_phase(
+            plan_dir.name, source="_settle_phase_after_verification_loop",
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -506,6 +506,11 @@
             ],
             "title": "New Max Rounds"
           },
+          "reopen_completed": {
+            "default": false,
+            "title": "Reopen Completed",
+            "type": "boolean"
+          },
           "reset_round_to": {
             "anyOf": [
               {
@@ -834,6 +839,11 @@
               }
             ],
             "title": "Max Rounds"
+          },
+          "reopen_completed": {
+            "default": false,
+            "title": "Reopen Completed",
+            "type": "boolean"
           },
           "tool": {
             "anyOf": [
@@ -5225,7 +5235,7 @@
     },
     "/api/verification/{plan_id}/reset_rounds": {
       "post": {
-        "description": "Operator escape hatch \u2014 give the plan another batch of rounds.\n\nName (2026-09-16)\n-----------------\nRenamed from ``reset_max_rounds`` because it never touched\n``max_rounds``: it resets the round **counter**. See\n:class:`ResetRoundsRequest`.\n\nSemantics (2026-09-14 \u2014 inverted from the original)\n-----------------------------------------------------------------\n* The plan's ``max_rounds`` is **immutable**: it is the budget the\n  plan was set up with. Raising it makes rounds unbounded (the\n  2026-08-25 incident: an operator lifted the cap and the counter\n  together and round 6 ran for 47 minutes); lowering it silently\n  rewrites the plan's setup contract. Any ``new_max_rounds`` that\n  differs from the current cap is refused.\n* What this endpoint DOES is reset the round **counter** \u2014 the thing\n  the ``/start`` ceiling check compares against the cap. With user\n  authorization the operator can hand the plan a fresh batch so the\n  auto-loop iterates up to ``max_rounds`` more times.\n\nBody::\n\n    {}                       # restart at round 1 (default; full batch)\n    {\"reset_round_to\": 1}    # next /start iterates rounds 1, 2, 3\n    {\"reset_round_to\": 3}    # next /start runs round 3 only (1 left)\n\n``reset_round_to`` is the round number the iteration **restarts at**\n(1-based, the same numbering the card shows): after the cap is hit,\nthe counter resets to 1 and the next ``/start`` iterates from there.\nIt is stored internally as completed-rounds =\n``value - 1`` so ``/start`` begins exactly at that round, and it may\nnot exceed the immutable cap (there is no round 4 of a 3-round\nbudget).\n\nSide effects: the counter is written to ``plan_verification.round``\n(verdicts / runtime state survive \u2014 a reset is about budget, not\nabout wiping progress), the row is left ``pending`` with no stop\nreason, and the in-memory state is re-synced so the next ``/start``\nis admitted instead of 409-ing on a stale \"already running\" flag.\n\nOperator-only by convention (matches ``/start`` and ``/stop`` \u2014 no\nextra auth gate). Returns\n``{\"plan_id\", \"round\" (stored counter), \"restart_at_round\",\n\"rounds_remaining\", \"max_rounds\", \"new_max_rounds\"}``.",
+        "description": "Operator escape hatch \u2014 give the plan another batch of rounds.\n\nName (2026-09-16)\n-----------------\nRenamed from ``reset_max_rounds`` because it never touched\n``max_rounds``: it resets the round **counter**. See\n:class:`ResetRoundsRequest`.\n\nSemantics (2026-09-14 \u2014 inverted from the original)\n-----------------------------------------------------------------\n* The plan's ``max_rounds`` is **immutable**: it is the budget the\n  plan was set up with. Raising it makes rounds unbounded (the\n  2026-08-25 incident: an operator lifted the cap and the counter\n  together and round 6 ran for 47 minutes); lowering it silently\n  rewrites the plan's setup contract. Any ``new_max_rounds`` that\n  differs from the current cap is refused.\n* What this endpoint DOES is reset the round **counter** \u2014 the thing\n  the ``/start`` ceiling check compares against the cap. With user\n  authorization the operator can hand the plan a fresh batch so the\n  auto-loop iterates up to ``max_rounds`` more times.\n\nBody::\n\n    {}                       # restart at round 1 (default; full batch)\n    {\"reset_round_to\": 1}    # next /start iterates rounds 1, 2, 3\n    {\"reset_round_to\": 3}    # next /start runs round 3 only (1 left)\n\n``reset_round_to`` is the round number the iteration **restarts at**\n(1-based, the same numbering the card shows): after the cap is hit,\nthe counter resets to 1 and the next ``/start`` iterates from there.\nIt is stored internally as completed-rounds =\n``value - 1`` so ``/start`` begins exactly at that round, and it may\nnot exceed the immutable cap (there is no round 4 of a 3-round\nbudget).\n\nSide effects: the counter is written to ``plan_verification.round``\n(verdicts / runtime state survive \u2014 a reset is about budget, not\nabout wiping progress), the row is left ``pending`` with no stop\nreason, and the in-memory state is re-synced so the next ``/start``\nis admitted instead of 409-ing on a stale \"already running\" flag.\n\nTerminal-plan guard (2026-12-24): a plan whose phase is ``completed``\nor ``archived`` is refused with ``409 {\"error\": \"plan_completed\"}``\nunless the body sends ``reopen_completed=true`` (which logs a warning\nnaming the plan, endpoint and phase).  A ``failed`` phase is NOT\nblocked \u2014 this endpoint remains the escape hatch for failed plans.\n\nOperator-only by convention (matches ``/start`` and ``/stop`` \u2014 no\nextra auth gate). Returns\n``{\"plan_id\", \"round\" (stored counter), \"restart_at_round\",\n\"rounds_remaining\", \"max_rounds\", \"new_max_rounds\"}``.",
         "operationId": "reset_rounds_api_verification__plan_id__reset_rounds_post",
         "parameters": [
           {
@@ -5274,7 +5284,7 @@
     "/api/verification/{plan_id}/start": {
       "post": {
         "deprecated": true,
-        "description": "Start verification via the routing/verification repositories.\n\n**DEPRECATED (2026-12-08) \u2014 use**\n``POST /api/plan/{plan_id}/lifecycle/start``.\n\nThis endpoint names the side in its URL, so a caller has to know\nwhether it wants the execution side or the verification side before\nit can pick one. The facade says \"start this plan\" and the backend\ndecides \u2014 by who is running right now, and by the plan's current\nphase. The endpoint keeps working (external callers still use it);\nit carries a ``Deprecation: true`` header, an OpenAPI ``deprecated``\nflag, and a warning in the log naming the successor.",
+        "description": "Start verification via the routing/verification repositories.\n\n**DEPRECATED (2026-12-08) \u2014 use**\n``POST /api/plan/{plan_id}/lifecycle/start``.\n\nTerminal-plan guard (2026-12-24): a plan whose phase is ``completed``\nor ``archived`` is refused with ``409 {\"error\": \"plan_completed\"}``\nunless the body sends ``reopen_completed=true`` (which logs a warning\nnaming the plan, endpoint and phase).  ``failed`` and ``stopped``\nkeep their existing behaviour.\n\nThis endpoint names the side in its URL, so a caller has to know\nwhether it wants the execution side or the verification side before\nit can pick one. The facade says \"start this plan\" and the backend\ndecides \u2014 by who is running right now, and by the plan's current\nphase. The endpoint keeps working (external callers still use it);\nit carries a ``Deprecation: true`` header, an OpenAPI ``deprecated``\nflag, and a warning in the log naming the successor.",
         "operationId": "start_verification_api_verification__plan_id__start_post",
         "parameters": [
           {
