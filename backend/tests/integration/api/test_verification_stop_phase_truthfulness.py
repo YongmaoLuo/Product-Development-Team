@@ -141,7 +141,7 @@ def stub_auto_loop(monkeypatch):
     calls = _LoopCalls()
 
     def _fake(plan_id, plan_dir, project_dir, max_rounds=None, tool=None,
-              start_round=1):
+              start_round=1, resumed=None):
         calls.append({"start_round": start_round})
         calls.reached.set()
         return None

@@ -304,6 +304,21 @@
 
 ### 判定语义变更
 
+- **被重启打断的验证轮现在由自动入口真正续跑，而且本轮已经答过的验证点不会
+  再问一遍（`backend/verification_loop.py`、`backend/verification_executor.py`、
+  `backend/routes/verification.py`）。**
+  关机 checkpoint 开始覆盖委派轮（上一条改动）之后，重启恢复仍然没把这一轮跑起来：
+  恢复出来的记录是个**幽灵**（`verification_status=running`、`recovered=True`、
+  没有活线程），而自动入口的防重复守卫只看状态，于是跳过这一轮、轮子无人拥有，
+  同时空转的执行器退出把计划推成 `completed`。手动 `/start` 路由自 2026-10-20
+  起就把这种幽灵降级为 `pending`，自动入口现在也一样；而真正的**拒绝**（一个
+  活着的轮确实拥有该计划）会置 `outcome.refused`，计划不会被推成 `completed`
+  而压在拥有它的那一轮下面。手动路由算出的 `resumed` 答案现在随交接一起带过去、
+  不再被丢掉，被打断的**第 1 轮**不会又被当成全新一轮派发。本轮已经记下的结论
+  也在翻更早轮次之前先答 `already_concluded_this_round`（按定义指纹把关，改写
+  过的验证点仍会重问），不再被说成 `prev_verdict_missing` / `changed_intersect`
+  而被重派。
+
 - **委派 worker 跑的验证轮现在也会在关机时写 checkpoint，判定块通过后的结论
   会落盘（`backend/verification_agent.py`、`backend/server.py`）。**
   两处让被打断的验证轮把已经付过的代价丢掉的地方。
@@ -2116,11 +2131,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3240`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3248`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3342`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3350`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

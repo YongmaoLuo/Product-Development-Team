@@ -3908,9 +3908,19 @@ class VerificationExecutor(BaseExecutor):
             item_id = self._derive_item_id(item)
             if item_id and item_id not in plan_ids:
                 plan_ids.append(item_id)
+        # 2026-12-24: 本轮视图先过一道**定义指纹**的筛。计划改了验证点，
+        # 同一条结论说的就是另一件事了 —— 那种结论不能算「本轮已经答过」，
+        # 于是这条验证点必须重跑（旧的判据一个字没动，只是这份视图不再
+        # 拿别的定义的结论当这一轮的答案）。
+        definitions = self._current_definition_fingerprints()
+        current_view = {
+            vp_id: entry
+            for vp_id, entry in self._current_round_bucket().items()
+            if self._definition_still_matches(vp_id, entry, definitions)
+        }
         required = vps_requiring_dispatch(
             plan_ids,
-            self._current_round_bucket(),
+            current_view,
             reused_vp_ids=reused_vp_ids or (),
         )
         queued = list(self._pending_vps)
@@ -4337,6 +4347,9 @@ class VerificationExecutor(BaseExecutor):
 
         candidates = self._reuse_candidate_rounds(current)
         current_bucket = self._current_round_bucket()
+        # 2026-12-24: 每条验证点**现在**的定义指纹 —— 「本轮已经判过它」
+        # 要问的是「它判的是不是现在这条定义」。算一次，全轮共用。
+        definitions = self._current_definition_fingerprints()
 
         decisions: List[Dict[str, Any]] = []
         reused_ids: List[str] = []
@@ -4356,6 +4369,7 @@ class VerificationExecutor(BaseExecutor):
                 candidates=candidates,
                 current_bucket=current_bucket,
                 reused=reused,
+                definitions=definitions,
             )
             decisions.append({
                 "vp_id": vp_id,
@@ -4382,6 +4396,51 @@ class VerificationExecutor(BaseExecutor):
         self._emit_reuse_preflight(payload)
         return payload
 
+    def _current_definition_fingerprints(self) -> Dict[str, str]:
+        """The definition fingerprint every plan VP has **right now**.
+
+        2026-12-24: "this round already answered it" has to mean "it
+        answered **this** definition".  A plan that rewrote a
+        verification point keeps the id and changes the question, and a
+        conclusion about the old question says nothing about the new one.
+        """
+        index: Dict[str, str] = {}
+        for vp in self._plan_vps():
+            if not isinstance(vp, dict):
+                continue
+            vp_id = str(vp.get("id") or "").strip()
+            if not vp_id:
+                continue
+            index[vp_id] = definition_fingerprint_for_vp(vp)
+        return index
+
+    def _definition_still_matches(
+        self,
+        vp_id: str,
+        entry: Dict[str, Any],
+        definitions: Optional[Mapping[str, str]] = None,
+    ) -> bool:
+        """Is the conclusion carried by ``entry`` about the **current** definition?
+
+        Three answers, and only the middle one changes anything:
+
+        * no fingerprint to compare (the old cache format) → **True**,
+          the pre-existing judgement: the conclusion stands;
+        * the fingerprints differ → **False**: the conclusion is about
+          another definition, so the verification point must be run
+          again;
+        * the fingerprints match → **True**.
+        """
+        recorded = str(entry.get(DEFINITION_FINGERPRINT_FIELD) or "").strip()
+        if not recorded:
+            return True
+        if definitions is None:
+            definitions = self._current_definition_fingerprints()
+        current = str((definitions or {}).get(vp_id) or "").strip()
+        if not current:
+            return False
+        return recorded == current
+
     def _reuse_decision(
         self,
         vp_id: str,
@@ -4390,6 +4449,7 @@ class VerificationExecutor(BaseExecutor):
         candidates: Sequence[int],
         current_bucket: Dict[str, Dict[str, Any]],
         reused: Set[str],
+        definitions: Optional[Mapping[str, str]] = None,
     ) -> Tuple[str, str, Optional[int]]:
         """这一条验证点的复用判断：``(decision, reason, source_round)``。
 
@@ -4405,7 +4465,34 @@ class VerificationExecutor(BaseExecutor):
         2026-12-23（缺陷 4）：候选轮次是**所有**别的轮次，按轮号**从高到低**
         扫，第一个通过判据的轮次就是这条验证点的来源。判据本身一个字都没改
         —— 改的只是「去哪些轮次找」，以及「每条验证点可以来自不同的轮次」。
+
+        2026-12-24: **本轮自己已经判过的**验证点先答。那一条判断原来写
+        在候选轮次的循环**里面** —— 于是它只在「某个更早的轮次把四条判据
+        全过了」的时候才轮得到它。而被打断后重新进入的那一轮正是这种
+        情形：它自己已经答过的那几条，别的轮次答不上来（或者答得上但
+        范围相交），于是循环走完，理由落在**别的东西**上（「上一轮没这条
+        结论」「范围相交」），读的人看见的是「它没被判过，要重跑」——
+        而它明明被判过。
+
+        所以这条判断挪到最前面：本轮自己得出的结论**先**说话，既不被
+        更早一轮的复用盖掉，也不会被误说成「要重跑」。定义指纹变了的那
+        几条不算数 —— 它们判的是另一条定义（:meth:`_definition_still_matches`）。
         """
+        # 本轮自己已经得出的结论 —— 不派发，也不复用。
+        #
+        # 「本轮」要**说得出来**：轮次未知时（``current == 0``）本轮桶里
+        # 装的是没有轮次戳的旧结论，说不出它属于哪一轮，所以那一桶不算数
+        # —— 轮次未知时的答案一个字都不改。
+        current_entry = current_bucket.get(vp_id) if current > 0 else None
+        if (
+            isinstance(current_entry, dict)
+            and not current_entry.get(REUSED_FROM_ROUND_FIELD)
+            and self._definition_still_matches(
+                vp_id, current_entry, definitions,
+            )
+        ):
+            return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+
         if current <= 0 or not candidates:
             # 没有本轮，或没有更早的轮次。
             return "rerun", REUSE_REASON_NO_PREVIOUS_ROUND, None
@@ -4451,11 +4538,11 @@ class VerificationExecutor(BaseExecutor):
             ):
                 verdict_reason = verdict_reason or REUSE_REASON_CHANGED_INTERSECT
                 continue
-            # 本轮自己已经有结论了 —— 不派发，也不复用。
-            entry = current_bucket.get(vp_id)
-            if isinstance(entry, dict) and not entry.get(REUSED_FROM_ROUND_FIELD):
-                return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
             # 复用。
+            #
+            # 「本轮自己已经有结论了」的那条判断在**本方法的最前面**（见
+            # 方法头）：它必须先说，否则「本轮答过、更早的轮次答不上来」
+            # 的那几条会被说成「要重跑」（2026-12-24）。
             if vp_id in reused:
                 return "reused", REUSE_REASON_REUSED_FROM_ROUND, candidate
             # 到这里判据全都成立却没复用 —— 只可能是本轮已经落过账。

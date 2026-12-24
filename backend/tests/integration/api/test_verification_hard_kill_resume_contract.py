@@ -131,7 +131,7 @@ def stub_auto_loop(monkeypatch):
     recorder = _LoopRecorder()
 
     def _fake(plan_id, plan_dir, project_dir, max_rounds=None, tool=None,
-              start_round=1):
+              start_round=1, resumed=None):
         recorder.append({"start_round": start_round})
         recorder.reached.set()
         return None

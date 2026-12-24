@@ -2895,8 +2895,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 改动该文件的提交清单因此新增一条（由 40 条增至 `共 41 条`），最新一条按本 gate
     # 的配对写法记为 `9e52889a → cb1345453b32`，与现钉值一致；前移后的全值是
     # `cb1345453b326ab892156f1240d71f6be7843a551ba14b0b9273dc2ec15f8f48`。
+    #
+    # 2026-12-24（重启后真正续跑的修复，与 post-repair 那条合并后）：本分支的
+    # 提交 `b788039f → 1a28d35001f1` 与 `9e52889a → cb1345453b32` 各改过
+    # 该文件，合并提交把两边合在一起。改动该文件的提交清单因此由 40 条增至
+    # 共 43 条（两条分支提交各一条 + 合并提交一条），最新一条按本 gate 的配对写法记为
+    # `aaf98c42 → 931c0274fd93`，与现钉值一致。合并态（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）是
+    # `931c0274fd93ed76a1f1c3fda4ac3b1a14eb2d32c637ef72320d052b247f8ffb`。
     "backend/verification_loop.py": (
-        "cb1345453b326ab892156f1240d71f6be7843a551ba14b0b9273dc2ec15f8f48"
+        "931c0274fd93ed76a1f1c3fda4ac3b1a14eb2d32c637ef72320d052b247f8ffb"
     ),
 }
 
@@ -3993,7 +4001,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 R10_LEDGER_COMMITS: tuple[str, ...] = (
     # 2026-12-23：最新一条是改 `backend/verification_loop.py` 的那个提交（见钉值旁
     # 那段记录）。
-    "9e52889a", "fec081a8", "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
+    "aaf98c42", "b788039f", "9e52889a", "fec081a8", "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
     "71e34257", "58625558",
     "151c2eeb",
     "d1816432",

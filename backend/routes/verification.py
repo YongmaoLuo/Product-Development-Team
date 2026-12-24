@@ -2401,12 +2401,19 @@ def _run_auto_loop_with_crash_persistence(
     max_rounds: int,
     tool_type: Optional[str],
     start_round: int,
+    resumed: Optional[bool] = None,
 ) -> None:
     """跑 auto-loop；崩了就把它落成 failed 终态。
 
     这是 ``_run_auto_verification_loop`` 外面唯一的一层壳：正常返回
     时它什么都不做（终态由 auto-loop 自己写），抛异常时它把 failed
     落进 ``plan_verification`` —— 崩溃不再等于「静默停止」。
+
+    2026-12-24: ``resumed`` 是**调用方**的答案（「这一轮是续跑吗？」）。
+    手动 ``/start`` 端点自己问了 ``_resolve_start_round``，那个答案必须
+    一路带到派发处：自动入口自己答不了这个问题（它拿到的是轮次号，
+    不是那个判断），于是被打断的**第 1 轮**被当成一轮全新的来跑，
+    它已经答过的验证点又被派发了一遍。
     """
     try:
         _server._run_auto_verification_loop(
@@ -2414,6 +2421,7 @@ def _run_auto_loop_with_crash_persistence(
             max_rounds=max_rounds,
             tool=tool_type,
             start_round=start_round,
+            resumed=resumed,
         )
     except Exception as exc:  # noqa: BLE001 — 崩溃也要落盘，不能只记日志
         _server.logger.exception("verification auto-loop crashed for %s", plan_id)
@@ -3819,6 +3827,13 @@ def start_verification(
                 max_rounds=max_rounds,
                 tool_type=tool_type,
                 start_round=next_round,
+                # 2026-12-24: the round's "is this a resume?" answer is
+                # THIS endpoint's answer — ``_resolve_start_round`` made
+                # it.  It used to be dropped here, so the automatic entry
+                # ran the round as a fresh one and re-answered the
+                # verification points the interrupted round had already
+                # answered.
+                resumed=resumed,
             )
             return
 
