@@ -125,6 +125,10 @@ from verification_ci_runner import (
 # 决定：两个写者里少一个带轮转，整个文件就是无上限的。两个写者走同一个
 # ``append_bounded_line``，共用同一把 per-path 锁，所以不会互相撕裂。
 from bounded_log import append_bounded_line
+# 2026-12-24（判定分块缓存）：判定块的结论要落盘，写的姿势与仓库里其它
+# 落盘的东西一样 —— 临时文件 + ``os.replace``，所以一次写到一半被打断不会
+# 留下半个 JSON。
+from utils.atomic_io import atomic_write_json
 from verification_persistence import VerificationPersistenceManager
 from verification_profile import ExecutionProfileGenerator
 from verification_split import SplitDecision
@@ -3833,6 +3837,24 @@ JUDGMENT_CHUNK_MAX_ATTEMPTS = 2
 JUDGMENT_CHUNK_ALLOWED_STATUSES = frozenset(
     set(ALLOWED_STATUSES) | {"PARTIAL"}
 )
+
+#: The directory the judgment chunks are cached in, under the plan's own
+#: directory.
+#:
+#: The plan directory is the one place a chunk's conclusion can live that
+#: outlives the round it was reached in: the worker's sandbox is deleted
+#: when the handle is torn down (``routes.verification`` removes it with
+#: the handle), and the repository's own tree is not this plan's to write
+#: into.  ``plans/`` is not in git either, so nothing here is ever
+#: committed.
+JUDGMENT_CHUNK_CACHE_DIRNAME = "judgment_chunk_cache"
+
+#: The schema version of one cached judgment chunk.
+#:
+#: An entry whose version this code does not know is not read: a cache
+#: is an optimisation, and an entry it cannot understand is worth
+#: nothing.
+JUDGMENT_CHUNK_CACHE_VERSION = 1
 
 #: What the framework writes into a verdict field the model left out.
 #:
@@ -18348,6 +18370,108 @@ class Orchestrator:
             raw_snippet=last_snippet,
         )
 
+    # ------------------------------------------------------------------
+    # The judgment chunk cache (2026-12-24)
+    # ------------------------------------------------------------------
+    #
+    # A judgment chunk's conclusion used to live in RAM only: the
+    # ``parts`` list of :meth:`_query_judgment_prompts`.  A round that
+    # was interrupted -- the server went down, the worker was killed --
+    # lost every chunk it had already paid for, and the next attempt
+    # asked the model for all of them again.  On 2026-12-23 a round's
+    # judgment ran for three hours and the SIGTERM at the end of it
+    # threw all of it away.
+    #
+    # So every chunk that passed the ordinary validation is written down
+    # and can be read back when the judgment is entered again in the
+    # same round.
+    #
+    # Two things decide whether a cached chunk may be used:
+    #
+    # * the **prompt's hash** -- the prompt carries the criteria and the
+    #   results, so a result that changed changes the hash, and the old
+    #   conclusion is not the answer to the new question;
+    # * the **round** -- the prompt says nothing about the round it was
+    #   asked in, so the round number is stored beside the conclusion
+    #   and a hit has to name the same one.
+    #
+    # A cached chunk is re-validated against the chunk contract before
+    # it is used, so an entry written by an older rule, or a file that
+    # was tampered with, costs the round one question and nothing else.
+
+    def _judgment_chunk_cache_round(self) -> int:
+        """The round this agent is judging, as the cache records it."""
+        try:
+            return int(getattr(self, "_current_round", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _judgment_chunk_cache_path(self, prompt: str) -> Path:
+        """Where one chunk's cached conclusion lives."""
+        digest = hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()
+        return (
+            self.plan_dir
+            / JUDGMENT_CHUNK_CACHE_DIRNAME
+            / ("{}.json".format(digest))
+        )
+
+    def _judgment_chunk_cache_read(
+        self, prompt: str, chunk_ids: Iterable[str],
+    ) -> Optional[Dict[str, Any]]:
+        """The cached conclusion for this chunk, or ``None``.
+
+        ``None`` means "ask the model": there is no entry, the entry is
+        not this round's, or the entry does not hold up against the
+        chunk contract any more.
+        """
+        path = self._judgment_chunk_cache_path(prompt)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                entry = json.load(handle)
+        except (OSError, ValueError):
+            # No entry, an unreadable one, or one that is not JSON: the
+            # chunk is asked, which is what happened before the cache
+            # existed.
+            return None
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("version") != JUDGMENT_CHUNK_CACHE_VERSION:
+            return None
+        if entry.get("round") != self._judgment_chunk_cache_round():
+            # Another round's conclusion: the prompt does not say which
+            # round it was asked in, so the round has to be checked.
+            return None
+        document = entry.get("document")
+        if not isinstance(document, Mapping):
+            return None
+        try:
+            return _validate_judgment_chunk(document, list(chunk_ids))
+        except JudgmentChunkInvalid:
+            # The entry does not hold up against the contract any more:
+            # it is not used, and the chunk is asked.
+            return None
+
+    def _judgment_chunk_cache_write(
+        self, prompt: str, chunk_ids: Iterable[str], document: Mapping[str, Any],
+    ) -> None:
+        """Write one chunk's conclusion down, so the round can resume it."""
+        path = self._judgment_chunk_cache_path(prompt)
+        entry = {
+            "version": JUDGMENT_CHUNK_CACHE_VERSION,
+            "round": self._judgment_chunk_cache_round(),
+            "chunk_ids": [str(vp_id) for vp_id in chunk_ids],
+            "document": dict(document),
+        }
+        try:
+            atomic_write_json(path, entry, logger=logger)
+        except Exception:  # noqa: BLE001 — a cache is an optimisation
+            logger.warning(
+                "[Verification] the judgment chunk cache could not be "
+                "written: %s",
+                path,
+                exc_info=True,
+            )
+
     def _query_judgment_prompts(
         self, chunks: List[Tuple[str, List[str]]],
     ) -> Dict[str, Any]:
@@ -18360,6 +18484,12 @@ class Orchestrator:
         chunks that already came back whole keep their verdicts.  The
         round is not started over because one chunk was bad — that is
         the whole point of the chunking.
+
+        A chunk that has already been judged **in this round** is not
+        asked again: its conclusion is on disk (see the cache above),
+        it is checked against the chunk contract once more, and it is
+        used as it is.  That is what makes an interrupted judgment
+        resumable instead of a three-hour question asked twice.
 
         The round's report is assembled by the **framework**: the
         entries are the chunks' entries, the outer verdict is derived
@@ -18374,8 +18504,16 @@ class Orchestrator:
         parts: List[Optional[Mapping[str, Any]]] = []
         failures: List[JudgmentChunkFailed] = []
         for prompt, ids in chunks:
+            chunk_ids = list(ids)
+            cached = self._judgment_chunk_cache_read(prompt, chunk_ids)
+            if cached is not None:
+                # This chunk was already judged in this round: its
+                # conclusion is on disk, so the model is not asked
+                # again.
+                parts.append(cached)
+                continue
             try:
-                parts.append(self._query_judgment_chunk(prompt, list(ids)))
+                part = self._query_judgment_chunk(prompt, chunk_ids)
             except JudgmentChunkFailed as failure:
                 # The chunk is recorded and the round goes on to the
                 # next one: the other chunks were going to be asked
@@ -18384,6 +18522,12 @@ class Orchestrator:
                 # checked once every chunk has been asked.
                 failures.append(failure)
                 parts.append(None)
+                continue
+            # The chunk came back whole, so it is written down before
+            # the next chunk is asked: an interruption from here on
+            # costs the round only what it has not paid for yet.
+            self._judgment_chunk_cache_write(prompt, chunk_ids, part)
+            parts.append(part)
 
         if failures:
             # The round's evidence: which verdicts never came back, and
