@@ -758,13 +758,16 @@ class TestStartVerificationAutoFix:
 
         delegated = {"called": False, "kwargs": None}
 
-        def fake_auto_loop(plan_id_, plan_dir_, project_dir, max_rounds=None, tool=None, start_round=1):
+        def fake_auto_loop(plan_id_, plan_dir_, project_dir, max_rounds=None, tool=None, start_round=1, resumed=None):
             delegated["called"] = True
             delegated["kwargs"] = {
                 "plan_id": plan_id_,
                 "max_rounds": max_rounds,
                 "tool": tool,
                 "start_round": start_round,
+                # 2026-12-24: the endpoint's own "is this round a
+                # resume?" answer rides along with the round number.
+                "resumed": resumed,
             }
             # Simulate a successful run by setting terminal state.
             _verification_legacy_state[plan_id_] = {
@@ -800,6 +803,10 @@ class TestStartVerificationAutoFix:
         assert delegated["kwargs"]["start_round"] == 2, (
             f"after a failed Round 1, /start must enter the auto-loop at "
             f"Round 2; got start_round={delegated['kwargs']['start_round']}"
+        )
+        assert delegated["kwargs"]["resumed"] is False, (
+            "a plan whose last round really finished is not a resume — the "
+            f"endpoint said {delegated['kwargs']['resumed']!r}"
         )
         assert delegated["kwargs"]["max_rounds"] == DEFAULT_MAX_VERIFICATION_ROUNDS
 
@@ -890,7 +897,7 @@ class TestStartVerificationAutoFix:
 
         delegated = {"called": False, "start_round": None}
 
-        def fake_auto_loop(plan_id_, plan_dir_, project_dir, max_rounds=None, tool=None, start_round=1):
+        def fake_auto_loop(plan_id_, plan_dir_, project_dir, max_rounds=None, tool=None, start_round=1, resumed=None):
             delegated["called"] = True
             delegated["start_round"] = start_round
             _verification_legacy_state[plan_id_] = {
