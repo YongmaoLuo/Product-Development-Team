@@ -72,6 +72,18 @@
 
 ### 修复
 
+- **已经收尾的计划不会再被恢复逻辑重新排队、也不会被误 reopen
+  （`backend/verification_loop.py`、`backend/routes/verification.py`、
+  `backend/server.py`）。**
+  开机恢复在重新排队关机 checkpoint 前先读计划相位，相位读不出来时按失败关闭
+  处理；只有 `verification_running` / `verification_repairing` /
+  `verification_rerunning` / `queued` 允许重新排队，终态计划不再被当作恢复中的
+  运行行加载。相位落到 `completed` 时，仍非终态的 `plan_verification` 行会按
+  语义结论收尾，不再一直挂成运行中。`reset_rounds` 与 `start` 对 `completed` /
+  `archived` 计划默认返回 409 `plan_completed`，只有在显式发送
+  `reopen_completed=true` 时才放行；准入判断与路由 CAS 里那条无条件的
+  `completed` 来源相位已移除。
+
 - **跨轮交接不再把需要的轮次扔掉（`backend/routes/verification.py`）。**
   飞书卡片每一轮都显示「复用判断：复用 0 条」，每一轮验证点都被重新派了一遍。
   根因在**交接**这一侧，不在复用判据：`routes.verification._write_worker_resume_verdicts`
@@ -2032,7 +2044,7 @@
   未恢复的；挨着它的*门禁*则可能因为本分支的合同在合并中胜出而转绿、或者
   冻结基线被前移。那边的门禁转绿并不等于元素回来了。**
 
-  - *本分支侧 ——* `backend/verification_loop.py:2053`
+  - *本分支侧 ——* `backend/verification_loop.py:2212`
     （`_update_plan_state_to_terminal`）不在合并后的树里。它把轮次的终态判决
     写在状态权威之外的 `plan_routing.verification` 上。**不恢复**：恢复它等于
     在 `state_authority.apply` / `bootstrap_plan` 之外写 `plan_routing.verification`，
@@ -2146,11 +2158,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3248`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3257`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3350`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3359`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

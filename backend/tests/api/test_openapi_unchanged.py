@@ -866,7 +866,7 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（本次）：快照文件规范形式的指纹 `4d354e7f…`，与线上 app 实际发布的
 #: schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "4d354e7f215d204e761d2b20d9dd6c814098bb120ce4b1222ce42e1148c0e12d"
+BASELINE_FINGERPRINT = "0e292dde71e33739108ceec5f271ee59a76d561ac27fce7d5484ceacd8f58768"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

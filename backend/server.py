@@ -4621,6 +4621,23 @@ class StartVerificationRequest(BaseModel):
     #: compatibility question about operators outside the repo, not
     #: about callers inside it.
     max_parallel: Optional[int] = 1
+    #: 2026-12-24 (the terminal-state incident): the explicit opt-in that
+    #: lets a start reach a plan whose phase is ``completed`` (or
+    #: ``archived``).
+    #:
+    #: A plan at ``completed`` is a plan that is DONE — its verification
+    #: passed, its finishing stage ran, its work was merged.  Starting a
+    #: verification round on it is not a no-op: the round runs, it writes
+    #: a verdict, and the plan's own state machine is moved off the
+    #: terminal phase it was resting on.  So the endpoint refuses such a
+    #: plan by default (409 ``plan_completed``) and this flag is the way
+    #: an operator says "yes, reopen it" on purpose.
+    #:
+    #: ``False`` (the default) is the safe answer: a plan that is done
+    #: stays done unless somebody says otherwise.  ``True`` re-opens the
+    #: plan for another round and is written to the log with the plan id
+    #: and the phase that was re-opened.
+    reopen_completed: bool = False
 
 
 class TaskDeltaRequest(BaseModel):
@@ -4778,6 +4795,27 @@ class ResetRoundsRequest(BaseModel):
     #: ``value - 1`` so ``/start``'s ``next_round = counter + 1`` lands
     #: on exactly this round. Must not exceed the immutable cap.
     reset_round_to: Optional[int] = Field(default=None, ge=1, le=1000)
+    #: 2026-12-24 (the terminal-state incident): the explicit opt-in that
+    #: lets a reset reach a plan whose phase is ``completed`` (or
+    #: ``archived``).
+    #:
+    #: A reset is a *budget* reset — it rewinds the round counter and
+    #: leaves the row ``pending`` — and on a plan that is already done it
+    #: is the first half of a resurrection: the next ``/start`` then runs
+    #: a fresh round against a plan whose work was merged long ago.  So
+    #: the endpoint refuses such a plan by default (409
+    #: ``plan_completed``) and this flag is how an operator says "yes,
+    #: reopen it" on purpose.
+    #:
+    #: ``False`` (the default) keeps the safe answer: a plan that is
+    #: done stays done.  ``True`` re-opens the plan for another batch of
+    #: rounds and is written to the log with the plan id and the phase
+    #: that was re-opened.
+    #:
+    #: A plan at the ``failed`` phase is NOT affected: the operator
+    #: escape hatch for a failed plan is this very endpoint, and it stays
+    #: open.
+    reopen_completed: bool = False
 
 
 class ExecutionStatusResponse(BaseModel):

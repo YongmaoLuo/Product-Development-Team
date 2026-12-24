@@ -502,12 +502,18 @@ def _teardown(proc: subprocess.Popen, log_handle: Any) -> None:
             pass
 
 
-def _run_cli(base_url: str, plan_id: str, workdir: Path) -> subprocess.CompletedProcess:
+def _run_cli(
+    base_url: str, plan_id: str, workdir: Path,
+    *, reopen_completed: bool = False,
+) -> subprocess.CompletedProcess:
     """走**真的 CLI 入口**启动这一轮验证。
 
     ``python -m backend.cli verification verify <plan_id>`` 自己通过
     ``PDT_API_BASE_URL`` 找到后端，自己发 ``POST
     /api/verification/{id}/start``。CLI 与 HTTP 之间没有替身。
+
+    ``reopen_completed`` 把 ``--reopen-completed`` 传给 CLI：已经收尾的
+    计划默认被 409 ``plan_completed`` 拒绝，只有显式 opt-in 才重新打开。
     """
     env = dict(os.environ)
     env.update({
@@ -517,8 +523,13 @@ def _run_cli(base_url: str, plan_id: str, workdir: Path) -> subprocess.Completed
             str(BACKEND_DIR), str(PROJECT_ROOT), env.get("PYTHONPATH", ""),
         ]),
     })
+    command = [
+        str(VENV_PYTHON), "-m", "backend.cli", "verification", "verify", plan_id,
+    ]
+    if reopen_completed:
+        command.append("--reopen-completed")
     return subprocess.run(
-        [str(VENV_PYTHON), "-m", "backend.cli", "verification", "verify", plan_id],
+        command,
         cwd=str(PROJECT_ROOT),
         env=env,
         capture_output=True,
@@ -803,7 +814,11 @@ def test_the_facts_reach_the_parent_and_a_restart_does_not_replay_them(
             )
 
             # 重启之后**接着往下派**的那一轮：还是走 CLI 入口。
-            cli2 = _run_cli(base_url, plan_id, workdir)
+            # 计划此刻已经收尾（phase=completed），所以这一轮要显式 opt-in
+            # 重新打开 —— 默认路径对已收尾计划是 409 plan_completed。
+            cli2 = _run_cli(
+                base_url, plan_id, workdir, reopen_completed=True,
+            )
             assert cli2.returncode == 0, (
                 "the CLI entry refused the continued dispatch: "
                 f"rc={cli2.returncode}\nstdout={cli2.stdout}\nstderr={cli2.stderr}"

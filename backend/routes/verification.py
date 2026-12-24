@@ -678,6 +678,67 @@ def _archived_plan_response(plan_dir: Path):
     return None
 
 
+#: Phases a verification start/reset may not touch by default: the plan is
+#: closed (``completed``) or archived (``archived``).  ``failed`` is NOT
+#: here — the operator escape hatch for a failed plan is reset_rounds and
+#: it stays open; ``stopped`` keeps its existing behaviour.
+_TERMINAL_REOPEN_GUARDED_PHASES = frozenset({"completed", "archived"})
+
+
+def _closed_plan_reopen_gate(
+    plan_id: str,
+    plan_dir: Path,
+    *,
+    reopen_completed: bool,
+    endpoint: str,
+):
+    """Refuse a start/reset on a closed plan unless ``reopen_completed``.
+
+    Returns a ``409 {"error": "plan_completed", ...}`` response when the
+    plan's current phase is ``completed`` or ``archived`` and the caller
+    did not opt in with ``reopen_completed=true``; returns ``None`` when
+    the request may proceed.
+
+    A phase read failure is NOT allowed to forbid the request: the
+    downstream repository / admission gates still enforce their own
+    phase predicates, and inventing a refusal from an unreadable row
+    would turn a read hiccup into an outage.  The failure is logged.
+
+    When the caller DID opt in, the reopen is written to the log with
+    the plan id, endpoint and phase — that is the audit trail for the
+    one path that can move a done plan back into work.
+    """
+    try:
+        phase = _server.PlanState(plan_dir).get_current_phase()
+    except Exception:  # noqa: BLE001 — read failure falls through to downstream gates
+        _server.logger.exception(
+            "[verification_reopen_guard] could not read current phase for "
+            "plan=%s endpoint=%s", plan_id, endpoint,
+        )
+        return None
+    if phase not in _TERMINAL_REOPEN_GUARDED_PHASES:
+        return None
+    if reopen_completed:
+        _server.logger.warning(
+            "[verification_reopen] plan=%s endpoint=%s phase=%s "
+            "reopen_completed=true — operator re-opened a closed plan",
+            plan_id, endpoint, phase,
+        )
+        return None
+    return JSONResponse(
+        status_code=409,
+        content={
+            "error": "plan_completed",
+            "detail": (
+                f"plan {plan_id} is closed (phase={phase}); "
+                "已收尾的计划需显式 reopen — send reopen_completed=true "
+                "to re-open it on purpose"
+            ),
+            "current_phase": phase,
+        },
+    )
+
+
 def _ensure_verification_plan(plan_id: str) -> None:
     """Reject archived plans before any SQLite mutation."""
     from state_machine.db.archive_scan import CUTOFF_2026_08_05, classify_plan
@@ -2574,6 +2635,12 @@ def start_verification(
     **DEPRECATED (2026-12-08) — use**
     ``POST /api/plan/{plan_id}/lifecycle/start``.
 
+    Terminal-plan guard (2026-12-24): a plan whose phase is ``completed``
+    or ``archived`` is refused with ``409 {"error": "plan_completed"}``
+    unless the body sends ``reopen_completed=true`` (which logs a warning
+    naming the plan, endpoint and phase).  ``failed`` and ``stopped``
+    keep their existing behaviour.
+
     This endpoint names the side in its URL, so a caller has to know
     whether it wants the execution side or the verification side before
     it can pick one. The facade says "start this plan" and the backend
@@ -2594,6 +2661,23 @@ def start_verification(
     plan_dir = _server._plan_dir(plan_id)
     if not plan_dir.exists():
         raise HTTPException(404, {"error": "Plan not found", "detail": "The requested plan does not exist."})
+
+    # 2026-12-24 (the terminal-state incident): a plan whose phase is
+    # ``completed`` / ``archived`` is CLOSED.  Starting a round on it is
+    # not a no-op — it writes a verdict and moves the plan off its
+    # terminal phase — so the default answer is 409 ``plan_completed``,
+    # and only an explicit ``reopen_completed=true`` re-opens it.  The
+    # gate sits before any worktree/branch work so a refusal touches
+    # nothing on disk.
+    _reopen_completed = bool(getattr(req, "reopen_completed", False))
+    _reopen_refusal = _closed_plan_reopen_gate(
+        plan_id,
+        plan_dir,
+        reopen_completed=_reopen_completed,
+        endpoint="POST /api/verification/{plan_id}/start",
+    )
+    if _reopen_refusal is not None:
+        return _reopen_refusal
 
     # --- The stopping gate ---------------------------------------------
     # A plan that is being stopped cannot be started.  The stop is a
@@ -3039,7 +3123,6 @@ def start_verification(
         "verification_failed",
         "verification_loop_stopped",
         "verification_passed",
-        "completed",
         "failed",
         "stopped",
         # 2026-10-22: a plan parked in the REPAIR half of the loop is
@@ -3115,6 +3198,14 @@ def start_verification(
     # 贡献，admission 链与 CAS 才能逐项对齐。
     _source_phases = _source_phases + (
         ("queued",) if _queued_source else ()
+    )
+    # 2026-12-24 (the terminal-state incident): ``completed`` / ``archived``
+    # are closed phases.  They enter the source set ONLY when the caller
+    # explicitly opted in with ``reopen_completed=true`` (the 409 gate
+    # above already refused the default path).  See the CAS tuple below:
+    # the same conditional appears there so the two gates cannot drift.
+    _source_phases = _source_phases + (
+        (("completed", "archived") if _reopen_completed else ())
     )
 
     # --- The admission: the phase first, the executor second ---------
@@ -3358,7 +3449,6 @@ def start_verification(
                 "verification_failed",
                 "verification_loop_stopped",
                 "verification_passed",
-                "completed",
                 "failed",
                 "stopped",
                 "verification_repairing",
@@ -3442,6 +3532,15 @@ def start_verification(
             + (
                 ("queued",)
                 if _queued_source
+                else ()
+            )
+            # 2026-12-24 (the terminal-state incident): closed phases are
+            # reachable only when the request explicitly opted in with
+            # ``reopen_completed=true`` — same conditional as
+            # ``_source_phases`` above.
+            + (
+                ("completed", "archived")
+                if _reopen_completed
                 else ()
             ),
             "verification_running",
@@ -4784,6 +4883,12 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
     reason, and the in-memory state is re-synced so the next ``/start``
     is admitted instead of 409-ing on a stale "already running" flag.
 
+    Terminal-plan guard (2026-12-24): a plan whose phase is ``completed``
+    or ``archived`` is refused with ``409 {"error": "plan_completed"}``
+    unless the body sends ``reopen_completed=true`` (which logs a warning
+    naming the plan, endpoint and phase).  A ``failed`` phase is NOT
+    blocked — this endpoint remains the escape hatch for failed plans.
+
     Operator-only by convention (matches ``/start`` and ``/stop`` — no
     extra auth gate). Returns
     ``{"plan_id", "round" (stored counter), "restart_at_round",
@@ -4799,6 +4904,22 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
             {"error": "missing_body",
              "detail": "send {} (defaults) or {\"reset_round_to\": <int>"},
         )
+
+    # 2026-12-24 (the terminal-state incident): a reset is the first half
+    # of a resurrection — rewind the counter, then /start runs a fresh
+    # round against a plan that is already done.  Refuse a closed plan
+    # (``completed`` / ``archived``) by default with 409
+    # ``plan_completed``; ``reopen_completed=true`` is the explicit opt-in
+    # (logged).  A ``failed`` phase is untouched by this gate: reset is
+    # the operator escape hatch for a failed plan.
+    _reopen_refusal = _closed_plan_reopen_gate(
+        plan_id,
+        plan_dir,
+        reopen_completed=bool(getattr(req, "reopen_completed", False)),
+        endpoint="POST /api/verification/{plan_id}/reset_rounds",
+    )
+    if _reopen_refusal is not None:
+        return _reopen_refusal
 
     # 2026-08-25: hard cap — refuse new_max_rounds above the
     # plan's *original* cap. We read the current value out of the
