@@ -960,6 +960,61 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VerificationPlanDeltaRequest": {
+        "description": "``POST /api/verification-plan/{plan_id}/delta``'s body.\n\n\u4e24\u4e2a\u52a8\u4f5c\uff0c\u4e0e\u4efb\u52a1\u4fa7\u7684 ``verification_plan_delta`` \u5951\u7ea6\u540c\u5f62\uff08\u89c1\n:mod:`verification_plan_delta`\uff09\uff1a\n\n  * ``add``     \u2014\u2014 \u65b0\u589e\u4e00\u6761\u9a8c\u8bc1\u70b9\u3002\u5fc5\u987b\u5e26 ``title`` \u4e0e ``reason``\n    \uff08\"\u65b0\u589e\u5fc5\u987b\u6709\u4f9d\u636e\"\uff09\uff1b``verification_method`` /\n    ``verification_phase`` / ``priority`` / ``expected_result`` /\n    ``related_prd_criteria`` / ``covers_paths`` \u7b49\u5b57\u6bb5\u6309\n    :func:`verification_plan_delta.apply_delta` \u7684\u53e3\u5f84\u53d6\u7528\u3002\n  * ``obsolete`` \u2014\u2014 \u4f5c\u5e9f\u4e00\u6761\u5df2\u6709\u9a8c\u8bc1\u70b9\uff08``id`` + ``reason``\uff09\u3002**\u6807\u8bb0**\n    \u4e0d\u5220\u9664\uff0c\u539f\u6761\u76ee\u81ea\u5df1\u7684\u5b57\u6bb5\u4e00\u4e2a\u5b57\u90fd\u4e0d\u52a8\u3002\n\n\u8bd5\u56fe**\u4fee\u6539**\u5df2\u6709\u9a8c\u8bc1\u70b9\uff08\u5728 ``add`` \u91cc\u590d\u7528\u5b83\u7684 id\uff09\u4f1a\u88ab\u62d2\u7edd\u5e76\u8bb0\u8fdb\n``rejected_modifications``\uff0c\u4e0d\u4f1a\u88ab\u6267\u884c\u3002\n\n``round`` \u662f\u5199\u8fdb ``added_round`` / ``obsoleted_round`` \u7684**\u5ba1\u8ba1\u8f6e\u6b21**\u3002\n\u7701\u7565\u6216\u7ed9 0 \u65f6\u53d6\u8ba1\u5212\u5f53\u524d\u7684\u8f6e\u6b21\uff08``plan_verification.round``\uff09\uff0c\u518d\u9000\u4e0d\u5230\n\u5c31\u7528 1\u3002\n\n``target_paths`` \u662f**\u672c\u8f6e\u6539\u52a8\u7684\u6587\u4ef6**\u7684\u5e76\u96c6\uff08\u4efb\u52a1\u7684 ``files_to_modify``\uff09\u3002\n\u7ed9\u4e86\u5b83\uff0c``code_review`` \u70b9\u540d\u7684\u5ba1\u67e5\u5bf9\u8c61\u5fc5\u987b**\u843d\u5728\u672c\u8f6e\u6539\u52a8\u8303\u56f4\u5185**\uff1b\n\u4e0d\u7ed9\u5c31\u53ea\u8dd1\u300c\u70b9\u540d\u300d\u8fd9\u4e00\u6761\u89c4\u5219\u3002\n\n``project_dir`` \u662f\u4ed3\u5e93\u6839\u3002\u663e\u5f0f\u7ed9\u7684**\u4f18\u5148\u4e8e**\u8ba1\u5212\u81ea\u5df1\u5173\u8054\u7684\u90a3\u68f5 checkout\n\uff08``plan_execution.project_dir``\uff09\u3002\u5b83\u53ea\u7528\u4e8e\u300c\u70b9\u540d\u7684\u8def\u5f84\u5fc5\u987b\u5728\u4ed3\u5e93\u91cc\u771f\u5b9e\n\u5b58\u5728\u300d\u8fd9\u6761\u68c0\u67e5 \u2014\u2014 \u62ff\u4e0d\u5230\u5c31\u964d\u7ea7\u4e3a\u5f62\u72b6\u68c0\u67e5\uff0c**\u4e0d**\u62d2\u7edd\u8bf7\u6c42\u3002",
+        "properties": {
+          "add": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Add",
+            "type": "array"
+          },
+          "obsolete": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Obsolete",
+            "type": "array"
+          },
+          "project_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Dir"
+          },
+          "round": {
+            "default": 0,
+            "title": "Round",
+            "type": "integer"
+          },
+          "target_paths": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Paths"
+          }
+        },
+        "title": "VerificationPlanDeltaRequest",
+        "type": "object"
+      },
       "_ExecutionStatusResponse": {
         "description": "The status answer, plus the provenance of that answer.\n\n``data_source`` says where the answer came from: ``state_db`` when\nit was assembled from the durable ``plan_execution`` row, and\n``default`` when the library really holds no row for this plan and\nthe answer is the empty default.\n\nThe field exists because the two answers used to look alike.  A\nreader that got ``status=not_started`` with every other field null\ncould not tell \"this plan never ran\" from \"this process knows\nnothing about this plan\" \u2014 and the second one is what a run that\nwas dying looked like.\n\n``data_source_detail`` is the same provenance in facts rather than\nin a word: the database by path and by inode, the moment the read\nopened it, the row it found (by rowid and by the row's own stamp)\nand the verdict of the integrity check that ran before the row was\ntrusted.  The kind alone is not enough inside a round that restarts\nthe service: two instances can read two different snapshots of the\nsame file, and a reader that cannot tell the snapshots apart\ncannot tell which run it is being told about.\n\nDeclared as a subclass of the server's own model rather than as an\nedit to it: the server module owns the shared response models, and\na route-local subclass inherits every field it already had \u2014 the\nstatus vocabulary, the pause fields \u2014 without a second place to\nkeep them in sync.",
         "properties": {
@@ -4628,6 +4683,61 @@
           }
         },
         "summary": "Get Verification Plan"
+      }
+    },
+    "/api/verification-plan/{plan_id}/delta": {
+      "post": {
+        "description": "\u4f5c\u5e9f\u4e00\u6761\u9a8c\u8bc1\u70b9 + \u65b0\u589e\u4e00\u6761\uff08\u64cd\u4f5c\u8005\u9a71\u52a8\u7684\u589e\u91cf\uff09\u3002\n\nArgs:\n    plan_id: \u8ba1\u5212 id\u3002\n    req: ``{\"add\": [...], \"obsolete\": [...], \"round\": 0,\n        \"target_paths\": [...], \"project_dir\": \"...\"}``\u3002\u4e24\u4e2a\u5217\u8868\u90fd\u53ef\u4ee5\n        \u4e3a\u7a7a\uff0c\u4f46**\u4e0d\u80fd\u540c\u65f6\u4e3a\u7a7a**\uff08\u7a7a\u589e\u91cf \u2192 400\uff0c\u4ec0\u4e48\u90fd\u4e0d\u505a\uff09\u3002\n\nReturns:\n    200 ``{\"plan_id\", \"added\", \"obsoleted\", \"rejected_additions\",\n    \"rejected_obsoletes\", \"rejected_modifications\",\n    \"rejected_definitionless\", \"allocated_vp_ids\", \"is_empty\"}``\u3002\n\n    ``added`` / ``obsoleted`` \u63cf\u8ff0\u7684\u662f**\u843d\u76d8\u540e**\u8fd8\u7ad9\u5f97\u4f4f\u7684\u90a3\u4e9b\u6761\u76ee\n    \uff08\u4e0e :func:`verification_plan_delta.apply_delta` \u7684\u6458\u8981\u540c\u5f62\uff09\u3002\n    ``rejected_*`` \u662f\u88ab\u62d2\u7684\u6761\u76ee\u4e0e\u539f\u56e0 \u2014\u2014 **\u5982\u5b9e\u8fd4\u56de**\uff1a\u4e00\u6761\u5224\u636e\u5199\u9519\u7684\n    \u9a8c\u8bc1\u70b9\u88ab\u62a4\u680f\u6321\u4e0b\u6765\u65f6\uff0c\u64cd\u4f5c\u8005\u5fc5\u987b\u770b\u5f97\u89c1\"\u5b83\u88ab\u6321\u4e86\u3001\u4e3a\u4ec0\u4e48\"\uff0c\u800c\u4e0d\u662f\n    \u770b\u89c1\u4e00\u4e2a\u5b89\u9759\u7684 200\u3002\u54cd\u5e94\u91cc**\u6ca1\u6709**\u4efb\u4f55\u7edd\u5bf9\u8def\u5f84\u3002\n\nRaises:\n    HTTPException: 400 ``Invalid plan id``\uff08\u8ba1\u5212 id \u975e\u6cd5\u6216\u6307\u5411\u8ba1\u5212\u6839\n        \u4e4b\u5916\uff09\uff1b404 ``plan_not_found``\uff08\u8ba1\u5212\u76ee\u5f55\u4e0d\u5b58\u5728\uff09\uff1b404\n        ``verification_plan_not_found``\uff08\u76ee\u5f55\u5728\uff0c\u673a\u5668\u9a8c\u8bc1\u8ba1\u5212\u4e0d\u5728\uff09\uff1b\n        409 ``verification_round_running``\uff08\u9a8c\u8bc1\u8f6e\u6b63\u5728\u8dd1\uff09\uff1b400\n        ``empty_delta``\uff08\u4e24\u4e2a\u5217\u8868\u90fd\u7a7a\uff09\uff1b400 ``delta_rejected``\uff08\u89e3\u6790\n        \u9636\u6bb5\u5c31\u62d2\u4e86\u6761\u76ee \u2014\u2014 **\u4e00\u4e2a\u5b57\u8282\u90fd\u4e0d\u843d\u76d8**\uff09\uff1b409\n        ``plan_changed_during_delta``\uff08\u8ba1\u5212\u5728\u8bc4\u4f30\u671f\u95f4\u88ab\u6539\u5199\uff09\uff1b500\n        ``verification_plan_delta_failed``\uff08\u843d\u76d8\u5931\u8d25\uff09\u3002",
+        "operationId": "apply_verification_plan_delta_api_verification_plan__plan_id__delta_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VerificationPlanDeltaRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Apply Verification Plan Delta"
       }
     },
     "/api/verification-plan/{plan_id}/generate": {
