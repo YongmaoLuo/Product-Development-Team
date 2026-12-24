@@ -16415,6 +16415,93 @@ def _make_repair_on_complete(
                         len(_pending_in_db),
                     )
                     _new_repair = _pending_in_db
+
+                # 2026-12-24 — a repair-task generation FAILURE is not
+                # convergence, and this callback used to read it as one.
+                #
+                # The main loop checks ``repair_generation_error`` BEFORE
+                # it reads an empty repair list as "nothing to repair".
+                # This callback did not, so a generation failure (the LLM
+                # call died, or it replied with nothing usable) fell
+                # through to the "no repair tasks" dead end below: the
+                # plan was routed to ``executing``, the executor found
+                # nothing to run, the chain came back here, and the round
+                # budget ran out with a verdict that named the budget
+                # instead of the fault.
+                #
+                # The ORDER is the main loop's own: the DB's pending RP-*
+                # tasks are merged into ``_new_repair`` FIRST, so a queue
+                # that still holds repair work is drained rather than
+                # retried.  Only a round that ends with no repair work at
+                # all, that carries a generation error, and that is not a
+                # pure VP split takes this branch — a split round has an
+                # empty repair list for an entirely different reason, and
+                # its children still need a round.
+                _gen_error = _result.get("repair_generation_error")
+                if (
+                    not _new_repair
+                    and _gen_error
+                    and not _round_is_pure_split(_result)
+                ):
+                    _server.logger.warning(
+                        "[Auto-Verification] Post-repair round %d: "
+                        "repair-task generation FAILED (not a "
+                        "convergence) — retrying the round instead of "
+                        "routing to executing plan=%s",
+                        _next_round, plan_id,
+                    )
+                    # The round's own record says why the round ended.
+                    _gen_state = _server._legacy_round_record(plan_id)
+                    if _gen_state:
+                        _gen_state["stop_reason"] = (
+                            "repair_generation_failed"
+                        )
+                        _gen_state["repair_generation_error"] = _gen_error
+                        _gen_state["updated_at"] = (
+                            datetime.now().isoformat()
+                        )
+                    # The main loop's rule for the same event: a
+                    # generation failure that was an ANSWER, not a
+                    # fault, needs a human now — retrying asks the model
+                    # the same question and gets the same answer.  Only
+                    # ``empty_parse`` asks; a ``call_failed`` round
+                    # (timeout / outage / empty reply) is transient and
+                    # keeps today's behaviour.
+                    if (
+                        _result.get("repair_generation_error_kind")
+                        == "empty_parse"
+                    ):
+                        _ask_human_about_unusable_repair(
+                            _new_orch, plan_dir, _next_round,
+                            _result, _report,
+                        )
+                    # Recorded, not terminal: the chain is still working
+                    # this plan, so the routing row stays where it is.
+                    _repair_generation_failed(
+                        plan_id, _gen_error,
+                        round_token=_instance_token,
+                    )
+                    if _next_round >= _new_max:
+                        # The budget is spent.  Ask before the terminal
+                        # write, so the operator is handed a decision
+                        # rather than a closed plan.
+                        _ask_human_about_repair_budget_exhausted(
+                            plan_dir, _new_max, _gen_error,
+                            _result.get("repair_generation_error_kind"),
+                            _next_round,
+                        )
+                        _record_terminal(
+                            "loop_stopped", "max_rounds_reached",
+                            token=_instance_token,
+                        )
+                        _instance_terminal = True
+                        return
+                    # Retry: re-enter verification for the next round.
+                    # The re-entry resumes (resume=True re-runs only the
+                    # failed VPs) and the generation is attempted again;
+                    # the round budget bounds the retries.
+                    return _on_repair_complete(0)
+
                 if _new_repair:
                     _server.logger.info(
                         "[Auto-Verification] Post-repair round %d "
@@ -16497,6 +16584,50 @@ def _make_repair_on_complete(
                         )
                         _on_repair_complete(0)
                 else:
+                    # 2026-11-22（与主循环对齐）：本轮确实有失败项、却一条
+                    # 修复任务都没有 —— 这不是「没什么要修的」，而是「有失败
+                    # 却没人把它变成任务」。
+                    #
+                    # 以前这两种情况走的是同一条路：回到 ``executing``，让
+                    # 执行器去排空剩下的工作。执行器发现没活可干，退出来，
+                    # 链子又回到验证 —— 一个静默的空转闭环：计划永远不收敛，
+                    # 也永远不说为什么。主循环早已把这两件事分开，这里跟上。
+                    _has_failures, _failure_text = _round_failure_summary(
+                        _new_orch, _report, _result,
+                    )
+                    if _has_failures:
+                        # orchestrator 自己给的 stop_reason（比如
+                        # ``same_failure_repeated_after_max_attempts``）比
+                        # 这条通用理由具体，但它只写进日志：写进行上的那个
+                        # 理由是「有失败、却没人把它们变成任务」—— 这才是
+                        # 操作者要回答的问题。
+                        _own_reason = _result.get("stop_reason")
+                        _server.logger.warning(
+                            "[Auto-Verification] Post-repair round %d: "
+                            "%s、0 条修复任务 —— 交给人工裁定"
+                            "（orchestrator 自己给的 stop_reason：%s）",
+                            _next_round, _failure_text,
+                            _own_reason or "（没有）",
+                        )
+                        _ask_human_about_dead_end_without_repair(
+                            _new_orch, plan_dir, _next_round,
+                            _failure_text,
+                        )
+                        _dead_end_terminal(
+                            plan_id,
+                            FAILURES_WITHOUT_REPAIR_TASKS_STOP_REASON,
+                            # 这是一条**终态**：链条到此为止，等人来裁。
+                            # 继续回 executing 只会再空转一圈。
+                            chain_ending=True,
+                            # 不回滚到 queued：计划停在 verification
+                            # 这一族里，等着被重启或被人工接手。
+                            rollback_to_ready=False,
+                            round_token=_instance_token,
+                        )
+                        _instance_terminal = True
+                        return
+                    # 没有失败项 —— 「没什么要修的」，走排空路由（下面）。
+                    #
                     # 2026-09-17 — same treatment as
                     # the main loop's dead end: "原本就已经跳到了
                     # taskready，你直接去跳到那个 executing 状态…
