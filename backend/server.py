@@ -6776,6 +6776,115 @@ def _clear_stale_graceful_shutdown_marker() -> None:
         )
 
 
+def _delegated_verification_round(plan_id: str) -> Optional[int]:
+    """The round number a delegated round had reached, or ``None``.
+
+    The **row** is the authority on which round was in flight; the
+    legacy record holds a copy of it, seeded when the round was started
+    and re-asserted at every round start.  The copy is read first
+    because it costs nothing, and the row is read only when the copy is
+    missing -- this runs on the shutdown path, where a read that can
+    block is a read that should not happen unless it has to.
+
+    ``None`` is a legitimate answer: the checkpoint's
+    ``verification_round`` is a *fallback* for the row, never a
+    substitute for it, and a plan whose round cannot be found is still
+    a plan whose checkpoint says the server went down under it.
+
+    Never raises: this runs on the shutdown path, where an exception
+    would cost every remaining plan its checkpoint.
+    """
+    plan_key = str(plan_id)
+    legacy = _verification_legacy_state.get(plan_key)
+    if isinstance(legacy, dict):
+        try:
+            copied = int(legacy.get("verification_round") or 0)
+        except (TypeError, ValueError):
+            copied = 0
+        if copied > 0:
+            return copied
+    try:
+        from verification_loop import _load_verification_row_state
+
+        row = _load_verification_row_state(plan_key)
+    except Exception:  # noqa: BLE001 — the round is a bonus, not the checkpoint
+        return None
+    if not isinstance(row, dict):
+        return None
+    try:
+        value = int(row.get("verification_round") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _verification_checkpoint_state() -> Dict[str, Any]:
+    """The verification records the shutdown checkpoint writer is given.
+
+    The writer picks the plans it stamps by their **own** rule: a
+    record whose ``verification_status`` says the round is in flight.
+    That rule reads the legacy table, so a **delegated** round -- the
+    one whose executor is a child process, and whose in-memory record
+    is the handle record (process / role / epoch / token / plan_dir,
+    and no status string at all) -- was never picked up.  Such a round
+    got no checkpoint, so the next boot found no fresh
+    ``server_shutdown`` checkpoint and did not requeue the plan: the
+    round had to be started by hand.
+
+    So the delegated rounds are **synthesised** here, out of the facts
+    that are actually there:
+
+    * the round is in flight iff its handle's process is still running
+      (:func:`_is_verification_in_flight` -- ``poll()`` is the kernel's
+      own answer).  A handle whose child has exited is not a round in
+      flight, and a finished round gets no checkpoint;
+    * the round's number comes from
+      :func:`_delegated_verification_round`.
+
+    The legacy table is passed through **unchanged**: a legacy round
+    that says ``running`` is written exactly as it always was, with the
+    record it always had.  Only the plans the legacy table does not
+    already answer for get a synthesised record, so this changes
+    nothing for a legacy round.
+
+    The handle table itself is never written to: a handle record stays
+    a handle record (the round facts are not smuggled back into it),
+    and the synthesis happens in a dictionary of its own.
+    """
+    merged: Dict[str, Any] = {}
+    for plan_id, record in _verification_legacy_state.items():
+        if isinstance(record, dict):
+            merged[str(plan_id)] = record
+
+    for plan_id, record in _verification_state.items():
+        if not isinstance(record, dict):
+            continue
+        if _process_of(record) is None:
+            # No process: not a handle record.  A legacy round filed in
+            # the handle table (a stray) is the legacy table's business,
+            # and it was never stamped by this path.
+            continue
+        if not _is_verification_in_flight(record):
+            # The child has exited: the round is over, and a checkpoint
+            # would describe work that is not in flight any more.
+            continue
+        plan_key = str(plan_id)
+        legacy = merged.get(plan_key)
+        if (
+            isinstance(legacy, dict)
+            and legacy.get("verification_status") in _VERIFICATION_IN_FLIGHT_STATUSES
+        ):
+            # The legacy table already answers for this plan: a legacy
+            # round that says "running" is written exactly as it always
+            # was, with its own record and its own round number.
+            continue
+        merged[plan_key] = {
+            "verification_status": "running",
+            "verification_round": _delegated_verification_round(plan_key),
+        }
+    return merged
+
+
 def _shutdown_checkpoint_pass() -> None:
     """Write the shutdown checkpoints, before anything is torn down.
 
@@ -6790,7 +6899,10 @@ def _shutdown_checkpoint_pass() -> None:
     * :func:`shutdown_checkpoint.write_shutdown_checkpoints` -- the
       resume point of every in-flight plan reaches the disk.  A
       checkpoint written after the kill would describe a plan whose
-      process tree is already gone;
+      process tree is already gone.  The verification side of that
+      sweep is :func:`_verification_checkpoint_state`: the legacy
+      rounds plus the **delegated** ones, whose in-memory record is the
+      handle and carries no status string for the writer to read;
     * :func:`_stand_down_shutdown_interrupted_plans` -- the plans this
       shutdown took down are recorded as stopped, which is what the
       watcher reads once the executor is gone.  It comes between the
@@ -6832,7 +6944,7 @@ def _shutdown_checkpoint_pass() -> None:
         from shutdown_checkpoint import write_shutdown_checkpoints
 
         report = write_shutdown_checkpoints(
-            _execution_state, _verification_legacy_state, plan_dir_for=_plan_dir
+            _execution_state, _verification_checkpoint_state(), plan_dir_for=_plan_dir
         )
         if report["failed"]:
             logger.warning(

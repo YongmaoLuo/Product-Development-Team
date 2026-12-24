@@ -430,6 +430,50 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A delegated verification round now gets a shutdown checkpoint, and a
+  judgment chunk's conclusion is kept on disk (`backend/verification_agent.py`,
+  `backend/server.py`).**
+  Two places where an interrupted verification round lost what it had
+  already paid for.
+  **The shutdown checkpoint did not cover the delegated round.** The writer
+  was handed only the legacy in-process round table and picked plans by a
+  `verification_status` of `running`; a delegated round's record is the
+  worker handle (process / role / epoch / token / plan_dir, no status
+  field), so it was skipped, got no `pause_state.json`, and the next boot's
+  recovery scan had nothing to requeue — the round had to be started by
+  hand. `_shutdown_checkpoint_pass` now passes a view that adds the
+  in-flight delegated rounds (their handle's process still running,
+  synthesised `verification_status=running` and the round number read from
+  the record or the row), so a round the server takes down is written down
+  and resumed at the next boot.
+  **The judgment phase's chunk conclusions lived in memory only.** They are
+  written down as each chunk passes `_validate_judgment_chunk`:
+  `judgment_chunk_cache/<sha256(prompt)>.json` under the plan directory, an
+  atomic write carrying the version, the round and the chunk ids. A
+  judgment that is entered again in the same round reads the entry back,
+  re-validates it against the chunk contract, and uses it instead of asking
+  the model again; a changed result changes the prompt hash and therefore
+  does not hit, and another round's entry is not used.
+
+- **A judgment chunk's question is now asked in a session that survives the
+  process that asked it (`backend/verification_agent.py`).**
+  The chunk cache above saves a chunk that came back **whole**; it cannot
+  save one that was still being asked, so a chunk interrupted mid-question
+  had to be asked from nothing again — and on 2026-12-23 one chunk was
+  still running when the SIGTERM arrived.
+  The chunk's question now goes out inside a session whose id is kept in the
+  plan's own sidecar (`.pdt-sessions.json`), through the last two of the
+  stages the executor uses for a task (`agent._make_task_session`): a
+  recorded id names a session that exists and is re-opened (`--resume`),
+  and with nothing recorded the id is **pinned** (derived from the plan,
+  the round and the chunk's prompt hash) and written down **before** the
+  dispatch, so the process that comes next finds it. The key is
+  `judgment:<round>:<sha256(prompt)[:16]>`, so two chunks of one round get
+  two sessions, another round gets its own, and a chunk whose results
+  changed gets a new one. The verdict set is unchanged: a chunk that comes
+  back whole is still checked against the chunk contract by
+  `_validate_judgment_chunk` before it is used.
+
 - **A failed repair-task generation on the post-repair path is retried, not drained (`backend/verification_loop.py`).** When the repair generator broke (a provider call timed out or returned nothing usable) while failures were pending, the orchestrator reported `repair_generation_error` with an empty task list. The main loop had always told that apart from "nothing to repair" — record `repair_generation_failed`, ask a human on `empty_parse`, retry in the next round — but the post-repair callback `_on_repair_complete` read only `repair_tasks`, so a generation failure took the "no repair tasks — routing to executing to drain" dead end: the executor found nothing, the chain looped back, and the round budget ran out under `max_rounds_reached`. The callback now makes the same distinction, in the main loop's own order (pending RP-* repair tasks from the DB are merged first): it records the failure, asks on `empty_parse`, asks before a budget-exhausted terminal, and otherwise re-enters the next round to retry the generation. The same callback's dead end is aligned too: a round that really has failed points but zero repair tasks (and no generation error) now asks a human and closes as `failures_without_repair_tasks` instead of routing to `executing` to drain.
 
 - **A `code_review` verification point must name the file it reviews, and

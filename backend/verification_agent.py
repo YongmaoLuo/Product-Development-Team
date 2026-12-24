@@ -38,6 +38,7 @@ from coding_tool import (
     CodingTool,
     ApiError,
     HardTimeoutError,
+    JsonSession,
     ProviderSlotWaitExpired,
     is_deterministic_local_error,
     # 2026-12-12: the ONE place a provider refusal becomes the typed
@@ -52,6 +53,24 @@ from coding_tool import (
     # 2026-11-02: the heartbeat for a dispatch that waits on a provider
     # (task 9).  Reused as-is — this module does not build a second one.
     _QueryProgressReporter,
+    # 2026-12-24: the reusable-session opt-in.  The judgment chunk's
+    # question goes out inside a session that survives the process that
+    # asked it, so a chunk that was interrupted mid-question is re-asked
+    # in the same conversation instead of from nothing.  See
+    # :meth:`Orchestrator._judgment_chunk_session`.
+    query_json_in_session,
+)
+# 2026-12-24: the per-plan session sidecar.  The judgment phase asks
+# one chunk at a time, and a chunk interrupted mid-question used to be
+# asked from scratch — a round's judgment could cost hours and be
+# thrown away by the SIGTERM at the end of it.  The sidecar carries the
+# chunk's session id across the restart, the same way the executor's
+# per-task sessions do (``agent._make_task_session``).
+from plan_sessions import (
+    persisted_session,
+    persist_session,
+    save_session_id,
+    stable_session_id,
 )
 # 2026-12-12: the exhaustion signal is imported from its own home rather
 # than through ``coding_tool``'s re-exports, so the type this module
@@ -125,6 +144,10 @@ from verification_ci_runner import (
 # 决定：两个写者里少一个带轮转，整个文件就是无上限的。两个写者走同一个
 # ``append_bounded_line``，共用同一把 per-path 锁，所以不会互相撕裂。
 from bounded_log import append_bounded_line
+# 2026-12-24（判定分块缓存）：判定块的结论要落盘，写的姿势与仓库里其它
+# 落盘的东西一样 —— 临时文件 + ``os.replace``，所以一次写到一半被打断不会
+# 留下半个 JSON。
+from utils.atomic_io import atomic_write_json
 from verification_persistence import VerificationPersistenceManager
 from verification_profile import ExecutionProfileGenerator
 from verification_split import SplitDecision
@@ -3833,6 +3856,24 @@ JUDGMENT_CHUNK_MAX_ATTEMPTS = 2
 JUDGMENT_CHUNK_ALLOWED_STATUSES = frozenset(
     set(ALLOWED_STATUSES) | {"PARTIAL"}
 )
+
+#: The directory the judgment chunks are cached in, under the plan's own
+#: directory.
+#:
+#: The plan directory is the one place a chunk's conclusion can live that
+#: outlives the round it was reached in: the worker's sandbox is deleted
+#: when the handle is torn down (``routes.verification`` removes it with
+#: the handle), and the repository's own tree is not this plan's to write
+#: into.  ``plans/`` is not in git either, so nothing here is ever
+#: committed.
+JUDGMENT_CHUNK_CACHE_DIRNAME = "judgment_chunk_cache"
+
+#: The schema version of one cached judgment chunk.
+#:
+#: An entry whose version this code does not know is not read: a cache
+#: is an optimisation, and an entry it cannot understand is worth
+#: nothing.
+JUDGMENT_CHUNK_CACHE_VERSION = 1
 
 #: What the framework writes into a verdict field the model left out.
 #:
@@ -18276,10 +18317,8 @@ class Orchestrator:
 
         for attempt in range(max(1, JUDGMENT_CHUNK_MAX_ATTEMPTS)):
             try:
-                response = self._query_with_heartbeat(
-                    prompt=ask,
-                    system_instruction=VERIFICATION_JUDGMENT_SYSTEM_PROMPT,
-                    phase="judgment",
+                response = self._query_judgment_chunk_in_session(
+                    ask, prompt, chunk_ids,
                 )
             except json.JSONDecodeError as exc:
                 # The answer was not JSON at all — a truncation the
@@ -18348,6 +18387,286 @@ class Orchestrator:
             raw_snippet=last_snippet,
         )
 
+    # ------------------------------------------------------------------
+    # The judgment chunk's session (2026-12-24)
+    # ------------------------------------------------------------------
+    #
+    # A judgment chunk is one question to the model, and on 2026-12-23
+    # one of them ran for hours and was still going when the SIGTERM
+    # arrived.  The chunk cache below saves a chunk that came back
+    # **whole**; it cannot save one that was still being asked.  So the
+    # question itself used to start from nothing every time it was
+    # interrupted: the model re-read the plan, re-read the results, and
+    # the round paid for the same work twice.
+    #
+    # The executor's per-task sessions already solve this shape of
+    # problem (``agent._make_task_session``): the session id is kept in
+    # the plan's own sidecar, so the process that comes next re-opens
+    # the conversation the interrupted one was having.  This is that
+    # function's last two stages -- the sidecar and the pinned id --
+    # for the same reason, on the judgment side.  (Its first stage, the
+    # ``PDT_RESUME_SESSIONS`` recovery mapping, is the executor's own
+    # handoff and has no judgment-side counterpart.)
+
+    def _judgment_chunk_session_key(self, prompt: str) -> str:
+        """The sidecar key one judgment chunk's session is recorded under.
+
+        The key names **this chunk of this round**: the round number
+        (the prompt says nothing about the round it was asked in) and
+        the prompt's hash (the prompt carries the criteria and the
+        results, so a result that changed is a changed key).  Two
+        chunks of one round therefore get two sessions, and the same
+        chunk of a later round gets a third.
+
+        The hash is the one the judgment chunk cache uses
+        (:meth:`_judgment_chunk_cache_path`), so the cache and the
+        session agree on what "this chunk" is.
+        """
+        digest = hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()
+        return "judgment:{}:{}".format(
+            self._judgment_chunk_cache_round(), digest[:16],
+        )
+
+    def _judgment_chunk_session_anchor(self, chunk_ids: Iterable[str]) -> str:
+        """What this session is deciding, in one line.
+
+        A dispatch that **continues** a session sends
+        :data:`coding_tool.RESUME_CONTINUATION_PROMPT` instead of the
+        question -- the question is already in the transcript.  That cue
+        names no task, so the anchor rides with it: without it a
+        resumed session can pick up the wrong conversation, which is
+        what the round-24 verification attempt did (VP-028's attempt
+        came back with a verdict about VP-038).
+        """
+        return "判定第 {} 轮验证点的裁决 chunk：{}".format(
+            self._judgment_chunk_cache_round(),
+            ",".join(str(vp_id) for vp_id in chunk_ids),
+        )
+
+    def _judgment_chunk_session(
+        self, prompt: str, chunk_ids: Iterable[str],
+    ) -> JsonSession:
+        """The session one judgment chunk is asked in.
+
+        Two stages, the executor's last two for a task
+        (:func:`agent._make_task_session`):
+
+        1. **the plan's sidecar** -- a session id an earlier attempt at
+           this chunk recorded.  That session exists, so it is
+           re-opened (``stage="resumed"``);
+        2. **nothing recorded** -- the id is **pinned**: derived from
+           the plan and this chunk, so the first dispatch CREATES the
+           session under it (``stage="pinned"``) and the id is written
+           into the sidecar **before** that dispatch, so the process
+           that comes next finds it.
+
+        Why the pinned id is written **before** the dispatch
+        --------------------------------------------------
+        A chunk that is interrupted mid-question never returns, so the
+        write-back that happens *after* the dispatch never runs.  The
+        record has to be there before the question goes out, or the
+        next process has no id to re-open and would re-pin the same
+        deterministic id with ``--session-id`` -- which asks the CLI to
+        CREATE a session that may already exist.  With the record in
+        place the next process resumes (``--resume``), and a resume of
+        a session that was never created degrades to a fresh session
+        (``coding_tool._resume_or_fresh_session``) rather than failing.
+
+        Nothing here raises.  A missing sidecar, an unreadable one or a
+        sidecar that cannot be written costs the *record* of the id,
+        never the chunk.
+        """
+        key = self._judgment_chunk_session_key(prompt)
+        anchor = self._judgment_chunk_session_anchor(chunk_ids)
+        try:
+            session = persisted_session(self.plan_dir, key)
+        except Exception as exc:  # noqa: BLE001 — a bad record is not a bad chunk
+            logger.warning(
+                "[Verification] the judgment chunk session sidecar could "
+                "not be read (%s); this chunk runs in a fresh session",
+                type(exc).__name__,
+            )
+            session = JsonSession()
+        if session.session_id:
+            # The sidecar names a session that exists: re-open it.
+            session.stage = "resumed"
+        else:
+            plan_id = str(self.plan_dir.name or "")
+            pinned = stable_session_id(plan_id, key) if plan_id else None
+            session.pinned_session_id = pinned
+            session.stage = "pinned" if pinned else None
+            if pinned:
+                try:
+                    save_session_id(self.plan_dir, key, pinned)
+                except Exception as exc:  # noqa: BLE001 — a bad record is not a bad chunk
+                    logger.warning(
+                        "[Verification] the judgment chunk session id could "
+                        "not be recorded (%s); the session is still created "
+                        "under it, but a later process will not find it here",
+                        type(exc).__name__,
+                    )
+        session.resume_anchor = anchor
+        return session
+
+    def _persist_judgment_chunk_session(
+        self, prompt: str, session: Optional[JsonSession],
+    ) -> None:
+        """Write back the session id this chunk's dispatch actually used.
+
+        Called *after* the dispatch rather than before the next one,
+        because the id a later attempt should resume is the one that
+        produced the answer: a provider fallback may have switched it,
+        and a resume that fell back to a fresh session reports the new
+        id.  Persisting on the failure path too is deliberate -- the
+        tool writes the id back into the handle at every dispatch, so a
+        call that raised after dispatching still leaves behind a
+        session that exists and is worth re-asking in.
+        """
+        if session is None:
+            return
+        key = self._judgment_chunk_session_key(prompt)
+        try:
+            persist_session(self.plan_dir, key, session)
+        except Exception as exc:  # noqa: BLE001 — a bad record is not a bad chunk
+            logger.warning(
+                "[Verification] the judgment chunk session id could not be "
+                "written back (%s); the chunk is still judged, but a later "
+                "attempt will not find this session here",
+                type(exc).__name__,
+            )
+
+    def _query_judgment_chunk_in_session(
+        self, ask: str, prompt: str, chunk_ids: Iterable[str],
+    ) -> dict:
+        """Ask one judgment chunk inside its own resumable session.
+
+        ``ask`` is the question that goes out -- the second attempt of
+        a chunk carries the reason it was rejected -- and ``prompt`` is
+        the chunk's **own** prompt, which is what names the session: the
+        retry of a chunk is the same chunk asked again, so it belongs to
+        the same session.  A session per attempt would throw away the
+        transcript the first attempt built.
+
+        The session id is written back after the dispatch, on the
+        failure path too, so a chunk that was interrupted mid-question
+        leaves a session behind that the next attempt can re-open.
+        """
+        # A list, so the anchor's join cannot consume an iterator the
+        # caller still needs for the chunk contract check.
+        chunk_ids = list(chunk_ids)
+        session = self._judgment_chunk_session(prompt, chunk_ids)
+        try:
+            return self._query_with_heartbeat(
+                prompt=ask,
+                system_instruction=VERIFICATION_JUDGMENT_SYSTEM_PROMPT,
+                phase="judgment",
+                session=session,
+            )
+        finally:
+            self._persist_judgment_chunk_session(prompt, session)
+
+    # ------------------------------------------------------------------
+    # The judgment chunk cache (2026-12-24)
+    # ------------------------------------------------------------------
+    #
+    # A judgment chunk's conclusion used to live in RAM only: the
+    # ``parts`` list of :meth:`_query_judgment_prompts`.  A round that
+    # was interrupted -- the server went down, the worker was killed --
+    # lost every chunk it had already paid for, and the next attempt
+    # asked the model for all of them again.  On 2026-12-23 a round's
+    # judgment ran for three hours and the SIGTERM at the end of it
+    # threw all of it away.
+    #
+    # So every chunk that passed the ordinary validation is written down
+    # and can be read back when the judgment is entered again in the
+    # same round.
+    #
+    # Two things decide whether a cached chunk may be used:
+    #
+    # * the **prompt's hash** -- the prompt carries the criteria and the
+    #   results, so a result that changed changes the hash, and the old
+    #   conclusion is not the answer to the new question;
+    # * the **round** -- the prompt says nothing about the round it was
+    #   asked in, so the round number is stored beside the conclusion
+    #   and a hit has to name the same one.
+    #
+    # A cached chunk is re-validated against the chunk contract before
+    # it is used, so an entry written by an older rule, or a file that
+    # was tampered with, costs the round one question and nothing else.
+
+    def _judgment_chunk_cache_round(self) -> int:
+        """The round this agent is judging, as the cache records it."""
+        try:
+            return int(getattr(self, "_current_round", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _judgment_chunk_cache_path(self, prompt: str) -> Path:
+        """Where one chunk's cached conclusion lives."""
+        digest = hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()
+        return (
+            self.plan_dir
+            / JUDGMENT_CHUNK_CACHE_DIRNAME
+            / ("{}.json".format(digest))
+        )
+
+    def _judgment_chunk_cache_read(
+        self, prompt: str, chunk_ids: Iterable[str],
+    ) -> Optional[Dict[str, Any]]:
+        """The cached conclusion for this chunk, or ``None``.
+
+        ``None`` means "ask the model": there is no entry, the entry is
+        not this round's, or the entry does not hold up against the
+        chunk contract any more.
+        """
+        path = self._judgment_chunk_cache_path(prompt)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                entry = json.load(handle)
+        except (OSError, ValueError):
+            # No entry, an unreadable one, or one that is not JSON: the
+            # chunk is asked, which is what happened before the cache
+            # existed.
+            return None
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("version") != JUDGMENT_CHUNK_CACHE_VERSION:
+            return None
+        if entry.get("round") != self._judgment_chunk_cache_round():
+            # Another round's conclusion: the prompt does not say which
+            # round it was asked in, so the round has to be checked.
+            return None
+        document = entry.get("document")
+        if not isinstance(document, Mapping):
+            return None
+        try:
+            return _validate_judgment_chunk(document, list(chunk_ids))
+        except JudgmentChunkInvalid:
+            # The entry does not hold up against the contract any more:
+            # it is not used, and the chunk is asked.
+            return None
+
+    def _judgment_chunk_cache_write(
+        self, prompt: str, chunk_ids: Iterable[str], document: Mapping[str, Any],
+    ) -> None:
+        """Write one chunk's conclusion down, so the round can resume it."""
+        path = self._judgment_chunk_cache_path(prompt)
+        entry = {
+            "version": JUDGMENT_CHUNK_CACHE_VERSION,
+            "round": self._judgment_chunk_cache_round(),
+            "chunk_ids": [str(vp_id) for vp_id in chunk_ids],
+            "document": dict(document),
+        }
+        try:
+            atomic_write_json(path, entry, logger=logger)
+        except Exception:  # noqa: BLE001 — a cache is an optimisation
+            logger.warning(
+                "[Verification] the judgment chunk cache could not be "
+                "written: %s",
+                path,
+                exc_info=True,
+            )
+
     def _query_judgment_prompts(
         self, chunks: List[Tuple[str, List[str]]],
     ) -> Dict[str, Any]:
@@ -18360,6 +18679,12 @@ class Orchestrator:
         chunks that already came back whole keep their verdicts.  The
         round is not started over because one chunk was bad — that is
         the whole point of the chunking.
+
+        A chunk that has already been judged **in this round** is not
+        asked again: its conclusion is on disk (see the cache above),
+        it is checked against the chunk contract once more, and it is
+        used as it is.  That is what makes an interrupted judgment
+        resumable instead of a three-hour question asked twice.
 
         The round's report is assembled by the **framework**: the
         entries are the chunks' entries, the outer verdict is derived
@@ -18374,8 +18699,16 @@ class Orchestrator:
         parts: List[Optional[Mapping[str, Any]]] = []
         failures: List[JudgmentChunkFailed] = []
         for prompt, ids in chunks:
+            chunk_ids = list(ids)
+            cached = self._judgment_chunk_cache_read(prompt, chunk_ids)
+            if cached is not None:
+                # This chunk was already judged in this round: its
+                # conclusion is on disk, so the model is not asked
+                # again.
+                parts.append(cached)
+                continue
             try:
-                parts.append(self._query_judgment_chunk(prompt, list(ids)))
+                part = self._query_judgment_chunk(prompt, chunk_ids)
             except JudgmentChunkFailed as failure:
                 # The chunk is recorded and the round goes on to the
                 # next one: the other chunks were going to be asked
@@ -18384,6 +18717,12 @@ class Orchestrator:
                 # checked once every chunk has been asked.
                 failures.append(failure)
                 parts.append(None)
+                continue
+            # The chunk came back whole, so it is written down before
+            # the next chunk is asked: an interruption from here on
+            # costs the round only what it has not paid for yet.
+            self._judgment_chunk_cache_write(prompt, chunk_ids, part)
+            parts.append(part)
 
         if failures:
             # The round's evidence: which verdicts never came back, and
@@ -18676,6 +19015,7 @@ class Orchestrator:
         prompt: str,
         system_instruction: Optional[str] = None,
         phase: str = "elapsed",
+        session: Optional[JsonSession] = None,
         **kwargs,
     ) -> dict:
         """调用 ``coding_tool.query_json``，期间周期性地写一行进度。
@@ -18685,11 +19025,24 @@ class Orchestrator:
         一件事 —— 调用期间日志里会周期性地出现::
 
             [CODING_QUERY_PROGRESS] {"elapsed_sec": 120.0, "phase": "planning"}
+
+        ``session``（2026-12-24）是可选的：给了就把这一次调用放进那个
+        **可续跑**的会话里（见 :func:`coding_tool.query_json_in_session`），
+        于是被 SIGTERM 打断之后，同一块可以接着问同一个会话；没给就是
+        原来那一次"一个全新会话、不留 id"的裸调用 —— 行为不变。
         """
         reporter = self._make_query_progress_reporter(phase)
         reporter.start()
         try:
-            return self.coding_tool.query_json(
+            if session is None:
+                return self.coding_tool.query_json(
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    **kwargs,
+                )
+            return query_json_in_session(
+                self.coding_tool,
+                session,
                 prompt=prompt,
                 system_instruction=system_instruction,
                 **kwargs,

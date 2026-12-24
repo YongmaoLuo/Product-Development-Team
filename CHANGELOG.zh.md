@@ -304,6 +304,36 @@
 
 ### 判定语义变更
 
+- **委派 worker 跑的验证轮现在也会在关机时写 checkpoint，判定块通过后的结论
+  会落盘（`backend/verification_agent.py`、`backend/server.py`）。**
+  两处让被打断的验证轮把已经付过的代价丢掉的地方。
+  **关机 checkpoint 原先盖不住委派轮。** 写入方拿到的只有进程内 legacy 轮那张
+  表，并按 `verification_status` 为 `running` 挑计划；委派轮的记录是 worker 的
+  handle（process / role / epoch / token / plan_dir，没有状态字段），于是被跳过，
+  拿不到 `pause_state.json`，下次 boot 的恢复扫描也就没有东西可重排队 —— 这一轮
+  只能人工重起。`_shutdown_checkpoint_pass` 现在交给写入方的是合并视图：仍在跑的
+  委派轮（其 handle 的进程仍在运行，合成 `verification_status=running`，轮次号取
+  自记录或行），于是被 server 带走的这一轮会被写下来、下次 boot 自动续跑。
+  **判定阶段的分块结论原先只在内存里。** 现在每个通过 `_validate_judgment_chunk`
+  的块都即时落盘：计划目录下的 `judgment_chunk_cache/<sha256(prompt)>.json`，原子
+  写，带版本、轮次与 chunk ids。同一轮再次进入判定时读回该条目、重新过一遍 chunk
+  契约校验后直接使用，不再问一次模型；结果变了 prompt 哈希就变了，不会命中，别的
+  轮的条目也不会被用。
+
+- **判定块的那一次提问现在跑在一个能活过进程的会话里
+  （`backend/verification_agent.py`）。**
+  上面那条 chunk 缓存救的是**已经整块回来**的块；还在问的那一块它救不了 ——
+  于是一块被问了一半被打断的块只能从头再问一遍，2026-12-23 就有一块在 SIGTERM
+  到达时还在问。
+  现在这一块的提问跑在一个会话里，会话 id 记在计划自己的 sidecar
+  （`.pdt-sessions.json`）里，走的是执行阶段给每个任务用的那三步里的**后两步**
+  （`agent._make_task_session`）：记着的 id 指向一个已经存在的会话，会被重开
+  （`--resume`）；没有记录时 id 被**钉住**（由计划、轮次与这一块的 prompt 哈希
+  推出来），并在**派发之前**就写下去，于是下一个进程找得到它。key 是
+  `judgment:<round>:<sha256(prompt)[:16]>`：同一轮的两块是两个会话，别的轮次是
+  另一个会话，结果变了的那块也是新的。裁决口径没变：整块回来的块仍然要先过
+  `_validate_judgment_chunk` 才被采用。
+
 - **post-repair 回调在 repair-task 生成失败时下一轮重试，不再当成「没有要修的」排空（`backend/verification_loop.py`）。** 修复任务生成器出故障（provider 调用超时或返回不可用内容）且仍有失败项时，orchestrator 会在结果里报 `repair_generation_error`、任务列表为空。主循环一直分得清「生成失败」与「没有要修的」—— 记 `repair_generation_failed`、`empty_parse` 时问人、下一轮重试 —— 但 post-repair 回调 `_on_repair_complete` 只读 `repair_tasks`，于是生成失败掉进「no repair tasks — routing to executing to drain」死路：执行器空转，回到回调，轮次预算用尽后以 `max_rounds_reached` 收尾。回调现在按与主循环相同的顺序（先合并 DB 里 pending 的 RP-* 修复任务）做同样的区分：记录失败、`empty_parse` 问人、预算用尽前先问人再写终态，否则重入下一轮重试生成。同一回调的死路也一并对齐：本轮确有失败项却没有任何修复任务（且不是生成失败）时，改为问人并以 `failures_without_repair_tasks` 收尾，不再路由去 executing 排空。
 
 - **一条 `code_review` 验证点必须点名它审的文件，判定块的答案在检查之前先归一化
