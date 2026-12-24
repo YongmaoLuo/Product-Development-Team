@@ -304,6 +304,36 @@
 
 ### 判定语义变更
 
+- **委派 worker 跑的验证轮现在也会在关机时写 checkpoint，判定块通过后的结论
+  会落盘（`backend/verification_agent.py`、`backend/server.py`）。**
+  两处让被打断的验证轮把已经付过的代价丢掉的地方。
+  **关机 checkpoint 原先盖不住委派轮。** 写入方拿到的只有进程内 legacy 轮那张
+  表，并按 `verification_status` 为 `running` 挑计划；委派轮的记录是 worker 的
+  handle（process / role / epoch / token / plan_dir，没有状态字段），于是被跳过，
+  拿不到 `pause_state.json`，下次 boot 的恢复扫描也就没有东西可重排队 —— 这一轮
+  只能人工重起。`_shutdown_checkpoint_pass` 现在交给写入方的是合并视图：仍在跑的
+  委派轮（其 handle 的进程仍在运行，合成 `verification_status=running`，轮次号取
+  自记录或行），于是被 server 带走的这一轮会被写下来、下次 boot 自动续跑。
+  **判定阶段的分块结论原先只在内存里。** 现在每个通过 `_validate_judgment_chunk`
+  的块都即时落盘：计划目录下的 `judgment_chunk_cache/<sha256(prompt)>.json`，原子
+  写，带版本、轮次与 chunk ids。同一轮再次进入判定时读回该条目、重新过一遍 chunk
+  契约校验后直接使用，不再问一次模型；结果变了 prompt 哈希就变了，不会命中，别的
+  轮的条目也不会被用。
+
+- **判定块的那一次提问现在跑在一个能活过进程的会话里
+  （`backend/verification_agent.py`）。**
+  上面那条 chunk 缓存救的是**已经整块回来**的块；还在问的那一块它救不了 ——
+  于是一块被问了一半被打断的块只能从头再问一遍，2026-12-23 就有一块在 SIGTERM
+  到达时还在问。
+  现在这一块的提问跑在一个会话里，会话 id 记在计划自己的 sidecar
+  （`.pdt-sessions.json`）里，走的是执行阶段给每个任务用的那三步里的**后两步**
+  （`agent._make_task_session`）：记着的 id 指向一个已经存在的会话，会被重开
+  （`--resume`）；没有记录时 id 被**钉住**（由计划、轮次与这一块的 prompt 哈希
+  推出来），并在**派发之前**就写下去，于是下一个进程找得到它。key 是
+  `judgment:<round>:<sha256(prompt)[:16]>`：同一轮的两块是两个会话，别的轮次是
+  另一个会话，结果变了的那块也是新的。裁决口径没变：整块回来的块仍然要先过
+  `_validate_judgment_chunk` 才被采用。
+
 - **一条 `code_review` 验证点必须点名它审的文件，判定块的答案在检查之前先归一化
   （`backend/verification_plan_delta.py`、`backend/verification_agent.py`）。**
   判定面上两处契约漏洞，用同一种修法补上 —— 这件事得说清它**关于什么**，而一份
