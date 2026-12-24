@@ -2927,7 +2927,7 @@ half the readers never see.*
   forward, because this branch's contract won the merge. A green gate there
   is not the element coming back.**
 
-  - *This branch's side —* `backend/verification_loop.py:2053`
+  - *This branch's side —* `backend/verification_loop.py:2212`
     (`_update_plan_state_to_terminal`) is not in the merged tree. It wrote the
     round's terminal verdict into `plan_routing.verification` outside the state
     authority. **Not restored**: restoring it would write
@@ -3072,10 +3072,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3248`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3257`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3350`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3359`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
