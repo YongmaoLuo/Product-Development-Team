@@ -339,6 +339,14 @@ from verification_tree_guard import read_mutations  # noqa: E402
 # 条路径唯一的测试手段。
 import base_drift  # noqa: E402
 
+# 2026-12-24（合并结果审计）：base drift 问的是「分支落后 base 了吗」——
+# 一个**仓库状态**问题；合并结果审计问的是「这次合并的结果是两边想要的吗」
+# —— 一个**内容**问题。三方分类和复核契约都在 ``merge_audit`` 里，这里只做
+# 编排：跑审计、写记录、写事件、拼阻断报告、把失败变成修复任务。
+#
+# 同样是模块级导入：测试要能 monkeypatch 打在源模块上的桩。
+import merge_audit  # noqa: E402
+
 # 2026-10-29（base drift → repair 通道）：冲突修复任务落库走的是既有
 # repair 通道的那扇门 —— ``PlanTaskRepository.add_task``。字段白名单、
 # upsert 语义、初始 ``pending`` 状态都在那一个方法里；这里再写一份
@@ -19418,6 +19426,40 @@ class Orchestrator:
             )
             return blocked
 
+        # 2026-12-24（合并结果审计预检）：base drift 问的是「分支落后了吗」，
+        # 这一段问的是「**这次合并的结果对不对**」。
+        #
+        # 事故：refiner 计划把 origin/main 合进来解冲突时，把
+        # ``docs/judgment_points.json`` 解成了**第三个版本** —— 既不是 base 的
+        # 985 条，也不是 ours 的 985 条、theirs 的 986 条，而是 1261 条的
+        # 普查机器输出。两侧都是人工策展列表，合并结果却是别的东西。现有
+        # base-drift 的接受条件（merge 进去了、ls-files -u 是空的）完全看不出
+        # 结果内容对不对，13 个 VP 在下一轮才炸。
+        #
+        # 确定性三方分类先做（纯 git plumbing，不花钱）：结果等于某一侧 → 平凡
+        # 通过；结果两边都不是（自动合并 / 手工拼接 / 凭空内容），或者某一侧
+        # 的改动被回退成了 base → 交给**独立 Agent** 复核。
+        #
+        # 复核失败 → 本轮阻断，并变成一条修复任务（走既有的 base-drift 修复
+        # 管线）；复核用不了（Agent 叫不到 / 反复不合规）→ **fail-closed**，
+        # 同样阻断，绝不因为报错就放行。
+        #
+        # 放在 base drift 之后、二进制新鲜度之前：它同样只在「本轮还没派发任何
+        # 验证点」的时候跑，阻断的也是**树**，不是被测功能。
+        merge_blocked = self._run_merge_audit_preflight()
+        if merge_blocked is not None:
+            try:
+                self.persistence.update_report(merge_blocked)
+            except Exception as exc:  # noqa: BLE001 - a report is a nicety
+                logger.warning(
+                    "[merge_audit] could not write the blocked report: %s", exc,
+                )
+            print(
+                f"[Verification] Round blocked by the merge-result audit: "
+                f"{merge_blocked.get('summary', '')}"
+            )
+            return merge_blocked
+
         # 2026-11-01（二进制新鲜度轮级预检）：生成计划**之前**再确认一次工作树
         # 的构建产物是新的。
         #
@@ -22362,6 +22404,33 @@ class Orchestrator:
         # failure must not block the round: the conflict still needs
         # somebody to resolve it.
         existing_task_ids = load_plan_task_ids(plan_id)
+        # 2026-12-24（合并结果审计）：审计失败的任务和普通冲突任务**标题不同**
+        # —— 普通冲突任务的标题会被 ``find_completed_duplicate`` 拿去判 loop，
+        # 同一个 base_sha 的普通合并任务 completed 之后，审计修复任务会被当成
+        # 重复而拒绝执行。所以标题里带「第 K 次」：K = 该计划已有的 base-drift
+        # 修复任务数 + 1。
+        audit_payload = self._base_drift_field(report, "merge_audit", None)
+        attempt: Optional[int] = None
+        if audit_payload:
+            attempt = count_base_drift_merge_tasks(plan_id) + 1
+            # 审计的修复也是修复，重试必须有界。上面那段守卫只在「上一条合并
+            # 任务 failed」时看预算；审计失败的那条任务往往是被**正常完成**的
+            # （修复 agent 交了差，事却没做对），这条路上没有预算闸门 —— 于
+            # 是每一轮都会写一条新任务，永远停不下来。这里把预算闸门补上：
+            # 预算用完就不再写任务，阻断照旧（fail-closed），由人接手。
+            attempts = count_base_drift_merge_tasks(plan_id)
+            if attempts >= MAX_BASE_DRIFT_MERGE_ATTEMPTS:
+                logger.warning(
+                    "[merge_audit] the plan %r has had %d base-drift merge "
+                    "attempts without resolving the audited merge; stopping",
+                    plan_id, attempts,
+                )
+                self._last_base_drift_repair_declined = {
+                    "reason": "attempts_exhausted",
+                    "attempts": attempts,
+                    "limit": MAX_BASE_DRIFT_MERGE_ATTEMPTS,
+                }
+                return None
         try:
             task = base_drift.build_conflict_repair_task(
                 report,
@@ -22369,6 +22438,7 @@ class Orchestrator:
                 project_dir=getattr(self, "project_dir", None),
                 round_number=round_number,
                 existing_task_ids=existing_task_ids,
+                attempt=attempt,
             )
         except Exception as exc:  # noqa: BLE001 — a lost task never blocks
             logger.warning(
@@ -22411,6 +22481,701 @@ class Orchestrator:
             }
             return None
         return task_id or None
+
+    # ------------------------------------------------------------------
+    # The merge-result audit (2026-12-24)
+    # ------------------------------------------------------------------
+    #
+    # ``base_drift`` answers "is the branch behind its base?".  This
+    # answers a different question: "is the tree the round is about to
+    # verify the result of a **correct** merge?".
+    #
+    # The incident that motivates it (2026-12-24): a plan merged
+    # ``origin/main`` and resolved the conflict in
+    # ``docs/judgment_points.json`` into a **third** version — neither
+    # the base's 985 entries, nor ours' 985, nor theirs' 986, but a
+    # 1261-entry machine-generated census.  Both sides were
+    # hand-curated lists.  The base-drift acceptance condition cannot
+    # see this: the merge happened, nothing is unmerged, the tree is
+    # green.  Thirteen verification points blew up in the next round.
+    #
+    # The shape of the check:
+    #
+    # * a **deterministic** three-way classification (git plumbing, no
+    #   model) decides which paths are trivially right — the result is
+    #   one of the two sides — and which are not;
+    # * a path whose result is **neither** side, or whose result lost
+    #   one side's edit, is judged by an **independent agent** that is
+    #   given the merge, the four blobs and the diffs;
+    # * the agent's answer is checked against a contract, and an
+    #   answer that does not satisfy it is asked again (once) with the
+    #   reason attached;
+    # * anything the audit could not settle — the agent could not be
+    #   reached, or never answered in the right shape — is
+    #   **fail-closed**: the round is blocked.
+    #
+    # Never raises: a broken audit must not take the round down.  But
+    # it never *passes* on an error either — "I could not tell" is not
+    # "it is fine".
+
+    def _run_merge_audit_preflight(self) -> Optional[Dict[str, Any]]:
+        """Audit the merges this branch is carrying; return a BLOCKED
+        report or ``None``.
+
+        ``None`` means "the round may go on": there is no merge to
+        look at, every merge resolved to one of its two sides, or an
+        agent looked at a merge and said it is right.
+
+        A report means the round is blocked: an agent said a merge
+        result is wrong, or the audit could not settle the question.
+        """
+        project_dir = getattr(self, "project_dir", None)
+        plan_dir = getattr(self, "plan_dir", None)
+        try:
+            return self._merge_audit_preflight(project_dir, plan_dir)
+        except Exception as exc:  # noqa: BLE001 — a broken audit blocks
+            # The audit's own errors are handled where they happen; this
+            # is the net for a bug in the orchestration itself.  The
+            # net **blocks**: an audit that crashed has not said the
+            # merge is fine.
+            logger.warning(
+                "[merge_audit] the merge audit raised (%s: %s); the round "
+                "is blocked rather than verified on an unaudited tree",
+                type(exc).__name__, exc,
+            )
+            try:
+                self._safe_log_freshness_event(
+                    "__preflight__", "merge_audit_unavailable",
+                    {"error": f"{type(exc).__name__}: {exc}"},
+                )
+            except Exception as log_exc:  # noqa: BLE001 — the log never blocks
+                logger.warning(
+                    "[merge_audit] could not write the merge_audit_unavailable "
+                    "event: %s", log_exc,
+                )
+            return self._build_merge_audit_blocked_report(
+                merge_audit_payload={
+                    "verdict": "unavailable",
+                    "reason": merge_audit.REASON_INCONCLUSIVE,
+                    "merge_sha": "",
+                    "parents": [],
+                    "base": "",
+                    "head": "",
+                    "summary": "",
+                    "files": [],
+                },
+                base_ref=self._merge_audit_base_ref(plan_dir),
+                base_sha="",
+                flagged_paths=[],
+            )
+
+    def _merge_audit_base_ref(self, plan_dir: Any) -> str:
+        """The base ref this plan merges — the plan's own, or the default."""
+        try:
+            config = base_drift.BaseDriftConfig.from_plan_dir(plan_dir)
+        except Exception:  # noqa: BLE001 — a broken config falls back
+            return base_drift.DEFAULT_BASE_REF
+        return str(getattr(config, "base_ref", "") or base_drift.DEFAULT_BASE_REF)
+
+    def _merge_audit_preflight(
+        self, project_dir: Any, plan_dir: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """The audit itself: classify, review, decide, record.
+
+        Every outcome of this method is one of three things: ``None``
+        (the round may go on), a BLOCKED report (the round may not), or
+        an exception (which the caller turns into a BLOCKED report).
+        """
+        if not merge_audit.is_git_repository(project_dir):
+            # A directory that is not a repository has no merge to
+            # audit.  That is not a failure — it is the same "skipped"
+            # the base-drift check reports.
+            self._merge_audit_log(
+                "merge_audit_clean", {"skipped": "not_a_git_repository"},
+            )
+            return None
+
+        head = merge_audit.current_head(project_dir)
+        if not head:
+            # HEAD cannot be read in a work tree: the audit cannot say
+            # anything about the tree that is about to be verified.
+            self._merge_audit_log(
+                "merge_audit_unavailable",
+                {"reason": "head_unreadable", "head": ""},
+            )
+            return self._build_merge_audit_blocked_report(
+                merge_audit_payload={
+                    "verdict": "unavailable",
+                    "reason": merge_audit.REASON_INCONCLUSIVE,
+                    "merge_sha": "",
+                    "parents": [],
+                    "base": "",
+                    "head": "",
+                    "summary": "HEAD could not be read",
+                    "files": [],
+                },
+                base_ref=self._merge_audit_base_ref(plan_dir),
+                base_sha="",
+                flagged_paths=[],
+            )
+
+        merges = merge_audit.first_parent_merges(project_dir)
+        record = merge_audit.load_record(plan_dir)
+
+        if record is None:
+            # The first run of a plan that has no record: the merges
+            # that are already there are **baseline**.  They are
+            # recorded, never reviewed, never blocking — a plan that
+            # has been running for months does not get blocked by a
+            # merge it made in March.
+            entries = {
+                merge_sha: merge_audit.baseline_entry(merge_sha, head)
+                for merge_sha in merges
+            }
+            if not merge_audit.save_record(plan_dir, {"merges": entries}):
+                # Without the baseline the next run cannot tell a
+                # baseline merge from a new one, and the audit would
+                # start over and never look at anything.  Fail closed.
+                self._merge_audit_log(
+                    "merge_audit_unavailable",
+                    {"reason": "baseline_record_not_written", "head": head},
+                )
+                return self._build_merge_audit_blocked_report(
+                    merge_audit_payload={
+                        "verdict": "unavailable",
+                        "reason": merge_audit.REASON_INCONCLUSIVE,
+                        "merge_sha": "",
+                        "parents": [],
+                        "base": "",
+                        "head": head,
+                        "summary": "the merge audit record could not be written",
+                        "files": [],
+                    },
+                    base_ref=self._merge_audit_base_ref(plan_dir),
+                    base_sha="",
+                    flagged_paths=[],
+                )
+            self._merge_audit_log(
+                "merge_audit_baseline",
+                {"merges": len(merges), "head": head},
+            )
+            return None
+
+        entries: Dict[str, Dict[str, Any]] = dict(record.get("merges") or {})
+        for merge_sha in merges:
+            entry = entries.get(merge_sha)
+            if entry is not None and str(entry.get("status") or "") == (
+                merge_audit.STATUS_BASELINE
+            ):
+                # A merge that predates the audit stays a baseline.
+                continue
+            if entry is not None and str(entry.get("head") or "") == head:
+                # Nothing moved since the last look at this merge, so
+                # the last conclusion still stands — including a
+                # failure, which is re-applied **without** asking the
+                # model again.
+                if str(entry.get("status") or "") == merge_audit.STATUS_REVIEW_FAILED:
+                    blocked = self._merge_audit_block_from_entry(
+                        entry, project_dir, plan_dir, head,
+                    )
+                    if blocked is not None:
+                        return blocked
+                continue
+
+            audit = merge_audit.audit_merge(project_dir, merge_sha, head)
+            if not audit.ok:
+                # The classification could not be completed: the audit
+                # does not know what it is looking at, and it does not
+                # get to say "fine".
+                self._merge_audit_log(
+                    "merge_audit_unavailable",
+                    {
+                        "reason": merge_audit.REASON_INCONCLUSIVE,
+                        "merge_sha": merge_sha,
+                        "error": audit.error,
+                        "head": head,
+                    },
+                )
+                entries[merge_sha] = merge_audit.merge_entry(
+                    audit,
+                    merge_audit.STATUS_INCONCLUSIVE,
+                    reason=merge_audit.REASON_INCONCLUSIVE,
+                    head_sha=head,
+                )
+                merge_audit.save_record(plan_dir, {"merges": entries})
+                return self._build_merge_audit_blocked_report(
+                    merge_audit_payload=self._merge_audit_payload(
+                        audit, entries[merge_sha], "unavailable",
+                    ),
+                    base_ref=self._merge_audit_base_ref(plan_dir),
+                    base_sha=self._merge_audit_base_sha(audit),
+                    flagged_paths=[],
+                )
+
+            flagged = audit.flagged
+            if not flagged:
+                entries[merge_sha] = merge_audit.merge_entry(
+                    audit, merge_audit.STATUS_AUTO_PASSED, head_sha=head,
+                )
+                continue
+
+            digest = merge_audit.review_digest(flagged)
+            if entry is not None and str(entry.get("review_digest") or "") == digest:
+                previous_status = str(entry.get("status") or "")
+                if previous_status == merge_audit.STATUS_REVIEW_PASSED:
+                    # The very same files, already reviewed, already
+                    # passed: the model is not asked again.
+                    entries[merge_sha] = merge_audit.merge_entry(
+                        audit,
+                        merge_audit.STATUS_REVIEW_PASSED,
+                        flagged=flagged,
+                        verdict=merge_audit.ReviewVerdict(
+                            verdict="pass",
+                            summary=str(entry.get("llm_summary") or ""),
+                            files=list(entry.get("files") or []),
+                        ),
+                        head_sha=head,
+                    )
+                    continue
+                if previous_status == merge_audit.STATUS_REVIEW_FAILED:
+                    # The very same files, already reviewed, already
+                    # failed: the round is blocked with the **same**
+                    # findings, and the model is not asked again.
+                    entries[merge_sha] = merge_audit.merge_entry(
+                        audit,
+                        merge_audit.STATUS_REVIEW_FAILED,
+                        flagged=flagged,
+                        verdict=merge_audit.ReviewVerdict(
+                            verdict="fail",
+                            summary=str(entry.get("llm_summary") or ""),
+                            files=list(entry.get("files") or []),
+                        ),
+                        reason=merge_audit.REASON_REVIEW_FAILED,
+                        head_sha=head,
+                    )
+                    merge_audit.save_record(plan_dir, {"merges": entries})
+                    blocked = self._merge_audit_block_from_entry(
+                        entries[merge_sha], project_dir, plan_dir, head,
+                    )
+                    if blocked is not None:
+                        return blocked
+                    continue
+
+            verdict, error = self._merge_audit_ask(audit, project_dir)
+            if verdict is None:
+                # The auditor could not be reached, or never answered in
+                # the shape the contract demands.  Fail closed.
+                self._merge_audit_log(
+                    "merge_audit_unavailable",
+                    {
+                        "reason": merge_audit.REASON_AUDITOR_UNAVAILABLE,
+                        "merge_sha": merge_sha,
+                        "error": error,
+                        "head": head,
+                    },
+                )
+                entries[merge_sha] = merge_audit.merge_entry(
+                    audit,
+                    merge_audit.STATUS_INCONCLUSIVE,
+                    flagged=flagged,
+                    reason=merge_audit.REASON_AUDITOR_UNAVAILABLE,
+                    head_sha=head,
+                )
+                merge_audit.save_record(plan_dir, {"merges": entries})
+                return self._build_merge_audit_blocked_report(
+                    merge_audit_payload=self._merge_audit_payload(
+                        audit, entries[merge_sha], "unavailable",
+                    ),
+                    base_ref=self._merge_audit_base_ref(plan_dir),
+                    base_sha=self._merge_audit_base_sha(audit),
+                    flagged_paths=[item.path for item in flagged],
+                )
+
+            if verdict.passed:
+                entries[merge_sha] = merge_audit.merge_entry(
+                    audit,
+                    merge_audit.STATUS_REVIEW_PASSED,
+                    flagged=flagged,
+                    verdict=verdict,
+                    head_sha=head,
+                )
+                self._merge_audit_log(
+                    "merge_audit_passed",
+                    {
+                        "merge_sha": merge_sha,
+                        "base": audit.base,
+                        "head": head,
+                        "files": [item.path for item in flagged],
+                        "summary": verdict.summary,
+                    },
+                )
+                continue
+
+            entries[merge_sha] = merge_audit.merge_entry(
+                audit,
+                merge_audit.STATUS_REVIEW_FAILED,
+                flagged=flagged,
+                verdict=verdict,
+                reason=merge_audit.REASON_REVIEW_FAILED,
+                head_sha=head,
+            )
+            merge_audit.save_record(plan_dir, {"merges": entries})
+            self._merge_audit_log(
+                "merge_audit_failed",
+                {
+                    "merge_sha": merge_sha,
+                    "base": audit.base,
+                    "head": head,
+                    "files": [item.path for item in flagged],
+                    "summary": verdict.summary,
+                },
+            )
+            blocked = self._merge_audit_block_from_entry(
+                entries[merge_sha], project_dir, plan_dir, head,
+            )
+            if blocked is not None:
+                return blocked
+
+        merge_audit.save_record(plan_dir, {"merges": entries})
+        self._merge_audit_log(
+            "merge_audit_clean",
+            {"merges": len(merges), "head": head},
+        )
+        return None
+
+    def _merge_audit_ask(
+        self, audit: Any, project_dir: Any,
+    ) -> Tuple[Optional[Any], str]:
+        """Ask the auditor about one merge; return ``(verdict, error)``.
+
+        ``verdict`` is ``None`` when the auditor could not be reached or
+        never answered in the shape the contract demands — and the
+        ``error`` says which.  The re-ask carries the reason the last
+        answer was rejected: a model told *what* was wrong fixes it; a
+        model asked again with no explanation repeats it.
+        """
+        try:
+            prompt = merge_audit.build_review_prompt(audit, project_dir)
+        except Exception as exc:  # noqa: BLE001 — a broken prompt is no verdict
+            return None, f"the review prompt could not be built: {exc}"
+
+        flagged_paths = [item.path for item in audit.flagged]
+        last_error = ""
+        for attempt in range(max(1, merge_audit.MAX_REVIEW_ATTEMPTS)):
+            ask = prompt if attempt == 0 else (
+                prompt + merge_audit.retry_hint(last_error)
+            )
+            try:
+                response = self._query_with_heartbeat(
+                    ask,
+                    system_instruction=merge_audit.REVIEW_SYSTEM_PROMPT,
+                    phase="merge_audit",
+                    **self._merge_audit_tool_kwargs(),
+                )
+            except Exception as exc:  # noqa: BLE001 — no answer is no verdict
+                logger.warning(
+                    "[merge_audit] the auditor could not be reached: %s: %s",
+                    type(exc).__name__, exc,
+                )
+                return None, (
+                    "the auditor could not be reached: {}: {}".format(
+                        type(exc).__name__, exc,
+                    )
+                )
+            verdict, error = merge_audit.validate_review_response(
+                response, flagged_paths,
+            )
+            if verdict is not None:
+                return verdict, ""
+            last_error = error
+            logger.warning(
+                "[merge_audit] the auditor's answer was rejected (%s); "
+                "asking again", error,
+            )
+        return None, last_error or "the auditor never answered in the expected shape"
+
+    def _merge_audit_tool_kwargs(self) -> Dict[str, Any]:
+        """The tool restriction the auditor is asked under, when the
+        tool can take one.
+
+        The auditor is told to only **read** the repository, and the
+        Claude/scripted tools can enforce that: their ``query_json``
+        takes ``allowed_tools`` and hard-limits the spawned CLI to
+        those tools, so the auditor cannot write.  The other providers
+        (``VendorCCodingTool``, ``OpenCodeCodingTool``) do not have
+        that parameter, and passing one would raise a ``TypeError``
+        that this preflight would read as "the auditor is
+        unreachable" — a tool that cannot enforce the restriction must
+        not disable the audit.
+
+        So the restriction is passed **only to a tool that accepts it**,
+        and the read-only instruction stays in the prompt either way.
+        """
+        query = getattr(getattr(self, "coding_tool", None), "query_json", None)
+        if query is None:
+            return {}
+        try:
+            parameters = inspect.signature(query).parameters
+        except (TypeError, ValueError):  # pragma: no cover — exotic callables
+            return {}
+        takes_kwargs = any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        if "allowed_tools" not in parameters and not takes_kwargs:
+            return {}
+        return {"allowed_tools": ["Bash", "Read", "Grep", "Glob"]}
+
+    def _merge_audit_base_sha(self, audit: Any) -> str:
+        """The commit the repair task names as its merge target.
+
+        It is the merge's **theirs** parent — the base tip that was
+        merged in.  That commit is an ancestor of HEAD by
+        construction, so the task's probe
+        (``git merge-base --is-ancestor <target> HEAD``) answers the
+        question it is meant to answer: "is the merge in?".
+        """
+        parents = list(getattr(audit, "parents", []) or [])
+        if len(parents) >= 2:
+            return str(parents[1])
+        return str(getattr(audit, "base", "") or "")
+
+    def _merge_audit_payload(
+        self, audit: Any, entry: Dict[str, Any], verdict: str,
+    ) -> Dict[str, Any]:
+        """The audit's findings, as they travel with the blocked report."""
+        flagged = list(getattr(audit, "flagged", []) or [])
+        files = []
+        recorded = {
+            str(item.get("path")): item
+            for item in (entry.get("files") or [])
+            if isinstance(item, Mapping)
+        }
+        for item in flagged:
+            found = recorded.get(item.path) or {}
+            files.append({
+                "path": item.path,
+                "category": item.category,
+                "problems": list(found.get("problems") or []),
+                "evidence": str(found.get("evidence") or ""),
+            })
+        return {
+            "merge_sha": str(getattr(audit, "merge_sha", "") or ""),
+            "parents": list(getattr(audit, "parents", []) or []),
+            "base": str(getattr(audit, "base", "") or ""),
+            "head": str(getattr(audit, "head", "") or ""),
+            "verdict": verdict,
+            "reason": str(entry.get("reason") or ""),
+            "summary": str(entry.get("llm_summary") or entry.get("summary") or ""),
+            "files": files,
+        }
+
+    def _merge_audit_block_from_entry(
+        self,
+        entry: Dict[str, Any],
+        project_dir: Any,
+        plan_dir: Any,
+        head: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Block the round on a merge the audit rejected.
+
+        The findings travel with the report, and the report becomes a
+        **base-drift-shaped** blocked report — ``stop_reason ==
+        "base_drift_conflicts"`` and a ``base_drift_conflicts`` payload
+        — so the pipeline that already exists (the loop's two
+        base-drift branches) picks it up: it writes a repair task and
+        hands the plan to the executor.  A merge that was resolved
+        wrongly needs the same treatment as a merge that was not
+        resolved at all: somebody has to go and fix the tree.
+        """
+        payload = dict(entry.get("merge_audit") or {})
+        if not payload:
+            payload = {
+                "merge_sha": str(entry.get("merge_sha") or ""),
+                "parents": list(entry.get("parents") or []),
+                "base": str(entry.get("base") or ""),
+                "head": str(entry.get("head") or head),
+                "verdict": "fail",
+                "reason": str(entry.get("reason") or ""),
+                "summary": str(entry.get("llm_summary") or ""),
+                "files": [
+                    {
+                        "path": str(item.get("path") or ""),
+                        "category": str(item.get("category") or ""),
+                        "problems": list(item.get("problems") or []),
+                        "evidence": str(item.get("evidence") or ""),
+                    }
+                    for item in (entry.get("files") or [])
+                    if isinstance(item, Mapping)
+                ],
+            }
+        flagged_paths = [
+            str(item.get("path") or "")
+            for item in (payload.get("files") or [])
+            if isinstance(item, Mapping) and item.get("path")
+        ]
+        blocked = self._build_merge_audit_blocked_report(
+            merge_audit_payload=payload,
+            base_ref=self._merge_audit_base_ref(plan_dir),
+            base_sha=str(payload.get("base") or ""),
+            flagged_paths=flagged_paths,
+            project_dir=project_dir,
+        )
+        repair_task_id = self._merge_audit_persist_repair_task(
+            blocked.get("base_drift_conflicts") or {},
+        )
+        if repair_task_id:
+            blocked["base_drift_repair_task_id"] = repair_task_id
+            blocked["base_drift_conflicts"]["base_drift_repair_task_id"] = (
+                repair_task_id
+            )
+        else:
+            # No task was written.  The reason is a fact too: a round
+            # that stops without a task has to say **why** — the
+            # failure review reads it and says what really happened
+            # instead of falling back to "re-run and see".
+            declined = getattr(self, "_last_base_drift_repair_declined", None)
+            if declined:
+                blocked["base_drift_conflicts"]["base_drift_repair_declined"] = (
+                    dict(declined)
+                )
+                reason = str(declined.get("reason") or "")
+                if reason:
+                    payload["reason"] = reason
+                    blocked["merge_audit"] = payload
+                    blocked["base_drift_conflicts"]["merge_audit"] = payload
+                    blocked["summary"] = self._merge_audit_summary(
+                        payload, flagged_paths,
+                        base_ref=self._merge_audit_base_ref(plan_dir),
+                    )
+        return blocked
+
+    def _merge_audit_summary(
+        self, payload: Mapping[str, Any], flagged_paths: List[str],
+        base_ref: str = "",
+    ) -> str:
+        """The one-paragraph summary of a round stopped by the audit.
+
+        It is kept inside :data:`BASE_DRIFT_SUMMARY_MAX_CHARS` because
+        the failure review reads the **first** paragraph of the summary
+        and cuts it at 300 characters: a summary that overflows is cut
+        mid-sentence, and the operator reads half a file path instead
+        of the reason the round stopped.
+        """
+        ref = str(base_ref or payload.get("base_ref") or "") or "the base"
+        names = [name for name in (flagged_paths or []) if name]
+        head = (
+            f"The round dispatched no verification point: the merge-result "
+            f"audit rejected {len(names)} file(s) against {ref}."
+        )
+        middle: List[str] = []
+        if names:
+            basenames = [os.path.basename(name) or name for name in names[:2]]
+            middle.append("Audited files: " + ", ".join(basenames))
+        reason = str(payload.get("reason") or "")
+        if reason == merge_audit.REASON_AUDITOR_UNAVAILABLE:
+            middle.append(
+                "The independent auditor could not be reached, so the merge "
+                "is treated as unverified."
+            )
+        elif reason == merge_audit.REASON_ATTEMPTS_EXHAUSTED:
+            middle.append(
+                "No merge-audit repair task was created: the merge-attempt "
+                "budget is spent."
+            )
+        tail = (
+            "Re-resolve the merge so both sides' intent survives, then let "
+            "the round run again."
+        )
+        summary = " ".join([head] + middle + [tail])
+        if len(summary) > BASE_DRIFT_SUMMARY_MAX_CHARS:
+            summary = summary[: BASE_DRIFT_SUMMARY_MAX_CHARS - 1] + "…"
+        return summary
+
+    def _merge_audit_persist_repair_task(self, report: Any) -> Optional[str]:
+        """Turn an audit failure into the repair task that fixes it.
+
+        The task is written by the channel that already exists
+        (:meth:`_persist_base_drift_repair_task`) — one writer per row,
+        and the writer that already exists is the one that enforces the
+        field allow-list.
+        """
+        try:
+            return self._persist_base_drift_repair_task(report)
+        except Exception as exc:  # noqa: BLE001 — a lost task never blocks
+            logger.warning(
+                "[merge_audit] the merge-audit repair task could not be "
+                "written: %s", exc,
+            )
+            return None
+
+    def _build_merge_audit_blocked_report(
+        self,
+        *,
+        merge_audit_payload: Dict[str, Any],
+        base_ref: str,
+        base_sha: str,
+        flagged_paths: List[str],
+        project_dir: Any = None,
+    ) -> Dict[str, Any]:
+        """The report of a round that never started because of a merge.
+
+        It is deliberately shaped like a base-drift block: the same
+        ``stop_reason``, the same ``base_drift_conflicts`` payload, the
+        same empty ``verification_results`` — a round that dispatched
+        nothing has measured nothing, and a FAILED verdict would send
+        the repair chain after a product nobody ever looked at.
+
+        The audit's own findings ride along in ``merge_audit``, both
+        inside the payload and at the top level, so the failure review
+        and the logs can read them without knowing where the payload
+        lives.
+        """
+        ref = str(base_ref or "") or "the base"
+        names = [name for name in (flagged_paths or []) if name]
+        summary = self._merge_audit_summary(
+            merge_audit_payload, names, base_ref=ref,
+        )
+
+        behind = 0
+        ahead = 0
+        head_sha = str(merge_audit_payload.get("head") or "")
+        if base_sha and head_sha:
+            behind, ahead = merge_audit.divergence_counts(
+                project_dir or getattr(self, "project_dir", None),
+                base_sha, head_sha,
+            )
+
+        conflicts = {
+            "status": base_drift.STATUS_CONFLICTS,
+            "base_ref": ref,
+            "base_sha": base_sha,
+            "behind": behind,
+            "ahead": ahead,
+            "conflict_files": [
+                {"path": name, "conflict_blocks": 0} for name in names
+            ],
+            "merge_audit": merge_audit_payload,
+        }
+        return {
+            "overall_status": "BLOCKED",
+            "verification_results": [],
+            "requirement_deviations": [],
+            "summary": summary,
+            "stop_reason": "base_drift_conflicts",
+            "base_drift_conflicts": conflicts,
+            "merge_audit": merge_audit_payload,
+            "execution_profile": {"mode": "base_drift_blocked"},
+        }
+
+    def _merge_audit_log(self, event: str, payload: Dict[str, Any]) -> None:
+        """Write one merge-audit event.  Never raises."""
+        try:
+            self._safe_log_freshness_event("__preflight__", event, payload)
+        except Exception as exc:  # noqa: BLE001 — the log never blocks
+            logger.warning(
+                "[merge_audit] could not write the %s event: %s", event, exc,
+            )
 
     @staticmethod
     def _base_drift_field(report: Any, name: str, default: Any = None) -> Any:

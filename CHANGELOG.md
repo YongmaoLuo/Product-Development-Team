@@ -430,6 +430,47 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A merge whose result is neither of its two sides is now audited by an
+  independent agent before the round verifies it (`backend/verification_agent.py`,
+  `backend/merge_audit.py`, `backend/base_drift.py`).**
+  The base-drift check answers "is the branch behind its base?"; it does not
+  answer "is the merge result what the two sides meant?". Its acceptance
+  condition (`git merge-base --is-ancestor <target> HEAD && test -z "$(git
+  ls-files -u)"`) is satisfied by **any** merge that happened — including one
+  whose conflict was resolved into content neither side wrote. On 2026-12-24 a
+  plan merged `origin/main` and resolved `docs/judgment_points.json` into a
+  **third** version: neither the base's 985 entries, nor ours' 985, nor
+  theirs' 986, but a 1261-entry machine-generated census, over two
+  hand-curated lists. The tree was green and thirteen verification points blew
+  up in the next round.
+  The verification round now runs a **merge-result audit** in its preflight,
+  right after the base-drift check and before the binary-freshness check. The
+  classification is **deterministic** (git plumbing, no model): for every path
+  the two sides changed, the base / ours / theirs / result blobs are compared,
+  and the result is trivial when it is one of the two sides. A result that is
+  **neither** side (`synthesized`) — or one where a side's edit was dropped
+  back to the base (`dropped_change`) — is judged by an **independent agent**
+  that is given the merge, the four blobs, the three diffs and the repository
+  to look at. Its answer is checked against a contract, and an answer that
+  does not satisfy it is asked again once, with the reason attached.
+  **Fail-closed**: an auditor that cannot be reached, or that never answers in
+  shape, blocks the round (`reason: "auditor_unavailable"`) instead of letting
+  it pass.
+  A failure blocks the round and becomes a **repair task** through the existing
+  base-drift repair channel, with a title of its own
+  (`合并结果审计未通过 <base>：修正 N 个文件的合并结果（第 K 次）`) so the
+  dispatcher does not read it as a repeat of the plain conflict repair for the
+  same base, and with a description that names the audit's findings and says
+  what the fix is: re-resolve the merge against base/ours/theirs, keep **both**
+  sides' intent, and do not replace curated content with generated content.
+  Only **first-parent** merges are in scope: `git rev-list --first-parent --merges HEAD`
+  — the base repository's own pull-request history is not this plan's business. The
+  merges a plan already carried when the audit started
+  looking are recorded as a **baseline** and never reviewed
+  (`backend/merge_audit.json` in the plan directory), and a merge whose
+  reviewed files have not changed is not reviewed again: a pass is not paid
+  for twice, and a failure blocks again with the same findings.
+
 - **A verification round interrupted by a restart is resumed by the automatic
   entry, and the verification points it already answered in that round are not
   asked again (`backend/verification_loop.py`, `backend/verification_executor.py`,

@@ -1709,7 +1709,8 @@ def _conflict_entries(report: Any) -> List[Dict[str, Any]]:
 
 
 def _conflict_repair_title(
-    base_ref: str, base_sha: str, file_count: int
+    base_ref: str, base_sha: str, file_count: int,
+    *, merge_audit: Any = None, attempt: Optional[int] = None,
 ) -> str:
     """The one-line name of the task.
 
@@ -1745,6 +1746,17 @@ def _conflict_repair_title(
     abbreviated because the title is read by humans in a queue; eight
     hex digits are enough to tell two bases apart and short enough to
     keep the line readable.
+
+    **A merge that failed the audit gets its own title** (2026-12-24).
+    An audit failure is not a git conflict: the merge is *done*, and
+    what is wrong is its **content**.  A title of "merge <base>:
+    resolve N conflicting files" would be a lie about the work, and it
+    would also collide with the plain conflict task for the very same
+    base — the dispatcher reads a title match as "this repair already
+    ran", and would refuse the audit repair as a loop before it ran a
+    line.  So the audit repair says what it is, and carries the
+    attempt number: the same merge, audited and rejected twice, is a
+    **second attempt**, not a repeat of the first one.
     """
     ref = (base_ref or "").strip()
     sha = (base_sha or "").strip()
@@ -1757,6 +1769,17 @@ def _conflict_repair_title(
         base = short_sha
     else:
         base = "base"
+    if merge_audit:
+        try:
+            attempt_no = int(attempt or 1)
+        except (TypeError, ValueError):
+            attempt_no = 1
+        if attempt_no < 1:
+            attempt_no = 1
+        return (
+            f"合并结果审计未通过 {base}："
+            f"修正 {file_count} 个文件的合并结果（第 {attempt_no} 次）"
+        )
     return f"合并 {base}：解决 {file_count} 个文件的冲突"
 
 
@@ -1784,6 +1807,7 @@ def _conflict_repair_description(
     entries: List[Dict[str, Any]],
     project_dir: Any,
     merge_target: str,
+    merge_audit: Any = None,
 ) -> str:
     """The text the fixer reads: the evidence, then the steps.
 
@@ -1804,6 +1828,18 @@ def _conflict_repair_description(
     commit to merge, how much conflict there is, and what a good
     resolution looks like are all things the fixer would otherwise have
     to guess.
+
+    **A merge that failed the audit gets different steps** (2026-12-24).
+    The audit failure is not a conflict-marker problem: the merge is
+    finished, the tree is clean, and what is wrong is the **content**
+    of the files the merge produced.  A fixer that reads the ordinary
+    steps would run ``git merge`` (a no-op — the merge is already in),
+    look for conflict markers (there are none), and declare victory
+    without touching the file the audit rejected.  So the audit
+    description names the rejected files, says what the independent
+    auditor found wrong with each, and says what the fix is: re-resolve
+    those files against base/ours/theirs, keep **both** sides' intent,
+    and do not invent content neither side wrote.
     """
     evidence = [
         f"base_ref: {base_ref}",
@@ -1812,6 +1848,13 @@ def _conflict_repair_description(
     ]
     if project_dir is not None:
         evidence.append(f"project_dir: {project_dir}")
+
+    if merge_audit:
+        return _merge_audit_repair_description(
+            plan_id=plan_id,
+            merge_audit=merge_audit,
+            evidence=evidence,
+        )
 
     lines = [
         f"plan={plan_id}",
@@ -1831,6 +1874,86 @@ def _conflict_repair_description(
     return "\n".join(lines)
 
 
+def _merge_audit_repair_description(
+    *,
+    plan_id: str,
+    merge_audit: Any,
+    evidence: List[str],
+) -> str:
+    """The text the fixer reads when a merge **failed the audit**.
+
+    The ordinary conflict description would send the fixer looking for
+    conflict markers that are not there.  This one says what is
+    actually wrong: the merge is done, and its *content* was rejected
+    by an independent auditor.
+    """
+    payload = merge_audit if isinstance(merge_audit, Mapping) else {}
+    merge_sha = str(payload.get("merge_sha") or "")
+    parents = payload.get("parents") or []
+    base_of_merge = str(payload.get("base") or "")
+    verdict = str(payload.get("verdict") or "")
+    reason = str(payload.get("reason") or "")
+    summary = str(payload.get("summary") or "")
+    files = [
+        item for item in (payload.get("files") or [])
+        if isinstance(item, Mapping)
+    ]
+
+    lines = [
+        f"plan={plan_id}",
+        "任务类型: 合并结果审计未通过（不是 git 冲突标记问题 —— "
+        "合并已经做完了，坏的是合并出来的**内容**）",
+        "; ".join(evidence),
+    ]
+    if merge_sha:
+        lines.append(
+            "被审计的合并: {} (parents: {}; merge base: {})".format(
+                merge_sha,
+                ", ".join(str(item) for item in parents) or "(未知)",
+                base_of_merge or "(未知)",
+            )
+        )
+    lines.append(
+        "审计结论: {}{}".format(
+            verdict or "fail",
+            f" (原因: {reason})" if reason else "",
+        )
+    )
+    if summary:
+        lines.append(f"审计摘要: {summary}")
+    lines.append("审计点名的文件：")
+    if files:
+        for item in files:
+            problems = item.get("problems") or []
+            lines.append(
+                "  - {}{}".format(
+                    item.get("path") or "(未知路径)",
+                    " —— 分类: {}".format(item.get("category") or "")
+                    if item.get("category") else "",
+                )
+            )
+            for problem in problems:
+                lines.append("      问题: {}".format(problem))
+            evidence_text = str(item.get("evidence") or "")
+            if evidence_text:
+                lines.append("      依据: {}".format(evidence_text))
+    else:
+        lines.append("  - (审计没有点名具体文件)")
+    lines.extend([
+        "修复步骤：",
+        "1. 不要重新 merge —— 合并已经在树里了，重新 merge 是空操作。"
+        "要改的是**这些文件的内容**",
+        "2. 逐个打开被点名的文件，对照 base / ours / theirs 三份内容"
+        "（用 `git show <sha>:<path>` 取），重新解这个合并",
+        "3. 保留双方的意图：两侧的改动都要留下，不要只保留一侧，"
+        "也不要把某一侧整个丢掉",
+        "4. 不要凭空造内容：两侧都没有的东西（尤其是生成器/普查脚本的"
+        "产物）不能替换掉人工策展的内容",
+        "5. 跑受影响测试，确认修改之后没有回归",
+    ])
+    return "\n".join(lines)
+
+
 def build_conflict_repair_task(
     report: Any,
     *,
@@ -1839,6 +1962,7 @@ def build_conflict_repair_task(
     round_number: int,
     seq: Optional[int] = None,
     existing_task_ids: Optional[Sequence[str]] = None,
+    attempt: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Turn a conflicting base-drift report into one executable task.
 
@@ -1922,6 +2046,12 @@ def build_conflict_repair_task(
         if entry["path"] not in files:
             files.append(entry["path"])
 
+    # A report that carries a ``merge_audit`` payload is not a conflict
+    # report: it is a merge whose **content** an independent auditor
+    # rejected.  The task is built from the same channel, but it says
+    # what the audit found and what the fix is (2026-12-24).
+    merge_audit = _report_field(report, "merge_audit", None)
+
     description = _conflict_repair_description(
         plan_id=plan,
         base_ref=base_ref,
@@ -1930,6 +2060,7 @@ def build_conflict_repair_task(
         entries=entries,
         project_dir=project_dir,
         merge_target=merge_target,
+        merge_audit=merge_audit,
     )
 
     task: Dict[str, Any] = {
@@ -1939,7 +2070,10 @@ def build_conflict_repair_task(
         "round": round_no,
         "priority": REPAIR_TASK_PRIORITY,
         "files_to_modify": files,
-        "title": _conflict_repair_title(base_ref, base_sha, len(files)),
+        "title": _conflict_repair_title(
+            base_ref, base_sha, len(files),
+            merge_audit=merge_audit, attempt=attempt,
+        ),
         "description": description,
     }
 

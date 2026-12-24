@@ -304,6 +304,34 @@
 
 ### 判定语义变更
 
+- **合并结果既不是任何一方时，验证轮会先交给一个独立 Agent 复核，再决定要不要验
+  这一棵树（`backend/verification_agent.py`、`backend/merge_audit.py`、
+  `backend/base_drift.py`）。**
+  base drift 回答的是「分支落后 base 了吗」，回答不了「这次合并的结果是两边想要的吗」。
+  它的接受条件（`git merge-base --is-ancestor <target> HEAD && test -z "$(git
+  ls-files -u)"`）对**任何发生过**的合并都成立 —— 包括一个把冲突解成了两边都没写过的
+  内容的合并。2026-12-24 就出了这样的事：一个计划把 `origin/main` 合进来，把
+  `docs/judgment_points.json` 解成了**第三个版本** —— 既不是 base 的 985 条，也不是
+  ours 的 985 条、theirs 的 986 条，而是 1261 条的普查机器输出，替换掉了两份人工策展
+  的列表。树是绿的，13 个验证点在下一轮才炸。
+  现在验证轮在 preflight 里跑一次**合并结果审计**：位置在 base drift 之后、二进制
+  新鲜度之前。分类是**确定性**的（纯 git plumbing，不调模型）：对两侧都改过的每个
+  路径，比对 base / ours / theirs / result 四个 blob —— 结果等于某一方就是平凡情况。
+  结果**两边都不是**（`synthesized`），或者某一侧的改动被回退成了 base
+  （`dropped_change`），交给一个**独立 Agent** 复核：给它合并本身、四个 blob、三份
+  diff 和仓库本身（只读）。它的回答要过契约检查，不合规就带着具体原因再问一次。
+  **fail-closed**：叫不到 Agent、或者反复不给合形状的回答，本轮**阻断**
+  （`reason: "auditor_unavailable"`），绝不因为出错就放行。
+  复核失败会阻断本轮，并经既有的 base-drift 修复通道变成一条**修复任务**：标题是
+  自己的（`合并结果审计未通过 <base>：修正 N 个文件的合并结果（第 K 次）`），所以
+  派单器不会把它当成同一个 base 的普通冲突修复的重复；说明里点名审计发现的问题，
+  并写清要做什么：按 base/ours/theirs 的意图重新解这个合并、**两侧**的改动都要留，
+  不要拿生成出来的内容替换人工策展的内容。
+  审计只管 **first-parent** 链上的合并（`git rev-list --first-parent --merges HEAD`）
+  —— base 仓库自己的 PR 合并历史不归本计划审。审计刚开始看时计划**已经带着**的合并
+  记成**基线**（计划目录里的 `backend/merge_audit.json`），只记不审；被复核的文件没
+  变的合并不再复核一遍：过了的不花第二遍钱，失败的按同一份结论再阻断一次。
+
 - **被重启打断的验证轮现在由自动入口真正续跑，而且本轮已经答过的验证点不会
   再问一遍（`backend/verification_loop.py`、`backend/verification_executor.py`、
   `backend/routes/verification.py`）。**
