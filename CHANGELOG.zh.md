@@ -268,6 +268,22 @@
 
 ### 判定语义变更
 
+- **委派 worker 跑的验证轮现在也会在关机时写 checkpoint，判定块通过后的结论
+  会落盘（`backend/verification_agent.py`、`backend/server.py`）。**
+  两处让被打断的验证轮把已经付过的代价丢掉的地方。
+  **关机 checkpoint 原先盖不住委派轮。** 写入方拿到的只有进程内 legacy 轮那张
+  表，并按 `verification_status` 为 `running` 挑计划；委派轮的记录是 worker 的
+  handle（process / role / epoch / token / plan_dir，没有状态字段），于是被跳过，
+  拿不到 `pause_state.json`，下次 boot 的恢复扫描也就没有东西可重排队 —— 这一轮
+  只能人工重起。`_shutdown_checkpoint_pass` 现在交给写入方的是合并视图：仍在跑的
+  委派轮（其 handle 的进程仍在运行，合成 `verification_status=running`，轮次号取
+  自记录或行），于是被 server 带走的这一轮会被写下来、下次 boot 自动续跑。
+  **判定阶段的分块结论原先只在内存里。** 现在每个通过 `_validate_judgment_chunk`
+  的块都即时落盘：计划目录下的 `judgment_chunk_cache/<sha256(prompt)>.json`，原子
+  写，带版本、轮次与 chunk ids。同一轮再次进入判定时读回该条目、重新过一遍 chunk
+  契约校验后直接使用，不再问一次模型；结果变了 prompt 哈希就变了，不会命中，别的
+  轮的条目也不会被用。
+
 - **一条 `code_review` 验证点必须点名它审的文件，判定块的答案在检查之前先归一化
   （`backend/verification_plan_delta.py`、`backend/verification_agent.py`）。**
   判定面上两处契约漏洞，用同一种修法补上 —— 这件事得说清它**关于什么**，而一份

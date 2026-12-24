@@ -373,6 +373,31 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A delegated verification round now gets a shutdown checkpoint, and a
+  judgment chunk's conclusion is kept on disk (`backend/verification_agent.py`,
+  `backend/server.py`).**
+  Two places where an interrupted verification round lost what it had
+  already paid for.
+  **The shutdown checkpoint did not cover the delegated round.** The writer
+  was handed only the legacy in-process round table and picked plans by a
+  `verification_status` of `running`; a delegated round's record is the
+  worker handle (process / role / epoch / token / plan_dir, no status
+  field), so it was skipped, got no `pause_state.json`, and the next boot's
+  recovery scan had nothing to requeue — the round had to be started by
+  hand. `_shutdown_checkpoint_pass` now passes a view that adds the
+  in-flight delegated rounds (their handle's process still running,
+  synthesised `verification_status=running` and the round number read from
+  the record or the row), so a round the server takes down is written down
+  and resumed at the next boot.
+  **The judgment phase's chunk conclusions lived in memory only.** They are
+  written down as each chunk passes `_validate_judgment_chunk`:
+  `judgment_chunk_cache/<sha256(prompt)>.json` under the plan directory, an
+  atomic write carrying the version, the round and the chunk ids. A
+  judgment that is entered again in the same round reads the entry back,
+  re-validates it against the chunk contract, and uses it instead of asking
+  the model again; a changed result changes the prompt hash and therefore
+  does not hit, and another round's entry is not used.
+
 - **A `code_review` verification point must name the file it reviews, and
   the judgment chunk's answer is normalized before it is checked
   (`backend/verification_plan_delta.py`, `backend/verification_agent.py`).**
