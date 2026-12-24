@@ -1,0 +1,1066 @@
+"""Merge-result audit — did the merge keep what **both** sides meant?
+
+Why this module exists
+----------------------
+A verification round answers "does the code on this branch still work?".
+That question has a blind spot: it says nothing about **how** the branch
+got to be what it is.  A merge that resolved a conflict by pasting one
+side over the other — or by pasting in a *third* document that neither
+side ever wrote — produces a tree that compiles, passes the tests that
+happen to cover it, and is wrong.
+
+The field instance (2026-12-24): a plan merged ``origin/main`` and
+resolved the conflict in ``docs/judgment_points.json`` into a **third**
+version — neither the base's 985 entries, nor ours' 985, nor theirs'
+986, but a 1261-entry machine-generated census.  Both sides of that
+merge were hand-curated lists; the merge result was a generator's
+output.  The acceptance condition the base-drift check uses today
+(``git merge-base --is-ancestor <target> HEAD && test -z "$(git
+ls-files -u)"``) cannot see this: the merge *happened*, nothing is
+unmerged, and the tree is green.  Thirteen verification points blew up
+in the **next** round.
+
+So this module answers a different question than base drift does:
+
+  * base drift asks "is the branch behind its base?" — a **repository
+    state** question, answered by git plumbing;
+  * this module asks "is the merge result what the two sides meant?" —
+    a **content** question, answered by a three-way comparison of four
+    blobs per path, and — when that comparison says "this result is
+    neither side" — by an independent agent that reads the diffs.
+
+The deterministic part
+----------------------
+For a merge commit ``M`` with parents ``P1`` (ours) and ``P2`` (theirs)
+and merge base ``B``:
+
+  * the **path set** is the union of the paths ``B→P1`` and ``B→P2``
+    changed — every path either side touched;
+  * for each path in that set, four blobs are compared: ``base``
+    (``B``), ``ours`` (``P1``), ``theirs`` (``P2``) and ``result``
+    (**the current HEAD's tree**, not ``M``'s own tree — the repair
+    round may have appended commits on top of the merge, and HEAD is
+    the tree that is about to be verified);
+  * the classification follows from those four blobs:
+
+    ==================  ==========================================
+    ``ours``            the result **is** ours — one side was taken
+    ``theirs``          the result **is** theirs
+    ``both``            both sides agree and the result agrees
+    ``synthesized``     the result is **neither** side: an automatic
+                        merge of two divergent edits, a hand-pasted
+                        conflict resolution, or content that neither
+                        side ever wrote
+    ``dropped_change``  a side changed the path and the result fell
+                        back to the base — the edit was **lost**
+    ==================  ==========================================
+
+    ``synthesized`` and ``dropped_change`` are the two categories that
+    need a human-shaped judgement, so they are the two that are
+    **flagged for review**.  The other three are trivially correct:
+    the result is what one of the sides said it should be.
+
+    The order of the comparisons matters, and it is not cosmetic: a
+    path that only *ours* changed and whose result fell back to the
+    base is **also** "equal to theirs" (theirs *is* the base there).
+    Read as "the result equals one side", that path would look
+    trivial.  Read as "a side changed and the result lost the edit",
+    it is a dropped change — which is what it is.  The dropped-change
+    test therefore runs **before** the ours/theirs test.
+
+The agent part
+--------------
+A flagged path is not judged by a rule; it is judged by an agent that
+is given the merge, the four blobs, the three diffs and the repository
+to look at, and is asked one question per file: *did the merge keep
+both sides' intent?*  The answer is a JSON verdict, and a verdict
+that does not satisfy the contract is **rejected and asked again**,
+not believed.  An agent that cannot be reached, or that never answers
+in the shape the contract demands, does not get to say "pass": the
+audit is **fail-closed** — an uncertain audit blocks the round.
+
+What this module deliberately does **not** do
+---------------------------------------------
+* It does not merge, revert, or touch the working tree.  It reads.
+* It does not audit the merge history that arrives from the other
+  side: only **first-parent** merges are in scope (``git rev-list
+  --first-parent --merges HEAD``).  The second parent's history is
+  the base repository's own pull-request history, and auditing it
+  would ask this plan to judge somebody else's merges.
+* It does not audit merges that predate the audit.  The first run of a
+  plan that has no ``merge_audit.json`` records the merges that are
+  already there as **baseline**: recorded, never reviewed, never
+  blocking.  A plan that has been running for months does not get
+  blocked by a merge it made in March.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import base_drift
+from utils.atomic_io import atomic_write_json
+
+logger = logging.getLogger(__name__)
+
+
+# ── vocabulary ────────────────────────────────────────────────────────────
+
+#: The version of the ``merge_audit.json`` record this module writes.
+#: A record whose version is older is not understood by this module and
+#: is treated as "no record" — which means the next run re-baselines
+#: rather than trusting a shape it cannot read.
+SCHEMA_VERSION = 1
+
+#: The record's own name inside the plan directory.
+RECORD_FILENAME = "merge_audit.json"
+
+#: The merge was already there when the audit started looking.  It is
+#: recorded and never reviewed.
+STATUS_BASELINE = "baseline"
+
+#: Every path of the merge resolved to one of the two sides.  Nothing
+#: to ask anybody.
+STATUS_AUTO_PASSED = "auto_passed"
+
+#: An agent reviewed the merge and said it is right.
+STATUS_REVIEW_PASSED = "review_passed"
+
+#: An agent reviewed the merge and said it is wrong.
+STATUS_REVIEW_FAILED = "review_failed"
+
+#: The audit could not reach a conclusion — git failed, the agent could
+#: not be reached, or it never answered in the shape the contract
+#: demands.  **Fail-closed**: an inconclusive audit blocks the round.
+STATUS_INCONCLUSIVE = "inconclusive"
+
+#: The result is exactly what *ours* said it should be.
+CATEGORY_OURS = "ours"
+
+#: The result is exactly what *theirs* said it should be.
+CATEGORY_THEIRS = "theirs"
+
+#: Both sides made the same change and the result agrees with them.
+CATEGORY_BOTH = "both"
+
+#: The result is **neither** side: an automatic merge of two divergent
+#: edits, a hand-pasted conflict resolution, or content neither side
+#: ever wrote.
+CATEGORY_SYNTHESIZED = "synthesized"
+
+#: A side changed the path and the result fell back to the base — the
+#: edit was lost.
+CATEGORY_DROPPED = "dropped_change"
+
+#: Neither side changed the path (it is not in the path set at all).
+CATEGORY_UNCHANGED = "unchanged"
+
+#: The categories that need an agent.  Everything else is trivially
+#: correct and is only recorded.
+REVIEW_CATEGORIES = frozenset({CATEGORY_SYNTHESIZED, CATEGORY_DROPPED})
+
+#: The categories that are trivially correct.
+TRIVIAL_CATEGORIES = frozenset({CATEGORY_OURS, CATEGORY_THEIRS, CATEGORY_BOTH})
+
+#: How many times the auditor is asked.  The first ask plus **one**
+#: re-ask — the re-ask carries the reason the previous answer was
+#: rejected, which is the whole point of asking again.  Mirrors
+#: ``verification_agent.JUDGMENT_CHUNK_MAX_ATTEMPTS``.
+MAX_REVIEW_ATTEMPTS = 2
+
+#: How much of one file's diff is inlined into the prompt.
+MAX_FILE_DIFF_CHARS = 8000
+
+#: How much the whole prompt may be.
+MAX_PROMPT_CHARS = 80000
+
+#: How many classified paths are written into the record per merge.
+#: A merge that touched ten thousand files is recorded by its first
+#: five hundred and by a count — the record is an audit trail, not a
+#: second copy of the tree.
+MAX_RECORDED_PATHS = 500
+
+#: The reasons a merge-audit failure can carry.  They travel with the
+#: blocked report, so the failure review can say what really happened.
+REASON_REVIEW_FAILED = "review_failed"
+REASON_AUDITOR_UNAVAILABLE = "auditor_unavailable"
+REASON_ATTEMPTS_EXHAUSTED = "attempts_exhausted"
+REASON_INCONCLUSIVE = "inconclusive"
+
+#: The zero blob git writes for a path that does not exist on one side
+#: of a diff.
+_NULL_SHA = "0" * 40
+
+
+# ── git plumbing ──────────────────────────────────────────────────────────
+#
+# The same rule as ``base_drift``'s plumbing layer governs this one: **a
+# git call never raises.**  A missing binary, a timeout and a non-zero
+# exit all come back as a completed process carrying the reason in
+# ``stderr``.  A check that breaks the round it runs in is worse than no
+# check at all.
+
+
+def _git(
+    project_dir: Any,
+    args: Sequence[str],
+    timeout_sec: int = base_drift.DEFAULT_TIMEOUT_SEC,
+) -> Any:
+    """Run one git command.  Never raises."""
+    return base_drift.run_git(project_dir, args, timeout_sec)
+
+
+def _norm_sha(sha: Any) -> Optional[str]:
+    """The blob sha of a path, or ``None`` when the path is not there.
+
+    Git writes the all-zero sha for "this side does not have the path"
+    (a deletion on the right, an addition on the left).  An absent
+    path and a zero sha mean the same thing here, so both become
+    ``None`` — and ``None == None`` is what makes "both sides deleted
+    it" compare equal to itself.
+    """
+    text = str(sha or "").strip()
+    if not text or set(text) == {"0"}:
+        return None
+    return text
+
+
+def _split_z(text: str) -> List[str]:
+    """Split a NUL-separated git output into its records.
+
+    ``-z`` is what makes a path with a space, a newline or a
+    non-ASCII character survive: the separator is a byte that cannot
+    appear in a path, and the shell never gets a chance to re-split
+    it.
+    """
+    if not text:
+        return []
+    parts = text.split("\0")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+def _parse_raw_z(text: str) -> List[Tuple[str, Optional[str], Optional[str]]]:
+    """Parse ``git diff --raw -z`` into ``(path, from_sha, to_sha)``.
+
+    The raw format is one header line per changed path::
+
+        :<srcmode> <dstmode> <srcsha> <dstsha> <status>
+
+    followed by the path — and, for a rename or a copy, by **two**
+    paths.  Rename detection is switched off by the caller
+    (``--no-renames``) so that a rename shows up as the deletion and
+    the addition it really is; the two-path branch is handled anyway
+    so a git that ignores the flag cannot corrupt the parse.
+    """
+    records: List[Tuple[str, Optional[str], Optional[str]]] = []
+    parts = _split_z(text)
+    index = 0
+    while index < len(parts):
+        header = parts[index]
+        index += 1
+        if not header.startswith(":"):
+            continue
+        fields = header.split(" ")
+        if len(fields) < 5:
+            continue
+        src_sha = _norm_sha(fields[2])
+        dst_sha = _norm_sha(fields[3])
+        status = fields[4]
+        if index >= len(parts):
+            break
+        path = parts[index]
+        index += 1
+        if status[:1] in ("R", "C"):
+            # A rename or a copy names two paths; the second one is
+            # the source path and carries no blob of its own here.
+            index += 1
+        records.append((path, src_sha, dst_sha))
+    return records
+
+
+def is_git_repository(project_dir: Any) -> bool:
+    """Is ``project_dir`` inside a git work tree?
+
+    A directory that is not a repository is **not** an error: there is
+    nothing to audit there, and the round goes on.  This is the same
+    stance ``base_drift`` takes with its ``skipped`` status.
+    """
+    if project_dir is None:
+        return False
+    proc = _git(project_dir, ["rev-parse", "--git-dir"])
+    return proc.returncode == 0
+
+
+def current_head(project_dir: Any) -> str:
+    """The commit HEAD points at, or ``""`` when it cannot be read."""
+    proc = _git(project_dir, ["rev-parse", "HEAD"])
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def first_parent_merges(project_dir: Any) -> List[str]:
+    """The merge commits on HEAD's **first-parent** chain.
+
+    Newest first, which is the order the audit wants: the newest merge
+    is the one most likely to be the one that was just made.
+
+    The second parent's history is the base repository's own
+    pull-request history — those merges are not this plan's business,
+    so they are not in scope.
+    """
+    proc = _git(project_dir, ["rev-list", "--first-parent", "--merges", "HEAD"])
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def merge_parents(project_dir: Any, merge_sha: str) -> List[str]:
+    """The parents of a merge commit, in order (ours first)."""
+    proc = _git(project_dir, ["rev-list", "--parents", "-n", "1", merge_sha])
+    if proc.returncode != 0:
+        return []
+    parts = proc.stdout.split()
+    return parts[1:] if len(parts) > 1 else []
+
+
+def merge_base(project_dir: Any, ours: str, theirs: str) -> str:
+    """The common ancestor of the two parents."""
+    proc = _git(project_dir, ["merge-base", ours, theirs])
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def merge_message(project_dir: Any, merge_sha: str) -> str:
+    """The merge commit's message (first ~20 lines)."""
+    proc = _git(
+        project_dir,
+        ["log", "-1", "--format=%B", "--no-patch", merge_sha],
+    )
+    if proc.returncode != 0:
+        return ""
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    return "\n".join(lines[:20])
+
+
+def divergence_counts(project_dir: Any, base: str, head: str) -> Tuple[int, int]:
+    """How far ``head`` is behind and ahead of ``base``.
+
+    ``(behind, ahead)``, or ``(0, 0)`` when the count could not be
+    read — a count that could not be read is a number nobody should
+    rely on, and the blocked report says so by carrying zeroes.
+    """
+    if not base or not head:
+        return 0, 0
+    proc = _git(project_dir, ["rev-list", "--left-right", "--count", f"{base}...{head}"])
+    if proc.returncode != 0:
+        return 0, 0
+    parts = proc.stdout.split()
+    if len(parts) != 2:
+        return 0, 0
+    try:
+        return int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        return 0, 0
+
+
+# ── the classification ────────────────────────────────────────────────────
+
+
+@dataclass
+class PathAudit:
+    """One path of one merge, and what the three-way comparison said.
+
+    ``category`` is one of the ``CATEGORY_*`` constants; ``result`` is
+    the blob in **HEAD's** tree, which is the tree the round is about
+    to verify.
+    """
+
+    path: str
+    category: str
+    base: Optional[str] = None
+    ours: Optional[str] = None
+    theirs: Optional[str] = None
+    result: Optional[str] = None
+
+    @property
+    def needs_review(self) -> bool:
+        """Does this path need an agent to look at it?"""
+        return self.category in REVIEW_CATEGORIES
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "path": self.path,
+            "category": self.category,
+            "base": self.base,
+            "ours": self.ours,
+            "theirs": self.theirs,
+            "result": self.result,
+        }
+
+
+@dataclass
+class MergeAudit:
+    """What the audit found out about one merge commit.
+
+    ``error`` is set when the classification could not be completed —
+    a git call failed, the merge has no second parent, the merge base
+    could not be found.  An audit with an error is **inconclusive**,
+    and an inconclusive audit blocks the round: "I could not tell"
+    is not "it is fine".
+    """
+
+    merge_sha: str
+    parents: List[str] = field(default_factory=list)
+    base: str = ""
+    head: str = ""
+    paths: List[PathAudit] = field(default_factory=list)
+    error: str = ""
+
+    @property
+    def flagged(self) -> List[PathAudit]:
+        """The paths that need an agent."""
+        return [entry for entry in self.paths if entry.needs_review]
+
+    @property
+    def ok(self) -> bool:
+        """Did the classification complete?"""
+        return not self.error
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "merge_sha": self.merge_sha,
+            "parents": list(self.parents),
+            "base": self.base,
+            "head": self.head,
+            "error": self.error,
+            "paths": [entry.to_dict() for entry in self.paths],
+        }
+
+
+def classify_blobs(
+    base: Optional[str],
+    ours: Optional[str],
+    theirs: Optional[str],
+    result: Optional[str],
+) -> str:
+    """The category of one path, from its four blobs.
+
+    The order of the tests is load-bearing — see the module docstring.
+    The dropped-change test comes **before** the ours/theirs test,
+    because a path only *ours* changed has ``theirs == base``: read as
+    "the result equals a side", its result (the base) would look
+    trivial, and read as "a side changed and the result lost the
+    edit", it is a dropped change.  The second reading is the true
+    one.
+    """
+    if ours == theirs:
+        # Both sides made the same change.  A result that agrees is
+        # trivially right; a result that does not is content neither
+        # side asked for.
+        return CATEGORY_BOTH if result == ours else CATEGORY_SYNTHESIZED
+
+    ours_changed = ours != base
+    theirs_changed = theirs != base
+
+    if not ours_changed and not theirs_changed:
+        return CATEGORY_UNCHANGED
+
+    if ours_changed and not theirs_changed:
+        if result == ours:
+            return CATEGORY_OURS
+        if result == base:
+            return CATEGORY_DROPPED
+        return CATEGORY_SYNTHESIZED
+
+    if theirs_changed and not ours_changed:
+        if result == theirs:
+            return CATEGORY_THEIRS
+        if result == base:
+            return CATEGORY_DROPPED
+        return CATEGORY_SYNTHESIZED
+
+    # Both sides changed the path.
+    if result == ours:
+        return CATEGORY_OURS
+    if result == theirs:
+        return CATEGORY_THEIRS
+    if result == base:
+        return CATEGORY_DROPPED
+    return CATEGORY_SYNTHESIZED
+
+
+def audit_merge(
+    project_dir: Any,
+    merge_sha: str,
+    head_sha: Optional[str] = None,
+) -> MergeAudit:
+    """Classify one merge commit.  Never raises.
+
+    The result of a merge is read from **HEAD's** tree, not from the
+    merge commit's own tree: a repair round may have appended commits
+    on top of the merge, and the tree that is about to be verified is
+    HEAD's.
+    """
+    audit = MergeAudit(merge_sha=str(merge_sha or ""))
+    if not merge_sha:
+        audit.error = "no merge commit was named"
+        return audit
+
+    head = str(head_sha or "") or current_head(project_dir)
+    audit.head = head
+    if not head:
+        audit.error = "HEAD could not be read"
+        return audit
+
+    parents = merge_parents(project_dir, merge_sha)
+    if len(parents) < 2:
+        audit.error = (
+            "the commit has {} parent(s); a merge needs two".format(len(parents))
+        )
+        return audit
+    audit.parents = list(parents)
+    ours, theirs = parents[0], parents[1]
+
+    base = merge_base(project_dir, ours, theirs)
+    if not base:
+        audit.error = "the merge base of the two parents could not be found"
+        return audit
+    audit.base = base
+
+    # Three raw diffs: each one carries the blob on **both** sides of
+    # the comparison, so the four blobs of every path in the path set
+    # fall out of them without a second lookup.
+    ours_diff = _git(
+        project_dir, ["diff", "--raw", "-z", "--no-renames", base, ours],
+    )
+    if ours_diff.returncode != 0:
+        audit.error = "the base→ours diff failed: {}".format(
+            (ours_diff.stderr or "").strip()[:200]
+        )
+        return audit
+    theirs_diff = _git(
+        project_dir, ["diff", "--raw", "-z", "--no-renames", base, theirs],
+    )
+    if theirs_diff.returncode != 0:
+        audit.error = "the base→theirs diff failed: {}".format(
+            (theirs_diff.stderr or "").strip()[:200]
+        )
+        return audit
+    result_diff = _git(
+        project_dir, ["diff", "--raw", "-z", "--no-renames", base, head],
+    )
+    if result_diff.returncode != 0:
+        audit.error = "the base→HEAD diff failed: {}".format(
+            (result_diff.stderr or "").strip()[:200]
+        )
+        return audit
+
+    base_blob: Dict[str, Optional[str]] = {}
+    ours_blob: Dict[str, Optional[str]] = {}
+    theirs_blob: Dict[str, Optional[str]] = {}
+    result_blob: Dict[str, Optional[str]] = {}
+
+    for path, src, dst in _parse_raw_z(ours_diff.stdout):
+        base_blob[path] = src
+        ours_blob[path] = dst
+    for path, src, dst in _parse_raw_z(theirs_diff.stdout):
+        base_blob.setdefault(path, src)
+        theirs_blob[path] = dst
+    for path, src, dst in _parse_raw_z(result_diff.stdout):
+        base_blob.setdefault(path, src)
+        result_blob[path] = dst
+
+    # The path set is the union of what the two sides changed.  A path
+    # the result does not touch at all is still in it — its result is
+    # the base, and that is exactly the dropped-change case.
+    for path in sorted(set(base_blob) | set(ours_blob) | set(theirs_blob)):
+        base_sha = base_blob.get(path)
+        ours_sha = ours_blob.get(path, base_sha)
+        theirs_sha = theirs_blob.get(path, base_sha)
+        result_sha = result_blob.get(path, base_sha)
+        audit.paths.append(
+            PathAudit(
+                path=path,
+                category=classify_blobs(base_sha, ours_sha, theirs_sha, result_sha),
+                base=base_sha,
+                ours=ours_sha,
+                theirs=theirs_sha,
+                result=result_sha,
+            )
+        )
+    return audit
+
+
+def review_digest(flagged: Iterable[PathAudit]) -> str:
+    """The fingerprint of a set of flagged paths.
+
+    It is the sha256 of the ``(path, result blob)`` pairs, sorted by
+    path.  It answers one question: *are the files the audit is about
+    to look at still the files it looked at last time?*
+
+    Two answers matter:
+
+    * the digest did not change and the last verdict was ``pass`` —
+      the audit does not need to run again;
+    * the digest did not change and the last verdict was ``fail`` —
+      the audit does not need to run again either, and the round is
+      blocked with the **same** findings.  A merge that was repaired
+      into a different shape gets a different digest and is looked at
+      again.
+    """
+    payload = json.dumps(
+        [
+            [entry.path, entry.result or ""]
+            for entry in sorted(flagged, key=lambda item: item.path)
+        ],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# ── the request to the auditor ───────────────────────────────────────────
+
+
+REVIEW_SYSTEM_PROMPT = """你是一位**独立的合并结果审计员**。你的任务不是修代码，而是判断一次合并的结果**对不对**。
+
+背景：某个分支把 base（通常是 origin/main）合并进来，合并过程中可能产生冲突。人类或工具解了冲突。框架已经用确定性的三方比对把每个文件分好类，只有**结果不等于任何一方**（两边各自改了不同位置、被手工拼接、或者出现了两边都没有的内容）或者**某一侧的改动被回退成了 base** 的文件才会交给你。
+
+你的判断标准（逐文件）：
+1. **两侧的意图都保留了吗？** ours 和 theirs 各自改了什么，结果里是不是都有？
+2. **有没有凭空出现的内容？** 特别警惕：生成器/普查脚本/统计脚本的产物替换了人工策展的内容（例如把人工维护的清单换成了自动生成的条目集合）。这种"两边都没有的第三份内容"是最严重的问题。
+3. **有没有丢改动？** 某一侧的 hunk 消失了、结果回退成了 base、或者文件/条目被静默删除。
+4. **结构自洽吗？** JSON/YAML 能不能解析、schema 对不对、条目有没有重复或残缺。
+5. **生成物和它的生成器/源一致吗？**（如果结果里有生成出来的内容）
+
+可以读仓库来核实（`git -C <project_dir>` 跑命令、Read/Grep/Glob 看文件、跑测试）。**只读**：不许修改任何文件、不许提交、不许 git checkout/reset/merge。
+
+判定倾向：**拿不准就判 fail**，并在 problems 里写清你卡在哪一点。不确定不等于通过。
+
+输出必须是**纯 JSON**（不要 markdown 代码块，不要多余文字）：
+{
+  "verdict": "pass | fail",
+  "summary": "一句话结论",
+  "files": [
+    {
+      "path": "<被复核的文件路径>",
+      "verdict": "pass | fail",
+      "problems": ["这个文件的问题；没有就写空数组"],
+      "evidence": "依据（引用 diff 里的具体行或命令输出）"
+    }
+  ]
+}
+
+契约（框架会逐条检查，不满足会被打回重问）：
+- `verdict` 只能是 "pass" 或 "fail"。
+- **每个**被复核的路径都必须出现在 `files` 里，且它的 `verdict` 合法。
+- 顶层 `verdict` 是 "fail" 时，至少有一个文件是 "fail" 且 `problems` 非空。
+- 顶层 `verdict` 是 "pass" 时，所有文件都必须是 "pass"。
+"""
+
+
+def _diff_text(
+    project_dir: Any,
+    ours: str,
+    theirs: str,
+    path: str,
+    limit: int = MAX_FILE_DIFF_CHARS,
+) -> str:
+    """One file's diff, cut at ``limit`` characters.
+
+    The path is passed as a **literal** pathspec (``:(literal)``) so a
+    path containing a glob character is matched as itself and not as
+    a pattern.
+    """
+    proc = _git(
+        project_dir,
+        ["diff", "--no-color", "--no-renames", ours, theirs, "--", f":(literal){path}"],
+    )
+    if proc.returncode != 0:
+        return "(git diff failed: {})".format((proc.stderr or "").strip()[:200])
+    text = proc.stdout or ""
+    if not text.strip():
+        return "(no textual difference)"
+    if len(text) > limit:
+        return text[:limit] + "\n... [truncated: {} chars in total]".format(len(text))
+    return text
+
+
+def _diff_stat(project_dir: Any, ours: str, theirs: str, path: str) -> str:
+    """One file's diffstat — the shape of a difference, not its content."""
+    proc = _git(
+        project_dir,
+        ["diff", "--no-color", "--no-renames", "--stat", ours, theirs, "--",
+         f":(literal){path}"],
+    )
+    if proc.returncode != 0:
+        return "(git diff --stat failed: {})".format(
+            (proc.stderr or "").strip()[:200]
+        )
+    text = (proc.stdout or "").strip()
+    return text or "(no textual difference)"
+
+
+def build_review_prompt(
+    audit: MergeAudit,
+    project_dir: Any,
+    *,
+    max_prompt_chars: int = MAX_PROMPT_CHARS,
+    max_diff_chars: int = MAX_FILE_DIFF_CHARS,
+) -> str:
+    """The question the auditor is asked about one merge.
+
+    Everything the auditor needs to judge without guessing: the merge,
+    its parents, the merge base, the current HEAD, the repository, and
+    — per flagged file — the classification, the four blobs, and the
+    three diffs that show what each side did.
+
+    The prompt is **bounded**.  A file's diff is cut at
+    ``max_diff_chars`` and the whole prompt at ``max_prompt_chars``;
+    what was cut says so, and the auditor is told to run the git
+    command itself for the rest.  An unbounded prompt is not a
+    review — it is a context overflow.
+    """
+    flagged = audit.flagged
+    header = [
+        "# 合并结果审计请求",
+        "",
+        "merge_sha: {}".format(audit.merge_sha),
+        "parents: {}".format(", ".join(audit.parents) or "(未知)"),
+        "base_sha: {}".format(audit.base or "(未知)"),
+        "current_head: {}".format(audit.head or "(未知)"),
+        "project_dir: {}".format(project_dir),
+        "",
+        "合并信息：",
+        merge_message(project_dir, audit.merge_sha) or "(没有合并信息)",
+        "",
+        "待复核文件共 {} 个。下面每个文件给出：分类、四个 blob（base / ours / theirs / result）、",
+        "base→ours、base→theirs、base→result 三份 diff，以及 ours→result、theirs→result 的 diffstat。",
+        "result 取自 **current_head 的树**（不是 merge commit 自己的树）。",
+        "",
+    ]
+    blocks: List[str] = []
+    used = len("\n".join(header))
+    for entry in flagged:
+        block = [
+            "",
+            "## {}".format(entry.path),
+            "- 分类: {}".format(entry.category),
+            "- base blob: {}".format(entry.base or "(不存在)"),
+            "- ours blob: {}".format(entry.ours or "(不存在)"),
+            "- theirs blob: {}".format(entry.theirs or "(不存在)"),
+            "- result blob: {}".format(entry.result or "(不存在)"),
+            "",
+            "### diff base → ours",
+            _diff_text(project_dir, audit.base, audit.parents[0], entry.path, max_diff_chars),
+            "",
+            "### diff base → theirs",
+            _diff_text(project_dir, audit.base, audit.parents[1], entry.path, max_diff_chars),
+            "",
+            "### diff base → result(HEAD)",
+            _diff_text(project_dir, audit.base, audit.head, entry.path, max_diff_chars),
+            "",
+            "### diffstat ours → result(HEAD)",
+            _diff_stat(project_dir, audit.parents[0], audit.head, entry.path),
+            "",
+            "### diffstat theirs → result(HEAD)",
+            _diff_stat(project_dir, audit.parents[1], audit.head, entry.path),
+            "",
+        ]
+        text = "\n".join(block)
+        if used + len(text) > max_prompt_chars:
+            note = (
+                "\n## {}\n- 分类: {}\n"
+                "- (本次 prompt 已到长度上限，这个文件的 diff 没有内联；"
+                "请自己用 `git -C {} diff ...` 看)\n"
+            ).format(entry.path, entry.category, project_dir)
+            remaining = max_prompt_chars - used - len(note)
+            if remaining > 0:
+                blocks.append(note[:remaining])
+            break
+        blocks.append(text)
+        used += len(text)
+
+    tail = [
+        "",
+        "请逐个文件判断并给出 JSON 结论。如果 diff 被截断或者你需要更多上下文，",
+        "自己用 `git -C {}` 跑命令核实。".format(project_dir),
+        "",
+    ]
+    prompt = "\n".join(header) + "\n".join(blocks) + "\n".join(tail)
+    if len(prompt) > max_prompt_chars:
+        prompt = prompt[: max_prompt_chars - 1] + "…"
+    return prompt
+
+
+def retry_hint(reason: str) -> str:
+    """The sentence appended to the prompt when an answer is rejected.
+
+    The reason travels with the re-ask: a model that is told *what*
+    was wrong with the last answer fixes it; a model that is asked
+    again with no explanation repeats it.
+    """
+    return (
+        "\n\n# 上一份回答被框架拒绝了\n"
+        "原因：{}\n"
+        "请按契约重新给出**纯 JSON**（verdict / summary / files，每个被复核的路径都要出现在 files 里）。\n"
+    ).format(reason or "回答不符合契约")
+
+
+# ── the verdict contract ─────────────────────────────────────────────────
+
+
+@dataclass
+class ReviewVerdict:
+    """A validated answer from the auditor."""
+
+    verdict: str
+    summary: str
+    files: List[Dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def passed(self) -> bool:
+        return self.verdict == "pass"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "summary": self.summary,
+            "files": [dict(entry) for entry in self.files],
+        }
+
+
+def validate_review_response(
+    payload: Any,
+    flagged_paths: Sequence[str],
+) -> Tuple[Optional[ReviewVerdict], str]:
+    """Check an answer against the contract.
+
+    Returns ``(verdict, "")`` when the answer is good and
+    ``(None, reason)`` when it is not — the reason is what the re-ask
+    carries, so it has to name the actual defect.
+
+    The checks, in order:
+
+    * the answer is an object;
+    * ``verdict`` is ``pass`` or ``fail``;
+    * ``files`` is a list of objects, each with a ``path`` and a legal
+      ``verdict``;
+    * **every** flagged path appears in ``files`` — an auditor that
+      quietly skipped a file has not reviewed it;
+    * a top-level ``fail`` has at least one failing file with a
+      non-empty ``problems``;
+    * a top-level ``pass`` has no failing file.
+    """
+    if not isinstance(payload, Mapping):
+        return None, "回答不是一个 JSON 对象"
+
+    verdict = str(payload.get("verdict") or "").strip()
+    if verdict not in ("pass", "fail"):
+        return None, "verdict 必须是 \"pass\" 或 \"fail\"，收到的是 {!r}".format(verdict)
+
+    raw_files = payload.get("files")
+    if not isinstance(raw_files, list):
+        return None, "files 必须是一个数组"
+
+    by_path: Dict[str, Dict[str, Any]] = {}
+    for entry in raw_files:
+        if not isinstance(entry, Mapping):
+            return None, "files 里的每一项都必须是一个对象"
+        path = str(entry.get("path") or "").strip()
+        if not path:
+            return None, "files 里的每一项都必须带 path"
+        file_verdict = str(entry.get("verdict") or "").strip()
+        if file_verdict not in ("pass", "fail"):
+            return None, (
+                "文件 {} 的 verdict 必须是 \"pass\" 或 \"fail\"，收到的是 {!r}".format(
+                    path, file_verdict
+                )
+            )
+        problems = entry.get("problems")
+        if problems is None:
+            problems = []
+        if not isinstance(problems, list):
+            problems = [str(problems)]
+        by_path[path] = {
+            "path": path,
+            "verdict": file_verdict,
+            "problems": [str(item) for item in problems if str(item).strip()],
+            "evidence": str(entry.get("evidence") or ""),
+        }
+
+    missing = [path for path in flagged_paths if path not in by_path]
+    if missing:
+        return None, "这些被复核的路径没有出现在 files 里：{}".format(", ".join(missing))
+
+    if verdict == "fail":
+        failing = [
+            entry for entry in by_path.values()
+            if entry["verdict"] == "fail"
+        ]
+        if not failing:
+            return None, "顶层 verdict 是 fail，但没有哪个文件的 verdict 是 fail"
+        if not any(entry["problems"] for entry in failing):
+            return None, "顶层 verdict 是 fail，但失败的文件没有写 problems"
+
+    files = [by_path[path] for path in flagged_paths if path in by_path]
+    if verdict == "pass" and any(entry["verdict"] != "pass" for entry in files):
+        return None, "顶层 verdict 是 pass，但有文件的 verdict 是 fail"
+
+    summary = str(payload.get("summary") or "").strip()
+    return ReviewVerdict(verdict=verdict, summary=summary, files=files), ""
+
+
+# ── the record ───────────────────────────────────────────────────────────
+
+
+def record_path(plan_dir: Any) -> Optional[Path]:
+    """Where the record lives, or ``None`` when there is no plan dir."""
+    if plan_dir is None:
+        return None
+    return Path(plan_dir) / RECORD_FILENAME
+
+
+def load_record(plan_dir: Any) -> Optional[Dict[str, Any]]:
+    """The record this plan already has — or ``None``.
+
+    ``None`` means "this plan has never been audited": the file does
+    not exist, it is unreadable, it is not JSON, it is not an object,
+    or it carries a schema version this module does not understand.
+    All five mean the same thing to the audit — *there is no record to
+    trust* — and the first run re-baselines.
+    """
+    path = record_path(plan_dir)
+    if path is None or not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — a broken record is no record
+        logger.warning(
+            "[merge_audit] the record %s could not be read (%s); the plan "
+            "is treated as unaudited", path, exc,
+        )
+        return None
+    if not isinstance(data, Mapping):
+        logger.warning(
+            "[merge_audit] the record %s is not a JSON object; the plan is "
+            "treated as unaudited", path,
+        )
+        return None
+    if int(data.get("schema_version") or 0) != SCHEMA_VERSION:
+        logger.warning(
+            "[merge_audit] the record %s has schema version %r, not %r; "
+            "the plan is treated as unaudited",
+            path, data.get("schema_version"), SCHEMA_VERSION,
+        )
+        return None
+    merges = data.get("merges")
+    if not isinstance(merges, Mapping):
+        return None
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "merges": {str(key): dict(value) for key, value in merges.items()
+                   if isinstance(value, Mapping)},
+    }
+
+
+def save_record(plan_dir: Any, record: Mapping[str, Any]) -> bool:
+    """Write the record.  Returns whether it landed.
+
+    The write is atomic (``utils.atomic_io.atomic_write_json``) and
+    the failure is **not** swallowed: a record that could not be
+    written means the next run cannot tell a baseline merge from a new
+    one, and the audit would quietly start over.  The caller decides
+    what that means; this function only reports it.
+    """
+    path = record_path(plan_dir)
+    if path is None:
+        return False
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": _now(),
+        "merges": dict(record.get("merges") or {}),
+    }
+    try:
+        atomic_write_json(path, payload, reraise=True, logger=logger)
+    except Exception as exc:  # noqa: BLE001 — the caller decides what this means
+        logger.warning(
+            "[merge_audit] the record %s could not be written: %s", path, exc,
+        )
+        return False
+    return True
+
+
+def _now() -> str:
+    """The current time, as a string."""
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def merge_entry(
+    audit: MergeAudit,
+    status: str,
+    *,
+    flagged: Optional[Sequence[PathAudit]] = None,
+    verdict: Optional[ReviewVerdict] = None,
+    reason: str = "",
+    head_sha: str = "",
+    summary: str = "",
+) -> Dict[str, Any]:
+    """One merge's entry in the record."""
+    flagged_paths = list(flagged if flagged is not None else audit.flagged)
+    if status == STATUS_BASELINE:
+        # A baseline merge is **not reviewed**: it has no findings, no
+        # digest and nothing to re-check.  A baseline entry that
+        # carried flagged paths would make the next run believe the
+        # merge had already been looked at.
+        flagged_paths = []
+    recorded = audit.paths[:MAX_RECORDED_PATHS]
+    entry: Dict[str, Any] = {
+        "merge_sha": audit.merge_sha,
+        "parents": list(audit.parents),
+        "base": audit.base,
+        "head": head_sha or audit.head,
+        "status": status,
+        "reason": reason,
+        "reviewed_at": _now(),
+        "flagged_paths": [item.path for item in flagged_paths],
+        "review_digest": review_digest(flagged_paths) if flagged_paths else "",
+        "classified": [item.to_dict() for item in recorded],
+        "classified_total": len(audit.paths),
+        "summary": summary,
+    }
+    if verdict is not None:
+        entry["verdict"] = verdict.verdict
+        entry["llm_summary"] = verdict.summary
+        entry["files"] = [dict(item) for item in verdict.files]
+    return entry
+
+
+def baseline_entry(merge_sha: str, head_sha: str = "") -> Dict[str, Any]:
+    """One merge's entry when it predates the audit."""
+    return {
+        "merge_sha": merge_sha,
+        "parents": [],
+        "base": "",
+        "head": head_sha,
+        "status": STATUS_BASELINE,
+        "reason": "",
+        "reviewed_at": _now(),
+        "flagged_paths": [],
+        "review_digest": "",
+        "classified": [],
+        "classified_total": 0,
+        "summary": "合并在审计开始之前就存在了：只记录，不复核。",
+    }

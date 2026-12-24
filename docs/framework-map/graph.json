@@ -1405,7 +1405,7 @@
   ],
   "schema": 2,
   "source_hash": {
-    "base_drift.py": "304c66d0ac83c6bf36067808cfe076656d0d335d14681685ff0858426c6263ed",
+    "base_drift.py": "9b563280d92f9dc63e6838c60b9d2fedabcd2115037aecedbbbb0da4e6f5946c",
     "engine.py": "352cbf5cd91151c0497cce44cb5e9eb1fcb3abb1f102dbd500885db386b6aa8d",
     "plan_scheduler/capacity.py": "4501ca4d4c2db9035a8b468c2778ae35ed3402fab0fac6ae61c3ead30f688cf1",
     "plan_state.py": "9e7f3504ba1a5ea9b9ac31e206aeb473c1a3b7158a339481f35562cba1e12559",
@@ -2322,7 +2322,7 @@
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 19527,
+      "line": 19569,
       "stage": "verification"
     },
     {
