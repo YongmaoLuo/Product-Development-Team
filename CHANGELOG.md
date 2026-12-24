@@ -2402,6 +2402,26 @@ and this project adheres to
   connection — and the rule that draws the line in the base-alignment
   gate is written down once, in the helper that implements it.
 
+- **A merge from another branch no longer counts as the task's undeclared
+  write (`backend/agent.py`).**
+  A task that merges another branch into its own does not write every file
+  the merge changes: the other branch's own commits, since the two
+  branches diverged, come along with it. The undeclared-write gate
+  compared "everything that differs from the attempt's baseline" with
+  "what the task declared", so the upstream's files were judged as the
+  task's overstep — the base-drift conflict repair task was failed for a
+  merge it was asked to make, and the rollback then checked the upstream's
+  files back to the baseline content while `HEAD` stayed on the merge
+  commit, leaving the working tree out of step with its own history.
+  **Only content that is still the upstream parent's content is excused.**
+  A path leaves the change set only when the upstream side of the merge
+  really changed it since the branch point — the two sides are told apart
+  with `git merge-base --is-ancestor`, and the upstream's own changes are
+  collected with the merge base as the other end — *and* its content in
+  the working tree is exactly the upstream parent's (`git diff --quiet`).
+  The task's own edit on top of the merge differs from the upstream
+  parent, so it stays in the change set and is judged exactly as before.
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever
