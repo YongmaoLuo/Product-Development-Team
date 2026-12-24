@@ -246,12 +246,12 @@ def browser_executable():
 def detail_requests(log):
     """The detail requests the page made, in the order it made them.
 
-    A request is a detail request when its path is the **plan-scoped
-    detail endpoint** — ``/api/scheduler/plan/<id>/detail``.  That is
-    the one endpoint the card's detail is read from: the server formats
-    the plan's progress into sections there, and the page lays that one
-    answer out.  The query string is dropped first, so a request that
-    carried one is still counted as what it is.
+    A request is a detail request when its path is the scheduler's own
+    **plan-scoped detail endpoint** — ``/api/scheduler/plan/<id>/detail``.
+    That is the one endpoint the card's detail is read from: the server
+    formats the plan's progress into its sections there, and the page
+    lays that one answer out.  The query string is dropped first, so a
+    request that carried one is still counted as what it is.
 
     2026-12-21（repair-13）：这个端点是**现在**的那一个。老的
     ``/api/plan/<id>/status`` 是计划详情页的快照，不是调度卡片读细节的

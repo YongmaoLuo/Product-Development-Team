@@ -34,11 +34,15 @@ from verification_evidence import (  # noqa: E402
     CHECKPOINTS_FILENAME,
     MAX_EVIDENCE_OUTPUT_CHARS,
     NO_BASIS_REASON,
+    RECHECKABLE_ISSUE_KIND,
     apply_placeholder_prose_guard_to_verdict,
     apply_to_verdict,
     artifact_dir_for,
     attach_evidence_command,
+    collect_citation_mismatches,
     is_placeholder_prose,
+    load_citations,
+    plan_citation_recheck,
     run_evidence_command,
     verify_checkpoints,
     verify_citations,
@@ -851,6 +855,403 @@ def test_the_agent_never_raises_on_a_broken_evidence_command(tmp_path: Path, mon
 
 
 # ---------------------------------------------------------------------------
+# Bounded citation re-submission (2026-10-27)
+# ---------------------------------------------------------------------------
+#
+# A code_review citation that names a real file and a real line but
+# mis-transcribes the text on it is a **transcription slip**, not a
+# conclusion without provenance.  Before 2026-10-27 that slip cost the
+# whole round its PASSED — the evidence check compared the quoted text
+# against the file, found a stray bracket, and downgraded the verdict.
+#
+# The fix is NOT to loosen the comparison (that would degrade "the
+# conclusion has a source" into "the file exists").  The fix is to hand
+# the file's real line back to the reviewer and let it re-cite, once.
+
+
+def test_a_mismatched_citation_carries_the_files_real_text(project: Path):
+    mismatches = collect_citation_mismatches([{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let manufactured_evidence = true;",
+    }], project)
+
+    assert len(mismatches) == 1
+    record = mismatches[0]
+    assert record["index"] == 0
+    assert record["file"] == "src/engine.rs"
+    assert record["line"] == 2
+    assert record["snippet"] == "let manufactured_evidence = true;"
+    assert record["actual_line"] == "    let metric = find_metric(&bars);"
+
+
+def test_the_mismatch_record_shows_the_lines_the_matcher_looked_at(project: Path):
+    mismatches = collect_citation_mismatches([{
+        "file": "src/engine.rs", "line": 2, "snippet": "nope",
+    }], project)
+
+    window = mismatches[0]["window"]
+    assert [w["line"] for w in window] == [1, 2, 3, 4]
+    assert window[1]["text"] == "    let metric = find_metric(&bars);"
+
+
+def test_a_resolvable_citation_produces_no_mismatch(project: Path):
+    assert collect_citation_mismatches([{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let metric = find_metric(&bars);",
+    }], project) == []
+
+
+def test_a_mismatch_is_the_only_kind_that_is_handed_back(project: Path):
+    plan = plan_citation_recheck([{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let manufactured_evidence = true;",
+    }], project)
+
+    assert plan["needed"] is True
+    assert plan["blocked_by"] == []
+    assert [m["index"] for m in plan["mismatches"]] == [0]
+    assert RECHECKABLE_ISSUE_KIND == "snippet_mismatch"
+
+
+@pytest.mark.parametrize(
+    "citation, kind",
+    [
+        ({"line": 1, "snippet": "x"}, "malformed"),
+        ({"file": "src/engine.rs", "snippet": "x"}, "malformed"),
+        ({"file": "src/nope.rs", "line": 1, "snippet": "x"}, "missing_file"),
+        ({"file": "src/engine.rs", "line": 999, "snippet": "x"}, "line_out_of_range"),
+        ({"file": "../outside.rs", "line": 1, "snippet": "x"}, "outside_project"),
+    ],
+)
+def test_every_other_issue_kind_is_judged_negative_without_a_recheck(
+    project: Path, citation, kind,
+):
+    """These name no checkable line at all — there is nothing to hand
+    back, and re-submitting them would be the framework papering over a
+    citation that does not point at anything."""
+    plan = plan_citation_recheck([citation], project)
+
+    assert plan["needed"] is False
+    assert plan["blocked_by"] == [kind]
+    assert plan["mismatches"] == []
+
+
+def test_a_mixed_issue_set_is_not_handed_back(project: Path):
+    plan = plan_citation_recheck([
+        {"file": "src/engine.rs", "line": 2, "snippet": "nope"},
+        {"file": "src/nope.rs", "line": 1, "snippet": "x"},
+    ], project)
+
+    assert plan["needed"] is False
+    assert plan["blocked_by"] == ["missing_file"]
+
+
+def test_a_clean_citation_set_needs_no_recheck(project: Path):
+    plan = plan_citation_recheck([{
+        "file": "src/engine.rs", "line": 2,
+        "snippet": "let metric = find_metric(&bars);",
+    }], project)
+
+    assert plan["needed"] is False
+    assert plan["issues"] == []
+
+
+def test_an_empty_citation_list_is_never_handed_back(project: Path):
+    plan = plan_citation_recheck([], project)
+
+    assert plan["needed"] is False
+    assert plan["blocked_by"] == ["missing_evidence"]
+
+
+def test_the_citations_artifact_can_be_loaded_for_a_recheck(
+    tmp_path: Path, project: Path,
+):
+    _write(tmp_path, "VP-001", CITATIONS_FILENAME, {"citations": [{
+        "file": "src/engine.rs", "line": 2, "snippet": "x",
+    }]})
+
+    assert load_citations(tmp_path, "VP-001") == [
+        {"file": "src/engine.rs", "line": 2, "snippet": "x"},
+    ]
+    assert load_citations(tmp_path, "VP-002") is None
+
+
+def _write_citation(plan_dir: Path, vp_id: str, file: str, line: int, snippet: str) -> None:
+    _write(plan_dir, vp_id, CITATIONS_FILENAME, {"citations": [
+        {"file": file, "line": line, "snippet": snippet},
+    ]})
+
+
+def test_a_mismatched_citation_is_handed_back_to_the_reviewer_once(tmp_path: Path):
+    agent = _make_agent(tmp_path)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\nother = 2\n")
+    _write_citation(agent.plan_dir, "VP-001", "src/a.py", 1, "value = 99")
+
+    seen: list[dict] = []
+
+    async def _review(vp):
+        seen.append(dict(vp))
+        _write_citation(agent.plan_dir, "VP-001", "src/a.py", 1, "value = 1")
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+    vp = {"id": "VP-001", "verification_method": "code_review"}
+
+    import asyncio
+
+    checked = asyncio.run(agent._recheck_code_review_citations(
+        vp, {"status": "PASSED", "reasons": ["ok"], "evidence": {}},
+    ))
+
+    assert len(seen) == 1, "the reviewer must be handed back exactly once"
+    handed_back = seen[0]["citation_recheck"]
+    assert handed_back["mismatches"][0]["actual_line"] == "value = 1"
+    assert handed_back["mismatches"][0]["snippet"] == "value = 99"
+    assert checked["evidence"]["citation_recheck"]["resolved"] is True
+
+
+def test_the_recheck_is_bounded_to_one_dispatch(tmp_path: Path):
+    """The recheck must not re-check itself: a second round of the same
+    hand-back would let the reviewer walk away from a citation that
+    never resolves."""
+    agent = _make_agent(tmp_path)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\n")
+    _write_citation(agent.plan_dir, "VP-001", "src/a.py", 1, "value = 99")
+
+    seen: list[dict] = []
+
+    async def _review(vp):
+        seen.append(dict(vp))
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+
+    import asyncio
+
+    first = {"id": "VP-001", "verification_method": "code_review"}
+    asyncio.run(agent._recheck_code_review_citations(
+        first, {"status": "PASSED", "reasons": [], "evidence": {}},
+    ))
+    assert len(seen) == 1
+
+    # The hand-back vp carries the marker — re-checking it must not
+    # dispatch a second time.
+    asyncio.run(agent._recheck_code_review_citations(
+        seen[0], {"status": "PASSED", "reasons": [], "evidence": {}},
+    ))
+
+    assert len(seen) == 1
+
+
+def test_a_malformed_citation_is_never_handed_back(tmp_path: Path):
+    agent = _make_agent(tmp_path)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\n")
+    _write(agent.plan_dir, "VP-001", CITATIONS_FILENAME, {"citations": [
+        {"file": "src/a.py", "snippet": "value = 1"},
+    ]})
+
+    seen: list[dict] = []
+
+    async def _review(vp):
+        seen.append(dict(vp))
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+
+    import asyncio
+
+    verdict = {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+    checked = asyncio.run(agent._recheck_code_review_citations(
+        {"id": "VP-001", "verification_method": "code_review"}, verdict,
+    ))
+
+    assert seen == []
+    assert checked is verdict
+
+
+def test_a_failed_verdict_is_never_rechecked(tmp_path: Path):
+    agent = _make_agent(tmp_path)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\n")
+    _write_citation(agent.plan_dir, "VP-001", "src/a.py", 1, "value = 99")
+
+    seen: list[dict] = []
+
+    async def _review(vp):
+        seen.append(dict(vp))
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+
+    import asyncio
+
+    verdict = {"status": "FAILED", "reasons": ["not implemented"], "evidence": {}}
+    checked = asyncio.run(agent._recheck_code_review_citations(
+        {"id": "VP-001", "verification_method": "code_review"}, verdict,
+    ))
+
+    assert seen == []
+    assert checked is verdict
+
+
+def test_a_ui_validation_verdict_is_never_rechecked(tmp_path: Path):
+    agent = _make_agent(tmp_path)
+
+    seen: list[dict] = []
+
+    async def _review(vp):
+        seen.append(dict(vp))
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+
+    import asyncio
+
+    verdict = {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+    checked = asyncio.run(agent._recheck_code_review_citations(
+        {"id": "VP-001", "verification_method": "ui_validation"}, verdict,
+    ))
+
+    assert seen == []
+    assert checked is verdict
+
+
+def test_the_recheck_leaves_a_citation_recheck_event(tmp_path: Path):
+    """The hand-back must not be silent: the operator has to be able to
+    read what was asked, what the file really said, and how it ended."""
+    agent = _make_agent(tmp_path)
+    agent.persistence.start_round(1)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\n")
+    _write_citation(agent.plan_dir, "VP-001", "src/a.py", 1, "value = 99")
+
+    async def _review(vp):
+        _write_citation(agent.plan_dir, "VP-001", "src/a.py", 1, "value = 1")
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+
+    import asyncio
+
+    asyncio.run(agent._recheck_code_review_citations(
+        {"id": "VP-001", "verification_method": "code_review"},
+        {"status": "PASSED", "reasons": [], "evidence": {}},
+    ))
+
+    log_file = agent.persistence._log_file
+    entries = [
+        json.loads(line)
+        for line in Path(log_file).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    rechecks = [
+        e for e in entries if e.get("event_type") == "citation_recheck"
+    ]
+    assert len(rechecks) == 1, entries
+    data = rechecks[0]["data"]
+    assert data["mismatches"][0]["snippet"] == "value = 99"
+    assert data["mismatches"][0]["actual_line"] == "value = 1"
+    assert data["resolved"] is True
+
+
+def test_the_executor_path_hands_a_mismatched_citation_back(tmp_path: Path):
+    """End to end through the dispatcher: the VP is dispatched once, the
+    citation is handed back, and a verdict whose citations still do not
+    resolve is downgraded to FAILED."""
+    agent = _make_agent(tmp_path)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\n")
+
+    calls: list[dict] = []
+
+    async def _review(vp):
+        calls.append(dict(vp))
+        _write_citation(agent.plan_dir, "VP-009", "src/a.py", 1, "value = 99")
+        return {"status": "PASSED", "reasons": ["looks good"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+    plan = {"verification_points": [{
+        "id": "VP-009", "title": "t", "verification_method": "code_review",
+    }]}
+    executor = agent._build_verification_executor(plan)
+
+    import asyncio
+
+    result = asyncio.run(executor.sub_agent_runner(
+        executor.verification_plan["vps"][0],
+    ))
+
+    assert len(calls) == 2, "the reviewer is dispatched, then handed back once"
+    assert calls[1]["citation_recheck"]["mismatches"][0]["actual_line"] == "value = 1"
+    assert result["status"] == "FAILED"
+    assert any("snippet_mismatch" in r for r in result["reasons"])
+
+
+def test_the_executor_path_keeps_a_passed_verdict_the_recheck_fixed(tmp_path: Path):
+    agent = _make_agent(tmp_path)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\n")
+
+    calls: list[dict] = []
+
+    async def _review(vp):
+        calls.append(dict(vp))
+        if len(calls) == 1:
+            _write_citation(agent.plan_dir, "VP-009", "src/a.py", 1, "value = 99")
+        else:
+            _write_citation(agent.plan_dir, "VP-009", "src/a.py", 1, "value = 1")
+        return {"status": "PASSED", "reasons": ["looks good"], "evidence": {}}
+
+    agent._run_single_vp_async = _review  # type: ignore[assignment]
+    plan = {"verification_points": [{
+        "id": "VP-009", "title": "t", "verification_method": "code_review",
+    }]}
+    executor = agent._build_verification_executor(plan)
+
+    import asyncio
+
+    result = asyncio.run(executor.sub_agent_runner(
+        executor.verification_plan["vps"][0],
+    ))
+
+    assert len(calls) == 2
+    assert result["status"] == "PASSED"
+
+
+def test_a_broken_recheck_dispatch_never_raises(tmp_path: Path):
+    """A dead dispatch must not take the verdict down with it — and it
+    must not turn into a silent PASSED either: the original verdict goes
+    back to the evidence check, which still finds the citation
+    unresolvable."""
+    agent = _make_agent(tmp_path)
+    (agent.project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (agent.project_dir / "src" / "a.py").write_text("value = 1\n")
+    _write_citation(agent.plan_dir, "VP-001", "src/a.py", 1, "value = 99")
+
+    async def _broken(vp):
+        raise RuntimeError("the reviewer crashed")
+
+    agent._run_single_vp_async = _broken  # type: ignore[assignment]
+
+    import asyncio
+
+    verdict = {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+    checked = asyncio.run(agent._recheck_code_review_citations(
+        {"id": "VP-001", "verification_method": "code_review"}, verdict,
+    ))
+
+    assert checked is verdict
+    assert checked["status"] == "PASSED"
+
+    # The evidence check still judges it — the citation does not resolve.
+    downgraded = agent._apply_evidence_check(
+        {"id": "VP-001", "verification_method": "code_review"}, checked,
+    )
+    assert downgraded["status"] == "FAILED"
+    assert any("snippet_mismatch" in r for r in downgraded["reasons"])
 # Placeholder prose — a conclusion whose text says nothing (2026-12-21, VP-030)
 # ---------------------------------------------------------------------------
 #

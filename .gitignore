@@ -43,6 +43,20 @@ coverage/
 # above matches the exact name only, so nothing else here covers it.
 .env.setup-tmp*
 
+# The MCP configuration the mcode adapter writes into a task's working
+# tree for the length of a run. It carries the run's credentials, and
+# the working tree is a tree the framework commits: the file must never
+# be able to reach the index — not even in the run that was killed
+# before it could put the workspace back.
+.mcp.json
+
+# The recovery journal the mcode adapter writes before it overwrites a
+# workspace's `.mcp.json`, and the private copy of the file it
+# replaced. Both live in the checkout's runtime state directory
+# (`.pdt/`, ignored below); this rule covers the case where they are
+# redirected somewhere else.
+.mcp-restore/
+
 # Runtime state
 #
 # 2026-09-28: the whole state family moved into `.pdt/` — state.db and its
@@ -78,6 +92,28 @@ bridge.out
 # run left in it. The file itself stays on disk — only the index entry
 # goes.
 executor.lock
+
+# The backend's runtime data directory.
+#
+# `backend/service_manager.py` appends every kill request to
+# `backend/tmp/service_kill_events.jsonl`, and the service's own log
+# directory falls back to `backend/tmp/` when a round named no plan. The
+# file is therefore rewritten by every test that stops a service, which
+# makes it different in the working tree of every machine that ran the
+# suite -- and a tracked file that changes on its own lands in the
+# working-tree diff of somebody who changed nothing, where the
+# attribution gate cannot trace it to any finding.
+#
+# It was tracked by accident, for the same reason `executor.lock` above
+# was. The file itself stays on disk -- only the index entry goes.
+#
+# Anchored to the repository root on purpose: an unanchored `backend/tmp/`
+# would also match a `tmp/` directory inside some other checkout.
+#
+# The rule is placed after `*.log`, so the log files this directory also
+# holds were already covered; it is the ledger -- the one file whose
+# name does not end in `.log` -- that needed the directory.
+backend/tmp/
 
 # A plan artefact written into the wrong place.
 #
@@ -188,6 +224,12 @@ CLAUDE.md
 # history of every commit that carried it, and clearing that is a history
 # rewrite, which is a separate decision with a separate owner.
 KEYCHAIN_STRICT_LANE_RECORD.md
+
+# Verification and harness run artifacts. These are raw streams and page
+# snapshots produced while a round runs; they are not source and must not
+# ride along in a `git add -A`.
+.playwright-mcp/
+artifacts/harness-runs/
 
 # PDT 运行期要求文件（部署级）。
 #

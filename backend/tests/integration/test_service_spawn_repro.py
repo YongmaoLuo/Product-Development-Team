@@ -1235,6 +1235,15 @@ def test_a_service_that_answers_after_the_budget_is_not_ready(
     the verdict is then the same on an idle host and on a saturated
     one, and what the assertion pins is the ceiling rather than the
     host's mood.
+
+    The widest deadline has a second factor in it.  The budget a
+    caller names is the budget on a host that keeps time; this host's
+    timing factor multiplies it before the load widening applies.  The
+    ceiling is therefore ``budget × host skew × load cap``, and a case
+    that leaves the skew out answers *inside* the window on a host
+    whose seconds run long -- the verdict then depends on the
+    machine's mood, which is the one thing this case is written not to
+    depend on.
     """
     port = spawn_repro._free_port()
     decl = ServiceDeclaration(
@@ -1248,12 +1257,15 @@ def test_a_service_that_answers_after_the_budget_is_not_ready(
     )
 
     # The declared budget stays the one the caller asked for (1s).  The
-    # answer lands after ``budget × cap`` -- the latest moment the
-    # manager may still accept a service under any host load -- plus a
-    # margin, so the service is late under *every* deadline the
+    # answer lands after ``budget × skew × cap`` -- the latest moment
+    # the manager may still accept a service under any host load --
+    # plus a margin, so the service is late under *every* deadline the
     # manager may compute, widened or not.
     budget_seconds = 1
-    widest_deadline = budget_seconds * spawn_repro.sm._READY_TIMEOUT_MAX_FACTOR
+    host_skew = spawn_repro.sm.host_timing_skew()
+    widest_deadline = (
+        budget_seconds * host_skew * spawn_repro.sm._READY_TIMEOUT_MAX_FACTOR
+    )
     late_seconds = widest_deadline + 0.2
 
     def _answers_only_after_the_budget(_decl: ServiceDeclaration) -> bool:
@@ -1272,9 +1284,10 @@ def test_a_service_that_answers_after_the_budget_is_not_ready(
     assert ready is False, (
         f"a service that answered {late_seconds:.1f}s into a "
         f"{budget_seconds}s budget was reported as ready -- the budget is "
-        f"the caller's, and a manager that extends it (the load-widened "
-        f"ceiling is at most {widest_deadline:.1f}s, "
-        f"{spawn_repro.sm._READY_TIMEOUT_MAX_FACTOR:.0f}x the budget) has "
+        f"the caller's, and a manager that extends it (the host-adjusted, "
+        f"load-widened ceiling is at most {widest_deadline:.1f}s = "
+        f"{budget_seconds}s x {host_skew:.2f} host skew x "
+        f"{spawn_repro.sm._READY_TIMEOUT_MAX_FACTOR:.0f} load cap) has "
         f"answered a different question"
     )
 

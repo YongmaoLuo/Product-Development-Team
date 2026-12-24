@@ -9,7 +9,13 @@ import logging
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from coding_tool import CodingTool, JsonSession, query_in_session
+from coding_tool import (
+    CodingTool,
+    JsonSession,
+    query_in_session,
+    require_skills,
+)
+from harness.mcode import MCODE_WORKFLOW_SKILL_BY_PHASE
 from plan_sessions import KEY_TEST_DESIGN, persist_session
 from repo_fact_check import (
     REPO_FACT_VERIFICATION_REQUIREMENT,
@@ -33,6 +39,14 @@ TEST_FACT_DOC_TYPE = "test"
 #: Recorded as ``skipped_reason`` when there is no repository to check
 #: against (no ``repo_root``, or the plan directory itself).
 SKIP_REASON_NO_REPO_ROOT = "no_repo_root"
+
+#: The repository skill this phase cannot be done without.
+#:
+#: The test design is written against the repository's own
+#: ``.claude/skills/test-design`` material, and the name is quoted from
+#: the workflow's table rather than written out here, so the list of
+#: names lives in exactly one place.
+REQUIRED_SKILLS = (MCODE_WORKFLOW_SKILL_BY_PHASE["test_design"],)
 
 
 TEST_DESIGN_SYSTEM_PROMPT = """你是一位资深测试架构师。根据已批准的架构设计文档，生成测试设计文档。
@@ -276,11 +290,12 @@ class TestDesignGenerator:
 仓库事实核验（CRITICAL）：
 {REPO_FACT_VERIFICATION_REQUIREMENT}"""
 
-        test_content = query_in_session(
-            self.coding_tool, session,
-            prompt=prompt,
-            system_instruction=TEST_DESIGN_SYSTEM_PROMPT,
-        )
+        with require_skills(required_skills=REQUIRED_SKILLS):
+            test_content = query_in_session(
+                self.coding_tool, session,
+                prompt=prompt,
+                system_instruction=TEST_DESIGN_SYSTEM_PROMPT,
+            )
 
         # Validate: if no decision points found, re-generate with explicit format
         import re
@@ -301,11 +316,12 @@ class TestDesignGenerator:
 备选方案：...
 
 不要输出概览或摘要，直接输出完整的测试设计文档，包含至少 6 个决策点。"""
-            test_content = query_in_session(
-                self.coding_tool, session,
-                prompt=retry_prompt,
-                system_instruction=TEST_DESIGN_SYSTEM_PROMPT,
-            )
+            with require_skills(required_skills=REQUIRED_SKILLS):
+                test_content = query_in_session(
+                    self.coding_tool, session,
+                    prompt=retry_prompt,
+                    system_instruction=TEST_DESIGN_SYSTEM_PROMPT,
+                )
 
         # Record which session wrote ``test-design.md`` so the revise
         # that answers the reviewer's rejection can re-open it rather
@@ -365,15 +381,19 @@ class TestDesignGenerator:
 
         if self.self_review_enabled:
             try:
-                report = run_doc_self_review(
-                    doc_content=test_content,
-                    doc_type="test",
-                    coding_tool=self.coding_tool,
-                    upstream_content=arch_content,
-                    upstream_label="arch",
-                    extra_review_context=extra_review_context,
-                    session=session,
-                )
+                # The self-review audits -- and may rewrite -- the very
+                # document this phase produced, so it is part of the
+                # phase's work and carries the phase's requirement.
+                with require_skills(required_skills=REQUIRED_SKILLS):
+                    report = run_doc_self_review(
+                        doc_content=test_content,
+                        doc_type="test",
+                        coding_tool=self.coding_tool,
+                        upstream_content=arch_content,
+                        upstream_label="arch",
+                        extra_review_context=extra_review_context,
+                        session=session,
+                    )
             except Exception as exc:  # noqa: BLE001 — mandatory path
                 log.warning(
                     "test_design_generator self-review raised %s: %s; "

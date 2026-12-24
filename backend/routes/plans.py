@@ -924,6 +924,32 @@ def _tree_dir_names(plans_dir: Path) -> List[str]:
     return sorted(entry.name for entry in entries)
 
 
+def _every_dir_names(plans_dir: Path) -> List[str]:
+    """The names of EVERY directory under the plans root, hidden ones too.
+
+    ``_tree_dir_names`` answers a different question: it hides the
+    framework's own runtime directories (the reaper's, the instance
+    lock's) because they are not plan content.  This scan asks the
+    blunter question the mismatch guard needs: does the tree hold
+    ANYTHING at all?
+
+    A tree that holds no directory holds no plan, no bookkeeping, no
+    leftover — nothing for the state database to fail to describe, so
+    an empty answer about it is a fact about THIS instance rather than
+    a coincidence of shape.  The hidden directories count here: a tree
+    that holds the reaper's directory holds something, and the database
+    either describes it or it does not.
+
+    A directory that cannot be read contributes nothing: an unreadable
+    tree is not evidence of a mismatch.
+    """
+    try:
+        entries = [entry for entry in plans_dir.iterdir() if entry.is_dir()]
+    except OSError:
+        return []
+    return sorted(entry.name for entry in entries)
+
+
 def _plan_dir_names(plans_dir: Path) -> List[str]:
     """The names of the PLAN directories under the plans root.
 
@@ -949,6 +975,32 @@ def _plan_dir_names(plans_dir: Path) -> List[str]:
         name
         for name in _tree_dir_names(plans_dir)
         if _carries_plan_artifact(plans_dir / name)
+    ]
+
+
+def _directory_plan_rows() -> List[Dict[str, Any]]:
+    """The rows a directory scan produces: one per plan directory.
+
+    The shape is the routing row's shape, so the rendering below reads
+    the same fields whichever data plane produced the row.  The phase
+    fields are ``None``: a scan reads no phase, so a row built from it
+    can only carry what the tree itself says.
+
+    Only REAL plans are counted.  The framework's own dot-prefixed
+    runtime directories (the reaper's, see :func:`_plan_dir_names`) are
+    not plans and must not turn into rows — the listing would then
+    offer the operator a "plan" that is the framework's bookkeeping.
+    """
+    return [
+        {
+            "plan_id": name,
+            "current_phase": None,
+            "substage": None,
+            "version": None,
+            "updated_at": None,
+            "archived": False,
+        }
+        for name in _plan_dir_names(_server.PLANS_DIR)
     ]
 
 
@@ -994,39 +1046,86 @@ def _plan_ids_known_to_db(conn: Any) -> Set[str]:
 
 
 def _refuse_when_data_source_does_not_describe_the_tree(
+    state_db_plan_ids: Set[str],
     known_plan_ids: Set[str],
     data_source: Dict[str, Any],
 ) -> None:
     """Refuse to answer when the data plane does not describe the tree.
 
-    Two questions, two kinds of evidence:
+    The question is asked of the DATABASE first: does it hold a plan
+    row of its own at all?  Only then does the tree come into it — and
+    then as an INTERSECTION, not a count: as long as the database knows
+    ONE of the plans in the tree, the two halves belong together and
+    the listing answers normally.  Only when it knows NONE of them does
+    the answer become a lie — and "knows NONE of them" has TWO meanings,
+    only ONE of which is a mismatch:
 
-      * does the tree HOLD a plan?  A directory that carries a plan
-        artifact does; a directory that carries none is somebody else's
-        bookkeeping that happens to live under the plans root (the
-        verification round's ``reports/`` archive, a reaped run's
-        leftover).  A tree that holds no plan has nothing for the
-        database to describe, so there is nothing to refuse about.
-      * does the DATABASE describe this tree?  The check is an
-        INTERSECTION, not a count: as long as the database knows ONE
-        plan that lives in this tree, the two halves belong together and
-        the listing answers normally.  Only when it knows NONE of them
-        is the database somebody else's — and only then does an empty
-        answer become a lie.
+    * the database holds plan rows and NONE of them is in this tree —
+      somebody else's database.  Refuse: the empty answer built from
+      it reads as "this instance has no plans", which is a fact about
+      the wrong instance.
+    * the database holds NO plan row at all — a fresh instance's
+      database, meeting a plans root that still carries an old
+      directory.  Such a database describes NOBODY's plans, so there is
+      no other instance's state to be confused with: whatever the
+      listing answers is a fact about THIS instance.  Refusing here
+      would turn a fresh instance's sidebar into a 503.
 
-    The two questions are asked separately on purpose.  A plan whose
-    artifacts have not been written yet carries no artifact, so it
-    cannot answer the first question — but the database knows it and its
-    directory is in this tree, so it answers the second one, and the
-    listing answers.
+    The tree answers the OTHER half of the question, and it answers it
+    with EVERY directory it holds, not only the ones that carry a plan
+    artifact.  A plan whose artifacts have not been written yet carries
+    no artifact, so it cannot PROVE that the tree holds a plan — but the
+    database knows it and its directory is in this tree, so the two
+    halves belong together and the listing answers.  A directory that
+    carries no plan artifact is somebody else's bookkeeping that
+    happens to live under the plans root (the verification round's
+    ``reports/`` archive, a reaped run's leftover); it says nothing
+    about the state database, so the refusal counts the plan
+    directories only.
 
     The archived plans count as known: they are read out of the tree
     itself, so a tree of archived plans is a tree this instance can
     describe.
+
+    The two states are told apart by the DATABASE, and an EMPTY TREE
+    answers on its own: a tree that holds no directory at all is not a
+    mismatch whatever the database holds (a fresh instance with an
+    empty tree has no plans, and saying "somebody else's database" about
+    it would be a lie), and a tree that holds directories the database
+    cannot describe is only a mismatch when the database holds rows of
+    its OWN — those rows are somebody else's state, and an answer built
+    from them lists plans that are not this instance's.
     """
-    directory_plan_ids = _plan_dir_names(_server.PLANS_DIR)
-    if not directory_plan_ids:
+    if not state_db_plan_ids:
+        # The database holds no plan row of its own — it is nobody's
+        # state, so there is nothing to mismatch.  Answer.
         return
+    if not _every_dir_names(_server.PLANS_DIR):
+        # The tree holds no directory at all: no plan, no bookkeeping,
+        # no leftover.  There is nothing for the database to fail to
+        # describe, so the empty answer is a fact about THIS instance
+        # and not a coincidence of shape.
+        #
+        # 2026-11-20 (merging base): this is where the two sides of the
+        # guard meet.  Base asked the TREE the question ("does it hold a
+        # plan?") and answered when it did not; this branch asks the
+        # DATABASE the question ("does it hold a plan row of its own?")
+        # and answers when it does not.  Both answers are kept: a tree
+        # that holds NOTHING is answered whatever the database holds,
+        # and a database that holds nothing is answered whatever the
+        # tree holds.
+        #
+        # The tree half is keyed on "holds a directory", not on "holds a
+        # plan": a tree that holds only bookkeeping (the reaper's own
+        # directory) still holds something the database cannot
+        # describe, and this branch's contract refuses a foreign
+        # database there (see
+        # ``backend/tests/api/test_plans_listing_data_plane.py``).  Base
+        # read the same tree as an instance with no plans and answered;
+        # the two contracts disagree on that one shape, and the branch's
+        # own test pins the refusal.
+        return
+    directory_plan_ids = _plan_dir_names(_server.PLANS_DIR)
     if set(_tree_dir_names(_server.PLANS_DIR)) & known_plan_ids:
         return
     raise PlansDataPlaneMismatch(data_source, directory_plan_ids)
@@ -3215,6 +3314,12 @@ def _list_plans_body(
 
     plans: List[Dict[str, Any]] = []
 
+    # The plan ids the state database holds a row for.  Read BEFORE the
+    # rows are built, because it decides which data plane produces them
+    # (see the fallback below) and because the guard below reads the
+    # same set.
+    state_db_plan_ids: Set[str] = set()
+
     if sm is None:
         # Fresh install (no state.db yet) — fall back to directory
         # listing only so the route still returns SOMETHING.  This
@@ -3234,9 +3339,37 @@ def _list_plans_body(
                             "archived": False,
                         }
                     )
+        row_count = len(routing_rows)
     else:
         _, routing, execution, _verification, _artifact = sm
+        state_db_plan_ids = _plan_ids_known_to_db(sm[0])
         routing_rows = routing.list_all(data_dir=_server.PLANS_DIR)
+        row_count = len(routing_rows)
+        if not state_db_plan_ids:
+            # The database holds NO plan row of its own.  It is nobody's
+            # state, so there is nothing to be confused with (the guard
+            # below lets it answer) — but it also describes NOTHING, and
+            # a listing built from it alone would be EMPTY, which reads
+            # as "this instance has no plans" about a tree that still
+            # holds a plan directory.
+            #
+            # So the rows fall back to the tree, the way the
+            # no-database path above does.  The rows the database DID
+            # contribute stay: the archived plans are read out of the
+            # tree itself, and they are the only rows that know the
+            # difference between an archived plan and a live one.
+            covered = {
+                str(row.get("plan_id"))
+                for row in routing_rows
+                if isinstance(row, dict) and row.get("plan_id")
+            }
+            routing_rows = list(routing_rows) + [
+                row for row in _directory_plan_rows()
+                if str(row.get("plan_id")) not in covered
+            ]
+            # The database contributed no row of its own, and that is
+            # what the answer says about it.
+            row_count = 0
 
     # -- where this listing comes from ---------------------------------
     # The state database was read when there is one — the phases are
@@ -3249,7 +3382,7 @@ def _list_plans_body(
         LIST_DATA_SOURCE_STATE_DB if sm is not None
         else LIST_DATA_SOURCE_DIRECTORY,
         db_path,
-        len(routing_rows),
+        row_count,
     )
     provenance = _listing_provenance(data_source)
 
@@ -3258,18 +3391,21 @@ def _list_plans_body(
     # else's database, and the listing built from it is empty — which
     # is exactly what "this instance has no plans" looks like.  Refuse
     # instead of answering that.
+    #
+    # A database that holds NO plan row at all is a different state: it
+    # is a fresh instance's database, it describes nobody's plans, and
+    # the answer it produces is a fact about this instance.  Refusing
+    # there would 503 a sidebar that has nothing to be confused with.
     if sm is not None:
-        conn = sm[0]
-        known_plan_ids = _plan_ids_known_to_db(conn)
         # The archived plans are read out of the tree itself, so they
         # are known to this instance even when no table holds them.
-        known_plan_ids |= {
+        known_plan_ids = set(state_db_plan_ids) | {
             str(row.get("plan_id"))
             for row in routing_rows
             if isinstance(row, dict) and row.get("archived") and row.get("plan_id")
         }
         _refuse_when_data_source_does_not_describe_the_tree(
-            known_plan_ids, data_source,
+            state_db_plan_ids, known_plan_ids, data_source,
         )
 
     # ``plan_routing`` can hold ids that predate the plan-id validator

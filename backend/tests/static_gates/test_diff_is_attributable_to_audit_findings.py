@@ -620,3 +620,61 @@ def test_clean_tree_is_not_a_failure(
             f"covered() returned False for a path the gate's own diff "
             f"detected: {path}"
         )
+
+
+# ---------------------------------------------------------------------------
+# A file the suite rewrites is not tracked
+# ---------------------------------------------------------------------------
+
+#: Directories the repository keeps for runtime data.  A file under one
+#: of them is written while the suite runs -- the service manager's kill
+#: ledger is written on every stop, by every test that stops a service.
+_RUNTIME_DATA_DIRS: tuple[str, ...] = ("backend/tmp/",)
+
+
+def _tracked_files_under(path: str) -> list[str]:
+    """The files git tracks under *path*."""
+    result = subprocess.run(
+        ["git", "ls-files", "--", path],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"git ls-files failed (exit {result.returncode}): {result.stderr}"
+        )
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def test_a_runtime_ledger_is_not_tracked() -> None:
+    """A file the suite rewrites must not be tracked by git.
+
+    The attribution gate reads the working-tree diff, and the working
+    tree of whoever ran the suite carries the files the run rewrote.  A
+    tracked kill ledger is exactly such a file: the service manager
+    appends to it every time a test stops a service, so it is different
+    in the working tree of every machine that ran the suite.
+
+    A tracked runtime file therefore lands in the diff of somebody who
+    changed nothing, and it cannot be attributed to any finding -- it is
+    not a change, it is a log.  The attribution gate then goes red for a
+    file the author never touched, and the only way out is to revert a
+    file the application owns.
+
+    Untracking it is the other half of the answer: the file stays on
+    disk (the application keeps writing it), and the repository stops
+    publishing it.  The same shape as the ``executor.lock`` the
+    repository already untracked for the same reason.
+    """
+    tracked: list[str] = []
+    for directory in _RUNTIME_DATA_DIRS:
+        tracked.extend(_tracked_files_under(directory))
+
+    assert not tracked, (
+        "these files live in a runtime directory but are tracked by git, so "
+        "the suite rewrites them and every run leaves them in the "
+        "working-tree diff:\n  " + "\n  ".join(tracked)
+    )
+

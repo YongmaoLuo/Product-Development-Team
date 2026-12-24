@@ -11,24 +11,6 @@
 
 ### 新增
 
-- **验证点的判据可以在 REST 上被改正（`backend/routes/phases.py`）。**
-  `POST /api/verification-plan/{plan_id}/delta` 让操作者可以在机器验证计划
-  （`verification_plan.json`）上**作废一条验证点、再加一条替代的** —— 与验证轮
-  自动的增量评估本来就是同两个动作，只是由操作者说清「哪一条错了、正确的判据
-  是什么」，不必等模型自己看出来。
-  这里**不重写**语义：解析与应用都走 `verification_plan_delta` 既有的
-  `parse_delta_payload` / `apply_delta_persisted` —— 与自动那条路**同一份**契约、
-  同一份护栏、同一份发号账本。于是：只接受 `add` / `obsolete`；**修改已有验证点
-  一律拒绝**并留痕（`rejected_modifications`）；新增缺 `reason` 被拒；作废是
-  **标记**不删除（`obsolete` / `obsolete_reason` / `obsoleted_round`）；落盘是
-  **原子**的 —— 计划在增量期间被改过就放弃这一轮，不覆盖别人的改动。
-  新增的验证点同样要过**定义**护栏：`code_review` 的判据没点名仓库里的文件时，
-  那一条被拒（`rejected_definitionless`），**连号都拿不到**。
-  **验证轮正在跑的时候拒绝**（409 `verification_round_running`）：盘上那份计划是
-  这一轮的验证对象，在它跑的时候换掉，这一轮与下一轮验的就不是同一批东西了。
-  工作树拿不到时**放行**（只跑形状检查）：为一个操作者没配的 checkout 把整件事
-  拒掉，是把「判据不全」变成「什么都做不了」。
-
 - **验证计划可以在验证轮之前就生成好
   （`backend/routes/phases.py`、`backend/verification_agent.py`）。**
   `POST /api/tasks/{plan_id}/verification-plan/generate` 为**开发分支**的计划生成
@@ -71,24 +53,6 @@
   `missing_project_dir`。
 
 ### 修复
-
-- **跨轮交接不再把需要的轮次扔掉（`backend/routes/verification.py`）。**
-  飞书卡片每一轮都显示「复用判断：复用 0 条」，每一轮验证点都被重新派了一遍。
-  根因在**交接**这一侧，不在复用判据：`routes.verification._write_worker_resume_verdicts`
-  把轮次号**大于**当前轮的结论全部丢掉，理由是「比当前轮晚就不是更早的结论」。
-  轮次计数器一旦被重置，这个假设就不成立了：`reset_rounds` 把计数器拨回 1，
-  而第 2、3、4 轮还在盘上 —— 那些结论**就是**更早跑出来的，轮号大只说明计数器
-  被重置过。2026-12-24 的 content-hub 现场就是这个形状：`reuse_preflight_judged`
-  报的是 `round=1, prev_round=0, counts={total: 50, reused: 0, rerun: 50}`，
-  每一条都判成 `no_previous_round`；而 `plan_verification.verdicts` 里躺着 243 条
-  历史结论（第 1–4 轮，第 3、4 轮各 42 条 PASSED）。交接在把第 2、3、4 轮交给
-  worker 的路上就把它们丢了，worker 的跨轮历史于是是空的，执行器的轮次作用域表
-  里只剩本轮那一个桶。
-  执行器那一侧的候选轮次自 2026-12-23 起早就是「**除本轮之外的每一轮**」，
-  按轮号从高到低扫；交接侧现在与它**同一口径**。轮次读不出来的仍然跳过（分不
-  出它属于哪一轮），本轮自己的结论在 fresh 轮仍然不给（续跑仍然给），其余
-  每一轮 —— 轮号比本轮小**或**比本轮大 —— 全部交出去，各自保留原来的轮次戳与
-  同轮最新一条。
 
 - **计划详情页的「验证进度」与飞书卡片说同一件事
   （`frontend/app.js`、`frontend/index.html`）。**

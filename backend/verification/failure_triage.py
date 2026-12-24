@@ -267,6 +267,14 @@ _DETERMINISTIC_SIGNALS: Dict[str, str] = {
     "gate_not_executable": INFRA,
     # ... and the one that really is the code's: a lane went red.
     "gate_failed": DELIVERABLE_DEFECT,
+    # 2026-11-06 (VP-055): the service this verification point names is
+    # the **round's own** and it is not serving — the round lost it (or
+    # never brought it up), and the criterion about it was not observed.
+    # That is the round's own fault, not the environment's, so it counts
+    # against the same-cause threshold and becomes a repair task.
+    # ``service_not_ready`` above is the other half: the environment
+    # could not produce the service at all.
+    "round_service_lost": DELIVERABLE_DEFECT,
     # --- criterion_defect: the verification point cannot be run -------
     "schema_rejected": CRITERION_DEFECT,
     "schema_violation": CRITERION_DEFECT,

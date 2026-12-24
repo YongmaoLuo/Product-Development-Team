@@ -257,6 +257,14 @@ READ_PANEL = """
                       text: (badge.textContent || "").trim(),
                   }))
                 : [];
+            // The sections the card actually drew, in the order it drew
+            // them: each one says what it is through its own kind, so
+            // the list is what the server's sections are compared with.
+            const sections = detail
+                ? Array.from(detail.querySelectorAll("[data-section]")).map(
+                      (section) => section.getAttribute("data-section") || ""
+                  )
+                : [];
             // The progress the card draws: the percentage and the
             // fraction the server's own progress section carried
             // (2026-12-21, repair-13 -- the old progress *badge* is not
@@ -272,6 +280,7 @@ READ_PANEL = """
                 detail_text: detail ? (detail.textContent || "").trim() : "",
                 detail_visible: isVisible(detail),
                 detail_badges: badges,
+                detail_sections: sections,
                 detail_progress: pct ? (pct.textContent || "").trim() : "",
             });
         });
@@ -916,14 +925,24 @@ def test_expand_shows_progress_view_summary(
     world: _SchedulerTruthWorld,
     acceptance: Dict[str, Any],
 ) -> None:
-    """The opened card carries the server's own progress.
+    """The opened card carries the server's own progress wording.
 
-    The detail is read off the screen and compared with the progress
-    the **server's** own detail answer carries -- the percentage and
-    the fraction out of the plan's ``task_progress`` section.  The
-    answer is not empty, and the text the card draws is not empty
-    either -- so the comparison cannot pass by accident on an empty
-    box.
+    The detail is read off the screen and compared with the answer the
+    plan's own **detail endpoint** gives: the sections it hands over.
+    The card draws those sections and nothing else, so what is on the
+    screen is the server's own progress -- the same sections, in the
+    same order, in the server's wording -- and not a second phrasing
+    of it built in the page.
+
+    Neither half of the comparison can pass by accident: the server's
+    sentence must not be empty, and the drawn sections must be exactly
+    the ones the server sent.
+
+    The card also carries the server's own progress **numbers**: the
+    percentage and the fraction out of the plan's ``task_progress``
+    section.  The answer is not empty, and the text the card draws is
+    not empty either -- so the comparison cannot pass by accident on an
+    empty box.
 
     2026-12-21（repair-13）：面板的卡片读的是**详情端点**，画的是
     百分比与分数（50% (1/2)）；计划卡片自己那句 ``progress_view`` 的
@@ -938,22 +957,33 @@ def test_expand_shows_progress_view_summary(
     assert status == 200, (
         f"the plan's detail endpoint answered {status}: {payload!r}"
     )
-    sections = (payload or {}).get("sections") or []
-    section = next(
-        (
-            row
-            for row in sections
-            if isinstance(row, dict) and row.get("kind") == "task_progress"
-        ),
+    sections = [
+        section
+        for section in ((payload or {}).get("sections") or [])
+        if isinstance(section, dict)
+    ]
+    assert sections, (
+        "the server's own detail answer carries no section: the comparison "
+        f"below would pass on an empty box: {payload!r}"
+    )
+    kinds = [str(section.get("kind") or "") for section in sections]
+    assert kinds, (
+        f"the server's sections carry no kind: {sections!r}"
+    )
+
+    # The progress the server reports: the percentage and the fraction
+    # out of the plan's own ``task_progress`` section.
+    progress_section = next(
+        (row for row in sections if row.get("kind") == "task_progress"),
         None,
     )
-    assert section is not None, (
+    assert progress_section is not None, (
         "the server reports no progress for this plan: the comparison "
         f"below would pass on an empty box: {sections!r}"
     )
-    counts = section.get("counts") or {}
+    counts = progress_section.get("counts") or {}
     expected = "{0}% ({1}/{2})".format(
-        section.get("percent"),
+        progress_section.get("percent"),
         counts.get("completed"),
         counts.get("total"),
     )
@@ -973,18 +1003,47 @@ def test_expand_shows_progress_view_summary(
         f"the detail of {plan_id!r} is not on the screen"
     )
 
+    # -- the card drew the server's sections, and only those --------------
+
+    drawn = [str(kind) for kind in (card.get("detail_sections") or [])]
+    assert drawn == kinds, (
+        f"the card drew {drawn!r} and the server sent {kinds!r}"
+    )
+
+    # -- and the wording inside them is the server's wording --------------
+
     detail_text = str(card["detail_text"])
+    sentences = [
+        str(section.get("text") or "")
+        for section in sections
+        if str(section.get("kind") or "") == "phase"
+    ]
+    assert sentences, (
+        f"the server's detail answer carries no phase section: {sections!r}"
+    )
+    sentence = sentences[0]
+    assert sentence, (
+        "the server's own sentence is empty: the comparison below would "
+        "pass on an empty box"
+    )
+    assert sentence in detail_text, (
+        f"the detail does not carry the server's sentence {sentence!r}: "
+        f"{detail_text!r}"
+    )
+
+    # -- and the numbers it draws are the numbers the server reports ------
+
     assert expected in detail_text, (
         f"the detail does not carry the server's progress {expected!r}: "
         f"{detail_text!r}"
     )
 
-    drawn = str(card["detail_progress"])
-    assert drawn, (
+    drawn_progress = str(card["detail_progress"])
+    assert drawn_progress, (
         "the detail draws no progress of its own: " f"{card!r}"
     )
-    assert drawn == expected, (
-        f"the card draws {drawn!r} and the server says {expected!r}"
+    assert drawn_progress == expected, (
+        f"the card draws {drawn_progress!r} and the server says {expected!r}"
     )
 
 

@@ -35,27 +35,31 @@ double is installed: the plan's file is the plan's file.
 
 What the card's wording is compared against
 ------------------------------------------
-The card draws the **server's** numbers, not its own: the backend
-answers the panel's detail endpoint with the plan's progress as
-sections, and the progress section carries the counts, the percentage
-and the bar.  The page lays that answer out as the percentage and the
-fraction (``"50% (1/2)"``) and counts nothing on its own.  So the
-expected numbers are read back out of the server's own detail answer
-after the change, and the card is asked to agree with it, word for
-word.  A card that showed a percentage nobody asked for is a card that
-is counting on its own, and this case would not be able to tell that
-apart from a card that is right.
+The card draws the **server's** own facts, not its own: the server
+formats the plan's progress into the sections of its detail answer
+(``GET /api/scheduler/plan/{id}/detail``) — the status header, the
+phase banner, the progress bar with its counts — and the page only
+lays that answer out.  The backend answers the panel's detail endpoint
+with the plan's progress as sections, and the progress section carries
+the counts, the percentage and the bar; the page lays that answer out
+as the percentage and the fraction (``"50% (1/2)"``) and counts
+nothing on its own.  So the expected wording is read back out of that
+same answer after the change, and the card is asked to agree with it,
+word for word.  A card that showed a percentage nobody asked for is a
+card that is counting on its own, and this case would not be able to
+tell that apart from a card that is right.
 
 2026-12-21（repair-13）：早先这个比较用的是计划卡片自己那句
 ``progress_view`` 里的「1/2 完成」。面板的卡片现在读的是**详情端点**，
 那句措辞不再被画出来 —— 拿它当判据，正确的卡片也会永远对不上。
 
-The counts the numbers are built from are the counts the plan's own
-status carries under its ``tasks`` section — the view falls back to
-them, so one response does not answer "how much is left to do" twice.
-And what moves under the panel is the server's own clock: the card's
-duration is read again on every poll, and a card that froze it would be
-a card that stopped watching the plan.
+The counts the bar is drawn from are the counts that **same answer**
+carries in its progress section — the counts are the plan's own task
+summary, and the bar's percentage and its fraction are built from them,
+so one answer does not answer "how much is left to do" twice.  And what
+moves under the panel is the server's own clock: the card's duration is
+read again on every poll, and a card that froze it would be a card that
+stopped watching the plan.
 
 The **node** the operator clicked is not the claim this case makes.
 The delivered panel redraws its whole list on every poll, so the node
@@ -206,25 +210,30 @@ RUNNING_CARD_SELECTOR = (
     '#scheduler-plan-list .scheduler-plan-card[data-span="running"]'
 )
 
-#: The card's own two parts, and the one that carries the phase.
+#: The card's own two parts.
 HEADER_SELECTOR = ".scheduler-plan-header"
 DETAIL_SELECTOR = ".scheduler-plan-detail"
-PHASE_FACT_SELECTOR = '[data-fact="phase"]'
 
-#: The status endpoint the expected counts are read from.  It is the
-#: same reading the panel's own card is built from, so the card and
-#: this case are asked about the same facts.
-STATUS_PATH = "/api/plan/{0}/status"
-
-#: The **detail** endpoint -- the one the panel's open card is drawn
-#: from (``GET /api/scheduler/plan/<id>/detail``).  It answers with the
-#: plan's progress as sections, and the card's progress section carries
-#: the counts, the percentage and the bar.
+#: The endpoint the expected counts are read from.  It is the answer
+#: the panel's own card is drawn from — the server's sections — so the
+#: card and this case are asked about the same facts.
+#:
+#: It is the **detail** endpoint -- the one the panel's open card is
+#: drawn from (``GET /api/scheduler/plan/<id>/detail``).  It answers
+#: with the plan's progress as sections, and the card's progress
+#: section carries the counts, the percentage and the bar.
 #:
 #: 2026-12-21（repair-13）：卡片的进度是**从这里**读的了。老的
 #: ``progress_view`` 里那句「1/2 完成」是计划卡片自己的措辞，调度面板
 #: 不再画它 —— 拿它当卡片该说的话，卡片永远对不上。
 DETAIL_PATH = "/api/scheduler/plan/{0}/detail"
+
+#: The plan's own status endpoint.  The panel's card is not drawn from
+#: it any more, but the server still answers it with the plan's own
+#: progress view — the counts and the sentence — so a case can read
+#: what the server still says there and compare it with what the card
+#: draws.
+STATUS_PATH = "/api/plan/{0}/status"
 
 #: The name the opened card is put on the page's ``window`` under.  It
 #: is the driver's own name: the page is not asked to remember anything.
@@ -331,11 +340,11 @@ def launch(driver):
 def server_status(base, plan_id):
     """The plan's own status, as the server answers it.
 
-    The card's detail is built out of this one payload: the server
-    formats the plan's progress into ``progress_view`` here, and the
-    page lays that one answer out.  So the card's wording is compared
-    against the server's own wording, read out of the very field the
-    card is drawn from.
+    The panel's card is not drawn from this one any more -- it is drawn
+    from the detail endpoint -- but the server still formats the plan's
+    progress into ``progress_view`` here.  So a case can read what the
+    server still says about the plan's tasks (the counts, the sentence)
+    and compare it with what the card draws.
     """
     url = base.rstrip("/") + STATUS_PATH.format(urllib.parse.quote(plan_id))
     request = urllib.request.Request(url, headers={"X-PDT-Request": "1"})
@@ -344,22 +353,87 @@ def server_status(base, plan_id):
     return payload if isinstance(payload, dict) else {}
 
 
+def _counts(source):
+    """The five counts of one task-counts section, under one name.
+
+    The response's own section calls the running count ``in_progress``;
+    the view calls it ``running``.  Both are read into the same five
+    names, so the two sections can be compared as what they are.
+    """
+    running = source.get("running")
+    if running is None:
+        running = source.get("in_progress")
+    return {
+        "total": _as_int(source.get("total")),
+        "completed": _as_int(source.get("completed")),
+        "pending": _as_int(source.get("pending")),
+        "failed": _as_int(source.get("failed")),
+        "running": _as_int(running),
+    }
+
+
+def server_counts(payload):
+    """The counts the server's sentence is built from — and the ones it carries.
+
+    The card's strip is the server's ``progress_view``, and the view
+    takes its counts from the response's own ``tasks`` section: one
+    response must not answer "how much is left to do" twice.  So the
+    counts the sentence is built from are read out of the view, and the
+    counts the response carries are read beside them — a case that has
+    to tell the two apart has to read both.
+    """
+    response = payload.get("tasks") if isinstance(payload, dict) else None
+    response = response if isinstance(response, dict) else {}
+    view = server_progress_view(payload).get("tasks")
+    view = view if isinstance(view, dict) else {}
+    return {"response": _counts(response), "view": _counts(view)}
+
+
+def server_progress_label(payload):
+    """The sentence the server formats the plan's progress into.
+
+    2026-12-21（repair-13）：**面板不再画这句话**。那句「1/2 完成」是
+    计划卡片自己的措辞；调度卡片的进度条画的是服务端给的**数字**
+    （百分比与分数），见 :func:`server_task_progress`。这个函数留着
+    是为了读出服务端**仍然**给出的那句计划卡片措辞 —— 断言它还在，
+    免得服务端悄悄把它改了。
+    """
+    tasks = server_progress_view(payload).get("tasks")
+    tasks = tasks if isinstance(tasks, dict) else {}
+    return str(tasks.get("summary_label") or "").strip()
+
+
 def server_detail(base, plan_id):
     """The plan's own detail, as the server answers it.
 
-    This is the reading the panel's open card is drawn from: the
-    endpoint answers with the plan's progress as **sections**, and the
-    card's progress section carries the counts, the percentage and the
-    bar.  So the card's wording is compared against the numbers the
-    very same answer carried.
-
-    2026-12-21（repair-13）：卡片现在读的是**这个**端点。
+    The card's detail is built out of this one answer: the server
+    formats the plan's progress into its sections here — the status
+    header, the phase banner, the progress bar — and the page lays that
+    one answer out.  So the card's wording is compared against the
+    server's own wording, read out of the very answer the card is
+    drawn from.
     """
     url = base.rstrip("/") + DETAIL_PATH.format(urllib.parse.quote(plan_id))
     request = urllib.request.Request(url, headers={"X-PDT-Request": "1"})
     with urllib.request.urlopen(request, timeout=15) as response:
         payload = json.loads(response.read().decode("utf-8"))
     return payload if isinstance(payload, dict) else {}
+
+
+def server_sections(detail):
+    """The sections the server hands on, in the order it hands them on."""
+    sections = detail.get("sections")
+    if not isinstance(sections, list):
+        return []
+    return [section for section in sections if isinstance(section, dict)]
+
+
+def server_section(detail, kind):
+    """The one section of that kind — an empty one when there is none."""
+    for section in server_sections(detail):
+        if str(section.get("kind") or "") == kind:
+            return section
+    return {}
 
 
 def server_task_progress(payload):
@@ -431,67 +505,75 @@ def _as_int(value):
         return 0
 
 
-def _counts(source):
-    """The five counts of one task-counts section, under one name.
+def server_task_counts(detail):
+    """The counts the card's progress bar is drawn from.
 
-    The response's own section calls the running count ``in_progress``;
-    the view calls it ``running``.  Both are read into the same five
-    names, so the two sections can be compared as what they are.
+    They are the counts the server's own progress section carries, read
+    under one name: the bar's percentage and its fraction are built
+    from them, so the bar cannot be counting on its own.
     """
-    running = source.get("running")
-    if running is None:
-        running = source.get("in_progress")
+    counts = server_section(detail, "task_progress").get("counts")
+    counts = counts if isinstance(counts, dict) else {}
     return {
-        "total": _as_int(source.get("total")),
-        "completed": _as_int(source.get("completed")),
-        "pending": _as_int(source.get("pending")),
-        "failed": _as_int(source.get("failed")),
-        "running": _as_int(running),
+        "total": _as_int(counts.get("total")),
+        "completed": _as_int(counts.get("completed")),
+        "in_progress": _as_int(counts.get("in_progress")),
+        "pending": _as_int(counts.get("pending")),
+        "failed": _as_int(counts.get("failed")),
+        "skipped": _as_int(counts.get("skipped")),
     }
 
 
-def server_counts(payload):
-    """The counts the server's sentence is built from — and the ones it carries.
+def server_task_progress_text(detail):
+    """The bar's own wording: the percentage and the fraction.
 
-    The card's strip is the server's ``progress_view``, and the view
-    takes its counts from the response's own ``tasks`` section: one
-    response must not answer "how much is left to do" twice.  So the
-    counts the sentence is built from are read out of the view, and the
-    counts the response carries are read beside them — a case that has
-    to tell the two apart has to read both.
+    It is the wording the panel draws out of the server's section —
+    the percentage the server computed, beside the fraction the
+    server's own counts make.
     """
-    response = payload.get("tasks") if isinstance(payload, dict) else None
-    response = response if isinstance(response, dict) else {}
-    view = server_progress_view(payload).get("tasks")
-    view = view if isinstance(view, dict) else {}
-    return {"response": _counts(response), "view": _counts(view)}
+    section = server_section(detail, "task_progress")
+    counts = server_task_counts(detail)
+    percent = _as_int(section.get("percent"))
+    return "{0}% ({1}/{2})".format(
+        percent, counts["completed"], counts["total"]
+    )
 
 
-def server_progress_label(payload):
-    """The sentence the server formats the plan's progress into.
+def server_task_chip_text(detail):
+    """The bar's chips: the counts that are there, in the card's order.
 
-    2026-12-21（repair-13）：**面板不再画这句话**。那句「1/2 完成」是
+    A count of zero is dropped — the card drops it too, so the two
+    show the same chips.
+
+    2026-12-21（repair-13）：**面板不再画那句话**。那句「1/2 完成」是
     计划卡片自己的措辞；调度卡片的进度条画的是服务端给的**数字**
-    （百分比与分数），见 :func:`server_task_progress`。这个函数留着
-    是为了读出服务端**仍然**给出的那句计划卡片措辞 —— 断言它还在，
-    免得服务端悄悄把它改了。
+    （百分比与分数），见 :func:`server_task_progress`。服务端**仍然**
+    给出那句计划卡片措辞（:func:`server_progress_label`），这个函数留
+    着是为了把它读出来 —— 断言它还在，免得服务端悄悄把它改了。
     """
-    tasks = server_progress_view(payload).get("tasks")
-    tasks = tasks if isinstance(tasks, dict) else {}
-    return str(tasks.get("summary_label") or "").strip()
+    counts = server_task_counts(detail)
+    chips = (
+        ("✅", counts["completed"]),
+        ("⏳", counts["in_progress"]),
+        ("📋", counts["pending"]),
+        ("❌", counts["failed"]),
+        ("⏭", counts["skipped"]),
+    )
+    return " ".join(
+        "{0}{1}".format(mark, count) for mark, count in chips if count > 0
+    )
 
 
-def server_phase_text(payload):
+def server_phase_text(detail):
     """The phase, as the page words it: the label, then the raw value.
 
     The server sends the pair — the raw phase and the Chinese label
     read out of its one table — and the page is the one that puts the
     two together (``formatPhase``): 「执行中（executing）」.
     """
-    phase = server_progress_view(payload).get("phase")
-    phase = phase if isinstance(phase, dict) else {}
-    label = str(phase.get("label") or "").strip()
-    code = str(phase.get("code") or "").strip()
+    status = server_section(detail, "status")
+    label = str(status.get("phase_label") or "").strip()
+    code = str(status.get("phase") or "").strip()
     if not label or not code:
         return ""
     return "{0}（{1}）".format(label, code)
@@ -588,12 +670,20 @@ SAMPLE_SCRIPT = """
   );
   const card = cards.find(c => String(c.dataset.planId || "") === planId) || null;
   const detail = card ? card.querySelector('.scheduler-plan-detail') : null;
+  // The three pieces the card draws out of the server's sections: the
+  // phase badge, the bar's own numbers, and the duration the server's
+  // clock is read into.
+  //
   // The phase the card draws for itself, out of the **detail** -- the
   // card header's own phase fact is gone (2026-12-21, repair-13), and
   // the detail's status section is where the phase is worded now.
   const phase = detail
     ? detail.querySelector('.scheduler-detail-phase-badge')
     : null;
+  // The bar's own numbers: the percentage and the fraction the server
+  // computed, and the chips it counts.
+  const percent = detail ? detail.querySelector('.scheduler-detail-pct') : null;
+  const chips = detail ? detail.querySelector('.scheduler-detail-counts') : null;
   const text = detail ? String(detail.innerText || "") : "";
   const open = cards.filter(c => String(c.dataset.expanded || "") === "true");
   // The clock: the one value of the detail that moves on its own.  It
@@ -614,6 +704,8 @@ SAMPLE_SCRIPT = """
     detail_text: text.trim(),
     clock_text: clock ? String(clock.innerText || "").trim() : "",
     phase_text: phase ? String(phase.innerText || "").trim() : "",
+    progress_text: percent ? String(percent.innerText || "").trim() : "",
+    counts_text: chips ? String(chips.innerText || "").trim() : "",
     card_count: cards.length,
     running_card_count: cards.filter(
       c => String(c.dataset.span || "") === "running"
@@ -724,35 +816,54 @@ with sync_playwright() as driver:
                 "the card to watch could not be put on the window"
             )
 
-        # The baseline: the card as it was opened, and the numbers the
-        # server was reporting for that plan at that moment.
+        # The baseline: the card as it was opened, and the wording the
+        # server was formatting for that plan at that moment -- and the
+        # numbers it reported for that plan at that moment.
         before = page.evaluate(SAMPLE_SCRIPT)
-        before_payload = server_detail(base, plan_id)
-        before_progress = server_task_progress(before_payload)
-        before_phase = server_detail_phase_text(before_payload)
-        before_text = progress_text(before_progress)
+        before_detail = server_detail(base, plan_id)
+        before_progress = server_task_progress_text(before_detail)
+        before_chips = server_task_chip_text(before_detail)
+        before_phase = server_phase_text(before_detail)
+        # The same answer read as the numbers the card draws.
+        before_numbers = server_task_progress(before_detail)
+        before_text = progress_text(before_numbers)
+        before_detail_phase = server_detail_phase_text(before_detail)
 
         # The change: the plan's own task list, rewritten.
         tasks_file = plans_dir / plan_id / "tasks.json"
         rewrite_tasks(tasks_file, plan_id)
 
-        # What the server says now — the numbers the card is expected
+        # What the server says now — the wording the card is expected
         # to carry, the phase it is expected to carry, and the counts
-        # the plan's own status still reports.
-        after_payload = server_detail(base, plan_id)
-        after_progress = server_task_progress(after_payload)
-        after_phase = server_detail_phase_text(after_payload)
-        after_text = progress_text(after_progress)
+        # that wording is built from — and the numbers the plan's own
+        # status still reports.
+        after_detail = server_detail(base, plan_id)
+        after_progress = server_task_progress_text(after_detail)
+        after_chips = server_task_chip_text(after_detail)
+        after_phase = server_phase_text(after_detail)
+        counts = server_task_counts(after_detail)
+        total = counts["total"]
+        completed = counts["completed"]
+        percent = max(0, min(100, round(completed * 100 / total))) if total else 0
+        ratio = "{0}/{1}".format(completed, total)
+        # The same answer read as the numbers the card draws.
+        after_numbers = server_task_progress(after_detail)
+        after_text = progress_text(after_numbers)
+        after_detail_phase = server_detail_phase_text(after_detail)
+        # What the plan's own status still reports — the counts the
+        # server's sentence is built from.
         status_payload = server_status(base, plan_id)
-        counts = server_counts(status_payload)
-        percent = after_progress.get("percent", 0)
-        ratio = after_progress.get("ratio", "")
+        status_counts = server_counts(status_payload)
+        status_label = server_progress_label(status_payload)
 
         # The panel's own poll comes round, and the card catches up.
         page.wait_for_timeout(int(SETTLE_SECONDS * 1000))
         after = page.evaluate(SAMPLE_SCRIPT)
         resampled = False
-        if after_text not in after.get("detail_text", ""):
+        if (
+            after_progress not in after.get("detail_text", "")
+            or after_text not in after.get("detail_text", "")
+        ):
             # One re-reading is allowed: the card may have been read
             # between the panel's poll and the refresh it asks for.
             page.wait_for_timeout(int(RESAMPLE_SECONDS * 1000))
@@ -767,7 +878,11 @@ with sync_playwright() as driver:
             js_errors.append("unhandledrejection: {0}".format(rejection))
 
         updated = (
-            bool(after_text)
+            bool(after_progress)
+            and after_progress in after.get("detail_text", "")
+            and bool(before_progress)
+            and before_progress in before.get("detail_text", "")
+            and bool(after_text)
             and after_text in after.get("detail_text", "")
             and bool(before_text)
             and before_text in before.get("detail_text", "")
@@ -782,8 +897,12 @@ with sync_playwright() as driver:
             "expected": {
                 "percent": percent,
                 "ratio": ratio,
-                "text": after_text,
+                "text": after_progress,
+                "progress_text": after_progress,
+                "before_progress_text": before_progress,
                 "before_text": before_text,
+                "chips_text": after_chips,
+                "before_chips_text": before_chips,
                 "phase_text": after_phase,
                 "before_phase_text": before_phase,
             },
@@ -904,11 +1023,15 @@ def _expected(report: Dict[str, Any]) -> Dict[str, Any]:
 def test_detail_updates_in_place_after_state_change(card_world):
     """The open card's detail says what the server says, after the change.
 
+    The card is asked for the bar the server formats the plan's
+    progress into — the percentage and the fraction, in the server's own
+    words — and it is asked for it **after** the plan's state changed.
+    A card that still shows the old bar is a card that is showing a
+    picture of the past.
+
     The card is asked for the numbers the server reports for the plan —
     the percentage and the fraction, as the card itself spells them —
-    and it is asked for them **after** the plan's state changed.  A card
-    that still shows the old numbers is a card that is showing a
-    picture of the past.
+    and it is asked for them **after** the plan's state changed.
 
     2026-12-21（repair-13）：面板的卡片读的是**详情端点**的
     ``task_progress`` 一节，画的是百分比与分数（50% (1/2)）；计划卡片
@@ -926,7 +1049,23 @@ def test_detail_updates_in_place_after_state_change(card_world):
     before = samples[0]
     after = samples[-1]
 
+    # The server's own wording: the card carries it word for word.
+    progress = str(expected.get("progress_text") or "")
+    assert progress, (
+        f"the server did not format a progress bar: {expected!r}"
+    )
+    assert progress in str(after.get("detail_text") or ""), (
+        "the card does not show the bar the server formats "
+        f"({progress!r}): {after.get('detail_text')!r}"
+    )
+    assert progress == str(after.get("progress_text") or ""), (
+        "the card drew a bar of its own rather than the server's: "
+        f"{after.get('progress_text')!r} ≠ {progress!r}"
+    )
+
     # The server's own numbers: the card carries them word for word.
+    # This is the same answer read through the numbers the card draws
+    # (``50% (1/2)``), so the two readings have to be the same words.
     label = str(expected.get("text") or "")
     assert label, (
         f"the server did not report a progress: {expected!r}"
@@ -935,24 +1074,49 @@ def test_detail_updates_in_place_after_state_change(card_world):
         "the card does not show the progress the server reports "
         f"({label!r}): {after.get('detail_text')!r}"
     )
+    assert label == progress, (
+        "the two readings of the server's progress are not the same "
+        f"words: {label!r} ≠ {progress!r}"
+    )
 
-    # And they are the server's numbers for **this** plan: the fraction
-    # the card draws is the fraction the server reports.
+    # And it is the server's bar for **this** plan: the fraction it
+    # is built from is the fraction the server reports — in the very
+    # counts the bar is drawn from.
+    assert expected.get("ratio") in progress, (
+        "the server's bar does not carry the fraction the server "
+        f"reports ({expected.get('ratio')!r}): {progress!r}"
+    )
     assert expected.get("ratio") in label, (
         "the card's progress does not carry the fraction the server "
         f"reports ({expected.get('ratio')!r}): {label!r}"
     )
 
-    # The view is built from the response's own counts, and the counts
-    # it is built from are the ones the response carries: one response
-    # must not answer "how much is left to do" twice.
+    # The bar is built from the counts that **the same answer** carries:
+    # one answer must not answer "how much is left to do" twice.
     counts = report.get("counts")
     assert isinstance(counts, dict), (
         f"the report holds no counts: {report!r}"
     )
-    assert counts.get("view") == counts.get("response"), (
-        "the server's view does not carry the counts the response "
-        f"reports: {counts!r}"
+    assert counts.get("total"), (
+        "the server's answer carries no task counts at all: "
+        f"{counts!r}"
+    )
+    assert "{0}/{1}".format(
+        counts.get("completed"), counts.get("total")
+    ) in progress, (
+        "the bar the server formats is not built from the counts that "
+        f"answer carries: {progress!r} vs {counts!r}"
+    )
+
+    # The chips are the server's too: the counts that are there, and
+    # only those.
+    chips = str(expected.get("chips_text") or "")
+    assert chips, (
+        f"the server did not format a chip for any count: {expected!r}"
+    )
+    assert chips == str(after.get("counts_text") or ""), (
+        "the card drew chips of its own rather than the server's: "
+        f"{after.get('counts_text')!r} ≠ {chips!r}"
     )
 
     # The phase is the server's too: its label and its raw value, in
@@ -966,9 +1130,18 @@ def test_detail_updates_in_place_after_state_change(card_world):
         f"({phase_text!r}): {after.get('phase_text')!r}"
     )
 
-    # The card was showing the *old* numbers before the change, so the
+    # The card was showing the *old* wording before the change, so the
     # card moved with the plan rather than showing a picture of the
     # past.
+    before_progress = str(expected.get("before_progress_text") or "")
+    assert before_progress, (
+        f"the server did not format a progress bar before the "
+        f"change either: {expected!r}"
+    )
+    assert before_progress in str(before.get("detail_text") or ""), (
+        "the card was not showing the server's bar before the "
+        f"change ({before_progress!r}): {before.get('detail_text')!r}"
+    )
     before_label = str(expected.get("before_text") or "")
     assert before_label, (
         f"the server did not report a progress before the "

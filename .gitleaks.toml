@@ -40,3 +40,38 @@ regexes = ['''^verification_loop-[0-9a-z-]+$''']
 description = "synthetic endpoint-auth token in the auth test, not a credential"
 regexTarget = "secret"
 regexes = ['''^a1b2c3d4e5f60718293a4b5c6d7e8f90$''']
+
+# 2026-12-17: two more files carry values the generic-api-key rule fires on
+# for their shape alone. Both are fixed test vectors, not credentials, and
+# both stay in the tree — the exemption is a config change, never a rewrite
+# of the fixtures.
+#
+# Each exemption below is scoped to ONE file (`paths`, anchored to the
+# repository-relative path with no directory or prefix wildcard) AND to the
+# exact value (`regexes`, anchored with ^...$). `condition = "AND"` is
+# what makes both halves load-bearing: gitleaks ORs the allowlist fields by
+# default, so without it either half alone would exempt the value
+# everywhere. With it, the same string in any other file is still reported.
+#
+# `backend/tests/integration/harness/test_runner_recovery.py` pins a
+# recovery guard with the sentinel credential `SENTINEL-VP031-XYZ`. The
+# value is a placeholder that opens nothing.
+[[allowlists]]
+description = "SENTINEL-VP031-XYZ is a fixed recovery-test sentinel, not a credential"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^backend/tests/integration/harness/test_runner_recovery\.py$''']
+regexes = ['''^SENTINEL-VP031-XYZ$''']
+
+# `backend/tests/static_gates/test_harness_fixtures_are_sanitized.py`
+# builds a sanitised-fixture payload from the fixed vector
+# `aB3dEfGhIjKlMnOpQrStUvWx`. gitleaks reports that line with the
+# credential-name half (`ANTHROPIC_API_KEY=`) as the secret, because the
+# value is concatenated in the source rather than written as one token —
+# so both exact strings are exempted here, and neither one is a credential.
+[[allowlists]]
+description = "fixed sanitisation-fixture vector and its credential-name half, not credentials"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^backend/tests/static_gates/test_harness_fixtures_are_sanitized\.py$''']
+regexes = ['''^aB3dEfGhIjKlMnOpQrStUvWx$''', '''^ANTHROPIC_API_KEY=$''']

@@ -33,12 +33,20 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+# ``server`` is imported BEFORE ``routes.execution`` on purpose: the
+# server module wires the router at import time and ``routes.execution``
+# reaches back into it (``import server as _server``) for the shared
+# state.  A route imported first would be a module that never got wired.
+import server
 from server import (
     _execution_state,
     _lazy_check_execution,
     _mark_failed_dead,
     app,
 )
+
+import pause_state
+from routes import execution as routes_execution  # noqa: E402
 
 client = TestClient(app)
 
@@ -168,3 +176,219 @@ def test_lazy_check_yields_even_after_mark_completed_by_success_path():
 
     mock_kill.assert_not_called()
     mock_mark.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The stop resume point — ``_write_stop_resume_point``'s four branches
+# ---------------------------------------------------------------------------
+#
+# A stop writes its own resume point when its own sweep confirms the
+# executor's tree is dead (``_stop_running_execution``).  When the sweep
+# could NOT confirm it, that path writes nothing on purpose — a resume
+# point next to a live executor is an entry point for a second one.
+#
+# The background layer is what finally parks the plan in the ``stopped``
+# phase (``_finalize_execution_stop``), and that verdict is the plan's
+# real stop: the work is over and it is not coming back.  A plan parked
+# at ``stopped`` that cannot say what it interrupted says it was
+# interrupted and gives the reader nothing to resume — so the resume
+# point is written at the parking, by ``_write_stop_resume_point``.
+#
+# Four branches, and each one is a different answer to "what did this
+# stop interrupt?":
+#
+#   1. nothing was interrupted  -> no resume point (there is nothing
+#      to resume);
+#   2. the work was thrown away (``?discard=true``) -> no resume point
+#      (the work is gone on purpose);
+#   3. a resume point already exists -> it is NOT overwritten (the
+#      stop's own point describes the interruption as it ended, and it
+#      is the one that counts);
+#   4. a normal interruption -> a resume point IS written, and it says
+#      what was interrupted.
+#
+# The assertions read behaviour and content only.  They never pin a
+# timestamp: the checkpoint's ``paused_at`` is a wall-clock stamp and
+# moves on every write, so a test that pinned it would be pinning a
+# value that is different on every run.
+
+STOP_RESUME_PLAN_ID = "20261217-stop-resume-point"
+
+
+def _stop_plan_dir(tmp_path) -> Path:
+    """The plan directory the helper is handed."""
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    return plan_dir
+
+
+def _write_plan_tasks(plan_dir: Path, tasks) -> None:
+    """Write the plan's on-disk task list.
+
+    ``_stop_interruption`` reads the task statuses from here (and from
+    the runtime overlay, which is empty for a plan id the suite has
+    never run).
+    """
+    (plan_dir / "tasks.json").write_text(
+        json.dumps({"tasks": list(tasks)}), encoding="utf-8",
+    )
+
+
+def _preset_execution_state(plan_id: str, tmp_path, **overrides) -> dict:
+    """Preset ``server._execution_state[plan_id]`` and return it.
+
+    ``routes.execution`` reaches the shared state through the module
+    object (``_server._execution_state``), so the state has to be
+    preset on ``server`` itself — a copy would not be seen.
+    """
+    state = {
+        "status": "running",
+        "pid": 4242,
+        "project_dir": str(tmp_path / "project"),
+        "started_at": "2026-12-17T00:00:00+00:00",
+        "ended_at": None,
+        "stop_reason": None,
+        "logs": [],
+        "process": None,
+    }
+    state.update(overrides)
+    server._execution_state[plan_id] = state
+    return state
+
+
+def _intercept_resume_point_writes(monkeypatch) -> list:
+    """Intercept the resume-point write and record what was asked for.
+
+    The interception is the seam the tests assert on: the helper calls
+    ``pause_state.write_pause_checkpoint`` through the module object,
+    so patching the module attribute catches the call.  The spy writes
+    THROUGH to the real writer, so the stored document can also be read
+    back with ``pause_state.read_pause_checkpoint`` — the reader a
+    resume actually uses, and the only place the written content is
+    visible as a resume would see it.
+    """
+    calls = []
+    real_write = pause_state.write_pause_checkpoint
+
+    def _spy(plan_dir, **kwargs):
+        calls.append((Path(plan_dir), kwargs))
+        return real_write(plan_dir, **kwargs)
+
+    monkeypatch.setattr(pause_state, "write_pause_checkpoint", _spy)
+    return calls
+
+
+def test_stop_resume_point_not_written_when_nothing_was_interrupted(
+    monkeypatch, tmp_path,
+):
+    """Branch 1 — a stop that interrupted no task writes no resume point.
+
+    The plan's only task is finished, so the stop interrupted nothing
+    and there is no interruption to record.  A resume point here would
+    be a promise to resume work that was never interrupted.
+    """
+    plan_id = STOP_RESUME_PLAN_ID + "-no-interruption"
+    plan_dir = _stop_plan_dir(tmp_path)
+    _write_plan_tasks(plan_dir, [{"id": "task-done", "status": "completed"}])
+    _preset_execution_state(plan_id, tmp_path)
+    writes = _intercept_resume_point_writes(monkeypatch)
+
+    routes_execution._write_stop_resume_point(plan_id, plan_dir)
+
+    assert writes == []
+    assert pause_state.read_pause_checkpoint(plan_dir) is None
+
+
+def test_stop_resume_point_not_written_when_the_work_was_discarded(
+    monkeypatch, tmp_path,
+):
+    """Branch 2 — ``?discard=true`` throws the work away: no resume point.
+
+    The plan HAS a running task here, so the only reason nothing is
+    written is the discard itself.  A resume point for discarded work
+    would offer to resume work that was thrown away on purpose.
+    """
+    plan_id = STOP_RESUME_PLAN_ID + "-discarded"
+    plan_dir = _stop_plan_dir(tmp_path)
+    _write_plan_tasks(plan_dir, [{"id": "task-busy", "status": "in_progress"}])
+    _preset_execution_state(plan_id, tmp_path, stop_discard=True)
+    writes = _intercept_resume_point_writes(monkeypatch)
+
+    routes_execution._write_stop_resume_point(plan_id, plan_dir)
+
+    assert writes == []
+    assert pause_state.read_pause_checkpoint(plan_dir) is None
+
+
+def test_stop_resume_point_does_not_overwrite_an_existing_one(
+    monkeypatch, tmp_path,
+):
+    """Branch 3 — a resume point that already exists is left alone.
+
+    The stop wrote its own resume point when its sweep confirmed the
+    tree was dead.  That point describes the interruption as it ended,
+    and it is the one that counts — the deferred writer must not
+    replace it with a second, later account of the same stop.
+    """
+    plan_id = STOP_RESUME_PLAN_ID + "-already-written"
+    plan_dir = _stop_plan_dir(tmp_path)
+    _write_plan_tasks(plan_dir, [{"id": "task-busy", "status": "in_progress"}])
+    _preset_execution_state(plan_id, tmp_path)
+    pause_state.write_pause_checkpoint(
+        plan_dir,
+        kind="execution",
+        reason="preexisting_stop_marker",
+        interrupted_tasks=[{"task_id": "task-busy", "status": "in_progress"}],
+    )
+    checkpoint_file = pause_state.checkpoint_path(plan_dir)
+    before = checkpoint_file.read_bytes()
+    writes = _intercept_resume_point_writes(monkeypatch)
+
+    routes_execution._write_stop_resume_point(plan_id, plan_dir)
+
+    assert writes == []
+    stored = pause_state.read_pause_checkpoint(plan_dir)
+    assert stored is not None
+    assert stored["reason"] == "preexisting_stop_marker"
+    assert [row["task_id"] for row in stored["interrupted_tasks"]] == [
+        "task-busy",
+    ]
+    # The stored document is byte-for-byte the one the stop wrote: the
+    # deferred writer did not touch the file at all.
+    assert checkpoint_file.read_bytes() == before
+
+
+def test_stop_resume_point_is_written_for_a_normal_interruption(
+    monkeypatch, tmp_path,
+):
+    """Branch 4 — a normal interruption gets a resume point.
+
+    The plan is parked at ``stopped`` and it says it was interrupted,
+    so it has to be able to say WHAT was interrupted: the resume point
+    is the answer, and it names the kind, the reason and the tasks.
+    """
+    plan_id = STOP_RESUME_PLAN_ID + "-interrupted"
+    plan_dir = _stop_plan_dir(tmp_path)
+    _write_plan_tasks(plan_dir, [{"id": "task-busy", "status": "in_progress"}])
+    _preset_execution_state(plan_id, tmp_path)
+    writes = _intercept_resume_point_writes(monkeypatch)
+
+    routes_execution._write_stop_resume_point(plan_id, plan_dir)
+
+    assert len(writes) == 1
+    written_dir, kwargs = writes[0]
+    assert written_dir == plan_dir
+    assert kwargs["kind"] == "execution"
+    assert kwargs["reason"] == "user_requested"
+    assert [row["task_id"] for row in kwargs["interrupted_tasks"]] == [
+        "task-busy",
+    ]
+
+    # And the document a resume would read back says the same thing.
+    stored = pause_state.read_pause_checkpoint(plan_dir)
+    assert stored is not None
+    assert stored["kind"] == "execution"
+    assert stored["reason"] == "user_requested"
+    assert [row["task_id"] for row in stored["interrupted_tasks"]] == [
+        "task-busy",
+    ]

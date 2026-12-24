@@ -2942,11 +2942,14 @@ def plan_dir_writer():
 def isolated_runtime_plan_state():
     """Every test starts with empty runtime plan state, and leaves it empty.
 
-    ``server`` keeps two process-global dictionaries that map a plan id to
-    whatever the server currently believes about that plan's run:
+    ``server`` keeps three process-global dictionaries that map a plan id
+    to whatever the server currently believes about that plan's run:
 
-        * ``_verification_state`` — round, status, stop reason
-        * ``_execution_state``     — the same shape for execution
+        * ``_verification_state``       — round, status, stop reason
+        * ``_verification_legacy_state`` — the same shape, for the
+          legacy in-process round (the FACT container the watchdog
+          reads)
+        * ``_execution_state``           — the same shape for execution
 
     Fifteen test files write into the first and thirteen into the second,
     and the writes are bare ``dict[key] = ...`` — a ``monkeypatch`` in the
@@ -2954,6 +2957,20 @@ def isolated_runtime_plan_state():
     these. Every one of them therefore leaks its entries into every later
     test in the same process, which makes "what ran before me" part of the
     input to any assertion that counts across the dictionary.
+
+    The third one is the same shape of leak with a sharper consequence,
+    which is why it is listed here rather than left to its own fixtures:
+    the heartbeat watchdog walks the plans in
+    ``_verification_legacy_state`` and, for each one that still looks
+    in flight, opens the state database (``HitlStore``) — and opening a
+    SQLite file creates it. A stale entry from an earlier test therefore
+    makes the NEXT test's application create the state database the next
+    test is about to assert is missing, and ``/state-from-db`` answers
+    404 (``PLAN_NOT_FOUND``) where the contract says 503
+    (``STATE_DB_MISSING``). That is how
+    ``tests/test_state_from_db.py::test_returns_503_when_state_db_missing``
+    passed in isolation and failed in the whole-tree run — the verdict
+    depended on which tests the same worker had run before it.
 
     That is not hypothetical here, and it is not subtle once you see it.
     ``test_round_start_liveness_state.py`` seeds one plan as ``loop_stopped``
@@ -2983,7 +3000,11 @@ def isolated_runtime_plan_state():
     import server
 
     saved: dict[str, dict] = {}
-    for attr in ("_verification_state", "_execution_state"):
+    for attr in (
+        "_verification_state",
+        "_verification_legacy_state",
+        "_execution_state",
+    ):
         store = getattr(server, attr, None)
         if isinstance(store, dict):
             saved[attr] = dict(store)

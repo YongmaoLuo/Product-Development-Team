@@ -89,7 +89,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from bounded_subprocess import run_bounded
 
@@ -132,6 +132,21 @@ _LINE_TOLERANCE = 2
 #: artifact, and *which* one is decided by the declared sub-class (see
 #: :func:`_uses_ci_output_contract`).
 EVIDENCE_REQUIRED_METHODS = ("code_review", "ui_validation", "e2e")
+
+#: The **only** issue kind a bounded citation re-submission may fix.
+#:
+#: ``snippet_mismatch`` means the reviewer named a file that exists and a
+#: line that is in range, but mis-transcribed the text sitting on that
+#: line.  The citation is *nearly* right, and the file itself can say
+#: what it actually says — so the reviewer gets one chance to re-cite.
+#:
+#: Every other kind names no checkable line at all (malformed /
+#: missing_file / outside_project / line_out_of_range).  There is nothing
+#: to hand back for those: re-submitting them would be the framework
+#: papering over a citation that does not point at anything, which is
+#: exactly the "the conclusion has a source" property the evidence check
+#: exists to protect.
+RECHECKABLE_ISSUE_KIND = "snippet_mismatch"
 
 #: The kind of an issue that says "this artifact was not written by the
 #: attempt being judged" (2026-11-19, VP-043).
@@ -202,83 +217,203 @@ def verify_citations(
     that names no line, or quotes nothing, cannot be checked and
     therefore does not support a conclusion.
     """
+    issues, _ = _check_citations(citations, project_dir)
+    return issues
+
+
+def _check_citations(
+    citations: Any, project_dir: Path,
+) -> Tuple[List[EvidenceIssue], List[Dict[str, Any]]]:
+    """Check every citation; return its issues **and** the mismatches.
+
+    The two lists come from one pass over the same comparison, so the
+    mismatch records can never disagree with the issues: the record
+    says "this line does not hold that text" and carries the text the
+    line really holds.
+    """
     issues: List[EvidenceIssue] = []
+    mismatches: List[Dict[str, Any]] = []
     project_dir = Path(project_dir)
 
     if not isinstance(citations, list) or not citations:
         return [EvidenceIssue(
             "missing_evidence",
             "code_review 必须给出非空的 citations 列表 —— 结论必须有出处",
-        )]
+        )], mismatches
 
     for index, citation in enumerate(citations):
-        prefix = f"citations[{index}]"
-        if not isinstance(citation, dict):
-            issues.append(EvidenceIssue(
-                "malformed", f"{prefix} 不是对象（{type(citation).__name__}）"
-            ))
-            continue
+        found, mismatch = _check_citation(citation, index, project_dir)
+        issues.extend(found)
+        if mismatch is not None:
+            mismatches.append(mismatch)
 
-        rel = str(citation.get("file") or "").strip()
-        if not rel:
-            issues.append(EvidenceIssue("malformed", f"{prefix} 缺少 file"))
-            continue
+    return issues, mismatches
 
-        try:
-            line_no = int(citation.get("line"))
-        except (TypeError, ValueError):
-            issues.append(EvidenceIssue(
-                "malformed", f"{prefix} 缺少或非法的 line：{citation.get('line')!r}"
-            ))
-            continue
 
-        snippet = str(citation.get("snippet") or "")
-        if not _normalize(snippet):
-            issues.append(EvidenceIssue(
-                "malformed", f"{prefix} 缺少 snippet（引用必须给出被引用的原文）"
-            ))
-            continue
+def _check_citation(
+    citation: Any, index: int, project_dir: Path,
+) -> Tuple[List[EvidenceIssue], Optional[Dict[str, Any]]]:
+    """Check one citation.
 
-        target = (project_dir / rel).resolve()
-        try:
-            target.relative_to(project_dir.resolve())
-        except ValueError:
-            issues.append(EvidenceIssue(
-                "outside_project", f"{prefix} 指向项目外的路径：{rel}"
-            ))
-            continue
+    Returns the issues it raises and — when the only problem is a
+    mis-transcribed snippet — a record carrying the file's **real** text
+    at the cited line, so the reviewer can be told what the line says
+    instead of what it claimed to say.
+    """
+    issues: List[EvidenceIssue] = []
+    prefix = f"citations[{index}]"
 
-        try:
-            file_lines = target.read_text(
-                encoding="utf-8", errors="replace",
-            ).splitlines()
-        except FileNotFoundError:
-            issues.append(EvidenceIssue(
-                "missing_file", f"{prefix} 引用的文件不存在：{rel}"
-            ))
-            continue
-        except OSError as exc:
-            issues.append(EvidenceIssue(
-                "unreadable_file", f"{prefix} 无法读取 {rel}：{exc}"
-            ))
-            continue
+    if not isinstance(citation, dict):
+        issues.append(EvidenceIssue(
+            "malformed", f"{prefix} 不是对象（{type(citation).__name__}）"
+        ))
+        return issues, None
 
-        if not (1 <= line_no <= len(file_lines)):
-            issues.append(EvidenceIssue(
-                "line_out_of_range",
-                f"{prefix} 行号 {line_no} 超出 {rel} 的范围（共 "
-                f"{len(file_lines)} 行）",
-            ))
-            continue
+    rel = str(citation.get("file") or "").strip()
+    if not rel:
+        issues.append(EvidenceIssue("malformed", f"{prefix} 缺少 file"))
+        return issues, None
 
-        if not _snippet_matches(file_lines, line_no, snippet):
-            issues.append(EvidenceIssue(
-                "snippet_mismatch",
-                f"{prefix} 在 {rel}:{line_no} 附近找不到所引用的原文："
-                f"{_normalize(snippet)[:80]!r}",
-            ))
+    try:
+        line_no = int(citation.get("line"))
+    except (TypeError, ValueError):
+        issues.append(EvidenceIssue(
+            "malformed", f"{prefix} 缺少或非法的 line：{citation.get('line')!r}"
+        ))
+        return issues, None
 
-    return issues
+    snippet = str(citation.get("snippet") or "")
+    if not _normalize(snippet):
+        issues.append(EvidenceIssue(
+            "malformed", f"{prefix} 缺少 snippet（引用必须给出被引用的原文）"
+        ))
+        return issues, None
+
+    target = (project_dir / rel).resolve()
+    try:
+        target.relative_to(project_dir.resolve())
+    except ValueError:
+        issues.append(EvidenceIssue(
+            "outside_project", f"{prefix} 指向项目外的路径：{rel}"
+        ))
+        return issues, None
+
+    try:
+        file_lines = target.read_text(
+            encoding="utf-8", errors="replace",
+        ).splitlines()
+    except FileNotFoundError:
+        issues.append(EvidenceIssue(
+            "missing_file", f"{prefix} 引用的文件不存在：{rel}"
+        ))
+        return issues, None
+    except OSError as exc:
+        issues.append(EvidenceIssue(
+            "unreadable_file", f"{prefix} 无法读取 {rel}：{exc}"
+        ))
+        return issues, None
+
+    if not (1 <= line_no <= len(file_lines)):
+        issues.append(EvidenceIssue(
+            "line_out_of_range",
+            f"{prefix} 行号 {line_no} 超出 {rel} 的范围（共 "
+            f"{len(file_lines)} 行）",
+        ))
+        return issues, None
+
+    if _snippet_matches(file_lines, line_no, snippet):
+        return issues, None
+
+    issues.append(EvidenceIssue(
+        "snippet_mismatch",
+        f"{prefix} 在 {rel}:{line_no} 附近找不到所引用的原文："
+        f"{_normalize(snippet)[:80]!r}",
+    ))
+    return issues, {
+        "index": index,
+        "file": rel,
+        "line": line_no,
+        "snippet": snippet,
+        "actual_line": file_lines[line_no - 1],
+        "window": _line_window(file_lines, line_no),
+    }
+
+
+def _line_window(file_lines: List[str], line_no: int) -> List[Dict[str, Any]]:
+    """The lines the snippet matcher looked at, numbered.
+
+    Same window as :func:`_snippet_matches` — the reader sees exactly
+    the neighbourhood the comparison was made against, so an off-by-one
+    citation is visible rather than mysterious.
+    """
+    start = max(0, line_no - 1 - _LINE_TOLERANCE)
+    stop = min(len(file_lines), line_no + _LINE_TOLERANCE)
+    return [
+        {"line": start + offset + 1, "text": file_lines[start + offset]}
+        for offset in range(max(0, stop - start))
+    ]
+
+
+def collect_citation_mismatches(
+    citations: Any, project_dir: Path,
+) -> List[Dict[str, Any]]:
+    """The citations whose quoted text is not on (or near) their line.
+
+    Each record carries the citation **and** the file's real text at
+    that line, because the point of the record is to be handed back to
+    the reviewer: "you quoted X; the file reads Y".
+    """
+    _, mismatches = _check_citations(citations, project_dir)
+    return mismatches
+
+
+def plan_citation_recheck(
+    citations: Any, project_dir: Path,
+) -> Dict[str, Any]:
+    """Decide whether a bounded citation re-submission is warranted.
+
+    ``needed`` is true only when **every** issue is a
+    :data:`RECHECKABLE_ISSUE_KIND` — a mis-transcribed snippet on a
+    citation that names a real file and a real line.  Any other issue
+    kind present means the citation set points at nothing checkable, and
+    that is judged negative on the spot rather than handed back.
+
+    Returns a dict::
+
+        {
+          "needed": bool,
+          "issues": [{"kind": ..., "detail": ...}, ...],
+          "mismatches": [{...}, ...],
+          "blocked_by": ["<kind>", ...],
+        }
+    """
+    issues, mismatches = _check_citations(citations, project_dir)
+    blocked_by = [
+        i.kind for i in issues if i.kind != RECHECKABLE_ISSUE_KIND
+    ]
+    return {
+        "needed": bool(mismatches) and not blocked_by,
+        "issues": [i.to_dict() for i in issues],
+        "mismatches": mismatches if not blocked_by else [],
+        "blocked_by": blocked_by,
+    }
+
+
+def load_citations(plan_dir: Path, vp_id: str) -> Optional[List[Any]]:
+    """The citation list from the artifact, or ``None`` when there is none.
+
+    ``None`` means "no citations to check" — a missing artifact, or an
+    artifact whose ``citations`` key is not a list.  It is deliberately
+    not an empty list: an empty list is a *claim* ("I cite nothing"),
+    and the two must not be confused.
+    """
+    payload = _read_json(
+        artifact_dir_for(plan_dir, vp_id) / CITATIONS_FILENAME
+    )
+    if payload is None:
+        return None
+    citations = payload.get("citations") if isinstance(payload, dict) else None
+    return citations if isinstance(citations, list) else None
 
 
 def _snippet_matches(file_lines: List[str], line_no: int, snippet: str) -> bool:

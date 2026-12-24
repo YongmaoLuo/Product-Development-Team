@@ -27,7 +27,7 @@ So every VP's recorded evidence carries the address facts:
   ``pid``             the process behind that binding
   ``boot_id``         that process's boot identity (pid + start epoch)
   ``attempt_no``      how many times the request was attempted
-  ``error_kind``      the classification code (``service_unreachable``)
+  ``error_kind``      the classification code the verdict carries
   ``errno``           the errno the transport reported
   ``request_id``      one id shared by **every** VP of the round
 
@@ -40,8 +40,11 @@ put to the service.
 
 The contract these tests pin:
 
-  1. A transport failure keeps its verdict (BLOCKED, not FAILED) **and**
-     gains the whole address block.
+  1. A transport failure gains the whole address block, and keeps the
+     verdict the ownership rule gives it (2026-11-02, VP-055): the
+     round's **own** service, gone, is ``BLOCKED`` and the loss is
+     recorded under the service's own name; an endpoint the round does
+     not own is this point's own ``FAILED``.
   2. The address block survives the environment-blocked rewrite — the
      round's own rewrite must not drop the facts it just recorded.
   3. A successful response records the responder's own boot id.
@@ -228,6 +231,29 @@ def _bind_service(agent, port: int, pid: int = 4242,
     return agent._service_bindings[name]
 
 
+def _own_service(agent, port: int, pid: int = 111, name: str = "api"):
+    """The round's own record that it brought this service up.
+
+    The runtime map is the witness the ownership rule reads (2026-11-02,
+    VP-055): the round brought the service up on this port and had it
+    serving (``ready=True``).  Only the runtime map is set — a declared
+    service would be **started** by the pre-request ``ensure``, and a
+    service this test never started must not be started by it either.
+    """
+    from service_manager import ServiceRuntime, ServiceRuntimeMap
+
+    runtime = ServiceRuntime(
+        name=name,
+        port=int(port),
+        pid=int(pid),
+        start_cmd=f"python -m api.server --port {int(port)}",
+        origin="spawned",
+        ready=True,
+    )
+    agent._service_runtime_map = ServiceRuntimeMap(runtimes={name: runtime})
+    return runtime
+
+
 def _evidence_of(envelope: dict, vp_id: str) -> dict:
     """The recorded evidence of one VP, parsed."""
     for result in envelope["execution_results"]:
@@ -258,9 +284,12 @@ def test_a_transport_failure_records_the_whole_address(tmp_path: Path):
 
     verdict = agent._run_api_test_vp(_api_vp(url, services=["api"]))
 
-    # The verdict itself is unchanged: a request that never got an
-    # answer is BLOCKED, not a product failure.
-    assert verdict["status"] == "BLOCKED", verdict
+    # The verdict is the one the ownership rule gives this endpoint
+    # (2026-11-02, VP-055): the round never brought this service up,
+    # so its silence is this point's own failure and not the round's
+    # loss — the round keeps going.
+    assert verdict["status"] == "FAILED", verdict
+    assert verdict["status"] != "BLOCKED"
 
     envelope = agent._build_execution_results_from_executor(
         _plan(1, url),
@@ -279,12 +308,68 @@ def test_a_transport_failure_records_the_whole_address(tmp_path: Path):
     assert evidence["pid"] == 4242
     assert evidence["boot_id"] == "4242@1700000000"
     assert evidence["attempt_no"] == 1
-    assert evidence["error_kind"] == "service_unreachable"
     assert evidence["errno"] == errno_module.ECONNREFUSED  # 61
     assert evidence["request_id"]
     # No response came back, so there was no answering instance to
     # name — ``None`` says that, an absent field would not.
     assert evidence["answering_boot_id"] is None
+    # The classification the verdict carries is the one the address
+    # block reports, and this verdict carries none: a failure the round
+    # does not own is not an environment failure.
+    assert evidence["error_kind"] is None, evidence
+    assert evidence["failure_class"] == "never-started", evidence
+
+
+def test_the_rounds_own_service_lost_records_the_address_and_the_loss(
+    tmp_path: Path,
+):
+    """The round's own service, gone: the address **and** the loss.
+
+    The port is the round's own (its runtime map carries a ready
+    service there), and the service is really gone — so the verdict is
+    ``BLOCKED`` and the loss is recorded under the service's own name.
+    The address block still names where the request went, and the
+    transport's own words are kept with the loss: the errno is what
+    makes "nothing was listening" checkable.
+    """
+    agent = _make_agent(tmp_path)
+    agent.start_verification_round(1)
+    port = _closed_port()
+    _bind_service(agent, port)
+    _own_service(agent, port)
+    url = f"http://127.0.0.1:{port}/items"
+
+    verdict = agent._run_api_test_vp(_api_vp(url, services=["api"]))
+
+    assert verdict["status"] == "BLOCKED", verdict
+    assert verdict["status_detail"] == "BLOCKED_SERVICE_LOST"
+
+    envelope = agent._build_execution_results_from_executor(
+        _plan(1, url),
+        _FakeExecutor([{
+            "vp_id": "VP-001",
+            "status": verdict["status"],
+            "reasons": verdict.get("reasons", []),
+            "evidence": verdict.get("evidence", {}),
+        }]),
+    )
+    evidence = _evidence_of(envelope, "VP-001")
+
+    assert evidence["requested_url"] == url
+    assert evidence["resolved_port"] == port
+    assert evidence["ensure_port"] == port
+    assert evidence["pid"] == 4242
+    assert evidence["boot_id"] == "4242@1700000000"
+    assert evidence["attempt_no"] == 1
+    assert evidence["request_id"]
+    assert evidence["answering_boot_id"] is None
+
+    # The loss is named, with the transport's own words.
+    loss = evidence["api_phase_service_lost"]
+    assert loss["scope"] == "round", loss
+    assert loss["port"] == port, loss
+    assert loss["transport_error_kind"] == "connection-refused", loss
+    assert "Errno 61" in str(loss["transport_error"] or ""), loss
 
 
 def test_the_address_survives_the_environment_blocked_rewrite(
@@ -295,6 +380,11 @@ def test_the_address_survives_the_environment_blocked_rewrite(
     An environment-blocked round rewrites every result's evidence —
     and the address block has to come through that rewrite, or the
     production round would have been no better off.
+
+    The round's own record of "the environment took this round out" is
+    written by ``_mark_round_environment_blocked`` — the production
+    entry point for that fact (the re-ensure flow calls it when the
+    service is still unreachable after the round's one re-ensure).
     """
     agent = _make_agent(tmp_path)
     agent.start_verification_round(1)
@@ -303,7 +393,14 @@ def test_the_address_survives_the_environment_blocked_rewrite(
     url = f"http://127.0.0.1:{port}/items"
 
     verdict = agent._run_api_test_vp(_api_vp(url, services=["api"]))
-    assert verdict["status"] == "BLOCKED"
+    assert verdict["status"] == "FAILED"
+
+    agent._mark_round_environment_blocked(
+        "VP-001",
+        url=url,
+        errno=errno_module.ECONNREFUSED,
+        error="URLError: <urlopen error [Errno 61] Connection refused>",
+    )
 
     envelope = agent._build_execution_results_from_executor(
         _plan(1, url),
@@ -580,7 +677,11 @@ def test_evidence_contains_requested_url_and_ensure_port(tmp_path: Path):
     url = f"http://127.0.0.1:{planned_port}/items"
 
     verdict = agent._run_api_test_vp(_api_vp(url, services=["api"]))
-    assert verdict["status"] == "BLOCKED", verdict
+    # The round never brought this service up, so the refused request
+    # is this point's own failure (2026-11-02, VP-055) — but the
+    # address it went to is still the bound one, and that is what this
+    # case is about.
+    assert verdict["status"] == "FAILED", verdict
 
     envelope = agent._build_execution_results_from_executor(
         _plan(1, url),
@@ -682,7 +783,9 @@ def test_evidence_flags_port_mismatch(tmp_path: Path):
     url = f"http://127.0.0.1:{unbound_port}/items"
 
     verdict = agent._run_api_test_vp(_api_vp(url))
-    assert verdict["status"] == "BLOCKED", verdict
+    # The round never owned this address, so the refused request is
+    # this point's own failure (2026-11-02, VP-055).
+    assert verdict["status"] == "FAILED", verdict
 
     envelope = agent._build_execution_results_from_executor(
         _plan(1, url),

@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 # 一起时，import 跟着被删、用法跟着被合进来，于是模块一 import 就 NameError。
 # 这里把 import 补回来：它是纯增量（本分支自己不用 ``datetime``），
 # 保住 main 那段新代码的语义。
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager
 
 from utils.process import kill_process_group
@@ -93,11 +93,60 @@ from usage_registry import (
     current_task_is_readonly,
     current_task_report_path,
 )
+# 2026-12-15 — the sub-agent ledger's own failure. A run that reported
+# no usage cannot be written into that ledger, and the dispatch says so
+# instead of writing a row of zeros.
+from usage_registry import SubagentUsageError
 from usage_registry import record_llm_call as _record_usage_entry
 from file_lock_protocol import socket_path
 # 2026-10-22: the type a cancelled dispatch raises. Dependency-free
 # (stdlib only), so a top-level import carries no cycle risk.
 from verification_cancel import VerificationCancelled
+# 2026-10-23: the harness layer. Which backend this process drives is
+# decided once, at start-up, by ``harness.registry`` — this module asks
+# the registry for the answer and never decides for itself. Both
+# imports are dependency-free (stdlib only), so a top-level import
+# carries no cycle risk.
+from harness import contract
+from harness.contract import (
+    Harness,
+    HarnessConfigError,
+    HarnessInvocation,
+    PermissionMode,
+    SessionMode,
+    SessionRef,
+    TaskInvocation,
+    accounting_usage,
+    check_context_ceiling,
+    estimate_tokens,
+    record_subagent_usage,
+)
+from harness.registry import get_runtime_config
+from harness.runner import (
+    ACTIVITY_LOG_ENV_KEY,
+    HEARTBEAT_EVIDENCE_MISSING,
+    HEARTBEAT_LOG_EVENT,
+    HEARTBEAT_SOURCE_HOOK_ACTIVITY_LOG,
+    HEARTBEAT_SOURCE_STREAM_EVENTS,
+    HEARTBEAT_STATE_UNKNOWN,
+    SANDBOX_APPLIED,
+    STDERR_EVENT,
+    ActivityHeartbeat,
+    Runner,
+    _harness_name,
+    carried_the_conversation,
+)
+# 2026-10-25 — the pinned key → real session id mapping. The module
+# knows no adapter: the claude path must be able to reach the mapping
+# without the mcode adapter being imported, so the mapping lives in a
+# module that imports neither. ``SessionIdNotResumable`` is the answer
+# a backend gives when the id it was handed names no conversation it
+# can re-open — the signal that the two ids are different things and
+# that the mapping is what says which conversation the key stands for.
+from harness.session_map import (
+    SessionIdNotResumable,
+    plan_session_map,
+)
 # 2026-11-20: the plan-level stop record — "this plan is being
 # stopped, from here, with this baseline". Dependency-free (stdlib
 # only) like the flag next door, so a top-level import carries no
@@ -106,6 +155,1692 @@ from verification_cancel import VerificationCancelled
 import stop_state
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# The one backend this process drives (2026-10-23)
+# ---------------------------------------------------------------------------
+# Five kinds of dispatch happen in this module — the plain text query,
+# the JSON query, the sub-agent query, the retry that follows an
+# unusable answer, and the recovery that re-opens a session. Each of
+# them used to build its own command line, and each of them decided for
+# itself which backend it was talking to. Five decisions, five places to
+# forget one, five ways for a run to answer as one backend while
+# another part of the process believed it was talking to the other.
+#
+# There is one decision now, and it is made once, when the process
+# starts: ``harness.registry`` reads the backend variable, refuses
+# anything it does not recognise, and hands back the adapter. This
+# module keeps that adapter in ``_HARNESS`` and gives it out through
+# :func:`current_harness` — the only way to reach the backend from
+# above this layer.
+#
+# Two properties make one decision enough:
+#
+#   * **the answer does not move.** The adapter is resolved when this
+#     module is imported, so a process cannot change backend halfway
+#     through a run because the environment moved under it — and an
+#     operator who named a backend this process cannot honour finds out
+#     at start-up, not after the first dispatch has been paid for;
+#   * **there is one object.** Every dispatch reads the same adapter
+#     through the same accessor, so "which backend is this process
+#     driving" has exactly one answer in the codebase, and the answer
+#     is an object rather than a name somebody has to compare.
+
+#: The harness this process drives. Resolved once, when this module is
+#: imported, and never re-resolved.
+_HARNESS: Harness = get_runtime_config().harness
+
+
+def current_harness() -> Harness:
+    """The harness every dispatch in this process uses.
+
+    This is the only way to reach the backend from above this layer: a
+    caller that wants to know which backend it is driving asks here,
+    rather than reading the environment or comparing backend names
+    (arch decision point 2 — no business logic branches on *which*
+    backend it is; the backend answers what it can do).
+
+    Returns:
+        The one harness this process drives.
+    """
+    return _HARNESS
+
+
+def _environment_delta(env: Dict[str, str]) -> Dict[str, str]:
+    """The difference between ``env`` and the inherited environment.
+
+    The runner merges a delta on top of its own copy of the inherited
+    environment, so the delta is exactly this difference: the keys this
+    dispatch added, and the keys whose value it changed. Nothing else
+    travels -- the inherited environment is the runner's business, not
+    the dispatch's.
+
+    A key the dispatch *removed* cannot be expressed by an add-only
+    delta: there is no value that says "not set". The closest honest
+    answer is the empty value -- the key is still there, but it says
+    nothing -- which is what the removal was for in the first place.
+
+    Args:
+        env: The environment this dispatch wants the child to run with.
+
+    Returns:
+        The keys that differ from the inherited environment, and their
+        values.
+    """
+    delta: Dict[str, str] = {}
+    for key, value in env.items():
+        if os.environ.get(key) != value:
+            delta[key] = value
+    for key in os.environ:
+        if key not in env:
+            delta[key] = ""
+    return delta
+
+
+#: The prefix the Anthropic provider block travels under.  The routed
+#: provider's endpoint, its credentials and its model names all reach
+#: the child as environment variables named this way.
+_ANTHROPIC_ENV_PREFIX = "ANTHROPIC_"
+
+
+def _takes_provider_env(harness: Harness) -> bool:
+    """Whether this backend's child reads the Anthropic provider block.
+
+    The routed provider's endpoint, credentials and model names travel
+    to the child as environment variables named ``ANTHROPIC_*``.  The
+    claude CLI reads them; the other CLI reads its own configuration
+    and does not recognise them, so one of them left in its environment
+    points the run back at the provider this backend is meant to have
+    left.
+
+    The question belongs to the adapter, and the contract carries no
+    capability for it yet, so it is asked of the adapter's *type*: a
+    check that names no backend, compares no backend name and reads no
+    environment variable — the same shape as
+    :func:`_takes_settings_file`.  Only the adapter that owns the
+    convention answers "yes", so a backend added later is handed no
+    Anthropic credentials until it says that it wants them.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+
+    Returns:
+        Whether the provider block belongs in this run's environment.
+    """
+    # The import is deferred on purpose, for the reason given in
+    # ``_takes_settings_file`` above.
+    from harness.claude import ClaudeHarness
+
+    return isinstance(harness, ClaudeHarness)
+
+
+def _takes_settings_file(harness: Harness) -> bool:
+    """Whether this backend's command line can carry a settings file.
+
+    The settings file is the claude CLI's own convention: a JSON file
+    of environment overrides it reads at start-up. The other CLI has no
+    such flag and refuses a command line that carries one — so a
+    dispatch that drives it must neither write the file nor put the
+    flag on its command line.
+
+    The question belongs to the adapter, and the adapter that owns the
+    convention is the one that answers "yes". The contract carries no
+    capability for it yet, so the question is asked of the adapter's
+    *type*: a check that names no backend, compares no backend name and
+    reads no environment variable. When the contract grows a
+    ``settings_file`` capability, this becomes a capability read and the
+    import below goes away with it.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+
+    Returns:
+        Whether a settings file may be written and named on the command
+        line.
+    """
+    # The import is deferred on purpose. ``harness.registry`` keeps the
+    # adapters out of the import graph so that a process which only asks
+    # a question about its configuration does not pay for one, and this
+    # module reaches for the registry's answer the same way.
+    from harness.claude import ClaudeHarness
+
+    return isinstance(harness, ClaudeHarness)
+
+
+#: The capabilities the ``--settings`` payload carries.
+#:
+#: The payload is one CLI's own convention, and it is how that CLI is
+#: told three things at start-up: which writes the run may make (the
+#: guard hook, the lock broker and the run's own declaration), which
+#: endpoint to talk to (the routed provider and its credentials) and how
+#: hard to think (the pinned effort).  A backend that takes no such file
+#: has to deliver the same three by channels of its own -- otherwise the
+#: run it starts is missing a guardrail, and nothing about it says so.
+_SETTINGS_CAPABILITIES: Tuple[str, ...] = (
+    "write_guard",
+    "provider",
+    "effort",
+)
+
+
+def _settings_free_channels(harness: Harness) -> Dict[str, str]:
+    """The channel each capability travels on, for a backend with no settings file.
+
+    The question belongs to the adapter: what the other backend does
+    with the write guard, with the provider and with the effort is
+    written down where that backend keeps it.  The contract carries no
+    capability for it yet, so the question is asked of the adapter's
+    *type* -- a check that names no backend, compares no backend name
+    and reads no environment variable, the same shape as
+    :func:`_takes_settings_file`.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+
+    Returns:
+        The channel each capability travels on, keyed by the
+        capability's name.  Empty when this backend has no channel of
+        its own for any of them.
+    """
+    # The import is deferred on purpose, for the reason given in
+    # ``_takes_settings_file`` above.
+    from harness.mcode import McodeHarness
+
+    if isinstance(harness, McodeHarness):
+        return {
+            "write_guard": (
+                "the MiniMax plugin hook, which reads the guard's "
+                "environment out of the dispatch context "
+                "(harness.mcode.guard_env)"
+            ),
+            "provider": (
+                "the MiniMax account this backend is bound to, which "
+                "reaches the child as the profile the launcher reads "
+                "(harness.mcode.McodeHarness._profile_env)"
+            ),
+            "effort": (
+                "the --effort flag on the command line the adapter "
+                "builds (harness.mcode.McodeHarness.build_invocation)"
+            ),
+        }
+    return {}
+
+
+def _check_settings_capabilities(harness: Harness) -> None:
+    """Whether this backend can carry what the settings payload carries.
+
+    The ``--settings`` file is one backend's own convention, and for that
+    backend the file IS the channel: nothing else has to be checked,
+    and nothing else is checked here.
+
+    A backend that takes no such file has to deliver the same
+    capabilities by channels of its own, and one that cannot is refused
+    the dispatch -- by name, and before the command line exists, so no
+    child is spawned under a boundary nobody could keep.  A run that
+    quietly loses the write guard (or the provider, or the effort) is a
+    run that looks like it worked.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+
+    Raises:
+        HarnessConfigError: This backend has no channel for one of the
+            capabilities the settings payload carries.
+    """
+    if _takes_settings_file(harness):
+        return
+
+    channels = _settings_free_channels(harness)
+    missing = [
+        capability
+        for capability in _SETTINGS_CAPABILITIES
+        if capability not in channels
+    ]
+    if not missing:
+        return
+
+    error = HarnessConfigError(
+        f"reason=capability_missing: the {_harness_name(harness)!r} backend "
+        f"takes no settings file and has no channel of its own for "
+        f"{', '.join(missing)}. The settings payload is what carries the "
+        f"write guard, the provider and the effort to a child, so a run "
+        f"here would have none of them. The dispatch is refused before a "
+        f"command line exists, so no child is spawned."
+    )
+    # The payload the refusals in this layer carry: the reason the
+    # dispatch was refused, and the capability that is missing.  The
+    # message says both in words as well, so a reader that only has the
+    # text still sees them.
+    error.reason = "capability_missing"
+    error.capability = missing[0] if len(missing) == 1 else tuple(missing)
+    raise error
+
+
+#: The channels a post-tool-use accounting can travel on.
+#:
+#: The contract owns this vocabulary: the names below are the
+#: contract's own, not a copy of them.  A copy is a second rule, and a
+#: second rule is one that can disagree with the first -- the copy this
+#: module used to carry did not know the ``plugin`` channel, so a
+#: declaration the contract accepted was refused here, and the refusal
+#: named a channel the backend had never declared.
+HOOK_CHANNELS = contract.HOOK_CHANNELS
+
+#: The channels that carry a row to the ledger.  The ``native`` channel
+#: is the backend's own hook writing it; the ``plugin`` channel is the
+#: hook inside a plugin package the CLI loads; the
+#: ``stream_equivalent`` channel is this dispatch writing it from the
+#: usage the run's canonical result event carries.  The channel that is
+#: not in here carries nothing, and a run whose cost travels on it
+#: cannot be accounted for.
+HOOK_CHANNELS_WITH_A_ROW = contract.HOOK_CHANNELS_WITH_A_ROW
+
+#: The channel this dispatch writes the ledger row from itself.
+HOOK_CHANNEL_STREAM_EQUIVALENT = contract.HOOK_CHANNEL_STREAM_EQUIVALENT
+
+#: The channel a backend that has no hook of its own declares.
+HOOK_CHANNEL_UNAVAILABLE = contract.HOOK_CHANNEL_UNAVAILABLE
+
+#: The name of the capability that says which channel a backend's
+#: post-tool-use accounting travels on.
+POST_TOOL_USE_CAPABILITY = contract.POST_TOOL_USE_CAPABILITY
+
+
+def _post_tool_use_channel(harness: Harness) -> str:
+    """Which channel this backend's post-tool-use accounting travels on.
+
+    A sub-agent run's cost is written down by somebody: either by the
+    backend's own hook, which runs after every tool call, or by this
+    dispatch, which writes the row from the usage the run's canonical
+    result event carries.  Which of the two it is is the backend's own
+    declaration, and not this module's guess.
+
+    The declaration is read from the adapter's capability set -- the
+    same set a reader asks when it wants to know what the backend can
+    do -- so the answer the dispatch acts on and the answer the
+    capability set advertises are one answer and not two.  A backend
+    that declares no channel has none: there is no table of backends
+    here to fall back on, because such a table would be a second rule,
+    and a second rule is one that can disagree with the first.
+
+    The declaration is read as it was made.  A channel the contract
+    does not know is still the channel the backend declared, and
+    replacing it with another one is a misreport: the reader would then
+    believe the backend said something it did not say.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+
+    Returns:
+        The channel this backend's accounting travels on.
+    """
+    declared = contract.post_tool_use_channel(harness.capabilities())
+    if declared is not None:
+        return declared
+    return HOOK_CHANNEL_UNAVAILABLE
+
+
+def _check_post_tool_use_channel(
+    harness: Harness, *, is_sub_agent: bool
+) -> None:
+    """Whether a sub-agent run's cost has a channel to be written down by.
+
+    The question is asked in one place -- the contract's, next to the
+    gate that asks the same question about the other hook channel --
+    and this asks it there.  A dispatch that kept an answer of its own
+    would be a second rule, and the two could disagree about the same
+    declaration: which is how a declaration the contract accepts ends
+    up refused here, with the refusal naming a channel the backend
+    never declared.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        is_sub_agent: Whether this dispatch is a sub-agent run.
+
+    Raises:
+        HarnessConfigError: This backend has no channel for the
+            post-tool-use accounting.
+    """
+    contract.assert_post_tool_use_channel(
+        harness.capabilities(),
+        backend=_harness_name(harness),
+        is_sub_agent=is_sub_agent,
+    )
+
+
+def _subagent_usage_refusal(detail: str) -> SubagentUsageError:
+    """The refusal a sub-agent run that cannot be accounted for gets.
+
+    The run happened, so its cost is real, and a row nobody writes is a
+    cost nobody can reconcile against the proxy's own ledger later.
+    The refusal names the reason and the capability rather than leaving
+    the ledger short by one row in silence.
+
+    Args:
+        detail: What was missing, in words.
+
+    Returns:
+        The error to raise, carrying the reason and the capability.
+    """
+    error = SubagentUsageError(
+        f"reason=capability_missing: {detail}. The capability that is "
+        f"missing is {POST_TOOL_USE_CAPABILITY}."
+    )
+    error.reason = "capability_missing"
+    error.capability = POST_TOOL_USE_CAPABILITY
+    return error
+
+
+def _harness_advisor(harness: Harness, advisor: Optional[str]) -> Optional[str]:
+    """The advisor this run should consult, when the backend has one.
+
+    A backend that has no advisor is told nothing: the request carries
+    no advisor at all, so no flag appears on a command line that could
+    not honour it.  A backend that has one is told which model to
+    consult -- the default when the caller named none -- so that the
+    decision is on the record rather than left to the CLI.
+
+    The import is deferred on purpose, for the reason given in
+    ``_takes_settings_file`` above.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        advisor: The advisor the caller named, or ``None``.
+
+    Returns:
+        The advisor to consult, or ``None`` when this backend has none.
+
+    Raises:
+        HarnessConfigError: The advisor is one this backend does not
+            know.  The refusal happens before the command line exists,
+            so nothing is spawned under a setting nobody asked for.
+    """
+    from harness.mcode import McodeHarness, resolve_advisor
+
+    if not isinstance(harness, McodeHarness):
+        return None
+    return resolve_advisor(advisor)
+
+
+def _harness_effort(
+    harness: Harness,
+    scene: Optional[str],
+    model: Optional[str],
+) -> Optional[str]:
+    """The reasoning effort this run should use, when the backend takes one.
+
+    The answer comes out of the routing configuration, read through the
+    very same lookup the claude side uses -- a scene maps onto a tier,
+    and a tier pins an effort for a provider.  So a pin means the same
+    thing on both backends, and the two sides speak the same
+    vocabulary.
+
+    The provider asked about is the one this run is on: the provider
+    half of the model the run was asked to use.  A run with no model
+    names no provider, and a provider nobody configured pins no
+    effort.
+
+    A configuration that cannot be read pins no effort: a broken table
+    must not crash a dispatch, and an effort nobody pinned is not a
+    reason to run with one somebody else pinned.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        scene: The scene this run belongs to.
+        model: The model this run was asked to use.
+
+    Returns:
+        The effort to run with, or ``None`` when there is none.
+    """
+    from harness.mcode import McodeHarness
+
+    if not isinstance(harness, McodeHarness):
+        return None
+    if not scene or not model:
+        return None
+    provider = model.split("/", 1)[0].strip()
+    if not provider:
+        return None
+    try:
+        import provider_routing
+
+        overrides = (
+            provider_routing.resolve_provider_overrides(scene, provider) or {}
+        )
+    except Exception:
+        return None
+    effort = overrides.get("effort")
+    if not isinstance(effort, str) or not effort.strip():
+        return None
+    return effort.strip()
+
+
+def _mcode_quota_failure(
+    harness: Harness,
+    payload: Any,
+    status: str,
+) -> Optional["McodeQuotaFailure"]:
+    """The capacity failure a MiniMax run ended with, when it ended with one.
+
+    A MiniMax account that ran out is **not** a claude provider that is
+    busy. The claude answer is a wait, measured in minutes, on a
+    provider that was never involved; the answer here is another
+    account. The refusal is therefore read out of the MiniMax
+    envelope, classified by the MiniMax adapter's own vocabulary, and
+    raised as the adapter's own failure -- never as the claude
+    ``ApiError`` that the provider-fallback path catches and waits on.
+
+    A refusal that is not about capacity is not a failure of this kind:
+    it stays an ordinary error and travels on as itself.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        payload: The canonical payload of the run's result event.
+        status: The status the run reported, when it reported one.
+
+    Returns:
+        The failure, or ``None`` when this is not a MiniMax run or the
+        refusal is not about capacity.
+    """
+    # The import is deferred on purpose, for the reason given in
+    # ``_takes_settings_file`` above.
+    from harness.mcode import (
+        McodeHarness,
+        classify_mcode_quota_failure,
+        mcode_failure_text,
+    )
+
+    if not isinstance(harness, McodeHarness):
+        return None
+
+    text = mcode_failure_text(payload)
+    if not text:
+        return None
+
+    return classify_mcode_quota_failure(text, status, profile=harness.profile)
+
+
+def _rotate_mcode_account(
+    harness: Harness,
+    failure: "McodeQuotaFailure",
+) -> str:
+    """Move the MiniMax backend onto the next account.
+
+    The accounts are the ones this machine has -- the profile tool
+    enumerates them -- and the order they may be used in is the
+    provider-to-account mapping, which is where the run's own account
+    came from. The rotation itself is recorded by the adapter, so
+    "which account ran this" is answerable after the fact.
+
+    A machine that cannot enumerate its accounts has no account to
+    rotate onto, and that is an explicit failure rather than a wait:
+    there is nothing to wait for, and the wait would be on the wrong
+    thing.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        failure: The refusal that asked for the rotation.
+
+    Returns:
+        The name of the account the backend now runs on.
+
+    Raises:
+        McodeProfileExhausted: There is no account left to rotate
+            onto.
+    """
+    from harness.mcode import (
+        McodeHarness,
+        McodeProfileExhausted,
+        rotate_mcode_profile,
+    )
+    from mcode_profiles import list_profiles, load_startup_mapping
+
+    if not isinstance(harness, McodeHarness):
+        raise McodeProfileExhausted(current=failure.profile)
+
+    try:
+        profiles = list_profiles()
+        mapping = load_startup_mapping(profiles)
+    except HarnessConfigError as exc:
+        raise McodeProfileExhausted(current=failure.profile) from exc
+
+    rotated = rotate_mcode_profile(
+        harness.profile,
+        profiles,
+        mapping,
+        reason=failure.kind,
+    )
+    harness.use_profile(rotated)
+    return rotated.name
+
+
+def _rotate_mcode_account_and_record(
+    harness: Harness,
+    failure: "McodeQuotaFailure",
+    *,
+    audit_logger: Optional[Any] = None,
+    attempt: int = 1,
+    max_retries: Optional[int] = None,
+    backoff_sec: float = 0.0,
+) -> str:
+    """Move the dispatch onto the next MiniMax account and record it.
+
+    Two paths meet a MiniMax refusal: the direct dispatch and the
+    resume path. Both answer it the same way -- move onto another
+    account -- and both have to say WHICH account they moved to,
+    because that is the answer to "which account ran this". The
+    rotation and its audit event therefore live HERE, and both paths
+    call this function, so the audit trail cannot grow a second copy
+    of the same event that drifts from the first.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        failure: The refusal that asked for the rotation.
+        audit_logger: The execution logger that records the rotation,
+            or ``None`` when the run has no ledger to write to.
+        attempt: Which rotation of the refusal chain this is.
+        max_retries: The bound of the rotation policy, when the caller
+            has one.
+        backoff_sec: How long the caller waits before it runs on the
+            next account.
+
+    Returns:
+        The name of the account the dispatch now runs on.
+
+    Raises:
+        McodeProfileExhausted: There is no account left to rotate
+            onto. That is the final answer, and it names the account
+            that is missing.
+    """
+    rotated = _rotate_mcode_account(harness, failure)
+    logger.warning(
+        "[MCODE ACCOUNT ROTATION] account=%s -> %s reason=%s — "
+        "retrying on the next account in %.0fs",
+        failure.profile,
+        rotated,
+        failure.kind,
+        backoff_sec,
+    )
+    if audit_logger is not None:
+        audit_logger.warning(
+            "coding_mcode_account_rotation",
+            f"[mcode] account {failure.profile} refused "
+            f"({failure.kind}); rotating to {rotated} and "
+            f"retrying",
+            data={
+                "from_profile": failure.profile,
+                "to_profile": rotated,
+                "reason": failure.kind,
+                "attempt": attempt,
+                "max_retries": max_retries,
+                "backoff_sec": backoff_sec,
+            },
+        )
+    return rotated
+
+
+def _session_run_must_stream(harness: Harness) -> bool:
+    """Whether a run that continues a conversation must produce the stream.
+
+    What a run has to produce is a fact about the call, and the call
+    comes in two kinds:
+
+    * a **one-shot query** — one question, one answer. The terminal
+      envelope *is* that answer, on every backend, and the dispatch
+      above has always read it from there. A promise such a run cannot
+      keep would turn every one-shot call into a failure.
+    * a **session-style run** — the call continues a conversation. On
+      the MiniMax Code backend the work of a continued conversation
+      travels in the event stream: the items the agent completed are
+      the conversation's turns, and a run that ends with only its
+      terminal envelope has thrown that work away. The architecture's
+      decision point 3 says such a run is a ``stream_events``
+      capability failure — refused explicitly, never answered with a
+      summary. The promise is therefore made for that backend, and
+      :meth:`harness.runner.Runner.run` enforces it.
+
+    The question belongs to the adapter, and the contract carries no
+    capability for it yet, so it is asked of the adapter's *type*: a
+    check that names no backend, compares no backend name and reads no
+    environment variable — the same shape as
+    :func:`_takes_settings_file`. When the contract grows a
+    ``session_stream`` capability, this becomes a capability read and
+    the import below goes away with it.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+
+    Returns:
+        Whether a run that continues a conversation under this adapter
+        has to produce the stream.
+    """
+    # The import is deferred on purpose, for the reason given in
+    # ``_takes_settings_file`` above.
+    from harness.mcode import McodeHarness
+
+    return isinstance(harness, McodeHarness)
+
+
+def _utc_timestamp() -> str:
+    """The current UTC time, in the format the sub-agent ledger stores.
+
+    ``%Y-%m-%dT%H:%M:%SZ`` is the format
+    ``coding_tool_hooks/post_tool_use.sh`` writes, so a row written
+    here and a row written by that hook are read the same way.
+
+    Returns:
+        The timestamp, in UTC.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _check_tool_whitelist(
+    harness: Harness, allowed_tools: Optional[Iterable[str]]
+) -> None:
+    """Whether this dispatch may narrow the tools the run may use.
+
+    Narrowing the tool set is a request the command line may or may
+    not be able to carry.  One backend has a flag that says it and the
+    other has none: there, a restriction cannot be expressed on the
+    command line at all, so the honest answer is to refuse the
+    dispatch rather than run it unrestricted.
+
+    The refusal names the backend, the capability that answers the
+    question, and the restriction that could not be honoured, so the
+    caller can see *why* the dispatch did not run instead of guessing.
+
+    The check happens above the provider walk, on purpose: a refusal
+    raised after the walk would leave the provider slot it took
+    unreleased.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        allowed_tools: The tools the dispatch may use. Empty means the
+            dispatch asks for no restriction, which every backend can
+            honour.
+
+    Raises:
+        HarnessConfigError: The backend cannot restrict the tool set.
+    """
+    tools = list(allowed_tools or ())
+    if not tools:
+        return
+
+    capabilities = harness.capabilities()
+    if capabilities.tool_whitelist:
+        return
+
+    raise HarnessConfigError(
+        f"the {_harness_name(harness)!r} backend cannot restrict the "
+        f"tools a dispatch may use: its capabilities() report "
+        f"tool_whitelist=False, so the restriction "
+        f"allowed_tools={tools!r} cannot be honoured; refusing to run "
+        f"the dispatch unrestricted"
+    )
+
+
+def _check_context_ceiling(
+    harness: Harness, prompt: Optional[str], system_instruction: Optional[str]
+) -> Optional[int]:
+    """Whether this dispatch fits in the backend's context window.
+
+    A backend that declares a window has one for a reason: a request
+    that is longer than the window cannot be answered in full.  What
+    happens then differs between backends -- one compacts the
+    conversation and carries on, the other fails the run -- so the
+    ceiling is asked for rather than assumed, and the answer is the
+    backend's own.
+
+    The check sits above the provider walk, on purpose, for the same
+    reason the tool whitelist check does: a refusal raised after the
+    walk would leave the provider slot it took unreleased.
+
+    A backend that declares no ceiling is not asked about one: there
+    is no window to measure against, and a guess would be worse than
+    no answer.
+
+    Args:
+        harness: The adapter this dispatch runs against.
+        prompt: The prompt the run will be given.
+        system_instruction: The text appended to the system prompt.
+
+    Returns:
+        The estimate in tokens, or ``None`` when the backend declares
+        no ceiling.
+
+    Raises:
+        HarnessConfigError: The request does not fit the window.
+    """
+    ceiling_getter = getattr(harness, "context_ceiling", None)
+    if ceiling_getter is None:
+        return None
+    ceiling = ceiling_getter()
+    if ceiling is None:
+        return None
+    return check_context_ceiling(ceiling, prompt, system_instruction)
+
+
+# ---------------------------------------------------------------------------
+# The activity heartbeat (2026-12-15)
+# ---------------------------------------------------------------------------
+# The dispatch watches one thing: whether the child is still doing
+# something.  What that thing is called differs between the backends —
+# one agent writes a hook activity log, the other writes its own event
+# stream — so the heartbeat is defined as the *observable behaviour*
+# rather than as a file, and the source that produced the last sign of
+# life is carried in the execution log.
+#
+# Two rules make that definition safe:
+#
+#   * a run that produced no evidence at all is reported as
+#     ``evidence_missing`` — never as a run that is doing fine;
+#   * a missing source never buys the run more time.  The silence is
+#     counted from the run's start when no sign ever arrived, so the
+#     watchdog judges a silent run stuck exactly as it judges a run
+#     whose log went quiet.
+#
+# The tracker itself lives in the harness layer (``harness.runner``),
+# which knows no backend; this module supplies the two observations a
+# dispatch can make — the child's stream, and the activity log the
+# child's hooks write.
+
+
+def log_heartbeat_source(
+    logger,
+    report: Optional[Dict[str, Any]],
+    *,
+    task_id: Optional[str] = None,
+    event: str = HEARTBEAT_LOG_EVENT,
+) -> bool:
+    """Write a run's heartbeat into the execution log.
+
+    The annotation says which source the run's liveness was measured
+    against, so that a reader of a stuck run can tell whether the
+    watchdog had evidence to work with.  A run with no report at all is
+    written as missing evidence rather than skipped: the absence of a
+    source is a fact, and a fact that is only ever implicit is a fact
+    nobody can act on.
+
+    Nothing here may cost a dispatch.  A run without an execution log
+    has nowhere to write, and a logger that raises while writing costs
+    the record and nothing else.
+
+    Args:
+        logger: The execution log, or ``None`` when there is none.
+        report: The run's heartbeat report.
+        task_id: The task the run belonged to, when it belonged to one.
+        event: The event name to write it under.
+
+    Returns:
+        Whether the record was written.
+    """
+    if logger is None:
+        return False
+    data: Dict[str, Any] = dict(report) if report else {
+        "heartbeat_source": HEARTBEAT_EVIDENCE_MISSING,
+        "heartbeat_state": HEARTBEAT_STATE_UNKNOWN,
+        "heartbeat_silent_sec": None,
+    }
+    message = (
+        f"Heartbeat: source={data.get('heartbeat_source')} "
+        f"state={data.get('heartbeat_state')} "
+        f"silent={data.get('heartbeat_silent_sec')}s"
+    )
+    try:
+        logger.info(event, message, task_id=task_id, data=data)
+    except Exception:  # noqa: BLE001 — a bad logger is not a bad dispatch
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# The dispatch's watch on the child (2026-10-23)
+# ---------------------------------------------------------------------------
+# The dispatch used to read the child's stream itself, in a loop that
+# also decided what a line meant, stamped a clock on it, forwarded the
+# tool activity to the main log and stopped at the end of the turn.
+# Reading the stream is the runner's job now, so the loop moved down
+# there -- and the three things the loop did *besides* reading had to
+# come back up, because a dispatch that cannot see its own child is a
+# dispatch that cannot be stopped, timed or diagnosed.
+#
+# The two classes below are that: a stream that is watched while it is
+# read, and a runner that watches it.
+
+
+class _WatchedStream:
+    """The child's standard output, watched while it is read.
+
+    The runner reads the child's stream through this object instead of
+    the pipe itself. Three things happen per line, and all three used
+    to happen in the read loop this class stands in for:
+
+    * **The clock is stamped.** The two watchers measure *silence*,
+      and silence is only knowable if something notices every line.
+    * **The activity is forwarded.** A sub-agent that spends half an
+      hour in ``pytest`` says so on its stream; forwarding it to the
+      main log is what makes the wait legible. Without it a 30-minute
+      run is invisible until the dispatch returns.
+    * **The line is handed on unchanged.** The adapter above this
+      class decides what a line meant; this class only watches.
+
+    The line is parsed twice — once here, for the log, and once by the
+    adapter, for the run's events. That is the price of the split: the
+    runner's parser is the adapter's business and returns the whole
+    stream at once, so a line-by-line answer is not available from it.
+    A line that cannot be parsed is not an error here: the adapter
+    reports it as an event of its own, and this class stays quiet.
+    """
+
+    def __init__(self, stream: Any, owner: "_DispatchRunner") -> None:
+        """Wrap a stream.
+
+        Args:
+            stream: The child's standard output.
+            owner: The runner that watches the stream.
+        """
+        self._stream = stream
+        self._owner = owner
+        self._iterator: Optional[Any] = None
+
+    def __iter__(self) -> "_WatchedStream":
+        return self
+
+    def __next__(self) -> str:
+        if self._iterator is None:
+            # The pipe is asked for its iterator on the first line, not
+            # in the constructor: the read loop this class stands in for
+            # asked the pipe for it at the start of the loop, so a pipe
+            # that refuses to be iterated -- a stand-in in a test, for
+            # instance -- fails where it failed before.
+            self._iterator = iter(self._stream)
+        raw = next(self._iterator)
+        self._owner.note_line(raw)
+        return raw
+
+    def close(self) -> None:
+        """Close the pipe underneath.
+
+        The runner closes every pipe of the child once it has been
+        reaped. A stream that has no ``close`` of its own -- a stand-in
+        in a test, for instance -- is simply left alone: closing it is
+        tidiness, and tidiness is not worth an exception.
+        """
+        close = getattr(self._stream, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception:  # pragma: no cover - already closed
+            pass
+
+
+class _DispatchRunner(Runner):
+    """The runner, with one dispatch's watch on the child.
+
+    What this adds to the runner
+    ============================
+
+    The runner spawns a harness, reads its stream and reaps it. A
+    dispatch needs three more things from that window, and all three
+    are about *this* run rather than about harnesses in general:
+
+    * **the child itself**, so that ``/stop`` can reach it while it is
+      in flight;
+    * **the two watchers** that measure silence -- the idle watcher
+      closes the stream, the total watcher kills the group -- and the
+      clock they share;
+    * **the reap**, which has to happen before the credential on disk
+      is replaced.
+
+    The runner's own read step is where the child is visible, so this
+    subclass overrides that step and does the watching around it. The
+    rest of the runner -- the sandbox decision, the environment merge,
+    the spawn, the summary -- is inherited unchanged.
+
+    Why the watchers live here
+    =========================
+
+    They measure the child's silence, and the child's silence is only
+    knowable while its stream is being read. The read happens in the
+    runner, so the watchers have to be there too: a watcher in the
+    dispatch could only look at a clock, and would have to guess
+    whether the last line arrived before or after the child was
+    spawned.
+
+    The clock is stamped twice, in this order: ``last_line_time``
+    first (the idle watcher needs it early) and ``total_started_at``
+    second. The order is not cosmetic -- see the note in
+    :meth:`_collect_events`.
+    """
+
+    def __init__(
+        self,
+        tool: "ClaudeCodingTool",
+        harness: Harness,
+        idle_sec: int,
+        total_sec: int,
+        plan_id: Optional[str],
+        scene: Optional[str] = None,
+        activity_log_path: Optional[str] = None,
+    ) -> None:
+        """Prepare the watch.
+
+        Args:
+            tool: The tool the dispatch belongs to. It owns the
+                process handle, the activity log and the shutdown.
+            harness: The adapter whose parser reads the stream.
+            idle_sec: Seconds of silence before the stream is closed.
+            total_sec: Seconds of silence before the child is killed.
+            plan_id: The plan this dispatch belongs to, if any.
+            scene: The scene this dispatch belongs to. It decides
+                whether the 429 stream breaker is armed for it.
+            activity_log_path: The hook activity log the child's own
+                hooks write to, if this dispatch has one.  A dispatch
+                whose agent has no hooks has no such file, and that is
+                not an error: the child's stream is the equivalent
+                source of the heartbeat.
+        """
+        super().__init__()
+        self.tool = tool
+        self.harness = harness
+        self.idle_sec = idle_sec
+        self.total_sec = total_sec
+        self.plan_id = plan_id
+        #: The run's activity heartbeat.  It counts the silence of the
+        #: run as a whole -- the child's stream and the activity log
+        #: the child's hooks write -- and it names the source the last
+        #: sign of life came from.  The threshold is the total watcher's
+        #: cap: past it, the run is stuck.
+        self.heartbeat = ActivityHeartbeat(threshold_sec=float(total_sec))
+        #: The hook activity log this dispatch's child writes to, when
+        #: it has one.
+        self._activity_log_path = activity_log_path
+        #: What the activity log looked like the last time it was
+        #: read: its modification time and its size, so that an
+        #: append is a new sign of life and a file that merely exists
+        #: is not.
+        self._activity_log_signature: Optional[Tuple[int, int]] = None
+        #: The shared silence clock. A list because the two watchers
+        #: and the reader all share it, exactly as they did when they
+        #: were closures over one list.
+        self.last_line_time: List[float] = [0.0]
+        #: When the total watcher started. The silence it measures is
+        #: counted from here, never from before it.
+        self.total_started_at: List[float] = [0.0]
+        #: Set by the idle watcher when it closed the stream.
+        self.idle_fired = threading.Event()
+        #: Set by the total watcher when it fired.
+        self.total_fired = threading.Event()
+        #: Whether the total watcher killed the child.
+        self.total_triggered = False
+        #: Why the read ended, when it ended badly.
+        self.read_error: Optional[BaseException] = None
+        #: The child, while it is in flight.
+        self.process: Optional[Any] = None
+        # ------------------------------------------------------------------
+        # 2026-10-27 — the 429 stream-level stall breaker.
+        #
+        # The incident this is wired for: a sub-agent's stream emitted
+        # ``api_error`` lines and nothing else for 38 minutes. The CLI
+        # retries the 429 internally, so the child stayed alive and every
+        # error line refreshed ``last_line_time`` — the exact quantity the
+        # idle watchdog measures. The watchdog therefore never fired, and
+        # the dispatch sat there for the better part of an hour.
+        #
+        # The breaker asks a different question from the watchdog's: not
+        # "has it gone quiet?" but "has it been erroring for a long time
+        # WITHOUT producing anything?". The state machine is the one from
+        # the same change (see :class:`_StreamStallBreaker`): a streak of
+        # consecutive ``api_error`` events that span a window, with a
+        # production line (``assistant`` / ``user``) clearing both.
+        #
+        # The breaker is ARMED per scene. ``execution`` is the default
+        # (the scene whose dispatch is a long unattended run, and the one
+        # nobody is watching); the operator can name others through
+        # ``PDT_429_BREAKER_SCENES``. A scene that is not armed still
+        # REPORTS the stall — the observation is worth having anywhere —
+        # but it is not broken, because a stall in a scene whose
+        # dispatch somebody is watching is not the same emergency.
+        #
+        # It lives HERE, in the runner's watch, because that is where the
+        # child's lines are seen while they are still being read: the
+        # stream is the adapter's to parse, but the stall has to be
+        # noticed mid-stream — a stall noticed after the run ended could
+        # not break anything.
+        # ------------------------------------------------------------------
+        self._breaker = _StreamStallBreaker(
+            window_sec=breaker_window_sec(),
+            streak=breaker_streak(),
+        )
+        #: The scene this dispatch belongs to. Resolved the way ``query()``
+        #: resolves it: a per-call scene wins over the instance's.
+        self._breaker_scene = (
+            scene if scene is not None else getattr(tool, "scene", None)
+        )
+        #: When the stream last produced something. The breaker's own
+        #: window starts at the FIRST error of a streak; this one starts
+        #: at the last production line, and it is what the report below
+        #: calls "no output for N seconds".
+        self._last_production_ts: List[float] = [time.monotonic()]
+        #: Consecutive ``api_error`` events in this stream. Tracked here
+        #: so the report can name the retry count without reaching into
+        #: the breaker's private state; the rules are the breaker's own
+        #: (an error counts, a production line clears, anything else is
+        #: neither), so the two counts always agree.
+        self._api_error_streak: List[int] = [0]
+
+    # -- the watch ---------------------------------------------------------
+
+    def note_line(self, raw: str) -> None:
+        """One line of the child's output arrived.
+
+        The clock is stamped, the line is remembered for the watchdog,
+        and the activity it reports is forwarded to the main log.
+
+        Args:
+            raw: The line, as the child wrote it.
+        """
+        self.last_line_time[0] = time.monotonic()
+        text = raw.strip()
+        # 2026-12-15 — the child's own stream is a sign of life.  It is
+        # the *equivalent* of the hook activity log for a run whose
+        # agent has no hooks: the same fact, said the same way.  The
+        # heartbeat counts both, so the watchdog measures the run's
+        # silence rather than one backend's silence.
+        self.heartbeat.observe_stream(at=self.last_line_time[0])
+        # 2026-10-27 — feed the stream to the 429 stall breaker. This
+        # has to happen for EVERY line and BEFORE the events below are
+        # forwarded, because the breaker's decision is about the stream
+        # as a whole, not about any one line's content.
+        #
+        # ``now`` is the moment the line was read (the clock is stamped
+        # at the top of every line), so the breaker's window is measured
+        # against the stream's own clock rather than a second, slightly
+        # later reading of it.
+        self._observe_stall(text, self.last_line_time[0])
+        # Mirror to the tool, so the sub-agent watchdog can tell an
+        # active sub-agent (still streaming tool calls / text) apart
+        # from a wedged one (no stdout output for the threshold
+        # window). The tool owns the mirror -- it is the tool the
+        # watchdog reads -- so it records the line itself.
+        self.tool._note_output_line(raw, self.last_line_time[0])
+
+        if not text:
+            return
+        try:
+            events = self.harness.parse_stream([text])
+        except Exception:  # pragma: no cover - a parser that raises
+            return
+        for event in events:
+            self._forward(event)
+
+    def poll_activity_log(self) -> Optional[str]:
+        """Read the hook activity log and record a sign of life if it grew.
+
+        The log is the child's own account of the tool calls it made:
+        every tool call leaves a line in it, and the line's timestamp is
+        when the call happened.  A backend whose agent has no hooks
+        never writes it, and then this returns ``None`` every time --
+        that is not a failure, it is a run whose heartbeat comes from
+        its stream instead.
+
+        An *empty* log is not evidence either.  The file is created when
+        the dispatch starts, so a file that exists but has nothing in
+        it says only that the dispatch started.
+
+        Returns:
+            The source that was recorded, or ``None`` when the log did
+            not move.
+        """
+        path = self._activity_log_path
+        if not path:
+            return None
+        try:
+            stat = os.stat(path)
+        except OSError:
+            # No such log: this run's agent has no hooks.  Its stream is
+            # the heartbeat, and the watchdog still watches it.
+            return None
+        signature = (stat.st_mtime_ns, stat.st_size)
+        if signature == self._activity_log_signature:
+            return None
+        self._activity_log_signature = signature
+        if stat.st_size <= 0:
+            # An empty log is the dispatch's own start, not activity.
+            return None
+        # The log is stamped in wall-clock time and the heartbeat counts
+        # in monotonic time, so the age of the write is converted into
+        # the tracker's clock: "now, less how long ago it was written".
+        age = max(0.0, time.time() - stat.st_mtime)
+        at = max(self.heartbeat.started_at, time.monotonic() - age)
+        self.heartbeat.observe(HEARTBEAT_SOURCE_HOOK_ACTIVITY_LOG, at=at)
+        return HEARTBEAT_SOURCE_HOOK_ACTIVITY_LOG
+
+    def _observe_stall(self, text: str, now: float) -> None:
+        """Feed one line of the child's output to the 429 stall breaker.
+
+        The line is the raw one the child wrote, and it is read the way
+        the old read loop read it: ``type`` and ``subtype`` decide
+        whether the line is a production line (which clears the streak)
+        or an ``api_error`` (which extends it).
+
+        Args:
+            text: The line, stripped.
+            now: The moment it arrived.
+        """
+        if not text:
+            return
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            # A line that is not JSON is not an event; the adapter
+            # reports it as one of its own and the breaker stays quiet.
+            return
+        if not isinstance(payload, dict):
+            return
+        event_type = str(payload.get("type") or "")
+        event_subtype = str(payload.get("subtype") or "")
+        if event_type in ("assistant", "user"):
+            # A production line: the stream is alive, and everything the
+            # breaker was counting is stale.
+            self._last_production_ts[0] = now
+            self._api_error_streak[0] = 0
+        elif event_type == "system" and event_subtype == "api_error":
+            self._api_error_streak[0] += 1
+        if self._breaker.observe(event_type, event_subtype, now):
+            self._break_stalled_stream(now)
+
+    def _break_stalled_stream(self, now: float) -> None:
+        """The stall condition is met — report it, and break the stream.
+
+        The break is the graceful one: the child is shut down through
+        :meth:`ClaudeCodingTool._graceful_shutdown` (stdin EOF, wait,
+        SIGTERM the group, SIGKILL the group as a last resort) and never
+        killed outright. A SIGKILL here would leave the child's own
+        children running and the process group orphaned — the thing the
+        graceful path exists to prevent.
+
+        Both watchers are cancelled BEFORE the shutdown: the total
+        watcher escalates to SIGKILL, and a SIGKILL racing our own
+        shutdown would both violate the contract above and make the
+        report describe a kill that the breaker did not ask for.
+
+        Raises:
+            ApiError: When the scene is armed. The message is
+                :data:`STREAM_BREAKER_TEXT`, which classifies as an
+                exhausted provider, so the caller parks this provider
+                and moves on to the next one.
+        """
+        silent_sec = max(0.0, float(now) - float(self._last_production_ts[0]))
+        armed = self._breaker_scene in breaker_scenes()
+        data = {
+            "scene": self._breaker_scene,
+            "armed": armed,
+            "retries": self._api_error_streak[0],
+            "streak_required": self._breaker.streak_required,
+            "window_sec": self._breaker.window_sec,
+            "silent_sec": round(silent_sec, 3),
+            "provider": getattr(self.tool, "current_call_provider", None),
+        }
+        message = (
+            "Provider stream stalled: {retries} consecutive api_error "
+            "event(s) and no output for {silent:.1f}s "
+            "(window {window:.0f}s, scene {scene!r}, armed={armed})"
+        ).format(
+            retries=data["retries"],
+            silent=silent_sec,
+            window=self._breaker.window_sec,
+            scene=self._breaker_scene,
+            armed=armed,
+        )
+        # Two sinks on purpose: the structured logger is what the
+        # plan's execution log reads, and the module logger is what
+        # a console tail shows. Both carry the event name, so
+        # "was this stall seen?" is one grep either way.
+        if self.tool.logger:
+            self.tool.logger.warning(
+                "provider_429_stream_breaker_observed", message, data=data,
+            )
+        logger.warning(
+            "[PROVIDER 429 STREAM BREAKER] provider_429_stream_breaker_observed %s",
+            message,
+        )
+        if not armed:
+            # This scene is not armed for the breaker. The stall is
+            # reported and the stream keeps being read — the caller
+            # may still get an answer out of it.
+            return
+        if self.tool.logger:
+            self.tool.logger.error(
+                "provider_429_stream_breaker_tripped",
+                "Breaking the stalled provider stream: " + message,
+                data=data,
+            )
+        logger.error(
+            "[PROVIDER 429 STREAM BREAKER] provider_429_stream_breaker_tripped %s",
+            message,
+        )
+        self.idle_fired.set()
+        self.total_fired.set()
+        if self.process is not None:
+            self.tool._graceful_shutdown(self.process)
+        raise ApiError(
+            message=STREAM_BREAKER_TEXT,
+            status="429",
+            retry_after=None,
+        )
+
+    def _forward(self, event: Any) -> None:
+        """Forward the activity one event reports to the main log.
+
+        The events are the adapter's own, so what is read out of them
+        is what the adapter understood them to mean: a tool the agent
+        called, and the answer that tool gave.
+
+        Args:
+            event: One event of the child's stream.
+        """
+        payload = event.raw if isinstance(event.raw, dict) else {}
+        message = payload.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "tool_use":
+                self._log_tool_use(block)
+            elif block_type == "tool_result":
+                self._log_tool_result(block)
+
+    def _log_tool_use(self, block: Dict[str, Any]) -> None:
+        """Log the tool the agent is about to call.
+
+        Args:
+            block: The tool-use block of the event.
+        """
+        tool_name = block.get("name", "?")
+        tool_input = block.get("input", {}) or {}
+        # Compact form: tool name + first 200 chars of input JSON. We
+        # deliberately omit full input to avoid logging sensitive data
+        # (the input can contain arbitrary user-provided content in
+        # some tools).
+        try:
+            input_summary = json.dumps(tool_input, ensure_ascii=False)[:200]
+        except Exception:
+            input_summary = "<unserialisable>"
+        logger.info(
+            "[CLAUDE STREAM] tool_use name=%s input=%s",
+            tool_name,
+            input_summary,
+        )
+
+    def _log_tool_result(self, block: Dict[str, Any]) -> None:
+        """Log what a tool answered.
+
+        Args:
+            block: The tool-result block of the event.
+        """
+        tool_use_id = block.get("tool_use_id", "?")
+        result_body = block.get("content", "")
+        # ``content`` is either a string or a list of content blocks.
+        # Normalise.
+        if isinstance(result_body, list):
+            result_body = "".join(
+                b.get("text", "") if isinstance(b, dict) else str(b)
+                for b in result_body
+            )
+        # Truncate to 300 chars -- pytest emits thousands of ``PASSED``
+        # lines and we don't want each one in the main log.
+        summary = str(result_body)[:300]
+        logger.info(
+            "[CLAUDE STREAM] tool_result tool_use_id=%s content=%r",
+            tool_use_id,
+            summary,
+        )
+
+    # -- the runner's read step --------------------------------------------
+
+    def _after_spawn(self, process: Any) -> None:
+        """Publish the child the moment it exists, and register it.
+
+        The runner spawns the child and then feeds it; this hook is
+        the one moment in between.  It is where the child becomes
+        reachable:
+
+        * the process handle is published, so ``/stop`` can reach it;
+        * the dispatch is registered, so a cooperative stop can find it.
+
+        The registration has to happen BEFORE the prompt is written, and
+        that order is the contract: a child that is still waiting for
+        its prompt is a child whose work can be taken back, and one
+        that has already been fed has already begun work a stop would
+        have to interrupt rather than prevent.
+
+        The 2026-10-26 note still holds: the child leads its own
+        process group, so the executor's own SIGTERM never reaches it.
+        Registering the tool is what makes it reachable for a
+        cooperative stop -- the executor's signal handler calls
+        ``stop_all_live_dispatches``, which walks this registry and
+        stops each registered child itself.
+
+        Args:
+            process: The child the runner just started.
+        """
+        self.process = process
+        with self.tool._process_lock:
+            self.tool._current_process = process
+        register_live_dispatch(self.tool)
+
+    def _after_run(self, process: Any) -> None:
+        """The run is over: the tool no longer owns a live dispatch.
+
+        The counterpart of :meth:`_after_spawn`.  The child is gone --
+        or is about to be reaped by the runner -- so there is nothing
+        left for a stop to find: leaving the tool registered would
+        make the next stop try to stop a child that is already dead,
+        and would count it as a process it stopped.
+
+        It runs on the failure paths too, which is the whole point: a
+        dispatch that died between the spawn and the read is still a
+        dispatch that ended.
+
+        Args:
+            process: The child the run ended with.
+        """
+        unregister_live_dispatch(self.tool)
+
+    def _collect_events(self, harness: Harness, process: Any) -> List[Any]:
+        """Read the child's stream, watched.
+
+        The runner's read step is where the child is watched: the
+        dispatch is registered, the two watchers are started, and the
+        child is reaped when the read is over.  (The child itself was
+        published the moment it was spawned -- see
+        :meth:`_after_spawn`.)
+
+        The two clock stamps happen here, in this order, and both
+        before any watcher thread starts:
+
+        * ``last_line_time`` first -- the idle watcher needs it, and
+          it is the clock every silence measurement is counted from;
+        * ``total_started_at`` second -- the total watcher measures
+          silence from *its own* start, so a child that was quiet
+          before the watcher existed cannot be counted as quiet now.
+
+        The order is not cosmetic. A stamp taken after a thread has
+        started races with that thread's own first stamp, and a watcher
+        whose baseline was taken from a stale clock fires
+        immediately -- with an elapsed time that is impossible. Both
+        stamps are taken here, before a single thread exists, so the
+        race cannot happen.
+
+        Args:
+            harness: The adapter whose parser reads the stream.
+            process: The child.
+
+        Returns:
+            The events of the run.
+        """
+        # 2026-10-22 — register the dispatch so ``/stop`` can find and
+        # kill it. The handle is registered AFTER the spawn succeeded
+        # (there is nothing to kill before that) and BEFORE the output
+        # is read (the read is what blocks for minutes, and it is
+        # exactly the window the operator's stop has to be able to
+        # interrupt).
+        #
+        # Every failure here is swallowed: the registry is a watchdog
+        # aid, and a dispatch that cannot be watched must still run.
+        # The same is true of the unregister below.
+        registry, handle = _register_dispatch(self.tool, self.plan_id)
+
+        read_completed = False
+        try:
+            self.last_line_time = [time.monotonic()]
+            self.total_started_at = [time.monotonic()]
+
+            process.stdout = _WatchedStream(process.stdout, self)
+            self._start_watchers(process)
+            try:
+                events = super()._collect_events(harness, process)
+                read_completed = True
+                return events
+            except ValueError as exc:
+                # A closed pipe surfaces as a ValueError. The read loop
+                # this replaces caught it and turned it into a timeout
+                # rather than letting it escape as a crash.
+                self.read_error = exc
+                read_completed = True
+                return []
+        finally:
+            # Cancel BOTH watchers no matter how the read ended.
+            # Otherwise the watcher thread stays alive for the life of
+            # the process, holding a reference to a dead child and
+            # eventually signalling a (possibly recycled) pid.
+            self.idle_fired.set()
+            self.total_fired.set()
+            # Reap the child, then let the dispatch drop the
+            # credential. The order is fixed by
+            # ``utils.secret_files``: the guard hook reads the settings
+            # file on every tool call, so the credential may only be
+            # replaced once the child is gone.
+            try:
+                self.tool._graceful_shutdown(process)
+            finally:
+                # The handle is cleared only when the read ended
+                # normally. An exception that escapes the read loop
+                # (the 429 breaker's ``ApiError``, a hard timeout) leaves
+                # it in place, exactly as it did when this module owned
+                # the spawn: the handle is what a later ``cleanup()``
+                # needs in order to reap the child, and clearing it here
+                # would drop the last reference to a child nobody has
+                # collected yet.
+                if read_completed:
+                    with self.tool._process_lock:
+                        self.tool._current_process = None
+                _unregister_dispatch(registry, self.plan_id, handle)
+                # 2026-10-26 — same for the live-dispatch registry: the
+                # child has just been reaped, so there is nothing left
+                # for a stop to find. Leaving the tool registered would
+                # make the next stop try to stop a child that is already
+                # gone.
+                unregister_live_dispatch(self.tool)
+
+    # -- the watchers ------------------------------------------------------
+
+    def _start_watchers(self, process: Any) -> None:
+        """Start the two watchers that measure silence.
+
+        Args:
+            process: The child they watch.
+        """
+        if self.idle_sec > 0:
+            threading.Thread(
+                target=self._idle_timer, args=(process,), daemon=True
+            ).start()
+        if self.total_sec > 0:
+            threading.Thread(
+                target=self._total_timer, args=(process,), daemon=True
+            ).start()
+
+    def _idle_timer(self, process: Any) -> None:
+        """Close the stream after ``idle_sec`` seconds of silence.
+
+        2026-09-14 — this watcher stamps its own start and clamps the
+        silence baseline to it. ``last_line_time`` is shared with the
+        total watcher and is stamped before this thread exists, so any
+        delay in between (a process freeze, a slow ``Thread.start()``,
+        a clock discontinuity) used to make this watcher see more
+        "silence" than had actually occurred. With ``idle_sec=1800``
+        that read as "idle for the whole window" and closed stdout
+        immediately, which the read loop then reported as an idle
+        timeout.
+
+        Args:
+            process: The child to stop reading.
+        """
+        started_at = time.monotonic()
+        while not self.idle_fired.is_set():
+            baseline = max(self.last_line_time[0], started_at)
+            elapsed = time.monotonic() - baseline
+            remaining = self.idle_sec - elapsed
+            if remaining <= 0:
+                break
+            self.idle_fired.wait(timeout=max(0.1, remaining))
+        if not self.idle_fired.is_set():
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+
+    def _watchdog_silence(self, started_at: float, now: Optional[float] = None) -> float:
+        """How long the run has been silent, for the total watcher.
+
+        The silence is measured from the last sign of life the run
+        gave -- from its stream, or from the activity log its own
+        hooks wrote -- and from the watcher's own start when the run
+        has never said anything at all.
+
+        That last part is the guard against the failure this watcher
+        used to be able to fall into: a run whose activity log does
+        not exist (because its agent has no hooks) is a run that has
+        said nothing, and a run that has said nothing for longer than
+        the cap is stuck.  A missing source never buys a run more time.
+
+        Args:
+            started_at: When the watcher started.
+            now: The moment to measure at. Defaults to now.
+
+        Returns:
+            The seconds of silence.
+        """
+        moment = time.monotonic() if now is None else float(now)
+        last = self.heartbeat.last_heartbeat_at
+        baseline = last if last is not None else started_at
+        return max(0.0, moment - max(baseline, started_at))
+
+    def _report_stuck(self) -> None:
+        """Say, in the execution log, that the run was judged stuck.
+
+        The record names the source the verdict was based on, so that a
+        reader of a killed run can tell whether the watchdog had
+        evidence to work with.
+        """
+        logger_ = getattr(self.tool, "logger", None)
+        if logger_ is None:
+            return
+        report = self.heartbeat.report()
+        try:
+            logger_.warning(
+                HEARTBEAT_LOG_EVENT,
+                f"Watchdog judged the run stuck: "
+                f"source={report.get('heartbeat_source')} "
+                f"silent={report.get('heartbeat_silent_sec')}s",
+                data=report,
+            )
+        except Exception:  # noqa: BLE001 — a bad logger is not a bad run
+            pass
+
+    def _total_timer(self, process: Any) -> None:
+        """Kill the child after ``total_sec`` seconds of silence.
+
+        2026-09-08 plan — the legacy implementation waited a fixed
+        ``total_sec`` regardless of subprocess activity. That hard
+        wall-clock cap was the right call for "wedged provider emits
+        thinking-deltas forever", but it broke legitimate long-running
+        subprocesses (e.g. ``pytest backend/tests/`` with 1,482 tests
+        -- runs 30+ min, well past the 15-min default cap).
+
+        New behaviour: the timer fires only when there's been NO
+        stdout for ``total_sec`` seconds. Every line the reader pulls
+        from the stream updates ``last_line_time``, which the timer
+        consults. Effect:
+
+          * Active subprocess (pytest emitting progress): the idle
+            window never elapses -> timer never fires.
+          * Hung subprocess (no output for 15 min): timer fires
+            exactly like the legacy hard cap.
+          * Wedged provider that emits only thinking-deltas (text
+            events without tool calls): each text event also resets
+            the timer.
+
+        The cap value itself (``total_sec``) is unchanged -- 15 min by
+        default. It is a hard bound, not a per-task tuning knob.
+
+        2026-09-14 (bogus-HardTimeout fix) — the watcher's own start
+        is stamped as the first statement of its body, and the silence
+        baseline is clamped to it: the watcher may only account for
+        silence that began while it was already running.
+
+        2026-12-15 — the silence is now the *run's* silence, not one
+        file's: the heartbeat counts the child's stream and the hook
+        activity log together, and the hook log is read here, once per
+        wake-up.  A run whose agent has no hooks therefore has a
+        heartbeat all the same (its stream), and a run whose hooks have
+        gone quiet is judged exactly as before.
+
+        Args:
+            process: The child to kill.
+        """
+        started_at = time.monotonic()
+        try:
+            while not self.total_fired.is_set():
+                # The hook activity log is a sign of life that does not
+                # arrive on stdout, so it is read here rather than in
+                # the reader.
+                self.poll_activity_log()
+                time_since_progress = self._watchdog_silence(started_at)
+                if time_since_progress > self.total_sec:
+                    # No progress for the full cap -> fire.
+                    break
+                # Otherwise wait until the cap would elapse *from the
+                # last progress point*, then re-check.
+                remaining = self.total_sec - time_since_progress
+                # Cap each wake-up at 1s so we react quickly to
+                # ``total_fired.set()`` from the read loop on clean EOF.
+                self.total_fired.wait(timeout=min(remaining, 1.0))
+        except Exception:
+            return
+        # The loop also exits when ``total_fired`` is set by the reader
+        # (clean EOF, the idle watcher closing stdout, an escaped
+        # error). Without this guard the watcher flagged every such
+        # exit as "the cap fired", and a subprocess that died before
+        # producing any text was reported as a bogus
+        # ``HardTimeoutError``.
+        if self.total_fired.is_set():
+            return
+        # The cap was exceeded. Two-step unblock:
+        # 1. Force-kill the entire process group so the subprocess
+        #    stops writing to the pipe. Without this, an actively
+        #    streaming LLM would keep filling the kernel pipe buffer
+        #    and the reader would block on read() of buffered data for
+        #    the full buffer-drain window (~seconds).
+        # 2. Close stdout from the parent's side so the reader sees
+        #    the closed pipe immediately after draining whatever's left
+        #    in the buffer.
+        # We deliberately do NOT use ``_graceful_shutdown`` here
+        # because it calls ``process.wait(timeout=120)`` which would
+        # block the watcher thread for up to 120s. The watcher is only
+        # useful if it returns quickly so the reader can detect the
+        # closed pipe and raise TimeoutError.
+        self.total_triggered = True
+        # 2026-12-15 — the verdict, and the evidence it was based on.
+        self._report_stuck()
+        try:
+            kill_process_group(process, sig=signal.SIGKILL)
+        except Exception:
+            # Fallback to direct kill if group kill fails
+            try:
+                process.kill()
+            except Exception:
+                pass
+        try:
+            process.stdout.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1069,6 +2804,77 @@ def query_in_session(tool, session: Optional[JsonSession], /, *args, **kwargs) -
         _JSON_SESSION.reset(token)
 
 
+#: The skills the dispatch in flight cannot be done without.
+#:
+#: A workflow phase depends on a repository skill -- the material the
+#: runtime loads when the model asks for it by name -- and that
+#: dependency is a property of the *phase*, not of one call: every
+#: dispatch the phase makes carries the same requirement.  So it is
+#: declared once, where the phase is, and read at the dispatch.
+#:
+#: The handle is a context variable, so the requirement travels with
+#: the thread that declared it and does not leak into a dispatch that
+#: belongs to another phase.
+_REQUIRED_SKILLS: contextvars.ContextVar[Optional[Tuple[str, ...]]] = (
+    contextvars.ContextVar("coding_tool_required_skills", default=None)
+)
+
+
+def current_required_skills() -> Tuple[str, ...]:
+    """The skills the dispatch in flight cannot be done without.
+
+    Returns:
+        The names of the skills, in the order they were declared.  An
+        empty tuple means the dispatch in flight depends on nothing in
+        particular.
+    """
+    return _REQUIRED_SKILLS.get() or ()
+
+
+def _resolve_required_skills(
+    required_skills: Optional[Iterable[str]],
+) -> Tuple[str, ...]:
+    """The skills this dispatch requires: the caller's, or the phase's.
+
+    A caller that names them says what the task cannot be done
+    without.  A caller that names none is running inside a phase that
+    has already declared its dependency, and the dispatch carries that
+    declaration -- the requirement belongs to the phase, not to one
+    call.
+
+    Args:
+        required_skills: The skills the caller named, or ``None``.
+
+    Returns:
+        The names, in the order they were given.
+    """
+    if required_skills:
+        return tuple(required_skills)
+    return current_required_skills()
+
+
+@contextmanager
+def require_skills(required_skills: Iterable[str]):
+    """Declare the skills the dispatches inside this block cannot be done without.
+
+    The declaration is what a backend reads: a backend that cannot
+    load one of them refuses the dispatch by name, before a command
+    line exists, rather than running the task with the skill quietly
+    absent.
+
+    Args:
+        required_skills: The skills the task cannot be done without.
+
+    Yields:
+        Nothing -- the block exists for the declaration it carries.
+    """
+    token = _REQUIRED_SKILLS.set(tuple(required_skills))
+    try:
+        yield
+    finally:
+        _REQUIRED_SKILLS.reset(token)
+
+
 class ApiError(Exception):
     """Raised when the LLM API returns an error (e.g., rate limit, auth failure)."""
 
@@ -1765,258 +3571,132 @@ def _plan_context_env() -> dict:
 # via ``python3 <file>``. This avoids the multi-line-inside-``python3 -c``
 # quoting hazards that bit us in 2026-08-26 (newline-collapsed nested-if
 # blew up under ``subprocess.run(..., shell=True)``).
-_EDIT_WRITE_FORMAL_REPO_GUARD_SRC = '''\
-import json,sys,os,pathlib,tempfile,subprocess
-d=json.load(sys.stdin)
-p=d.get("tool_input",{}).get("file_path","")
-pd=os.environ.get("PDT_PROJECT_DIR","")
-fr=os.environ.get("PDT_FORMAL_REPO_PATH","")
-pr=os.environ.get("PDT_PLANS_DIR","")
-def R(x):
-    return str(pathlib.Path(x).resolve()) if x else ""
-rp=R(p); pdr=R(pd); fr_r=R(fr); pr_r=R(pr)
-tmp=R(tempfile.gettempdir())
-def inside(x, root):
-    return bool(root) and (x == root or x.startswith(root + os.sep))
-def in_tmp_scratch(x):
-    return x.startswith("/tmp/") or x.startswith("/private/tmp/") or inside(x, tmp)
 
-# A task whose deliverable is a REPORT (2026-10-19) declares no
-# files_to_modify, so the read-only refusal below blocks every Edit /
-# Write it attempts -- including the one Write that IS its entire
-# deliverable. That makes the task unsatisfiable rather than read-only:
-# the executor retries it to the budget limit and it dies having produced
-# nothing. So the report path is let through here, BEFORE both the
-# containment refusal and the read-only refusal.
-#
-# Exact match on the resolved path, never a directory prefix. A prefix
-# rule would hand the read-only exemption to every file under TMP --
-# which is the same class of hole as the directory declaration this
-# guard already refuses (see the PDT_ALLOWED_WRITE_FILES block below):
-# the permission is for one file the plan named, and anything wider is
-# an undeclared write wearing a different name.
-rp_env=os.environ.get("PDT_REPORT_PATH","")
-if rp_env and rp and rp == R(rp_env):
-    sys.exit(0)
+#: The module that DECIDES a write.
+#:
+#: Both backends ask it: the claude hook through the launcher below, the
+#: MiniMax Code plugin through its own hook.  One rule set, one set of
+#: verdicts -- two rule sets is two verdicts, and the guard would mean
+#: whatever the backend you happened to pick says it means.
+_GUARD_DECISION_MODULE = (
+    Path(__file__).resolve().parent / "verification_write_guard.py"
+)
 
-blocked = False
-if rp:
-    if pdr:
-        # Containment rule: edits only inside the sub-agent's own checkout
-        # (project_dir), the shared plans/ dir, or scratch space.
-        allowed = inside(rp, pdr) or inside(rp, pr_r) or in_tmp_scratch(rp)
-        blocked = not allowed
-    elif fr_r:
-        # Legacy fallback (no project_dir known): block writes to the
-        # the checkout the backend runs from only. Anything else is allowed.
-        blocked = inside(rp, fr_r)
-if blocked:
-    print("[pdt] refusing to edit outside the project dir: " + rp, file=sys.stderr)
-    sys.exit(2)
+#: The launcher the claude backend installs as a PreToolUse hook.
+#:
+#: The RULES live in :data:`_GUARD_DECISION_MODULE`.  This script is the
+#: carrier: it forwards the payload and the task's facts, and relays the
+#: verdict (exit 0 allows the call, exit 2 refuses it, the reason goes to
+#: standard error where the sub-agent reads it).
+#:
+#: It used to BE the rules -- an inline script carrying its own copy of
+#: the containment, read-only, declaration and lock checks.  The MiniMax
+#: Code plugin then ran a second copy of them, and the two backends could
+#: disagree about the same write.
+_EDIT_WRITE_FORMAL_REPO_GUARD_TEMPLATE = '''\
+"""The Edit/Write guard the claude backend installs as a PreToolUse hook.
 
-# A task whose ``files_to_modify`` is not a concrete list of paths is
-# READ-ONLY. This is the write-time half of the declaration contract
-# (``PDT_READONLY_TASK`` is stamped per task by ``_run_claude_interactive``);
-# the ordering half is ``agent._extract_target_files``.
-#
-# Deliberately BEFORE the broker acquire below. Refusing here costs the
-# task nothing to clean up; refusing after the acquire would leave an entry
-# in the broker table that only the executor's release can drop, and a task
-# that can never complete a write is exactly the kind that gets killed
-# mid-run.
-ro=os.environ.get("PDT_READONLY_TASK","")
-if ro:
-    print('[pdt] task ' + os.environ.get("PDT_LOCK_TASK_ID","?") + ' declared no '
-          'files_to_modify, so it is running READ-ONLY; refusing to edit ' + rp
-          + '. This is not a lock conflict and waiting will not clear it. If this '
-          'task must change files, add those paths (relative to the project '
-          'directory) to its files_to_modify declaration; if it genuinely changes '
-          'nothing, declare ["__NO_FILE_CHANGES__"] instead of leaving the '
-          'declaration out.', file=sys.stderr)
-    sys.exit(2)
+The DECISION is made by ``backend/verification_write_guard.py`` -- the
+same module the MiniMax Code plugin runs, so the two backends cannot
+drift apart.  This script is only the carrier: it hands the decision the
+payload and the task's facts, and it relays the verdict.
 
-# Stage 4 - the declaration is the PERMISSION. Stage 3 answers "may this
-# task ever write"; this one answers "may it write THIS file".
-#
-# The deadlock this removes: the sorted pre-fetch at task start orders
-# the *declared* set, but a sub-agent that goes on to touch an
-# UNDECLARED file makes the hook acquire it mid-task, one edit at a time,
-# in the order the LLM happened to edit. Two siblings that each declared
-# a disjoint set and then both reached outside it built an AB-BA and
-# spun for 26 minutes. Declaring is the only thing that fixes that: once
-# the touched set is a subset of the declared set, the lock set is fixed
-# before the task runs and no incremental acquisition can interleave.
-#
-# The declaration is the PERMISSION, matched by COVERAGE.
-#
-# 2026-12-21: a directory declaration is not a hole any more — it is a
-# CLAIM on the subtree it names, and it covers the files under it. The
-# boundary is the path separator: "backend/app/db/" covers
-# "backend/app/db/schema.py" and NOT "backend/app/db2/x.py", and a
-# one-file claim still covers exactly one file ("backend/a.py" never
-# authorises "backend/a.py.bak" or "backend/ab.py"). The rule below is
-# an inline copy of ``file_claims`` — this script runs as a standalone
-# process under an arbitrary ``python3``, so it cannot import the
-# backend package — and the two have to agree.
-#
-# Only writes INSIDE the project dir are checked: plans/ and scratch
-# space never went through the broker and still do not. Deliberately
-# BEFORE the broker acquire, so a refused write leaves no broker row
-# behind.
-af=os.environ.get("PDT_ALLOWED_WRITE_FILES","")
-if af and pdr and rp and inside(rp, pdr):
-    try: allowed=json.loads(af)
-    except Exception: allowed=None
-    if allowed is not None:
-        rel=os.path.normpath(os.path.relpath(rp, pdr)).replace("\\\\","/")
-        claims=[]
-        for a in allowed:
-            text=str(a).strip().replace("\\\\","/")
-            # The kind comes from the ORIGINAL spelling, exactly as
-            # file_claims.normalize_entry decides it.
-            kind="file"
-            if text.endswith("/"): kind="dir"
-            # file_claims.normalize_path, in the SAME order: collapse the
-            # doubled separator, strip the leading "./", then drop the
-            # "." segments.  The other order turned ".//backend/" into
-            # "/backend/" — an absolute path — and the guard then SKIPPED
-            # a claim the shared module reads as the directory
-            # "backend"; and leaving the "." segments in turned
-            # "backend/./x.py" into a key the shared module does not
-            # have.  The two implementations have to agree (see the note
-            # above this block), and this is the shared module's order.
-            raw=text
-            while "//" in raw: raw=raw.replace("//","/")
-            while raw.startswith("./"): raw=raw[2:]
-            if "." in raw.split("/"):
-                segs=[s for s in raw.split("/") if s!="."]
-                if segs: raw="/".join(segs)
-            path=raw
-            if kind=="dir": path=path.rstrip("/")
-            # A degenerate claim authorises nothing: the project root,
-            # an empty path, a ".." segment, an absolute directory.
-            if not path or path==".": continue
-            if ".." in path.split("/"): continue
-            if os.path.isabs(path):
-                if kind=="dir": continue
-                try: path=os.path.relpath(path, pdr)
-                except Exception: continue
-                path=path.replace("\\\\","/")
-            if kind=="file":
-                if not path or path==".": continue
-                # An entry that names an existing directory is a
-                # directory claim, whether or not it was spelled with a
-                # trailing slash.
-                if os.path.isdir(os.path.join(pdr, path)): kind="dir"
-            claims.append((kind, path))
-        ok=False
-        for kind, path in claims:
-            if kind=="dir":
-                if rel==path or rel.startswith(path+"/"): ok=True; break
-            elif rel==path:
-                ok=True; break
-        if not ok:
-            # The executor classifies failures from test_reason /
-            # coder_response, and this line is only ever seen by the
-            # sub-agent -- which is free to paraphrase or omit it. So the
-            # path is ALSO written to a per-task marker the executor reads
-            # at the failure tail; without that channel the classification
-            # would depend on the sub-agent relaying it faithfully.
-            #
-            # ``attempted_path``/``path`` are the SAME spelling on
-            # purpose (``rp`` is already the resolved path): two fields,
-            # one value, so the reader can switch to the name that means
-            # "the write that was refused" without every historical
-            # reader of ``path`` breaking. The two that are NEW answer
-            # questions the path alone cannot: which DECLARATION was in
-            # force (same hash across attempts means one task slowly
-            # repairing one declaration; a different hash means the
-            # executor re-declared under it), and which LINEAGE the
-            # attempt belongs to, so a marker's counters survive a split.
-            d=os.environ.get("PDT_UNDECLARED_WRITE_DIR","")
-            if d:
-                try:
-                    os.makedirs(d, exist_ok=True)
-                    safe="".join(ch if ch.isalnum() or ch in "-_" else "_"
-                                 for ch in os.environ.get("PDT_LOCK_TASK_ID",""))
-                    with open(os.path.join(d, safe + ".jsonl"), "a",
-                              encoding="utf-8") as f:
-                        f.write(json.dumps({"task": os.environ.get("PDT_LOCK_TASK_ID",""),
-                                            "path": rp,
-                                            "attempted_path": rp,
-                                            "declared_manifest_hash": os.environ.get("PDT_DECLARED_MANIFEST_HASH",""),
-                                            "lineage": os.environ.get("PDT_LOCK_TASK_ID","").split("-",1)[0]}) + "\\n")
-                except Exception:
-                    pass
-            print("[pdt] refusing to edit a file this task did not declare: "
-                  + rp + ". This is not a lock conflict and waiting will "
-                  "not clear it. The task's files_to_modify must list this "
-                  "path (relative to the project dir) if it really needs to "
-                  "change it; stop and report that the declaration is "
-                  "incomplete.", file=sys.stderr)
-            sys.exit(2)
+The variables the decision reads, and the ones this script forwards:
+"PDT_PROJECT_DIR", "PDT_FORMAL_REPO_PATH", "PDT_PLANS_DIR",
+"PDT_READONLY_TASK", "PDT_ALLOWED_WRITE_FILES", "PDT_DECLARED_MANIFEST_HASH",
+"PDT_REPORT_PATH", "PDT_LOCK_BROKER", "PDT_LOCK_CLI", "PDT_LOCK_TASK_ID",
+"PDT_UNDECLARED_WRITE_DIR", "PDT_LOCK_TIMEOUT".
 
-cli=os.environ.get("PDT_LOCK_CLI","")
-sock=os.environ.get("PDT_LOCK_BROKER","")
-task=os.environ.get("PDT_LOCK_TASK_ID","")
-if not (cli and sock and task and rp and pdr):
-    sys.exit(0)
-if not inside(rp, pdr):
-    sys.exit(0)
-if not os.path.exists(sock):
-    # No broker for this workspace: the executor is not running a task
-    # through ``Agent.run``, or it has already finished and unlinked the
-    # socket. Silent, because this is the normal state for a standalone
-    # ``coding_tool`` call and warning on every edit there would train
-    # readers to ignore the warning that matters.
-    sys.exit(0)
-if not os.path.exists(cli):
-    print("[pdt-lock] PDT_LOCK_CLI set but missing (" + cli + "); allowing the edit", file=sys.stderr)
-    sys.exit(0)
-try:
-    wait=float(os.environ.get("PDT_LOCK_TIMEOUT","300") or 300)
-except ValueError:
-    wait=300.0
-# The broker's own socket budget is ``wait + 30`` (file_lock_protocol:
-# ``timeout=float(timeout) + 30.0``), so the broker ALWAYS answers by
-# then -- with rc=3 (busy), rc=5 (deadlock) or a failure of its own.
-# This subprocess ceiling is therefore the granted wait plus that
-# protocol margin (30) plus 5 seconds of interpreter start-up: 35.
-#
-# It used to be ``wait + 60``, which let the SUBPROCESS outlive the
-# answer the caller is waiting for: a caller bounding the hook at N
-# seconds saw ``TimeoutExpired`` -- the process simply killed -- and
-# never learned the guard's verdict, so "could not get the lock in
-# time" was indistinguishable from "the machine was too busy to answer".
-# That is how a saturated host got recorded as a code failure. At
-# ``wait + 35`` the guard's degraded-allow branch fires FIRST and the
-# caller always gets an answer.
-try:
-    proc=subprocess.run(
-        [sys.executable, cli, "acquire", "--task", task, "--path", rp,
-         "--timeout", str(wait)],
-        capture_output=True, text=True, timeout=wait+35)
-except Exception as exc:
-    print("[pdt-lock] broker call failed (" + type(exc).__name__
-          + "); allowing the edit", file=sys.stderr)
-    sys.exit(0)
-if proc.returncode == 0:
-    sys.exit(0)
-if proc.returncode == 3:
-    print("[pdt] another task is editing this file right now: " + rp
-          + " -- wait for it to finish and retry this edit.", file=sys.stderr)
-    sys.exit(2)
-if proc.returncode == 5:
-    print("[pdt] file-lock deadlock detected on " + rp + "; refusing the "
-          "edit. Another task is waiting on a file this task holds (or "
-          "vice versa). This is not retryable in-place: report the "
-          "deadlock in your result so the executor can act on it.",
-          file=sys.stderr)
-    sys.exit(2)
-print("[pdt-lock] broker unavailable (exit " + str(proc.returncode)
-      + "); allowing the edit", file=sys.stderr)
-sys.exit(0)
+The declaration is the PERMISSION, matched by COVERAGE (2026-12-21): a
+directory entry is a CLAIM on the subtree it names, so "backend/app/db/"
+covers "backend/app/db/schema.py" and NOT "backend/app/db2/x.py", while a
+one-file claim covers exactly one file ("backend/a.py" never authorises
+"backend/a.py.bak" or "backend/ab.py").
+
+The rule itself lives in ``backend/file_claims.py`` -- the one place that
+says what a claim covers -- and the DECISION module applies it, so this
+carrier does not need a second copy of it: two copies of the rule drift,
+and the drift shows up as permission.  (2026-12-23, base merge: the base
+side kept an inline copy of the rule in this script, because at the time
+the guard ran as a standalone process and could not import the backend
+package.  The carrier makes that obsolete -- the decision module lives in
+the package and CAN import it -- so the inline copy is gone and the
+coverage rule is applied once, in the module both backends ask.)
+"""
+
+import os
+import subprocess
+import sys
+
+#: Where the decision lives -- this checkout's own module, so the guard
+#: cannot answer with another checkout's rules.
+MODULE = __PDT_GUARD_MODULE__
+
+#: The variables the decision reads.  Exactly these are forwarded, so the
+#: decision sees the task's facts and nothing else.
+DECISION_ENV = (
+    "PDT_PROJECT_DIR",
+    "PDT_FORMAL_REPO_PATH",
+    "PDT_PLANS_DIR",
+    "PDT_READONLY_TASK",
+    "PDT_ALLOWED_WRITE_FILES",
+    "PDT_DECLARED_MANIFEST_HASH",
+    "PDT_REPORT_PATH",
+    "PDT_LOCK_BROKER",
+    "PDT_LOCK_CLI",
+    "PDT_LOCK_TASK_ID",
+    "PDT_UNDECLARED_WRITE_DIR",
+    "PDT_LOCK_TIMEOUT",
+)
+
+#: What the decision needs from the interpreter's own environment: the
+#: temporary root it decides "scratch space" by, and the home directory
+#: it resolves "~" against.
+INTERPRETER_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")
+
+
+def main():
+    try:
+        payload = sys.stdin.read()
+    except Exception:
+        payload = ""
+    # The write branch is this script's whole purpose, so it is the
+    # default.  An explicit "--mode write" -- which is how the MiniMax
+    # Code plugin calls the guard -- is forwarded unchanged.
+    args = list(sys.argv[1:]) or ["--mode", "write"]
+    env = {}
+    for name in DECISION_ENV + INTERPRETER_ENV:
+        value = os.environ.get(name)
+        if value is not None:
+            env[name] = value
+    try:
+        proc = subprocess.run(
+            [sys.executable, MODULE] + args,
+            input=payload,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except Exception as exc:
+        # A guard that cannot answer must not answer "yes".
+        print("[pdt] the write guard failed (" + type(exc).__name__
+              + "); refusing the edit.", file=sys.stderr)
+        sys.exit(2)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    # The decision answers 0 or 2.  Anything else is a decision that did
+    # not answer, and that must not answer "yes" either.
+    sys.exit(0 if proc.returncode == 0 else 2)
+
+
+main()
 '''
+
+_EDIT_WRITE_FORMAL_REPO_GUARD_SRC = _EDIT_WRITE_FORMAL_REPO_GUARD_TEMPLATE.replace(
+    "__PDT_GUARD_MODULE__", repr(str(_GUARD_DECISION_MODULE))
+)
 
 
 def _materialise_guard_script(path: Path) -> None:
@@ -2077,11 +3757,24 @@ def _ensure_guard_hook_path() -> Path:
     """Materialise the containment guard script to a stable tmpfile and
     return its path. Created lazily on first call, then cached per
     process; the write itself is atomic because other processes rewrite
-    the same path -- see :func:`_materialise_guard_script`."""
+    the same path -- see :func:`_materialise_guard_script`.
+
+    The name carries a digest of the module the launcher points at.  The
+    launcher names an ABSOLUTE path (the checkout that materialised it),
+    so one shared name would let two checkouts overwrite each other's
+    launcher -- and a guard that answers with another checkout's rules is
+    a second set of rules.
+    """
     global _GUARD_HOOK_PATH
     if _GUARD_HOOK_PATH is not None:
         return _GUARD_HOOK_PATH
-    p = Path(tempfile.gettempdir()) / "pdt_edit_write_containment_guard.py"
+    digest = hashlib.sha256(
+        str(_GUARD_DECISION_MODULE).encode("utf-8")
+    ).hexdigest()[:8]
+    p = (
+        Path(tempfile.gettempdir())
+        / ("pdt_edit_write_containment_guard-%s.py" % digest)
+    )
     _materialise_guard_script(p)
     _GUARD_HOOK_PATH = p
     return p
@@ -2668,7 +4361,8 @@ class CodingTool(ABC):
 
     @abstractmethod
     def query(self, prompt: str, system_instruction: Optional[str] = None,
-              retries: int = 3, timeout: Optional[int] = None) -> str:
+              retries: int = 3, timeout: Optional[int] = None,
+              required_skills: Optional[list] = None) -> str:
         """
         Query the AI coding tool.
 
@@ -2677,6 +4371,11 @@ class CodingTool(ABC):
             system_instruction: Optional system instruction
             retries: Number of retry attempts
             timeout: Optional timeout in seconds
+            required_skills: The skills the task cannot be done without.
+                A backend that cannot load one of them refuses the
+                task by name instead of running it without.  ``None``
+                means "nothing in particular", which is what every
+                caller that says nothing has always meant.
 
         Returns:
             AI response as string
@@ -2685,7 +4384,8 @@ class CodingTool(ABC):
 
     @abstractmethod
     def query_json(self, prompt: str, system_instruction: Optional[str] = None,
-                 retries: int = 3, timeout: Optional[int] = None) -> dict:
+                 retries: int = 3, timeout: Optional[int] = None,
+                 required_skills: Optional[list] = None) -> dict:
         """
         Query the AI coding tool and expect JSON response.
 
@@ -2694,6 +4394,9 @@ class CodingTool(ABC):
             system_instruction: Optional system instruction
             retries: Number of retry attempts
             timeout: Optional timeout in seconds
+            required_skills: The skills the task cannot be done without.
+                A backend that cannot load one of them refuses the task
+                by name instead of running the task without it.
 
         Returns:
             AI response as dict
@@ -2732,11 +4435,12 @@ class CodingTool(ABC):
 
         2026-11-04 — 从 ``ClaudeCodingTool`` 上移到基类：日志钩子是所有
         provider 共用的观测点，长在子类上就别家 provider 用不了。
+
+        2026-12-14 — 尺子本身搬进 ``harness.contract``：派发前的上下文上限
+        检查和这里的日志诊断必须用同一个数字，否则「诊断说放得下、检查说
+        放不下」两句都是真的，两句都不是依据。
         """
-        if not text:
-            return 0
-        # Fast heuristic: average ~3 chars per token for mixed content
-        return max(1, len(text) // 3)
+        return estimate_tokens(text)
 
     def _log_query_context(self, prompt: str, system_instruction: Optional[str],
                           phase: str = "query", scene: Optional[str] = None) -> None:
@@ -2792,12 +4496,50 @@ class CodingTool(ABC):
 _CAPACITY_ERROR_STATUSES = frozenset({"429", "402", "503", "529"})
 
 
+def _is_mcode_refusal(exc: BaseException) -> bool:
+    """True when ``exc`` is one of the MiniMax Code CLI's own refusals.
+
+    A MiniMax refusal is a fact about an *account* — this account's
+    budget is gone, or there is no account left to run on — and the
+    claude capacity path answers a fact about a *provider*: it parks
+    that provider for minutes and waits for it. An account that ran
+    out is answered with another account, never with a wait on a
+    provider that was never involved.
+
+    The refusal therefore has to be recognised by its TYPE, before any
+    wording is read. Its own message ("the MiniMax account ...
+    refused: quota (usage limit reached)") says exactly what the
+    claude text classifier reads as a provider quota exhaustion, so a
+    wording guard would have to guess which backend a refusal came
+    from — and would answer "claude 429" for every mcode refusal that
+    happens to name a limit.
+
+    The adapter is imported lazily, so that ``coding_tool`` does not
+    pull the MiniMax adapter into its import graph. When the adapter
+    cannot be imported there is no MiniMax refusal in flight either —
+    the refusals are defined there — so the claude classification goes
+    on unchanged rather than losing its own answer.
+    """
+    try:
+        from harness.mcode import McodeProfileExhausted, McodeQuotaFailure
+    except Exception:  # pragma: no cover - import cycle guard
+        return False
+    return isinstance(exc, (McodeProfileExhausted, McodeQuotaFailure))
+
+
 def is_capacity_error(exc: BaseException) -> bool:
     """True when ``exc`` says the PROVIDER is unavailable, not the request.
 
     A caller that sees this must rotate providers (or retry later) —
     retrying the same provider with the same prompt cannot help.
+
+    The MiniMax Code CLI's refusals are excluded here: they say that
+    an *account* is empty, and the answer to that is another account,
+    not a wait on a provider that was never involved. They are
+    recognised by their type, before the message is read at all.
     """
+    if _is_mcode_refusal(exc):
+        return False
     status = str(getattr(exc, "status", "") or "").strip()
     if status in _CAPACITY_ERROR_STATUSES:
         return True
@@ -4728,6 +6470,21 @@ class ClaudeCodingTool(CodingTool):
     # momentary connection failure) without accumulating a long delay.
     MAX_EMPTY_RESPONSE_RETRIES = 2
     EMPTY_RESPONSE_RETRY_BACKOFF_SEC = 2.0
+    # 2026-12-18 — the budget of the ACCOUNT ROTATION, in the same
+    # shape as the empty-response retry's. The rotation used to be
+    # bounded by the account pool: when the pool ran out, the rotation
+    # raised, and that was the end of it. That bound is a fact about
+    # the machine rather than a decision of this policy — the same
+    # refusal could be retried twice on one machine and twenty times on
+    # the next — so the budget is written down here instead.
+    #
+    # The wait between two accounts is written down with it, for the
+    # same reason the empty-response wait is: a retry that fires the
+    # instant the refusal came back asks the next account for the same
+    # thing at the same moment, and the wait grows with the attempt
+    # number.
+    MAX_MCODE_QUOTA_RETRIES = 2
+    MCODE_QUOTA_RETRY_BACKOFF_SEC = 2.0
     # How long ONE attempt at taking a provider slot polls for it before
     # the dispatch re-decides. Overridable per-process with
     # PDT_PROVIDER_SLOT_WAIT_SEC.
@@ -4848,11 +6605,21 @@ class ClaudeCodingTool(CodingTool):
                  concurrency_tracker=None,
                  plan_mode: Optional[str] = None,
                  *,
-                 cwd: Union[str, Path]):
+                 cwd: Union[str, Path],
+                 advisor: Optional[str] = None):
         # Default: inherit from parent process env (no override).
         # Only when explicitly passed do we override the child process.
         self.model = model
         self.api_key = api_key
+        # advisor: the model a run may consult for a second opinion.
+        #
+        # ``None`` means the caller named none, and the backend's own
+        # default applies; ``"off"`` means "consult nobody", and is a
+        # decision like any other -- it is put on the command line
+        # rather than dropped, so a run that consulted nobody says so.
+        # A backend that has no advisor is told nothing: the value only
+        # reaches a command line that could honour it.
+        self.advisor = advisor
         # 2026-10-29 — the working root is a contract, not a default.
         #
         # ``cwd`` is a required keyword: a tool cannot be born without
@@ -5008,7 +6775,12 @@ class ClaudeCodingTool(CodingTool):
         # a run is in flight, and probing per dispatch would put a sqlite
         # open in front of every LLM call.
         self.inherit_providers: bool = self._detect_inherit_mode()
-        self._current_process: Optional[subprocess.Popen] = None
+        # The child this dispatch is running, while it is running. The
+        # runner owns the child; the tool keeps the handle so that
+        # ``/stop`` can reach it. It is typed loosely on purpose: the
+        # spawn itself belongs to the runner now, so this module never
+        # constructs the object, it only carries it.
+        self._current_process: Optional[Any] = None
         self._process_lock = threading.Lock()
         # Concurrency slot bookkeeping for capacity-gated scene routing
         # (2026-09-17). Defaults to the process-wide tracker the FastAPI
@@ -5083,6 +6855,11 @@ class ClaudeCodingTool(CodingTool):
         # is what the staleness watchdog measures — a live pytest that
         # keeps printing progress lines can no longer look stalled.
         self._last_output_line: str = ""
+        # 2026-12-15 — the last dispatch's heartbeat: which source the
+        # run's liveness was measured against, and whether the watchdog
+        # judged it stuck.  The executor reads it to write the task's
+        # own row of the execution log.
+        self.last_heartbeat_report: Optional[Dict[str, Any]] = None
         # Per-call state: which provider was just attempted in the current
         # _run_claude_interactive call. NOT a sticky "permanent skip" flag — every
         # call re-evaluates Vendor B/Vendor A availability fresh (see
@@ -5377,6 +7154,11 @@ class ClaudeCodingTool(CodingTool):
         excluded_providers: Optional[list] = None,
         allowed_tools: Optional[list] = None,
         scene: Optional[str] = None,
+        harness: Optional[Harness] = None,
+        conversation: Optional[bool] = None,
+        permission_mode: Optional[str] = None,
+        required_tools: Optional[list] = None,
+        required_skills: Optional[list] = None,
     ) -> tuple:
         """Run Claude Code in interactive mode with stream-json output.
 
@@ -5417,6 +7199,24 @@ class ClaudeCodingTool(CodingTool):
                 the provider chain is re-resolved for this scene (hot-
                 reload friendly) and preferred over the legacy walk.
                 ``None`` uses the instance ``scene``.
+            conversation: Whether this call reads its answer out of
+                the run's CONVERSATION — the assistant's own turns —
+                rather than out of the terminal envelope.
+
+                The two are different contracts. A call that reads the
+                turns needs the run to have streamed them: the
+                envelope is only the fallback, and answering a run that
+                never streamed with the envelope's summary is
+                answering with something the caller did not ask for.
+                The answer API (``query`` / ``query_json``) reads the
+                envelope instead — it asks one question and wants one
+                answer, and the envelope is that answer on every
+                backend — so it says so, and a run that carried only
+                its envelope is a run that worked.
+
+                ``None`` means "the caller did not say", and the tool
+                itself answers it: see
+                :meth:`_reads_the_conversation`.
 
         Returns:
             ``(result_text, session_id, result_meta)`` where session_id
@@ -5428,6 +7228,13 @@ class ClaudeCodingTool(CodingTool):
         """
         subagent_uuid = uuid.uuid4().hex
         subagent_log_file = f"/tmp/subagent_{subagent_uuid}_activity.log"
+
+        # 2026-10-23 — the backend this dispatch drives. The path that
+        # led here handed one down, so every dispatch kind reaches the
+        # spawn with the same object; a dispatch that reaches the spawn
+        # on its own asks the process for it. Either way there is one
+        # harness and one answer.
+        harness = harness if harness is not None else current_harness()
 
         # 2026-10-22 — the plan this dispatch belongs to, resolved once.
         # ``None`` means "not a plan dispatch": nothing below changes for
@@ -5486,30 +7293,119 @@ class ClaudeCodingTool(CodingTool):
         # so the parent can read the event stream; input is plain text
         # via stdin (interactive mode default). The LLM terminates by
         # emitting a ``result`` event when stdin closes.
-        cmd = [
-            "claude",
-            "--verbose",
-            "--output-format", "stream-json",
-            "--permission-mode", "bypassPermissions",
-        ]
-        if system_instruction:
-            cmd += ["--append-system-prompt", system_instruction]
-        if self.model:
-            cmd += ["--model", self.model]
-        if self.mcp_config:
-            cmd += ["--mcp-config", self.mcp_config]
-        if session_id:
-            if resume:
-                cmd += ["--resume", session_id]
-            else:
-                cmd += ["--session-id", session_id]
-        # Per-call tool restriction (2026-09-07 BinaryRebuildAgent plan).
-        # When set, the spawned Claude CLI is hard-limited to the given
-        # tool list (e.g. Bash,Read,Grep,Glob) so the sub-agent cannot
-        # use Edit/Write. ``None`` keeps the default unrestricted set so
-        # every existing caller is unaffected.
-        if allowed_tools:
-            cmd += ["--allowedTools", ",".join(allowed_tools)]
+        #
+        # 2026-10-23 — the command line is the harness's to write. The
+        # dispatch says what it wants in harness-neutral terms (the
+        # prompt, the conversation, the tools this run may use) and the
+        # adapter spells it as flags, in the order that backend
+        # expects. The argv below is therefore the adapter's answer,
+        # not a list of flags assembled here: a second copy of "what a
+        # command line looks like" is exactly what this layer is for.
+        #
+        # The per-call tool restriction stays a decision of the
+        # dispatch, because it is a decision about *this* call: whether
+        # the restriction can be honoured at all is the harness's
+        # answer, and a backend that cannot narrow the tool set says so
+        # here rather than running the dispatch unrestricted. The check
+        # stays ABOVE the provider walk on purpose -- a refusal raised
+        # after the walk would leave the provider slot it took
+        # unreleased.
+        _check_tool_whitelist(harness, allowed_tools)
+
+        # The context window is the backend's own: one backend compacts
+        # a conversation that outgrows it, the other fails the run, and
+        # a first turn that is already longer than the window has
+        # nothing to compact.  The check stays above the provider walk
+        # for the same reason the tool whitelist check does -- a
+        # refusal raised after the walk would leave the provider slot
+        # it took unreleased.
+        _check_context_ceiling(harness, prompt, system_instruction)
+
+        # The capabilities the ``--settings`` payload carries -- the
+        # write guard, the provider and the effort -- have to reach the
+        # child by SOME channel.  The backend that takes a settings file
+        # has the file; a backend without one has channels of its own,
+        # and a backend without either is refused here rather than
+        # started with a guardrail missing.  The check stays above the
+        # provider walk for the same reason the two above do.
+        _check_settings_capabilities(harness)
+
+        # A sub-agent run's cost has to reach the ledger by SOME channel:
+        # the backend's own post-tool-use hook, or the usage the run's
+        # canonical result event carries.  A backend with neither is
+        # refused here rather than started with a cost nobody will
+        # record -- the same iron rule the settings payload follows, and
+        # for the same reason.  The check stays above the provider walk
+        # for the same reason the three above do.
+        _check_post_tool_use_channel(
+            harness, is_sub_agent=bool(self.hook_stdin)
+        )
+
+        # The scene this run belongs to.  It is resolved here, before
+        # the request is built, because the request can carry the
+        # reasoning effort the scene pins -- and a backend that takes
+        # its effort on the command line has to be told before the
+        # command line exists.
+        effective_scene = scene if scene is not None else self.scene
+
+        request = TaskInvocation(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            # The MCP configuration travels as the value the caller
+            # named. The adapter reads a path and an inline
+            # configuration out of the same field and forwards it
+            # verbatim either way, and the value here is the one the
+            # caller passed.
+            mcp_config=self.mcp_config,
+            allowed_tools=tuple(allowed_tools or ()),
+            # The permission the caller asked for, in the vocabulary the
+            # contract speaks.  ``None`` means the caller asked for
+            # nothing in particular, which is the unattended permission
+            # every dispatch has run under.  Each backend answers that
+            # vocabulary in its own terms -- one of them refuses the
+            # modes it cannot honour rather than answering with the
+            # nearest thing it has.
+            permission_mode=(
+                PermissionMode.BYPASS_PERMISSIONS
+                if permission_mode is None
+                else permission_mode
+            ),
+            # The tools and the skills the task cannot be done without.
+            # They are requirements, not restrictions: a backend that
+            # lacks one of them refuses the task by name instead of
+            # running it without.
+            required_tools=tuple(required_tools or ()),
+            required_skills=tuple(required_skills or ()),
+            model=self.model,
+            cwd=self.cwd,
+            session=(
+                SessionRef(pinned_session_id=session_id)
+                if session_id
+                else None
+            ),
+            mode=SessionMode.RESUME if resume else SessionMode.CREATE,
+            # What THIS call needs from its run — not what this layer
+            # is. A one-shot query wants one answer, and the terminal
+            # envelope is that answer, so it promises no stream: the
+            # runner refuses a run that promised one and produced only
+            # its envelope, and a promise every one-shot call cannot
+            # keep is a promise that fails every one-shot call.
+            #
+            # A call that continues a conversation is a session-style
+            # run, and it promises the stream on the backend whose
+            # conversation lives in the event stream — where an
+            # envelope-only run is a capability failure and is refused
+            # explicitly rather than answered with a summary.
+            multi_turn=bool(resume) and _session_run_must_stream(harness),
+            # The advisor and the effort are the two knobs this backend
+            # can take, and both are answered by the backend itself: a
+            # backend that has neither is told nothing, so no flag
+            # appears on a command line that could not honour it.
+            advisor=_harness_advisor(harness, self.advisor),
+            effort=_harness_effort(harness, effective_scene, self.model),
+        )
+        invocation = harness.build_invocation(request)
+        cmd = list(invocation.argv)
 
         # Env setup: identical to _run_claude_interactive (provider selection,
         # settings file, hook, etc). Kept inline here as the single source
@@ -5537,7 +7433,14 @@ class ClaudeCodingTool(CodingTool):
         # routing / ``self.*`` override has mutated ``env`` — see the
         # write block just before the ``--settings`` flag is appended.
         settings_data: Optional[dict] = None
-        if self.settings is not None:
+        # The settings file is a claude-path input. The other backend is
+        # configured through its own profile, which its adapter
+        # contributes as the run's environment, and its command line
+        # refuses the flag that names the file. A dispatch that drives it
+        # therefore never reads a template, never writes a file and never
+        # puts that flag on the command line — the whole block below is
+        # skipped, together with the template it would have read.
+        if _takes_settings_file(harness) and self.settings is not None:
             original_settings = Path(self.settings)
             if original_settings.exists():
                 with open(original_settings, "r", encoding="utf-8") as f:
@@ -5612,8 +7515,22 @@ class ClaudeCodingTool(CodingTool):
         # Inherit mode synthesizes nothing and copies nothing: "inherit"
         # means the user's own Claude Code configuration is the answer,
         # and a synthesized file would override it.
+        #
+        # A backend whose command line cannot name a settings file
+        # synthesizes nothing either -- and that is not a second rule
+        # about inheritance, it is the same rule: the payload IS the
+        # claude CLI's own convention, and a file that no command line
+        # names is a file nobody reads.  The other backend is configured
+        # through its own channels, and _check_settings_capabilities
+        # above has already established that it has the channels for
+        # what the payload carries.  So the whole chain -- synthesis,
+        # writing, the flag -- belongs to the backend that takes one.
         settings_synthesized = False
-        if settings_data is None and not self.inherit_providers:
+        if (
+            settings_data is None
+            and not self.inherit_providers
+            and _takes_settings_file(harness)
+        ):
             settings_data = {"env": {}}
             settings_synthesized = True
 
@@ -5763,7 +7680,6 @@ class ClaudeCodingTool(CodingTool):
         # ``_scene_chain_unavailable``. With no scene there is no allowlist
         # to violate, and the walk (and the parent fallback after it) runs
         # as it always has.
-        effective_scene = scene if scene is not None else self.scene
         scene_chain: List[str] = []
         # The reasoning effort the scene's tier pins for the provider
         # this dispatch ends up on. ``None`` means "nothing pinned", and
@@ -7110,28 +9026,39 @@ class ClaudeCodingTool(CodingTool):
         # selected. Symptom: server logs report a Vendor A dispatch while CC
         # Switch's usage table shows zero Vendor A requests (2026-09-13
         # investigation).
-        # 2026-09-17 — everything from the settings write through the watcher startup sits
-        # inside a try that returns the pool slot on ANY exit. The read loop below has
-        # its own finally (which also releases); this arm covers the narrow window
-        # before it — a failed settings write or a Popen that raises would otherwise
-        # leak the slot permanently, and a leaked slot never comes back: the provider
-        # would report itself full for the life of the process.
+        # 2026-09-17 — everything from the settings write through the run sits
+        # inside a try that returns the pool slot on ANY exit. The runner's own
+        # read step has its own finally (which also releases); this arm covers the
+        # narrow window before it — a failed settings write or a spawn that
+        # refuses would otherwise leak the slot permanently, and a leaked slot
+        # never comes back: the provider would report itself full for the life of
+        # the process.
         #
         # The same arm is also where the credential has to be dropped: the
         # settings file is written below, so an exception anywhere between
-        # that write and the read loop's own ``finally`` leaves a live key
-        # on disk that nothing else will ever revisit. ``process`` starts
-        # as ``None`` because the ``Popen`` below may be exactly what
-        # raised.
-        process: Optional[subprocess.Popen] = None
-        # 2026-10-22 — the watchdog handle for this dispatch. Bound
-        # before the ``try`` so the ``except BaseException`` arm can
-        # always reach it: an exception raised BEFORE the registration
-        # (a failed settings write, a Popen that refuses) must not
-        # turn into an ``UnboundLocalError`` on the way out.
-        _dispatch_registry = None
-        _dispatch_handle = None
+        # that write and the run's own end leaves a live key on disk that
+        # nothing else will ever revisit.
+        #
+        # 2026-10-23 — the child is the runner's now. This module hands it an
+        # invocation; the runner owns the process from the spawn to the reap,
+        # and the watchdog handle is registered and released down there,
+        # because it can only exist once the child does.
         try:
+            # 2026-10-23 — the ``--settings`` file is the claude CLI's
+            # own convention: a JSON file of environment overrides that
+            # the CLI reads at start-up, and the only channel that can
+            # outrank the process environment (which is where the
+            # routed provider's credentials would otherwise live).
+            #
+            # It is written when the dispatch was given a settings
+            # TEMPLATE to write, and a template is a claude-path
+            # input: the other backend is configured through its own
+            # profile, which its adapter contributes as the run's
+            # environment. A dispatch that drives the other backend
+            # therefore never has a template, never enters this branch,
+            # and never puts a flag that CLI refuses on its command
+            # line.
+            #
             # 2026-11-30 — the synthesized payload is written ONLY when
             # the call has an endpoint of its own to pin: a selected
             # provider, or the ``base_url`` the caller passed in. A call
@@ -7140,9 +9067,16 @@ class ClaudeCodingTool(CodingTool):
             # resolves its own configuration. That is the shape inherit
             # mode relies on, and it is the only shape in which "no
             # provider" is an answer rather than a hole. A payload that
-            # came from a template is written exactly as before.
-            if settings_data is not None and not (
-                settings_synthesized and not (provider_selected or self.base_url)
+            # came from a template is written exactly as before — and a
+            # template is never "synthesized", so the two rules above do
+            # not fight over the same payload.
+            if (
+                settings_data is not None
+                and _takes_settings_file(harness)
+                and not (
+                    settings_synthesized
+                    and not (provider_selected or self.base_url)
+                )
             ):
                 # Copy every ANTHROPIC_* key the routing layer / ``self.*``
                 # overrides put into ``env``. The list is deliberately an
@@ -7200,7 +9134,15 @@ class ClaudeCodingTool(CodingTool):
                 )
                 write_private_json(effective_settings_path, settings_data)
 
-            if effective_settings_path is not None:
+            # The flag goes on the command line only for the backend whose
+            # CLI reads the file.  The other CLI has no such flag and
+            # refuses a command line that carries one -- and the file it
+            # would have named is a file it cannot read.  The path is
+            # only ever set by the write block above, so this guard is
+            # the second of two; it is here so that the invariant
+            # "a --settings on the command line means a file was
+            # written" is local to the line that adds the flag.
+            if effective_settings_path is not None and _takes_settings_file(harness):
                 cmd += ["--settings", str(effective_settings_path)]
             # No ``elif self.settings is not None`` fallback, deliberately.
             # It used to forward the raw template path to the CLI, which
@@ -7224,25 +9166,143 @@ class ClaudeCodingTool(CodingTool):
             #
             # The invariant is asserted at the read site rather than here
             # because a raise from inside the ``try`` above would be masked:
-            # its ``finally`` calls ``_graceful_shutdown(process)`` with
-            # ``process`` still ``None``, and the resulting ``AttributeError``
-            # would replace the real message with a shutdown failure.
+            # its ``finally`` would reach for a child that was never
+            # started, and the resulting ``AttributeError`` would replace
+            # the real message with a shutdown failure.
+            #
+            # 2026-10-23 — the ``--settings`` flag is appended HERE, after
+            # the adapter's own flags and after the fallback ``--model``,
+            # because the file it names is written just above and its path
+            # only exists from that moment on. The order is the order the
+            # command line had before the move: the adapter's flags, then
+            # the fallback model, then the settings file.
+            #
+            # 2026-10-06 — the sandbox is the runner's decision now (it
+            # wraps the command line before it spawns anything, and
+            # raises for a profile it cannot apply), so this module does
+            # not wrap it a second time. What the run was confined to is
+            # reported from the run's own result, below.
 
-            # 2026-10-06: confine the sub-agent when the operator
-            # configured a sandbox. `bypassPermissions` removes the
-            # confirmation prompts, so without this the agent has
-            # unrestricted filesystem access with no gate anywhere in
-            # the path. Fails loudly rather than falling back — see
-            # backend/claude_sandbox.py for why a sandbox that quietly
-            # disables itself is the worse outcome.
-            _sandbox = claude_sandbox.wrap_command(cmd, env)
-            cmd = _sandbox.command
+            # The run itself (2026-10-23). The runner owns the spawn:
+            # it decides the sandbox, merges the environment, starts
+            # the child and reads its stream. What this module hands it
+            # is an invocation -- the command line, the environment
+            # this dispatch adds to the inherited one, and the directory
+            # the child runs in -- and the prompt, which the runner
+            # writes to the child's standard input.
+            #
+            # The environment travels as a DELTA: the values this
+            # dispatch adds to (or changes in) the inherited
+            # environment, and nothing else. The runner merges it on
+            # top of its own copy of the inherited environment, and
+            # the order the child used to get -- inherited first, this
+            # dispatch's values last -- is the order it gets now.
+            #
+            # The adapter's own delta rides along: a harness that
+            # contributes environment of its own (the mcode profile's
+            # credentials, for instance) put it there, and dropping it
+            # here would run the child without it.
+            self.current_call_model = env.get("ANTHROPIC_MODEL")
+            idle_sec = (
+                idle_timeout
+                if idle_timeout is not None
+                else self.DEFAULT_IDLE_TIMEOUT
+            )
+            total_sec = (
+                total_timeout
+                if total_timeout is not None
+                else self.DEFAULT_TOTAL_TIMEOUT
+            )
+            # The environment the run is given, and the question of
+            # whether the Anthropic block belongs in it at all.
+            #
+            # The block is the routed provider's endpoint, credentials
+            # and model names.  The claude CLI reads them; the other
+            # CLI reads its own configuration and does not recognise
+            # them, so one of them left in that run's environment points
+            # the run back at the provider this backend is meant to have
+            # left (the rule the mcode adapter states about its own
+            # contribution).  The block is therefore delivered to the
+            # path that reads it and to no other.
+            #
+            # Only the delivery changes.  The provider resolution above
+            # still decides which provider this call is served by and
+            # the claude path still gets the block in full, byte for
+            # byte as it was before.
+            run_env_delta = {
+                **invocation.env_delta,
+                **_environment_delta(env),
+            }
+            if not _takes_provider_env(harness):
+                run_env_delta = {
+                    _key: _value
+                    for _key, _value in run_env_delta.items()
+                    if not _key.startswith(_ANTHROPIC_ENV_PREFIX)
+                }
+            run_invocation = HarnessInvocation(
+                argv=tuple(cmd),
+                env_delta=run_env_delta,
+                cwd=invocation.cwd,
+                prepare=invocation.prepare,
+                # The adapter said whether this run has to produce a
+                # stream; rebuilding the invocation here must not drop
+                # that, or the runner would never see the promise.
+                multi_turn=invocation.multi_turn,
+            )
+            runner = _DispatchRunner(
+                tool=self,
+                harness=harness,
+                idle_sec=idle_sec,
+                total_sec=total_sec,
+                plan_id=dispatch_plan_id,
+                scene=scene,
+                # The hook activity log the child's own hooks write to.
+                # A run whose agent has no hooks has no such file, and
+                # then the child's stream is the heartbeat instead.
+                activity_log_path=run_env_delta.get(ACTIVITY_LOG_ENV_KEY),
+            )
+            # 2026-12-15 — this dispatch's heartbeat, until the run
+            # produces one.  A dispatch that never starts must not be
+            # credited with the previous dispatch's heartbeat.
+            self.last_heartbeat_report = None
+            # 2026-12-15 — when the run started and ended. The
+            # sub-agent ledger wants the lifetime of the run, and the
+            # run is the child's: the runner spawns it, reads it and
+            # reaps it, so the clock that brackets it belongs here.
+            run_started_at = _utc_timestamp()
+            result = runner.run(harness, run_invocation, stdin_text=prompt)
+            run_ended_at = _utc_timestamp()
+
+            # 2026-12-15 — the run's heartbeat, in the execution log.
+            #
+            # The report says which source the run's liveness was
+            # measured against -- the hook activity log, the child's
+            # stream, or nothing at all -- and whether the watchdog
+            # judged it stuck.  It is written here, right after the
+            # run, so that a run which ended in a hard timeout is
+            # legible: the timeout says the child went quiet, and this
+            # says what the watchdog had to work with.
+            heartbeat_report = runner.heartbeat.report()
+            self.last_heartbeat_report = heartbeat_report
+            log_heartbeat_source(self.logger, heartbeat_report)
+
+            # What the run was confined to, as the runner decided it.
+            # 2026-10-06: `bypassPermissions` removes the confirmation
+            # prompts, so without a gate the agent has unrestricted
+            # filesystem access. The runner is the one that applies the
+            # gate (and the one that raises for a profile it cannot
+            # apply), so the answer comes from its result.
             if self.logger:
-                if _sandbox.reason == "applied":
+                if result.sandbox_state == SANDBOX_APPLIED:
+                    profile = None
+                    try:
+                        profile = claude_sandbox.resolve_sandbox_profile_file()
+                    except Exception:
+                        profile = None
                     self.logger.info(
                         "subagent_sandboxed",
-                        f"Sub-agent running under {_sandbox.profile}",
-                        data={"profile": str(_sandbox.profile)},
+                        f"Sub-agent running under {profile}",
+                        data={"profile": str(profile) if profile else None},
                     )
                 else:
                     self.logger.info(
@@ -7251,341 +9311,84 @@ class ClaudeCodingTool(CodingTool):
                         data={"profile": None},
                     )
 
-            # Launch subprocess. Interactive mode: stdin is plain text,
-            # write the prompt then close stdin (which signals the LLM
-            # to terminate with a result event).
-            self.current_call_model = env.get("ANTHROPIC_MODEL")
-            process = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                cwd=self.cwd,
-                env=env,
-                start_new_session=True,
-            )
-
-            with self._process_lock:
-                self._current_process = process
-
-            # 2026-10-26 — the dispatch is live from here on: the child
-            # exists and the read loop below is about to block on it for
-            # minutes. Registering the tool is what makes that child
-            # reachable for a cooperative stop — the executor's signal
-            # handler calls ``stop_all_live_dispatches``, which walks
-            # this registry and stops each registered child itself
-            # (the child leads its own process group, so the executor's
-            # own SIGTERM never reaches it).
-            register_live_dispatch(self)
-
-            # 2026-11-09 — feed the user prompt via stdin, then close.
+            # 2026-10-23 — the child is the runner's, and so is its
+            # output. The run is over when the runner returns; what
+            # follows reads the answer out of the events it produced.
             #
-            # This used to sit AFTER the dispatch registration below, and
-            # that ordering is what silently ate a whole verification
-            # round.  The registration is the part of a dispatch that can
-            # BLOCK: it probes the child's identity in the kernel and
-            # writes the plan's process ledger, and both of those go
-            # through a global lock and the filesystem.  The child, on the
-            # other hand, is the part that can GIVE UP: the CLI waits a
-            # short grace period (3 s) for the first byte on stdin and
-            # exits 1 when it does not arrive —
+            # The credential is dropped on every path out of the run:
+            # the settings file was written before the child started,
+            # and the guard hook reads it on every tool call, so it may
+            # only be replaced once the child is gone -- which the
+            # runner guarantees, because it reaps the child before it
+            # returns.
             #
-            #   Warning: no stdin data received in 3s, proceeding without it
-            #   Error: Input must be provided either through stdin or as a
-            #   prompt argument when using --print
+            # ONLY ``effective_settings_path`` -- the file written above
+            # for this one child. ``self.settings`` is deliberately
+            # excluded: it is a caller-owned *input* that a later
+            # ``query()`` re-reads (``agent.py`` reassigns it once per
+            # task, but a task can make more than one call). Redacting
+            # it would hand the next dispatch ``<redacted>`` as its API
+            # key and silently break routing -- caught by
+            # ``test_coding_tool_settings_write_order``.
             #
-            # So a registration that blocked past that grace period left
-            # the child already dead: the parent's write hit a closed
-            # pipe (BrokenPipeError, swallowed below) and the read loop
-            # got nothing back.  The dispatch was reported as a failure
-            # with no output and no review in it — a code review that
-            # never happened, indistinguishable from a review that found
-            # nothing.
+            # 2026-12-01（合并 base）：base 那边这一段是**手写子进程**的老路
+            # （``process.stdin.write`` + 自己读 stdout + 自己起看门狗）。
+            # 本分支已经把子进程交给 harness 的 runner（上面的
+            # ``runner.run(harness, run_invocation, stdin_text=prompt)``），
+            # 把那段老路放回来等于让一次派发跑两遍 —— 所以这里取本分支的形状。
             #
-            # The fix is the ORDER, not a timeout: feed the child first,
-            # then register.  ``register_live_dispatch`` stays ahead of
-            # the feed — it is one dict write under a lock, no I/O — so
-            # the child is reachable for a cooperative stop from the
-            # moment it exists, exactly as before.
-            #
-            # The feed stays synchronous (no thread): the write is a few
-            # kilobytes into a pipe, and a thread here would change the
-            # call ordering the watchdog and the ledger both assume.
-            # A failed feed is still swallowed exactly as before — it
-            # must not become a new exception path out of the dispatch.
-            try:
-                process.stdin.write(prompt)
-                if not prompt.endswith("\n"):
-                    process.stdin.write("\n")
-                process.stdin.flush()
-            except BrokenPipeError:
-                pass
-            finally:
-                try:
-                    process.stdin.close()
-                except Exception:
-                    pass
-
-            # 2026-10-22 — register the dispatch so ``/stop`` can find
-            # and kill it. The handle is registered AFTER the spawn
-            # succeeded (there is nothing to kill before that) and
-            # BEFORE the output is read (the read is what blocks for
-            # minutes, and it is exactly the window the operator's
-            # stop has to be able to interrupt).
-            #
-            # ``scoped_tool=self`` is what makes the kill path work:
-            # ``_kill_sub_agent_process`` reaches the ``Popen`` through
-            # ``handle.scoped_tool._current_process``, under the tool's
-            # own ``_process_lock``.
-            #
-            # 2026-11-20 — this registration is FAIL-CLOSED for a plan
-            # dispatch, and the decision reverses what used to be said
-            # right here. It used to read: "Every failure here is
-            # swallowed: the registry is a watchdog aid, and a dispatch
-            # that cannot be watched must still run." That is what the
-            # incident was made of — a dispatch that registered nothing
-            # left the operator's ``/stop`` with no handle to reach, so
-            # the stop could not kill the process the dispatch had just
-            # started, and the process ran on after the operator had
-            # asked for it to stop.
-            #
-            # So a plan dispatch that cannot register itself (or whose
-            # round was already cancelled) now raises
-            # ``VerificationCancelled`` here instead of running
-            # unwatched. The raise is caught by the ``except
-            # BaseException`` arm further down, which reaps the child
-            # (``_graceful_shutdown``), drops the handle and
-            # unregisters the live dispatch, and then re-raises the
-            # cancellation untouched — so the round reads as "the
-            # operator stopped this", not as a failed round.
-            #
-            # A dispatch with no plan attached is unchanged: it still
-            # returns ``(None, None)`` and still runs. The unregister
-            # below is still best-effort.
-            #
-            # 2026-11-09 — this registration now runs AFTER the prompt
-            # has been fed (see above): it is the step that can block,
-            # and the child must not be waiting on us when it does.
-            _dispatch_registry, _dispatch_handle = _register_dispatch(
-                self, dispatch_plan_id,
-            )
-
-            # Idle timer — Layer-1 protection (close stdout pipe on inactivity).
-            idle_sec = idle_timeout if idle_timeout is not None else self.DEFAULT_IDLE_TIMEOUT
-            idle_fired = threading.Event()
-            last_line_time = [time.monotonic()]
-
-            def _idle_timer():
-                # 2026-09-14 — stamp this watcher's own start and clamp the
-                # silence baseline to it. ``last_line_time`` is shared with
-                # the total timer and is stamped ~16 statements earlier, so
-                # any delay in between (a process freeze, a slow
-                # ``Thread.start()``, a clock discontinuity) used to make the
-                # idle watcher see more "silence" than had actually occurred.
-                # With ``idle_sec=1800`` that read as "idle for the whole
-                # window" and closed stdout immediately, which the read loop
-                # then reported as an idle timeout.
-                started_at = time.monotonic()
-                while not idle_fired.is_set():
-                    baseline = max(last_line_time[0], started_at)
-                    elapsed = time.monotonic() - baseline
-                    remaining = idle_sec - elapsed
-                    if remaining <= 0:
-                        break
-                    idle_fired.wait(timeout=max(0.1, remaining))
-                if not idle_fired.is_set():
-                    try:
-                        process.stdout.close()
-                    except Exception:
-                        pass
-
-            if idle_sec > 0:
-                timer_thread = threading.Thread(target=_idle_timer, daemon=True)
-                timer_thread.start()
-
-            # 2026-09-06 — Layer-1b total-timeout watcher. Idle timer only fires
-            # when stdout goes silent; a wedged provider can keep emitting
-            # "thinking" deltas forever, holding the GIL on the read loop and
-            # blocking the verification iteration loop's Phase 2. The watcher
-            # force-closes stdout + SIGTERMs the process so the read loop's
-            # BlockingError bubbles up to query() as a normal TimeoutError →
-            # provider fallback re-routes instead of hanging the auto-loop.
-            #
-            # 2026-09-15 CORRECTION — the original wording here claimed this was
-            # a "hard wall-clock cap: even if the LLM is actively streaming".
-            # That has NOT been true since the 2026-09-08 change: the timer now
-            # measures SILENCE against ``last_line_time`` (clamped to its own
-            # start), so a call that keeps emitting stdout — pytest progress,
-            # thinking deltas, tool events — never trips it. That is the
-            # intended behaviour: "alive and printing" must not be killed. The
-            # absolute ceiling is the layer above (VerificationSubAgent's
-            # 1-hour cap; see HARD_WALL_CLOCK_TIMEOUT_SECONDS).
-            total_sec = total_timeout if total_timeout is not None else self.DEFAULT_TOTAL_TIMEOUT
-            total_fired = threading.Event()
-            total_started_at = [time.monotonic()]
-            # Active marker for the read loop — signals "we already SIGTERM'd
-            # due to wall-clock cap, don't try to read past EOF, just surface
-            # the timeout error."
-            total_triggered = [False]
-
-            def _total_timer():
-                """Adaptive total-timeout watcher.
-
-                2026-09-08 plan — the legacy implementation waited a fixed
-                ``total_sec`` regardless of subprocess activity. That hard
-                wall-clock cap was the right call for "wedged provider
-                emits thinking-deltas forever", but it broke legitimate
-                long-running subprocesses (e.g. ``pytest backend/tests/``
-                with 1,482 tests — runs 30+ min, well past the 15-min
-                default cap).
-
-                New behaviour: the timer fires only when there's been NO
-                stdout for ``total_sec`` seconds. Every line the read loop
-                pulls from ``process.stdout`` updates ``last_line_time``,
-                which the timer consults via the closure-captured list.
-                Effect:
-                  * Active subprocess (pytest emitting progress): the
-                    idle window never elapses → timer never fires.
-                  * Hung subprocess (no output for 15 min): timer fires
-                    exactly like the legacy hard cap.
-                  * Wedged provider that emits only thinking-deltas
-                    (text events without tool calls): each text event
-                    also resets the timer. The previous "wedged
-                    provider" concern is now mitigated by the *idle*
-                    timer on line 1075 (separate from this one), which
-                    closes stdout on inactivity — once stdout closes,
-                    the read loop sees EOF, the query returns, and
-                    ``_total_timer`` exits via ``total_fired.set()``.
-
-                The cap value itself (``total_sec``) is unchanged —
-                15 min by default. It is a hard bound, not a per-task
-                tuning knob.
-                """
-                # 2026-09-14 (bogus-HardTimeout fix) — stamp this watcher's
-                # own start as the first statement of the thread body, and
-                # clamp the silence baseline to it.
-                #
-                # ``last_line_time`` is stamped ~30 statements *before*
-                # ``total_started_at`` (it is shared with the idle timer,
-                # which needs it earlier), and the read loop only re-stamps
-                # it once the subprocess emits its first line.  Any delay
-                # between the two stamps — a process freeze, a slow
-                # ``Thread.start()``, a clock discontinuity — therefore
-                # showed up as *silence that predates the timer*, and the
-                # watcher fired immediately with an internally impossible
-                # ``elapsed`` (``total_sec`` non-zero, ``elapsed`` near
-                # zero), killing the report-generation and
-                # repair-generation LLM calls in flight.
-                #
-                # ``max(...)`` states the real invariant: the watcher may
-                # only account for silence that began while it was already
-                # running.  In the healthy case the stamps are microseconds
-                # apart, so behaviour is unchanged.
-                started_at = time.monotonic()
-                try:
-                    while not total_fired.is_set():
-                        silence_baseline = max(last_line_time[0], started_at)
-                        time_since_progress = time.monotonic() - silence_baseline
-                        if time_since_progress > total_sec:
-                            # No progress for the full cap → fire.
-                            break
-                        # Otherwise wait until the cap would elapse
-                        # *from the last progress point*, then re-check.
-                        remaining = total_sec - time_since_progress
-                        # Cap each wake-up at 1s so we react quickly to
-                        # ``total_fired.set()`` from the read loop on
-                        # clean EOF.
-                        total_fired.wait(timeout=min(remaining, 1.0))
-                except Exception:
-                    return
-                # 2026-09-14 — the loop also exits when ``total_fired`` is
-                # set by the read loop (clean EOF, a ``result`` event, the
-                # idle watcher closing stdout, an escaped ``ApiError``, …).
-                # Without this guard the watcher flagged every such exit as
-                # "the cap fired", and a subprocess that died before
-                # producing any text was reported as a bogus
-                # ``HardTimeoutError``.  The contract is the one the
-                # in-tree replica always had — the production body had
-                # simply diverged from it.
-                if total_fired.is_set():
-                    return
-                # Wall-clock cap exceeded. Two-step unblock:
-                # 1. Force-kill the entire process group so the subprocess
-                #    stops writing to the pipe. Without this, an actively
-                #    streaming LLM would keep filling the kernel pipe buffer
-                #    and the read loop would block on read() of buffered data
-                #    for the full buffer-drain window (~seconds).
-                # 2. Close stdout from the parent's side so the read loop's
-                #    ``for line in process.stdout:`` raises ValueError
-                #    immediately after draining whatever's left in the buffer.
-                # We deliberately do NOT use ``_graceful_shutdown`` here
-                # because it calls ``process.wait(timeout=120)`` which would
-                # block the watcher thread for up to 120s. The watcher is
-                # only useful if it returns quickly so the main thread's
-                # read loop can detect the closed pipe and raise TimeoutError.
-                total_triggered[0] = True
-                try:
-                    kill_process_group(process, sig=signal.SIGKILL)
-                except Exception:
-                    # Fallback to direct kill if group kill fails
-                    try:
-                        process.kill()
-                    except Exception:
-                        pass
-                try:
-                    process.stdout.close()
-                except Exception:
-                    pass
-
-            if total_sec > 0:
-                total_thread = threading.Thread(target=_total_timer, daemon=True)
-                total_thread.start()
-            else:
-                total_thread = None
-
-            # Read the stream-json event stream. Interactive mode emits:
-            #   system init       — session_id, available tools, model, etc
-            #   system thinking_tokens — incremental thinking metrics
-            #   assistant         — assistant turn content (text + tool_use)
-            #   user              — synthetic tool_result messages
-            #   result            — final turn summary, success or error
-            # We capture session_id from system init, accumulate assistant
-            # text, and break on result.
+            # base 在那一段里钉的那条**顺序**（2026-11-09）在本分支仍然成立，
+            # 而且正是 runner 的顺序：CLI 只等 3 秒第一字节，而登记（探测子
+            # 进程身份、写进程账本）会走全局锁与文件系统 —— 登记慢了就等于
+            # 孩子已经死了（BrokenPipeError 被吞掉，读循环什么都读不到，一次
+            # 「什么都没验」的代码评审与「评审没找到问题」读起来一模一样）。
+            # runner 里的顺序就是「spawn → ``_write_stdin`` →
+            # ``_collect_events``」：喂在登记之前，登记在读流之前。登记的
+            # fail-closed 口径（base 2026-11-20：登记不上就不许跑）落在
+            # :func:`_register_dispatch` 里，与这里的形状无关。
         except BaseException:
+            # The slot this dispatch took from the provider pool has to
+            # go back, whichever way the dispatch ends. The runner
+            # releases it as well, but the runner only exists once the
+            # run started -- a failed settings write leaks the slot
+            # otherwise, and a leaked slot never comes back.
             _release_scene_slot()
-            # The settings file may already be on disk (the write above
-            # precedes the ``Popen``), and whatever raised here is about
-            # to leave this function, so nothing further down will get a
-            # chance to revisit it. Reap a child if one exists — a
-            # successful ``Popen`` followed by a raised watcher setup
-            # reaches this arm too — and drop the credential either way.
-            # ``redact_all`` never raises, so it cannot displace the
-            # exception being propagated.
-            try:
-                if process is not None:
-                    self._graceful_shutdown(process)
-            finally:
-                redact_all(
-                    [effective_settings_path],
-                    logger=logger,
-                )
-            # 2026-10-22 — the dispatch is over on this path (a raised
-            # watcher setup, a failed Popen, a KeyboardInterrupt), so
-            # the watchdog handle has to go with it. The read loop's own
-            # ``finally`` does the same for the paths that get that far;
-            # ``unregister`` removes by identity and tolerates a handle
-            # that is already gone, so the two never fight.
-            _unregister_dispatch(
-                _dispatch_registry, dispatch_plan_id, _dispatch_handle,
-            )
-            # 2026-10-26 — same for the live-dispatch registry: the child
-            # has just been reaped, so there is nothing left for a stop
-            # to find. Leaving the tool registered would make the next
-            # stop count a child that is already dead.
-            unregister_live_dispatch(self)
             raise
+        finally:
+            # The credential on disk is dropped here, on every path out
+            # of the run. The settings file was written before the child
+            # started, and the guard hook reads it on every tool call,
+            # so it may only be replaced once the child is gone -- which
+            # the runner guarantees, because it reaps the child before
+            # it returns.
+            #
+            # ONLY ``effective_settings_path`` -- the file written above
+            # for this one child. ``self.settings`` is deliberately
+            # excluded: it is a caller-owned *input* that a later
+            # ``query()`` re-reads (``agent.py`` reassigns it once per
+            # task, but a task can make more than one call). Redacting
+            # it would hand the next dispatch ``<redacted>`` as its API
+            # key and silently break routing -- caught by
+            # ``test_coding_tool_settings_write_order``.
+            #
+            # ``redact_all`` never raises, so it cannot displace an
+            # exception that is on its way out.
+            _release_scene_slot()
+            redact_all(
+                [effective_settings_path],
+                logger=logger,
+            )
+
+        # The answer, read out of the run's events.
+        #
+        # The events are the adapter's own: the assistant's text, the
+        # session the run opened, and the result event that ends the
+        # turn. The text is the ASSISTANT's text, not the result
+        # event's summary -- the old read loop accumulated the
+        # assistant's text blocks and only fell back to the result
+        # field when there was none, and a dispatch that answered with
+        # the summary instead would be answering with something the old
+        # one never did.
         result_text = ""
         # Usage metadata captured from the stream-json ``result`` event
         # (usage / total_cost_usd / num_turns / durations). Surfaced to
@@ -7593,377 +9396,201 @@ class ClaudeCodingTool(CodingTool):
         # the per-plan usage registry (2026-09-21).
         result_meta: Dict[str, Any] = {}
         resolved_session_id: Optional[str] = session_id
-        read_error = None
-        # ------------------------------------------------------------------
-        # 2026-10-27 — the 429 stream-level stall breaker.
-        #
-        # The incident this is wired for: a sub-agent's stream emitted
-        # ``api_error`` lines and nothing else for 38 minutes. The CLI
-        # retries the 429 internally, so the child stayed alive and every
-        # error line refreshed ``last_line_time`` — the exact quantity the
-        # idle watchdog measures. The watchdog therefore never fired, and
-        # the dispatch sat there for the better part of an hour.
-        #
-        # The breaker asks a different question from the watchdog's: not
-        # "has it gone quiet?" but "has it been erroring for a long time
-        # WITHOUT producing anything?". The state machine is the one from
-        # the same change (see :class:`_StreamStallBreaker`): a streak of
-        # consecutive ``api_error`` events that span a window, with a
-        # production line (``assistant`` / ``user``) clearing both.
-        #
-        # The breaker is ARMED per scene. ``execution`` is the default
-        # (the scene whose dispatch is a long unattended run, and the one
-        # nobody is watching); the operator can name others through
-        # ``PDT_429_BREAKER_SCENES``. A scene that is not armed still
-        # REPORTS the stall — the observation is worth having anywhere —
-        # but it is not broken, because a stall in a scene whose
-        # dispatch somebody is watching is not the same emergency.
-        # ------------------------------------------------------------------
-        breaker = _StreamStallBreaker(
-            window_sec=breaker_window_sec(),
-            streak=breaker_streak(),
-        )
-        # The scene this dispatch belongs to. Resolved the way ``query()``
-        # resolves it: a per-call scene wins over the instance's.
-        breaker_scene = scene if scene is not None else self.scene
-        # When the stream last produced something. The breaker's own
-        # window starts at the FIRST error of a streak; this one starts
-        # at the last production line, and it is what the report below
-        # calls "no output for N seconds".
-        last_production_ts = [time.monotonic()]
-        # Consecutive ``api_error`` events in this stream. Tracked here
-        # so the report can name the retry count without reaching into
-        # the breaker's private state; the rules are the breaker's own
-        # (an error counts, a production line clears, anything else is
-        # neither), so the two counts always agree.
-        api_error_streak = [0]
-
-        def _break_stalled_stream(now: float) -> None:
-            """The stall condition is met — report it, and break the stream.
-
-            The break is the graceful one: the child is shut down through
-            :meth:`_graceful_shutdown` (stdin EOF, wait, SIGTERM the
-            group, SIGKILL the group as a last resort) and never killed
-            outright. A SIGKILL here would leave the child's own children
-            running and the process group orphaned — the thing the
-            graceful path exists to prevent.
-
-            Both watchers are cancelled BEFORE the shutdown: the total
-            watcher escalates to SIGKILL, and a SIGKILL racing our own
-            shutdown would both violate the contract above and make the
-            report describe a kill that the breaker did not ask for.
-
-            Raises:
-                ApiError: When the scene is armed. The message is
-                    :data:`STREAM_BREAKER_TEXT`, which classifies as an
-                    exhausted provider, so the caller parks this provider
-                    and moves on to the next one.
-            """
-            silent_sec = max(0.0, float(now) - float(last_production_ts[0]))
-            armed = breaker_scene in breaker_scenes()
-            data = {
-                "scene": breaker_scene,
-                "armed": armed,
-                "retries": api_error_streak[0],
-                "streak_required": breaker.streak_required,
-                "window_sec": breaker.window_sec,
-                "silent_sec": round(silent_sec, 3),
-                "provider": getattr(self, "current_call_provider", None),
-            }
-            message = (
-                "Provider stream stalled: {retries} consecutive api_error "
-                "event(s) and no output for {silent:.1f}s "
-                "(window {window:.0f}s, scene {scene!r}, armed={armed})"
-            ).format(
-                retries=data["retries"],
-                silent=silent_sec,
-                window=breaker.window_sec,
-                scene=breaker_scene,
-                armed=armed,
-            )
-            # Two sinks on purpose: the structured logger is what the
-            # plan's execution log reads, and the module logger is what
-            # a console tail shows. Both carry the event name, so
-            # "was this stall seen?" is one grep either way.
-            if self.logger:
-                self.logger.warning(
-                    "provider_429_stream_breaker_observed", message, data=data,
-                )
-            logger.warning(
-                "[PROVIDER 429 STREAM BREAKER] provider_429_stream_breaker_observed %s",
-                message,
-            )
-            if not armed:
-                # This scene is not armed for the breaker. The stall is
-                # reported and the stream keeps being read — the caller
-                # may still get an answer out of it.
-                return
-            if self.logger:
-                self.logger.error(
-                    "provider_429_stream_breaker_tripped",
-                    "Breaking the stalled provider stream: " + message,
-                    data=data,
-                )
-            logger.error(
-                "[PROVIDER 429 STREAM BREAKER] provider_429_stream_breaker_tripped %s",
-                message,
-            )
-            idle_fired.set()
-            total_fired.set()
-            self._graceful_shutdown(process)
-            raise ApiError(
-                message=STREAM_BREAKER_TEXT,
-                status="429",
-                retry_after=None,
-            )
-
-        try:
-            for line in process.stdout:
-                last_line_time[0] = time.monotonic()
-                # Mirror to self._last_output_ts so the sub-agent watchdog
-                # (server.py::_handle_stuck_sub_agent) can tell an active
-                # sub-agent (still streaming tool calls / text) apart from
-                # a wedged one (no stdout output for the threshold window).
-                # Without this mirror, the watchdog only saw
-                # SubAgentHandle.last_progress_ts — which the sub-agent
-                # only touches on stage transitions, so a 12-minute pytest
-                # re-run inside one attempt looked "stale" and got killed.
-                self._last_output_ts = last_line_time[0]
-                self._last_output_line = line[:400]
-                line = line.strip()
-                if not line:
+        api_error: Optional[ApiError] = None
+        # 2026-12-14 — a MiniMax account whose budget is gone. It is
+        # kept apart from ``api_error`` because the two are answered
+        # differently: the claude error is waited on, and this one is
+        # rotated onto the next account.
+        mcode_failure = None
+        turn_ended = False
+        for event in result.events:
+            payload = event.raw if isinstance(event.raw, dict) else {}
+            if event.type == "system":
+                # 2026-10-25 — any system event may name the
+                # conversation: claude's ``init`` does, mcode's
+                # ``session.started`` does. The rule is the same for
+                # both — an event that names a session names the
+                # session this run is in — so the reader does not ask
+                # which backend produced it.
+                #
+                # It used to read the id out of the ``init`` event
+                # alone, which meant an mcode run handed the caller
+                # back the very id it had asked with: a pinned key
+                # that names no conversation the CLI could re-open.
+                if event.session_id:
+                    resolved_session_id = event.session_id
+                continue
+            if event.type == "assistant":
+                if not turn_ended:
+                    result_text += event.text
+                continue
+            if event.type == "result":
+                if turn_ended:
+                    # The old read loop stopped at the result event, so
+                    # a second one was never part of the answer.
                     continue
+                turn_ended = True
+                # The usage metadata is captured BEFORE the error branch
+                # -- an error result can still carry the usage/cost
+                # fields, and the registry records both outcomes for the
+                # cross-check against CC Switch's own ledger.
+                result_meta = {
+                    # 2026-12-15 — the count as the ledger records it,
+                    # not as the CLI reported it. A backend whose CLI
+                    # cannot report one of the four counts says so in
+                    # its own view of the run; what the run *cost* is
+                    # a different question, and the accounting view is
+                    # where the two are told apart. A backend with
+                    # nothing to correct gets its usage unchanged.
+                    "usage": accounting_usage(harness, payload.get("usage")),
+                    "total_cost_usd": payload.get("total_cost_usd"),
+                    "num_turns": payload.get("num_turns"),
+                    "duration_ms": payload.get("duration_ms"),
+                    "duration_api_ms": payload.get("duration_api_ms"),
+                    "is_error": bool(payload.get("is_error")),
+                }
+                if payload.get("is_error"):
+                    api_status = payload.get("api_error_status", "unknown")
+                    error_text = payload.get("result", "")
+                    # 2026-12-14 — a MiniMax run that refused because
+                    # its account ran out is not a claude API error.
+                    # It is asked first, and the claude error is only
+                    # built when it is not one: the provider-fallback
+                    # path waits for a claude error, and this refusal
+                    # is answered by another account.
+                    quota_failure = _mcode_quota_failure(
+                        harness, payload, api_status
+                    )
+                    if quota_failure is not None:
+                        mcode_failure = quota_failure
+                    else:
+                        api_error = ApiError(
+                            message=(
+                                error_text
+                                or f"Claude API returned error status: {api_status}"
+                            ),
+                            status=api_status,
+                            retry_after=None,
+                        )
+                # The result field is the final fallback if there is no
+                # assistant text (rare -- the model answered with a
+                # tool call only).
+                if not result_text:
+                    result_text = event.text
+                continue
+
+        # 2026-12-15 — the sub-agent ledger row.
+        #
+        # The claude CLI writes that row itself, from the PostToolUse
+        # hook its own settings file installs. A backend whose CLI runs
+        # no such hook leaves no row behind, so the dispatch writes it
+        # here — but only for a run that was a sub-agent dispatch
+        # (``hook_stdin`` is what says so) and only for a backend that
+        # does not write the row itself.
+        #
+        # The write happens BEFORE the run's own failures are raised:
+        # a run that failed and still reported what it spent is a run
+        # whose cost is worth recording, and the child is already
+        # reaped either way. A run that reported NO usage is not
+        # written at all — a row of zeros says the run was free, which
+        # is a different claim — so the failure is kept and raised
+        # below, after the run's own error has had its say.
+        #
+        # 2026-12-17 — and the refusal says WHAT is missing. A run
+        # whose cost has nowhere to go is not a run that may finish
+        # quietly: the error names the reason and the capability, so
+        # the ledger cannot be short by one row without anybody
+        # noticing. The row itself is written on the channel the
+        # backend declares, and only from the usage the run's canonical
+        # result event carries.
+        ledger_error: Optional[SubagentUsageError] = None
+        if self.hook_stdin:
+            channel = _post_tool_use_channel(harness)
+            if channel == HOOK_CHANNEL_STREAM_EQUIVALENT:
                 try:
-                    event = json.loads(line)
-                    event_type = event.get("type", "")
-                    event_subtype = str(event.get("subtype") or "")
-
-                    # 2026-10-27 — feed the stream to the 429 stall
-                    # breaker. This has to happen for EVERY event and
-                    # BEFORE the per-type branches below, because two of
-                    # them ``continue``: an ``api_error`` used to be read
-                    # as an ordinary stdout line and thrown away, which
-                    # is exactly what let the incident's stream refresh
-                    # the idle watchdog for 38 minutes.
-                    #
-                    # ``now`` is the moment the line was read (the loop
-                    # stamps ``last_line_time`` at the top of every
-                    # iteration), so the breaker's window is measured
-                    # against the stream's own clock rather than a
-                    # second, slightly later reading of it.
-                    now = last_line_time[0]
-                    if event_type in ("assistant", "user"):
-                        # A production line: the stream is alive, and
-                        # everything the breaker was counting is stale.
-                        last_production_ts[0] = now
-                        api_error_streak[0] = 0
-                    elif event_type == "system" and event_subtype == "api_error":
-                        api_error_streak[0] += 1
-                    if breaker.observe(event_type, event_subtype, now):
-                        _break_stalled_stream(now)
-
-                    if event_type == "system":
-                        # The init subtype carries the session_id and
-                        # the tools list. Subsequent system events
-                        # are thinking_tokens / permission_denied.
-                        if event.get("subtype") == "init":
-                            resolved_session_id = event.get("session_id") or resolved_session_id
-                        continue
-
-                    if event_type == "assistant":
-                        content = event.get("message", {}).get("content", [])
-                        for block in content:
-                            if block.get("type") == "text":
-                                result_text += block.get("text", "")
-                            elif block.get("type") == "tool_use":
-                                # 2026-09-08: forward tool_use to the
-                                # main log so the operator can see what
-                                # subprocess the Claude sub-agent is
-                                # launching. Without this, a 30-min
-                                # ``pytest backend/tests/`` run is
-                                # invisible until query() returns.
-                                tool_name = block.get("name", "?")
-                                tool_input = block.get("input", {}) or {}
-                                # Compact form: tool name + first 200
-                                # chars of input JSON. We deliberately
-                                # omit full input to avoid logging
-                                # sensitive data (the input can
-                                # contain arbitrary user-provided
-                                # content in some tools).
-                                try:
-                                    input_summary = json.dumps(
-                                        tool_input, ensure_ascii=False,
-                                    )[:200]
-                                except Exception:
-                                    input_summary = "<unserialisable>"
-                                logger.info(
-                                    "[CLAUDE STREAM] tool_use name=%s "
-                                    "input=%s",
-                                    tool_name,
-                                    input_summary,
-                                )
-                        continue
-
-                    if event_type == "user":
-                        # Synthetic tool_result messages: Claude just
-                        # got the output of a tool it called (e.g.
-                        # ``pytest backend/tests/`` stdout/stderr).
-                        # 2026-09-08: forward the tool_result
-                        # content to the main log so the operator
-                        # sees pytest progress in real-time — without
-                        # this, a 30-min ``pytest`` run inside Claude
-                        # is invisible until ``query()`` returns.
-                        content = event.get("message", {}).get("content", [])
-                        for block in content:
-                            if not isinstance(block, dict):
-                                continue
-                            if block.get("type") == "tool_result":
-                                tool_use_id = block.get("tool_use_id", "?")
-                                result_body = block.get("content", "")
-                                # ``content`` is either a string or a
-                                # list of content blocks. Normalise.
-                                if isinstance(result_body, list):
-                                    result_body = "".join(
-                                        b.get("text", "") if isinstance(b, dict) else str(b)
-                                        for b in result_body
-                                    )
-                                # Truncate to 300 chars — pytest emits
-                                # thousands of ``PASSED`` lines and we
-                                # don't want each one in the main log.
-                                summary = str(result_body)[:300]
-                                logger.info(
-                                    "[CLAUDE STREAM] tool_result "
-                                    "tool_use_id=%s content=%r",
-                                    tool_use_id,
-                                    summary,
-                                )
-                                # Track non-empty results so we
-                                # don't double-log the same content.
-                                # (No-op for now — placeholder for
-                                # future dedup if needed.)
-                                _ = bool(summary.strip())
-                        continue
-
-                    if event_type == "result":
-                        # Capture usage metadata BEFORE the is_error
-                        # branch — an error result can still carry the
-                        # usage/cost fields, and the registry records
-                        # both outcomes for the cross-check against CC
-                        # Switch's own ledger.
-                        result_meta = {
-                            "usage": event.get("usage"),
-                            "total_cost_usd": event.get("total_cost_usd"),
-                            "num_turns": event.get("num_turns"),
-                            "duration_ms": event.get("duration_ms"),
-                            "duration_api_ms": event.get("duration_api_ms"),
-                            "is_error": bool(event.get("is_error")),
-                        }
-                        if event.get("is_error"):
-                            api_status = event.get("api_error_status", "unknown")
-                            error_text = event.get("result", "")
-                            idle_fired.set()
-                            self._graceful_shutdown(process)
-                            raise ApiError(
-                                message=error_text or f"Claude API returned error status: {api_status}",
-                                status=api_status,
-                                retry_after=None,
-                            )
-                        # Use result field as final fallback if no
-                        # assistant text accumulated (rare — LLM
-                        # responded via tool only).
-                        if not result_text:
-                            result_text = event.get("result", "")
-                        break
-
-                except json.JSONDecodeError:
-                    pass
-        except ValueError as e:
-            read_error = e
-        finally:
-            # 2026-09-14 — cancel BOTH watchers no matter how the read
-            # loop exited. Previously the two ``set()`` calls sat after
-            # the ``except ValueError`` handler only, so an exception
-            # other than ``ValueError`` (notably the ``ApiError`` raised
-            # further down the loop body) skipped them: the watcher
-            # thread then stayed alive for the life of the process,
-            # holding a reference to a dead ``Popen`` and eventually
-            # SIGKILLing its (possibly recycled) pid.
-            idle_fired.set()
-            total_fired.set()  # cancel total timer on clean exit
-            # 2026-09-17 — hand the provider slot back. This runs on the
-            # clean path, on the idle/total-timeout paths, and on the
-            # ``ApiError`` raised from inside the loop, which is exactly
-            # the set of ways a dispatch can end. Idempotent, so the
-            # setup-region handler above may also have released it.
-            _release_scene_slot()
-            # Reap the child, then drop the credential. Both belong in
-            # this ``finally`` for the same reason the three statements
-            # above do: ``ApiError`` is not a ``ValueError``, so it
-            # escapes the ``except`` clause entirely and carries control
-            # past anything written after the statement. That is the
-            # ordinary provider-error exit — the raise site reaps the
-            # child itself, but the redaction used to sit after the
-            # whole statement, where that exit never reached it.
-            #
-            # The order is fixed by ``utils.secret_files``:
-            # ``coding_tool_hooks/pre_tool_use.sh`` reads
-            # ``$CLAUDE_SETTINGS_PATH`` on every tool call, so the
-            # credential may only be replaced once the child is gone.
-            # Reaping twice on the raise path is harmless —
-            # ``_graceful_shutdown`` returns as soon as ``wait`` reports
-            # the child gone. The ``finally`` on the shutdown is what
-            # keeps the credential from surviving a shutdown that itself
-            # raises.
-            #
-            # ONLY ``effective_settings_path`` — the file written above
-            # for this one child. ``self.settings`` is deliberately
-            # excluded: it is a caller-owned *input* that a later
-            # ``query()`` re-reads (``agent.py`` reassigns it once per
-            # task, but a task can make more than one call). Redacting
-            # it would hand the next dispatch ``<redacted>`` as its API
-            # key and silently break routing — caught by
-            # ``test_coding_tool_settings_write_order``.
-            try:
-                self._graceful_shutdown(process)
-            finally:
-                redact_all(
-                    [effective_settings_path],
-                    logger=logger,
+                    written = record_subagent_usage(
+                        harness,
+                        usage=result_meta.get("usage"),
+                        task_type=str(
+                            self.hook_stdin.get("task_type") or "general"
+                        ),
+                        task_summary=str(
+                            self.hook_stdin.get("task_summary") or ""
+                        ),
+                        started_at=run_started_at,
+                        ended_at=run_ended_at,
+                    )
+                except SubagentUsageError as exc:
+                    ledger_error = _subagent_usage_refusal(str(exc))
+                else:
+                    if not written:
+                        ledger_error = _subagent_usage_refusal(
+                            f"the backend declares the "
+                            f"{HOOK_CHANNEL_STREAM_EQUIVALENT!r} channel, "
+                            f"but nothing writes the ledger row for it"
+                        )
+            elif channel not in HOOK_CHANNELS_WITH_A_ROW:
+                # A channel that carries no row at all.  The pre-flight
+                # refuses such a dispatch before it starts, so this is
+                # the belt to that braces: the ledger must not be short
+                # by one row without anybody noticing.  The channel is
+                # named as the backend declared it, and the channels
+                # that do carry one are listed beside it, so the
+                # refusal says what to declare instead.
+                legal = ", ".join(
+                    repr(name) for name in sorted(HOOK_CHANNELS)
                 )
-            # 2026-10-22 — the dispatch is over: the child is gone and
-            # the output has been read (or could not be read). The
-            # watchdog handle has to go with it, or the registry keeps
-            # offering the heartbeat a handle whose subprocess is
-            # already dead. This runs on the clean path, on the
-            # idle/total-timeout paths and on the ``ApiError`` path
-            # alike — all three leave the read loop through this
-            # ``finally``.
-            _unregister_dispatch(
-                _dispatch_registry, dispatch_plan_id, _dispatch_handle,
-            )
-            # 2026-10-26 — and the same for the live-dispatch registry.
-            # This ``finally`` is the point where the child is actually
-            # reaped, so it is where the tool stops being reachable for a
-            # cooperative stop. The ``ApiError`` path matters most: it
-            # leaves the read loop through here and never reaches the
-            # ``_current_process = None`` further down, so a tool that
-            # stayed registered would keep a dead child on the roster.
-            unregister_live_dispatch(self)
+                ledger_error = _subagent_usage_refusal(
+                    f"the backend declares the {channel!r} channel, which "
+                    f"carries no row to the ledger (the channels that "
+                    f"carry one are {legal})"
+                )
+            # The native and plugin channels: the backend's own hook
+            # wrote the row, and a second writer would write a second
+            # row for the same run -- a ledger with two rows for one
+            # task cannot be reconciled against anything.
+
+        # The run reported a failure of its own: the model answered
+        # with an error. The old read loop raised it the moment the
+        # result event arrived; here the whole run has been read first,
+        # which is the same answer with the child already reaped.
+        #
+        # 2026-12-14 — the MiniMax refusal comes first. It is not the
+        # claude error and it must not become one: the claude error is
+        # answered by waiting, and this one is answered by rotating
+        # onto the next account.
+        #
+        # 2026-12-15 — and the ledger's own failure comes last: the
+        # run's own error is the more urgent answer, and it is the one
+        # the caller has to act on.
+        if mcode_failure is not None:
+            raise mcode_failure
+        if api_error is not None:
+            raise api_error
+        if ledger_error is not None:
+            raise ledger_error
+
+        # 2026-10-25 — the runner resolved the conversation the run
+        # happened in, from the events themselves, and it is the same
+        # answer every other reader of this run already has. Its word
+        # is the last one: this layer and the runner must never
+        # disagree about which conversation a dispatch ran in.
+        if result.session_id:
+            resolved_session_id = result.session_id
 
         # Layer 3: stderr capture — do this BEFORE the total-timeout check
         # so we can include stderr context in the timeout error message.
-        try:
-            stderr_data = process.stderr.read(4096)
-        except Exception:
-            stderr_data = ""
-        finally:
-            with self._process_lock:
-                self._current_process = None
-            # 2026-10-26 — the dispatch is over: the child is gone (or
-            # could not be read) and the output has been collected. The
-            # tool leaves the live-dispatch registry here, so a later
-            # stop does not try to stop a child that is already gone.
-            unregister_live_dispatch(self)
+        #
+        # The runner drained the child's stderr while it read the stdout
+        # and reported what it drained as events of its own, so that is
+        # where this run's stderr is. Reading the pipe here would block
+        # (the child is gone and the pipe was closed by the runner) and
+        # would lose whatever the drain already took.
+        stderr_data = "\n".join(
+            event.text
+            for event in result.events
+            if event.type == STDERR_EVENT
+        )
 
         # 2026-10-22 — the operator stopped this plan while the dispatch
         # was in flight. The subprocess is gone (that is exactly how the
@@ -7996,8 +9623,8 @@ class ClaudeCodingTool(CodingTool):
         # can route this through auto-split / auto-refine. Generic
         # ``asyncio.TimeoutError`` from the outer 1-hour cap still
         # surfaces as a normal ``TimeoutError``.
-        if total_triggered[0] and not result_text:
-            elapsed = time.monotonic() - total_started_at[0]
+        if runner.total_triggered and not result_text:
+            elapsed = time.monotonic() - runner.total_started_at[0]
             # Last line the subprocess emitted before silence (for diagnostics).
             try:
                 last_line = (result_text.rsplit("\n", 2)[-2]
@@ -8036,7 +9663,7 @@ class ClaudeCodingTool(CodingTool):
                 last_line=last_line,
             )
 
-        if read_error is not None and not result_text:
+        if runner.read_error is not None and not result_text:
             raise TimeoutError(
                 f"Claude sub-process idle timeout ({idle_sec}s) in interactive mode: "
                 f"no stdout activity for too long. Stderr: {stderr_data[:500]}"
@@ -8056,11 +9683,11 @@ class ClaudeCodingTool(CodingTool):
         # would be a no-op exactly where it is needed most.
         if not (result_text or "").strip():
             try:
-                returncode = process.returncode
+                returncode = result.exit_code
             except Exception:
                 returncode = None
             stderr_excerpt = (stderr_data or "").strip()
-            elapsed = time.monotonic() - total_started_at[0]
+            elapsed = time.monotonic() - runner.total_started_at[0]
             logger.warning(
                 "[EMPTY RESPONSE] provider=%s returncode=%s elapsed=%.1fs "
                 "stdout_len=%d scene=%s stderr=%r",
@@ -8094,7 +9721,74 @@ class ClaudeCodingTool(CodingTool):
                 stdout_len=len(result_text or ""),
             )
 
+        # 2026-10-26 — the conversation this call asked for.
+        #
+        # The dispatch runs the CLI in interactive mode and reads the
+        # answer out of the run's CONVERSATION: the assistant's own
+        # turns, with the terminal envelope as the fallback (the read
+        # loop above). A run that carried nothing but its envelope
+        # never streamed that conversation, and the summary in it is
+        # not the conversation — so the run is refused rather than
+        # answered with the summary, because a caller that asked for
+        # the turns must not be handed the other thing.
+        #
+        # The answer API is a different contract and says so: it asks
+        # one question, wants one answer, and the terminal envelope is
+        # that answer on every backend (see the ``conversation`` flag
+        # on this method and its caller in
+        # ``_run_interactive_resilient``). The refusal here is the
+        # dispatch's own, and it is a different question from the
+        # runner's criterion — which refuses a run that PROMISED a
+        # stream and produced no assistant event, and stays where it
+        # is.
+        if conversation is None:
+            conversation = self._reads_the_conversation()
+        if conversation and not carried_the_conversation(result.events):
+            types = [event.type for event in result.events]
+            raise HarnessConfigError(
+                f"this dispatch reads the answer out of the run's "
+                f"conversation, and the run produced none: the run "
+                f"carried the terminal envelope only "
+                f"(stream_events 缺失 / 仅终态 envelope). "
+                f"Event types: {types!r}"
+            )
+
         return result_text, resolved_session_id, result_meta
+
+    def _reads_the_conversation(self) -> bool:
+        """Whether this tool's dispatches read the answer out of the run.
+
+        Two contracts, and the difference is what the caller came for.
+
+        * **A task call** — a dispatch of a tool that carries a settings
+          file — is a run of a CONFIGURED agent: that file is where the
+          run's hooks, its project and its provider live, and the work
+          of such a run is the CONVERSATION it had — the agent's turns
+          and the tool calls it made. The terminal envelope is only the
+          receipt of that run, and a run that carried nothing but its
+          receipt never streamed: the receipt is answered back as if it
+          were the work, and it is not.
+        * **A bare call** — a dispatch of a tool with no settings file,
+          no project and no hooks of its own — asks the CLI one
+          question. The receipt is the answer to that question, on
+          every backend, and a run that carried only its receipt
+          worked.
+
+        The answer API states its own contract explicitly, whatever the
+        tool is: it asks one question and wants one answer, and it
+        passes ``conversation=False`` to say so (see
+        :meth:`_run_interactive_resilient`). That is the production
+        path — the task dispatch in ``agent.py`` asks its questions
+        through ``query`` / ``query_json`` — so the configured task
+        runs of this codebase are served by the receipt, and the
+        refusal in :meth:`_run_claude_interactive` is the guard on the
+        direct call that asks for the conversation itself.
+
+        Returns:
+            ``True`` when a run of this tool that carried only its
+            terminal envelope is a failure rather than an answer.
+        """
+        return self.settings is not None
 
     # 2026-11-04 — ``_estimate_tokens`` 与 ``_log_query_context`` 上移到
     # ``CodingTool`` 基类（可见性是四个 provider 共用的观测点）。继承而来，
@@ -8209,7 +9903,29 @@ class ClaudeCodingTool(CodingTool):
             )
         return compacted
 
-    def _graceful_shutdown(self, process: subprocess.Popen) -> None:
+    def _note_output_line(self, line: str, when: float) -> None:
+        """Record the line the child wrote, for the heartbeat.
+
+        The sub-agent watchdog (``server.py::_handle_stuck_sub_agent``)
+        tells an active sub-agent -- still streaming tool calls, still
+        printing -- from a wedged one by how long ago something was
+        printed. Without this mirror the watchdog only saw
+        ``SubAgentHandle.last_progress_ts`` -- which the sub-agent only
+        touches on stage transitions -- so a 12-minute pytest re-run
+        inside one attempt looked "stale" and got killed.
+
+        The line is kept as well as the moment: the heartbeat carries
+        operator-visible progress, and a timestamp alone says that
+        something happened without saying what.
+
+        Args:
+            line: The line, as the child wrote it.
+            when: The moment it arrived.
+        """
+        self._last_output_ts = when
+        self._last_output_line = line[:400]
+
+    def _graceful_shutdown(self, process: Any) -> None:
         """Three-phase shutdown: stdin EOF → wait → SIGTERM group → SIGKILL group.
 
         Both escalation signals go through ``kill_process_group``, i.e.
@@ -8219,6 +9935,12 @@ class ClaudeCodingTool(CodingTool):
         left running.  The lead process is in the group too (it is
         spawned with ``start_new_session=True``), so the group kill
         subsumes the direct kill.
+
+        The child belongs to the runner, but the shutdown is still
+        this module's: the credential on disk may only be replaced
+        once the child is gone, so the reap has to happen before the
+        dispatch moves on -- and the dispatch is the only place that
+        knows when that is.
         """
         # Phase 1: close stdin to signal EOF
         try:
@@ -8433,6 +10155,9 @@ class ClaudeCodingTool(CodingTool):
         scene: Optional[str],
         fresh_session_on_retry: bool = True,
         fresh_prompt: Optional[str] = None,
+        permission_mode: Optional[str] = None,
+        required_tools: Optional[list] = None,
+        required_skills: Optional[list] = None,
     ) -> tuple:
         """``_run_claude_interactive`` with a fresh-session retry on empty output.
 
@@ -8462,9 +10187,47 @@ class ClaudeCodingTool(CodingTool):
         retry only — a resumed retry (``fresh_session_on_retry=False``)
         still sends the caller's prompt, because that session does hold
         the turn the cue refers to.
+
+        **The two paths, and why they differ.** There are two kinds of
+        retry here, and they are not the same thing:
+
+        * **The claude path continues ONE conversation.** Its retry
+          resumes the session that is already there, so the prompt that
+          made sense in that conversation still makes sense: the
+          continuation cue still describes a turn the model can see.
+        * **The mcode path moves to ANOTHER ACCOUNT.** An account has
+          its own store, so the conversation the refusal happened in is
+          not the conversation the retry runs in. The rotation opens a
+          new conversation, which has no history — so the continuation
+          cue would describe a conversation that does not exist, and
+          the model would be left guessing what the task was. The task
+          book travels with the retry, exactly as it travels with the
+          fresh-session retry of the empty-response path.
+
+        The rotation has a budget of its own, written down
+        (:data:`MAX_MCODE_QUOTA_RETRIES` and
+        :data:`MCODE_QUOTA_RETRY_BACKOFF_SEC`), so the bound on its
+        retries is a decision of this policy rather than an accident of
+        how many accounts the machine happens to have.
         """
         sent_prompt = prompt
+        # 2026-10-23: the backend this dispatch drives. Every dispatch
+        # kind reaches the spawn through this helper — the plain text
+        # query, the JSON query, the sub-agent query, the retry that
+        # follows an unusable answer and the recovery that re-opens a
+        # session — so this is where the harness is read: from the
+        # process's single answer, and the same object every time.
+        harness = current_harness()
+
+        # 2026-12-14 — the MiniMax refusal type is named here, and the
+        # import is deferred for the reason given in
+        # ``_takes_settings_file``: the module keeps the adapters out
+        # of its import graph. The module is cached after the first
+        # import, so the cost after that is a lookup.
+        from harness.mcode import McodeQuotaFailure
+
         attempt = 0
+        quota_attempt = 0
         while True:
             try:
                 result_text, resolved_session_id, result_meta = self._run_claude_interactive(
@@ -8476,6 +10239,18 @@ class ClaudeCodingTool(CodingTool):
                     total_timeout=total_timeout,
                     allowed_tools=allowed_tools,
                     scene=scene,
+                    harness=harness,
+                    permission_mode=permission_mode,
+                    required_tools=required_tools,
+                    required_skills=required_skills,
+                    # 2026-10-26 — this is the answer API: it asks one
+                    # question and wants one answer, and the terminal
+                    # envelope is that answer on every backend. The
+                    # run's conversation is not what it came for, so a
+                    # run that carried only its envelope is a run that
+                    # worked — and the dispatch is told so instead of
+                    # refusing it.
+                    conversation=False,
                 )
                 self._record_llm_call(
                     session_id=resolved_session_id,
@@ -8494,6 +10269,90 @@ class ClaudeCodingTool(CodingTool):
                 # the usage registry is where "this round failed" is
                 # written down.
                 raise
+            except McodeQuotaFailure as exc:
+                # 2026-12-14 — a MiniMax account refused because its
+                # budget is gone. This is not the claude capacity
+                # failure: the account that ran out is not the
+                # provider, and the answer is another account rather
+                # than another minute. The rotation is therefore made
+                # here, in the retry policy, and the run is retried on
+                # the account it names.
+                #
+                # A cancelled dispatch is not retried here either: a
+                # rotation would spend another account's budget on a
+                # round the cancellation already ended.
+                if _dispatch_cancelled(_dispatch_plan_id()):
+                    _raise_if_cancelled(
+                        _dispatch_plan_id(), "the dispatch was in flight",
+                    )
+                self._record_llm_call(
+                    session_id=session_id,
+                    scene=scene,
+                    ok=False,
+                    error="mcode_quota",
+                )
+                # 2026-12-18 — the budget of this path is written down
+                # (MAX_MCODE_QUOTA_RETRIES), the way the empty-response
+                # path's is. The bound used to be the account pool,
+                # which is a fact about the machine rather than a
+                # decision of this policy: the same refusal could be
+                # retried twice on one machine and twenty times on the
+                # next.
+                if quota_attempt >= self.MAX_MCODE_QUOTA_RETRIES:
+                    logger.warning(
+                        "[MCODE QUOTA RETRY %d/%d] account=%s reason=%s "
+                        "— the refusal is the answer",
+                        quota_attempt,
+                        self.MAX_MCODE_QUOTA_RETRIES,
+                        exc.profile,
+                        exc.kind,
+                    )
+                    raise
+                quota_attempt += 1
+                backoff = self.MCODE_QUOTA_RETRY_BACKOFF_SEC * quota_attempt
+                # The rotation raises when there is no account left,
+                # and that failure is the final answer: it is not
+                # caught here, so it reaches the caller instead of
+                # being retried forever.
+                #
+                # The rotation and its audit event live in ONE place
+                # (see ``_rotate_mcode_account_and_record``), because
+                # the resume path answers the same refusal the same
+                # way: two copies of the event are two answers to
+                # "which account ran this", and the second one is the
+                # one that drifts.
+                rotated = _rotate_mcode_account_and_record(
+                    harness,
+                    exc,
+                    audit_logger=self.logger,
+                    attempt=quota_attempt,
+                    max_retries=self.MAX_MCODE_QUOTA_RETRIES,
+                    backoff_sec=backoff,
+                )
+                # The conversation belongs to the account that refused:
+                # the next account has its own store, so the retry
+                # opens a new conversation rather than resuming one
+                # that the new account cannot see.
+                resume = False
+                # 2026-12-18 — and a new conversation has no history, so
+                # the prompt that made sense in the old one — the
+                # continuation cue — describes a conversation the new
+                # account cannot see. The model would be left guessing
+                # what the task was, and a model guessing may answer a
+                # different question than the one it was asked. The
+                # task book travels with the retry, the same way it
+                # travels with the fresh-session retry of the
+                # empty-response path.
+                #
+                # This is the difference between the two retry paths,
+                # written down where it is acted on: the claude path
+                # continues ONE conversation and may keep its prompt;
+                # the mcode path moves to ANOTHER ACCOUNT, and therefore
+                # to another conversation, and has to be given the whole
+                # task again.
+                if fresh_prompt is not None:
+                    sent_prompt = fresh_prompt
+                time.sleep(backoff)
             except EmptyResponseError as exc:
                 # 2026-10-22 — an empty reply on a cancelled plan is a
                 # cancellation, not an empty reply. The empty-response
@@ -8595,6 +10454,115 @@ class ClaudeCodingTool(CodingTool):
                 )
                 raise
 
+    def _session_mapping(self):
+        """The mapping for the plan this dispatch belongs to, if any.
+
+        The mapping lives in the plan's own directory, next to the
+        plan's other per-plan state, because that is the boundary a
+        later process can find: the run that opens a conversation and
+        the run that continues it are not the same process.
+
+        Returns:
+            The mapping, or ``None`` when this dispatch belongs to no
+            plan, or the plan's directory is not there. A mapping file
+            is never a reason to *create* a plan directory.
+        """
+        return plan_session_map(_dispatch_plan_id())
+
+    def _register_session_mapping(
+        self, pinned: Optional[str], observed: Optional[str]
+    ) -> Optional[str]:
+        """Record the conversation a create really opened.
+
+        Two ids answer to the same question — "which conversation is
+        this?" — and a backend that cannot be asked to create a
+        conversation under a chosen id makes them two different things.
+        The **pinned** key is the caller's own stable handle on the
+        work (a uuid5 of the plan and the task, so the same task
+        always looks up the same entry); the **observed** id is the
+        conversation the CLI really created, and only the CLI knows it.
+        The mapping between them is what makes a resume possible at
+        all.
+
+        The registration is on disk before this returns, so the caller
+        may hand the observed id on as soon as the call is done. The
+        order is the whole point: a crash *after* the registration can
+        only leave a conversation nobody references, while handing the
+        id out before it was recorded leaves an observed id that no
+        later process can resolve back to a conversation.
+
+        A backend that honoured the pinned id has no two ids to map,
+        and nothing is written for it.
+
+        Args:
+            pinned: The key the caller pinned.
+            observed: The id the conversation really has.
+
+        Returns:
+            The observed id, so the caller can hand it on.
+
+        Raises:
+            OSError: The mapping could not be written. It is raised
+                rather than swallowed: a caller that cannot record the
+                mapping must not go on to hand out an id that no later
+                process could resolve back to a conversation.
+        """
+        if not pinned or not observed or pinned == observed:
+            # The backend honoured the pinned id: it *is* the session,
+            # and there is nothing to map.
+            return observed
+        session_map = self._session_mapping()
+        if session_map is None:
+            # No plan, or no plan directory: there is nowhere to keep
+            # the mapping, and a mapping file is never a reason to
+            # create a plan directory.
+            return observed
+        try:
+            session_map.register(pinned, observed)
+        except ValueError:
+            # The id is not one this backend mints (a claude session id
+            # is a uuid), so there is nothing a ``--session`` could be
+            # given. The pinned id stays the name of the session.
+            logger.warning(
+                "[SESSION MAP] %r is not a mappable session id; the "
+                "pinned id %r stays the name of the session",
+                observed, pinned,
+            )
+            return observed
+        if self.logger:
+            self.logger.info(
+                "coding_session_mapping_registered",
+                f"recorded the session the CLI minted for {pinned}",
+                data={
+                    "pinned_session_id": pinned,
+                    "observed_session_id": observed,
+                },
+            )
+        return observed
+
+    def _mapped_session(self, pinned: Optional[str]) -> Optional[str]:
+        """The conversation the mapping names for ``pinned``, if any.
+
+        ``None`` means "this mapping does not exist": the task has never
+        opened a conversation, or the mapping was lost. The caller turns
+        that into an explicit create; it must never resolve the miss to
+        some *other* conversation, because a resume that silently
+        continues the wrong session is worse than one that starts a new
+        one.
+
+        Args:
+            pinned: The key the caller pinned.
+
+        Returns:
+            The id of the conversation the key stands for, or ``None``.
+        """
+        if not pinned:
+            return None
+        session_map = self._session_mapping()
+        if session_map is None:
+            return None
+        return session_map.lookup(pinned)
+
     def _resume_or_fresh_session(
         self,
         *,
@@ -8607,6 +10575,9 @@ class ClaudeCodingTool(CodingTool):
         allowed_tools: Optional[list],
         scene: Optional[str],
         fallback_on_capacity_error: bool = True,
+        permission_mode: Optional[str] = None,
+        required_tools: Optional[list] = None,
+        required_skills: Optional[list] = None,
     ) -> tuple:
         """Re-open ``prev_session_id`` where the previous attempt left off.
 
@@ -8641,21 +10612,62 @@ class ClaudeCodingTool(CodingTool):
         degrades: a session that cannot be re-opened is exactly what
         the fallback is for.
 
+        A MiniMax account failure is not one of those: it is an
+        ACCOUNT's failure, and the ladder below gives it its own tier.
+        An exhausted account pool is the final answer and is passed up
+        untouched, the same way a hard quota cap is; a refusal is
+        answered by moving the dispatch onto the next account — the
+        same rotation the direct path makes — and the work travels
+        with it, because the next account keeps its own conversations.
+
         Returns the same ``(text, session_id)`` pair as
         ``_run_interactive_resilient``. On the fallback path the id is
         the NEW session, so a caller that goes on to retry keeps
         pointing at a session that actually exists.
         """
+        # 2026-10-25 — the conversation to re-open. The caller handed
+        # over a key, and the key is not always the name of a
+        # conversation: a backend that mints the id of every
+        # conversation itself cannot re-open one under a key the caller
+        # chose. The mapping is what says which conversation the key
+        # stands for, so it is read BEFORE the resume is attempted.
+        #
+        # A miss is not a failure. It means this key has never opened a
+        # conversation (or the mapping was lost), and the resume below
+        # finds out what the backend makes of the key itself: a backend
+        # that can honour it resumes it, and a backend that cannot
+        # says so, which is the degradation this method audits.
+        observed_session_id = self._mapped_session(prev_session_id)
+        resume_session_id = observed_session_id or prev_session_id
+        if observed_session_id and self.logger:
+            self.logger.info(
+                "coding_session_resumed",
+                f"resuming the conversation the mapping names for "
+                f"{prev_session_id}",
+                data={
+                    "pinned_session_id": prev_session_id,
+                    "observed_session_id": observed_session_id,
+                },
+            )
+        # 2026-12-20 — the MiniMax failures get their own tier in the
+        # ladder below. The import is deferred for the reason given in
+        # ``_takes_settings_file``: the module keeps the adapters out of
+        # its import graph.
+        from harness.mcode import McodeProfileExhausted, McodeQuotaFailure
+
         try:
             return self._run_interactive_resilient(
                 resume_prompt,
                 system_instruction,
-                session_id=prev_session_id,
+                session_id=resume_session_id,
                 resume=True,
                 excluded_providers=excluded_providers,
                 total_timeout=total_timeout,
                 allowed_tools=allowed_tools,
                 scene=scene,
+                permission_mode=permission_mode,
+                required_tools=required_tools,
+                required_skills=required_skills,
                 # 2026-11-08 — the resume can come back EMPTY, and the
                 # empty-response retry then opens a NEW session. That
                 # session has no history, so the continuation cue it
@@ -8678,6 +10690,44 @@ class ClaudeCodingTool(CodingTool):
             # the subprocess on purpose, and running the same work again
             # on another provider is exactly what a stop request forbids.
             raise
+        except SessionIdNotResumable as exc:
+            # 2026-10-25 — the backend cannot re-open the conversation
+            # this id names. That is not a provider failure and not a
+            # transport failure: it is the answer to "which
+            # conversation is this?", and the answer is "not one I can
+            # re-open". The fresh-session fallback below is for a
+            # provider that could not serve the call; it must not
+            # answer this question, because it would swap the task
+            # into a *random* conversation and record nothing about
+            # the swap.
+            #
+            # The key is kept. It is the caller's handle on the work,
+            # and a later round that holds the key has to find the
+            # conversation this task opened — so the new one is
+            # recorded under the same key, and the degradation is
+            # audited rather than silent.
+            return self._degraded_create(
+                pinned_session_id=prev_session_id,
+                fresh_prompt=fresh_prompt,
+                system_instruction=system_instruction,
+                excluded_providers=excluded_providers,
+                total_timeout=total_timeout,
+                allowed_tools=allowed_tools,
+                scene=scene,
+                error=exc,
+                permission_mode=permission_mode,
+                required_tools=required_tools,
+                required_skills=required_skills,
+            )
+        except HarnessConfigError:
+            # 2026-10-25 — a configuration problem is not a provider
+            # problem. The fallback below answers a provider that could
+            # not serve the call; it must not answer a
+            # misconfiguration (a model that names no provider, an MCP
+            # configuration that is not JSON) with a second dispatch,
+            # which would hide the misconfiguration behind a
+            # successful-looking run.
+            raise
         except QuotaWaitExhausted:
             # 2026-10-24 — the fleet is at a hard cap and the wait is
             # over. This is NOT a resume failure: it is the final
@@ -8688,6 +10738,69 @@ class ClaudeCodingTool(CodingTool):
             # budget. So the signal is passed up untouched, the same
             # way a hard timeout and a cancellation are.
             raise
+        except McodeProfileExhausted:
+            # 2026-12-20 — there is no MiniMax account left to run on.
+            # This is the final answer, the same way a hard quota cap
+            # is. The fallback below would read it as "the resume did
+            # not work" and answer it with a second dispatch — and the
+            # binding never moved, so that dispatch runs on the very
+            # account that has just refused. The signal is passed up
+            # untouched, naming the account that is missing.
+            raise
+        except McodeQuotaFailure as exc:
+            # 2026-12-20 — a MiniMax account refused because its budget
+            # is gone. This is NOT the claude capacity failure: the
+            # account that ran out is not the provider, and the answer
+            # is another account rather than another minute. The
+            # fallback below would answer it with a second dispatch on
+            # the account that just refused — the work sent again to an
+            # account with no budget — so the dispatch moves onto the
+            # next account instead, the same rotation the direct path
+            # makes, and the rotation is recorded the same way.
+            #
+            # The work travels with it: the next account keeps its OWN
+            # conversations, so the conversation the refusal happened in
+            # is not the conversation the retry runs in. The retry
+            # opens a new one and the task book goes with it.
+            #
+            # ``fallback_on_capacity_error`` does not apply here: that
+            # knob is about the PROVIDER saying no, and about a caller
+            # counting those refusals. An account refusal is answered
+            # with another account, and it is never counted as a
+            # provider refusal — the agent's capacity wait only ever
+            # sees the claude ``ApiError``.
+            #
+            # The rotation is reported with the same bound the direct
+            # path reports: this step is the first rotation of the
+            # refusal chain, and the retry it hands the work to runs
+            # the policy's own budget on the new account.
+            backoff = self.MCODE_QUOTA_RETRY_BACKOFF_SEC
+            _rotate_mcode_account_and_record(
+                current_harness(),
+                exc,
+                audit_logger=self.logger,
+                attempt=1,
+                max_retries=self.MAX_MCODE_QUOTA_RETRIES,
+                backoff_sec=backoff,
+            )
+            time.sleep(backoff)
+            return self._run_interactive_resilient(
+                fresh_prompt,
+                system_instruction,
+                session_id=str(uuid.uuid4()),
+                resume=False,
+                excluded_providers=excluded_providers,
+                total_timeout=total_timeout,
+                allowed_tools=allowed_tools,
+                scene=scene,
+                permission_mode=permission_mode,
+                required_tools=required_tools,
+                required_skills=required_skills,
+                # The new account's conversation has no history, so a
+                # continuation cue leaves the model guessing what the
+                # task was. The task book travels with the retry.
+                fresh_prompt=fresh_prompt,
+            )
         except Exception as exc:
             if is_deterministic_local_error(exc):
                 # 2026-10-23 — the LOCAL environment answered, not the
@@ -8739,6 +10852,8 @@ class ClaudeCodingTool(CodingTool):
                     f"retrying the same work in a fresh session",
                     data={
                         "session_id": prev_session_id,
+                        "pinned_session_id": prev_session_id,
+                        "observed_session_id": observed_session_id,
                         "resume": True,
                         "error": type(exc).__name__,
                         "error_detail": str(exc)[:500],
@@ -8765,10 +10880,89 @@ class ClaudeCodingTool(CodingTool):
                 scene=scene,
             )
 
+    def _degraded_create(
+        self,
+        *,
+        pinned_session_id: str,
+        fresh_prompt: str,
+        system_instruction: Optional[str],
+        excluded_providers: Optional[list],
+        total_timeout: Optional[int],
+        allowed_tools: Optional[list],
+        scene: Optional[str],
+        error: BaseException,
+        permission_mode: Optional[str] = None,
+        required_tools: Optional[list] = None,
+        required_skills: Optional[list] = None,
+    ) -> tuple:
+        """Open a new conversation under the key the caller pinned.
+
+        The key is kept, and the new conversation is recorded under it,
+        so a later round that holds the key finds THIS conversation
+        rather than starting from nothing again. The degradation is
+        audited: a task that quietly continued in a new conversation is
+        a task whose operator was told something the transcript does
+        not say.
+
+        Args:
+            pinned_session_id: The key the caller pinned.
+            fresh_prompt: The prompt the new conversation is opened with.
+            system_instruction: The system prompt for the new dispatch.
+            excluded_providers: Providers to skip on this call.
+            total_timeout: The dispatch's own timeout.
+            allowed_tools: The tools the dispatch may use.
+            scene: The workflow scene of this dispatch.
+            error: Why the resume could not be honoured.
+            permission_mode: The permission the run is to act under.
+            required_tools: The tools the task cannot be done without.
+            required_skills: The skills the task cannot be done without.
+
+        Returns:
+            The same ``(text, session_id)`` pair as
+            ``_run_interactive_resilient``.
+        """
+        text, used_sid = self._run_interactive_resilient(
+            fresh_prompt,
+            system_instruction,
+            session_id=pinned_session_id,
+            resume=False,
+            excluded_providers=excluded_providers,
+            total_timeout=total_timeout,
+            allowed_tools=allowed_tools,
+            scene=scene,
+            permission_mode=permission_mode,
+            required_tools=required_tools,
+            required_skills=required_skills,
+        )
+        observed = self._register_session_mapping(pinned_session_id, used_sid)
+        if self.logger:
+            self.logger.warning(
+                "coding_session_degraded_to_create",
+                f"the session {pinned_session_id} names no conversation "
+                f"this backend can re-open; the work continues in a new "
+                f"conversation under the same key",
+                data={
+                    "pinned_session_id": pinned_session_id,
+                    "observed_session_id": observed or used_sid,
+                    "degraded_to_create": True,
+                    "error": type(error).__name__,
+                    "error_detail": str(error)[:500],
+                    "provider": getattr(self, "current_call_provider", None),
+                    "scene": scene,
+                },
+            )
+        logger.warning(
+            "[SESSION DEGRADED TO CREATE] pinned=%s observed=%s error=%s: %s",
+            pinned_session_id, observed or used_sid,
+            type(error).__name__, str(error)[:200],
+        )
+        return text, observed or used_sid or pinned_session_id
+
     def _query_internal_m1(self, prompt, system_instruction, timeout,
                            *, start_time, prompt_len,
                            retry_count=0, excluded_providers=None,
-                           scene=None, resume_session=None):
+                           scene=None, resume_session=None,
+                           required_skills=None):
         # Resolve a caller's reusable-session opt-in here, once, at the
         # entry, exactly as ``_query_json_internal`` does. An explicit
         # ``resume_session`` is the provider-fallback recursion below
@@ -8882,6 +11076,7 @@ class ClaudeCodingTool(CodingTool):
                     allowed_tools=None,
                     scene=scene,
                     fallback_on_capacity_error=fallback_on_capacity_error,
+                    required_skills=required_skills,
                 )
                 if used_sid:
                     # A resume that fell back to a fresh session
@@ -8895,7 +11090,8 @@ class ClaudeCodingTool(CodingTool):
             # A pinned id wins over a random one: the caller chose it so
             # that the session this dispatch creates is the one a later
             # dispatch — in this process or the next — re-opens by name.
-            pinned_session_id = pinned_fresh or str(uuid.uuid4())
+            pinned_key = pinned_fresh or str(uuid.uuid4())
+            pinned_session_id = pinned_key
             text, _sid = self._run_interactive_resilient(
                 compacted_prompt, system_instruction,
                 session_id=pinned_session_id, resume=False,
@@ -8903,8 +11099,30 @@ class ClaudeCodingTool(CodingTool):
                 total_timeout=total_timeout,
                 allowed_tools=None,
                 scene=scene,
+                required_skills=required_skills,
             )
-            _remember(_sid or pinned_session_id)
+            # 2026-10-25 — a backend that mints the id of every
+            # conversation it creates makes the pinned key and the
+            # conversation two different ids, and only the CLI knows
+            # which conversation it opened. The mapping is recorded
+            # BEFORE the id is handed back, so a later dispatch that
+            # holds the key can find this conversation instead of
+            # starting a new one.
+            #
+            # A key that was invented here (the random uuid4) is not
+            # recorded: no later process can look it up, so the entry
+            # would be a line of litter in the mapping.
+            observed = (
+                self._register_session_mapping(pinned_key, _sid)
+                if pinned_fresh
+                else _sid
+            )
+            if observed:
+                # The dispatch continues in the conversation that
+                # really exists, so a provider switch resumes THAT one
+                # rather than the key it asked with.
+                pinned_session_id = observed
+            _remember(observed or pinned_session_id)
             return text
 
         # The session this call will dispatch into. Pinning the id here
@@ -9162,6 +11380,7 @@ class ClaudeCodingTool(CodingTool):
                     retry_count=next_retry, excluded_providers=new_excluded,
                     scene=scene,
                     resume_session=pinned_session_id,
+                    required_skills=required_skills,
                 )
             providers_tried = list(excluded_providers or [])
             if self.current_call_provider and self.current_call_provider not in providers_tried:
@@ -9420,7 +11639,8 @@ class ClaudeCodingTool(CodingTool):
     def query(self, prompt: str, system_instruction: Optional[str] = None,
               retries: int = 3, timeout: Optional[int] = None,
               model_type: Optional[str] = None,
-              scene: Optional[str] = None) -> str:
+              scene: Optional[str] = None,
+              required_skills: Optional[list] = None) -> str:
         """Run a subtask through Claude Code CLI.
 
         Args:
@@ -9435,6 +11655,12 @@ class ClaudeCodingTool(CodingTool):
                         instance's ``self.model`` is used as-is.
             scene: Optional per-call workflow scene override for provider
                    routing (e.g. ``"refiner"`` → high-tier chain).
+            required_skills: The skills the task cannot be done without.
+                A backend that cannot load one of them refuses the task
+                by name instead of running it without.  ``None`` means
+                the dispatch depends on nothing in particular -- which
+                is what every caller that says nothing has always
+                meant.
         """
         # 2026-11-04 — the deployment-level operator requirements go in
         # FIRST, before anything in this method can return.  The scripted
@@ -9474,6 +11700,7 @@ class ClaudeCodingTool(CodingTool):
             prompt, system_instruction, timeout,
             start_time=start_time, prompt_len=prompt_len,
             scene=scene,
+            required_skills=_resolve_required_skills(required_skills),
         )
 
     def query_json(self, prompt: str, system_instruction: Optional[str] = None,
@@ -9481,7 +11708,10 @@ class ClaudeCodingTool(CodingTool):
                    model_type: Optional[str] = None,
                    allowed_tools: Optional[list] = None,
                    scene: Optional[str] = None,
-                   excluded_providers: Optional[Iterable[str]] = None) -> dict:
+                   excluded_providers: Optional[Iterable[str]] = None,
+                   permission_mode: Optional[str] = None,
+                   required_tools: Optional[list] = None,
+                   required_skills: Optional[list] = None) -> dict:
         """Run a subtask through Claude Code CLI and parse the JSON response.
 
         model_type: per-call override ("complex" | "medium"). If set AND
@@ -9504,6 +11734,25 @@ class ClaudeCodingTool(CodingTool):
         and lets the retry choose a different one. ``None`` (default)
         and an empty collection both mean "exclude nobody" — the
         behaviour every existing caller sees.
+
+        permission_mode: per-call permission the run is to act under,
+        in the vocabulary the contract speaks (``default``,
+        ``acceptEdits``, ``plan``, ``bypassPermissions``). Each backend
+        answers that vocabulary in its own terms; a backend that has no
+        counterpart for the mode refuses the dispatch by name rather
+        than running it under the nearest permission it has. ``None``
+        (default) asks for nothing in particular, which is the
+        unattended permission every dispatch has run under.
+
+        required_tools: the tools the task cannot be done without. A
+        backend that does not have one of them refuses the task by
+        name.
+
+        required_skills: the skills the task cannot be done without. A
+        backend that cannot load one of them refuses the task by name.
+        ``None`` means the dispatch depends on nothing in particular,
+        unless the phase this call runs in has declared a dependency
+        -- then that declaration is what the dispatch carries.
         """
         # 2026-11-04 — the deployment-level operator requirements go in
         # FIRST, before anything in this method can return — see the
@@ -9534,9 +11783,9 @@ class ClaudeCodingTool(CodingTool):
         # 2026-09-13: per-call model_type no longer swaps the model —
         # model management is delegated to CC Switch. The scene kwarg
         # (forwarded below) is the per-call routing lever.
-        return self._query_json_internal(prompt, system_instruction, timeout, retry_count=0, excluded_providers=excluded, allowed_tools=allowed_tools, scene=scene)
+        return self._query_json_internal(prompt, system_instruction, timeout, retry_count=0, excluded_providers=excluded, allowed_tools=allowed_tools, scene=scene, permission_mode=permission_mode, required_tools=required_tools, required_skills=_resolve_required_skills(required_skills))
 
-    def _query_json_internal(self, prompt, system_instruction, timeout, retry_count=0, excluded_providers=None, allowed_tools=None, scene=None, resume_session=None, progress=None):
+    def _query_json_internal(self, prompt, system_instruction, timeout, retry_count=0, excluded_providers=None, allowed_tools=None, scene=None, resume_session=None, progress=None, permission_mode=None, required_tools=None, required_skills=None):
         # Resolve a caller's reusable-session opt-in here, once, at the
         # entry. An explicit ``resume_session`` is the provider-fallback
         # recursion below, and it wins outright: that path is switching
@@ -9725,6 +11974,9 @@ class ClaudeCodingTool(CodingTool):
                     allowed_tools=allowed_tools,
                     scene=scene,
                     fallback_on_capacity_error=fallback_on_capacity_error,
+                    permission_mode=permission_mode,
+                    required_tools=required_tools,
+                    required_skills=required_skills,
                 )
                 if used_sid:
                     session_id = used_sid
@@ -9740,14 +11992,34 @@ class ClaudeCodingTool(CodingTool):
                     total_timeout=total_timeout,
                     allowed_tools=allowed_tools,
                     scene=scene,
+                    permission_mode=permission_mode,
+                    required_tools=required_tools,
+                    required_skills=required_skills,
                 )
-                # The CLI may report an id other than the one pinned
-                # above. Only the reusable-session handle is told —
-                # ``pinned`` and ``session_id`` keep their existing
-                # meaning for the provider-fallback and format-retry
-                # paths, which are shared with callers that never opted
-                # into reuse.
-                _remember(resolved_sid)
+                # 2026-10-25 — the CLI may report an id other than the
+                # one pinned above, and the two paths below (the
+                # provider switch, the format retry) both RE-OPEN the
+                # session by name. Leaving them the pinned key would
+                # have them ask a backend that mints its own ids to
+                # re-open a conversation that does not exist.
+                #
+                # The mapping is recorded first, under the caller's own
+                # key, so a later process that holds the key finds
+                # this conversation. A key invented here (the random
+                # uuid4) is not recorded: no later process can look it
+                # up.
+                observed = (
+                    self._register_session_mapping(pinned_fresh, resolved_sid)
+                    if pinned_fresh
+                    else resolved_sid
+                )
+                if observed:
+                    session_id = observed
+                    pinned[0] = observed
+                # The reusable-session handle is told as well: the
+                # caller's loop has to be able to re-ask inside the
+                # conversation that actually exists.
+                _remember(observed or resolved_sid)
             try:
                 return parse_llm_json(response_text)
             except json.JSONDecodeError as exc:
@@ -9777,6 +12049,36 @@ class ClaudeCodingTool(CodingTool):
                 excluded_providers=excluded,
                 total_timeout=total_timeout,
                 allowed_tools=allowed_tools,
+                permission_mode=permission_mode,
+                required_tools=required_tools,
+                required_skills=required_skills,
+                # 2026-12-20 (VP-071) — the retry may not stay in this
+                # conversation, and the HINT only makes sense in THIS one:
+                # it names the turn that could not be parsed, and the
+                # conversation that produced it is the only one that
+                # holds that turn.
+                #
+                # An mcode account whose budget is gone rotates the
+                # dispatch onto another account, and that account keeps
+                # its OWN conversations — the one the hint was written
+                # for does not exist there. The hint would then describe
+                # a turn the model cannot see, and the model would be
+                # left guessing what the task was. A model guessing may
+                # answer a different question than the one it was asked.
+                #
+                # So the ORIGINAL TASK BOOK travels with the retry, as
+                # the shared retry layer's ``fresh_prompt``: it is what a
+                # conversation without history is given, the same
+                # contract the provider-switch branch above uses. The
+                # hint stays the prompt of the retry that DOES stay in
+                # this conversation — that one holds the turn, and
+                # re-sending the whole book there would pay for it
+                # twice.
+                #
+                # The claude path is untouched by this: it never rotates
+                # onto another account, and its resumed retry keeps
+                # sending the hint.
+                fresh_prompt=json_prompt,
                 # 2026-09-17 — this call previously omitted ``scene``, so
                 # the format retry silently fell back to the capacity-blind
                 # registry walk and could land on a completely different

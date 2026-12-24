@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -421,3 +422,141 @@ def read_llm_calls(plan_id: str) -> list:
             except json.JSONDecodeError:
                 continue  # tolerate a torn tail line from a crash
     return entries
+
+
+# ---------------------------------------------------------------------------
+# The legacy sub-agent ledger
+# ---------------------------------------------------------------------------
+
+
+class SubagentUsageError(RuntimeError):
+    """The sub-agent ledger cannot be written from what the run reported.
+
+    Raised when a run finished without a usage block, or with a count
+    the ledger cannot store. It is not a warning: a row of zeros says
+    the run was free, which is a different claim from "the run
+    reported nothing", and only one of the two is true.
+    """
+
+
+def subagent_metrics_db_path() -> Path:
+    """The path of the legacy sub-agent ledger.
+
+    The ``subagent_metrics.db`` file in the ``.pdt`` folder of the
+    home directory — the same path the shell hooks
+    write to (``coding_tool_hooks/post_tool_use.sh``). The home comes
+    from the environment, so a test can point the ledger somewhere
+    else than the operator's own.
+    """
+    return Path.home() / ".pdt" / "subagent_metrics.db"
+
+
+#: The schema of the legacy sub-agent ledger, exactly as
+#: ``coding_tool_hooks/init_metrics_db.sh`` creates it. The columns,
+#: their order and their types are the row contract that shell hook
+#: writes to, so a row written here is a row its readers can read.
+_SUBAGENT_USAGE_DDL = (
+    "CREATE TABLE IF NOT EXISTS subagent_token_usage ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "task_type TEXT NOT NULL, "
+    "task_summary TEXT, "
+    "input_tokens INTEGER NOT NULL, "
+    "output_tokens INTEGER NOT NULL, "
+    "started_at TIMESTAMP NOT NULL, "
+    "ended_at TIMESTAMP NOT NULL"
+    ")",
+    "CREATE INDEX IF NOT EXISTS idx_task_type "
+    "ON subagent_token_usage(task_type)",
+    "CREATE INDEX IF NOT EXISTS idx_started_at "
+    "ON subagent_token_usage(started_at)",
+)
+
+
+def record_subagent_usage_row(
+    *,
+    usage: Optional[Dict[str, Any]],
+    task_type: str,
+    task_summary: str,
+    started_at: str,
+    ended_at: str,
+) -> bool:
+    """Write one row into the legacy sub-agent ledger.
+
+    The ledger is the one the claude CLI's PostToolUse hook writes to
+    (the ``subagent_metrics.db`` file in the home directory's ``.pdt``
+    folder). A backend whose CLI runs no such
+    hook leaves no row behind, so the backend that needs one writes it
+    here — from the run's own usage.
+
+    The values are the run's. Nothing is invented and nothing is
+    zeroed: a run that reported no usage is refused by name, because
+    a row of zeros would say the run was free, and that is a
+    different claim.
+
+    A ledger that cannot be written is counted
+    (:func:`sink_failure_count`) rather than raised: the ledger is a
+    side channel, and a full disk must not fail a run that already
+    happened.
+
+    Args:
+        usage: The usage the run reported.
+        task_type: The kind of task the run was.
+        task_summary: What the run was asked to do.
+        started_at: When the run started, in UTC.
+        ended_at: When the run ended, in UTC.
+
+    Returns:
+        ``True`` when the row was written, ``False`` when the ledger
+        could not be written.
+
+    Raises:
+        SubagentUsageError: When the run reported no usage, or a count
+            the ledger cannot store.
+    """
+    if not isinstance(usage, dict):
+        raise SubagentUsageError(
+            "the run reported no usage, so the sub-agent ledger cannot "
+            "be written: a row of zeros would say the run was free"
+        )
+
+    counts: Dict[str, int] = {}
+    for field in ("input_tokens", "output_tokens"):
+        value = usage.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SubagentUsageError(
+                f"the run reported no {field} in its usage, so the "
+                "sub-agent ledger cannot be written"
+            )
+        counts[field] = int(value)
+
+    path = subagent_metrics_db_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path))
+    except Exception:
+        _count_sink_failure()
+        return False
+
+    try:
+        for statement in _SUBAGENT_USAGE_DDL:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO subagent_token_usage (task_type, task_summary, "
+            "input_tokens, output_tokens, started_at, ended_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                str(task_type),
+                str(task_summary),
+                counts["input_tokens"],
+                counts["output_tokens"],
+                str(started_at),
+                str(ended_at),
+            ),
+        )
+        conn.commit()
+    except Exception:
+        _count_sink_failure()
+        return False
+    finally:
+        conn.close()
+    return True

@@ -113,6 +113,11 @@ NORMAL_ID = "20261024-vp-quota-normal"
 #: list must not show it.
 CRASH_ID = "20261024-vp-quota-crash"
 
+#: A plan of ANOTHER tree: it exists in the state database the listing
+#: reads, and there is no directory for it under this instance's plans
+#: root.  It is the shape a foreign state database has.
+FOREIGN_PLAN_ID = "20261024-vp-quota-foreign-tree"
+
 #: A plan the state database knows, whose artifacts have not been
 #: written yet: the directory is in the tree, the plan artifact is not.
 KNOWN_TO_DB_ID = "20261024-vp-quota-known-to-db"
@@ -1053,13 +1058,21 @@ def test_the_plans_list_refuses_instead_of_answering_an_empty_array_when_the_dat
         _write_plan_dir(plans_dir, plan_id)
 
     # The state database EXISTS — so the listing reads its phases — but
-    # it holds no row for any of the plans on disk.  That is the other
-    # instance's database.
+    # the only plan row it holds belongs to ANOTHER tree.  That is the
+    # other instance's database: it knows plans, and knows none of them
+    # here.
+    #
+    # The row has to be there.  A database that holds NO plan row at
+    # all describes nobody's plans, so the listing answers it from the
+    # tree instead of refusing — that is the fresh-instance case, pinned
+    # by ``backend/tests/api/test_plans_listing_data_plane.py``.  An
+    # empty database would therefore NOT reproduce the refusal this case
+    # is about: it would answer 200 with the tree's plans.
     db_path = server._state_db_path()
-    _seed_state_db(db_path, ())
+    _seed_state_db(db_path, ((FOREIGN_PLAN_ID, "ready", "not_started"),))
     assert db_path.exists(), (
-        "this case is about a state database that holds nothing; the file "
-        "must exist"
+        "this case is about a state database that holds another tree's "
+        "plan; the file must exist"
     )
 
     client = _client()
@@ -1085,7 +1098,7 @@ def test_the_plans_list_refuses_instead_of_answering_an_empty_array_when_the_dat
         f"the refusal must name the inode of the database that was asked; "
         f"got {source!r}"
     )
-    assert source.get("row_count") == 0, (
+    assert source.get("row_count") == 1, (
         f"the refusal must say how many rows that database held; got "
         f"{source!r}"
     )

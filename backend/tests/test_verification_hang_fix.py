@@ -85,7 +85,7 @@ class _MinimalSubAgent(VerificationSubAgent):
         # (2026-09-13: flat cap, no QUERY_ABANDON_GRACE_SECONDS.)
         self.HARD_WALL_CLOCK_CAP_SECONDS = 2
 
-    def _build_prompt(self, vp_node, attempt):
+    def _build_prompt(self, vp_node, attempt, narrowing=None):
         return "prompt"
 
     def _write_log(self, log_path, event, payload):

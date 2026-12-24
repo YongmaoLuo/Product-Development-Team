@@ -5,18 +5,22 @@ What this covers
 A plan that really ended in failure is **announced**: the terminal
 write the verification loop makes when the chain ends
 (``_persist_verification_terminal(..., chain_ending=True)``) leaves a
-``failure_review.json`` sidecar behind and a pending decision in the
-HITL store.  The announcement is only worth something if a human can
-find it, read it and answer it, so this case drives the whole chain:
+``failure_review.json`` sidecar behind — a **record** of what went
+wrong, not a question somebody has to answer.  The announcement is only
+worth something if a human can find it and read it, so this case drives
+the whole chain:
 
-* the waiting row shows the problem and the suggestion, and offers the
-  answer — and nothing else (a failure review has no deadline to push
-  out and no wait to terminate, so 延长 / 终止 are not offered);
-* the answer settles the decision, and the row is gone;
 * the plan's own card is drawn in the panel's one list, with the group
-  and the phase the server named;
-* the plan's own detail carries the same paragraph, and the read-only
-  endpoint answers with the four recorded fields.
+  and the phase the server named, and the card carries the
+  announcement's own two sentences;
+* the record is **not** a question: the panel draws no waiting row for
+  it, and the decision store holds no failure-review decision;
+* while the plan is still in a failure phase, the plan's own detail
+  carries the record as its **first** section and the read-only
+  endpoint answers with the recorded fields;
+* and once the plan leaves the failure phase, the record stops
+  counting: the detail carries no review any more, and the read-only
+  endpoint says there is no such review.
 
 The seams this file drives
 --------------------------
@@ -24,8 +28,10 @@ The seams this file drives
   (``server._persist_verification_terminal``), not
   ``failure_review.announce_failure`` called by hand: what is under
   test is the chain, and the announcement is one link of it;
-* the **decision** is answered through the panel, which posts to the
-  HITL answer endpoint with the decision id the waiting row carries;
+* the **plan leaves the failure phase** through the panel's own
+  「重新排队执行」 button — the operator's own command
+  (``POST /api/plan/{id}/scheduler/start``), **clicked** rather than
+  called;
 * the **read model** is the scheduler's own (``GET /api/scheduler/state``)
   and the plan's own detail (``GET /api/scheduler/plan/{id}/detail``);
 * the **executor** is a stand-in (``PDT_EXECUTOR_CMD``) and the
@@ -45,7 +51,8 @@ for something the tree does not have:
    the problem and the suggestion in the announcement's own words
    (``backend/routes/scheduler.py`` → ``_failure_review_section``).  So
    the case asks the detail for that section and asserts on what it
-   finds.
+   finds — **while the plan is still in a failure phase**, because a
+   record about a failure the plan has left is not handed out as one.
 2. The plan's wording asks for a ``.scheduler-plan-card`` of a plan
    that is in the **failed** phase.  The panel has **one** list now:
    every plan it knows about is one card in ``#scheduler-plan-list``,
@@ -563,6 +570,25 @@ from playwright.sync_api import sync_playwright
 
 BROWSER_TIMEOUT_MS = __BROWSER_TIMEOUT_MS__
 
+#: One read through the page's own ``fetch``: the guard header the
+#: backend demands, the status it answered with, and the body it
+#: answered with.  Asked the way the page asks, so every read here
+#: carries the header.
+READ_JSON = """
+async (request) => {
+    const headers = (typeof REQUEST_GUARD_HEADERS !== "undefined")
+        ? REQUEST_GUARD_HEADERS
+        : {"X-PDT-Request": "1"};
+    const res = await fetch(
+        String(request.path).replace("{plan}", encodeURIComponent(request.planId)),
+        {headers: {...headers, "Content-Type": "application/json"}}
+    );
+    let body = null;
+    try { body = await res.json(); } catch (err) { body = null; }
+    return {status: res.status, body: body};
+}
+"""
+
 
 def browser_executable():
     """A Chromium already installed under the Playwright cache.
@@ -642,6 +668,18 @@ def run(url, plan_id, waiting_shot, detail_shot):
                     #    phase on its header, worded as the panel words a
                     #    phase everywhere else: 「the label（the raw phase）」.
                     #    The card is opened the way an operator opens it.
+                    #
+                    #    (2026-12-23, base 合并)：卡片**先**开 —— 取 base
+                    #    的次序。HEAD 侧把「等待行」放在卡片之前，base 侧把
+                    #    卡片放在第一位。失败复盘现在是**记录**：面板上没有
+                    #    它的问题可等，所以「先看见卡片、再看它有没有问题」
+                    #    才是面板真实的次序。HEAD 侧那一组等待行的断言（等
+                    #    待行给出问题、给出答案框、且不给出 延长 / 终止）
+                    #    由下面第 2 步的「根本没有等待行」蕴含：没有行，就
+                    #    没有答案框，也没有 延长 / 终止 可点。HEAD 要的「它
+                    #    还算数的时候的 detail 与只读端点」由第 3 步承担 ——
+                    #    base 的世界里，「还算数」的时刻是「计划还在失败
+                    #    相位」。
                     page.wait_for_selector(card, timeout=BROWSER_TIMEOUT_MS)
                     payload["span_order"] = page.eval_on_selector(
                         "#scheduler-plan-list",
@@ -704,46 +742,85 @@ def run(url, plan_id, waiting_shot, detail_shot):
                     )
                     page.screenshot(path=detail_shot, full_page=True)
 
-                    # 3. The plan's own detail: the paragraph the
-                    #    announcement wrote, in a block of its own.  The
-                    #    panel asks this question when the operator opens
-                    #    a plan, and the failure review is one of the
-                    #    sections of that answer — the **first** one,
-                    #    because it is the thing the operator has to act
-                    #    on.  Asked the way the page asks, with the
-                    #    guard header the backend demands.
-                    payload["plan_detail"] = page.evaluate(
-                        """async (planId) => {
-                            const headers = (typeof REQUEST_GUARD_HEADERS !== "undefined")
-                                ? REQUEST_GUARD_HEADERS
-                                : {"X-PDT-Request": "1"};
-                            const res = await fetch(
-                                `/api/scheduler/plan/${encodeURIComponent(planId)}/detail`,
-                                {headers: {...headers, "Content-Type": "application/json"}},
-                            );
-                            let body = null;
-                            try { body = await res.json(); } catch (err) { body = null; }
-                            return {status: res.status, body: body};
-                        }""",
-                        plan_id,
+                    # 3. The plan's own detail and the read-only
+                    #    endpoint, asked **while the plan is still in a
+                    #    failure phase**.
+                    #
+                    #    (2026-12-23, base 合并)：两侧的这两个读取都留下。
+                    #    base 侧要的是「记录能被读到」——失败复盘那段话当时
+                    #    就写在 detail 的**第一个** section 里，只读端点当
+                    #    时答得出它的那几个字段；HEAD 侧要的是「在它还算数
+                    #    的时候读」。base 之后（失败复盘是记录、不再建决
+                    #    策）没有「问题」了，同一个时刻的说法变成「计划还
+                    #    在失败相位」—— 两种说法指的是同一个时刻，所以两
+                    #    个读取都做，键名取 HEAD 的（``plan_detail_pending``
+                    #    / ``review_pending``）。
+                    #    读法用 READ_JSON（HEAD 的那一个）：base 把同一段
+                    #    JS inline 了两遍，READ_JSON 就是它的通式 —— 护栏
+                    #    头照旧，问法照旧是页面自己的问法。
+                    payload["plan_detail_pending"] = page.evaluate(
+                        READ_JSON,
+                        {
+                            "planId": plan_id,
+                            "path": "/api/scheduler/plan/{plan}/detail",
+                        },
+                    )
+                    payload["review_pending"] = page.evaluate(
+                        READ_JSON,
+                        {
+                            "planId": plan_id,
+                            "path": "/api/plan/{plan}/failure-review",
+                        },
                     )
 
-                    # 4. The read-only endpoint, asked the way the page
-                    #    asks: with the guard header the backend demands.
-                    payload["review"] = page.evaluate(
-                        """async (planId) => {
+                    # 4. The plan leaves the failure phase — and the
+                    #    record stops counting with it.
+                    #
+                    #    (2026-12-23, base 合并)：HEAD 侧这一步是「回答那
+                    #    个问题」—— base 之后没有问题了：失败复盘是记录，
+                    #    面板上不给它答案框，「回答」这条路整个不存在（合
+                    #    并后的文件里也就没有答案框可填了）。同一件事在
+                    #    base 的世界里是「计划离开了失败相位」：记录只在计
+                    #    划还在失败相位的时候算数，一离开就不再交出来（第
+                    #    6 步断言的就是这个）。
+                    #
+                    #    让计划离开失败相位的是**它自己失败相位的那枚按
+                    #    钮** ——「重新排队执行」，面板给失败的计划的正是
+                    #    这一枚，命令是 ``POST /api/plan/{id}/scheduler/
+                    #    start``。按钮是**点**的，不是调用的：被点的那个
+                    #    元素就是面板画出来的那一枚。
+                    start_button = (
+                        "#scheduler-plan-list "
+                        ".scheduler-action[data-plan='{0}'][data-action='start']"
+                    ).format(plan_id)
+                    with page.expect_response(
+                        lambda r: (
+                            "/api/plan/{0}/scheduler/start".format(plan_id) in r.url
+                            and r.request.method == "POST"
+                        ),
+                        timeout=BROWSER_TIMEOUT_MS,
+                    ) as answered:
+                        page.click(start_button)
+                    payload["start_response_status"] = answered.value.status
+                    payload["start_response_body"] = answered.value.text()
+                    # The command is carried out before it answers, so the
+                    # phase has moved by the time the answer comes — but
+                    # the reads below have to see it, and the wait is on
+                    # the answer itself: the read-only endpoint says 404
+                    # exactly when the record has stopped counting.
+                    page.wait_for_function(
+                        """async (arg) => {
                             const headers = (typeof REQUEST_GUARD_HEADERS !== "undefined")
                                 ? REQUEST_GUARD_HEADERS
                                 : {"X-PDT-Request": "1"};
                             const res = await fetch(
-                                `/api/plan/${encodeURIComponent(planId)}/failure-review`,
+                                `/api/plan/${encodeURIComponent(arg.planId)}/failure-review`,
                                 {headers: {...headers, "Content-Type": "application/json"}},
                             );
-                            let body = null;
-                            try { body = await res.json(); } catch (err) { body = null; }
-                            return {status: res.status, body: body};
+                            return res.status === 404;
                         }""",
-                        plan_id,
+                        arg={"planId": plan_id},
+                        timeout=BROWSER_TIMEOUT_MS,
                     )
 
                     # 5. The decisions, read through the page's own api().
@@ -763,6 +840,47 @@ def run(url, plan_id, waiting_shot, detail_shot):
                             }));
                         }""",
                         plan_id,
+                    )
+
+                    # 6. The plan's own detail, asked again **after** the
+                    #    plan left the failure phase.  The record does
+                    #    not count any more: the review is not a section
+                    #    of the detail, and the detail carries no record
+                    #    of it.  The panel asks this question when the
+                    #    operator opens a plan, and it is asked the way
+                    #    the page asks, with the guard header the backend
+                    #    demands.
+                    #
+                    #    (2026-12-23, base 合并)：base 侧在**计划离开失败
+                    #    相位之前**读同一个端点，要看的是失败复盘那段话
+                    #    当时就写在 detail 的**第一个** section 里。合并后
+                    #    这一读在离开之后（离开之后 detail 不该再带着复
+                    #    盘），base 要的那一份「离开之前的 detail」由第 3
+                    #    步的 ``plan_detail_pending`` 承担：同一个端点的两
+                    #    个时刻，一个在计划还在失败相位的时候，一个在它
+                    #    离开之后。
+
+                    payload["plan_detail"] = page.evaluate(
+                        READ_JSON,
+                        {
+                            "planId": plan_id,
+                            "path": "/api/scheduler/plan/{plan}/detail",
+                        },
+                    )
+
+                    # 7. The read-only endpoint, asked the way the page
+                    #    asks: with the guard header the backend demands.
+                    #
+                    #    (2026-12-23, base 合并)：base 侧在计划**离开失败
+                    #    相位之前**读这一个只读端点；合并后这一次在离开
+                    #    之后（记录已经不算数了，端点就该说没有），离开
+                    #    之前的那一次由第 3 步的 ``review_pending`` 承担。
+                    payload["review"] = page.evaluate(
+                        READ_JSON,
+                        {
+                            "planId": plan_id,
+                            "path": "/api/plan/{plan}/failure-review",
+                        },
                     )
                 except Exception:
                     # The page as it stood when the step failed: the
@@ -1041,7 +1159,11 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
         #    review's **own** section, not some other section that
         #    happens to say the same words, and it has to carry the
         #    announcement's own two sentences.
-        detail = payload.get("plan_detail") or {}
+        #
+        #    It is read **while the plan is still in a failure phase**:
+        #    the record is shown only then, so this is the one moment
+        #    the panel hands it out.
+        detail = payload.get("plan_detail_pending") or {}
         assert int(detail.get("status") or 0) == 200, (
             "the plan's own detail answered "
             f"{detail.get('status')!r}, not 200: {detail!r}{context}"
@@ -1078,8 +1200,9 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
             f"{review_record!r}{context}"
         )
 
-        # 5. The read-only endpoint answers with the four fields.
-        review = payload.get("review") or {}
+        # 5. The read-only endpoint answers with the four fields — while
+        #    the plan is still in a failure phase.
+        review = payload.get("review_pending") or {}
         assert int(review.get("status") or 0) == 200, (
             f"the failure-review endpoint answered "
             f"{review.get('status')!r}, not 200: {review!r}{context}"
@@ -1103,7 +1226,43 @@ def test_failure_review_hitl_end_to_end(tmp_path, monkeypatch) -> None:
             f"{SUGGESTION!r}: {body!r}{context}"
         )
 
-        # 6. The two screenshots are on disk, and they are not empty.
+        # 6. And the plan's leaving the failure phase retires the record.
+        #    The record is handed out only while the plan is still in a
+        #    failure phase; once the plan has left it, the record is
+        #    about a state the plan is no longer in.  So the plan's own
+        #    detail must not carry it as a section, must not carry its
+        #    record either, and the read-only endpoint must say there is
+        #    no such review.  A panel that kept a retired record on it
+        #    would be showing the operator a failure the plan has left
+        #    behind.
+        settled_detail = payload.get("plan_detail") or {}
+        assert int(settled_detail.get("status") or 0) == 200, (
+            "the plan's own detail answered "
+            f"{settled_detail.get('status')!r}, not 200: "
+            f"{settled_detail!r}{context}"
+        )
+        settled_body = settled_detail.get("body") or {}
+        settled_kinds = [
+            str(part.get("kind") or "")
+            for part in (settled_body.get("sections") or [])
+            if isinstance(part, dict)
+        ]
+        assert "failure_review" not in settled_kinds, (
+            "the retired failure review is still a section of the plan's "
+            f"own detail: {settled_kinds!r}{context}"
+        )
+        assert not settled_body.get("failure_review"), (
+            "the retired failure review is still carried by the plan's "
+            f"own detail: {settled_body!r}{context}"
+        )
+        settled_review = payload.get("review") or {}
+        assert int(settled_review.get("status") or 0) == 404, (
+            "the failure-review endpoint answered "
+            f"{settled_review.get('status')!r}, not 404, after the plan "
+            f"left the failure phase: {settled_review!r}{context}"
+        )
+
+        # 7. The two screenshots are on disk, and they are not empty.
         for shot in (waiting_shot, detail_shot):
             assert shot.exists(), (
                 f"the screenshot was not written: {shot}{context}"

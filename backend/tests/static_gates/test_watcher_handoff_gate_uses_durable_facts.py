@@ -43,6 +43,18 @@ the source: the skip log is the only trace an operator gets for a plan
 that stopped without a verification round, so deleting it is a silent
 regression of the same incident's second half.
 
+The fifth check is the behavioural half of the same contract
+-------------------------------------------------------------
+The four above read the source.  The fifth drives the watcher: it
+starts a real executor, holds the log housekeeping open, and asks
+whether the run learns its executor's exit status while the log is
+still being finished -- because a run whose process is gone but whose
+verdict is not published yet is a run the watchdog reads as dead.  That
+window is the one the watcher opens when it publishes the exit status
+too late, and no source scan can see it: the source says "publish the
+exit status when ``wait()`` returns", and ``wait()`` returns when the
+*log* is complete, not when the child is reaped.
+
 The gate follows the code, not the file path
 ---------------------------------------------
 ``tests.app_source.find_def`` locates the module that owns
@@ -55,7 +67,10 @@ call in it is collected, together with its ancestor chain.
 from __future__ import annotations
 
 import ast
+import json
 import sys
+import threading
+import time
 from pathlib import Path
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
@@ -225,4 +240,276 @@ def test_skip_log_key_is_still_in_the_source():
     assert _SKIP_LOG_KEY in source, (
         f"the {_SKIP_LOG_KEY!r} log key is gone from {path} -- a skipped "
         "hand-off must leave a structured trace"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. The exit status is published when it is known
+# ---------------------------------------------------------------------------
+#
+# The other half of the same contract, and the half that is behavioural.
+#
+# The three gates above read the source and ask whether the hand-off is
+# guarded on facts that survive a drift.  This one drives the watcher and
+# asks whether the run ever *learns* the fact it is waiting for.
+#
+# The window
+# ----------
+# ``_BoundedLogPopen.wait()`` reaps the child first and only then does
+# the log housekeeping: join the pump (bounded at five seconds -- a
+# descendant that inherited the pipe keeps it open for all of it) and
+# stop the guardian.  The run's parent used to publish "the exit status
+# is known" *after* ``wait()`` returned -- that is, after the
+# housekeeping.
+#
+# The v11 contract assumed the opposite: its own comment says
+# ``process.wait()`` "returns the instant the executor exits".  It does
+# not -- the override makes it return when the *log* is complete.  So
+# for the length of the housekeeping the run still said ``running``
+# while its process was already gone, and that is exactly what the
+# executor watchdog reads as "the executor died": it probes the pid,
+# the pid is gone, it fires ``_mark_failed_dead``.
+#
+# The judgement was wrong twice over.  The run had not died -- it had
+# exited.  And the verdict was on its way -- the parent was about to
+# write it.  The judge's placeholder cost the run its pid (the crash
+# branch takes the pid with it) and forced the routing phase to
+# ``failed``, and the settled progress payload then answered "no
+# executor ever ran" for a run that had run.
+#
+# The contract
+# ------------
+# The exit status is published when it becomes knowable -- at the reap --
+# so the watchdog stands down while the log is still being finished.
+
+
+def _make_watch_state_db(tmp_path: Path) -> Path:
+    """A hermetic ``state.db`` for the watcher run."""
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+
+    db_path = tmp_path / "state.db"
+    conn = open_db(db_path)
+    migrate(conn)
+    conn.close()
+    return db_path
+
+
+def _seed_watch_plan(db_path: Path, plan_id: str, project_dir: Path) -> None:
+    """Insert the routing / execution rows a start needs."""
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+
+    from tests.fixtures.authority_harness import insert_plan_routing_row
+
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase="queued",
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps(
+                {
+                    "status": "pending",
+                    "round": 0,
+                    "max_rounds": 3,
+                    "stop_reason": None,
+                }
+            ),
+            last_updated="2026-12-16T00:00:00",
+            updated_at="2026-12-16T00:00:00Z",
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO plan_execution "
+            "(plan_id, attempt_count, project_dir, stop_reason, task_progress, "
+            " next_run_at, card_state, flags, exec_pid, exec_status, "
+            " started_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                plan_id, 0, str(project_dir), None,
+                json.dumps({"tasks": {}}),
+                None, "{}", "{}", None, "not_started", None,
+                "2026-12-16T00:00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_the_watchdog_does_not_read_a_finished_run_as_a_dead_run(
+    tmp_path, monkeypatch
+):
+    """A run whose process is gone but whose verdict is not out is alive.
+
+    The executor is a real child, and the log housekeeping is held open
+    on purpose: that is the window the bug lives in, and holding it open
+    makes the assertion about it deterministic instead of a race that
+    only shows up under load.
+    """
+    # ``server`` first: it seeds ``sys.modules['server']`` and then wires
+    # the ``routes`` package, and ``routes.execution`` late-binds back
+    # into it.
+    import server
+    from bounded_log import RotatingLogSink
+    from routes.execution import _BoundedLogPopen
+
+    plan_id = "watcher-exit-status-plan"
+    plans_dir = tmp_path / "plans"
+    plan_dir = plans_dir / plan_id
+    plan_dir.mkdir(parents=True)
+    (plan_dir / "tasks.json").write_text(
+        json.dumps({"tasks": [{"id": "1", "title": "t", "depends_on": []}]}),
+        encoding="utf-8",
+    )
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+
+    db_path = _make_watch_state_db(tmp_path)
+    _seed_watch_plan(db_path, plan_id, project_dir)
+
+    monkeypatch.setenv("PDT_PLANS_DIR", str(plans_dir))
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
+    monkeypatch.setattr(server, "PLANS_DIR", plans_dir)
+    monkeypatch.setattr(server, "_state_db_path", lambda *a, **k: db_path)
+    monkeypatch.setattr(
+        server, "_reject_if_placeholder_prd", lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "state_machine.db.archive_scan.classify_plan",
+        lambda *a, **k: "active",
+    )
+    monkeypatch.setattr(server, "_refresh_usage_report", lambda *a, **k: None)
+    monkeypatch.setattr(
+        server,
+        "_count_unfinished_tasks",
+        lambda *a, **k: {
+            "total": 0,
+            "pending_or_unstarted": 0,
+            "failed": 0,
+            "unfinished_ids": [],
+        },
+    )
+    monkeypatch.setattr(
+        server, "_run_auto_verification_loop", lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        server, "_settle_phase_after_verification_loop", lambda *a, **k: None,
+    )
+
+    class _FakePlanState:
+        """Stands in for ``server.PlanState`` -- the name the route uses."""
+
+        def __init__(self, plan_dir_arg):
+            self.plan_dir = plan_dir_arg
+
+        def reload(self):
+            pass
+
+        def transition_to(self, phase):
+            pass
+
+        def force_set_phase(self, phase):
+            pass
+
+    monkeypatch.setattr(server, "PlanState", _FakePlanState)
+
+    housekeeping_started = threading.Event()
+    housekeeping_release = threading.Event()
+
+    class _SlowLogProcess(_BoundedLogPopen):
+        """The real bounded-log process, with a slow log housekeeping.
+
+        The child is really started and really reaped -- only the log
+        finishing is held open, which is the part the bug is about.
+        """
+
+        def _start_guardian(self, log_sink):
+            # No guardian: this test is about the parent's own timing,
+            # and the guardian is a helper process that would only add
+            # noise.
+            return None
+
+        def _join_pump(self):
+            housekeeping_started.set()
+            housekeeping_release.wait(timeout=60)
+
+        def _stop_guardian(self):
+            pass
+
+    log_path = plan_dir / "executor.log"
+
+    def _spawn(**_kwargs):
+        sink = RotatingLogSink(log_path)
+        return _SlowLogProcess([sys.executable, "-c", "pass"], log_sink=sink), log_path
+
+    monkeypatch.setattr(server, "_spawn_executor_subprocess", _spawn)
+
+    captured: list = []
+    monkeypatch.setattr(
+        server, "_run_in_plan_ctx", lambda plan_id_arg, fn: captured.append(fn),
+    )
+
+    server._execution_state.pop(plan_id, None)
+    watcher_error: list = []
+
+    def _run_watcher() -> None:
+        try:
+            captured[0]()
+        except BaseException as exc:  # noqa: BLE001 - reported, not hidden
+            watcher_error.append(exc)
+
+    try:
+        server.start_execution(
+            plan_id,
+            server.StartExecutionRequest(project_dir=str(project_dir)),
+        )
+        deadline = time.monotonic() + 10.0
+        while not captured and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert captured, "the execution watcher never handed over"
+
+        thread = threading.Thread(target=_run_watcher, daemon=True)
+        thread.start()
+        try:
+            assert housekeeping_started.wait(timeout=60), (
+                "the run never reached the log housekeeping -- the executor "
+                "was never reaped, so there is no window to judge"
+            )
+            state = server._execution_state[plan_id]
+
+            # The watchdog's own probe, at the moment the watchdog would
+            # run: the process is gone and the run has not published its
+            # verdict yet.
+            server._lazy_check_execution(plan_id)
+
+            assert state.get("status") == "running", (
+                "the watchdog judged a run whose exit status was already "
+                f"known to be dead: status={state.get('status')!r} "
+                f"stop_reason={state.get('stop_reason')!r}"
+            )
+            assert state.get("pid") is not None, (
+                "the watchdog took the pid of a run that had exited -- a "
+                "settled run then answers 'no executor ever ran'"
+            )
+            assert state.get("executor_finished_cleanly") is True, (
+                "the run never learned its executor's exit status: it is "
+                "published only after the log housekeeping, so the whole "
+                "housekeeping reads as 'the process died'"
+            )
+        finally:
+            housekeeping_release.set()
+            thread.join(timeout=60)
+    finally:
+        server._execution_state.pop(plan_id, None)
+
+    assert not watcher_error, (
+        f"the watcher raised: {watcher_error[0]!r}"
     )

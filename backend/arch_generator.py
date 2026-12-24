@@ -30,7 +30,13 @@ import logging
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from coding_tool import CodingTool, JsonSession, query_in_session
+from coding_tool import (
+    CodingTool,
+    JsonSession,
+    query_in_session,
+    require_skills,
+)
+from harness.mcode import MCODE_WORKFLOW_SKILL_BY_PHASE
 from plan_sessions import KEY_ARCH, persist_session
 from repo_fact_check import (
     REPO_FACT_VERIFICATION_REQUIREMENT,
@@ -54,6 +60,14 @@ ARCH_FACT_DOC_TYPE = "arch"
 #: Recorded as ``skipped_reason`` when there is no repository to check
 #: against (no ``repo_root``, or the plan directory itself).
 SKIP_REASON_NO_REPO_ROOT = "no_repo_root"
+
+#: The repository skill this phase cannot be done without.
+#:
+#: The architecture design is written against the repository's own
+#: ``.claude/skills/arch-design`` material, and the name is quoted from
+#: the workflow's table rather than written out here, so the list of
+#: names lives in exactly one place.
+REQUIRED_SKILLS = (MCODE_WORKFLOW_SKILL_BY_PHASE["architecture"],)
 
 
 ARCH_SYSTEM_PROMPT = """你是一位资深系统架构师。根据已批准的 PRD 文档，生成系统架构设计文档。
@@ -260,15 +274,19 @@ class ArchGenerator:
 
         if self.self_review_enabled:
             try:
-                report = run_doc_self_review(
-                    doc_content=arch_md,
-                    doc_type="arch",
-                    coding_tool=self.coding_tool,
-                    upstream_content=self._load_prd(),
-                    upstream_label="prd",
-                    extra_review_context=extra_review_context,
-                    session=session,
-                )
+                # The self-review audits -- and may rewrite -- the very
+                # document this phase produced, so it is part of the
+                # phase's work and carries the phase's requirement.
+                with require_skills(required_skills=REQUIRED_SKILLS):
+                    report = run_doc_self_review(
+                        doc_content=arch_md,
+                        doc_type="arch",
+                        coding_tool=self.coding_tool,
+                        upstream_content=self._load_prd(),
+                        upstream_label="prd",
+                        extra_review_context=extra_review_context,
+                        session=session,
+                    )
             except Exception as exc:  # noqa: BLE001 — mandatory path
                 log.warning(
                     "arch_generator self-review raised %s: %s; "
@@ -551,10 +569,11 @@ class ArchGenerator:
             "Return ONLY the regenerated markdown document; do NOT include "
             "any prose, explanation, or markdown fence around the output."
         )
-        regenerated = self.coding_tool.query(
-            prompt=prompt,
-            system_instruction=ARCH_SYSTEM_PROMPT,
-        )
+        with require_skills(required_skills=REQUIRED_SKILLS):
+            regenerated = self.coding_tool.query(
+                prompt=prompt,
+                system_instruction=ARCH_SYSTEM_PROMPT,
+            )
         return regenerated
 
     # ------------------------------------------------------------------
@@ -604,11 +623,12 @@ PRD 文档：
 仓库事实核验（CRITICAL）：
 {REPO_FACT_VERIFICATION_REQUIREMENT}"""
 
-        arch_content = query_in_session(
-            self.coding_tool, session,
-            prompt=prompt,
-            system_instruction=ARCH_SYSTEM_PROMPT,
-        )
+        with require_skills(required_skills=REQUIRED_SKILLS):
+            arch_content = query_in_session(
+                self.coding_tool, session,
+                prompt=prompt,
+                system_instruction=ARCH_SYSTEM_PROMPT,
+            )
 
         # Validate: if no decision points found, re-generate with explicit format
         import re
@@ -631,11 +651,12 @@ PRD 文档：
 1. 严格遵循 PRD 中的约束与 scope，不要引入 PRD 未指定的组件。
 2. 决策点数量根据 PRD 实际范围调整，通常 3-7 个，不要硬凑。
 3. 不要输出概览或摘要，直接输出完整的架构设计文档。"""
-            arch_content = query_in_session(
-                self.coding_tool, session,
-                prompt=retry_prompt,
-                system_instruction=ARCH_SYSTEM_PROMPT,
-            )
+            with require_skills(required_skills=REQUIRED_SKILLS):
+                arch_content = query_in_session(
+                    self.coding_tool, session,
+                    prompt=retry_prompt,
+                    system_instruction=ARCH_SYSTEM_PROMPT,
+                )
 
         return arch_content
 

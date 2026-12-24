@@ -1226,7 +1226,7 @@ async def test_watchdog_kill_then_retry_passes(tmp_path, monkeypatch):
         async def _self_heal(self, *args, **kwargs):
             return "noop"
 
-        def _build_prompt(self, vp_node, attempt):
+        def _build_prompt(self, vp_node, attempt, narrowing=None):
             return "prompt"
 
         def _write_log(self, log_path, event, payload):
@@ -1332,7 +1332,7 @@ async def test_watchdog_kill_twice_returns_skipped(tmp_path, monkeypatch):
         async def _self_heal(self, *args, **kwargs):
             return "noop"
 
-        def _build_prompt(self, vp_node, attempt):
+        def _build_prompt(self, vp_node, attempt, narrowing=None):
             return "prompt"
 
         def _write_log(self, log_path, event, payload):
@@ -1531,7 +1531,7 @@ async def test_stop_iteration_on_worker_thread_fails_instead_of_hanging(
         async def _self_heal(self, *args, **kwargs):
             return "noop"
 
-        def _build_prompt(self, vp_node, attempt):
+        def _build_prompt(self, vp_node, attempt, narrowing=None):
             return "prompt"
 
         def _write_log(self, log_path, event, payload):

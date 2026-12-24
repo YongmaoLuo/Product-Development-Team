@@ -197,6 +197,11 @@ try:  # pragma: no cover - the repo always ships service_manager.py
 except Exception:  # noqa: BLE001
     _reap_services = None
 
+try:  # pragma: no cover - the repo always ships service_manager.py
+    from service_manager import read_round_liveness as _read_round_liveness
+except Exception:  # noqa: BLE001
+    _read_round_liveness = None
+
 # ``ReapReport`` is only ever needed to *name* a type in a signature, so it
 # is imported for the type checker alone: the annotation is a string and
 # nothing is resolved at runtime. Keeping it out of the import blocks above
@@ -1322,6 +1327,61 @@ class HeartbeatMonitor:
 
 
 heartbeat_monitor = HeartbeatMonitor(interval=HEARTBEAT_INTERVAL)
+
+
+def _log_reap_reports(reports, reason: str) -> None:
+    """Say, in this process's own log, what a service sweep decided.
+
+    The two cross-round sweeps — ``startup_sweep`` (a backend booting)
+    and ``server_shutdown`` (a backend going down) — are the same kind
+    of scan over every plan in the plans directory, so they have to
+    report the same way. The shutdown hook used to throw its reports
+    away, which made the decision that hurt the invisible in the log of
+    the process that made it: the plan's own ``api_test`` answered with
+    a bare "connection refused" minutes later, and the server that took
+    the service down had said nothing about it.
+
+    A deferral is a decision, not an absence, so it belongs here too:
+    "the sweep saw that service and left it alone" and "the sweep never
+    saw it" look the same from the outside.
+    """
+    deferred = [d for r in reports for d in r.deferred]
+    if deferred:
+        logger.info(
+            "[service_manager] %s left %d service(s) alone: they are "
+            "leased by rounds that are still running: %s",
+            reason, len(deferred), deferred,
+        )
+    reaped = [r for r in reports if r.reaped or not r.clean]
+    if reaped:
+        logger.warning(
+            "[service_manager] %s: %s",
+            reason, [r.to_dict() for r in reaped],
+        )
+
+
+def _replay_pending_mcp_restores() -> None:
+    """Put back the workspaces a run that was killed left dirty.
+
+    The mcode adapter writes the workspace's ``.mcp.json`` for the
+    length of a run and puts the workspace back afterwards. A run that
+    was killed — a SIGKILL, a crash — could not: the process is gone
+    between the write and the restore, and the workspace keeps the
+    adapter's payload, with its credential, where the user's own file
+    was.
+
+    The server's start-up is one of the moments that repairs it. The
+    failure is not allowed to stop the server: a workspace that could
+    not be put back is worth a log line, not a server that will not
+    start.
+    """
+    try:
+        from harness.mcode import recover_pending_mcp_restores
+        recover_pending_mcp_restores()
+    except Exception:
+        logger.exception(
+            "the pending MCP restores could not be replayed; continuing"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2760,6 +2820,7 @@ def _run_boot_sweeps() -> None:
                 adopt_scheduler_runs=True,
                 caller="server.startup_sweep",
             )
+            _log_reap_reports(_swept, "startup_sweep")
             _swept_reaped = [r for r in _swept if r.reaped or not r.clean]
             if _swept_reaped:
                 logger.warning(
@@ -3374,6 +3435,14 @@ async def _lifespan(app):
         dynamic_tracker=ActiveConcurrencyTracker(),
     )
     app.state.runtime_state = runtime_state
+
+    # 2026-10-25 — a workspace a run that was killed left holding the
+    # adapter's MCP configuration. The run that wrote the file is
+    # gone, and the boot is the one moment when nothing of ours can
+    # legitimately be running: the same argument the two sweeps below
+    # rest on. The workspace is put back before the server takes on any
+    # work of its own.
+    _replay_pending_mcp_restores()
 
     # 2026-10-29: the two boot sweeps — the ledger sweep and the
     # credential-residue sweep — run on their own thread now.
@@ -7037,16 +7106,45 @@ def _shutdown_all_executions() -> None:
     # tokens still name this (live) pid and the sweep would consider
     # those entries the property of a running round — and leave the
     # backend's own services holding their ports after it exited.
+    # 2026-10-25: this sweep is a **cross-round** reaper. Another
+    # backend process may be running a round in this very plans
+    # directory, and its services are not this process's to stop: the
+    # sweep decides per ledger entry, from the entry's lease, and leaves
+    # the services of a live round alone (writing the deferral to the
+    # plan's service event log). It still collects the services this
+    # process owns — a sweep that never reaped anything would trade a
+    # cross-backend kill for a service leak.
     try:
-        reports = _sweep_process_ledgers(
+        # The sweep goes through ``_sweep_process_ledgers``: the one
+        # entry point every ledger sweep in this module uses, and the
+        # one that delegates to the ledger's own reaper.
+        #
+        # 2026-11-04: the plans root is resolved **at call time**
+        # (``resolve_plans_dir()``), not from the import-time
+        # ``PLANS_DIR`` snapshot: ``PLANS_DIR`` is frozen when this
+        # module is imported, so a process that redirects
+        # ``PDT_PLANS_DIR`` after the import would otherwise sweep the
+        # tree the *import* named instead of the tree it now means.
+        _swept = _sweep_process_ledgers(
             resolve_plans_dir(),
             reason="server_shutdown",
             release_own_owners=True,
             caller="server.shutdown_sweep",
         )
+        # The startup sweep says what it decided; this one says it
+        # too. A shutdown that takes a live round's service down and
+        # says nothing about it is how the round's own api_test ends
+        # up answering "connection refused" with nothing in between
+        # that says why.  A deferral is a decision too, and
+        # ``_log_reap_reports`` says it as such.
+        _log_reap_reports(_swept, "server_shutdown")
+        # 2026-11-04: the whole sweep result is logged as well — the
+        # per-plan view above only says what was *reaped* or *left
+        # alone*, so a plan the sweep walked and found clean leaves no
+        # trace at all.
         logger.warning(
             "[shutdown_sweep] caller=server.shutdown_sweep plans=%s",
-            [r.to_dict() for r in reports],
+            [r.to_dict() for r in _swept],
         )
     except Exception:  # pragma: no cover - shutdown must never raise
         logger.exception("[service_manager] shutdown ledger sweep failed")
@@ -7308,6 +7406,29 @@ _VP_TMP_ROOT = Path("/tmp")
 
 
 
+def _round_owner(plan_dir: Path) -> str:
+    """The owner token of the round that is running in this plan.
+
+    The round writes the marker before its services start, so it names
+    the round whose services a reap is about to end. It is read
+    **before** the reap: the round-end reap deletes the marker (that
+    round is over), and after that the plan no longer says whose round
+    this was.
+
+    The empty string when the marker is missing or unreadable: the
+    reap then decides ownership from the lease's own process, which is
+    the same answer in every case where the marker is gone because the
+    round is over.
+    """
+    if _read_round_liveness is None:
+        return ""
+    try:
+        marker = _read_round_liveness(plan_dir)
+    except Exception:  # noqa: BLE001 - a missing marker is not an error
+        return ""
+    if not isinstance(marker, dict):
+        return ""
+    return str(marker.get("owner") or "")
 def _new_service_owner_token(prefix: str = "run") -> str:
     """A token identifying one *round* of service ownership (2026-10-24).
 
@@ -7415,6 +7536,20 @@ def _reap_managed_services(
     reported, never signalled. Never raises — exit-time cleanup must
     not be the thing that turns a clean shutdown into a crash.
 
+    A **cross-round** reason (``server_shutdown`` / ``startup_sweep``)
+    changes one thing: the plan named here may be in use by a round
+    that runs in *another* backend process, so the decision is made per
+    ledger entry from that entry's lease instead of from "this plan is
+    mine". The services of a live round are left alone and the
+    deferral is recorded; everything else is collected as usual.
+
+    The same rule holds for the round's own exit: the reap may only
+    stop what **this round** owns. A ledger entry whose lease names
+    another round that is still running is left alone (and the lease
+    with it) — on 2026-10-25 a round-exit reap stopped the api
+    service of a round that was still using it, and that round's own
+    ``api_test`` failed minutes later with a bare "connection
+    refused".
     ``owner_token`` names the round doing the reaping (2026-10-24).
     Entries that belong to a *different, still-running* round are left
     alone: that round reaps its own services when it exits. Without the
@@ -7443,7 +7578,9 @@ def _reap_managed_services(
             )
             return
         report = _reap_services(
-            plan_dir, plan_id, reason=reason, owner_token=token,
+            plan_dir, plan_id, reason=reason,
+            owner=_round_owner(plan_dir),
+            owner_token=token,
             caller=caller,
         )
     except Exception:  # pragma: no cover - reap never raises by design
@@ -7456,6 +7593,19 @@ def _reap_managed_services(
         logger.info(
             "[service_manager] reap plan=%s reason=%s %s",
             plan_id, reason, report.to_dict(),
+        )
+    if report.deferred:
+        logger.info(
+            "[service_manager] reap plan=%s reason=%s left %d service(s) "
+            "alone: they are leased by rounds that are still running: %s",
+            plan_id, reason, len(report.deferred), report.deferred,
+        )
+    if report.mismatched:
+        logger.info(
+            "[service_manager] reap plan=%s reason=%s left %d service(s) "
+            "alone: they belong to another round's lease, not to the "
+            "round being ended: %s",
+            plan_id, reason, len(report.mismatched), report.mismatched,
         )
 
 

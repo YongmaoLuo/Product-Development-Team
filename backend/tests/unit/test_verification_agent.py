@@ -479,6 +479,579 @@ def test_a_typo_method_is_retired(
 
 
 # ---------------------------------------------------------------------------
+# 2026-10-28 (VP-038) — the report cell must name the process that answered
+#
+# The gap this pins
+# -----------------
+# ``evidence["service_identity"]`` is the only place in a verdict that
+# says **which process answered** the request.  It used to be read out
+# of the api-phase snapshot **by service name**, with two fallbacks
+# that both made the cell report something nobody observed:
+#
+#   * when the snapshot held exactly one identity, that identity was
+#     handed to the verification point whatever port it described — so
+#     a foreign process answering the VP's port was reported as the
+#     round's own service, with the round's own pid and the round's
+#     own commit;
+#   * when the snapshot held several identities and none of them was
+#     the VP's, the cell came back **blank** — and a blank cell reads
+#     as "nothing to report", which reads as agreement.
+#
+# Both are the silent failure the hard constraints forbid: a service
+# whose identity does not line up with the round's own claim has to be
+# written down as unconfirmed or mismatched — never left out, and
+# never another service's name.
+# ---------------------------------------------------------------------------
+
+
+#: The port the round's own service listens on.  Not a protected port:
+#: the framework refuses to touch its own control plane, and a VP that
+#: asks one of those ports has no port to observe.
+DECLARED_PORT = 18081
+#: A port no declared service holds — a stranger's.
+STRANGER_PORT = 18082
+#: The pid the round's own service runs under.
+ROUND_PID = 111
+#: The pid of the stranger that answers the VP's port.
+STRANGER_PID = 222
+
+
+class _FakeProbe:
+    """What ``probe_port`` would have said about a port."""
+
+    def __init__(self, pids, cwd):
+        self.pids = list(pids)
+        self.cmdlines = [f"python -c responder pid={pid}" for pid in self.pids]
+        self.process_start_epoch = 1000.0
+        self.processes = [{"cwd": cwd} for _ in self.pids]
+
+
+def _identity_agent(tmp_path, declarations, runtimes):
+    """A verification agent whose round owns exactly the given services."""
+    agent = VerificationAgent(
+        plan_dir=tmp_path / "plan", project_dir=tmp_path, coding_tool=None,
+    )
+    agent._service_declarations = declarations
+    agent._service_runtime_map = runtimes
+    return agent
+
+
+def _fake_probes(monkeypatch, agent, ports, cwd):
+    """Answer every probe with the pids this test declares for that port.
+
+    The environment of the answering process is not read (the harness
+    identity is a different cell), and the head of the tree it runs in
+    is derived from its working directory — so two processes in the
+    same directory run the same commit.
+    """
+    monkeypatch.setattr(
+        agent, "_probe_service_port",
+        lambda port: _FakeProbe(ports.get(int(port), []), cwd),
+    )
+    monkeypatch.setattr(agent, "_process_environment", lambda pid: None)
+    monkeypatch.setattr(
+        agent, "_tree_head", lambda directory: "head-of-%s" % (directory or ""),
+    )
+
+
+def _identity_snapshot(identities, target_port=None, services=None):
+    """The api-phase snapshot, in the shape the framework writes it."""
+    return {
+        "vp_id": "VP-038",
+        "services": services or {},
+        "target_port": target_port,
+        "harness_identity": {},
+        "service_identity": identities,
+    }
+
+
+def _identity_vp(port):
+    """A VP that asks ``port`` — the port is the only thing it names."""
+    return {
+        "id": "VP-038",
+        "verification_method": "api_test",
+        "request": {
+            "method": "GET",
+            "url": f"http://127.0.0.1:{port}/health",
+            "timeout_seconds": 5,
+        },
+        "assertions": [{"name": "200", "status": 200}],
+    }
+
+
+def _round_service(tmp_path, name="api", port=DECLARED_PORT, pid=ROUND_PID):
+    """The round's own service: a declaration plus the runtime it holds."""
+    from service_declaration import ServiceDeclaration
+    from service_manager import ServiceRuntime, ServiceRuntimeMap
+
+    declaration = ServiceDeclaration(
+        name=name,
+        port=port,
+        start_cmd="true",
+        cwd="backend",
+        health_url=f"http://127.0.0.1:{port}/health",
+        ready_timeout_seconds=5,
+        log_path=str(tmp_path / f"{name}.log"),
+        reap_on_exit=True,
+    )
+    runtime = ServiceRuntime(
+        name=name,
+        port=port,
+        declared_port=port,
+        pid=pid,
+        origin="spawned",
+        ready=True,
+        cwd=str(tmp_path),
+        start_cmd="true",
+    )
+    return declaration, ServiceRuntimeMap(runtimes={name: runtime})
+
+
+def test_the_report_cell_names_the_process_that_answered_the_vp_port(
+    tmp_path, monkeypatch,
+):
+    """The cell must name the process on the VP's own port.
+
+    A foreign process answering the VP's port was reported as the
+    round's own service: same service name, the round's pid, the
+    round's commit, ``status: confirmed``.  The report then said the
+    answer came from the code under repair while it came from a
+    stranger.
+    """
+    declaration, runtimes = _round_service(tmp_path)
+    agent = _identity_agent(tmp_path, {"api": declaration}, runtimes)
+    _fake_probes(
+        monkeypatch, agent,
+        {DECLARED_PORT: [ROUND_PID], STRANGER_PORT: [STRANGER_PID]},
+        cwd=os.path.realpath(str(tmp_path)),
+    )
+    snapshot = _identity_snapshot(
+        identities={
+            "api": {
+                "service": "api",
+                "port": DECLARED_PORT,
+                "listener_pid": ROUND_PID,
+                "service_cwd": os.path.realpath(str(tmp_path)),
+                "service_head": "head-of-round",
+                "claimed_head": "head-of-round",
+                "status": "confirmed",
+                "head_status": "confirmed",
+                "detail": "",
+            },
+        },
+        services={
+            "api": {
+                "port": DECLARED_PORT,
+                "actual_port": DECLARED_PORT,
+                "listener_pid": ROUND_PID,
+            },
+        },
+        target_port={
+            "port": STRANGER_PORT,
+            "listener_pid": STRANGER_PID,
+            "declared": False,
+        },
+    )
+
+    cell = agent._snapshot_service_identity(snapshot, _identity_vp(STRANGER_PORT))
+
+    assert cell, "the cell may not be blank: a blank cell reads as agreement"
+    assert cell["listener_pid"] == STRANGER_PID, cell
+    assert cell["port"] == STRANGER_PORT, cell
+    assert cell["status"] != "confirmed", cell
+
+
+def test_the_report_cell_is_never_blank_when_no_service_answered(
+    tmp_path, monkeypatch,
+):
+    """Several declared services and a stranger on the VP's port.
+
+    The cell used to come back empty — the snapshot had identities,
+    none of them was the VP's, and the lookup gave up.  An empty cell
+    is read as "nothing to report", which is read as agreement.
+    """
+    from service_manager import ServiceRuntimeMap
+
+    declaration, runtimes = _round_service(tmp_path)
+    other, other_runtimes = _round_service(
+        tmp_path, name="api2", port=DECLARED_PORT + 10, pid=ROUND_PID,
+    )
+    agent = _identity_agent(
+        tmp_path, {"api": declaration, "api2": other},
+        ServiceRuntimeMap(runtimes={
+            **runtimes.runtimes, **other_runtimes.runtimes,
+        }),
+    )
+    _fake_probes(
+        monkeypatch, agent,
+        {DECLARED_PORT: [ROUND_PID], STRANGER_PORT: [STRANGER_PID]},
+        cwd=os.path.realpath(str(tmp_path)),
+    )
+    snapshot = _identity_snapshot(
+        identities={
+            "api": {
+                "service": "api", "port": DECLARED_PORT,
+                "listener_pid": ROUND_PID, "status": "confirmed",
+                "head_status": "confirmed", "detail": "",
+            },
+            "api2": {
+                "service": "api2", "port": DECLARED_PORT + 10,
+                "listener_pid": ROUND_PID, "status": "confirmed",
+                "head_status": "confirmed", "detail": "",
+            },
+        },
+        target_port={
+            "port": STRANGER_PORT,
+            "listener_pid": STRANGER_PID,
+            "declared": False,
+        },
+    )
+
+    cell = agent._snapshot_service_identity(snapshot, _identity_vp(STRANGER_PORT))
+
+    assert cell, "the cell may not be blank: a blank cell reads as agreement"
+    assert cell["listener_pid"] == STRANGER_PID, cell
+    assert cell["status"] != "confirmed", cell
+
+
+def test_the_report_cell_does_not_borrow_another_services_identity(
+    tmp_path, monkeypatch,
+):
+    """A service that did not answer must not lend out its identity."""
+    declaration, runtimes = _round_service(tmp_path)
+    agent = _identity_agent(tmp_path, {"api": declaration}, runtimes)
+    _fake_probes(
+        monkeypatch, agent,
+        {DECLARED_PORT: [ROUND_PID], STRANGER_PORT: [STRANGER_PID]},
+        cwd=os.path.realpath(str(tmp_path)),
+    )
+    snapshot = _identity_snapshot(
+        identities={
+            "api": {
+                "service": "api", "port": DECLARED_PORT,
+                "listener_pid": ROUND_PID, "status": "confirmed",
+                "head_status": "confirmed", "detail": "",
+            },
+        },
+        target_port={
+            "port": STRANGER_PORT,
+            "listener_pid": STRANGER_PID,
+            "declared": False,
+        },
+    )
+
+    cell = agent._snapshot_service_identity(snapshot, _identity_vp(STRANGER_PORT))
+
+    assert cell.get("service") != "api", cell
+    assert cell["listener_pid"] == STRANGER_PID, cell
+    assert cell["status"] != "confirmed", cell
+
+
+def test_the_report_cell_keeps_the_snapshot_identity_of_the_vp_own_port(
+    tmp_path, monkeypatch,
+):
+    """The normal case: the VP asks the round's own service.
+
+    The snapshot was taken before the request went out, so it is the
+    right place to read the identity from — and the cell must still
+    say "confirmed" there.
+    """
+    declaration, runtimes = _round_service(tmp_path)
+    agent = _identity_agent(tmp_path, {"api": declaration}, runtimes)
+    _fake_probes(
+        monkeypatch, agent, {DECLARED_PORT: [ROUND_PID]},
+        cwd=os.path.realpath(str(tmp_path)),
+    )
+    snapshot = _identity_snapshot(
+        identities={
+            "api": {
+                "service": "api", "port": DECLARED_PORT,
+                "listener_pid": ROUND_PID,
+                "service_cwd": os.path.realpath(str(tmp_path)),
+                "service_head": "head-of-round",
+                "claimed_head": "head-of-round",
+                "status": "confirmed",
+                "head_status": "confirmed",
+                "detail": "",
+            },
+        },
+        services={
+            "api": {
+                "port": DECLARED_PORT,
+                "actual_port": DECLARED_PORT,
+                "listener_pid": ROUND_PID,
+            },
+        },
+    )
+
+    cell = agent._snapshot_service_identity(snapshot, _identity_vp(DECLARED_PORT))
+
+    assert cell["listener_pid"] == ROUND_PID, cell
+    assert cell["port"] == DECLARED_PORT, cell
+    assert cell["status"] == "confirmed", cell
+
+
+def test_a_confirmed_cell_that_contradicts_the_liveness_is_downgraded(
+    tmp_path, monkeypatch,
+):
+    """The cell may not claim a confirmation the liveness beside it denies.
+
+    The verdict carries the liveness snapshot in the **same** evidence:
+    which process was listening on the port when the request went out.
+    A cell that says "confirmed" while that evidence names another
+    pid is a contradiction, and a contradiction in a verdict is read
+    as agreement by whoever reads it.
+    """
+    declaration, runtimes = _round_service(tmp_path)
+    agent = _identity_agent(tmp_path, {"api": declaration}, runtimes)
+    _fake_probes(
+        monkeypatch, agent, {DECLARED_PORT: [ROUND_PID]},
+        cwd=os.path.realpath(str(tmp_path)),
+    )
+    identity = {
+        "service": "api",
+        "port": DECLARED_PORT,
+        "listener_pid": ROUND_PID,
+        "status": "confirmed",
+        "head_status": "confirmed",
+        "detail": "",
+    }
+    snapshot = _identity_snapshot(
+        identities={},
+        target_port={
+            "port": DECLARED_PORT,
+            "listener_pid": STRANGER_PID,
+            "declared": False,
+        },
+    )
+
+    cell = agent._reconcile_identity_with_liveness(
+        identity, snapshot, DECLARED_PORT,
+    )
+
+    assert cell["status"] != "confirmed", cell
+    assert cell["status"] == "mismatch", cell
+    assert str(STRANGER_PID) in cell["detail"], cell
+
+
+# ---------------------------------------------------------------------------
+# The liveness lookup: whose pid was on the port that was asked?
+#
+# The port is what the request went to, so the port is what has to be
+# looked up.  A service that was moved off its declared port does not
+# answer for that port any more, and a snapshot that says nothing
+# about a port names no process for it.  Both were read the other way
+# round: the moved service's pid was handed to the port that was asked,
+# and a missing snapshot raised instead of answering "nobody".
+# ---------------------------------------------------------------------------
+
+
+def _liveness_agent(tmp_path):
+    """An agent whose only job in these tests is the liveness lookup."""
+    return VerificationAgent(
+        plan_dir=tmp_path / "plan", project_dir=tmp_path, coding_tool=None,
+    )
+
+
+def test_a_relocated_service_does_not_answer_for_its_declared_port(tmp_path):
+    """A service that moved off its port does not answer for that port.
+
+    The snapshot still files the service under its declared port while
+    the service itself was moved elsewhere.  Handing its pid to the
+    declared port says "the code under repair answered here" when
+    something else — or nothing — answered there.
+    """
+    agent = _liveness_agent(tmp_path)
+    snapshot = _identity_snapshot(
+        identities={},
+        services={
+            "api": {
+                "port": DECLARED_PORT,
+                "declared_port": DECLARED_PORT,
+                "actual_port": STRANGER_PORT,
+                "listener_pid": 333,
+            },
+        },
+    )
+
+    assert agent._snapshot_listener_pid(snapshot, DECLARED_PORT) is None
+
+
+def test_the_liveness_record_of_the_asked_port_wins_over_a_service_entry(
+    tmp_path,
+):
+    """The port that was asked is looked up first.
+
+    The snapshot's own record of that port is the answer to "who was
+    listening when the request went out".  A service entry that happens
+    to declare the same port may describe a different process, so it
+    must not override the record of the port itself.
+    """
+    agent = _liveness_agent(tmp_path)
+    snapshot = _identity_snapshot(
+        identities={},
+        services={
+            "api": {
+                "port": DECLARED_PORT,
+                "declared_port": DECLARED_PORT,
+                "actual_port": DECLARED_PORT,
+                "listener_pid": 333,
+            },
+        },
+        target_port={
+            "port": DECLARED_PORT,
+            "listener_pid": 444,
+            "declared": True,
+        },
+    )
+
+    assert agent._snapshot_listener_pid(snapshot, DECLARED_PORT) == 444
+
+
+def test_a_missing_snapshot_names_no_process(tmp_path):
+    """No snapshot is "nothing is known", not a crash.
+
+    The lookup answered "there is no snapshot" by raising on it, which
+    took the whole verdict down with it.  A missing snapshot is the
+    ordinary case of "no process known for that port".
+    """
+    agent = _liveness_agent(tmp_path)
+
+    assert agent._snapshot_listener_pid(None, DECLARED_PORT) is None
+
+
+def test_the_pid_named_for_a_port_is_an_integer(tmp_path):
+    """The named pid is an int, whatever the snapshot wrote down.
+
+    The caller compares pids against each other; a snapshot that wrote
+    the pid as text has to be read back as the number it stands for.
+    """
+    agent = _liveness_agent(tmp_path)
+    snapshot = _identity_snapshot(
+        identities={},
+        services={
+            "api": {
+                "port": DECLARED_PORT,
+                "declared_port": DECLARED_PORT,
+                "actual_port": DECLARED_PORT,
+                "listener_pid": "333",
+            },
+        },
+    )
+
+    pid = agent._snapshot_listener_pid(snapshot, DECLARED_PORT)
+
+    assert pid == 333
+    assert isinstance(pid, int)
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-30 (VP-037) — a service that died keeps the port it lived on
+#
+# The gap this pins
+# -----------------
+# The round's address table used to answer "where does this service
+# live?" from the **ready** snapshot: a runtime that was not ready was
+# not an address, so the moment a service died the round forgot the
+# port it had been moved to and fell back to the **declared** port —
+# the one a stranger was holding.
+#
+# That is the wrong answer twice over.  The plan's verification points
+# were resolved against the port the service really lived on, so a
+# relaunch built on the declared port would aim the service at a
+# stranger; and the service that had died could not be recognised at
+# all, so nothing was restarted and the request ended in "connection
+# refused" with nothing in the round's log saying a service had been
+# killed.
+#
+# So the port a runtime **records** is kept independently of whether
+# the service answers **right now**, and the fallback chain recognises
+# a service through any of the three paths it has: the binding by
+# name, the port it was moved to, and the runtime ledger.
+# ---------------------------------------------------------------------------
+
+
+#: The port the plan declared — the one a stranger was holding.
+MOVED_FROM_PORT = 18231
+#: The port the service was moved to, and the one the plan's
+#: verification points were resolved against.
+MOVED_TO_PORT = 52720
+#: The pid the service had while it was alive.
+MOVED_SERVICE_PID = 111
+
+
+def _moved_service_agent(tmp_path, *, ready=True):
+    """A round whose one service was moved off its declared port.
+
+    The runtime map still records the port the service was moved to and
+    the pid it had — the service's death does not erase the round's own
+    record of where it lived.
+    """
+    from service_declaration import ServiceDeclaration
+    from service_manager import ServiceRuntime, ServiceRuntimeMap
+
+    agent = VerificationAgent(
+        plan_dir=tmp_path / "plan", project_dir=tmp_path, coding_tool=None,
+    )
+    start_cmd = (
+        f"export PDT_PORT={MOVED_FROM_PORT}; exec python server.py"
+    )
+    agent._service_declarations = {
+        "api": ServiceDeclaration(
+            name="api", port=MOVED_FROM_PORT, start_cmd=start_cmd,
+        ),
+    }
+    agent._service_runtime_map = ServiceRuntimeMap(
+        runtimes={
+            "api": ServiceRuntime(
+                name="api", port=MOVED_TO_PORT, pid=MOVED_SERVICE_PID,
+                start_cmd=start_cmd, origin="spawned", ready=ready,
+            ),
+        },
+    )
+    return agent
+
+
+def test_a_service_that_died_keeps_the_port_it_lived_on(tmp_path):
+    """The port survives the service.
+
+    The runtime map still records the port the service was moved to and
+    the pid it had; the snapshot only says it no longer answers.  The
+    two are different questions, and the address table used to ask the
+    second one here — so the declared port came back, and the declared
+    port is the stranger's.
+    """
+    agent = _moved_service_agent(tmp_path, ready=False)
+
+    effective = agent._effective_declarations()
+
+    assert effective["api"].port == MOVED_TO_PORT, effective
+    # The command says so too: it is what a relaunch re-runs.
+    assert f"PDT_PORT={MOVED_TO_PORT}" in effective["api"].start_cmd, effective
+
+
+def test_a_service_that_died_is_found_by_the_port_it_lived_on(tmp_path):
+    """The fallback chain leads back to the service, by name and by port.
+
+    The name is not always known — the URL a verification point carries
+    was expanded already — so the port the service lived on has to
+    identify it as well.  Either way the declaration that comes back
+    has to carry the port the service really lived on: it is the
+    declaration the relaunch re-runs, and the port the plan's
+    verification points were resolved against.
+    """
+    agent = _moved_service_agent(tmp_path, ready=False)
+
+    name, decl = agent._declaration_for_service("api")
+    assert name == "api", (name, decl)
+    assert decl is not None
+    assert decl.port == MOVED_TO_PORT, decl
+
+    name, decl = agent._declaration_for_port(MOVED_TO_PORT)
+    assert name == "api", (name, decl)
+    assert decl is not None
+    assert decl.port == MOVED_TO_PORT, decl
+
 # 2026-12-21 — VP-030: a placeholder is not a conclusion
 # ---------------------------------------------------------------------------
 #

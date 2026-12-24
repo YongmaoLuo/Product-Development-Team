@@ -41,7 +41,7 @@ TDD contract —— 4 cases
 
 两个标记里只带一个
 ------------------
-本文件跑的是**真**队列：真的 ``git clone`` 真的裸仓、真的子进程、真的
+本文件跑的是**真**队列：真的 ``git clone`` 真的仓库、真的子进程、真的
 SQLite。上游测试设计（决策点 9）对这种情况的要求是「若用例起真实子进程
 （如 clone 真实仓库）而非内存队列替身，叠加 ``needs_real_process``」—— 所以
 ``needs_real_process`` 是模块级的，一个用例都不少。
@@ -195,11 +195,17 @@ def _statuses(db_path: Path) -> Dict[str, str]:
     return {row["repro_id"]: row["status"] for row in _queue_rows(db_path)}
 
 
-def _bare_clone(origin: Path, destination: Path) -> Path:
-    """从一个裸仓再克隆出一个裸仓 —— 用来造第二个、第三个……仓库。
+def _clone_of(origin: Path, destination: Path) -> Path:
+    """从一个裸仓克隆出一个**工作区** —— 用来造第二个、第三个……仓库。
 
-    克隆出来的仓有同样的 ``main`` 分支，所以它同样能被复现协议克隆成临时
+    克隆出来的仓有同样的 ``main`` 分支，所以它同样能被复现协议建成临时
     worktree。
+
+    为什么是**工作区**而不是裸仓：复现协议在**失败所属的仓库**里解析基准
+    （``origin/main``）并用 ``git worktree add --detach`` 建复现树，所以那个
+    仓库必须是一个有 ``origin`` 远端跟踪分支的工作区；裸仓没有 ``origin/main``，
+    在它上面基准读不出来 —— 结论落成 ``unclassified``，请求被放回排队，队列
+    永远排不空，队列的形状也就无从观察。
     """
     env = dict(os.environ)
     env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -212,7 +218,6 @@ def _bare_clone(origin: Path, destination: Path) -> Path:
             "safe.directory=*",
             "clone",
             "--quiet",
-            "--bare",
             str(origin),
             str(destination),
         ],
@@ -222,18 +227,18 @@ def _bare_clone(origin: Path, destination: Path) -> Path:
     )
     if completed.returncode != 0:
         raise RuntimeError(
-            f"git clone --bare failed with exit code {completed.returncode}: "
+            f"git clone failed with exit code {completed.returncode}: "
             f"{completed.stderr.strip()}"
         )
     return destination
 
 
 def _repos(fixture_repo: Dict[str, Any], tmp_path: Path, count: int) -> List[Path]:
-    """``count`` 个裸仓。第一个是夹具给的，其余是它的克隆。"""
-    repos: List[Path] = [fixture_repo["origin"]]
+    """``count`` 个工作区仓库。第一个是夹具给的，其余是它的克隆。"""
+    repos: List[Path] = [fixture_repo["clone"]]
     for index in range(1, count):
         repos.append(
-            _bare_clone(fixture_repo["origin"], tmp_path / f"origin-{index}")
+            _clone_of(fixture_repo["origin"], tmp_path / f"origin-{index}")
         )
     return repos
 
@@ -521,7 +526,7 @@ def test_single_request_double_run_within_double_timeout(
     coordinator.submit(
         _request(
             "slow-1",
-            fixture_repo["origin"],
+            fixture_repo["clone"],
             fixture["command"],
             timeout_s=deadline,
         )

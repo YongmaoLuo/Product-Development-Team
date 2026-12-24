@@ -79,17 +79,35 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+try:  # pragma: no cover - 只在导入路径不寻常时才走到兜底
+    import file_claims
+except ImportError:  # pragma: no cover
+    # 这个模块既能被 ``import verification_write_guard`` 引入，也能被
+    # ``python3 backend/verification_write_guard.py`` 直接跑起来；后一种
+    # 情况下 sys.path[0] 就是 backend 目录，前一种情况下 backend 包会
+    # 把自己的目录插进 sys.path。兜底只是为了让这两种之外的入口（比如
+    # importlib 按路径加载）也能找到同一份规则。
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import file_claims
 
 __all__ = [
     "Decision",
+    "REASON_LOCK_BUSY",
+    "REASON_LOCK_DEADLOCK",
+    "REASON_OUTSIDE_PROJECT",
+    "REASON_READONLY_TASK",
+    "REASON_UNDECLARED_FILE",
     "bash_write_targets",
     "check_bash_payload",
     "check_edit_payload",
+    "decide_write",
     "is_inside_tree",
     "main",
     "read_refusals",
@@ -180,10 +198,16 @@ class Decision(NamedTuple):
     Attributes:
         allowed: 放行（``True``）还是拒绝（``False``）。
         reason: 拒绝原因；放行时是空串。机器可读，不给人读。
+        message: 给**人**看的那句话 —— 拒绝的理由，或者是降级放行时的
+            警告（``broker unavailable`` 那一类）。放行且没有警告时是
+            空串。裁决是机器读的那一半，话是子 agent 读的那一半：写守卫
+            的判定入口（:func:`decide_write`）把两半一起交出来，调用方
+            不必再把理由拼一遍。
     """
 
     allowed: bool
     reason: str
+    message: str = ""
 
 
 def _resolve(path_str: str) -> str:
@@ -305,6 +329,334 @@ def check_edit_payload(payload: Any) -> Decision:
         if _is_inside(target, candidate):
             return Decision(True, "")
     return Decision(False, REASON_OUTSIDE_SCOPE)
+
+
+# ---------------------------------------------------------------------------
+# 写守卫：唯一的判定入口
+# ---------------------------------------------------------------------------
+#: 越界写：写落在了项目目录、plans 目录与临时目录之外。
+REASON_OUTSIDE_PROJECT = "outside_project"
+
+#: 只读任务写：任务没有声明任何文件。
+REASON_READONLY_TASK = "readonly_task"
+
+#: 未声明文件：写在了项目目录内，但不是任务声明过的那个文件。
+REASON_UNDECLARED_FILE = "undeclared_file"
+
+#: 锁占中：文件正被另一个任务持锁编辑。
+REASON_LOCK_BUSY = "lock_busy"
+
+#: 死锁：两个任务互相等着对方手里的文件。
+REASON_LOCK_DEADLOCK = "lock_deadlock"
+
+#: 写守卫读的环境变量。判定只看这些 —— 也就是"任务的事实"由谁给出。
+_WRITE_ENV = (
+    "PDT_PROJECT_DIR",
+    "PDT_FORMAL_REPO_PATH",
+    "PDT_PLANS_DIR",
+    "PDT_READONLY_TASK",
+    "PDT_ALLOWED_WRITE_FILES",
+    "PDT_DECLARED_MANIFEST_HASH",
+    "PDT_REPORT_PATH",
+    "PDT_LOCK_BROKER",
+    "PDT_LOCK_CLI",
+    "PDT_LOCK_TASK_ID",
+    "PDT_UNDECLARED_WRITE_DIR",
+    "PDT_LOCK_TIMEOUT",
+)
+
+
+def _env_value(environ: Mapping[str, str], name: str, default: str = "") -> str:
+    """One environment variable, as a string."""
+    value = environ.get(name, default)
+    if value is None:
+        return default
+    return str(value)
+
+
+def _resolved_or_empty(path_str: str) -> str:
+    """The resolved path, or ``""`` for an empty input.
+
+    空串不能直接 resolve：``Path("").resolve()`` 是当前目录，于是"这个
+    变量没设"会变成"项目目录"，把一条规则变成另一条。
+    """
+    if not path_str:
+        return ""
+    return _resolve(path_str)
+
+
+def _record_undeclared_write(target: str, environ: Mapping[str, str]) -> None:
+    """Leave the machine-readable trace of a refused undeclared write.
+
+    执行器读这个标记来区分"agent 写了不许写的东西"与"agent 什么都没
+    写"，所以它必须落在执行器指定的那个目录里。写不进去只是"这次没留
+    下痕"，不是"这次放行" —— 所以这里的异常一律吞掉。
+    """
+    directory = _env_value(environ, "PDT_UNDECLARED_WRITE_DIR")
+    if not directory:
+        return
+    task_id = _env_value(environ, "PDT_LOCK_TASK_ID")
+    try:
+        os.makedirs(directory, exist_ok=True)
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in task_id)
+        with open(os.path.join(directory, safe + ".jsonl"), "a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "task": task_id,
+                        "path": target,
+                        "attempted_path": target,
+                        "declared_manifest_hash": _env_value(
+                            environ, "PDT_DECLARED_MANIFEST_HASH"
+                        ),
+                        "lineage": task_id.split("-", 1)[0],
+                    }
+                )
+                + "\n"
+            )
+    except Exception:
+        pass
+
+
+def _declared_covers(declared: Any, project: str, rel: str) -> bool:
+    """Does the declaration cover the project-relative path ``rel``?
+
+    声明的每一条都是一条 CLAIM，判定用共享模块 :mod:`file_claims` 的那
+    一份规则：目录声明覆盖它那棵子树，文件声明只覆盖它自己。别名写法
+    （``./backend/a.py``、``backend/./a.py``）由那个模块归一，守卫不再
+    自己抄一份归一化 —— 两份抄本必然漂移，而漂移的方向就是权限。
+
+    绝对路径的声明说的是同一个文件，按相对项目目录的写法对待；绝对的
+    目录声明什么都不授权（它会把整个工作区授权出去）。
+
+    Args:
+        declared: 声明的原始列表（``files_to_modify``）。
+        project: 项目目录的绝对路径。
+        rel: 写目标的相对路径（POSIX 分隔符）。
+
+    Returns:
+        声明覆盖了这个路径 → ``True``。
+    """
+    if not isinstance(declared, (list, tuple)):
+        return False
+    probe = file_claims.dir_probe(project)
+    for entry in declared:
+        kind, path = file_claims.classify_entry(entry, is_existing_dir=probe)
+        if os.path.isabs(path):
+            if kind == file_claims.CLAIM_DIR:
+                continue
+            try:
+                path = os.path.relpath(path, project)
+            except Exception:
+                continue
+            path = path.replace("\\", "/")
+        if file_claims.covers_path((kind, path), rel):
+            return True
+    return False
+
+
+def decide_write(
+    payload: Any, env: Optional[Mapping[str, str]] = None
+) -> Decision:
+    """Decide whether a write may go ahead under the task's rules.
+
+    这是写守卫的**唯一**判定入口。claude 原生钩子与 mcode 插件都问它，
+    两边拿到的裁决因此出自同一套规则；两套规则就是两套裁决，两个后端
+    迟早各说各话，守卫就变成了偏好。
+
+    五条规则，顺序本身是契约：
+
+    1. **报告豁免** —— 任务的可交付物就是那份报告时，它不受后面两条
+       约束。否则一个"只写报告"的任务无路可走：它声明不了文件（所以是
+       只读的），却必须写一个文件。
+    2. **越界** —— 写必须落在项目目录、plans 目录或临时目录里。
+    3. **只读** —— 任务没有声明任何文件 → 任何写都拒绝。
+    4. **未声明** —— 项目目录内写了声明之外的文件 → 拒绝，并留下一条
+       机器可读的痕迹。判定按**覆盖**走：目录声明覆盖它那棵子树
+       （:mod:`file_claims` 是那一份规则）。
+    5. **锁** —— 文件正被别的任务持锁编辑 → 拒绝。等待由
+       ``PDT_LOCK_TIMEOUT`` 约束：**拿不到锁就是拒绝**，不是无限等待，
+       也不是放行。
+
+    Args:
+        payload: 钩子载荷，形状是 ``{"tool_input": {"file_path": ...}}``。
+        env: 判定要读的环境变量。缺省是当前进程的环境。
+
+    Returns:
+        A :class:`Decision`：``reason`` 是机器可读的拒绝原因，
+        ``message`` 是给人看的那句话。
+    """
+    environ: Mapping[str, str] = os.environ if env is None else env
+
+    raw = _target_path(payload)
+    if not raw:
+        # 没有写入目标，就没有越界可言。
+        return Decision(True, "")
+
+    target = _resolved_or_empty(raw)
+    project = _resolved_or_empty(_env_value(environ, "PDT_PROJECT_DIR"))
+    formal = _resolved_or_empty(_env_value(environ, "PDT_FORMAL_REPO_PATH"))
+    plans = _resolved_or_empty(_env_value(environ, "PDT_PLANS_DIR"))
+    task_id = _env_value(environ, "PDT_LOCK_TASK_ID")
+
+    # 1. 报告豁免。精确匹配解析后的路径，绝不做目录前缀匹配：前缀规则
+    #    会把这份豁免送给 TMP 下的每一个文件，而那正是本护栏下面那条
+    #    目录声明规则的同一个洞。
+    report = _env_value(environ, "PDT_REPORT_PATH")
+    if report and target == _resolved_or_empty(report):
+        return Decision(True, "")
+
+    # 2. 越界。只改项目目录、共享的 plans 目录、临时目录里的文件。
+    blocked = False
+    if target:
+        if project:
+            allowed = (
+                _is_inside(target, project)
+                or _is_inside(target, plans)
+                or any(_is_inside(target, root) for root in tmp_roots())
+            )
+            blocked = not allowed
+        elif formal:
+            # 没有 project_dir 时的旧口径：只挡"改后端自己所在的检出"。
+            blocked = _is_inside(target, formal)
+    if blocked:
+        return Decision(
+            False,
+            REASON_OUTSIDE_PROJECT,
+            "[pdt] refusing to edit outside the project dir: " + target,
+        )
+
+    # 3. 只读任务。排在取锁**之前**：在这里拒绝不花任何清理成本，而在
+    #    取锁之后拒绝会在 broker 的表里留下一行只有执行器能清掉的记录。
+    if _env_value(environ, "PDT_READONLY_TASK"):
+        return Decision(
+            False,
+            REASON_READONLY_TASK,
+            "[pdt] task "
+            + (task_id or "?")
+            + " declared no files_to_modify, so it is running READ-ONLY; "
+            + "refusing to edit "
+            + target
+            + ". This is not a lock conflict and waiting will not clear it. "
+            + "If this task must change files, add those paths (relative to "
+            + "the project directory) to its files_to_modify declaration; if "
+            + 'it genuinely changes nothing, declare ["__NO_FILE_CHANGES__"] '
+            + "instead of leaving the declaration out.",
+        )
+
+    # 4. 未声明的文件。声明是**覆盖**判定，不是逐字相等：一条目录声明是
+    #    对那棵子树的 CLAIM，它覆盖底下的文件；边界是路径分隔符，所以
+    #    ``backend/app/db`` 覆盖 ``backend/app/db/x.py``，不覆盖
+    #    ``backend/app/db2/x.py``（2026-12-21）。判定规则本身只有一份，
+    #    在 :mod:`file_claims` 里：执行器、层次规划器、锁 broker 与这个
+    #    守卫共用它，同一份声明不会在两处得到不同的答复。只查项目目录内
+    #    的写：plans/ 与临时目录本来就不走 broker。
+    declared_raw = _env_value(environ, "PDT_ALLOWED_WRITE_FILES")
+    if declared_raw and project and target and _is_inside(target, project):
+        try:
+            declared = json.loads(declared_raw)
+        except Exception:
+            declared = None
+        if declared is not None:
+            rel = os.path.normpath(os.path.relpath(target, project)).replace(
+                "\\", "/"
+            )
+            if not _declared_covers(declared, project, rel):
+                _record_undeclared_write(target, environ)
+                return Decision(
+                    False,
+                    REASON_UNDECLARED_FILE,
+                    "[pdt] refusing to edit a file this task did not declare: "
+                    + target
+                    + ". This is not a lock conflict and waiting will not "
+                    + "clear it. The task's files_to_modify must list this "
+                    + "path (relative to the project dir) if it really needs "
+                    + "to change it; stop and report that the declaration is "
+                    + "incomplete.",
+                )
+
+    # 5. 锁。这个工作区没有 broker 时静默放行：那不是错误状态，只是"这个
+    #    目录不是被代理跑起来的"。每次编辑都警告，只会训练读者忽略那条
+    #    真正重要的警告。
+    cli = _env_value(environ, "PDT_LOCK_CLI")
+    broker = _env_value(environ, "PDT_LOCK_BROKER")
+    if not (cli and broker and task_id and target and project):
+        return Decision(True, "")
+    if not _is_inside(target, project):
+        return Decision(True, "")
+    if not os.path.exists(broker):
+        return Decision(True, "")
+    if not os.path.exists(cli):
+        return Decision(
+            True,
+            "",
+            "[pdt-lock] PDT_LOCK_CLI set but missing ("
+            + cli
+            + "); allowing the edit",
+        )
+    try:
+        wait = float(_env_value(environ, "PDT_LOCK_TIMEOUT", "300") or 300)
+    except ValueError:
+        wait = 300.0
+    # broker 自己的 socket 预算是 ``wait + 30``，所以它总会回答 —— 或是
+    # rc=3（占中）、或是 rc=5（死锁）、或是它自己的失败。这个子进程的
+    # 上限因此是"批到的等待"加上那 30 秒协议余量，再加上 5 秒解释器启动。
+    child_env = dict(os.environ)
+    child_env.update({str(k): str(v) for k, v in environ.items()})
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "acquire",
+                "--task",
+                task_id,
+                "--path",
+                target,
+                "--timeout",
+                str(wait),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=wait + 35,
+            env=child_env,
+        )
+    except Exception as exc:
+        return Decision(
+            True,
+            "",
+            "[pdt-lock] broker call failed ("
+            + type(exc).__name__
+            + "); allowing the edit",
+        )
+    if proc.returncode == 0:
+        return Decision(True, "")
+    if proc.returncode == 3:
+        return Decision(
+            False,
+            REASON_LOCK_BUSY,
+            "[pdt] another task is editing this file right now: "
+            + target
+            + " -- wait for it to finish and retry this edit.",
+        )
+    if proc.returncode == 5:
+        return Decision(
+            False,
+            REASON_LOCK_DEADLOCK,
+            "[pdt] file-lock deadlock detected on "
+            + target
+            + "; refusing the edit. Another task is waiting on a file this "
+            + "task holds (or vice versa). This is not retryable in-place: "
+            + "report the deadlock in your result so the executor can act "
+            + "on it.",
+        )
+    return Decision(
+        True,
+        "",
+        "[pdt-lock] broker unavailable (exit "
+        + str(proc.returncode)
+        + "); allowing the edit",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1312,6 +1664,22 @@ def _wants_bash(args: Sequence[str], payload: Any) -> bool:
     return isinstance(tool_input, dict) and bool(tool_input.get("command"))
 
 
+def _wants_write(args: Sequence[str]) -> bool:
+    """Whether this invocation belongs to the WRITE branch of the guard.
+
+    ``--mode write`` 点名这条分支。**缺省不是它**：没有点名时本模块仍然
+    是那条"只放行 plan 目录与临时目录"的 VP 作用域护栏（``PDT_VP_WRITE_SCOPE``
+    没设就不生效），旧调用方一行不改也不受影响。
+    """
+    argv = list(args)
+    if "--mode" in argv:
+        index = argv.index("--mode")
+        mode = argv[index + 1].strip().lower() if index + 1 < len(argv) else ""
+        if mode:
+            return mode == "write"
+    return False
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the guard once.
 
@@ -1323,6 +1691,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """
     args = list(sys.argv[1:] if argv is None else argv)
     payload = _load_payload(args)
+    if _wants_write(args):
+        # 写守卫这条分支：话由判定入口一起给出来，这里只负责把它送到
+        # stderr（子 agent 读的那一半），并把退出码变成裁决。
+        decision = decide_write(payload)
+        if decision.message:
+            print(decision.message, file=sys.stderr)
+        return 0 if decision.allowed else 2
     if _wants_bash(args, payload):
         return check_bash_payload(payload)
     decision = check_edit_payload(payload)

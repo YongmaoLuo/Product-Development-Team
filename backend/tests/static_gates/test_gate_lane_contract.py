@@ -470,15 +470,42 @@ def test_each_lane_entry_point_prints_exactly_its_own_argv(lane: str) -> None:
         )
 
 
-def test_the_default_lane_runs_all_three_phases() -> None:
-    """No ``--lane`` at all means the whole gate, as it always did."""
-    completed = _run_gate([], env={"PDT_RUN_TESTS_DRY_RUN": "1"})
+def test_the_all_lane_runs_all_three_phases() -> None:
+    """``--lane all`` is the whole gate: every phase, in order.
+
+    The gate's *default* invocation is not the marker lanes — it is the
+    structural split of the tree (the parallel body, the isolated
+    modules, the serial directories), whose own contract is pinned in
+    ``tests/static_gates/test_run_tests_entry_point.py``.  Within the
+    lane model the whole gate is spelled ``--lane all``, and it must run
+    exactly the three phases.
+    """
+    completed = _run_gate(["--lane", "all"], env={"PDT_RUN_TESTS_DRY_RUN": "1"})
     assert completed.returncode == 0
     printed = [line for line in completed.stdout.splitlines() if line.strip()]
     assert len(printed) == 3, (
-        f"the default invocation printed {len(printed)} command(s):\n"
+        f"--lane all printed {len(printed)} command(s):\n"
         f"{completed.stdout}"
     )
+
+
+def test_the_default_invocation_is_not_the_lane_model() -> None:
+    """No ``--lane`` at all is the structural split, not the lanes.
+
+    The default invocation describes the tree's own phases and carries
+    no marker filter, so a run's coverage never depends on the markers
+    the suite happens to carry.  The marker lanes are an explicit
+    ``--lane`` request.
+    """
+    completed = _run_gate([], env={"PDT_RUN_TESTS_DRY_RUN": "1"})
+    assert completed.returncode == 0
+    printed = [line for line in completed.stdout.splitlines() if line.strip()]
+    assert printed, "the default invocation printed no command line"
+    for line in printed:
+        assert not _MARKER_ARGUMENT_RE.search(line), (
+            "the default invocation carries a marker filter, so what runs "
+            f"depends on the markers the suite carries:\n{line}"
+        )
 
 
 def test_an_unknown_lane_is_refused() -> None:

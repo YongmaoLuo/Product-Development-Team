@@ -522,6 +522,39 @@ class Source:
         self._cache[name] = value
         return value
 
+    def constant_line(self, name: str) -> int:
+        """The line a module-level constant is assigned on.
+
+        The counterpart of :meth:`function_line` for the constants the
+        extractor already knows how to read: the assignment's own line,
+        not the line of the value it holds.
+        """
+        if name not in self.lineno:
+            raise ExtractError(
+                "{}: no constant named {!r}".format(self.path.name, name)
+            )
+        return self.lineno[name]
+
+    def function_line(self, name: str) -> int:
+        """The line a top-level ``def name`` is defined on.
+
+        A citation into a function body has to name a line, and a
+        hand-written line number is a citation that goes stale the next
+        time the file grows -- which is exactly what the anchor check in
+        :func:`citation` exists to catch.  Reading the line out of the
+        same parse the constants come from means the citation moves with
+        the code instead of against it.
+        """
+        for node in self.tree.body:
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name
+            ):
+                return node.lineno
+        raise ExtractError(
+            "{}: no function named {!r}".format(self.path.name, name)
+        )
+
     def dict_key_lines(self, name: str) -> Dict[Any, int]:
         """Line number of every key of a dict literal, for per-entry links."""
         node = self.raw.get(name)
@@ -678,6 +711,13 @@ def build_facts(
     )
     rounds_limit_label = "默认验证轮数上限 · " + rounds_override_note
 
+    # The two lines the execution row cites inside ``backend/server.py``.
+    # They are read out of the source rather than written down, because a
+    # hand-written line number is a citation that goes stale the next
+    # time the file grows.
+    dynamic_limits_line = server.function_line("_read_dynamic_provider_limits")
+    provider_limits_line = server.constant_line("PROVIDER_LIMITS")
+
     if None not in (
         provider_global,
         provider_each,
@@ -792,7 +832,7 @@ def build_facts(
                         "unit": "",
                         "source": citation(
                             "backend/server.py",
-                            8105,
+                            server.function_line("_read_dynamic_provider_limits"),
                             "def _read_dynamic_provider_limits",
                         ),
                     },
@@ -800,11 +840,14 @@ def build_facts(
                 "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS"
                     "（backend/provider_concurrency.py:64，272 行读取）；"
                     "每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency"
-                    "（backend/server.py:8105，8156 行组装成 PROVIDER_LIMITS），"
+                    "（backend/server.py:{dynamic_limits_line}，"
+                    "{provider_limits_line} 行组装成 PROVIDER_LIMITS），"
                     "读不到才回退 PROVIDER_LIMITS 环境变量"
-                    "（backend/provider_concurrency.py:65，286 行读取）或默认 {}。"
+                    "（backend/provider_concurrency.py:65，286 行读取）或默认 {provider_each}。"
                     "任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。".format(
-                        provider_each
+                        dynamic_limits_line=dynamic_limits_line,
+                        provider_limits_line=provider_limits_line,
+                        provider_each=provider_each,
                     ),
             }
         )
@@ -874,10 +917,92 @@ def build_facts(
             {
                 "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
                 "value": "按 provider 配置",
+                # 2026-12-17（合并 base 41c4839）：base 在 commit 322344e6
+                # 里把这个行号**手改**成 7537（base 那棵 server.py 上的位置；
+                # 那个 commit 的正题是 SIGTERM 关闭顺序化，改行号只是顺手），
+                # HEAD 把同一处改成了动态解析。合并后 ``server.py`` 里
+                # ``_read_dynamic_provider_limits`` 在 7701 —— 两侧手改的行号
+                # 在合并后的树上**都不对**（base 的 7537 指着一行 ``try:``）。
+                # 取 HEAD 的动态解析：base 那边的意图（行号指着真正的代码）
+                # 只有这样才成立 —— 跟上面 dynamic_limits_line /
+                # provider_limits_line 读的是同一份实现。
+                #
+                # 2026-12-18（合并 base 67edae1f）：同一处又冲突了一次。base 在
+                # commit 2e0194d9（优雅关机先向看门狗宣告自己）里把同一行号
+                # 手改成 7662（顺带把 7699、7713 两个数也挪了位）—— 正题仍然是
+                # 关机顺序化，改行号依旧是顺手。合并后 ``server.py`` 里
+                # ``_read_dynamic_provider_limits`` 在 7812，base 的手改数依旧
+                # 指不到合并后的树。**还是取动态解析**：base 这边的意图
+                # （行号指着真正的代码）只有这样才成立，而且它不会在下一个
+                # 让 ``server.py`` 长行的 commit 上再次过期。
+                #
+                # 2026-12-18（合并 base 188bb6aa）：第三次冲突，还是同一个形状。
+                # base 在 commit 2bf685cf（``/health`` 走 async、调度读模型 TTL
+                # 缓存+单飞）里把这处手改成 7702（顺带把 7753 挪了位）—— 正题是
+                # 调度读模型，改行号依旧是顺手。合并后 ``server.py`` 里
+                # ``_read_dynamic_provider_limits`` 的定义行在 7852、
+                # ``PROVIDER_LIMITS`` 的赋值行在 7903；base 手改的 7702 在合并后
+                # 的树上指着一行 ``try:`` —— 照抄会让 :func:`citation` 的 anchor
+                # 校验直接 SystemExit，生成器连图都出不来。
+                # **还是取动态解析**：base 这边的意图（行号指着真正的代码）只有
+                # 这样才成立 —— 动态解析落到的两个锚点（``def`` 定义行与
+                # ``PROVIDER_LIMITS`` 赋值行）正是 base 手改时引用的那两个主锚点，
+                # 而且它不会在下一个让 ``server.py`` 长行的 commit 上再次过期。
+                #
+                # 2026-12-20（合并 base 236ebc2e）：第四次冲突，还是同一个形状。
+                # base 在 commit 5605e91a（调度读模型不再反复读同一份状态）里把
+                # 同一行号手改成 7906（顺带把 7957 挪了位）—— 正题是调度读延迟，
+                # 改行号依旧是顺手。合并后 ``server.py`` 里
+                # ``_read_dynamic_provider_limits`` 的定义行在 8056、
+                # ``PROVIDER_LIMITS`` 的赋值行在 8107；base 手改的 7906 在合并后
+                # 的树上指着一行 ``try:``，7957 指着一行散文 —— 照抄会让
+                # :func:`citation` 的 anchor 校验直接 SystemExit，生成器连图都
+                # 出不来。**还是取动态解析**：base 这边的意图（行号指着真正的
+                # 代码）只有这样才成立，而且它不会在下一个让 ``server.py`` 长行
+                # 的 commit 上再次过期。
+                #
+                # 2026-12-23（合并 base aacb088e）：第五次冲突，还是同一个形状。
+                # base 在 commit 1901e426（验证协议模型与真实函数对拍）里把同一
+                # 行号手改成 7986（顺带把 7957 挪成了 8037）—— 正题是验证协议
+                # 的形式化对拍，改行号依旧是顺手。合并后 ``server.py`` 里
+                # ``_read_dynamic_provider_limits`` 的定义行在 8136、
+                # ``PROVIDER_LIMITS`` 的赋值行在 8187；base 手改的 7986 在合并后
+                # 的树上指着一行 ``try:``，8037 指着一行散文 —— 照抄会让
+                # :func:`citation` 的 anchor 校验直接 SystemExit，生成器连图都
+                # 出不来。**还是取动态解析**：base 这边的意图（行号指着真正的
+                # 代码）只有这样才成立，而且它不会在下一个让 ``server.py`` 长行
+                # 的 commit 上再次过期。
+                #
+                # 2026-12-24（合并 base 6fca90ee）：第六次冲突，还是同一个形状。
+                # base 在 commit 8db4eb93（code_review 判据须点名审查对象）里把
+                # 同一行号手改成 7993（顺带把 8030、8044 挪了位）—— 正题是
+                # 验证判据的审查对象，改行号依旧是顺手。合并后 ``server.py`` 里
+                # ``_read_dynamic_provider_limits`` 的定义行与 ``PROVIDER_LIMITS``
+                # 的赋值行都随合并后的树移动，base 手改的 7993 在合并后的树上
+                # 指着的不是那个 ``def`` —— 照抄会让 :func:`citation` 的 anchor
+                # 校验直接 SystemExit，生成器连图都出不来。**还是取动态解析**：
+                # base 这边的意图（行号指着真正的代码）只有这样才成立，而且它
+                # 不会在下一个让 ``server.py`` 长行的 commit 上再次过期。
+                #
+                # 2026-12-24（合并 base 349e5729 / PR #328）：第七次冲突，还是
+                # 同一个形状。base 在 commit 079a3e1a（验证判据的分块会话持久化）
+                # 里把同一行号手改成 8105（顺带把 8156、8142 也挪了位）—— 正题是
+                # 关机续跑时保存判断分块，改行号依旧是顺手。合并后 ``server.py`` 里
+                # ``_read_dynamic_provider_limits`` 的定义行在 8255、
+                # ``PROVIDER_LIMITS`` 的赋值行在 8306；base 手改的 8105 在合并后
+                # 的树上指着一行 ``try:``，8142 指着一行 ``try:``，8156 指着一行
+                # 散文 —— 照抄会让 :func:`citation` 的 anchor 校验直接 SystemExit，
+                # 生成器连图都出不来。**还是取动态解析**：base 这边的意图（行号指着
+                # 真正的代码）只有这样才成立，而且它不会在下一个让 ``server.py``
+                # 长行的 commit 上再次过期。
                 "source": (
-                    "backend/server.py:8105（8142、8156 行组装）；读不到才回退 "
+                    "backend/server.py:{dynamic_limits_line}，"
+                    "{provider_limits_line} 行组装成 PROVIDER_LIMITS；读不到才回退 "
                     "PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）"
                     "或默认 5（backend/provider_concurrency.py:60）"
+                ).format(
+                    dynamic_limits_line=dynamic_limits_line,
+                    provider_limits_line=provider_limits_line,
                 ),
             },
         ],

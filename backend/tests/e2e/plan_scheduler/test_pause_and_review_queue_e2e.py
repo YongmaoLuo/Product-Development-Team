@@ -214,8 +214,7 @@ class PauseAndReviewQueueWorld(FailedPlanWorld):
        legacy migration is swallowed by its own ``except Exception`` and
        every row after it is luck rather than evidence.
     2. The **routing rows** — the phase.  ``/api/plans`` reads them,
-       and the panel's terminal list (the block that carries the
-       buttons) is drawn from it.
+       and the panel's one list of cards is drawn from it.
     3. The **plan state files** — the same phase in the file the
        state machine keeps for the reconciliation copy.
     4. The **queue row** — the plan the operator pauses is in the
@@ -362,8 +361,7 @@ class PauseAndReviewQueueWorld(FailedPlanWorld):
                 project_dir.mkdir(parents=True, exist_ok=True)
 
                 # The phase.  The listing reads this row, and the
-                # panel's terminal list — the block that carries the
-                # buttons — is drawn from it.
+                # panel's one list of cards is drawn from it.
                 routing.insert(plan_id, "queued")
 
                 # The same phase in the file the state machine keeps
@@ -801,9 +799,18 @@ with sync_playwright() as driver:
     # The pause has landed: the plan is taken out of the line, and the
     # card says so — it is drawn in the group of the plans that need
     # the operator.
+    #
+    # ``backend/plan_visibility.py`` stays the one control point of
+    # what the panel draws.  A plan whose phase says it was stopped is
+    # in ``ATTENTION_PHASES``, so ``scheduler_span`` gives it the span
+    # ``attention`` and not ``None``: a plan that vanished the moment
+    # it died would be a plan nobody can act on.  The card is drawn in
+    # the group the operator has to look at, and it is counted there
+    # too — the counts are checked further down.
+    #
     # The panel is given time to say so — the repaint follows the answer
-    # — and the wait is bounded, so a panel that still shows the card in
-    # the line is a failure and not a hang.
+    # — and the wait is bounded, so a panel that still shows the card
+    # in the line is a failure and not a hang.
     card = (
         '#scheduler-plan-list .scheduler-plan-card'
         '[data-plan-id="%s"][data-span="attention"]' % stopping_plan
@@ -1056,8 +1063,14 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
     the panel while that answer is on its way back — the panel does not
     take the plan's word away before the answer arrives — and the last
     assertion here pins the landing down: once the pause has been
-    carried out, the plan has left the line and its card is drawn among
-    the plans that are over.
+    carried out, the plan has left the line and the panel does not draw
+    it any more.  A plan that is over is **counted and not drawn** —
+    commit ``0b1eb857`` made ``backend/plan_visibility.py`` the one
+    control point of what the panel shows, and a plan in a terminal
+    phase (a plan that stopped) is given a span of ``None``.  So the
+    panel has no third group of finished plans any more, and the
+    panel's truth about the paused plan is that its card is gone while
+    the counts still carry it.
     """
     report = browser_report
 
@@ -1105,7 +1118,9 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
     )
 
     # And the pause really was carried out: the plan leaves the line,
-    # and its card is drawn among the plans that need the operator.
+    # and its card is drawn among the plans that need the operator —
+    # the attention group, which is where the panel puts a plan that
+    # will not run again by itself.
     assert report.get("pause_landed"), (
         "the plan is still in the line after its pause was answered: the "
         "pause did not land"
@@ -1125,6 +1140,19 @@ def test_pause_shows_stopping_then_queue(browser_report, artifacts_dir):
     assert STOPPING_PLAN_ID not in line_after, (
         f"the paused plan still holds a place in the server's line: "
         f"{line_after!r}"
+    )
+    # It is counted, though: the plan is over, and the panel's own
+    # counts say so — a plan that is drawn in the attention group is
+    # still a plan that is over, and it is counted under the phase it
+    # ended in.
+    counts_after = (report.get("state_document") or {}).get("counts") or {}
+    assert counts_after.get("by_phase", {}).get("stopped") == 1, (
+        f"the panel does not count the paused plan as stopped: "
+        f"{counts_after!r}"
+    )
+    assert counts_after.get("terminal") == 1, (
+        f"the panel does not count the paused plan as terminal: "
+        f"{counts_after!r}"
     )
 
     assert (artifacts_dir / STOPPING_SCREEN).is_file(), (

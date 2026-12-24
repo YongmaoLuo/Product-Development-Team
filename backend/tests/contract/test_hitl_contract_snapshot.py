@@ -47,7 +47,11 @@ Every shape below is *derived from the running code* and then compared
 with a literal, never transcribed into the literal and asserted against
 itself:
 
-* the dataclass field sets come from ``__dataclass_fields__``;
+* the dataclass field sets come from ``dataclasses.fields()`` — the
+  fields a reader can actually read off an instance.  ``__dataclass_fields__``
+  is not that set: it also carries ``InitVar`` pseudo-fields, which are
+  constructor arguments and not fields, and a snapshot built from it
+  would report a shape that no reader of the dataclass ever sees;
 * the tracking file is written by the orchestrator and read back;
 * the column set comes from a migrated database's ``PRAGMA``;
 * the endpoints are the routes the application actually registered, and
@@ -63,6 +67,7 @@ A field added or removed anywhere in that list turns this file red.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shlex
 import sys
@@ -353,10 +358,22 @@ def test_verdict_contract():
     field removed from either is a field somebody is still reading.
     """
     snapshot = {
-        "verdict_fields": set(Verdict.__dataclass_fields__),
-        "triage_conclusion_fields": set(TriageConclusion.__dataclass_fields__),
+        "verdict_fields": {f.name for f in dataclasses.fields(Verdict)},
+        "triage_conclusion_fields": {
+            f.name for f in dataclasses.fields(TriageConclusion)
+        },
     }
 
+    # 2026-12-15: the field set is read with ``dataclasses.fields()``,
+    # not with ``__dataclass_fields__``.  The latter carries the
+    # ``InitVar`` pseudo-fields as well — ``Verdict.blocked_reason`` is
+    # one — and an ``InitVar`` is a constructor argument, not a field:
+    # it is not in ``dataclasses.fields()``, ``dataclasses.asdict()``
+    # does not carry it, and no reader of the dataclass sees it as
+    # one.  ``verification_subagent`` says so where the class is
+    # defined, and ``tests/unit/test_verdict_fields.py`` pins the field
+    # list the same way; reading the set any other way here would make
+    # this snapshot and that pin disagree about what a field is.
     assert snapshot["verdict_fields"] == {
         "verdict",
         "reasons",

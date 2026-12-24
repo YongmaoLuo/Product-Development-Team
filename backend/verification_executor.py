@@ -224,6 +224,13 @@ ALLOWED_STATUSES = (
     "INCONCLUSIVE",
 )
 
+#: 裁决里"判它的是哪次提交"的字段名。
+#:
+#: 2026-10-27：与 :data:`verification_agent.JUDGED_HEAD_FIELD` 是同一个
+#: 字符串。那个模块 import 本模块，反向 import 会成环，所以这里各写一份
+#: —— 由一条测试钉住两者相同，不靠人记。
+JUDGED_HEAD_FIELD = "judged_head"
+
 #: Required keys for a valid verdict payload. The contract is
 #: position-free: any extra keys are ignored.
 REQUIRED_VERDICT_KEYS = ("status", "reasons", "evidence")
@@ -998,6 +1005,7 @@ class VerificationExecutor(BaseExecutor):
         plan_dir: Path,
         sub_agent_runner: Callable[[Dict[str, Any]], Any],
         verif_repo: Optional[Any] = None,
+        current_head: str = "",
         *,
         topic_relevance_llm_batch: Optional[Callable[..., Any]] = None,
         round_no: Optional[int] = None,
@@ -1009,6 +1017,12 @@ class VerificationExecutor(BaseExecutor):
         self.plan_id = plan_id
         self.plan_dir = Path(plan_dir)
         self.sub_agent_runner = sub_agent_runner
+
+        self._current_head = str(current_head or "")
+        # 本轮**真的产出过**结论的 VP id。库里水合回来的历史结论不在其中
+        # —— 报告层据此把"本轮没跑"的 Phase 2 关卡记成 ``DEFERRED``，
+        # 而不是把上一轮的结论原样端上来。
+        self._executed_this_round: Set[str] = set()
 
         # 2026-12-21（缺陷 3 · 第三种形态）：**项目树根**。
         #
@@ -1026,7 +1040,6 @@ class VerificationExecutor(BaseExecutor):
         # mode 是计划级属性，同一个进程里可以同时跑着一个 production 计划
         # 和一个 test 计划，进程级开关区分不了它们。
         self.plan_mode = self._resolve_plan_mode(plan_mode)
-
         # 2026-10-27（归因）：本轮的轮次号。调用方知道自己是第几轮时
         # 直接给；不给就问状态库（``_current_round``）。
         self._round_no = round_no
@@ -1346,6 +1359,11 @@ class VerificationExecutor(BaseExecutor):
         → ``overall_status = FAILED`` → 修复环永远收敛不了。
         判据与执行侧共用 :meth:`_plan_retired_vps`，两边不可能再漂移。
 
+        2026-10-27：每条裁决都带 ``executed_this_round`` —— 这条结论是
+        **本轮**跑出来的，还是从库里水合回来的历史结论。报告层据此把
+        "本轮没跑"的 Phase 2 全量关卡记成 ``DEFERRED``（而不是把上一轮
+        的结论原样端上来冒充本轮的结论）。
+
         2026-10-25（VP-031）：**计划没有定义**的验证点同样不进这里。
         那是另一种"计划不再要求它"—— 不是计划把它作废了，而是计划**从
         来没有写过它**。2026-10-25 的计划只有 30 条（``VP-001``..
@@ -1402,6 +1420,9 @@ class VerificationExecutor(BaseExecutor):
             verdict = current_bucket.get(vp_id) or self._verdicts.get(vp_id) or {}
             entry = dict(verdict)  # defensive copy
             entry["vp_id"] = vp_id
+            entry["executed_this_round"] = (
+                str(vp_id) in self._executed_this_round
+            )
             out.append(entry)
         return out
 
@@ -1838,7 +1859,12 @@ class VerificationExecutor(BaseExecutor):
         # （``covers_paths``）—— 不盖的话，重启后从 DB 水合回来的结论答不出
         # 「它负责哪一片」，跨轮复用永远不成立（判据 2 直接答不上来）。
         verdict = self._stamp_covers_paths(vp_id, verdict)
+        # ``_store_verdict`` 同时写 ``_verdicts``（每个 VP 最新一条）与
+        # ``_verdicts_by_round``（按轮次留痕），并对条目做副本拷贝。
         self._store_verdict(vp_id, verdict)
+        # 2026-10-27：这条结论是**本轮**写下的 —— 报告层据此区分"本轮的
+        # 结论"与"从库里水合回来的历史结论"。
+        self._executed_this_round.add(str(vp_id))
         # Idempotent removal: ``list.remove`` would raise if the vp
         # is not in the pending list, which would mask a benign
         # double-record. Use a filter to keep behaviour predictable.
@@ -2266,6 +2292,62 @@ class VerificationExecutor(BaseExecutor):
                 return vp.get("test_command")
         return None
 
+    @staticmethod
+    def _judged_head_of(verdict: Any) -> str:
+        """一条裁决里"判它的那次提交"（顶层或 ``evidence`` 里）。
+
+        两处都读，与 :meth:`verification_agent.Orchestrator._judged_head_of`
+        同一个口径：顶层是内存路径，``evidence`` 是落库路径 ——
+        ``VerificationRepository.append_verdict`` 只保留固定几个字段，
+        ``evidence`` 是唯一能原样落库的地方。
+        """
+        if not isinstance(verdict, dict):
+            return ""
+        head = str(verdict.get(JUDGED_HEAD_FIELD) or "")
+        if head:
+            return head
+        evidence = verdict.get("evidence")
+        if isinstance(evidence, dict):
+            return str(evidence.get(JUDGED_HEAD_FIELD) or "")
+        return ""
+
+    def _is_final_gate_vp(self, vp_id: str) -> bool:
+        """这个 id 是不是 Phase 2 的全量关卡。"""
+        for vp in self._plan_points():
+            if isinstance(vp, dict) and str(vp.get("id")) == str(vp_id):
+                return is_final_gate(vp)
+        return False
+
+    def _unexecuted_gate_verdict_ids(self) -> List[str]:
+        """Phase 2 关卡里"**本轮没跑**"的历史结论。
+
+        整仓门禁的结论只对产生它的那份代码有效，而且只对**产出它的那一
+        轮**有效 —— 判在别的提交上（或者压根没记判在哪次提交上）的那份
+        同样不算数。
+
+        **判据不看树，只看"本轮跑没跑"。** 同一棵树上上一轮跑出来的门禁
+        结论也一样不算数：它说的确实是当前这份代码，但它不是**这一轮**
+        挣来的 —— 报告里若把它原样写成 PASSED，"整仓门禁通过"这个合入
+        判据就成了上一轮的结论，而这一轮根本没验过。让它重跑一遍，判据
+        才在这一轮成立（代价是整仓门禁每轮都要真跑一次）。
+
+        只对 Phase 2 全量关卡生效：Phase 1 的结论另有出处判据（命令指
+        纹）与重跑契约（``FAILED`` 每轮重跑），不在这里动。
+
+        与 :func:`verification_verdict_provenance.is_stale` 同向：**没有出
+        处 = 失效** —— 只是这里问的是"有没有出处"，问的其实是"这一轮
+        有没有真的跑"。
+        """
+        unexecuted: List[str] = []
+        for vp_id in self._verdicts:
+            key = str(vp_id)
+            if key in self._executed_this_round:
+                continue  # 本轮真跑出来的
+            if not self._is_final_gate_vp(key):
+                continue
+            unexecuted.append(key)
+        return unexecuted
+
     def _backfill_index_lists_from_verdicts(self) -> None:
         """Recompute the index lists from ``_verdicts``.
 
@@ -2418,6 +2500,28 @@ class VerificationExecutor(BaseExecutor):
         self._failed_vps = buckets[BUCKET_FAILED]
         self._skipped_vps = buckets[BUCKET_SKIPPED]
         self._deferred_vps = buckets[BUCKET_DEFERRED]
+
+        # 2026-10-27：Phase 2 全量关卡的历史结论若**本轮没跑**，它就不算
+        # "终态成功"。摘出完成/跳过桶 → ``BaseExecutor.run`` 的
+        # ``completed_set``（completed ∪ skipped）不再包含它 → 这一轮它
+        # 会真的再跑一遍，而不是把上一轮的结论端上来当本轮的结论。
+        unexecuted_gate_ids = set(self._unexecuted_gate_verdict_ids())
+        if unexecuted_gate_ids:
+            self._completed_vps = [
+                vp_id for vp_id in self._completed_vps
+                if vp_id not in unexecuted_gate_ids
+            ]
+            self._skipped_vps = [
+                vp_id for vp_id in self._skipped_vps
+                if vp_id not in unexecuted_gate_ids
+            ]
+        # Keep BaseExecutor's view of the same buckets in sync: the resume
+        # path's ``completed_set`` is built from those three fields, and
+        # this method is called from more than one place (load, crash
+        # recovery) — a mirror that only some of them refresh would let
+        # the two views drift.
+        for name, attr in _TERMINAL_BUCKET_MIRROR_ATTR.items():
+            setattr(self, attr, list(getattr(self, _BUCKET_MEMBER_ATTR[name])))
 
     # ------------------------------------------------------------------
     # Crash-recovery pass
@@ -2578,6 +2682,9 @@ class VerificationExecutor(BaseExecutor):
         # 否则本轮视图里看不到它（本轮真跑出了失败，视图却说没有）。
         self._store_verdict(vp_id, self._stamp_round(verdict))
         self._pending_vps = [v for v in self._pending_vps if v != vp_id]
+        # 2026-10-27：崩溃恢复合成的失败是**这一轮**的结论（框架此刻才
+        # 写下它），不是从库里水合回来的历史结论。
+        self._executed_this_round.add(str(vp_id))
         self._backfill_index_lists_from_verdicts()
 
         # Reset the in-flight signal BEFORE persisting so the
@@ -2906,7 +3013,11 @@ class VerificationExecutor(BaseExecutor):
         # 2026-11-05（轮次作用域）：范围戳 —— 生产路径写出来的结论也必须带
         # 「它负责哪一片」，否则下一轮的复用判据 2 永远答不上来。
         result = self._stamp_covers_paths(item_id, result)
+        # ``_store_verdict`` 同时写 ``_verdicts`` 与 ``_verdicts_by_round``。
         self._store_verdict(item_id, result)
+        # 2026-10-27：这条结论是**本轮**跑出来的（见 ``record_verdict``
+        # 的同一条记号）。
+        self._executed_this_round.add(str(item_id))
         status = result.get("status", "FAILED")
         # 2026-08-25: contract change — ``completed_vps`` is now
         # PASSED-only. Failed VPs live in ``failed_vps``,
@@ -5577,6 +5688,15 @@ class VerificationExecutor(BaseExecutor):
     ) -> None:
         """把整层 Phase 2 VP 标为 ``DEFERRED``（本轮延后，下轮重跑）。
 
+        2026-10-27：这条关卡**本轮没跑**，所以它不能带着上一轮的结论
+        （``PASSED`` 或 ``FAILED``）进报告。那份历史结论在这里直接作废，
+        替换成 ``DEFERRED``；旧结论留在 ``evidence`` 里作审计痕迹（"被
+        丢掉的是哪条旧结论、它判在哪次提交上"）。
+
+        作废的理由分两种，报告里要能看出是哪一种：判在**别的提交**上
+        （那份结论说的不是当前这份代码），或者判在**同一棵树**上但本轮
+        压根没跑（它不是这一轮挣来的结论）。
+
         2026-11-06（VP-016 根因）：跳过判据是「**本轮**已经有裁决就不写
         新的」（:meth:`_has_verdict_in_current_round`），不是跨轮的「这个
         VP 已经有裁决」。于是被本轮延后的关卡，每一轮都留下一条**本轮
@@ -5626,22 +5746,31 @@ class VerificationExecutor(BaseExecutor):
         DEFERRED —— 与 :meth:`_mark_layer_skipped` 的轮次语义一致（整层
         跳过每一轮都走 ``_stamp_round`` 落一条本轮结论）。
 
+        2026-10-27（整仓门禁的出处）：上面那两条判据都不许顶掉一条
+        **本轮没跑**的历史结论 —— 那条结论在这里作废，替换成本轮的
+        DEFERRED，旧结论留在 ``evidence`` 的 ``superseded_verdict`` 里作
+        审计痕迹。所以判据 1 与判据 2 都要给「本轮没跑」让路：那条结论
+        本来就不是这一轮挣来的，延后记号必须把它顶掉。
         """
         current_round = self._verdict_round_no()
+        unexecuted_gate_ids = set(self._unexecuted_gate_verdict_ids())
         for item in layer:
             item_id = self._derive_item_id(item)
+            superseded = item_id in unexecuted_gate_ids
             existing = self._current_round_bucket().get(item_id)
             if (
-                isinstance(existing, dict)
+                not superseded
+                and isinstance(existing, dict)
                 and str(existing.get("status") or "") != "DEFERRED"
             ):
                 # 本轮真跑出来的结论：不许被一条延后记录顶掉。
                 continue
-            if not refresh and self._verdict_exists_in_round(
-                item_id, current_round
+            if (
+                not refresh
+                and not superseded
+                and self._verdict_exists_in_round(item_id, current_round)
             ):
                 # 本轮已经落过账 —— 同一轮内不覆盖既有结论。
-
                 continue
             verdict = {
                 "status": "DEFERRED",
@@ -5649,6 +5778,31 @@ class VerificationExecutor(BaseExecutor):
                 "evidence": {"gate": "verification_phase_2"},
                 "actual_result": reason,
             }
+            if superseded:
+                old = self._verdicts.get(item_id) or {}
+                old_head = self._judged_head_of(old)
+                if old_head and self._current_head and old_head == self._current_head:
+                    why = (
+                        f"上一轮那份结论判在 {old_head} 上（同一棵树），"
+                        f"但本轮没有真的执行，已作废"
+                    )
+                else:
+                    why = (
+                        f"上一轮那份结论判在 {old_head or '(未知提交)'} 上，"
+                        f"与当前 HEAD {self._current_head or '(未知)'} "
+                        f"不是同一棵树，已作废"
+                    )
+                detail = f"{reason}（{why}）"
+                verdict["reasons"] = [detail]
+                verdict["actual_result"] = detail
+                verdict["evidence"] = {
+                    "gate": "verification_phase_2",
+                    "superseded_verdict": {
+                        "status": str(old.get("status") or ""),
+                        "reasons": list(old.get("reasons") or []),
+                        "judged_head": old_head,
+                    },
+                }
             try:
                 self.record_verdict(item_id, verdict)
             except Exception:  # noqa: BLE001 — 记录失败也不能让整轮崩掉

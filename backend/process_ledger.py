@@ -675,6 +675,18 @@ def read_events(plan_dir: Any) -> List[Dict[str, Any]]:
     return legacy + events
 
 
+def read_log_events(plan_dir: Any) -> List[Dict[str, Any]]:
+    """The events in the unified event log itself.
+
+    :func:`read_events` also reads the retired whole-file ledger and
+    puts its events in front of the log's own.  A writer that rewrites
+    the log has to see **only** what the log holds: writing the
+    retired file's events into the log would give a plan a ledger shape
+    it never had, and the file it replaced would still be there.
+    """
+    return _read_jsonl_events(ledger_path(plan_dir))
+
+
 def _is_terminal(event: Mapping[str, Any]) -> bool:
     """Whether an event ends the life of the pid it names.
 

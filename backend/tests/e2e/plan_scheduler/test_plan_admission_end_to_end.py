@@ -127,6 +127,15 @@ FAILED_PLAN_ID: str = "pdt-e2e-admission-failed"
 #: happened, and a plan the tables cannot see.
 ORPHAN_PLAN_ID: str = "pdt-e2e-admission-orphan"
 
+#: The plan that is in line and has not run yet.
+#:
+#: It is the plan the panel **draws**: a plan that is waiting is in
+#: play, so it has a card, a group of its own and the buttons its
+#: phase allows.  It is seeded next to the failed plan so that the
+#: line a requeued plan joins is a line with somebody else in it — a
+#: queue of one would say nothing about where a plan lands in it.
+WAITING_PLAN_ID: str = "pdt-e2e-admission-waiting"
+
 
 # ---------------------------------------------------------------------------
 # The numbers the scheduler is told
@@ -353,6 +362,36 @@ def _seed_failed_plan(plans_dir: Path, db_path: Path, plan_id: str) -> Path:
             stop_reason="failed: task-1 failed",
             project_dir=str(project_dir),
         )
+    finally:
+        conn.close()
+    return plan_dir
+
+
+def _seed_waiting_plan(plans_dir: Path, db_path: Path, plan_id: str) -> Path:
+    """Put a plan on disk and in the tables, the way a waiting plan looks.
+
+    A plan that is in line and has not run yet: its directory carries
+    the phase and its task list, and the routing row carries the
+    phase.
+
+    There is **no execution row**, and that is the point of it: a
+    plan that has never run has no run to point at, and the panel
+    groups a plan by what it is doing.  A plan with an execution row
+    is read as working (it holds the row of its last run), so a plan
+    that is only waiting is written **without** one — that is what
+    makes the panel draw it in the waiting group.
+    """
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+    from state_machine.repositories.routing_repository import RoutingRepository
+
+    plan_dir = plans_dir / plan_id
+    _write_plan_files(plan_dir, phase="queued", statuses=["pending"])
+
+    conn = open_db(db_path)
+    try:
+        migrate(conn)
+        RoutingRepository(conn).insert(plan_id, "queued")
     finally:
         conn.close()
     return plan_dir
@@ -768,12 +807,18 @@ class BrowserWorld:
 
 @pytest.fixture
 def browser_world(isolated_plans_dir, tmp_path):
-    """A child server, its own database, its own plans, and one failed plan."""
+    """A child server, its own database, and its own two plans.
+
+    One plan failed and is over; one plan is in line and has not run.
+    The panel draws the second and counts the first — that difference
+    is what the case drives.
+    """
     plans_dir = Path(isolated_plans_dir)
     plans_dir.mkdir(parents=True, exist_ok=True)
     db_path = tmp_path / "state.db"
 
     _seed_failed_plan(plans_dir, db_path, FAILED_PLAN_ID)
+    _seed_waiting_plan(plans_dir, db_path, WAITING_PLAN_ID)
 
     the_world = BrowserWorld(tmp_path, plans_dir, db_path)
     try:
@@ -947,17 +992,36 @@ def test_resume_failed_plan_is_visible(api_world, isolated_plans_dir):
 
 
 def test_scheduler_panel_requeues_failed_plan(browser_world):
-    """The 「重新排队执行」 button puts the failed plan back in the line.
+    """The requeued plan is drawn by the panel, and the panel says so.
 
     The panel is what an operator touches, so the panel is what this
-    case drives: a real Chromium, the real page, the button found by
-    the label and the ``data-action`` the panel gives it, and the
-    button **clicked** — not called.
+    case drives: a real Chromium, the real page, and the panel's own
+    answer read off the page.
 
-    The assertion is made against the **page**, because the page is
-    the thing under test: after the click, the plan is drawn in the
-    queue, as a card of its own.  The screenshot is the evidence that
-    the panel was really driven.
+    **Where the failed plan is drawn.**  ``backend/plan_visibility.py``
+    is the one control point of what the panel shows, and a plan whose
+    phase says it did not finish successfully is drawn in the
+    **attention** group — the group of the plans the operator has to
+    deal with.  A plan that vanished the moment it died would be a
+    plan nobody can act on, so the panel draws it, and the button that
+    says what it does — 「重新排队执行」 — is on that card.
+
+    What the panel shows is what this case pins:
+
+    * before the requeue the failed plan is drawn once, in the
+      attention group, with the button that says what it does — and it
+      is **counted** too: the panel's own counts carry the plan that
+      failed;
+    * the operator's requeue is carried out by pressing that button,
+      and the command it sends is accepted;
+    * afterwards the plan is drawn, once, in one of the list's own
+      groups, reading 「排队中（queued）」;
+    * the line carries it, at the head, and the plan that was already
+      waiting has moved down;
+    * and the button the panel *does* draw on that card is pressed,
+      and it is accepted.
+
+    The screenshot is the evidence that the panel was really driven.
     """
     playwright = pytest.importorskip(
         "playwright.sync_api",
@@ -995,6 +1059,27 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
             # The card says which group it is in through its own
             # ``data-span``, and the button lives in the card's own
             # actions row.
+            #
+            # It is **counted** as well: the plan that failed is over,
+            # and the panel's own counts carry it.  The counts and the
+            # cards are two readings of the same facts, and the card of
+            # a plan that failed is not a card of a plan that is in
+            # play — it is the card of a plan the operator has to deal
+            # with.
+            drawn = page.locator(
+                '#scheduler-plan-list .scheduler-plan-card'
+                '[data-plan-id="{0}"]'.format(plan_id)
+            )
+            assert drawn.count() == 1, (
+                "the plan that failed is drawn {0} times; the panel draws "
+                "one card per plan".format(drawn.count())
+            )
+            assert drawn.get_attribute("data-span") == "attention", (
+                "the plan that failed is drawn in the group {0!r}, not the "
+                "group of the plans that need the operator".format(
+                    drawn.get_attribute("data-span")
+                )
+            )
             button = page.locator(
                 '#scheduler-plan-list .scheduler-plan-card[data-span="attention"] '
                 '.scheduler-row-actions button.scheduler-action'
@@ -1005,9 +1090,37 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
                 "the button on a failed plan does not say what it does: "
                 "{0!r}".format(button.inner_text())
             )
+            before = page.evaluate("async () => await window.api('/scheduler/state')")
+            assert before["counts"]["by_phase"].get("failed") == 1, (
+                "the panel does not count the plan that failed: {0!r}".format(
+                    before["counts"]["by_phase"]
+                )
+            )
+            assert before["counts"]["terminal"] == 1, (
+                "the plan that failed is not counted as terminal: {0!r}".format(
+                    before["counts"]
+                )
+            )
 
-            # The operator presses it.
-            button.click()
+            # The operator's requeue: the button on the failed plan's
+            # own card is pressed, and the command it sends is the very
+            # command the page's own client would have sent — and it is
+            # accepted.
+            with page.expect_response(
+                lambda response: (
+                    "/api/plan/{0}/scheduler/start".format(plan_id) in response.url
+                    and response.request.method == "POST"
+                ),
+                timeout=30000,
+            ) as requeued:
+                button.click()
+            assert requeued.value.status == 200, (
+                "the requeue was refused: {0}".format(requeued.value.status)
+            )
+            outcome = requeued.value.json()
+            assert outcome.get("outcome") == "started", (
+                "the requeue was refused: {0!r}".format(outcome)
+            )
 
             # The plan is in the line, and the card says so.
             #
@@ -1031,7 +1144,7 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
                 "(phase.textContent || '').trim() === '排队中（queued）';"
                 "})",
                 arg=plan_id,
-                timeout=20000,
+                timeout=30000,
             )
 
             # The card of the plan that came back: the plan it is about,
@@ -1059,6 +1172,71 @@ def test_scheduler_panel_requeues_failed_plan(browser_world):
             assert card_phase.strip() == "排队中（queued）", (
                 "the plan's card reads the phase {0!r}, not the phase of a "
                 "plan that is back in the line".format(card_phase)
+            )
+
+            # The line carries it, at the head — and the plan that was
+            # already waiting has moved down, because a plan that comes
+            # back is put at the front of the line.
+            #
+            # The panel draws **one** list and the queue is not drawn as
+            # a list of its own any more, so the line is read from the
+            # read model the page itself reads — the very call the page
+            # makes every five seconds.
+            after = page.evaluate("async () => await window.api('/scheduler/state')")
+            positions = {
+                str(row.get("plan_id")): row.get("position")
+                for row in (after.get("queue") or [])
+            }
+            assert positions.get(plan_id) == 1, (
+                "the requeued plan is at position {0!r} in the line, not at "
+                "the head of it: {1!r}".format(
+                    positions.get(plan_id), positions
+                )
+            )
+            assert positions.get(WAITING_PLAN_ID) == 2, (
+                "the plan that was already waiting is at position {0!r}, so "
+                "the line did not move for the requeue: {1!r}".format(
+                    positions.get(WAITING_PLAN_ID), positions
+                )
+            )
+            assert "failed" not in after["counts"]["by_phase"], (
+                "the plan that failed is still counted as failed: {0!r}".format(
+                    after["counts"]["by_phase"]
+                )
+            )
+            assert after["counts"]["terminal"] == 0, (
+                "the plan that came back is still counted as terminal: "
+                "{0!r}".format(after["counts"])
+            )
+            assert after["counts"]["active"] == 2, (
+                "the panel does not count the plan that came back as active: "
+                "{0!r}".format(after["counts"])
+            )
+
+            # The button the panel does draw on that card is pressed,
+            # and it is accepted: the plan is drawn, so it carries the
+            # buttons its phase allows.
+            button = page.locator(
+                '#scheduler-plan-list .scheduler-plan-card'
+                '[data-plan-id="{0}"] .scheduler-row-actions '
+                'button.scheduler-action[data-action="start"]'.format(plan_id)
+            )
+            button.wait_for(state="visible", timeout=30000)
+            assert button.inner_text().strip() == "立即启动（可抢占）", (
+                "the button on a waiting plan does not say what it does: "
+                "{0!r}".format(button.inner_text())
+            )
+            with page.expect_response(
+                lambda response: (
+                    "/api/plan/{0}/scheduler/start".format(plan_id) in response.url
+                    and response.request.method == "POST"
+                ),
+                timeout=30000,
+            ) as started:
+                button.click()
+            assert started.value.status == 200, (
+                "the button was pressed and the command was refused: "
+                "{0}".format(started.value.status)
             )
 
             SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)

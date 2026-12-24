@@ -208,6 +208,26 @@ per-phase junit（2026-10-31）
 这两条字段**只是证据**：判定仍然只看退出码。XML 缺失 → 两个字段为空；
 XML 解析不了 → 记 ``junit_error`` 并继续，绝不抛异常、绝不影响判定。
 
+结论绑在哪棵树上（2026-10-27）
+--------------------------------
+**整仓门禁的结论只对产生它的那份代码有效。** 而"整仓门禁通过"正是 PRD
+验收④与测试设计决策点 12 的合入判据 —— 一份不自带出处的结论没法当合入
+依据：上一棵树的 ``exit_code 0`` 会被当成本轮的门禁通过。
+
+于是工件与裁决都必须**自证出处**：
+
+* 工件（``ci_output.json``）的 ``verifier_source`` 记下判它的那个文件、它
+  的 sha256 与它那棵树的 HEAD（``git_head``）—— 工件的字段集是**封闭**的
+  （:mod:`ci_artifact` 把生产方 / 消费方 / 测试三边共用的一份契约列了出来），
+  所以出处不再另起字段，而是写在契约里已有的那个字段上；
+* 裁决带 ``judged_head``（开跑前取定的那次提交）；
+* 判定前先读已有工件：它的出处缺失或与当前判它的那棵树不一致 →
+  **旧结论不许沿用**，这一轮必须重跑，并把"旧结论已忽略
+  （``old=<sha>``, ``current=<sha>``）"写进结果。
+
+与 :mod:`verification_verdict_provenance` 的命令指纹同源同向：**没有出处
+= 失效**。
+
 证据必须是**本轮写的**（2026-11-08）
 ------------------------------------
 一个 VP 的产物目录是**跨轮复用**的（审计副本 ``ci_output.json`` 也住在里面），
@@ -463,6 +483,30 @@ STATUS_INCONCLUSIVE = "INCONCLUSIVE"
 
 #: The one field a ``full_ci`` VP must declare.
 CI_ENTRY_FIELD = "ci_entry"
+
+#: 工件里"这是在哪棵树上跑出来的"的字段名（**只读，不写**）。
+#:
+#: 2026-10-27：工件不带出处就无法自证，于是上一轮的 ``exit_code`` 可以
+#: 直接被当成本轮的结论（VP-029）。**结论只对产生它的那份代码有效** ——
+#: 出处必须写在结论旁边。
+#:
+#: 2026-11-20（合并 base）：出处不再作为**工件自己的字段**写下去 ——
+#: 工件的字段集是封闭的（:mod:`ci_artifact` 里那份契约，生产方 / 消费方 /
+#: 测试三边共用），多写一个字段就是工件违反自己那份契约。出处写在契约里
+#: 已经有了的 ``verifier_source.git_head`` 上（判它的那个文件、它的
+#: sha256、它那棵树的 HEAD）；裁决上另有 ``judged_head``。
+#:
+#: 这个名字留在这里，是为了**读旧工件**：2026-11-20 之前写下的工件把出处
+#: 记在 ``head_sha`` 里，判定前读它时认得。
+HEAD_SHA_FIELD = "head_sha"
+
+#: 裁决里"判它的是哪次提交"的字段名。
+#:
+#: 与 :data:`verification_agent.JUDGED_HEAD_FIELD` 是同一个字符串。那个
+#: 模块 import 本模块，反向 import 会成环，所以这里各写一份 —— 由一条
+#: 测试（``test_judged_head_field_name_is_shared_by_agent_and_executor``）
+#: 钉住两者相同，不靠人记。
+JUDGED_HEAD_FIELD = "judged_head"
 
 #: The verification method that has **two sub-classes** (2026-11-04，arch
 #: 决策点 7 —— e2e 与 UI 解耦）。
@@ -989,13 +1033,18 @@ class CiRunResult:
     status: str = STATUS_FAILED
     reasons: List[str] = field(default_factory=list)
     evidence: Dict[str, Any] = field(default_factory=dict)
+    #: 判它的那次提交（开跑前取定的 HEAD）。空串 = 不知道判在哪棵树上。
+    judged_head: str = ""
 
     def to_verdict_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "status": self.status,
             "reasons": list(self.reasons),
             "evidence": dict(self.evidence),
         }
+        if self.judged_head:
+            out[JUDGED_HEAD_FIELD] = self.judged_head
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1879,6 +1928,90 @@ def _declared_ci_timeout(vp: Dict[str, Any]) -> Optional[int]:
         # falls back to the default, or to the gate's own declaration.
         return None
     return max(1, value)
+
+
+def _git_rev_parse(project_dir: Path, ref: str) -> str:
+    """``git rev-parse <ref>`` 在 ``project_dir`` 里 —— 取不到就返回空串。
+
+    空串意味着"不知道它是在哪棵树上跑的"：调用方据此走"无法证明出处"
+    那一条路（与 :mod:`verification_verdict_provenance` 的"没有指纹 =
+    失效"同一个方向）。只读 git，不写任何东西；git 不可用（不是仓库 /
+    没有 git）时安静地返回空串 —— 记不出 HEAD 不该拦住一轮门禁。
+
+    **不 shell out**：git 走 :class:`git_manager.GitManager`（GitPython 本来
+    就是依赖），与 :func:`verification_agent._git_head` 同一个口径 —— 进程
+    起点只有一处（``tests/static_gates/test_single_spawn_point.py`` 把这条
+    规则钉死了：harness 层之外每多一个进程起点都要写明理由）。
+    """
+    try:
+        from git_manager import GitManager
+
+        return str(GitManager(str(project_dir)).rev_parse(ref) or "").strip()
+    except Exception:  # noqa: BLE001 — 不是仓库 / 没有 git / 没有这个 ref
+        return ""
+
+
+def _read_artifact(
+    artifact_dir: Optional[Path], vp_id: str,
+) -> Optional[Dict[str, Any]]:
+    """读上一轮落盘的工件；读不到 / 坏掉都当"没有旧工件"。"""
+    if artifact_dir is None:
+        return None
+    path = Path(artifact_dir) / vp_id / "ci_output.json"
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _artifact_head(artifact: Dict[str, Any]) -> str:
+    """这份工件判在哪棵树上。
+
+    出处写在 ``verifier_source.git_head`` 里 —— 判它的那个文件、它的
+    sha256、它那棵树的 HEAD（base 的写法，2026-11-05）。2026-11-20 之前
+    写下的工件把出处记在 ``head_sha`` 里，那个名字也认 —— 否则旧工件会被
+    说成"无法证明出处"，而它其实证过。
+    """
+    source = artifact.get("verifier_source")
+    if isinstance(source, dict):
+        head = str(source.get("git_head") or "").strip()
+        if head:
+            return head
+    return str(artifact.get(HEAD_SHA_FIELD) or "").strip()
+
+
+def _superseded_artifact(
+    artifact_dir: Optional[Path], vp_id: str, current_head: str,
+) -> Optional[Dict[str, Any]]:
+    """上一轮的工件能不能代表**当前这棵树**？不能就说明它被忽略了。
+
+    返回 ``None`` = 没有旧工件（或旧工件就是当前这棵树上的，不必报作废）；
+    返回 dict = 旧工件**被忽略**，dict 里带着 ``old_head_sha`` /
+    ``current_head_sha`` 与一句人话（``old=<sha>``, ``current=<sha>``）。
+
+    判据只有一条：**旧工件的出处缺失或与当前判它的那棵树不一致**。前者是
+    "无法证明出处"，后者是"那是别的提交上的结论" —— 两者都不许沿用，
+    这一轮必须真跑一遍门禁。
+    """
+    previous = _read_artifact(artifact_dir, vp_id)
+    if previous is None:
+        return None
+    old_head = _artifact_head(previous)
+    if old_head and current_head and old_head == current_head:
+        return None
+    return {
+        "ignored": True,
+        "old_head_sha": old_head,
+        "current_head_sha": current_head,
+        "reason": (
+            f"上一轮的门禁工件判在 {old_head or '(没有出处)'} 上，"
+            f"当前判它的是 {current_head or '(未知)'} —— 旧结论已忽略"
+            f"（old={old_head or 'unknown'}, current={current_head or 'unknown'}），"
+            f"本轮必须重跑。"
+        ),
+    }
 
 
 def lane_summaries(stdout: str) -> List[str]:
@@ -3131,6 +3264,10 @@ def run_ci_verification(
     round. Never raises: a broken entry is a FAILED verdict carrying the
     reason, not an exception the round has to survive.
 
+    2026-10-27：结论绑在树上。``head_sha`` / ``tree_sha`` 在**开跑前**取定
+    （门禁跑的是哪棵树，必须是它开跑时的那棵），随工件与裁决一起落盘；
+    已有工件若来自别的提交，旧结论一律作废并留下痕迹。
+
     The two kinds share this runner because they are the same kind of
     thing: **a command whose exit code is the verdict**.  A ``full_ci`` VP
     runs its ``ci_entry``; an ``e2e`` command point runs its
@@ -3166,6 +3303,20 @@ def run_ci_verification(
     """
     vp_id = str(vp.get("id", "unknown"))
     result = CiRunResult()
+    project_dir = Path(project_dir)
+
+    # 开跑前取定"判它的是哪次提交"。空串 = 不是 git 仓库 / git 不可用 ——
+    # 那就承认不知道，而不是猜一个。
+    head_sha = _git_rev_parse(project_dir, "HEAD")
+    result.judged_head = head_sha
+
+    # 2026-11-20（合并 base）：出处在**开跑前**取一次就够了 —— 工件里
+    # 写的是它，判定前读旧工件比的是它，两边必须是同一份。它取自
+    # ``verifier_source``（判它的那个文件、它的 sha256、它那棵树的 HEAD），
+    # 所以取一次、两边共用。
+    source = verifier_source(project_dir)
+    judged_by = str(source.get("git_head") or "").strip()
+
     try:
         contract = load_ci_contract(plan_dir)
     except Exception as exc:
@@ -3187,6 +3338,11 @@ def run_ci_verification(
         result.evidence = {
             "vp_id": vp_id,
             "schema_issues": [i.to_dict() for i in issues],
+            # 2026-11-20（合并 base）：这里**不再**另写 head_sha /
+            # tree_sha / judged_head —— 工件的字段集是封闭的（那份契约由
+            # 生产方 / 消费方 / 测试三边共用），多写一个字段就是工件违反
+            # 自己那份契约。出处写在契约里已有的 ``verifier_source`` 上
+            # （它带 git_head），裁决上另有 ``judged_head``（判它的提交）。
             # 2026-11-02: the declaration this verdict was based on —
             # which exit codes mean "could not decide", and whether that
             # declaration was usable at all.
@@ -3210,7 +3366,7 @@ def run_ci_verification(
             # and wrote no artifact — so a round that never ran a single
             # case left **nothing** on disk, and the next round could
             # not tell "which file judged me" from "what did it say".
-            "verifier_source": verifier_source(project_dir),
+            "verifier_source": source,
             # 2026-11-09: the round is **not** part of this evidence:
             # ``ci_output.json`` carries the contract fields only, and
             # the round this artifact belongs to is named by the
@@ -3252,6 +3408,11 @@ def run_ci_verification(
     # would put a wrong reading into the evidence, and "nothing is known"
     # is the true thing to say.
     parse_summary = contract.parses_summary()
+
+    # 判定前先看上一轮的工件：它的结论**只对产生它的那棵树有效**。旧工件
+    # 没有出处（无法证明出处）或它的出处不是当前判它的那棵树（那是别的提交
+    # 上的结论）→ 旧结论作废，这一轮真跑，并把作废写进结果。
+    superseded = _superseded_artifact(artifact_dir, vp_id, judged_by)
 
     started = time.monotonic()
     exit_code: Optional[int] = None
@@ -3454,6 +3615,16 @@ def run_ci_verification(
         "stdout_tail": stdout_tail,
         "stderr_head": stderr_head,
         "stderr_tail": stderr_tail,
+        # 2026-11-20（合并 base）：这里**不再**另写 head_sha / tree_sha /
+        # started_at / project_dir / judged_head —— 工件的字段集是封闭的
+        # （那份契约由生产方 / 消费方 / 测试三边共用），多写一个字段就是
+        # 工件违反自己那份契约。出处写在契约里已有的 ``verifier_source``
+        # 上（它带 git_head），裁决上另有 ``judged_head``（判它的提交）。
+        #
+        # 2026-12-01（合并 base）：``lane_summaries`` 这个**字段本身**在契约
+        # 里，base 那边的 lane 出处说明（VP-022）就落在它里面（``lane_lines``
+        # = 摘要行 + 出处说明）—— 那是往已有的槽里多写一行，不是多写一个
+        # 字段，契约照样成立。
         "lane_summaries": lane_lines,
         "ci_timeout_seconds": timeout,
         "gate_budget_seconds": declared_budget,
@@ -3479,7 +3650,7 @@ def run_ci_verification(
         # 2026-11-05: the verdict says which file judged it — the same
         # question the schema-failure path answers, asked of the normal
         # path too.
-        "verifier_source": verifier_source(project_dir),
+        "verifier_source": source,
         # 2026-11-10: which round this run belongs to is **not** a field
         # of this evidence.  The artifact carries the contract fields
         # only — a round label in here would make the artifact a copy of
@@ -3488,6 +3659,14 @@ def run_ci_verification(
     }
     if error:
         evidence["error"] = error
+    # 2026-11-20（合并 base）："旧结论已忽略"这件事**不写进工件** ——
+    # 工件的字段集是封闭的（那份契约由生产方 / 消费方 / 测试三边共用），
+    # 作废的审计写在**裁决的理由**里（见本函数末尾），那一份不属于契约。
+    #
+    # 2026-12-01（合并 base）：下面这几个键**在契约里**（``ci_artifact`` 的
+    # ``CI_ARTIFACT_FIELDS`` —— ``junit_stale_cleanup_error`` 与
+    # ``gate_result`` / ``gate_result_available`` / ``gate_result_error``
+    # 都在），所以写它们不违反"字段集是封闭的"那条约定。
     if stale_junit_error:
         # 2026-11-09: the cleanup of the previous round's junit reports
         # failed.  That is a fact about the bookkeeping, not about the
@@ -3674,6 +3853,8 @@ def run_ci_verification(
         if tail:
             result.reasons.append(f"输出尾部：{tail[-600:]}")
 
+    if superseded:
+        result.reasons.append(superseded["reason"])
     # 2026-11-10: the verdict is decided; now the evidence is made to
     # match it.
     #

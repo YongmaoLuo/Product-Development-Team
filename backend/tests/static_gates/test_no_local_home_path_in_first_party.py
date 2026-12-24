@@ -63,7 +63,11 @@ start_without_pytest`` is what keeps the three of them honest.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 # Locate the static_gates module shared with sibling gates; the
@@ -141,31 +145,83 @@ def find_home_paths(path: Path, text: str) -> list[tuple[Path, int, str]]:
 
 
 # ---------------------------------------------------------------------------
-# Tests
+# What this gate reads: source, not runtime products
 # ---------------------------------------------------------------------------
 
+#: Repository root.  This file lives at ``backend/tests/static_gates/``,
+#: so the root is three parents up -- the same derivation the sibling
+#: gates in this directory use.
+REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 
-def test_scan_is_non_empty() -> None:
-    """The scan target must produce at least one file.
 
-    A gate whose scan target has disappeared — the excluded-dir set
-    swallowed the tree, the repo was reorganised — passes vacuously.
-    This test fails the moment that happens so the regression is
-    visible.
+def git_ignored_paths(paths: Sequence[Path]) -> set[Path]:
+    """The subset of *paths* that git ignores.
+
+    A path git ignores is a **runtime product**: the repository's own
+    ignore rules say it is not source, so no commit will ever contain
+    it.  The e2e cases write their screenshots and acceptance reports
+    into ``backend/tests/e2e/artifacts/``, and those reports carry the
+    paths of the machine that ran them -- so a gate that read them
+    reports a developer's home directory for a file that was never
+    going to be published, on the machine that ran the e2e and only on
+    that machine.
+
+    The answer comes from ``git check-ignore`` rather than from a list
+    kept beside this module, so the two cannot drift apart: a directory
+    the repository starts ignoring is out of scope from that moment on,
+    and a directory it stops ignoring comes back into scope.  A tracked
+    file is never reported as ignored -- git does not ignore what it
+    tracks -- so the tracked tree is read in full, committed changes
+    included.
+
+    A git that cannot answer -- no checkout, no git on the PATH, a
+    command that failed -- leaves the set empty, and the gate then
+    reads every file it found.  That is the direction that keeps the
+    gate's teeth: a gate that quietly stopped reading a file because
+    it could not ask git would pass on the very files it exists to
+    catch.
     """
-    files = list(source_scan.iter_first_party_sources())
-    assert files, (
-        "source_scan.iter_first_party_sources() returned no files — the "
-        "gate would now pass on an empty result. Either the SCAN_ROOTS, "
-        "EXCLUDED_DIRS, or the file extension filter has drifted away "
-        "from the real first-party tree."
-    )
+    if not paths:
+        return set()
+    payload = b"".join(os.fsencode(str(path)) + b"\0" for path in paths)
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "check-ignore", "-z", "--stdin"],
+            input=payload,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    # 0: at least one path is ignored.  1: none is.  Anything else is a
+    # git that could not answer, and is handled like a failure above.
+    if completed.returncode not in (0, 1):
+        return set()
+    return {
+        Path(os.fsdecode(name))
+        for name in completed.stdout.split(b"\0")
+        if name
+    }
 
 
-def test_no_non_placeholder_home_path() -> None:
-    """Full-tree scan: zero non-placeholder home-path occurrences."""
+def scanned_sources() -> list[Path]:
+    """The first-party source files this gate reads.
+
+    The walker's answer minus the runtime products.  The walker reads a
+    source root off the filesystem, so a source file that has not been
+    committed yet is still read -- an uncommitted change is exactly
+    what a privacy gate has to catch -- but a file the repository
+    ignores is not part of the tree a commit can carry, so it is not
+    part of what this gate is about.
+    """
+    candidates = list(source_scan.iter_first_party_sources())
+    ignored = git_ignored_paths(candidates)
+    return [path for path in candidates if path not in ignored]
+
+
+def home_path_offenders(files: Iterable[Path]) -> list[str]:
+    """One report line for every non-placeholder home path in *files*."""
     offenders: list[str] = []
-    for path in source_scan.iter_first_party_sources():
+    for path in files:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -185,6 +241,43 @@ def test_no_non_placeholder_home_path() -> None:
             # is kept: ``/Users/<redacted>/...`` still says what to go and
             # change.
             offenders.append(f"{rel}:{lineno}: /Users/{source_scan.REDACTED}/...")
+    return offenders
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+def test_scan_is_non_empty() -> None:
+    """The scan target must produce at least one file.
+
+    A gate whose scan target has disappeared — the excluded-dir set
+    swallowed the tree, the repo was reorganised — passes vacuously.
+    This test fails the moment that happens so the regression is
+    visible.
+    """
+    files = list(source_scan.iter_first_party_sources())
+    assert files, (
+        "source_scan.iter_first_party_sources() returned no files — the "
+        "gate would now pass on an empty result. Either the SCAN_ROOTS, "
+        "EXCLUDED_DIRS, or the file extension filter has drifted away "
+        "from the real first-party tree."
+    )
+    # The narrowed scan -- the walker's answer minus the runtime
+    # products -- is what the gate actually reads, so it is the set
+    # that must not be empty.  A filter that swallowed the tree would
+    # leave the assertion above green and the gate blind.
+    assert scanned_sources(), (
+        "the narrowed scan returned no files — the gate would now pass on "
+        "an empty result. The runtime-product filter has swallowed the "
+        "tree it was supposed to narrow."
+    )
+
+
+def test_no_non_placeholder_home_path() -> None:
+    """Full-tree scan: zero non-placeholder home-path occurrences."""
+    offenders = home_path_offenders(scanned_sources())
 
     assert not offenders, (
         "First-party source contains a local-machine home path. "
@@ -194,6 +287,53 @@ def test_no_non_placeholder_home_path() -> None:
         "shape identifies one developer's machine and must not ship "
         "in the public repository.\n  " + "\n  ".join(offenders)
     )
+
+
+def test_a_runtime_product_is_not_read_as_first_party_source() -> None:
+    """A file the repository ignores is not first-party source.
+
+    The e2e cases write their acceptance reports into
+    ``backend/tests/e2e/artifacts/``.  Those reports carry the paths of
+    the machine that ran them, and the repository ignores the whole
+    directory -- so no commit will ever contain them.  Reading them
+    anyway makes the gate fail for the ordinary reason of "a tool wrote
+    something on this machine", on the machine that ran the e2e and
+    only on that machine.  It has done so on four separate rounds.
+
+    The rule itself is unchanged: the probe below really does carry a
+    home path, and :func:`find_home_paths` really does find it.  What
+    the scope decides is that a runtime product is not one of the files
+    the rule is applied to.
+    """
+    probe_dir = REPO_ROOT / "backend" / "tests" / "e2e" / "artifacts" / (
+        f"home-path-gate-probe-{os.getpid()}"
+    )
+    probe = probe_dir / "report.json"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        probe.write_text(
+            '{"cwd": "/Use' + 'rs/probe-machine/work/repo"}\n',
+            encoding="utf-8",
+        )
+        # The rule still sees it ...
+        assert find_home_paths(probe, probe.read_text(encoding="utf-8")), (
+            "the probe carries a home path and the rule did not find it — "
+            "the rule itself drifted, and this test would then prove "
+            "nothing about the scope."
+        )
+        # ... and the gate does not read it.
+        assert probe not in scanned_sources(), (
+            "a file the repository ignores is still being read as "
+            "first-party source. The runtime products of a run are not "
+            "part of the tree a commit can carry."
+        )
+        offenders = home_path_offenders(scanned_sources())
+        assert not any(str(probe) in line for line in offenders), (
+            "the gate reported a runtime product as first-party source: "
+            + "\n  ".join(offenders)
+        )
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
 
 
 def test_placeholder_home_path_is_allowed() -> None:

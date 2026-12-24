@@ -72,6 +72,14 @@
 行的环境变量把 ``PDT_PLANS_DIR`` 指向**另一个** checkout 的 plans 树，一个照
 它解析的实例会去服务一棵这条链从不碰的树。
 
+这一轮自己有一棵 plans 树、一个状态库，都在 ``tmp_path`` 下面：**不是**这个
+checkout 的 ``plans/``，**不是**这个 checkout 的真 ``state.db``。夹具要写进被服
+务的实例读的那个库，而那个库就是这一轮自己的 —— 所以整条链一个字节都不落在
+操作员的真库上，真树上也不留目录。框架对着真库的拒绝
+（``state_machine.db.connection``）因此一直带着（不给
+``PDT_ALLOW_REAL_STATE_DB``）：万一哪段代码解析到了真库，它是拒绝打开，不是默
+默写进去。
+
 替身有两样，都是仓库自己留的缝：
 
 * **模型** —— ``PDT_LLM_MODE=scripted`` 把每一次模型调用换成磁盘上的固定回
@@ -1063,13 +1071,16 @@ def _start_served_instance(
             "PDT_PORT": str(port),
             "PDT_ORPHAN_REAPER": "0",
             "PDT_ALLOWED_HOSTS": "127.0.0.1,localhost,testserver",
-            # The instance serves the operator's **live** state database,
-            # and the framework refuses to open that database from a
-            # test run unless the operator opted in
-            # (``state_machine.db.connection``).  This walk is that
-            # deliberate one-off: it registers a fixture plan in the
-            # database the instance reads and takes it out again.
-            "PDT_ALLOW_REAL_STATE_DB": "1",
+            # No ``PDT_ALLOW_REAL_STATE_DB`` here, and that is the point:
+            # the instance serves a tree and a database of **this walk's
+            # own**, so the operator's live database is not one it has to
+            # be let into.  Leaving the refusal armed
+            # (``state_machine.db.connection``) is what makes the walk's
+            # isolation a fact rather than a promise -- if anything ever
+            # resolved the operator's database instead of the walk's, the
+            # instance would refuse to open it rather than write to it.
+            # ``_boot_server`` below already serves a walk-owned database
+            # without the opt-in; this is the same contract.
             # "inherit" and not a provider: the instance this walk starts
             # exists to serve the relocation, not to exercise provider
             # routing.  Without this the child inherits the test run's
@@ -1774,8 +1785,24 @@ def test_browser_relocates_a_held_port_and_shows_a_result(
     that refusal is the guard this acceptance must not weaken.  So the
     fixture is registered the way a real plan is registered, and taken
     out again when the round is over.
+
+    **The walk owns its data root.**  The tree and the database it uses
+    are its own, under ``tmp_path`` -- not the checkout's ``plans/`` and
+    not the checkout's live ``state.db``.  A walk that registered its
+    fixture in the operator's database would leave rows behind in the
+    one file in this repository that deleting a plan directory cannot
+    undo, and the plan directory it writes would land in the operator's
+    tree; the suite is not allowed to do either.  The other three cases
+    in this file already work that way.
     """
     requested_base_url = _served_base_url()
+    # The walk's own data root: a plans tree and a database of its own,
+    # under ``tmp_path``.  Not the checkout's ``plans/`` and not the
+    # checkout's live ``state.db`` -- the same root the other three
+    # cases in this file already use.
+    plans_dir = tmp_path / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    state_db = tmp_path / "state.db"
     # The instance this walk uses: the one that is already running, or
     # the one this call starts (and leaves running -- it is the
     # environment's served instance, and the acceptance's last step
@@ -1786,7 +1813,7 @@ def test_browser_relocates_a_held_port_and_shows_a_result(
     # somebody else's, the walk got an instance of its own instead --
     # and every address below is derived from that one.
     instance, _started_instance, effective_base_url = _ensure_served_instance(
-        requested_base_url,
+        requested_base_url, plans_dir=plans_dir, state_db=state_db,
     )
     base_url = effective_base_url
     plans_dir = Path(instance["plans_dir"])
@@ -1801,13 +1828,13 @@ def test_browser_relocates_a_held_port_and_shows_a_result(
     project_dir = tmp_path / "project"
     pid_dir = project_dir / "tmp" / "pids"
 
-    # The served instance reads the operator's live database; the
-    # fixture has to be registered **there**, and the framework refuses
-    # to open that database from a test run unless the operator opted
-    # in.  This is that opt-in: a deliberate one-off against the live
-    # instance, and the fixture's rows are removed again below.
+    # The seeder and the served instance read the **same** database:
+    # the instance only lists the plans its own database knows about,
+    # so a seed that went somewhere else would leave the fixture
+    # invisible.  It is the walk's own database, so no opt-in is needed
+    # to open it -- and none is given, which leaves the framework's
+    # refusal against the operator's live database armed.
     monkeypatch.setenv("PDT_STATE_DB_PATH", str(state_db))
-    monkeypatch.setenv("PDT_ALLOW_REAL_STATE_DB", "1")
 
     # The port the declaration names.  Its digits must not occur in any
     # path the start command carries: the relocation rewrites every

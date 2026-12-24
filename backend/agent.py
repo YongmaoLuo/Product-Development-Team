@@ -39,6 +39,7 @@ from coding_tool import (
     SceneProviderUnavailable,
     CAPACITY_WAIT_REASONS,
     is_capacity_error,
+    log_heartbeat_source,
     query_in_session,
 )
 # 2026-10-24 — the capacity wait. ``capacity_wait`` is a leaf module
@@ -9520,6 +9521,23 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     # not the task.
                     _persist_task_session(
                         plan_dir, task.id, task_session, self.logger
+                    )
+                    # 2026-12-15 — the task's own heartbeat, in the
+                    # task's row of the execution log.
+                    #
+                    # The dispatch wrote the run's heartbeat when the
+                    # run ended; this writes it again with the task's
+                    # id attached, so that a reader looking at one
+                    # task can see which source the watchdog was
+                    # measuring that task's liveness against — and
+                    # whether the evidence was missing altogether.
+                    log_heartbeat_source(
+                        self.logger,
+                        getattr(
+                            self.coding_tool, "last_heartbeat_report", None
+                        ),
+                        task_id=task.id,
+                        event="task_heartbeat_source",
                     )
                 except HardTimeoutError as e:
                     # 2026-09-08: inner or outer cap fired on the task.

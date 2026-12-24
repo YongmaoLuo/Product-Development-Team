@@ -55,10 +55,20 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import shutil
+import subprocess
 from pathlib import Path
+
+# The sibling gate that owns the question "which paths are first-party
+# source"; it answers it for this gate too, because a runtime product
+# is not a test tree either.
+from test_no_local_home_path_in_first_party import git_ignored_paths
 
 #: ``backend/tests`` -- this file lives in ``backend/tests/static_gates/``.
 TESTS_DIR: Path = Path(__file__).resolve().parents[1]
+
+#: The repository root -- the gate script lives at its top level.
+REPO_ROOT: Path = TESTS_DIR.parent.parent
 
 #: The lane directories that already existed before the native scheduler
 #: started, in the order the test design's ownership table lists them.
@@ -125,13 +135,27 @@ def plan_scheduler_dirs(tests_root: Path = TESTS_DIR) -> list[Path]:
     The directory is the unit of placement: a directory the ownership
     table does not allow puts every file inside it in the wrong place,
     however the files themselves are named.
+
+    A directory the repository **ignores** is not one of them.  The e2e
+    cases write their acceptance reports into
+    ``backend/tests/e2e/artifacts/plan_scheduler/`` -- the name of a
+    lane's subdirectory, in a tree the repository ignores, holding what
+    the last e2e run wrote down rather than any test source.  The gate
+    used to report it as a misplaced tree, which says nothing about the
+    code and fails on every machine that has run the e2e.
+
+    The rule is unchanged for everything else: a ``plan_scheduler``
+    directory that holds test source still has to live under an
+    existing lane, and the check below still refuses it when it does
+    not.
     """
     found: list[Path] = []
     for dirpath, dirnames, _filenames in os.walk(tests_root):
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIPPED_DIR_NAMES)
         if os.path.basename(dirpath) == SUBDIR:
             found.append(Path(dirpath))
-    return sorted(found)
+    ignored = git_ignored_paths(found)
+    return sorted(directory for directory in found if directory not in ignored)
 
 
 def collectible_cases(directory: Path) -> list[Path]:
@@ -274,6 +298,42 @@ def test_all_files_under_existing_lane() -> None:
     )
 
 
+def test_a_runtime_product_directory_is_not_a_misplaced_lane() -> None:
+    """A ``plan_scheduler`` directory in a runtime product tree is not a lane.
+
+    The e2e cases write their acceptance reports into
+    ``backend/tests/e2e/artifacts/plan_scheduler/``.  That directory has
+    the name of a lane's subdirectory and sits in a tree the repository
+    ignores, and what it holds is what the last e2e run wrote down --
+    no test source at all.  The gate reported it as a misplaced tree on
+    every machine that had run the e2e, which says nothing about the
+    code and fails for the ordinary reason of "a tool wrote something
+    on this machine".
+
+    The placement rule itself is untouched: the lane's own
+    ``plan_scheduler`` directory is still found, and a directory that
+    holds source still has to live under an existing lane.
+    """
+    probe_root = TESTS_DIR / "e2e" / "artifacts" / f"lane-gate-probe-{os.getpid()}"
+    probe_dir = probe_root / SUBDIR
+    (probe_dir / "acceptance").mkdir(parents=True, exist_ok=True)
+    try:
+        (probe_dir / "acceptance" / "report.json").write_text(
+            "{}", encoding="utf-8"
+        )
+        directories = plan_scheduler_dirs()
+        assert probe_dir not in directories, (
+            "a directory the repository ignores is being reported as a "
+            "misplaced lane. It holds runtime products, not test source."
+        )
+        assert TESTS_DIR / "e2e" / SUBDIR in directories, (
+            "the e2e lane's own `plan_scheduler` directory is no longer "
+            "found -- the rule has been narrowed too far."
+        )
+    finally:
+        shutil.rmtree(probe_root, ignore_errors=True)
+
+
 def test_each_lane_dir_nonempty() -> None:
     """Every lane the ownership table names holds at least one case.
 
@@ -352,3 +412,145 @@ def test_an_empty_lane_directory_delivers_nothing(tmp_path: Path) -> None:
 
     (directory / "test_case.py").write_text("", encoding="utf-8")
     assert [p.name for p in collectible_cases(directory)] == ["test_case.py"]
+
+
+# ---------------------------------------------------------------------------
+# The runner clears the runtime products before the gates read the tree
+# ---------------------------------------------------------------------------
+#
+# The e2e cases write their acceptance reports into
+# ``backend/tests/e2e/artifacts/``, and the repository ignores that tree.
+# The gate above therefore ignores it as well -- but the tree still
+# accumulates on every machine that runs the suite, and what it holds is
+# what the *last* run wrote down: the paths of the machine that ran it
+# and the state of a plan that no longer exists.
+#
+# So the runner clears those trees before its phases start.  What the
+# gates read is then the tree as the operator left it, rather than what
+# an earlier round left behind.  The list of trees is overridable with
+# ``PDT_RUNTIME_PRODUCT_DIRS``, so a run that shares a machine with
+# another run can point the cleanup away from the tree the other run is
+# writing into.
+#
+# What is pinned here is the **order**: the products are gone by the time
+# the first pytest runs.  A cleanup that happened afterwards would leave
+# the gates reading exactly what it was meant to clear.
+
+#: The gate script under contract.
+GATE_SCRIPT: Path = REPO_ROOT / "scripts" / "run_tests.sh"
+
+#: A stand-in for pytest: it records its argv, reports whether a probe
+#: file is still on disk, and exits with the code the test asked for.
+#: The probe is what makes the *order* observable -- a pytest that runs
+#: while the products are still there has recorded ``PROBE_PRESENT``.
+_STUB_SOURCE = """#!/bin/sh
+printf '%s\\n' "$*" >> "$PDT_STUB_LOG"
+if [ -e "$PDT_STUB_PROBE" ]; then
+    printf 'PROBE_PRESENT\\n' >> "$PDT_STUB_LOG"
+else
+    printf 'PROBE_ABSENT\\n' >> "$PDT_STUB_LOG"
+fi
+exit "${PDT_STUB_EXIT:-0}"
+"""
+
+
+def _write_stub(tmp_path: Path) -> Path:
+    stub = tmp_path / "fake_pytest"
+    stub.write_text(_STUB_SOURCE, encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+def _run_gate(
+    args: list[str],
+    env: dict[str, str],
+    timeout: int = 900,
+) -> subprocess.CompletedProcess:
+    """Run the gate script with *env* on top of the caller's environment."""
+    merged = dict(os.environ)
+    merged.pop("PDT_RUN_TESTS_DRY_RUN", None)
+    merged.update(env)
+    return subprocess.run(
+        ["bash", str(GATE_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        env=merged,
+        timeout=timeout,
+    )
+
+
+def _runtime_products(tmp_path: Path) -> tuple[Path, Path]:
+    """A runtime product tree, and the probe file inside it."""
+    products = tmp_path / "runtime-products"
+    (products / SUBDIR / "acceptance").mkdir(parents=True)
+    probe = products / SUBDIR / "acceptance" / "report.json"
+    probe.write_text("{}", encoding="utf-8")
+    return products, probe
+
+
+def _assert_the_products_were_cleared_first(
+    completed: subprocess.CompletedProcess,
+    log: Path,
+    probe: Path,
+) -> None:
+    assert completed.returncode == 0, (
+        f"the gate exited {completed.returncode}\n"
+        f"{completed.stdout}\n{completed.stderr}"
+    )
+    recorded = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert "PROBE_ABSENT" in recorded, (
+        "the runtime products were still on disk when pytest ran, so the "
+        "cleanup did not happen before the gates read the tree. The gate "
+        "read the tree of an earlier run.\n" + recorded
+    )
+    assert not probe.exists(), (
+        "the runtime products were still on disk after the run"
+    )
+
+
+def test_the_runner_clears_the_runtime_products_before_the_gates_run(
+    tmp_path: Path,
+) -> None:
+    """The marker-lane run clears the runtime products before pytest runs."""
+    products, probe = _runtime_products(tmp_path)
+    stub = _write_stub(tmp_path)
+    log = tmp_path / "stub.log"
+
+    completed = _run_gate(
+        ["--lane", "unit"],
+        {
+            "PYTEST_BIN": str(stub),
+            "PDT_STUB_LOG": str(log),
+            "PDT_STUB_PROBE": str(probe),
+            "PDT_RUNTIME_PRODUCT_DIRS": str(products),
+        },
+    )
+
+    _assert_the_products_were_cleared_first(completed, log, probe)
+
+
+def test_the_structural_run_clears_the_runtime_products_before_the_gates_run(
+    tmp_path: Path,
+) -> None:
+    """The structural run clears the runtime products before pytest runs.
+
+    The gate has two shapes -- the marker lanes and the structural
+    partition -- and each of them runs its own phases.  A cleanup in one
+    shape only would leave the other reading the tree of an earlier run.
+    """
+    products, probe = _runtime_products(tmp_path)
+    stub = _write_stub(tmp_path)
+    log = tmp_path / "stub.log"
+
+    completed = _run_gate(
+        [],
+        {
+            "PYTEST_BIN": str(stub),
+            "PDT_STUB_LOG": str(log),
+            "PDT_STUB_PROBE": str(probe),
+            "PDT_RUNTIME_PRODUCT_DIRS": str(products),
+        },
+    )
+
+    _assert_the_products_were_cleared_first(completed, log, probe)

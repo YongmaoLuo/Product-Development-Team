@@ -43,7 +43,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -77,6 +77,7 @@ from coding_tool import (
 # provider with no room says nothing about the deliverable at all.
 from capacity_wait import QuotaWaitExhausted
 from utils.secret_files import private_dir, write_private_json
+from verification_evidence import CITATIONS_FILENAME
 # 2026-11-09（VP-023）：浏览器方法的证据产物文件名与
 # ``verification_evidence`` 读的是同一个常量 —— 同一个定义，不复制字符串。
 from verification_evidence import CHECKPOINTS_FILENAME
@@ -1302,6 +1303,505 @@ def _session_attribution_scope(vp_id: str) -> Iterator[None]:
         yield
 
 
+# ---------------------------------------------------------------------------
+# The agent transcript (2026-10-29)
+# ---------------------------------------------------------------------------
+#
+# A ``code_review`` sub-agent never runs pytest: it reads files and
+# writes a verdict.  Its only artifact used to be the tee'd pytest log
+# the prompt asks it to produce — which such a review never produces.
+# When the outer wall clock fired, the framework therefore found an
+# empty log and recorded "no test output captured" as a FAILED verdict
+# with an empty evidence list: a verification that never ran, filed as
+# a defect of the thing under verification.
+#
+# The transcript is the review's OWN record, written while it happens:
+# one line per tool call and per assistant message, each with the tool
+# name, a summary of the arguments, a summary of what came back and a
+# timestamp.  A review killed at any moment leaves it behind, and the
+# summarizer can read it instead of guessing.
+#
+# It sits NEXT TO the pytest log (``/tmp/vp_<id>_progress.log``) and
+# does not replace it: the pytest log stays the better evidence when
+# there is one.
+
+#: The suffix of the transcript path, next to the pytest log's
+#: ``_progress.log``.
+AGENT_LOG_SUFFIX = "_agent.log"
+
+
+def agent_log_path(vp_id: str) -> str:
+    """Where the transcript of the review of ``vp_id`` lives.
+
+    The path follows the convention of the pytest log the prompt asks
+    the sub-agent to tee into (``/tmp/vp_<id>_progress.log``), so an
+    operator who knows one knows the other.
+    """
+    return f"/tmp/vp_{vp_id}{AGENT_LOG_SUFFIX}"
+
+
+class _AgentTranscript:
+    """The incremental record of what a verification sub-agent did.
+
+    One JSON object per line, appended as the review happens:
+
+      * ``tool_use`` — the tool the agent was about to call, with a
+        summary of its arguments;
+      * ``tool_result`` — what that call answered, carrying the tool's
+        name and arguments over from the ``tool_use`` it belongs to;
+      * ``assistant_message`` — what the agent said.
+
+    Every line carries a timestamp, so the order in the file is the
+    order of the review.  Writing is best effort: a transcript that
+    cannot be written must never break the review it is recording.
+    """
+
+    #: How much of a tool's arguments / answer is kept.  The same
+    #: budget the dispatch's own logging uses.
+    INPUT_SUMMARY_LIMIT = 200
+    OUTPUT_SUMMARY_LIMIT = 300
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.RLock()
+        #: The tool calls that are still open, keyed by their id — a
+        #: result is reported with the name and the arguments of the
+        #: call it answers.
+        self._open_calls: Dict[str, Dict[str, str]] = {}
+        self._truncate()
+
+    def _truncate(self) -> None:
+        """Start the transcript over.
+
+        One transcript belongs to one attempt: the attempt that ends
+        in the outer wall clock is the one the summarizer reads.
+        """
+        try:
+            with open(self.path, "w", encoding="utf-8"):
+                pass
+        except OSError:
+            pass
+
+    # -- the three kinds of record -----------------------------------------
+
+    def record_tool_use(
+        self, tool_use_id: Any, name: str, tool_input: Any
+    ) -> None:
+        """Record the tool the agent is about to call."""
+        summary = self._summarise(tool_input, self.INPUT_SUMMARY_LIMIT)
+        with self._lock:
+            self._open_calls[str(tool_use_id)] = {
+                "tool": str(name or "?"),
+                "input": summary,
+            }
+        self._append({
+            "kind": "tool_use",
+            "tool": str(name or "?"),
+            "input": summary,
+        })
+
+    def record_tool_result(self, tool_use_id: Any, content: Any) -> None:
+        """Record what a tool call answered."""
+        summary = self._summarise(content, self.OUTPUT_SUMMARY_LIMIT)
+        with self._lock:
+            open_call = self._open_calls.pop(str(tool_use_id), None)
+        self._append({
+            "kind": "tool_result",
+            "tool": (open_call or {}).get("tool", "?"),
+            "input": (open_call or {}).get("input", ""),
+            "output": summary,
+        })
+
+    def record_assistant_message(self, text: Any) -> None:
+        """Record what the agent said."""
+        self._append({
+            "kind": "assistant_message",
+            "text": self._summarise(text, self.OUTPUT_SUMMARY_LIMIT),
+        })
+
+    # -- the writing -------------------------------------------------------
+
+    @staticmethod
+    def _summarise(value: Any, limit: int) -> str:
+        """A short, printable summary of a tool's arguments or answer."""
+        if isinstance(value, str):
+            text = value
+        else:
+            try:
+                text = json.dumps(value, ensure_ascii=False, default=str)
+            except Exception:
+                text = str(value)
+        text = " ".join(text.split())
+        return text[:limit]
+
+    def _append(self, record: Dict[str, Any]) -> None:
+        """Append one record.  Never raises."""
+        payload: Dict[str, Any] = {
+            "ts": datetime.now().astimezone().isoformat(),
+            **record,
+        }
+        try:
+            line = json.dumps(payload, ensure_ascii=False)
+        except Exception:
+            return
+        try:
+            with self._lock:
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+        except OSError:
+            pass
+
+
+#: Whether the dispatch hook has been installed in this process.
+_TRANSCRIPT_HOOK_INSTALLED = False
+
+
+def _install_transcript_hook() -> None:
+    """Let the dispatch hand the review's activity to a transcript.
+
+    The dispatch runner is where the child's stream is read, so it is
+    where a tool call is seen *while it is happening* — the only moment
+    a transcript can be written at all.  The hook is a thin wrapper
+    around the runner's own ``_forward``: it records what the runner is
+    about to log and then gets out of the way.
+
+    It is installed once per process, and it does nothing for a
+    dispatch whose tool carries no transcript — so every other task
+    running in the same process is unaffected.
+    """
+    global _TRANSCRIPT_HOOK_INSTALLED
+    if _TRANSCRIPT_HOOK_INSTALLED:
+        return
+    try:
+        import coding_tool
+        runner_cls = coding_tool._DispatchRunner
+        original = runner_cls._forward
+    except Exception:
+        return
+    if getattr(original, "_vp_transcript_hook", False):
+        _TRANSCRIPT_HOOK_INSTALLED = True
+        return
+
+    def _forward(self: Any, event: Any) -> Any:
+        _record_event(getattr(self, "tool", None), event)
+        return original(self, event)
+
+    _forward._vp_transcript_hook = True  # type: ignore[attr-defined]
+    runner_cls._forward = _forward
+    _TRANSCRIPT_HOOK_INSTALLED = True
+
+
+def _record_event(tool: Any, event: Any) -> None:
+    """Record one event of the child's stream in the tool's transcript.
+
+    The shape read here is the one the dispatch itself reads: the
+    canonical ``message.content`` block list, which every adapter
+    normalises to.  A tool that carries no transcript is not ours to
+    record, and a malformed event is not worth breaking the review
+    over.
+    """
+    transcript = getattr(tool, "_vp_agent_transcript", None)
+    if transcript is None:
+        return
+    raw = getattr(event, "raw", None)
+    if not isinstance(raw, dict):
+        return
+    message = raw.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        try:
+            if block_type == "tool_use":
+                transcript.record_tool_use(
+                    block.get("id", ""),
+                    block.get("name", "?"),
+                    block.get("input", {}),
+                )
+            elif block_type == "tool_result":
+                transcript.record_tool_result(
+                    block.get("tool_use_id", ""),
+                    block.get("content", ""),
+                )
+            elif block_type == "text":
+                transcript.record_assistant_message(block.get("text", ""))
+        except Exception:
+            continue
+
+
+# ---------------------------------------------------------------------------
+# The narrowed re-dispatch (2026-10-30)
+# ---------------------------------------------------------------------------
+#
+# 2026-10-30 (VP-050): the outer wall clock fired, the review produced
+# NOTHING — no pytest log, no transcript — and the framework recorded
+# "no test output captured" as a FAILED verdict with an empty evidence
+# list.  A verification that never ran was filed as a defect of the
+# thing under verification.
+#
+# The 2026-10-29 fix (VP-027) gave the review a transcript to leave
+# behind.  This is the other half: what to do when it leaves NOTHING.
+# A blank review has established nothing, so the point is not failed —
+# the review is dispatched ONCE more with its scope narrowed to a place
+# where the answer is already written down, and only a second blank
+# attempt escalates.
+#
+# What the narrowing changes is the WORK, not the budget.  The outer
+# cap stays flat at 3600s for every attempt: ``verification_config``
+# vetoed per-method scaling, and giving the second attempt a smaller
+# budget would be the same mistake pointed the other way.  What the
+# second review gets is a prompt that names ONE deterministic anchor
+# and forbids the exploration that ate the first hour.
+
+#: How many narrowed re-dispatches one verification point may get.
+#: One: the point of the re-dispatch is to give a blank review a
+#: cheaper shape, and a second blank attempt has to escalate rather
+#: than keep burning an hour per try.
+NARROWED_REDISPATCH_LIMIT = 1
+
+
+@dataclass(frozen=True)
+class NarrowingAnchor:
+    """One deterministic place a narrowed re-dispatch has to look.
+
+    Attributes:
+        kind: ``"source"`` — a file to read; ``"node"`` — a test node
+            id (``path::test_name``) to read or run; ``"text"`` — a
+            free-form anchor the plan named itself.
+        location: The repo-relative file path, or the node id.
+        detail: What the reviewer is expected to find there.
+        markers: For a source anchor: the distinctive lines to look
+            for, each with the note that says what that line decides.
+            The framework resolves them to line numbers when it builds
+            the scope, so the reviewer is told *where* instead of being
+            sent to hunt for it.
+    """
+
+    kind: str
+    location: str
+    detail: str
+    markers: Tuple[Tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class NarrowingScope:
+    """What a narrowed re-dispatch is told to check.
+
+    Attributes:
+        summary: One line saying what the second review has to do.
+        lines: The rendered anchors, one per line, with the line
+            numbers already resolved.
+        anchors: The anchors the lines were rendered from.
+    """
+
+    summary: str
+    lines: Tuple[str, ...] = ()
+    anchors: Tuple[NarrowingAnchor, ...] = ()
+
+    def describe(self) -> str:
+        """The scope in one line — the escalation message repeats it."""
+        if self.lines:
+            return " ; ".join(self.lines)
+        return self.summary
+
+
+#: The deterministic anchors a narrowed re-dispatch can point at, keyed
+#: by the FILE the verification point's criterion names.
+#:
+#: The key is the file, not the verification point: the same file is
+#: checked by more than one point, and a point's id belongs to the
+#: plan — not to the framework.  A point whose criterion names a file
+#: that is not listed here still gets a narrowing (the file itself is
+#: the anchor); the entries below are the ones where the answer is
+#: already written down in a specific place.
+NARROWING_ANCHORS: Dict[str, Tuple[NarrowingAnchor, ...]] = {
+    "scripts/run_tests.sh": (
+        NarrowingAnchor(
+            kind="source",
+            location="scripts/run_tests.sh",
+            detail="the argv construction of the test entry point",
+            markers=(
+                ("our_numproc=()", "the worker count is decided here"),
+                (
+                    "parallel_argv=(pytest)",
+                    "the parallel phase's argv is assembled here",
+                ),
+                (
+                    "serial_argv=(pytest)",
+                    "the serial phase's argv is assembled here",
+                ),
+            ),
+        ),
+        NarrowingAnchor(
+            kind="node",
+            location=(
+                "backend/tests/static_gates/test_run_tests_entry_point.py::"
+                "test_an_explicit_worker_count_is_never_duplicated"
+            ),
+            detail="an explicit worker count is never duplicated",
+        ),
+        NarrowingAnchor(
+            kind="node",
+            location=(
+                "backend/tests/static_gates/test_run_tests_entry_point.py::"
+                "test_the_worker_count_environment_variable_wins_over_the_default"
+            ),
+            detail=(
+                "the worker-count environment variable wins over the default"
+            ),
+        ),
+        NarrowingAnchor(
+            kind="node",
+            location=(
+                "backend/tests/static_gates/test_run_tests_entry_point.py::"
+                "test_one_worker_keeps_the_run_serial"
+            ),
+            detail="one worker keeps the run serial",
+        ),
+    ),
+}
+
+#: A path-like token: directory parts, then a file name with an
+#: extension.  Used to find the files a criterion names.
+_PATH_IN_TEXT_RE = re.compile(
+    r"(?:[A-Za-z0-9_.\-]+/)+[A-Za-z0-9_\-]+"
+    r"\.(?:py|sh|md|ya?ml|json|txt|toml|ini|cfg|ts|tsx|js|jsx)"
+)
+
+
+def paths_named_by(vp_node: Dict[str, Any]) -> List[str]:
+    """The files a verification point's own text names.
+
+    The criterion, the title and the PRD criterion are the point's own
+    description of itself, so the files they name are the places the
+    answer can be.  Nothing else is consulted: the framework does not
+    go looking for what the point is about.
+    """
+    fields = (
+        "title",
+        "expected_result",
+        "related_prd_criteria",
+        "test_command",
+    )
+    text = " ".join(str(vp_node.get(name) or "") for name in fields)
+    found: List[str] = []
+    for match in _PATH_IN_TEXT_RE.findall(text):
+        cleaned = match.rstrip(".,;:)]}'\"")
+        if cleaned and cleaned not in found:
+            found.append(cleaned)
+    return found
+
+
+def _resolve_marker(
+    project_dir: Optional[Path], location: str, marker: str,
+) -> Optional[int]:
+    """The 1-based line number of ``marker`` in ``location``.
+
+    ``None`` when the file cannot be read or the marker is not in it —
+    the caller then names the marker instead of the line, which is
+    still enough for a reviewer to find the place.
+    """
+    if project_dir is None:
+        return None
+    try:
+        with (Path(project_dir) / location).open(
+            "r", errors="replace",
+        ) as handle:
+            for number, line in enumerate(handle, start=1):
+                if marker in line:
+                    return number
+    except OSError:
+        return None
+    return None
+
+
+def _render_anchor(
+    anchor: NarrowingAnchor, project_dir: Optional[Path],
+) -> str:
+    """One anchor as one line, with its line numbers resolved."""
+    if anchor.kind == "text":
+        return anchor.location
+    if anchor.kind == "node":
+        return f"{anchor.location} — {anchor.detail}"
+    parts: List[str] = []
+    for marker, note in anchor.markers:
+        number = _resolve_marker(project_dir, anchor.location, marker)
+        if number is None:
+            parts.append(f"{anchor.location} (the `{marker}` line) — {note}")
+        else:
+            parts.append(f"{anchor.location}:{number} — {note}")
+    if not parts:
+        parts.append(f"{anchor.location} — {anchor.detail}")
+    return " ; ".join(parts)
+
+
+def narrowing_scope_for(
+    vp_node: Dict[str, Any],
+    project_dir: Optional[Path] = None,
+) -> NarrowingScope:
+    """Build the scope a narrowed re-dispatch is narrowed to.
+
+    Three sources, in this order:
+
+    1. ``narrowing_anchors`` on the verification point — the plan may
+       name the anchors itself.  It is NOT one of the criterion fields
+       (``expected_result`` / ``related_prd_criteria``): the criterion
+       says what has to be true, and rewriting it to make a review
+       cheaper would be changing the question, not the review.
+    2. :data:`NARROWING_ANCHORS` — the anchors the framework knows for
+       the files the criterion names.
+    3. The files the criterion names — the generic narrowing: read
+       that one file.
+    """
+    anchors: List[NarrowingAnchor] = []
+
+    supplied = vp_node.get("narrowing_anchors")
+    if isinstance(supplied, (list, tuple)):
+        for item in supplied:
+            text = str(item).strip()
+            if not text:
+                continue
+            anchors.append(
+                NarrowingAnchor(kind="text", location=text, detail=""),
+            )
+
+    named = paths_named_by(vp_node)
+    if not anchors:
+        for path in named:
+            anchors.extend(NARROWING_ANCHORS.get(path, ()))
+    if not anchors:
+        for path in named:
+            anchors.append(
+                NarrowingAnchor(
+                    kind="source",
+                    location=path,
+                    detail="the file the criterion names",
+                )
+            )
+
+    if not anchors:
+        return NarrowingScope(
+            summary=(
+                "decide the criterion from the criterion itself — there is "
+                "no deterministic anchor for this verification point"
+            ),
+        )
+
+    return NarrowingScope(
+        summary=(
+            "check the deterministic anchor(s) below and decide the "
+            "criterion from them — nothing else"
+        ),
+        lines=tuple(
+            _render_anchor(anchor, project_dir) for anchor in anchors
+        ),
+        anchors=tuple(anchors),
+    )
+
+
 @dataclass
 class VerificationSubAgent:
     """Skeleton for a single verification sub-agent invocation.
@@ -2318,6 +2818,7 @@ class VerificationSubAgent:
                     "elapsed": e.elapsed,
                     "threshold": e.threshold,
                     "output_file": e.output_file,
+                    "agent_log_file": e.agent_log_file,
                     # 2026-11-10: whether the in-flight dispatch was
                     # actually ended when the outer cap fired.
                     "killed": bool(getattr(e, "killed", False)),
@@ -2327,6 +2828,7 @@ class VerificationSubAgent:
                     output_file=e.output_file,
                     coding_tool=coding_tool,
                     log_path=log_path,
+                    agent_log_file=e.agent_log_file,
                     artifact_dir=e.artifact_dir or artifact_dir,
                     terminated=e.terminated,
                     # 2026-11-19 (VP-045): the summarizer must know when
@@ -2340,10 +2842,52 @@ class VerificationSubAgent:
                     # 两个参数互不相干，都留下。
                     project_dir=project_dir,
                 )
-                # Whatever the summarizer returns is treated as the
-                # final verdict — the stuck agent's retry would just
-                # loop again. Don't burn more rounds on this VP.
-                return summarizer_verdict
+                if (
+                    summarizer_verdict.blocked_reason
+                    != STUCK_NO_ARTIFACT_BLOCKED_REASON
+                ):
+                    # The summarizer had something to read, so it had
+                    # something to decide. Its verdict is the answer.
+                    return summarizer_verdict
+
+                # 2026-10-30 (VP-050): the review produced NOTHING — no
+                # pytest log, no transcript. That is an accident of the
+                # verification run, not a finding about the deliverable,
+                # so the point must not be filed as a product failure
+                # with an empty evidence list. The review is dispatched
+                # once more with its scope narrowed to a deterministic
+                # anchor; only a second blank attempt escalates.
+                redispatches: List[Tuple[NarrowingScope, str]] = []
+                for _ in range(NARROWED_REDISPATCH_LIMIT):
+                    scope = narrowing_scope_for(
+                        vp_node, project_dir=project_dir,
+                    )
+                    self._write_log(
+                        log_path, "stuck_sub_agent_redispatch_started", {
+                            "vp_id": e.vp_id,
+                            "attempt": attempt,
+                            "redispatch": len(redispatches) + 1,
+                            "scope": scope.describe(),
+                            "anchors": list(scope.lines),
+                        },
+                    )
+                    redispatch_verdict, redispatch_detail = (
+                        await self._narrowed_redispatch(
+                            vp_node=vp_node,
+                            coding_tool=coding_tool,
+                            settings_path=settings_path,
+                            log_path=log_path,
+                            scope=scope,
+                            project_dir=project_dir,
+                        )
+                    )
+                    if redispatch_verdict is not None:
+                        return redispatch_verdict
+                    redispatches.append((scope, redispatch_detail))
+                return self._no_artifact_escalation(
+                    base=summarizer_verdict,
+                    redispatches=redispatches,
+                )
             except Exception as e:
                 # 2026-12-12: the typed quota signal is NOT an attempt
                 # that failed.  Retrying it spends the attempt budget
@@ -2578,6 +3122,7 @@ class VerificationSubAgent:
         log_path: Path,
         attempt: int,
         project_dir: Optional[Path] = None,
+        narrowing: Optional[NarrowingScope] = None,
         excluded_providers: Optional[Iterable[str]] = None,
         artifact_dir: Optional[Path] = None,
         session: Optional[JsonSession] = None,
@@ -2589,6 +3134,10 @@ class VerificationSubAgent:
         :class:`BlockedPathError` if the security net blocks an
         action; the caller (``_self_heal_loop``) will propagate it
         to :meth:`run` for structured verdict construction.
+
+        ``narrowing`` is the scope of a re-dispatched review (see
+        :meth:`_narrowing_block`).  It is not a smaller budget: the
+        attempt gets the same flat outer cap as every other one.
 
         ``excluded_providers`` is the set of providers this attempt must
         not use. It is handed to the dispatch, which skips them when it
@@ -2654,7 +3203,14 @@ class VerificationSubAgent:
                     failure_class_source=DETERMINISTIC_FAILURE_CLASS_SOURCE,
                 )
 
-        prompt = self._build_prompt(vp_node, attempt=attempt)
+        prompt = self._build_prompt(
+            vp_node,
+            # A narrowed re-dispatch is NOT a retry: the retry text tells
+            # the reviewer to fix the underlying issue, and a verifier
+            # must never edit the deliverable it is judging.
+            attempt=0 if narrowing is not None else attempt,
+            narrowing=narrowing,
+        )
 
         # Build a scoped coding_tool clone that carries the verification
         # sub-agent settings (security hooks + inherited LLM config) so
@@ -2803,6 +3359,24 @@ class VerificationSubAgent:
                     # simply does not get a budget, which is the
                     # behaviour it had before there was one to hand out.
                     pass
+                # 2026-10-29 — the review's OWN record.  A code_review
+                # sub-agent never runs pytest, so the tee'd log stays
+                # empty; when the outer cap fired, the framework found
+                # nothing to read and recorded "no test output captured"
+                # as a product failure.  The transcript is written as
+                # the review happens, so a review that is killed still
+                # leaves something the summarizer can read.
+                transcript = _AgentTranscript(
+                    agent_log_path(str(vp_node.get("id", "unknown") or "unknown"))
+                )
+                try:
+                    scoped_tool._vp_agent_transcript = transcript
+                except Exception:
+                    # A stand-in tool that does not accept the attribute
+                    # simply gets no transcript, which is the behaviour
+                    # it had before there was one to hand out.
+                    pass
+                _install_transcript_hook()
                 # 2026-09-14: a healthy long-running tool call streams
                 # stdout continuously — a live pytest prints progress
                 # lines (its progress bar, among others) however long
@@ -2918,15 +3492,21 @@ class VerificationSubAgent:
                 # pytest if it thought the run was flaky — we only
                 # step in if it didn't return a verdict at all.
                 vp_id_log = vp_node.get("id", "unknown")
-                # The tee path the user-prompt instructs the sub-agent
-                # to use. Empty string means pytest never ran —
-                # summarizer degrades to FAILED with that note.
+                # Conventional tee path the user-prompt instructs the
+                # sub-agent to use. Empty string means pytest never
+                # ran — the summarizer then reads the agent transcript
+                # instead (a code_review never runs pytest at all).
                 #
                 # 2026-11-18（VP-032）：这条路径**按计划隔离**，而且由
                 # **同一个 helper** 算出来（``_progress_log_path``）——
                 # 提示词里写的那条路径与这里读的那条必须是同一条，
                 # 否则读侧会读到别的计划的同名文件。
                 output_file = _progress_log_path(self.plan_id, vp_id_log)
+                # 2026-10-29 — the review's OWN record, written as it
+                # happened.  It is the second artifact the summarizer
+                # knows about, and for a code_review it is usually the
+                # only one: the review never produces a pytest log.
+                agent_file = agent_log_path(str(vp_id_log))
                 # The budget is the work this call was allowed, not the
                 # wall time it happened to span: a call that sat on a
                 # closed quota window for a week still only ever gets an
@@ -2963,9 +3543,10 @@ class VerificationSubAgent:
                 self.logger.warning(
                     "[STUCK SUB-AGENT] vp_id=%s outer_cap=%.0fs "
                     "(wall_clock_cap=%d) "
-                    "— routing to summarizer (will Read %s)",
+                    "— routing to summarizer (will Read %s; transcript %s)",
                     vp_id_log, outer_cap,
                     self.wall_clock_cap(), output_file,
+                    agent_file,
                 )
                 # 2026-11-06（VP-015 根因 · 层四「生命周期」）：预算用完
                 # 不等于产物没写出来。``_await_under_work_clock`` 放弃的是
@@ -3047,6 +3628,7 @@ class VerificationSubAgent:
                     threshold=outer_cap,
                     vp_id=vp_id_log,
                     output_file=output_file,
+                    agent_log_file=agent_file,
                     artifact_dir=artifact_dir,
                     terminated=terminated,
                     # 2026-11-19 (VP-045): carry the attempt's start
@@ -3262,6 +3844,130 @@ class VerificationSubAgent:
                 except Exception:
                     # Unregister failure must never bleed out of VP code.
                     pass
+
+    async def _narrowed_redispatch(
+        self,
+        *,
+        vp_node: Dict[str, Any],
+        coding_tool: Optional[Any],
+        settings_path: str,
+        log_path: Path,
+        scope: NarrowingScope,
+        project_dir: Optional[Path] = None,
+    ) -> Tuple[Optional["Verdict"], str]:
+        """Dispatch the review once more, with its scope narrowed.
+
+        The budget is NOT smaller — the attempt gets the same flat outer
+        cap as every other one.  What changes is the work: the prompt
+        names the anchors the review has to check and forbids the
+        exploration that ate the first hour.
+
+        Returns ``(verdict, detail)``:
+
+        * ``(verdict, "")`` — the re-dispatch produced an answer, and
+          that answer is the point's verdict;
+        * ``(None, detail)`` — it produced nothing either, and
+          ``detail`` says why.  The caller escalates.
+        """
+        vp_id = str(vp_node.get("id", "unknown"))
+        try:
+            verdict = await self._execute_attempt(
+                vp_node=vp_node,
+                coding_tool=coding_tool,
+                settings_path=settings_path,
+                log_path=log_path,
+                attempt=0,
+                project_dir=project_dir,
+                narrowing=scope,
+            )
+        except BlockedPathError:
+            # The security net blocked an action: that is a signal, not
+            # a blank attempt. Let it reach run() as a BLOCKED verdict.
+            raise
+        except ProviderSlotWaitExpired:
+            # The provider pool was saturated past the slot wait and
+            # the dispatch gave its wait back. Re-raise so the
+            # verification layer re-queues the point instead of
+            # filing it as a failed review.
+            raise
+        except StuckAgentError as stuck:
+            detail = (
+                f"the wall clock fired again after {stuck.elapsed:.0f}s "
+                f"and left no artifact"
+            )
+            self._write_log(
+                log_path, "stuck_sub_agent_redispatch_no_artifact", {
+                    "vp_id": vp_id,
+                    "scope": scope.describe(),
+                    "detail": detail,
+                },
+            )
+            return None, detail
+        except Exception as exc:
+            # A transport error, an inner hard timeout, an unparseable
+            # verdict — whatever it is, the re-dispatch produced no
+            # answer. The type rides along in the detail so the
+            # escalation says WHICH malfunction it was.
+            detail = f"{type(exc).__name__}: {str(exc)[:200]}"
+            self._write_log(
+                log_path, "stuck_sub_agent_redispatch_failed", {
+                    "vp_id": vp_id,
+                    "scope": scope.describe(),
+                    "detail": detail,
+                },
+            )
+            return None, detail
+
+        self._write_log(
+            log_path, "stuck_sub_agent_redispatch_returned_verdict", {
+                "vp_id": vp_id,
+                "verdict": verdict.verdict,
+                "scope": scope.describe(),
+            },
+        )
+        return verdict, ""
+
+    def _no_artifact_escalation(
+        self,
+        *,
+        base: "Verdict",
+        redispatches: List[Tuple[NarrowingScope, str]],
+    ) -> "Verdict":
+        """The verdict for a review that produced nothing at all.
+
+        Two blank attempts — the original and the narrowed re-dispatch —
+        have established nothing about the deliverable, so this is an
+        infrastructure failure and never a product failure with an empty
+        evidence list.
+
+        It says how many re-dispatches there were and what each one was
+        narrowed to: "the review hung" is not something the next reader
+        can act on, but "the review was re-dispatched once, narrowed to
+        these three anchors, and came back empty" is.
+        """
+        reasons = list(base.reasons)
+        evidence = list(base.evidence)
+        for index, (scope, detail) in enumerate(redispatches, start=1):
+            reasons.append(
+                f"narrowed re-dispatch #{index} was attempted and produced "
+                f"no artifact either ({detail})"
+            )
+            reasons.append(
+                f"re-dispatch #{index} narrowing scope: {scope.describe()}"
+            )
+            evidence.append(
+                f"narrowed re-dispatch #{index} scope: {scope.describe()}"
+            )
+        reasons.append(f"re-dispatch count: {len(redispatches)}")
+        return Verdict(
+            verdict="FAILED",
+            reasons=reasons,
+            evidence=evidence,
+            model_complexity=self.model_complexity,
+            failure_class=INFRA_FAILURE_CLASS,
+            failure_class_source=DETERMINISTIC_FAILURE_CLASS_SOURCE,
+            blocked_reason=STUCK_NO_ARTIFACT_BLOCKED_REASON,
+        )
 
     # ------------------------------------------------------------------
     # The artifacts a cut-off attempt leaves behind
@@ -3869,6 +4575,7 @@ class VerificationSubAgent:
         output_file: Optional[str],
         coding_tool: Optional[Any],
         log_path: Path,
+        agent_log_file: Optional[str] = None,
         artifact_dir: Optional[Path] = None,
         terminated: bool = False,
         # 2026-11-24（本次合并 origin/main@ed425efd）：两个参数是两侧各自新增的，
@@ -3878,6 +4585,28 @@ class VerificationSubAgent:
         project_dir: Optional[Path] = None,
     ) -> "Verdict":
         """Decide a stuck attempt's verdict — from its artifact first.
+
+        Contract:
+          * Builds a fresh coding-tool call with **NO tools allowed**
+            (``allowed_tools=[]``). The summarizer can ONLY return
+            JSON; it cannot run Bash, Read, Grep, or any tool.
+          * The prompt contains: VP id, title, ``expected_result``,
+            ``test_command``, and the **tail** of the tee'd log
+            (``output_file``) so the LLM can read the actual pytest
+            summary line + last failing test names. The summarizer is
+            NOT given the full conversation history of the stuck
+            agent — that would re-introduce the loop. Instead it's
+            given the relevant fact: "pytest exited with what?
+            Did it satisfy expected_result?".
+          * 2026-10-29 — the artifact is chosen in this order: the
+            tee'd pytest log, then the sub-agent's own transcript
+            (``agent_log_file``), then nothing.  A ``code_review``
+            never runs pytest, so the transcript is usually the only
+            artifact there is; when the evidence came from it, the
+            verdict says so.
+          * Returns a parsed :class:`Verdict`. On parse failure
+            falls back to ``FAILED`` with a clear reason so the
+            downstream split path can take over.
 
         Contract (2026-11-06, VP-015 根因 · 层二/层三/层四):
           * **The artifact comes first.**  A browser leg's verdict is its
@@ -3901,6 +4630,14 @@ class VerificationSubAgent:
             ``failure_class_source=deterministic``.  A framework
             timeout is not a broken deliverable, and an unclassified
             one used to be filed as one.
+
+        2026-11-09（合并 base）：两侧的判据**都留着**，合到一条读取顺序
+        里 —— 先读产物（``checkpoints.json`` / evidence 目录清单），再读
+        pytest tee 日志，最后读子 agent 自己的 transcript；哪一步都没有
+        产物时，判决仍然必须说清**缺的是哪一件**（本分支的
+        ``missing`` 列表）以及**这是谁的失败**（base 的
+        ``failure_class=infra``）。``blocked_reason`` 也留着：本分支靠
+        它把「什么都没有」的判定交给窄化重派，而不是当成产品缺陷归档。
 
         ``attempt_started_at`` (2026-11-19, VP-045) says when this
         attempt began.  Both recovery inputs are reused across rounds,
@@ -4038,23 +4775,70 @@ class VerificationSubAgent:
                     "error": str(e)[:200],
                 })
 
-        if not log_tail:
-            # No artifact and no log → can't summarize → return a clear
-            # FAILED so the parent split path can take over instead.
+        # 2026-10-29 — which artifact the evidence comes from.  The
+        # pytest log is the better evidence, so it wins whenever it
+        # exists; the transcript is the fallback, and it is the ONLY
+        # artifact a code_review produces (it never runs pytest).
+        evidence_source = "pytest_log"
+        if not log_tail.strip() and agent_log_file:
+            try:
+                p = Path(agent_log_file)
+                if p.exists():
+                    log_size = p.stat().st_size
+                    with p.open("r", errors="replace") as f:
+                        from collections import deque
+                        tail_lines: deque = deque(maxlen=200)
+                        for line in f:
+                            tail_lines.append(line)
+                        log_tail = "".join(tail_lines)
+                    if log_tail.strip():
+                        evidence_source = "agent_log"
+            except OSError as e:
+                self._write_log(log_path, "summarizer_agent_log_unreadable", {
+                    "vp_id": vp_id, "agent_log_file": agent_log_file,
+                    "error": str(e)[:200],
+                })
+
+        if not log_tail.strip():
+            # Neither artifact → nothing to summarize.  This is an
+            # accident of the verification run, NOT a finding about the
+            # deliverable, and the verdict has to say so: the old
+            # fallback produced a plain FAILED whose only reason was
+            # "no test output captured", i.e. a verification that never
+            # ran, filed as a defect of the thing under verification.
             #
             # 2026-11-06（层三）：这是**框架自己**造的判决，分类必须是
             # infra —— 框架的卡死不是交付物坏了。少了这个分类，它会落到
             # ``deliverable_defect`` / ``defaulted`` 上，于是"框架超时"
             # 被归档成产品缺陷，开成产品修复任务。
             self._write_log(log_path, "summarizer_no_output", {
-                "vp_id": vp_id, "output_file": output_file,
+                "vp_id": vp_id,
+                "output_file": output_file,
+                "agent_log_file": agent_log_file,
                 "artifact_dir": str(artifact_dir),
                 "terminated": terminated,
+                "failure_class": INFRA_FAILURE_CLASS,
+                "blocked_reason": STUCK_NO_ARTIFACT_BLOCKED_REASON,
             })
+            # The reason names what is missing AND whose failure this
+            # is.  The old wording stopped at "no test output captured",
+            # which reads as a statement about the deliverable; it is a
+            # statement about the verification run.
+            missing = [f"the pytest log at {output_file!r}"]
+            if agent_log_file:
+                missing.append(f"the agent transcript at {agent_log_file!r}")
+            if len(missing) > 1:
+                artifacts = "neither " + " nor ".join(missing)
+            else:
+                artifacts = missing[0]
             if terminated:
-                # 层四：attempt 的进程组是被框架**收掉**的，reasons 说的
-                # 必须是这件事 —— 不能说成"场景没产出任何结果"，那是对
-                # 交付物的判决，而框架只是没等到它。
+                # 层四（2026-11-06）：attempt 的进程组是被框架**收掉**的，
+                # reasons 说的必须是这件事 —— 不能说成"场景没产出任何结果"，
+                # 那是对交付物的判决，而框架只是没等到它。
+                #
+                # 2026-11-09（合并 base）：``blocked_reason`` 仍然留着 ——
+                # 本分支靠它把这条判决交给窄化重派（VP-050），base 那边
+                # 靠 ``failure_class`` 把它归档成 infra。两件事不冲突。
                 return Verdict(
                     verdict="FAILED",
                     reasons=[
@@ -4067,49 +4851,82 @@ class VerificationSubAgent:
                     model_complexity=self.model_complexity,
                     failure_class=INFRA_FAILURE_CLASS,
                     failure_class_source=DETERMINISTIC_FAILURE_CLASS_SOURCE,
+                    blocked_reason=STUCK_NO_ARTIFACT_BLOCKED_REASON,
                 )
             return Verdict(
                 verdict="FAILED",
                 reasons=[
-                    "stuck sub-agent: no test output captured at "
-                    f"{output_file!r}; cannot summarize"
+                    f"stuck sub-agent: no test output captured — {artifacts} "
+                    "held no readable output; this is an infrastructure "
+                    "failure of the verification run, not a defect of the "
+                    "deliverable under verification"
                 ],
                 evidence=list(evidence_files),
                 model_complexity=self.model_complexity,
                 failure_class=INFRA_FAILURE_CLASS,
                 failure_class_source=DETERMINISTIC_FAILURE_CLASS_SOURCE,
+                blocked_reason=STUCK_NO_ARTIFACT_BLOCKED_REASON,
             )
 
         self._write_log(log_path, "summarizer_started", {
             "vp_id": vp_id,
             "output_file": output_file,
+            "agent_log_file": agent_log_file,
+            "evidence_source": evidence_source,
             "log_size_bytes": log_size,
             "tail_lines": log_tail.count("\n"),
         })
+
+        if evidence_source == "agent_log":
+            # 2026-10-29 — the evidence is the review's own transcript,
+            # not a pytest run.  The prompt says so, because a
+            # summarizer told to "read the pytest summary line" and
+            # handed a transcript would either guess or refuse.
+            artifact_label = (
+                f"Agent transcript (tail, last 200 lines of "
+                f"{agent_log_file}) — the record of what the review itself "
+                f"did: the tools it called, what they answered, and what "
+                f"it wrote"
+            )
+            decide_instruction = (
+                "Decide PASSED or FAILED from the transcript: it shows "
+                "which files the reviewer read, what those files "
+                "answered, and what the reviewer concluded. A transcript "
+                "that shows the reviewer finding the expected behaviour "
+                "is PASSED; one that shows the reviewer finding a "
+                "violation of the expected result is FAILED."
+            )
+        else:
+            artifact_label = (
+                f"Test output (tail, last 200 lines of {output_file})"
+            )
+            decide_instruction = (
+                "Decide PASSED or FAILED based on the pytest summary line "
+                "and the FAILED entries above. If you see \"= X failed, Y "
+                "passed\" then pytest exited non-zero → FAILED. If \"= Y "
+                "passed\" only (no failures), pytest exited 0 → PASSED."
+            )
 
         prompt = (
             f"You are a VERDICT SUMMARIZER for a verification point that "
             f"hit a stuck sub-agent. The previous verification agent ran "
             f"the test_command but never returned a verdict JSON. Your "
-            f"ONLY job is to read the pytest output below and produce a "
+            f"ONLY job is to read the output below and produce a "
             f"structured verdict.\n\n"
             f"VP id: {vp_id}\n"
             f"Title: {vp_node.get('title', '')}\n"
             f"Expected result: {vp_node.get('expected_result', '')}\n"
             f"Test command: {vp_node.get('test_command', '')}\n\n"
-            f"Test output (tail, last 200 lines of {output_file}):\n"
+            f"{artifact_label}:\n"
             f"```\n{log_tail}\n```\n\n"
-            f"Decide PASSED or FAILED based on the pytest summary line "
-            f"and the FAILED entries above. If you see \"= X failed, Y "
-            f"passed\" then pytest exited non-zero → FAILED. If \"= Y "
-            f"passed\" only (no failures), pytest exited 0 → PASSED.\n\n"
+            f"{decide_instruction}\n\n"
             f"Return ONLY this JSON object, no markdown, no prose:\n"
             f'{{"verdict": "PASSED|FAILED", "reasons": [<one-line '
-            f'explanation citing the pytest summary line>], "evidence": '
+            f'explanation citing the output above>], "evidence": '
             f'[<last 3-5 FAILED test names if FAILED, else empty list>]}}'
         )
         system_instruction = (
-            "You are a verdict summarizer. Read the pytest output in the "
+            "You are a verdict summarizer. Read the output in the "
             "user prompt and return ONLY the JSON object requested. Do "
             "NOT call any tools. Do NOT re-run any tests. Do NOT add "
             "prose. Output is the JSON object and nothing else."
@@ -4181,9 +4998,22 @@ class VerificationSubAgent:
                 failure_class_source=DETERMINISTIC_FAILURE_CLASS_SOURCE,
             )
 
+        # 2026-10-29 — say where the evidence came from.  A verdict
+        # whose evidence is the review's own transcript is a different
+        # claim from one whose evidence is a pytest run, and the reader
+        # has to be able to tell them apart.
+        if evidence_source == "agent_log":
+            verdict.evidence = [
+                f"evidence source: agent transcript {agent_log_file} — the "
+                f"review never produced a pytest log, so the transcript is "
+                f"the review's own record",
+                *list(verdict.evidence or []),
+            ]
+
         self._write_log(log_path, "summarizer_returned_verdict", {
             "vp_id": vp_id,
             "verdict": verdict.verdict,
+            "evidence_source": evidence_source,
             "reasons_count": len(verdict.reasons or []),
             "evidence_count": len(verdict.evidence or []),
         })
@@ -4267,7 +5097,12 @@ class VerificationSubAgent:
             "verifier_mutated_tree.",
         ]
 
-    def _build_prompt(self, vp_node: Dict[str, Any], attempt: int) -> str:
+    def _build_prompt(
+        self,
+        vp_node: Dict[str, Any],
+        attempt: int,
+        narrowing: Optional[NarrowingScope] = None,
+    ) -> str:
         """Build the LLM prompt from a verification point node.
 
         The prompt is short and structured: VP id, title, method,
@@ -4288,6 +5123,12 @@ class VerificationSubAgent:
         round's context pack — the file the environment facts live in —
         so the verifier reads them instead of re-deriving them with
         ``ls`` / ``find`` / ``git log``.
+
+        Since 2026-10-30 a narrowed re-dispatch carries the
+        :class:`NarrowingScope` block: the review that ran out of its
+        wall clock without producing anything is dispatched once more,
+        and this is the block that tells it to look at ONE anchor
+        instead of exploring.
 
         Since 2026-11-02 it also carries the WRITE SCOPE declaration:
         the repository under verification is read-only, scripts / logs /
@@ -4444,8 +5285,138 @@ class VerificationSubAgent:
                     "missing dependency, or tweak config), then re-run "
                     "the test_command and report the verdict."
                 )
+        # 2026-10-27（本分支）：引用复查 —— 上一轮的引用抄错了原文时，
+        # 让评审者按框架读到的真实行重新抄一遍，而不是直接判失败。
+        #
+        # 2026-11-20（合并 base）：这一段**不在**重试分支里 —— 复查的
+        # 触发条件是「引用抄错了原文」，而框架把那条复查单交给子 agent
+        # 的**第一次**派发（第一次就带上「文件里第几行真正写着什么」，
+        # 评审者才有机会当场改口）。放在 ``attempt > 0`` 里等于第一轮
+        # 永远看不到它，引用就只会被判失败。
+        parts.extend(self._citation_recheck_block(vp_node))
         parts.extend(self._evidence_contract(vp_node))
+        if narrowing is not None:
+            parts.extend(self._narrowing_block(narrowing))
         return "\n".join(parts)
+
+    def _narrowing_block(self, narrowing: NarrowingScope) -> List[str]:
+        """The block that narrows a re-dispatched review to one place.
+
+        2026-10-30 (VP-050): the review that ran out of its wall clock
+        produced nothing at all, so the point was filed as a defect of
+        the deliverable.  The re-dispatch gets the same budget as every
+        other attempt — what changes is the WORK, and this block is
+        where it changes: the second review is told to check the anchors
+        below and to NOT go looking for anything else.
+        """
+        lines = [
+            "",
+            "NARROWED RE-DISPATCH — this is the last review of this point.",
+            "The previous review of this verification point ran out of the "
+            "framework's wall-clock budget without producing a single "
+            "artifact: no transcript, no test output. Nothing was "
+            "concluded about the deliverable, so this point is NOT failed "
+            "— it is being reviewed once more, with the scope narrowed.",
+            "",
+            f"YOUR SCOPE: {narrowing.summary}",
+        ]
+        if narrowing.lines:
+            lines.append("")
+            lines.append("The anchors — these, and nothing else:")
+            for anchor_line in narrowing.lines:
+                lines.append(f"  - {anchor_line}")
+        lines.extend([
+            "",
+            "Do NOT explore the repository. Do NOT run the project's test "
+            "suite. Do NOT look for a second place to check — the anchors "
+            "above are the places this verification point is answered in.",
+            "Answer the expected result from those anchors alone, and cite "
+            "the file:line (or the node id) of every claim you make. If an "
+            "anchor does not settle the question, say so in `reasons` and "
+            "report FAILED — do NOT go looking for more.",
+        ])
+        return lines
+
+    def _citation_recheck_block(self, vp_node: Dict[str, Any]) -> List[str]:
+        """The "your citations did not resolve — re-cite them" block.
+
+        2026-10-27: a reviewer whose citation named a real file and a real
+        line but mis-transcribed the text on it used to cost the round
+        its PASSED outright.  That is a transcription slip, not a
+        conclusion without provenance — but the fix must not be to
+        loosen the comparison (that would turn "the conclusion has a
+        source" into "the file exists").
+
+        So the framework reads the file and tells the reviewer what the
+        line really says, and the reviewer re-cites.  This is the only
+        recheck: if the rewritten citations still do not resolve, the
+        verdict is downgraded to FAILED.
+
+        The block is empty unless the framework asked for a recheck, so
+        an ordinary run never sees it.
+        """
+        recheck = vp_node.get("citation_recheck")
+        if not isinstance(recheck, dict):
+            return []
+        mismatches = recheck.get("mismatches")
+        if not isinstance(mismatches, list) or not mismatches:
+            return []
+
+        artifact_dir = str(vp_node.get("evidence_artifact_dir") or "").strip()
+        target = (
+            f"{artifact_dir}/{CITATIONS_FILENAME}"
+            if artifact_dir else CITATIONS_FILENAME
+        )
+
+        parts = [
+            "",
+            "## CITATION RECHECK — one chance to fix your citations "
+            "(MANDATORY)",
+            "The framework read the files you cited and could not find the "
+            "text you quoted. Below is what each cited line actually says.",
+            "Re-read those lines in the project and REWRITE",
+            f"    {target}",
+            "so that every citation names a line that exists and quotes it "
+            "verbatim.",
+            "",
+        ]
+        for record in mismatches:
+            if not isinstance(record, dict):
+                continue
+            parts.append(
+                f"  {record.get('file')}:{record.get('line')}"
+            )
+            parts.append(
+                f"    you quoted     : {record.get('snippet')!r}"
+            )
+            parts.append(
+                f"    the file reads : {record.get('actual_line')!r}"
+            )
+            window = record.get("window")
+            if isinstance(window, list) and window:
+                parts.append("    nearby lines   :")
+                for entry in window:
+                    if not isinstance(entry, dict):
+                        continue
+                    parts.append(
+                        f"      {entry.get('line')}: {entry.get('text')}"
+                    )
+            parts.append("")
+
+        parts.extend([
+            "Rules for the rewrite:",
+            "- Copy the line character for character. Do not abbreviate, do "
+            "not add or drop punctuation, do not paraphrase, do not add a "
+            "closing bracket the line does not have.",
+            "- If the text you meant sits a couple of lines away, fix the "
+            "`line` number instead of the text.",
+            "- Do not drop or weaken a citation to make the file agree with "
+            "you: a citation you cannot stand behind is not evidence.",
+            "- Keep your conclusion unless re-reading shows it was wrong.",
+            "- This is the only recheck. If the rewritten citations still do "
+            "not resolve, the verdict is downgraded to FAILED.",
+        ])
+        return parts
 
     def _evidence_retry_block(self, vp_node: Dict[str, Any]) -> List[str]:
         """The retry hint for an attempt that failed the evidence check.
@@ -4830,16 +5801,20 @@ class StuckAgentError(Exception):
         vp_id: The VP id (for logging).
         output_file: The tee'd log path the summarizer should Read.
             ``None`` if pytest never produced one (in which case the
-            summarizer degrades to ``FAILED, reasons=["no test
-            output captured"]``).
+            summarizer falls back to the agent transcript, and to an
+            INFRA verdict when there is no transcript either).
+        agent_log_file: The path of the sub-agent's own transcript —
+            the incremental record of what it did, written while it
+            did it.  A ``code_review`` never runs pytest, so this is
+            often the only artifact there is.
         artifact_dir: The artifact directory the attempt was writing
             into (``<plan_dir>/vp_artifacts/<vp_id>/``).  The recovery
             path reads the attempt's own machine-written record from
             here — a browser leg writes no pytest tee log, so this is
             the only place its result can be.
         terminated: Whether the abandoned attempt's process group was
-            actually killed — by the in-flight dispatch kill, or by the
-            termination that follows it.  The reason the verdict carries
+            actually killed — by the in-flight dispatch kill, or by
+            the termination that follows it.  The reason the verdict carries
             says "terminated" only when this is true.
         killed: Whether the in-flight dispatch was actually ended when
             the outer cap fired (2026-11-10).  ``False`` means there
@@ -4860,6 +5835,7 @@ class StuckAgentError(Exception):
         threshold: float,
         vp_id: str,
         output_file: Optional[str] = None,
+        agent_log_file: Optional[str] = None,
         artifact_dir: Optional[Path] = None,
         terminated: bool = False,
         started_at: Optional[float] = None,
@@ -4868,6 +5844,7 @@ class StuckAgentError(Exception):
         self.threshold = threshold
         self.vp_id = vp_id
         self.output_file = output_file
+        self.agent_log_file = agent_log_file
         self.artifact_dir = artifact_dir
         self.terminated = terminated
         # 2026-11-19 (VP-045)：本次 attempt 的开始时刻。默认 None ——
@@ -4880,7 +5857,8 @@ class StuckAgentError(Exception):
         super().__init__(
             f"stuck sub-agent for vp_id={vp_id}: query_json ran for "
             f"{elapsed:.1f}s (threshold={threshold:.1f}s); routing to "
-            f"summarizer with output_file={output_file!r}"
+            f"summarizer with output_file={output_file!r} "
+            f"(agent transcript: {agent_log_file!r})"
         )
 
 
@@ -5464,6 +6442,17 @@ INFRA_FAILURE_CLASS = "infra"
 #: confusion the four failure classes exist to prevent.
 DETERMINISTIC_FAILURE_CLASS_SOURCE = "deterministic"
 
+#: The blocked_reason code a verdict carries when the outer wall clock
+#: fired and NEITHER artifact exists: neither the tee'd pytest log nor
+#: the agent transcript.  That is an accident of the verification run,
+#: not a finding about the deliverable, and the code is what says so
+#: to whoever reads the verdict next.
+#:
+#: The spelling follows the codes the orchestrator already uses for a
+#: blocked point (``implementation_still_fails``,
+#: ``root_cause_report_without_scope``).
+STUCK_NO_ARTIFACT_BLOCKED_REASON = "stuck_sub_agent_no_artifact"
+
 #: The verdict a verification point carries when **no verdict could be
 #: reached at all** — the sub-agent's answer could not be parsed as a
 #: Verdict, and the malfunction budget ran out before a parseable
@@ -5521,6 +6510,9 @@ class Verdict:
             assumed, not earned.
         evidence_quote: The fragment of raw output the class is
             anchored in, quoted verbatim. Empty when there is none.
+        blocked_reason: Why the verdict is blocked, as a code (e.g.
+            ``"stuck_sub_agent_no_artifact"``). Empty when the verdict
+            is not blocked.
     """
 
     verdict: str
@@ -5532,8 +6524,16 @@ class Verdict:
     failure_class: str = DEFAULT_FAILURE_CLASS
     failure_class_source: str = DEFAULT_FAILURE_CLASS_SOURCE
     evidence_quote: str = ""
+    # 2026-10-29 — the blocked_reason code.  It is an *init* value and
+    # deliberately NOT a dataclass field: the field list is pinned by
+    # ``tests/unit/test_verdict_fields.py`` (the three classification
+    # fields are appended, and nothing may follow them), and an
+    # ``InitVar`` is exactly the dataclass-native way to take a
+    # constructor argument that is not a field.  It still reads as
+    # ``verdict.blocked_reason`` everywhere it matters.
+    blocked_reason: InitVar[str] = ""
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, blocked_reason: str = "") -> None:
         """Give a passed verdict the empty class it has no use for.
 
         A verdict that passed has no failure to classify, and the
@@ -5545,6 +6545,7 @@ class Verdict:
         that do not, so no construction point can end up claiming
         that a passing deliverable is broken.
         """
+        self.blocked_reason = blocked_reason
         if _canonical_verdict_text(str(self.verdict)) == "PASSED":
             self.failure_class = ""
 
@@ -5756,6 +6757,9 @@ def parse_verdict_to_dataclass(raw_output: str) -> "Verdict":
         data.get("failure_class_source") or DEFAULT_FAILURE_CLASS_SOURCE
     )
     evidence_quote = str(data.get("evidence_quote") or "")
+    # 2026-10-29 — the blocked_reason code, when the payload claims one.
+    # A payload that claims nothing is not blocked, and says so.
+    blocked_reason = str(data.get("blocked_reason") or "")
 
     return Verdict(
         verdict=verdict_str,
@@ -5767,6 +6771,7 @@ def parse_verdict_to_dataclass(raw_output: str) -> "Verdict":
         failure_class=failure_class,
         failure_class_source=failure_class_source,
         evidence_quote=evidence_quote,
+        blocked_reason=blocked_reason,
     )
 
 

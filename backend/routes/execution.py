@@ -1572,6 +1572,18 @@ def _executor_command(
 PUMP_JOIN_TIMEOUT = 5.0
 
 
+#: The attribute a caller sets on a spawned executor to be told the
+#: moment the child's exit status becomes known.
+#:
+#: The exit status is knowable at the reap -- and only at the reap.  A
+#: caller that waits for ``wait()`` to return learns it later than that,
+#: because ``wait()`` also finishes the log, and finishing the log can
+#: take seconds.  So the exit status is *announced* rather than waited
+#: for: the attribute carries the caller's callback, and the process
+#: calls it the moment it knows.
+_EXIT_STATUS_LISTENER_ATTR = "_pdt_exit_status_listener"
+
+
 class _LineStream:
     """A text stream whose ``read(n)`` hands back one line at a time.
 
@@ -1764,9 +1776,43 @@ class _BoundedLogPopen(_STDLIB_POPEN):
             # is still being written to.  The guardian stays too — the
             # child is still writing into the pipe.
             raise
+        # The exit status is known NOW -- the child has been reaped.
+        # The log housekeeping below can take seconds, and a caller that
+        # learns the exit status only when ``wait()`` returns learns it
+        # seconds late.  See ``_announce_exit_status_known``.
+        self._announce_exit_status_known()
         self._join_pump()
         self._stop_guardian()
         return returncode
+
+    def _announce_exit_status_known(self) -> None:
+        """Tell the caller the exit status is known -- now, not later.
+
+        The exit status is knowable at the reap, but ``wait()`` does not
+        return until the log is complete: the pump join is bounded at
+        five seconds, and a descendant that inherited the pipe keeps it
+        open for all of it.
+
+        A caller that waits for ``wait()`` to return to learn the exit
+        status therefore learns it seconds late -- and a run whose
+        process is gone but whose verdict is not published yet looks
+        exactly like a run whose process died.  The executor watchdog
+        reads it that way and judges the run dead: it takes the pid with
+        it and forces the routing phase to "failed", for a run that had
+        exited cleanly.
+
+        So the exit status is announced at the reap, and the housekeeping
+        happens afterwards.  The announcement is a fact about the
+        *process* -- what the run makes of the exit status is the run's
+        own business, and it decides that when it publishes its verdict.
+        """
+        listener = getattr(self, _EXIT_STATUS_LISTENER_ATTR, None)
+        if listener is None:
+            return
+        try:
+            listener()
+        except Exception:  # noqa: BLE001 - the announcement is not the verdict
+            pass
 
     def _stop_guardian(self) -> None:
         """The run is over: the guardian has nothing left to guard.
@@ -1891,6 +1937,36 @@ def Popen(*args: Any, log_sink: Any, **kwargs: Any) -> Any:
             log_file.close()
         except Exception:
             pass
+
+
+def _publish_exit_status_when_known(
+    process: Any, state: Dict[str, Any]
+) -> None:
+    """Publish the executor's exit status as soon as it is known.
+
+    ``_lazy_check_execution`` -- the executor watchdog -- stands down
+    while the run's own parent is about to publish a verdict; that is
+    what ``executor_finished_cleanly`` means.  The flag used to be set
+    after ``wait()`` returned, and ``wait()`` returns when the *log* is
+    complete, not when the child is reaped.  So for the length of the
+    log housekeeping the run still said ``running`` while its process
+    was already gone -- which is exactly what the watchdog reads as
+    "the executor died": it judged the run dead, took the pid with it
+    and forced the routing phase to ``failed``, for a run that had
+    exited cleanly.
+
+    The announcement is wired to the *process* rather than to the thread
+    that waits on it, so it happens at the reap -- the first moment the
+    exit status is knowable, and the only moment it is knowable.
+    """
+
+    def _announce() -> None:
+        state["executor_finished_cleanly"] = True
+
+    try:
+        setattr(process, _EXIT_STATUS_LISTENER_ATTR, _announce)
+    except Exception:  # noqa: BLE001 - a stand-in that refuses attributes
+        pass
 
 
 def _spawn_executor_subprocess(
@@ -4945,6 +5021,11 @@ def start_execution(
         }
     state["process"] = process
     state["pid"] = process.pid
+    # The exit status is published at the reap -- see
+    # ``_publish_exit_status_when_known``.  The watcher learns it before
+    # the log is finished, so the watchdog cannot read a finished run as
+    # a dead one while the log is still being written.
+    _publish_exit_status_when_known(process, state)
 
     # 2026-10-20: the executor is up — the resume point has been
     # honoured, so it is retired. A resume is single-shot: without the
@@ -7119,6 +7200,12 @@ def _stop_running_execution(
     state["status"] = "stopped"
     state["stop_reason"] = "pausing"
     state["ended_at"] = datetime.now().isoformat()
+    # Whether this stop keeps a resume point at all is decided here:
+    # "?discard=true" means the work is thrown away instead of paused,
+    # so there is no resume point to write -- not by the path that
+    # confirms the tree is dead and not by the background layer that
+    # parks the plan once it has fallen silent.
+    state["stop_discard"] = bool(discard)
 
     project_dir = state.get("project_dir")
     if not project_dir:
@@ -7246,6 +7333,11 @@ def _stop_running_execution(
         state["status"] = previous_status or "running"
         state["stop_reason"] = previous_stop_reason
         state["ended_at"] = previous_ended_at
+        # How the tree died is part of the interruption: a tree that
+        # had to be hard-killed cannot be trusted to be resumed in its
+        # session.  The background layer needs this answer when it
+        # writes the resume point this path did not write.
+        state["stop_hard_killed"] = bool(hard_killed)
         _server.logger.error(
             "stop_execution: the plan's tree did not die plan=%s "
             "surviving_pids=%s", plan_id, survivors,
@@ -7735,6 +7827,79 @@ def _start_execution_stop_supervisor(plan_id: str) -> None:
         )
 
 
+def _write_stop_resume_point(plan_id: str, plan_dir: Path) -> None:
+    """Write the resume point of a stop that did not write one itself.
+
+    A stop writes its resume point when its own sweep confirms the
+    tree is dead (``_stop_running_execution``).  When the sweep cannot
+    confirm it, that path writes nothing — a resume point next to a
+    live executor is an entry point for a second one — and the stop
+    stays in the stopping phase, because a plan that is still working
+    is not a stopped plan.
+
+    The plan is parked in the ``stopped`` phase by the background
+    layer once it has really fallen silent
+    (``_finalize_execution_stop``).  That verdict is the plan's real
+    stop: the work is over and it is not coming back.  A plan parked
+    at ``stopped`` that cannot say what it interrupted says it was
+    interrupted and gives the reader nothing to resume — so the resume
+    point is written here, at the parking, when the stop itself did
+    not write one.
+
+    Two stops write nothing here: a stop that interrupted no task (a
+    plan that was not working has no interruption to record) and a
+    stop that was asked to throw the work away (``?discard=true``).
+    """
+    from pause_state import read_pause_checkpoint, write_pause_checkpoint
+
+    try:
+        if read_pause_checkpoint(plan_dir) is not None:
+            # The stop wrote its own resume point.  It describes the
+            # interruption as it ended, and it is the one that counts.
+            return
+    except Exception:  # noqa: BLE001 — an unreadable checkpoint is not a stop
+        _server.logger.exception(
+            "stop_execution: could not read the pause checkpoint "
+            "plan=%s", plan_id,
+        )
+
+    state = _server._execution_state.get(plan_id) or {}
+    if state.get("stop_discard"):
+        # The work was thrown away on purpose: there is no resume
+        # point to write.
+        return
+
+    try:
+        interrupted, unfinished = _stop_interruption(
+            plan_id, plan_dir,
+            hard_killed=bool(state.get("stop_hard_killed")),
+        )
+    except Exception:  # noqa: BLE001 — a missing resume point is not a crash
+        _server.logger.exception(
+            "stop_execution: could not collect the interrupted tasks "
+            "plan=%s", plan_id,
+        )
+        return
+
+    if not interrupted:
+        return
+
+    try:
+        write_pause_checkpoint(
+            plan_dir,
+            kind="execution",
+            project_dir=state.get("project_dir"),
+            reason="user_requested",
+            interrupted_tasks=interrupted,
+            unfinished_tasks=unfinished,
+        )
+    except Exception:  # noqa: BLE001 — the checkpoint must not break the stop
+        _server.logger.exception(
+            "stop_execution: could not write the resume point plan=%s",
+            plan_id,
+        )
+
+
 def _finalize_execution_stop(plan_id: str) -> None:
     """The background layer's verdict on an execution stop.
 
@@ -7780,6 +7945,15 @@ def _finalize_execution_stop(plan_id: str) -> None:
         return
 
     plan_dir = _server._plan_dir(plan_id)
+
+    # The resume point lands before the parking, in the same window as
+    # it: a plan parked at "stopped" says it was interrupted, and it
+    # has to be able to say what.  A stop whose own sweep could not
+    # confirm the death wrote no resume point (see
+    # ``_stop_running_execution``), and this is the moment the plan
+    # really fell silent.
+    _write_stop_resume_point(plan_id, plan_dir)
+
     error = _park_plan_in_stopped_phase(plan_id, plan_dir, skip_terminal=True)
     if error is not None:
         _server.logger.error(

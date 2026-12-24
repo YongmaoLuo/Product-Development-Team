@@ -306,6 +306,12 @@ def test_added_vp_without_a_method_does_not_default_to_the_retired_one() -> None
     """省略 method 时不再凭空造出退休的 ``automated_test``。
 
     那个默认值会让一条 method 缺失的新增变成**永远跑不出结论**的 VP：方法
+    已不在 ``SUPPORTED_METHODS`` 里，只能被 retired / SKIPPED。空串会让
+    ``_maybe_evaluate_plan_delta`` 的护栏把它整条丢掉。
+
+    2026-10-26：更进一步 —— 缺 method 的条目**连号都不占**。占了号却没有
+    定义，比不占号更糟：那个 id 在计划里查不到，执行器无定义可分派，它
+    此前挣到的失败又会被沿用（VP-031）。
     已不在 ``SUPPORTED_METHODS`` 里，只能被 retired / SKIPPED。
 
     2026-10-24（VP-031）：这条曾经以"空 method 落进计划、再由护栏整条丢掉"
@@ -328,11 +334,15 @@ def test_added_vp_without_a_method_does_not_default_to_the_retired_one() -> None
         "a method-less addition must not consume a VP id: the id would be "
         "allocated without a definition behind it"
     )
+    assert summary["allocated_vp_ids"] == [], (
+        "a definition-less item must not occupy a VP id: "
+        f"{[vp['id'] for vp in plan['verification_points']]!r}"
+    )
+    assert summary["rejected_incomplete"], summary
     assert summary["rejected_definitionless"], (
         "the rejection must leave a trace: a definition-less addition is "
         "dropped silently otherwise"
     )
-
 
 def test_allocator_never_emits_definitionless_id() -> None:
     """分配器不给"产不出完整定义"的条目发号。
@@ -444,6 +454,7 @@ def test_added_vp_has_no_test_command_field() -> None:
             "add": [{
                 "title": "新行为验收", "reason": "依据",
                 "verification_method": "api_test",
+                "expected_result": "服务按契约应答",
                 "test_command": "pytest tests/test_x.py",
             }],
         },
@@ -470,6 +481,7 @@ def test_added_vp_honours_a_declared_phase_two() -> None:
                 "title": "Nightly CI 全过", "reason": "本轮新增门禁要求",
                 "verification_method": "full_ci",
                 "verification_phase": 2,
+                "expected_result": "整仓门禁退出码为 0",
                 "ci_entry": "python scripts/ci_local.py",
             }],
         },
@@ -495,6 +507,7 @@ def test_added_vp_with_an_illegal_phase_falls_back_to_phase_one() -> None:
             "add": [{
                 "title": "x", "reason": "r",
                 "verification_method": "api_test",
+                "expected_result": "x 被验到",
                 "verification_phase": "two",
             }],
         },
@@ -611,6 +624,708 @@ def test_added_vp_without_the_optional_execution_fields_stays_clean() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2026-10-26：发出去的号必须带着定义落地，裁决必须钉住"判它的那次提交"
+# ---------------------------------------------------------------------------
+#
+# 事故（VP-031）：增量评估发过 VP-031 / 032 / 033 这三个号，但它们的定义
+# 从未落进 ``verification_plan.json``（那份文件至今仍是 30 条）。于是
+#
+#   * 执行器**无定义可分派** —— 那三条 VP 这一轮一次都没跑；
+#   * 它们此前挣到的失败被原样沿用，报告里 VP-031 的 title /
+#     expected_result 是空的，失败却是"真的"；
+#   * 而结果里不记"判它的是哪次提交"，跨提交沿用这件事根本无从发现。
+#
+# 修的不是机制（写前备份 + 多入口重放那条路 r3-11 已经落地），修的是
+# **凭什么沿用一条旧裁决**：号与定义必须一起落地，裁决必须带着出处。
+
+
+def test_delta_added_vp_is_materialized_into_plan_file(tmp_path: Path) -> None:
+    """增量发出去的 id 必须**带着定义**落进 ``verification_plan.json``。
+
+    只在内存里发号是不够的：下一轮（以及任何别的进程）读到的仍然是那份
+    没有这条定义的计划，于是执行器无定义可分派。落盘必须是**原子**的 ——
+    写一半的计划文件比没有更坏。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan_file = tmp_path / "verification_plan.json"
+    plan = _plan(_vp("VP-001"))
+    plan_file.write_text(
+        json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "注入不得静默失效",
+            "reason": "repair-r4-11 引入了恢复日志重放路径",
+            "verification_method": "code_review",
+            # 2026-12-23（合并 base 6fca90ee）：**新增**的 ``code_review``
+            # 必须点名审查对象（见 ``require_code_review_target``）—— 判据里
+            # 那个仓库相对路径就是审查对象。只写散文的判据在**生成侧**拿不到
+            # 号（既有计划里的旧式散文判据不受影响，那条规则不追溯）。
+            "expected_result": (
+                "审查对象：tests/security/example.py —— "
+                "SIGKILL / 崩溃后 .mcp.json 由恢复日志在下次启动时重放还原"
+            ),
+        }],
+    }, plan)
+
+    summary = apply_delta(
+        plan, delta, round_number=7, plan_file=plan_file, head="abc1234",
+    )
+
+    on_disk = json.loads(plan_file.read_text(encoding="utf-8"))
+    ids = [vp["id"] for vp in on_disk["verification_points"]]
+    assert "VP-002" in ids, (
+        "the delta's new VP never reached the plan file: "
+        f"{ids!r} — the executor has no definition to dispatch"
+    )
+    added = next(
+        vp for vp in on_disk["verification_points"] if vp["id"] == "VP-002"
+    )
+    assert added["title"] == "注入不得静默失效"
+    assert added["verification_method"] == "code_review"
+    assert added["expected_result"].startswith("审查对象：tests/security/example.py")
+    assert "SIGKILL" in added["expected_result"]
+    assert added["defined_at_head"] == "abc1234", (
+        "the definition must record the commit it was written at, otherwise "
+        "nobody can tell which tree judged it"
+    )
+    assert summary["written_head"] == "abc1234"
+    assert summary["allocated_vp_ids"] == ["VP-002"]
+
+
+def test_definitionless_item_never_gets_an_id() -> None:
+    """定义不完整的条目**不许占号**。
+
+    占了号却没有定义，比不占号更糟：多出来的那个 id 在计划里查不到，
+    执行器无定义可分派，它的失败又会被沿用（VP-031）。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{"title": "只有标题没有方法", "reason": "依据"}],
+    }, plan)
+
+    summary = apply_delta(plan, delta, round_number=7)
+
+    assert [vp["id"] for vp in plan["verification_points"]] == ["VP-001"], (
+        "an item without a complete definition must not occupy a VP id"
+    )
+    assert summary["added"] == []
+    assert summary["allocated_vp_ids"] == []
+    assert summary["rejected_incomplete"], (
+        "the rejection must leave an audit trail: "
+        f"{summary!r}"
+    )
+    assert any(
+        "verification_method" in str(entry.get("why"))
+        for entry in delta.rejected_additions
+    ), delta.rejected_additions
+
+
+def test_an_addition_without_an_expected_result_never_gets_an_id() -> None:
+    """缺 ``expected_result`` 的新增**不许占号**（VP-035）。
+
+    2026-10-26（VP-031）：占了号却没有定义的验证点谁也分派不了 —— 它此前
+    挣到的失败还会被沿用成别的轮次的结论。发号之前那道闸门以前只查标题与
+    方法：一条 ``expected_result`` 是空的条目照样拿到号、写进计划，而框架
+    **没有办法核对**一条没有预期结果的结论 —— 它既不知道跑出来的算不算
+    数。
+
+    增量提示词的硬规则 10 早就写着「标题、方法、预期结果三样缺一不可」，
+    框架却不兑现它：这里补上。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "没有写预期结果",
+            "reason": "依据",
+            "verification_method": "code_review",
+        }],
+    }, plan)
+
+    summary = apply_delta(plan, delta, round_number=1)
+
+    assert summary["allocated_vp_ids"] == [], (
+        "an addition without an expected_result must not occupy a VP id: "
+        f"{summary['allocated_vp_ids']!r}"
+    )
+    assert [vp["id"] for vp in plan["verification_points"]] == ["VP-001"], (
+        "the definitionless item must not be written into the plan"
+    )
+    assert summary["added"] == [], summary
+    assert summary["rejected_incomplete"], (
+        f"the rejection must leave an audit trail: {summary!r}"
+    )
+    assert any(
+        "expected_result" in str(entry)
+        for entry in summary["rejected_incomplete"]
+    ), summary["rejected_incomplete"]
+    assert any(
+        "expected_result" in str(entry)
+        for entry in summary["rejected_definitionless"]
+    ), summary["rejected_definitionless"]
+    assert any(
+        "expected_result" in str(entry.get("why"))
+        for entry in delta.rejected_additions
+    ), delta.rejected_additions
+
+
+def test_a_replacement_inherits_the_expected_result_it_replaces() -> None:
+    """替换条目继承被替换那条的预期结果（VP-035）。
+
+    2026-10-29（VP-035）：发号前的闸门要求三样齐全（标题、方法、预期
+    结果），而编排器只把**提案**的标题、方法与载荷搬进增量条目
+    （``verification/orchestrator.py`` 的 ``_apply_criterion_replacement``
+    —— 提案的 ``expected_result`` 没有被搬过来）。没有继承的话，每一个
+    替换条目都拿不到号 —— 「作废旧 VP + 新增一条」这条路整个不存在。
+
+    继承的规矩与编排器那边一致：**提案写了以提案为准，提案没写就继承被
+    替换那条的**（继承，而不是凭空发明）。只对**替换**条目生效：普通新增
+    缺预期结果仍然拿不到号（见 :func:`missing_definition_fields`）。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(
+        _vp(
+            "VP-001",
+            title="旧判据",
+            verification_method="api_test",
+            expected_result="响应符合 schema",
+        ),
+    )
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "改写后的判据",
+            "reason": "依据：旧判据断言了一个接口从来没有的 schema",
+            "verification_method": "api_test",
+            "replacement_for": "VP-001",
+        }],
+    }, plan)
+
+    summary = apply_delta(plan, delta, round_number=1)
+
+    assert summary["allocated_vp_ids"] == ["VP-002"], (
+        f"the replacement must get an id: {summary!r}"
+    )
+    added = [vp for vp in plan["verification_points"] if vp["id"] == "VP-002"]
+    assert len(added) == 1, plan
+    assert added[0]["expected_result"] == "响应符合 schema", (
+        "the replacement inherits the criterion's expected result: "
+        f"{added[0]!r}"
+    )
+
+
+def test_a_replacement_keeps_the_expected_result_it_states() -> None:
+    """提案自己写了预期结果，就以提案为准（VP-035）。
+
+    继承只是**兜底**：提案写了就一个字都不改 —— 否则"继承"就变成了
+    "覆盖"，替换就再也改不动判据了。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(
+        _vp(
+            "VP-001",
+            title="旧判据",
+            verification_method="api_test",
+            expected_result="响应符合 schema",
+        ),
+    )
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "改写后的判据",
+            "reason": "依据",
+            "verification_method": "api_test",
+            "expected_result": "接口返回 200",
+            "replacement_for": "VP-001",
+        }],
+    }, plan)
+
+    summary = apply_delta(plan, delta, round_number=1)
+
+    assert summary["allocated_vp_ids"] == ["VP-002"], summary
+    added = [vp for vp in plan["verification_points"] if vp["id"] == "VP-002"]
+    assert len(added) == 1, plan
+    assert added[0]["expected_result"] == "接口返回 200", added[0]
+
+
+def test_allocated_id_without_definition_is_blocked_not_carried(tmp_path: Path) -> None:
+    """发过号但没定义的 VP：不分派、旧结论**不进报告**。
+
+    2026-10-26（VP-031）：增量评估发过号，定义从未落盘。执行器无定义可
+    分派，于是把上一轮那条失败原样沿用 —— 报告里 VP-031 的 title /
+    expected_result 是空的，失败却是"真的"。框架必须把这件事显式记成
+    "没有定义"，而不是让一条旧失败冒充今天的结论。
+
+    2026-10-26（merge）：**契约按 main 的写法**。
+
+    分支侧原本要求这条裁决以 ``BLOCKED_DEFINITION_MISSING`` 出现在报告里
+    —— "有个谁也跑不了的 id"是可见的，这正是分支侧当初的诉求。main 后来
+    把同一条裁决改成**整条丢掉**：它是上一轮的孤儿，每轮原样流进报告，
+    修复生成器把它读成"本轮失败"，修复环因此永远收敛不了。
+
+    丢掉比标成 BLOCKED 更彻底 —— 它不依赖"这条裁决被标成什么"就已经不
+    在报告里了 —— 而且它就是 main 交付的契约。所以断言按 main 改写：
+    报告里**没有**这条 id，上一轮那条失败也一个字都不能留下。
+    """
+    import asyncio
+    from unittest.mock import Mock
+
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+    from verification_agent import (
+        VerificationAgent,
+    )
+    from verification_executor import VerificationExecutor
+
+    plan_id = "plan-vp031-20261026"
+    plan_dir = tmp_path / plan_id
+    plan_dir.mkdir(parents=True)
+
+    # 计划里只有 VP-001 —— VP-031 的定义从未落盘。
+    plan_data = {
+        "verification_points": [{
+            "id": "VP-001",
+            "title": "健康检查",
+            "verification_method": "code_review",
+            "priority": "high",
+            "expected_result": "服务按契约应答",
+        }],
+    }
+
+    conn = open_db(tmp_path / "state.db")
+    migrate(conn)
+    repo = VerificationRepository(conn)
+    repo.insert(plan_id, verification_status="running")
+    # 上一轮 VP-031 的失败（它没有定义，因此这一轮分派不了它）。
+    repo.append_verdict(plan_id, {
+        "vp_id": "VP-031",
+        "status": "FAILED",
+        "reasons": ["上一轮在旧代码上的失败"],
+        "evidence": {},
+    })
+    conn.commit()
+
+    ran = []
+
+    async def _runner(vp_node):
+        ran.append(vp_node["id"])
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    executor = VerificationExecutor(
+        verification_plan={"vps": plan_data["verification_points"]},
+        plan_id=plan_id,
+        plan_dir=plan_dir,
+        sub_agent_runner=_runner,
+        verif_repo=repo,
+    )
+    agent = VerificationAgent(
+        plan_dir=plan_dir,
+        project_dir=tmp_path,
+        coding_tool=Mock(),
+        verif_repo=repo,
+    )
+
+    asyncio.run(executor.run(max_parallel=1))
+    assert "VP-031" not in ran, (
+        "a VP without a definition must not be dispatched"
+    )
+
+    envelope = agent._build_execution_results_from_executor(plan_data, executor)
+    rows = {r["id"]: r for r in envelope["execution_results"]}
+    # 2026-10-26（merge）：main 的契约 —— 计划没有定义的裁决**不进报告**。
+    assert "VP-031" not in rows, (
+        "a verdict for a VP the plan does not define must not enter the "
+        f"report: {sorted(rows)!r}"
+    )
+    # 而且它一个字都不能留下 —— 上一轮那条失败不能换一种样子回来。
+    assert "上一轮在旧代码上的失败" not in json.dumps(
+        envelope, ensure_ascii=False,
+    ), envelope
+
+
+def test_failed_result_from_another_head_is_reexecuted(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """在别的提交上判出来的失败必须重跑 —— 而且这件事必须看得见。
+
+    2026-10-26（VP-031）：那条失败结论绑在 dfd1c27 上，而当前 HEAD 已经是
+    876fb19 —— 那是**旧代码上的**失败，当前这份代码还没被它验过。两件事
+    必须同时成立：
+
+    1. 每条结果都记着"判它的那次提交"（``judged_head``），否则跨提交沿用
+       这件事根本无从发现；
+    2. 与当前 HEAD 不一致的失败必须**重跑**，不能被当成这一轮的结论沿用。
+    """
+    import asyncio
+    from unittest.mock import Mock
+
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+    from verification_agent import (
+        JUDGED_HEAD_FIELD,
+        VerificationAgent,
+        requires_reexecution,
+        stamp_judged_head,
+    )
+    from verification_executor import VerificationExecutor
+
+    plan_id = "plan-head-20261026"
+    plan_dir = tmp_path / plan_id
+    plan_dir.mkdir(parents=True)
+
+    plan_data = {
+        "verification_points": [{
+            "id": "VP-001",
+            "title": "注入不得静默失效",
+            "verification_method": "code_review",
+            "priority": "high",
+            "expected_result": (
+                "SIGKILL / 崩溃后 .mcp.json 由恢复日志在下次启动时重放还原"
+            ),
+        }],
+    }
+
+    conn = open_db(tmp_path / "state.db")
+    migrate(conn)
+    repo = VerificationRepository(conn)
+    repo.insert(plan_id, verification_status="running")
+    # 上一轮在旧提交上判出来的失败。
+    repo.append_verdict(plan_id, {
+        "vp_id": "VP-001",
+        "status": "FAILED",
+        "reasons": ["旧代码上的失败"],
+        "evidence": {JUDGED_HEAD_FIELD: "old-head-sha"},
+    })
+    conn.commit()
+
+    agent = VerificationAgent(
+        plan_dir=plan_dir,
+        project_dir=tmp_path,
+        coding_tool=Mock(),
+        verif_repo=repo,
+    )
+    monkeypatch.setattr(
+        agent, "_current_project_head", lambda: "new-head-sha",
+    )
+
+    # (1) 那条旧失败被认出来：判它的提交不是当前 HEAD → 必须重跑。
+    executor = VerificationExecutor(
+        verification_plan={"vps": plan_data["verification_points"]},
+        plan_id=plan_id,
+        plan_dir=plan_dir,
+        sub_agent_runner=Mock(return_value={
+            "status": "PASSED", "reasons": ["ok"], "evidence": {},
+        }),
+        verif_repo=repo,
+    )
+    envelope = agent._build_execution_results_from_executor(plan_data, executor)
+    row = next(
+        r for r in envelope["execution_results"] if r["id"] == "VP-001"
+    )
+    assert row[JUDGED_HEAD_FIELD] == "old-head-sha", (
+        "every result must record the commit that judged it: " f"{row!r}"
+    )
+    assert row.get("reexecute_required") is True, (
+        "a failure judged on another commit must be re-executed, not carried "
+        f"over as this round's conclusion: {row!r}"
+    )
+    assert requires_reexecution(
+        {"status": "FAILED", JUDGED_HEAD_FIELD: "old"}, "new",
+    ) is True
+    assert requires_reexecution(
+        {"status": "FAILED", JUDGED_HEAD_FIELD: "new"}, "new",
+    ) is False
+
+    # (2) 重跑：这条 VP 这一轮真的被重新分派了。
+    ran = []
+
+    async def _runner(vp_node):
+        ran.append(vp_node["id"])
+        return stamp_judged_head(
+            {"status": "PASSED", "reasons": ["ok"], "evidence": {}},
+            "new-head-sha",
+        )
+
+    executor2 = VerificationExecutor(
+        verification_plan={"vps": plan_data["verification_points"]},
+        plan_id=plan_id,
+        plan_dir=plan_dir,
+        sub_agent_runner=_runner,
+        verif_repo=repo,
+    )
+    asyncio.run(executor2.run(max_parallel=1))
+    assert ran == ["VP-001"], (
+        "the stale failure must be re-executed on the current tree: "
+        f"{ran!r}"
+    )
+
+    # (3) 重跑之后的结果记着**当前** HEAD —— 下一轮据此判断它是不是过期。
+    envelope2 = agent._build_execution_results_from_executor(
+        plan_data, executor2,
+    )
+    row2 = next(
+        r for r in envelope2["execution_results"] if r["id"] == "VP-001"
+    )
+    assert row2[JUDGED_HEAD_FIELD] == "new-head-sha", row2
+    assert not row2.get("reexecute_required"), row2
+
+
+def test_dispatch_without_a_definition_is_blocked(tmp_path: Path) -> None:
+    """分派前按 id 查定义：查不到就**不分派**，记 ``BLOCKED_DEFINITION_MISSING``。
+
+    2026-10-26（VP-031）：执行器无定义可分派时，那条 VP 这一轮一次都没跑，
+    它此前挣到的失败却被原样沿用。分派这一层必须自己守住 —— 派一条没有
+    定义的 VP 出去，子 agent 只能去猜"这条要验什么"，猜出来的结论与这条
+    VP 无关，却占着它的名字进了报告。
+    """
+    import asyncio
+    from unittest.mock import Mock
+
+    from verification_agent import (
+        BLOCKED_DEFINITION_MISSING,
+        VerificationAgent,
+    )
+
+    plan_dir = tmp_path / "plan-dispatch-guard-20261026"
+    plan_dir.mkdir(parents=True)
+    plan_data = {
+        "verification_points": [{
+            "id": "VP-001",
+            "title": "注入不得静默失效",
+            "verification_method": "code_review",
+            "expected_result": "SIGKILL 之后 .mcp.json 被重放还原",
+        }],
+    }
+    agent = VerificationAgent(
+        plan_dir=plan_dir,
+        project_dir=tmp_path,
+        coding_tool=Mock(),
+    )
+    executor = agent._build_verification_executor(plan_data)
+
+    # VP-031 在计划里查不到定义 —— 不许分派。
+    verdict = asyncio.run(
+        executor.sub_agent_runner({"id": "VP-031", "method": "code_review"})
+    )
+    assert verdict["status"] == "BLOCKED", verdict
+    assert BLOCKED_DEFINITION_MISSING in verdict["actual_result"], verdict
+    assert verdict["evidence"]["blocked_reason"] == BLOCKED_DEFINITION_MISSING
+
+
+def test_an_id_allocated_but_not_written_is_blocked_with_the_marker(
+    tmp_path: Path,
+) -> None:
+    """号发出去了、定义没落盘 → 不分派，旧结论**不沿用**（VP-035）。
+
+    2026-10-26（VP-031）：增量评估发过号，定义从未落进计划文件。执行器
+    无定义可分派，于是上一轮挣到的失败被原样沿用 —— 报告里那条 VP 的
+    title / expected_result 是空的，失败却是"真的"。
+
+    2026-10-29（VP-035）：这条裁决以前**不带** ``BLOCKED_DEFINITION_MISSING``
+    标记 —— 它走的是 ``vp_dispatch_gaps`` 那条分支（计划文件里查不到这个
+    id），而标记只写在"计划文件整个缺失"那条分支上。于是同一个事实有两
+    种形状：报告里读不出"这条没有定义"，只能读出"没有可判定的判据"。
+    """
+    import asyncio
+    from unittest.mock import Mock
+
+    from verification_agent import (
+        BLOCKED_DEFINITION_MISSING,
+        VerificationAgent,
+    )
+
+    plan_dir = tmp_path / "plan-dispatch-gap-20261029"
+    plan_dir.mkdir(parents=True)
+    # 磁盘上的计划**没有** VP-031 —— 它的定义从未落盘。
+    on_disk = {"verification_points": [{
+        "id": "VP-001",
+        "title": "注入不得静默失效",
+        "verification_method": "code_review",
+        "expected_result": "SIGKILL 之后 .mcp.json 被重放还原",
+    }]}
+    (plan_dir / "verification_plan.json").write_text(
+        json.dumps(on_disk, ensure_ascii=False), encoding="utf-8",
+    )
+    # 内存里却多了一条 —— 它占过号，但磁盘上没有它的定义。
+    in_memory = {"verification_points": on_disk["verification_points"] + [{
+        "id": "VP-031",
+        "title": "发过号但没落盘",
+        "verification_method": "code_review",
+        "expected_result": "这条定义从未落进计划文件",
+    }]}
+
+    agent = VerificationAgent(
+        plan_dir=plan_dir, project_dir=tmp_path, coding_tool=Mock(),
+    )
+    executor = agent._build_verification_executor(in_memory)
+
+    verdict = asyncio.run(
+        executor.sub_agent_runner({"id": "VP-031", "method": "code_review"})
+    )
+
+    assert verdict["status"] == "BLOCKED", verdict
+    assert BLOCKED_DEFINITION_MISSING in verdict["actual_result"], verdict
+    assert verdict["evidence"]["blocked_reason"] == BLOCKED_DEFINITION_MISSING
+    assert verdict.get("failure_class") == "criterion_defect", verdict
+
+
+def test_a_plan_entry_without_an_expected_result_is_not_dispatched(
+    tmp_path: Path,
+) -> None:
+    """计划里的定义**不完整**时也不许分派（VP-035）。
+
+    "定义存在"与"定义完整"是两件事：一条 ``expected_result`` 是空的
+    条目，框架**没有办法核对**跑出来的结论 —— 它既不知道该跑什么，也
+    不知道跑出来的算不算数。分派前的闸门必须按**同一把尺子**
+    （``missing_definition_fields``）判这两种情况。
+    """
+    import asyncio
+    from unittest.mock import Mock
+
+    from verification_agent import (
+        BLOCKED_DEFINITION_MISSING,
+        VerificationAgent,
+    )
+
+    plan_dir = tmp_path / "plan-incomplete-definition-20261029"
+    plan_dir.mkdir(parents=True)
+    on_disk = {"verification_points": [{
+        "id": "VP-001",
+        "title": "缺预期结果的验证点",
+        "verification_method": "code_review",
+        "expected_result": "",
+    }]}
+    (plan_dir / "verification_plan.json").write_text(
+        json.dumps(on_disk, ensure_ascii=False), encoding="utf-8",
+    )
+
+    agent = VerificationAgent(
+        plan_dir=plan_dir, project_dir=tmp_path, coding_tool=Mock(),
+    )
+    executor = agent._build_verification_executor(on_disk)
+
+    verdict = asyncio.run(
+        executor.sub_agent_runner({"id": "VP-001", "method": "code_review"})
+    )
+
+    assert verdict["status"] == "BLOCKED", verdict
+    assert BLOCKED_DEFINITION_MISSING in verdict["actual_result"], verdict
+    assert verdict["evidence"]["blocked_reason"] == BLOCKED_DEFINITION_MISSING
+
+
+def test_delta_state_records_allocated_ids_and_the_written_head() -> None:
+    """delta state 必须记下"发出去过哪些号"与"写在哪次提交上"。
+
+    2026-10-26（VP-031）：``allocated_vp_ids`` 是"哪些号是增量评估发的"的
+    唯一记录；而"写在哪次提交上"让跨提交沿用这件事**看得见** —— 没有它，
+    一条旧裁决从哪棵树来、现在该信几分，无从判断。
+    """
+    from verification_plan_delta import build_delta_state
+
+    state = build_delta_state(
+        {"allocated_vp_ids": ["VP-030"], "written_head": "old-head"},
+        seen_task_ids=["t1"],
+        round_number=2,
+        summary={"allocated_vp_ids": ["VP-031"], "written_head": "new-head"},
+        head="new-head",
+    )
+    assert state["allocated_vp_ids"] == ["VP-030", "VP-031"], state
+    assert state["written_head"] == "new-head", state
+    assert state["seen_task_ids"] == ["t1"], state
+    assert state["round"] == 2, state
+
+    # 下一轮没有新增时，这两个字段**不许被清空** —— 它们是累计的。
+    kept = build_delta_state(
+        state, seen_task_ids=["t1", "t2"], round_number=3,
+    )
+    assert kept["allocated_vp_ids"] == ["VP-030", "VP-031"], kept
+    assert kept["written_head"] == "new-head", kept
+
+
+def test_a_lost_lease_stops_the_vp_before_the_definition_guard(
+    tmp_path: Path,
+) -> None:
+    """租约丢失的轮次**先**停下来 —— 定义缺失的门禁不许把它改写成 BLOCKED。
+
+    2026-10-26：这条是回归见证。租约丢失是**轮次级**事故：服务被别的进程
+    收走以后，本轮什么都不该再跑，被停下来的验证点"没有裁决"（SKIPPED）。
+    定义缺失的门禁是**每条**验证点的事，它排在租约检查前面，就会把一次
+    轮次级事故写成一条"判据缺陷"，把"没跑"这件事的原因改得面目全非 ——
+    读报告的人会以为这条验证点没写清楚，而真相是服务没了。
+
+    门禁的顺序因此是：租约（轮次级，先停）→ 定义（每条，后判）。
+    """
+    import asyncio
+    from unittest.mock import Mock
+
+    from verification_agent import (
+        BLOCKED_DEFINITION_MISSING,
+        VerificationAgent,
+    )
+
+    plan_dir = tmp_path / "plan-lease-guard-20261026"
+    plan_dir.mkdir(parents=True)
+    plan_data = {
+        "verification_points": [{
+            "id": "VP-001",
+            "title": "健康检查",
+            "verification_method": "code_review",
+            "expected_result": "服务按契约应答",
+        }],
+    }
+    agent = VerificationAgent(
+        plan_dir=plan_dir, project_dir=tmp_path, coding_tool=Mock(),
+    )
+    # 本轮丢失了对声明服务的租约。
+    agent._round_lease_lost = {"reason": "服务被别的进程收走"}
+
+    executor = agent._build_verification_executor(plan_data)
+    # VP-009 在计划里查不到定义 —— 但这一轮先轮到的不是这件事。
+    verdict = asyncio.run(
+        executor.sub_agent_runner({"id": "VP-009", "method": "code_review"})
+    )
+
+    assert verdict["status"] == "SKIPPED", verdict
+    assert BLOCKED_DEFINITION_MISSING not in str(verdict), (
+        "the definition guard must not overwrite a round-level stop: "
+        f"{verdict!r}"
+    )
+
+
+def test_the_definition_guard_needs_a_plan_to_judge_against() -> None:
+    """计划一条 VP 都没有时，不下"没有定义"的判断。
+
+    没有计划可比对，"查不到"就分不清是"定义没落盘"（VP-031）还是"压根
+    没有计划"（退化输入）。这种时候下判断只会凭空造出一条
+    ``BLOCKED_DEFINITION_MISSING`` —— 那不是任何人的结论。
+
+    这条规则**只写一处**：分派前与投影前用的是同一个判据。
+    """
+    import verification_agent
+
+    assert hasattr(
+        verification_agent, "definition_missing",
+    ), "the 'is this id defined?' rule must exist as one shared function"
+    rule = verification_agent.definition_missing
+
+    assert rule({}, "VP-009") is False, (
+        "an empty plan has no definitions to compare against — the guard "
+        "must not judge"
+    )
+    assert rule({"VP-001": {"id": "VP-001"}}, "VP-009") is True
+    assert rule({"VP-001": {"id": "VP-001"}}, "VP-001") is False
 # 增量提示词的输出契约（2026-10-24）
 # ---------------------------------------------------------------------------
 #
@@ -870,9 +1585,9 @@ def test_round_two_delta_allocates_fresh_ids() -> None:
 
     # 第 3 轮：增量新增两条
     #
-    # 两条都带一个受支持的方法：发号之前先看这条新增能不能产出**完整**
-    # 定义（见 ``vp_definition_gaps``）—— 产不出来的条目连号都拿不到，
-    # 所以"只写标题"的新增在这里根本走不到发号那一步。
+    # 两条都带一个受支持的方法**和预期结果**：发号之前先看这条新增能不能
+    # 产出**完整**定义（见 ``missing_definition_fields``）—— 产不出来的
+    # 条目连号都拿不到，所以"只写标题"的新增在这里根本走不到发号那一步。
     round3 = json.loads(json.dumps(base))
     summary3 = apply_delta(
         round3,
@@ -1012,6 +1727,12 @@ def test_agent_delta_allocates_fresh_ids_across_rounds(tmp_path: Path) -> None:
                     "title": "新增行为的验收",
                     "reason": "本轮新增了任务，当前没有 VP 覆盖它",
                     "verification_method": "code_review",
+                    # 定义三样缺一不可（见 ``missing_definition_fields``）：
+                    # 缺任何一样这条新增都占不到号。
+                    #
+                    # 2026-12-23（合并 base 6fca90ee）：**新增**的 code_review
+                    # 还必须点名审查对象（见 ``require_code_review_target``）——
+                    # 所以这条判据写的是一个仓库里真实存在的路径，不是散文。
                     "expected_result": (
                         "审查对象：tests/security/example.py —— 判据"
                     ),

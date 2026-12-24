@@ -30,6 +30,7 @@ mocked via ``Mock()`` and the executor is patched at the
 ``verification_agent`` import surface.
 """
 
+import ast
 import inspect
 import json
 import sys
@@ -399,3 +400,55 @@ def test_report_uses_executor_verdicts(
     # regression that called it twice or zero would indicate
     # the envelope is sourced from somewhere else).
     assert fake_executor_instance.collect_verdicts.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Test 4: no class body defines the same method twice
+# ---------------------------------------------------------------------------
+
+
+def test_no_class_defines_the_same_method_twice():
+    """A pasted-over method must not silently replace the one above it.
+
+    :class:`Orchestrator` carried two ``_snapshot_listener_pid``
+    methods: the guarded one, and an older copy further down the
+    class.  Python keeps the *last* binding of a name, so the guarded
+    one was dead code and every caller ran the old version — silently,
+    with the old version's weaker rules (a moved service's pid was
+    handed to the port that was asked, and a missing snapshot raised
+    instead of answering "nobody").
+
+    The scan is over the AST, so it catches the shape itself and not
+    one particular method: any class body that defines a name twice is
+    a silent failure waiting to happen.
+    """
+    source = _BACKEND_DIR / "verification_agent.py"
+    tree = ast.parse(
+        source.read_text(encoding="utf-8"), filename=str(source),
+    )
+
+    duplicates = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        lines: Dict[str, List[int]] = {}
+        for item in node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lines.setdefault(item.name, []).append(item.lineno)
+        for name, linenos in sorted(lines.items()):
+            if len(linenos) > 1:
+                duplicates.append(
+                    "%s.%s is defined %d times (lines %s)"
+                    % (
+                        node.name,
+                        name,
+                        len(linenos),
+                        ", ".join(str(number) for number in linenos),
+                    )
+                )
+
+    assert not duplicates, (
+        "a method is defined twice in the same class body — the later "
+        "binding silently replaces the earlier one, so the earlier one "
+        "is dead code:\n  " + "\n  ".join(duplicates)
+    )

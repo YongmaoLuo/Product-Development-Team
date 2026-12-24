@@ -10,12 +10,27 @@ from pathlib import Path
 from typing import Optional, List, Dict
 from datetime import datetime
 
-from coding_tool import CodingTool, JsonSession, query_in_session
+from coding_tool import (
+    CodingTool,
+    JsonSession,
+    query_in_session,
+    require_skills,
+)
+from harness.mcode import MCODE_WORKFLOW_SKILL_BY_PHASE
 from plan_sessions import KEY_INTERVIEW, persist_session, persisted_session
 
 
 REQUIRED_DIMENSIONS = ["background", "goals", "scope", "acceptance"]
 OPTIONAL_DIMENSIONS = ["constraints"]
+
+#: The repository skill this phase cannot be done without.
+#:
+#: Requirement clarification is the phase that asks the questions, and
+#: the repository ships the material of that skill under
+#: ``.claude/skills/req-clarification``.  The name is quoted from the
+#: workflow's own table rather than written out here, so the list of
+#: names lives in exactly one place.
+REQUIRED_SKILLS = (MCODE_WORKFLOW_SKILL_BY_PHASE["interview"],)
 
 INTERVIEWER_SYSTEM_PROMPT = """你是一位资深的需求分析师。你的任务是通过多轮对话收集用户的真实需求，确保信息完备。
 
@@ -205,10 +220,11 @@ class Interviewer:
             "open_questions": [requirement],
         }
         try:
-            raw = self.coding_tool.query_json(
-                prompt=requirement,
-                system_instruction=SCOPE_PRECHECK_SYSTEM_PROMPT,
-            )
+            with require_skills(required_skills=REQUIRED_SKILLS):
+                raw = self.coding_tool.query_json(
+                    prompt=requirement,
+                    system_instruction=SCOPE_PRECHECK_SYSTEM_PROMPT,
+                )
         except Exception:
             self._persist_scope_precheck(fallback)
             return fallback
@@ -458,11 +474,12 @@ class Interviewer:
         # per request — see ``interview_session``.
         session = interview_session(self.plan_dir)
         try:
-            return query_in_session(
-                self.coding_tool, session,
-                prompt=context,
-                system_instruction=INTERVIEWER_SYSTEM_PROMPT,
-            )
+            with require_skills(required_skills=REQUIRED_SKILLS):
+                return query_in_session(
+                    self.coding_tool, session,
+                    prompt=context,
+                    system_instruction=INTERVIEWER_SYSTEM_PROMPT,
+                )
         finally:
             # Written back on the failure path too: the tool hands the
             # live id into the handle at every dispatch, so a turn that

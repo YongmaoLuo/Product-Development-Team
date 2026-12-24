@@ -20,9 +20,9 @@ So this case drives a **real browser** against a **real server** and
 reads the requests off the wire:
 
 * a card that was never opened costs nothing -- the panel opens, the
-  panel polls on its own timer, and **no** plan's status is ever asked
+  panel polls on its own timer, and **no** plan's detail is ever asked
   for;
-* opening a card asks for that card's status, exactly once;
+* opening a card asks for that card's detail, exactly once;
 * opening another card folds the first one, and the number of open
   cards never rises above one;
 * a reload brings every card back folded, and leaves nothing behind in
@@ -42,13 +42,13 @@ timer happened to fire.
 
 What is counted here is therefore a **window**: the requests made
 between one click and the next.  The window of the click that opens a
-card must hold exactly one status request -- that one is the click's
+card must hold exactly one detail request -- that one is the click's
 own.  The window of the click that folds it again must hold none: the
 fold is a front-end state, and it asks the server for nothing.
 
 The panel's own timer is **stopped** for the click windows, and that is
 deliberate.  A tick that lands inside a window would add a read of its
-own -- and, with a card open, a second status request -- and the window
+own -- and, with a card open, a second detail request -- and the window
 would then measure the timer's luck rather than the click.  The timer is
 not forgotten: the case waits for it, and proves it is wired, before it
 stops it (see :func:`scenario_tick`).  What is measured with the timer
@@ -103,6 +103,11 @@ STATE_PATH: str = "/api/scheduler/state"
 #: The plan's own detail -- the **second** read of a tick, and the only
 #: read an opened card costs.  The path is matched, not compared: the
 #: plan's id is in it, so the request says which plan it is about.
+#:
+#: It is the scheduler's own detail endpoint, not the plan's status
+#: snapshot: the card's detail is read from the endpoint that hands the
+#: server's sections to the panel, and a page that asked the status
+#: snapshot instead would be building the same facts a second way.
 #:
 #: 2026-12-21（repair-13）：这个端点是**现在**的那一个
 #: （``GET /api/scheduler/plan/<id>/detail``）。老的
@@ -179,7 +184,7 @@ What the report holds
 Everything the driver read off the page or off the wire, and nothing it
 meant to do.  Every request the page made is recorded with the moment
 it was made, because *when* a request was made is half of what this
-case is about: a status request that happened before the click is a
+case is about: a detail request that happened before the click is a
 different failure from one that happened after it.
 """
 import json
@@ -194,7 +199,7 @@ from playwright.sync_api import sync_playwright
 #: The read model the panel polls.
 STATE_PATH = "/api/scheduler/state"
 
-#: The plan's own status.
+#: The plan's own detail.
 DETAIL_PATH = re.compile(r"^/api/scheduler/plan/[^/]+/detail$")
 
 #: The panel's own list of cards.
@@ -206,7 +211,7 @@ DETAIL_SELECTOR = ".scheduler-plan-detail"
 #: How long the driver waits for the panel's own timer, in
 #: milliseconds.  The panel reads the model every five seconds, so six
 #: and a half seconds is more than one of its intervals: a page that
-#: fetched a status up front would have shown it by then, and a page
+#: fetched a detail up front would have shown it by then, and a page
 #: that fetched one on every repaint would have shown that too.
 NATURAL_WAIT_MS = 6500
 
@@ -257,7 +262,7 @@ def path_of(entry):
 
 
 def is_detail(entry):
-    """Whether a recorded request is a plan's own status."""
+    """Whether a recorded request is a plan's own detail."""
     return bool(DETAIL_PATH.match(path_of(entry)))
 
 
@@ -284,7 +289,7 @@ def stop_timer(page):
     The timer is proved elsewhere -- the case waits for it and sees it
     fire -- and it is stopped here so that a **window** measures the
     click and not the timer's luck.  A tick that landed inside a window
-    would add a read of its own, and with a card open a second status
+    would add a read of its own, and with a card open a second detail
     request, and the window would stop being a measurement of the click.
     """
     page.evaluate("() => { if (typeof stopSchedulerPolling === 'function') stopSchedulerPolling(); }")
@@ -638,7 +643,7 @@ def scenario_tick(page, base, log, shots):
     stop_timer(page)
 
     # Three ticks with every card folded: one read each, and no plan's
-    # status at all.
+    # detail at all.
     collapsed_ticks = []
     for _ in range(3):
         mark = len(log)
@@ -646,7 +651,7 @@ def scenario_tick(page, base, log, shots):
         collapsed_ticks.append(log[mark:])
 
     # Three ticks with one card open: the read model, and the open
-    # card's own status.  Two reads, never three.
+    # card's own detail.  Two reads, never three.
     plan_id = cards[0]["plan_id"]
     click_card(page, plan_id)
     wait_for_open(page, plan_id)
@@ -871,7 +876,7 @@ def _paths(requests: List[Dict[str, Any]]) -> List[str]:
 
 
 def _detail_requests(requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The requests of a list that asked for a plan's own status."""
+    """The requests of a list that asked for a plan's own detail."""
     return [entry for entry in requests if DETAIL_PATH.match(_path(entry))]
 
 
@@ -891,13 +896,13 @@ def _open_cards(cards: List[Dict[str, Any]]) -> List[str]:
 
 
 def test_cards_collapsed_by_default(world: _SchedulerTruthWorld) -> None:
-    """Every card is folded, and no plan's status is ever asked for.
+    """Every card is folded, and no plan's detail is ever asked for.
 
     A folded card shows four things and costs nothing: the plan's name,
     the phase the backend named, how long the plan has been running, and
     whether it holds capacity.  The panel is left alone for more than
     one of its own intervals, and in all that time it never asks for a
-    single plan's status -- a panel that fetched its details up front
+    single plan's detail -- a panel that fetched its details up front
     would look exactly the same on the screen.
     """
     report = _drive_and_check(world, "collapsed")
@@ -934,16 +939,16 @@ def test_cards_collapsed_by_default(world: _SchedulerTruthWorld) -> None:
 
     details = _detail_requests(report["requests"])
     assert details == [], (
-        "the page asked for a plan's status while every card was folded: "
+        "the page asked for a plan's detail while every card was folded: "
         f"{_paths(details)!r}"
     )
 
 
 def test_click_expands_one_detail_request(world: _SchedulerTruthWorld) -> None:
-    """Opening a card asks for that card's status, exactly once.
+    """Opening a card asks for that card's detail, exactly once.
 
     The click's window is the measurement: the requests made between the
-    click and the answer arriving.  It must hold exactly one status
+    click and the answer arriving.  It must hold exactly one detail
     request -- the click's own -- because a card that is opened costs
     one read and not two.
 
@@ -971,11 +976,11 @@ def test_click_expands_one_detail_request(world: _SchedulerTruthWorld) -> None:
 
     details = _detail_requests(report["open_window"])
     assert len(details) == 1, (
-        f"opening the card cost {len(details)} status requests, not one: "
+        f"opening the card cost {len(details)} detail requests, not one: "
         f"{_paths(details)!r}"
     )
     assert plan_id in details[0]["url"], (
-        "the status request was not about the card that was opened: "
+        "the detail request was not about the card that was opened: "
         f"{details[0]['url']!r}"
     )
 
@@ -1144,7 +1149,7 @@ def test_tick_request_budget(world: _SchedulerTruthWorld) -> None:
             f"{len(states)} times, not once: {_paths(window)!r}"
         )
         assert details == [], (
-            f"the folded tick #{index + 1} asked for a plan's status: "
+            f"the folded tick #{index + 1} asked for a plan's detail: "
             f"{_paths(details)!r}"
         )
 
@@ -1161,7 +1166,7 @@ def test_tick_request_budget(world: _SchedulerTruthWorld) -> None:
         )
         assert len(details) <= 1, (
             f"the open tick #{index + 1} asked for {len(details)} plans' "
-            f"statuses: {_paths(details)!r}"
+            f"details: {_paths(details)!r}"
         )
         assert len(window) <= 2, (
             f"the open tick #{index + 1} cost {len(window)} requests, more "

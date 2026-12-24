@@ -480,6 +480,39 @@ def _stop_grace_seconds() -> float:
     return min(max(budget, _STOP_GRACE_MIN_SECONDS), _STOP_GRACE_MAX_SECONDS)
 
 
+def _restore_pending_mcp_files() -> None:
+    """Put back the workspaces this process still owes.  Never raises.
+
+    A run writes the workspace's ``.mcp.json`` for its own length and
+    takes it back when it ends.  The run happens on a worker thread,
+    and Python only lets the main thread own a signal handler, so the
+    run's own guard installs nothing here — the file is still owed to
+    the workspace when the process is told to stop.
+
+    This is where that debt is paid.  It runs *before* the process
+    leaves, because the leave is ``os._exit`` and nothing runs after
+    it: the workspace is already as it was found when the next
+    ``git add -A`` happens, and the file the adapter wrote is not in
+    the tree that gets committed.
+
+    A restore that fails is not swallowed: the harness logs it, keeps
+    the recovery journal, and the next start replays it.
+    """
+    try:
+        from harness.mcode import restore_pending_mcp_files
+
+        restored = restore_pending_mcp_files()
+    except Exception:  # noqa: BLE001 — the exit below must still happen
+        _stop_logger.warning(
+            "[stop] the pending MCP restores could not be made; exiting "
+            "anyway",
+            exc_info=True,
+        )
+        return
+    for path in restored:
+        _stop_logger.info("[stop] %s was put back before the exit", path)
+
+
 def _exit_now(code: int) -> None:
     """Leave the process right now, with ``code``.
 
@@ -489,7 +522,14 @@ def _exit_now(code: int) -> None:
     The process is leaving because it was told to stop; there is
     nothing left to unwind, and a stop that hangs is a stop that
     leaves the orphan behind.
+
+    The workspaces this process still owes are put back first.  This is
+    the last moment that can happen: ``os._exit`` runs no ``finally``,
+    so the context manager that holds the file in place never comes
+    back, and the workspace would keep the file the adapter wrote for
+    the run — in place of the user's own.
     """
+    _restore_pending_mcp_files()
     try:
         sys.stdout.flush()
     except Exception:  # noqa: BLE001 — a broken stream must not stop the exit
@@ -817,7 +857,24 @@ def main():
     global _executor_plan_dir, _executor_plan_id, _executor_lock, _crash_guard
     from env_config import load_env
 
+    # Imported here rather than at the top of the module: the harness
+    # layer is not needed to parse an argument list, and a CLI that
+    # only ever prints a table of secrets should not have to load it.
+    from harness.runner import HarnessInterrupted
+
     load_env()
+
+    # A workspace a run that was killed left holding the adapter's MCP
+    # configuration is put back before this process starts anything of
+    # its own. The run that wrote the file is gone, and nothing else
+    # would ever give the user their file back.
+    try:
+        from harness.mcode import recover_pending_mcp_restores
+        recover_pending_mcp_restores()
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "the pending MCP restores could not be replayed; continuing"
+        )
 
     parser = build_parser()
     args = parser.parse_args()
@@ -995,6 +1052,54 @@ def main():
                 # 2026-08-26). The flag is accepted on the CLI for backwards
                 # compatibility with operators that pass it manually.
             )
+        except HarnessInterrupted as exc:
+            # A run that a signal cut short is not a crash: it is the run
+            # being stopped. The runner turned the signal into an
+            # exception so that everything the run prepared — the file the
+            # adapter wrote, the settings file with the credential in it,
+            # the child itself — was given back before the exception got
+            # here. The exit code is the one the shell reports for a
+            # process that was killed by that signal, so a caller can tell
+            # "the run was stopped" from "the run failed".
+            #
+            # The stop the executor owes its tree is owed **here**: the
+            # runner's signal guard displaced this process's own SIGTERM /
+            # SIGINT handlers for the length of the run, so
+            # :func:`_on_sigterm` and :func:`_on_sigint` never ran and the
+            # plan's tree was never collected. The same order they use is
+            # used here — the cooperative stop first, then the ledger sweep
+            # and the release of the single-instance lock — so a run that
+            # was stopped leaves the same trace behind as one that was
+            # stopped by the handler.
+            #
+            # This handler sits *before* the crash-scene handlers below:
+            # ``HarnessInterrupted`` derives from ``BaseException``, so the
+            # generic ``except BaseException`` would otherwise claim a
+            # stopped run and file it as a crash.
+            try:
+                _stop_live_dispatches(_stop_grace_seconds())
+            except Exception:  # noqa: BLE001 - the exit below must still happen
+                _stop_logger.warning(
+                    "[stop] the cooperative stop sequence failed; exiting anyway",
+                    exc_info=True,
+                )
+            _sweep_executor_tree(exc.signum)
+            if logger is not None:
+                logger.warning(
+                    "harness_interrupted",
+                    f"the run was interrupted by signal {exc.signum}; "
+                    "the workspace was put back before leaving",
+                    data={"signum": exc.signum},
+                )
+            else:
+                # No plan, so no log to write to. The operator still gets
+                # told: a stop is not a crash, and it is not a silence.
+                print(
+                    f"the run was interrupted by signal {exc.signum}; "
+                    "the workspace was put back before leaving",
+                    file=sys.stderr,
+                )
+            sys.exit(128 + exc.signum)
         except SystemExit as exc:
             # ``sys.exit(n)`` is the executor's own way of saying how the
             # run ended.  It is a crash only when n is not zero, and the

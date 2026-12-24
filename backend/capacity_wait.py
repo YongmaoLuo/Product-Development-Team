@@ -86,6 +86,23 @@ outranks the prose the provider sent alongside it. What this module
 adds is not a second opinion about *what* happened but the missing
 half of the answer: *how long*.
 
+A second vocabulary, a different producer
+========================================
+
+The MiniMax Code CLI refuses in its own words: ``LLM usage limit
+reached``, ``LLM provider is overloaded``, ``Your limit will reset at
+…``. Those sentences never reach the claude path and the claude
+provider's refusals never reach this classifier, so
+:func:`classify_mcode_capacity_failure` is not a second opinion about
+the same text — it is the reader for the other producer's vocabulary.
+
+The rule that matters is one text, one verdict: a sentence is read by
+one function and gets one answer. What the mcode classifier adds on
+top of the shared one is a category the shared vocabulary does not
+have — ``quota`` — because "this account's budget is gone" is a fact
+about an *account*, and the answer to it is another account rather
+than another minute.
+
 The module depends on the standard library plus
 :mod:`dynamic_provider_concurrency` and :mod:`provider_order`, and on
 nothing else — in particular not on :mod:`coding_tool` or
@@ -104,9 +121,12 @@ import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from dynamic_provider_concurrency import classify_capacity_failure
+from dynamic_provider_concurrency import (
+    CAPACITY_ERROR_STATUSES,
+    classify_capacity_failure,
+)
 from provider_order import GATED_TIERS, SHAPE_UNREADABLE, ProviderQuota
 
 logger = logging.getLogger(__name__)
@@ -711,6 +731,179 @@ def resolve_quota_wait(
     return _unknown(capacity_wait_budget_sec())
 
 
+# ---------------------------------------------------------------------------
+# The MiniMax Code CLI's own refusals
+# ---------------------------------------------------------------------------
+
+#: The MiniMax Code CLI's category for "the provider asked us to slow
+#: down". It is the shared rate-limit category, because the wait that
+#: follows is the shared one.
+MCODE_RATE_LIMIT_KIND = WAIT_RATE_LIMITED
+
+#: The MiniMax Code CLI's category for "this account's budget is
+#: gone".
+#:
+#: It is not one of the shared kinds on purpose. The shared kinds
+#: answer "how long do we wait for a *provider*"; this one answers
+#: "this *account* is empty", and the answer to that is another
+#: account, not another minute.
+MCODE_QUOTA_KIND = "quota"
+
+#: The MiniMax Code CLI's category for "the budget comes back at a
+#: moment the refusal named".
+MCODE_WINDOW_KIND = WAIT_WINDOW
+
+#: The wording that says the provider asked us to slow down.
+#:
+#: These are the sentences the MiniMax runtime prints, and they are
+#: matched case-insensitively as substrings: the runtime composes
+#: them, so the word that carries the meaning is in there even when
+#: the rest of the sentence is not the one seen here.
+MCODE_RATE_LIMIT_MARKERS: Tuple[str, ...] = (
+    "rate limit",
+    "too many requests",
+    "overloaded",
+    "requests per second",
+    "requests per minute",
+    "频率",
+    "过于频繁",
+)
+
+#: The wording that says the account's budget is gone.
+MCODE_QUOTA_MARKERS: Tuple[str, ...] = (
+    "quota",
+    "usage limit",
+    "usage_limit",
+    "out of budget",
+    "budget exhausted",
+    "limit reached",
+    "insufficient",
+    "balance",
+    "credit",
+    "billing",
+    "payment",
+    "resource_exhausted",
+    "hit your",
+    "额度",
+    "用量",
+    "套餐",
+    "上限",
+    "限额",
+    "余额",
+    "欠费",
+    "充值",
+)
+
+#: The wording that says when the budget comes back.
+MCODE_WINDOW_MARKERS: Tuple[str, ...] = (
+    "will reset",
+    "resets at",
+    "reset at",
+    "try again in",
+    "per day",
+    "per week",
+    "per month",
+    "daily limit",
+    "weekly limit",
+    "monthly limit",
+    "重置",
+    "将在",
+)
+
+#: The status a billing rejection carries. A billing refusal is a
+#: spent budget, so it reads as the quota rather than as a rate limit.
+MCODE_BILLING_STATUS = "402"
+
+
+def classify_mcode_capacity_failure(text: str, status: str = "") -> str:
+    """Say what kind of refusal the MiniMax Code CLI made.
+
+    The categories are the ones the capacity policy already knows —
+    :data:`MCODE_RATE_LIMIT_KIND`, :data:`MCODE_QUOTA_KIND`,
+    :data:`MCODE_WINDOW_KIND` and :data:`WAIT_UNKNOWN` — so the wait
+    that follows is the wait the policy already prescribes rather
+    than a second, parallel one.
+
+    The order the markers are read in is the order of the facts:
+    a refusal that names a rate limit is a rate limit even when it
+    also says "limit reached"; a refusal that names a moment is a
+    window even when it also says "usage limit". The cause is read
+    before the budget, and the moment before the budget.
+
+    A refusal that says nothing about capacity is
+    :data:`WAIT_UNKNOWN`: turning an authentication refusal into "the
+    account is empty" would rotate to the next account and fail there
+    too, for a reason nobody could see.
+
+    Args:
+        text: The refusal, as the runtime printed it.
+        status: The status the refusal carries, when it carries one.
+
+    Returns:
+        One of the four categories. Never raises: a refusal this
+        function cannot read is answered with
+        :data:`WAIT_UNKNOWN`.
+    """
+    lowered = (text or "").casefold()
+
+    if any(marker in lowered for marker in MCODE_RATE_LIMIT_MARKERS):
+        return MCODE_RATE_LIMIT_KIND
+    if any(marker in lowered for marker in MCODE_WINDOW_MARKERS):
+        return MCODE_WINDOW_KIND
+    if any(marker in lowered for marker in MCODE_QUOTA_MARKERS):
+        return MCODE_QUOTA_KIND
+
+    # The wording said nothing. The status may still say something, but
+    # only the statuses the shared policy already reads as capacity
+    # refusals count: the MiniMax runtime's own categories ("runtime",
+    # "config") are not statuses and are not read as one.
+    normalized = str(status or "").strip()
+    if normalized == MCODE_BILLING_STATUS:
+        return MCODE_QUOTA_KIND
+    if normalized in CAPACITY_ERROR_STATUSES:
+        return MCODE_RATE_LIMIT_KIND
+
+    return WAIT_UNKNOWN
+
+
+def resolve_mcode_quota_wait(
+    text: str,
+    status: str = "",
+    *,
+    quota: Optional[ProviderQuota] = None,
+) -> QuotaWait:
+    """How long to wait after the MiniMax Code CLI refused with ``text``.
+
+    The wait is the *shared* one: a rate limit waits
+    :data:`RATE_LIMIT_WAIT_SEC`, and a spent budget is judged by the
+    reading's tier exactly as the shared path judges it
+    (:func:`_exhausted_wait`), so a window comes back with the moment
+    it names and a balance says that a person has to top it up. A
+    refusal this module cannot read waits the default budget and
+    claims no top-up.
+
+    Args:
+        text: The refusal, as the runtime printed it.
+        status: The status the refusal carries, when it carries one.
+        quota: The live reading of the budget, or ``None``.
+
+    Returns:
+        The wait answer. Never raises for a capacity refusal.
+    """
+    category = classify_mcode_capacity_failure(text, status)
+
+    if category == MCODE_RATE_LIMIT_KIND:
+        return QuotaWait(WAIT_RATE_LIMITED, RATE_LIMIT_WAIT_SEC, False)
+    if category in (MCODE_QUOTA_KIND, MCODE_WINDOW_KIND):
+        # Both are a spent budget; which one it is -- a window that
+        # comes back, or a balance a person has to put back -- is the
+        # reading's answer to give, and the shared policy already
+        # knows how to read it.
+        return _exhausted_wait(quota)
+
+    return _unknown(capacity_wait_budget_sec())
+
+
 __all__ = [
     "DEFAULT_CAPACITY_WAIT_POLL_SEC",
     "DEFAULT_CAPACITY_WAIT_SEC",
@@ -720,6 +913,13 @@ __all__ = [
     "ENV_QUOTA_UNREADABLE_COOLDOWN_SEC",
     "ENV_WAIT_MAX_SEC",
     "ENV_WAIT_POLL_SEC",
+    "MCODE_BILLING_STATUS",
+    "MCODE_QUOTA_KIND",
+    "MCODE_QUOTA_MARKERS",
+    "MCODE_RATE_LIMIT_KIND",
+    "MCODE_RATE_LIMIT_MARKERS",
+    "MCODE_WINDOW_KIND",
+    "MCODE_WINDOW_MARKERS",
     "MIN_CAPACITY_WAIT_POLL_SEC",
     "MIN_TOPUP_PARK_SEC",
     "RATE_LIMIT_WAIT_SEC",
@@ -733,9 +933,11 @@ __all__ = [
     "QuotaWaitExhausted",
     "capacity_wait_budget_sec",
     "capacity_wait_poll_sec",
+    "classify_mcode_capacity_failure",
     "quota_unreadable_cooldown_sec",
     "quota_wait_event_data",
     "quota_wait_kind",
+    "resolve_mcode_quota_wait",
     "resolve_quota_wait",
     "topup_park_sec",
 ]

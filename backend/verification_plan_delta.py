@@ -73,10 +73,12 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
+from utils.atomic_io import atomic_write_json
 from utils import atomic_io
 from verification_phases import PHASE_CORE, PHASE_FINAL_GATE
 
@@ -87,6 +89,26 @@ OBSOLETE_ROUND_FIELD = "obsoleted_round"
 #: 新增 VP 的来源标记，便于日志回溯"这条是谁加的、依据是什么"。
 ADDED_REASON_FIELD = "added_reason"
 ADDED_ROUND_FIELD = "added_round"
+#: 计划里记录"这条定义是在哪次提交上写下的"。
+DEFINED_AT_HEAD_FIELD = "defined_at_head"
+
+#: 一条 VP **定义**必须自带的字段 —— 缺任何一条都不许占号。
+#:
+#: 2026-10-26（VP-031）：增量评估发过 VP-031 / 032 / 033 这三个号，但
+#: 它们的定义从未落进 ``verification_plan.json``（那份文件至今仍是 30 条）。
+#: 于是执行器**无定义可分派** —— 那三条 VP 这一轮一次都没跑；它们此前
+#: 挣到的失败被原样沿用，报告里 VP-031 的 title / expected_result 是空的，
+#: 失败却是"真的"。占了号却没有定义，比不占号更糟：多出来的那个 id 在
+#: 计划里查不到，谁也说不清它要验什么。
+#:
+#: 所以发号之前先验定义：三个字段缺一不可，方法还必须是**受支持**的
+#: （``verification_subagent.SUPPORTED_METHODS`` —— 唯一那一份清单）。
+REQUIRED_DEFINITION_FIELDS: Tuple[str, ...] = (
+    "title",
+    "verification_method",
+    "expected_result",
+)
+
 #: 替换 VP 指向"被它替换掉的那条 VP"的字段名。
 #:
 #: 2026-10-21：作废与替换必须**互指**才查得清"这条判据为什么不见了、换成了
@@ -356,7 +378,7 @@ def next_vp_id(
     两个参数等价，取并集；跳过是**向前**跳的：id 单调递增，宁可留空号也
     不复用。
 
-    **只有能产出完整定义的条目才配调用它**（见 :func:`vp_definition_gaps`
+    **只有能产出完整定义的条目才配调用它**（见 :func:`missing_definition_fields`
     与 :func:`apply_delta`）：发出去的号必须有定义跟在后面，否则分配账本上
     会留下一个"有 id、无定义"的占位 —— 而执行器对这种条目没有分派前校验，
     会按缺省方法把它派出去（2026-10-24 的 VP-031）。
@@ -377,6 +399,242 @@ def next_vp_id(
     while f"VP-{candidate:03d}".upper() in avoided:
         candidate += 1
     return f"VP-{candidate:03d}"
+
+
+# ---------------------------------------------------------------------------
+# 定义完整性（2026-10-26）
+# ---------------------------------------------------------------------------
+#
+# 「这条 VP 到底要验什么」由定义说了算。定义不完整（没标题、没方法、没
+# 预期结果）时，框架**没有办法核对**跑出来的结论 —— 它既不知道该跑什么，
+# 也不知道跑出来的算不算数。于是这种条目不许占号。
+#
+# 2026-10-29：判据**只有一份** —— :func:`missing_definition_fields`。
+# 以前这里有两条尺子（``vp_definition_gaps`` 只查标题与方法，
+# ``missing_definition_fields`` 查三样），发号前用前一条、分派前用后一条，
+# 于是"``expected_result`` 是空的条目"在发号那一步被放过了：它拿到号、
+# 写进计划，而框架**没有办法核对**一条没有预期结果的结论。
+#
+# 2026-11-09（合并 base）：两条尺子合成**一份实现** —— 标题、方法、预期结果
+# 三样（:func:`missing_definition_fields`）**加上**方法自己必需的判据载荷
+# （``full_ci`` 的 ``ci_entry``、``api_test`` 的断言路径，
+# :func:`_method_payload_gaps`）。:func:`vp_definition_gaps` 留作「这条 VP
+# 能不能跑」的旧口径（它不查 ``expected_result``），两条读的是同一份实现。
+#
+# 2026-11-09（合并 base，第二处）：两侧在"``expected_result`` 缺了怎么办"
+# 上是对立的 —— 本分支要求操作者自己写（VP-035，框架不替人发明判据），
+# base 那边兜一句 "验证通过"。合成后的口径是：**判据是机器写的那条**
+# （``full_ci`` 的退出码，:func:`_expected_result_is_implied`）不另要散文，
+# 其余方法的散文**必须**由操作者写。两侧各自钉住的行为都还在：本分支的
+# "缺 expected_result 的新增不占号"（``code_review``）与 base 的
+# "带入口的 full_ci 新增落进计划、入口原样透传"。
+
+
+def supported_methods() -> Tuple[str, ...]:
+    """当前受支持的验证方法。
+
+    唯一那一份清单在 :mod:`verification_subagent`（``SUPPORTED_METHODS``）。
+    这里**不复制**它：两份清单必然漂移，而漂移的产物是"一条用着已退役
+    方法的 VP 被写进计划"，它跑不出结论也删不掉。
+    """
+    from verification_subagent import SUPPORTED_METHODS
+
+    return SUPPORTED_METHODS
+
+
+def missing_definition_fields(item: Any) -> List[str]:
+    """这条条目**缺**哪些定义字段（空列表 = 定义完整）。
+
+    这是"一条验证点的定义完不完整"的**唯一**判据 —— 发号前
+    (:func:`apply_delta`) 与分派前 (``verification_agent.vp_dispatch_gaps``)
+    用的是同一个函数。两处对"完整"的看法一旦漂移，同一条条目会在一处被
+    放行、在另一处被判成"没有定义"。
+
+    Args:
+        item: 一条增量条目，或计划里的一条 VP（两种 schema 的字段名一致：
+            ``title`` / ``verification_method`` / ``expected_result``）。
+
+    Returns:
+        缺失字段的列表。方法不受支持时也列在这里（值里带上那个方法名，
+        便于日志直接看出是"方法过时"而不是"方法没写"）。
+
+    2026-11-09（合并 base）：``expected_result`` 这一项对**判据是机器写的**
+    方法不适用 —— ``full_ci`` 的结论就是那条入口的退出码（见
+    :func:`_expected_result_is_implied`）。其余方法照旧要求操作者写下它。
+    """
+    if not isinstance(item, dict):
+        return list(REQUIRED_DEFINITION_FIELDS)
+
+    missing: List[str] = []
+    if not str(item.get("title") or "").strip():
+        missing.append("title")
+
+    method = str(item.get("verification_method") or "").strip()
+    if not method:
+        missing.append("verification_method")
+    elif method not in supported_methods():
+        missing.append(f"verification_method={method!r}(不受支持)")
+
+    if (
+        not str(item.get("expected_result") or "").strip()
+        and not _expected_result_is_implied(item)
+    ):
+        missing.append("expected_result")
+
+    # 2026-11-08（repair-04 / VP-024）：**方法自己必需的字段**也得在场 ——
+    # 一条 ``full_ci`` 没有 ``ci_entry``、一条 ``api_test`` 的断言路径写不
+    # 用，都跑不出结论。判据与 :func:`vp_definition_gaps` 同一把尺子
+    # （:func:`_method_payload_gaps`）。
+    missing.extend(_method_payload_gaps(item))
+
+    # 2026-12-01（合并 base）：base 那边的尺子还查**入口说得清说不清** ——
+    # 入口必须是 repo-relative（VP-025）。这条检查原本只住在
+    # :func:`vp_definition_gaps`（旧口径），于是 base 那边「发号前就拒掉一条
+    # 入口写死了绝对路径的 full_ci」的行为在本分支的尺子上丢了：新增照样
+    # 拿号、落进计划，跑起来才发现入口指向某台机器上的路径（base 的
+    # ``test_apply_delta_rejects_full_ci_addition_with_an_inconsistent_entry``
+    # 钉的就是这条）。
+    #
+    # 2026-12-14（合并 base 41c4839）：同一条规则里的「``expected_result``
+    # 点名的脚本得在入口里」那一半**删掉了**（名字匹配是代理指标，见
+    # :func:`_ci_entry_consistency_gaps` 的注释）—— 剩下的只有 repo-relative
+    # 这一条，两把尺子读的是同一份实现。
+    #
+    # 现在**两把尺子读的是同一份实现**（:func:`_ci_entry_consistency_gaps`）：
+    # 发号前（:func:`apply_delta`）与分派前
+    # （``verification_agent.vp_dispatch_gaps``）看到的是同一份缺口。
+    missing.extend(_ci_entry_consistency_gaps(item))
+
+    return missing
+
+
+def definition_is_complete(item: Any) -> bool:
+    """这条条目构成一份**完整**的定义吗？"""
+    return not missing_definition_fields(item)
+
+
+def _expected_result_is_implied(item: Dict[str, Any]) -> bool:
+    """这条判据**自带**机器写的结论，所以不必另写一句散文。
+
+    2026-11-09（合并 base）：本分支要求每条新增自带 ``expected_result``
+    （VP-035 —— 框架拿什么去比，必须是操作者写下的），base 那边的尺子
+    （:func:`vp_definition_gaps`）不查它，缺了就兜一句 "验证通过"。
+
+    两侧只有一条判据是**机器写的**：``full_ci`` 的结论**就是**那条入口的
+    退出码（``verification_ci_runner.validate_vp`` 的口径：「整仓门禁的判定
+    依据就是这条入口的退出码」）。它的结论由脚本给出，框架不写散文也
+    知道拿什么去比 —— 所以一条**带入口**的 full_ci 新增不必自带
+    ``expected_result``（base 的 ``test_added_full_ci_keeps_the_ci_entry_it
+    _declared`` 钉的就是这条：入口原样透传、条目落进计划）。
+
+    入口不在场时**不算**：那时这条 VP 什么都跑不出来，缺口必须点名
+    ``ci_entry``（:func:`_method_payload_gaps`），不能靠"预期结果也算齐了"
+    蒙混过去。其余方法（``code_review`` / ``api_test`` / …）的结论都是
+    模型给的散文，**必须**由操作者写下来 —— 框架不替人发明判据。
+    """
+    method = str(item.get("verification_method") or "").strip()
+    if method != "full_ci":
+        return False
+    entry = item.get("ci_entry")
+    return isinstance(entry, str) and bool(entry.strip())
+
+
+def _method_payload_gaps(item: Dict[str, Any]) -> List[str]:
+    """**方法自己必需的判据载荷**缺了什么（空列表 = 都在场）。
+
+    2026-11-08（repair-04 / VP-024）：判据只看 title 与 method，于是
+    **方法自己必需的字段**没人管 —— 一条 ``verification_method`` 是
+    ``full_ci`` 却**没有 ``ci_entry``** 的 VP 在 ``apply_delta`` 里照样拿到
+    id、落进计划（VP-024 就是这么进的计划，round 2 替换 VP-022 时漏抄了
+    这个字段）。它跑起来在 schema 校验阶段就被拒（``ci_entry_missing``），
+    整仓门禁连同既有 500+ 用例的回归**一次都没跑过**，而计划看上去是齐的。
+
+    2026-11-09（repair-18）：本文件与 base 合并时，两侧改的是这一段 ——
+    ``api_test`` 的断言载荷检查来自本分支，``full_ci`` 的 ``ci_entry``
+    检查来自 base。冲突按「两侧意图都保留」解决，于是两条检查挂在同一
+    条 if/elif 链上（``elif`` 挂的是 ``api_test``）。**两支都要留着**：
+    删掉 ``full_ci`` 那一支，就不再拦「缺 ci_entry 的 full_ci」，那条判据
+    会一路跑到 schema 校验才被拒。
+
+    口径与 ``verification_ci_runner.validate_vp`` 一致：入口必须是一个
+    **非空字符串**（空串、纯空白、非字符串都算没给）。
+
+    2026-12-01（合并 base）：gap 本身也得**机器可读** —— 每条 gap 以自己的
+    code 开头（``VP_DEFINITION_GAP_CODE_*``），散文跟在后面。base 那边的
+    ``vp_definition_gaps`` 已经是这个形状，两把尺子读的是**同一份实现**，
+    于是本函数也用同一个形状产出缺口：散文那一半可以改，code 那一半不动。
+    """
+    method = str(item.get("verification_method") or "").strip()
+    gaps: List[str] = []
+    if method == "api_test":
+        gaps.extend(_api_test_assertion_gaps(item))
+    elif method == "full_ci":
+        # 整仓门禁的判定依据**就是**这条入口的退出码：没有入口，这条 VP
+        # 跑不出任何结论 —— 与 ``verification_ci_runner.validate_vp`` 的
+        # ``ci_entry_missing`` 口径保持一致。
+        entry = item.get("ci_entry")
+        if not isinstance(entry, str) or not entry.strip():
+            gaps.append(_gap(
+                VP_DEFINITION_GAP_CODE_CI_ENTRY_MISSING,
+                "full_ci 必须给出 ci_entry"
+                "（整仓门禁的判定依据就是这条入口的退出码）",
+            ))
+    return gaps
+
+
+def _ci_entry_consistency_gaps(item: Dict[str, Any]) -> List[str]:
+    """入口**说得清说不清**（空列表 = 说得清）。
+
+    2026-11-09（VP-025）：入口**跑的是什么**与验收文本**说的是什么**必须对得上，
+    否则这条判据"跑绿了"证明的根本不是它声称的那件事。**一条**形式规则
+    （不猜语义）：
+
+    * ``ci_entry`` 里的脚本必须是 **repo-relative** —— 绝对路径是某台机器上
+      的路径，换个 checkout 就指向别的东西。
+
+    VP-025 的入口写的是绝对路径的 ``scripts/ci_gha.sh``（GHA 派发器，路径写死
+    在那台机器上）。以前这里只校验"是不是非空字符串"，于是这种形式冲突静默
+    通过 —— 定义被判完整，跑起来才发现入口对不上。
+
+    入口**不在场**时这条不查：「没给入口」和「入口写错了」是两件事，前者
+    已经有一条缺口在说话（:func:`_method_payload_gaps`），同一条判据缺两遍话，
+    说的还是两件不同的事。
+
+    2026-12-01（合并 base）：本函数是 base 那边的实现，被抽出来是为了让
+    :func:`missing_definition_fields`（本分支的尺子）与
+    :func:`vp_definition_gaps`（base 的旧口径）读**同一份**缺口 —— 两侧各自
+    住一份实现时，本分支的尺子上就少了这条检查，于是 base 那边
+    「发号前就拒掉一条入口写死了绝对路径的 full_ci」的行为没了。
+
+    2026-12-14（合并 base 41c4839）：当年还有第二条规则 —— ``expected_result``
+    点名的脚本（``*.sh`` / ``*.py``）必须出现在 ``ci_entry`` 的脚本集合里。
+    那条**名字匹配**规则**删掉了**，因为它是**代理指标**：它比的是名字，不是
+    "入口真的在跑哪件事"。误报的方向很具体：VP-013 的入口是
+    ``bash scripts/ci_gate.sh``，而 ``scripts/ci_gate.sh`` 的正文第 24-25 行
+    就是 ``exec bash "${SCRIPT_DIR}/ci_gha.sh" "$@"`` —— 转交是真的，名字却在
+    ``ci_entry`` 里看不见，于是判据被判"缺脚本"并拦下。漏报的方向同样具体：
+    同名空脚本、``expected_result`` 压根不写脚本名、或者只用注释提一句，
+    都照样放行。
+    现在这件事由 :mod:`vp_definition_audit` 的**语义审计**负责：读入口脚本的
+    正文（沿 ``exec`` / ``source`` 委托链 1-2 层），判"这条入口真的在验它
+    声称的事"，并要求给出 ``file:line`` 引用。审计**fail-open**（失败/超时/
+    拿不准都不拦），只有明确判 ``consistent: false`` 且带引用才产出 gap
+    （:data:`VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH`）。
+    """
+    gaps: List[str] = []
+    method = str(item.get("verification_method") or "").strip()
+    if method != "full_ci":
+        return gaps
+    entry = item.get("ci_entry")
+    if not isinstance(entry, str) or not entry.strip():
+        return gaps
+    for token in _absolute_script_tokens(entry):
+        gaps.append(_gap(
+            VP_DEFINITION_GAP_CODE_CI_ENTRY_ABSOLUTE_PATH,
+            "full_ci 的 ci_entry 必须是 repo-relative"
+            f"（不能是绝对路径）：{token}",
+        ))
+    return gaps
 
 
 def _command_tokens(command: str) -> List[str]:
@@ -471,15 +729,11 @@ def vp_definition_gaps(
     判据跑出来的失败是「subject not found」，读起来像产品缺陷（VP-018 就是
     这么被修了一轮，其实产品完全正常）。路径写法在**发号之前**就要说清。
 
-    2026-11-08（repair-04 / VP-024）：判据只看 title 与 method，于是
-    **方法自己必需的字段**没人管 —— 一条 ``verification_method`` 是
-    ``full_ci`` 却**没有 ``ci_entry``** 的 VP 在 ``apply_delta`` 里照样拿到
-    id、落进计划（VP-024 就是这么进的计划，round 2 替换 VP-022 时漏抄了
-    这个字段）。它跑起来在 schema 校验阶段就被拒（``ci_entry_missing``），
-    整仓门禁连同既有 500+ 用例的回归**一次都没跑过**，而计划看上去是齐的。
-
-    口径与 ``verification_ci_runner.validate_vp`` 一致：入口必须是一个
-    **非空字符串**（空串、纯空白、非字符串都算没给）。
+    2026-10-29（判据合成一条）：本分支把「发号前用哪把尺子、分派前用哪把
+    尺子」合成**一份**（:func:`missing_definition_fields`，它多查一样
+    ``expected_result``）。这条函数留作**旧口径** —— 「这条 VP 能不能跑」
+    （标题 + 方法 + 方法载荷），不查 ``expected_result``。两把尺子读的是
+    同一份实现：方法载荷那部分在 :func:`_method_payload_gaps` 里。
 
     2026-11-09（VP-025）：入口**给了**还不够，它还得**说得清**。一条
     **形式**规则（不猜语义）：
@@ -529,8 +783,6 @@ def vp_definition_gaps(
 
     所以这条规则的生效面是**生成侧**，不是"所有 code_review"。
     """
-    from verification_subagent import SUPPORTED_METHODS
-
     gaps: List[str] = []
     title = str(vp.get("title") or "").strip()
     if not title:
@@ -539,91 +791,162 @@ def vp_definition_gaps(
             "缺少 title（没有标题就没有判据）",
         ))
     method = str(vp.get("verification_method") or "").strip()
-    if method not in SUPPORTED_METHODS:
+    # 2026-12-01（合并 base）：方法清单**只有一份** —— :func:`supported_methods`
+    # （它去 :mod:`verification_subagent` 取那一份唯一的清单）。base 那边在
+    # 本函数里另做了一次局部 import；两处读的是同一份列表，用同一个入口
+    # 读就不必再记一次「清单在哪」。
+    if method not in supported_methods():
         gaps.append(_gap(
             VP_DEFINITION_GAP_CODE_UNSUPPORTED_METHOD,
             f"verification_method {method or '(missing)'} 不在 "
-            f"{list(SUPPORTED_METHODS)} 里",
+            f"{list(supported_methods())} 里",
         ))
     # 2026-11-09（repair-18）：本文件与 base 合并时，两侧改的是这一段 ——
     # ``api_test`` 的断言载荷检查来自本分支，``full_ci`` 的 ``ci_entry``
-    # 检查来自 base。冲突按「两侧意图都保留」解决，于是两条检查挂在同一
-    # 条 if/elif 链上（``elif`` 挂的是 ``api_test``）。**两支都要留着**：
-    # 删掉 ``full_ci`` 那一支，``vp_definition_gaps`` 就不再拦「缺
-    # ci_entry 的 full_ci」，那条判据会一路跑到 schema 校验才被拒。
-    if method == "api_test":
-        gaps.extend(_api_test_assertion_gaps(vp))
-    elif method == "full_ci":
-        # 整仓门禁的判定依据**就是**这条入口的退出码：没有入口，这条 VP
-        # 跑不出任何结论 —— 与 ``verification_ci_runner.validate_vp`` 的
-        # ``ci_entry_missing`` 口径保持一致。
-        entry = vp.get("ci_entry")
-        if not isinstance(entry, str) or not entry.strip():
-            gaps.append(_gap(
-                VP_DEFINITION_GAP_CODE_CI_ENTRY_MISSING,
-                "full_ci 必须给出 ci_entry"
-                "（整仓门禁的判定依据就是这条入口的退出码）",
-            ))
-        else:
-            # 2026-11-09（VP-025）：入口写死了绝对路径 —— 判据说的是"跑的是
-            # 某个具体脚本"，写死的路径换台机器就指向别的东西。
-            #
-            # VP-025 的入口写的是绝对路径的 ``scripts/ci_gha.sh``（GHA 派发器，
-            # 路径写死在那台机器上），验收文本点名的却是 ``grep_guard.sh`` 与
-            # ``run_tests.sh``。以前这里只校验"是不是非空字符串"，于是这种形式
-            # 冲突静默通过 —— 定义被判完整，跑起来才发现入口对不上。
-            #
-            # （这条规则当年还有第二条：**名字**匹配 —— 验收文本点名的脚本
-            # 必须出现在入口里。那一条 2026-12-14 已被语义审计取代，见下面
-            # 的注释。）
-            for token in _absolute_script_tokens(entry):
-                gaps.append(_gap(
-                    VP_DEFINITION_GAP_CODE_CI_ENTRY_ABSOLUTE_PATH,
-                    "full_ci 的 ci_entry 必须是 repo-relative"
-                    f"（不能是绝对路径）：{token}",
-                ))
-            # 2026-12-14：**名字匹配**那条规则在这里被删掉了。
-            #
-            # 曾经这里拿 ``expected_result`` 点名的脚本名去 ``ci_entry`` 的
-            # 脚本集合里比对，缺一个就报一条 gap。那是**代理指标**：它比的是
-            # 名字，不是"入口真的在跑哪件事"。
-            #
-            # 误报的方向很具体：VP-013 的入口是 ``bash scripts/ci_gate.sh``，
-            # 而 ``scripts/ci_gate.sh`` 的正文第 24-25 行就是
-            # ``exec bash "${SCRIPT_DIR}/ci_gha.sh" "$@"`` —— 转交是真的，
-            # 名字却在 ``ci_entry`` 里看不见，于是判据被判"缺脚本"并拦下。
-            # 漏报的方向同样具体：同名空脚本、``expected_result`` 压根不写
-            # 脚本名、或者只用注释提一句，都照样放行。
-            #
-            # 现在这件事由 :mod:`vp_definition_audit` 的**语义审计**负责：
-            # 读入口脚本的正文（沿 ``exec`` / ``source`` 委托链 1-2 层），
-            # 判"这条入口真的在验它声称的事"，并要求给出 ``file:line`` 引用。
-            # 审计**fail-open**（失败/超时/拿不准都不拦），只有明确判
-            # ``consistent: false`` 且带引用才产出 gap
-            # （:data:`VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH`）。
-    elif method == "code_review":
-        # 2026-12-23：审查对象必须由 ``expected_result`` 点名 ——
-        # **只在"新增 VP"的判据校验里生效**（``require_code_review_target``）。
-        #
-        # 判据是验收判据 —— 它说审的是谁，框架就按它对题。点名不到位时，
-        # 对题检查会拿判据里**恰好存在**的那个文件（往往是判据括号里顺带提到
-        # 的工具脚本）当审查对象，于是裁决没写那个名字就被改判 FAILED。
-        # 与"缺 ci_entry 的 full_ci"同级：点不到名就不该发号。
-        #
-        # 为什么**不**在分派护栏上跑这条规则：分派护栏
-        # （``verification_agent.vp_dispatch_gaps``）校验的是**既有计划里
-        # 的条目**。在那里跑等于**追溯**否决老计划 —— 一条 2026-12-23 之前
-        # 写下的散文判据（"citations.json 给出……出处"）会被整批判成
-        # BLOCKED / criterion_defect，把老计划打死。那些旧 VP 本来就因为
-        # ``_expected_paths`` 为空而跳过对题检查，不会误判。
-        #
-        # 目标只约束**生成侧**（新生成的 code_review 必须点名审查对象），
-        # 不追溯否决既有 plan 的旧 VP。
-        if require_code_review_target:
-            gaps.extend(_code_review_target_gaps(
-                vp, target_paths=target_paths, repo_root=repo_root,
-            ))
+    # 检查来自 base。**两支都要留着**：删掉 ``full_ci`` 那一支，
+    # ``vp_definition_gaps`` 就不再拦「缺 ci_entry 的 full_ci」，那条判据
+    # 会一路跑到 schema 校验才被拒。
+    #
+    # 2026-12-17（合并 base 41c4839）：两支已经**不是**一条 if/elif 链上
+    # 的两个分支了 —— 它们各自住进了 :func:`_method_payload_gaps`
+    # （``api_test`` 断言载荷 + ``full_ci`` 缺 ci_entry）与
+    # :func:`_ci_entry_consistency_gaps`（入口写死了绝对路径），
+    # 本分支的「两把尺子读的是**同一份**实现」那条约定因此**继续成立**，
+    # 而 base 那边的机器可读 code 形状也一并带过来（散文那一半可以改，
+    # code 那一半不动）。
+    gaps.extend(_method_payload_gaps(vp))
+    # 2026-12-01（合并 base）：入口**说得清说不清**的那条形式规则住在
+    # :func:`_ci_entry_consistency_gaps` —— 与 :func:`missing_definition_fields`
+    # 读的是**同一份实现**（发号前与分派前看同一份缺口）。
+    gaps.extend(_ci_entry_consistency_gaps(vp))
+    # 2026-12-23（合并 base 6fca90ee）：base 那边的第三条分支是
+    # ``code_review`` —— ``expected_result`` 必须点名审查对象文件。
+    #
+    # 判据是验收判据 —— 它说审的是谁，框架就按它对题。点名不到位时，
+    # 对题检查会拿判据里**恰好存在**的那个文件（往往是判据括号里顺带提到
+    # 的工具脚本）当审查对象，于是裁决没写那个名字就被改判 FAILED。
+    # 与"缺 ci_entry 的 full_ci"同级：点不到名就不该发号。
+    #
+    # 为什么**不**在分派护栏上跑这条规则：分派护栏
+    # （``verification_agent.vp_dispatch_gaps``）校验的是**既有计划里
+    # 的条目**。在那里跑等于**追溯**否决老计划 —— 一条 2026-12-23 之前
+    # 写下的散文判据（"citations.json 给出……出处"）会被整批判成
+    # BLOCKED / criterion_defect，把老计划打死。那些旧 VP 本来就因为
+    # ``_expected_paths`` 为空而跳过对题检查，不会误判。
+    #
+    # 目标只约束**生成侧**（新生成的 code_review 必须点名审查对象），
+    # 不追溯否决既有 plan 的旧 VP。
+    #
+    # 2026-12-24（合并 base 6fca90ee）：两侧的意图**都**留着 —— 本分支的
+    # 两条 helper 调用（``api_test`` 断言载荷 + ``full_ci`` 的 ``ci_entry``
+    # 与绝对路径）**不动**，base 那边的 ``code_review`` 分支**加在它们
+    # 之后**（不是同一条 if/elif 链上的第三个分支 —— 三条检查互不遮蔽：
+    # ``api_test`` 与 ``full_ci`` 走 helper，``code_review`` 走自己的规则）。
+    if method == "code_review" and require_code_review_target:
+        gaps.extend(_code_review_target_gaps(
+            vp, target_paths=target_paths, repo_root=repo_root,
+        ))
     return gaps
+
+
+def inherited_expected_result(item: Any, points: Iterable[Any]) -> str:
+    """替换条目从被替换那条**继承**的预期结果（没有就空串）。
+
+    2026-10-29（VP-035）：编排器（``verification/orchestrator.py`` 的
+    ``_apply_criterion_replacement``）只把**提案**的标题、方法与载荷搬进
+    增量条目 —— 提案的 ``expected_result`` 没有被搬过来。于是发号前的闸门
+    （要求三样齐全，见 :func:`missing_definition_fields`）会把每一个替换
+    条目都拒掉，「作废旧 VP + 新增一条」这条路整个不存在：判据坏了就只
+    能一直坏着。
+
+    规矩与编排器那边一致：**提案写了以提案为准，提案没写就继承被替换那条
+    的**（继承，而不是凭空发明）。只对**替换**条目生效 —— 普通新增缺预期
+    结果仍然拿不到号（见 :func:`missing_definition_fields`）。
+
+    Args:
+        item: 一条增量条目。只有带 ``replacement_for`` 的条目才有继承
+            可言；其余条目一律返回空串。
+        points: 计划里已有的 VP（``verification_points``）。
+
+    Returns:
+        被替换那条的预期结果；条目不是替换、找不到被替换的那条、或者那条
+        本身没有预期结果时，都是空串。
+    """
+    if not isinstance(item, dict):
+        return ""
+    replaced_id = str(item.get(REPLACEMENT_FOR_FIELD) or "").strip()
+    if not replaced_id:
+        return ""
+    for vp in points or ():
+        if not isinstance(vp, dict):
+            continue
+        if str(vp.get("id") or "").strip().upper() != replaced_id.upper():
+            continue
+        return str(vp.get("expected_result") or "").strip()
+    return ""
+
+
+def current_git_head(project_dir: Optional[Path]) -> str:
+    """``project_dir`` 当前的 git HEAD（取不到就返回空串）。
+
+    空串意味着"不知道判它的是哪次提交" —— 调用方据此走"无法证明出处"
+    那一条路（与 :mod:`verification_verdict_provenance` 的"没有指纹 =
+    失效"同一个方向）。
+
+    只读一次 git，不写任何东西；git 不可用（不是仓库、没有 git）时
+    安静地返回空串 —— 记不出 HEAD 不该拦住一轮验证。
+    """
+    if not project_dir:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def materialize_plan(
+    plan_data: Dict[str, Any],
+    plan_file: Path,
+    *,
+    head: str = "",
+) -> Dict[str, Any]:
+    """把计划**原子**写回 ``verification_plan.json``。
+
+    为什么必须落盘：增量评估发出去的 id 只有带着定义落进计划文件，下
+    一轮（以及任何别的进程）才知道"VP-031 到底要验什么"。只在内存里发号
+    的话，执行器看到的是一份没有这条定义的计划 —— 它无定义可分派，那条
+    VP 既没跑、也没被记成"跑不了"，只剩一条历史失败被沿用（VP-031）。
+
+    写失败**不抛**：这一轮照常继续（内存里的计划仍然完整），但摘要里
+    会记下失败原因 —— 静默的写失败正是"定义没落盘"这类事故的成因。
+
+    Returns:
+        ``{"written": bool, "path": str, "head": str, "error": str}``
+    """
+    result: Dict[str, Any] = {
+        "written": False,
+        "path": str(plan_file),
+        "head": head,
+        "error": "",
+    }
+    try:
+        atomic_write_json(
+            plan_file, plan_data, indent=2, ensure_ascii=False, reraise=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — 写不下去不能毁掉这一轮
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+    result["written"] = True
+    return result
 
 
 #: 每一条 ``json_path`` 都必须以它开头。
@@ -947,10 +1270,14 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
    掉，同时在 `add` 里给出表达正确的那一条（`request` 与 `assertions` 写全）。
    作废是标记不是删除，审计痕迹要留着。
 
-10. **`full_ci` 必须自带 `ci_entry`**。整仓门禁的判定依据**就是**这条入口的
-    退出码 —— 没有入口的 `full_ci` 跑不出任何结论，框架会在**发号之前**就
-    把它整条拒掉（"缺 ci_entry"），连一个 id 都拿不到。写一条对项目 CI
-    适配脚本的调用（例如 `bash scripts/ci_gate.sh`），不要写内联复合命令。
+10. **每条新增必须自带完整定义**：标题、方法、预期结果三样缺一不可（方法
+    只能是上表里的五个）。缺任何一样，这条新增**不会占号** —— 2026-10-26：
+    占了号却没有定义的验证点谁也分派不了，它此前挣到的失败还会被沿用成
+    别的轮次的结论。**`full_ci` 还必须自带 `ci_entry`**：整仓门禁的判定依据
+    **就是**这条入口的退出码 —— 没有入口的 `full_ci` 跑不出任何结论，框架会
+    在**发号之前**就把它整条拒掉（"缺 ci_entry"），连一个 id 都拿不到。写一
+    条对项目 CI 适配脚本的调用（例如 `bash scripts/ci_gate.sh`），不要写内联
+    复合命令。
 
 11. **`code_review` 的 `expected_result` 必须点名审查对象文件**。一条
     `code_review` 的 `expected_result` 要**以审查对象开头**：先写清被审查的
@@ -1199,6 +1526,9 @@ def apply_delta(
     reserved_ids: Optional[Iterable[str]] = None,
     *,
     avoid_ids: Iterable[str] = (),
+    plan_file: Optional[Path] = None,
+    project_dir: Optional[Path] = None,
+    head: Optional[str] = None,
     target_paths: Optional[Iterable[str]] = None,
     repo_root: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -1218,10 +1548,25 @@ def apply_delta(
     不能被下一轮复用。
 
     **发号之前先看定义**（2026-10-24，VP-031）：产不出完整定义的条目
-    （没有标题，或方法不在 ``SUPPORTED_METHODS`` 里）连号都拿不到 —— 它既
-    不落进计划，也不占掉一个 id。理由见 :func:`vp_definition_gaps`：号已经
-    发出去了、条目却被整条丢掉，会在分配账本上留下一个"有 id、无定义"的
-    占位，而执行器对这种条目没有分派前校验，会按缺省方法把它派出去。
+    （没有标题、方法不在 ``SUPPORTED_METHODS`` 里、或没有预期结果）连号都
+    拿不到 —— 它既不落进计划，也不占掉一个 id。理由见
+    :func:`missing_definition_fields`：号已经发出去了、条目却被整条丢掉，
+    会在分配账本上留下一个"有 id、无定义"的占位，而执行器对这种条目没有
+    分派前校验，会按缺省方法把它派出去。
+    同一次拒绝在三条审计线上都留痕：``rejected_definitionless``（本行）、
+    ``rejected_incomplete``（分支侧的同义键），以及
+    ``delta.rejected_additions`` 里的那条"为什么不占号"。
+
+    给了 ``plan_file`` 就把计划**原子**写回那份文件：发出去的号必须带着
+    定义一起落地，否则下一轮读到的仍是一份没有这条定义的计划。写入时
+    的 git HEAD 一并记在摘要（``written_head``）与每条新 VP 上
+    （``defined_at_head``）—— 裁决要钉住"判它的是哪次提交"。
+
+    2026-12-24（合并 base 6fca90ee）：base 那边的尺子
+    （:func:`vp_definition_gaps`）**也**在这里跑 —— 两侧的缺口**取并集**：
+    本分支的尺子（``missing_definition_fields``：标题 + 方法 + 预期结果 +
+    方法载荷 + 入口一致性）与 base 那边的尺子（``vp_definition_gaps``：
+    机器可读的 gap code）。
 
     ``target_paths``（本轮新增任务的 ``files_to_modify`` 并集）与
     ``repo_root`` 透传给 :func:`vp_definition_gaps` —— 2026-12-23 起，
@@ -1244,6 +1589,8 @@ def apply_delta(
         # 是因为它们是被**丢掉的** —— 静默丢弃的话，审计里看不出"这一轮
         # 评估新增了几条、丢了几条、丢在哪儿"。
         "rejected_definitionless": [],
+        # 分支侧的同义键：同一次拒绝的第二份留痕（两条审计线都要有）。
+        "rejected_incomplete": [],
         # 2026-10-25（VP-031）：本次**发出去过**的号。
         #
         # 它与 ``added`` 不是一回事：``added`` 是"落进计划"的条目，而这里
@@ -1251,6 +1598,10 @@ def apply_delta(
         # 去了，只是没落进计划）。发号账本记的是后者：这个号已经被用过，
         # 重新发出去会让新验证点继承旧号的裁决。
         "allocated_vp_ids": [],
+        # 分支侧：增量是否已经**落盘**、落盘失败的原因、写入时的 git HEAD。
+        "materialized": False,
+        "materialize_error": "",
+        "written_head": "",
     }
     reserved = {
         str(rid).strip().upper()
@@ -1258,30 +1609,56 @@ def apply_delta(
         if str(rid or "").strip()
     }
 
+    resolved_head = head if head is not None else current_git_head(project_dir)
+    summary["written_head"] = resolved_head
+
     for item in delta.added:
+        # 2026-10-29（VP-035）：**替换**条目继承被替换那条的预期结果
+        # （提案自己写了就以提案为准 —— 见
+        # :func:`inherited_expected_result`）。发号前的闸门要求三样齐全，
+        # 而编排器没有把提案的 ``expected_result`` 搬进增量条目 —— 不继承
+        # 的话，替换条目永远拿不到号。
+        effective = item
+        if not str(item.get("expected_result") or "").strip():
+            inherited = inherited_expected_result(item, points)
+            if inherited:
+                effective = dict(item)
+                effective["expected_result"] = inherited
         vp = {
             # id 在下面发 —— 只在定义完整时才发（见本函数末尾的注释）。
             "id": "",
-            "title": str(item.get("title", "")).strip(),
-            "related_prd_criteria": str(item.get("related_prd_criteria", "")),
+            "title": str(effective.get("title") or "").strip(),
+            "related_prd_criteria": str(
+                effective.get("related_prd_criteria", ""),
+            ),
             # 2026-09-19: 默认值不再是退休的 ``automated_test``。空串会被
-            # ``_maybe_evaluate_plan_delta`` 的护栏整条丢掉 —— "宁可少一条
+            # ``_maybe_evaluate_plan_delta`` 的护栏整条丢弃 —— "宁可少一条
             # VP，也不要一条永远跑不出结论的验收点"，而不是凭空造一个已经
             # 不存在的 method 塞进计划。
-            "verification_method": str(item.get("verification_method", "")),
-            "priority": str(item.get("priority", "medium")),
-            "expected_result": str(item.get("expected_result", "验证通过")),
+            # 2026-10-26: 方法与预期结果在发号前已经验过非空，这里不再
+            # 兜默认值 —— 兜底等于把"没写"变成"写了默认"，那份默认没人
+            # 核对过。
+            # 2026-10-29: 方法**去掉首尾空白** —— 闸门判的是去掉空白之后
+            # 的那个方法，写进计划的必须是同一个：否则闸门放行、计划里却
+            # 躺着一个"看着像、其实认不出来"的方法。
+            "verification_method": str(
+                effective.get("verification_method") or "",
+            ).strip(),
+            "priority": str(effective.get("priority", "medium")),
+            "expected_result": str(effective.get("expected_result") or ""),
             # 2026-09-19: VP 早已没有 ``test_command``（C8 删掉了它）。这里
             # 曾经把 delta 里的 ``test_command`` 透传进来，等于给新 VP 重新
             # 塞一个已经退休的字段，让下游按"有命令可跑"去理解它。
-            "verification_phase": _declared_phase(item),
-            ADDED_REASON_FIELD: str(item.get("reason", "")),
+            "verification_phase": _declared_phase(effective),
+            ADDED_REASON_FIELD: str(effective.get("reason", "")),
             ADDED_ROUND_FIELD: round_number,
+            # 2026-10-26: 这条定义是在哪次提交上写下的。
+            DEFINED_AT_HEAD_FIELD: resolved_head,
         }
         # 2026-10-14: 判据载荷原样透传。见 ADD_THROUGH_FIELDS。
         for key in ADD_THROUGH_FIELDS:
-            if key in item:
-                vp[key] = item[key]
+            if key in effective:
+                vp[key] = effective[key]
         # 2026-10-24（VP-031）：**先看定义，再发号**。
         #
         # 以前是"先发号、再由护栏整条丢掉"。于是分配账本上留下了一个没有
@@ -1289,6 +1666,18 @@ def apply_delta(
         # 分派前校验 —— 它按缺省方法把这条空壳派给了 coding tool，整轮取消
         # 后被记成 FAILED。缺定义的条目现在连号都拿不到：它既不落进计划，
         # 也不占掉一个 id。
+        #
+        # 2026-10-29：判据换成 :func:`missing_definition_fields` —— 标题、
+        # 受支持的方法、**预期结果**三样缺一不可。以前这里用的是另一把
+        # 只查前两样的尺子，于是 ``expected_result`` 是空的条目照样拿到号、
+        # 写进计划 —— 而框架**没有办法核对**一条没有预期结果的结论：它既
+        # 不知道跑出来的算不算数，也不知道拿什么去比。增量提示词的硬规则
+        # 10 早就写着"三样缺一不可"，这里只是把它兑现。
+        #
+        # 2026-10-29：判的是**生效后**的条目（``effective``）—— 替换条目
+        # 的预期结果可能是继承来的（见 :func:`inherited_expected_result`），
+        # 判据与写进计划的必须是同一个。
+        missing = missing_definition_fields(effective)
         # 2026-12-23：**新增** VP 走生成侧约束 ——
         # ``code_review`` 的 ``expected_result`` 必须点名审查对象文件。
         #
@@ -1297,17 +1686,48 @@ def apply_delta(
         # 判据，但它校验的是**既有计划里的条目**，在那里跑这条规则等于
         # 追溯否决老计划（散文判据的旧 code_review VP 会被整批判成
         # criterion_defect）。这里只管**新生成**的条目。
-        gaps = vp_definition_gaps(
+        #
+        # 2026-12-24（合并 base 6fca90ee）：**两把尺子都跑**，缺口取
+        # **并集** —— 本分支的 ``missing_definition_fields``（预期结果那
+        # 一半）与 base 那边的 ``vp_definition_gaps``（机器可读的 gap code
+        # + code_review 审查对象）。任何一把尺子说"不完整"这条新增就
+        # 拿不到号，两边的意图因此**都**留着。
+        review_gaps = vp_definition_gaps(
             vp,
             target_paths=target_paths,
             repo_root=repo_root,
             require_code_review_target=True,
         )
+        gaps = list(missing) + list(review_gaps)
         if gaps:
             summary["rejected_definitionless"].append({
                 "title": vp["title"],
-                "gaps": gaps,
+                # 2026-12-24（合并 base 6fca90ee）：``gaps`` 记的是**两把尺子
+                # 的并集** —— 本分支的缺字段名与 base 那边的机器可读 gap
+                # code 都在里面（base 的 ``code_review`` 审查对象那条就是靠
+                # 它的 code 被认出来的）。``missing`` 仍是本分支那把尺子的
+                # 原始读数，两个键都在，审计两侧都能读自己那一份。
+                "gaps": list(gaps),
+                "missing": list(missing),
             })
+            # 分支侧的第二条留痕：同一个拒绝也写进 ``rejected_incomplete``
+            # 与 ``delta.rejected_additions``（"为什么不占号"）。
+            summary["rejected_incomplete"].append(
+                {
+                    "title": str(item.get("title", "")),
+                    "missing": list(missing),
+                }
+            )
+            delta.rejected_additions.append(
+                {
+                    "item": item,
+                    "why": (
+                        "定义不完整，缺少："
+                        + "、".join(gaps)
+                        + "（不占号：占了号却没有定义的 VP 谁也分派不了）"
+                    ),
+                }
+            )
             continue
         new_id = next_vp_id(plan_data, reserved_ids=reserved)
         reserved.add(new_id.upper())
@@ -1333,6 +1753,21 @@ def apply_delta(
         summary["obsoleted"].append(
             {"id": item["id"], "reason": item["reason"]}
         )
+
+    # 拒绝计数在最后统一算 —— apply_delta 自己也会往
+    # ``rejected_additions`` 里追加（定义不完整的条目）。
+    summary["rejected_additions"] = len(delta.rejected_additions)
+    summary["rejected_obsoletes"] = len(delta.rejected_obsoletes)
+    summary["rejected_modifications"] = len(delta.rejected_modifications)
+
+    # 2026-10-26: 发出去的号必须带着定义**落进计划文件**。只在内存里发号
+    # 的话，下一轮读到的仍是一份没有这条定义的计划（VP-031）。
+    if plan_file is not None and (summary["added"] or summary["obsoleted"]):
+        materialized = materialize_plan(
+            plan_data, plan_file, head=resolved_head,
+        )
+        summary["materialized"] = bool(materialized.get("written"))
+        summary["materialize_error"] = str(materialized.get("error", ""))
 
     return summary
 
@@ -1446,6 +1881,7 @@ def apply_delta_persisted(
     expected_digest: Optional[str] = None,
     avoid_ids: Iterable[str] = (),
     reserved_ids: Optional[Iterable[str]] = None,
+    head: Optional[str] = None,
     target_paths: Optional[Iterable[str]] = None,
     repo_root: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -1495,6 +1931,10 @@ def apply_delta_persisted(
         reserved_ids: 历轮分配出去、但不在计划里的 id（占位集合）。与
             ``avoid_ids`` 取并集 —— 两者说的是同一件事的两种读法：占位用来
             拒绝"复用旧号"，账本用来避开"发过的号"。
+        head: 写入这些定义时的 git HEAD。缺省时由 :func:`apply_delta` 自己去
+            读当前 HEAD；给了就以它为准，并写进每条新 VP 的
+            ``defined_at_head`` 与摘要的 ``written_head`` —— 裁决要钉住
+            "判它的是哪次提交"。
         target_paths: 本轮新增任务的 ``files_to_modify`` 并集。透传给
             :func:`vp_definition_gaps`：``code_review`` 的审查对象必须点名
             **本轮真的改了**的那个文件（2026-12-23）。
@@ -1532,6 +1972,7 @@ def apply_delta_persisted(
         summary = apply_delta(
             candidate, delta, round_number, avoid_ids=avoid,
             reserved_ids=reserved_ids,
+            head=head,
             target_paths=target_paths, repo_root=repo_root,
         )
     except Exception as exc:
@@ -1668,6 +2109,56 @@ def save_delta_state(plan_dir: Path, state: Dict[str, Any]) -> None:
         )
     except OSError:
         pass  # 记忆文件写不进去不影响本轮评估
+
+
+def build_delta_state(
+    previous: Optional[Dict[str, Any]],
+    *,
+    seen_task_ids: List[str],
+    round_number: int,
+    summary: Optional[Dict[str, Any]] = None,
+    head: str = "",
+) -> Dict[str, Any]:
+    """把本轮的增量评估结果落进 delta state。
+
+    state 记三样东西：
+
+    * ``seen_task_ids`` —— 哪些任务已经看过（决定下一轮要不要评估）；
+    * ``allocated_vp_ids`` —— **发出去过**的号（累计，不随轮次清零）。
+      这是"哪些 VP 是增量评估发的"的唯一记录；2026-10-26 的 VP-031 就是
+      一个发出去过、却没人说得清它要验什么的号；
+    * ``written_head`` —— 写入这些定义时的 git HEAD。裁决要钉住"判它的是
+      哪次提交"，发出去的号也一样 —— 否则跨提交沿用无从发现。
+
+    Args:
+        previous: 上一轮的 state（``load_delta_state`` 的结果）。``None``
+            或空 dict 都可以。
+        seen_task_ids: 本轮已看过的任务 id。
+        round_number: 本轮轮次。
+        summary: 本轮的增量摘要（``apply_delta`` 的返回值）。
+        head: 写入这些定义时的 git HEAD。缺省时取 ``summary`` 里的
+            ``written_head``。
+    """
+    prev = previous if isinstance(previous, dict) else {}
+    allocated: List[str] = [
+        str(vp_id) for vp_id in (prev.get("allocated_vp_ids") or [])
+    ]
+    for vp_id in (summary or {}).get("allocated_vp_ids") or []:
+        vp_id = str(vp_id)
+        if vp_id not in allocated:
+            allocated.append(vp_id)
+
+    written_head = head or str((summary or {}).get("written_head") or "")
+    if not written_head:
+        written_head = str(prev.get("written_head") or "")
+
+    return {
+        "seen_task_ids": list(seen_task_ids),
+        "round": round_number,
+        "last_delta": summary or {},
+        "allocated_vp_ids": allocated,
+        "written_head": written_head,
+    }
 
 
 # ---------------------------------------------------------------------------

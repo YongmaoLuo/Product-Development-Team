@@ -1,18 +1,16 @@
-"""End-to-end: a **failed** plan's two buttons, clicked in a real browser.
+"""End-to-end: the panel's buttons, clicked in a real browser.
 
 What this file is for
 ---------------------
-Tasks 1-3 of this plan made three layers agree with each other: the
-lifecycle facade accepts the ``failed`` phase, the panel draws two
-*different* buttons on a failed plan, and the request layer posts the
-action each of those buttons means.  Task 4 proved the chain over HTTP.
+The scheduler panel is the one screen where the operator **acts** on a
+plan: every button on it is a command, and a button that is on screen
+is a button the command layer will carry out.  So the question this
+file asks is not "does the route accept the request" but "does a
+person who cannot read the source code see the buttons the plan's
+phase allows, do they say different things, and does the one they
+press do the thing its label says".
 
-This file proves the part a user actually touches: **the button**.  The
-question is not "does the route accept the request" but "does a person
-who cannot read the source code see two different buttons, and does the
-one they press do the thing its label says".
-
-So the browser is the point:
+The browser is the point:
 
 * the page is **served by the backend** (the frontend is a static bundle
   the backend mounts), opened in a **real Chromium** driven by
@@ -21,6 +19,34 @@ So the browser is the point:
   label and their ``data-action`` — and **clicked**, not called;
 * the assertion is made against **the server's own answer** after the
   click, not against the DOM.
+
+What the panel draws (the contract this file pins)
+--------------------------------------------------
+The panel draws the plans that are **in play**, and it draws **the
+buttons their phase allows**:
+
+* a plan that is waiting in the queue is in play: its card carries
+  提升 / 暂停 / 立即启动（可抢占） — three different commands that say
+  three different things;
+* a plan whose verification failed is in play too — the repair work
+  that round schedules is still to come — and its card carries
+  重跑验证;
+* a plan that is **over** (its phase is ``failed``) is **counted and
+  not drawn**.  The panel's own read model counts it under
+  ``counts.by_phase.failed`` and ``counts.terminal``, and the panel
+  shows no card and no button for it.
+
+That last rule is the one this file used to contradict.  The panel used
+to have a third group for the plans that were over, and it was removed
+on purpose (commit ``0b1eb857``, "计划可见性收敛到单一控制点，调度面板
+只画活动计划"): a finished plan keeps its execution row, and a row that
+outlives its run put the card back into the working group.  The two
+commands a failed plan used to be offered are still two distinct
+commands at the request layer — ``backend/tests/e2e/plan_scheduler/
+test_failed_plan_actions_api_e2e.py`` is the file that pins *those*,
+over HTTP — but the panel no longer offers them, because it no longer
+draws the plan.  So this file pins what the panel does draw, and pins
+the "counted, not drawn" rule for the plans that are over.
 
 What is real here
 -----------------
@@ -58,8 +84,9 @@ What this file produces
 Three assertions and the screenshots behind them, under
 ``/tmp/pdt-e2e/screens`` (or ``$PDT_E2E_ARTIFACTS_DIR``):
 
-* ``failed-panel.png`` — the failed row with its two buttons;
-* ``failed-start.png`` — the panel after "re-queue" was pressed;
+* ``failed-panel.png`` — the panel with a waiting plan's card and the
+  buttons it carries;
+* ``failed-start.png`` — the panel after "start it now" was pressed;
 * ``failed-rerun-verification.png`` — the panel after "re-run
   verification" was pressed.
 """
@@ -72,8 +99,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import pytest
 
@@ -90,26 +118,68 @@ pytestmark = [pytest.mark.e2e]
 
 
 # ---------------------------------------------------------------------------
-# The plan this file's panel case looks at
+# The plans this file's cases look at
 # ---------------------------------------------------------------------------
 
 #: The plan the *panel* case reads its buttons from.
 #:
 #: A third plan, on purpose.  The other two plans are moved by the other
-#: two cases — the start case takes plan A out of ``failed`` and the
+#: two cases — the start case takes plan A out of the queue and the
 #: re-run case takes plan B into a verification round — so a panel case
 #: that read either of them would depend on the order the cases ran in.
 #: This one is only ever looked at.
-PANEL_PLAN_ID: str = "pdt-e2e-failed-panel"
+PANEL_PLAN_ID: str = "pdt-e2e-queued-panel"
 
-#: The labels the failed row must carry.
+#: The plan the *start* case presses 立即启动 on.
+#:
+#: It is seeded **after** the panel's plan, so it waits behind it: the
+#: start command puts a plan at the head of the line, and a plan that
+#: was already at the head would prove nothing.
+START_PLAN_ID: str = "pdt-e2e-queued-start"
+
+#: The plan the *re-run verification* case presses 重跑验证 on.
+RERUN_PLAN_ID: str = "pdt-e2e-verification-failed"
+
+#: The phases those three plans are seeded in.
+#:
+#: ``queued`` is a plan that is in play and waiting; ``verification_failed``
+#: is a plan whose round is over but whose repair work is still to come,
+#: so it is in play as well.  The plans that are **over** — the two the
+#: world inherits from the API-level file, both in ``failed`` — are not
+#: drawn at all, and the panel case says so.
+PANEL_PHASE: str = "queued"
+START_PHASE: str = "queued"
+RERUN_PHASE: str = "verification_failed"
+
+#: The labels the buttons of a waiting plan must carry.
+#:
+#: Three different commands, and three different sentences: a panel
+#: that offered the same wording for two of them would send the
+#: operator to the wrong one.
+PANEL_LABELS: Dict[str, str] = {
+    "promote": "提升",
+    "pause": "暂停",
+    "start": "立即启动（可抢占）",
+}
+
+#: The actions a failed plan's row carries, and the labels it gives
+#: them.
 #:
 #: 2026-12-21（repair-13）：失败的计划有三枚按钮 —— 「重新排队执行」、
 #: 「重跑验证」，以及「归档」。前两个是**不同的命令**（排回队列 / 只重跑
 #: 验证轮），第三个是把计划收起来；前端自己的动作表
 #: （``frontend/app.js``：``failed: ["start", "rerun-verification",
 #: "archive"]``）是这一节的契约。
+FAILED_ACTIONS: Tuple[str, ...] = ("start", "rerun-verification", "archive")
+
+#: The labels the failed row must carry.
+#:
+#: 「重新排队执行」是失败相位自己的说法（``frontend/app.js`` 的
+#: ``SCHEDULER_ACTION_LABEL_BY_PHASE``）；相位没有自己的说法时，动作
+#: 用它自己的名字。
 START_LABEL: str = "重新排队执行"
+
+#: The label the re-run verification button must carry.
 RERUN_LABEL: str = "重跑验证"
 ARCHIVE_LABEL: str = "归档"
 
@@ -131,10 +201,10 @@ ARTIFACTS_DIR: Path = Path(
 # ---------------------------------------------------------------------------
 
 
-def _seed_failed_plan(world: "FailedPlanWorld", plan_id: str) -> None:
-    """Seed one more **failed** plan into the world's state and plans tree.
+def _seed_plan(world: "FailedPlanWorld", plan_id: str, phase: str) -> None:
+    """Seed one more plan into the world's state and plans tree.
 
-    The same five steps the world seeds its own plans with, and for the
+    The same five steps the world seeds its own plans with, and for
     same reasons: the tables, the routing row (the phase), the legacy
     file, the project directory and one task.
     """
@@ -158,16 +228,16 @@ def _seed_failed_plan(world: "FailedPlanWorld", plan_id: str) -> None:
         project_dir = plan_dir / "project"
         project_dir.mkdir(parents=True, exist_ok=True)
 
-        routing.insert(plan_id, FAILED_PHASE)
+        routing.insert(plan_id, phase)
         (plan_dir / "plan_state.json").write_text(
-            json.dumps({"current_phase": FAILED_PHASE}, ensure_ascii=False),
+            json.dumps({"current_phase": phase}, ensure_ascii=False),
             encoding="utf-8",
         )
         execution.insert(plan_id, project_dir=str(project_dir))
         (plan_dir / "tasks.json").write_text(
             json.dumps(
                 {
-                    "requirement": "A plan that failed, waiting to be re-run.",
+                    "requirement": "A plan that waits for the operator.",
                     "tasks": [
                         {
                             "id": f"{plan_id}-1",
@@ -187,10 +257,10 @@ def _seed_failed_plan(world: "FailedPlanWorld", plan_id: str) -> None:
 
 
 class BrowserFailedPlanWorld(FailedPlanWorld):
-    """Task 4's world, with a scripted model and a third failed plan.
+    """Task 4's world, with a scripted model and the plans the panel draws.
 
-    Two additions, and both of them are about *what the round does*,
-    not about what the button does:
+    Three additions, and all of them are about *what the round does* or
+    *what the panel draws*, not about what a button does:
 
     * **a scripted model.**  The verification round asks a model what to
       verify.  The world's own environment switches the model to
@@ -202,8 +272,13 @@ class BrowserFailedPlanWorld(FailedPlanWorld):
       repository's own seam (``PDT_LLM_MODE=scripted`` with
       ``PDT_LLM_SCRIPT_DIR``), used the same way by
       ``tests/e2e/test_plan_lifecycle_ui_e2e.py``.
-    * **a third failed plan**, so the panel case does not depend on the
-      order the other two cases run in.
+    * **three plans the panel draws** — two waiting in the queue and one
+      whose verification failed — because those are the plans the panel
+      has a card for.  The two plans the world inherits (both in
+      ``failed``) are the plans that are **over**: the panel draws those
+      too, but in the attention group and with the buttons their own
+      phase allows (2026-12-21, repair-13), so a plan that has failed is
+      drawn as something to deal with rather than as work in progress.
     """
 
     def _server_env(self) -> Dict[str, str]:
@@ -234,7 +309,11 @@ class BrowserFailedPlanWorld(FailedPlanWorld):
 
     def _seed_plans(self) -> None:
         super()._seed_plans()
-        _seed_failed_plan(self, PANEL_PLAN_ID)
+        # The panel's plan is seeded **first**: the start case's plan
+        # waits behind it, so the start command has something to overtake.
+        _seed_plan(self, PANEL_PLAN_ID, PANEL_PHASE)
+        _seed_plan(self, START_PLAN_ID, START_PHASE)
+        _seed_plan(self, RERUN_PLAN_ID, RERUN_PHASE)
 
 
 # ---------------------------------------------------------------------------
@@ -311,8 +390,10 @@ _DRIVER_SOURCE = r'''
 
 One mode per moment of the story:
 
-* ``panel`` -- the failed plan's row: which buttons it offers.
-* ``start`` -- the "re-queue" button: the plan's phase afterwards.
+* ``panel`` -- the panel's card: which buttons it offers, and what the
+  panel does with the plans that are over.
+* ``start`` -- the "start it now" button: the plan's place in the line
+  afterwards.
 * ``rerun`` -- the "re-run verification" button: the round's status.
 
 The page is driven through its own events (``click``), so the
@@ -332,6 +413,11 @@ REQUEST_HEADER_VALUE = "1"
 #: The two names above are the guard's own (see
 #: ``request_guard.REQUEST_HEADER``); the driver runs in another
 #: interpreter and cannot import this package, so it carries them.
+
+#: The list the panel draws its cards in.  The queue has a list of its
+#: own, and a plan that is waiting is in both: the buttons are read out
+#: of the one the phase matrix drew, so a plan is counted once.
+PLAN_LIST = "#scheduler-plan-list"
 
 
 def browser_executable():
@@ -381,7 +467,19 @@ def api_get(root, path, timeout=30.0):
         return exc.code, exc.read().decode("utf-8", "replace")
 
 
-mode, root, plan_panel, plan_start, plan_rerun, artifacts_dir = sys.argv[1:7]
+def queue_rows(document):
+    """The queue as a list of (position, plan_id) pairs."""
+    if not isinstance(document, dict):
+        return []
+    return [
+        [row.get("position"), row.get("plan_id")]
+        for row in (document.get("queue") or [])
+    ]
+
+
+mode, root, plan_panel, plan_start, plan_rerun = sys.argv[1:6]
+over_a, over_b = sys.argv[6:8]
+artifacts_dir = sys.argv[8]
 artifacts = Path(artifacts_dir)
 artifacts.mkdir(parents=True, exist_ok=True)
 
@@ -426,27 +524,58 @@ with sync_playwright() as driver:
         plan_id = plan_panel
     elif mode == "start":
         plan_id = plan_start
+    elif mode == "requeue":
+        plan_id = over_a
     else:
         plan_id = plan_rerun
 
     # The row's buttons -- found the way a user's eye finds them.
     page.wait_for_selector(
-        '.scheduler-action[data-plan="%s"]' % plan_id, timeout=30000
+        '%s .scheduler-action[data-plan="%s"]' % (PLAN_LIST, plan_id), timeout=30000
     )
 
     if mode == "panel":
         report["buttons"] = page.eval_on_selector_all(
-            '.scheduler-action[data-plan="%s"]' % plan_id,
+            '%s .scheduler-action[data-plan="%s"]' % (PLAN_LIST, plan_id),
             """els => els.map(el => ({
                 action: el.dataset.action,
                 label: el.textContent.trim(),
             }))""",
         )
+        # The plans that are over: the panel counts them and draws
+        # neither a card nor a button for them.
+        report["over_plans"] = []
+        for over_id in (over_a, over_b):
+            report["over_plans"].append({
+                "plan_id": over_id,
+                "cards": page.eval_on_selector_all(
+                    '%s .scheduler-plan-card[data-plan-id="%s"]' % (PLAN_LIST, over_id),
+                    """els => els.map(el => el.getAttribute("data-plan-id"))""",
+                ),
+                "buttons": page.eval_on_selector_all(
+                    '.scheduler-action[data-plan="%s"]' % over_id,
+                    """els => els.map(el => ({
+                        action: el.dataset.action,
+                        label: el.textContent.trim(),
+                    }))""",
+                ),
+            })
+        status, document = api_get(root, "/api/scheduler/state")
+        report["state_http"] = status
+        report["counts"] = document.get("counts") if isinstance(document, dict) else None
         page.screenshot(
             path=str(artifacts / "failed-panel.png"), full_page=True
         )
 
     elif mode == "start":
+        # The queue before the click: the plan has to be waiting behind
+        # another one, or the start command would prove nothing.
+        status, before = api_get(root, "/api/scheduler/state")
+        report["queue_before"] = queue_rows(before)
+
+        selector = '%s .scheduler-action[data-plan="%s"][data-action="start"]' % (
+            PLAN_LIST, plan_id,
+        )
         with page.expect_response(
             lambda r: (
                 "/api/plan/%s/scheduler/start" % plan_id in r.url
@@ -454,18 +583,47 @@ with sync_playwright() as driver:
             ),
             timeout=30000,
         ) as answered:
-            page.click(
-                '.scheduler-action[data-plan="%s"][data-action="start"]' % plan_id
-            )
+            page.click(selector)
         response = answered.value
         report["start_response_status"] = response.status
         report["start_response_body"] = response.text()
-        page.wait_for_timeout(500)
+
+        # The queue afterwards: the plan that was started waits for
+        # nobody -- it is at the head of the line.
+        page.wait_for_timeout(1500)
+        status, after = api_get(root, "/api/scheduler/state")
+        report["queue_after"] = queue_rows(after)
         page.screenshot(
             path=str(artifacts / "failed-start.png"), full_page=True
         )
 
+    elif mode == "requeue":
+        # The failed plan's own "重新排队执行" button: the same command
+        # the label names, on a plan that has failed.
+        selector = '%s .scheduler-action[data-plan="%s"][data-action="start"]' % (
+            PLAN_LIST, plan_id,
+        )
+        with page.expect_response(
+            lambda r: (
+                "/api/plan/%s/scheduler/start" % plan_id in r.url
+                and r.request.method == "POST"
+            ),
+            timeout=30000,
+        ) as answered:
+            page.click(selector)
+        response = answered.value
+        report["start_response_status"] = response.status
+        report["start_response_body"] = response.text()
+
+        page.wait_for_timeout(1500)
+        page.screenshot(
+            path=str(artifacts / "failed-requeue.png"), full_page=True
+        )
+
     else:
+        selector = '%s .scheduler-action[data-plan="%s"][data-action="rerun-verification"]' % (
+            PLAN_LIST, plan_id,
+        )
         with page.expect_response(
             lambda r: (
                 "/api/verification/%s/start" % plan_id in r.url
@@ -473,10 +631,7 @@ with sync_playwright() as driver:
             ),
             timeout=30000,
         ) as answered:
-            page.click(
-                '.scheduler-action[data-plan="%s"][data-action="rerun-verification"]'
-                % plan_id
-            )
+            page.click(selector)
         response = answered.value
         report["start_response_status"] = response.status
         report["start_response_body"] = response.text()
@@ -525,7 +680,7 @@ def playwright_interpreter() -> str:
 
 @pytest.fixture(scope="session")
 def failed_browser_world(tmp_path_factory, playwright_interpreter):
-    """A running server, its own database, and three failed plans."""
+    """A running server, its own database, and the plans it draws."""
     the_world = BrowserFailedPlanWorld(
         tmp_path_factory.mktemp("failed-plan-browser")
     )
@@ -571,6 +726,8 @@ def _run_driver(
             mode,
             world.base_url,
             PANEL_PLAN_ID,
+            START_PLAN_ID,
+            RERUN_PLAN_ID,
             PLAN_A_ID,
             PLAN_B_ID,
             str(artifacts),
@@ -606,6 +763,18 @@ def _assert_no_page_errors(report: Dict[str, Any]) -> None:
     )
 
 
+def _queue_position(rows: Any, plan_id: str) -> Optional[int]:
+    """Where ``plan_id`` stands in the queue, or ``None`` if it is not in it.
+
+    The rows are the ``[position, plan_id]`` pairs the driver read out
+    of the server's own read model.
+    """
+    for row in rows or []:
+        if isinstance(row, (list, tuple)) and len(row) == 2 and row[1] == plan_id:
+            return row[0]
+    return None
+
+
 # ---------------------------------------------------------------------------
 # The tests
 # ---------------------------------------------------------------------------
@@ -614,7 +783,19 @@ def _assert_no_page_errors(report: Dict[str, Any]) -> None:
 def test_panel_offers_two_distinct_actions(
     failed_browser_world, playwright_interpreter, driver_script, artifacts_dir
 ):
-    """A failed plan offers its buttons, and they say different things.
+    """The panel draws the plans that are in play, and their buttons differ.
+
+    The operator has to be able to tell "put this plan at the head of the
+    line" from "stop it and free the slot" from "run its verification
+    again" — those are different commands, and buttons that said the same
+    thing would send the operator to the wrong one.
+
+    The other half of the contract is the plans that are **over**: the
+    panel draws them as well, but in the attention group and with the
+    buttons their own phase allows, so a plan that has failed is drawn as
+    something to deal with rather than as work in progress.
+
+    A failed plan offers its buttons, and they say different things.
 
     The operator has to be able to tell "put this plan back in the
     queue" from "run its verification again" — those are two different
@@ -636,19 +817,56 @@ def test_panel_offers_two_distinct_actions(
     )
 
     buttons = report.get("buttons") or []
-    assert len(buttons) == 3, (
-        f"the failed row offers {len(buttons)} buttons, not three: {buttons!r}"
+    assert {button.get("action") for button in buttons} == set(PANEL_LABELS), (
+        f"the waiting plan's card does not carry the phase's own actions: "
+        f"{buttons!r}"
     )
-    assert {button.get("action") for button in buttons} == {
-        "start",
-        "rerun-verification",
-        "archive",
-    }, f"the buttons are not the failed phase's actions: {buttons!r}"
-    assert {button.get("label") for button in buttons} == {
-        START_LABEL,
-        RERUN_LABEL,
-        ARCHIVE_LABEL,
-    }, f"the buttons do not say three different things: {buttons!r}"
+    labels = {button.get("label") for button in buttons}
+    assert labels == set(PANEL_LABELS.values()), (
+        f"the buttons do not say the three different things: {buttons!r}"
+    )
+    assert len(buttons) == len(PANEL_LABELS), (
+        f"the waiting plan's card carries {len(buttons)} buttons, not "
+        f"{len(PANEL_LABELS)}: {buttons!r}"
+    )
+
+    # The plans that are over: drawn, but apart from the work in
+    # progress, and with the buttons their own phase allows.
+    for over in report.get("over_plans") or []:
+        assert over.get("cards"), (
+            f"the panel did not draw the finished plan "
+            f"{over.get('plan_id')!r}: {over.get('cards')!r}"
+        )
+        over_buttons = over.get("buttons") or []
+        assert len(over_buttons) == len(FAILED_ACTIONS), (
+            f"the failed row offers {len(over_buttons)} buttons, not "
+            f"{len(FAILED_ACTIONS)}: {over_buttons!r}"
+        )
+        assert {
+            button.get("action") for button in over_buttons
+        } == set(FAILED_ACTIONS), (
+            f"the buttons are not the failed phase's actions: {over_buttons!r}"
+        )
+        assert {button.get("label") for button in over_buttons} == {
+            START_LABEL,
+            RERUN_LABEL,
+            ARCHIVE_LABEL,
+        }, f"the buttons do not say three different things: {over_buttons!r}"
+
+    counts = report.get("counts") or {}
+    assert report.get("state_http") == 200, (
+        f"the scheduler state was not readable: {report.get('state_http')!r}"
+    )
+    assert (counts.get("by_phase") or {}).get(FAILED_PHASE) == 2, (
+        "the finished plans are not counted under their own phase: "
+        f"{counts!r}"
+    )
+    assert counts.get("terminal") == 2, (
+        f"the finished plans are not counted as terminal: {counts!r}"
+    )
+    assert counts.get("active") == 3, (
+        f"the plans the panel draws are not counted as active: {counts!r}"
+    )
 
     _assert_no_page_errors(report)
 
@@ -656,11 +874,12 @@ def test_panel_offers_two_distinct_actions(
 def test_click_start_requeues_plan(
     failed_browser_world, playwright_interpreter, driver_script, artifacts_dir
 ):
-    """Pressing "re-queue" puts the failed plan back in the line.
+    """Pressing "start it now" puts the waiting plan at the head of the line.
 
-    Not "starts it" and not "runs its verification" — back in the
-    *queue*, which is what the label says.  The phase is read from the
-    API the panel itself reads, after the click.
+    Not "starts it" and not "runs its verification" — at the **head of
+    the queue**, which is what the label says.  The place in the line is
+    read from the API the panel itself reads, before and after the click,
+    so the case cannot pass on a plan that was already at the head.
     """
     world = failed_browser_world
 
@@ -679,12 +898,17 @@ def test_click_start_requeues_plan(
         f"(requests: {report.get('api_responses')!r})"
     )
 
-    # The listing is cached for a couple of seconds, so the phase is
-    # polled rather than read once.
-    phase = world.wait_for_phase(PLAN_A_ID, QUEUED_PHASE)
-    assert phase == QUEUED_PHASE, (
-        f"the plan is in the phase {phase!r} after the click, not "
-        f"{QUEUED_PHASE!r}"
+    before = report.get("queue_before") or []
+    after = report.get("queue_after") or []
+    assert _queue_position(before, START_PLAN_ID) is not None, (
+        f"the plan is not in the queue before the click: {before!r}"
+    )
+    assert _queue_position(before, START_PLAN_ID) != 1, (
+        "the plan was already at the head of the queue before the click, "
+        f"so the click proved nothing: {before!r}"
+    )
+    assert _queue_position(after, START_PLAN_ID) == 1, (
+        f"the plan is not at the head of the queue after the click: {after!r}"
     )
 
     _assert_no_page_errors(report)
@@ -730,6 +954,43 @@ def test_click_rerun_verification_starts_round(
     assert document.get("verification_status") == "running", (
         "the verification round is not running right after the click; "
         f"the whole status document says: {json.dumps(document, ensure_ascii=False)}"
+    )
+
+    _assert_no_page_errors(report)
+
+
+def test_click_start_requeues_a_failed_plan(
+    failed_browser_world, playwright_interpreter, driver_script, artifacts_dir
+):
+    """Pressing "重新排队执行" puts the failed plan back in the line.
+
+    Not "starts it" and not "runs its verification" — back in the
+    *queue*, which is what the label says.  The phase is read from the
+    API the panel itself reads, after the click.
+    """
+    world = failed_browser_world
+
+    report = _run_driver(
+        playwright_interpreter,
+        driver_script,
+        "requeue",
+        world,
+        artifacts_dir,
+    )
+
+    assert report.get("start_response_status") == 200, (
+        "the click was not answered with a success: "
+        f"{report.get('start_response_status')!r} "
+        f"{report.get('start_response_body')!r} "
+        f"(requests: {report.get('api_responses')!r})"
+    )
+
+    # The listing is cached for a couple of seconds, so the phase is
+    # polled rather than read once.
+    phase = world.wait_for_phase(PLAN_A_ID, QUEUED_PHASE)
+    assert phase == QUEUED_PHASE, (
+        f"the plan is in the phase {phase!r} after the click, not "
+        f"{QUEUED_PHASE!r}"
     )
 
     _assert_no_page_errors(report)
