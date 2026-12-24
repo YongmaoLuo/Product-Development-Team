@@ -237,7 +237,7 @@ def stub_auto_loop(monkeypatch):
     reached = threading.Event()
 
     def _fake(plan_id, plan_dir, project_dir, max_rounds=None, tool=None,
-              start_round=1):
+              start_round=1, resumed=None):
         calls.append({
             "plan_id": plan_id,
             "max_rounds": max_rounds,
