@@ -876,13 +876,13 @@
             "source": {
               "anchor": "def _read_dynamic_provider_limits",
               "file": "backend/server.py",
-              "line": 7993
+              "line": 8105
             },
             "unit": "",
             "value": "按 provider 配置"
           }
         ],
-        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:7993，8044 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
+        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8105，8156 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
         "scope": "每计划 · 执行"
       },
       {
@@ -938,7 +938,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:7993（8030、8044 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:8105（8142、8156 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -2236,7 +2236,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:7993（8030、8044 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:8105（8142、8156 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -2322,7 +2322,7 @@
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 19174,
+      "line": 19318,
       "stage": "verification"
     },
     {
