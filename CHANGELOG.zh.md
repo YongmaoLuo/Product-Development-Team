@@ -72,6 +72,38 @@
 
 ### 修复
 
+- **已经结束的计划不会再收到第二张写着「失败」的卡片
+  （`backend/routes/plans.py`、`backend/plan_status.py`、
+  `backend/notifications/cards.py`）。**
+  2026-12-24，一个刚通过验证轮的计划被通报了两次：先是「✅ 验证通过」，
+  几秒后又来一张「❌ 失败」—— 而那时计划早已结束、结论就是 PASSED。
+  根因是卡片读的那份计数。`GET /api/plan/{id}/summary` 把任务分进五个桶
+  —— `completed` / `failed` / `pending` / `in_progress` —— 而 `skipped`
+  **不在其中**：一个被**有意跳过**的任务既不进任何桶，却仍然被算进 `total`。
+  卡片的终态分支问的是「`completed + failed + skipped` 是否已经不小于
+  `total`」，答案是「否」—— 那就是失败标签。
+  **现在 `skipped` 是自己的桶**，`total` 则是被计入的任务数。
+  同一个接口此前还把「这个计划永远不会跑」的行（`superseded`——活已经交给
+  别的任务；`voided`——前提被撤销）当成工作来计数：它们不进任何桶，却仍然
+  算在 `total` 里，于是计划显示成「149/150 完成」。现在这些行不再进
+  `total`——这正是状态接口一直以来的口径——两个接口不会再对同一个计划给出
+  不同答案。计数本身收拢成一个函数（`plan_status.count_task_statuses`），
+  两个接口都调它。
+  卡片丢弃死账本行的动作（`cards.drop_terminal_db_orphans`）也一并修正：
+  计数里本来就没有的行不会被第二次从 `total` 里减掉 —— 那样会让 total
+  低于计数所描述的行数。
+
+- **一个结局现在只对应一张卡片
+  （`backend/notifications/feishu_notifier.py`）。**
+  一个通过验证轮、又没有收尾阶段的计划，会先被写成 `verification_passed`、
+  再被写成 `completed`——而这两个都是终态相位，于是卡片旋转了两次，
+  同一个结局让运维收到了两张新卡。`verification_passed` 是这一轮结束的
+  **一个阶段**（这也是它被刻意排除在 `RUN_ENDED_PHASES` 之外的原因），
+  `completed` 才是这一轮结束本身。当计划从一个直接走到另一个时，它们是
+  **同一个结局**：消息 id 保留，聊天底部那张卡就地改写，而不是再发一张。
+  **有**收尾阶段的计划不受影响——它会经过 `post_processing`，那不是终态、
+  会清掉已记录的结局，所以它的 `completed` 是新结局，仍然会拿到自己那张卡。
+
 - **已经收尾的计划不会再被恢复逻辑重新排队、也不会被误 reopen
   （`backend/verification_loop.py`、`backend/routes/verification.py`、
   `backend/server.py`）。**

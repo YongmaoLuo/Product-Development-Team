@@ -61,6 +61,7 @@ from plan_status import (  # noqa: E402
     _read_tasks_payload,
     _task_counts,
     artifact_conflict_payload,
+    count_task_statuses,
     derive_phase_from_rows,
     listing_status_bucket,
     normalize_exec_status,
@@ -3995,17 +3996,26 @@ def _get_plan_summary_body(
         "tasks": (plan_dir / "tasks.json").exists(),
     }
 
-    task_counts = {"total": 0, "completed": 0, "failed": 0, "pending": 0, "in_progress": 0}
+    # 2026-12-24: the buckets come from the one list
+    # (``server._STATUS_TASK_KEYS``) so the summary carries the same five
+    # status keys the status object does.  ``skipped`` used to be missing
+    # from this dict, which meant a task that was deliberately not run
+    # entered no bucket at all — while still being counted in ``total``.
+    # A plan whose only unfinished business was skipped therefore read
+    # as "149/150 done", and the card's terminal branch read that as a
+    # FAILURE (see ``cards._resolve_header``).
+    task_counts: Dict[str, int] = {key: 0 for key in _server._STATUS_TASK_KEYS}
+    task_counts["total"] = 0
     tasks_file = plan_dir / "tasks.json"
     if tasks_file.exists():
         try:
             data = json.loads(tasks_file.read_text())
             tasks = data.get("tasks", [])
-            # Track the original disk count so we can decide whether
-            # to extend ``total`` later when orphans are appended (see
-            # the 2026-09-10 v4 follow-up hydrate step below).  If
-            # hydrate is skipped (no runtime DB), the original
-            # ``len(tasks)`` is still the right total.
+            # Track the original disk count: it is the fallback ``total``
+            # if the counting below cannot run, and the yardstick for
+            # the hydrate step below (the DB-only orphans are appended
+            # to the list, and the count below covers them too — see
+            # the 2026-09-10 v4 follow-up).
             disk_task_count = len(tasks)
             task_counts["total"] = disk_task_count
 
@@ -4114,18 +4124,33 @@ def _get_plan_summary_body(
                 # the runtime fields directly (legacy / pre-migration).
                 pass
 
-            for t in tasks:
-                st = t.get("status", "pending")
-                if st in task_counts:
-                    task_counts[st] += 1
-
-            # 2026-09-10 v4 follow-up: re-sync ``total`` so the
+            # 2026-12-24: the counting is ``plan_status.count_task_statuses``
+            # — the same function the status endpoint counts with — so
+            # the two cannot answer differently about the same plan
+            # again.  It counts ``skipped`` as a bucket of its own and
+            # keeps ``superseded`` / ``voided`` rows out of ``total``
+            # (they are not work: see
+            # ``plan_status.NOT_WORK_TASK_STATUSES``).
+            #
+            # The hydrated list is counted as it stands: it holds the
+            # disk rows plus the DB-only rows appended above.  The
+            # 2026-09-10 v4 follow-up is still what this buys: the
             # progress bar reflects the *hydrated* task set, not just
-            # disk.  Without this, a plan whose DB has 16 orphans
-            # would show ``total=63`` while ``completed=75`` —
-            # i.e. "完成 119%".  After hydrate, ``len(tasks)`` includes
-            # every disk row + every DB-only orphan we appended above.
-            task_counts["total"] = len(tasks)
+            # disk — without it a plan whose DB has 16 orphans would
+            # show ``total=63`` while ``completed=75`` (i.e. "完成
+            # 119%").  The DB-only TERMINAL orphans are deliberately
+            # still counted here — the card drops them (and their
+            # counts) in one place, ``cards.drop_terminal_db_orphans``,
+            # and a count that was dropped twice would be a count that
+            # is wrong in the other direction.
+            task_counts = count_task_statuses(
+                (
+                    str(t.get("id") or ""),
+                    t.get("status"),
+                )
+                for t in tasks
+                if isinstance(t, dict)
+            )
 
         except Exception:
             pass

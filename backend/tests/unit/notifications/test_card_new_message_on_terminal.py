@@ -359,6 +359,121 @@ def test_the_restart_rotation_still_works_and_clears_the_terminal_phase(
 
 
 # ---------------------------------------------------------------------------
+# One ending, one card: verification_passed → completed
+# ---------------------------------------------------------------------------
+#
+# 2026-12-24: plan ``20261202-perpetual-mock-1`` passed its third
+# verification round at 21:50:51 and completed at 21:50:52.  Both phases
+# are terminal, so the card rotated TWICE and the operator got two fresh
+# cards for one ending: 「✅ 验证通过」 at 21:50:57 and, six seconds
+# later, a second one for the same plan's end.
+#
+# ``verification_passed`` is a STAGE of the run ending (the same reason
+# it is deliberately absent from ``RUN_ENDED_PHASES``); ``completed`` is
+# the run ending.  When a plan goes straight from one to the other they
+# are ONE ending, and one ending costs one card.
+
+
+def test_verification_passed_then_completed_is_one_ending(
+    notifier, tmp_path,
+):
+    """The plan finishes; the card at the bottom of the chat is edited.
+
+    The rotation that ``verification_passed`` earns is the card the
+    operator gets.  ``completed`` is the same ending written down a
+    second time, so it must not retire that card — the message ids stay,
+    and the next push edits the card that is already there.
+    """
+    _live_card(tmp_path)
+
+    # The plan is verifying: nothing has ended yet.
+    assert notifier._maybe_rotate_card_for_terminal(
+        PLAN_ID, "verification_running") is False
+
+    # The verification passed — a new ending, so a fresh card is due.
+    assert notifier._maybe_rotate_card_for_terminal(
+        PLAN_ID, "verification_passed") is True
+    assert notifier._states[PLAN_ID].message_id is None
+
+    # The push that follows the rotation posts that card and records it.
+    notifier._states[PLAN_ID].message_id = "om_verified"
+    notifier._states[PLAN_ID].telegram_message_id = "1500"
+    notifier._states[PLAN_ID].last_fingerprint = "sha256:verified"
+
+    # The plan completes.  Same ending — the card stays.
+    assert notifier._maybe_rotate_card_for_terminal(PLAN_ID, "completed") is False
+
+    state = notifier._states[PLAN_ID]
+    assert state.message_id == "om_verified"
+    assert state.telegram_message_id == "1500"
+    assert state.last_fingerprint == "sha256:verified"
+    # The run HAS ended now, so the recorded ending says so — a later
+    # restart has to be able to see that the run was over.
+    assert state.last_terminal_phase == "completed"
+    assert state.last_observed_phase == "completed"
+
+    # ... and it is persisted.
+    on_disk = _read_state(tmp_path)
+    assert on_disk["message_id"] == "om_verified"
+    assert on_disk["last_terminal_phase"] == "completed"
+
+
+def test_a_plan_with_a_finishing_stage_still_gets_its_own_card_at_the_end(
+    notifier, tmp_path,
+):
+    """``verification_passed → post_processing → completed`` is two endings.
+
+    The finishing stage is not a terminal phase, so it CLEARS the
+    recorded ending — and the ``completed`` that follows it is a new
+    ending that gets its own card, exactly as before.
+    """
+    _live_card(tmp_path)
+
+    notifier._maybe_rotate_card_for_terminal(PLAN_ID, "verification_running")
+    assert notifier._maybe_rotate_card_for_terminal(
+        PLAN_ID, "verification_passed") is True
+
+    # The finishing stage runs — a non-terminal phase, so the recorded
+    # ending is history.
+    assert notifier._maybe_rotate_card_for_terminal(
+        PLAN_ID, "post_processing") is False
+    assert notifier._states[PLAN_ID].last_terminal_phase is None
+
+    # The plan is done: a NEW ending, so a fresh card is due.
+    assert notifier._maybe_rotate_card_for_terminal(PLAN_ID, "completed") is True
+
+    state = notifier._states[PLAN_ID]
+    assert state.message_id is None
+    assert state.last_terminal_phase == "completed"
+
+
+def test_a_new_run_after_a_verification_passed_still_rotates(
+    notifier, tmp_path,
+):
+    """The one-ending rule must not eat the NEXT ending.
+
+    A plan that passes its verification and is then started again runs a
+    new round: the new run's ending is a different ending and gets its
+    own card.
+    """
+    _live_card(tmp_path)
+
+    notifier._maybe_rotate_card_for_terminal(PLAN_ID, "verification_running")
+    assert notifier._maybe_rotate_card_for_terminal(
+        PLAN_ID, "verification_passed") is True
+    notifier._states[PLAN_ID].message_id = "om_verified"
+
+    # The plan is alive again — the recorded ending is history.
+    assert notifier._maybe_rotate_card_for_terminal(PLAN_ID, "executing") is False
+    assert notifier._states[PLAN_ID].last_terminal_phase is None
+
+    # The new run finishes: a new ending, a new card.
+    assert notifier._maybe_rotate_card_for_terminal(PLAN_ID, "completed") is True
+    assert notifier._states[PLAN_ID].message_id is None
+    assert notifier._states[PLAN_ID].last_terminal_phase == "completed"
+
+
+# ---------------------------------------------------------------------------
 # The push that follows the rotation
 # ---------------------------------------------------------------------------
 

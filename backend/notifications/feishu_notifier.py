@@ -1487,6 +1487,18 @@ class FeishuNotifier:
         * **The same terminal phase seen again** rotates nothing — the
           rotation is idempotent, and the watch and the push path both
           look at the same plan repeatedly.
+        * **``verification_passed`` followed by ``completed``** is one
+          ending, not two (2026-12-24).  A plan that passes its
+          verification round and has no finishing stage is written
+          ``verification_passed`` and then ``completed`` — both are
+          terminal phases, and rotating on the second one posted a
+          SECOND fresh card for the same ending.  The two are one
+          ending when the plan goes straight from one to the other, so
+          the message ids are kept and the card is edited in place.
+          A plan WITH a finishing stage passes through
+          ``post_processing``, which is not terminal and clears
+          ``last_terminal_phase`` — its ``completed`` is a new ending
+          and still rotates.
         * **A non-terminal phase clears** ``last_terminal_phase``, so
           "finished → started again → finished" gets a card for the
           second ending too.
@@ -1549,6 +1561,42 @@ class FeishuNotifier:
                     # The same ending seen again — idempotent.
                     if changed:
                         _save_card_state(state)
+                    return False
+
+                if prev_terminal == "verification_passed" and key == "completed":
+                    # 2026-12-24: the SAME ending, written in two stages.
+                    #
+                    # A plan that passes its verification round and has
+                    # no finishing stage (``postprocess.json``) goes
+                    # ``verification_running`` → ``verification_passed``
+                    # → ``completed``, and both phases are in
+                    # ``TERMINAL_PHASES``.  Rotating on the second one
+                    # retired the card the FIRST rotation had just
+                    # posted, so the operator got two fresh cards for
+                    # one ending: 「✅ 验证通过」 and then, seconds
+                    # later, a second one for the same plan's end.
+                    #
+                    # ``verification_passed`` is a STAGE of the run
+                    # ending (the same reason it is deliberately absent
+                    # from ``RUN_ENDED_PHASES``); ``completed`` is the
+                    # run ending.  When the plan goes straight from one
+                    # to the other, they are one ending and must cost
+                    # one card: the message ids stay, so the next push
+                    # EDITS the card that is already at the bottom of
+                    # the chat instead of posting a second one.
+                    #
+                    # The finishing-stage plans are unaffected: they
+                    # pass through ``post_processing``, which is not
+                    # terminal and therefore clears
+                    # ``last_terminal_phase`` — so their ``completed``
+                    # is a NEW ending and still gets its own card.
+                    #
+                    # ``last_terminal_phase`` is still advanced to
+                    # ``completed``: the run HAS ended now, and a later
+                    # restart must be able to see that (the restart
+                    # rotation reads ``RUN_ENDED_PHASES``).
+                    state.last_terminal_phase = key
+                    _save_card_state(state)
                     return False
 
                 # A NEW ending. The card in the chat belongs to the

@@ -97,6 +97,48 @@ and this project adheres to
 
 ### Fixed
 
+- **A finished plan no longer gets a second card that says it failed
+  (`backend/routes/plans.py`, `backend/plan_status.py`,
+  `backend/notifications/cards.py`).**
+  On 2026-12-24 a plan that had just passed its verification round was
+  announced twice: 「✅ 验证通过」 and, seconds later, 「❌ 失败」 — while
+  the plan was finished and its verdict was PASSED. The counts the card
+  reads were the cause. `GET /api/plan/{id}/summary` counted tasks into
+  five buckets — `completed` / `failed` / `pending` / `in_progress` — and
+  `skipped` was **not** one of them, so a task that was deliberately NOT
+  run entered no bucket at all while still being counted in `total`. The
+  card's terminal branch asks "is `completed + failed + skipped` at least
+  `total`?", and the answer was "no" — which is the failure label.
+  **`skipped` is a bucket of its own now**, and `total` is the number of
+  tasks that were counted.
+  The same endpoint also counted rows the plan will never run
+  (`superseded` — the work was handed to other tasks; `voided` — the
+  premise was revoked) as if they were work: no bucket, but still part of
+  `total`, which is how a plan read as "149/150 done". They are out of
+  `total` now — the rule the status endpoint has always applied — so the
+  two endpoints cannot answer differently about the same plan again. The
+  counting is one function (`plan_status.count_task_statuses`) that both
+  endpoints call.
+  The card's own drop of dead ledger rows
+  (`cards.drop_terminal_db_orphans`) was corrected with it: a row the
+  counts never carried is not subtracted from `total` a second time,
+  which had put the total below the number of rows the counts described.
+
+- **One ending now costs one card
+  (`backend/notifications/feishu_notifier.py`).**
+  A plan that passes its verification round and has no finishing stage is
+  written `verification_passed` and then `completed` — and both are
+  terminal phases, so the card rotated twice and the operator got two
+  fresh cards for one ending. `verification_passed` is a **stage** of the
+  run ending (the same reason it is deliberately absent from
+  `RUN_ENDED_PHASES`); `completed` is the run ending. When a plan goes
+  straight from one to the other they are ONE ending: the message ids are
+  kept and the card at the bottom of the chat is edited in place instead
+  of a second card being posted. A plan **with** a finishing stage is
+  unaffected — it passes through `post_processing`, which is not a
+  terminal phase and clears the recorded ending, so its `completed` is a
+  new ending and still gets its own card.
+
 - **A finished plan can no longer be requeued by recovery or re-opened by
   accident (`backend/verification_loop.py`, `backend/routes/verification.py`,
   `backend/server.py`).**
