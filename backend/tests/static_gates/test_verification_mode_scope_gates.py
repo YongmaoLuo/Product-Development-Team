@@ -2920,8 +2920,19 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `共 43 条`（本次改动尚未提交，故账本条目集合不变），最新一条按本 gate 的配对
     # 写法记为 `aaf98c42 → 4b1e5997df4d`，与现钉值一致；前移后的全值是
     # `4b1e5997df4df1be3acca1a7fc1300c02ed107bef00ae7e6de5a32e2ba2c673f`。
+    # 2026-12-25（跨轮复用只看「上一轮」：轮次实例是身份，轮次号不是）：本次改动
+    # 落在 `backend/verification_loop.py` —— 轮次实例号在拿到轮次租约之后分配
+    # （`allocate_round_instance`；被租约拒绝的轮次不留幽灵实例），并把
+    # `round_instance` 传给子进程与进程内编排器；`continue_instance` 只由
+    # `resumed_round` 回答（这一轮是不是续跑），不再由轮次号回答。按本 gate 的
+    # 既定流程把冻结基线前移到当前工作区字节的哈希（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）：
+    # 改动该文件的提交清单仍为 `共 43 条`（本次改动随本提交落地，记录写在提交号
+    # 可知之前，账本条目集合按本 gate 既有做法保持不变），最新一条按本 gate 的
+    # 配对写法记为 `aaf98c42 → c8613bfcdb3a`，与现钉值一致；前移后的全值是
+    # `c8613bfcdb3a5d8e58882194ffbd15a9619a670467e528b8ab016051c24f50d1`。
     "backend/verification_loop.py": (
-        "4b1e5997df4df1be3acca1a7fc1300c02ed107bef00ae7e6de5a32e2ba2c673f"
+        "c8613bfcdb3a5d8e58882194ffbd15a9619a670467e528b8ab016051c24f50d1"
     ),
 }
 

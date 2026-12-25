@@ -267,6 +267,7 @@ class _FakeWorkerConfig:
         self.resume = resume_verdicts is not None
         self.resume_verdicts = resume_verdicts
         self.round = round_no
+        self.round_instance = 0
 
 
 class _FakeWorkerContext:

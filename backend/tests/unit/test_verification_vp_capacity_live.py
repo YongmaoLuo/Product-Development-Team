@@ -563,14 +563,19 @@ def _wire_loop_fakes(monkeypatch, tmp_path, plan_id, plan_dir, current,
     # separately from the first's.
     real_start = VerificationAgent.run_full_verification
 
-    def _tag_round(self, round_number=1, resume=False):
+    def _tag_round(self, round_number=1, resume=False, round_instance=0):
         current["round"] = round_number
         # The round's rendezvous: the probe waits for the last of the
         # plan's verification points to arrive, so the measured width
         # is the width and not the scheduler's mood. Armed per round, so
         # one round's arrival cannot release the other one's waiters.
         rendezvous["event"] = asyncio.Event()
-        return real_start(self, round_number=round_number, resume=resume)
+        # ``round_instance`` is the round's identity — it goes on to the
+        # real call. Dropping it would make the round allocate an
+        # instance of its own, and the probe would measure a round that
+        # is not the one it dispatched.
+        return real_start(self, round_number=round_number, resume=resume,
+                          round_instance=round_instance)
 
     monkeypatch.setattr(VerificationAgent, "run_full_verification", _tag_round)
 

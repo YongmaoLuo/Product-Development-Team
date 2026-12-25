@@ -2322,7 +2322,7 @@
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 19569,
+      "line": 19647,
       "stage": "verification"
     },
     {
@@ -2342,7 +2342,7 @@
       "file": "backend/verification_executor.py",
       "id": "ver-verdicts",
       "label": "裁决闭集",
-      "line": 222,
+      "line": 225,
       "stage": "verification"
     },
     {

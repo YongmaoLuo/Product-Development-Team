@@ -110,7 +110,8 @@ class FakeOrchestrator:
         self.plan_dir = Path(plan_dir)
         self.project_dir = Path(project_dir)
 
-    def start_verification_cycle(self, round_number=1, force=False, resume=False):
+    def start_verification_cycle(self, round_number=1, force=False, resume=False,
+                                 round_instance=0):
         # Mirror the real orchestrator: drive PlanState through a valid
         # ``executing → verification_running → verification_passed`` cycle
         # so the state machine auto-appends ``execution`` to
@@ -251,7 +252,8 @@ class TestAutoVerificationState:
             def __init__(self, plan_dir, project_dir, coding_tool=None, max_parallel=1, verif_repo=None):
                 pass
 
-            def start_verification_cycle(self, round_number=1, force=False, resume=False):
+            def start_verification_cycle(self, round_number=1, force=False,
+                                         resume=False, round_instance=0):
                 call_count["n"] += 1
                 ps = PlanState(plan_dir)
                 ps.force_set_phase("executing")
@@ -449,7 +451,7 @@ class TestAutoVerificationState:
                 pass
 
             def start_verification_cycle(self, round_number=1, force=False,
-                                         resume=False):
+                                         resume=False, round_instance=0):
                 cycle_calls["n"] += 1
                 ps = PlanState(plan_dir)
                 ps.force_set_phase("executing")
@@ -609,7 +611,8 @@ class TestAutoVerificationStartRoundParam:
             def __init__(self, plan_dir, project_dir, coding_tool=None, max_parallel=1, verif_repo=None):
                 self.plan_dir = Path(plan_dir)
 
-            def start_verification_cycle(self, round_number=1, force=False, resume=False):
+            def start_verification_cycle(self, round_number=1, force=False,
+                                         resume=False, round_instance=0):
                 rounds_called.append(round_number)
                 # Drive PlanState through a valid cycle. Use ``executing`` as
                 # the source phase so ``transition_to('verification_running')``
@@ -835,7 +838,8 @@ class TestStartVerificationAutoFix:
             def __init__(self, *args, **kwargs):
                 pass
 
-            def start_verification_cycle(self, round_number=1, force=False, resume=False):
+            def start_verification_cycle(self, round_number=1, force=False,
+                                         resume=False, round_instance=0):
                 single_round_calls["n"] += 1
                 ps = PlanState(plan_dir)
                 ps.force_set_phase("executing")

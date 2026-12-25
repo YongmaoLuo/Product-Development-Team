@@ -561,6 +561,44 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **Cross-round reuse now takes its conclusions from the previous round only,
+  and "this round's own conclusion" is answered by the round's identity rather
+  than by its number (`backend/verification_executor.py`,
+  `backend/verification_round_scope.py`, `backend/verification_worker.py`,
+  `backend/verification_loop.py`, `backend/verification_agent.py`).**
+  The round **number** is not an identity: `reset_rounds` puts the counter back
+  to 1, so after a reset the same number names **two** different rounds — the
+  old cycle's round 3 and the new cycle's round 3. Everything that used the
+  number as the identity broke on that: the reuse candidate list was "every
+  round whose number differs from the current one", the "already concluded in
+  this round" judgement read the bucket of the current **number**, and the
+  hand-over to the worker filtered the verdicts by their **number**. On
+  2026-12-24 that produced a silent skip: a verification point that had
+  **FAILED** in the new cycle's round 2 was covered by the old cycle's round 3
+  **PASSED**, so the round never dispatched it, reported it as this round's own
+  conclusion, and the round passed.
+  A round now carries an **instance** — a monotonic number that survives
+  `reset_rounds`. The scope record is written per instance
+  (`verification_round_scope.json` → `instances`), every verdict is stamped
+  with the instance it belongs to, and the worker receives it in its
+  environment (`PDT_VERIFICATION_ROUND_INSTANCE`). "The previous round" is
+  therefore the instance that ran immediately before this one — **one**
+  candidate, found by execution order, not by round number.
+  The reuse judgement itself is unchanged: `may_reuse`, `covers_missing_reason`,
+  the shared-surface check and the change set are the same four criteria, word
+  for word. Only the question "which round do I look at" changed.
+  A round that continues an interrupted one keeps the instance it already had,
+  so the conclusions it reached before the interruption stay **its own** — and
+  the worker hand-over gives it exactly two things: the previous instance's
+  verdicts (the reuse input) and, only when it is genuinely continuing, the
+  current instance's own.
+  Verdicts written before instances existed carry only a round number. They
+  are placed in an instance through the legacy mapping, and only when that
+  placement is **unambiguous** (the number names exactly one recorded
+  instance); an ambiguous or unplaceable verdict belongs to no instance at all,
+  so it is neither a reuse source nor "this round's own conclusion" — it is
+  re-run.
+
 - **A merge whose result is neither of its two sides is now audited by an
   independent agent before the round verifies it (`backend/verification_agent.py`,
   `backend/merge_audit.py`, `backend/base_drift.py`).**
@@ -3230,10 +3268,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3272`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3283`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3374`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3385`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

@@ -222,6 +222,10 @@ def test_executor_fail_closed_reason_is_visible(
     # 计划里没声明范围，裁决里也没有 → 三个来源都答不出来。
     plan = _plan("VP-001")
     plan_dir = _plan_dir(tmp_path)
+    # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+    # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，拒绝复用的
+    # 原因会退化成「没有上一轮」，``covers_missing`` 就读不出来了。
+    _write_scope(plan_dir, PREV_ROUND)
     _write_scope(plan_dir, CURRENT_ROUND, CHANGED)
     ex = _executor(plan_dir, plan)
     ex._adopt_loaded_verdicts(
@@ -271,14 +275,33 @@ def test_existing_verification_plan_sha256_unchanged(tmp_path: Path) -> None:
     before = hashlib.sha256(plan_file.read_bytes()).hexdigest()
 
     plan = _plan("VP-001")
+    # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+    # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，拒绝复用的
+    # 原因会退化成「没有上一轮」，``covers_missing`` 就读不出来了。
+    #
+    # 两条记录都写在执行器**之前**：执行器一构造就要读盘上的实例记录来回答
+    # 「本轮是哪一个」「上一轮是哪一个」。写在之后就晚了 —— 那时执行器读到的
+    # 是空的实例表，复用判据根本走不起来（这条用例于是**空转**：它断言的
+    # ``covers_missing`` 是读侧现算的，与复用判据有没有跑过无关）。
+    _write_scope(plan_dir, PREV_ROUND)
+    _write_scope(plan_dir, CURRENT_ROUND, CHANGED)
     ex = _executor(plan_dir, plan)
     ex._adopt_loaded_verdicts(
         [("VP-001", _verdict("VP-001", "PASSED", round_no=PREV_ROUND, covers=[]))]
     )
-    _write_scope(plan_dir, CURRENT_ROUND, CHANGED)
 
     # 走一遍所有读范围的入口（复用判定 + 盖章 + 盘上计划读取）。
     ex._seed_reused_verdicts(PREV_ROUND)
+    # 复用判据**自己**记下的拒绝理由 —— 此刻另外两个读入口（盖章、盘上
+    # 计划读取）还没跑过，所以这条记录只可能来自复用判据。
+    #
+    # 这一条钉住的是「复用判据真的跑了」：只断言读侧那条
+    # ``_covers_missing_reason_for_vp`` 的话，即使复用判据一步没走
+    # （没有上一轮 → 早退）这条用例也是绿的 —— 它于是**空转**。
+    assert ex.covers_missing_reasons().get("VP-001") == "covers_missing", (
+        "the reuse judgement must have run and recorded its refusal: "
+        f"{ex.covers_missing_reasons()!r}"
+    )
     ex._stamp_covers_paths("VP-001", _verdict("VP-001", "PASSED", covers=[]))
     ex._disk_plan_covers_paths()
 
@@ -364,6 +387,10 @@ def test_executor_refuses_reuse_for_a_missing_covers_path(
     """
     project = _project_tree(tmp_path)
     plan_dir = _plan_dir(tmp_path)
+    # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+    # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，拒绝复用的
+    # 原因会退化成「没有上一轮」，``covers_missing`` 就读不出来了。
+    _write_scope(plan_dir, PREV_ROUND)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT)
     plan = _plan("VP-001", covers={"VP-001": [MISSING_PATH]})
     ex = _executor(plan_dir, plan, project_dir=project)

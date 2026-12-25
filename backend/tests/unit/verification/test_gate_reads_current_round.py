@@ -369,6 +369,10 @@ def test_reused_counts_as_current(tmp_path: Path) -> None:
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
+        # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+        # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，复用不会
+        # 发生，本轮视图里也就没有这条结论。
+        _write_scope(plan_dir, 1)
         # 变更集与该验证点的范围不相交 → 四条判据全真 → 复用。
         _write_scope(plan_dir, 2, DISJOINT_CHANGES)
         ex = _executor(plan_dir, plan, repo=repo)

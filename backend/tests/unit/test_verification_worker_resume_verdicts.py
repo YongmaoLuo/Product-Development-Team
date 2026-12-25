@@ -373,6 +373,36 @@ def _seed_state_db(db_path: Path) -> None:
         conn.close()
 
 
+def _record_scopes(plan_dir: Path, *rounds: int) -> None:
+    """Record the round scopes of the rounds that ran before this one.
+
+    The scope document is where the round **instances** live — the reuse
+    judgement and the handover both read "the previous round" from it.
+    """
+    from verification_round_scope import record_round_scope
+
+    for round_no in rounds:
+        record_round_scope(
+            plan_dir,
+            round_no,
+            head_sha=f"sha-of-round-{round_no}",
+            prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
+        )
+
+
+def _instance_of(plan_dir: Path, round_no: int) -> int:
+    """The instance the round about to run has."""
+    from verification_round_scope import load_round_instances
+
+    instances = load_round_instances(plan_dir)
+    candidates = [
+        instance
+        for instance, record in instances.items()
+        if record.get("round") == round_no
+    ]
+    return max(candidates) if candidates else 0
+
+
 def _spawn_capture(monkeypatch) -> Dict[str, Any]:
     captured: Dict[str, Any] = {}
 
@@ -421,12 +451,15 @@ def test_spawn_on_resume_hands_this_round_and_the_earlier_ones(
     plan_dir.mkdir(parents=True)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
+    _record_scopes(plan_dir, 1, ROUND_N)
     monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     captured = _spawn_capture(monkeypatch)
 
     handle = routes_verification.spawn_verification_worker(
         PLAN_ID, plan_dir, project_dir,
         epoch=1, token="token-resume", round_number=ROUND_N, resume=True,
+        round_instance=_instance_of(plan_dir, ROUND_N),
+        continue_instance=True,
     )
     try:
         env = captured["spec"].env
@@ -512,12 +545,14 @@ def test_spawn_on_a_fresh_round_hands_the_earlier_rounds_only(
     plan_dir.mkdir(parents=True)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
+    _record_scopes(plan_dir, 1, ROUND_N)
     monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     captured = _spawn_capture(monkeypatch)
 
     handle = routes_verification.spawn_verification_worker(
         PLAN_ID, plan_dir, project_dir,
         epoch=1, token="token-fresh", round_number=ROUND_N, resume=False,
+        round_instance=_instance_of(plan_dir, ROUND_N),
     )
     try:
         env = captured["spec"].env
@@ -567,12 +602,15 @@ def test_resume_spawn_current_round_view_unchanged(
     plan_dir.mkdir(parents=True)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
+    _record_scopes(plan_dir, 1, ROUND_N)
     monkeypatch.setenv("PDT_STATE_DB_PATH", str(db_path))
     captured = _spawn_capture(monkeypatch)
 
     handle = routes_verification.spawn_verification_worker(
         PLAN_ID, plan_dir, project_dir,
         epoch=1, token="token-resume", round_number=ROUND_N, resume=True,
+        round_instance=_instance_of(plan_dir, ROUND_N),
+        continue_instance=True,
     )
     try:
         env = captured["spec"].env
@@ -737,8 +775,30 @@ def _seed_reset_counter_state_db(db_path: Path) -> None:
         conn.close()
 
 
-def _reset_counter_sidecar(tmp_path: Path) -> Path:
-    """父侧真的写一次交接（重置后的现场）。"""
+def _reset_counter_sidecar(tmp_path: Path) -> Tuple[Path, Path]:
+    """父侧真的写一次交接（重置后的现场）。
+
+    计数器回到 1，盘上留着旧周期的第 1、2、3、4 轮的结论。**实例**才是
+    身份：旧周期那四轮是实例 1..4，而这一轮（计数器说是第 1 轮）拿的是
+    实例 5 —— 于是「上一轮」是实例 4（旧周期的第 4 轮），不是旧周期的
+    第 2、3 轮。
+
+    Returns ``(plan_dir, sidecar_path)``.
+    """
+    from verification_round_scope import (
+        allocate_round_instance,
+        record_round_scope,
+    )
+
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _record_scopes(plan_dir, 1, 2, 3, 4)
+    instance = allocate_round_instance(plan_dir, RESET_ROUND, resume=False)
+    record_round_scope(
+        plan_dir, RESET_ROUND, instance=instance,
+        head_sha="sha-of-the-new-round-1",
+    )
+
     db_path = tmp_path / "state.db"
     _seed_reset_counter_state_db(db_path)
     sidecar = routes_verification._write_worker_resume_verdicts(
@@ -746,29 +806,30 @@ def _reset_counter_sidecar(tmp_path: Path) -> Path:
         PLAN_ID,
         RESET_ROUND,
         include_current_round=False,
+        round_instance=instance,
+        plan_dir=plan_dir,
     )
     assert sidecar, "the parent must hand the verdicts over"
-    return Path(sidecar)
+    return plan_dir, Path(sidecar)
 
 
-def test_the_handover_carries_the_rounds_above_the_current_one(
+def test_the_handover_carries_the_previous_round_only(
     tmp_path: Path,
 ) -> None:
-    """轮号比当前轮**大**的那些轮，交接必须带上。
+    """交接只带**上一轮**的结论 —— 更早的几轮不带。
 
-    这是复位现场的形状：计数器回到 1，盘上留着第 2、3、4 轮的结论。那些
-    结论是**更早跑出来**的 —— 轮号大只是因为计数器被重置过。交接把它们
-    丢掉，复用判据就永远读不到任何东西（复用恒为 0）。
+    这是复位现场的形状：计数器回到 1，盘上留着旧周期第 1、2、3、4 轮的
+    结论。上一轮是**实例 4**（旧周期的第 4 轮）—— 别的轮不是上一轮，
+    它们的结论不是这一轮的输入。
     """
-    sidecar = _reset_counter_sidecar(tmp_path)
+    _plan_dir, sidecar = _reset_counter_sidecar(tmp_path)
     handed = json.loads(sidecar.read_text(encoding="utf-8"))
 
     assert {(v["vp_id"], int(v["round"])) for v in handed} == {
-        (f"VP-R{round_no}", round_no) for round_no in HISTORY_ROUNDS
+        ("VP-R4", 4),
     }, (
-        "the handover must carry every round other than the current one — "
-        f"including the rounds whose number is HIGHER than the current "
-        f"round's: {handed!r}"
+        "the handover must carry the previous round's conclusions — and "
+        f"only those: {handed!r}"
     )
     assert all(int(v["round"]) != RESET_ROUND for v in handed), (
         "a fresh round has concluded nothing itself — the handover must not "
@@ -776,18 +837,16 @@ def test_the_handover_carries_the_rounds_above_the_current_one(
     )
 
 
-def test_the_worker_history_carries_the_rounds_above_the_current_one(
+def test_the_worker_history_carries_the_previous_round_only(
     tmp_path: Path,
 ) -> None:
-    """worker 的跨轮历史里有第 2/3/4 轮，本轮视图是空的。
+    """worker 的跨轮历史里有上一轮，本轮视图是空的。
 
-    两份视图仍然分开：历史是**每一轮**的结论（本轮视图空），本轮视图是
+    两份视图仍然分开：历史是**上一轮**的结论（本轮视图空），本轮视图是
     **这一轮**的结论（这一轮自己还没跑，所以空）。混起来就成了「上一轮替
     本轮说话」。
     """
-    plan_dir = tmp_path / "plan"
-    plan_dir.mkdir(parents=True, exist_ok=True)
-    sidecar = _reset_counter_sidecar(tmp_path)
+    plan_dir, sidecar = _reset_counter_sidecar(tmp_path)
 
     config = _config(plan_dir, sidecar, resume=False, round_no=RESET_ROUND)
     emitter = executor_facts.FactEmitter(plan_dir, config.epoch, config.seq_start)
@@ -795,16 +854,14 @@ def test_the_worker_history_carries_the_rounds_above_the_current_one(
     repo = verification_worker.FactVerifRepo(context)
 
     history = repo._load_all_verdicts()
-    assert {int(v["round"]) for v in history} == set(HISTORY_ROUNDS), (
-        "the cross-round history must reach the worker with every round but "
-        f"the current one: {history!r}"
+    assert {int(v["round"]) for v in history} == {4}, (
+        "the cross-round history must reach the worker with the previous "
+        f"round: {history!r}"
     )
 
     summary = repo.summary(PLAN_ID)
-    assert {int(v["round"]) for v in summary["all_verdicts"]} == set(
-        HISTORY_ROUNDS
-    ), (
-        "the summary's cross-round history must carry the higher rounds: "
+    assert {int(v["round"]) for v in summary["all_verdicts"]} == {4}, (
+        "the summary's cross-round history must carry the previous round: "
         f"{summary['all_verdicts']!r}"
     )
     assert summary["verdicts"] == [], (
@@ -818,13 +875,19 @@ def test_the_worker_history_carries_the_rounds_above_the_current_one(
 
 
 def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
-    """端到端：计数器被重置之后，复用**非零**。
+    """端到端：计数器被重置之后，复用**非零** —— 且只来自上一轮。
 
-    走的是真的接缝：状态库 → 父侧交接 → worker 读 → 执行器按轮入桶 → 复用
-    播种 → 复用判断。这一格原来是「每一条都判成 ``no_previous_round``、
+    走的是真的接缝：状态库 → 父侧交接 → worker 读 → 执行器按实例入桶 →
+    复用播种 → 复用判断。这一格原来是「每一条都判成 ``no_previous_round``、
     复用 0 条」—— 也就是飞书卡片上那个「复用判断：复用 0 条」。
+
+    复用的来源只有**上一轮**（旧周期的第 4 轮）：旧周期的第 2、3 轮不是
+    上一轮，它们的结论不是这一轮的输入。
     """
-    from verification_round_scope import record_round_scope
+    from verification_round_scope import (
+        allocate_round_instance,
+        record_round_scope,
+    )
 
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir(parents=True, exist_ok=True)
@@ -860,11 +923,20 @@ def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
             prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
             changed=("backend/server.py",),
         )
+    # 这一轮（计数器说是第 1 轮）拿一个新的实例 —— 计数器被重置过，所以
+    # 它的轮次号与旧周期的第 1 轮**一样**，身份却不同。
+    instance = allocate_round_instance(plan_dir, RESET_ROUND, resume=False)
+    record_round_scope(
+        plan_dir, RESET_ROUND, instance=instance,
+        head_sha="sha-of-the-new-round-1",
+        prev_head_sha="sha-of-round-4",
+    )
 
     db_path = tmp_path / "state.db"
     _seed_reset_counter_state_db(db_path)
     sidecar = routes_verification._write_worker_resume_verdicts(
         str(db_path), PLAN_ID, RESET_ROUND, include_current_round=False,
+        round_instance=instance, plan_dir=plan_dir,
     )
     assert sidecar
 
@@ -874,6 +946,7 @@ def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
         verification_worker.ENV_TOKEN: "token-reset-counter",
         verification_worker.ENV_PLAN_DIR: str(plan_dir),
         verification_worker.ENV_ROUND: str(RESET_ROUND),
+        verification_worker.ENV_ROUND_INSTANCE: str(instance),
         verification_worker.ENV_RESUME: "0",
         verification_worker.ENV_RESUME_VERDICTS: str(sidecar),
     }
@@ -892,22 +965,23 @@ def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
         sub_agent_runner=_runner,
         verif_repo=repo,
         round_no=RESET_ROUND,
+        round_instance=instance,
     )
 
-    # 前置条件：历史真的到了执行器（否则下面的断言是空转）。
+    # 前置条件：上一轮真的到了执行器（否则下面的断言是空转）。
     #
     # 断言的是**包含**，不是相等：执行器的构造器里已经跑过一次复用播种，
     # 播种会把复用的结论以**本轮**的轮次号写回 —— 所以本轮那一个桶本来
-    # 就存在。它要证明的是**历史那几轮**也在桶里。
-    assert set(HISTORY_ROUNDS) <= set(executor._verdicts_by_round), (
-        "the higher rounds must reach the executor's round buckets — "
-        f"buckets: {sorted(executor._verdicts_by_round)}"
+    # 就存在。它要证明的是**上一轮那一实例**也在桶里。
+    previous_instance = 4
+    assert previous_instance in executor._verdicts_by_instance, (
+        "the previous round must reach the executor's instance buckets — "
+        f"buckets: {sorted(executor._verdicts_by_instance)}"
     )
-    for round_no in HISTORY_ROUNDS:
-        assert f"VP-R{round_no}" in executor._verdicts_by_round[round_no], (
-            f"round {round_no}'s conclusion must reach the executor — "
-            f"buckets: {sorted(executor._verdicts_by_round)}"
-        )
+    assert "VP-R4" in executor._verdicts_by_instance[previous_instance], (
+        "the previous round's conclusion must reach the executor — "
+        f"buckets: {sorted(executor._verdicts_by_instance)}"
+    )
 
     payload = executor._run_reuse_preflight()
 
@@ -915,12 +989,12 @@ def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
         "the reuse judgement must find something to reuse after the round "
         f"counter was reset — counts: {payload['counts']!r}"
     )
-    assert payload["counts"]["reused"] == len(HISTORY_ROUNDS), (
-        f"every one of the historical rounds' points is reusable: "
+    assert payload["counts"]["reused"] == 1, (
+        "only the previous round is a source — the older rounds are not: "
         f"{payload['counts']!r}"
     )
-    assert set(payload["reused"]) == {f"VP-R{round_no}" for round_no in HISTORY_ROUNDS}, (
-        f"the reused points must come from the historical rounds: "
+    assert set(payload["reused"]) == {"VP-R4"}, (
+        "the reused point must come from the previous round: "
         f"{payload['reused']!r}"
     )
     # 复用来源轮次**逐条**写在判断里（``prev_round`` 只是兼容字段）。
@@ -928,9 +1002,7 @@ def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
         entry["vp_id"]: entry.get("reused_from_round")
         for entry in payload["decisions"]
     }
-    assert sources == {
-        f"VP-R{round_no}": round_no for round_no in HISTORY_ROUNDS
-    }, (
-        "each reused point must name the round its conclusion came from: "
-        f"{sources!r}"
+    assert sources == {"VP-R2": None, "VP-R3": None, "VP-R4": 4}, (
+        "only the previous round's point names a source round — the older "
+        f"rounds' points are re-run: {sources!r}"
     )

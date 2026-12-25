@@ -123,7 +123,7 @@ def _stub_the_round(orch):
     """
     orch._clear_verification_state_files = lambda: None
 
-    def fake_start(round_number):
+    def fake_start(round_number, round_instance=0):
         orch._current_round = round_number
 
     orch.start_verification_round = fake_start

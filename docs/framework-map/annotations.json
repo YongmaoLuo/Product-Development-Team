@@ -177,7 +177,7 @@
       "stage": "verification",
       "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:19145）。",
       "file": "backend/verification_agent.py",
-      "line": 19569,
+      "line": 19647,
       "anchor": "max_parallel=0"
     },
     "ver-verdicts": {
@@ -185,7 +185,7 @@
       "stage": "verification",
       "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:219）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
       "file": "backend/verification_executor.py",
-      "line": 222,
+      "line": 225,
       "anchor": "ALLOWED_STATUSES"
     },
     "ver-repair": {

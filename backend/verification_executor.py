@@ -158,10 +158,13 @@ from verification_round_scope import (
     covers_missing_reason,
     current_head_sha,
     is_shared_surface,
-    load_round_scopes,
+    legacy_round_instances,
+    load_round_instances,
+    instance_of_verdict,
     may_reuse,
     merge_change_sets,
     normalise_prefix,
+    previous_round_instance,
 )
 
 #: 视为"终态成功"的状态——Phase 2 门禁只认这些。
@@ -478,6 +481,14 @@ _GENERIC_CRITERION_FIELDS: Tuple[str, ...] = (
 
 #: 裁决里带轮次号的字段名。
 VERDICT_ROUND_FIELD = "round"
+
+#: 裁决里带**轮次实例**的字段名。
+#:
+#: 轮次号**不是**身份 —— ``reset_rounds`` 会把计数器归零，于是旧周期的第 3 轮
+#: 与新周期的第 3 轮是**两轮**不同的轮次，却共用一个轮次号。实例号才是身份：
+#: 它单调递增，计数器重置不影响它，所以「上一轮」指着**执行顺序上紧挨着当前
+#: 轮的那一个实例**说话，而不必问它的轮次号是几。
+VERDICT_INSTANCE_FIELD = "instance"
 
 #: 裁决里标记"这条结论是从上一轮**复用**来的"字段名，值是**来源轮次号**。
 #:
@@ -1001,6 +1012,7 @@ class VerificationExecutor(BaseExecutor):
         *,
         topic_relevance_llm_batch: Optional[Callable[..., Any]] = None,
         round_no: Optional[int] = None,
+        round_instance: Optional[int] = None,
         plan_mode: Optional[str] = None,
         project_dir: Optional[Any] = None,
         event_logger: Optional[Callable[..., Any]] = None,
@@ -1030,6 +1042,11 @@ class VerificationExecutor(BaseExecutor):
         # 2026-10-27（归因）：本轮的轮次号。调用方知道自己是第几轮时
         # 直接给；不给就问状态库（``_current_round``）。
         self._round_no = round_no
+
+        # 本轮的**轮次实例** —— 这一轮的身份。轮次号会被重置归零，所以它
+        # 不能当身份：调用方（父侧）发下来的实例号才是。
+        self._round_instance = round_instance
+        self._round_instance_cache: Optional[int] = None
 
         # 2026-11-02（轮次隔离）：关卡只认**本轮**产生的结论。
         #
@@ -1155,6 +1172,12 @@ class VerificationExecutor(BaseExecutor):
         # 记得住。读侧（:meth:`_current_round_verdicts`）按轮次取本轮那
         # 一份；写侧（:meth:`_store_verdict`）两份一起写。
         self._verdicts_by_round: Dict[int, Dict[str, Dict[str, Any]]] = {}
+
+        # 轮次**实例** → ``{vp_id: 裁决}``。这张表是「本轮」与「上一轮」的
+        # 真正分界：轮次号会重复（计数器被重置过），按轮次号分桶会把旧周期
+        # 的第 3 轮与新周期的第 3 轮混进同一个桶 —— 于是旧周期的一条 PASSED
+        # 被当成本轮已经答过，本轮那条验证点就被跳过不再派发。
+        self._verdicts_by_instance: Dict[int, Dict[str, Dict[str, Any]]] = {}
 
         # 2026-10-25（VP-031）：**计划没有定义的验证点**，它们的裁决不得
         # 以失败的身份出现在报告里。
@@ -1434,6 +1457,7 @@ class VerificationExecutor(BaseExecutor):
         # 刚被清掉的那几条结论（清空等于没做）。
         self._verdicts = {}
         self._verdicts_by_round = {}
+        self._verdicts_by_instance = {}
         # 2026-11-28：本轮信封也是「本轮」的账 —— 轮次重置时一起清，
         # 留着它等于让上一轮的信封替这一轮说话。
         self._round_execution_results = None
@@ -1885,6 +1909,12 @@ class VerificationExecutor(BaseExecutor):
                     # 水合回来的结论就分不出本轮与历史轮（那正是这一层要
                     # 治的病）。
                     VERDICT_ROUND_FIELD: verdict.get(VERDICT_ROUND_FIELD, 0),
+                    # 轮次**实例**同理 —— 它才是「哪一轮」的身份。不落库
+                    # 的话，父侧交接给 worker 时分不出这条结论属于哪一轮，
+                    # 而轮次号会重复（计数器被重置过）。
+                    VERDICT_INSTANCE_FIELD: verdict.get(
+                        VERDICT_INSTANCE_FIELD, 0,
+                    ),
                     # 2026-11-05: 范围同理 —— 不落库的话，水合回来的结论
                     # 答不出「它负责哪一片」，判据 2 永远答不上来 → 永远
                     # 全量重跑。
@@ -2216,6 +2246,8 @@ class VerificationExecutor(BaseExecutor):
                 # 2026-11-05: 旧的 state 文件另有一份轮次作用域表 ——
                 # ``verdicts`` 每个 VP 只留最新一条，跨轮的那几条在那张表里。
                 self._adopt_loaded_rounds(data.get("verdict_rounds"))
+                # 轮次**实例**的同一张表 —— 「本轮 / 上一轮」的分界是它。
+                self._adopt_loaded_instances(data.get("verdict_instances"))
                 # 2026-10-25（VP-031）：与 SQLite 分支同一套顺序与理由。
                 self._load_orphan_ledger(data.get("orphaned_vp_ids"))
                 self._quarantine_orphan_verdicts()
@@ -2623,6 +2655,14 @@ class VerificationExecutor(BaseExecutor):
             "verdict_rounds": {
                 str(round_no): verdicts
                 for round_no, verdicts in sorted(self._verdicts_by_round.items())
+            },
+            # 轮次**实例**的同一张表。轮次号会重复（计数器被重置过），所以
+            # 「本轮 / 上一轮」的分界是实例号，不是轮次号。
+            "verdict_instances": {
+                str(instance): verdicts
+                for instance, verdicts in sorted(
+                    self._verdicts_by_instance.items()
+                )
             },
             # 2026-10-25（VP-031）：发号账本随状态一起落盘 —— 下一次装载
             # 必须记得"这些号已经作废过"。
@@ -3472,6 +3512,17 @@ class VerificationExecutor(BaseExecutor):
                     stamped = dict(verdict)
                     stamped.setdefault(VERDICT_ROUND_FIELD, round_no)
                     entries.append((vp_id, stamped))
+        instances = data.get("verdict_instances")
+        if isinstance(instances, dict):
+            for instance_key, verdicts in instances.items():
+                try:
+                    instance = int(instance_key)
+                except (TypeError, ValueError):
+                    continue
+                for vp_id, verdict in verdict_entries(verdicts):
+                    stamped = dict(verdict)
+                    stamped.setdefault(VERDICT_INSTANCE_FIELD, instance)
+                    entries.append((vp_id, stamped))
         return entries
 
     def _topic_relevance_criteria(self) -> List[Dict[str, str]]:
@@ -3749,15 +3800,122 @@ class VerificationExecutor(BaseExecutor):
         """
         return verdict_round_no(verdict)
 
+    # ------------------------------------------------------------------
+    # 轮次**实例** —— 这一轮的身份
+    # ------------------------------------------------------------------
+    #
+    # 轮次号会被 ``reset_rounds`` 归零：计数器回到 1 之后，盘上同时留着旧周期
+    # 的第 1、2、3 轮与新周期的第 1、2、3 轮 —— **同一个轮次号，两轮不同的
+    # 轮次**。按轮次号分桶，于是旧周期的一条 PASSED 被当成本轮已经答过，
+    # 那条验证点本轮就不再派发（2026-12-24 的 content-hub 现场：VP-038 在
+    # 新一轮里是 FAILED，却被旧周期第 3 轮的 PASSED 顶成「本轮已判」）。
+    #
+    # 实例号（:data:`VERDICT_INSTANCE_FIELD`）是身份：单调递增，计数器重置
+    # 不影响它。「本轮」与「上一轮」因此都按实例分桶 —— 「上一轮」= **执行
+    # 顺序上紧挨着当前轮的那一个实例**。
+
+    def _current_instance(self) -> int:
+        """这一轮**实例**的号 —— 0 = 不知道。
+
+        调用方（父侧）知道它是哪一轮：它发了实例号下来。调用方没给时，
+        盘上「这一轮号最近记下的那个实例」就是答案 —— 记录是按实例存的，
+        最新的那个就是最近跑过的那一轮。
+
+        一个都没有 → 0（「身份未知」）。那是**安全的一侧**：本轮桶为空、
+        上一轮不存在，于是什么都不复用、什么也不算「本轮已判」。
+        """
+        if self._round_instance_cache is not None:
+            return self._round_instance_cache
+        resolved = 0
+        if self._round_instance:
+            try:
+                resolved = int(self._round_instance)
+            except (TypeError, ValueError):
+                resolved = 0
+        else:
+            current = self._verdict_round_no()
+            if current > 0:
+                try:
+                    instances = load_round_instances(self.plan_dir)
+                except Exception:  # noqa: BLE001 -- 读不到记录不是致命的
+                    instances = {}
+                candidates = [
+                    instance
+                    for instance, record in instances.items()
+                    if record.get("round") == current
+                ]
+                resolved = max(candidates) if candidates else 0
+        self._round_instance_cache = resolved if resolved > 0 else 0
+        return self._round_instance_cache
+
+    def _legacy_instance_map(self) -> Dict[int, int]:
+        """旧裁决的轮次号 → 它后来被归到的实例。
+
+        实例号是后来才有的，所以升级前写下的裁决只有轮次号。那张表是唯一
+        的办法把「轮次号」翻译成「身份」—— 而翻译不出来的那一条**属于
+        哪个实例都不知道**：它既不是复用来源，也不算本轮已判（安全的一侧）。
+        """
+        cached = getattr(self, "_legacy_instance_map_cache", None)
+        if isinstance(cached, dict):
+            return cached
+        try:
+            mapping = legacy_round_instances(self.plan_dir)
+        except Exception:  # noqa: BLE001 -- 读不到记录不是致命的
+            mapping = {}
+        self._legacy_instance_map_cache = mapping
+        return mapping
+
+    def _instance_by_round(self, round_no: int) -> Optional[int]:
+        """The instance that ran round ``round_no`` — when there is **one**.
+
+        A verdict written before instances existed carries only its round
+        number.  The instance that ran that round is the answer — but only
+        when the answer is **unambiguous**: the same round number can name
+        two different rounds once the counter has been reset, and then the
+        verdict cannot be placed (``None`` = "belongs to no known
+        instance", the safe side: it is neither a reuse source nor a
+        current-round conclusion).
+        """
+        if round_no <= 0:
+            return None
+        candidates = [
+            instance
+            for instance, record in self._reuse_instance_records().items()
+            if record.get("round") == round_no
+        ]
+        if len(candidates) != 1:
+            return None
+        return candidates[0]
+
+    def _verdict_instance_of(self, verdict: Any) -> int:
+        """一条裁决属于哪一轮**实例** —— 0 = 不知道。
+
+        口径在 :func:`verification_round_scope.instance_of_verdict` 里 ——
+        父侧写交接与 worker 侧读交接用的是**同一份**，两边不会对「这条结论
+        属于哪一轮」各答一个。
+
+        「不知道」是**故意**的：一条分不出实例的结论不许进任何实例桶 ——
+        进了本轮桶，它就冒充「本轮已判」；进了上一轮桶，它就冒充「上一轮
+        的结论」。两条都不许冒。
+        """
+        return instance_of_verdict(
+            verdict,
+            legacy_map=self._legacy_instance_map(),
+            instances=self._reuse_instance_records(),
+        )
+
     def _stamp_round(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
         """给一条裁决盖上「它属于哪一轮」（返回副本，不改原对象）。
 
         写侧**唯一**的盖戳入口 —— :meth:`record_verdict`、
         :meth:`_record_result`、整层跳过、崩溃恢复都走它，免得三处各写
         一份、各理解一次「轮次未知」。
+
+        盖的不止轮次号，还有**实例号** —— 那是这一轮的身份。
         """
         stamped = dict(verdict)
         stamped[VERDICT_ROUND_FIELD] = self._verdict_round_no()
+        stamped[VERDICT_INSTANCE_FIELD] = self._current_instance()
         return stamped
 
     def _store_verdict(self, vp_id: str, verdict: Dict[str, Any]) -> None:
@@ -3774,25 +3932,35 @@ class VerificationExecutor(BaseExecutor):
         别的轮次真跑出来的结论 —— 那份结论留在裁决表里，延后记号进**本轮
         账本**。读侧按轮次取值（:meth:`collect_verdicts`），所以报告看到的
         仍然是「这一轮还没跑」，而不是上一轮的 PASSED。
+
+        **实例桶**（``_verdicts_by_instance``）是「本轮 / 上一轮」的分界：
+        轮次号会重复，按轮次号分桶会把两轮不同的轮次混进同一个桶。
         """
         entry = dict(verdict)
         round_no = self._verdict_round_of(entry)
         entry[VERDICT_ROUND_FIELD] = round_no
+        instance = self._verdict_instance_of(entry)
+        entry[VERDICT_INSTANCE_FIELD] = instance
         if not keeps_previous_conclusion(self._verdicts.get(vp_id), entry):
             self._verdicts[vp_id] = entry
         self._verdicts_by_round.setdefault(round_no, {})[vp_id] = entry
+        if instance > 0:
+            self._verdicts_by_instance.setdefault(instance, {})[vp_id] = entry
 
     def _current_round_bucket(self) -> Dict[str, Dict[str, Any]]:
         """本轮账本里**确确实实**属于本轮的那一份（不做旧数据兜底）。
 
-        与 :meth:`_current_round_verdicts` 的区别：那一处在本轮一条都没有
-        时会回落到「没有轮次字段的旧结论」（兼容升级前写下的裁决）；这里
-        不回落 —— 「本轮有没有这条」必须答得毫不含糊。
+        按**实例**取：轮次号会重复，按轮次号取会把旧周期同轮号的结论当成
+        本轮的 —— 那样那条验证点就不会被派发（本轮「已经答过」），而它其实
+        还没答过。
 
-        轮次**未知**时（0）：本轮写下的结论都落在「没有轮次字段」的那一份
-        里（``_stamp_round`` 盖的就是 0），所以本轮的那一份就是它 —— 这时
-        回落不是兜底，是唯一说得通的答案。
+        实例**不知道**时（0）：盘上根本没有实例记录（这个计划从没发过实例
+        号），那时唯一说得清的视图就是按轮次号的那一份 —— 那是升级前的
+        口径，只在没有身份可用的计划上用。
         """
+        instance = self._current_instance()
+        if instance > 0:
+            return self._verdicts_by_instance.get(instance) or {}
         current = self._verdict_round_no()
         if current <= 0:
             return self._verdicts_by_round.get(0) or {}
@@ -3804,15 +3972,21 @@ class VerificationExecutor(BaseExecutor):
         只给本轮那一份：本轮没有的验证点**不回落**到历史轮 —— 回落
         等于「上一轮的结论替本轮说话」，那正是这一层要治的病。
 
-        两种兜底，都只在本轮**一条都没有**时生效，绝不把别的轮次混进
-        本轮：
+        按**实例**取（轮次号会重复）：实例已知时，本轮桶为空就是空 ——
+        **不**回落到同轮号的旧结论（旧周期的第 3 轮不是本轮的第 3 轮）。
 
-        * 轮次未知（状态库说「不知道」，调用方也没给）→ 取**最大轮**；
-        * 轮次已知、但表里只有**没有轮次字段**的旧结论（``round`` 0）→
-          取那一份。升级前写下的裁决没有轮次可认，丢掉它就等于把
-          resume 状态一起丢掉（2026-08-25 修的正是这个）；而把它与本轮
-          的结论混在一起，又会复活「上一轮替本轮说话」。
+        实例**不知道**时（盘上从来没有实例记录）退回按轮次号的那一份 ——
+        那是升级前的口径，只在没有身份可用的计划上用。
+
+        轮次**未知**时（状态库说「不知道」，调用方也没给）→ 取**最大轮**。
         """
+        instance = self._current_instance()
+        if instance > 0:
+            bucket = self._verdicts_by_instance.get(instance) or {}
+            return {
+                vp_id: dict(verdict)
+                for vp_id, verdict in bucket.items()
+            }
         current = self._verdict_round_no()
         if current > 0:
             bucket = self._verdicts_by_round.get(current) or {}
@@ -3990,12 +4164,19 @@ class VerificationExecutor(BaseExecutor):
     def _is_current_round_verdict(self, item_id: str) -> bool:
         """这条结论是不是**本轮**的。
 
+        按**实例**说：本轮桶是当前实例的那一份。轮次号会重复 —— 旧周期的
+        第 3 轮与新周期的第 3 轮共用一个轮次号，按轮次号取会把旧周期那条
+        当成本轮的，于是本轮该跑的验证点被跳过。
+
         轮次未知（0）时一律当"是"：不知道轮次时不能凭轮次拒掉任何一条 ——
         那会让整轮什么都不跑。
         """
         current = self._verdict_round_no()
         if current <= 0:
             return True
+        instance = self._current_instance()
+        if instance > 0:
+            return item_id in (self._verdicts_by_instance.get(instance) or {})
         if item_id in self._verdicts_by_round.get(current, {}):
             return True
         verdict = self._verdicts.get(item_id)
@@ -4003,6 +4184,20 @@ class VerificationExecutor(BaseExecutor):
             isinstance(verdict, dict)
             and self._verdict_round_of(verdict) == current
         )
+
+    def _verdict_exists_in_current_instance(self, item_id: str) -> bool:
+        """这条验证点在**当前实例**有没有落过账。
+
+        实例未知时退回按轮次号的那张表（升级前的口径，只在没有身份可用的
+        计划上用）。
+        """
+        instance = self._current_instance()
+        if instance > 0:
+            return item_id in (self._verdicts_by_instance.get(instance) or {})
+        current = self._verdict_round_no()
+        if current <= 0:
+            return item_id in self._verdicts
+        return self._verdict_exists_in_round(item_id, current)
 
     def _verdict_exists_in_round(self, item_id: str, round_no: int) -> bool:
         """这条验证点在**这一轮**有没有结论。
@@ -4026,8 +4221,8 @@ class VerificationExecutor(BaseExecutor):
             and self._verdict_round_of(existing) == round_no
         )
 
-    def _seed_reused_verdicts(self, prev_round: int) -> Set[str]:
-        """把**那一轮**可以复用的结论搬进本轮（返回复用的验证点 id）。
+    def _seed_reused_verdicts(self, prev_instance: int) -> Set[str]:
+        """把**上一个实例**可以复用的结论搬进本轮（返回复用的验证点 id）。
 
         四条判据（全在 :func:`verification_round_scope.may_reuse` 里）：
 
@@ -4036,39 +4231,42 @@ class VerificationExecutor(BaseExecutor):
         3. 本轮变更集与那个范围**不相交**；
         4. 本轮变更集不碰任何**共享面**。
 
-        搬进来的结论以**本轮**的轮次号重新写入，并附
+        搬进来的结论以**本轮**的轮次号与实例号重新写入，并附
         ``reused_from_round=<来源轮号>``：不重新盖戳的话，
         :meth:`_current_round_verdicts` 会把它当历史轮排除 —— 本轮视图里就
         没有它，复用等于没发生。
 
-        任何一条判据答不上来（没有本轮的轮次作用域记录、那一轮没有
-        ``head_sha``、轮次未知、那一轮根本没跑过）→ **一条都不复用**：
+        任何一条判据答不上来（没有本轮的轮次作用域记录、上一轮没有
+        ``head_sha``、轮次未知、上一轮根本没跑过）→ **一条都不复用**：
         全量重跑是安全的一侧。
 
         2026-12-20（缺陷 3）：判据 2（缺范围）**单独**答一次并把原因留下
         （``covers_missing``）—— 缺范围是**计划缺陷**，不能与"范围与变更集
         相交"混成一句"不复用"（见 :meth:`_covers_missing_reason_for_vp`）。
 
-        2026-12-23（缺陷 4）：``prev_round`` 不再是"上一轮"这个固定角色，
-        它是**候选轮次**—— 见 :meth:`_reuse_candidate_rounds`。本方法仍然
-        只搬**一轮**的结论（判据的落地点），"扫哪几轮"由
-        :meth:`_seed_reused_verdicts_for_current_round` 决定。
+        来源是**一个**实例 —— 执行顺序上紧挨着当前轮的那一个（见
+        :meth:`_reuse_previous_instance`）。轮次号不参与：旧周期的第 4 轮与
+        新周期的第 4 轮是**两个**轮次，只有一个是「上一轮」。
         """
         current = self._verdict_round_no()
         if current <= 0:
             # 轮次未知：没有"本轮"可言，复用无从落地。
             return set()
-        if prev_round <= 0 or prev_round == current:
-            # 本轮自己的结论不来自复用；轮次未知也不谈复用。
+        if prev_instance <= 0:
+            # 身份未知：没有"上一轮"可言，复用无从落地。
             return set()
-        previous = self._verdicts_by_round.get(prev_round)
+        if prev_instance == self._current_instance():
+            # 本轮自己的结论不来自复用。
+            return set()
+        previous = self._verdicts_by_instance.get(prev_instance)
         if not previous:
             return set()
-        scope = self._reuse_change_set(prev_round, current)
+        scope = self._reuse_change_set(prev_instance, current)
         if scope is None:
-            # 这一轮没有可用的基线 → 跳过它（安全的一侧）。
+            # 上一轮没有可用的基线 → 不复用（安全的一侧）。
             return set()
         changed, shared_hit = scope
+        prev_round = self._instance_round_of(prev_instance)
 
         reused: Set[str] = set()
         for vp_id, verdict in previous.items():
@@ -4080,6 +4278,9 @@ class VerificationExecutor(BaseExecutor):
                 # 重建的，而装载阶段（``__init__`` → ``_load_or_init_state``）
                 # 那时还读不到它。
                 self._verdicts_by_round.get(current, {}).pop(vp_id, None)
+                self._verdicts_by_instance.get(
+                    self._current_instance(), {}
+                ).pop(vp_id, None)
                 carried = self._verdicts.get(vp_id)
                 if (
                     isinstance(carried, dict)
@@ -4104,7 +4305,7 @@ class VerificationExecutor(BaseExecutor):
             ):
                 continue
             # 2026-12-21（缺陷 2）：本轮**自己**已经得出的结论不许被复用盖掉
-            # —— 复用是「这一轮没跑，拿更早一轮的来」，这一轮跑过的不需要。
+            # —— 复用是「这一轮没跑，拿上一轮实例的来」，这一轮跑过的不需要。
             current_entry = self._current_round_bucket().get(vp_id)
             already_seeded = (
                 isinstance(current_entry, dict)
@@ -4114,6 +4315,7 @@ class VerificationExecutor(BaseExecutor):
                 continue
             seeded = dict(verdict)
             seeded[VERDICT_ROUND_FIELD] = current
+            seeded[VERDICT_INSTANCE_FIELD] = self._current_instance()
             seeded[REUSED_FROM_ROUND_FIELD] = prev_round
             self._store_verdict(vp_id, seeded)
             reused.add(vp_id)
@@ -4124,44 +4326,81 @@ class VerificationExecutor(BaseExecutor):
                 self._persist_reused_verdict(vp_id, seeded)
         if reused:
             logger.info(
-                "[verification_executor] round %s reuses %s verdict(s) from "
-                "round %s (changed=%s)",
-                current, sorted(reused), prev_round, list(changed),
+                "[verification_executor] round %s (instance %s) reuses %s "
+                "verdict(s) from instance %s (round %s, changed=%s)",
+                current, self._current_instance(), sorted(reused),
+                prev_instance, prev_round, list(changed),
             )
         return reused
 
-    def _reuse_candidate_rounds(self, current: int) -> List[int]:
-        """这一轮可以复用结论的**候选轮次** —— 轮号从高到低。
+    def _reuse_previous_instance(self) -> Optional[int]:
+        """**上一轮** —— 执行顺序上紧挨着当前轮的那一个实例。
 
-        2026-12-23（缺陷 4）。来源曾经只有 ``current - 1`` 一轮，于是
-        「轮次计数器被重置」这件事把更早几轮的结论一次性作废：2026-12-23
-        的 content-hub 现场，计数器回到 1，而 2、3 两轮的结论都还在盘上
-        （第 3 轮 42 条全 PASSED）—— 复用判据却只看得见「第 0 轮」，于是
-        42 个验证点全部重派。
+        只有**一个**。轮次号不参与：计数器被重置之后，旧周期的第 4 轮与
+        新周期的第 4 轮共用一个轮次号，而它们是**两轮**不同的轮次 ——
+        只有其中一个是「上一轮」。
 
-        现在来源是**所有**别的轮次（``_verdicts_by_round`` 里全部），按轮号
-        **从高到低**扫：轮号越大的结论离现在越近，先试它。轮号**可以大于**
-        本轮 —— 计数器被重置之后，本轮的编号（1）比盘上已有的轮次（2、3）
-        小，那正是「更早跑出来的东西也该算数」的现场。
-
-        本轮自己（``current``）不在候选里：本轮跑出来的结论不需要复用。
+        没有 → ``None``（第一轮，或身份未知）：不复用，正常重跑。
         """
-        return sorted(
-            (
-                round_no
-                for round_no in self._verdicts_by_round
-                if round_no > 0 and round_no != current
-            ),
-            reverse=True,
-        )
+        current = self._current_instance()
+        if current <= 0:
+            return None
+        records = self._reuse_instance_records()
+        return previous_round_instance(records, current)
 
-    def _reuse_scope_records(self) -> Dict[int, Dict[str, Any]]:
-        """盘上**每一轮**的轮次作用域记录（轮次号 → 那一轮的记录）。"""
+    def _instance_round_of(self, instance: int) -> int:
+        """The round **number** an instance was run under.
+
+        The number is what the ledger and the card read; the identity is the
+        instance.  An instance whose number is not on record (it never wrote
+        a scope record) reads as 0 — "unknown number", not "round 0".
+        """
+        records = self._reuse_instance_records()
+        record = records.get(instance)
+        if isinstance(record, dict):
+            try:
+                number = int(record.get("round"))
+            except (TypeError, ValueError):
+                return 0
+            if number > 0:
+                return number
+        # The verdict that carries the instance knows its own round number.
+        for verdict in (self._verdicts_by_instance.get(instance) or {}).values():
+            if isinstance(verdict, dict):
+                number = self._verdict_round_of(verdict)
+                if number > 0:
+                    return number
+        return 0
+
+    def _reuse_candidate_instances(self, current: int) -> List[int]:
+        """这一轮可以复用结论的**候选实例** —— 至多**一个**。
+
+        「上一轮」= **执行顺序上紧挨着当前轮的那个轮次实例**。轮次号不
+        参与：计数器被重置之后，旧周期的第 4 轮与新周期的第 4 轮共用一个
+        轮次号，而它们是**两轮**不同的轮次 —— 只有其中一个是「上一轮」。
+
+        所以来源**不是**「所有 ≠ current 的轮次按轮号倒序挑第一个」：那样
+        旧周期的结论会被当成本轮的来源，本轮该重跑的验证点会被旧结论顶掉
+        （2026-12-24 的 content-hub 现场：VP-038 在新一轮是 FAILED，却被旧
+        周期第 3 轮的 PASSED 顶成「本轮已判」，于是它根本没被派发）。
+
+        没有上一轮（第一轮，或身份未知）→ 空列表：一条都不复用。
+        """
+        previous = self._reuse_previous_instance()
+        if previous is None or previous <= 0:
+            return []
+        return [previous]
+
+    def _reuse_instance_records(self) -> Dict[int, Dict[str, Any]]:
+        """盘上**每一个轮次实例**的作用域记录（实例号 → 那一轮的记录）。
+
+        这才是判据用的表：实例号是身份，轮次号只是记录里的一个属性。
+        """
         try:
-            return load_round_scopes(self.plan_dir)
+            return load_round_instances(self.plan_dir)
         except Exception:  # noqa: BLE001 -- 读不到记录不是致命的
             logger.warning(
-                "[verification_executor] the round scopes could not be read "
+                "[verification_executor] the round instances could not be read "
                 "(plan_id=%s) — no conclusion is reused",
                 self.plan_id,
             )
@@ -4172,26 +4411,21 @@ class VerificationExecutor(BaseExecutor):
         candidate: int,
         records: Dict[int, Dict[str, Any]],
     ) -> Optional[str]:
-        """候选轮次测量的那个 commit。
+        """候选**实例**测量的那个 commit。
 
-        两条来源，按这个顺序：
+        只有一条来源：候选实例**自己**的记录里的 ``head_sha``。
 
-        * 候选轮次**自己**的记录里的 ``head_sha``；
-        * **下一轮**记录里的 ``prev_head_sha`` —— 那是同一个 commit，只是
-          由后一轮记下来的（下一轮知道上一轮测的是哪棵树）。
+        没有 → ``None`` = 不知道 = 这个候选**跳过**（安全的一侧）。不知道
+        基线就不该拿它的结论说事 —— 那比"重跑"危险得多。
 
-        两条都没有 → ``None`` = 不知道 = 这个候选轮次**跳过**（安全的一侧）。
+        刻意**不**拿更早的实例的 commit 来顶：那算出来的变更集更宽、判定更
+        保守，但一条结论要成立，靠的是它**自己**测的那棵树。
         """
         own = records.get(candidate)
         if isinstance(own, dict):
             head = own.get("head_sha")
             if isinstance(head, str) and head.strip():
                 return head.strip()
-        following = records.get(candidate + 1)
-        if isinstance(following, dict):
-            prev = following.get("prev_head_sha")
-            if isinstance(prev, str) and prev.strip():
-                return prev.strip()
         return None
 
     def _candidate_change_set(
@@ -4200,27 +4434,29 @@ class VerificationExecutor(BaseExecutor):
         current: int,
         records: Dict[int, Dict[str, Any]],
     ) -> Optional[Tuple[Tuple[str, ...], bool]]:
-        """候选轮次的结论要对着**哪个变更集**判。
+        """候选**实例**的结论要对着**哪个变更集**判。
 
         两份，缺一不可：
 
-        * **盘上记着的**那些轮次（候选之后跑过的轮次）的变更集。这与老口径
-          同一份：当候选就是 ``current - 1`` 时，它恰好是本轮自己那条记录
-          里的 ``changed`` —— 普通场景（只有上一轮有结论）的结果因此**完全
+        * **盘上记着的**那些实例（候选之后跑过的）的变更集。这与老口径
+          同一份：当候选就是上一轮时，它恰好是本轮自己那条记录里的
+          ``changed`` —— 普通场景（只有上一轮有结论）的结果因此**完全
           不变**。
-        * **现场算出来的**那份：从候选轮次自己记下的 commit 到**当前 HEAD**
+        * **现场算出来的**那份：从候选实例自己记下的 commit 到**当前 HEAD**
           的 diff ∪ 工作区的脏文件（:func:`verification_round_scope.changed_files`
           —— 口径只有这一处）。结论要现在还算数，就得看从它那棵树到现在这
           棵树之间改了什么。
 
-        候选轮次没有可知的 commit → ``None``（跳过这个候选轮次）。
+        候选实例没有可知的 commit → ``None``（跳过这个候选）。
         """
         head = self._candidate_head_sha(candidate, records)
         if not head:
             return None
         recorded: List[str] = []
-        for round_no, record in records.items():
-            if round_no <= candidate:
+        for instance, record in records.items():
+            if instance <= candidate:
+                # 实例号就是执行顺序 —— 比候选早的那些轮次测的是更早的树，
+                # 它们的变更集与「从候选那棵树到现在」无关。
                 continue
             raw = record.get("changed") if isinstance(record, dict) else None
             for path in (raw or ()):
@@ -4241,25 +4477,28 @@ class VerificationExecutor(BaseExecutor):
         self,
         current: int,
     ) -> Dict[int, Optional[Tuple[Tuple[str, ...], bool]]]:
-        """每个候选轮次的变更集（算一次，全轮共用）。
+        """每个候选**实例**的变更集（算一次，全轮共用）。
 
-        算一次是因为它贵：现场那份要问 git。缓存的键是（轮次号，候选轮次
-        列表）—— 候选列表变了（又装载进了一轮的结论）缓存就作废。
+        算一次是因为它贵：现场那份要问 git。缓存的键是（当前**实例**、轮次号、
+        候选实例列表）—— 身份是实例：两个轮次号相同的实例是两个不同的轮次，
+        键里没有实例就可能让其中一个拿到另一个的变更集。
         """
-        candidates = tuple(self._reuse_candidate_rounds(current))
+        candidates = tuple(self._reuse_candidate_instances(current))
+        instance = self._current_instance()
         cached = getattr(self, "_reuse_change_sets_cache", None)
         if (
             isinstance(cached, tuple)
-            and len(cached) == 3
-            and cached[0] == current
-            and cached[1] == candidates
+            and len(cached) == 4
+            and cached[0] == instance
+            and cached[1] == current
+            and cached[2] == candidates
         ):
-            return cached[2]
-        records = self._reuse_scope_records()
+            return cached[3]
+        records = self._reuse_instance_records()
         sets: Dict[int, Optional[Tuple[Tuple[str, ...], bool]]] = {}
         for candidate in candidates:
             sets[candidate] = self._candidate_change_set(candidate, current, records)
-        self._reuse_change_sets_cache = (current, candidates, sets)
+        self._reuse_change_sets_cache = (instance, current, candidates, sets)
         return sets
 
     def _reuse_change_set(
@@ -4267,29 +4506,27 @@ class VerificationExecutor(BaseExecutor):
         candidate: int,
         current: int,
     ) -> Optional[Tuple[Tuple[str, ...], bool]]:
-        """一个候选轮次的变更集（``None`` = 这个候选轮次跳过）。"""
+        """一个候选实例的变更集（``None`` = 这个候选跳过）。"""
         return self._reuse_change_sets(current).get(candidate)
 
     def _seed_reused_verdicts_for_current_round(self) -> Set[str]:
-        """按当前轮次复用**更早各轮**的结论。
+        """复用**上一轮**（上一个实例）的结论。
 
-        2026-12-23（缺陷 4）。来源曾经只有「上一轮」一轮
-        （``current - 1``），而「上一轮」在计数器被重置之后根本不是「更早
-        跑出来的东西」—— 第 1 轮看不到第 2、3 轮的结论，于是那些结论全部
-        作废、全部重派。
+        来源只有**一个** —— 执行顺序上紧挨着当前轮的那个实例
+        （:meth:`_reuse_previous_instance`）。判据一个字都没改，改的只是
+        「去哪一轮找」：轮次号不参与，因为计数器被重置之后同一个轮次号
+        指着**两轮**不同的轮次。
 
-        现在扫的是**所有**别的轮次（:meth:`_reuse_candidate_rounds`），按轮号
-        从高到低：每条验证点取**第一个**通过判据的轮次作为它的来源，判据
-        一个字都没改。
+        没有上一轮 → 一条都不复用（正常重跑）。
         """
         current = self._verdict_round_no()
         if current <= 0:
             # 轮次未知：没有"本轮"可言，复用无从落地。
             return set()
-        reused: Set[str] = set()
-        for candidate in self._reuse_candidate_rounds(current):
-            reused |= self._seed_reused_verdicts(candidate)
-        return reused
+        previous = self._reuse_previous_instance()
+        if previous is None:
+            return set()
+        return self._seed_reused_verdicts(previous)
 
     # ------------------------------------------------------------------
     # 复用判断（reuse preflight）—— 一个归一化的轮级阶段
@@ -4334,18 +4571,25 @@ class VerificationExecutor(BaseExecutor):
         ``no_previous_round``）—— 「没判」与「判了，一条都没复用」是两件事，
         前者读起来像坏了。
 
-        2026-12-23（缺陷 4）：``prev_round`` 留作**兼容字段** —— 它的值仍是
-        「本轮 − 1」（没有更早的轮次时是 0），但它**不再**是「结论来自哪一轮」
-        的答案：来源轮次现在逐条写在 ``decisions[].reused_from_round`` 里
-        （一个验证点可能来自第 4 轮，另一个来自第 2 轮）。
+        2026-12-23（缺陷 4）：``prev_round`` 是**上一轮实例的轮次号** —— 它
+        回答的是「上一轮是第几轮」，而**不是**「结论来自哪一轮」的答案：
+        来源轮次逐条写在 ``decisions[].reused_from_round`` 里。
+
+        没有上一轮（第一轮，或身份未知）时它是 0。
         """
         current = self._verdict_round_no()
-        prev_round = current - 1 if current > 1 else 0
+        previous_instance = self._reuse_previous_instance()
+        prev_round = (
+            self._instance_round_of(previous_instance)
+            if previous_instance is not None
+            else 0
+        )
 
-        # 复用本身：判据一个字都没改，只是现在扫的候选轮次多了。
+        # 复用本身：判据一个字都没改，只是来源从「所有轮次」收回到
+        # 「上一轮那一个实例」。
         reused = self._seed_reused_verdicts_for_current_round()
 
-        candidates = self._reuse_candidate_rounds(current)
+        candidates = self._reuse_candidate_instances(current)
         current_bucket = self._current_round_bucket()
         # 2026-12-24: 每条验证点**现在**的定义指纹 —— 「本轮已经判过它」
         # 要问的是「它判的是不是现在这条定义」。算一次，全轮共用。
@@ -4462,9 +4706,8 @@ class VerificationExecutor(BaseExecutor):
         状态已是 PASSED、范围齐全、也没命中共享面 —— 于是内核说不复用，
         就只可能是范围与变更集相交。口径只有一份，不会分叉。
 
-        2026-12-23（缺陷 4）：候选轮次是**所有**别的轮次，按轮号**从高到低**
-        扫，第一个通过判据的轮次就是这条验证点的来源。判据本身一个字都没改
-        —— 改的只是「去哪些轮次找」，以及「每条验证点可以来自不同的轮次」。
+        2026-12-23（缺陷 4）：候选是**上一轮那一个实例**。判据本身一个字都没改
+        —— 改的只是「去哪一轮找」。
 
         2026-12-24: **本轮自己已经判过的**验证点先答。那一条判断原来写
         在候选轮次的循环**里面** —— 于是它只在「某个更早的轮次把四条判据
@@ -4477,6 +4720,13 @@ class VerificationExecutor(BaseExecutor):
         所以这条判断挪到最前面：本轮自己得出的结论**先**说话，既不被
         更早一轮的复用盖掉，也不会被误说成「要重跑」。定义指纹变了的那
         几条不算数 —— 它们判的是另一条定义（:meth:`_definition_still_matches`）。
+
+        **「本轮」按实例说**：本轮桶是**当前实例**的那一份（:meth:`_current_round_bucket`）。
+        轮次号会重复 —— 旧周期的第 3 轮与新周期的第 3 轮共用一个轮次号，
+        却不共用一个实例；按轮次号取桶，旧周期那条 PASSED 会被当成本轮
+        已经答过，那条验证点于是**不被派发**（2026-12-24 的 content-hub
+        现场：VP-038 在新一轮是 FAILED，却被旧周期第 3 轮的 PASSED 顶成
+        「本轮已判」，于是它根本没跑）。
         """
         # 本轮自己已经得出的结论 —— 不派发，也不复用。
         #
@@ -4494,7 +4744,7 @@ class VerificationExecutor(BaseExecutor):
             return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
 
         if current <= 0 or not candidates:
-            # 没有本轮，或没有更早的轮次。
+            # 没有本轮，或没有上一轮。
             return "rerun", REUSE_REASON_NO_PREVIOUS_ROUND, None
 
         scope_reason: Optional[str] = None
@@ -4502,12 +4752,12 @@ class VerificationExecutor(BaseExecutor):
         for candidate in candidates:
             scope = self._reuse_change_set(candidate, current)
             if scope is None:
-                # 这个候选轮次没有可知的基线 → 跳过它（安全的一侧）。
+                # 这个候选实例没有可知的基线 → 跳过它（安全的一侧）。
                 scope_reason = scope_reason or REUSE_REASON_NO_ROUND_SCOPE
                 continue
             changed, shared_hit = scope
-            # 那一轮的裁决表里没有这条。
-            verdict = self._verdicts_by_round.get(candidate, {}).get(vp_id)
+            # 上一轮那一实例的裁决表里没有这条。
+            verdict = self._verdicts_by_instance.get(candidate, {}).get(vp_id)
             if not isinstance(verdict, dict):
                 verdict_reason = verdict_reason or REUSE_REASON_PREV_VERDICT_MISSING
                 continue
@@ -4544,7 +4794,13 @@ class VerificationExecutor(BaseExecutor):
             # 方法头）：它必须先说，否则「本轮答过、更早的轮次答不上来」
             # 的那几条会被说成「要重跑」（2026-12-24）。
             if vp_id in reused:
-                return "reused", REUSE_REASON_REUSED_FROM_ROUND, candidate
+                # 来源报的是**轮次号**（账本与卡片读的是它），身份是实例号 ——
+                # 两者说的是同一件事，轮次号是给人看的那个。
+                return (
+                    "reused",
+                    REUSE_REASON_REUSED_FROM_ROUND,
+                    self._instance_round_of(candidate),
+                )
             # 到这里判据全都成立却没复用 —— 只可能是本轮已经落过账。
             return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
         # 一轮都没通过：说出**为什么**。轮次有结论但答不上来（缺范围 / 状态
@@ -4625,6 +4881,7 @@ class VerificationExecutor(BaseExecutor):
                 DEFINITION_FINGERPRINT_FIELD, "",
             ),
             VERDICT_ROUND_FIELD: verdict.get(VERDICT_ROUND_FIELD, 0),
+            VERDICT_INSTANCE_FIELD: verdict.get(VERDICT_INSTANCE_FIELD, 0),
             COVERS_PATHS_FIELD: list(verdict.get(COVERS_PATHS_FIELD) or []),
             REUSED_FROM_ROUND_FIELD: verdict.get(REUSED_FROM_ROUND_FIELD, 0),
         }
@@ -4845,6 +5102,7 @@ class VerificationExecutor(BaseExecutor):
         """
         self._verdicts = {}
         self._verdicts_by_round = {}
+        self._verdicts_by_instance = {}
         for vp_id, verdict in entries:
             if not isinstance(verdict, dict):
                 continue
@@ -4873,6 +5131,31 @@ class VerificationExecutor(BaseExecutor):
                 if isinstance(verdict, dict):
                     entry = dict(verdict)
                     entry.setdefault(VERDICT_ROUND_FIELD, round_no)
+                    bucket.setdefault(vp_id, entry)
+
+    def _adopt_loaded_instances(self, raw: Any) -> None:
+        """装载轮次**实例**作用域表（``{实例: {vp_id: 裁决}}``）。
+
+        这张表是「本轮 / 上一轮」的分界：轮次号会重复，按轮次号分桶会把
+        旧周期同轮号的结论混进本轮桶 —— 那样那条验证点就不会被派发。
+
+        表里的实例号就是**它自己的身份**：条目上盖同一个戳，桶里的东西才
+        带着「我属于哪一轮实例」。
+        """
+        if not isinstance(raw, dict):
+            return
+        for instance_key, verdicts in raw.items():
+            try:
+                instance = int(instance_key)
+            except (TypeError, ValueError):
+                continue
+            if instance < 0 or not isinstance(verdicts, dict):
+                continue
+            bucket = self._verdicts_by_instance.setdefault(instance, {})
+            for vp_id, verdict in verdicts.items():
+                if isinstance(verdict, dict):
+                    entry = dict(verdict)
+                    entry.setdefault(VERDICT_INSTANCE_FIELD, instance)
                     bucket.setdefault(vp_id, entry)
 
     # Round isolation (2026-11-02)
@@ -5566,7 +5849,7 @@ class VerificationExecutor(BaseExecutor):
         current = self._verdict_round_no()
         if current <= 0:
             return vp_id in self._verdicts
-        return self._verdict_exists_in_round(vp_id, current)
+        return self._verdict_exists_in_current_instance(vp_id)
 
     def _mark_layer_deferred(
         self,
@@ -5637,8 +5920,8 @@ class VerificationExecutor(BaseExecutor):
             ):
                 # 本轮真跑出来的结论：不许被一条延后记录顶掉。
                 continue
-            if not refresh and self._verdict_exists_in_round(
-                item_id, current_round
+            if not refresh and self._verdict_exists_in_current_instance(
+                item_id
             ):
                 # 本轮已经落过账 —— 同一轮内不覆盖既有结论。
 

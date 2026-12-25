@@ -3842,6 +3842,28 @@ def start_verification(
         # through the authority.  It is not the executor: the executor
         # is the process, and killing the round kills THAT.
         try:
+            # 这一轮的**轮次实例** —— 它就是这一轮的身份。轮次号会被重置
+            # 归零，所以它不能当身份：交接（交给 worker 的结论）与复用判据
+            # 都按实例说话，父侧不把实例号发下去，worker 就分不出「上一轮」
+            # 是哪一轮。
+            #
+            # ``resumed`` 回答的是「这一轮是不是**续跑**同一轮实例」—— 续跑的
+            # 那一轮沿用它已经有的实例号，它被打断前跑出来的那部分仍然是**它
+            # 自己的**。这不是 ``round_number > 1``：一个全新的第 2 轮就是
+            # 一个全新的轮次，不管它的号是几。
+            try:
+                from verification_round_scope import allocate_round_instance
+
+                round_instance = allocate_round_instance(
+                    plan_dir, next_round, resume=bool(resumed),
+                )
+            except Exception:  # noqa: BLE001 — 发不出实例号不是致命的
+                _server.logger.warning(
+                    "[verification] the round instance could not be allocated "
+                    "(plan=%s, round=%s) — the round runs without an instance",
+                    plan_id, next_round,
+                )
+                round_instance = 0
             handle = spawn_verification_round(
                 plan_id, plan_dir, project_dir,
                 epoch=round_epoch,
@@ -3852,6 +3874,8 @@ def start_verification(
                 force=force_verify,
                 resumed=resumed,
                 stage_handle=round_stage,
+                round_instance=round_instance,
+                continue_instance=bool(resumed),
             )
         except Exception as exc:  # noqa: BLE001 — a refused start is a 409
             _server.logger.exception(
@@ -3999,10 +4023,43 @@ def start_verification(
             # up where the interruption left off instead of redoing
             # the round from scratch. A round that is NOT a resume
             # keeps the old rule: only round > 1 inherits the cache.
+            #
+            # 2026-12-25 (review record F1): 这一轮**自己**的实例号在
+            # 这里发下来，口径与 delegated 路（上面那处）一致。
+            #
+            # 为什么必须发：``resume`` 答的是「沿用裁决缓存吗」（verdict
+            # cache 的语义），**不**答「这一轮是不是续跑同一轮实例」。一个
+            # 全新的第 2 轮就是一轮全新的轮次，不管它的号是几 —— 于是
+            # ``resume=(resumed or next_round > 1)`` 为真的那一支**不**能
+            # 被当成「续跑同一实例」。
+            #
+            # 不发实例号的后果（review 记录的现场）：reset 之后旧周期的
+            # 实例还在盘上，本轮若不自己发号，agent 侧按 ``resume=True``
+            # 去取「同一轮次号已有的实例」，取到的是**旧周期第 2 轮**的
+            # 实例 → 它的「上一轮」是旧周期第 1 轮 → 旧周期那条 PASSED
+            # 进了本轮桶 → ``already_concluded_this_round`` → 那条验证点
+            # **不被派发**（2026-12-24 content-hub 现场换了条路复现）。
+            #
+            # 发号用的 ``resume`` 只由「这一轮是不是真续跑」回答 —— 也就是
+            # ``resumed``；``next_round > 1`` 不参与。
+            try:
+                from verification_round_scope import allocate_round_instance
+
+                round_instance = allocate_round_instance(
+                    plan_dir, next_round, resume=bool(resumed),
+                )
+            except Exception:  # noqa: BLE001 — 发不出实例号不是致命的
+                _server.logger.warning(
+                    "[verification] the round instance could not be allocated "
+                    "(plan=%s, round=%s) — the round runs without an instance",
+                    plan_id, next_round,
+                )
+                round_instance = 0
             report = orch.start_verification_cycle(
                 round_number=next_round,
                 force=force_verify,
                 resume=(resumed or next_round > 1),
+                round_instance=round_instance,
             )
             result = orch.check_cycle_conditions(report, round_number=next_round)
             _status = result.get("status", "failed")
@@ -7480,6 +7537,8 @@ def _write_worker_resume_verdicts(
     round_number: int,
     *,
     include_current_round: bool = False,
+    round_instance: int = 0,
+    plan_dir: Any = None,
 ) -> Optional[str]:
     """Write the handed-over verdicts beside the worker's sandbox DB.
 
@@ -7491,42 +7550,25 @@ def _write_worker_resume_verdicts(
     copy itself: the parent reads the copy here and writes it to a JSON
     sidecar the worker's :class:`verification_worker.FactVerifRepo` loads.
 
-    交接着**两样**东西（2026-12-21，缺陷 2）：
+    交接着**两样**东西：
 
-    * **更早几轮**的结论 —— 每一轮的那一份，各自带它自己的轮次号。它们是
-      **跨轮复用**的输入：执行器要按轮入桶，才读得到「上一轮那一个桶」。
+    * **上一轮实例**的结论 —— 执行顺序上紧挨着当前轮的那一个实例
+      （:func:`verification_round_scope.previous_round_instance`）。它们是
+      **跨轮复用**的输入：执行器按实例入桶，才读得到「上一轮那一个桶」。
       少了一样，复用判据永远读到空桶，``reused_from_round`` 恒为 0。
-    * **本轮**的结论 —— 只在**续跑**时给（``include_current_round``）：续跑
-      的是被中断的那一轮，它自己已经跑出来的那部分必须回到它手里，否则它
-      把跑过的再跑一遍。一轮**不是**续跑时它自己什么都还没跑，本轮的那一
-      份它没有。
+    * **本轮实例**的结论 —— 只在**续跑**时给（``include_current_round``）：
+      续跑的是被中断的那一轮，它自己已经跑出来的那部分必须回到它手里，
+      否则它把跑过的再跑一遍。一轮**不是**续跑时它自己什么都还没跑，
+      本轮的那一份它没有。
 
-    轮次号**原样保留**：它是「哪条属于哪一轮」的钥匙，盖成当前轮，上一轮
-    的结论就分不出来了（它会看起来像这一轮自己跑出来的）。
+    **按实例筛，不按轮次号筛。** 轮次计数器可以被 ``reset_rounds`` 重置：
+    重置之后同一个轮次号指着**两轮**不同的轮次（2026-12-24 的 content-hub
+    现场：旧周期的第 4 轮与新周期的第 4 轮共用一个轮次号）。按轮次号筛，
+    旧周期那条 PASSED 就会被当成「本轮已判」交出去，于是本轮该跑的验证点
+    根本没被派发。
 
-    交出去的是**除本轮之外**的每一轮（2026-12-24）
-    --------------------------------------------
-    轮次计数器可以被 ``reset_rounds`` **重置**：重置之后本轮的编号（1）比
-    盘上已有的轮次（2、3、4）**小**。于是「轮号大于本轮 = 更晚」的读法
-    在重置之后是反的 —— 那些轮次是**更早跑出来**的结论。
-
-    这里的口径因此与执行器那一侧一致
-    （``verification_executor._reuse_candidate_rounds``：候选轮次是**所有
-    ≠ current** 的轮次，按轮号降序扫）：
-
-    * 轮次读不出来 / 读出来是 0 → 分不出它属于哪一轮，**不交出去**；
-    * 本轮自己（``round == wanted_round``）→ 一轮**不是**续跑时**不交出去**
-      （它自己什么都还没跑，本轮的那一份它没有）；续跑时交出去
-      （``include_current_round=True``：续跑的是被中断的那一轮，它自己
-      已经跑出来的那部分必须回到它手里）；
-    * **其余每一轮**（轮号比本轮小**或**比本轮大）→ **全部交出去**，
-      各自保留它原来的轮次戳与同轮最新一条。
-
-    丢掉的不是「更晚的结论」，是**复用判据的输入**：交接侧把比当前轮大
-    的轮次丢掉，执行器的轮次作用域表里就只剩本轮那一个桶，每一条验证点
-    都判成 ``no_previous_round`` —— 复用恒为 0，整轮全量重派
-    （2026-12-24 content-hub 现场：50 个验证点全部重派，而盘上第 3、4 轮
-    各有 42 条 PASSED 的结论）。
+    每条交出去的条目都带着它自己的**实例号**（``instance``）—— worker 侧
+    按它入桶，两边对「这条结论属于哪一轮」不会各答一个。
 
     Returns the sidecar path, or ``None`` when there is nothing to hand
     over (no sandbox, no row, or the read/write failed) — the round then
@@ -7560,47 +7602,73 @@ def _write_worker_resume_verdicts(
     else:
         entries = []
 
-    wanted_round = int(round_number or 0)
-    # (轮次, vp) → 那一条。**按轮次**分开存：同一个 VP 在两轮各有一条
+    # 盘上的轮次**实例** —— 「上一轮」与「本轮」都是按它说的。
+    try:
+        from verification_round_scope import (
+            instance_of_verdict,
+            legacy_round_instances,
+            load_round_instances,
+            previous_round_instance,
+        )
+    except Exception:  # noqa: BLE001 — 读不到口径不是致命的
+        _server.logger.exception(
+            "[verification] the round instance helpers could not be loaded",
+        )
+        return None
+
+    instances: Dict[int, Dict[str, Any]] = {}
+    legacy_map: Dict[int, int] = {}
+    if plan_dir is not None:
+        try:
+            instances = load_round_instances(plan_dir)
+            legacy_map = legacy_round_instances(plan_dir)
+        except Exception:  # noqa: BLE001 — 读不到记录不是致命的
+            _server.logger.warning(
+                "[verification] the round instances could not be read for "
+                "the worker (plan_id=%s)",
+                plan_id,
+            )
+
+    current_instance = int(round_instance or 0)
+    previous_instance = 0
+    if current_instance > 0:
+        found = previous_round_instance(instances, current_instance)
+        previous_instance = int(found or 0)
+
+    # (实例, vp) → 那一条。**按实例**分开存：同一个 VP 在两轮各有一条
     # 结论时，两条都要留着 —— 复用判据要的正是「上一轮那一条」。
     latest: Dict[Tuple[int, str], Dict[str, Any]] = {}
     for entry in entries:
-        try:
-            entry_round = int(entry.get("round"))
-        except (TypeError, ValueError):
-            continue
-        if entry_round <= 0:
-            # 轮次读不出来 / 读出来是 0 → 分不出它属于哪一轮，不交出去。
-            continue
-        if entry_round == wanted_round and not include_current_round:
-            continue
-        # 轮次号**大于**当前轮的那几条**也交出去**（2026-12-24）。
-        #
-        # 旧口径是「比当前轮晚 → 不是更早的结论 → 丢掉」。那个假设在
-        # 轮次计数器被 ``reset_rounds`` 重置之后就不成立了：计数器回到 1，
-        # 而盘上留着第 2、3、4 轮的结论 —— 那些是**更早跑出来**的东西，
-        # 轮号大只是因为计数器被重置过。
-        #
-        # 执行器那一侧的口径早就是「所有 ≠ current 的轮次」
-        # （``verification_executor._reuse_candidate_rounds``，2026-12-23
-        # 缺陷 4）：轮号从高到低扫，轮号可以大于本轮。交接侧这里丢轮，
-        # 等于把执行器要的输入在**交给它之前**就杀掉了 —— worker 的
-        # 跨轮历史为空 → 轮次作用域表里没有别的轮 → 复用判据每一条都
-        # 判成 ``no_previous_round`` → 复用恒为 0（2026-12-24
-        # content-hub 现场：50 个验证点全量重派）。
-        #
-        # 所以这里与那一侧对齐：**除本轮自己之外**的每一轮都交出去，
-        # 各自保留它原来的轮次戳与同轮最新一条。
         vp_id = str(entry.get("vp_id") or "")
         if not vp_id:
+            continue
+        instance = instance_of_verdict(
+            entry, legacy_map=legacy_map, instances=instances,
+        )
+        if instance <= 0:
+            # 分不出它属于哪一轮 → 不交出去（安全的一侧：这一轮重跑，
+            # 而不是拿一条身份不明的结论替本轮说话）。
+            continue
+        if instance == previous_instance:
+            pass
+        elif instance == current_instance and include_current_round:
+            # 续跑的这一轮：它自己已经跑出来的那部分必须回到它手里。
+            pass
+        else:
+            # 既不是上一轮，也不是（续跑时的）本轮 → 不交出去。
             continue
         # Within one round a later verdict replaces an earlier one
         # (``keeps_previous_conclusion`` only protects a cross-round
         # DEFERRED from replacing a conclusion).  The executor hydrates
         # one final state per VP, so the latest one is the whole answer.
-        key = (entry_round, vp_id)
+        key = (instance, vp_id)
         latest.pop(key, None)
-        latest[key] = dict(entry)
+        handed = dict(entry)
+        # 条目带上它自己的**实例号** —— worker 侧按它入桶，两边对「这条结论
+        # 属于哪一轮」不会各答一个。旧数据没有这个字段时由上面那张翻译表
+        # 补上；补不上的（0）不交出去。
+        handed["instance"] = instance
+        latest[key] = handed
 
     sidecar = Path(sandbox_db).parent / _WORKER_RESUME_VERDICTS_FILENAME
     try:
@@ -7629,6 +7697,7 @@ def _verification_worker_env(
     tool: Optional[str] = None,
     force: bool = False,
     resume: bool = False,
+    round_instance: int = 0,
     auto_fix: bool = True,
     runner: Optional[str] = None,
     state_db_path: Optional[str] = None,
@@ -7665,6 +7734,9 @@ def _verification_worker_env(
         _worker.ENV_AUTO_FIX: "1" if auto_fix else "0",
         _worker.ENV_FORCE: "1" if force else "0",
         _worker.ENV_RESUME: "1" if resume else "0",
+        # 轮次**实例** —— 这一轮的身份。轮次号会被 ``reset_rounds`` 归零，
+        # 所以它不能当身份：worker 侧要靠它分出「本轮」与「上一轮」。
+        _worker.ENV_ROUND_INSTANCE: str(int(round_instance or 0)),
         _worker.ENV_SEQ_START: str(int(seq_start or 0)),
         "PYTHONUNBUFFERED": "1",
     }
@@ -7705,6 +7777,8 @@ def spawn_verification_worker(
     tool: Optional[str] = None,
     force: bool = False,
     resume: bool = False,
+    round_instance: int = 0,
+    continue_instance: bool = False,
     auto_fix: bool = True,
     runner: Optional[str] = None,
     stage_handle: Optional[Any] = None,
@@ -7728,7 +7802,14 @@ def spawn_verification_worker(
     # 结论，但**更早几轮**的结论必须到达它，否则跨轮复用读不到任何东西。
     # 本轮的那一份只在续跑时给（续跑的是被中断的那一轮）。
     resume_verdicts = _write_worker_resume_verdicts(
-        sandbox, plan_id, round_number, include_current_round=resume,
+        sandbox,
+        plan_id,
+        round_number,
+        # 交接里带不带「本轮自己已经跑出来的那部分」——那是**续跑**才有的
+        # 东西。一轮**不是**续跑时它自己什么都还没跑，本轮的那一份它没有。
+        include_current_round=continue_instance,
+        round_instance=round_instance,
+        plan_dir=plan_dir,
     )
     # 2026-11-20 (VP-013): the fact channel is one file per plan and it
     # accumulates.  The child continues the history from where it
@@ -7753,6 +7834,7 @@ def spawn_verification_worker(
         tool=tool,
         force=force,
         resume=resume,
+        round_instance=round_instance,
         auto_fix=auto_fix,
         runner=runner,
         state_db_path=sandbox,
@@ -8455,6 +8537,8 @@ def spawn_verification_round(
     resumed: bool = False,
     stage_handle: Optional[Any] = None,
     runner: Optional[str] = None,
+    round_instance: int = 0,
+    continue_instance: bool = False,
 ) -> Any:
     """Start the round's executor and return its handle.
 
@@ -8466,6 +8550,13 @@ def spawn_verification_round(
     and nothing else.  The process is the answer to "is the round
     running?"; a status string beside it would be a second answer, and
     the second answer is the one that goes stale.
+
+    ``round_instance`` is the round's **identity** - the round number is
+    not one (the counter can be reset back to 1, so the same number then
+    names two different rounds).  The worker needs it to tell "this
+    round" from "the previous one"; ``continue_instance`` says whether
+    this round **continues** an interrupted one, so the conclusions it
+    reached before the interruption stay its own.
     """
     handle = spawn_verification_worker(
         plan_id, plan_dir, project_dir,
@@ -8478,6 +8569,8 @@ def spawn_verification_round(
         resume=resumed,
         stage_handle=stage_handle,
         runner=runner,
+        round_instance=round_instance,
+        continue_instance=continue_instance,
     )
     # 2026-12-22: the **pump cursor** starts on the handle.
     #
@@ -8555,6 +8648,8 @@ def run_verification_round_in_child(
     epoch: Optional[int] = None,
     runner: Optional[str] = None,
     budget_seconds: Optional[float] = None,
+    round_instance: int = 0,
+    continue_instance: bool = False,
 ) -> Dict[str, Any]:
     """Run ONE verification round in a child process, and report it.
 
@@ -8603,6 +8698,8 @@ def run_verification_round_in_child(
         force=force,
         resume=resumed,
         runner=runner or verification_worker.ROUND_RUNNER,
+        round_instance=round_instance,
+        continue_instance=continue_instance,
     )
     verification_round_stage.mark_stage(
         plan_dir, plan_id, "spawned",

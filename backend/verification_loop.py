@@ -12355,6 +12355,8 @@ def _dispatch_round_in_child(
     tool_type: Optional[str],
     round_token: str,
     runner: Optional[str] = None,
+    round_instance: int = 0,
+    continue_instance: bool = False,
 ) -> Any:
     """Run the round in a **child process** and wait for its exit fact.
 
@@ -12394,6 +12396,8 @@ def _dispatch_round_in_child(
         token=token,
         epoch=epoch,
         runner=runner,
+        round_instance=round_instance,
+        continue_instance=continue_instance,
     ) or {}
     status = str(outcome.get("status") or "")
     exit_code = outcome.get("exit_code")
@@ -12470,6 +12474,7 @@ def _dispatch_verification_round(
     project_dir: Optional[Path] = None,
     tool_type: Optional[str] = None,
     round_token: str = "",
+    continue_instance: bool = False,
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     """Run ONE verification round while holding the plan's round lease.
 
@@ -12501,12 +12506,41 @@ def _dispatch_verification_round(
     gives up.  It is a parameter so a caller (and a test) can ask for
     the refusal without waiting out the production window.
 
+    ``continue_instance`` says whether this round **continues** an
+    interrupted one.  It is the answer to "is this the same round as the
+    one that was cut short?" — and it is the answer that decides whether
+    the round keeps the instance it already had (so the conclusions it
+    reached before the interruption stay **its own**) or takes a fresh
+    one.  It is NOT ``round_num > 1``: a brand new round 2 is a brand new
+    round, whatever its number says.
+
     """
     lease, conflict = _acquire_verification_round_lease(
         plan_dir, wait_seconds=wait_seconds,
     )
     if conflict is not None:
         return None, conflict
+    # 这一轮的**轮次实例** —— 它就是这一轮的身份。轮次号会被重置归零，
+    # 所以它不能当身份：这里发下来的实例号才是「本轮」与「上一轮」的
+    # 分界（轮次作用域记录、裁决的归属、复用判据的来源都按它说）。
+    #
+    # 发号在**拿到租约之后**：一个被租约拒绝的轮次没有跑过，不该在盘上
+    # 留下一个实例 —— 那个实例会变成下一轮的「上一轮」，而它一条结论都没有，
+    # 于是真正跑过的那一轮被跳过（复用判据读到空桶）。
+    try:
+        from verification_round_scope import allocate_round_instance
+
+        round_instance = allocate_round_instance(
+            plan_dir, round_number, resume=continue_instance,
+        )
+    except Exception:  # noqa: BLE001 — 发不出实例号不是致命的
+        _server.logger.warning(
+            "[verification_loop] the round instance could not be allocated "
+            "(plan=%s, round=%s) — the round runs without an instance",
+            plan_id, round_number,
+        )
+        round_instance = 0
+
     try:
         if _round_delegation_allowed(plan_dir):
             report = _dispatch_round_in_child(
@@ -12516,6 +12550,8 @@ def _dispatch_verification_round(
                 project_dir=project_dir,
                 tool_type=tool_type,
                 round_token=round_token,
+                round_instance=round_instance,
+                continue_instance=continue_instance,
             )
         else:
             # 2026-10-25 (repair-r1-33): the round gets its service
@@ -12529,6 +12565,7 @@ def _dispatch_verification_round(
                 round_number=round_number,
                 force=force,
                 resume=resume,
+                round_instance=round_instance,
             )
     except Exception as exc:  # noqa: BLE001 — 记一笔，原样抛出
         # 生成端对缺 covers 的验证点是 fail closed 的：抛
@@ -17754,6 +17791,14 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                 report, _round_conflict = _dispatch_verification_round(
                     plan_id, plan_dir, orch, round_num,
                     resume=(round_num > 1) or resumed_round,
+                    # 2026-12-25: 「这一轮是不是**续跑**同一轮实例」由
+                    # ``resumed_round`` 回答，**不是**由轮次号回答。``round_num
+                    # > 1`` 把一个全新的第 2 轮也说成续跑 —— 于是父侧把「本轮
+                    # 自己的结论」按轮次号交出去，旧周期同轮号的那份被当成本
+                    # 轮已判的结论（本该重跑的验证点因此不被派发）。
+                    # 只有**第一个**轮次可能是续跑的那一轮。
+                    continue_instance=bool(resumed_round)
+                    and round_num == start_round,
                     project_dir=project_dir,
                     tool_type=tool,
                     round_token=round_token,

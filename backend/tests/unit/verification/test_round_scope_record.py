@@ -85,7 +85,11 @@ def _make_repo(tmp_path: Path) -> Path:
 
 
 def test_record_and_load_round_scope(tmp_path):
-    """记录文件是 ``{"version": 1, "rounds": {"<n>": {...}}}``；读回的是那一轮。"""
+    """记录文件是 ``{"version": 2, "instances": {...}}``；读回的是那一轮。
+
+    落盘结构分两层：``instances`` 按**实例**存（身份），``rounds`` 按轮次号
+    存（旧视图）。轮次号会重复，所以权威是 ``instances``。
+    """
     plan_dir = tmp_path / "plan"
 
     record_round_scope(plan_dir, 1, head_sha="bbb")
@@ -115,7 +119,7 @@ def test_record_and_load_round_scope(tmp_path):
 
     # 落盘结构逐字固定。
     document = json.loads((plan_dir / SCOPE_FILE_NAME).read_text(encoding="utf-8"))
-    assert document["version"] == 1
+    assert document["version"] == 2
     assert set(document["rounds"]) == {"1", "2"}
     assert document["rounds"]["2"] == {
         "round": 2,
@@ -123,6 +127,11 @@ def test_record_and_load_round_scope(tmp_path):
         "prev_head_sha": "bbb",
         "changed": ["backend/server.py"],
     }
+    # 实例是身份：两轮两个实例，轮次号只是记录里的一个属性。
+    assert set(document["instances"]) == {"1", "2"}
+    assert document["instances"]["1"]["round"] == 1
+    assert document["instances"]["2"]["round"] == 2
+    assert document["instances"]["2"]["head_sha"] == "aaa"
 
     # 原子写：目录里不留临时文件残骸。
     assert sorted(p.name for p in plan_dir.iterdir()) == [SCOPE_FILE_NAME]

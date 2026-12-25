@@ -7633,7 +7633,13 @@ class VerificationOrchestrator:
     # Public API
     # ------------------------------------------------------------------
 
-    def start_verification_cycle(self, round_number: int = 1, force: bool = False, resume: bool = False) -> dict:
+    def start_verification_cycle(
+        self,
+        round_number: int = 1,
+        force: bool = False,
+        resume: bool = False,
+        round_instance: int = 0,
+    ) -> dict:
         """
         Start a new verification cycle.
 
@@ -7647,6 +7653,12 @@ class VerificationOrchestrator:
                 default ``False`` keeps the historic "always start from
                 a clean slate" behaviour that protects against stale
                 verdicts from a previous ``verification_plan.json``.
+            round_instance: The round **instance** — this round's identity.
+                The round number is not an identity (the counter can be
+                reset back to 1, so the same number names two different
+                rounds), so the caller hands the instance down and the
+                round's own scope record, its verdicts and the reuse
+                judgement all speak in it.
         """
         # 2026-11-06: the verifier provenance check is **not** the
         # root-cause chain's business — it answers "which copy of
@@ -7815,7 +7827,7 @@ class VerificationOrchestrator:
                         )
 
             report = self.verification_agent.run_full_verification(
-                round_number, resume=resume
+                round_number, resume=resume, round_instance=round_instance,
             )
             return report
         except QuotaWaitExhausted:

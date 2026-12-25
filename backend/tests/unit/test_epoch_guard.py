@@ -489,6 +489,7 @@ def test_the_single_rounds_late_verdict_is_discarded(
             round_number: int = 1,
             force: bool = False,
             resume: bool = False,
+            round_instance: int = 0,
         ) -> dict[str, Any]:
             return {
                 "verification_results": [{"status": "FAILED"}],

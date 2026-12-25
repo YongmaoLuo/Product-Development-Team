@@ -98,18 +98,46 @@ def _handover(
     include_current_round: bool = True,
 ) -> Path:
     """父侧真的写一次交接（不是手写的 sidecar）。"""
+    from verification_round_scope import record_round_scope
+
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    # 每一轮的作用域记录 —— 轮次**实例**住在里面。交接按实例筛：上一轮
+    # 实例的结论（复用的输入）+ 真正续跑时本轮实例自己的结论。
+    for round_no in range(1, round_number + 1):
+        record_round_scope(
+            plan_dir,
+            round_no,
+            head_sha=f"sha-of-round-{round_no}",
+            prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
+        )
     db_path = _state_db(tmp_path / "state.db", entries)
     sidecar = routes_verification._write_worker_resume_verdicts(
         str(db_path),
         PLAN_ID,
         round_number,
         include_current_round=include_current_round,
+        round_instance=_instance_of(plan_dir, round_number),
+        plan_dir=plan_dir,
     )
     assert sidecar, (
         "the parent must hand the verdicts over — the worker has no state "
         "stack and cannot read the database itself"
     )
     return Path(sidecar)
+
+
+def _instance_of(plan_dir: Path, round_no: int) -> int:
+    """这一轮实例的号。"""
+    from verification_round_scope import load_round_instances
+
+    instances = load_round_instances(plan_dir)
+    candidates = [
+        instance
+        for instance, record in instances.items()
+        if record.get("round") == round_no
+    ]
+    return max(candidates) if candidates else 0
 
 
 def _handed_over(sidecar: Path) -> List[Dict[str, Any]]:
@@ -137,6 +165,9 @@ def _repo(
         verification_worker.ENV_TOKEN: "token-cross-round",
         verification_worker.ENV_PLAN_DIR: str(plan_dir),
         verification_worker.ENV_ROUND: str(round_no),
+        verification_worker.ENV_ROUND_INSTANCE: str(
+            _instance_of(plan_dir, round_no)
+        ),
         verification_worker.ENV_RESUME: "1" if resume else "0",
     }
     if sidecar is not None:
@@ -278,7 +309,7 @@ def test_worker_current_round_view_still_filters_to_round_no(
     repo, _context = _repo(plan_dir, sidecar, resume=True)
 
     assert repo._load_resume_verdicts() == [
-        _verdict("VP-002", "FAILED", round_no=ROUND_N),
+        dict(_verdict("VP-002", "FAILED", round_no=ROUND_N), instance=2),
     ], (
         "the current-round view must not leak another round's verdicts — "
         "an older round's PASSED entering this round's skip set is the "
@@ -343,11 +374,11 @@ def test_worker_skips_malformed_sidecar_entries(tmp_path: Path) -> None:
     sidecar.write_text(
         json.dumps(
             [
-                _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
+                dict(_verdict("VP-001", "PASSED", round_no=PREV_ROUND), instance=1),
                 "not-a-verdict",
                 {"vp_id": "VP-003", "status": "PASSED"},
                 {"vp_id": "VP-004", "status": "PASSED", "round": "not-a-number"},
-                _verdict("VP-002", "FAILED", round_no=ROUND_N),
+                dict(_verdict("VP-002", "FAILED", round_no=ROUND_N), instance=2),
             ],
         ),
         encoding="utf-8",
@@ -362,7 +393,7 @@ def test_worker_skips_malformed_sidecar_entries(tmp_path: Path) -> None:
         f"take the round down: {history!r}"
     )
     assert repo._load_resume_verdicts() == [
-        _verdict("VP-002", "FAILED", round_no=ROUND_N),
+        dict(_verdict("VP-002", "FAILED", round_no=ROUND_N), instance=2),
     ], (
         "the current-round view skips the malformed entries too: "
         f"{repo._load_resume_verdicts()!r}"

@@ -440,7 +440,7 @@ def _round_agent(tmp_path: Path, executor: Any, calls: List[str]) -> Orchestrato
     # wiring test reach the part it is about.
     agent._freshness_coordinator = verification_agent._FreshnessCheckCoordinator()
     agent._clear_verification_state_files = lambda: None
-    agent.start_verification_round = lambda round_number: None
+    agent.start_verification_round = lambda round_number, round_instance=0: None
     agent.generate_verification_plan = lambda: {"verification_points": []}
     agent._preflight_service_freshness = lambda plan_data: None
     agent._resolve_service_placeholders = lambda plan_data: plan_data

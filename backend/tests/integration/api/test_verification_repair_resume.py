@@ -575,7 +575,7 @@ def test_auto_loop_does_not_dispatch_a_repair_after_the_stop(
             self.plan_state = None
 
         def start_verification_cycle(self, round_number=1, force=False,
-                                     resume=False):
+                                     resume=False, round_instance=0):
             return {"verification_results": []}
 
         def check_cycle_conditions(self, report, round_number=1):

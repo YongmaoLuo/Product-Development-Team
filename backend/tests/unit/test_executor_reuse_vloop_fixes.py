@@ -65,7 +65,10 @@ from verification_executor import (  # noqa: E402
     REUSED_FROM_ROUND_FIELD,
     VerificationExecutor,
 )
-from verification_round_scope import record_round_scope  # noqa: E402
+from verification_round_scope import (  # noqa: E402
+    load_round_instances,
+    record_round_scope,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -151,7 +154,19 @@ def _plan_dir(tmp_path: Path) -> Path:
 
 
 def _write_scope(plan_dir: Path, round_no: int, changed: Any = ()) -> None:
-    """记下某一轮的轮次作用域（HEAD / 上一轮 HEAD / 变更集）。"""
+    """记下某一轮的轮次作用域（HEAD / 上一轮 HEAD / 变更集）。
+
+    上一轮**先**记：复用判据读的「上一轮」是执行顺序上紧挨着当前轮的那一个
+    **实例**，所以上一轮自己的作用域记录必须在盘上 —— 否则没有上一轮可复用，
+    整轮全量重跑。
+    """
+    if round_no > 1:
+        record_round_scope(
+            plan_dir,
+            round_no - 1,
+            head_sha=f"sha-of-round-{round_no - 1}",
+            prev_head_sha=f"sha-of-round-{max(round_no - 2, 0)}",
+        )
     record_round_scope(
         plan_dir,
         round_no,
@@ -159,6 +174,17 @@ def _write_scope(plan_dir: Path, round_no: int, changed: Any = ()) -> None:
         prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
         changed=changed,
     )
+
+
+def _current_instance(plan_dir: Path, round_no: int = CURRENT_ROUND) -> int:
+    """这一轮实例的号。"""
+    instances = load_round_instances(plan_dir)
+    candidates = [
+        instance
+        for instance, record in instances.items()
+        if record.get("round") == round_no
+    ]
+    return max(candidates) if candidates else 0
 
 
 def _worker_repo(
@@ -193,6 +219,8 @@ def _worker_repo(
         PLAN_ID,
         round_no,
         include_current_round=include_current_round,
+        round_instance=_current_instance(plan_dir, round_no),
+        plan_dir=plan_dir,
     )
     assert sidecar, "the parent must hand the verdicts over"
     env = {
@@ -201,6 +229,9 @@ def _worker_repo(
         verification_worker.ENV_TOKEN: "token-cross-round-reuse",
         verification_worker.ENV_PLAN_DIR: str(plan_dir),
         verification_worker.ENV_ROUND: str(round_no),
+        verification_worker.ENV_ROUND_INSTANCE: str(
+            _current_instance(plan_dir, round_no)
+        ),
         verification_worker.ENV_RESUME: "1",
         verification_worker.ENV_RESUME_VERDICTS: str(sidecar),
     }

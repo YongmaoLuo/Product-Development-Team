@@ -184,6 +184,12 @@ from usage_registry import plan_usage_context  # noqa: E402 — after the path b
 # It is a leaf module (typing + provider_order), and the worker needs
 # it to tell a quota exhaustion from a crash on the way out.
 from capacity_wait import QuotaWaitExhausted  # noqa: E402 — after the path bootstrap
+# The round **instance** — this round's identity.  A leaf module (pure
+# functions over the scope document), imported here so the worker and the
+# parent agree on which round a verdict belongs to.
+from verification_round_scope import (  # noqa: E402 — after the path bootstrap
+    instance_of_verdict,
+)
 
 
 __all__ = [
@@ -200,6 +206,7 @@ __all__ = [
     "ENV_RESUME",
     "ENV_RESUME_VERDICTS",
     "ENV_ROUND",
+    "ENV_ROUND_INSTANCE",
     "ENV_RUNNER",
     "ENV_SEQ_START",
     "ENV_TOKEN",
@@ -267,6 +274,14 @@ ENV_PROJECT_DIR = "PDT_VERIFICATION_PROJECT_DIR"
 
 #: The round number.
 ENV_ROUND = "PDT_VERIFICATION_ROUND"
+
+#: The round **instance** — this round's identity.
+#:
+#: The round number is not an identity: ``reset_rounds`` puts the counter
+#: back to 1, so the same number then names two different rounds.  The
+#: instance number is monotonic and survives the reset, so it is what
+#: tells "this round" from "the previous one".
+ENV_ROUND_INSTANCE = "PDT_VERIFICATION_ROUND_INSTANCE"
 
 #: The round budget.
 ENV_MAX_ROUNDS = "PDT_VERIFICATION_MAX_ROUNDS"
@@ -461,6 +476,13 @@ class WorkerConfig:
         plan_dir: The plan's directory — where the facts go.
         project_dir: The tree the round verifies.
         round: The round number.
+        round_instance: The round **instance** — this round's identity.
+            The round number is not an identity (the counter can be reset
+            back to 1, so the same number names two different rounds); the
+            instance number is monotonic and says which round is "this
+            one" and which is "the previous one".  ``0`` = the parent did
+            not say — then the worker cannot tell the two apart and keeps
+            the round-numbered view.
         max_rounds: The round budget.
         tool: The coding tool the round verifies with.
         auto_fix: Whether the round chains into the next one.
@@ -478,6 +500,7 @@ class WorkerConfig:
     plan_dir: Path
     project_dir: Optional[Path] = None
     round: int = 1
+    round_instance: int = 0
     max_rounds: int = 0
     tool: Optional[str] = None
     auto_fix: bool = True
@@ -571,6 +594,7 @@ class WorkerConfig:
             plan_dir=plan_dir,
             project_dir=project_dir,
             round=_as_int(source.get(ENV_ROUND), 1),
+            round_instance=_as_int(source.get(ENV_ROUND_INSTANCE), 0),
             max_rounds=_as_int(source.get(ENV_MAX_ROUNDS), 0),
             tool=(str(source.get(ENV_TOOL, "") or "").strip() or None),
             auto_fix=_as_bool(source.get(ENV_AUTO_FIX), True),
@@ -739,8 +763,18 @@ class FactVerifRepo:
         is what lets the executor's own hydration see the verdicts the
         previous worker process produced before it was interrupted.
 
-        The view is filtered to ``round_no`` — this round by default — and
-        the loaded verdicts are **not** emitted as facts: they are history
+        The view is filtered to the round **instance** — this round's
+        identity.  Filtering by the round *number* is what let an earlier
+        cycle's conclusion at the same number pose as this round's own:
+        the counter can be reset back to 1, so "round 3" then names two
+        different rounds, and the older one's PASSED made the verification
+        point look already answered — so it was never dispatched.
+
+        When the parent did not say which instance this is (``0``), the
+        round-numbered view is the only one there is — the pre-instance
+        contract.
+
+        The loaded verdicts are **not** emitted as facts: they are history
         the parent already holds, not something this worker just decided.
 
         The other rounds' verdicts are not thrown away: they are the
@@ -751,17 +785,23 @@ class FactVerifRepo:
         if not self._context.config.resume:
             # 一轮不是续跑：它自己的结论表从空开始。
             return []
-        wanted = int(
+        wanted_instance = int(self._context.config.round_instance or 0)
+        wanted_round = int(
             self._context.config.round if round_no is None else round_no
         )
         loaded: List[Dict[str, Any]] = []
         for entry in self._history:
-            try:
-                entry_round = int(entry.get("round"))
-            except (TypeError, ValueError):
-                continue
-            if entry_round != wanted:
-                continue
+            if wanted_instance > 0:
+                instance = instance_of_verdict(entry)
+                if instance != wanted_instance:
+                    continue
+            else:
+                try:
+                    entry_round = int(entry.get("round"))
+                except (TypeError, ValueError):
+                    continue
+                if entry_round != wanted_round:
+                    continue
             loaded.append(dict(entry))
         return loaded
 
@@ -1399,6 +1439,7 @@ def engine_runner(context: WorkerContext) -> Dict[str, Any]:
         round_number=config.round,
         force=config.force,
         resume=config.resume,
+        round_instance=config.round_instance,
     )
     result = orchestrator.check_cycle_conditions(
         report, round_number=config.round,
@@ -1480,6 +1521,7 @@ def round_runner(context: WorkerContext) -> Dict[str, Any]:
         round_number=config.round,
         force=config.force,
         resume=config.resume,
+        round_instance=config.round_instance,
     )
     context.emit(
         FACT_ROUND_REPORT,

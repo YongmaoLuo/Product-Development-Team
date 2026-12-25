@@ -918,8 +918,15 @@ class TestBoundaryConditions:
             # verification agent continues from the previous round's
             # partial results instead of re-running every VP from
             # scratch). Pin the full call, not just the positional round.
+            #
+            # 2026-12-25: the agent signature gained ``round_instance`` —
+            # the round's **identity** (the round number is not an
+            # identity: ``reset_rounds`` puts the counter back to 1, so
+            # the same number names two different rounds). This cycle
+            # was started without one, so it goes down as ``0`` = "the
+            # caller did not say" (the agent then allocates one).
             orch.verification_agent.run_full_verification.assert_called_once_with(
-                2, resume=False
+                2, resume=False, round_instance=0
             )
 
     def test_max_rounds_boundary_at_exact_limit(

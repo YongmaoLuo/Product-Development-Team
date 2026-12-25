@@ -864,18 +864,25 @@ def test_the_interrupted_round_is_not_restarted_at_one(env):
 #: ``(name, the rounds already on disk, the round being recorded, an
 #: explicit baseline given?)`` -- the baseline decisions the recorder is
 #: confronted with.  ``rounds`` maps a round number to its ``head_sha``.
+#:
+#: The baseline is decided over round **INSTANCES**: the instances are
+#: handed out in the order the rounds ran, so "the previous round" is the
+#: instance right before this one -- whatever its round number says.  The
+#: case named ``a_lower_round_number_does_not_make_an_older_instance_the_baseline``
+#: is the one that says so: round 4 ran before round 3, so round 4's commit
+#: is round 3's baseline, even though 4 > 3.
 _SCOPE_CASES: Dict[str, Dict[str, Any]] = {
-    "the_previous_round_is_the_baseline": {
+    "the_previous_instance_is_the_baseline": {
         "rounds": {1: "sha-1", 2: "sha-2"},
         "number": 3,
         "explicit": None,
     },
-    "a_missing_previous_round_falls_back_to_the_nearest_known_head": {
+    "a_lower_round_number_does_not_make_an_older_instance_the_baseline": {
         "rounds": {1: "sha-1", 4: "sha-4"},
         "number": 3,
         "explicit": None,
     },
-    "a_previous_round_without_a_head_falls_back_to_the_nearest_known_head": {
+    "a_previous_instance_without_a_head_falls_back_to_the_nearest_known_head": {
         "rounds": {1: "sha-1", 2: None},
         "number": 3,
         "explicit": None,
@@ -906,7 +913,10 @@ def test_the_round_scope_baseline_agrees_with_the_model(tmp_path, case):
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir()
 
-    from verification_round_scope import record_round_scope
+    from verification_round_scope import (
+        load_round_instances,
+        record_round_scope,
+    )
 
     for number, head in spec["rounds"].items():
         record_round_scope(
@@ -915,13 +925,12 @@ def test_the_round_scope_baseline_agrees_with_the_model(tmp_path, case):
             prev_head_sha=("sha-%d" % number) if head else None,
         )
 
-    rounds = {
-        str(number): {"head_sha": head}
-        for number, head in spec["rounds"].items()
-        if head
-    }
-    predicted = round_model.baseline_for(
-        rounds, spec["number"], spec["explicit"]
+    # The instances as they stand **before** the round being recorded takes
+    # its own -- that is the table the recorder's decision is made against.
+    instances = load_round_instances(plan_dir)
+    current_instance = (max(instances) if instances else 0) + 1
+    predicted = round_model.baseline_for_instance(
+        instances, current_instance, spec["explicit"],
     )
 
     record_round_scope(

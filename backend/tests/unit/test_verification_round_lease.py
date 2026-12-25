@@ -106,6 +106,7 @@ class _FakeOrchestrator:
 
     def start_verification_cycle(
         self, round_number: int, force: bool = False, resume: bool = False,
+        round_instance: int = 0,
     ) -> Dict[str, Any]:
         self.calls.append({
             "round_number": round_number, "force": force, "resume": resume,
@@ -487,6 +488,7 @@ def test_second_round_is_refused_while_the_first_holds_the_lock(
 
         def start_verification_cycle(
             self, round_number: int, force: bool = False, resume: bool = False,
+            round_instance: int = 0,
         ) -> Dict[str, Any]:
             self.calls.append({
                 "round_number": round_number, "force": force, "resume": resume,
