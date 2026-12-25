@@ -1247,8 +1247,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是
     # 「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=24` → `?v=25`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-25：因「任务区像飞书卡片那样显示「最近完成活动」等执行任务」改动了
+    # `frontend/app.js`（`schedulerSectionHtml` 新增 `pending` / `recent_completed` /
+    # `skipped` 三种 kind 的渲染、`loadTasks` 改读计划的详情文档并把执行活动画进
+    # `#tasks-activity-detail`），按本 gate 的既定流程把哈希前移到本分支的批准态
+    # （工作区 `shasum -a 256 frontend/app.js` 实测值 `ab0fcde8…`，由 `3f39ab27…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是
+    # 「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=25` → `?v=26`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "3f39ab272e4ae043fd3b896d79d1fcf8c98d0b52095749e6edb9bb869acbeda1"
+        "ab0fcde8b6cb694d0bddc92f615fd5c20e1a40b8adf26f6ca92ec9823c831fe7"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -3133,8 +3141,15 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # `shasum -a 256 frontend/index.html` 实测值 `785e226e…`，由 `7a6f6cd2…`
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-25：因「任务区像飞书卡片那样显示「最近完成活动」等执行任务」给
+    # `frontend/index.html` 加了 `#tasks-activity-detail` 容器，并把 `app.js` 的
+    # 缓存版本号前移到 `?v=26`（改了 `.js` 就要让浏览器问一次新的文件），按本
+    # gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/index.html` 实测值 `6a0562b1…`，由 `785e226e…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "785e226e1969facacceb47806542ddd932f8f5417c922d28b6aa1b32af5f6209"
+        "6a0562b1c9c7bb6934a3eebb958a159296700a579bc4930401527d1bb172e151"
     ),
 }
 
@@ -4339,9 +4354,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "25", (
+    assert version.group(1) == "26", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=25."
+        "changed file must be asked for as ?v=26."
     )
 
     for rel, expected in (

@@ -1,26 +1,33 @@
-"""Unit tests for the four context sections of ``build_progress_sections``.
+"""Unit tests for the context sections of ``build_progress_sections``.
 
 The scheduler page's plan-detail panel has to answer the same questions
 the Feishu card answers — *what is running right now*, *what is waiting
-on what*, *what did the verification round say* and *what failed and
-why* — and it must not grow a second phrasing of them. The wording
-lives in the card's section builders, and the panel renders those
-builders' output.
+to be picked up*, *what finished lately*, *what is waiting on what*,
+*what did the verification round say*, *what failed and why* and *what
+was skipped* — and it must not grow a second phrasing of them. The
+wording lives in the card's section builders, and the panel renders
+those builders' output.
 
-These tests pin the four sections that complete the structured progress
+These tests pin the sections that complete the structured progress
 area:
 
   * ``in_progress`` — the running tasks, as ``id`` / ``title`` rows;
+  * ``pending`` — the waiting tasks, as ``id`` / ``title`` rows;
+  * ``recent_completed`` — the tasks that finished lately, as ``id`` /
+    ``title`` / ``status`` rows with the mark the card put in front of
+    them;
   * ``blocked`` — the tasks an upstream failure holds up, as ``id`` /
     ``title`` / ``dep`` / ``state`` rows;
   * ``verification`` — the round's status, number, bound and stop
     reason, and the VPs that failed it;
   * ``failure`` — the failed tasks as ``id`` / ``title`` / ``reason`` /
     ``attempt`` / ``max_attempts`` rows;
+  * ``skipped`` — the skipped tasks as ``id`` / ``title`` rows;
 
 and the rules around them: the sections come out in a fixed order, every
 section's wording is the card builder's own wording, a section whose
-data is absent does not appear at all, and the verification section's
+data is absent does not appear at all, the card's own rendering of the
+three shared blocks has not moved, and the verification section's
 terminal judgement is the one :func:`notifications.cards.build_card`
 makes — the plan's *phase* is never a source for it.
 """
@@ -118,8 +125,59 @@ def _card_text(card: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# The four context sections
+# The context sections
 # ---------------------------------------------------------------------------
+
+
+def _activity_payload(**overrides: Any) -> Dict[str, Any]:
+    """A payload carrying the three shared execution blocks.
+
+    It has a running task, a waiting task, a task that finished (with
+    the stamp that says when), a failed task and a skipped one — so
+    every block has something to show.
+    """
+    payload = _payload(
+        summary={
+            "state": {"current_phase": "verification_failed"},
+            "tasks": {
+                "total": 5, "completed": 1, "failed": 1,
+                "pending": 1, "skipped": 1,
+            },
+        },
+        execution={
+            "tasks": [
+                {"id": "1-1", "title": "写门禁", "status": "in_progress"},
+                {
+                    "id": "1-2", "title": "跑测试", "status": "completed",
+                    "end_ts": "2026-12-25 10:00:00",
+                },
+                {
+                    "id": "1-3", "title": "发布", "status": "failed",
+                    "end_ts": "2026-12-25 11:00:00",
+                    "failure_reason": "断言失败",
+                },
+                {"id": "1-4", "title": "收尾", "status": "skipped"},
+                {
+                    "id": "1-5", "title": "验收", "status": "pending",
+                    "depends_on": ["1-3"],
+                },
+            ],
+        },
+    )
+    payload.update(overrides)
+    return payload
+
+
+def _card_with_activity() -> Dict[str, Any]:
+    """The card for the same plan — the panel's other surface."""
+    payload = _activity_payload()
+    return cards.build_card(
+        "p1",
+        _plan_status("failed"),
+        summary=payload["summary"],
+        execution_progress=payload["execution"],
+        verification_progress=payload["verification"],
+    )
 
 
 def test_in_progress_section_lists_running_tasks():
@@ -133,6 +191,96 @@ def test_in_progress_section_lists_running_tasks():
     # The wording is the card's own running-tasks block.
     assert "写门禁" in in_progress["text"]
     assert "🔄 **正在执行：**" in in_progress["text"]
+
+
+def test_pending_section_lists_waiting_tasks():
+    """The waiting tasks are listed with their id and their title."""
+    sections = build_progress_sections(_activity_payload())
+
+    pending = _section(sections, "pending")
+    assert pending is not None, "a payload with a waiting task has one"
+    assert pending["items"] == [{"id": "1-5", "title": "验收"}]
+    assert pending["title"] == "📋 等待中的任务："
+
+    # The wording is the card's own waiting block.
+    assert "📋 **等待中的任务：**" in pending["text"]
+    assert "- `[1-5]` 验收" in pending["text"]
+
+
+def test_recent_completed_section_lists_finished_tasks():
+    """The tasks that finished lately are listed, newest last."""
+    sections = build_progress_sections(_activity_payload())
+
+    recent = _section(sections, "recent_completed")
+    assert recent is not None, "a payload with a finished task has one"
+    assert recent["items"] == [
+        {
+            "id": "1-2", "title": "跑测试", "status": "completed",
+            "icon": "✅",
+        },
+        {
+            "id": "1-3", "title": "发布", "status": "failed", "icon": "❌",
+        },
+    ]
+    assert recent["title"] == "📜 最近完成活动："
+
+    # The wording is the card's own activity block.
+    assert "📜 **最近完成活动：**" in recent["text"]
+    assert "- ✅ `[1-2]` 跑测试" in recent["text"]
+    assert "- ❌ `[1-3]` 发布" in recent["text"]
+
+
+def test_skipped_section_lists_skipped_tasks():
+    """The skipped tasks are listed with their id and their title."""
+    sections = build_progress_sections(_activity_payload())
+
+    skipped = _section(sections, "skipped")
+    assert skipped is not None, "a payload with a skipped task has one"
+    assert skipped["items"] == [{"id": "1-4", "title": "收尾"}]
+    assert skipped["title"] == "⏭ 跳过的任务："
+
+    # The wording is the card's own skipped block.
+    assert "**⏭ 跳过的任务：**" in skipped["text"]
+    assert "• `[1-4]` 收尾" in skipped["text"]
+
+
+def test_the_shared_blocks_are_the_cards_own_wording():
+    """The three shared blocks say what the card says, word for word.
+
+    The panel and the card are two surfaces of one plan: the panel's
+    section text must be a part of the card's own rendering, not a
+    sentence written beside it.
+    """
+    sections = build_progress_sections(_activity_payload())
+    card_text = _card_text(_card_with_activity())
+
+    for kind in ("pending", "recent_completed", "skipped"):
+        section = _section(sections, kind)
+        assert section is not None, kind
+        assert section["text"] in card_text, (
+            f"the {kind} section says something the card does not say:\n"
+            f"  panel: {section['text']!r}\n"
+            f"  card:  {card_text!r}"
+        )
+
+
+def test_the_cards_own_blocks_did_not_move():
+    """The card renders the three blocks exactly as it rendered them.
+
+    2026-12-25: the waiting / recently-finished / skipped blocks moved
+    into shared helpers so that the plan-detail panel could render the
+    same ones.  The card's own wording must not have moved with them —
+    the lines below are frozen, character for character.
+    """
+    card_text = _card_text(_card_with_activity())
+
+    assert "📋 **等待中的任务：**\n- `[1-5]` 验收" in card_text, card_text
+    assert (
+        "📜 **最近完成活动：**\n"
+        "- ✅ `[1-2]` 跑测试\n"
+        "- ❌ `[1-3]` 发布"
+    ) in card_text, card_text
+    assert "**⏭ 跳过的任务：**\n• `[1-4]` 收尾" in card_text, card_text
 
 
 def test_blocked_section_lists_waiting_and_failed_deps():
@@ -312,14 +460,17 @@ def test_verification_status_falls_back_to_the_progress_payload():
 
 def test_section_order_is_fixed():
     """The sections come out in the card's order."""
-    sections = build_progress_sections(_payload())
+    sections = build_progress_sections(_activity_payload())
 
     assert _kinds(sections) == [
         "status",
         "phase",
         "task_progress",
         "in_progress",
+        "pending",
+        "recent_completed",
         "blocked",
         "verification",
         "failure",
+        "skipped",
     ]

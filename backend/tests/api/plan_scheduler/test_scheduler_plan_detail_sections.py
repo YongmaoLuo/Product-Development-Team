@@ -277,6 +277,76 @@ def test_detail_returns_sections(stub_status):
     )["lines"], body
 
 
+def test_execution_activity_sections_are_the_cards_own(stub_status):
+    """The answer carries the card's execution activity blocks.
+
+    2026-12-25: the task page has to show what the plan finished
+    lately, the way the Feishu card does.  The card's blocks are the
+    ones that can answer it, so the detail document carries them — the
+    waiting tasks, the tasks that finished lately and the skipped ones
+    — and the page draws them instead of writing a wording of its own.
+
+    The wording is the card's: every section's ``text`` is a part of
+    the card's own rendering, and the rows are the rows the card's
+    blocks name.
+    """
+    payload = _plan_status_payload(
+        summary={
+            "state": {"current_phase": "executing"},
+            "tasks": {
+                "total": 4, "completed": 1, "in_progress": 1,
+                "pending": 1, "failed": 0, "skipped": 1,
+            },
+        },
+        execution={
+            "started_at": "2026-11-14T10:00:00",
+            "ended_at": "2026-11-14T10:01:30",
+            "tasks": [
+                {"id": "1-1", "title": "写门禁", "status": "in_progress"},
+                {
+                    "id": "1-2", "title": "跑测试", "status": "completed",
+                    "end_ts": "2026-11-14T10:01:00",
+                },
+                {"id": "1-3", "title": "验收", "status": "pending"},
+                {"id": "1-4", "title": "收尾", "status": "skipped"},
+            ],
+        },
+    )
+    stub_status(payload)
+
+    response = _detail("p1")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    sections = body["sections"]
+
+    pending = _section(sections, "pending")
+    assert pending is not None, sections
+    assert pending["items"] == [{"id": "1-3", "title": "验收"}], pending
+
+    recent = _section(sections, "recent_completed")
+    assert recent is not None, sections
+    assert recent["items"] == [
+        {
+            "id": "1-2", "title": "跑测试", "status": "completed",
+            "icon": "✅",
+        },
+    ], recent
+
+    skipped = _section(sections, "skipped")
+    assert skipped is not None, sections
+    assert skipped["items"] == [{"id": "1-4", "title": "收尾"}], skipped
+
+    # The wording is the card's own — the same builder, fed the same
+    # status, produces exactly these sections.
+    expected = cards.build_progress_sections(
+        payload,
+        body["running_sec"],
+        body["phase_label"],
+    )
+    assert sections == expected, sections
+
+
 def test_status_section_carries_running_sec(stub_status):
     """The status section carries how long the run has been going.
 
