@@ -55,6 +55,7 @@ process that is only ever *recorded* here cannot be killed by accident.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -65,6 +66,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from process_identity import executable_identity
+
+#: This module's logger.  The ledger's own failures are reported here
+#: and nowhere else: a ledger that could not be compacted is worth a
+#: line, but not worth an exception.
+logger = logging.getLogger(__name__)
 
 #: Name of the ledger file inside a plan directory.
 LEDGER_FILENAME = "process_ledger.jsonl"
@@ -1126,3 +1132,116 @@ def live_records(plan_dir: Any) -> Dict[int, ProcessRecord]:
         elif status.st_size > entry.seen_size:
             _live_records_extend(plan_dir, entry, status)
         return dict(entry.answer())
+
+
+# ---------------------------------------------------------------------------
+# Compaction
+# ---------------------------------------------------------------------------
+#
+# The ledger is append-only, and nothing ever took the history off it.
+# A plan that ran a few dozen rounds keeps every spawn, every exit and
+# every reaper's note forever: 2026-12-25 measured 120 ledgers holding
+# 550 MB in total, 91 of them over 100 KB.  The file is read whole on a
+# cold cache (the fold is carried forward, but the *first* fold is not),
+# so a ledger that only grows is a ledger that gets slower to read for
+# every round it will never run again.
+#
+# The history is only worth keeping while something in it is **alive**.
+# A ledger whose live set is empty says one thing — "nothing of ours is
+# running" — and that one thing does not need 40 MB of history to say.
+# So a dead ledger over the size threshold is emptied, and a ledger with
+# anything alive in it is left exactly as it is.
+
+#: A ledger is compacted only when it is **larger** than this.  Below
+#: it the file is not worth a rewrite, and a rewrite is not free: it
+#: costs a write, an fsync and a rename.
+COMPACT_MIN_BYTES = 1024 * 1024
+
+
+def compact_if_dead(plan_dir: Any) -> Tuple[int, int]:
+    """Empty a plan's ledger when nothing in it is alive and it is big.
+
+    Returns ``(before_bytes, after_bytes)`` — the same pair, twice, when
+    nothing was compacted.  The caller can therefore tell "compacted"
+    from "left alone" by comparing the two numbers, without this
+    function having to say so in a second channel.
+
+    The rewrite is atomic: a temporary file in the **same directory**
+    (so the rename cannot cross a filesystem) is written empty, fsynced
+    and then moved over the ledger with :func:`os.replace`.  A reader
+    therefore sees either the old ledger or the new one, never half of
+    either.
+
+    The ledger's own lock is held across the check and the rewrite, so
+    a spawn that races the compaction is either **in** the file that was
+    checked (and the live set says so — nothing is compacted) or
+    **after** the rewrite (and lands in the new, empty file).  It is
+    never lost between the two.
+
+    The reader's cache is dropped afterwards: the compacted file is a
+    different file (a different inode), so the fold that was carried
+    forward over the old bytes must not be carried forward over the new
+    ones.
+
+    Never raises.  A ledger that cannot be compacted is left as it is,
+    with a warning: the history is worth less than the sweep that is
+    trying to collect the orphans, and a failed compaction is not worth
+    a failed boot.
+    """
+    path = ledger_path(plan_dir)
+    try:
+        before = path.stat().st_size
+    except OSError:
+        return (0, 0)
+    if before <= COMPACT_MIN_BYTES:
+        # Too small to be worth a rewrite.
+        return (before, before)
+
+    with _ledger_lock:
+        try:
+            if live_records(plan_dir):
+                # Something of ours is still alive: the history is the
+                # evidence of it, and the file is left alone.
+                return (before, before)
+        except Exception:  # noqa: BLE001 — an unreadable ledger is left alone
+            logger.warning(
+                "[process_ledger] cannot read %s; leaving it alone", path
+            )
+            return (before, before)
+
+        try:
+            before = path.stat().st_size
+        except OSError:
+            return (0, 0)
+        if before <= COMPACT_MIN_BYTES:
+            return (before, before)
+
+        tmp = path.with_name(path.name + ".compact.tmp")
+        try:
+            with open(tmp, "wb") as handle:
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.warning(
+                "[process_ledger] cannot compact %s: %s — left as it is",
+                path,
+                exc,
+            )
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return (before, before)
+
+    # The file the cache folded is not the file that is there now: the
+    # fold is dropped, so the next reader reads the new ledger from the
+    # beginning.
+    with _LIVE_RECORDS_LOCK:
+        _LIVE_RECORDS_CACHE.pop(_live_records_key(plan_dir), None)
+
+    try:
+        after = path.stat().st_size
+    except OSError:
+        after = 0
+    return (before, after)

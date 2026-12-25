@@ -253,6 +253,33 @@ except Exception:  # noqa: BLE001
     _OWNERS_FILENAME = "service_owners.json"
 
 # ---------------------------------------------------------------------------
+# scheduler_ownership (who the scheduler is running) — resolved once, at
+# import time
+# ---------------------------------------------------------------------------
+# The shutdown sweep asks the scheduler which plans it is holding: a run
+# the scheduler owns is a run that is still working, and it has to be in
+# the sweep's scope.  The import is at module level for the same reason
+# the service_manager ones are — the shutdown path runs from an
+# ``atexit`` hook, after the interpreter has begun tearing down, so an
+# import there would raise ``ModuleNotFoundError`` at the worst possible
+# moment.  ``None`` means the module is missing: the sweep then runs
+# without the scheduler's plans and says so once.
+try:  # pragma: no cover - the repo always ships scheduler_ownership.py
+    from scheduler_ownership import (
+        scheduler_held_plan_ids as _scheduler_held_plan_ids,
+    )
+except Exception:  # noqa: BLE001 - a missing module must not break startup
+    _scheduler_held_plan_ids = None
+
+# The process ledger — resolved once, at import time, for the same
+# reason: the ledger's compaction runs on the boot path and the ledger
+# itself is written from the executor's own process.
+try:  # pragma: no cover - the repo always ships process_ledger.py
+    import process_ledger as _process_ledger
+except Exception:  # noqa: BLE001 - a missing module must not break startup
+    _process_ledger = None
+
+# ---------------------------------------------------------------------------
 # shutdown_checkpoint (the shutdown checkpoint writer) — resolved once, at
 # import time
 # ---------------------------------------------------------------------------
@@ -2696,6 +2723,55 @@ def _stop_orphan_reaper_reensure() -> None:
         )
 
 
+def _compact_dead_ledgers(plans_dir: Path) -> int:
+    """Empty the ledgers of the plans that have nothing alive in them.
+
+    The ledger is append-only and nothing ever took its history off it,
+    so a long-lived plans tree accumulates hundreds of megabytes of
+    events for processes that are long gone (2026-12-25: 120 ledgers,
+    550 MB, 91 of them over 100 KB).  A ledger that only grows is a
+    ledger that gets slower to read for every round it will never run
+    again.
+
+    The rewrite happens **here**, on the boot thread, because that is
+    the one moment when no round of ours is running: a ledger that
+    still has live records is left exactly as it is.
+
+    Returns the number of ledgers that were compacted.
+    """
+    if _process_ledger is None:
+        logger.warning(
+            "[process_ledger] unavailable; ledger compaction skipped"
+        )
+        return 0
+    try:
+        ledger_files = sorted(
+            plans_dir.glob(f"*/{_process_ledger.LEDGER_FILENAME}")
+        )
+    except OSError:
+        return 0
+
+    compacted = 0
+    for ledger_file in ledger_files:
+        try:
+            before, after = _process_ledger.compact_if_dead(ledger_file.parent)
+        except Exception:  # noqa: BLE001 - one ledger must not stop the rest
+            logger.warning(
+                "[process_ledger] compaction failed for %s; continuing",
+                ledger_file.parent,
+            )
+            continue
+        if after < before:
+            compacted += 1
+            logger.warning(
+                "[process_ledger] compacted %s %d→%d bytes",
+                ledger_file.parent,
+                before,
+                after,
+            )
+    return compacted
+
+
 def _run_boot_sweeps() -> None:
     """The two boot-time sweeps, as one unit of work.
 
@@ -2769,6 +2845,19 @@ def _run_boot_sweeps() -> None:
         except Exception:
             logger.exception(
                 "[service_manager] startup orphan sweep failed; continuing"
+            )
+
+    # 2026-12-25: the ledger's size.  The sweep above is still the
+    # **whole** tree on purpose -- the boot sweep is not on anyone's
+    # way out, and the orphans of the previous life are its job.  The
+    # compaction that follows is what keeps that affordable: a ledger
+    # with nothing alive in it is emptied, so the next sweep does not
+    # read a file that only grows.
+    try:
+        _compact_dead_ledgers(resolve_plans_dir())
+    except Exception:
+        logger.exception(
+            "[process_ledger] ledger compaction failed; continuing"
         )
 
     # 2026-09-28 C4: credential-residue sweep. Same boot-time argument as
@@ -7008,6 +7097,69 @@ def _shutdown_checkpoint_pass() -> None:
         )
 
 
+#: How long the **shutdown** sweep may run before it gives up on the
+#: rest of its scope (2026-12-25).
+#:
+#: The sweep reads one ledger per plan, and a ledger is a whole event
+#: stream: 120 ledgers holding 550 MB in total.  The shutdown that had
+#: to read all of them did not finish -- it was SIGKILLed by the
+#: watchdog 120 s after the executors were gone, so the state backup,
+#: the lock release and the "shutdown complete" line never happened.
+#: The sweep is now scoped to the plans of the current round (see
+#: :func:`_current_round_plan_ids`), and this is the second belt: even
+#: the scoped sweep may not hold the shutdown hostage.  What the budget
+#: leaves behind is reported, and the **boot** sweep — which is not on
+#: anyone's way out — collects it.
+SHUTDOWN_SWEEP_BUDGET_SECONDS = 30.0
+
+
+def _current_round_plan_ids() -> set[str]:
+    """The plans this backend is running right now.
+
+    The scope of the shutdown sweep.  A sweep over the *whole* tree is
+    not what the shutdown needs: that is what the **boot** sweep is for
+    (see :func:`_run_boot_sweeps`), and the boot sweep can afford it
+    because it is not on anyone's way out.  The shutdown sweep has to
+    finish inside the watchdog's patience, and a plan that is not
+    running now is not going to be running after the backend is gone
+    either -- the boot sweep and the orphan reaper collect those.
+
+    Five sources, each read through the predicate that owns it (a plan
+    is in flight because a predicate says so, not because its id is in
+    a table):
+
+    * ``_execution_state`` — an executor that is still alive;
+    * ``_verification_state`` — a delegated verification round;
+    * ``_verification_legacy_state`` — an in-process verification round;
+    * ``_verification_shutdown_interrupted_plans`` — the rounds this
+      shutdown interrupted (they were running a moment ago);
+    * the scheduler's slots — a run the scheduler owns and adopts
+      across a restart.
+    """
+    plan_ids: set[str] = set()
+    for plan_id, state in list(_execution_state.items()):
+        if _is_execution_in_flight(state):
+            plan_ids.add(str(plan_id))
+    for plan_id, state in list(_verification_state.items()):
+        if _is_verification_in_flight(state):
+            plan_ids.add(str(plan_id))
+    for plan_id, state in list(_verification_legacy_state.items()):
+        if _is_legacy_verification_in_flight(state):
+            plan_ids.add(str(plan_id))
+    plan_ids.update(
+        str(plan_id) for plan_id in _verification_shutdown_interrupted_plans
+    )
+    if _scheduler_held_plan_ids is not None:
+        try:
+            plan_ids.update(_scheduler_held_plan_ids())
+        except Exception:  # noqa: BLE001 - the sweep runs without them
+            logger.warning(
+                "[scheduler_ownership] the scheduler's held plans could not "
+                "be read; the shutdown sweep runs without them"
+            )
+    return plan_ids
+
+
 def _shutdown_all_executions() -> None:
     """Terminate all running execution and verification subprocesses.
 
@@ -7081,6 +7233,15 @@ def _shutdown_all_executions() -> None:
             reason="server_shutdown",
             release_own_owners=True,
             caller="server.shutdown_sweep",
+            # The scope of the sweep: the plans this backend is running
+            # right now.  The whole tree is the **boot** sweep's job --
+            # it is not on anyone's way out, and the shutdown is (2026-12-25:
+            # the full sweep did not finish inside the watchdog's
+            # patience, and the backup and the lock release never ran).
+            plan_ids=_current_round_plan_ids(),
+            # The second belt: even the scoped sweep may not hold the
+            # shutdown hostage.
+            budget_seconds=SHUTDOWN_SWEEP_BUDGET_SECONDS,
         )
         logger.warning(
             "[shutdown_sweep] caller=server.shutdown_sweep plans=%s",

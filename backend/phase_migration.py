@@ -326,8 +326,21 @@ def _migrate_state_files(plans_dir: Path, log: logging.Logger) -> int:
 
 
 def _iter_state_files(plans_dir: Path) -> List[Path]:
-    """列出 ``plans_dir`` 下所有遗留相位快照文件（按路径排序，结果稳定）。"""
-    return sorted(plans_dir.rglob(PLAN_STATE_FILENAME))
+    """列出 ``plans_dir`` 下所有遗留相位快照文件（按路径排序，结果稳定）。
+
+    **只列一级**，绝不递归。
+
+    真实的遗留相位快照只在 ``plans/<id>/`` 下（``plan_state`` 模块
+    记录的写入点就是那里）；``plans/<id>/vp_artifacts/**`` 是**验证证据
+    树** —— 里面的 ``.../tests/fixtures/legacy_plans/<name>/`` 快照是
+    验证夹具，不是计划数据。
+
+    2026-12-25 实测：递归扫一次要 19 秒（``plans/`` 下 607 个目录、
+    244,680 个文件，其中 196,295 个在验证证据树里），而它找到的 34 个
+    文件**全部**是夹具；真实的遗留快照是 0 个。启动路径不该为夹具付这
+    19 秒，所以这里只列一级。
+    """
+    return sorted(plans_dir.glob(f"*/{PLAN_STATE_FILENAME}"))
 
 
 def _write_state_file(path: Path, payload: dict, original: str) -> None:

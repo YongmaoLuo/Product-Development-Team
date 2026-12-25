@@ -253,6 +253,52 @@ def test_invalid_json_state_file_is_skipped(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 7. 只扫一级：验证证据树里的夹具不是计划数据
+# ---------------------------------------------------------------------------
+
+
+def test_nested_fixture_state_file_is_not_migrated(tmp_path: Path) -> None:
+    """``vp_artifacts/**`` 里的快照是验证夹具，迁移不许碰它。
+
+    2026-12-25 实测：递归扫一次要 19 秒（``plans/`` 下 607 个目录、
+    244,680 个文件），而它找到的 34 个文件**全部**是
+    ``vp_artifacts/**/tests/fixtures/legacy_plans/`` 里的夹具；真实的
+    遗留快照是 0 个。所以迁移只列一级。
+    """
+    db_path = tmp_path / "state.db"
+    plans_dir = tmp_path / "plans"
+    _make_db(db_path, {"plan-a": LEGACY_READY})
+    real = _make_state_file(plans_dir, "plan-a", LEGACY_READY)
+
+    fixture_dir = (
+        plans_dir
+        / "plan-a"
+        / "vp_artifacts"
+        / "run-1"
+        / "tests"
+        / "fixtures"
+        / "legacy_plans"
+        / "foo"
+    )
+    fixture_dir.mkdir(parents=True)
+    fixture = fixture_dir / _STATE_FILENAME
+    fixture.write_text(
+        json.dumps({"plan_id": "foo", "current_phase": LEGACY_READY}, indent=2),
+        encoding="utf-8",
+    )
+
+    result = migrate_ready_to_queued(db_path, plans_dir)
+
+    assert result == {"rows_migrated": 1, "state_files_migrated": 1}, (
+        "只有一级目录下的真实快照算数；夹具不算"
+    )
+    assert _file_phase(real) == QUEUED
+    assert _file_phase(fixture) == LEGACY_READY, (
+        "验证夹具里的快照不是计划数据，迁移不许改写它"
+    )
+
+
+# ---------------------------------------------------------------------------
 # 6. SQL 与词汇模块不漂移
 # ---------------------------------------------------------------------------
 
