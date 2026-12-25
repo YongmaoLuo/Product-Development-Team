@@ -59,6 +59,9 @@ from state_machine.db.schema import migrate  # noqa: E402
 from state_machine.repositories.verification_repository import (  # noqa: E402
     VerificationRepository,
 )
+from verification_round_scope import (  # noqa: E402
+    allocate_round_instance,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -374,9 +377,22 @@ def test_the_resumed_round_receives_its_own_conclusions(hermetic):
         ],
     )
 
+    # 2026-12-25: the handover speaks in **round instances**, not round
+    # numbers — the round number is not an identity (the counter can be
+    # reset back to 1, so the same number then names two different
+    # rounds).  The interrupted round had run, so it has the instance
+    # its own scope record carries; the parent hands that instance down
+    # and the verdict is placed by it.
+    instance = allocate_round_instance(
+        hermetic.plan_dir, INTERRUPTED_ROUND, resume=True,
+    )
+    assert instance > 0, "the interrupted round must have an instance"
+
     sidecar = routes_verification._write_worker_resume_verdicts(
         str(hermetic.db_path), PLAN_ID, INTERRUPTED_ROUND,
         include_current_round=True,
+        round_instance=instance,
+        plan_dir=hermetic.plan_dir,
     )
     assert sidecar, "the parent must hand the round's verdicts over"
 
@@ -398,6 +414,7 @@ def test_the_resumed_round_receives_its_own_conclusions(hermetic):
         verification_worker.ENV_TOKEN: "token-auto-entry-resume",
         verification_worker.ENV_PLAN_DIR: str(hermetic.plan_dir),
         verification_worker.ENV_ROUND: str(INTERRUPTED_ROUND),
+        verification_worker.ENV_ROUND_INSTANCE: str(instance),
         verification_worker.ENV_RESUME: "1",
         verification_worker.ENV_RESUME_VERDICTS: str(sidecar),
     }
@@ -439,6 +456,7 @@ def test_the_resumed_round_receives_its_own_conclusions(hermetic):
         sub_agent_runner=_runner,
         verif_repo=repo,
         round_no=INTERRUPTED_ROUND,
+        round_instance=instance,
     )
 
     current = ex._current_round_verdicts()

@@ -185,6 +185,12 @@ def nearest_known_head(
 
     ``None`` when no round below N knows its commit: the baseline stays
     unknown, which is the safe side.
+
+    This is the ROUND-NUMBERED table's rule.  It stays for the tables that
+    are keyed by round number; the recorder itself works on instances (see
+    :func:`baseline_for_instance`), because a round number is not an
+    identity -- the counter can be reset and the same number can then name
+    two different rounds.
     """
     heads = known_heads(rounds)
     for candidate in range(int(number) - 1, 0, -1):
@@ -192,6 +198,101 @@ def nearest_known_head(
         if head:
             return head
     return None
+
+
+# ---------------------------------------------------------------------------
+# The same contract, stated over round INSTANCES
+# ---------------------------------------------------------------------------
+
+
+def known_instance_heads(
+    instances: Optional[Mapping[Any, Any]],
+) -> Dict[int, str]:
+    """The instances that know their own commit."""
+    heads: Dict[int, str] = {}
+    for key, record in (instances or {}).items():
+        try:
+            instance = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        head = record.get("head_sha")
+        if isinstance(head, str) and head.strip():
+            heads[instance] = head.strip()
+    return heads
+
+
+def nearest_known_instance_head(
+    instances: Optional[Mapping[Any, Any]], instance: int
+) -> Optional[str]:
+    """The nearest instance below ``instance`` that knows its own commit.
+
+    "Below" means **earlier in execution order**, not "with a smaller
+    round number": the instance ids are handed out in the order the rounds
+    ran, so the neighbour of an instance is the one right before it.
+
+    ``None`` when no instance below knows its commit: the baseline stays
+    unknown, which is the safe side.
+    """
+    heads = known_instance_heads(instances)
+    for candidate in sorted(heads, reverse=True):
+        if candidate < int(instance):
+            return heads[candidate]
+    return None
+
+
+def previous_instance(
+    instances: Optional[Mapping[Any, Any]], instance: int
+) -> Optional[int]:
+    """The instance that ran immediately before ``instance``.
+
+    The round number is not an identity, so "the previous round" is a
+    question about execution order: the instance right before this one.
+    """
+    below = [
+        int(key)
+        for key in (instances or {})
+        if str(key).lstrip("-").isdigit() and 0 < int(key) < int(instance)
+    ]
+    return max(below) if below else None
+
+
+def baseline_for_instance(
+    instances: Optional[Mapping[Any, Any]],
+    instance: int,
+    prev_head_sha: Optional[str] = None,
+) -> Optional[str]:
+    """The baseline an instance's change set is computed against.
+
+    Four rules, in this order:
+
+    * an explicitly given baseline wins -- the caller said which commit;
+    * a baseline this instance ALREADY carries is kept -- a rewrite must not
+      turn a computable change set back into "unknown", and the caller
+      did not ask for a different baseline;
+    * otherwise the commit of the **previous instance** -- the round that
+      ran immediately before this one, whatever its round number is;
+    * otherwise the nearest instance below (in execution order) that knows
+      its commit -- the same tree, a few commits earlier.
+
+    ``None`` when nothing is known: the baseline stays unknown and the
+    round re-runs in full.
+    """
+    if prev_head_sha is not None:
+        return prev_head_sha
+    instances = instances or {}
+    existing = instances.get(str(instance))
+    if isinstance(existing, dict):
+        kept = existing.get("prev_head_sha")
+        if isinstance(kept, str) and kept.strip():
+            return kept.strip()
+    previous = previous_instance(instances, instance)
+    if previous is not None:
+        candidate = instances.get(str(previous), {}).get("head_sha")
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return nearest_known_instance_head(instances, instance)
 
 
 def baseline_for(

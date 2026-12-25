@@ -1,30 +1,29 @@
-"""Cross-round reuse must reach **every** earlier round, not only the last one.
+"""Cross-round reuse reads **the previous round** — and only that one.
 
-Defect 4 (2026-12-23, the content-hub incident)
-------------------------------------------------
-The requirement is explicit: round 1 must still see the conclusions earlier
-rounds produced — round 2, round 3, round 4, and any later round number, not
-only the one immediately above it.
+The rule (2026-12-25)
+---------------------
+The reuse judgement asks one question: "is this the conclusion of the
+round that ran **immediately before** this one?"  The answer is a round
+**instance**, not a round *number*: the counter can be reset back to 1, so
+the same number then names two different rounds — and the older one's
+PASSED must not be allowed to pose as "this round already answered it"
+(that is what made the 2026-12-24 content-hub round 3 skip VP-038, which
+had just FAILED in the round before it).
 
-The executor's reuse source was **one** round — ``current - 1`` — so when the
-round counter was reset to 1 (the automatic entry overwriting the row, see
-defect 3), the reuse judgement looked for "round 0":
+So the source is **one** instance: the one right before this one in the
+order the rounds ran.  Older rounds are not candidates — not "candidates
+in descending round number", not "the newest round that passes the
+criteria".  One source, or none.
 
-* ``_seed_reused_verdicts_for_current_round`` returned nothing for
-  ``current <= 1``;
-* the change set was read from the **current** round's own scope record
-  (``prev_head_sha=""`` after the reset → ``None`` → "we don't know what
-  changed" → a full re-run).
+What this file pins:
 
-On the production plan that meant: round 3 had 42 PASSED verdicts (with
-``covers_paths`` and a definition fingerprint), round 3's ``head_sha`` was
-the worktree HEAD, and its change set was empty — so 42/42 were reusable.
-Instead all 42 were dispatched again.
-
-The fix: the source is **every** round other than this one, scanned from
-the highest round number down; each candidate is judged against **its own**
-commit (that round's recorded ``head_sha``) up to the current HEAD, and the
-first candidate that passes the (unchanged) criteria is the source.
+* the previous round's conclusions **are** reachable after the counter was
+  reset — the reset does not throw them away;
+* an **older** round's conclusions are **not** reachable — they are not
+  the previous round;
+* a previous round that knows no commit is skipped, not guessed at;
+* the criteria themselves did not change (shared surface, missing scope);
+* the judgement names the round the conclusion really came from.
 
 Test command::
 
@@ -62,12 +61,14 @@ pytestmark = pytest.mark.unit
 #: rejects those in new files.
 PLAN_ID = "cross-round-reuse"
 
-#: The round counter after the reset — the defect's shape.
+#: The round counter after the reset — the defect's shape.  The counter
+#: says 1 while the rounds that actually ran are 1, 2, 3, 4.
 CURRENT_ROUND = 1
 
 #: The scope each round is responsible for.  The verdicts carry their own
 #: ``covers_paths``, so the scopes differ per round — that is what makes
-#: "round 4 is stale but round 2 still holds" expressible.
+#: "this round's conclusion is stale but the previous round's is not"
+#: expressible.
 COVERS_B = ("backend/b/",)
 COVERS_A = ("backend/a/",)
 COVERS_C = ("backend/c/",)
@@ -92,8 +93,7 @@ def _git(repo: Path, *args: str) -> str:
 def _product_repo(tmp_path) -> Tuple[Path, Dict[str, str]]:
     """A real git tree — the live change set is computed against it.
 
-    The commits are laid out so that the three questions have different
-    answers:
+    The commits are laid out so that the questions have different answers:
 
     * round 2 measured ``backend/b/`` — untouched since;
     * round 4 measured ``backend/c/`` — untouched since;
@@ -133,7 +133,7 @@ def _product_repo(tmp_path) -> Tuple[Path, Dict[str, str]]:
 def _plan(*vp_ids: str) -> Dict[str, Any]:
     """A plan that defines the given verification points.
 
-    It declares **no** scope of its own: the scope of each conclusion is
+    It declares **no scope of its own**: the scope of each conclusion is
     the one that round recorded, which is what makes two rounds of the
     same verification point answerable differently.
     """
@@ -161,6 +161,7 @@ def _verdict(
     status: str = "PASSED",
     round_no: int,
     covers: Tuple[str, ...],
+    instance: int = 0,
 ) -> Dict[str, Any]:
     """A verdict as the ledger stores it: its own round and its own scope."""
     return {
@@ -170,6 +171,7 @@ def _verdict(
         "evidence": {},
         "round": round_no,
         "covers_paths": list(covers),
+        "instance": instance,
     }
 
 
@@ -183,8 +185,10 @@ def _executor(
     plan: Dict[str, Any],
     project_dir: Path,
     verdicts: List[Tuple[str, Dict[str, Any]]],
+    *,
+    instance: int,
 ) -> VerificationExecutor:
-    """An executor that has the cross-round history in its round table."""
+    """An executor that has the cross-round history in its instance table."""
     ex = VerificationExecutor(
         verification_plan=plan,
         plan_id=PLAN_ID,
@@ -192,31 +196,11 @@ def _executor(
         sub_agent_runner=_runner,
         verif_repo=None,
         round_no=CURRENT_ROUND,
+        round_instance=instance,
         project_dir=project_dir,
     )
     ex._adopt_loaded_verdicts(verdicts)
     return ex
-
-
-def _scope(plan_dir: Path, heads: Dict[str, str]) -> None:
-    """Record the rounds' scopes — the commits each round measured.
-
-    Round 5 is recorded **without** a ``head_sha``: that is the "candidate
-    round with no baseline" case, and it must be skipped rather than
-    guessed at.
-    """
-    record_round_scope(
-        plan_dir, 2, head_sha=heads["round2"], prev_head_sha="before-round-2",
-    )
-    record_round_scope(
-        plan_dir, 3, head_sha=heads["round3"], prev_head_sha=heads["round2"],
-    )
-    record_round_scope(
-        plan_dir, 4, head_sha=heads["round4"], prev_head_sha=heads["round3"],
-    )
-    record_round_scope(
-        plan_dir, 5, head_sha=None, prev_head_sha=heads["round4"],
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -226,53 +210,78 @@ def _scope(plan_dir: Path, heads: Dict[str, str]) -> None:
 
 @pytest.fixture
 def reset_counter(tmp_path):
-    """The content-hub shape: the counter says 1, the rounds say 2, 3, 4, 5."""
+    """The content-hub shape: the counter says 1, the rounds say 1..4.
+
+    The rounds that ran before the reset are **instances 1..4** — the
+    instance number is the identity, and it is not reset by the counter.
+    The round about to run (the counter says 1) is **instance 5**.
+    """
     plan_dir = tmp_path / "plans" / PLAN_ID
     plan_dir.mkdir(parents=True, exist_ok=True)
     repo, heads = _product_repo(tmp_path)
-    _scope(plan_dir, heads)
+    record_round_scope(
+        plan_dir, 1, head_sha=heads["round2"], prev_head_sha="before-round-1",
+    )
+    record_round_scope(
+        plan_dir, 2, head_sha=heads["round3"], prev_head_sha=heads["round2"],
+    )
+    record_round_scope(
+        plan_dir, 3, head_sha=heads["round4"], prev_head_sha=heads["round3"],
+    )
+    record_round_scope(
+        plan_dir, 4, head_sha=heads["head"], prev_head_sha=heads["round4"],
+    )
+    # The round about to run: the counter was reset to 1, so it takes the
+    # next instance — 5 — and the previous instance is 4 (the old round 4).
+    record_round_scope(
+        plan_dir, 1, head_sha=heads["head"], prev_head_sha=heads["head"],
+    )
     return SimpleNamespace(
         plan_dir=plan_dir,
         project_dir=repo,
         heads=heads,
+        instance=5,
     )
 
 
 # ---------------------------------------------------------------------------
-# 1. The earlier rounds' conclusions are reachable at all
+# 1. The previous round is reachable — even after the counter was reset
 # ---------------------------------------------------------------------------
 
 
-def test_the_earlier_rounds_are_reachable_after_the_counter_was_reset(reset_counter):
-    """Round 3's conclusions are reusable while the counter says 1.
+def test_the_previous_round_is_reachable_after_the_counter_was_reset(
+    reset_counter,
+):
+    """The round that ran before this one is still a source of conclusions.
 
-    This is the whole defect: the counter was reset, and the conclusions
-    of rounds 2, 3 and 4 — which were reached against a tree that is still
-    the tree — were thrown away with it.
+    The counter was reset, so this round is numbered 1 while the round
+    before it was numbered 4.  The number is not the identity: the
+    conclusion of that round still holds, so it is still reusable.
     """
     plan = _plan("VP-D")
     ex = _executor(
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        instance=reset_counter.instance,
     )
 
     reused = ex._seed_reused_verdicts_for_current_round()
 
     assert reused == {"VP-D"}, (
-        "the conclusions of an earlier round are still conclusions — the "
-        f"counter being reset does not make them disappear: {reused!r}"
+        "the previous round's conclusion is still a conclusion — the "
+        f"counter being reset does not make it disappear: {reused!r}"
     )
     stamped = ex._current_round_verdicts()["VP-D"]
     assert stamped["round"] == CURRENT_ROUND, (
         "a reused conclusion is written under this round's number"
     )
-    assert stamped[REUSED_FROM_ROUND_FIELD] == 3, (
+    assert stamped[REUSED_FROM_ROUND_FIELD] == 4, (
         "the ledger must name the round the conclusion came from: "
         f"{stamped!r}"
     )
-    assert ex.reused_verdict_sources() == {"VP-D": 3}
+    assert ex.reused_verdict_sources() == {"VP-D": 4}
 
 
 def test_a_reused_conclusion_is_not_dispatched_again(reset_counter):
@@ -282,7 +291,8 @@ def test_a_reused_conclusion_is_not_dispatched_again(reset_counter):
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        instance=reset_counter.instance,
     )
     ex._seed_reused_verdicts_for_current_round()
 
@@ -293,96 +303,92 @@ def test_a_reused_conclusion_is_not_dispatched_again(reset_counter):
 
 
 # ---------------------------------------------------------------------------
-# 2. The first candidate that passes wins — and the source is named
+# 2. Only the previous round — an older one is not the source
 # ---------------------------------------------------------------------------
 
 
-def test_the_first_passing_candidate_wins(reset_counter):
-    """Round 4 fails for one point, round 2 passes → round 2 is the source.
+def test_an_older_round_is_not_the_previous_one(reset_counter):
+    """A conclusion of an **older** round is not reused.
 
-    And for another point round 4 passes → round 4 is the source, even
-    though round 2 has a conclusion for it too: the candidates are scanned
-    from the highest round down, and the first one that passes is taken.
+    Round 3 ran before round 4, and round 4 ran before this one.  The
+    previous round is round 4 — so a conclusion that only round 3 reached
+    is **not** this round's answer, and the point has to run again.
     """
-    plan = _plan("VP-A", "VP-B")
-    ex = _executor(
-        reset_counter.plan_dir,
-        plan,
-        reset_counter.project_dir,
-        [
-            # VP-A: round 4 measured backend/a/ — and backend/a/late.py was
-            # committed after round 4, so that conclusion is stale. Round 2
-            # measured backend/b/, which nothing has touched since.
-            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A)),
-            ("VP-A", _verdict("VP-A", round_no=2, covers=COVERS_B)),
-            # VP-B: round 4 measured backend/c/ — untouched since.
-            ("VP-B", _verdict("VP-B", round_no=4, covers=COVERS_C)),
-            ("VP-B", _verdict("VP-B", round_no=2, covers=COVERS_B)),
-        ],
-    )
-
-    reused = ex._seed_reused_verdicts_for_current_round()
-
-    assert reused == {"VP-A", "VP-B"}, (
-        f"both points have a usable conclusion in an earlier round: {reused!r}"
-    )
-    sources = ex.reused_verdict_sources()
-    assert sources["VP-A"] == 2, (
-        "round 4's conclusion for VP-A is stale (its scope was touched "
-        f"afterwards), so round 2's is the source: {sources!r}"
-    )
-    assert sources["VP-B"] == 4, (
-        "round 4's conclusion for VP-B still holds, and the newest "
-        f"passing candidate wins: {sources!r}"
-    )
-
-
-def test_a_middle_round_is_reachable_too(reset_counter):
-    """Round 3 is a candidate like any other."""
     plan = _plan("VP-D")
     ex = _executor(
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B))],
+        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B, instance=3))],
+        instance=reset_counter.instance,
     )
 
-    ex._seed_reused_verdicts_for_current_round()
+    reused = ex._seed_reused_verdicts_for_current_round()
 
-    assert ex.reused_verdict_sources() == {"VP-D": 3}
-
-
-# ---------------------------------------------------------------------------
-# 3. A candidate without a baseline is skipped
-# ---------------------------------------------------------------------------
+    assert reused == set(), (
+        "only the previous round is a source — an older round's conclusion "
+        f"must not stand in for it: {reused!r}"
+    )
 
 
-def test_a_candidate_without_a_head_is_skipped(reset_counter):
-    """Round 5 knows no commit → it is skipped, not guessed at.
+def test_the_previous_round_wins_over_an_older_one(reset_counter):
+    """When both rounds have a conclusion, the **previous** one is the source.
 
-    The safe side is a full re-run for that point: a conclusion whose
-    baseline is unknown cannot be shown to still hold.
+    The previous round's conclusion is the fresher one: it was measured
+    against the tree closest to this round's.
     """
-    plan = _plan("VP-E", "VP-D")
+    plan = _plan("VP-A")
     ex = _executor(
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
         [
-            ("VP-E", _verdict("VP-E", round_no=5, covers=COVERS_B)),
-            ("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B)),
+            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A, instance=4)),
+            ("VP-A", _verdict("VP-A", round_no=3, covers=COVERS_B, instance=3)),
         ],
+        instance=reset_counter.instance,
+    )
+
+    ex._seed_reused_verdicts_for_current_round()
+
+    assert ex.reused_verdict_sources() == {"VP-A": 4}, (
+        "the previous round is the source — not the older one: "
+        f"{ex.reused_verdict_sources()!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. A previous round without a known commit is skipped
+# ---------------------------------------------------------------------------
+
+
+def test_a_previous_round_without_a_head_is_skipped(tmp_path):
+    """The previous round knows no commit → it is skipped, not guessed at.
+
+    The safe side is a full re-run for that point: a conclusion whose
+    baseline is unknown cannot be shown to still hold.
+    """
+    plan_dir = tmp_path / "plans" / PLAN_ID
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    repo, heads = _product_repo(tmp_path)
+    # The previous round (instance 1) measured a tree it could not name.
+    record_round_scope(plan_dir, 1, head_sha=None)
+    record_round_scope(plan_dir, 2, head_sha=heads["head"])
+
+    plan = _plan("VP-D")
+    ex = _executor(
+        plan_dir,
+        plan,
+        repo,
+        [("VP-D", _verdict("VP-D", round_no=1, covers=COVERS_B, instance=1))],
+        instance=2,
     )
 
     reused = ex._seed_reused_verdicts_for_current_round()
 
-    assert "VP-E" not in reused, (
-        "round 5 recorded no commit, so its conclusion cannot be shown to "
-        f"still hold — it must be re-run: {reused!r}"
-    )
-    assert "VP-D" in reused, (
-        "the other points are unaffected by one candidate being skipped: "
-        f"{reused!r}"
+    assert reused == set(), (
+        "the previous round recorded no commit, so its conclusion cannot be "
+        f"shown to still hold — it must be re-run: {reused!r}"
     )
 
 
@@ -391,12 +397,8 @@ def test_a_candidate_without_a_head_is_skipped(reset_counter):
 # ---------------------------------------------------------------------------
 
 
-def test_a_shared_surface_change_still_refuses_every_round(reset_counter):
-    """A change on the shared surface refuses every candidate.
-
-    The scope of the change set is per candidate now, but the criteria are
-    not: a shared-surface change invalidates conclusions everywhere.
-    """
+def test_a_shared_surface_change_still_refuses(reset_counter):
+    """A change on the shared surface refuses the conclusion."""
     # A commit on the shared surface, after every round's head.
     late = reset_counter.project_dir / "backend/prompts.py"
     late.parent.mkdir(parents=True, exist_ok=True)
@@ -409,13 +411,14 @@ def test_a_shared_surface_change_still_refuses_every_round(reset_counter):
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        instance=reset_counter.instance,
     )
 
     reused = ex._seed_reused_verdicts_for_current_round()
 
     assert reused == set(), (
-        "a shared-surface change invalidates every earlier conclusion: "
+        "a shared-surface change invalidates the conclusion: "
         f"{reused!r}"
     )
 
@@ -427,7 +430,8 @@ def test_a_missing_scope_still_refuses(reset_counter):
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-F", _verdict("VP-F", round_no=3, covers=()))],
+        [("VP-F", _verdict("VP-F", round_no=4, covers=(), instance=4))],
+        instance=reset_counter.instance,
     )
 
     reused = ex._seed_reused_verdicts_for_current_round()
@@ -449,9 +453,8 @@ def test_a_missing_scope_still_refuses(reset_counter):
 def test_the_judgement_names_the_real_source_round(reset_counter):
     """The payload keeps its shape and names the real source per point.
 
-    ``prev_round`` stays as the compatibility field it always was (this
-    round minus one); the answer to "which round did this come from?" is
-    per point, in ``reused_from_round``.
+    ``prev_round`` is the **previous round's number** — the round that ran
+    immediately before this one, whatever its number says.
     """
     plan = _plan("VP-A", "VP-B")
     ex = _executor(
@@ -459,37 +462,38 @@ def test_the_judgement_names_the_real_source_round(reset_counter):
         plan,
         reset_counter.project_dir,
         [
-            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A)),
-            ("VP-A", _verdict("VP-A", round_no=2, covers=COVERS_B)),
-            ("VP-B", _verdict("VP-B", round_no=4, covers=COVERS_C)),
+            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A, instance=4)),
+            ("VP-B", _verdict("VP-B", round_no=4, covers=COVERS_C, instance=4)),
         ],
+        instance=reset_counter.instance,
     )
 
     payload = ex._run_reuse_preflight()
 
     assert payload["round"] == CURRENT_ROUND
-    assert payload["prev_round"] == 0, (
-        "prev_round stays the compatibility field it always was"
+    assert payload["prev_round"] == 4, (
+        "prev_round names the round that ran immediately before this one"
     )
     sources = {
         str(entry["vp_id"]): entry.get("reused_from_round")
         for entry in payload["decisions"]
     }
-    assert sources["VP-A"] == 2, f"{payload['decisions']!r}"
+    assert sources["VP-A"] == 4, f"{payload['decisions']!r}"
     assert sources["VP-B"] == 4, f"{payload['decisions']!r}"
     assert payload["counts"]["reused"] == 2
     assert payload["counts"]["rerun"] == 0
     assert payload["counts"]["total"] == len(payload["decisions"]) == 2
 
 
-def test_a_point_with_no_earlier_conclusion_is_named_as_such(reset_counter):
-    """A point no earlier round ever saw says so."""
+def test_a_point_with_no_previous_conclusion_is_named_as_such(reset_counter):
+    """A point the previous round never saw says so."""
     plan = _plan("VP-NEW", "VP-D")
     ex = _executor(
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        instance=reset_counter.instance,
     )
 
     payload = ex._run_reuse_preflight()

@@ -81,7 +81,10 @@ from verification_executor import (  # noqa: E402
     VerificationExecutor,
     definition_fingerprint_for_vp,
 )
-from verification_round_scope import record_round_scope  # noqa: E402
+from verification_round_scope import (  # noqa: E402
+    allocate_round_instance,
+    record_round_scope,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -493,8 +496,18 @@ def _worker_repo(
     finally:
         conn.close()
 
+    # 2026-12-25: the handover speaks in **round instances** — the round
+    # number is not an identity (the counter can be reset back to 1, so
+    # the same number then names two different rounds).  The round that
+    # was interrupted has the instance its own scope record carries;
+    # the parent hands that instance down, and the worker reads the
+    # sidecar back through it.
+    instance = allocate_round_instance(plan_dir, round_no, resume=True)
+    assert instance > 0, "the interrupted round must have an instance"
+
     sidecar = routes_verification._write_worker_resume_verdicts(
         str(db_path), PLAN_ID, round_no, include_current_round=True,
+        round_instance=instance, plan_dir=plan_dir,
     )
     assert sidecar, "the parent must hand the verdicts over"
     env = {
@@ -503,6 +516,7 @@ def _worker_repo(
         verification_worker.ENV_TOKEN: "token-resume-after-restart",
         verification_worker.ENV_PLAN_DIR: str(plan_dir),
         verification_worker.ENV_ROUND: str(round_no),
+        verification_worker.ENV_ROUND_INSTANCE: str(instance),
         verification_worker.ENV_RESUME: "1",
         verification_worker.ENV_RESUME_VERDICTS: str(sidecar),
     }
@@ -625,6 +639,10 @@ def test_an_earlier_rounds_conclusion_is_still_reused(tmp_path: Path):
     """
     plan = _plan("VP-001")
     plan_dir = _plan_dir(tmp_path)
+    # 2026-12-25: 「上一轮」是**执行顺序上紧挨着当前轮的那一个轮次实例**，
+    # 不是「轮次号比当前轮小的那些轮次」。所以盘上要记着**两轮**：上一轮
+    # （第 1 轮）与当前轮（第 2 轮）—— 两轮各自的实例。
+    _write_scope(plan_dir, PREV_ROUND, DISJOINT_CHANGES)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     fingerprint = definition_fingerprint_for_vp(plan["vps"][0])
     repo, _context = _worker_repo(
@@ -723,8 +741,16 @@ def test_the_handover_carries_the_current_round_when_the_round_is_resumed(
     finally:
         conn.close()
 
+    # 2026-12-25: the handover speaks in **round instances** — the round
+    # number is not an identity.  The interrupted round has the instance
+    # its own scope record carries, and the parent hands that instance
+    # down; the conclusion is placed by it.
+    instance = allocate_round_instance(plan_dir, CURRENT_ROUND, resume=True)
+    assert instance > 0, "the interrupted round must have an instance"
+
     sidecar = routes_verification._write_worker_resume_verdicts(
         str(db_path), PLAN_ID, CURRENT_ROUND, include_current_round=True,
+        round_instance=instance, plan_dir=plan_dir,
     )
     assert sidecar, "the parent must hand the round's verdicts over"
     entries = json.loads(Path(sidecar).read_text(encoding="utf-8"))

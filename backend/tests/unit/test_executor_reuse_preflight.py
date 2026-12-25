@@ -70,6 +70,7 @@ from verification_executor import (  # noqa: E402
 )
 from verification_round_scope import (  # noqa: E402
     COVERS_MISSING_REASON,
+    load_round_instances,
     record_round_scope,
 )
 
@@ -150,7 +151,20 @@ def _plan_dir(tmp_path: Path) -> Path:
 
 
 def _write_scope(plan_dir: Path, round_no: int, changed: Any = ()) -> None:
-    """Record a round's scope (HEAD / previous HEAD / change set)."""
+    """Record a round's scope (HEAD / previous HEAD / change set).
+
+    The round **before** it is recorded first: the reuse judgement reads
+    "the previous round" as the round *instance* right before this one, so
+    the previous round's own scope record has to be on disk — otherwise
+    there is no previous round to reuse from, and every point re-runs.
+    """
+    if round_no > 1:
+        record_round_scope(
+            plan_dir,
+            round_no - 1,
+            head_sha=f"sha-of-round-{round_no - 1}",
+            prev_head_sha=f"sha-of-round-{max(round_no - 2, 0)}",
+        )
     record_round_scope(
         plan_dir,
         round_no,
@@ -158,6 +172,17 @@ def _write_scope(plan_dir: Path, round_no: int, changed: Any = ()) -> None:
         prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
         changed=changed,
     )
+
+
+def _current_instance(plan_dir: Path, round_no: int = CURRENT_ROUND) -> int:
+    """The instance the round about to run has."""
+    instances = load_round_instances(plan_dir)
+    candidates = [
+        instance
+        for instance, record in instances.items()
+        if record.get("round") == round_no
+    ]
+    return max(candidates) if candidates else 0
 
 
 def _worker_repo(
@@ -187,6 +212,8 @@ def _worker_repo(
 
     sidecar = routes_verification._write_worker_resume_verdicts(
         str(db_path), PLAN_ID, round_no, include_current_round=True,
+        round_instance=_current_instance(plan_dir, round_no),
+        plan_dir=plan_dir,
     )
     assert sidecar, "the parent must hand the verdicts over"
     env = {
@@ -195,6 +222,9 @@ def _worker_repo(
         verification_worker.ENV_TOKEN: "token-reuse-preflight",
         verification_worker.ENV_PLAN_DIR: str(plan_dir),
         verification_worker.ENV_ROUND: str(round_no),
+        verification_worker.ENV_ROUND_INSTANCE: str(
+            _current_instance(plan_dir, round_no)
+        ),
         verification_worker.ENV_RESUME: "1",
         verification_worker.ENV_RESUME_VERDICTS: str(sidecar),
     }
@@ -457,10 +487,19 @@ def test_a_shared_surface_change_is_named(tmp_path: Path) -> None:
 
 
 def test_a_missing_round_scope_is_named(tmp_path: Path) -> None:
-    """No scope record means "we do not know what changed"."""
+    """No known baseline means "we do not know what changed".
+
+    The previous round is there (it is the previous round instance) — but
+    it **knows no commit**, so the change set cannot be computed and the
+    conclusion cannot be shown to still hold.
+    """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     plan_dir = _plan_dir(tmp_path)
-    # **No** scope record for this round.
+    # The previous round measured a tree it could not name.
+    record_round_scope(plan_dir, PREV_ROUND, head_sha=None)
+    record_round_scope(
+        plan_dir, CURRENT_ROUND, head_sha=f"sha-of-round-{CURRENT_ROUND}",
+    )
     repo, _context = _worker_repo(
         plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
     )

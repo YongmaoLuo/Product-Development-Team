@@ -240,6 +240,10 @@ def test_reuse_when_disjoint(tmp_path: Path) -> None:
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
+        # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+        # 执行顺序上紧挨着当前轮的那一个。第 1 轮先写（拿到实例 1），第 2 轮
+        # 再写（拿到实例 2），「上一轮」才是实例 1。
+        _write_scope(plan_dir, 1)
         _write_scope(plan_dir, 2, DISJOINT_CHANGES)
         ex = _executor(plan_dir, plan, repo=repo)
 
@@ -265,6 +269,10 @@ def test_rerun_when_touched(tmp_path: Path) -> None:
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
+        # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+        # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，本用例
+        # 就会因为「没有上一轮」而通过，而不是因为「变更集与范围相交」。
+        _write_scope(plan_dir, 1)
         _write_scope(plan_dir, 2, ("backend/verification/orchestrator.py",))
         ex = _executor(plan_dir, plan, repo=repo)
 
@@ -292,6 +300,10 @@ def test_shared_surface_forces_full_rerun(tmp_path: Path) -> None:
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
+        # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+        # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，本用例
+        # 就会因为「没有上一轮」而通过，而不是因为「变更集命中共享面」。
+        _write_scope(plan_dir, 1)
         _write_scope(plan_dir, 2, ("backend/prompts.py",))
         ex = _executor(plan_dir, plan, repo=repo)
 
@@ -316,6 +328,10 @@ def test_reused_marker_recorded(tmp_path: Path) -> None:
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
+        # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+        # 执行顺序上紧挨着当前轮的那一个。第 1 轮先写（拿到实例 1），第 2 轮
+        # 再写（拿到实例 2），「上一轮」才是实例 1。
+        _write_scope(plan_dir, 1)
         _write_scope(plan_dir, 2, DISJOINT_CHANGES)
         ex = _executor(plan_dir, plan, repo=repo)
         assert ex._seed_reused_verdicts(1) == {"VP-001"}
@@ -344,6 +360,10 @@ def test_reused_verdict_restamped_to_current_round(tmp_path: Path) -> None:
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
+        # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+        # 执行顺序上紧挨着当前轮的那一个。第 1 轮先写（拿到实例 1），第 2 轮
+        # 再写（拿到实例 2），「上一轮」才是实例 1。
+        _write_scope(plan_dir, 1)
         _write_scope(plan_dir, 2, DISJOINT_CHANGES)
         ex = _executor(plan_dir, plan, repo=repo)
         assert ex._seed_reused_verdicts(1) == {"VP-001"}

@@ -1124,6 +1124,15 @@ def test_chain5_cross_round_reuse_nonzero(state_db, plan_dir):
     sidecar = target_dir / "resume-verdicts.json"
     sidecar.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
 
+    # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
+    # 执行顺序上紧挨着当前轮的那一个实例（旧周期的同号轮次不是它）。
+    # 真实计划里每一轮都写过 ``record_round_scope``，夹具补齐。
+    record_round_scope(
+        target_dir,
+        PREVIOUS_ROUND,
+        head_sha="sha-of-round-1",
+    )
+
     # 本轮的轮次作用域：变更集与范围不相交，也不碰共享面。
     record_round_scope(
         target_dir,

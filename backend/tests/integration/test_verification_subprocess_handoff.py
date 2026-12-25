@@ -529,6 +529,75 @@ def test_start_spawns_worker_process(tmp_path, monkeypatch, register_child_proce
         register_child_process(handle.process)
 
 
+def test_the_manual_start_gives_the_round_its_identity(tmp_path, monkeypatch):
+    """The manual single-round start hands the round's **instance** down.
+
+    The round **number** is not an identity: ``reset_rounds`` puts the
+    counter back to 1, so the same number then names two different
+    rounds.  The worker needs the identity to tell "this round" from "the
+    previous one" — the hand-over filters the verdicts by it, and so
+    does the reuse judgement.
+
+    The manual start used to spawn the worker without it: the hand-over
+    had no instance to filter by, so nothing was handed over and
+    cross-round reuse was silently zero on that path.
+    """
+    from fastapi.testclient import TestClient
+
+    import server
+    from routes import verification as routes_verification
+
+    plan_id = "handoff-start-instance"
+    plan_dir = _setup_startable_plan(plan_id)
+    project_dir = plan_dir / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    _seed_startable_state(plan_id, project_dir)
+
+    monkeypatch.setenv("PDT_VERIFICATION_EXECUTOR", "subprocess")
+
+    seen: Dict[str, Any] = {}
+
+    class _Handle:
+        pid = 4242
+        process = None
+        fact_seq_start = 0
+
+    def _fake_spawn(plan_id, plan_dir, project_dir=None, **kwargs):
+        seen.update(kwargs)
+        return _Handle()
+
+    monkeypatch.setattr(
+        routes_verification, "spawn_verification_worker", _fake_spawn,
+    )
+
+    with TestClient(server.app) as client:
+        resp = client.post(
+            "/api/verification/%s/start" % plan_id,
+            json={"auto_fix": False},
+        )
+
+    assert resp.status_code == 200, resp.text
+    instance = int(seen.get("round_instance") or 0)
+    assert instance > 0, (
+        "the manual start must give the round its instance; the spawn saw "
+        "%r" % (seen,)
+    )
+    assert seen.get("continue_instance") is False, (
+        "a fresh round is not a continuation of an interrupted one; the "
+        "spawn saw %r" % (seen,)
+    )
+
+    # And the instance is **on record** — it is the round's identity, and
+    # the next round reads "the previous round" from that record.
+    from verification_round_scope import load_round_instances
+
+    instances = load_round_instances(plan_dir)
+    assert instance in instances, (
+        "the round's instance must be on record; the record holds %r"
+        % (instances,)
+    )
+
+
 def test_start_records_executor_identity(tmp_path, monkeypatch, register_child_process):
     """``plan_routing`` 记着这一轮是谁在跑：角色、pid、代次、token。"""
     from fastapi.testclient import TestClient

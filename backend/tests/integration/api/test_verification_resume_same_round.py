@@ -230,7 +230,7 @@ def stub_orchestrator(monkeypatch):
             self.project_dir = project_dir
 
         def start_verification_cycle(self, round_number=1, force=False,
-                                     resume=False):
+                                     resume=False, round_instance=0):
             calls.append({
                 "round_number": round_number,
                 "force": force,

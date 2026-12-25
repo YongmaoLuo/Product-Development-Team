@@ -102,7 +102,7 @@ def _orchestrator(tmp_path: Path):
     orch.persistence = _FakePersistence()
     orch._current_round = 1
     orch._clear_verification_state_files = lambda: None
-    orch.start_verification_round = lambda round_number: None
+    orch.start_verification_round = lambda round_number, round_instance=0: None
     orch._freshness_cache = SimpleNamespace(clear=lambda: None)
     orch._rebuild_coordinator = SimpleNamespace(clear=lambda: None)
     # 2026-12-22: the round also clears the freshness-scan single-flight

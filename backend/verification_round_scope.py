@@ -82,16 +82,21 @@ from utils.atomic_io import atomic_write_json
 __all__ = [
     "COVERS_MISSING_REASON",
     "COVERS_PATH_NOT_FOUND_REASON",
+    "ROUND_INSTANCE_FIELD",
     "SCOPE_FILE_NAME",
     "SCOPE_VERSION",
     "SHARED_SURFACE_PREFIXES",
+    "allocate_round_instance",
     "changed_files",
     "covers_area_known",
     "covers_missing_reason",
     "covers_path_not_found",
     "covers_paths_for_files",
     "current_head_sha",
+    "instance_of_verdict",
     "is_shared_surface",
+    "legacy_round_instances",
+    "load_round_instances",
     "load_round_scope",
     "load_round_scopes",
     "may_reuse",
@@ -99,6 +104,7 @@ __all__ = [
     "nearest_known_head",
     "normalise_prefix",
     "parse_porcelain",
+    "previous_round_instance",
     "record_round_scope",
     "scope_file_path",
 ]
@@ -574,7 +580,15 @@ def covers_missing_reason(
 SCOPE_FILE_NAME = "verification_round_scope.json"
 
 #: 记录文件的结构版本。改结构就改这里 —— 读的时候按版本认。
-SCOPE_VERSION = 1
+SCOPE_VERSION = 2
+
+#: 轮次**实例**的字段名：一条记录 / 一条裁决身上的 ``instance``。
+#:
+#: 轮次号**不是**身份 —— 它会被 ``reset_rounds`` 归零，于是旧周期的第 3 轮
+#: 与新周期的第 3 轮**不是**同一轮。实例号才是身份：它单调递增，重置计数器
+#: 不会把它归零，所以「上一轮」可以指着**执行顺序上紧挨着当前轮的那一个
+#: 实例**说话，而不必问它的轮次号是几。
+ROUND_INSTANCE_FIELD = "instance"
 
 #: git 探测的超时（秒）。问 git 的代价必须封顶：问不出来就当"不知道"，
 #: 不能让一轮验证卡在一个不响的 git 上。
@@ -679,14 +693,308 @@ def _read_document(path: Path) -> Dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return {"version": SCOPE_VERSION, "rounds": {}}
+        return _empty_document()
     try:
         document = json.loads(raw)
     except (ValueError, TypeError):
-        return {"version": SCOPE_VERSION, "rounds": {}}
+        return _empty_document()
     if not isinstance(document, dict):
-        return {"version": SCOPE_VERSION, "rounds": {}}
+        return _empty_document()
     return document
+
+
+def _empty_document() -> Dict[str, Any]:
+    """A document with nothing in it — the shape every reader expects."""
+    return {
+        "version": SCOPE_VERSION,
+        "rounds": {},
+        "instances": {},
+        "legacy_round_instances": {},
+    }
+
+
+# ---------------------------------------------------------------------------
+# 轮次**实例**
+# ---------------------------------------------------------------------------
+#
+# 轮次号会被 ``reset_rounds`` 归零：计数器回到 1 之后，盘上同时留着旧周期的
+# 第 1、2、3 轮与新周期的第 1、2、3 轮 —— **同一个轮次号，两轮不同的实例**。
+# 于是「上一轮」不能靠轮次号回答：轮号 3 既可能是旧周期跑出来的，也可能是
+# 新周期跑出来的，两者的结论不是同一件事。
+#
+# 实例号（:data:`ROUND_INSTANCE_FIELD`）是身份：单调递增，计数器重置不影响它。
+# 记录文件按实例存（``instances``），轮次号退化成记录里的一个**属性**
+# （``round``），读的人要「上一轮」时按实例号取，不再做轮号算术。
+
+
+def _instances_of(document: Mapping[str, Any]) -> Dict[int, Dict[str, Any]]:
+    """The instance records a document holds (instance id → that instance)."""
+    raw = document.get("instances")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[int, Dict[str, Any]] = {}
+    for key, record in raw.items():
+        try:
+            instance = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, Mapping):
+            continue
+        out[instance] = dict(record)
+    return out
+
+
+def _migrate_legacy_rounds(document: Dict[str, Any]) -> Dict[str, Any]:
+    """Give a legacy document's round-numbered records an instance identity.
+
+    A document written before instances existed holds ``rounds`` — one record
+    per **round number**.  The round number is not an identity: the same
+    number can name two different rounds once the counter has been reset.
+    So the legacy records are migrated into instances, **in ascending round
+    number order** (the only order the legacy document still carries), and
+    the mapping is frozen in ``legacy_round_instances`` so it stays stable
+    even after new rounds are written.
+
+    The migration is idempotent: a document that already has ``instances``
+    is left exactly as it is.
+
+    Returns the same document (mutated in place).
+    """
+    if _instances_of(document):
+        return document
+    rounds = document.get("rounds")
+    if not isinstance(rounds, Mapping) or not rounds:
+        document.setdefault("instances", {})
+        document.setdefault("legacy_round_instances", {})
+        return document
+    numbers: List[int] = []
+    for key in rounds:
+        try:
+            numbers.append(int(key))
+        except (TypeError, ValueError):
+            continue
+    numbers.sort()
+    instances: Dict[str, Any] = {}
+    legacy: Dict[str, Any] = {}
+    for index, number in enumerate(numbers, start=1):
+        record = rounds.get(str(number))
+        if not isinstance(record, Mapping):
+            continue
+        entry = dict(record)
+        entry.setdefault("round", number)
+        instances[str(index)] = entry
+        legacy[str(number)] = index
+    document["instances"] = instances
+    document["legacy_round_instances"] = legacy
+    return document
+
+
+def load_round_instances(plan_dir) -> Dict[int, Dict[str, Any]]:
+    """Every round **instance** on disk (instance id → that instance's record).
+
+    The instances are the authority: the round-numbered ``rounds`` map cannot
+    hold two rounds that share a number, so it is not what "which round was
+    that?" is answered from any more.
+
+    A legacy document (one written before instances existed) is migrated in
+    memory on the way out — the same migration the writer persists, so both
+    sides name the same instance.
+    """
+    document = _read_document(scope_file_path(plan_dir))
+    return _instances_of(_migrate_legacy_rounds(document))
+
+
+def legacy_round_instances(plan_dir) -> Dict[int, int]:
+    """Legacy round number → the instance id it was migrated to.
+
+    A verdict written before instances existed carries only its round number.
+    This map is the one way to say which **instance** such a verdict belongs
+    to — and therefore whether it may be reused or counted as "this round's
+    own conclusion".
+
+    Verdicts whose round number is not in the map belong to **no** known
+    instance: they are neither a reuse source nor a current-round conclusion
+    (the safe side is to re-run).
+    """
+    document = _read_document(scope_file_path(plan_dir))
+    _migrate_legacy_rounds(document)
+    raw = document.get("legacy_round_instances")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[int, int] = {}
+    for key, value in raw.items():
+        try:
+            out[int(key)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def previous_round_instance(
+    instances: Mapping[Any, Any],
+    instance: int,
+) -> Optional[int]:
+    """The instance that ran immediately before ``instance``.
+
+    "The previous round" is a question about **execution order**, not about
+    round numbers: it is the instance right before this one in the order the
+    rounds ran.  The instance ids are monotonic and each round takes the
+    next one, so that neighbour is the greatest id below ``instance``.
+
+    ``None`` when there is none — the first instance ever, or an unknown
+    instance.  "No previous round" is the safe side: nothing is reused and
+    the round re-runs everything.
+    """
+    try:
+        current = int(instance)
+    except (TypeError, ValueError):
+        return None
+    if current <= 0:
+        return None
+    below = [
+        int(key)
+        for key in (instances or {})
+        if str(key).lstrip("-").isdigit() and 0 < int(key) < current
+    ]
+    return max(below) if below else None
+
+
+def nearest_known_instance_head(
+    instances: Mapping[Any, Any],
+    instance: int,
+) -> Optional[str]:
+    """The nearest instance below ``instance`` that knows its own commit.
+
+    The instance-ordered twin of :func:`nearest_known_head`: the commits of
+    the instances below are still on disk, and the nearest one that knows its
+    commit is just as good a baseline as the immediate predecessor would be.
+
+    Returns ``None`` when no instance below knows its commit — the baseline
+    stays unknown, which is the safe side (a full re-run).
+    """
+    try:
+        current = int(instance)
+    except (TypeError, ValueError):
+        return None
+    heads: Dict[int, str] = {}
+    for key, record in (instances or {}).items():
+        try:
+            number = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, Mapping):
+            continue
+        head = record.get("head_sha")
+        if isinstance(head, str) and head.strip():
+            heads[number] = head.strip()
+    for candidate in sorted(heads, reverse=True):
+        if candidate < current:
+            return heads[candidate]
+    return None
+
+
+def instance_of_verdict(
+    verdict: Any,
+    legacy_map: Optional[Mapping[int, int]] = None,
+    instances: Optional[Mapping[int, Any]] = None,
+) -> int:
+    """Which round **INSTANCE** a verdict belongs to — 0 when it cannot be told.
+
+    The order is the same on both sides of the handover (the parent that
+    writes the sidecar and the worker that reads it), so the two never
+    disagree about which round a conclusion belongs to:
+
+    1. the instance the verdict carries itself;
+    2. the frozen legacy map — a verdict written before instances existed
+       carries only its round number, and the map says which instance that
+       round became;
+    3. the **one** instance that ran that round number — only when there
+       is exactly one, because the same round number can name two
+       different rounds once the counter has been reset;
+    4. otherwise **0**: the verdict belongs to no known instance, so it is
+       neither a reuse source nor a current-round conclusion.  That is the
+       safe side: an unplaceable conclusion re-runs rather than speaks.
+    """
+    if not isinstance(verdict, Mapping):
+        return 0
+    raw = verdict.get(ROUND_INSTANCE_FIELD)
+    if raw is not None:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    try:
+        round_no = int(verdict.get("round"))
+    except (TypeError, ValueError):
+        return 0
+    if round_no <= 0:
+        return 0
+    mapped = (legacy_map or {}).get(round_no)
+    if mapped:
+        try:
+            return int(mapped)
+        except (TypeError, ValueError):
+            return 0
+    candidates = [
+        int(key)
+        for key, record in (instances or {}).items()
+        if str(key).lstrip("-").isdigit()
+        and isinstance(record, Mapping)
+        and record.get("round") == round_no
+    ]
+    if len(candidates) != 1:
+        return 0
+    return candidates[0]
+
+
+def allocate_round_instance(
+    plan_dir,
+    round_number: int,
+    *,
+    resume: bool = False,
+) -> int:
+    """The instance id for the round that is about to run.
+
+    Monotonic, and **not** reset by ``reset_rounds``: the counter going back
+    to 1 does not make the new round 1 the same round as the old round 1.
+    Each round takes the next free id, so the ids double as the execution
+    order — which is what "the previous round" is read from.
+
+    ``resume=True`` means "this round continues an interrupted one": the
+    instance that round already had is taken again, so the conclusions it
+    reached before the interruption stay **its own** and go back to it.
+
+    Returns the instance id (always positive).  The record it writes carries
+    the round number as an attribute — the number is *not* the identity.
+    """
+    number = int(round_number or 0)
+    path = scope_file_path(plan_dir)
+    document = _read_document(path)
+    _migrate_legacy_rounds(document)
+    instances = _instances_of(document)
+    stored = document.setdefault("instances", {})
+
+    if resume:
+        # Continuing an interrupted round: the same instance, not a new one.
+        candidates = [
+            instance
+            for instance, record in instances.items()
+            if record.get("round") == number
+        ]
+        if candidates:
+            instance = max(candidates)
+            stored.setdefault(str(instance), dict(instances[instance]))
+            document["version"] = SCOPE_VERSION
+            atomic_write_json(path, document, indent=2, ensure_ascii=False)
+            return instance
+
+    instance = (max(instances) if instances else 0) + 1
+    stored[str(instance)] = {"round": number}
+    document["version"] = SCOPE_VERSION
+    atomic_write_json(path, document, indent=2, ensure_ascii=False)
+    return instance
 
 
 def nearest_known_head(rounds: Mapping[Any, Any], number: int) -> Optional[str]:
@@ -731,34 +1039,40 @@ def record_round_scope(
     plan_dir,
     round_number: int,
     *,
-    head_sha: Optional[str],
+    instance: Optional[int] = None,
+    head_sha: Optional[str] = None,
     prev_head_sha: Optional[str] = None,
     changed: Iterable[str] = (),
 ) -> None:
-    """记下某一轮的轮次作用域。
+    """记下某一轮**实例**的轮次作用域。
 
     :param plan_dir: plan 目录；记录文件写在它下面。
-    :param round_number: 轮次号（1 起）。
+    :param round_number: 轮次号（1 起）。它只是记录里的一个**属性** ——
+        身份是 ``instance``。
+    :param instance: 这一轮**实例**的号。不给就从实例号里找：这一轮已经
+        有过实例（同一轮重写记录）就用它，否则发一个新的（单调递增，
+        计数器重置不影响它）。
     :param head_sha: 本轮的 commit。``None`` = 读不出来（见
         :func:`current_head_sha`）—— 记下来是"不知道"，不是"没有改动"。
-    :param prev_head_sha: 上一轮的 commit。不给就从 ``rounds`` 里上一轮的
-        记录取；那一轮不在记录里 → ``None``。
+    :param prev_head_sha: **上一个实例**的 commit。不给就从记录里上一个
+        实例取；那个实例不在记录里 → 就近回落 → 仍没有 → ``None``。
     :param changed: 本轮变更集（diff ∪ 脏文件，见 :func:`changed_files`）。
 
-    **合并写入**：同一 plan 目录多次调用只往 ``rounds`` 里加/改那一轮，
-    其它轮原样保留。
+    **按实例合并写入**：同一 plan 目录多次调用只改那一个实例的记录，
+    其它实例原样保留。轮次号重复不再互相覆盖 —— 旧周期的第 3 轮与新周期
+    的第 3 轮是**两条**记录。
 
     **原子写**：整份文档写到临时文件再 ``os.replace`` 换过去（走
     :func:`utils.atomic_io.atomic_write_json`），所以读者要么看到旧文档，
     要么看到新文档，不会看到半截 JSON。
 
-    2026-12-23（缺陷 4）：基线的来源有两条路。
+    基线的来源有两条路：
 
-    * **就近回落** —— 上一轮（N−1）不在记录里、或它没有 ``head_sha`` 时，
-      基线取「轮号小于 N 的最近一个知道自己 commit 的轮次」（见
-      :func:`nearest_known_head` 的说明）。一个都没有 → 基线保持未知
+    * **就近回落** —— 上一个实例不在记录里、或它没有 ``head_sha`` 时，
+      基线取「实例号小于它的最近一个知道自己 commit 的实例」（见
+      :func:`nearest_known_instance_head`）。一个都没有 → 基线保持未知
       （``None``），读侧因此全量重跑 —— 安全的一侧。
-    * **幂等保留** —— 这一轮（N）的记录**已经带着基线**、而这次调用没给
+    * **幂等保留** —— 这一实例的记录**已经带着基线**、而这次调用没给
       基线时，旧基线**留着**：一次重写不该把一份已经算好的基线抹成
       「没有基线」，那会让这一轮从「可算变更集」退回到「全量重跑」。
       明确给了 ``prev_head_sha`` 的调用照旧以调用方为准。
@@ -767,39 +1081,60 @@ def record_round_scope(
     path = scope_file_path(plan_dir)
 
     document = _read_document(path)
+    _migrate_legacy_rounds(document)
+    instances = _instances_of(document)
+    stored = document.setdefault("instances", {})
+
+    if instance is None:
+        # 同一轮重写记录 → 沿用它已经有的实例；否则发一个新的。
+        existing = [
+            known
+            for known, record in instances.items()
+            if record.get("round") == number
+        ]
+        instance = max(existing) if existing else (
+            (max(instances) if instances else 0) + 1
+        )
+    instance = int(instance)
+
+    entry = dict(instances.get(instance) or {})
+    entry["round"] = number
+    entry["head_sha"] = head_sha
+
+    if prev_head_sha is None:
+        # 这一实例自己的记录已经带着基线 → 留着它。
+        kept = entry.get("prev_head_sha")
+        if isinstance(kept, str) and kept.strip():
+            prev_head_sha = kept.strip()
+    if prev_head_sha is None:
+        # 上一个**实例**的 head_sha 是这一轮基线的来源；上一个实例不在
+        # 记录里 → 就近回落。
+        previous = previous_round_instance(instances, instance)
+        if previous is not None:
+            candidate = instances.get(previous, {}).get("head_sha")
+            if isinstance(candidate, str) and candidate.strip():
+                prev_head_sha = candidate.strip()
+        if prev_head_sha is None:
+            prev_head_sha = nearest_known_instance_head(instances, instance)
+
+    if prev_head_sha is not None:
+        entry["prev_head_sha"] = prev_head_sha
+    else:
+        entry.pop("prev_head_sha", None)
+    change_list = list(merge_change_sets(changed))
+    if change_list:
+        entry["changed"] = change_list
+    else:
+        entry.pop("changed", None)
+
+    stored[str(instance)] = entry
+    # 旧视图：按**轮次号**的一份镜像。轮次号会重复，所以它不是权威 ——
+    # 权威是 ``instances``。留着它是为了读旧文件的人还能认得这份记录。
     rounds = document.get("rounds")
     if not isinstance(rounds, dict):
         rounds = {}
         document["rounds"] = rounds
-
-    if prev_head_sha is None:
-        # 2026-12-23（缺陷 4）：这一轮自己的记录已经带着基线 → 留着它。
-        # 「重写一次就把基线抹掉」会让这一轮退化成全量重跑，而调用方
-        # 并没有要求换基线。
-        existing = rounds.get(str(number))
-        if isinstance(existing, dict):
-            kept = existing.get("prev_head_sha")
-            if isinstance(kept, str) and kept.strip():
-                prev_head_sha = kept.strip()
-    if prev_head_sha is None:
-        # 上一轮的 head_sha 是这一轮 prev_head_sha 的唯一来源；上一轮不在
-        # 记录里 → 就近回落（2026-12-23，缺陷 4）。
-        previous = rounds.get(str(number - 1))
-        if isinstance(previous, dict):
-            candidate = previous.get("head_sha")
-            if isinstance(candidate, str) and candidate.strip():
-                prev_head_sha = candidate.strip()
-        if prev_head_sha is None:
-            prev_head_sha = nearest_known_head(rounds, number)
-
-    entry: Dict[str, Any] = {"round": number, "head_sha": head_sha}
-    if prev_head_sha is not None:
-        entry["prev_head_sha"] = prev_head_sha
-    change_list = list(merge_change_sets(changed))
-    if change_list:
-        entry["changed"] = change_list
-
-    rounds[str(number)] = entry
+    rounds[str(number)] = dict(entry)
     document["version"] = SCOPE_VERSION
     atomic_write_json(path, document, indent=2, ensure_ascii=False)
 
@@ -807,8 +1142,12 @@ def record_round_scope(
 def load_round_scope(plan_dir, round_number: int) -> Optional[Dict[str, Any]]:
     """读回某一轮的轮次作用域；读不出来返回 ``None``。
 
-    ``None`` 的四种情形：文件不存在、JSON 坏了、文件里没有 ``rounds`` 键、
-    那一轮不在 ``rounds`` 里。
+    按**轮次号**问，按**实例**存：同一个轮次号可能有两轮（计数器重置过），
+    这里返回**最近的那一个实例**（实例号最大的那个）—— 它才是最近跑过
+    那一轮的那一轮。
+
+    ``None`` 的四种情形：文件不存在、JSON 坏了、文件里没有记录、那一轮
+    没有记录。
 
     **不做跨轮回落**：问第 3 轮却拿第 2 轮顶替，等于凭空造出一个变更集 ——
     那比"没有"危险得多（"没有"会被读成"这轮全量跑"，凭空造的会被读成
@@ -826,6 +1165,16 @@ def load_round_scope(plan_dir, round_number: int) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(document, dict):
         return None
+    instances = _instances_of(_migrate_legacy_rounds(document))
+    if instances:
+        candidates = [
+            known
+            for known, record in instances.items()
+            if record.get("round") == number
+        ]
+        if not candidates:
+            return None
+        return dict(instances[max(candidates)])
     rounds = document.get("rounds")
     if not isinstance(rounds, dict):
         return None
@@ -836,17 +1185,13 @@ def load_round_scope(plan_dir, round_number: int) -> Optional[Dict[str, Any]]:
 
 
 def load_round_scopes(plan_dir) -> Dict[int, Dict[str, Any]]:
-    """读回**每一轮**的轮次作用域（轮次号 → 那一轮的记录）。
+    """读回**每一轮**的轮次作用域（轮次号 → 那一轮**最近**的记录）。
 
-    2026-12-23（缺陷 4）。:func:`load_round_scope` 一次问一轮，而复用判据
-    现在要问的是「**哪些**轮次」—— 轮次计数器被重置之后（2026-12-23 的
-    content-hub 现场：计数器回到 1，而 2、3 两轮都还在盘上），「本轮」这个
-    数字不再是最新的那个轮次号，按数字区间扫就会漏掉真正的候选轮次。
+    这是按**轮次号**问的视图。轮次号会重复（计数器被重置过），所以同一个
+    轮次号可能有两轮 —— 这里返回**最近跑过的那一个**（实例号最大的那个）。
+    要按**身份**问，用 :func:`load_round_instances`。
 
-    所以这里给出**整张表**：读的人自己决定哪些轮次是候选，顺序由读的人
-    定（复用判据按轮号从高到低）。
-
-    读不出来（文件不存在 / JSON 坏了 / 没有 ``rounds`` 键）→ 空字典：
+    读不出来（文件不存在 / JSON 坏了 / 没有记录）→ 空字典：
     「一条记录都没有」和「记录坏了」在复用判据那里是同一件事 —— 没有基线，
     一律不复用。
 
@@ -864,10 +1209,23 @@ def load_round_scopes(plan_dir) -> Dict[int, Dict[str, Any]]:
         return {}
     if not isinstance(document, dict):
         return {}
+    instances = _instances_of(_migrate_legacy_rounds(document))
+    if instances:
+        out: Dict[int, Dict[str, Any]] = {}
+        for instance in sorted(instances):
+            record = instances[instance]
+            try:
+                number = int(record.get("round"))
+            except (TypeError, ValueError):
+                continue
+            if number <= 0:
+                continue
+            out[number] = dict(record)
+        return out
     rounds = document.get("rounds")
     if not isinstance(rounds, dict):
         return {}
-    out: Dict[int, Dict[str, Any]] = {}
+    out = {}
     for key, entry in rounds.items():
         try:
             number = int(key)

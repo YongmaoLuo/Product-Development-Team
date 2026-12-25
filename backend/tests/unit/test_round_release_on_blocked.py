@@ -182,7 +182,7 @@ class _FakeOrchestrator:
         self.rounds = []
 
     def start_verification_cycle(
-        self, round_number=None, force=False, resume=False,
+        self, round_number=None, force=False, resume=False, round_instance=0,
     ):
         self.rounds.append(round_number)
         return self.report

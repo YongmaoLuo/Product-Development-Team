@@ -433,7 +433,11 @@ def _late_close_agent(tmp_path: Path, executor: Any, plan_data: Dict[str, Any]):
     # test reach the part it is about.
     agent._freshness_coordinator = verification_agent._FreshnessCheckCoordinator()
     agent._clear_verification_state_files = lambda: None
-    agent.start_verification_round = lambda round_number: None
+    # 2026-12-25: ``start_verification_round`` takes the round's
+    # **instance** as well — the round number is not an identity (the
+    # counter can be reset back to 1), so the round's identity is handed
+    # down rather than derived from its number.
+    agent.start_verification_round = lambda round_number, round_instance=0: None
     agent.generate_verification_plan = lambda: plan_data
     agent._preflight_service_freshness = lambda plan_data: None
     agent._resolve_service_placeholders = lambda plan_data: plan_data

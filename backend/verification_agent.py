@@ -263,10 +263,14 @@ from verification_round_scope import (  # noqa: E402
     covers_path_not_found,
     covers_paths_for_files,
     current_head_sha,
+    allocate_round_instance,
+    load_round_instances,
     load_round_scope,
     load_round_scopes,
     nearest_known_head,
+    nearest_known_instance_head,
     normalise_prefix,
+    previous_round_instance,
     record_round_scope,
 )
 # 2026-10-25（验证分支输入路径）：判定收敛在 ``plan_artifacts`` 里
@@ -7593,6 +7597,12 @@ class Orchestrator:
         # Current round number (will be set when running verification)
         self._current_round = 0
 
+        # Current round **instance** — this round's identity.  The round
+        # number is not one: ``reset_rounds`` puts the counter back to 1,
+        # so the same number then names two different rounds.  The instance
+        # number is monotonic and survives the reset.
+        self._current_round_instance = 0
+
         # 2026-11-09（VP-049）：本轮判定用的模块的解析缓存（按
         # ``(project_dir, round)`` 记）。轮次开始时整个丢掉，每轮重新解析
         # —— 长驻进程不能拿着一份陈旧的模块判定一整轮。
@@ -10093,17 +10103,30 @@ class Orchestrator:
     # Phase 2: Execution
     # -----------------------------------------------------------------------
 
-    def start_verification_round(self, round_number: int) -> Path:
+    def start_verification_round(
+        self, round_number: int, round_instance: int = 0,
+    ) -> Path:
         """
         Start a new verification round. Creates log file and archives old data.
 
         Args:
             round_number: Current round number (1-indexed)
+            round_instance: The round **instance** — this round's identity.
+                ``0`` = the caller did not say: the round then takes the
+                instance that was allocated for it (the newest one recorded
+                under this round number), or a fresh one when there is
+                none.
 
         Returns:
             Path to the new log file
         """
         self._current_round = round_number
+        instance = int(round_instance or 0)
+        if instance <= 0:
+            instance = allocate_round_instance(
+                self.plan_dir, round_number, resume=False,
+            )
+        self._current_round_instance = instance
         # 2026-11-09（VP-049）：**每轮重新解析**判定用的模块。缓存整个
         # 丢掉 —— 树在两轮之间改了，这一轮判的就必须是改过的那一份；留着
         # 上一轮解析出来的模块，等于让长驻进程拿着旧代码判新一轮。
@@ -10149,7 +10172,7 @@ class Orchestrator:
         # 复用判定要拿它跟上一轮的 verdict 对照，而上一轮那些改动正是本轮
         # 开工前就已经存在的。轮次跑完再记就晚了：那时候记到的是本轮自己
         # 造成的改动，不是"本轮开工时相对上一轮"的那批。
-        self._record_round_scope(round_number)
+        self._record_round_scope(round_number, instance)
         return log_path
 
     def _record_round_started_at(self, round_number: int) -> Optional[str]:
@@ -10240,7 +10263,9 @@ class Orchestrator:
                 round_number,
             )
 
-    def _record_round_scope(self, round_number: int) -> None:
+    def _record_round_scope(
+        self, round_number: int, round_instance: Optional[int] = None,
+    ) -> None:
         """记录本轮的轮次作用域（HEAD / 上一轮 HEAD / 变更集）。
 
         变更集 = ``diff(上一轮 HEAD → 本轮 HEAD)`` ∪ 工作区的脏文件
@@ -10251,14 +10276,18 @@ class Orchestrator:
         空在这里意味着**"不知道变了什么"**而不是"什么都没变"，读记录的人
         必须按前者处理（未知 → 全量重跑）。
 
-        2026-12-23（缺陷 4）：基线现在有三条来源，按"最靠得住"排序：
+        基线按**轮次实例**找，不按轮次号找：「上一轮」= 执行顺序上紧挨着
+        当前轮的那一个实例。轮次号会重复（计数器被重置过），按轮号找会
+        拿到另一轮的那棵树 —— 变更集随之算错，复用判据的结论也就错了。
 
-        1. **这一轮自己的记录里已经带着的基线** —— 保留它。一次重写不该把
+        基线有三条来源，按"最靠得住"排序：
+
+        1. **这一实例自己的记录里已经带着的基线** —— 保留它。一次重写不该把
            一份已经算好的基线抹成"没有基线"：那会让这一轮从"变更集算得出"
            退回到"全量重跑"，而且是在没有人要求换基线的情况下退回去。
-        2. 上一轮（N−1）记录里的 ``head_sha``。
-        3. **就近回落** —— 轮号小于 N 的最近一个知道自己 commit 的轮次。
-           上一轮没有记录不再等于"不知道变了什么"：盘上更早几轮的 commit
+        2. **上一个实例**记录里的 ``head_sha``。
+        3. **就近回落** —— 实例号小于本轮的最近一个知道自己 commit 的实例。
+           上一个实例没有记录不再等于"不知道变了什么"：盘上更早几轮的 commit
            还在，变更集照样算得出来（算出来的范围更宽，判定因此更保守）。
 
         三条都没有 → 基线保持未知（``None``）→ 全量重跑。安全的一侧。
@@ -10270,27 +10299,34 @@ class Orchestrator:
             repo_root = Path(self.project_dir)
             head_sha = current_head_sha(repo_root)
 
+            instance = int(
+                round_instance
+                if round_instance
+                else getattr(self, "_current_round_instance", 0) or 0
+            )
+            instances = load_round_instances(self.plan_dir)
+            if instance <= 0:
+                instance = (max(instances) if instances else 0) + 1
+
             prev_head_sha: Optional[str] = None
 
-            # 2026-12-23（缺陷 4）：这一轮自己的记录已经带着基线 → 留着它。
-            existing = load_round_scope(self.plan_dir, round_number)
-            if isinstance(existing, dict):
-                kept = existing.get("prev_head_sha")
+            # 这一实例自己的记录已经带着基线 → 留着它。
+            own = instances.get(instance)
+            if isinstance(own, dict):
+                kept = own.get("prev_head_sha")
                 if isinstance(kept, str) and kept.strip():
                     prev_head_sha = kept.strip()
 
             if prev_head_sha is None:
-                previous = load_round_scope(self.plan_dir, round_number - 1)
-                if isinstance(previous, dict):
-                    candidate = previous.get("head_sha")
+                previous = previous_round_instance(instances, instance)
+                if previous is not None:
+                    candidate = instances.get(previous, {}).get("head_sha")
                     if isinstance(candidate, str) and candidate.strip():
                         prev_head_sha = candidate.strip()
 
             if prev_head_sha is None:
-                # 就近回落：轮号小于本轮的、最近一个知道自己 commit 的轮次。
-                prev_head_sha = nearest_known_head(
-                    load_round_scopes(self.plan_dir), round_number,
-                )
+                # 就近回落：实例号小于本轮的、最近一个知道自己 commit 的实例。
+                prev_head_sha = nearest_known_instance_head(instances, instance)
 
             changed: Tuple[str, ...] = ()
             if head_sha and prev_head_sha:
@@ -10299,6 +10335,7 @@ class Orchestrator:
             record_round_scope(
                 self.plan_dir,
                 round_number,
+                instance=instance,
                 head_sha=head_sha,
                 prev_head_sha=prev_head_sha,
                 changed=changed,
@@ -19310,7 +19347,12 @@ class Orchestrator:
     # Full Workflow
     # -----------------------------------------------------------------------
 
-    def run_full_verification(self, round_number: int = 1, resume: bool = False) -> dict:
+    def run_full_verification(
+        self,
+        round_number: int = 1,
+        resume: bool = False,
+        round_instance: int = 0,
+    ) -> dict:
         """3-step skeleton: plan → executor → report.
 
         The parent :class:`VerificationAgent` is a pure orchestrator
@@ -19357,6 +19399,16 @@ class Orchestrator:
                 resume path is opt-in because the safety guarantee
                 is more important than the LLM-token savings in
                 most cases.
+            round_instance: The round **instance** — this round's identity.
+                The round number is not an identity: ``reset_rounds`` puts
+                the counter back to 1, so the same number then names two
+                different rounds.  The instance number is monotonic and
+                survives the reset, so it is what tells "this round" from
+                "the previous one" — for the round's scope record, for the
+                verdicts it stamps, and for the reuse judgement.  ``0`` =
+                the caller did not say: the round then allocates a **fresh**
+                one for itself.  Only the caller can say "this round
+                continues that one" — by handing the instance down.
 
         Returns:
             The final :func:`generate_verification_report` dict with
@@ -19377,7 +19429,33 @@ class Orchestrator:
         if not resume:
             self._clear_verification_state_files()
 
-        self.start_verification_round(round_number)
+        # 这一轮的**实例** —— 它就是这一轮的身份。调用方给了就用给的
+        # （父侧已经发下来了，两边必须说的是同一个）；没给就**发一个新的**。
+        #
+        # 2026-12-25（review record F1）：没给实例号时**不许**拿 ``resume``
+        # 当「续跑同一实例」的答案。``resume`` 是 **verdict-cache 的语义**
+        # （沿用已经判过的验证点，判据在 :meth:`BaseExecutor.run` 的
+        # ``completed_set``），它**不**回答「这一轮是不是真续跑同一轮实例」
+        # —— 轮次号也不回答：一个全新的第 2 轮就是一个全新的轮次，不管它的
+        # 号是几。
+        #
+        # 「续跑同一实例」只有一个答案来源：**调用方把实例号传下来**。两条
+        # 生产路都传：loop 路（``continue_instance`` 决定沿用还是新发）与
+        # worker 路（实例号随 env 下来）。调用方没给 = 它**没有**在说「这是
+        # 同一轮」，于是发一个新的 —— 安全的一侧。
+        #
+        # 旧口径（``resume=resume``）在 reset 之后取到了**旧周期同一轮次号**
+        # 的实例：新一轮的第 2 轮认领了旧周期第 2 轮的实例号，旧周期那条
+        # PASSED 于是进了本轮桶 → ``already_concluded_this_round`` → 那条
+        # 验证点**不被派发**（2026-12-24 content-hub 现场换了条路复现）。
+        instance = int(round_instance or 0)
+        if instance <= 0:
+            instance = allocate_round_instance(
+                self.plan_dir, round_number, resume=False,
+            )
+        self._current_round_instance = instance
+
+        self.start_verification_round(round_number, instance)
 
         # 2026-10-14：每一轮开头重置两个「本轮」状态。
         #
@@ -20528,6 +20606,9 @@ class Orchestrator:
             # 因上一轮的 VP-009 FAILED 被判 DEFERRED，而本轮 VP-009 实际
             # PASSED）不带轮次戳就分不出来。
             round_no=self._agent_round_no(),
+            # 轮次**实例** —— 这一轮的身份。轮次号会被重置归零，所以它不能
+            # 当身份：执行器要靠它分出「本轮」与「上一轮」。
+            round_instance=self._agent_round_instance(),
             # 2026-12-21（缺陷 3 · 第三种形态）：把**项目树根**告诉执行器 ——
             # 范围（``covers_paths``）是相对项目树的路径，"这条范围指向的
             # 路径在不在树里"只有对着树才答得出来。给了它，执行器就多判一
@@ -20542,7 +20623,6 @@ class Orchestrator:
 
     def _agent_round_no(self) -> Optional[int]:
         """本轮轮次号（``None`` = 不知道）。
-
         ``_current_round`` 是本 agent 正在跑的那一轮（``start_verification_round``
         写的）。0 / 非法值一律当成"不知道"：那是"轮次未知"，不是"第 0 轮"。
 
@@ -20550,6 +20630,22 @@ class Orchestrator:
         猜出来的轮次会让门禁把本轮的结论当成旧轮结论丢弃。
         """
         raw = getattr(self, "_current_round", 0)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return None
+        return raw if raw > 0 else None
+
+    def _agent_round_instance(self) -> Optional[int]:
+        """本轮的**轮次实例**号（``None`` = 不知道）。
+
+        这一轮的身份。轮次号**不是**身份 —— ``reset_rounds`` 把计数器拨回
+        1 之后，同一个轮次号指着**两轮**不同的轮次（旧周期的第 3 轮与新
+        周期的第 3 轮）。实例号单调递增、计数器重置不影响它，所以「本轮」
+        与「上一轮」都按它说。
+
+        只认真 int：``bool`` 与别的类型（测试里常见的 mock）一律当"不知道"
+        —— 猜出来的身份会让门禁把别的轮的结论当成本轮的。
+        """
+        raw = getattr(self, "_current_round_instance", 0)
         if isinstance(raw, bool) or not isinstance(raw, int):
             return None
         return raw if raw > 0 else None

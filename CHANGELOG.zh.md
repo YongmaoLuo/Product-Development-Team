@@ -398,6 +398,31 @@
 
 ### 判定语义变更
 
+- **跨轮复用现在只从「上一轮」取结论，「本轮已有的结论」也改由这一轮的**身份**
+  回答，而不是由它的轮次号回答（`backend/verification_executor.py`、
+  `backend/verification_round_scope.py`、`backend/verification_worker.py`、
+  `backend/verification_loop.py`、`backend/verification_agent.py`）。**
+  轮次**号**不是身份：`reset_rounds` 会把计数器拨回 1，重置之后同一个轮次号
+  指着**两轮**不同的轮次（旧周期的第 3 轮与新周期的第 3 轮）。凡是拿轮次号当
+  身份的地方都在这里失灵：复用的候选轮次是「所有轮次号 ≠ 当前的那几轮」，
+  「本轮已经判过」读的是当前**轮次号**那个桶，交给 worker 的交接件也按**轮次号**
+  筛。2026-12-24 就这样漏掉了一条验证点：新周期第 2 轮里 **FAILED** 的那一条，
+  被旧周期第 3 轮的 **PASSED** 盖住，于是这一轮根本没派发它，把它当成本轮自己的
+  结论报出去，整轮通过。
+  现在一轮带一个**实例**号 —— 单调递增，计数器重置不影响它。轮次作用域记录按实例
+  落盘（`verification_round_scope.json` → `instances`），每条裁决都盖上它所属的
+  实例号，worker 也从环境里拿到它（`PDT_VERIFICATION_ROUND_INSTANCE`）。于是
+  「上一轮」= 执行顺序上紧挨着当前轮的那一个实例 —— **一个**候选，按执行顺序找，
+  不按轮次号找。
+  复用判据本身一个字没改：`may_reuse`、`covers_missing_reason`、共享面与变更集
+  还是那四条判据。改的只是「去哪一轮找」。
+  续跑被打断的那一轮沿用它已经有的实例号，于是它被打断前跑出来的那部分仍然是
+  **它自己的**；交接给 worker 的东西也就只有两样：上一轮实例的结论（复用的输入），
+  以及**真的在续跑**时本轮实例自己的结论。
+  实例号之前写的旧裁决只带轮次号。它们通过旧数据映射表落到某个实例上，且**只在
+  落得毫无歧义时**才落（那个轮次号恰好只对应一个已记录的实例）；落不上的裁决属于
+  哪个实例都不算 —— 它既不是复用来源，也不是「本轮已有的结论」，于是重跑。
+
 - **合并结果既不是任何一方时，验证轮会先交给一个独立 Agent 复核，再决定要不要验
   这一棵树（`backend/verification_agent.py`、`backend/merge_audit.py`、
   `backend/base_drift.py`）。**
@@ -2268,11 +2293,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3272`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3283`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3374`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3385`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

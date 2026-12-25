@@ -1116,7 +1116,7 @@ def test_the_round_stops_at_the_merge_audit(monkeypatch, tmp_path):
     repo = _repo_with_base(tmp_path)
     orch = _orchestrator(tmp_path, repo)
     orch._clear_verification_state_files = lambda: None
-    orch.start_verification_round = lambda round_number: None
+    orch.start_verification_round = lambda round_number, round_instance=0: None
     orch._freshness_cache = SimpleNamespace(clear=lambda: None)
     orch._rebuild_coordinator = SimpleNamespace(clear=lambda: None)
     orch._freshness_coordinator = SimpleNamespace(clear=lambda: None)
