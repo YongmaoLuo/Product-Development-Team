@@ -4414,6 +4414,79 @@ def _classify_provider_failure(
     return bucket
 
 
+def _resume_failure_is_provider_side(
+    exc: BaseException,
+    provider: str = "",
+) -> bool:
+    """Is this failed resume the PROVIDER's refusal, or the SESSION's?
+
+    The two answers are opposites, and the answer decides what the
+    retry does:
+
+    * **The provider refused.** The plan is spent, the endpoint is
+      overloaded, the upstream said 5xx. The conversation is intact —
+      it is the PROVIDER that cannot serve it — so the retry belongs
+      on another provider, resuming the SAME session. Dropping the
+      conversation to start again pays for every round the sub-agent
+      already did a second time, and that is what the 2026-12-24
+      incident showed: the provider was switched and the context was
+      thrown away with it.
+    * **The session is the problem.** The transcript is gone, the id
+      is one the CLI has never heard of, the session was pruned. No
+      other provider has that conversation either, so the only retry
+      that can work is a fresh one.
+
+    The judgement is the repository's own classification rather than a
+    second table of error phrases: :func:`is_capacity_error` (429 /
+    402 / 503 / 529 and the quota wording) and
+    :func:`_classify_provider_failure` (exhausted / rate_limited /
+    fatal / other) answer it. A 5xx status — the provider's own
+    server-side failure — is the one shape neither of them names, so
+    it is read here.
+
+    Two shapes stay with the SESSION, on purpose:
+
+    * A refusal that carries **no status** is the CLI's own answer
+      rather than the provider's: ``"unknown"`` is what the CLI
+      reports when it has no HTTP status to give, and that is the
+      shape a dead session has ("No conversation found"). Reading it
+      as a provider refusal would aim every provider in the chain at
+      a conversation none of them has.
+    * ``fatal`` is the REQUEST's fault, not the provider's: a
+      malformed request is fixed by sending a different one, and the
+      fresh session is exactly that.
+
+    Args:
+        exc: The failure the resume died on.
+        provider: The provider it came from. Used by the live reading
+            inside :func:`_classify_provider_failure`; empty means the
+            failure cannot be attributed to one.
+    """
+    if not isinstance(exc, ApiError):
+        # Only the API's own answer can be the provider's answer. A
+        # timeout, a cancellation and a local failure are not.
+        return False
+    if is_capacity_error(exc):
+        # 429 / 402 / 503 / 529, or the quota wording. The provider's.
+        return True
+    status = str(getattr(exc, "status", "") or "").strip()
+    if not status or status == "unknown":
+        # The CLI had no HTTP status to give. That is its own answer
+        # about the session, and the session is what is broken.
+        return False
+    kind = _classify_provider_failure(exc, provider)
+    if kind == "fatal":
+        # The request itself is wrong: a fresh session sends a
+        # different — a valid — one.
+        return False
+    if kind in ("exhausted", "rate_limited"):
+        return True
+    # "other": the provider answered with a status the repository does
+    # not classify. A 5xx is the provider's own server-side failure;
+    # a 4xx is about the request, and the fresh session replaces it.
+    return status.startswith("5")
+
+
 # ---------------------------------------------------------------------------
 # The 429 stream-level stall breaker (2026-10-27)
 # ---------------------------------------------------------------------------
@@ -8629,6 +8702,18 @@ class ClaudeCodingTool(CodingTool):
         says so in the log so the degradation is visible rather than
         silent.
 
+        A degradation is the answer for a failure that is NOT the
+        provider's doing. A provider refusal — the plan is spent, the
+        endpoint is overloaded, the upstream said 5xx — is not a
+        failed resume at all: the conversation is intact and the next
+        provider can serve it. So that failure is NOT answered here.
+        It is raised, and the provider-fallback handlers one level up
+        do what they already do with it: they exclude the provider
+        that refused and re-dispatch with the SAME session id, so the
+        switch keeps the conversation instead of throwing it away
+        (2026-12-25; the incident that motivated it is in
+        :func:`_resume_failure_is_provider_side`).
+
         ``fallback_on_capacity_error=False`` turns that degradation off
         for the errors that are the PROVIDER's doing: a capacity error
         is raised instead of being answered with a second dispatch.
@@ -8730,6 +8815,61 @@ class ClaudeCodingTool(CodingTool):
                 # answer with a second dispatch — the whole prompt
                 # re-sent — so the count would be of refusals the
                 # provider never gave. See the docstring.
+                raise
+            # 2026-12-25 — a PROVIDER refusal is not a resume failure.
+            #
+            # The degradation below answers "the resume did not work"
+            # with a NEW session and the whole prompt re-sent. That is
+            # the right answer when the SESSION is the problem (the
+            # transcript is gone, the id is unknown, the session was
+            # pruned) and the wrong one when the PROVIDER is: the
+            # conversation is intact, the next provider can serve it,
+            # and starting again pays for every round the sub-agent
+            # already did a second time.
+            #
+            # The 2026-12-24 incident is exactly that: the plan was
+            # spent (429), the provider WAS switched, and the switch
+            # opened a brand-new session — so the context was thrown
+            # away on the way to the provider that could have served
+            # it. The provider-fallback handlers one level up already
+            # do the right thing with this error: they exclude the
+            # provider that refused and re-dispatch with the SAME
+            # session id. So the answer here is to let the error
+            # through to them rather than answer it here.
+            #
+            # The judgement is the repository's own classification
+            # (:func:`_resume_failure_is_provider_side`): a capacity
+            # refusal, a quota refusal, a rate limit or a 5xx is the
+            # provider's; a session the CLI cannot name is not.
+            if _resume_failure_is_provider_side(
+                exc, getattr(self, "current_call_provider", "") or "",
+            ):
+                _provider = getattr(self, "current_call_provider", None)
+                if self.logger:
+                    self.logger.warning(
+                        "coding_resume_provider_refusal",
+                        f"provider {_provider} refused the "
+                        f"resume of session {prev_session_id} "
+                        f"({type(exc).__name__}); switching provider and "
+                        f"resuming the same session",
+                        data={
+                            "session_id": prev_session_id,
+                            "resume": True,
+                            "error": type(exc).__name__,
+                            "error_detail": str(exc)[:500],
+                            "provider": _provider,
+                            "excluded_providers": list(excluded_providers or []),
+                            "scene": scene,
+                            "fallback": "provider_switch",
+                        },
+                    )
+                logger.warning(
+                    "[RESUME PROVIDER REFUSAL] session=%s provider=%s "
+                    "error=%s: %s — switching provider, keeping the same "
+                    "session",
+                    prev_session_id, _provider,
+                    type(exc).__name__, str(exc)[:200],
+                )
                 raise
             if self.logger:
                 self.logger.warning(
@@ -9407,7 +9547,32 @@ class ClaudeCodingTool(CodingTool):
                 # ``query_in_session``) had its whole task prompt
                 # re-sent on every capacity error — the exact waste
                 # this switch exists to avoid.
-                return _call(excluded=new_excluded, resume=True, switch=True)
+                #
+                # 2026-12-25 — the retry RE-ENTERS this method rather
+                # than calling the inner dispatch again. The difference
+                # matters once a provider refuses a RESUME: the inner
+                # call's failure would leave this handler (a handler
+                # does not catch its own exceptions), and the refusal
+                # would reach the caller as a dead task. Re-entering
+                # puts the refusal back in front of the same policy,
+                # so the next provider in the chain is asked to resume
+                # the SAME session — which is the whole point of the
+                # switch — instead of the conversation being dropped
+                # or the task dying on the second refusal.
+                #
+                # The re-entry carries the session id, so the restored
+                # conversation is the one this attempt was using; the
+                # prompt is NOT re-sent (the restored transcript holds
+                # it), and ``retry_count`` is untouched because a
+                # provider refusal is not a timeout.
+                return self._query_internal_m1(
+                    prompt, system_instruction, timeout,
+                    start_time=start_time, prompt_len=prompt_len,
+                    retry_count=retry_count,
+                    excluded_providers=new_excluded,
+                    scene=scene,
+                    resume_session=pinned_session_id,
+                )
             raise
         except Exception as e:
             duration = int(time.monotonic() - start_time)
@@ -10208,9 +10373,24 @@ class ClaudeCodingTool(CodingTool):
                 # inherited the caller's *re-ask* text, and a caller
                 # holding a reusable session had its whole prompt
                 # re-sent on every capacity error.
-                return _query_json_internal(excluded=new_excluded,
-                                            resume_session=pinned[0],
-                                            switch=True)
+                #
+                # 2026-12-25 — the retry RE-ENTERS this method rather
+                # than calling the inner dispatch again, for the same
+                # reason as the text twin: a provider that refuses a
+                # RESUME must be answered by the next provider in the
+                # chain, resuming the SAME session, and not by a dead
+                # task. The heartbeat travels down with the re-entry,
+                # so the elapsed time keeps growing instead of
+                # restarting at zero (see the ownership note above).
+                return self._query_json_internal(
+                    prompt, system_instruction, timeout,
+                    retry_count=retry_count,
+                    excluded_providers=new_excluded,
+                    allowed_tools=allowed_tools,
+                    scene=scene,
+                    resume_session=pinned[0],
+                    progress=_progress,
+                )
             raise
         except VerificationCancelled:
             # 2026-10-22 — the operator stopped this plan. Not a

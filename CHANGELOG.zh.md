@@ -104,6 +104,24 @@
 
 ### 修复
 
+- **provider 拒绝续会话时，不再把会话扔掉（`backend/coding_tool.py`）。**
+  2026-12-24，一个 repair 轮次正在续会话，provider 回了 `429`（套餐用量
+  上限），机制**确实**切了 provider —— 但切过去的路上**开了新会话**：
+  上下文被丢给了本来能接着干的那家 provider。
+  根因是一个 catch-all：`_resume_or_fresh_session` 把**每一次**续会话失败
+  都当成「续会话没成」，然后用新会话 + 重发整段 prompt 来回答。上层的
+  provider 回退处理器其实早就有正确答案 —— 排除拒绝的那家、用**同一个
+  session id** 重新派发 —— 只是 catch-all 抢先了。
+  属于 **provider** 的失败（容量拒绝、配额拒绝、速率限制、5xx）不再用新
+  会话回答：它被抛回上层，链上的下一家 provider 拿到的是对**失败那一次
+  所用 id** 的 `--resume`。provider 连续拒绝时，链会继续往下走，始终是那
+  一个会话；只有链上再没有 provider 可用时，拒绝才作为失败上报给调用方。
+  属于**会话**的失败（transcript 没了、id 是 CLI 从没听过的、会话被 prune）
+  仍然降级为新会话，并把任务书带过去 —— 没有哪家 provider 有那个会话。
+  判断用的是仓库自己的分类（`is_capacity_error`、`_classify_provider_failure`，
+  以及新增的 `_resume_failure_is_provider_side`），所以「这是不是 provider 的
+  错」只有一个答案，不是两张表。
+
 - **已经结束的计划不会再收到第二张写着「失败」的卡片
   （`backend/routes/plans.py`、`backend/plan_status.py`、
   `backend/notifications/cards.py`）。**

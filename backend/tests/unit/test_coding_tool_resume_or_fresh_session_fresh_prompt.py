@@ -20,18 +20,27 @@ dispatch talking to a session with no history at all:
   than the one it was given.
 * the resume fails with something else (an API error). The degradation
   path in ``_resume_or_fresh_session`` opens a new session too — and
-  that one already sends the task book.
+  that one already sends the task book. A failure that is about the
+  SESSION (the transcript is gone, the id is unknown) is what that
+  degradation is for; a failure that is about the PROVIDER (the plan is
+  spent, the endpoint is overloaded, a 5xx) is not — since 2026-12-25
+  that one is raised, so the provider-fallback handlers can switch
+  provider and resume the SAME session instead of throwing the
+  conversation away.
 
 So the empty-retry inside the resume has to carry the task book as well.
 That is what ``fresh_prompt`` is for: the knob exists on
 ``_run_interactive_resilient`` (added for the fresh-session retry), and
 this file pins that the resume entry point actually passes it down.
 
-Two contracts are pinned here:
+Three contracts are pinned here:
 
 1. **An empty resume retries on a new session with the task book.**
-2. **A non-empty resume failure still degrades with the task book** —
-   the existing fallback must keep working unchanged.
+2. **A non-empty resume failure about the SESSION still degrades with
+   the task book** — the existing fallback must keep working unchanged.
+3. **A provider refusal is raised, not degraded** — it belongs to the
+   provider-fallback handlers, which switch provider and resume the
+   same session.
 """
 
 from __future__ import annotations
@@ -185,14 +194,21 @@ def test_resume_empty_then_fresh_retry_sends_the_task_book(monkeypatch):
 def test_resume_failure_without_empty_response_still_falls_back_with_the_task_book(monkeypatch):
     """The existing degradation path keeps sending the task book.
 
-    An API error is not an empty response: the retry policy belongs to
-    the provider-fallback handlers, so the error reaches
-    ``_resume_or_fresh_session`` and its own fallback answers — on a
-    new session, with the task book.
+    A failure that is about the SESSION is not an empty response: the
+    transcript is gone, so the error reaches ``_resume_or_fresh_session``
+    and its own fallback answers — on a new session, with the task book.
+
+    The failure used to be a 500 here, and it stopped being one on
+    2026-12-25: a 5xx is the PROVIDER's failure, and a provider refusal
+    is answered by switching provider and resuming the SAME session
+    (see ``test_coding_tool_resume_provider_refusal.py``). The trigger
+    is now the shape the degradation is for — a session the CLI cannot
+    re-open — and the contract under test is unchanged: the fresh
+    session receives the task book.
     """
     def _side(n, call):
         if n == 1:
-            raise ApiError("x", status="500")
+            raise ApiError("No conversation found", status="unknown")
         return ("ok", call["session_id"], {})
 
     tool = _tool(monkeypatch, _side)
@@ -212,3 +228,24 @@ def test_resume_failure_without_empty_response_still_falls_back_with_the_task_bo
     assert second["session_id"] != PREV_SESSION_ID
     assert text == "ok"
     assert sid == second["session_id"]
+
+
+def test_a_provider_refusal_is_not_answered_with_a_fresh_session(monkeypatch):
+    """A provider refusal is raised, not degraded (2026-12-25).
+
+    The conversation is intact and the next provider can serve it, so
+    the answer is a provider switch that resumes the SAME session —
+    never a fresh session with the whole prompt re-sent.
+    """
+    def _side(n, call):
+        raise ApiError("upstream failure", status="500")
+
+    tool = _tool(monkeypatch, _side)
+
+    with pytest.raises(ApiError):
+        _resume_or_fresh(tool)
+
+    assert len(tool._calls) == 1, (
+        f"one dispatch and no fresh-session fallback, got {tool._calls!r}"
+    )
+    assert tool._calls[0]["resume"] is True
