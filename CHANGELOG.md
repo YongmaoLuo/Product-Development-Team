@@ -12,6 +12,34 @@ and this project adheres to
 
 ### Added
 
+- **The task page shows what the plan finished lately, the way the Feishu
+  card does (`backend/notifications/cards.py`, `frontend/app.js`,
+  `frontend/index.html`).**
+  On 2026-12-25 the operator reported that the task area of the PDT
+  frontend still could not show the recently finished execution tasks
+  the way the Feishu card does: the card listed what the plan had
+  finished and what was waiting for the executor, and the task list
+  listed neither.
+  The card's execution area carries three blocks the page did not have
+  at all — 📋 等待中的任务, 📜 最近完成活动 and ⏭ 跳过的任务 — and the task
+  list showed none of them.
+  **The three blocks are now shared, not copied.** The card's own wording
+  for them moved into three builders (`_pending_tasks_block` /
+  `_recent_completed_tasks_block` / `_skipped_tasks_block`), and the plan's
+  detail document carries them as three more sections (`pending` /
+  `recent_completed` / `skipped`) together with the rows behind them. The
+  card's own rendering does not move — the same lines, character for
+  character.
+  **The task list page now draws those sections** — 「最近完成活动」 and
+  「等待中的任务」, in the card's own words, read out of the plan's detail
+  document — instead of writing a list of its own. The page picks no task
+  of its own: the document says which tasks they are, so the page and the
+  card cannot show two different lists.
+  The skipped tasks stay out of the task page: it already draws a panel of
+  its own for them, and the same tasks twice on one screen would read as a
+  bug rather than as a faithful copy. The scheduler card's detail panel
+  draws all three, as it draws every section the document carries.
+
 - **A verification point's criterion can be corrected over REST
   (`backend/routes/phases.py`).**
   `POST /api/verification-plan/{plan_id}/delta` lets an operator **void one
@@ -3181,10 +3209,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3257`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3272`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3359`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3374`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
