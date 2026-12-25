@@ -90,6 +90,7 @@ from pathlib import Path
 from typing import (
     Any,
     Dict,
+    Iterable,
     List,
     Mapping,
     MutableMapping,
@@ -10023,6 +10024,41 @@ def _plan_dirs_to_sweep(plans_dir: Path) -> List[Path]:
     return sweepable
 
 
+def _plan_dirs_for_ids(plans_dir: Path, plan_ids: Iterable[str]) -> List[Path]:
+    """The plan directories named by *plan_ids* — and only those.
+
+    The counterpart of :func:`_plan_dirs_to_sweep` for a caller that
+    already knows which plans it means.  It asks the **directory tree**
+    nothing: the enumeration is the caller's, and the tree is not walked
+    at all.  That is the point — :func:`_plan_dirs_to_sweep` reads every
+    plan's ledger to find out which ones are worth reaping, and a ledger
+    is a whole event stream (2026-12-25: 120 ledgers, 550 MB), so asking
+    the tree costs more than the reaping does.
+
+    A plan that does not exist, or that has no ledger at all, is left
+    out: the caller's set is a *scope*, not an obligation, and a plan
+    that is not there is not an error.
+    """
+    plan_dirs: List[Path] = []
+    seen: Set[str] = set()
+    for raw_id in plan_ids:
+        plan_id = str(raw_id)
+        if not plan_id or plan_id in seen:
+            continue
+        seen.add(plan_id)
+        plan_dir = plans_dir / plan_id
+        if not plan_dir.is_dir():
+            continue
+        has_ledger = any(
+            (plan_dir / name).is_file()
+            for name in (LEDGER_FILENAME, process_ledger.LEGACY_LEDGER_FILENAME)
+        )
+        if not has_ledger:
+            continue
+        plan_dirs.append(plan_dir)
+    return plan_dirs
+
+
 def reap_all_plans(
     plans_dir: Path,
     *,
@@ -10032,6 +10068,8 @@ def reap_all_plans(
     release_own_owners: bool = False,
     adopt_scheduler_runs: bool = False,
     caller: str = "service_manager.reap_all_plans",
+    plan_ids: Optional[Iterable[str]] = None,
+    budget_seconds: Optional[float] = None,
 ) -> List[ReapReport]:
     """Sweep every plan's ledger — the one place that looks at plans.
 
@@ -10061,6 +10099,19 @@ def reap_all_plans(
     stopped by a sweep says on the record that a sweep stopped it
     (2026-10-26, repair-r1-49).
 
+    ``plan_ids`` narrows the sweep to a **scope** the caller already
+    knows: only those plans are swept, and the plans tree is not walked
+    to find them (see :func:`_plan_dirs_for_ids`).  ``None`` — the
+    default — keeps the old behaviour: every plan the tree knows about.
+
+    ``budget_seconds`` caps how long the sweep may run.  The budget is
+    checked before each plan — which is the same as after the one
+    before it — so the first plan is always swept and the sweep stops
+    as soon as the budget is spent.  A sweep over a tree of enormous
+    ledgers therefore cannot hold a shutdown hostage: what is left is
+    reported and left for the next boot.  ``None`` — the default — is
+    no cap.
+
     Args:
         plans_dir: The directory the plans live in.
         reason: Why the sweep is running; it is written into the
@@ -10081,6 +10132,10 @@ def reap_all_plans(
             working. The shutdown sweep says no — the backend is going
             away, and the runs go with it.
         caller: Who is doing the sweeping.
+        plan_ids: The plans to sweep, and only those.  ``None`` sweeps
+            every plan the tree knows about.
+        budget_seconds: How long the sweep may run, in seconds.
+            ``None`` — the default — is no limit.
 
     Returns:
         One report per plan that was swept. A plan that raised is
@@ -10124,7 +10179,26 @@ def reap_all_plans(
 
     if not plans_dir.is_dir():
         return reports
-    for plan_dir in _plan_dirs_to_sweep(plans_dir):
+
+    if plan_ids is None:
+        plan_dirs = _plan_dirs_to_sweep(plans_dir)
+    else:
+        # The caller knows its scope; the tree is not walked to find it.
+        plan_dirs = _plan_dirs_for_ids(plans_dir, plan_ids)
+
+    started = time.monotonic()
+    for index, plan_dir in enumerate(plan_dirs):
+        if budget_seconds is not None and time.monotonic() - started > budget_seconds:
+            # The sweep has had its share of the shutdown.  What is left
+            # is reported and left for the next boot -- which sweeps the
+            # whole tree anyway.
+            logger.warning(
+                "[service_manager] sweep budget exhausted after %.1fs — %d "
+                "plan(s) left for the next boot",
+                time.monotonic() - started,
+                len(plan_dirs) - index,
+            )
+            break
         if adopt_scheduler_runs and scheduler_holds(plan_dir.name):
             # The scheduler owns this plan's run: it admitted the plan
             # and it adopts the run that outlived the previous backend
