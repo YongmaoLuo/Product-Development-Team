@@ -76,6 +76,11 @@ from coding_tool import (
 # verdict — a verdict is a statement about the deliverable, and a
 # provider with no room says nothing about the deliverable at all.
 from capacity_wait import QuotaWaitExhausted
+# 2026-12-25（VP attempt 续跑）：一次 attempt 的会话 id 记在计划的侧车
+# ``.pdt-sessions.json`` 里，被中断的 attempt 因此能在下一个进程里接着
+# 自己的上下文跑。跟先例同一个侧车、同一套「降级不报错」规矩
+# （见 ``plan_sessions``）。
+from plan_sessions import clear_session_id, load_session_id, save_session_id
 from utils.secret_files import private_dir, write_private_json
 # 2026-11-09（VP-023）：浏览器方法的证据产物文件名与
 # ``verification_evidence`` 读的是同一个常量 —— 同一个定义，不复制字符串。
@@ -448,12 +453,41 @@ def _new_attempt_session(vp_node: Dict[str, Any]) -> JsonSession:
     不复用、不共享：同一验证点的第 2 次 attempt 也不复用第 1 次的会话
     —— 重试存在的理由就是上一份答案不能用，让它接着上一份不能用的话
     继续，等于把不能用的话又读了一遍。
+
+    2026-12-25（VP attempt 续跑）：这个函数是**没有侧车可查**时的那一
+    档（没有计划目录，或者侧车坏了）。有侧车的时候走
+    :meth:`VerificationSubAgent._attempt_session` —— 它多一档「上次被中断
+    了，续上同一段对话」。
     """
     return JsonSession(
         pinned_session_id=str(uuid.uuid4()),
         stage="pinned",
         resume_anchor=_verification_point_anchor(vp_node),
     )
+
+
+def _vp_session_key(vp_node: Dict[str, Any], round_no: int) -> str:
+    """The sidecar key one VP attempt's session is recorded under.
+
+    2026-12-25（VP attempt 续跑）。键要分清**同一轮里的不同 VP**：
+    ``vp:{round}:{vp_id}``。
+
+    轮次取自 :meth:`VerificationSubAgent.run` 的 ``round_no``，也就是
+    ``verification_agent._delegate_to_sub_agent`` 传下来的
+    ``self._current_round``。这个号在重启后**不变**：一轮被中断时，
+    ``routes.verification._resolve_start_round`` 把它原样交还
+    （``return current_round, True``），所以被中断的那次 attempt 记下的
+    键，下一个进程算出来的键是同一个 —— 键变了，续跑就永远接不上。
+
+    验证点 id 同样稳定：它来自计划里的验证点清单，重启后读的是同一份
+    文件。
+    """
+    vp_id = str(vp_node.get("id", "unknown") or "unknown")
+    try:
+        round_text = str(int(round_no))
+    except (TypeError, ValueError):
+        round_text = str(round_no)
+    return f"vp:{round_text}:{vp_id}"
 
 
 def _session_capable(tool: Any) -> bool:
@@ -1964,6 +1998,11 @@ class VerificationSubAgent:
                     project_dir=project_dir,
                     excluded_providers=excluded_providers,
                     artifact_dir=self._artifact_dir(plan_dir, vp_id),
+                    # 2026-12-25（VP attempt 续跑）：本轮的计划目录和轮次
+                    # 一起交给自愈回路 —— attempt 的会话 id 记在计划的侧车
+                    # 里，键是 ``vp:{round}:{vp_id}``。
+                    plan_dir=plan_dir,
+                    round_no=round_no,
                 )
         except BlockedPathError as e:
             # Security net intercepted an action; surface as a BLOCKED
@@ -2089,6 +2128,160 @@ class VerificationSubAgent:
         except (TypeError, ValueError):
             return None
 
+    # ------------------------------------------------------------------
+    # The attempt's session (2026-12-25)
+    # ------------------------------------------------------------------
+    #
+    # A verification point's attempt is dispatched by a process that can
+    # be killed: the backend was SIGTERM'd on 2026-12-24 22:56 with
+    # three VP sub-agents in flight, and the round was re-entered after
+    # the boot.  The VPs that had already answered were reused
+    # (``already_concluded_this_round``); the ones that were cut off
+    # were dispatched **again, in a brand-new attempt with a brand-new
+    # session** — so everything the interrupted sub-agent had read and
+    # run was paid for twice.
+    #
+    # The session id is therefore recorded in the plan's own sidecar
+    # (``.pdt-sessions.json``, the same one the judgment chunks and the
+    # executor's tasks use), and the record is written **before** the
+    # dispatch goes out: a dispatch that is cut off never returns, so a
+    # write-back after it would never run.
+    #
+    # Two things make the record answer exactly one question — "was this
+    # attempt interrupted?" — and not another:
+    #
+    #   * the record is written under ``vp:{round}:{vp_id}``, so the
+    #     same round's other verification points cannot be mistaken for
+    #     this one;
+    #   * the record is **cleared when the attempt ends** (a verdict, a
+    #     parse failure that exhausted the budget, a transport failure),
+    #     so what survives into the next process is only an attempt that
+    #     never finished.  A retry of an answer that was no good
+    #     therefore starts a new conversation, as it always did.
+
+    def _attempt_session(
+        self,
+        vp_node: Dict[str, Any],
+        plan_dir: Optional[Path],
+        round_no: int,
+    ) -> JsonSession:
+        """The session handle ONE attempt owns: resumed, or fresh.
+
+        Three stages, in the order they are consulted:
+
+        1. **the plan's sidecar** — a session id an earlier attempt at
+           this verification point recorded.  That attempt never ended
+           (nothing cleared the record), so its conversation is
+           re-opened (``stage="resumed"``) instead of paid for twice;
+        2. **no plan directory** — there is nowhere to record anything,
+           so the handle is the plain fresh one
+           (:func:`_new_attempt_session`);
+        3. **nothing recorded** — the id is **pinned** (a fresh uuid),
+           and it is written into the sidecar **before** the dispatch,
+           so the process that comes next finds it.
+
+        Nothing here raises.  A missing sidecar, an unreadable one or a
+        sidecar that cannot be written costs the *record* of the id,
+        never the verification point.
+        """
+        anchor = _verification_point_anchor(vp_node)
+        if plan_dir is None:
+            return _new_attempt_session(vp_node)
+        key = _vp_session_key(vp_node, round_no)
+        recorded: Optional[str] = None
+        try:
+            recorded = load_session_id(plan_dir, key)
+        except Exception as exc:  # noqa: BLE001 — a bad record is not a bad VP
+            self.logger.warning(
+                "[vp_attempt_session] the session sidecar could not be read "
+                "(%s); this attempt runs in a fresh session",
+                type(exc).__name__,
+            )
+            recorded = None
+        if recorded:
+            # The sidecar names a session that exists: re-open it.  The
+            # anchor rides along, because a resumed dispatch sends
+            # "carry on" rather than the question — and that cue names
+            # no task (see ``JsonSession.resume_anchor``).
+            return JsonSession(
+                session_id=recorded,
+                stage="resumed",
+                resume_anchor=anchor,
+            )
+        pinned = str(uuid.uuid4())
+        try:
+            save_session_id(plan_dir, key, pinned)
+        except Exception as exc:  # noqa: BLE001 — a bad record is not a bad VP
+            self.logger.warning(
+                "[vp_attempt_session] the session id could not be recorded "
+                "(%s); the session is still created under it, but a later "
+                "process will not find it here",
+                type(exc).__name__,
+            )
+        return JsonSession(
+            pinned_session_id=pinned,
+            stage="pinned",
+            resume_anchor=anchor,
+        )
+
+    def _clear_attempt_session(
+        self, plan_dir: Optional[Path], key: str,
+    ) -> None:
+        """Forget the record of an attempt that **ended**.
+
+        The attempt is over — it produced a verdict, or it ran out of
+        budget, or it failed — so the next attempt must not re-open its
+        conversation.  A retry exists because the last answer was no
+        good; continuing that conversation would re-read the answer that
+        was no good.
+
+        Never raises: a sidecar that cannot be written costs the record,
+        never the verification point.
+        """
+        if plan_dir is None:
+            return
+        try:
+            clear_session_id(plan_dir, key)
+        except Exception as exc:  # noqa: BLE001 — a bad record is not a bad VP
+            self.logger.warning(
+                "[vp_attempt_session] the session id could not be cleared "
+                "(%s); a later attempt may re-open this session",
+                type(exc).__name__,
+            )
+
+    def _persist_attempt_session(
+        self,
+        plan_dir: Optional[Path],
+        key: str,
+        session: Optional[JsonSession],
+    ) -> None:
+        """Write back the session an interrupted attempt was really in.
+
+        Called on the interruption path only.  The id written **before**
+        the dispatch is the id the session was *created* under; a
+        provider fallback may have switched it, and the id that answered
+        is the one a resume must name.
+
+        Never raises, for the same reason as everywhere else here: the
+        record is not worth losing a verification point over.
+        """
+        if plan_dir is None or session is None:
+            return
+        live = getattr(session, "session_id", None)
+        if not live:
+            # The dispatch never got far enough to name a session; the
+            # id recorded before it is still the best answer.
+            return
+        try:
+            save_session_id(plan_dir, key, str(live))
+        except Exception as exc:  # noqa: BLE001 — a bad record is not a bad VP
+            self.logger.warning(
+                "[vp_attempt_session] the session id could not be written "
+                "back (%s); a later attempt will re-open the id recorded "
+                "before the dispatch",
+                type(exc).__name__,
+            )
+
     async def _self_heal_loop(
         self,
         vp_node: Dict[str, Any],
@@ -2098,6 +2291,8 @@ class VerificationSubAgent:
         project_dir: Optional[Path] = None,
         excluded_providers: Optional[Iterable[str]] = None,
         artifact_dir: Optional[Path] = None,
+        plan_dir: Optional[Path] = None,
+        round_no: int = 0,
     ) -> "Verdict":
         """Run the self-heal retry loop, returning the final Verdict.
 
@@ -2130,6 +2325,11 @@ class VerificationSubAgent:
         重试，并把框架自己的 complaint 带进下一次 prompt。那一次重试是
         **独立的预算**：它不挪用 parse-error 的重试（那是给「答案不是
         Verdict」的协议故障用的），自己也只给一次。
+
+        2026-12-25（VP attempt 续跑）：``plan_dir`` 与 ``round_no`` 是这次
+        attempt 的会话 id 在计划侧车里的坐标（键 ``vp:{round}:{vp_id}``）。
+        没有 ``plan_dir`` 时没有侧车可查，每次 attempt 都是全新会话 ——
+        与本改动之前一样。
         """
         last_error: Optional[str] = None
         # Whether ``last_error`` describes a verdict-parse failure (the
@@ -2177,7 +2377,13 @@ class VerificationSubAgent:
             # 句柄。没有它，派发层自己挑会话，续跑时子 agent 只能对着别人
             # 的记录继续 —— round 24 就是这样：判 VP-028 的 attempt 答了
             # VP-038，而那份答卷看起来像一份合法的裁决。
-            session = _new_attempt_session(vp_node)
+            #
+            # 2026-12-25（VP attempt 续跑）：句柄有两档。上一次 attempt
+            # **被中断**（进程被杀，没跑完）时，侧车里留着它的会话 id，
+            # 这一次续上同一段对话；没有记录时才是全新会话。重试上一份
+            # 不好用的答案**不续** —— 记录在 attempt 结束时就被清掉了。
+            session = self._attempt_session(vp_node, plan_dir, round_no)
+            session_key = _vp_session_key(vp_node, round_no)
             self._write_log(log_path, "attempt_started", {
                 "vp_id": vp_node.get("id", "unknown"),
                 "attempt": attempt_no,
@@ -2187,9 +2393,22 @@ class VerificationSubAgent:
                 # 这是**申请**的会话（本次 attempt 生成的固定 id）；
                 # ``attempt_completed`` 里记的是**作答**的会话 ——
                 # provider 切换可能换 id，记录要能回答"哪段对话答的"。
-                "session_id": session.pinned_session_id,
+                # 续跑的那一次申请的是**上一个 attempt 的** id，所以这里
+                # 报的是"这次要用的会话"，不是"这次新建的会话"。
+                "session_id": session.session_id or session.pinned_session_id,
+                # 这一档说的是这个会话是**新建**的还是**续上**的。
+                "session_stage": session.stage,
             })
 
+            # 本次 attempt 是**结束了**还是**被中断**了？两者的区别只有
+            # 一个后果：结束 → 侧车记录清掉（下一个 attempt 不许续它）；
+            # 中断 → 记录留着（下一个进程据此续上同一段对话）。
+            #
+            # 中断在这里只有一种形态：这次 attempt 没跑完 —— 进程被杀了，
+            # 或者这一轮被取消了。``asyncio.CancelledError`` 是
+            # ``BaseException``（不是 ``Exception``），所以下面那条
+            # ``except Exception`` 抓不到它，它会一路走到这里。
+            attempt_interrupted = False
             try:
                 verdict = await self._execute_attempt(
                     vp_node=vp_node,
@@ -2202,6 +2421,15 @@ class VerificationSubAgent:
                     artifact_dir=artifact_dir,
                     session=session,
                 )
+            except asyncio.CancelledError:
+                # 2026-12-25（VP attempt 续跑）：这次 attempt **被中断**了
+                # —— 没跑完，所以它没有结论，也没有人清掉它的侧车记录。
+                # 记录留着，下一个进程据此续上同一段对话。
+                #
+                # ``CancelledError`` 是 ``BaseException``，下面那条
+                # ``except Exception`` 抓不到它，所以这条臂不会被它抢走。
+                attempt_interrupted = True
+                raise
             except BlockedPathError:
                 # Propagate to the outer handler in run() so the
                 # structured BLOCKED verdict is constructed there.
@@ -2390,6 +2618,24 @@ class VerificationSubAgent:
                         attempt=attempt_no,
                     )
                 continue
+            finally:
+                # 2026-12-25（VP attempt 续跑）：attempt **结束**了 —— 出了
+                # 判决、解析失败耗尽了预算、或者失败了。侧车记录必须清掉：
+                # 下一个 attempt 不许再续这段对话。重试存在的理由就是上一份
+                # 答案不能用，接上它等于把不能用的话又读了一遍。
+                #
+                # 只有**被中断**的 attempt 留下记录（上面那条
+                # ``except asyncio.CancelledError``）。进程被杀的时候这段
+                # 代码根本跑不到，记录因此留着 —— 那正是下一个进程要接的
+                # 那一份。
+                if attempt_interrupted:
+                    # 中断：记录留着，但 id 换成**真正在跑**的那一个 ——
+                    # provider 切换可能换过 id。
+                    self._persist_attempt_session(
+                        plan_dir, session_key, session,
+                    )
+                else:
+                    self._clear_attempt_session(plan_dir, session_key)
 
             self._write_log(log_path, "attempt_completed", {
                 "attempt": attempt_no,
