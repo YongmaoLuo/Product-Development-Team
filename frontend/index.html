@@ -429,6 +429,10 @@
             <!-- Tasks view -->
             <section id="tasks-view" class="view hidden">
                 <h2>任务列表</h2>
+                <!-- The plan's execution activity — the card's own blocks.
+                     It has an id of its own so every refresh writes into
+                     the same place. -->
+                <div id="tasks-activity-detail" class="tasks-list"></div>
                 <div id="tasks-list" class="tasks-list"></div>
 
                 <!-- Execution panel -->
@@ -550,6 +554,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=25"></script>
+    <script src="app.js?v=26"></script>
 </body>
 </html>

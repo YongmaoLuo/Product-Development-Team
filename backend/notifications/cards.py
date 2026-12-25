@@ -2224,6 +2224,194 @@ def _failed_tasks_section(
     return elements
 
 
+def _pending_tasks_block(
+    tasks_list: List[Any],
+) -> Optional[Dict[str, Any]]:
+    """The waiting tasks — the block, its rows and its heading.
+
+    2026-12-25: which tasks are waiting, how many of them there are
+    and what each of them is called used to be decided inside
+    :func:`_execution_sections` and folded straight into a sentence.
+    A surface that shows the same facts (the scheduler page's plan
+    detail panel) therefore had to re-derive them — and re-derive them
+    differently.  This is the one place that decides both, and the
+    card renders what it says.
+
+    The block is what the card renders: a separator, a heading and one
+    line per task.  ``title`` is the heading without the card's
+    markdown markers, ``items`` are the tasks the block shows, and
+    ``elements`` are the card's own elements.
+
+    A task without an ``id`` is skipped: it cannot be named.  A task
+    without a ``title`` keeps its place with an empty title — the card
+    falls back to the id alone, and the section must never be silently
+    dropped.  The title in a row is the **displayed** title (truncated
+    the way the card truncates it), so the two surfaces cannot disagree
+    about how much of it is shown.
+    """
+    pending_tasks = [
+        t for t in tasks_list
+        if isinstance(t, dict)
+        and t.get("status") == "pending"
+        and t.get("id")
+    ]
+    if not pending_tasks:
+        return None
+    pending_sorted = pending_tasks[:5]
+    more_n = len(pending_tasks) - len(pending_sorted)
+    if len(pending_sorted) == 1:
+        heading = "等待中的任务："
+    else:
+        heading = f"等待中的任务 ({len(pending_tasks)})："
+    lines = [f"📋 **{heading}**"]
+    items: List[Dict[str, Any]] = []
+    for t in pending_sorted:
+        tid = t.get("id", "")
+        title = (t.get("title") or "").strip()
+        if len(title) > 80:
+            title = title[:77] + "…"
+        if title:
+            lines.append(f"- `[{tid}]` {title}")
+        else:
+            # Orphan RP-* / db-only tasks without a title —
+            # always show the id so the section is never empty.
+            lines.append(f"- `{tid}`")
+        items.append({"id": str(tid), "title": title})
+    if more_n > 0:
+        lines.append(f"- 等 {more_n} 个…")
+    elements: List[Dict[str, Any]] = [
+        {"tag": "hr"},
+        {
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": "\n".join(lines)},
+        },
+    ]
+    return {
+        "title": f"📋 {heading}",
+        "items": items,
+        "elements": elements,
+    }
+
+
+def _recent_completed_tasks_block(
+    tasks_list: List[Any],
+) -> Optional[Dict[str, Any]]:
+    """The recently finished tasks — the block, its rows and its heading.
+
+    2026-12-25: the same move as :func:`_pending_tasks_block` — the
+    selection of "what finished lately" and the wording of it live in
+    one place, and the card and the plan-detail panel render it.
+
+    The filter is the card's: a task that carries an ``end_ts`` and is
+    **not** running.  An in-progress task has its own section, so it is
+    kept out of this one even when the runtime overlay stamps an
+    ``end_ts`` on it — the operator never sees the same task twice in
+    two sections.
+
+    The rows carry the outcome as well as the task: ``status`` is what
+    the task's row says, and ``icon`` is the mark the card puts in
+    front of it.  The mark is decided here, so the panel does not carry
+    a second table of its own.
+    """
+    done_tasks = [
+        t for t in tasks_list
+        if isinstance(t, dict)
+        and t.get("end_ts")
+        # 2026-09-11 (clarity): exclude
+        # ``in_progress`` tasks from "最近完成活动" because they
+        # already appear in their own dedicated section above.
+        # Defensive: even if the runtime overlay ever sets ``end_ts``
+        # on an in_progress task, we keep it out of the completed
+        # list so the operator never sees the same task twice in
+        # different sections.
+        and t.get("status") != "in_progress"
+    ]
+    done_tasks.sort(key=lambda t: t.get("end_ts") or "", reverse=True)
+    done_tasks = done_tasks[:5][::-1]
+    if not done_tasks:
+        return None
+    # 2026-09-11 plan v10: renamed to "最近完成活动" so the label
+    # accurately reflects the filter (in_progress tasks are
+    # surfaced in their own "🔄 当前任务" section above).
+    lines = ["📜 **最近完成活动：**"]
+    items: List[Dict[str, Any]] = []
+    for t in done_tasks:
+        status = t.get("status") or "?"
+        status_emoji = {
+            "completed": "✅", "failed": "❌",
+            "skipped": "⏭",
+        }.get(status, "•")
+        title = t.get("title", "")
+        lines.append(
+            f"- {status_emoji} `[{t.get('id', '')}]` {title}"
+        )
+        items.append({
+            "id": str(t.get("id", "")),
+            "title": str(title),
+            "status": str(status),
+            "icon": status_emoji,
+        })
+    elements: List[Dict[str, Any]] = [
+        {"tag": "hr"},
+        {
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": "\n".join(lines)},
+        },
+    ]
+    return {
+        "title": "📜 最近完成活动：",
+        "items": items,
+        "elements": elements,
+    }
+
+
+def _skipped_tasks_block(
+    tasks_info: Dict[str, Any],
+    tasks_list: List[Any],
+) -> Optional[Dict[str, Any]]:
+    """The skipped tasks — the block, its rows and its heading.
+
+    2026-12-25: the same move as :func:`_pending_tasks_block`.  The
+    count of skipped tasks is what the card's own summary reports, so
+    the block appears when the summary says there are skipped tasks
+    **and** the task rows name them — the card's rule, kept.
+
+    A skipped task without a title is named "未知任务" — the card's own
+    wording, and the row carries the same words.
+    """
+    skipped = tasks_info.get("skipped", 0) or 0
+    if skipped <= 0:
+        return None
+    skipped_tasks = [
+        t for t in tasks_list
+        if isinstance(t, dict) and t.get("status") == "skipped"
+    ]
+    if not skipped_tasks:
+        return None
+    elements: List[Dict[str, Any]] = [
+        {"tag": "hr"},
+        {
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": "**⏭ 跳过的任务：**"},
+        },
+    ]
+    items: List[Dict[str, Any]] = []
+    for t in skipped_tasks:
+        tid = t.get("id", "?")
+        title = t.get("title") or "未知任务"
+        display_title = title if len(title) <= 80 else title[:80] + "..."
+        elements.append(
+            {"tag": "div", "text": {"tag": "lark_md",
+                                    "content": f"• `[{tid}]` {display_title}"}}
+        )
+        items.append({"id": str(tid), "title": str(display_title)})
+    return {
+        "title": "⏭ 跳过的任务：",
+        "items": items,
+        "elements": elements,
+    }
+
+
 def _execution_sections(
     tasks_info: Dict[str, Any],
     execution_progress: Optional[Dict[str, Any]],
@@ -2319,71 +2507,21 @@ def _execution_sections(
     # subprocess never spawned (v13/v14 race); without this section
     # you have to inspect plan_tasks by hand to know
     # what's waiting. Limit to top 5 to keep the layout compact.
-    pending_tasks = [
-        t for t in tasks_list
-        if isinstance(t, dict)
-        and t.get("status") == "pending"
-        and t.get("id")
-    ]
-    if pending_tasks:
-        elements.append({"tag": "hr"})
-        pending_sorted = pending_tasks[:5]
-        more_n = len(pending_tasks) - len(pending_sorted)
-        if len(pending_sorted) == 1:
-            heading = "📋 **等待中的任务：**"
-        else:
-            heading = f"📋 **等待中的任务 ({len(pending_tasks)})：**"
-        lines = [heading]
-        for t in pending_sorted:
-            tid = t.get("id", "")
-            title = (t.get("title") or "").strip()
-            if len(title) > 80:
-                title = title[:77] + "…"
-            if title:
-                lines.append(f"- `[{tid}]` {title}")
-            else:
-                # Orphan RP-* / db-only tasks without a title —
-                # always show the id so the section is never empty.
-                lines.append(f"- `{tid}`")
-        if more_n > 0:
-            lines.append(f"- 等 {more_n} 个…")
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}
-        )
+    #
+    # 2026-12-25: the selection and the wording moved into
+    # ``_pending_tasks_block`` — the plan-detail panel renders the
+    # same block, so the two surfaces cannot disagree about which
+    # tasks are waiting.
+    pending_block = _pending_tasks_block(tasks_list)
+    if pending_block is not None:
+        elements.extend(pending_block["elements"])
 
-    done_tasks = [
-        t for t in tasks_list
-        if isinstance(t, dict)
-        and t.get("end_ts")
-        # 2026-09-11 (clarity): exclude
-        # ``in_progress`` tasks from "最近完成活动" because they
-        # already appear in their own dedicated section above.
-        # Defensive: even if the runtime overlay ever sets ``end_ts``
-        # on an in_progress task, we keep it out of the completed
-        # list so the operator never sees the same task twice in
-        # different sections.
-        and t.get("status") != "in_progress"
-    ]
-    done_tasks.sort(key=lambda t: t.get("end_ts") or "", reverse=True)
-    done_tasks = done_tasks[:5][::-1]
-    if done_tasks:
-        elements.append({"tag": "hr"})
-        # 2026-09-11 plan v10: renamed to "最近完成活动" so the label
-        # accurately reflects the filter (in_progress tasks are
-        # surfaced in their own "🔄 当前任务" section above).
-        lines = ["📜 **最近完成活动：**"]
-        for t in done_tasks:
-            status = t.get("status") or "?"
-            status_emoji = {
-                "completed": "✅", "failed": "❌",
-                "skipped": "⏭",
-            }.get(status, "•")
-            lines.append(
-                f"- {status_emoji} `[{t.get('id', '')}]` {t.get('title', '')}"
-            )
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}
-        )
+    # 2026-12-25: the same move — the recently finished tasks are
+    # chosen and worded in ``_recent_completed_tasks_block``, and the
+    # plan-detail panel renders the same block.
+    recent_block = _recent_completed_tasks_block(tasks_list)
+    if recent_block is not None:
+        elements.extend(recent_block["elements"])
 
     failed_n = tasks_info.get("failed", 0) or 0
     if failed_n > 0:
@@ -2392,25 +2530,11 @@ def _execution_sections(
         elements.extend(_failed_tasks_section(execution_progress))
         elements.extend(_blocked_tasks_section(execution_progress))
 
-    skipped = tasks_info.get("skipped", 0) or 0
-    if skipped > 0:
-        skipped_tasks = [
-            t for t in tasks_list
-            if isinstance(t, dict) and t.get("status") == "skipped"
-        ]
-        if skipped_tasks:
-            elements.append({"tag": "hr"})
-            elements.append(
-                {"tag": "div", "text": {"tag": "lark_md", "content": "**⏭ 跳过的任务：**"}}
-            )
-            for t in skipped_tasks:
-                tid = t.get("id", "?")
-                title = t.get("title") or "未知任务"
-                display_title = title if len(title) <= 80 else title[:80] + "..."
-                elements.append(
-                    {"tag": "div", "text": {"tag": "lark_md",
-                                            "content": f"• `[{tid}]` {display_title}"}}
-                )
+    # 2026-12-25: the same move — the skipped tasks are chosen and
+    # worded in ``_skipped_tasks_block``.
+    skipped_block = _skipped_tasks_block(tasks_info, tasks_list)
+    if skipped_block is not None:
+        elements.extend(skipped_block["elements"])
 
     return elements
 
@@ -3209,6 +3333,73 @@ def _in_progress_context_section(
     }
 
 
+def _pending_context_section(
+    context: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """The waiting-tasks section — the card's own waiting block.
+
+    2026-12-25: which tasks are waiting and what they are called are
+    decided by ``_pending_tasks_block``, and the wording is that
+    block's.  A plan with nothing waiting has no such section.
+
+    The section carries the block's heading, its rows and the card's
+    own wording — so the panel draws what the card says instead of
+    saying the same thing a second way.
+    """
+    block = _pending_tasks_block(context["task_progress"])
+    if block is None:
+        return None
+    return {
+        "kind": "pending",
+        "title": block["title"],
+        "items": block["items"],
+        "text": "\n".join(_section_text_lines(block["elements"])),
+    }
+
+
+def _recent_completed_context_section(
+    context: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """The recently-finished section — the card's own activity block.
+
+    2026-12-25: the same move as :func:`_pending_context_section`.  The
+    rows are the tasks that finished lately, newest last, and each one
+    carries the outcome the card gave it (``status`` and the ``icon``
+    the card puts in front of it).
+    """
+    block = _recent_completed_tasks_block(context["task_progress"])
+    if block is None:
+        return None
+    return {
+        "kind": "recent_completed",
+        "title": block["title"],
+        "items": block["items"],
+        "text": "\n".join(_section_text_lines(block["elements"])),
+    }
+
+
+def _skipped_context_section(
+    context: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """The skipped-tasks section — the card's own skipped block.
+
+    2026-12-25: the same move as :func:`_pending_context_section`.  The
+    block appears when the card's own summary reports skipped tasks and
+    the task rows name them — the card's rule, kept.
+    """
+    block = _skipped_tasks_block(
+        context["tasks_info"], context["task_progress"],
+    )
+    if block is None:
+        return None
+    return {
+        "kind": "skipped",
+        "title": block["title"],
+        "items": block["items"],
+        "text": "\n".join(_section_text_lines(block["elements"])),
+    }
+
+
 def _blocked_context_section(
     context: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
@@ -3306,15 +3497,20 @@ def build_progress_sections(
     ``_resolve_header``'s.
 
     The sections come out in the card's order — status, phase, task
-    progress, in progress, blocked, verification, failure — and the
-    status section is always first: it is the one that says which plan
-    this is. The last four are the plan's context: what is running
-    right now, what an upstream failure holds up, what the verification
-    round said, and what failed. Their wording is the card's too — the
+    progress, in progress, pending, recent activity, blocked,
+    verification, failure, skipped — and the status section is always
+    first: it is the one that says which plan this is.  The last seven
+    are the plan's context: what is running right now, what is waiting
+    for the executor, what finished lately, what an upstream failure
+    holds up, what the verification round said, what failed and what
+    was skipped.  Their wording is the card's too — the
     running-tasks block is ``_in_progress_tasks_section``'s, the
-    blocked block is ``_blocked_tasks_section``'s, the verification
-    body is ``_verification_sections``'s and the failure detail is
-    ``_failed_tasks_section``'s — so the panel and the card cannot
+    waiting block is ``_pending_tasks_block``'s, the recently-finished
+    block is ``_recent_completed_tasks_block``'s, the blocked block is
+    ``_blocked_tasks_section``'s, the verification body is
+    ``_verification_sections``'s, the failure detail is
+    ``_failed_tasks_section``'s and the skipped block is
+    ``_skipped_tasks_block``'s — so the panel and the card cannot
     disagree about the same state.
 
     A section whose data is absent is absent: a plan with no execution
@@ -3419,12 +3615,19 @@ def build_progress_sections(
                 )),
             })
 
-    # The four context sections — what is running, what is blocked, what
-    # the verification round said, what failed. Each one is the card's
+    # The context sections — what is running, what is waiting, what
+    # finished lately, what is blocked, what the verification round
+    # said, what failed and what was skipped.  Each one is the card's
     # own wording, and each one is absent when its data is.
     in_progress = _in_progress_context_section(context)
     if in_progress is not None:
         sections.append(in_progress)
+    pending = _pending_context_section(context)
+    if pending is not None:
+        sections.append(pending)
+    recent_completed = _recent_completed_context_section(context)
+    if recent_completed is not None:
+        sections.append(recent_completed)
     blocked = _blocked_context_section(context)
     if blocked is not None:
         sections.append(blocked)
@@ -3434,6 +3637,9 @@ def build_progress_sections(
     failure = _failure_context_section(context)
     if failure is not None:
         sections.append(failure)
+    skipped = _skipped_context_section(context)
+    if skipped is not None:
+        sections.append(skipped)
 
     return sections
 
