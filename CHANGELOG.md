@@ -97,6 +97,32 @@ and this project adheres to
 
 ### Fixed
 
+- **A provider that refuses a continued session no longer throws the
+  session away (`backend/coding_tool.py`).**
+  On 2026-12-24 a repair round was continuing its session, the provider
+  answered `429` (the plan's usage cap), the machinery **did** switch
+  provider — and opened a **brand-new session** on the way. The context
+  was dropped on the way to the provider that could have served it.
+  The cause was one catch-all: `_resume_or_fresh_session` turned *every*
+  failed resume into "the resume did not work" and answered it with a
+  fresh session and the whole prompt re-sent. The provider-fallback
+  handlers one level up already knew the right answer — they exclude the
+  provider that refused and re-dispatch with the **same session id** —
+  but the catch-all got there first.
+  A failure that is about the **provider** (a capacity refusal, a quota
+  refusal, a rate limit, a 5xx) is no longer answered with a new
+  session: it is raised, and the next provider in the chain is asked to
+  `--resume` the id the failed attempt was using. The chain keeps going
+  while providers refuse, still on that one session, and the refusal
+  reaches the caller only when the chain has no provider left.
+  A failure that is about the **session** (the transcript is gone, the id
+  is one the CLI has never heard of, the session was pruned) still
+  degrades to a fresh session with the task book — no other provider has
+  that conversation either. The judgement is the repository's own
+  classification (`is_capacity_error`, `_classify_provider_failure`, in
+  the new `_resume_failure_is_provider_side`), so "is this the
+  provider's fault?" has one answer and not two.
+
 - **A finished plan no longer gets a second card that says it failed
   (`backend/routes/plans.py`, `backend/plan_status.py`,
   `backend/notifications/cards.py`).**

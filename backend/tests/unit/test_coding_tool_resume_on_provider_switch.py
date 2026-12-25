@@ -22,7 +22,13 @@ The contract these tests hold in place:
    retry stays on a new id and never enters the resume path.
 5. **A resume that cannot be honoured degrades, it does not fail.** The
    call falls back to a fresh session, says so in the log, and still
-   returns a result.
+   returns a result. This is the answer for a failure that is about
+   the SESSION (the transcript is gone, the id is one the CLI has
+   never heard of). A failure that is about the PROVIDER (the plan is
+   spent, the upstream said 5xx) is not a failed resume at all: since
+   2026-12-25 it is raised, and the provider-fallback handlers switch
+   provider and resume the SAME session — see
+   ``test_coding_tool_resume_provider_refusal.py``.
 6. **The JSON path resumes too**, and its reply stays parseable.
 7. **A capacity error is answered on the same provider.** 429 / 402 /
    503 / 529 land in the ``except ApiError`` arm, which used to
@@ -511,9 +517,10 @@ def test_the_launcher_builds_resume_with_the_first_session_id(
 # those rounds a second time.
 #
 # The session that died may never have produced a token (the 429 arrived
-# before the first one), and that is fine: the resume is best-effort and
-# degrades to a fresh session by itself, so a switch on a session that
-# does not exist costs one failed resume, not a dead task.
+# before the first one), and that is fine: the resume is best-effort, and a
+# session that cannot be re-opened degrades to a fresh one by itself, so a
+# switch on a session that does not exist costs one failed resume, not a
+# dead task.
 #
 # What changed in 2026-10-22 is WHICH provider the retry goes to. A
 # refusal that reads as a rate limit is not a spent budget: the provider
