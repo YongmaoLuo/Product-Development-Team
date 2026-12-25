@@ -12,6 +12,27 @@ and this project adheres to
 
 ### Added
 
+- **An interrupted verification attempt continues its own conversation
+  (`backend/verification_subagent.py`, `backend/plan_sessions.py`).**
+  A verification point's attempt now records the session it runs in in the
+  plan's own sidecar (`.pdt-sessions.json`), under the key
+  `vp:{round}:{vp_id}`, and the record is written **before** the dispatch
+  goes out — a dispatch that is cut off never returns, so a write-back after
+  it would never run.
+  On 2026-12-24 the backend was SIGTERM'd with three verification
+  sub-agents in flight. After the boot the round was re-entered
+  (`resumed=True`): the verification points that had already answered were
+  reused (`already_concluded_this_round`), and the ones that were cut off
+  were dispatched **again** — as a new attempt in a new session, so
+  everything the interrupted sub-agent had read and run was paid for twice.
+  The next dispatch now **re-opens** that conversation (`stage="resumed"`)
+  instead of asking the same question from nothing.
+  The record is **cleared when the attempt ends** — a verdict, a parse
+  failure that exhausted the budget, a transport failure — so the retry of
+  an answer that was no good still starts a **new** session, exactly as it
+  always did. A missing or corrupt sidecar costs the record, never the
+  verification point: a fresh session, no error.
+
 - **A verification point's criterion can be corrected over REST
   (`backend/routes/phases.py`).**
   `POST /api/verification-plan/{plan_id}/delta` lets an operator **void one

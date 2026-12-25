@@ -207,6 +207,40 @@ def save_session_id(plan_dir: PathLike, key: str, session_id: Optional[str]) -> 
         )
 
 
+def clear_session_id(plan_dir: PathLike, key: str) -> None:
+    """Forget the session id ``key`` recorded for ``plan_dir``.
+
+    The inverse of :func:`save_session_id`, for a conversation that is
+    **over**.  A record that names a session which has already answered
+    must not be re-opened by whatever comes next: a retry exists because
+    the last answer was no good, and continuing that conversation would
+    re-read the answer that was no good.
+
+    Other keys are left alone.  A sidecar that does not exist is not
+    created — there is nothing to forget, and writing one would put a
+    file in a plan directory for no reason.
+
+    The write goes through :func:`utils.atomic_io.atomic_write_json`, so
+    a crash mid-write leaves the previous sidecar intact rather than a
+    truncated one, and the read-modify-write is under the same lock as
+    :func:`save_session_id` so a concurrent write of another key is not
+    lost.
+    """
+    path = sessions_path(plan_dir)
+    with _lock_for(path):
+        sessions = _read_sessions(plan_dir)
+        if key not in sessions:
+            # Nothing recorded under this key: there is no sidecar to
+            # rewrite and no record to forget.
+            return
+        sessions.pop(key, None)
+        atomic_write_json(
+            path,
+            {"version": _SCHEMA_VERSION, "sessions": sessions},
+            logger=logger,
+        )
+
+
 def persisted_session(plan_dir: PathLike, key: str) -> JsonSession:
     """A handle for ``key``, seeded with whatever ``plan_dir`` recorded.
 
