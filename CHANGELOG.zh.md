@@ -25,6 +25,24 @@
   或者失败 —— 所以「上一份答案不好用」的重试仍然开**新**会话，一如既往。
   侧车缺失或损坏只丢掉这条记录，不会连累验证点：全新会话，不报错。
 
+- **任务页像飞书卡片那样显示「最近完成活动」（`backend/notifications/cards.py`、
+  `frontend/app.js`、`frontend/index.html`）。**
+  2026-12-25 操作者反馈：PDT 前端的任务区仍然没法像飞书卡片那样显示近期完成的
+  执行任务 —— 卡片列出了计划刚做完的和正等着执行器领走的，任务列表两样都没列。
+  卡片的执行区里有三段页面根本没有的东西 —— 📋 等待中的任务、📜 最近完成活动、
+  ⏭ 跳过的任务 —— 任务列表三段一个都没画。
+  **这三段现在是共用的，不是抄两份。** 卡片自己的措辞搬进了三个构造器
+  （`_pending_tasks_block` / `_recent_completed_tasks_block` /
+  `_skipped_tasks_block`），计划的详情文档把它们连同背后的行一起带出来，成为
+  三个新 section（`pending` / `recent_completed` / `skipped`）。卡片自己的渲染
+  一个字没动 —— 同样的行，逐字符相同。
+  **任务列表页现在画的就是这些 section** ——「最近完成活动」与「等待中的任务」，
+  用卡片自己的话，从计划的详情文档里读出来 —— 而不是自己另写一份列表。页面
+  不自己挑任务：哪些任务算数由文档说了算，所以页面与卡片不可能列出两份不同的
+  清单。
+  跳过的任务不进任务页：那一页本来就有一块自己画的「跳过的任务」面板，同一批
+  任务在同一屏上出现两次，看起来是 bug 而不是忠实照搬。调度卡片的详情面板照旧
+  画出文档带的每一段，因此三段都在。
 - **验证点的判据可以在 REST 上被改正（`backend/routes/phases.py`）。**
   `POST /api/verification-plan/{plan_id}/delta` 让操作者可以在机器验证计划
   （`verification_plan.json`）上**作废一条验证点、再加一条替代的** —— 与验证轮
@@ -2232,11 +2250,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3257`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3272`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3359`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3374`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

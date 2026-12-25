@@ -1761,6 +1761,22 @@ function updateVerificationVisibility(status) {
     }
 }
 
+/** One section of the plan's detail document.
+
+    ``GET /api/scheduler/plan/{id}/detail`` answers with the sections a
+    panel draws, and each one carries the Feishu card's own wording for
+    the facts it shows.  The plan page draws those sections rather than
+    writing a wording of its own, so the page and the card cannot drift
+    apart.
+
+    A document that cannot be read is not a failure of the page: the
+    section is simply absent, and the next tick tries again. */
+function planDetailSection(detail, kind) {
+    const sections = detail && Array.isArray(detail.sections) ? detail.sections : [];
+    const section = sections.find((s) => s && s.kind === kind);
+    return section && typeof section === "object" ? section : null;
+}
+
 /** The verification section of the plan's detail document.
 
     The plan's detail document (``GET /api/scheduler/plan/{id}/detail``)
@@ -1777,9 +1793,7 @@ function updateVerificationVisibility(status) {
     the plan never ran verification, or the document could not be read.
     In that case the page falls back to what it drew before. */
 function verificationCardSection(detail) {
-    const sections = detail && Array.isArray(detail.sections) ? detail.sections : [];
-    const section = sections.find((s) => s && s.kind === "verification");
-    return section && typeof section === "object" ? section : null;
+    return planDetailSection(detail, "verification");
 }
 
 function renderVerificationPanel(data) {
@@ -2328,13 +2342,23 @@ async function loadTasks(planId, progressView = null) {
         // shows as a read-only count. The summary is fetched with its
         // own catch: a summary that cannot be read must not take the
         // task list down with it.
-        const [taskData, summary] = await Promise.all([
+        //
+        // 2026-12-25: the plan's detail document comes along too.  It
+        // carries the card's own execution blocks — the tasks that
+        // finished lately and the ones waiting — and the task list
+        // draws them, so the page says what the card says instead of
+        // saying less than it does.  It is fetched with its own catch
+        // as well: a document that cannot be read costs the page the
+        // activity block and nothing else.
+        const [taskData, summary, planDetail] = await Promise.all([
             api("/tasks/" + planId),
             api("/plan/" + planId + "/summary").catch(() => null),
+            fetchPlanDetail(planId),
         ]);
         renderTasks(Object.assign({}, taskData, {
             pending_decisions: summary ? summary.pending_decisions : undefined,
             progress_view: progressView,
+            plan_detail: planDetail,
         }));
     } catch {
         $("#tasks-list").innerHTML = `
@@ -2367,6 +2391,40 @@ async function generateTasks() {
     }
 }
 
+/** The execution activity the card's own blocks carry.
+
+    The task list page shows what the plan did lately — the tasks that
+    finished, the ones waiting for the executor — in the card's own
+    words.  The words come from the plan's detail document, so the page
+    writes no second version of them and picks no tasks of its own.
+
+    The skipped tasks are not among them: this page already draws a
+    panel of its own for them, and showing the same tasks twice on one
+    screen would read as a bug rather than as a faithful copy. */
+const TASK_ACTIVITY_KINDS = ["recent_completed", "pending"];
+
+function taskActivitySections(detail) {
+    return TASK_ACTIVITY_KINDS
+        .map((kind) => planDetailSection(detail, kind))
+        .filter((section) => section);
+}
+
+/** Draw the plan's execution activity into its own block.
+
+    The block has an id of its own so the page can find it again after
+    every refresh, and it is emptied when the document carries no
+    activity — a plan that has not finished anything draws no frame
+    where the activity would be. */
+function renderTaskActivity(detail) {
+    const container = $("#tasks-activity-detail");
+    if (!container) return "";
+    const html = taskActivitySections(detail)
+        .map((section) => schedulerSectionHtml(section))
+        .join("");
+    container.innerHTML = html;
+    return html;
+}
+
 function renderTasks(data) {
     const container = $("#tasks-list");
     const tasks = data.tasks || [];
@@ -2377,6 +2435,12 @@ function renderTasks(data) {
     // task list on its own — from overwriting a count that a fuller
     // payload has already put there.
     if (data.pending_decisions) renderPendingDecisions(data.pending_decisions);
+
+    // The plan's execution activity — the card's own blocks.  It is
+    // drawn into its own block above the task list, and the block is
+    // emptied when the document carries none, so a refresh never
+    // leaves yesterday's activity on the screen.
+    renderTaskActivity(data.plan_detail);
 
     if (!tasks.length) {
         container.innerHTML = `
@@ -3369,6 +3433,36 @@ function schedulerSectionHtml(section) {
         }).join("");
         return '<div class="scheduler-detail-section" data-section="in_progress">' +
             '<span class="scheduler-detail-section-title">正在执行</span>' +
+            (rows || escapeHtmlTextLines(data.text)) +
+            '</div>';
+    }
+
+    // The waiting tasks, the tasks that finished lately and the ones
+    // that were skipped.  These are the card's own blocks: the rows
+    // are the rows the server chose, and the mark in front of a
+    // finished task is the mark the card put there — the page keeps
+    // no table of its own and picks nothing on its own.
+    //
+    // The heading is the server's too: it arrives with the section,
+    // so the page says what the card says about the same plan.
+    if (kind === "pending" || kind === "recent_completed" || kind === "skipped") {
+        const items = Array.isArray(data.items) ? data.items : [];
+        const rows = items.map((item) => {
+            const entry = item && typeof item === "object" ? item : {};
+            const icon = entry.icon ? String(entry.icon) : "";
+            // The status is the task's own outcome for a finished task
+            // and the section's own kind for the other two — the
+            // stylesheet already colours the rows by it.
+            const status = entry.status ? String(entry.status) : kind;
+            return `<div class="scheduler-task-row" data-task-status="${escapeHtml(status)}">
+                <span class="scheduler-task-icon">${escapeHtml(icon)}</span>
+                <span class="scheduler-task-id">${escapeHtml(entry.id || "")}</span>
+                <span class="scheduler-task-title">${escapeHtml(entry.title || "")}</span>
+            </div>`;
+        }).join("");
+        const title = data.title ? String(data.title) : "";
+        return '<div class="scheduler-detail-section" data-section="' + escapeHtml(kind) + '">' +
+            '<span class="scheduler-detail-section-title">' + escapeHtml(title) + '</span>' +
             (rows || escapeHtmlTextLines(data.text)) +
             '</div>';
     }
