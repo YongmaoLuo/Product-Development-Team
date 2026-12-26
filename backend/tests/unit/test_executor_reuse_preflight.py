@@ -60,6 +60,7 @@ from state_machine.repositories.verification_repository import (  # noqa: E402
 from verification_executor import (  # noqa: E402
     REUSE_REASON_ALREADY_CONCLUDED,
     REUSE_REASON_CHANGED_INTERSECT,
+    REUSE_REASON_DEFERRED_THIS_ROUND,
     REUSE_REASON_NO_PREVIOUS_ROUND,
     REUSE_REASON_NO_ROUND_SCOPE,
     REUSE_REASON_PREV_NOT_PASSED,
@@ -67,6 +68,7 @@ from verification_executor import (  # noqa: E402
     REUSE_REASON_REUSED_FROM_ROUND,
     REUSE_REASON_SHARED_SURFACE,
     VerificationExecutor,
+    definition_fingerprint_for_vp,
 )
 from verification_round_scope import (  # noqa: E402
     COVERS_MISSING_REASON,
@@ -99,12 +101,20 @@ SHARED_SURFACE_CHANGE = ("backend/prompts.py",)
 # ---------------------------------------------------------------------------
 
 
-def _plan(*vp_ids: str, covers: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
+def _plan(
+    *vp_ids: str,
+    covers: Optional[Dict[str, List[str]]] = None,
+    obsolete: Tuple[str, ...] = (),
+) -> Dict[str, Any]:
     """A plan with the given verification points.
 
     The plan must **define** these ids: a verdict for an id the plan
     does not define is quarantined as an orphan, and the judgement
     would then be about the wrong thing.
+
+    ``obsolete`` marks verification points the plan **retired itself** —
+    they carry the ``obsolete`` marker and are therefore outside the
+    dispatch working set (:meth:`_build_items_from_plan`).
     """
     scope = covers or {}
     return {
@@ -119,6 +129,7 @@ def _plan(*vp_ids: str, covers: Optional[Dict[str, List[str]]] = None) -> Dict[s
                 "priority": "medium",
                 "expected_result": "通过",
                 "covers_paths": list(scope.get(vp_id, [])),
+                **({"obsolete": True} if vp_id in obsolete else {}),
             }
             for vp_id in vp_ids
         ],
@@ -142,6 +153,27 @@ def _verdict(
         "round": round_no,
         "covers_paths": list(covers if covers is not None else COVERS),
     }
+
+
+def _with_fingerprint(
+    verdict: Dict[str, Any],
+    plan: Dict[str, Any],
+) -> Dict[str, Any]:
+    """The verdict with the plan's **current** definition fingerprint.
+
+    Production verdicts carry it — the executor stamps it on every
+    conclusion it records.  The resume path treats a cached verdict with
+    **no** fingerprint as "the definition it was earned under is unknown"
+    and re-runs the point, so a fixture without it would make the round
+    run more points than the judgement counts.
+    """
+    vp_id = str(verdict.get("vp_id") or "")
+    vp = next(
+        (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
+    )
+    assert vp is not None, f"the plan must define {vp_id!r}"
+    verdict["definition_fingerprint"] = definition_fingerprint_for_vp(vp)
+    return verdict
 
 
 def _plan_dir(tmp_path: Path) -> Path:
@@ -552,6 +584,243 @@ def test_the_counts_add_up(tmp_path: Path) -> None:
     assert counts["reused"] == len(payload["reused"]) == 2
     assert counts["rerun"] == 0
     assert counts["reused"] + counts["rerun"] == counts["total"]
+    # 2026-12-26: 两条都被复用了 → 这一轮**一条都不用派发**。
+    assert counts["dispatched"] == 0
+    assert counts["already_concluded"] == 0
+
+
+def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
+    """「本轮派发多少条」是它自己的数 —— 不是「没复用多少条」。
+
+    ``rerun`` 回答的是**另一个**问题：「有多少条**没复用**」。它把「本轮
+    已经判过、不用再跑」的那些也算进去了 —— 于是把它当「本轮待派发」印
+    在卡片上，读的人看见的数与实际派发的数对不上（现场：卡片写着
+    「本轮待派发 63 条」，那一轮只派发了 25 条）。
+
+    这里摆出三种命运各一条：复用的（不派发）、本轮已经判过的（不派发）、
+    没判过的（**要派发**）。
+    """
+    plan = _plan(
+        "VP-REUSED", "VP-JUDGED", "VP-NEW",
+        covers={
+            # VP-REUSED 负责另一片 —— 下面的变更碰不到它，所以它能复用。
+            "VP-REUSED": ["backend/other/"],
+            "VP-JUDGED": list(COVERS),
+            "VP-NEW": list(COVERS),
+        },
+    )
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [
+            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+                     covers=["backend/other/"]),
+            _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND),
+            # 本轮已经判过 —— 不派发，也不复用。
+            _verdict("VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
+        ],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+    counts = payload["counts"]
+
+    assert counts["total"] == 3
+    assert counts["reused"] == 1, (
+        f"the point whose scope was not touched must be reused — got "
+        f"{counts!r}"
+    )
+    # 旧字段的含义一个字没改：``rerun`` = **未复用** = total - reused。
+    assert counts["rerun"] == counts["total"] - counts["reused"] == 2
+    # 真的会被派发的只有 VP-NEW 那一条。
+    assert counts["dispatched"] == 1, (
+        f"only the point this round never answered may be dispatched — got "
+        f"{counts!r}"
+    )
+    assert counts["dispatched"] < counts["rerun"], (
+        f"the dispatched count must be the smaller one — got {counts!r}"
+    )
+    assert counts["already_concluded"] == (
+        counts["total"] - counts["reused"] - counts["dispatched"]
+    ) == 1
+
+
+def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
+    """计划自己作废的验证点不在工作集里 —— 既不被**判**，也不被**数**。
+
+    2026-12-26：复用判断原先遍历的是 ``_plan_vps()``（**含**计划自己作废的
+    验证点），于是 ``counts.dispatched`` 比真实派发数多一条 —— 现场那个
+    64 条的计划里 ``VP-RETIRED``（真实的计划里那条叫 ``VP-023``）带着
+    ``obsolete``。工作集只有一份：:meth:`_build_items_from_plan`。
+    """
+    plan = _plan(
+        "VP-REUSED", "VP-JUDGED", "VP-NEW", "VP-RETIRED",
+        covers={
+            "VP-REUSED": ["backend/other/"],
+            "VP-JUDGED": list(COVERS),
+            "VP-NEW": list(COVERS),
+            "VP-RETIRED": list(COVERS),
+        },
+        obsolete=("VP-RETIRED",),
+    )
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [
+            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+                     covers=["backend/other/"]),
+            _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND),
+            _verdict("VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
+        ],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+    counts = payload["counts"]
+
+    judged = [entry["vp_id"] for entry in payload["decisions"]]
+    assert "VP-RETIRED" not in judged, (
+        f"a retired point must not be judged — got {judged!r}"
+    )
+    assert counts["total"] == 3, (
+        f"a retired point is outside the working set — got {counts!r}"
+    )
+    assert counts["reused"] == 1
+    assert counts["dispatched"] == 1, (
+        f"only the point this round never answered may be dispatched — got "
+        f"{counts!r}"
+    )
+    assert counts["already_concluded"] == 1
+    assert (
+        counts["reused"] + counts["dispatched"] + counts["already_concluded"]
+        == counts["total"]
+    ), f"the four numbers must describe one set — got {counts!r}"
+
+    # 「真的会被派发」不能是一个近似说法 —— 它就是**派发集本身**。
+    ex._rebuild_dispatch_set(set(payload["reused"]))
+    assert len(ex._dispatch_required_ids) == counts["dispatched"], (
+        f"the dispatched count must be the dispatch set itself — got "
+        f"{sorted(ex._dispatch_required_ids)!r} vs {counts!r}"
+    )
+    assert "VP-RETIRED" not in ex._dispatch_required_ids
+
+
+@pytest.mark.asyncio
+async def test_the_dispatched_count_is_what_the_round_really_dispatched(
+    tmp_path: Path,
+) -> None:
+    """从**生产入口**进去：卡片上那个「本轮派发 N 条」就是这一轮真跑了 N 条。
+
+    派发一条一条数 —— runner 被叫了几次，就是真的派发了几条。判断里的
+    ``dispatched`` 必须等于它，不能多也不能少；而计划自己作废的那条，
+    **根本不会被派发**。
+
+    夹具的裁决带上了**定义指纹**：生产里的裁决都带（执行器盖的戳），而
+    续跑路径对「没有指纹」的旧格式裁决一律重跑 —— 那会让这一轮跑得比
+    ``dispatched`` 多，却与复用判断无关。
+    """
+    plan = _plan(
+        "VP-REUSED", "VP-JUDGED", "VP-NEW", "VP-RETIRED",
+        covers={
+            "VP-REUSED": ["backend/other/"],
+            "VP-JUDGED": list(COVERS),
+            "VP-NEW": list(COVERS),
+            "VP-RETIRED": list(COVERS),
+        },
+        obsolete=("VP-RETIRED",),
+    )
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [
+            _with_fingerprint(
+                _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+                         covers=["backend/other/"]),
+                plan,
+            ),
+            _with_fingerprint(
+                _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND), plan,
+            ),
+            # 本轮已经**答过**（绿的）—— 不派发，也不复用。
+            _with_fingerprint(
+                _verdict("VP-JUDGED", "PASSED", round_no=CURRENT_ROUND), plan,
+            ),
+        ],
+    )
+
+    dispatched: List[str] = []
+
+    async def _watched_runner(vp: Dict[str, Any]) -> Dict[str, Any]:
+        dispatched.append(str(vp.get("id") or ""))
+        return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
+
+    ex = VerificationExecutor(
+        verification_plan=plan,
+        plan_id=PLAN_ID,
+        plan_dir=plan_dir,
+        sub_agent_runner=_watched_runner,
+        verif_repo=repo,
+        round_no=CURRENT_ROUND,
+    )
+
+    await ex.run()
+
+    counts = ex.reuse_judgement["counts"]
+    assert dispatched == ["VP-NEW"], (
+        f"only the unanswered point may be dispatched — got {dispatched!r}"
+    )
+    assert "VP-RETIRED" not in dispatched
+    assert counts["dispatched"] == len(dispatched) == 1, (
+        f"the dispatched count must be what the round dispatched — got "
+        f"{counts!r} vs {dispatched!r}"
+    )
+    assert counts["dispatched"] == len(ex._dispatch_required_ids)
+    assert counts["total"] == 3
+    assert (
+        counts["reused"] + counts["dispatched"] + counts["already_concluded"]
+        == counts["total"]
+    )
+
+
+def test_a_deferred_point_is_named_as_deferred_not_as_concluded(
+    tmp_path: Path,
+) -> None:
+    """本轮只有一条 DEFERRED —— 那不是「已经答过」，是「还没跑」。
+
+    ``DEFERRED`` 不算结论（:func:`is_round_conclusion`），所以那条验证点
+    **照样会被派发**（:func:`vps_requiring_dispatch` 只认结论）。把它说成
+    ``already_concluded_this_round`` 就是在说一件没发生过的事 —— 而且卡片
+    上的派发数会与实际对不上。
+    """
+    plan = _plan(
+        "VP-DEFERRED", "VP-NEW",
+        covers={"VP-DEFERRED": list(COVERS), "VP-NEW": list(COVERS)},
+    )
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [_verdict("VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND)],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+    counts = payload["counts"]
+
+    assert _reasons(payload)["VP-DEFERRED"] == REUSE_REASON_DEFERRED_THIS_ROUND, (
+        f"a deferred point must say so — got {_reasons(payload)!r}"
+    )
+    assert _reasons(payload)["VP-DEFERRED"] != REUSE_REASON_ALREADY_CONCLUDED
+    # 它**要跑** —— 所以它算在派发数里。
+    assert counts["dispatched"] == 2, (
+        f"a deferred point is dispatched — it has no conclusion — got "
+        f"{counts!r}"
+    )
+    assert counts["already_concluded"] == 0
+    assert counts["rerun"] == counts["total"] - counts["reused"] == 2
 
 
 # ---------------------------------------------------------------------------

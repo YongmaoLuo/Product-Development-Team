@@ -54,7 +54,12 @@ PLAN_ID = "reuse-state-plan"
 JUDGEMENT: Dict[str, Any] = {
     "round": 2,
     "prev_round": 1,
-    "counts": {"total": 3, "reused": 1, "rerun": 2},
+    # ``dispatched`` = 这一轮**真的会被派发**的条数；``already_concluded``
+    # = 本轮**已经有结论、不派发**的条数（2026-12-26）。
+    "counts": {
+        "total": 3, "reused": 1, "rerun": 2,
+        "dispatched": 1, "already_concluded": 1,
+    },
     "reused": ["VP-001"],
     "decisions": [
         {
@@ -322,8 +327,49 @@ def test_the_card_shows_the_judgement() -> None:
         f"the card must show the judgement — got {text!r}"
     )
     assert "复用 1 条" in text
+    assert "本轮派发 1 条" in text
+    assert "本轮已判 1 条" in text
+    assert "共 3 个 VP" in text
+    # 2026-12-26: 「本轮待派发」说的是「**没复用**」，不是「要派发」——
+    # 那句会把「本轮已经判过、不用再跑」的也算进去。
+    assert "本轮待派发" not in text, (
+        f"the card must not call the unused count a dispatch count — got "
+        f"{text!r}"
+    )
+
+
+def test_a_judgement_without_dispatched_falls_back_to_the_old_sentence() -> None:
+    """An old payload — one with no ``dispatched`` — still renders.
+
+    The judgement landed in the ledger before ``dispatched`` existed; those
+    rows are still in the database, and the card must not render a blank
+    line for them.
+    """
+    old_judgement = {
+        "round": 2,
+        "prev_round": 1,
+        "counts": {"total": 3, "reused": 1, "rerun": 2},
+        "reused": ["VP-001"],
+        "decisions": [],
+    }
+    elements = _verification_sections(
+        {
+            "verification_round": 2,
+            "max_rounds": 3,
+            "verification_status": "running",
+            "reuse": old_judgement,
+        },
+        is_terminal=False,
+    )
+
+    text = _card_text(elements)
+    assert "复用判断" in text, (
+        f"the card must still show the judgement — got {text!r}"
+    )
+    assert "复用 1 条" in text
     assert "本轮待派发 2 条" in text
     assert "共 3 个 VP" in text
+    assert "本轮派发" not in text
 
 
 def test_a_card_without_a_judgement_is_unchanged() -> None:
