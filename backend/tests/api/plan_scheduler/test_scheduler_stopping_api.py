@@ -363,6 +363,11 @@ def test_answered_command_leaves_the_stopping_list(install_engine, conn) -> None
     ] == ["p1"], before.json()["stopping"]
 
     assert store.finish_command(conn, command_id, "applied") is True
+    # The command was finished in the state database, so the cached read
+    # model is stale.  In production the command is finished through a
+    # route, and the route drops the cached read model; here the store
+    # is called directly, so the drop is done here.
+    server.invalidate_scheduler_state_cache()
 
     after = client.get(STATE_PATH)
     assert after.status_code == 200, after.text

@@ -34,6 +34,12 @@ this gate pins the shape of the source instead:
 * The manual refresh button is untouched: the timer is not a
   replacement for the button, and the button is the one that answers
   immediately.
+* ``refreshScheduler()`` runs **one tick at a time**: a tick that
+  arrives while the last one is still running is skipped.  The read
+  model took 40-70 seconds to rebuild on a loaded machine (2026-12-26)
+  and the panel polls every five seconds, so a tick that piles up on
+  the one before it fills the server's thread pool with requests that
+  are all waiting for the same answer.
 
 The panel reads the read model alone
 -------------------------------------
@@ -339,4 +345,58 @@ def test_manual_refresh_button_is_untouched() -> None:
         'the "#btn-refresh-scheduler" binding reads the deleted plans '
         "block. The 「可操作的计划」 block is gone from the markup, so "
         "the read finds nothing and the panel throws on the next line."
+    )
+
+
+def test_a_tick_does_not_stack_on_top_of_the_tick_that_is_running() -> None:
+    """One tick at a time: a tick that arrives while the last one is
+    still running is skipped.
+
+    The read model took 40-70 seconds to rebuild on a loaded machine
+    (2026-12-26) and the panel polls every five seconds.  Without a
+    guard, one tab kept eight requests in flight and six tabs kept
+    forty: the server's 40-token thread pool filled up with requests
+    that were all waiting for the same answer, and the detail page took
+    tens of seconds to open.
+
+    So the tick asks whether the last one is still running, and says no
+    if it is.  The mark is cleared in a ``finally``: a tick that fails
+    must not leave the panel refusing to refresh for good.
+    """
+    source = _source(_APP_JS)
+    body = _function_body(source, "refreshScheduler")
+
+    assert source.count("let _schedulerRefreshInFlight") == 1, (
+        "frontend/app.js does not declare the panel's in-flight mark. "
+        "A tick that takes longer than the poll period would have the "
+        "next tick stacked on top of it."
+    )
+
+    guard_at = body.find("if (_schedulerRefreshInFlight)")
+    assert guard_at != -1, (
+        "refreshScheduler() does not look at the in-flight mark. The "
+        "ticks pile up: a tab keeps one request in flight per poll "
+        "period, and the server's thread pool fills with requests that "
+        "are all waiting for the same answer."
+    )
+
+    raised_at = body.find("_schedulerRefreshInFlight = true")
+    assert raised_at != -1, (
+        "refreshScheduler() never raises the in-flight mark. The guard "
+        "would never see a tick that is running."
+    )
+    assert guard_at < raised_at, (
+        "refreshScheduler() raises the in-flight mark before it looks at "
+        "it. The first tick would be skipped as well."
+    )
+
+    cleared_at = body.find("_schedulerRefreshInFlight = false")
+    assert cleared_at != -1, (
+        "refreshScheduler() never clears the in-flight mark. One tick "
+        "that failed would stop the panel from refreshing for good."
+    )
+    assert "finally" in body and body.find("finally") < cleared_at, (
+        "refreshScheduler() clears the in-flight mark outside a "
+        "`finally`. A tick that throws would leave the mark raised, and "
+        "the panel would never refresh again."
     )

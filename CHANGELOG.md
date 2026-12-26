@@ -182,6 +182,37 @@ and this project adheres to
 
 ### Fixed
 
+- **The scheduler's read model and the plan's detail are no longer
+  rebuilt by every poll that arrives while the state moves on
+  (`backend/routes/scheduler.py`, `frontend/app.js`,
+  `frontend/index.html`).**
+  On 2026-12-26 the operator opened the detail page of a running plan and
+  it took tens of seconds to come up. The read model's cache used to throw
+  its document away whenever the fingerprint of the state database had
+  moved on — and that fingerprint moves **every second** while a
+  verification round is running, because the database is one for the whole
+  installation and the round writes to it for *every* plan. So every poll
+  found a "changed" state and rebuilt the whole read model **in its own
+  request thread**: six tabs polling every five seconds were six rebuilds
+  at once (30-70 seconds each on a loaded machine), the 40-token thread
+  pool filled up with requests that were all computing the same document,
+  and the plan's status, the plan's detail and even `/health` queued
+  behind them.
+  **Freshness is now the age of the document alone.** Inside the TTL the
+  document goes out as it is; past the TTL it goes out **at once** and one
+  background thread rebuilds it — the stale-while-revalidate answer the
+  cache already had. The write-after-read guarantee does not depend on the
+  fingerprint: every write path drops the cached document, so the read
+  after a write finds nothing to hand out and rebuilds it — the write is
+  visible in the very next read.
+  The plan's detail follows the same rule: an answer whose plan moved on
+  is handed out on the strength of its **age**, and is rebuilt behind the
+  request once it has gone stale.
+  **The panel's poll does not pile up either.** `refreshScheduler()` now
+  skips a tick that arrives while the last one is still running: the tick
+  that is running paints when it lands, and a second read on top of it
+  only adds a request that lands after the one in flight.
+
 - **A provider that refuses a continued session no longer throws the
   session away (`backend/coding_tool.py`).**
   On 2026-12-24 a repair round was continuing its session, the provider
@@ -3349,10 +3380,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3305`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3318`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3407`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3420`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

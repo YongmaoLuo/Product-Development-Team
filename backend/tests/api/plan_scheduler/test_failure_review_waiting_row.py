@@ -239,6 +239,12 @@ def test_row_disappears_after_answer(install_engine, announced) -> None:
         )
     assert answered, "the decision must have been answered"
 
+    # The answer wrote to the state database, so the cached read model is
+    # stale.  In production the answer goes through a route, and the
+    # route drops the cached read model; here the store is called
+    # directly, so the drop is done here.
+    server.invalidate_scheduler_state_cache()
+
     assert _failure_review_rows(_state()) == []
 
 

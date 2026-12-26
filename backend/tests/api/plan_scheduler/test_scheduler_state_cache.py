@@ -11,7 +11,7 @@ wanted was full.  ``/health`` was queued behind them and the process
 looked dead for an hour and three quarters.
 
 The cache and the single flight are what stop that from happening again,
-and this file pins the three things they promise:
+and this file pins the four things they promise:
 
 1. **One question, one answer.**  Twelve requests that arrive together
    build the read model **once**; the eleven that wait are handed the
@@ -21,7 +21,15 @@ and this file pins the three things they promise:
    has gone stale, one request rebuilds it and the others are handed the
    **old** one without waiting — so a slow rebuild does not turn into a
    queue of waiting requests, which is the shape the pileup had.
-3. **A write is visible at once.**  A write that changes what the read
+3. **A state that moved on is not a rebuild.**  The fingerprint of the
+   state database moves every second while a verification round runs —
+   for **every** plan, because the database is one for the whole
+   installation.  A cache that dropped its entry on every move turned
+   every poll into a rebuild, and the request that found the move
+   rebuilt the read model in its own thread (2026-12-26).  So the
+   **age** of the document decides whether it is handed out, and nothing
+   else does.
+4. **A write is visible at once.**  A write that changes what the read
    model says drops the cached document, so the next read — inside the
    TTL, not after it — says the new thing.
 
@@ -483,44 +491,260 @@ async def test_ten_expired_requests_rebuild_the_read_model_once(engine, clock):
     )
 
 
+def _moving_fingerprint_factory():
+    """A fingerprint that moves on every read, as the state's does.
+
+    The state database is one for the whole installation and it is
+    written to every second while a verification round runs, so its
+    fingerprint moves **for every plan**, not only for the one being
+    verified.  This is that behaviour, stated rather than waited for.
+
+    The counter lives in the closure and not on the function: a
+    module-level ``_moving_fingerprint.calls = 0`` is an attribute
+    assignment at import time, and the meta-test that forbids those
+    (it is the shape that let the self-review stub outlive the module
+    that installed it) would call this file out by name.  So every case
+    that wants this fingerprint asks the factory for **its own**, and
+    one case's counter cannot leak into the next one's.
+    """
+    calls = {"n": 0}
+
+    def _moving_fingerprint():
+        calls["n"] += 1
+        return ("moved", calls["n"])
+
+    return _moving_fingerprint
+
+
+def _rebuild_running() -> bool:
+    """Is a rebuild of the read model running right now?
+
+    The rebuild leaves a mark behind while it runs, and the mark is
+    cleared when it ends — so the mark is the fact "a rebuild is on its
+    way", and the case can wait for the answer it is after rather than
+    for a duration.
+    """
+    with _routes_scheduler._SCHEDULER_STATE_CACHE_LOCK:
+        return bool(_routes_scheduler._SCHEDULER_STATE_REBUILD)
+
+
 @pytest.mark.asyncio
-async def test_a_state_that_moved_on_is_rebuilt_by_the_request_that_found_it(
+async def test_a_state_that_moved_on_does_not_rebuild_the_read_model(
     engine, clock, monkeypatch
 ):
-    """A write is visible in the very next read — not one poll later.
+    """A state that moved on is not a reason to rebuild the read model.
 
-    The rebuild of a **stale** document is left to a background thread,
-    because the document that goes out is still a usable answer.  The
-    rebuild of a document whose **state has moved on** is not: that
-    document describes a state that is not there any more, and the write
-    that moved the state on has to be visible in the very next read.
+    The fingerprint of the state database moves every second while a
+    verification round runs — and the database is one for the whole
+    installation, so it moves for **every** plan.  A cache that dropped
+    its entry on every move turned every poll into a rebuild, and the
+    request that found the move rebuilt the read model **in its own
+    thread**: six tabs, forty requests in flight, the 40-token thread
+    pool full, and the plan's detail and ``/health`` queued behind them
+    (2026-12-26).
 
-    So the request that finds the changed state rebuilds it itself, and
-    the answer it hands out is the new one.
+    So the **age** of the document on hand decides whether it is handed
+    out, and nothing else does:
+
+    * inside the TTL, the document goes out as it is, and nothing is
+      rebuilt;
+    * past the TTL, the document goes out as it is **at once**, and one
+      background thread rebuilds it.
+
+    The write-after-read guarantee is not lost by this: the write paths
+    drop the cached document, so the read that follows a write finds no
+    document at all and rebuilds it — see
+    ``test_a_write_is_visible_to_the_next_read``.
     """
+    monkeypatch.setattr(
+        _routes_scheduler,
+        "_state_fingerprint",
+        _moving_fingerprint_factory(),
+    )
+
     async with _client() as client:
         first = await client.get(STATE_PATH)
-    assert first.json()["capacity"]["total"] == 4
+    assert first.status_code == 200, first.text
+    assert first.json()["capacity"]["total"] == 4, first.text
+    assert engine.snapshot_calls == 1
 
-    # The state moves on: the fingerprint the cache reads changes.
-    state = {"fingerprint": ("before",)}
-    monkeypatch.setattr(
-        _routes_scheduler, "_state_fingerprint", lambda: state["fingerprint"]
+    # The state has moved on by now — the fingerprint changes on every
+    # read — and the document is still inside its TTL.
+    async with _client() as client:
+        second = await client.get(STATE_PATH)
+
+    assert second.status_code == 200, second.text
+    assert second.json()["capacity"]["total"] == 4, (
+        "the document on hand was not handed out: {0}".format(
+            second.json()["capacity"]
+        )
     )
+    assert engine.snapshot_calls == 1, (
+        "the read model was rebuilt {0} times for two reads inside the "
+        "TTL; a state that moved on is not a reason to rebuild".format(
+            engine.snapshot_calls
+        )
+    )
+
+    # The TTL passes.  The document goes out **at once** — the old one —
+    # and one background thread rebuilds it.
+    clock.advance(_routes_scheduler.SCHEDULER_STATE_CACHE_TTL_SECONDS + 1.0)
     engine.capacity = 9
-    state["fingerprint"] = ("after",)
+    engine.gate = threading.Event()
+
+    async with _client() as client:
+        stale = await client.get(STATE_PATH)
+
+    assert stale.status_code == 200, stale.text
+    assert stale.json()["capacity"]["total"] == 4, (
+        "the request was answered with the document the rebuild was still "
+        "building: {0}".format(stale.json()["capacity"])
+    )
+    assert await _wait_for(lambda: engine.snapshot_calls >= 2), (
+        "the rebuild behind the request did not start"
+    )
+    assert not engine.gate.is_set(), (
+        "the request waited for the rebuild; the old document must go out "
+        "at once"
+    )
+
+    # The rebuild finishes, and the next read sees the new document.
+    engine.gate.set()
+    assert await _wait_for(lambda: not _rebuild_running()), (
+        "the background rebuild did not finish"
+    )
+
+    async with _client() as client:
+        after = await client.get(STATE_PATH)
+
+    assert after.status_code == 200, after.text
+    assert after.json()["capacity"]["total"] == 9, (
+        "the rebuild did not produce the new document: {0}".format(
+            after.json()["capacity"]
+        )
+    )
+    assert engine.snapshot_calls == 2, (
+        "the read model was built {0} times; one rebuild is enough".format(
+            engine.snapshot_calls
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_state_that_keeps_moving_does_not_rebuild_once_per_request(
+    engine, clock, monkeypatch
+):
+    """A state that moves on every read is rebuilt **once**, not once per read.
+
+    This is the shape the pileup of 2026-12-26 had: the fingerprint of
+    the state database moves every second while a verification round
+    runs, so every poll found a "changed" state and rebuilt the read
+    model in its own thread.  Twelve polls that arrive together must
+    cost **one** rebuild, and the twelve requests must be answered
+    **while** it runs — not queued behind it.
+
+    The old behaviour made the request that found the moved fingerprint
+    rebuild the document itself, so twelve requests rebuilt it twelve
+    times, each of them holding a token of the thread pool while it
+    waited.
+    """
+    monkeypatch.setattr(
+        _routes_scheduler,
+        "_state_fingerprint",
+        _moving_fingerprint_factory(),
+    )
+
+    async with _client() as client:
+        await client.get(STATE_PATH)
+    assert engine.snapshot_calls == 1
+
+    clock.advance(_routes_scheduler.SCHEDULER_STATE_CACHE_TTL_SECONDS + 1.0)
+    engine.gate = threading.Event()
+
+    answered: Dict[int, httpx.Response] = {}
+
+    async with _client() as client:
+
+        async def one(index: int) -> None:
+            answered[index] = await client.get(STATE_PATH)
+
+        tasks = [
+            asyncio.create_task(one(index))
+            for index in range(CONCURRENT_REQUESTS)
+        ]
+
+        # Every request is answered — **while the rebuild is still
+        # running**.  A request that waits for the rebuild is a request
+        # that holds a token of the thread pool while it waits.
+        assert await _wait_for(
+            lambda: len(answered) >= CONCURRENT_REQUESTS
+        ), (
+            "only {0} of {1} requests were answered while the rebuild was "
+            "running; the requests must not wait for the rebuild".format(
+                len(answered), CONCURRENT_REQUESTS
+            )
+        )
+
+        # One rebuild — not one per request.
+        assert await _wait_for(lambda: engine.snapshot_calls >= 2)
+        assert engine.snapshot_calls == 2, (
+            "the read model was built {0} times for {1} requests that "
+            "arrived together; a state that moves on is not a reason to "
+            "rebuild once per request".format(
+                engine.snapshot_calls, CONCURRENT_REQUESTS
+            )
+        )
+
+        engine.gate.set()
+        await asyncio.gather(*tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_rebuild_leaves_no_mark_behind(engine, monkeypatch):
+    """A rebuild that fails does not make the next request wait.
+
+    The rebuild's own mark is cleared whether the read model was built
+    or not — a mark that outlived a failed rebuild would make every
+    later request wait for a rebuild that is not running, and the
+    request would wait out the whole bound before it rebuilt the
+    document itself.
+
+    So the next request finds no document to hand out and no rebuild to
+    wait for: it rebuilds the document itself, and it is answered.
+    """
+    calls = {"count": 0}
+    original = _routes_scheduler._compute_scheduler_state
+
+    def failing_once(request, kind):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("the read model cannot be built")
+        return original(request, kind)
+
+    monkeypatch.setattr(
+        _routes_scheduler, "_compute_scheduler_state", failing_once
+    )
+
+    async with _client() as client:
+        try:
+            failed = await client.get(STATE_PATH)
+        except RuntimeError:
+            failed = None
+    assert failed is None or failed.status_code == 500, (
+        "the failed rebuild was answered with {0}".format(
+            None if failed is None else failed.status_code
+        )
+    )
 
     async with _client() as client:
         response = await client.get(STATE_PATH)
 
-    assert response.status_code == 200
-    assert response.json()["capacity"]["total"] == 9, (
-        "the request was answered with the document of the state before "
-        "the write: {0}".format(response.json()["capacity"]["total"])
-    )
-    assert engine.snapshot_calls == 2, (
-        "the read model was not rebuilt by the request that found the "
-        "changed state: {0} builds".format(engine.snapshot_calls)
+    assert response.status_code == 200, response.text
+    assert response.json()["capacity"]["total"] == 4, response.text
+    assert calls["count"] == 2, (
+        "the read model was built {0} times; the failed rebuild left a "
+        "mark behind, and the request after it waited for a rebuild that "
+        "was not running".format(calls["count"])
     )
 
 

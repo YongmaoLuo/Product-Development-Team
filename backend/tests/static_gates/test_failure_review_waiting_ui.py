@@ -99,7 +99,12 @@ _FAILURE_REVIEW = "failure_review"
 # `schedulerClear()`），浏览器必须拿到新文件，`frontend/index.html` 随之把缓存
 # 版本号前移到 ``?v=27``。按该 gate 的既定流程把这个版本号再前移一次——不是
 # 抄来的：``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=27``。
-_APP_JS_VERSION = 27
+# 2026-12-26（调度页轮询不再在上一轮未结束时叠发请求）：`frontend/app.js` 又改了
+# （`refreshScheduler()` 加上 in-flight 保护：上一轮 tick 还在跑时，下一个
+# `setInterval` tick 直接跳过），浏览器必须拿到新文件，`frontend/index.html` 随之
+# 把缓存版本号前移到 ``?v=28``。按该 gate 的既定流程把这个版本号再前移一次——不是
+# 抄来的：``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=28``。
+_APP_JS_VERSION = 28
 
 
 # ---------------------------------------------------------------------------

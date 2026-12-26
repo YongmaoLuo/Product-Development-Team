@@ -263,6 +263,11 @@ def test_source_failure_keeps_state_200(
     )
     monkeypatch.setattr(routes_scheduler, "_pending_waiting_rows", _unreadable)
     _seed_decision(state_db, "d1", plan_id="p1", source="failure_review")
+    # The decision was written to the store, so the cached read model is
+    # stale.  In production a decision is written through a route, and
+    # the route drops the cached read model; here the store is written
+    # directly, so the drop is done here.
+    server.invalidate_scheduler_state_cache()
 
     response = client.get(STATE_PATH)
 

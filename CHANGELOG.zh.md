@@ -128,6 +128,26 @@
 
 ### 修复
 
+- **状态在动的时候，调度读模型与计划详情不再被每一个轮询请求同步重建
+  （`backend/routes/scheduler.py`、`frontend/app.js`、
+  `frontend/index.html`）。**
+  2026-12-26 操作者点开正在跑的 plan 的详情页，十几秒才出来。读模型的缓存
+  此前会在状态库的指纹一变就把文档丢掉 —— 而验证轮跑起来时那个指纹**每秒都在
+  变**：状态库是整个安装共用的，验证轮写它的时候对**每个**计划都是「变了」。于是
+  每个轮询都撞上「状态变了」，在**自己所在的请求线程**里同步重建整份读模型：六个
+  标签页每 5 秒一轮，就是同时六次重建（机器负载高时每次 30–70 秒），40 个令牌的
+  线程池被「算同一份文档」的请求占满，计划的 status、计划的 detail、连 `/health`
+  都排在它们后面。
+  **新鲜度现在只看文档的年龄。** TTL 内原样发出；超过 TTL 也是**立刻**发出旧文档，
+  外加一个后台线程去重建 —— 也就是缓存本来就有的 stale-while-revalidate 答案。
+  写后读不靠指纹：每条写路径都会把缓存丢掉，所以写之后的下一次读手上没有文档可
+  发，只能重建 —— 写在下一次读里立刻可见。
+  计划详情走同一条规则：状态变了的答案按它的**年龄**发出去，过了 TTL 就在请求背后
+  重建。
+  **前端的轮询也不再堆积。** `refreshScheduler()` 现在会跳过上一轮还没跑完时到达的
+  那一次 tick：正在跑的那一轮落地时照样会画，再多一次读只是多一个请求，而它落地
+  时更晚。
+
 - **provider 拒绝续会话时，不再把会话扔掉（`backend/coding_tool.py`）。**
   2026-12-24，一个 repair 轮次正在续会话，provider 回了 `429`（套餐用量
   上限），机制**确实**切了 provider —— 但切过去的路上**开了新会话**：
@@ -2349,11 +2369,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3305`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3318`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3407`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3420`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

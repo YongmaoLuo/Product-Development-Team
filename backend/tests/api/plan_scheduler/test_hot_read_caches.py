@@ -24,10 +24,14 @@ What this file holds down:
 2. **The TTL is the sidebar's poll period.**  The two sides are read
    from the two files that carry them, so they cannot drift apart.
 3. **A write is visible in the very next read.**  The write paths drop
-   the cached listing; the detail view rebuilds when the plan's own
-   state has moved on.
+   the cached listing.
 4. **A stale detail goes out at once**, and is rebuilt behind the
    request that asked for it.
+5. **A state that moved on is not a rebuild.**  The detail view's own
+   fingerprint covers the state database, which moves every second while
+   a verification round runs; the answer on hand is handed out on the
+   strength of its **age** alone, and it is rebuilt behind the request
+   once it has gone stale.
 """
 
 from __future__ import annotations
@@ -326,16 +330,24 @@ def test_a_second_expiry_rebuilds_again(client, stub_status, tmp_path, monkeypat
     stub_status["gate"].set()
 
 
-def test_a_plan_whose_state_moved_on_is_rebuilt_at_once(
-    client, stub_status, tmp_path
+def test_a_plan_whose_state_moved_on_is_rebuilt_behind_the_request(
+    client, stub_status, tmp_path, monkeypatch
 ) -> None:
-    """An answer that describes a state that is not there any more is not
-    handed out: the request that found the change rebuilds it.
+    """A plan whose state moved on is served from the cache and rebuilt
+    behind the request.
 
-    The stale answer is a usable answer — so it goes out at once.  An
-    answer whose **state** has moved on is not: it describes a plan that
-    is not there any more, and the request that found the change
-    rebuilds it itself.
+    The answer on hand is inside its TTL, so it is handed out as it is
+    and nothing is rebuilt: the read model that is polled every five
+    seconds cannot be rebuilt synchronously by every poll that arrives
+    (2026-12-26 — six tabs, forty requests in flight, the thread pool
+    full).  Past the TTL the answer still goes out **at once**, and one
+    thread of its own rebuilds it.
+
+    The fingerprint of the plan's own state is **not** what decides
+    this.  It covers the state database, which is one for the whole
+    installation and is written to every second while a verification
+    round runs — so a plan's answer was rebuilt in the request itself,
+    over and over, for a change that was not the plan's own.
     """
     plan_dir = _seed_plan(tmp_path)
 
@@ -347,16 +359,68 @@ def test_a_plan_whose_state_moved_on_is_rebuilt_at_once(
     (plan_dir / "tasks.json").write_text('[{"id": "t1"}]', encoding="utf-8")
     stub_status["phase"] = "verifying"
 
+    # The answer on hand is still inside its TTL: it goes out as it is,
+    # and nothing is rebuilt.
     second = client.get("/api/scheduler/plan/{0}/detail".format(PLAN_ID))
 
     assert second.status_code == 200, second.text
-    assert second.json()["phase"] == "verifying", (
-        "the answer of the state before the change was handed out: "
-        "{0}".format(second.json()["phase"])
+    assert second.json()["phase"] == "executing", (
+        "the answer on hand was not handed out: {0}".format(
+            second.json()["phase"]
+        )
+    )
+    assert stub_status["calls"] == 1, (
+        "the plan's status was read {0} times for two reads inside the "
+        "TTL; a state that moved on is not a reason to rebuild".format(
+            stub_status["calls"]
+        )
+    )
+
+    # The answer goes stale: it goes out **at once**, and one thread of
+    # its own rebuilds it.
+    clock = {"now": time.monotonic()}
+    monkeypatch.setattr(_routes_scheduler, "_now", lambda: clock["now"])
+    clock["now"] += (
+        _routes_scheduler.SCHEDULER_PLAN_DETAIL_CACHE_TTL_SECONDS + 1.0
+    )
+    stub_status["gate"] = threading.Event()
+
+    started = time.monotonic()
+    third = client.get("/api/scheduler/plan/{0}/detail".format(PLAN_ID))
+    elapsed = time.monotonic() - started
+
+    assert third.status_code == 200, third.text
+    assert third.json()["phase"] == "executing", (
+        "the stale answer was not handed out: {0}".format(
+            third.json()["phase"]
+        )
+    )
+    assert elapsed < 1.0, (
+        "the request waited {0:.3f}s for the rebuild; it must not wait at "
+        "all".format(elapsed)
     )
     assert stub_status["calls"] == 2, (
-        "the changed plan was not rebuilt: the status was read {0} "
-        "times".format(stub_status["calls"])
+        "the rebuild did not start: the status was read {0} times".format(
+            stub_status["calls"]
+        )
+    )
+
+    # The rebuild finishes, and the next read sees the new answer — the
+    # answer is rebuilt, not frozen on what it had.
+    stub_status["gate"].set()
+    deadline = time.monotonic() + 10.0
+    body: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        body = client.get(
+            "/api/scheduler/plan/{0}/detail".format(PLAN_ID)
+        ).json()
+        if body["phase"] == "verifying":
+            break
+        time.sleep(0.01)
+    assert body["phase"] == "verifying", (
+        "the rebuild did not produce the new answer: {0}".format(
+            body["phase"]
+        )
     )
 
 
