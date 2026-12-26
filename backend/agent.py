@@ -10758,6 +10758,80 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 task_id=task.id,
                                 data={"changed_files": changed_files},
                             )
+                        # 2026-12-26 — the commit this task owns is the
+                        # one the SUB-AGENT wrote, and skipping our own
+                        # checkpoint commit must not also skip the
+                        # ``commit_sha`` writeback that commit used to
+                        # carry.
+                        #
+                        # Skipping ``_commit_task_changes`` skipped the
+                        # whole tail of it — ``rev_parse("HEAD")`` and
+                        # ``update_task_commit_sha`` — so every task
+                        # whose deliverable the sub-agent committed
+                        # itself kept a NULL ``commit_sha`` in
+                        # ``plan_tasks`` while the commit sat in the
+                        # history, one-to-one. On 2026-12-26 that was
+                        # 24 of the 27 repair tasks of one plan: the
+                        # commits were there, the rows said nothing.
+                        #
+                        # The SHA is read from the HISTORY by the same
+                        # criterion the empty-diff gate uses — the
+                        # subject has to START with ``[task-<id>]`` —
+                        # and it is the NEWEST such commit. When no
+                        # such commit exists NOTHING is written: HEAD
+                        # is not a guess, it is somebody else's commit.
+                        prior_sha = None
+                        try:
+                            prior_sha = self._latest_task_commit_sha(task)
+                        except Exception as lookup_exc:  # noqa: BLE001
+                            # The helper is best effort, but a helper
+                            # that can raise is not best effort — it
+                            # would turn a delivered task into a failed
+                            # one.  The lookup is guarded here as well
+                            # as inside the helper.
+                            if self.logger:
+                                self.logger.warning(
+                                    "task_commit_sha_lookup_failed",
+                                    f"Could not read the commit SHA for "
+                                    f"task [{task.id}] from the history: "
+                                    f"{lookup_exc}",
+                                    task_id=task.id,
+                                    data={"error": str(lookup_exc)[:200]},
+                                )
+                        if prior_sha:
+                            try:
+                                self.task_manager.update_task_commit_sha(
+                                    task.id, prior_sha
+                                )
+                                if self.logger:
+                                    self.logger.info(
+                                        "task_commit_sha_writeback_recovered",
+                                        (
+                                            f"Task [{task.id}]: the sub-agent "
+                                            f"committed its own deliverable, "
+                                            f"so the commit SHA was taken from "
+                                            f"the history instead of from a "
+                                            f"checkpoint commit of our own."
+                                        ),
+                                        task_id=task.id,
+                                        data={"commit_sha": prior_sha},
+                                    )
+                            except Exception as writeback_exc:  # noqa: BLE001
+                                # Best effort, exactly as in
+                                # ``_commit_task_changes``: the task is
+                                # already completed and the SHA is a
+                                # record, not a verdict — a storage
+                                # failure must not fail the task.
+                                if self.logger:
+                                    self.logger.warning(
+                                        "task_commit_sha_writeback_failed",
+                                        f"Could not write back commit SHA for "
+                                        f"task [{task.id}]: {writeback_exc}",
+                                        task_id=task.id,
+                                        data={
+                                            "error": str(writeback_exc)[:200],
+                                        },
+                                    )
                     else:
                         self._commit_task_changes(task, changed_files)
                         print("Changes committed.")
@@ -12472,6 +12546,101 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         except OSError:
             return False
 
+    @staticmethod
+    def _task_commit_prefix(task: SubTask) -> str:
+        """The commit-subject prefix that marks a task's checkpoint commit.
+
+        ONE criterion, shared by the two questions about that commit:
+        "did this task already commit?" (:meth:`_task_has_prior_commit`)
+        and "which commit was it?" (:meth:`_latest_task_commit_sha`).
+        The subject has to START with ``[task-<id>]`` — compared case
+        insensitively, and after leading whitespace is stripped.
+        """
+        return f"[task-{task.id}]".lower()
+
+    def _latest_task_commit_sha(
+        self, task: SubTask, project_dir=None
+    ) -> Optional[str]:
+        """Return the full SHA of this task's newest checkpoint commit.
+
+        A sub-agent that commits its own deliverable leaves a clean
+        working tree, so the executor deliberately skips its own
+        checkpoint commit — and with it the ``commit_sha`` writeback
+        that commit used to carry.  The task's commit is still in the
+        history, and it is found by the SAME criterion
+        :meth:`_task_has_prior_commit` uses: the subject has to START
+        with ``[task-<id>]``.
+
+        The history is read in ``git log`` order (newest first), so the
+        first match is the newest commit that carries the tag.  The
+        subject is git's own ``%s`` — the FIRST line of the message —
+        so a ``[task-<id>]`` that appears only in the body does not
+        count, exactly as it does not count for the gate.
+
+        Args:
+            task: The :class:`SubTask` whose commit is looked for.
+            project_dir: The repo to inspect (``Path`` or ``None``).
+                When ``None``, the task's own ``project_dir`` is used,
+                falling back to the agent's — the same resolution
+                :meth:`_task_has_prior_commit` uses.
+
+        Returns:
+            The full SHA of the newest matching commit, or ``None``
+            when there is no such commit, when the repo cannot be read,
+            or when git fails or times out.  Never raises.
+        """
+        import subprocess
+
+        if project_dir is None:
+            project_dir = (
+                Path(task.project_dir)
+                if getattr(task, "project_dir", None)
+                else self.project_dir
+            )
+        if not project_dir or not Path(project_dir).exists():
+            return None
+        try:
+            proc = subprocess.run(
+                ["git", "log", "--format=%H%x00%s"],
+                cwd=str(project_dir),
+                capture_output=True,
+                text=True,
+                # A commit subject is not guaranteed to be UTF-8: git
+                # stores the bytes it was given, and a repository that
+                # predates the encoding rules can hold a subject the
+                # strict decoder refuses.  Decoding has to be lossy
+                # rather than fatal — the subject is only compared
+                # against a prefix, and a subject this helper cannot
+                # read is a subject it cannot match either.
+                errors="replace",
+                timeout=15,
+            )
+        except Exception:  # noqa: BLE001 - an unreadable history is "no commit"
+            # A timeout, a missing ``git``, a repository that cannot be
+            # read: all of them mean the same thing here — this helper
+            # cannot name a commit.  It never raises, because it is
+            # called from the completion path, where an exception would
+            # turn a delivered task into a failed one.
+            return None
+        if proc.returncode != 0:
+            return None
+        prefix = self._task_commit_prefix(task)
+        # ``%H`` and ``%s`` are separated by a NUL, which cannot occur
+        # in a subject, so the pair can be read back without guessing
+        # where the hash ends.  The split is on ``\n`` alone: a subject
+        # is one line, and ``str.splitlines`` would also break on
+        # form feeds and friends.
+        for line in (proc.stdout or "").split("\n"):
+            sha, sep, subject = line.partition("\x00")
+            if not sep:
+                continue
+            sha = sha.strip()
+            if not sha:
+                continue
+            if subject.lstrip().lower().startswith(prefix):
+                return sha
+        return None
+
     def _task_has_prior_commit(self, task: SubTask, project_dir=None) -> bool:
         """Return True when git history already contains a ``[task-id]``
         checkpoint commit for this task (i.e. its deliverable was committed
@@ -12541,7 +12710,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             return False
         if proc.returncode != 0:
             return False
-        prefix = f"[task-{task.id}]".lower()
+        prefix = self._task_commit_prefix(task)
         for line in (proc.stdout or "").splitlines():
             if line.lstrip().lower().startswith(prefix):
                 return True
