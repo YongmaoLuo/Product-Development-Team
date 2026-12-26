@@ -2895,6 +2895,36 @@ and this project adheres to
   from the merge commit, so it stays in the change set and is judged
   exactly as before.
 
+- **The reuse judgement counts what is actually dispatched
+  (`backend/verification_executor.py`, `backend/notifications/cards.py`).**
+  The judgement's `rerun` count answers a **different** question than the one
+  the operator was asking: "how many points were **not** reused".  It counts
+  the points this round has **already concluded** and will not run again too
+  — they are "not reused" as well.  The Feishu card printed that number as
+  「本轮待派发 N 条」 ("N to be dispatched this round"), so the operator saw a
+  number that did not match the round it described: the card said 63 while the
+  round dispatched 25.
+  The judgement now carries `dispatched` — the points that really will be
+  dispatched, counted by the same `vps_requiring_dispatch` the dispatch side
+  uses, so there is **one** answer and not two — and `already_concluded`
+  (`total - reused - dispatched`).
+  The four numbers describe **one set**: the dispatch working set
+  (`_build_items_from_plan`).  The points the plan retired itself
+  (`obsolete` / `superseded_by`) and the ones removed from the plan are never
+  dispatched, so they are neither judged nor counted.  The judgement used to
+  walk the whole plan — a retired point was judged, it was counted in `total`,
+  and it made `dispatched` one higher than the round really dispatched.
+  `total` counts the working set now.
+  `reused` keeps its old meaning, and so does `rerun`: it is still
+  `total - reused`, i.e. "not reused", and never "to be dispatched".
+  The card now reads 「本轮派发 N 条 · 本轮已判 M 条」.  A judgement recorded
+  before this change carries no `dispatched` and keeps the old sentence, so an
+  old row in the ledger still renders.
+  `_reuse_decision` also stops calling a deferred point
+  `already_concluded_this_round`: `DEFERRED` is not a conclusion
+  (`is_round_conclusion`), so the point is dispatched anyway — it is now
+  `deferred_this_round`, a reason of its own.
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever

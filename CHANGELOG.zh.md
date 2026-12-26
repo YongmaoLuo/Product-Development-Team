@@ -2007,6 +2007,27 @@
   `_undeclared_writes_this_attempt` 因此不再把两边都改过的文件报成任务的写。
   任务在合并**之后**写下的东西 —— 无论留在工作树里还是已经提交 —— 仍然与合并提交
   不同，于是仍留在变更集里，照旧被判。
+- **复用判断现在数的是「真的会被派发的那些」（`backend/verification_executor.py`、
+  `backend/notifications/cards.py`）。**
+  判断里的 `rerun` 回答的是**另一个**问题：「有多少条**没复用**」。它把「本轮已经
+  判过、不用再跑」的那些也算进去了 —— 它们同样是「没复用」。飞书卡片把这个数印成
+  「本轮待派发 N 条」，于是操作者看见的数与它描述的那一轮对不上：卡片写着 63，
+  那一轮实际派发的是 25。
+  判断里现在多带一个 `dispatched` —— **真的会被派发**的条数，由派发侧用的**同一份**
+  口径 `vps_requiring_dispatch` 数出来（所以只有一个答案，不是两个），外加
+  `already_concluded`（`total - reused - dispatched`）。
+  这四个数说的是**同一个集合**：派发的工作集（`_build_items_from_plan`）。计划自己
+  作废的（`obsolete` / `superseded_by`）与被移除的验证点永远不会被派发，于是它们
+  既不被判，也不被数。此前判断遍历的是整份计划 —— 作废的那条会被判、被算进
+  `total`，还让 `dispatched` 比那一轮真正派发的多一条。于是 `total` 现在数的是
+  工作集。
+  `reused` 的含义一个字没改，`rerun` 也是：它仍然是 `total - reused`，即「没复用」，
+  **永远**不是「待派发」。
+  卡片现在写的是「本轮派发 N 条 · 本轮已判 M 条」。本次改动**之前**落库的判断不带
+  `dispatched`，它仍然渲染旧句 —— 账本里的旧行照样读得出来。
+  `_reuse_decision` 也不再把延后的那条说成 `already_concluded_this_round`：
+  `DEFERRED` 不是结论（`is_round_conclusion`），那条验证点照样会被派发 —— 它现在
+  是 `deferred_this_round`，一个**自己的**理由词。
 
 ### 临时产物回收
 

@@ -548,6 +548,20 @@ REUSE_REASON_REUSED_FROM_ROUND = "reused_from_round"
 #: 本轮**自己**已经得出结论 —— 不派发，也不复用（``decision`` = ``rerun``）。
 REUSE_REASON_ALREADY_CONCLUDED = "already_concluded_this_round"
 
+#: 本轮**还没跑**（``DEFERRED``）—— 与「已经答过」是两件事（``decision`` =
+#: ``rerun``）。
+#:
+#: 2026-12-26：这条验证点**照样会被派发** —— 派发集只认**结论**
+#: （:func:`is_round_conclusion`：``DEFERRED`` 不在其中），
+#: :func:`vps_requiring_dispatch` 于是把它算进「必须跑」。
+#: 把它说成「已经答过」就是在说一件没有发生过的事：读的人以为它跑完了，
+#: 于是派发数与实际派发数对不上（现场：卡片写着「本轮待派发 63 条」，
+#: 而那一轮只派发了 25 条）。
+#:
+#: 理由词表是跨模块的契约 —— 父侧按它落库，卡片按它渲染，所以这个「还没跑」
+#: 必须有**自己的词**，不能借用「已经答过」那一个。
+REUSE_REASON_DEFERRED_THIS_ROUND = "deferred_this_round"
+
 #: 没有上一轮（第一轮，或轮次未知）。
 REUSE_REASON_NO_PREVIOUS_ROUND = "no_previous_round"
 
@@ -4120,6 +4134,28 @@ class VerificationExecutor(BaseExecutor):
             if item_id not in required
         }
 
+    def _dispatch_work_set(self) -> List[str]:
+        """这一轮**会被派发**的那个工作集里的验证点 id（按计划顺序）。
+
+        工作集只有一份：:meth:`_build_items_from_plan` —— 它已经剔掉计划
+        自己作废的（``obsolete`` / ``superseded_by``）与被移除的验证点。
+        那两条**永远不会被派发**，也永远产生不了结论，于是它们既不该进
+        派发集，也不该进复用判断的计数。
+
+        2026-12-26：这一份**只写一处**。原先
+        :meth:`_run_reuse_preflight` 遍历的是 ``_plan_vps()``（**含**作废
+        的），于是 ``counts.dispatched`` 比真实派发数多一条 —— 现场那个
+        64 条的计划里 ``VP-023`` 带着 ``obsolete``。派发集
+        （:meth:`_rebuild_dispatch_set`）与计数
+        （:meth:`_run_reuse_preflight`）现在从这儿取**同一份**。
+        """
+        plan_ids: List[str] = []
+        for item in self._build_items_from_plan():
+            item_id = self._derive_item_id(item)
+            if item_id and item_id not in plan_ids:
+                plan_ids.append(item_id)
+        return plan_ids
+
     def _rebuild_dispatch_set(
         self,
         reused_vp_ids: Optional[Iterable[str]] = None,
@@ -4141,11 +4177,8 @@ class VerificationExecutor(BaseExecutor):
         跑；报告只列有本轮结论的验证点，它没有条目，判定环节于是自己编一条
         FAILED —— 报告在说一件从没发生过的事。
         """
-        plan_ids: List[str] = []
-        for item in self._build_items_from_plan():
-            item_id = self._derive_item_id(item)
-            if item_id and item_id not in plan_ids:
-                plan_ids.append(item_id)
+        # 工作集与复用判断的计数**同一份**（:meth:`_dispatch_work_set`）。
+        plan_ids = self._dispatch_work_set()
         # 2026-12-24: 本轮视图先过一道**定义指纹**的筛。计划改了验证点，
         # 同一条结论说的就是另一件事了 —— 那种结论不能算「本轮已经答过」，
         # 于是这条验证点必须重跑（旧的判据一个字没动，只是这份视图不再
@@ -4617,7 +4650,8 @@ class VerificationExecutor(BaseExecutor):
             {
               "round": 3,
               "prev_round": 2,
-              "counts": {"total": 80, "reused": 12, "rerun": 68},
+              "counts": {"total": 80, "reused": 12, "rerun": 68,
+                         "dispatched": 25, "already_concluded": 43},
               "reused": ["VP-001", "..."],
               "decisions": [
                 {"vp_id": "VP-001", "decision": "reused",
@@ -4626,6 +4660,23 @@ class VerificationExecutor(BaseExecutor):
                  "reason": "changed_intersect", "reused_from_round": null}
               ]
             }
+
+        **这几个数各答一个问题**（2026-12-26）—— 读的时候别混：
+
+        * ``total`` —— 这一轮**判断**了多少条验证点（**工作集**的条数：
+          计划自己作废的与被移除的验证点不在其中 —— 它们永远不会被派发）；
+        * ``reused`` —— 其中**可以复用**（搬上一轮的结论）的条数；
+        * ``rerun`` = ``total - reused`` —— **未复用**的条数。它**不是**
+          「本轮待派发」：里面既有真的要跑的，也有「本轮已经判过、
+          不用再跑」的；
+        * ``dispatched`` —— 这一轮**真的会被派发**的条数（与派发侧同一份
+          口径：:func:`vps_requiring_dispatch`，工作集
+          :meth:`_dispatch_work_set`）；
+        * ``already_concluded`` = ``total - reused - dispatched`` —— 本轮
+          **已经有结论、不派发**的条数。
+
+        ``reused`` + ``dispatched`` + ``already_concluded`` = ``total`` ——
+        四个数说的是**同一个集合**（派发的工作集）。
 
         **只发一次**：播种在一轮里跑两遍（构造时一次、开跑时一次），发两遍
         就会让读侧数出两个判断。这一轮以**开跑时**这次为准 —— 那一刻移除集
@@ -4661,16 +4712,16 @@ class VerificationExecutor(BaseExecutor):
 
         decisions: List[Dict[str, Any]] = []
         reused_ids: List[str] = []
-        for vp in self._plan_vps():
-            if not isinstance(vp, dict):
-                continue
-            vp_id = str(vp.get("id") or "").strip()
-            if not vp_id:
-                continue
-            # 被移除的验证点不进判断：它不属于这个计划的主题，
-            # 「它为什么没复用」这个问题对它没有意义。
-            if vp_id in self._removed_vp_ids:
-                continue
+        # 2026-12-26：判断遍历的必须是**派发的工作集** —— 与派发侧**同一份**
+        # （:meth:`_dispatch_work_set`）。
+        #
+        # 计划自己作废的（``obsolete`` / ``superseded_by``）与被移除的验证点
+        # 永远不会被派发，于是它们既不该被**判**，也不该被**数**。原先这里
+        # 遍历的是 ``_plan_vps()``（**含**作废的），于是 ``total`` 多算、
+        # ``dispatched`` 比真实派发数多一条 —— 现场那个 64 条的计划里
+        # ``VP-023`` 带着 ``obsolete``。
+        plan_ids = self._dispatch_work_set()
+        for vp_id in plan_ids:
             decision, reason, source = self._reuse_decision(
                 vp_id,
                 current=current,
@@ -4689,13 +4740,50 @@ class VerificationExecutor(BaseExecutor):
                 reused_ids.append(vp_id)
 
         total = len(decisions)
+        # 2026-12-26：「这一轮**真的**会派发多少条」—— 与派发侧**同一份**
+        # 口径（:func:`vps_requiring_dispatch`，:meth:`_rebuild_dispatch_set`
+        # 用的就是它）。
+        #
+        # 为什么要有这个数：``rerun`` 回答的是**另一个**问题 ——「有多少条
+        # **没复用**」。它把「本轮已经判过、不用再跑」的那些也算进去了
+        # （它们同样是「没复用」）。于是卡片把 ``rerun`` 当「本轮待派发」
+        # 印出来，读的人看见的数与实际派发的数对不上（现场：卡片写
+        # 「本轮待派发 63 条」，那一轮日志里只有 25 条 ``vp_start``）。
+        #
+        # 本轮视图先过一道**定义指纹**的筛 —— 与 :meth:`_rebuild_dispatch_set`
+        # 同一份口径（计划改了验证点，那条旧结论说的就是另一件事了）。
+        current_view = {
+            vp_id: entry
+            for vp_id, entry in current_bucket.items()
+            if self._definition_still_matches(vp_id, entry, definitions)
+        }
+        dispatched = len(
+            vps_requiring_dispatch(plan_ids, current_view, reused_ids)
+        )
         payload: Dict[str, Any] = {
             "round": current,
             "prev_round": prev_round,
             "counts": {
+                # 四个数说的是**同一个集合** —— 派发的工作集
+                # （:meth:`_dispatch_work_set`）：
+                # ``reused`` + ``dispatched`` + ``already_concluded`` =
+                # ``total``。
+                #
+                # ``reused`` 与 ``rerun`` 的含义一个字没改（向后兼容）：
+                # ``rerun`` = **未复用** = ``total - reused``。
+                # **不要**把它读成「本轮待派发」—— 要读派发数读
+                # ``dispatched``。
+                #
+                # ``total`` 说的是**工作集**的条数：计划自己作废的
+                # （``obsolete`` / ``superseded_by``）与被移除的验证点
+                # 不在其中 —— 它们永远不会被派发，也永远产生不了结论。
                 "total": total,
                 "reused": len(reused_ids),
                 "rerun": total - len(reused_ids),
+                # ``dispatched`` = 这一轮**真的会被派发**的条数（派发集本身）。
+                "dispatched": dispatched,
+                # ``already_concluded`` = 本轮**已经有结论、不派发**的条数。
+                "already_concluded": total - len(reused_ids) - dispatched,
             },
             "reused": reused_ids,
             "decisions": decisions,
@@ -4805,7 +4893,16 @@ class VerificationExecutor(BaseExecutor):
                 vp_id, current_entry, definitions,
             )
         ):
-            return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+            # 本轮**已经有结论**（PASSED / FAILED 等）→ 不派发。
+            #
+            # 但本轮只有一条 DEFERRED 时**那不是结论**
+            # （:func:`is_round_conclusion` 说得很清楚：DEFERRED 只说明
+            # 「这一轮还没跑」）—— 那条验证点**照样会被派发**
+            # （:func:`vps_requiring_dispatch` 只认结论）。
+            # 理由得跟着事实走：说成「已经答过」就是在说一件没发生过的事。
+            if is_round_conclusion(current_entry):
+                return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+            return "rerun", REUSE_REASON_DEFERRED_THIS_ROUND, None
 
         if current <= 0 or not candidates:
             # 没有本轮，或没有上一轮。
@@ -4866,7 +4963,14 @@ class VerificationExecutor(BaseExecutor):
                     self._instance_round_of(candidate),
                 )
             # 到这里判据全都成立却没复用 —— 只可能是本轮已经落过账。
-            return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+            #
+            # 「落过账」≠「有结论」：DEFERRED 只是「这一轮还没跑」的记号，
+            # 那条验证点照样会被派发（:func:`vps_requiring_dispatch` 只认
+            # 结论）。理由得说对，否则读的人以为它跑完了。
+            landed_entry = current_bucket.get(vp_id)
+            if is_round_conclusion(landed_entry):
+                return "rerun", REUSE_REASON_ALREADY_CONCLUDED, None
+            return "rerun", REUSE_REASON_DEFERRED_THIS_ROUND, None
         # 一轮都没通过：说出**为什么**。轮次有结论但答不上来（缺范围 / 状态
         # 不对 / 相交）说的是结论本身的原因；连基线都没有说的是「不知道变了
         # 什么」—— 两者都不是「没判」。

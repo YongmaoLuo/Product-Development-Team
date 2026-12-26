@@ -1637,14 +1637,38 @@ def _verification_sections(
             total_count = int(reuse_counts.get("total") or 0)
         except (TypeError, ValueError):
             reused_count = rerun_count = total_count = 0
+        # 2026-12-26: 「本轮待派发 N 条」说的是「**没复用** N 条」——
+        # 它把「本轮已经判过、不用再跑」的那些也算进去了。于是卡片写着
+        # 「本轮待派发 63 条」，而这一轮只派发了 25 条。
+        # ``dispatched`` 是**真的会被派发**的条数（与派发侧同一份口径）。
+        #
+        # 没有这个字段的是**旧 payload**（已经落库的账本）—— 回退到旧句，
+        # 别让旧数据渲染成空白。
+        try:
+            dispatched_count = int(reuse_counts.get("dispatched"))
+        except (TypeError, ValueError):
+            dispatched_count = None
         if total_count or reused_count or rerun_count:
+            if dispatched_count is None:
+                reuse_line = (
+                    f"♻️ **复用判断：** 复用 {reused_count} 条 · "
+                    f"本轮待派发 {rerun_count} 条"
+                    f"（共 {total_count} 个 VP）"
+                )
+            else:
+                # 「本轮已判」= 总数 − 复用的 − 真要派发的。兜底不小于 0。
+                already_count = max(
+                    total_count - reused_count - dispatched_count, 0,
+                )
+                reuse_line = (
+                    f"♻️ **复用判断：** 复用 {reused_count} 条 · "
+                    f"本轮派发 {dispatched_count} 条 · "
+                    f"本轮已判 {already_count} 条"
+                    f"（共 {total_count} 个 VP）"
+                )
             elements.append(
                 {"tag": "div", "text": {"tag": "lark_md",
-                    "content": (
-                        f"♻️ **复用判断：** 复用 {reused_count} 条 · "
-                        f"本轮待派发 {rerun_count} 条"
-                        f"（共 {total_count} 个 VP）"
-                    )}}
+                    "content": reuse_line}}
             )
             elements.append({"tag": "hr"})
 
