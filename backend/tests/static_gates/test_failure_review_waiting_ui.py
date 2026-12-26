@@ -104,7 +104,13 @@ _FAILURE_REVIEW = "failure_review"
 # `setInterval` tick 直接跳过），浏览器必须拿到新文件，`frontend/index.html` 随之
 # 把缓存版本号前移到 ``?v=28``。按该 gate 的既定流程把这个版本号再前移一次——不是
 # 抄来的：``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=28``。
-_APP_JS_VERSION = 28
+# 2026-12-26（失败的验证点显示它属于哪一轮、是什么时候判出来的）：`frontend/app.js`
+# 又改了（新增 `renderStatusDetailVerdictMeta()` 与 `formatVerdictClock()`，失败
+# 验证点的明细面板每条多一行 `round N · HH:MM`），浏览器必须拿到新文件，
+# `frontend/index.html` 随之把缓存版本号前移到 ``?v=29``。按该 gate 的既定流程把
+# 这个版本号再前移一次——不是抄来的：``grep 'app.js?v=' frontend/index.html`` 读出
+# ``?v=29``。
+_APP_JS_VERSION = 29
 
 
 # ---------------------------------------------------------------------------

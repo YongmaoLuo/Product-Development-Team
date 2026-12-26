@@ -2341,7 +2341,7 @@
     `backend/state_machine/repositories/routing_repository.py:862` 与 `:909`。
   - *上游侧 ——* `backend/routes/verification.py` 里 2026-11-04 那十行理由（解释
     相位重置为什么不能清 `verification` 列）没有以原文形态进树。**不逐字恢复**：
-    合并后的注记（`backend/routes/verification.py:424-433`）陈述的是同一条规则
+    合并后的注记（`backend/routes/verification.py:573-577`）陈述的是同一条规则
     —— 这一列装的是冻结基线，而相位重置并不作废它 —— 但想找上游那句话的读者
     找不到它。**元素仍未恢复**：树里没有上游那句原文，只有陈述同一条规则的
     合并后注记。
@@ -2416,11 +2416,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3318`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3339`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3420`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3441`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
