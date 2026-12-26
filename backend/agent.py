@@ -13756,13 +13756,35 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
           two branches diverged — the upstream parent's tree is
           compared against the merge base, so a path the upstream never
           touched is not "inherited" at all; and
-        * its content in the working tree is **exactly** the upstream
-          parent's content (``git diff --quiet`` against that parent).
+        * its content in the working tree is **exactly** the content
+          the merge commit itself produced for that path
+          (``git diff --quiet`` against that merge commit).
 
-        The second condition is what keeps the task's own work visible:
-        anything the task edited on top of the merge has content that
-        differs from the upstream parent, so it stays in the change set
-        and is judged exactly as before.
+        The comparison is against the **merge commit**, not against the
+        upstream parent, and that is the whole point.  A file *both*
+        sides changed is not the upstream parent's content: it is the
+        blend ``git merge`` produced out of the two sides, and that
+        blend is the merge's own work, not the task's overstep.  Held
+        against the upstream parent, the blend looked like an
+        undeclared write — the task was failed for a merge it was
+        asked to make, and the rollback put the file back to its
+        pre-merge content while ``HEAD`` stayed on the merge commit.
+
+        So everything the merge commit produced counts as inherited, in
+        all three of its shapes:
+
+        * the upstream changed it and this side did not — the
+          upstream's own content;
+        * both sides changed it and the changes did not conflict —
+          git's automatic blend of the two; and
+        * the merge resolved a conflict on it — the resolution that
+          went into the merge commit.
+
+        The second condition is also what keeps the task's own work
+        visible: anything the task edited **after** the merge has
+        content that differs from the merge commit — whether it was
+        committed or left in the working tree — so it stays in the
+        change set and is judged exactly as before.
 
         Which side is which
         -------------------
@@ -13854,9 +13876,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     norm = _normalise_repo_path(raw_path.strip())
                     if not norm or norm not in wanted:
                         continue
-                    same = _git("diff", "--quiet", upstream_parent, "--", norm)
+                    same = _git("diff", "--quiet", merge, "--", norm)
                     if same is None or same.returncode != 0:
-                        # The content is not the upstream parent's (or git
+                        # The content is not the merge commit's (or git
                         # could not say): the task's own edit on top of
                         # the merge stays in the change set.
                         continue
@@ -13882,7 +13904,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
           own changes came along with the merge, and the task did not
           write them.  See :meth:`_paths_inherited_from_merge` for what
           "came along with the merge" means exactly: only content that
-          is still the upstream parent's content is excused, so the
+          is still what the merge commit produced is excused — the
+          upstream's own change, the blend of a file both sides
+          changed, and a conflict the merge resolved alike — so the
           task's own edits on top of the merge stay in the change set.
 
         ``[]`` when there is no baseline to compare against.
