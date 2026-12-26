@@ -26,7 +26,7 @@ GRAPH_JSON = REPO_ROOT / "docs" / "framework-map" / "graph.json"
 ANNOTATIONS_JSON = REPO_ROOT / "docs" / "framework-map" / "annotations.json"
 
 STAGE_COUNT = 13
-PHASE_COUNT = 37
+PHASE_COUNT = 38
 STRUCTURAL_NODE_COUNT = 10
 STRUCTURAL_EDGE_COUNT = 12
 WORKFLOW_COUNT = 9

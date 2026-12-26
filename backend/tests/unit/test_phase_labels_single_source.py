@@ -138,7 +138,7 @@ def test_assert_detects_missing_label(monkeypatch):
 
 
 def test_creation_phases_are_subset():
-    """创建相位集合必须是相位词汇的子集，且是显式枚举的 16 项。
+    """创建相位集合必须是相位词汇的子集，且是显式枚举的 17 项。
 
     它回答的是「这个相位算不算还没开始做事」，与标签表是两件事：一个相位
     有标签不代表它是创建阶段（``queued`` 有标签，也是调度器的收件箱）。
@@ -153,8 +153,8 @@ def test_creation_phases_are_subset():
         "创建相位集合里出现了 VALID_PHASES 之外的相位："
         f"{sorted(creation_phases - set(valid_phases))}"
     )
-    assert len(creation_phases) == 16, (
-        f"创建相位集合必须是 16 项；实际是 {len(creation_phases)} 项："
+    assert len(creation_phases) == 17, (
+        f"创建相位集合必须是 17 项；实际是 {len(creation_phases)} 项："
         f"{sorted(creation_phases)}"
     )
 

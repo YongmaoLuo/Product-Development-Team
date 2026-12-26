@@ -100,8 +100,13 @@ from tests.fixtures.authority_harness import insert_plan_routing_row
 #: 都没动）。所以 ``PHASE_TRANSITIONS`` 的键少了一项
 #: （``verification_passed``），``VALID_PHASES``（38 项）与 ``PHASE_LABELS``
 #: （38 项）都没动。指纹随词表重钉 —— 断言强度不变：整份词表仍逐字比对。
+#:
+#: 2026-12-26：新增相位 ``verification_generation``（开发分支生成机器验证
+#: 计划后停在的相位）—— ``VALID_PHASES`` 多一项（39 项）、
+#: ``PHASE_TRANSITIONS`` 多一行（```tasks_generation`` 多一条出边，并新增
+#: ``verification_generation`` 这一行）、``PHASE_LABELS`` 多一项（39 项）。
 _VOCABULARY_SHA256 = (
-    "5e21101a6b8947c4902479100f543c06af04d7fa5b8ae49d3c563dcc55557416"
+    "3a2277c8cac03c4c9aa31653bd9b2b66ec196291f1a0c3154e58f6891db91c08"
 )
 
 

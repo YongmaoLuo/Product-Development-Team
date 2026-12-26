@@ -106,6 +106,11 @@ _PHASES_BEFORE = [
     "test_approved",
     "preflight_review",
     "tasks_generation",
+    # 2026-12-26: 新增——开发分支「机器验证计划生成」相位。任务清单生成之后
+    # 停在那儿；机器验证计划（``verification_plan.json``）落盘之后推进到它。
+    # 它插在 ``tasks_generation`` 与 ``ready`` 之间 —— 快照跟着涨，涨在哪儿
+    # 写在这儿。
+    "verification_generation",
     "ready",
     "queued",
     "executing",
@@ -194,6 +199,18 @@ _MAIN_EDGES_BEFORE = {
         "queued",
         "executing",
         "verification_plan_review",
+        "test_refining",
+        # 2026-12-26: 新增一条出边 —— 开发分支生成机器验证计划之后，计划从
+        # ``tasks_generation`` 推进到 ``verification_generation``。
+        "verification_generation",
+    ],
+    # 2026-12-26: 新增一行 —— ``verification_generation`` 的出边与
+    # ``tasks_generation`` 对齐（退回任务生成、重审测试设计、排队、执行）。
+    "verification_generation": [
+        "ready",
+        "queued",
+        "executing",
+        "tasks_generation",
         "test_refining",
     ],
     # 2026-12-01: 新增一条出边 —— 纯验证分支的计划书审完之后进
@@ -609,6 +626,12 @@ def test_phase_and_edge_sets_unchanged():
     test-design decision point must still roll the plan back through
     ``test_refining`` → ``test_review`` for the review loop (the old guard
     only matched ``test_approved``).  Also spelled out above.
+
+    The vocabulary grew on 2026-12-26: the phase
+    ``verification_generation`` was added (the dev branch's phase after the
+    machine verification plan ``verification_plan.json`` lands on disk), with
+    the edge ``tasks_generation → verification_generation`` and its own row
+    whose exits mirror ``tasks_generation``'s.  Also spelled out above.
     """
     import plan_state
 

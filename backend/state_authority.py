@@ -572,6 +572,7 @@ GENERATION_PHASES = frozenset({
     "test_generation",
     "test_refining",
     "tasks_generation",
+    "verification_generation",
 })
 
 #: The columns of ``plan_routing`` the authority owns.  A caller that
