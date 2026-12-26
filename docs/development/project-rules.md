@@ -83,3 +83,24 @@ mirror is `project-rules.zh.md`.
 13. **GitHub Actions is the verification environment.** Local runs are
     targeted; the full gate runs on push. A public-repo pull request does not
     need the local CI container.
+
+## Agent context and information sources
+
+14. **Hand an agent the information source, not the whole context.**
+    How fast an agent works well depends on its context. Pasting the whole context into
+    the prompt is too expensive; the agent has hands and can look things up itself.
+    So do only two things: **facts that can be collected deterministically are collected
+    once into one file and handed over as a path** (the context pack, `backend/context_pack.py`;
+    the brief gives `<plan_dir>/context/round-<n>.json`); **everything else is stated in the
+    prompt as where to look, which command to run and what evidence is expected** — never
+    paste the full text. Material that must be inlined is bounded (truncate and say "get the
+    rest with `<command>`"), and comes with a query budget.
+    Examples: the context pack of the execution / verification sub-agents; the conflict-repair
+    task description gives the base sha, the conflicting files and block counts and copyable
+    verification commands, without pasting the full diff.
+    *Failure it prevents (2026-12-26):* the merge-audit prompt pasted full diffs into the request
+    without giving the auditor a query budget — a file that did not fit the length cap was left
+    with only "run git yourself", so the auditor paged through large files and the round could
+    not finish in time; the same conflict, dispatched from a brief that named the sources
+    (which commit, which files, what the base side changed, the verification commands), was
+    resolved quickly.
