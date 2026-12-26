@@ -182,7 +182,7 @@ STAGE_MEMBERS: Dict[str, List[str]] = {
     "prd": ["prd_generation", "prd_review", "prd_refining", "prd_approved"],
     "arch": ["arch_generation", "arch_review", "arch_refining", "arch_approved"],
     "test": ["test_generation", "test_review", "test_refining", "test_approved"],
-    "tasks": ["preflight_review", "tasks_generation"],
+    "tasks": ["preflight_review", "tasks_generation", "verification_generation"],
     "plan_review": ["verification_plan_review"],
     # ``ready`` is not here: it is the historical *input* alias of
     # ``queued`` (backend/phase_vocabulary.py:56-59).  The read path
@@ -985,10 +985,10 @@ def build_graph() -> Tuple[Dict[str, Any], List[str]]:
     extra = [p for p in owner if p not in phase_set]
     if extra:
         raise SystemExit("stage members that are not valid phases: {}".format(extra))
-    # VALID_PHASES has 38 entries; one of them (``ready``) is a historical
-    # input alias and is not drawn, so the stages own 37 phases.
-    if len(owner) != 37:
-        raise SystemExit("expected 37 phases across the stages, got {}".format(len(owner)))
+    # VALID_PHASES has 39 entries; one of them (``ready``) is a historical
+    # input alias and is not drawn, so the stages own 38 phases.
+    if len(owner) != 38:
+        raise SystemExit("expected 38 phases across the stages, got {}".format(len(owner)))
     for stage in STAGE_ORDER:
         if stage in META_STAGES:
             if STAGE_MEMBERS.get(stage):

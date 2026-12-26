@@ -1607,7 +1607,7 @@ def add_test_decision_point(plan_id: str, req: _server.AddDecisionPointRequest):
         )
         state = _server.PlanState(plan_dir)
         cur_phase = state.get_state().get("current_phase", "")
-        if cur_phase in ("test_approved", "tasks_generation"):
+        if cur_phase in ("test_approved", "tasks_generation", "verification_generation"):
             state.transition_to("test_refining")
             state.transition_to("test_review")
 
@@ -3175,7 +3175,8 @@ def generate_machine_verification_plan(
         # ``_quota_exhaustion_signal``）。所以这一道臂只接类型化信号 ——
         # 原始那个异常不会走到这里。
         #
-        # 这里**不**停驻计划：停驻要写相位，而这个入口不改相位。
+        # 这里**不**停驻计划：失败路径不写相位 —— 只有机器验证计划**成功落盘**
+        # 才推进相位（见函数末尾的相位推进段）。
         _server.logger.warning(
             "[verification_quota_wait] the verification plan prefetch hit "
             "the provider wall — nothing was written plan=%s detail=%s",
@@ -3270,6 +3271,19 @@ def generate_machine_verification_plan(
                 "plan_id": plan_id,
             },
         )
+
+    # 相位推进：机器验证计划落盘之后，仍停在 tasks_generation 的
+    # 开发分支计划推进到 verification_generation；其它相位不改。
+    state = _server.PlanState(plan_dir)
+    if state.get_current_phase() == "tasks_generation":
+        try:
+            state.transition_to("verification_generation")
+        except ValueError as exc:
+            _server.logger.warning(
+                "Plan %s: verification_plan.json written, but the phase "
+                "could not advance to verification_generation: %s",
+                plan_id, exc,
+            )
 
     # 返回**可观测**的结果：验证点有几条、id 是什么、范围覆盖了多少。
     #

@@ -346,6 +346,13 @@ DECISIONS: list[dict] = [
         "detail": "live",
     },
     {
+        "id": "phase-verification-generation",
+        "facts": {"phase": "verification_generation"},
+        "sidebar": True,
+        "span": "queued",
+        "detail": "live",
+    },
+    {
         "id": "phase-ready",
         "facts": {"phase": "ready"},
         "sidebar": True,

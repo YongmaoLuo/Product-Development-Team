@@ -102,6 +102,7 @@ _EXPECTED_ACTIVE = frozenset({
     "test_approved",
     "preflight_review",
     "tasks_generation",
+    "verification_generation",
     # -- waiting for a start --
     "ready",
     "queued",
@@ -201,11 +202,11 @@ def test_phase_vocabulary_exhaustive():
         f"them: {extra}"
     )
 
-    # The vocabulary is 38 phases as of this writing; the number is
+    # The vocabulary is 39 phases as of this writing; the number is
     # pinned so that a phase added to the workflow cannot slip in
     # without the classification being revisited.
-    assert len(vocabulary) == 38, (
-        f"the phase vocabulary holds {len(vocabulary)} phases, expected 38: "
+    assert len(vocabulary) == 39, (
+        f"the phase vocabulary holds {len(vocabulary)} phases, expected 39: "
         f"{sorted(vocabulary)}"
     )
 

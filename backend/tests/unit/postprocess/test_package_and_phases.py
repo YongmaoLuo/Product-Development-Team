@@ -26,7 +26,7 @@ contract) is inserted **between** two pre-existing phases, so "the old
 vocabulary sits at the head of the live one" stopped being true.  What
 is true — and what this file now pins — is that the old vocabulary is an
 **ordered subsequence** of the live one, and that the live vocabulary is
-the old one plus exactly the four names in :data:`PHASES_AFTER`.
+the old one plus exactly the five names in :data:`PHASES_AFTER`.
 
 The framework-fix lane's own phase (``blocked_on_framework_fix``,
 2026-11-25) is the fourth one: a plan whose work is all blocked by a
@@ -129,18 +129,27 @@ def test_phase_constants_exist():
 #: failure verdict nor spends a retry, and it is not terminal: the plan
 #: goes back to ``queued`` once the repair is released.
 #:
-#: The four names are listed in the order the live vocabulary carries
-#: them, so a reader can line the list up against ``VALID_PHASES``.
+#: ``verification_generation`` is the dev branch's own phase (2026-12-26):
+#: once the machine verification plan (``verification_plan.json``) is
+#: written, a dev-branch plan that was still sitting in
+#: ``tasks_generation`` moves to it.  It is a **creation** phase — the
+#: task list and the machine verification plan both exist by then, but
+#: nothing has been executed yet.
+#:
+#: The five names are the phases that joined the vocabulary after this
+#: task's two post-processing phases were registered; every one of them
+#: is a member of the live ``VALID_PHASES``.
 PHASES_AFTER = (
     "post_processing",
     "postprocess_failed",
     "blocked_on_framework_fix",
     "user_stopping",
+    "verification_generation",
 )
 
 
 def test_new_phases_are_additive():
-    """The vocabulary grew by exactly four names and kept the old order.
+    """The vocabulary grew by exactly five names and kept the old order.
 
     The old invariant — "the pre-existing phases sit at the head of the
     vocabulary, in order" — died with the plan-level stopping phase:

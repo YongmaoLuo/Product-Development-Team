@@ -613,6 +613,14 @@ VALID_PHASES = [
     "test_approved",
     "preflight_review",
     "tasks_generation",
+    # 2026-12-26: 开发分支生成机器验证计划（``verification_plan.json``）之后的
+    # 相位。它是**创建阶段**：任务清单与机器验证计划都已经生成，但还没有
+    # 开始执行。
+    #
+    # 名字以 ``verification`` 开头，但它与验证**子机**无关 —— 它在任务生成
+    # 阶段，机器验证计划只是开发分支上的一件附加产物（见
+    # ``_is_gated_verification_phase`` 的豁免）。
+    "verification_generation",
     # 2026-10-25 (R10): ``queued`` 是**唯一**的等待相位。
     #
     # 历史上「任务已生成、等人决定何时开始」这件事有两个名字：``ready``
@@ -803,6 +811,7 @@ CREATION_PHASES: frozenset[str] = frozenset({
     "test_approved",
     "preflight_review",
     "tasks_generation",
+    "verification_generation",
 })
 
 #: 稳定标签映射：阶段名 → 展示用的稳定标签。**相位标签的唯一真源。**
@@ -852,6 +861,7 @@ PHASE_LABELS: Dict[str, str] = {
     "test_approved": "测试通过",
     "preflight_review": "预检审阅",
     "tasks_generation": "任务生成",
+    "verification_generation": "验证任务生成",
     # —— 等待 / 执行 ——
     # 2026-10-25 (R10): 等待相位合并成 ``queued`` 之后，等待中的计划在
     # 列表接口里有一个**显式桶**（「排队中」），不再靠启发式猜它属于哪一桶。
@@ -1054,7 +1064,9 @@ PHASE_TRANSITIONS = {
     # test_refining`` / ``arch_approved -> arch_refining`` 同一形状）。
     # 回退守卫原先只看 ``test_approved``：那一相位以前因为 generate_tasks
     # 不推相位而一直停在原处；现在生成任务会把它带到 ``tasks_generation``。
-    "tasks_generation": ["ready", "queued", "executing", "verification_plan_review", "test_refining"],
+    "tasks_generation": ["ready", "queued", "executing", "verification_plan_review", "test_refining", "verification_generation"],
+    # 开发分支生成机器验证计划后的相位；出边与 tasks_generation 对齐。
+    "verification_generation": ["ready", "queued", "executing", "tasks_generation", "test_refining"],
     # The review phase's own exits. Four meanings:
     #   * ``verification`` — the review is complete and the baseline is
     #     frozen; the plan enters the verification sub-machine;
@@ -1310,8 +1322,18 @@ def _is_gated_verification_phase(phase: str) -> bool:
     The exclusion is deliberately narrow — every other ``verification*``
     phase keeps the criterion word for word (and the two ``verify_*``
     phases never matched the prefix to begin with).
+
+    2026-12-26: 豁免**两个**相位。``verification_generation`` 是开发分支
+    生成机器验证计划（``verification_plan.json``）之后的相位 —— 名字也以
+    ``verification`` 开头，但它还在**任务生成阶段**：任务清单已经生成出来了，
+    机器验证计划只是开发分支上的一件附加产物，机器验证计划落盘的那一刻
+    计划并没有「执行完成」。不豁免的话，它会在自己刚被写下的那一步被
+    「执行已完成」门禁拦下，抛 ``ValueError``。
     """
-    return phase.startswith("verification") and phase != "verification_plan_review"
+    return phase.startswith("verification") and phase not in (
+        "verification_plan_review",
+        "verification_generation",
+    )
 
 
 class PlanState:
