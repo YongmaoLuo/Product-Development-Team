@@ -914,27 +914,34 @@ def test_the_tool_restriction_is_passed_to_a_tool_that_takes_it(tmp_path):
     assert kwargs["allowed_tools"] == ["Bash", "Read", "Grep", "Glob"]
 
 
-def test_the_audit_repair_stops_when_the_attempt_budget_is_spent(
+def test_the_audit_repair_is_written_past_ten_attempts(
     tmp_path, monkeypatch,
 ):
-    """A merge nobody can get right stops costing rounds.
+    """A merge nobody can get right still gets a repair task — no budget.
 
-    The audit's repair is a repair like any other, and it has to be
-    bounded: the guard that watches the merge-attempt budget only
-    fires when the previous task **failed**, while an audit repair is
-    often **completed** — the fixer handed something in and the merge
-    was still wrong.  Without a bound here, every round would write a
-    new task for the same broken merge and the plan would never
-    converge.
+    The audit's repair used to be bounded: the guard that watched the
+    merge-attempt budget only fires when the previous task **failed**,
+    while an audit repair is often **completed** — the fixer handed
+    something in and the merge was still wrong.  So the audit path had
+    a budget gate of its own, and past it the round wrote nothing: no
+    task id, the loop stopped the plan, and the merge stayed wrong.
+
+    Since 2026-12-26 there is no budget on either path.  A plan that
+    already carries twelve merge tasks and an audit failure still gets
+    a **thirteenth** repair task, and the blocked report carries its
+    id.
     """
     repo = _repo_with_base(tmp_path)
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
     _make_a_synthesized_merge(repo)
 
+    # A throwaway state database: the writer reads the plan's own rows,
+    # and this test must not read the operator's live one.
+    monkeypatch.setenv("PDT_STATE_DB_PATH", str(tmp_path / "state.db"))
     monkeypatch.setattr(
         verification_agent, "count_base_drift_merge_tasks",
-        lambda plan_id, **kwargs: verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS,
+        lambda plan_id, **kwargs: 12,
     )
     written = []
     monkeypatch.setattr(
@@ -946,12 +953,13 @@ def test_the_audit_repair_stops_when_the_attempt_budget_is_spent(
     blocked = orch._run_merge_audit_preflight()
 
     assert blocked is not None
-    assert written == [], written
-    assert "base_drift_repair_task_id" not in blocked
+    assert len(written) == 1, written
+    assert blocked["base_drift_repair_task_id"] == written[0]["id"]
+    assert "第 13 次" in written[0]["title"], written[0]["title"]
     assert blocked["merge_audit"]["reason"] == (
-        merge_audit.REASON_ATTEMPTS_EXHAUSTED
+        merge_audit.REASON_REVIEW_FAILED
     )
-    assert "budget is spent" in blocked["summary"]
+    assert "budget is spent" not in blocked["summary"]
 
 
 # ---------------------------------------------------------------------------

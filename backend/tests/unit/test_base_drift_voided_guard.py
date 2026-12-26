@@ -22,9 +22,9 @@ them only recovered through a manual resync.
 
 ``failed`` is a different animal and stays unfinished **on purpose**: a
 failed merge is not a finished merge.  The conflict is still there.  It
-is not obeyed, though — the writer retries it, a **bounded** number of
-times (:data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS`), so a conflict nobody can
-resolve cannot produce a new task every round forever.
+is not obeyed, though — the writer retries it, under a new id, once per
+round (there is no attempt budget since 2026-12-26: as long as the
+conflict is unresolved, the round writes the next repair task).
 
 2026-11-12: the guard stopped being a yes/no.  It used to answer "does
 this plan own an unfinished merge task?" and every "yes" turned into
@@ -33,7 +33,7 @@ stopped, so a plan whose merge task was queued or running sat in
 ``base_drift_conflicts`` forever without ever resolving the conflict.
 The guard now answers "**which** task, and in what state", and the
 writer acts on the state: a task that can still run is handed back to
-the executor, a task that died is retried a bounded number of times.
+the executor, a task that died is retried under a new id.
 
 The properties pinned here:
 
@@ -258,15 +258,15 @@ def test_voided_row_lets_persist_write_a_new_task(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_failed_row_gets_a_bounded_retry(monkeypatch, tmp_path):
+def test_failed_row_gets_a_retry(monkeypatch, tmp_path):
     """``failed`` is still unfinished, on purpose — and it is retried.
 
     A failed merge is not a finished merge: the conflict is still there
-    and still needs resolving.  But re-dispatching it *every* round
-    under a new id is exactly what turned one stuck conflict into an
-    endless stream of them, so the retry is bounded
-    (:data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS`).  This plan has had one
-    merge task, so it gets exactly one more, and the loop keeps going.
+    and still needs resolving.  Re-dispatching it under a new id is
+    exactly what turned one stuck conflict into an endless stream of
+    them, so the retry is written once per round — there is no attempt
+    budget since 2026-12-26.  This plan has had one merge task, so it
+    gets exactly one more, and the loop keeps going.
     """
     db_path = _use_db(tmp_path, monkeypatch)
     _seed_base_drift_row(db_path, PLAN_ID, PRIOR_TASK_ID, "failed")
@@ -290,7 +290,8 @@ def test_failed_row_makes_persist_write_a_new_task(monkeypatch, tmp_path):
     dispatches a repair only when it is handed a task id, so a plan with
     a dead merge task and no new one sat in ``base_drift_conflicts``
     until the end of time (seven plans on 2026-11-12).  The writer now
-    writes a new task — a bounded number of times.
+    writes a new task — and since 2026-12-26 it keeps doing so, however
+    many merge tasks the plan already had.
     """
     db_path = _use_db(tmp_path, monkeypatch)
     _seed_base_drift_row(db_path, PLAN_ID, PRIOR_TASK_ID, "failed")

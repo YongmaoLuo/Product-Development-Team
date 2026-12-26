@@ -214,7 +214,12 @@ def test_base_drift_with_task_id_names_the_task():
 
 
 def test_base_drift_with_exhausted_budget_says_so():
-    """额度用尽 → 说清「没自动建任务」的原因和上限。"""
+    """历史报告兼容：旧报告里的「额度用尽」仍要读得懂。
+
+    2026-12-26 起 base-drift 合并修复任务不再有次数上限，新代码不再产生
+    这个 reason；但旧计划的报告还在盘上，那份报告说的是「没自动建任务，
+    因为次数用完了」，失败复盘必须照旧读得懂它。
+    """
     sources = _sources(
         stop_reason="base_drift_conflicts",
         report={

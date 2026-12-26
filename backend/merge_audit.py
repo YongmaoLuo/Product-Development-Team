@@ -200,9 +200,13 @@ MAX_RECORDED_PATHS = 500
 
 #: The reasons a merge-audit failure can carry.  They travel with the
 #: blocked report, so the failure review can say what really happened.
+#:
+#: There is no "attempts exhausted" reason any more: since 2026-12-26 a
+#: merge-audit failure always gets a repair task, however many the plan
+#: already had.  Reports written before that date may still carry the
+#: old reason, and ``backend/failure_review.py`` still reads it.
 REASON_REVIEW_FAILED = "review_failed"
 REASON_AUDITOR_UNAVAILABLE = "auditor_unavailable"
-REASON_ATTEMPTS_EXHAUSTED = "attempts_exhausted"
 REASON_INCONCLUSIVE = "inconclusive"
 
 #: The zero blob git writes for a path that does not exist on one side
