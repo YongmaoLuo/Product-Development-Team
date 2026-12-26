@@ -158,7 +158,14 @@ def _post(plan_id: str, body: Dict[str, Any]):
 def _code_review_add(
     *,
     title: str = "审查新增的判据",
-    reason: str = "旧的判据写错了，这条是表达正确的那条",
+    # 2026-12-26：默认理由**点名**了现有 VP（VP-001）。这个入口接的是
+    # :mod:`verification_plan_delta` 的同一份语义，而纯新增（一次增量里
+    # 没有任何 obsolete）必须点名它核对过的现有 VP —— 不点名的会被整条拒掉，
+    # 整个请求 400。
+    #
+    # 替换式的那一条（见 ``test_the_delta_lands_on_disk``）**故意**传一个
+    # 不点名的理由：替换式不受这道门槛约束。
+    reason: str = "旧的判据写错了，这条是表达正确的那条（VP-001 覆盖不到）",
     expected_result: str = "",
     covers_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -199,6 +206,9 @@ def test_the_delta_lands_on_disk(plan_id, plan_dir, repo):
             {"id": "VP-001", "reason": "请求规格漏了必需的请求头，永远跑不出结论"},
         ],
         "add": [_code_review_add(
+            # 替换式：这一次增量里有 obsolete，**不受**纯新增门槛约束 ——
+            # 理由里不点名任何 VP 编号也照样接受（2026-12-26）。
+            reason="旧的判据写错了，这条是表达正确的那条",
             expected_result="审查对象：tests/security/test_db_permissions.py",
             covers_paths=["tests/security/test_db_permissions.py"],
         )],
@@ -375,6 +385,33 @@ def test_an_add_without_a_reason_is_refused(plan_id, plan_dir, repo):
     assert resp.status_code == 400, resp.text
     assert resp.json()["error"] == "delta_rejected"
     assert resp.json()["rejected_additions"], resp.text
+    _assert_plan_untouched(plan_dir, before)
+
+
+def test_a_pure_addition_that_names_no_vp_is_refused(plan_id, plan_dir, repo):
+    """纯新增没点名任何现有 VP → 拒绝，盘上不动。
+
+    这是 **REST 入口**（生产入口）上的证据：这个端点走的是
+    :mod:`verification_plan_delta` 的同一份语义，纯新增门槛就在那条路上
+    生效。替换式（带 obsolete）照旧接受 —— 见
+    ``test_the_delta_lands_on_disk``。
+    """
+    _write_machine_plan(plan_dir)
+    before = (plan_dir / MACHINE_PLAN).read_bytes()
+
+    resp = _post(plan_id, {
+        "add": [_code_review_add(
+            reason="本轮新增了任务，当前没有 VP 覆盖它",
+            expected_result="审查对象：tests/security/test_db_permissions.py",
+        )],
+        "project_dir": str(repo),
+    })
+
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["error"] == "delta_rejected"
+    assert body["rejected_additions"], resp.text
+    assert "纯新增必须点名" in body["rejected_additions"][0]["why"], resp.text
     _assert_plan_untouched(plan_dir, before)
 
 

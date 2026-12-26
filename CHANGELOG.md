@@ -628,6 +628,36 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A plan-delta round that adds without obsoleting anything now has to name the
+  verification point it checked (`backend/verification_plan_delta.py`).**
+  Replacing a criterion — obsoleting the old verification point and adding the
+  corrected one — stays allowed.  A plain addition is the case that needed
+  tightening, and the two used to be indistinguishable: `parse_delta_payload`
+  checked that a new point carried a non-empty `reason`, and that was the whole
+  of it.
+  A delta that obsoletes nothing is now a **pure addition**, and every addition
+  in it must name the existing verification point it checked: a `VP-0NN` id in
+  its `reason` that is still live in the plan.  An addition that names nothing,
+  names an id that is not in the plan, or names only an already obsoleted point
+  is refused and recorded in `rejected_additions`.  A delta that obsoletes at
+  least one point is a **replacement** and is not subject to this threshold —
+  the replacement says which old criterion it replaces by doing it.
+  The prompt draws the same line: `DELTA_SYSTEM_PROMPT` and
+  `build_delta_prompt` now say that replacing an old criterion and adding a new
+  one is allowed, while a plain addition has to name the point it checked and
+  say why that point does not cover it.  They also say not to start a second
+  verification point for a failure the plan already has a point for — that
+  failure is verified by the point that failed.
+  One case is the prompt's explicit exception to that rule: a defect that a
+  whole-repository gate (`full_ci`) surfaced.  When such a gate fails and its
+  failure points at one concrete, separately checkable defect, a targeted
+  point for that defect is allowed even when the round obsoletes nothing —
+  re-running the whole gate is expensive, while a targeted point answers
+  immediately.  Its `reason` must name that gate's id and spell out the defect.
+  `apply_delta`'s summary carries a `pure_additions` list, so the
+  `plan_delta_evaluated` event shows at a glance whether a round added without
+  replacing anything.
+
 - **A base-drift merge repair task is no longer capped: while the conflict or
   the merge audit is unresolved, the round writes the next repair task
   (`backend/verification_agent.py`, `backend/merge_audit.py`,
