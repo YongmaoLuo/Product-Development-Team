@@ -12,6 +12,40 @@ and this project adheres to
 
 ### Added
 
+- **A failed verification point says which round produced it and when it
+  was judged (`backend/verification_executor.py`,
+  `backend/routes/verification.py`, `backend/verification_persistence.py`,
+  `backend/notifications/cards.py`, `frontend/app.js`).**
+  On 2026-12-26 the operator looked at the mcode plan's verification card:
+  it lists five failed verification points, while the round that is running
+  right now is on points 27, 56 and 76 — so are those five failures
+  **stale** information or the real thing?
+  **The round number cannot answer that.** The round was interrupted by the
+  18:30 :8000 restart and then resumed, so the failures and the work in
+  flight carry the *same* round number (round 1). What separates them is
+  the **judgement time**: a failure judged before the interruption is older
+  than the round it is displayed under.
+  A verdict now records when it was judged (`recorded_at`, a UTC ISO-8601
+  stamp), on **both** write paths — the API path (`record_verdict`) and the
+  production path (`_record_result`, the one `BaseExecutor.run` takes).
+  Stamping only the API path would have left every real verdict without a
+  time, and the card would never have shown one. A **reused** verdict keeps
+  the time of the verdict it came from: a reused conclusion was judged in an
+  earlier segment, and re-stamping it with "now" would hide exactly what the
+  field is for.
+  The card's failed-VP line now reads
+  `🔴 **VP-075** · <title> · round 1 · 16:48 判` (the clock is the
+  operator's own local time),
+  `/api/verification/{id}/progress` carries `verdict_round` /
+  `verdict_recorded_at` per verification point, and
+  `/api/verification/{id}/status` carries `recorded_at` per `vp_results`
+  entry. The scheduler page's verification-point detail panel shows the same
+  `round N · HH:MM`.
+  **Old verdicts have no judgement time, and they degrade gracefully:** the
+  fields are absent rather than `None` (an absent key means "unknown", a
+  `None` would mean "no time"), and the line reads exactly as it did
+  before.
+
 - **An interrupted verification attempt continues its own conversation
   (`backend/verification_subagent.py`, `backend/plan_sessions.py`).**
   A verification point's attempt now records the session it runs in in the
@@ -3379,7 +3413,7 @@ half the readers never see.*
     `backend/routes/verification.py`, which explains why a phase reset must not
     clear the `verification` column, is not in the merged tree in its original
     wording. **Not restored verbatim**: the merged note
-    (`backend/routes/verification.py:424-433`) states the same rule — the
+    (`backend/routes/verification.py:573-577`) states the same rule — the
     column holds the frozen baseline, and a phase reset does not invalidate it
     — but a reader looking for the upstream sentence will not find it.
     **The element is still unrestored**: the upstream wording is not in the
@@ -3474,10 +3508,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3318`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3339`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3420`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3441`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

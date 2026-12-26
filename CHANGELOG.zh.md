@@ -11,6 +11,31 @@
 
 ### 新增
 
+- **失败的验证点说得出「哪一轮判的、什么时候判的」
+  （`backend/verification_executor.py`、`backend/routes/verification.py`、
+  `backend/verification_persistence.py`、`backend/notifications/cards.py`、
+  `frontend/app.js`）。**
+  2026-12-26 操作者看着 mcode 计划的验证卡片：卡片列了 5 个失败验证点，
+  而现在正在跑的是 27 号、56 号、76 号 —— 所以这 5 个失败摆出来的是**陈旧**
+  的信息还是实打实的信息？
+  **轮次号答不了这个问题。** 那一轮被 18:30 的 :8000 重启打断后续跑，
+  于是失败结论与正在跑的那一批**轮次号是同一个**（都是 round 1）。分得开
+  的是**判定时间**：在打断之前判出来的失败，比它显示所在的那一轮更早。
+  现在一条裁决会记下「它是什么时候判出来的」（`recorded_at`，UTC 的
+  ISO-8601 时间戳），而且**两条写入路径都盖**：API 那条
+  （`record_verdict`）与生产那条（`_record_result`，`BaseExecutor.run`
+  走的那条）。只盖 API 那条的话，真跑出来的每一条结论都没有时间，卡片上
+  永远显示不出来。**被复用**的结论沿用来源结论的时间：复用的结论是在上一段
+  判出来的，把它重盖成「现在」，恰好抹掉了这个字段存在的意义。
+  卡片上失败 VP 那一行现在写成
+  `🔴 **VP-075** · <标题> · round 1 · 16:48 判`（时间是操作者自己的本地
+  时间），`/api/verification/{id}/progress` 的每个验证点带
+  `verdict_round` / `verdict_recorded_at`，
+  `/api/verification/{id}/status` 的 `vp_results` 每条带 `recorded_at`。
+  调度页面那块验证点明细面板显示的是同一份 `round N · HH:MM`。
+  **旧结论没有判定时间，而它们优雅降级**：字段是**缺省**而不是 `None`
+  （缺省是「不知道」，`None` 是「没有时间」），那一行与从前逐字相同。
+
 - **被中断的验证 attempt 会接着自己的会话继续跑
   （`backend/verification_subagent.py`、`backend/plan_sessions.py`）。**
   一条验证点的 attempt 现在把「自己跑在哪个会话里」记在计划自己的侧车
@@ -2361,7 +2386,7 @@
     `backend/state_machine/repositories/routing_repository.py:862` 与 `:909`。
   - *上游侧 ——* `backend/routes/verification.py` 里 2026-11-04 那十行理由（解释
     相位重置为什么不能清 `verification` 列）没有以原文形态进树。**不逐字恢复**：
-    合并后的注记（`backend/routes/verification.py:424-433`）陈述的是同一条规则
+    合并后的注记（`backend/routes/verification.py:573-577`）陈述的是同一条规则
     —— 这一列装的是冻结基线，而相位重置并不作废它 —— 但想找上游那句话的读者
     找不到它。**元素仍未恢复**：树里没有上游那句原文，只有陈述同一条规则的
     合并后注记。
@@ -2436,11 +2461,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3318`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3339`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3420`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3441`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

@@ -1271,8 +1271,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=27` → `?v=28`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-26：因「失败的验证点显示它属于哪一轮、是什么时候判出来的」改动了
+    # `frontend/app.js`（新增 `renderStatusDetailVerdictMeta()` 与
+    # `formatVerdictClock()`，失败验证点的明细面板每条多一行 `round N · HH:MM`），
+    # 按本 gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/app.js` 实测值 `8e12cf52…`，由 `ee75e162…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=28` → `?v=29`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "ee75e162990ef2c3c88dfbbf5e774d49bb2b6b5645b82f8047c0668019f0e252"
+        "8e12cf5282c6f9064c61d8fc5cef4dc7b8de1e46ca1be4a62ad21dbc907d7cd9"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -1373,8 +1381,15 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 —— 这是
     # 「移动冻结」不是「放松门禁」。
     # 缓存版本号 `style.css?v=19` → `?v=20`：改了 `.css` 就要让浏览器问一次新的文件。
+    # 2026-12-26：因「失败的验证点显示它属于哪一轮、是什么时候判出来的」给
+    # `frontend/style.css` 加了 `.task-status-detail-meta` 规则（轮次与判定时间
+    # 那一行，跟失败原因一样弱化），按本 gate 的既定流程把冻结基线前移到本分支的
+    # 批准态（工作区 `shasum -a 256 frontend/style.css` 实测值 `3adc7126…`，由
+    # `3b8519e4…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节
+    # 比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `style.css?v=20` → `?v=21`：改了 `.css` 就要让浏览器问一次新的文件。
     "frontend/style.css": (
-        "3b8519e4e966ad882780573750454cfda68f764b23b36c9a4c2c38a35e37592c"
+        "3adc7126c8bc9664a3cd23effb23fb4e909b0abe3354190ef0878a450f9b2bf3"
     ),
     # 2026-10-31：因本分支新增 `_repair_exit_writer`（修复轮退出事件的单一写入器）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -3194,8 +3209,14 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 既定流程把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html`
     # 实测值 `22d1808e…`，由 `f032d4aa…` 前移，不是抄来的）。表内条目集合与条目数
     # 不变、sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-26：因「失败的验证点显示它属于哪一轮、是什么时候判出来的」同时改动
+    # 了 `frontend/app.js` 与 `frontend/style.css`，把两个文件的缓存版本号分别前移到
+    # `?v=29` / `?v=21`（改了文件就要让浏览器问一次新的文件），按本 gate 的既定流程
+    # 把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html` 实测值
+    # `dc826221…`，由 `22d1808e…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "22d1808e661502a19ab08738e8015ac2f2094b86ba90b43eb3d9e3696d3b657e"
+        "dc826221d24e86d98ae10d67b5191f37fd013cdde09610a809eae4f615621fd7"
     ),
 }
 
@@ -4400,9 +4421,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "28", (
+    assert version.group(1) == "29", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=28."
+        "changed file must be asked for as ?v=29."
     )
 
     for rel, expected in (

@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 # The card's wording comes from ONE source (architecture decision points
@@ -1442,7 +1443,38 @@ def _resolve_header(
     return {"title": f"{base} · {plan_id}", "color": color}
 
 
-def _failed_vp_rows(verification: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
+def _verdict_clock(recorded_at: Any) -> str:
+    """一条裁决的判定时间 → **本地时区**的 ``HH:MM``。
+
+    2026-12-26: 操作者看到「5 个失败 VP」时问的是「这些是**陈旧**的结论
+    还是**本轮**刚跑出来的」。轮次号答不了（同一轮被重启打断时，失败结论
+    与正在跑的那一批轮次号相同），判定时间才答得了。
+
+    时间戳是 UTC（写侧 :func:`framework.clock.utcnow_iso` 的形状），这里
+    转成本地时区 —— 操作者读的是**他自己钟面上的**时间。
+
+    **解析不了就退回原样**：时间戳的形状不是这里能保证的，宁可显示一个
+    看不懂的原文，也不显示一个**错的**时间。
+    """
+    if recorded_at is None:
+        return ""
+    text = str(recorded_at).strip()
+    if not text:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return text
+    if parsed.tzinfo is None:
+        # 没有时区的戳按 UTC 读 —— 写侧永远带偏移，这个分支只为旧数据。
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone().strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
+        return text
+
+
+def _failed_vp_rows(verification: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The VPs that failed the verification round, as structured rows.
 
     2026-11-14: which VPs failed, and what each of them was testing,
@@ -1458,8 +1490,16 @@ def _failed_vp_rows(verification: Optional[Dict[str, Any]]) -> List[Dict[str, st
     ``vps`` index, so the row carries the title the operator
     recognises; an id the index does not know keeps an empty title
     rather than being dropped.
+
+    2026-12-26: 每行还带上这条失败结论的**轮次**与**判定时间**（``round`` /
+    ``recorded_at``），从那一轮的 ``vps`` 索引里取 —— 索引是
+    ``/progress`` 响应里同一个来源（``verdict_round`` /
+    ``verdict_recorded_at``）。
+
+    **取不到就不带这个键**（不是 ``None``）：旧结论没有判定时间，缺省就是
+    「不知道」，读侧照旧显示 —— 不许为一个没有时间戳的旧结论编一个时间。
     """
-    rows: List[Dict[str, str]] = []
+    rows: List[Dict[str, Any]] = []
     if not isinstance(verification, dict):
         return rows
     failed_vps = verification.get("failed_vps") or []
@@ -1470,16 +1510,35 @@ def _failed_vp_rows(verification: Optional[Dict[str, Any]]) -> List[Dict[str, st
     }
     for entry in failed_vps:
         if isinstance(entry, dict):
-            rows.append({
-                "id": str(entry.get("id", "")),
-                "title": str(entry.get("title", "")),
-            })
+            vp_id = str(entry.get("id", ""))
+            title = str(entry.get("title", ""))
+            # A dict entry keeps its own title, but the round's index is
+            # still consulted for the verdict's round / judgement time —
+            # the entry itself usually carries neither.
+            meta = vps_index.get(vp_id, {})
+            round_no = meta.get("verdict_round", entry.get("verdict_round"))
+            recorded_at = meta.get(
+                "verdict_recorded_at", entry.get("verdict_recorded_at"),
+            )
+            row: Dict[str, Any] = {"id": vp_id, "title": title}
+            if isinstance(round_no, int) and not isinstance(round_no, bool):
+                row["round"] = round_no
+            if isinstance(recorded_at, str) and recorded_at.strip():
+                row["recorded_at"] = recorded_at.strip()
+            rows.append(row)
         elif isinstance(entry, str):
             meta = vps_index.get(entry, {})
-            rows.append({
+            row = {
                 "id": entry,
                 "title": str(meta.get("title", "")),
-            })
+            }
+            round_no = meta.get("verdict_round")
+            recorded_at = meta.get("verdict_recorded_at")
+            if isinstance(round_no, int) and not isinstance(round_no, bool):
+                row["round"] = round_no
+            if isinstance(recorded_at, str) and recorded_at.strip():
+                row["recorded_at"] = recorded_at.strip()
+            rows.append(row)
         else:
             rows.append({"id": "", "title": ""})
     return rows
@@ -1853,9 +1912,26 @@ def _verification_sections(
                 reason = (fmeta.get("actual_result") or "").strip()
             method_tag = f" `{fmethod}`" if fmethod else ""
             layer_tag = f" · {flayer}" if flayer else ""
+            # 2026-12-26: 这一行还要说清「这条失败结论属于哪一轮、是什么
+            # 时候判出来的」—— 操作者问的正是「这些是**陈旧**的结论还是
+            # **本轮**的结论」。轮次号答不了（同一轮被重启打断时，失败
+            # 结论与正在跑的那一批轮次号相同），判定时间才答得了。
+            #
+            # 取不到就不显示那一段 —— 旧结论没有判定时间，缺省就是「不知道」。
+            verdict_tag = ""
+            row_round = row.get("round")
+            row_clock = _verdict_clock(row.get("recorded_at"))
+            if isinstance(row_round, int) and not isinstance(row_round, bool) \
+                    and row_round >= 1:
+                verdict_tag = f" · round {row_round}"
+                if row_clock:
+                    verdict_tag += f" · {row_clock} 判"
+            elif row_clock:
+                verdict_tag = f" · {row_clock} 判"
             elements.append(
                 {"tag": "div", "text": {"tag": "lark_md",
-                    "content": f"🔴 **`{fid}`** · {ftitle}{layer_tag}{method_tag}"}}
+                    "content": f"🔴 **`{fid}`** · {ftitle}{layer_tag}"
+                               f"{method_tag}{verdict_tag}"}}
             )
             if reason:
                 short_reason = reason[:400]

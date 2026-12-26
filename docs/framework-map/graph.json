@@ -2365,12 +2365,12 @@
       "stage": "verification"
     },
     {
-      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:19117）。",
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:10939）。",
       "facts": [],
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 19623,
+      "line": 19635,
       "stage": "verification"
     },
     {
@@ -2390,7 +2390,7 @@
       "file": "backend/verification_executor.py",
       "id": "ver-verdicts",
       "label": "裁决闭集",
-      "line": 225,
+      "line": 229,
       "stage": "verification"
     },
     {

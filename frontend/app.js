@@ -2530,6 +2530,7 @@ function renderStatusDetailPanel(kind, label, items) {
                         <span class="task-status-detail-id">${esc(it.id || "?")}</span>
                         <div class="task-status-detail-body-wrap">
                             <div class="task-status-detail-title">${esc(it.title || "(无标题)")}</div>
+                            ${renderStatusDetailVerdictMeta(it)}
                             ${renderStatusDetailReason(kind, it)}
                         </div>
                     </div>`,
@@ -2538,6 +2539,37 @@ function renderStatusDetailPanel(kind, label, items) {
             </div>
         </div>
     `;
+}
+
+// 2026-12-26: 一条失败结论的**轮次**与**判定时间**。
+//
+// The operator's question is "are these failures stale, or did this round
+// just produce them?" — the round number cannot answer it (an
+// interrupted round leaves the old failures and the new work on the same
+// round number); the judgement time can.  Old data carries neither
+// field, so nothing is drawn — the panel reads exactly as it did before.
+function renderStatusDetailVerdictMeta(item) {
+    const round = Number(item.verdict_round);
+    const clock = formatVerdictClock(item.verdict_recorded_at);
+    const parts = [];
+    if (Number.isInteger(round) && round >= 1) parts.push(`round ${round}`);
+    if (clock) parts.push(`${clock} 判`);
+    if (!parts.length) return "";
+    return `<div class="task-status-detail-meta">${esc(parts.join(" · "))}</div>`;
+}
+
+// A UTC ISO-8601 stamp → the local clock's HH:MM.  An unparsable stamp
+// falls back to the raw text: an unreadable timestamp is better than a
+// wrong one.
+function formatVerdictClock(value) {
+    if (!value) return "";
+    const text = String(value).trim();
+    if (!text) return "";
+    const parsed = new Date(text);
+    if (Number.isNaN(parsed.getTime())) return text;
+    const hh = String(parsed.getHours()).padStart(2, "0");
+    const mm = String(parsed.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
 }
 
 function renderStatusDetailReason(kind, item) {

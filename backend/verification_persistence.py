@@ -1646,6 +1646,13 @@ def read_vp_results(
                 "status": str(row.get("verdict") or "unknown"),
                 "tree_fingerprint": str(row.get("tree_fingerprint") or ""),
                 "round": int(row.get("round") or 0),
+                # 2026-12-26: 这一行**是什么时候记下的** —— 与 ``round``
+                # 同源（同一张表、同一行），只是把列名对齐成读侧统一的
+                # ``recorded_at``。读侧要的正是「这条结论是**什么时候**的」：
+                # 没有它，操作者分不出陈旧结论与本轮结论。
+                #
+                # 取不到时是空串而不是编一个时间 —— 「不知道」是诚实的答案。
+                "recorded_at": str(row.get("created_at") or ""),
                 "history_count": counts.get(vp_id, 1),
             },
         )
