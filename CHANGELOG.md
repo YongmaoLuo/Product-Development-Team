@@ -657,6 +657,48 @@ and this project adheres to
   `apply_delta`'s summary carries a `pure_additions` list, so the
   `plan_delta_evaluated` event shows at a glance whether a round added without
   replacing anything.
+- **A task whose deliverable the sub-agent committed itself now gets its
+  `commit_sha` written back (`backend/agent.py`).**
+  The SHA writeback lived at the tail of `_commit_task_changes` and nowhere
+  else in the codebase: `rev_parse("HEAD")` →
+  `update_task_commit_sha(task.id, sha)`.  A sub-agent that runs `git commit`
+  itself never reaches it — the working tree is clean, so the completion path
+  deliberately skips the checkpoint commit (an empty commit would only add a
+  tree-equal entry to the history), and skipping the commit skipped the
+  writeback that came with it.
+  On 2026-12-26 one plan's 27 repair tasks showed it: 24 rows in
+  `plan_tasks` carried a NULL `commit_sha` while the history held a
+  one-to-one `[task-<id>]` commit for every one of them (`repair-24` →
+  `72bd2702`).  The commits were there; the rows said nothing.
+  The SHA is now read from the **history** when the checkpoint commit is
+  skipped: the newest commit whose subject **starts with** `[task-<id>]` —
+  the same criterion the empty-diff gate uses, so the two answers about one
+  commit cannot disagree.  The tag has to START the first line: a tag that
+  appears only in the body, or as the beginning of a longer id, does not
+  count.  When there is no such commit nothing is written — HEAD is not a
+  guess, it is somebody else's commit.  A repository that cannot be read, a
+  `git log` that fails or times out, and a subject that is not valid UTF-8
+  all mean "no such commit": the writeback is best effort, and it never
+  turns a delivered task into a failed one.  `_commit_task_changes` itself,
+  and the condition that skips the checkpoint commit, are unchanged.
+
+- **Reading a task's commit SHA no longer spawns git for a directory that is
+  not a repository (`backend/agent.py`).**
+  Taking the task's commit SHA out of the history means running `git log` — and
+  the lookup used to run it in every directory it was handed, including one that
+  is not a repository at all.  `git log` there answers "fatal: not a git
+  repository", the answer is discarded, and the only lasting effect is a
+  process started for nothing.
+  On 2026-12-26 that showed up where it matters: the capacity-wait
+  integration test counts every process the retry loop starts, to prove that a
+  provider coming back costs a wait and a re-ask and nothing else.  The
+  `git log` appeared in that count and broke the assertion.
+  The lookup now asks the file system first — `(project_dir / ".git").exists()`
+  — and answers "no commit" for a directory that is not a repository root
+  without starting anything.  A worktree's `.git` is a file rather than a
+  directory, so the check accepts both, and a real PDT `project_dir` is always
+  a repository or a worktree root.  The answer is the same as before; only the
+  process is gone.
 
 - **A base-drift merge repair task is no longer capped: while the conflict or
   the merge audit is unresolved, the round writes the next repair task
