@@ -30,9 +30,21 @@ The fix
 question from the gate: "did this change come in with a merge, or did
 the task write it?"  A path is only excused when the upstream side
 really changed it since the branch point **and** its content is still
-exactly the upstream parent's content.  The task's own edit on top of
-the merge differs from the upstream parent, so it stays in the change
-set and is judged exactly as before.
+exactly what the **merge commit** produced for it.  The task's own
+edit on top of the merge differs from the merge commit, so it stays in
+the change set and is judged exactly as before.
+
+The merge commit — not the upstream parent — is the right yardstick,
+because the merge commit is what the merge *made*.  A file **both**
+sides changed is not the upstream parent's content: it is the blend
+``git merge`` produced out of the two sides, and that blend is the
+merge's own work.  Measured against the upstream parent, the blend
+looked like the task's overstep: the task was failed for a merge it was
+asked to make, and the rollback put the file back to its pre-merge
+content while ``HEAD`` stayed on the merge commit — a working tree out
+of step with its own history.  The three shapes the merge commit
+produced all count as inherited: the upstream's own change, the blend
+of a file both sides changed, and a conflict the merge resolved.
 
 Why every test that drives the gate needs a negative control
 -------------------------------------------------------------
@@ -82,6 +94,21 @@ UPSTREAM_ONLY = "upstream_only.py"
 #: A file the upstream branch added and the task never declared.
 UPSTREAM_NEW = "upstream_new.py"
 
+#: A file **both** branches changed, without conflicting — git merges
+#: the two changes into a blend that is neither side's content.
+BOTH_SIDES = "both_sides.py"
+
+#: The content of :data:`BOTH_SIDES` at the three points of the
+#: fixture.  Each side changes a **different** line, so ``git merge``
+#: blends them automatically instead of conflicting — the file has to
+#: merge cleanly, or the fixture is not the accident it claims to be.
+BOTH_SIDES_BASE = "base\nshared\ntail\n"
+BOTH_SIDES_UPSTREAM = "upstream change\nshared\ntail\n"
+BOTH_SIDES_FEAT = "base\nshared\nfeat change\n"
+
+#: What the merge produces out of the two sides' changes.
+BOTH_SIDES_MERGED = "upstream change\nshared\nfeat change\n"
+
 #: The task id the plan uses for a base-drift conflict repair task.
 TASK_ID = "repair-97"
 
@@ -102,6 +129,9 @@ def _merge(repo: Path, branch: str, message: str) -> None:
 
     The merge is expected to conflict — that is the situation the
     fixture is about, and ``git merge`` exits non-zero when it does.
+    The conflict is expected on :data:`CONFLICT` **and nowhere else**:
+    the file both sides changed has to merge automatically, or the
+    fixture is not the accident it claims to be.
     """
     result = subprocess.run(
         ["git", "merge", branch, "-m", message],
@@ -113,6 +143,15 @@ def _merge(repo: Path, branch: str, message: str) -> None:
     assert result.returncode != 0, (
         "the fixture must produce a conflict on "
         f"{CONFLICT}: git merge said {result.stdout.strip()}"
+    )
+    conflicted = [
+        line.strip()
+        for line in _git(repo, "diff", "--name-only", "--diff-filter=U").splitlines()
+        if line.strip()
+    ]
+    assert conflicted == [CONFLICT], (
+        f"only {CONFLICT} may conflict in this fixture; git also "
+        f"conflicted on {conflicted}"
     )
 
 
@@ -146,13 +185,15 @@ def _build_repo(root: Path) -> None:
 
     * the base commit holds the files both branches start from;
     * the ``upstream`` branch holds the upstream's own work — one file
-      changed, one file added, and a conflicting edit to the declared
-      file;
+      changed, one file added, a conflicting edit to the declared
+      file, and its own edit to the file both sides change;
     * the current branch holds **our** work — a conflicting edit to the
-      declared file.  That commit is the attempt's baseline.
+      declared file, and our own edit to the same both-sides file.
+      That commit is the attempt's baseline.
     """
     (root / CONFLICT).write_text("base\n", encoding="utf-8")
     (root / UPSTREAM_ONLY).write_text("base\n", encoding="utf-8")
+    (root / BOTH_SIDES).write_text(BOTH_SIDES_BASE, encoding="utf-8")
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "base")
 
@@ -160,11 +201,13 @@ def _build_repo(root: Path) -> None:
     (root / CONFLICT).write_text("upstream conflict\n", encoding="utf-8")
     (root / UPSTREAM_ONLY).write_text("upstream changed\n", encoding="utf-8")
     (root / UPSTREAM_NEW).write_text("new\n", encoding="utf-8")
+    (root / BOTH_SIDES).write_text(BOTH_SIDES_UPSTREAM, encoding="utf-8")
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "upstream work")
 
     _git(root, "checkout", "-q", "-")
     (root / CONFLICT).write_text("feat conflict\n", encoding="utf-8")
+    (root / BOTH_SIDES).write_text(BOTH_SIDES_FEAT, encoding="utf-8")
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "feat work")
 
@@ -230,14 +273,51 @@ def test_the_merge_is_not_blamed_for_the_files_it_brought_in(merged_repo):
     )
 
 
-def test_the_inherited_set_names_the_upstream_files_and_not_the_conflict(
-    merged_repo,
-):
+def test_a_file_both_sides_changed_is_the_merge_s_own_work(merged_repo):
+    """The merge's blend is the merge's work, not the task's overstep.
+
+    Both branches changed ``both_sides.py`` without conflicting, so
+    ``git merge`` blended the two changes into content that is neither
+    the upstream parent's nor this branch's.  That blend is what the
+    merge commit produced, so it is inherited: the task never opened
+    the file, and the gate must not fail the task for it.
+    """
+    repo, baseline = merged_repo
+    agent = _make_agent(repo)
+    task = _make_task()
+
+    content = (repo / BOTH_SIDES).read_text(encoding="utf-8")
+    assert content == BOTH_SIDES_MERGED, (
+        "the fixture must produce git's blend of the two sides' changes, "
+        f"not {content!r}"
+    )
+
+    changed = agent._changed_paths_since(task, baseline)
+    inherited = agent._paths_inherited_from_merge(task, baseline, changed)
+
+    assert BOTH_SIDES in inherited, (
+        "a file both sides changed was not recognised as the merge's "
+        f"own content: {inherited}"
+    )
+
+    excess = agent._undeclared_writes_this_attempt(task, baseline)
+
+    assert excess == [], (
+        "a file both sides changed was judged as this task's undeclared "
+        f"writes: {excess}"
+    )
+
+
+def test_the_inherited_set_names_what_the_merge_commit_produced(merged_repo):
     """The filter separates "came in with the merge" from "the task wrote it".
 
-    The upstream's own changed and added files are inherited.  The
-    conflicting file is not: the task resolved it, so its content is
-    the task's own and not the upstream parent's.
+    The upstream's own changed and added files are inherited, and so is
+    the file both sides changed — all three are what the merge commit
+    produced.  The conflicting file is inherited too: the merge commit
+    carries the resolution the task committed together with the merge,
+    and the working tree still holds that content, so the file is the
+    merge's rather than an overstep.  What the task wrote *after* the
+    merge is not inherited — the negative control below pins that.
     """
     repo, baseline = merged_repo
     agent = _make_agent(repo)
@@ -248,10 +328,38 @@ def test_the_inherited_set_names_the_upstream_files_and_not_the_conflict(
 
     assert UPSTREAM_ONLY in inherited, inherited
     assert UPSTREAM_NEW in inherited, inherited
-    assert CONFLICT not in inherited, (
-        "the resolved conflict is the task's own content, not the "
-        "upstream parent's"
+    assert BOTH_SIDES in inherited, inherited
+    assert CONFLICT in inherited, (
+        "the resolved conflict is what the merge commit produced, so it "
+        "stays inherited until the task edits it again"
     )
+
+
+def test_the_task_own_edit_on_the_resolved_conflict_is_not_inherited(
+    merged_repo,
+):
+    """Editing the conflict file after the merge is the task's own write.
+
+    The conflict file is inherited while it still holds the merge
+    commit's content.  The moment the task edits it on top of the
+    merge, it is the task's content again.
+    """
+    repo, baseline = merged_repo
+    (repo / CONFLICT).write_text("resolved again\n", encoding="utf-8")
+    agent = _make_agent(repo)
+    task = _make_task()
+    changed = agent._changed_paths_since(task, baseline)
+
+    inherited = agent._paths_inherited_from_merge(task, baseline, changed)
+
+    assert CONFLICT not in inherited, (
+        "the task's own edit on top of the merge was excused: "
+        f"{inherited}"
+    )
+    # The file is declared, so the gate does not call it undeclared —
+    # it is simply no longer the merge's own content.
+    excess = agent._undeclared_writes_this_attempt(task, baseline)
+    assert CONFLICT not in excess, excess
 
 
 def test_the_inheritance_is_logged(merged_repo):
@@ -296,6 +404,53 @@ def test_the_task_own_edit_on_a_merged_file_is_still_undeclared(merged_repo):
     # The file the task did NOT touch is still excused — the filter
     # excuses the path, not the whole merge.
     assert UPSTREAM_NEW not in excess, excess
+
+
+def test_the_task_own_edit_on_a_file_both_sides_changed_is_still_undeclared(
+    merged_repo,
+):
+    """Editing the merge's blend on top of the merge is the task's write.
+
+    The blend is inherited while it is still what the merge commit
+    produced.  An edit on top of it — in the working tree, not yet
+    committed — is the task's own write, and the gate has to say so.
+    """
+    repo, baseline = merged_repo
+    (repo / BOTH_SIDES).write_text("the task's own edit\n", encoding="utf-8")
+    agent = _make_agent(repo)
+    task = _make_task()
+
+    excess = agent._undeclared_writes_this_attempt(task, baseline)
+
+    assert BOTH_SIDES in excess, (
+        "the task's own edit on top of a both-sides-changed file was "
+        f"excused: {excess}"
+    )
+
+
+def test_the_task_own_commit_on_a_file_both_sides_changed_is_still_undeclared(
+    merged_repo,
+):
+    """Same rule when the task's edit is committed and the tree is clean.
+
+    A clean working tree is not evidence that nobody wrote: the edit
+    can be committed.  The comparison is against the merge commit, so a
+    commit made after the merge still differs from it and the path is
+    the task's own write.
+    """
+    repo, baseline = merged_repo
+    (repo / BOTH_SIDES).write_text("the task's own edit\n", encoding="utf-8")
+    _git(repo, "add", BOTH_SIDES)
+    _git(repo, "commit", "-q", "-m", f"[task-{TASK_ID}] my own edit")
+    agent = _make_agent(repo)
+    task = _make_task()
+
+    excess = agent._undeclared_writes_this_attempt(task, baseline)
+
+    assert BOTH_SIDES in excess, (
+        "the task's own commit on top of a both-sides-changed file was "
+        f"excused: {excess}"
+    )
 
 
 def test_the_task_own_edit_on_a_file_the_merge_added_is_still_undeclared(

@@ -2830,14 +2830,36 @@ and this project adheres to
   merge it was asked to make, and the rollback then checked the upstream's
   files back to the baseline content while `HEAD` stayed on the merge
   commit, leaving the working tree out of step with its own history.
-  **Only content that is still the upstream parent's content is excused.**
+  **Only content that is still what the merge commit produced is excused.**
   A path leaves the change set only when the upstream side of the merge
   really changed it since the branch point — the two sides are told apart
   with `git merge-base --is-ancestor`, and the upstream's own changes are
   collected with the merge base as the other end — *and* its content in
-  the working tree is exactly the upstream parent's (`git diff --quiet`).
-  The task's own edit on top of the merge differs from the upstream
-  parent, so it stays in the change set and is judged exactly as before.
+  the working tree is exactly what the merge commit produced
+  (`git diff --quiet`). The task's own edit on top of the merge differs
+  from the merge commit, so it stays in the change set and is judged
+  exactly as before.
+
+- **A file both sides changed is the merge's own work, not the task's
+  undeclared write (`backend/agent.py`).**
+  The merge-inheritance filter measured a path against the **upstream
+  parent**, so it excused the upstream's own content and nothing else. A
+  file that *both* sides changed is neither the upstream parent's nor
+  this branch's: `git merge` blends the two changes into content that is
+  the merge's own work. Measured against the upstream parent, that blend
+  looked like the task's overstep — the task was failed for a merge it
+  was asked to make, and the rollback put the file back to its pre-merge
+  content while `HEAD` stayed on the merge commit, leaving the working
+  tree out of step with its own history.
+  `_paths_inherited_from_merge` now measures the working tree against the
+  **merge commit** itself (`git diff --quiet`), so everything the merge
+  produced is inherited: the upstream's own change, the blend of a file
+  both sides changed, and a conflict the merge resolved.
+  `_undeclared_writes_this_attempt` therefore no longer reports a
+  both-sides-changed file as the task's write. What the task wrote
+  **after** the merge — in the working tree or committed — still differs
+  from the merge commit, so it stays in the change set and is judged
+  exactly as before.
 
 ### Temporary-artefact reclamation
 
