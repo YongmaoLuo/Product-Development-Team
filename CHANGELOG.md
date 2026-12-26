@@ -561,6 +561,26 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A base-drift merge repair task is no longer capped: while the conflict or
+  the merge audit is unresolved, the round writes the next repair task
+  (`backend/verification_agent.py`, `backend/merge_audit.py`,
+  `backend/failure_review.py`).**
+  The cap was ten merge tasks per plan.  A plan whose merge tasks kept
+  failing stopped there: the round wrote **no** repair task, the verification
+  loop was handed no task id, and the plan sat in `base_drift_conflicts` with
+  nobody asked to resolve the conflict — the round stopped because the *count*
+  was spent, not because the conflict was.  On 2026-12-26 a plan died exactly
+  that way: the merge audit failed, the budget was 10/10, and the round
+  stopped with `base_drift_conflicts`.
+  The cap is gone on both paths.  A merge task that **failed** gets a new task
+  under a new id; a merge the audit **rejected** gets a new audit-repair task,
+  numbered "第 K 次" so the dispatcher does not read it as a repeat of an
+  earlier one.  The number of merge tasks the plan already has is still read —
+  it is what numbers that title — but it no longer decides anything.
+  `attempts_exhausted` is therefore no longer produced.  Reports written
+  before this change still carry it, and `backend/failure_review.py` still
+  reads them: an old plan's report has to stay readable.
+
 - **Cross-round reuse now takes its conclusions from the previous round only,
   and "this round's own conclusion" is answered by the round's identity rather
   than by its number (`backend/verification_executor.py`,

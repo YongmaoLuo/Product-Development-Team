@@ -398,6 +398,21 @@
 
 ### 判定语义变更
 
+- **base drift 合并修复任务不再有次数上限：冲突或合并审计没解决，验证轮就继续写
+  下一条修复任务（`backend/verification_agent.py`、`backend/merge_audit.py`、
+  `backend/failure_review.py`）。**
+  上限是每个计划十条合并任务。合并任务一直失败的计划就停在那儿：这一轮**没有**写
+  修复任务，验证循环拿不到任务 id，计划卡在 `base_drift_conflicts`，而那个冲突从来
+  没人被要求去解决 —— 停下来的原因是**次数用完**，不是冲突被解决了。2026-12-26 就
+  有一个计划这样死的：合并审计没过，预算 10/10 用完，这一轮以 `base_drift_conflicts`
+  结束。
+  两条路的上限都去掉了。**失败**的合并任务会拿到一条新任务（新 id）；被审计**否决**
+  的合并会拿到一条新的审计修复任务，标题带「第 K 次」，派发器才不会把它当成上一条
+  的重复。计划已有的合并任务数仍然会被读 —— 它是那个标题的编号来源 —— 但它不再
+  决定任何事。
+  因此 `attempts_exhausted` 不再产生。改动之前写的报告还带着它，
+  `backend/failure_review.py` 仍然读它：旧计划的报告必须还读得懂。
+
 - **跨轮复用现在只从「上一轮」取结论，「本轮已有的结论」也改由这一轮的**身份**
   回答，而不是由它的轮次号回答（`backend/verification_executor.py`、
   `backend/verification_round_scope.py`、`backend/verification_worker.py`、

@@ -39,18 +39,17 @@ writer acts on the state:
   queued or running, it *will* be dispatched.  Its id is handed back to
   the loop and no second row is written;
 * a task that is ``failed`` is **dead** but the conflict is not: a new
-  task is written for it, unless the plan has already had
-  :data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS` merge tasks.  That bound is
-  what keeps a conflict nobody can resolve from producing a new task
-  every round forever;
+  task is written for it.  There is **no** attempt budget (2026-12-26):
+  as long as the conflict is unresolved, the round writes the next
+  repair task;
 * no open task at all — a new task is written, as before.
 
 The properties pinned here:
 
 * a pending row is **handed back** — the same id, no second row;
 * a running row is **handed back** — the same id, no second row;
-* a failed row gets a **bounded** retry — a new row, and a new row only
-  while the attempt budget lasts;
+* a failed row gets a **retry** — a new row, however many merge tasks
+  the plan already had;
 * a completed row allows a new task;
 * another plan's row does not block this plan (negative control);
 * with no prior row the task *is* created (positive control — the cases
@@ -153,6 +152,39 @@ def _stub_conflict(monkeypatch, report=None) -> None:
     )
 
 
+def _audit_report() -> dict:
+    """A base-drift-shaped report carrying a **failed merge audit**.
+
+    The merge was finished and wrong — the audit says so — so the
+    report is the base-drift shape with the audit's own payload
+    attached.  That payload is what tells the writer this is an audit
+    repair (a differently titled task, numbered "第 K 次").
+    """
+    return {
+        "status": STATUS_CONFLICTS,
+        "base_ref": "origin/main",
+        "base_sha": "abc1234",
+        "behind": 2,
+        "ahead": 0,
+        "conflict_files": [{"path": "app.py", "conflict_blocks": 0}],
+        "merge_audit": {
+            "merge_sha": "abcdef1234567890",
+            "parents": ["p1", "p2"],
+            "base": "abc1234",
+            "head": "head1",
+            "verdict": "fail",
+            "reason": "review_failed",
+            "summary": "the merge replaced a curated list",
+            "files": [{
+                "path": "app.py",
+                "category": "synthesized",
+                "problems": ["the result is content neither side wrote"],
+                "evidence": "diff base→result has 1261 entries",
+            }],
+        },
+    }
+
+
 def _use_db(tmp_path: Path, monkeypatch) -> Path:
     """Point the state database at a throwaway file for this test."""
     db_path = tmp_path / "state.db"
@@ -238,15 +270,14 @@ def test_pending_row_is_handed_back(monkeypatch, tmp_path):
     assert len(_base_drift_rows(db_path, PLAN_ID)) == 1
 
 
-def test_failed_row_gets_a_bounded_retry(monkeypatch, tmp_path):
+def test_failed_row_gets_a_retry(monkeypatch, tmp_path):
     """A failed merge row is dead — the conflict still needs a task.
 
     A failed merge is not a finished merge: the conflict is still there
-    and still needs resolving.  Re-dispatching it *every* round with a
-    new id is what turned one stuck conflict into an endless stream of
-    them, so the retry is **bounded**
-    (:data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS`).  This plan has had one
-    merge task, so it gets another one — and only one.
+    and still needs resolving.  Re-dispatching it under a new id is what
+    turns one stuck conflict into a stream of them, so the retry is
+    written **once per round** — this plan has had one merge task, so it
+    gets another one.
     """
     db_path = _use_db(tmp_path, monkeypatch)
     _seed_base_drift_row(db_path, PLAN_ID, PRIOR_TASK_ID, "failed")
@@ -508,16 +539,14 @@ def test_pending_task_is_handed_back_and_no_second_row_is_written(
     assert verification_loop._base_drift_round_action(blocked) == "repair"
 
 
-def test_failed_task_is_retried_while_the_attempt_budget_lasts(
-    monkeypatch, tmp_path,
-):
-    """A merge that *failed* gets a new task — a bounded number of times.
+def test_failed_task_is_retried(monkeypatch, tmp_path):
+    """A merge that *failed* gets a new task.
 
     The failed row is dead: the executor is done with it and it will
     never run again.  The conflict it was written for is still there, so
-    the plan gets a **new** task under a new id.  The retry is bounded by
-    :data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS`, so a conflict nobody can
-    resolve cannot produce a new task every round forever.
+    the plan gets a **new** task under a new id.  There is no attempt
+    budget (2026-12-26) — this is the case with one prior task, and the
+    cases below are the ones with twelve.
     """
     _stub_plan_rows(monkeypatch, {"repair-01": _base_drift_row("failed")})
     written = _stub_writes(monkeypatch)
@@ -532,28 +561,25 @@ def test_failed_task_is_retried_while_the_attempt_budget_lasts(
     assert verification_loop._base_drift_round_action(blocked) == "repair"
 
 
-def test_failed_task_is_not_retried_past_the_attempt_budget(
+def test_a_plan_with_twelve_failed_merges_still_gets_a_task(
     monkeypatch, tmp_path,
 ):
-    """Past the budget the plan stops — and that is the *only* way it stops.
+    """Twelve failed merges and the round still writes a task — no budget.
 
-    The plan has had as many merge tasks as the budget allows.  One
-    more would be the endless stream the guard exists to stop, so the
-    round writes nothing and hands the loop no task id — and the loop
-    stops the plan with ``base_drift_conflicts``.  This is the
-    deliberate, bounded end of the road; every other state keeps the
-    plan moving.
-
-    The rows are generated from the constant, not written out by hand:
-    the bound is the thing under test, and a literal list of rows would
-    quietly pin the bound to whatever number it had when this test was
-    written.
+    This is the contract of 2026-12-26: there is **no** upper bound on
+    how many base-drift merge tasks a plan may have.  The old bound (ten)
+    stopped the round here: no task was written, the loop was handed no
+    task id, and the plan sat in ``base_drift_conflicts`` with nobody
+    asked to resolve the conflict.  The number of rows is written out by
+    hand — the property under test is that *any* number of prior rows
+    still produces a task, so pinning it to the constant that used to
+    exist would pin it to nothing at all.
     """
     rows = {
         f"repair-{i:02d}": _base_drift_row("failed")
-        for i in range(1, verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS + 1)
+        for i in range(1, 13)
     }
-    assert len(rows) == verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS
+    assert len(rows) == 12
     _stub_plan_rows(monkeypatch, rows)
     written = _stub_writes(monkeypatch)
 
@@ -562,47 +588,100 @@ def test_failed_task_is_not_retried_past_the_attempt_budget(
 
     blocked = orch._run_base_drift_preflight()
 
-    assert written == []
-    assert "base_drift_repair_task_id" not in blocked
-    assert verification_loop._base_drift_round_action(blocked) == "stop"
+    assert [task["id"] for _plan_id, task in written] == ["repair-13"]
+    assert blocked["base_drift_repair_task_id"] == "repair-13"
+    assert verification_loop._base_drift_round_action(blocked) == "repair"
 
 
-def test_exhausted_budget_says_why_in_the_report(monkeypatch, tmp_path):
-    """The refusal is a fact the report carries — not a silence.
+def test_the_writer_returns_a_task_id_past_ten_attempts(monkeypatch, tmp_path):
+    """The writer itself hands back a task id past ten attempts.
 
-    A round that stops without a task used to say nothing about why:
-    the failure review fell back to "re-run the verification", which
-    for a plan whose attempt budget is spent is advice that cannot
-    work.  The blocked report therefore carries the reason
-    (``attempts_exhausted``) and names it in the summary — inside the
-    300 characters the failure review reads the first paragraph in.
+    The case above drives the whole preflight; this one drives the
+    writer directly, with a report that names a conflicting file and a
+    plan that already carries twelve failed merge rows.  The writer's
+    answer is the task id — not ``None`` — which is what the loop needs
+    to dispatch the repair at all.
     """
     rows = {
         f"repair-{i:02d}": _base_drift_row("failed")
-        for i in range(1, verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS + 1)
+        for i in range(1, 13)
     }
     _stub_plan_rows(monkeypatch, rows)
-    _stub_writes(monkeypatch)
+    written = _stub_writes(monkeypatch)
+
+    orch = _orchestrator(tmp_path)
+
+    task_id = orch._persist_base_drift_repair_task(_report())
+
+    assert task_id == "repair-13"
+    assert [task["id"] for _plan_id, task in written] == ["repair-13"]
+    assert orch._last_base_drift_repair_declined is None
+
+
+def test_the_audit_path_writes_a_task_past_ten_attempts(monkeypatch, tmp_path):
+    """The audit path writes a task too — twelve attempts or not.
+
+    The audit failure is a repair like any other: the merge was
+    finished and **wrong**, so somebody has to go and fix the tree.
+    That path had a budget gate of its own, and past it the writer
+    answered ``None`` — the loop then stopped the plan with the merge
+    still wrong and nobody asked to fix it.  Since 2026-12-26 the
+    writer answers with a task id, and the attempt number (the count
+    plus one) rides on the title.
+    """
+    rows = {
+        f"repair-{i:02d}": _base_drift_row("failed")
+        for i in range(1, 13)
+    }
+    _stub_plan_rows(monkeypatch, rows)
+    written = _stub_writes(monkeypatch)
+
+    orch = _orchestrator(tmp_path)
+
+    task_id = orch._persist_base_drift_repair_task(_audit_report())
+
+    assert task_id == "repair-13"
+    assert [task["id"] for _plan_id, task in written] == ["repair-13"]
+    assert "第 13 次" in written[0][1]["title"], written[0][1]["title"]
+    assert orch._last_base_drift_repair_declined is None
+
+
+def test_a_past_ten_attempts_round_reports_no_budget_refusal(
+    monkeypatch, tmp_path,
+):
+    """Past ten attempts the report carries a task, not a budget refusal.
+
+    The refusal used to be a fact the report carried: a round that
+    stopped without a task said nothing about why, and the failure
+    review fell back to "re-run the verification" — advice that cannot
+    work for a plan whose budget was spent.  Since 2026-12-26 there is
+    no budget to spend, so the round writes the task and the report
+    says so: no decline reason, no "attempts"/"limit" in the summary.
+    """
+    rows = {
+        f"repair-{i:02d}": _base_drift_row("failed")
+        for i in range(1, 13)
+    }
+    _stub_plan_rows(monkeypatch, rows)
+    written = _stub_writes(monkeypatch)
 
     orch = _orchestrator(tmp_path)
     _stub_conflict(monkeypatch)
 
     blocked = orch._run_base_drift_preflight()
 
-    declined = blocked["base_drift_conflicts"]["base_drift_repair_task_declined"]
-    assert declined == {
-        "reason": "attempts_exhausted",
-        "attempts": verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS,
-        "limit": verification_agent.MAX_BASE_DRIFT_MERGE_ATTEMPTS,
-    }
-    assert "base_drift_repair_task_id" not in blocked
-    assert "base_drift_repair_task_id" not in blocked["base_drift_conflicts"]
+    assert [task["id"] for _plan_id, task in written] == ["repair-13"]
+    assert blocked["base_drift_repair_task_id"] == "repair-13"
+    assert (
+        "base_drift_repair_task_declined"
+        not in blocked["base_drift_conflicts"]
+    )
 
     summary = blocked["summary"]
     first_paragraph = summary.split("\n\n")[0]
     assert len(first_paragraph) <= 300, summary
-    assert "attempts" in first_paragraph, summary
-    assert "limit" in first_paragraph, summary
+    assert "attempts" not in first_paragraph, summary
+    assert "limit" not in first_paragraph, summary
 
 
 def test_a_written_task_leaves_no_decline_behind(monkeypatch, tmp_path):
@@ -639,12 +718,9 @@ def test_the_field_plan_with_five_failed_merges_still_gets_a_task(
     The plan ``20261210-refiner-dep-graph-convergence`` carried **five**
     base-drift merge tasks when its round was blocked, and a budget of
     three stopped it there: the round refused to write a repair task, the
-    plan failed, and the failure review never said why.  The budget is
-    ten now, so that plan's state is still worth retrying.
-
-    This is the floor the budget has to clear, so the constant itself is
-    pinned here and not only through the budget test above (which reads
-    whatever the constant happens to be).
+    plan failed, and the failure review never said why.  Since 2026-12-26
+    there is no budget at all, so that plan's state — and every state past
+    it — is still worth retrying.
     """
     rows = {
         f"repair-{i:02d}": _base_drift_row("failed")

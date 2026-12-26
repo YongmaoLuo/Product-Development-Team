@@ -732,6 +732,8 @@ def _base_drift_suggestion(sources: FailureSources) -> str:
     if task_id:
         return f"建议修复：合并 {base_ref} 冲突（{file_count} 个文件，任务 {task_id}）"
     if str(declined.get("reason") or "") == "attempts_exhausted":
+        # 历史报告兼容：2026-12-26 起新代码不再产生这个 reason（base-drift
+        # 合并修复任务不再有次数上限），但旧计划的报告还留在盘上，仍要读得懂。
         return (
             f"base 漂移合并冲突：{base_ref} 冲突 {file_count} 个文件；"
             f"未自动建修复任务（已尝试 {declined.get('attempts')} 次，"

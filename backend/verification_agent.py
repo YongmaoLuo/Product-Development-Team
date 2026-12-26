@@ -601,34 +601,9 @@ def persist_conflict_repair_task(
 TERMINAL_TASK_STATUSES = frozenset({"completed", "skipped", "voided"})
 
 
-#: How many base-drift merge tasks one plan may get before the plan is
-#: allowed to give up on the conflict.
-#:
-#: The bound exists because both extremes are broken.  **Unbounded**
-#: re-dispatch is the loop this module's guard was built to stop: every
-#: round writes a *new* task id for the *same* conflict, so a conflict
-#: nobody can resolve produces a fresh task forever and the plan never
-#: converges — it just churns.  **No** re-dispatch at all is the other
-#: extreme and is just as broken: one SIGTERM (or one executor crash)
-#: between the merge's start and its end leaves a ``failed`` row behind,
-#: the guard reads that row as "a merge is already in flight", the round
-#: gets no task id, and the plan is dead in ``base_drift_conflicts``
-#: forever with a conflict nobody is even asked to resolve.  That is
-#: exactly what happened in the field on 2026-11-12.
-#:
-#: Ten attempts is enough for the failures that are worth another try
-#: (a transient executor crash, a base that moved again mid-merge) and
-#: for a plan whose base drifts several times over a long run, while
-#: still few enough that a genuinely unresolvable conflict stops
-#: burning rounds.
-#:
-#: 2026-12-22: three was too tight in the field.  A plan that met the
-#: same base drift across several rounds — each merge attempt dying
-#: with the conflict still there — burned the whole budget in three
-#: rounds and was then called unresolvable, with nobody told why.  The
-#: bound stays (an unbounded retry is the endless stream this guard
-#: exists to stop); only its size moves.
-MAX_BASE_DRIFT_MERGE_ATTEMPTS = 10
+# 2026-12-26: there is **no** upper bound on how many base-drift merge
+# tasks one plan may get — as long as a conflict, or a merge the audit
+# rejected, is unresolved, the round writes the next repair task.
 
 
 #: The blocked report's ``summary`` is the **first paragraph** the
@@ -709,8 +684,7 @@ def find_open_base_drift_merge_task(
       task, the loop just has to dispatch it again;
     * a task that is ``failed`` is **dead** — the executor is done with
       it and it will never run again, but the conflict it was written
-      for is still there.  That one wants a *new* task, under a new id,
-      with the number of attempts bounded.
+      for is still there.  That one wants a *new* task, under a new id.
 
     A plan can carry both (a running merge and an earlier failure of
     the same conflict).  The running one wins: it is the one the
@@ -850,8 +824,10 @@ def count_base_drift_merge_tasks(
 
     Every base-drift merge task of the plan counts, whatever its
     status: a completed one, a failed one, a running one.  The number
-    is what bounds the retries — see
-    :data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS`.
+    is **not** a budget — since 2026-12-26 there is no bound on how
+    many merge tasks a plan may get.  It is what numbers the audit
+    repair task ("第 K 次"), so the dispatcher does not read a new
+    audit repair as a repeat of an earlier one.
 
     The rows are told apart the same way the guard tells them apart:
     by :attr:`base_drift.BASE_DRIFT_VP_ID`, the marker
@@ -916,7 +892,7 @@ def has_open_base_drift_merge_task(
       conflict is still there.  The guard reports it as open, and
       :meth:`Orchestrator._persist_base_drift_repair_task` decides what
       to do about it (hand an alive task back, or re-dispatch a dead one
-      under a bounded number of attempts).
+      under a new id).
     * ``completed`` / ``skipped`` — the merge is over.  If the base
       moves again afterwards that is a *new* conflict, and it deserves
       a task of its own.
@@ -22278,16 +22254,7 @@ class Orchestrator:
         )
         middle: List[str] = []
         reason = str((declined or {}).get("reason") or "")
-        if reason == "attempts_exhausted":
-            # The count is never below the limit here (the branch is
-            # only reached when the budget is spent), so the plural is
-            # always the right one.
-            middle.append(
-                "No base-drift repair task was created: "
-                f"{(declined or {}).get('attempts')} merge attempts already "
-                f"used (limit {(declined or {}).get('limit')})."
-            )
-        elif reason:
+        if reason:
             middle.append(
                 f"No base-drift repair task was created (reason: {reason})."
             )
@@ -22381,10 +22348,9 @@ class Orchestrator:
           already working on is never allowed to finish;
         * the open task is ``failed``: it is **dead** — the executor is
           done with it — but the conflict is still there.  A new task is
-          written for it, under a new id, unless the plan has already
-          had :data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS` merge tasks.  That
-          bound is what keeps a conflict nobody can resolve from
-          producing a new task every round forever;
+          written for it, under a new id.  There is **no** attempt
+          budget (2026-12-26): as long as the conflict is unresolved,
+          the round writes the next repair task;
         * the plan has no open task: a new task is written, as before.
 
         The task's **id** is allocated, not written out: the plan's own
@@ -22401,19 +22367,16 @@ class Orchestrator:
 
         Returns the task id — the existing one when the plan already has
         a merge task that can still run — or ``None`` when there was
-        nothing to repair (the report names no conflicting file), the
-        task could not be built, or the plan exhausted its merge
-        attempts.
+        nothing to repair (the report names no conflicting file) or the
+        task could not be built or stored.
 
         **A refusal is a fact too.**  When no task is written, the
         reason is kept in ``self._last_base_drift_repair_declined``:
-        ``attempts_exhausted`` (the plan has already had
-        :data:`MAX_BASE_DRIFT_MERGE_ATTEMPTS` merge tasks), or the
-        branch that could not write the task.  The preflight puts that
-        reason in the blocked report and the failure review reads it
-        from there — a round that stops without a task has to say
-        **why** (2026-12-22: the attempt budget had run out, and the
-        report said nothing about it).
+        ``build_failed``, ``nothing_to_repair`` or ``persist_failed``.
+        The preflight puts that reason in the blocked report and the
+        failure review reads it from there — a round that stops without
+        a task has to say **why** (2026-12-22: the round stopped
+        without a task and the report said nothing about it).
 
         **A task that cannot be stored, or cannot be read back, returns
         ``None``** — not a task id.  The id is what the loop dispatches
@@ -22435,7 +22398,7 @@ class Orchestrator:
         # mistaken for this round's.  The preflight reads it right
         # after this call and puts it in the blocked report: a round
         # that stops without a task has to say **why** (2026-12-22: the
-        # attempt budget had run out, and the report said nothing about
+        # round stopped without a task and the report said nothing about
         # it).
         self._last_base_drift_repair_declined = None
         # The convergence guard.  What it finds decides what this round
@@ -22460,34 +22423,16 @@ class Orchestrator:
                 )
                 return existing_task_id
             # The task is dead (``failed``) but the conflict is not.
-            # Give it another chance, a bounded number of times: an
-            # unbounded retry is the loop this guard exists to stop, and
-            # no retry at all lets one crashed merge wedge the plan for
-            # good.
+            # Give it another chance: there is no attempt budget
+            # (2026-12-26), so an unresolved conflict always gets a new
+            # task.  The count is only read for the log line below.
             attempts = count_base_drift_merge_tasks(plan_id)
-            if attempts >= MAX_BASE_DRIFT_MERGE_ATTEMPTS:
-                logger.warning(
-                    "[base_drift] the plan %r has had %d base-drift merge "
-                    "attempts without resolving the conflict; stopping",
-                    plan_id,
-                    attempts,
-                )
-                # The budget is spent.  The reason travels with the
-                # blocked report, so the failure review can say what
-                # really happened instead of the fallback sentence.
-                self._last_base_drift_repair_declined = {
-                    "reason": "attempts_exhausted",
-                    "attempts": attempts,
-                    "limit": MAX_BASE_DRIFT_MERGE_ATTEMPTS,
-                }
-                return None
             logger.info(
                 "[base_drift] the plan %r's last merge task %s failed; "
-                "writing attempt %d of at most %d",
+                "writing attempt %d",
                 plan_id,
                 existing_task_id,
                 attempts + 1,
-                MAX_BASE_DRIFT_MERGE_ATTEMPTS,
             )
             # Fall through to the ordinary "write a new task" path.
         try:
@@ -22508,25 +22453,11 @@ class Orchestrator:
         audit_payload = self._base_drift_field(report, "merge_audit", None)
         attempt: Optional[int] = None
         if audit_payload:
+            # 审计失败的那条合并任务往往是被**正常完成**的（修复 agent 交了差，
+            # 事却没做对），所以这条路上每轮都会写一条新任务 —— 2026-12-26 起
+            # 这里**不再有尝试次数上限**：审计没通过就继续建修复任务，
+            # 由人接手的是「解不开」这件事，不是「次数用完」这件事。
             attempt = count_base_drift_merge_tasks(plan_id) + 1
-            # 审计的修复也是修复，重试必须有界。上面那段守卫只在「上一条合并
-            # 任务 failed」时看预算；审计失败的那条任务往往是被**正常完成**的
-            # （修复 agent 交了差，事却没做对），这条路上没有预算闸门 —— 于
-            # 是每一轮都会写一条新任务，永远停不下来。这里把预算闸门补上：
-            # 预算用完就不再写任务，阻断照旧（fail-closed），由人接手。
-            attempts = count_base_drift_merge_tasks(plan_id)
-            if attempts >= MAX_BASE_DRIFT_MERGE_ATTEMPTS:
-                logger.warning(
-                    "[merge_audit] the plan %r has had %d base-drift merge "
-                    "attempts without resolving the audited merge; stopping",
-                    plan_id, attempts,
-                )
-                self._last_base_drift_repair_declined = {
-                    "reason": "attempts_exhausted",
-                    "attempts": attempts,
-                    "limit": MAX_BASE_DRIFT_MERGE_ATTEMPTS,
-                }
-                return None
         try:
             task = base_drift.build_conflict_repair_task(
                 report,
@@ -23173,11 +23104,6 @@ class Orchestrator:
             middle.append(
                 "The independent auditor could not be reached, so the merge "
                 "is treated as unverified."
-            )
-        elif reason == merge_audit.REASON_ATTEMPTS_EXHAUSTED:
-            middle.append(
-                "No merge-audit repair task was created: the merge-attempt "
-                "budget is spent."
             )
         tail = (
             "Re-resolve the merge so both sides' intent survives, then let "
