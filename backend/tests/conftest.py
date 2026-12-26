@@ -975,6 +975,50 @@ def isolated_provider_state():
 
 
 # ---------------------------------------------------------------------------
+# The scheduler read model's cache isolation
+# ---------------------------------------------------------------------------
+#
+# ``GET /api/scheduler/state`` answers from a cache that lives in the
+# module: one document per (application, engine, partition), kept for
+# five seconds.  It is a module-level global, so it outlives the test
+# that filled it, and the document one test built is handed to the next
+# one.
+#
+# The cache used to hide that.  It dropped its document whenever the
+# fingerprint of the state database moved, and every test that writes to
+# the state database moves it — so a test that planted a decision and
+# read the read model back was answered with a document built *after*
+# its own write, and a test that ran after another one was answered
+# with the previous test's document.  The cache was doing the isolation
+# by accident.
+#
+# The read model is fresh by **age** now (see
+# ``routes.scheduler._scheduler_state_document``): the fingerprint of the
+# state is recorded in the entry, but it no longer decides whether the
+# document on hand is handed out.  So the leak is closed here — a test
+# starts with an empty cache and leaves an empty one behind.
+#
+# Only the tests that have loaded the backend's scheduler routes are
+# affected: a test that never imports them has no cache to isolate, and
+# a slimmed session that does not ship the backend package still runs.
+
+
+@pytest.fixture(autouse=True)
+def isolated_scheduler_state_cache():
+    """Every test starts with an empty scheduler read-model cache."""
+    routes_scheduler = sys.modules.get("routes.scheduler")
+    if routes_scheduler is None:
+        yield
+        return
+
+    routes_scheduler.invalidate_scheduler_state_cache()
+    try:
+        yield
+    finally:
+        routes_scheduler.invalidate_scheduler_state_cache()
+
+
+# ---------------------------------------------------------------------------
 # HITL persistence isolation
 # ---------------------------------------------------------------------------
 #

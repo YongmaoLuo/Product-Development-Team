@@ -666,6 +666,28 @@ def _apply_kind(document: Dict[str, Any], kind: str) -> Dict[str, Any]:
 # to hand out** (the cold start), and it is then handed the document that
 # rebuild produced rather than starting a second one.
 #
+# **How fresh a document is, is decided by the clock alone.**  A cached
+# entry also carries the fingerprint of the state it was built from, and
+# that fingerprint used to decide whether the document was handed out at
+# all: a document whose fingerprint had moved on was thrown away, and
+# the request that found it rebuilt the read model **in its own thread**
+# before it could answer.  That was the wrong question.  The state
+# database is one for the whole installation and it moves every second
+# while a verification round is running — so the fingerprint moved for
+# **every** plan, and every poll of every tab rebuilt the read model
+# synchronously.  On 2026-12-26, six tabs polling every five seconds
+# were six rebuilds at once, each holding a token of the 40-token thread
+# pool, and the plan's status, the plan's detail and even ``/health``
+# queued behind them: the detail page took tens of seconds to open.
+#
+# The write-after-read guarantee does **not** need the fingerprint.  Every
+# write path calls :func:`invalidate_scheduler_state_cache`, which empties
+# the cache and bumps its generation — so the read that follows a write
+# finds **no** entry, takes the cold path, and is answered by a rebuild
+# that reads the state *after* the write.  The write is visible in the
+# very next read because the cache was dropped, not because a fingerprint
+# moved.
+#
 # What the cache does **not** do: it does not change what the endpoint
 # answers.  The document is the same document, with the same keys and
 # the same values, and it is computed by the same code
@@ -718,8 +740,10 @@ class _SchedulerStateCacheEntry:
 
     The **fingerprint** is the state the document was built from.  It is
     read *after* the document was built, so it is the state the document
-    describes — and a request that finds a different fingerprint is
-    looking at a state this document does not describe.
+    describes.  It is a **record** and not a gate: it does not decide
+    whether the document is handed out (see
+    :func:`_scheduler_state_document`), because the fingerprint of the
+    state database moves every second while a verification round runs.
     """
 
     __slots__ = ("app", "document", "engine", "fingerprint", "stamp")
@@ -826,8 +850,15 @@ def _state_fingerprint() -> Tuple[Any, ...]:
     The read model is a function of the state, and the state lives in the
     **state database**: a plan's phase, its task rows, the open
     decisions, the scheduler's own queue and slots.  So the database is
-    part of the cache key — a request that finds the database changed is
-    not answered with the document that was made before the change.
+    fingerprinted, and the fingerprint is **recorded** in the cache
+    entry — it says which state the document on hand was built from.
+
+    It is a record and **not** a gate any more: a document is handed out
+    on the strength of its **age** alone (see
+    :func:`_scheduler_state_document`).  The database is one for the
+    whole installation, and it is written to every second while a
+    verification round runs — so a fingerprint that gated the cache
+    would have rebuilt the read model on every poll of every tab.
 
     Two numbers per file: when it was last written, and how big it is.
     The database is in WAL mode, so a commit lands in the ``-wal`` file
@@ -885,9 +916,10 @@ def _scheduler_state_cache_key(
     application and the engine: two applications, or two engines, must
     never be handed each other's read model.
 
-    The **state** is not part of the key but of the entry: a document
-    made from a state that has since changed is not handed out at all,
-    and the key of a document that is replaced is the key it replaces.
+    The **state** is not part of the key: the key is the *question* — the
+    read model of this application and this engine, in this partition —
+    and the state the document was built from is recorded in the entry.
+    A document that is replaced keeps the key it replaces.
     """
     return (id(app), id(engine), kind)
 
@@ -927,13 +959,36 @@ def _scheduler_state_document(request: Request, kind: str) -> Dict[str, Any]:
       for the rebuild that is already running and is handed **its**
       result.
 
-    And one more reason a document is not handed out: the **state has
-    changed**.  A document describes one state, and a document built from
-    a state that has since moved on describes a state that is not there
-    any more — so it is not handed out, and the request that arrives
-    builds a new one.  That rebuild is **synchronous**: the write that
-    changed the state has to be visible in the very next read, and a
-    document that is rebuilt in the background would break that.
+    **How fresh the document on hand is, is decided by the clock alone.**
+    The cached entry also carries the fingerprint of the state it was
+    built from, and that fingerprint does **not** decide whether the
+    document is handed out.  It used to, and that was the wrong
+    question: the fingerprint of the state database moves every second
+    while a verification round is running — the round writes to the
+    database, and the database is one for the whole installation, so it
+    moves for **every** plan, not only for the one being verified.  A
+    cache that dropped its entry whenever the fingerprint moved turned
+    every poll into a rebuild, and the request that found the moved
+    fingerprint rebuilt the read model **in its own thread**, before it
+    could answer.  On 2026-12-26, six tabs polling every five seconds
+    were six rebuilds at once, each holding a token of the 40-token
+    thread pool: the plan's status, the plan's detail and even
+    ``/health`` queued behind them, and the detail page took tens of
+    seconds to open.
+
+    **The write-after-read guarantee does not need the fingerprint.**
+    Every write path calls :func:`invalidate_scheduler_state_cache`,
+    which empties the cache and bumps its generation — so the read that
+    follows a write finds **no** entry, takes the cold path, and is
+    answered by a rebuild that reads the state *after* the write.  The
+    write is visible in the very next read because the cache was
+    dropped, not because a fingerprint moved.
+
+    A request that finds a rebuild of an **older generation** running
+    does not wait for it: that rebuild was started before an
+    invalidation, its document describes the state before the
+    invalidation, and the cache was emptied on purpose.  Such a request
+    is the leader itself and rebuilds.
 
     Every caller is handed its **own copy** of the document: the cached
     one is shared by every concurrent request, and a document that one
@@ -945,46 +1000,45 @@ def _scheduler_state_document(request: Request, kind: str) -> Dict[str, Any]:
 
     while True:
         with _SCHEDULER_STATE_CACHE_LOCK:
-            current = _state_fingerprint()
             entry = _SCHEDULER_STATE_CACHE.get(key)
             if entry is not None and not entry.belongs_to(app, engine):
                 entry = None
-            state_changed = False
-            if entry is not None and entry.fingerprint != current:
-                # The state has moved on since this document was built, so
-                # the document is about a state that is not there any more.
-                entry = None
-                state_changed = True
             if entry is not None:
                 age = _now() - entry.stamp
                 if age <= SCHEDULER_STATE_CACHE_TTL_SECONDS:
                     return copy.deepcopy(entry.document)
-                # The document has gone stale, but the state it describes
-                # has not changed: the old document goes out **now**, and
-                # one background thread rebuilds it.  The request does
-                # not wait for the rebuild, and it does not hold a token
-                # of the thread pool while it waits — the panel polls
-                # every five seconds, and a rebuild that takes longer
-                # than that would otherwise pile up requests that are
-                # all waiting for the same answer.
+                # The document has gone stale: the old document goes out
+                # **now**, and one background thread rebuilds it.  The
+                # request does not wait for the rebuild, and it does
+                # not hold a token of the thread pool while it waits —
+                # the panel polls every five seconds, and a rebuild
+                # that takes longer than that would otherwise pile up
+                # requests that are all waiting for the same answer.
+                #
+                # The fingerprint of the state is **not** consulted
+                # here: it moves every second while a verification
+                # round runs, and a request that rebuilt on every move
+                # was the pileup of 2026-12-26 all over again.
                 if _SCHEDULER_STATE_REBUILD.get(key) is None:
                     _start_background_rebuild(request, app, engine, kind, key)
                 return copy.deepcopy(entry.document)
 
             rebuild = _SCHEDULER_STATE_REBUILD.get(key)
-            if rebuild is not None and not state_changed:
-                # Nothing to hand out, and a rebuild is running: wait for
-                # it and take its result.
+            if (
+                rebuild is not None
+                and rebuild.generation == _SCHEDULER_STATE_CACHE_GENERATION
+            ):
+                # Nothing to hand out, and a rebuild of **this**
+                # generation is running: wait for it and take its result.
                 waiting = True
             else:
-                # This request is the one that rebuilds.  A rebuild that
-                # is already running is **not** waited for when the state
-                # has changed: its document describes the state before
-                # the change, and the write that changed it has to be
-                # visible in the very next read.
+                # This request is the one that rebuilds.  A rebuild left
+                # over from before an invalidation is **not** waited
+                # for: its document describes the state before the
+                # invalidation, and the cache was emptied on purpose.
                 waiting = False
                 rebuild = _SchedulerStateRebuild(
-                    _SCHEDULER_STATE_CACHE_GENERATION, current
+                    _SCHEDULER_STATE_CACHE_GENERATION, _state_fingerprint()
                 )
                 _SCHEDULER_STATE_REBUILD[key] = rebuild
 
@@ -1611,9 +1665,18 @@ _FAILURE_REVIEW_TITLE = "失败分析"
 # * **fresh** — the answer is handed out and nothing is read;
 # * **stale** — the answer is handed out **at once** and a thread of its
 #   own rebuilds it;
-# * **changed** — the plan's own state has moved on, so the answer is
-#   rebuilt by the request that found it: an answer that describes a
-#   state that is not there any more must not be handed out.
+# * **cold** — there is no answer at all, and the request that arrives
+#   builds one itself.
+#
+# **How fresh the answer is, is decided by the clock alone.**  The answer
+# also carries the fingerprint of what it was built from, and that
+# fingerprint does **not** decide whether the answer is handed out: it
+# used to, and that was the wrong question.  The fingerprint covers the
+# state database, which is one for the whole installation and is written
+# to every second while a verification round runs — so every poll of
+# every open card rebuilt the answer **synchronously** (7.5 seconds on
+# 2026-12-19), and the rebuilds piled up on the thread pool exactly like
+# the read model's did (2026-12-26).
 #
 # The key carries the plan's **directory** as well as its id: two
 # callers may name the same plan id in two different directories (the
@@ -1650,9 +1713,14 @@ def _plan_detail_fingerprint(plan_id: str) -> Tuple[Any, ...]:
 
     The **state database** is the state the routing row and the
     verification progress live in, and the **plan's own directory** is
-    where its files live — the failure review's sidecar among them.  A
-    change in either means the answer on hand describes a state that is
-    not there any more.
+    where its files live — the failure review's sidecar among them.
+
+    It is a **record** of what the answer on hand was built from, and it
+    is **not** a gate: the answer is handed out on the strength of its
+    **age** alone (see :func:`_scheduler_plan_detail_document`).  The
+    state database moves every second while a verification round runs,
+    and a fingerprint that gated the cache would have rebuilt the answer
+    on every poll.
 
     What it does **not** cover: the content of a file that is rewritten
     in place (the directory's own timestamp does not move when a file
@@ -1685,10 +1753,19 @@ def invalidate_plan_detail_cache() -> None:
 def _background_plan_detail_rebuild(
     plan_id: str,
     key: str,
-    fingerprint: Tuple[Any, ...],
     event: threading.Event,
 ) -> None:
     """Rebuild one plan's detail answer in a thread of its own.
+
+    The answer is put in the cache **whatever moved on while it was
+    being built**.  It used to be put there only when the fingerprint
+    was still the same — and the fingerprint covers the state database,
+    which is written to every second while a verification round runs.
+    So the rule threw away every answer built during a round: the card
+    froze on the answer it had, and every poll started another rebuild
+    that was thrown away in turn.  Freshness is the **age** of the
+    answer now (see :func:`_scheduler_plan_detail_document`), the same
+    way the read model's cache works.
 
     The rebuild's own mark is cleared **here**, whether the answer was
     built or not: a mark that outlives a failed rebuild would keep every
@@ -1709,46 +1786,57 @@ def _background_plan_detail_rebuild(
         with _PLAN_DETAIL_LOCK:
             if _PLAN_DETAIL_REBUILD.get(key) is event:
                 _PLAN_DETAIL_REBUILD.pop(key, None)
-                if (
-                    built
-                    and document is not None
-                    and _plan_detail_fingerprint(plan_id) == fingerprint
-                ):
-                    # The plan did not move on while the answer was
-                    # being built, so the answer is the answer for the
-                    # state that is there now.
-                    _PLAN_DETAIL_CACHE[key] = (_now(), document, fingerprint)
+                if built and document is not None:
+                    _PLAN_DETAIL_CACHE[key] = (
+                        _now(), document, _plan_detail_fingerprint(plan_id),
+                    )
         event.set()
 
 
 def _scheduler_plan_detail_document(plan_id: str) -> Any:
-    """The detail answer: the cached one when it is fresh, a new one when not."""
+    """The detail answer: the cached one when it is fresh, a new one when not.
+
+    **How fresh the answer is, is decided by the clock alone.**  The
+    answer also carries the fingerprint of what it was built from, and
+    that fingerprint does **not** decide whether the answer is handed
+    out.  It used to, and that was the wrong question: the fingerprint
+    covers the state database, which is one for the whole installation
+    and is written to every second while a verification round runs.  So
+    every poll of every open card found a moved fingerprint and rebuilt
+    the answer **in the request itself** — 7.5 seconds on 2026-12-19,
+    and a rebuild that outlasts the poll period piles up.
+
+    So the answer is handed out while it is within the TTL, and it is
+    rebuilt behind the request once it has gone stale.  A **cold**
+    cache — no answer at all, which is the start of the process — is the
+    only case that rebuilds in the request itself.
+    """
     key = _plan_detail_cache_key(plan_id)
-    fingerprint = _plan_detail_fingerprint(plan_id)
     with _PLAN_DETAIL_LOCK:
         entry = _PLAN_DETAIL_CACHE.get(key)
         if entry is not None:
             stamp, document, entry_fingerprint = entry
-            if entry_fingerprint == fingerprint:
-                age = _now() - stamp
-                if age <= SCHEDULER_PLAN_DETAIL_CACHE_TTL_SECONDS:
-                    return copy.deepcopy(document)
-                # The answer has gone stale, but the plan has not moved
-                # on: the answer goes out **now**, and one thread of its
-                # own rebuilds it.  The request does not wait, and it
-                # does not hold a token of the thread pool while it
-                # waits.
-                if _PLAN_DETAIL_REBUILD.get(key) is None:
-                    event = threading.Event()
-                    _PLAN_DETAIL_REBUILD[key] = event
-                    thread = threading.Thread(
-                        target=_background_plan_detail_rebuild,
-                        args=(plan_id, key, fingerprint, event),
-                        name="scheduler-detail-rebuild",
-                        daemon=True,
-                    )
-                    thread.start()
+            age = _now() - stamp
+            if age <= SCHEDULER_PLAN_DETAIL_CACHE_TTL_SECONDS:
                 return copy.deepcopy(document)
+            # The answer has gone stale: it goes out **now**, and one
+            # thread of its own rebuilds it.  The request does not wait,
+            # and it does not hold a token of the thread pool while it
+            # waits.  The fingerprint of the plan's own state is **not**
+            # consulted here: it moves every second while a
+            # verification round runs, and rebuilding on every move was
+            # the pileup this cache exists to prevent.
+            if _PLAN_DETAIL_REBUILD.get(key) is None:
+                event = threading.Event()
+                _PLAN_DETAIL_REBUILD[key] = event
+                thread = threading.Thread(
+                    target=_background_plan_detail_rebuild,
+                    args=(plan_id, key, event),
+                    name="scheduler-detail-rebuild",
+                    daemon=True,
+                )
+                thread.start()
+            return copy.deepcopy(document)
 
     document = _build_scheduler_plan_detail(plan_id)
     with _PLAN_DETAIL_LOCK:

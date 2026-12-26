@@ -809,7 +809,7 @@ def invalidate_plans_cache() -> None:
     a snapshot from before the mutation.
 
     The mutation endpoints are not the only way in: the request guard in
-    :func:`_invalidate_plans_cache_on_mutation` calls this for every
+    :func:`_invalidate_read_caches_on_mutation` calls this for every
     mutating request that reaches the API, so a write is never left
     invisible to the sidebar.  The clear also bumps the cache's
     generation, which is what tells a refresh that runs behind the
@@ -3782,32 +3782,32 @@ async def _plan_usage_context_middleware(request, call_next):
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-# The listing's cache and the writes that outdate it.
+# The read caches and the writes that outdate them.
 #
 # ``GET /api/plans`` answers from a cache whose TTL is the sidebar's own
-# poll period (see :data:`_PLANS_CACHE_TTL_SECONDS`).  A cached listing
-# that survives a write is a listing that describes a world that is not
-# there any more: the operator creates a plan, the sidebar reads the
-# cached answer, and the plan they just made is not in it.
+# poll period, and ``GET /api/scheduler/state`` from a read model whose
+# TTL is the panel's.  A cached answer that survives a write describes a
+# world that is not there any more.
 #
-# So every write drops the cache.  It is done HERE, in one place, rather
-# than in the write handlers: the handlers that change what the listing
-# says are spread over the phase routes, the execution routes, the
-# verification routes and the scheduler routes, and a handler that
-# forgets to drop the cache leaves a write invisible until the TTL runs
-# out.  One place cannot be forgotten by a route that does not exist yet.
+# So every write drops both, HERE, in one place, rather than in the write
+# handlers: they are spread over the phase, execution, verification and
+# scheduler routes, and one that forgets leaves the write invisible until
+# the TTL runs out.  One place cannot be forgotten by a route that does not
+# exist yet — and the verification routes' ``/start``/``/stop`` forgot it.
 #
-# Only *mutating* requests drop it.  The sidebar's poll and the panel's
-# poll are reads, so the cache keeps its payload across the polls — that
-# is the whole point of the TTL.
+# The scheduler read model is dropped AFTER the write, not before: a drop
+# before empties the cache while the write is in flight, and the first
+# read in that window rebuilds it in its own thread — the pileup again.
 @app.middleware("http")
-async def _invalidate_plans_cache_on_mutation(request, call_next):
-    if (
-        request.method in _MUTATING_METHODS
-        and request.url.path.startswith("/api/")
-    ):
+async def _invalidate_read_caches_on_mutation(request, call_next):
+    mutating = request.method in _MUTATING_METHODS
+    api = request.url.path.startswith("/api/")
+    if mutating and api:
         invalidate_plans_cache()
-    return await call_next(request)
+    response = await call_next(request)
+    if mutating and api:
+        invalidate_scheduler_state_cache()
+    return response
 
 
 # Refuse cross-origin and rebound-host calls to the API. Loopback is not

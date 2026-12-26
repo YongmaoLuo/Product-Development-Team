@@ -5188,6 +5188,22 @@ function schedulerViewVisible() {
     return Boolean(view) && !view.classList.contains("hidden");
 }
 
+/** Is a refresh of the panel already on its way?
+
+    A tick that takes longer than the poll period leaves the next tick
+    with nothing to do but add another request — and the requests pile
+    up.  On 2026-12-26 the read model took 40–70 seconds to rebuild on a
+    loaded machine, so a tab that polls every five seconds had eight
+    requests in flight at once, and six tabs had forty: the server's
+    thread pool was full of requests that were all waiting for the same
+    answer.
+
+    So a tick that arrives while the last one is still running is
+    **skipped** rather than stacked on top of it.  The tick that is
+    running will paint when it lands, and the next tick after that
+    reads again. */
+let _schedulerRefreshInFlight = false;
+
 /** Re-read the read model and redraw the panel.  This is a redraw and
     nothing else: the page is not reloaded, so the operator keeps the
     view they are in, and the loader that already exists is the one
@@ -5196,6 +5212,12 @@ function schedulerViewVisible() {
     A hidden page reads nothing.  The guard is here rather than in the
     timer so that every caller is covered — the interval, the manual
     refresh and the refresh that happens when the tab comes back.
+
+    **One tick at a time.**  A tick that arrives while the last one is
+    still running is skipped: the panel is already being brought up to
+    date, and a second read on top of it only adds a request that will
+    land after the one in flight.  The flag is cleared in a ``finally``,
+    so a tick that fails cannot leave the panel stuck on "one at a time".
 
     The poll reads quietly.  It is the one reader the operator did not
     ask a question, so a failure it hits is a note in the console
@@ -5217,9 +5239,15 @@ function schedulerViewVisible() {
     enough for the operator to see it blink, once every tick. */
 async function refreshScheduler() {
     if (document.hidden || !schedulerViewVisible()) return;
-    const detail = await refreshExpandedPlan();
-    await loadSchedulerState({ quiet: true });
-    schedulerWriteCardDetail(detail);
+    if (_schedulerRefreshInFlight) return;
+    _schedulerRefreshInFlight = true;
+    try {
+        const detail = await refreshExpandedPlan();
+        await loadSchedulerState({ quiet: true });
+        schedulerWriteCardDetail(detail);
+    } finally {
+        _schedulerRefreshInFlight = false;
+    }
 }
 
 /** Start the panel's refresh timer.  The previous timer is cleared

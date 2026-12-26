@@ -155,6 +155,11 @@ def _announce(
     _set_phase(plan_id, phase)
     record_id = announce_failure(plan_id, plan_dir=plan_dir, round=round)
     assert record_id, "the failure must be announced"
+    # The announcement wrote to the state database, so the cached read
+    # model is stale.  In production the announcement goes through a
+    # route, and the route drops the cached read model; here the
+    # announcement is called directly, so the drop is done here.
+    server.invalidate_scheduler_state_cache()
     return _legacy_review_row(plan_id, plan_dir, round=round)
 
 
