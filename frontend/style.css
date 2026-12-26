@@ -958,6 +958,13 @@ main#app > .loading {
     line-height: 1.5;
     word-break: break-word;
 }
+/* Which round produced this verdict, and when it was judged (2026-12-26).
+   Dimmed like the reason line: it is context, not the headline. */
+.task-status-detail-meta {
+    font-size: 11px;
+    color: var(--text-dim);
+    margin-bottom: 2px;
+}
 
 /* Place the status badge top-right of an existing task-card. */
 .task-card { position: relative; }

@@ -12,6 +12,40 @@ and this project adheres to
 
 ### Added
 
+- **A failed verification point says which round produced it and when it
+  was judged (`backend/verification_executor.py`,
+  `backend/routes/verification.py`, `backend/verification_persistence.py`,
+  `backend/notifications/cards.py`, `frontend/app.js`).**
+  On 2026-12-26 the operator looked at the mcode plan's verification card:
+  it lists five failed verification points, while the round that is running
+  right now is on points 27, 56 and 76 — so are those five failures
+  **stale** information or the real thing?
+  **The round number cannot answer that.** The round was interrupted by the
+  18:30 :8000 restart and then resumed, so the failures and the work in
+  flight carry the *same* round number (round 1). What separates them is
+  the **judgement time**: a failure judged before the interruption is older
+  than the round it is displayed under.
+  A verdict now records when it was judged (`recorded_at`, a UTC ISO-8601
+  stamp), on **both** write paths — the API path (`record_verdict`) and the
+  production path (`_record_result`, the one `BaseExecutor.run` takes).
+  Stamping only the API path would have left every real verdict without a
+  time, and the card would never have shown one. A **reused** verdict keeps
+  the time of the verdict it came from: a reused conclusion was judged in an
+  earlier segment, and re-stamping it with "now" would hide exactly what the
+  field is for.
+  The card's failed-VP line now reads
+  `🔴 **VP-075** · <title> · round 1 · 16:48 判` (the clock is the
+  operator's own local time),
+  `/api/verification/{id}/progress` carries `verdict_round` /
+  `verdict_recorded_at` per verification point, and
+  `/api/verification/{id}/status` carries `recorded_at` per `vp_results`
+  entry. The scheduler page's verification-point detail panel shows the same
+  `round N · HH:MM`.
+  **Old verdicts have no judgement time, and they degrade gracefully:** the
+  fields are absent rather than `None` (an absent key means "unknown", a
+  `None` would mean "no time"), and the line reads exactly as it did
+  before.
+
 - **An interrupted verification attempt continues its own conversation
   (`backend/verification_subagent.py`, `backend/plan_sessions.py`).**
   A verification point's attempt now records the session it runs in in the

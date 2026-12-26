@@ -70,6 +70,14 @@ from verification_buckets import (
 # 不变，但「这个文件叫什么」不再有两份抄写）。
 from plan_artifacts import BRANCH_VERIFICATION, MACHINE_PLAN_FILENAME, detect
 
+# 2026-12-26: 裁决表里那两个字段名 —— 从**写侧**借，不在这里写第二遍
+# （字段名漂一次，写侧盖了戳、读侧认不出来，失败 VP 的轮次与判定时间就
+# 凭空消失）。执行器不 import ``server``，所以这里模块级导入不会闭环。
+from verification_executor import (
+    VERDICT_RECORDED_AT_FIELD,
+    VERDICT_ROUND_FIELD,
+)
+
 # ``verification.convergence_metrics`` 是叶子模块（只依赖 datetime / typing），
 # 所以这里可以安全地模块级导入 —— 收敛率的判定表只有一份：端点只负责取数与
 # 转交，不重写口径。两份口径早晚会漂。
@@ -6297,6 +6305,31 @@ def _verification_progress_body(
             "method": vp_meta.get("method", ""),
             "layer": vp_meta.get("layer", ""),
         }
+        # 2026-12-26: 这条结论**属于哪一轮**、**是什么时候判出来的**。
+        #
+        # 操作者看到「5 个失败 VP」时问的正是「这些是**陈旧**的结论还是
+        # **本轮**刚跑出来的结论」。轮次号答不了这个问题 —— 同一轮被重启
+        # 打断后续跑时，失败结论与正在跑的那一批**轮次号是同一个**。判定
+        # 时间才答得了：它比打断时刻早，说明这条结论是打断之前留下的。
+        #
+        # 取值来自裁决表（``verdicts_by_id``）—— 与失败桶、失败原因**同一个
+        # 源**，不会两处答案。
+        #
+        # **缺省而不是 ``None``**：旧结论没有这两个字段，缺省就是「不知道」，
+        # 卡片与前端照旧显示 —— 不许为一个没有时间戳的旧结论编一个时间。
+        verdict = verdicts_by_id.get(vp_id)
+        if isinstance(verdict, dict):
+            round_no = verdict.get(VERDICT_ROUND_FIELD)
+            if isinstance(round_no, bool):
+                round_no = None
+            elif isinstance(round_no, str):
+                round_no = round_no.strip()
+                round_no = int(round_no) if round_no.isdigit() else None
+            if isinstance(round_no, int):
+                entry["verdict_round"] = round_no
+            recorded_at = verdict.get(VERDICT_RECORDED_AT_FIELD)
+            if isinstance(recorded_at, str) and recorded_at.strip():
+                entry["verdict_recorded_at"] = recorded_at.strip()
         # Attach the failure reason for failed VPs.
         #
         # 2026-10-23: the reason comes from the **same source as the

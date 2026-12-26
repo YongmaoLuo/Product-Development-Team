@@ -124,6 +124,9 @@ from verification_executor import (
     # 一遍。字段名同样从执行侧借：这里写第二遍，漂一次就正好漂回那个病。
     DEFINITION_FINGERPRINT_FIELD,
     COVERS_PATHS_FIELD,
+    # 2026-12-26（判定时间）：重跑写下的那条裁决同样要带「它是**什么时候**
+    # 判出来的」—— 字段名从执行侧借，与 ``record_verdict`` 是同一份。
+    VERDICT_RECORDED_AT_FIELD,
 )
 # 出处指纹（``command_fingerprint``）的盖章与判定都在这个模块里 ——
 # 写侧盖章、读侧判失效，用的必须是同一份。执行器就是这么引的。
@@ -14680,6 +14683,11 @@ class Orchestrator:
             # cannot say which round produced it reads as a previous
             # round's answer.
             VERDICT_ROUND_FIELD: stamped.get(VERDICT_ROUND_FIELD, 0),
+            # 2026-12-26: 判定时间（同一组键，与 ``record_verdict`` 一致）——
+            # 不落库的话，重跑的结论答不出「它是**什么时候**判出来的」。
+            VERDICT_RECORDED_AT_FIELD: stamped.get(
+                VERDICT_RECORDED_AT_FIELD, "",
+            ),
             COVERS_PATHS_FIELD: list(stamped.get(COVERS_PATHS_FIELD) or []),
         }
         if seq is not None:
@@ -14729,6 +14737,10 @@ class Orchestrator:
         )
         stamped = executor._stamp_definition_fingerprint(vp_id, stamped)
         stamped = executor._stamp_round(stamped)
+        # 2026-12-26: 判定时间 —— 与 ``record_verdict`` 的那条链**同序**。
+        # 重跑的结论同样要能回答「它是**什么时候**判出来的」，否则它落库后
+        # 在卡片上是个没有时间的失败 VP。
+        stamped = executor._stamp_recorded_at(stamped)
         stamped = executor._stamp_covers_paths(vp_id, stamped)
         executor._verdict_seq += 1
         return stamped, executor._verdict_seq

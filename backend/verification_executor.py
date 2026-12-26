@@ -111,6 +111,10 @@ from utils.atomic_io import atomic_write_json
 # The import is here because the arm below is reachable, not because the
 # old dead one came back.
 from capacity_wait import QuotaWaitExhausted
+# 2026-12-26: 裁决的**判定时间**（``recorded_at``）—— 全仓库唯一的时间源，
+# 形状与文档见 :func:`framework.clock.utcnow_iso`。两处写入路径
+# （``record_verdict`` 与 ``_record_result``）都从这里取时钟，不各自造一个。
+from framework.clock import utcnow_iso
 # 2026-11-18（计划级 mode · 成本门分流）：成本门按**计划**的 mode 分流 ——
 # ``production`` 下成本门不生效，``test`` 下维持从前的行为。mode 的解析只有
 # 这一份（``plan_mode`` 模块），免得成本门与子进程各解析一次、解析出两个
@@ -489,6 +493,23 @@ VERDICT_ROUND_FIELD = "round"
 #: 它单调递增，计数器重置不影响它，所以「上一轮」指着**执行顺序上紧挨着当前
 #: 轮的那一个实例**说话，而不必问它的轮次号是几。
 VERDICT_INSTANCE_FIELD = "instance"
+
+#: 裁决里带**判定时间**的字段名（值是 UTC ISO-8601 字符串）。
+#:
+#: 为什么轮次号还不够（2026-12-26）：
+#:
+#: 操作者看到「5 个失败 VP」时问的是「这些是**陈旧**的结论还是**本轮**刚跑出来的
+#: 结论」。轮次号答不了这个问题 —— 同一轮被重启打断后续跑时，失败结论与正在跑的
+#: 那一批**轮次号是同一个**（都是 round 1）。判定时间才分得开：它比「这一轮从
+#: 什么时候开始」更早，说明这条结论是**打断之前**留下来的。
+#:
+#: 值的形状与 :func:`framework.clock.utcnow_iso` 一致：带显式 UTC 偏移
+#: （``+00:00``）、可被 :meth:`datetime.datetime.fromisoformat` 解析、零填充
+#: —— 于是字符串的字典序与时间序一致。
+#:
+#: **旧数据没有这个字段**：读侧必须能优雅降级（不报错、字段缺省），见
+#: :meth:`VerificationExecutor._stamp_recorded_at`。
+VERDICT_RECORDED_AT_FIELD = "recorded_at"
 
 #: 裁决里标记"这条结论是从上一轮**复用**来的"字段名，值是**来源轮次号**。
 #:
@@ -1858,6 +1879,11 @@ class VerificationExecutor(BaseExecutor):
         # 的结论与上一轮留下来的结论在读侧无法区分（见
         # :meth:`_current_round_verdicts`）。
         verdict = self._stamp_round(verdict)
+        # 2026-12-26: 盖上「这条结论是什么时候判出来的」—— 没有它，读侧
+        # 分不出「失败 VP」是**本轮**的结论还是**上一段**留下的旧结论
+        # （同一轮被重启打断时，两者的轮次号是同一个）。每次写入都重盖：
+        # 重记一条结论 = 一条**新**结论。
+        verdict = self._stamp_recorded_at(verdict)
         # 2026-11-05（轮次作用域）：盖上「这份结论负责哪一片」
         # （``covers_paths``）—— 不盖的话，重启后从 DB 水合回来的结论答不出
         # 「它负责哪一片」，跨轮复用永远不成立（判据 2 直接答不上来）。
@@ -1914,6 +1940,12 @@ class VerificationExecutor(BaseExecutor):
                     # 而轮次号会重复（计数器被重置过）。
                     VERDICT_INSTANCE_FIELD: verdict.get(
                         VERDICT_INSTANCE_FIELD, 0,
+                    ),
+                    # 2026-12-26: 判定时间同理 —— 不落库的话，重启后从 DB
+                    # 水合回来的结论答不出「它是**什么时候**判出来的」，卡片上
+                    # 那 5 个失败 VP 就分不出陈旧结论与本轮结论。
+                    VERDICT_RECORDED_AT_FIELD: verdict.get(
+                        VERDICT_RECORDED_AT_FIELD, "",
                     ),
                     # 2026-11-05: 范围同理 —— 不落库的话，水合回来的结论
                     # 答不出「它负责哪一片」，判据 2 永远答不上来 → 永远
@@ -2943,6 +2975,12 @@ class VerificationExecutor(BaseExecutor):
         # 结论也必须带轮次，否则真跑时本轮视图是空的（关卡读不到本轮的
         # 结论，只能读到历史轮）。
         result = self._stamp_round(result)
+        # 2026-12-26: 判定时间 —— 与 :meth:`record_verdict` **同一份规则、
+        # 同一个入口**。这是**生产路径**（``BaseExecutor.run`` → ``_record_result``），
+        # 所以必须在这里也盖上：只盖 ``record_verdict`` 的话，真跑出来的每一条
+        # 结论都**没有**判定时间，卡片上那 5 个失败 VP 就永远显示不出
+        # 「16:48 判」—— 分不出陈旧结论与本轮结论。
+        result = self._stamp_recorded_at(result)
         # 2026-11-05（轮次作用域）：范围戳 —— 生产路径写出来的结论也必须带
         # 「它负责哪一片」，否则下一轮的复用判据 2 永远答不上来。
         result = self._stamp_covers_paths(item_id, result)
@@ -3030,6 +3068,12 @@ class VerificationExecutor(BaseExecutor):
                     # 2026-11-05: 轮次同理 —— 不落库的话，重启后从 DB
                     # 水合回来的结论就分不出本轮与历史轮。
                     VERDICT_ROUND_FIELD: result.get(VERDICT_ROUND_FIELD, 0),
+                    # 2026-12-26: 判定时间（理由同 ``record_verdict``）——
+                    # 不落库的话，生产路径写出来的结论在水合回来后答不出
+                    # 「它是**什么时候**判出来的」。
+                    VERDICT_RECORDED_AT_FIELD: result.get(
+                        VERDICT_RECORDED_AT_FIELD, "",
+                    ),
                     # 2026-11-05: 范围同理 —— 不落库的话，水合回来的结论
                     # 答不出「它负责哪一片」。
                     COVERS_PATHS_FIELD: list(
@@ -3916,6 +3960,26 @@ class VerificationExecutor(BaseExecutor):
         stamped = dict(verdict)
         stamped[VERDICT_ROUND_FIELD] = self._verdict_round_no()
         stamped[VERDICT_INSTANCE_FIELD] = self._current_instance()
+        return stamped
+
+    def _stamp_recorded_at(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
+        """给一条裁决盖上「它是**什么时候**判出来的」（返回副本，不改原对象）。
+
+        2026-12-26：轮次号答不了「这条失败结论是陈旧的还是本轮的」—— 同一轮被
+        重启打断后续跑时，失败结论与正在跑的那一批**轮次号相同**。判定时间才
+        分得开：它早于打断时刻，说明这条结论是**上一段**留下来的。
+
+        **每次写入都重盖**：重记一条结论（``apply_verdict_updates``、
+        ``record_verdict``）意味着「这是一条**新**结论」，时间必须是**现在**，
+        不能沿用上一次判定的时间 —— 否则一条刚被改正的结论会显示成旧结论。
+
+        与 :meth:`_stamp_round` 一样是**返回副本**：调用方的原对象不被改。
+
+        旧数据没有这个字段 —— 读侧（卡片 / API）必须能优雅降级，见
+        :func:`routes.verification._verification_progress_body`。
+        """
+        stamped = dict(verdict)
+        stamped[VERDICT_RECORDED_AT_FIELD] = utcnow_iso()
         return stamped
 
     def _store_verdict(self, vp_id: str, verdict: Dict[str, Any]) -> None:
@@ -4882,6 +4946,13 @@ class VerificationExecutor(BaseExecutor):
             ),
             VERDICT_ROUND_FIELD: verdict.get(VERDICT_ROUND_FIELD, 0),
             VERDICT_INSTANCE_FIELD: verdict.get(VERDICT_INSTANCE_FIELD, 0),
+            # 2026-12-26: 判定时间**沿用来源结论的**那一个，**不重盖** ——
+            # 复用的语义是「这一轮没跑，拿上一段的结论来」，所以它判出来的
+            # 时间就是**上一段**的时间。重盖成现在，读侧就看不出它是复用的
+            # 旧结论了。
+            VERDICT_RECORDED_AT_FIELD: verdict.get(
+                VERDICT_RECORDED_AT_FIELD, "",
+            ),
             COVERS_PATHS_FIELD: list(verdict.get(COVERS_PATHS_FIELD) or []),
             REUSED_FROM_ROUND_FIELD: verdict.get(REUSED_FROM_ROUND_FIELD, 0),
         }
