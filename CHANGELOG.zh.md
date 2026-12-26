@@ -467,6 +467,29 @@
 
 ### 判定语义变更
 
+- **合并修复提示词现在说清了「受影响测试」是什么意思，也说清了什么不算
+  （`backend/base_drift.py`）。**
+  修复任务的描述过去只有一句话，叫执行者只跑受影响的测试、不跑全仓。真正执行这些任务的
+  agent 把这句话读成了「跑整个目录」：一个把整个 `backend/tests/static_gates` 目录跑了
+  两遍（177 个文件、1500+ 用例，每遍 10–25 分钟），撞上 60 分钟硬超时，在一个五文件的
+  冲突上总共耗了 130 分钟；另一个在第一次 attempt 里跑了 `backend/tests/static_gates`
+  （1504 passed）**和**整个 `backend/tests/unit`（14756 passed）。
+  一句口号没法让执行者枚举出「受影响」，所以这条判据现在住在一个列表里 ——
+  `_AFFECTED_TEST_SCOPE_LINES` —— `_conflict_repair_description` 与
+  `_merge_audit_repair_description` 都 extend 它。这两处过去是各抄一份同一句话，
+  而两份步骤走样（互相漂移）正是这么来的。
+  这个列表说的是：**只有三类算受影响** —— 冲突文件本身（测试文件直接跑，生成物跑它的
+  生成器 `--check`，文档/账本文件跑引用它的门禁）；直接覆盖这些文件的测试，用
+  `grep -rl <path> backend/tests/static_gates/` 找；以及本任务自己的 `test_command`。
+  它**逐条点名**了禁止的命令 —— `backend/tests/static_gates`（整目录）、
+  `backend/tests/unit`、`backend/tests/integration`、`backend/tests`、裸 `pytest`、
+  `scripts/run_tests.sh`、完整 CI —— 并说清理由：1500+ / 14000+ 个用例，跟一次合并没有
+  对应关系，一遍 10–25 分钟，会把任务拖到 60 分钟硬超时。它定了**单条命令的上限**：
+  5 分钟、或收集到 50 条用例，就立刻停下，缩小到具体测试文件再跑。它禁止那种把「跑测试」
+  变成「等整套跑完」的轮询循环。它还说别人合并留下的红灯怎么办：只在报告里写一句不在
+  本次合并范围内，不为「证明它是既有问题」去扫目录 —— 真要证明，就只对**那一个测试
+  文件**做 baseline。
+
 - **一次增量里"只新增、不作废"时，新增必须点名它核对过的那条验证点
   （`backend/verification_plan_delta.py`）。**
   替换式新增（作废掉旧判据、再加一条对的那条）照旧允许。要收紧的是**纯新增**，

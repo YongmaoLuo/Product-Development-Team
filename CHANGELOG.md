@@ -662,6 +662,37 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The merge repair prompt now says what "the affected tests" means — and what
+  it does not (`backend/base_drift.py`).**
+  The repair descriptions used to end with one sentence telling the fixer to run
+  only the affected tests and not the whole repository.  The agents that ran
+  these tasks read that as "run the directory": one of them ran the whole
+  `backend/tests/static_gates` tree twice (177 files, 1500+ cases, 10–25
+  minutes each), hit the 60-minute hard timeout and spent 130 minutes on a
+  five-file conflict; another ran `backend/tests/static_gates` (1504 passed)
+  *and* the whole `backend/tests/unit` (14756 passed) in its first attempt.
+  A fixer cannot enumerate "affected" from a slogan, so the criterion now
+  lives in one list — `_AFFECTED_TEST_SCOPE_LINES` — that both
+  `_conflict_repair_description` and `_merge_audit_repair_description` extend.
+  The sentence the two used to share was duplicated by hand, which is how two
+  step-lists drift apart.
+  The list says: **three classes count** — the conflict files themselves (a
+  test file is run directly, a generated file through its generator's
+  `--check`, a document or ledger through the gate that cites it); the tests
+  that cover those files, found with
+  `grep -rl <path> backend/tests/static_gates/`; and the task's own
+  `test_command`.  It names the **forbidden commands** —
+  `backend/tests/static_gates`, `backend/tests/unit`,
+  `backend/tests/integration`, `backend/tests`, bare `pytest`,
+  `scripts/run_tests.sh`, the full CI — and says why: 1500+ / 14000+ cases
+  with no correspondence to one merge, 10–25 minutes a run, a 60-minute hard
+  timeout.  It sets a **ceiling on a single run**: 5 minutes or 50 collected
+  cases, then stop and narrow to specific test files.  It forbids the polling
+  loop that turns "run the tests" into "wait for the suite".  And it says what
+  to do with a red light from somebody else's merge: report it as out of
+  scope, and baseline one single file if it has to be proven — never sweep a
+  directory to prove it.
+
 - **A plan-delta round that adds without obsoleting anything now has to name the
   verification point it checked (`backend/verification_plan_delta.py`).**
   Replacing a criterion — obsoleting the old verification point and adding the
