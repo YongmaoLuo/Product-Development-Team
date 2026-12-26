@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 # v20 (ported from a sibling checkout commit 10f0df2): strip raw
@@ -218,6 +218,62 @@ def _strip_code_fence(text: str) -> str:
     return stripped[body_start:closing].strip()
 
 
+def _scan_malformed_value_span(
+    text: str,
+    opener_pos: int,
+) -> Optional[Tuple[int, int]]:
+    """Bracket-match the value that starts at ``opener_pos``.
+
+    The scan is string- and escape-aware: a ``{`` inside a JSON string
+    belongs to the string, and a ``\\"`` does not close it. All three
+    bracket characters take part in the depth count.
+
+    Args:
+        text: The whole text the value lives in.
+        opener_pos: Index of the ``{`` / ``[`` the value starts with.
+
+    Returns:
+        ``(start, end)`` — the half-open range of the value (``end``
+        exclusive) — when the brackets balance out. ``None`` when they
+        never do: the value runs off the end of the reply, which is the
+        truncation case and keeps its own handling.
+    """
+    depth = 0
+    in_string = False
+    escape_next = False
+    i = opener_pos
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if escape_next:
+            escape_next = False
+            i += 1
+            continue
+        if in_string:
+            if ch == "\\":
+                escape_next = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "{" or ch == "[":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}" or ch == "]":
+            depth -= 1
+            i += 1
+            if depth == 0:
+                return (opener_pos, i)
+            continue
+        i += 1
+    return None
+
+
 def _extract_json_slice(text: str) -> Optional[str]:
     """Locate the first complete JSON object/array in ``text``.
 
@@ -246,8 +302,28 @@ def _extract_json_slice(text: str) -> Optional[str]:
       exists but a bracket opener does, returns the substring
       from the opener to the end of ``text``. The repair walker
       then closes the bracket/quote stack.
+
+    A value that is malformed but *complete* — its brackets balance,
+    its syntax does not — is not a candidate at all: the openers
+    inside it are fragments of a broken document, and handing one of
+    them back would report a nested fragment as a successful parse.
+    Such a value is bracket-matched and its range is skipped; when
+    nothing else parses, the open-ended path above takes over and the
+    caller sees the real ``JSONDecodeError``.
     """
     decoder = json.JSONDecoder()
+    # Ranges of values whose syntax is broken. An opener that sits
+    # inside one of them cannot start a top-level value of its own — it
+    # is a fragment of a malformed document — so it is not tried as a
+    # candidate. Without this, a malformed top-level object hands back
+    # a nested fragment of itself: the literal ``[]`` of a
+    # ``"requirement_deviations": []`` field, for instance, which then
+    # parses into an empty list and hides the real failure.
+    malformed_spans: List[Tuple[int, int]] = []
+
+    def _in_malformed_span(pos: int) -> bool:
+        return any(start <= pos < end for start, end in malformed_spans)
+
     # Try to find a complete top-level value anywhere in the text.
     #
     # Every *position* of the opener is tried, in order of appearance
@@ -269,6 +345,14 @@ def _extract_json_slice(text: str) -> Optional[str]:
             opener_pos = text.find(opener, start)
             if opener_pos == -1:
                 break
+            if _in_malformed_span(opener_pos):
+                # This opener sits inside a value that is already known
+                # to be malformed — it is a nested fragment of it, not a
+                # top-level value of its own. Decoding it would hand
+                # back part of the broken document and report it as a
+                # successful parse.
+                start = opener_pos + 1
+                continue
             try:
                 obj, end = decoder.raw_decode(text, opener_pos)
                 return text[opener_pos:end]
@@ -284,6 +368,18 @@ def _extract_json_slice(text: str) -> Optional[str]:
                 # open-ended (repair) path below close the value.
                 if exc.pos >= len(text) or exc.msg.startswith("Unterminated string"):
                     break
+                # The value that starts here is malformed but complete:
+                # it closes its brackets, it just cannot be decoded.
+                # Bracket-match it and remember the range, so the
+                # openers inside it are not mistaken for top-level
+                # values of their own. A value that never balances is
+                # left unregistered — that is the truncation case
+                # above, and it must keep its existing handling.
+                span = _scan_malformed_value_span(text, opener_pos)
+                if span is not None:
+                    malformed_spans.append(span)
+                    start = max(opener_pos + 1, span[1])
+                    continue
                 start = opener_pos + 1
 
     # No complete value parsed. Try open-ended (truncation case).

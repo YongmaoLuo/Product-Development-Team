@@ -573,5 +573,73 @@ class TestVerdictObjectNotStolenByProseBrackets(unittest.TestCase):
         self.assertEqual(result, [])
 
 
+class TestMalformedTopLevelObjectDoesNotResolveToANestedFragment(unittest.TestCase):
+    """A malformed top-level object must not resolve to a fragment of itself.
+
+    2026-12-26 Selection round 1: the model's answer carried a
+    syntactically broken top-level object. The locator walked past the
+    broken object, found the literal ``[]`` of a nested field, and
+    handed *that* back — the caller parsed an empty list and never
+    learned the answer was malformed, so the format retry never fired.
+
+    The reply is broken in the middle, so it cannot be repaired either.
+    The contract is a ``JSONDecodeError`` that points at the break.
+    """
+
+    # An unescaped quote inside the evidence string: the string ends
+    # early and the document can no longer be decoded.
+    BAD_ESCAPED_QUOTE = (
+        '{"verification_results": [{"vp_id": "VP-1", "verdict": "PASSED", '
+        '"evidence": "ran `frozenset({"a", "b"})` ok"}], '
+        '"requirement_deviations": []}'
+    )
+    # A real TAB (0x09) inside a string value — illegal in JSON. The
+    # escape ``\\t`` would be legal; this one is not.
+    BAD_CONTROL_CHAR = (
+        '{"verification_results": [{"vp_id": "VP-1", "verdict": "PASSED", '
+        '"evidence": "step 0\t1\ttests/x.py"}], '
+        '"requirement_deviations": []}'
+    )
+    # The same broken object, with the literal ``[]`` *before* the break
+    # instead of after it.
+    BAD_ARRAY_BEFORE_BREAK = (
+        '{"requirement_deviations": [], "verification_results": '
+        '[{"vp_id": "VP-1", "verdict": "PASSED", '
+        '"evidence": "ran `frozenset({"a", "b"})` ok"}]}'
+    )
+
+    def test_broken_evidence_string_raises(self):
+        with self.assertRaises(json.JSONDecodeError):
+            parse_llm_json(self.BAD_ESCAPED_QUOTE)
+
+    def test_control_character_in_evidence_raises(self):
+        # The fixture must carry real TABs — a ``\\t`` escape would make
+        # the document legal JSON and the test would prove nothing.
+        self.assertEqual(self.BAD_CONTROL_CHAR.count(chr(9)), 2)
+        with self.assertRaises(json.JSONDecodeError):
+            parse_llm_json(self.BAD_CONTROL_CHAR)
+
+    def test_nested_array_before_the_break_raises(self):
+        with self.assertRaises(json.JSONDecodeError):
+            parse_llm_json(self.BAD_ARRAY_BEFORE_BREAK)
+
+    def test_the_error_points_at_the_break(self):
+        # The position is what makes the failure actionable: the format
+        # retry shows it back to the model.
+        with self.assertRaises(json.JSONDecodeError) as ctx:
+            parse_llm_json(self.BAD_ESCAPED_QUOTE)
+        self.assertGreater(ctx.exception.pos, 0)
+        self.assertLess(ctx.exception.pos, len(self.BAD_ESCAPED_QUOTE))
+
+    def test_fallback_is_used_for_a_broken_document(self):
+        # The caller that offers a fallback gets it — instead of the
+        # empty list the fragment used to produce.
+        result = parse_llm_json(
+            self.BAD_ESCAPED_QUOTE,
+            fallback={"verdict": "FALLBACK"},
+        )
+        self.assertEqual(result, {"verdict": "FALLBACK"})
+
+
 if __name__ == "__main__":
     unittest.main()
