@@ -181,6 +181,7 @@ ACTIVE_PHASES: frozenset[str] = frozenset({
     "test_approved",
     "preflight_review",
     "tasks_generation",
+    "verification_generation",
     # -- waiting for a start --
     "ready",
     "queued",

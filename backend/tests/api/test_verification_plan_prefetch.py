@@ -24,7 +24,9 @@
   所以「任务刚生成完、还没 start 过」的 plan 只能靠它）；相对路径或不存在的
   绝对路径 → 400 ``invalid_project_dir``；
 * 成功路径：机器计划落盘、每条验证点都带**非空** ``covers_paths``（任务声明了
-  ``files_to_modify`` 时）、**相位不变**、任务清单一个字节都没动；
+  ``files_to_modify`` 时）、**相位推进**（仍停在 ``tasks_generation`` 的开发分支
+  计划推进到 ``verification_generation``；停在别的相位的计划相位不变）、任务清单
+  一个字节都没动；
 * 验证轮复用：预取之后，验证轮起跑时的那次 ``generate_verification_plan()``
   **不再问模型**（复用盘上那一份）。
 
@@ -63,6 +65,10 @@ MACHINE_PLAN = "verification_plan.json"
 PRD_REVIEW = "review.json"
 #: 开发分支的相位。
 DEV_PHASE = "queued"
+#: 开发分支的相位 —— 任务清单刚生成出来、机器验证计划还没生成。
+TASKS_GENERATION_PHASE = "tasks_generation"
+#: 机器验证计划落盘之后，开发分支计划推进到的相位。
+VERIFICATION_GENERATION_PHASE = "verification_generation"
 
 #: 端点路径（相对名）。
 PREFETCH = "/api/tasks/{plan_id}/verification-plan/generate"
@@ -176,6 +182,25 @@ def _write_tasks(plan_dir: Path, files: Optional[List[str]] = None) -> None:
     )
 
 
+def _write_plan_state(plan_dir: Path, phase: str) -> None:
+    """写一份 ``plan_state.json``，把计划直接放在某个相位上。
+
+    这一步不是装饰：``plan_routing`` 行是由**第一次真正的写**建出来的
+    （构造 ``PlanState`` 不再写），``plan_sqlite_seeder`` 用这份文件把行建
+    出来。没有它，行不存在，相位就只能靠产物推断（``tasks.json`` → queued）。
+    """
+    (plan_dir / "plan_state.json").write_text(
+        json.dumps({
+            "plan_id": plan_dir.name,
+            "current_phase": phase,
+            "completed_phases": [],
+            "review_rounds": {"prd": 0, "arch": 0, "test": 0},
+            "flags": {"arch_enabled": False, "test_enabled": False},
+        }),
+        encoding="utf-8",
+    )
+
+
 @pytest.fixture
 def dev_plan(tmp_path: Path, plan_sqlite_seeder, monkeypatch) -> _DevPlan:
     """一个开发分支的计划：任务清单在盘上，checkout 关联好了，模型是替身。
@@ -228,6 +253,40 @@ def dev_plan_without_checkout(
     monkeypatch.setattr(server, "create_coding_tool", lambda *a, **k: tool)
 
     return _DevPlan(plan_id, plan_dir, None, tool)
+
+
+@pytest.fixture
+def dev_plan_at_tasks_generation(
+    tmp_path: Path, plan_sqlite_seeder, monkeypatch
+) -> _DevPlan:
+    """一个**停在** ``tasks_generation`` 的开发分支计划。
+
+    这是「任务清单刚生成出来、机器验证计划还没生成」那条路上的计划 —— 预取
+    成功之后，它要推进到 ``verification_generation``。
+
+    plan_id 故意与 ``dev_plan`` 那个不同：``plan_routing`` 的键是目录名，
+    同名目录会复用上一次写下的 ``current_phase``。
+    """
+    plan_id = "prefetch-verification-generation-plan-1"
+    plan_dir = server.PLANS_DIR / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _write_tasks(plan_dir)
+    _write_plan_state(plan_dir, TASKS_GENERATION_PHASE)
+
+    project_dir = tmp_path / "checkout-generation"
+    project_dir.mkdir(exist_ok=True)
+
+    plan_sqlite_seeder(
+        plan_dir,
+        plan_id,
+        phase=TASKS_GENERATION_PHASE,
+        project_dir=str(project_dir),
+    )
+
+    tool = _ScriptedTool()
+    monkeypatch.setattr(server, "create_coding_tool", lambda *a, **k: tool)
+
+    return _DevPlan(plan_id, plan_dir, project_dir, tool)
 
 
 def _record_cwd(
@@ -700,6 +759,38 @@ def test_prefetch_payload_holds_no_absolute_path(dev_plan: _DevPlan) -> None:
         assert literal not in resp.text, (
             "载荷里不许出现绝对路径 %s；实际响应：%s" % (literal, resp.text)
         )
+
+
+# ---------------------------------------------------------------------------
+# 7c) 相位推进：机器验证计划落盘之后，开发分支计划离开 tasks_generation
+# ---------------------------------------------------------------------------
+
+
+def test_prefetch_advances_a_tasks_generation_plan(
+    dev_plan_at_tasks_generation: _DevPlan,
+) -> None:
+    """机器验证计划**成功落盘**之后，仍停在 ``tasks_generation`` 的计划推进到
+    ``verification_generation``。
+
+    这条边回答的是「从相位上看得出这份机器验证计划生成了没有」—— 旧的行为
+    里，生成成功与生成失败之后相位长得一模一样。
+
+    断言走的是**生产读路径**（``PlanState``）与端点自己的返回值。
+    """
+    plan_dir = dev_plan_at_tasks_generation.plan_dir
+    assert _phase_of(plan_dir) == TASKS_GENERATION_PHASE, (
+        "这个用例的前提就是「计划停在 tasks_generation」"
+    )
+
+    resp = _prefetch(dev_plan_at_tasks_generation)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["current_phase"] == VERIFICATION_GENERATION_PHASE, body
+    assert _phase_of(plan_dir) == VERIFICATION_GENERATION_PHASE, (
+        "机器验证计划落盘之后，计划必须离开 tasks_generation"
+    )
+    assert (plan_dir / MACHINE_PLAN).exists(), "机器计划必须落盘"
 
 
 # ---------------------------------------------------------------------------
