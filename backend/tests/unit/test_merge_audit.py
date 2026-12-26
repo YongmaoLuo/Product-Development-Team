@@ -1151,3 +1151,265 @@ def test_the_round_stops_at_the_merge_audit(monkeypatch, tmp_path):
     assert report["stop_reason"] == "base_drift_conflicts"
     assert reached == [], reached
     assert len(orch.persistence.reports) == 1, orch.persistence.reports
+
+
+# ---------------------------------------------------------------------------
+# The auditor's prompt — the flow and the budget
+# ---------------------------------------------------------------------------
+
+
+def test_the_system_prompt_gives_the_auditor_a_budget():
+    """An auditor with no budget runs until the round times out.
+
+    The failure this prevents is the 2026-12-25 one: a merge with
+    dozens of flagged files, an auditor that opened every file and ran
+    the test suite, and a round that hit the wall-clock ceiling with
+    no verdict.  So the prompt states a budget the auditor can see:
+    two commands per file, and the round spends them **as needed**
+    rather than by a fixed count.
+
+    It also says what the budget buys: the diffs are already in the
+    prompt, so the auditor's own git calls are the *exception*, not
+    the way of working.
+
+    The round total is deliberately **not** a number.  A fixed total
+    turned into a verdict rather than a cost: with dozens of flagged
+    files and a prompt that can only inline a few of them, the files
+    past the total had no evidence and no budget to get any, so
+    "拿不准就判 fail" failed the whole merge for want of a number
+    someone picked.  The per-file limit is the one that does the work
+    — it bounds what one file can cost without deciding which files
+    may be looked at.
+    """
+    prompt = merge_audit.REVIEW_SYSTEM_PROMPT
+
+    assert "最多 2 条" in prompt
+    assert "先读 prompt 里内联的 diff，能判就直接判" in prompt
+    # On demand, not a fixed total: the round spends what the files
+    # that have no inline diff actually need.
+    assert "不设固定条数上限" in prompt
+    assert "最多 20 条" not in prompt
+    # The old sentence offered running the tests as a way to verify.
+    assert "可以读仓库来核实" not in prompt
+    assert "跑测试" not in prompt.replace("不要跑测试", "")
+
+
+def test_the_system_prompt_forbids_the_expensive_verifications():
+    """Tests, builds and generators are what made the round slow.
+
+    The auditor's question is a question about *content* — does the
+    result keep both sides, and does it contain a third version.  A
+    test run cannot answer it; it can only take minutes.  So the
+    prompt forbids the three expensive kinds of verification, and
+    forbids writing to the repository while it is at it.
+    """
+    prompt = merge_audit.REVIEW_SYSTEM_PROMPT
+
+    assert "不要跑测试" in prompt
+    assert "不要跑构建" in prompt
+    assert "不要跑生成器" in prompt
+    assert "不要整读大文件" in prompt
+    assert "不许修改任何文件" in prompt
+    assert "不许 git checkout/reset/merge" in prompt
+
+
+def test_the_system_prompt_names_the_ways_an_answer_fails():
+    """The fail taxonomy is the contract between the prompt and the answer.
+
+    "Is it right?" is not answerable; "is there a line of the result
+    that neither parent explains?" is.  The prompt names each way an
+    answer can fail, so the auditor has something to point at — and
+    the two worst ones (a third version, a dropped change) are the
+    ones the whole audit exists to catch.
+    """
+    prompt = merge_audit.REVIEW_SYSTEM_PROMPT
+
+    assert "第三份内容" in prompt
+    assert "丢改动" in prompt
+    assert "丢意图" in prompt
+    assert "拿不准就判 fail" in prompt
+    assert "在 problems 里写清你卡在哪一点" in prompt
+    # The JSON contract is unchanged.
+    assert '"verdict": "pass | fail"' in prompt
+    assert '"problems"' in prompt
+    assert '"evidence"' in prompt
+
+
+def test_the_review_prompt_inlines_the_result_side_diffs(tmp_path):
+    """The two parent-to-result diffs are inlined as text, not as a stat.
+
+    A diffstat says how many lines moved; it says nothing about
+    *which*.  So an auditor given only diffstats has to run git for
+    every single file to find out what actually moved — which is the
+    hour of wall clock the budget was supposed to remove.  The two
+    result-side diffs are the decisive ones: the first shows what the
+    result has that ours does not, the second what it has that theirs
+    does not.
+    """
+    repo = _repo_with_base(tmp_path)
+    _theirs_side(repo, content="a\nb\nTHEIRS\n")
+    _ours_side(repo, content="OURS\nb\nc\n")
+    _merge(repo)
+    merge = _finish_merge(repo, "OURS\nb\nTHEIRS\n")
+
+    audit = merge_audit.audit_merge(repo, merge)
+    prompt = merge_audit.build_review_prompt(audit, repo)
+
+    assert "### diff ours → result(HEAD)" in prompt
+    assert "### diff theirs → result(HEAD)" in prompt
+    assert "diffstat" not in prompt
+    # The diff is there as text: the line ours lost, the line the
+    # result has instead.
+    ours_section = prompt.split("### diff ours → result(HEAD)")[1]
+    assert "-c" in ours_section
+    assert "+THEIRS" in ours_section
+    theirs_section = prompt.split("### diff theirs → result(HEAD)")[1]
+    assert "-a" in theirs_section
+    assert "+OURS" in theirs_section
+
+
+def test_the_review_prompt_carries_the_same_on_demand_budget(tmp_path):
+    """The prompt's own words must not contradict the system prompt.
+
+    The prompt says twice how to spend its commands — once in the
+    header, once in the tail the auditor ends on.  If either of them
+    still said "twenty commands for the round", the auditor would be
+    reading two different budgets, and the one it reads last is the
+    one it follows.
+
+    So both carry the per-file limit and neither carries a fixed
+    round total: the round spends what the files that have no inline
+    diff need, and no more.
+    """
+    repo = _repo_with_base(tmp_path)
+    _theirs_side(repo, content="a\nb\nTHEIRS\n")
+    _ours_side(repo, content="OURS\nb\nc\n")
+    _merge(repo)
+    merge = _finish_merge(repo, "OURS\nb\nTHEIRS\n")
+
+    audit = merge_audit.audit_merge(repo, merge)
+    prompt = merge_audit.build_review_prompt(audit, repo)
+
+    header = prompt.split("## ")[0]
+    tail = prompt.rsplit("请逐个文件判断并给出 JSON 结论。", 1)[1]
+
+    for section in (header, tail):
+        assert "每个文件最多 2 条" in section, section
+        assert "整轮按需不设固定上限" in section, section
+        assert "最多 20 条" not in section, section
+
+
+def test_the_review_prompt_truncates_a_long_result_side_diff(tmp_path):
+    """A long diff is cut, and the cut says so.
+
+    The prompt is bounded, and what was cut has to be visible: a
+    truncated diff that looks like a complete one is worse than no
+    diff, because the auditor reads it as "that is all of it" and
+    judges from half the evidence.
+    """
+    repo = _init_repo(tmp_path / "big")
+    _write(repo, "f.txt", "base\n")
+    _commit(repo, "base")
+    _theirs_side(repo, content="base\n" + "".join(
+        "theirs {}\n".format(index) for index in range(400)
+    ))
+    _ours_side(repo, content="base\n" + "".join(
+        "ours {}\n".format(index) for index in range(400)
+    ))
+    _merge(repo)
+    merge = _finish_merge(repo, "base\n" + "".join(
+        "ours {}\n".format(index) for index in range(400)
+    ) + "".join(
+        "theirs {}\n".format(index) for index in range(400)
+    ))
+
+    audit = merge_audit.audit_merge(repo, merge)
+    prompt = merge_audit.build_review_prompt(audit, repo)
+
+    # The *result-side* diff is the one that is cut: it is capped at
+    # the side cap, and the cut says so.  A truncated diff that looks
+    # like a complete one is worse than no diff, because the auditor
+    # reads it as "that is all of it" and judges from half the
+    # evidence.
+    ours_section = prompt.split("### diff ours → result(HEAD)")[1]
+    ours_section = ours_section.split("### diff theirs → result(HEAD)")[0]
+    assert "[truncated:" in ours_section
+    assert "chars in total" in ours_section
+    assert len(ours_section) <= merge_audit.MAX_SIDE_DIFF_CHARS + 200
+
+
+def _repo_with_three_flagged_files(tmp_path: Path) -> Path:
+    """A merge that left three files for the auditor.
+
+    Each file was edited on both sides and resolved into a third
+    version — the "synthesized" category, the one the auditor is
+    actually asked about.
+    """
+    repo = _init_repo(tmp_path / "many")
+    for index in range(3):
+        _write(repo, "f{}.txt".format(index), "base\n")
+    _commit(repo, "base")
+
+    _git(repo, "checkout", "-b", "theirs")
+    for index in range(3):
+        _write(repo, "f{}.txt".format(index), "theirs\n")
+    _commit(repo, "theirs change")
+
+    _git(repo, "checkout", "main")
+    for index in range(3):
+        _write(repo, "f{}.txt".format(index), "ours\n")
+    _commit(repo, "ours change")
+
+    _merge(repo)
+    for index in range(3):
+        _write(repo, "f{}.txt".format(index), "ours\ntheirs\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "merge")
+    return repo
+
+
+def test_every_flagged_path_reaches_the_auditor_when_the_budget_runs_out(tmp_path):
+    """A path the auditor was never told about cannot be answered about.
+
+    The answer's contract asks for **every** flagged path, and
+    ``validate_review_response`` rejects an answer that leaves one
+    out.  So a prompt that silently drops the files that did not fit
+    makes the contract unsatisfiable: the auditor answers, the
+    framework asks again with the reason attached, the answer is the
+    same, and the round blocks as inconclusive — after the auditor
+    spent the whole budget twice on a question it was never given
+    the paths for.
+
+    So the files that do not fit are still named, compactly, and the
+    auditor is pointed at its command budget for them.
+    """
+    repo = _repo_with_three_flagged_files(tmp_path)
+
+    audit = merge_audit.audit_merge(repo, _head(repo))
+    assert len(audit.flagged) == 3, [entry.path for entry in audit.flagged]
+
+    # A budget far too small for the three files' diffs.
+    prompt = merge_audit.build_review_prompt(
+        audit, repo, max_prompt_chars=1800,
+    )
+
+    for entry in audit.flagged:
+        assert entry.path in prompt, (
+            "{} is flagged but never named in the prompt".format(entry.path)
+        )
+    assert "这个文件的 diff 没有内联" in prompt
+
+
+def test_the_review_prompt_stays_within_its_budget(tmp_path):
+    """The bound is the bound, however many files there are.
+
+    A prompt that grows with the number of flagged files is the
+    context overflow the bound exists to prevent, and the overflow
+    is what turns one audit into two attempts and a blocked round.
+    """
+    repo = _repo_with_three_flagged_files(tmp_path)
+
+    audit = merge_audit.audit_merge(repo, _head(repo))
+    prompt = merge_audit.build_review_prompt(audit, repo)
+
+    assert len(prompt) <= merge_audit.MAX_PROMPT_CHARS

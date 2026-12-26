@@ -1829,6 +1829,18 @@ def _conflict_repair_description(
     resolution looks like are all things the fixer would otherwise have
     to guess.
 
+    **The steps are a method, not a slogan** (2026-12-26).  "Resolve
+    the conflict" is not an instruction — a fixer that reads only
+    "resolve block by block, keep both sides" opens each file, picks
+    a side, and declares victory.  So the steps say how to *read* a
+    conflict before touching it (the three index stages, the
+    ``zdiff3`` conflict file, ``git log --merge``), how to *resolve*
+    it (block by block, never whole-file, never a third version),
+    and how to *prove* the resolution is right afterwards — the
+    leftover-marker check, the per-block ``--remerge-diff`` count,
+    the two parent-to-result diffs, the semantic checks that live
+    outside a hunk, and the generator's own ``--check``.
+
     **A merge that failed the audit gets different steps** (2026-12-24).
     The audit failure is not a conflict-marker problem: the merge is
     finished, the tree is clean, and what is wrong is the **content**
@@ -1867,9 +1879,42 @@ def _conflict_repair_description(
         ),
         "修复步骤：",
         f"1. git merge {merge_target} —— 把 base 合并进当前分支",
-        "2. 逐块解决冲突标记（<<<<<<< / ======= / >>>>>>>）",
-        "3. 保留双方意图：两侧的改动都要留下，不要只保留一侧",
-        "4. 跑受影响测试，确认合并之后没有回归",
+        "2. 先读意图再动手（每个冲突文件都要做一遍）：",
+        "   - 三份内容：`git show :1:<path>` 是 base、`:2:<path>` 是 ours、"
+        "`:3:<path>` 是 theirs；"
+        "或 `git checkout --conflict=zdiff3 -- <path>` 让冲突块带上 base 段"
+        "（<<<<<<< ours / ||||||| base / ======= / >>>>>>> theirs）；"
+        "`git log --merge -p -- <path>` 看两侧各自为什么改。",
+        "   - 每个冲突文件先用**一句话**写出 ours 想做什么、theirs 想做什么，"
+        "写进报告；读不出来就先别改。",
+        "3. 逐块解决冲突标记（<<<<<<< / ======= / >>>>>>>）："
+        "每一块在 ours / theirs / 两者都留（语义合并）里选一个，"
+        "**不许整文件选边**。",
+        "   - 两者都留时删掉重复的部分（重复 import、重复调用、重复注册、重复键）。",
+        "   - 不许出现两侧都没写过的第三份内容。",
+        "   - 生成物（如 docs/framework-map/graph.json 或任何生成器产物）"
+        "冲突不要手拼，用它的生成器重新生成。",
+        "   - 两侧语义互斥、实在解不了就停下，把冲突原文写进报告，"
+        "不要瞎选一边。",
+        "4. 保留双方意图：两侧的改动都要留下，不要只保留一侧",
+        "5. 解完必须自证（先把这次合并提交掉：冲突解完、每个文件都 git add 过、"
+        "然后 commit；下面每条都把命令和原样输出写进报告，不许只写「已解决」）：",
+        "   - 无残留：`git diff --check HEAD^1 HEAD` 没有 leftover conflict marker"
+        "（退出码 0）；`git ls-files -u` 为空。",
+        "   - 逐块不漏：`git show --remerge-diff <merge-sha> -- <path> | "
+        "grep -cE '^-<<<<<<< '` 的数与上面写的冲突块数一致"
+        "（<merge-sha> 是你刚提交的那次合并；--remerge-diff 需要 git ≥ 2.38）。",
+        "   - 两侧改动都在：`git diff <ours> HEAD -- <path>` 的 `-` 行里"
+        "不该出现 ours 相对 base 新增的内容；"
+        "`git diff <theirs> HEAD -- <path>` 的 `-` 行里"
+        "不该出现 theirs 相对 base 新增的内容。"
+        "（<ours> = `git rev-parse HEAD^1`，<theirs> = `git rev-parse HEAD^2`）",
+        "   - 语义层（hunk 之外）：被重命名/删除的符号没有悬空引用；"
+        "一侧改了签名/默认值/返回类型时，另一侧的调用点跟着改。",
+        "   - 生成物：重跑它的生成器并跑生成器的 --check"
+        "（如 `python3 scripts/generate_framework_map.py --check`）。",
+        "   - 只跑受影响的测试/门禁，不跑全仓。",
+        "6. 跑受影响测试，确认合并之后没有回归（只跑受影响的，不跑全仓）",
     ]
     return "\n".join(lines)
 
@@ -1886,6 +1931,14 @@ def _merge_audit_repair_description(
     conflict markers that are not there.  This one says what is
     actually wrong: the merge is done, and its *content* was rejected
     by an independent auditor.
+
+    The last step is the **self-proof** (2026-12-26): the same checks
+    the ordinary conflict description ends with, pointed at the three
+    blobs the audit compared — the two parent-to-result diffs, the
+    leftover-marker check against the audited merge, the per-block
+    ``--remerge-diff`` count, and the generator's own ``--check``.
+    A fixer that rewrites a file and reports "fixed" has proved
+    nothing; these commands are what turns that into evidence.
     """
     payload = merge_audit if isinstance(merge_audit, Mapping) else {}
     merge_sha = str(payload.get("merge_sha") or "")
@@ -1949,7 +2002,23 @@ def _merge_audit_repair_description(
         "也不要把某一侧整个丢掉",
         "4. 不要凭空造内容：两侧都没有的东西（尤其是生成器/普查脚本的"
         "产物）不能替换掉人工策展的内容",
-        "5. 跑受影响测试，确认修改之后没有回归",
+        "5. 跑受影响测试，确认修改之后没有回归（只跑受影响的，不跑全仓）",
+        "6. 改完必须自证（下面每条都把命令和原样输出写进报告，"
+        "不许只写「已解决」）：",
+        "   - 两侧都在：`git diff <ours> HEAD -- <path>` 的 `-` 行里"
+        "不该出现 ours 相对 base 新增的内容；"
+        "`git diff <theirs> HEAD -- <path>` 的 `-` 行里"
+        "不该出现 theirs 相对 base 新增的内容。"
+        "（<ours> = `git rev-parse <merge-sha>^1`，"
+        "<theirs> = `git rev-parse <merge-sha>^2`）",
+        "   - 无残留：`git diff --check <merge-sha> HEAD` 没有 leftover "
+        "conflict marker（退出码 0）；`git ls-files -u` 为空。",
+        "   - 逐块不漏：`git show --remerge-diff <merge-sha> -- <path> | "
+        "grep -cE '^-<<<<<<< '` 的数与该文件的冲突块数一致"
+        "（--remerge-diff 需要 git ≥ 2.38）。",
+        "   - 生成物：重跑它的生成器并跑生成器的 --check"
+        "（如 `python3 scripts/generate_framework_map.py --check`）。",
+        "   - 只跑受影响的测试/门禁，不跑全仓。",
     ])
     return "\n".join(lines)
 

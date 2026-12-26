@@ -202,3 +202,128 @@ def test_the_builder_never_touches_the_database():
 
     for forbidden in ("PlanTaskRepository", "sqlite3", "connection.open"):
         assert forbidden not in source, forbidden
+
+
+def test_the_description_teaches_the_fixer_how_to_read_a_conflict():
+    """The steps say how to *read* a conflict, not only that there is one.
+
+    A fixer that opens a conflicted file sees two sides and no base:
+    ``<<<<<<< ours`` above theirs and ``=======`` below, with no
+    trace of what the two sides started from.  Without the base it
+    cannot tell an intentional change from an accident, and it picks a
+    side.  The three index stages (``:1:`` base, ``:2:`` ours, ``:3:``
+    theirs), the ``zdiff3`` conflict file that puts the base back
+    between the two sides, and ``git log --merge`` are the three ways
+    to get that base — and each of them is a command, so each of them
+    is named.
+    """
+    description = _task()["description"]
+
+    assert ":1:<path>" in description
+    assert ":2:<path>" in description
+    assert ":3:<path>" in description
+    assert "zdiff3" in description
+    assert "git log --merge -p" in description
+    # The stages are named for what they are, not just numbered.
+    assert "base" in description and "ours" in description and "theirs" in description
+
+
+def test_the_description_says_a_resolution_must_be_proved():
+    """"已解决" is not evidence; the commands are.
+
+    The failure this prevents is a fixer that resolves a conflict,
+    writes "已解决" in the report, and moves on — with one side's
+    change silently dropped, or a conflict block still in the file.
+    Nothing in the base-drift acceptance condition sees either: the
+    merge happened, nothing is unmerged, and the tree is green.  So
+    the description names the checks that *do* see them: the leftover
+    marker check, the unmerged-index check, the per-block
+    ``--remerge-diff`` count against the block count the task states,
+    and the two parent-to-result diffs that show each side's change
+    survived.
+    """
+    description = _task()["description"]
+
+    assert "解完必须自证" in description
+    assert "git diff --check" in description
+    assert "git ls-files -u" in description
+    assert "remerge-diff" in description
+    assert "grep -cE '^-<<<<<<< '" in description
+    assert "git diff <ours> HEAD -- <path>" in description
+    assert "git diff <theirs> HEAD -- <path>" in description
+    # The generator's own check, for the files a generator owns.
+    assert "--check" in description
+    # The scope of the testing, so the fixer does not run the suite.
+    assert "不跑全仓" in description
+
+
+def test_the_description_forbids_whole_file_side_picking():
+    """Block by block, or the side that lost wins by default.
+
+    Taking one side of the whole file is the resolution that silently
+    drops the other side's work — and it is what a fixer does when
+    it does not know how to read the conflict.  The description says
+    to choose per block, to keep both where both belong, and to stop
+    with the conflict text in the report when the two sides are
+    semantically exclusive — which is a far better outcome than a
+    coin flip.
+    """
+    description = _task()["description"]
+
+    assert "逐块解决" in description
+    assert "保留双方意图" in description
+    assert "不许整文件选边" in description
+    assert "第三份内容" in description
+    assert "语义互斥" in description
+
+
+def test_the_audit_repair_description_teaches_the_same_self_proof():
+    """A merge that failed the audit gets the proof, too.
+
+    The audit-failed fixer starts from a different place — the merge
+    is done and its *content* is wrong — but it lands in the same
+    place: a rewritten file that has to hold both sides.  So it gets
+    the same checks, pointed at the three blobs the audit compared:
+    the two parent-to-result diffs, the leftover-marker check against
+    the audited merge, the per-block count, and the generator's own
+    check.
+    """
+    report = {
+        "status": STATUS_CONFLICTS,
+        "base_ref": "origin/main",
+        "base_sha": "1234567890abcdef",
+        "behind": 1,
+        "conflict_files": [{"path": "app.py", "conflict_blocks": 0}],
+        "mode": "repair",
+        "merge_audit": {
+            "merge_sha": "abcdef1234567890",
+            "parents": ["p1", "p2"],
+            "base": "1234567890abcdef",
+            "head": "head1",
+            "verdict": "fail",
+            "reason": "review_failed",
+            "summary": "the merge replaced a curated list",
+            "files": [{
+                "path": "app.py",
+                "category": "synthesized",
+                "problems": ["the result is content neither side wrote"],
+                "evidence": "diff base→result has 1261 entries",
+            }],
+        },
+    }
+
+    description = _task(report=report)["description"]
+
+    # The wording that tells the fixer what kind of task this is.
+    assert "不是 git 冲突标记问题" in description
+    assert "不要重新 merge" in description
+    assert "不要凭空造内容" in description
+    assert "问题: " in description
+    # The proof.
+    assert "改完必须自证" in description
+    assert "git diff <ours> HEAD -- <path>" in description
+    assert "git diff <theirs> HEAD -- <path>" in description
+    assert "git diff --check" in description
+    assert "git ls-files -u" in description
+    assert "remerge-diff" in description
+    assert "不跑全仓" in description

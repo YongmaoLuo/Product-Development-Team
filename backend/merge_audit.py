@@ -177,6 +177,18 @@ MAX_REVIEW_ATTEMPTS = 2
 #: How much of one file's diff is inlined into the prompt.
 MAX_FILE_DIFF_CHARS = 8000
 
+#: How much of a **parent-to-result** diff is inlined into the prompt.
+#:
+#: Those two diffs — ours → result and theirs → result — are what
+#: carries the decisive evidence: a change in the result that neither
+#: parent explains, or a parent's change that the result does not
+#: carry.  A diffstat said only how *many* lines moved, which is why
+#: the auditor had to run git for every file.  These two are capped
+#: lower than a base-side diff because the result-side diffs are
+#: small and both are needed: the question is never "is there a
+#: difference" but "who explains each line of it".
+MAX_SIDE_DIFF_CHARS = 2000
+
 #: How much the whole prompt may be.
 MAX_PROMPT_CHARS = 80000
 
@@ -636,14 +648,42 @@ REVIEW_SYSTEM_PROMPT = """你是一位**独立的合并结果审计员**。你�
 
 背景：某个分支把 base（通常是 origin/main）合并进来，合并过程中可能产生冲突。人类或工具解了冲突。框架已经用确定性的三方比对把每个文件分好类，只有**结果不等于任何一方**（两边各自改了不同位置、被手工拼接、或者出现了两边都没有的内容）或者**某一侧的改动被回退成了 base** 的文件才会交给你。
 
-你的判断标准（逐文件）：
-1. **两侧的意图都保留了吗？** ours 和 theirs 各自改了什么，结果里是不是都有？
-2. **有没有凭空出现的内容？** 特别警惕：生成器/普查脚本/统计脚本的产物替换了人工策展的内容（例如把人工维护的清单换成了自动生成的条目集合）。这种"两边都没有的第三份内容"是最严重的问题。
-3. **有没有丢改动？** 某一侧的 hunk 消失了、结果回退成了 base、或者文件/条目被静默删除。
-4. **结构自洽吗？** JSON/YAML 能不能解析、schema 对不对、条目有没有重复或残缺。
-5. **生成物和它的生成器/源一致吗？**（如果结果里有生成出来的内容）
+# 工作流程（每个被复核的文件都走这三步，不要跳步）
 
-可以读仓库来核实（`git -C <project_dir>` 跑命令、Read/Grep/Glob 看文件、跑测试）。**只读**：不许修改任何文件、不许提交、不许 git checkout/reset/merge。
+## 第 1 步：先归纳两侧意图
+
+从 `diff base → ours` 和 `diff base → theirs` 各得**一句话**：ours 改了什么、theirs 改了什么。这两句话写进这个文件的 `evidence`。
+
+## 第 2 步：再看 `diff base → result`，逐块归因
+
+result 的每一处新增/删除，都必须能归因到 ours 或 theirs 在**同一处**的改动。按下面五条判：
+
+- **归不到**（result 里有 ours 和 theirs 都没写的东西）→ 「第三份内容」→ **fail**。这是最严重的问题：例如把人工维护的清单换成了生成器的产物。
+- **某一侧的新增在 result 里消失了** → 「丢改动」→ **fail**（hunk 没了、结果回退成了 base、文件或条目被静默删除）。
+- **两侧对同一处做了不同修改，而 result 只留了一侧** → 「丢意图」→ **fail**。
+- **结构损坏**（JSON/YAML 解析不了、schema 不对、条目重复或残缺、重复 import 或重复定义）→ **fail**。
+- **生成物和它的生成器/源不一致** → **fail**。
+
+每一处都能解释 → 这个文件 **pass**。
+
+## 第 3 步：怎么取证据
+
+**先读 prompt 里内联的 diff，能判就直接判** —— 内联的 diff 够判的时候，**一条命令都不用跑**。只有某个 diff 被截断或没有内联时，才去跑 git 核实：
+
+- `git diff --no-color -U0 <a> <b> -- <path>` —— 零上下文的 diff，最省
+- `git show <sha>:<path>` 配合 `git show <sha>:<path> | grep -n '<关键字>'` 或 `| sed -n '<起>,<止>p'` 取局部
+
+**不要整读大文件**（不要 `cat`、不要整页读）。**不要跑测试、不要跑构建、不要跑生成器。**
+
+**只读**：不许修改任何文件、不许提交、不许 git checkout/reset/merge。
+
+# 预算（按需，不是固定条数）
+
+- 每个文件**最多 2 条** git 命令。
+- 整轮**不设固定条数上限** —— 需要的就花，不需要的别花。
+- **有完整内联 diff 的文件直接判**，一条命令都不用跑。只有被截断或没内联（紧凑点名）的文件，才跑它自己的那 2 条命令去核。
+- 先把能判的判完，再逐个去核没内联的；**判完即止，不回头复查**。
+- 目标是**一轮 45 分钟内收工**。
 
 判定倾向：**拿不准就判 fail**，并在 problems 里写清你卡在哪一点。不确定不等于通过。
 
@@ -696,19 +736,28 @@ def _diff_text(
     return text
 
 
-def _diff_stat(project_dir: Any, ours: str, theirs: str, path: str) -> str:
-    """One file's diffstat — the shape of a difference, not its content."""
-    proc = _git(
-        project_dir,
-        ["diff", "--no-color", "--no-renames", "--stat", ours, theirs, "--",
-         f":(literal){path}"],
-    )
-    if proc.returncode != 0:
-        return "(git diff --stat failed: {})".format(
-            (proc.stderr or "").strip()[:200]
-        )
-    text = (proc.stdout or "").strip()
-    return text or "(no textual difference)"
+def _compact_entry(entry: PathAudit, project_dir: Any) -> str:
+    """One flagged file that did not fit, named without its diffs.
+
+    The **path** is the part that cannot be dropped.  The answer's
+    contract asks for every flagged path, and
+    ``validate_review_response`` rejects an answer that leaves one
+    out — so a file the auditor was never told about is a file the
+    auditor cannot answer about, and the audit is asked again with
+    the reason attached, twice, and the round blocks as inconclusive.
+    What is missing is the *evidence*, and the auditor is told where
+    to get it: under the command budget the system prompt sets.
+
+    Nothing here runs git: a file that did not fit the budget is
+    already a file the auditor has to look at itself, and spending a
+    git call to tell it the size of the difference is a call spent
+    out of the auditor's budget.
+    """
+    return (
+        "\n## {}\n- 分类: {}\n"
+        "- (这个文件的 diff 没有内联：本次 prompt 已到长度上限。"
+        "请自己用 `git -C {} diff ...` 看 —— 命令预算见 system 指示)\n"
+    ).format(entry.path, entry.category, project_dir)
 
 
 def build_review_prompt(
@@ -723,13 +772,20 @@ def build_review_prompt(
     Everything the auditor needs to judge without guessing: the merge,
     its parents, the merge base, the current HEAD, the repository, and
     — per flagged file — the classification, the four blobs, and the
-    three diffs that show what each side did.
+    five diffs that show what each side did.
 
     The prompt is **bounded**.  A file's diff is cut at
     ``max_diff_chars`` and the whole prompt at ``max_prompt_chars``;
     what was cut says so, and the auditor is told to run the git
     command itself for the rest.  An unbounded prompt is not a
     review — it is a context overflow.
+
+    The two **parent-to-result** diffs (ours → result, theirs →
+    result) are the decisive ones: they are what shows a line of the
+    result that neither parent explains, or a parent's change the
+    result does not carry.  They are inlined as diff *text*, capped at
+    ``MAX_SIDE_DIFF_CHARS`` each — a diffstat said only how many
+    lines moved, which left the auditor to run git for every file.
     """
     flagged = audit.flagged
     header = [
@@ -744,14 +800,33 @@ def build_review_prompt(
         "合并信息：",
         merge_message(project_dir, audit.merge_sha) or "(没有合并信息)",
         "",
-        "待复核文件共 {} 个。下面每个文件给出：分类、四个 blob（base / ours / theirs / result）、",
-        "base→ours、base→theirs、base→result 三份 diff，以及 ours→result、theirs→result 的 diffstat。",
+        "待复核文件共 {} 个。下面每个文件给出：分类、四个 blob（base / ours / theirs / result）、".format(
+            len(flagged)
+        ),
+        "base→ours、base→theirs、base→result 三份 diff，"
+        "以及 ours→result、theirs→result 两份 diff。",
         "result 取自 **current_head 的树**（不是 merge commit 自己的树）。",
+        "",
+        "**先读这里内联的 diff 就能判；只有某个 diff 被截断或没有内联时，才自己去跑 git 核实**"
+        "（命令预算见 system 指示：每个文件最多 2 条、整轮按需不设固定上限；"
+        "不要跑测试、不要跑构建；只读，不许改文件、不许提交）。",
         "",
     ]
     blocks: List[str] = []
     used = len("\n".join(header))
-    for entry in flagged:
+    # The tail is the instruction the auditor ends on — it carries the
+    # budget.  It is reserved up front so that a prompt that fills up
+    # with diffs cannot truncate the sentence that tells the auditor
+    # how to spend its commands.
+    tail = [
+        "",
+        "请逐个文件判断并给出 JSON 结论。",
+        "**先读上面内联的 diff，能判就直接判**；只有被截断或没有内联的才跑命令，"
+        "预算见 system 指示（每个文件最多 2 条、整轮按需不设固定上限）。",
+        "",
+    ]
+    budget = max_prompt_chars - len("\n".join(tail))
+    for index, entry in enumerate(flagged):
         block = [
             "",
             "## {}".format(entry.path),
@@ -770,33 +845,48 @@ def build_review_prompt(
             "### diff base → result(HEAD)",
             _diff_text(project_dir, audit.base, audit.head, entry.path, max_diff_chars),
             "",
-            "### diffstat ours → result(HEAD)",
-            _diff_stat(project_dir, audit.parents[0], audit.head, entry.path),
+            "### diff ours → result(HEAD)",
+            _diff_text(
+                project_dir, audit.parents[0], audit.head, entry.path,
+                MAX_SIDE_DIFF_CHARS,
+            ),
             "",
-            "### diffstat theirs → result(HEAD)",
-            _diff_stat(project_dir, audit.parents[1], audit.head, entry.path),
+            "### diff theirs → result(HEAD)",
+            _diff_text(
+                project_dir, audit.parents[1], audit.head, entry.path,
+                MAX_SIDE_DIFF_CHARS,
+            ),
             "",
         ]
         text = "\n".join(block)
-        if used + len(text) > max_prompt_chars:
-            note = (
-                "\n## {}\n- 分类: {}\n"
-                "- (本次 prompt 已到长度上限，这个文件的 diff 没有内联；"
-                "请自己用 `git -C {} diff ...` 看)\n"
-            ).format(entry.path, entry.category, project_dir)
-            remaining = max_prompt_chars - used - len(note)
-            if remaining > 0:
-                blocks.append(note[:remaining])
+        # Every file that does not get a full block still has to be
+        # **named** — the answer's contract asks for every flagged
+        # path, and an auditor that was never told about a path
+        # cannot answer about it.  So the space for the compact list
+        # of the files that are left is reserved before a full block
+        # is taken; a file never costs the auditor the ability to name
+        # it.
+        compact_needed = "".join(
+            _compact_entry(pending, project_dir)
+            for pending in flagged[index:]
+        )
+        if used + len(text) + len(compact_needed) > budget:
+            # The list is cut at an **entry** boundary: a path cut in
+            # half is a path the auditor would answer about and get
+            # wrong, which is worse than a path that is absent.
+            remaining = budget - used
+            for pending in flagged[index:]:
+                compact = _compact_entry(pending, project_dir)
+                if len(compact) > remaining:
+                    break
+                blocks.append(compact)
+                remaining -= len(compact)
             break
         blocks.append(text)
-        used += len(text)
+        # The blocks are joined with "\n", so each one costs a
+        # separator too.
+        used += len(text) + 1
 
-    tail = [
-        "",
-        "请逐个文件判断并给出 JSON 结论。如果 diff 被截断或者你需要更多上下文，",
-        "自己用 `git -C {}` 跑命令核实。".format(project_dir),
-        "",
-    ]
     prompt = "\n".join(header) + "\n".join(blocks) + "\n".join(tail)
     if len(prompt) > max_prompt_chars:
         prompt = prompt[: max_prompt_chars - 1] + "…"
