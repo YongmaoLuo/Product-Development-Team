@@ -488,6 +488,37 @@
   必须点名那条门禁验证点的编号，并写清那个具体缺陷是什么。
   `apply_delta` 的摘要里多了一个 `pure_additions` 列表，于是
   `plan_delta_evaluated` 事件一眼就能看出这一轮是不是"只增不换"。
+- **子 agent 自己提交了交付物的任务，现在也会回写 `commit_sha`
+  （`backend/agent.py`）。**
+  SHA 回写只存在于 `_commit_task_changes` 的末尾 —— `rev_parse("HEAD")` →
+  `update_task_commit_sha(task.id, sha)` —— 全仓没有第二个调用点。而子 agent
+  自己跑了 `git commit` 的任务根本走不到那里：工作树是干净的，完成路径因此
+  **故意**跳过检查点提交（空提交只会在历史里多一条树相同的记录），跳过提交
+  的同时也跳过了跟在它后面的那次回写。
+  2026-12-26，一个计划的 27 条 repair 任务把这件事摆了出来：24 行
+  `plan_tasks` 的 `commit_sha` 是 NULL，而历史里为每一条都躺着一一对应的
+  `[task-<id>]` 提交（`repair-24` → `72bd2702`）。提交在，行却什么都没说。
+  现在跳过检查点提交时会从**历史**里读 SHA：标题以 `[task-<id>]` **开头**的
+  最新一条提交 —— 与空 diff 闸门同一套判据，同一个提交的两次回答因此不会
+  打架。必须是首行的开头：只出现在正文里的标记、或者更长 id 里的子串，都不
+  算。找不到匹配提交就什么都不写 —— HEAD 不是猜的，它是别人的提交。仓库读
+  不了、`git log` 失败或超时、标题不是合法 UTF-8，都只意味着「没有这个提交」：
+  回写是尽力而为，绝不把一个已经交付的任务变成失败的任务。`_commit_task_changes`
+  本身、以及跳过检查点提交的那个触发条件，都没有动。
+
+- **读任务的 commit SHA 时，不再为「不是仓库的目录」spawn git
+  （`backend/agent.py`）。**
+  从历史里读任务的 commit SHA 意味着要跑一次 `git log` —— 而这个查找此前在拿到的
+  每个目录里都跑，包括根本不是仓库的那些。在那种目录里 `git log` 只会回一句
+  「fatal: not a git repository」，这个回答被丢掉，唯一留下的效果是一个白跑的
+  进程。
+  2026-12-26，这件事在它该被看见的地方被看见了：capacity-wait 的集成测试会数
+  一数重试循环启动了哪些进程，用来证明「provider 回来」这件事的代价只有一次等待
+  和一次重问。那条 `git log` 出现在这个计数里，断言因此破了。
+  现在查找先问文件系统 —— `(project_dir / ".git").exists()` —— 对不是仓库根的目录
+  直接回答「没有这个提交」，什么也不启动。worktree 的 `.git` 是文件而不是目录，
+  所以这个检查两者都认；真实的 PDT `project_dir` 总是仓库或 worktree 的根。
+  答案和以前一样，区别只是那个进程没有了。
 
 - **base drift 合并修复任务不再有次数上限：冲突或合并审计没解决，验证轮就继续写
   下一条修复任务（`backend/verification_agent.py`、`backend/merge_audit.py`、
