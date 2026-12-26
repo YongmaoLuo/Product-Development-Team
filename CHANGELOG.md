@@ -667,7 +667,7 @@ and this project adheres to
   tree-equal entry to the history), and skipping the commit skipped the
   writeback that came with it.
   On 2026-12-26 one plan's 27 repair tasks showed it: 24 rows in
-  `plan_tasks` carried `commit_sha IS NULL` while the history held a
+  `plan_tasks` carried a NULL `commit_sha` while the history held a
   one-to-one `[task-<id>]` commit for every one of them (`repair-24` →
   `72bd2702`).  The commits were there; the rows said nothing.
   The SHA is now read from the **history** when the checkpoint commit is
