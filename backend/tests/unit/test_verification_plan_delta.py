@@ -117,11 +117,196 @@ def test_add_with_reason_is_accepted() -> None:
         "add": [{
             "title": "修复任务 repair-r1-01 引入的新行为验收",
             "related_prd_criteria": "repair-r1-01",
-            "reason": "本轮新增了该任务，当前没有任何 VP 覆盖它",
+            # 2026-12-26：这是一次**纯新增**（没有 obsolete），所以 reason
+            # 必须点名它核对过的现有 VP —— 见下面"纯新增门槛"那一节。
+            "reason": "VP-001 只验了旧接口，repair-r1-01 引入的新参数它验不到",
             "test_command": "pytest tests/test_new.py -k test_new",
         }],
     }, _plan(_vp("VP-001")))
     assert len(delta.added) == 1
+
+
+# ---------------------------------------------------------------------------
+# 纯新增门槛：一次增量里没有 obsolete 时，新增必须点名它核对过的现有 VP
+# ---------------------------------------------------------------------------
+#
+# 用户口径（2026-12-26）：作废一条旧判据、再新增一条新的，这种替换式新增照旧
+# 允许；但"单纯的新增"必须谨慎 —— 默认不做，除非它点名了它核对过的现有 VP。
+#
+# 要拦的正是纯新增那一侧：增量评估在实践中几乎不废弃任何验证点，纯新增才是
+# 常态。
+
+
+def test_a_pure_addition_citing_an_existing_vp_is_accepted() -> None:
+    """纯新增，但 reason 点名了它核对过的现有 VP → 接受。"""
+    from verification_plan_delta import parse_delta_payload
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "repair-r1-01 引入的新行为验收",
+            "related_prd_criteria": "repair-r1-01",
+            "reason": "VP-001 只覆盖了旧接口，repair-r1-01 引入的新参数它验不到",
+        }],
+    }, _plan(_vp("VP-001"), _vp("VP-002")))
+    assert len(delta.added) == 1
+    assert delta.rejected_additions == []
+
+
+def test_a_pure_addition_without_a_cited_vp_is_rejected() -> None:
+    """纯新增，reason 没点名任何 VP 编号 → 拒（一条都不进 added）。"""
+    from verification_plan_delta import parse_delta_payload
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "顺手加一条",
+            "related_prd_criteria": "repair-r1-01",
+            "reason": "本轮新增了该任务，当前没有任何 VP 覆盖它",
+        }],
+    }, _plan(_vp("VP-001")))
+    assert delta.added == []
+    assert len(delta.rejected_additions) == 1
+    assert "纯新增必须点名" in delta.rejected_additions[0]["why"]
+    assert delta.rejected_additions[0]["cited_vp_ids"] == []
+
+
+def test_a_pure_addition_citing_an_unknown_vp_is_rejected() -> None:
+    """纯新增，点名的编号计划里根本没有 → 拒。"""
+    from verification_plan_delta import parse_delta_payload
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "顺手加一条",
+            "reason": "VP-999 覆盖不到这个新行为",
+        }],
+    }, _plan(_vp("VP-001")))
+    assert delta.added == []
+    assert len(delta.rejected_additions) == 1
+    assert "纯新增必须点名" in delta.rejected_additions[0]["why"]
+    assert delta.rejected_additions[0]["cited_vp_ids"] == ["VP-999"]
+
+
+def test_a_pure_addition_citing_an_obsolete_vp_is_rejected() -> None:
+    """纯新增，点名的是一条**已废弃**的 VP → 拒（它已经不算"现有"了）。"""
+    from verification_plan_delta import parse_delta_payload
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "顺手加一条",
+            "reason": "VP-002 覆盖不到这个新行为",
+        }],
+    }, _plan(_vp("VP-001"), _vp("VP-002", obsolete=True)))
+    assert delta.added == []
+    assert len(delta.rejected_additions) == 1
+    assert "纯新增必须点名" in delta.rejected_additions[0]["why"]
+    assert delta.rejected_additions[0]["cited_vp_ids"] == ["VP-002"]
+
+
+def test_a_pure_addition_citing_an_obsolete_vp_alongside_a_live_one_is_accepted(
+) -> None:
+    """点了一堆编号，只要有一个是**活着**的现有 VP 就算数。"""
+    from verification_plan_delta import parse_delta_payload
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "repair-r1-01 引入的新行为验收",
+            "reason": "VP-002 已废弃不作数；VP-001 只验了旧接口，覆盖不到",
+        }],
+    }, _plan(_vp("VP-001"), _vp("VP-002", obsolete=True)))
+    assert len(delta.added) == 1
+    assert delta.rejected_additions == []
+
+
+def test_a_pure_addition_cited_from_a_full_ci_gate_is_accepted() -> None:
+    """由**全量门禁失败带出**的纯新增：合法，而且应该做。
+
+    用户口径（2026-12-26）：全量门禁重跑一次代价很大（几十分钟），一条针对性
+    的 VP 跑一次就能**立刻**检验出修好没有 —— 把全量门禁暴露出来的具体问题
+    沉淀成一条独立 VP，是**已经定好的规矩**。所以它是"纯新增默认不做"的那条
+    规则的一个**例外**。
+
+    这条用例钉的是**门槛放行**这一侧：这一轮没有 ``obsolete``（纯新增），而
+    ``reason`` 点名了一条**当前还活着**的、方法为 ``full_ci`` 的现有 VP ——
+    门槛因此放行，它进 ``added``，并且真的落进计划。
+
+    门槛本身只看"点名一条活着的现有 VP"，**不**看那条 VP 是不是全量门禁 ——
+    "是不是全量门禁带出来的"这层语义住在提示词里（``DELTA_SYSTEM_PROMPT``
+    硬规则 2 的例外段）。这条用例把两边的接口对齐：提示词教模型怎么写，
+    门槛负责"点名的必须是活着的现有 VP"。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+    plan = _plan(
+        _vp("VP-001"),
+        _vp(
+            "VP-029",
+            title="整仓门禁全量跑绿",
+            verification_method="full_ci",
+            ci_entry="bash scripts/ci_gate.sh",
+        ),
+    )
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "全量门禁带出的鉴权缺陷的针对性验收",
+            "related_prd_criteria": "repair-r1-01",
+            "reason": "由 VP-029 全量门禁失败带出：新增的鉴权分支漏了权限检查",
+            "verification_method": "api_test",
+            "request": {"method": "GET", "url": "http://x/y"},
+            "assertions": [{"name": "状态码", "status": 200}],
+        }],
+    }, plan)
+
+    assert len(delta.added) == 1, delta.rejected_additions
+    assert delta.rejected_additions == []
+
+    # 它真的落进计划（不只是解析过了）。
+    summary = apply_delta(plan, delta, round_number=2)
+    assert [entry["id"] for entry in summary["added"]] == ["VP-030"]
+    # 这一轮没有作废任何东西 → 它是纯新增，摘要里看得见。
+    assert [entry["id"] for entry in summary["pure_additions"]] == ["VP-030"]
+
+
+def test_a_replacement_addition_needs_no_cited_vp() -> None:
+    """替换式新增（同一次里有 obsolete）→ 不受纯新增门槛约束。"""
+    from verification_plan_delta import parse_delta_payload
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "表达正确的那条判据",
+            "reason": "旧的判据写错了，这条是表达正确的那条",
+        }],
+        "obsolete": [{"id": "VP-001", "reason": "判据写错了"}],
+    }, _plan(_vp("VP-001")))
+    assert len(delta.added) == 1
+    assert delta.rejected_additions == []
+    assert [o["id"] for o in delta.obsoleted] == ["VP-001"]
+
+
+def test_the_summary_shows_the_pure_additions() -> None:
+    """摘要里能直接看出这一轮有没有纯新增。"""
+    from verification_plan_delta import apply_delta, parse_delta_payload
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "纯新增：VP-001 覆盖不到的新行为",
+            "reason": "VP-001 覆盖不到它",
+            "verification_method": "code_review",
+            "expected_result": "审查对象：tests/security/example.py —— 判据",
+        }],
+    }, plan)
+    summary = apply_delta(plan, delta, round_number=2)
+    assert [entry["id"] for entry in summary["pure_additions"]] == ["VP-002"]
+    assert summary["pure_additions"][0]["title"] == "纯新增：VP-001 覆盖不到的新行为"
+
+
+def test_the_summary_shows_no_pure_additions_for_a_replacement() -> None:
+    """替换式的那一轮：``pure_additions`` 是空的。"""
+    from verification_plan_delta import apply_delta, parse_delta_payload
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "表达正确的那条判据",
+            "reason": "旧的判据写错了，这条是表达正确的那条",
+            "verification_method": "code_review",
+            "expected_result": "审查对象：tests/security/example.py —— 判据",
+        }],
+        "obsolete": [{"id": "VP-001", "reason": "判据写错了"}],
+    }, plan)
+    summary = apply_delta(plan, delta, round_number=2)
+    assert summary["pure_additions"] == []
+    assert [entry["id"] for entry in summary["added"]] == ["VP-002"]
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +370,10 @@ def test_applied_vps_land_in_phase_one_with_audit_fields() -> None:
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload({
         "add": [{
-            "title": "新行为验收", "reason": "repair-r1-02 引入",
+            "title": "新行为验收",
+            # 2026-12-26：这是一次**纯新增**（没有 obsolete），reason 必须
+            # 点名它核对过的现有 VP。
+            "reason": "repair-r1-02 引入，VP-001 覆盖不到它",
             "verification_method": "code_review",
             "expected_result": "审查对象：tests/security/example.py —— 判据",
             "test_command": "pytest tests/test_x.py -k test_y",
@@ -196,7 +384,7 @@ def test_applied_vps_land_in_phase_one_with_audit_fields() -> None:
     new_vp = plan["verification_points"][-1]
     assert new_vp["id"] == "VP-002"
     assert new_vp["verification_phase"] == PHASE_CORE   # 新增落 Phase 1
-    assert new_vp["added_reason"] == "repair-r1-02 引入"
+    assert new_vp["added_reason"] == "repair-r1-02 引入，VP-001 覆盖不到它"
     assert new_vp["added_round"] == 2
     assert summary["added"][0]["id"] == "VP-002"
 
@@ -206,10 +394,10 @@ def test_multiple_additions_get_distinct_ids() -> None:
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload({
         "add": [
-            {"title": "a", "reason": "r1", "verification_method": "code_review",
+            {"title": "a", "reason": "r1：VP-001 覆盖不到", "verification_method": "code_review",
              "expected_result": "审查对象：tests/security/example_a.py —— 判据",
              "test_command": "pytest a"},
-            {"title": "b", "reason": "r2", "verification_method": "code_review",
+            {"title": "b", "reason": "r2：VP-001 覆盖不到", "verification_method": "code_review",
              "expected_result": "审查对象：tests/security/example_b.py —— 判据",
              "test_command": "pytest b"},
         ],
@@ -317,7 +505,7 @@ def test_added_vp_without_a_method_does_not_default_to_the_retired_one() -> None
 
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload(
-        {"add": [{"title": "没有写方法", "reason": "依据"}]}, plan,
+        {"add": [{"title": "没有写方法", "reason": "依据：VP-001 覆盖不到"}]}, plan,
     )
     summary = apply_delta(plan, delta, round_number=2)
 
@@ -350,10 +538,10 @@ def test_allocator_never_emits_definitionless_id() -> None:
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload({
         "add": [
-            {"title": "没有写方法的条目", "reason": "依据"},
-            {"title": "方法已退休的条目", "reason": "依据",
+            {"title": "没有写方法的条目", "reason": "依据：VP-001 覆盖不到"},
+            {"title": "方法已退休的条目", "reason": "依据：VP-001 覆盖不到",
              "verification_method": "automated_test"},
-            {"title": "完整的新增", "reason": "依据",
+            {"title": "完整的新增", "reason": "依据：VP-001 覆盖不到",
              "verification_method": "code_review",
              "expected_result": "审查对象：tests/security/example.py —— 判据"},
         ],
@@ -392,7 +580,7 @@ def test_an_api_test_with_a_bare_json_path_never_lands() -> None:
         "add": [
             {
                 "title": "裸路径的 api_test",
-                "reason": "依据",
+                "reason": "依据：VP-001 覆盖不到",
                 "verification_method": "api_test",
                 "request": {"method": "GET", "url": "http://x/y"},
                 "assertions": [
@@ -442,7 +630,7 @@ def test_added_vp_has_no_test_command_field() -> None:
     delta = parse_delta_payload(
         {
             "add": [{
-                "title": "新行为验收", "reason": "依据",
+                "title": "新行为验收", "reason": "依据：VP-001 覆盖不到",
                 "verification_method": "api_test",
                 "test_command": "pytest tests/test_x.py",
             }],
@@ -467,7 +655,8 @@ def test_added_vp_honours_a_declared_phase_two() -> None:
     delta = parse_delta_payload(
         {
             "add": [{
-                "title": "Nightly CI 全过", "reason": "本轮新增门禁要求",
+                "title": "Nightly CI 全过",
+                "reason": "本轮新增门禁要求，VP-001 覆盖不到",
                 "verification_method": "full_ci",
                 "verification_phase": 2,
                 "ci_entry": "python scripts/ci_local.py",
@@ -596,7 +785,9 @@ def test_added_vp_without_the_optional_execution_fields_stays_clean() -> None:
     apply_delta(plan, parse_delta_payload({
         "add": [{
             "title": "代码审查",
-            "reason": "本轮新增了批处理路径",
+            # 2026-12-26：这是一次**纯新增**（``obsolete`` 为空），reason 必须
+            # 点名它核对过的现有 VP。
+            "reason": "本轮新增了批处理路径；VP-001 覆盖不到批处理这条路径",
             "verification_method": "code_review",
             "expected_result": "审查对象：tests/security/example.py —— 判据",
         }],
@@ -604,6 +795,9 @@ def test_added_vp_without_the_optional_execution_fields_stays_clean() -> None:
     }, plan), 5)
 
     added = plan["verification_points"][-1]
+    # 这条新增**真的落进来了** —— 否则下面那圈断言量的是上一条 VP（它本来就
+    # 没有那几个键），测试会**空转**成绿的：什么也没验，却看着像通过了。
+    assert added["id"] == "VP-002", added
     for key in ("request", "assertions", "target_url", "execution_group"):
         assert key not in added, (
             f"{key!r} appeared on a VP whose delta never mentioned it"
@@ -877,10 +1071,10 @@ def test_round_two_delta_allocates_fresh_ids() -> None:
     summary3 = apply_delta(
         round3,
         parse_delta_payload({"add": [
-            {"title": "第一轮新增 A", "reason": "依据",
+            {"title": "第一轮新增 A", "reason": "依据：VP-001 覆盖不到",
              "verification_method": "code_review",
              "expected_result": "审查对象：tests/security/example_a.py —— 判据"},
-            {"title": "第一轮新增 B", "reason": "依据",
+            {"title": "第一轮新增 B", "reason": "依据：VP-001 覆盖不到",
              "verification_method": "code_review",
              "expected_result": "审查对象：tests/security/example_b.py —— 判据"},
         ]}, round3),
@@ -894,7 +1088,7 @@ def test_round_two_delta_allocates_fresh_ids() -> None:
     summary4 = apply_delta(
         round4,
         parse_delta_payload({"add": [
-            {"title": "第二轮新增 C", "reason": "依据",
+            {"title": "第二轮新增 C", "reason": "依据：VP-001 覆盖不到",
              "verification_method": "code_review",
              "expected_result": "审查对象：tests/security/example_c.py —— 判据"},
         ]}, round4, reserved_ids=reserved),
@@ -924,7 +1118,7 @@ def test_delta_state_persists_allocated_vp_ids(tmp_path: Path) -> None:
     summary = apply_delta(
         plan,
         parse_delta_payload(
-            {"add": [{"title": "x", "reason": "依据",
+            {"add": [{"title": "x", "reason": "依据：VP-001 覆盖不到",
                       "verification_method": "code_review",
                       "expected_result": "审查对象：tests/security/example_x.py —— 判据"}]},
             plan,
@@ -944,7 +1138,7 @@ def test_delta_state_persists_allocated_vp_ids(tmp_path: Path) -> None:
     summary2 = apply_delta(
         plan2,
         parse_delta_payload(
-            {"add": [{"title": "y", "reason": "依据",
+            {"add": [{"title": "y", "reason": "依据：VP-001 覆盖不到",
                       "verification_method": "code_review",
                       "expected_result": "审查对象：tests/security/example_y.py —— 判据"}]}, plan2,
             reserved_ids=reserved,
@@ -1010,7 +1204,8 @@ def test_agent_delta_allocates_fresh_ids_across_rounds(tmp_path: Path) -> None:
             return {
                 "add": [{
                     "title": "新增行为的验收",
-                    "reason": "本轮新增了任务，当前没有 VP 覆盖它",
+                    # 2026-12-26：纯新增必须点名它核对过的现有 VP。
+                    "reason": "本轮新增了任务，VP-001 覆盖不到它",
                     "verification_method": "code_review",
                     "expected_result": (
                         "审查对象：tests/security/example.py —— 判据"
@@ -1076,6 +1271,89 @@ def test_agent_delta_allocates_fresh_ids_across_rounds(tmp_path: Path) -> None:
     ], (
         "the ledger of issued ids must outlive the round and must never "
         "lose an id that was already handed out"
+    )
+
+
+def test_the_agent_refuses_a_pure_addition_that_names_no_vp(tmp_path: Path) -> None:
+    """**活路径**上，纯新增必须点名它核对过的现有 VP —— 点名不了就整条拒掉。
+
+    这条走的是生产入口：``Orchestrator._maybe_evaluate_plan_delta`` 把模型
+    返回的 JSON 交给 :func:`verification_plan_delta.parse_delta_payload`，
+    纯新增门槛就在那里生效。
+
+    为什么非要这条：只在单元测试里断言 ``parse_delta_payload``，"接没接上
+    活路径"这件事仍然是没验的 —— 哪天有人把入口换回别的解析路径，单元测试
+    照样全绿。
+    """
+    from verification_agent import Orchestrator
+    from verification_plan_delta import load_delta_state
+
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    base = _plan(*[_vp(f"VP-{i:03d}") for i in range(1, 21)])
+    plan_file = plan_dir / "verification_plan.json"
+    plan_file.write_text(
+        json.dumps(base, ensure_ascii=False), encoding="utf-8",
+    )
+
+    class _FakeCodingTool:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def query_json(self, prompt, system_instruction=None, scene=None,
+                       **kwargs):
+            self.calls += 1
+            return {
+                "add": [{
+                    "title": "新增行为的验收",
+                    # 2026-12-26：没有点名任何现有 VP → 纯新增门槛会拒掉它。
+                    "reason": "本轮新增了任务，当前没有 VP 覆盖它",
+                    "verification_method": "code_review",
+                    "expected_result": (
+                        "审查对象：tests/security/example.py —— 判据"
+                    ),
+                }],
+                "obsolete": [],
+            }
+
+    def _write_tasks(*ids: str) -> None:
+        (plan_dir / "tasks.json").write_text(
+            json.dumps(
+                {"tasks": [{"id": i, "title": "任务"} for i in ids]},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    orch = Orchestrator(
+        plan_dir=plan_dir, project_dir=tmp_path,
+        coding_tool=_FakeCodingTool(),
+    )
+
+    # 第 1 轮：只记基线，不评估。
+    _write_tasks("1")
+    orch._current_round = 1
+    orch._maybe_evaluate_plan_delta(json.loads(json.dumps(base)))
+    assert load_delta_state(plan_dir)["seen_task_ids"] == ["1"]
+
+    # 第 2 轮：出现新任务 → 评估。这条纯新增没有点名任何 VP → 被拒。
+    _write_tasks("1", "repair-r1-01")
+    orch._current_round = 2
+    summary = orch._maybe_evaluate_plan_delta(json.loads(json.dumps(base)))
+
+    assert summary["added"] == [], (
+        "a pure addition that names no existing VP must not land; "
+        f"got {summary!r}"
+    )
+    assert summary["rejected_additions"] == 1, summary
+
+    # 盘上也没有多出来的验证点：一条都没落进计划。
+    on_disk = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert [vp["id"] for vp in on_disk["verification_points"]] == [
+        f"VP-{i:03d}" for i in range(1, 21)
+    ], (
+        "the refused addition must not reach the plan file; got "
+        f"{[vp['id'] for vp in on_disk['verification_points']]!r}"
     )
 
 
@@ -1176,7 +1454,8 @@ def test_apply_delta_rejects_full_ci_addition_without_ci_entry() -> None:
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload({
         "add": [{
-            "title": "整仓门禁全量跑绿", "reason": "PRD 第4节的整仓验收",
+            "title": "整仓门禁全量跑绿",
+            "reason": "PRD 第4节的整仓验收，VP-001 覆盖不到",
             "verification_method": "full_ci",
             "verification_phase": 2,
         }],
@@ -1267,7 +1546,8 @@ def test_added_full_ci_keeps_the_ci_entry_it_declared() -> None:
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload({
         "add": [{
-            "title": "整仓门禁全量跑绿", "reason": "PRD 第4节的整仓验收",
+            "title": "整仓门禁全量跑绿",
+            "reason": "PRD 第4节的整仓验收，VP-001 覆盖不到",
             "verification_method": "full_ci",
             "verification_phase": 2,
             "ci_entry": LOCAL_CI_ENTRY,
@@ -1336,7 +1616,8 @@ def test_apply_delta_rejects_full_ci_addition_with_an_inconsistent_entry() -> No
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload({
         "add": [{
-            "title": "整仓门禁全量跑绿", "reason": "PRD 第4节的整仓验收",
+            "title": "整仓门禁全量跑绿",
+            "reason": "PRD 第4节的整仓验收，VP-001 覆盖不到",
             "verification_method": "full_ci",
             "verification_phase": 2,
             "ci_entry": "bash /abs/scripts/ci_gha.sh",
@@ -1383,7 +1664,8 @@ def test_a_repo_relative_entry_covering_the_named_script_still_lands() -> None:
     plan = _plan(_vp("VP-001"))
     delta = parse_delta_payload({
         "add": [{
-            "title": "整仓门禁全量跑绿", "reason": "PRD 第4节的整仓验收",
+            "title": "整仓门禁全量跑绿",
+            "reason": "PRD 第4节的整仓验收，VP-001 覆盖不到",
             "verification_method": "full_ci",
             "verification_phase": 2,
             "ci_entry": "bash scripts/run_tests.sh",
@@ -1653,7 +1935,7 @@ def test_apply_delta_refuses_a_code_review_point_with_no_review_target() -> None
     delta = parse_delta_payload({
         "add": [{
             "title": "数据库权限隔离审查",
-            "reason": "repair-r1-02 改了权限校验，需要审一遍",
+            "reason": "repair-r1-02 改了权限校验，需要审一遍；VP-001 覆盖不到",
             "verification_method": "code_review",
             "expected_result": VP_042_EXPECTED_RESULT,
         }],
@@ -1697,7 +1979,7 @@ def test_apply_delta_lands_a_code_review_point_that_names_the_target() -> None:
     delta = parse_delta_payload({
         "add": [{
             "title": "数据库权限隔离审查",
-            "reason": "repair-r1-02 改了权限校验，需要审一遍",
+            "reason": "repair-r1-02 改了权限校验，需要审一遍；VP-001 覆盖不到",
             "verification_method": "code_review",
             "expected_result": (
                 "审查对象：tests/security/test_db_permissions.py —— ① 权限隔离"
@@ -1783,7 +2065,7 @@ def test_a_legacy_prose_code_review_point_is_not_retroactively_refused() -> None
     delta = parse_delta_payload({
         "add": [{
             "title": "凭据服务审查",
-            "reason": "本轮改了凭据服务，需要审一遍",
+            "reason": "本轮改了凭据服务，需要审一遍；VP-001 覆盖不到",
             "verification_method": "code_review",
             "expected_result": LEGACY_PROSE_EXPECTED_RESULT,
         }],

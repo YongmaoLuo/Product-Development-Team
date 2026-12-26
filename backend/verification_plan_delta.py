@@ -895,6 +895,35 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
    obsolete。
 2. **新增必须有依据**：每条新增都要指出它对应哪条验收标准、哪个本轮新增
    的任务、或哪个本轮改动引入的新行为。没有依据的新增一律不接受。
+
+   **新增分两种，两者的门槛不同**：
+
+   - **替换式新增**（同一次增量里 `obsolete` 一条旧判据 + `add` 一条新的）：
+     允许，照常用。典型场景：旧 VP 的判据写错了、或要被新口径取代 ——
+     作废旧的、加上对的那条（见硬规则 9）。
+   - **纯新增**（整份增量里**没有**任何 `obsolete`）：**默认不做**。只有当
+     本轮确实引入了**现有全部 VP（包括本轮没过的那条）都覆盖不到的新行为**
+     时才提；而且 `reason` **必须点名**它核对过的现有 VP 编号（例如
+     `VP-023`），并说明那条 VP 为什么覆盖不到。点名一个**不存在**的编号、
+     或者只点名**已废弃**的 VP，都不算数 —— 这条新增会被整条拒掉。
+
+   **同一个失败不要另起一条新 VP**：本轮哪条 VP 没过，就用**那条 VP 本身**
+   去验（修任务去修它），不要为同一个失败新起一条相近的 VP，也不要把同一个
+   失败拆成多个相近的 VP。
+
+   **例外：全量门禁带出来的问题**（这一种纯新增是**合法的、而且应该做**的）——
+   如果本轮某条**全量门禁** VP（`full_ci` / Phase 2 整仓门禁）没过，而它的
+   失败指向一个**具体的、能单独验证**的问题，就为这个问题新增一条**针对性的
+   VP** —— **即使这一轮没有任何 `obsolete`（纯新增）也允许**。
+   理由：全量门禁重跑一次代价很大（几十分钟），而一条针对性的 VP 跑一次
+   **立刻**就能检验出修好没有。把全量门禁暴露出来的具体问题沉淀成一条独立
+   的 VP，这是**已经定好的规矩**。
+   这种新增的 `reason` **必须点名那条全量门禁 VP 的编号**（例如
+   "由 VP-029 全量门禁失败带出：…"），并写清那个具体缺陷是什么 —— 既给审计
+   留痕，也满足上面"纯新增必须点名现有 VP"那道门槛。
+   即便如此仍然受限：新 VP 要测的是**那个具体问题**，不是重写一条与全量门禁
+   等价的全量 VP；**不要**把一个全量门禁失败拆成多条 VP；**不是**全量门禁
+   带出来的、只是新行为的问题，仍然按"纯新增默认不做"处理。
 3. **废弃要谨慎**：只有当该验证点对应的功能/验收标准已不存在或被明确移除
    时才废弃。废弃是标记，不是删除（保留审计痕迹）。
 4. 验证点是**黑盒验收**视角：从用户可见行为、公开接口、真实链路出发。
@@ -982,7 +1011,7 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
       "verification_phase": 1,
       "priority": "medium",
       "expected_result": "审查对象：tests/security/example.py —— 逐条判据写在这里",  // code_review 的形状：必须点名审查对象文件
-      "reason": "为什么现在需要新增它（依据）",
+      "reason": "为什么现在需要新增它（依据）；纯新增还必须点名核对过的现有 VP 编号（如 VP-023）并说明它为什么覆盖不到",  // 纯新增时必填
       "request": {{                      // api_test 必填
         "method": "GET",
         "url": "{{{{svc.api.url}}}}/api/items",
@@ -1077,6 +1106,19 @@ def build_delta_prompt(
         "新增必须给出依据；没有需要增减时返回空的 add / obsolete。"
     )
     lines.append(
+        "判断是否要新增时，先分清两种新增：**替换式新增**（同一次增量里 obsolete "
+        "一条旧判据 + add 一条新的）照常用；**纯新增**（整份增量里没有任何 "
+        "obsolete）**默认不做** —— 只有当本轮确实引入了现有全部 VP（包括本轮"
+        "没过的那条）都覆盖不到的新行为时才提，且 reason 必须**点名**你核对过的"
+        "现有 VP 编号（例如 VP-023）并说明那条 VP 为什么覆盖不到。"
+    )
+    lines.append(
+        "本轮哪条 VP 没过，就用那条 VP 本身去验；不要为同一个失败另起一条新 VP，"
+        "也不要把同一个失败拆成多个相近的 VP。但**由全量门禁（full_ci）失败带出来"
+        "的具体问题除外**：这种就应该新增一条针对性的 VP（reason 点名那条全量门禁 "
+        "VP），免得每次出了问题都要重跑一次全量门禁。"
+    )
+    lines.append(
         "如果某条已有验证点的**请求规格写错了**（最常见的是打 "
         f"{_GUARDED_PREFIX} 却漏了 {GUARD_HEADER_SPEC} 这个必需请求头，"
         "断言因此永远无法满足），**不要改它**：在 obsolete 里写明原因把它作废掉，"
@@ -1095,6 +1137,13 @@ def build_delta_prompt(
 # ---------------------------------------------------------------------------
 
 
+#: 增量新增的 ``reason`` 里用来点名"我核对过的现有 VP"的编号形状。
+#:
+#: 大小写不敏感（``vp-023`` 与 ``VP-023`` 都认），但编号本身要按计划里的
+#: 写法**原样**比对 —— 计划里的 id 是 ``VP-0NN``，模型写出来的也必须是同一种。
+_CITED_VP_ID_RE = re.compile(r"VP-\d+", re.IGNORECASE)
+
+
 def parse_delta_payload(
     raw: Any, plan_data: Dict[str, Any],
     reserved_ids: Optional[Iterable[str]] = None,
@@ -1106,9 +1155,33 @@ def parse_delta_payload(
     * ``add`` 里带 ``id`` 且该 id 已存在 → 视为"试图修改已有 VP"，拒绝并记入
       ``rejected_modifications``。
     * ``add`` 缺 ``reason`` → 拒绝（"新增必须有依据"）。
+    * **纯新增必须点名它核对过的现有 VP**（见下面"纯新增门槛"）。
     * ``obsolete`` 指向不存在的 id／已废弃的 id → 记入 ``rejected_additions``
       之外的拒绝清单（复用 ``rejected_modifications`` 会混淆语义，这里同样
       归入 ``rejected_additions`` 之外的记录，但保留原始项）。
+
+    纯新增门槛
+    ----------
+
+    用户口径（2026-12-26）：**作废一条旧判据、再新增一条新的，这种替换式新增
+    照常用；但"单纯的新增"必须谨慎** —— 默认不做，除非它点名了它核对过的
+    现有 VP。
+
+    所以这一轮**一条 obsolete 都没有**时，这次增量里的每一条新增都是
+    **纯新增** —— 默认不做，除非它点名了它核对过的现有 VP：
+
+    * ``reason`` 里必须出现形如 ``VP-023`` 的编号（大小写不敏感）；
+    * 其中**至少一个**编号要落在计划里**当前未被废弃**的验证点上 ——
+      点名一个不存在的编号、或只点名一条已废弃的 VP，都不算数。
+
+    点名了却仍覆盖不到，说明模型确实**看过**现有计划；没点名，多半是它没看
+    就加了一条 —— 那正是要拦的那一类。替换式新增（同一次里有 obsolete）
+    不受这道门槛约束：它本来就在替换一条旧判据。
+
+    "这一轮有没有作废过什么"看的是**解析后**的 ``delta.obsoleted``：一条
+    作废因为指向不存在的 id、或指向一条早已作废的 VP 而没被记进来时，它
+    并没有真的替换掉任何东西 —— 这一轮仍然按**纯新增**处理。否则，只要在
+    ``obsolete`` 里塞一条无效条目就能把门槛整个绕过去。
 
     ``reserved_ids`` 是历轮分配出去、但不在 ``plan_data`` 里的 id（增量条目
     只活在内存里）。复用它们同样等于「顶掉一条已经跑过/判过的验证点」，所以
@@ -1130,6 +1203,38 @@ def parse_delta_payload(
         for vp in plan_data.get("verification_points") or []
         if isinstance(vp, dict) and vp.get(OBSOLETE_FIELD)
     }
+    # 纯新增门槛要比对的是"**活着的**"验证点：计划里有，且当前不是已废弃。
+    live_ids = {
+        str(vp.get("id")).upper()
+        for vp in plan_data.get("verification_points") or []
+        if isinstance(vp, dict) and not vp.get(OBSOLETE_FIELD)
+    }
+
+    # **先**解析 obsolete —— 纯新增门槛要知道"这一轮有没有作废过什么"。
+    #
+    # 两个循环换了个先后，行为没变：它们各自写各自的清单，谁也不看谁；而
+    # ``existing_ids`` / ``already_obsolete`` 都是从 ``plan_data`` 读出来的
+    # （这个函数不改 ``plan_data``），所以两条校验看到的输入与从前完全一致。
+    for item in raw.get("obsolete") or []:
+        if not isinstance(item, dict):
+            continue
+        vp_id = str(item.get("id", ""))
+        if not vp_id or vp_id not in existing_ids:
+            delta.rejected_obsoletes.append(
+                {"item": item, "why": f"obsolete 指向不存在的 VP：{vp_id!r}"}
+            )
+            continue
+        if vp_id in already_obsolete:
+            continue  # 幂等：已经废弃过的不重复记
+        if not str(item.get("reason", "")).strip():
+            delta.rejected_obsoletes.append(
+                {"item": item, "why": "obsolete 缺少 reason"}
+            )
+            continue
+        delta.obsoleted.append({"id": vp_id, "reason": str(item["reason"])})
+
+    # 这一轮没有任何作废 → 本次增量里的新增全是**纯新增**。
+    pure_addition_round = not delta.obsoleted
 
     for item in raw.get("add") or []:
         if not isinstance(item, dict):
@@ -1156,25 +1261,24 @@ def parse_delta_payload(
                 {"item": item, "why": "缺少 reason（新增必须有依据）"}
             )
             continue
+        if pure_addition_round:
+            # 纯新增门槛：必须点名它核对过的、**当前还活着**的现有 VP。
+            cited = {
+                match.group(0).upper()
+                for match in _CITED_VP_ID_RE.finditer(str(item.get("reason", "")))
+            }
+            if not (cited & live_ids):
+                delta.rejected_additions.append({
+                    "item": item,
+                    "why": (
+                        "纯新增必须点名它核对过的现有 VP 编号（例如 VP-023），"
+                        "并说明那条 VP 为什么覆盖不到；本次增量没有任何 obsolete，"
+                        "这条新增按纯新增处理"
+                    ),
+                    "cited_vp_ids": sorted(cited),
+                })
+                continue
         delta.added.append(dict(item))
-
-    for item in raw.get("obsolete") or []:
-        if not isinstance(item, dict):
-            continue
-        vp_id = str(item.get("id", ""))
-        if not vp_id or vp_id not in existing_ids:
-            delta.rejected_obsoletes.append(
-                {"item": item, "why": f"obsolete 指向不存在的 VP：{vp_id!r}"}
-            )
-            continue
-        if vp_id in already_obsolete:
-            continue  # 幂等：已经废弃过的不重复记
-        if not str(item.get("reason", "")).strip():
-            delta.rejected_obsoletes.append(
-                {"item": item, "why": "obsolete 缺少 reason"}
-            )
-            continue
-        delta.obsoleted.append({"id": vp_id, "reason": str(item["reason"])})
 
     return delta
 
@@ -1237,6 +1341,14 @@ def apply_delta(
     summary: Dict[str, Any] = {
         "added": [],
         "obsoleted": [],
+        # 2026-12-26：这一轮里**没有作废任何东西**时新增的条目 —— 也就是
+        # "纯新增"。它让 ``plan_delta_evaluated`` 事件 / 日志一眼能看出这一轮
+        # 有没有绕过"作废旧的、再加新的"那条替换式路径。
+        #
+        # 它是**可见性**字段，不参与判定：判定在
+        # :func:`parse_delta_payload` 里已经做完了（纯新增必须点名它核对过
+        # 的现有 VP）。这里只是把结论落到摘要上。
+        "pure_additions": [],
         "rejected_additions": len(delta.rejected_additions),
         "rejected_obsoletes": len(delta.rejected_obsoletes),
         "rejected_modifications": len(delta.rejected_modifications),
@@ -1317,6 +1429,18 @@ def apply_delta(
         summary["added"].append(
             {"id": new_id, "title": vp["title"], "reason": vp[ADDED_REASON_FIELD]}
         )
+
+    # 这一轮**没有作废任何东西** → 刚落进去的每一条都是**纯新增**。
+    #
+    # 判据与 :func:`parse_delta_payload` 里的纯新增门槛是同一个：看的是
+    # ``delta.obsoleted``（解析后的作废清单）为空。摘要里留这一栏，是为了让
+    # ``plan_delta_evaluated`` 事件能直接看出"这一轮有纯新增"—— 不用再去翻
+    # 计划文件对账。
+    if not delta.obsoleted:
+        summary["pure_additions"] = [
+            {"id": entry["id"], "title": entry["title"]}
+            for entry in summary["added"]
+        ]
 
     by_id = {
         str(vp.get("id")): vp
@@ -1433,6 +1557,12 @@ def _prune_summary(candidate: Dict[str, Any], summary: Dict[str, Any]) -> None:
     summary["obsoleted"] = [
         entry for entry in summary.get("obsoleted") or []
         if str(entry.get("id")) in obsolete_after_write
+    ]
+    # 纯新增那一栏跟着 ``added`` 一起裁：护栏把某条新增整条剔除之后，它
+    # 根本没进计划文件，摘要里再留着它就是撒谎。
+    summary["pure_additions"] = [
+        entry for entry in summary.get("pure_additions") or []
+        if str(entry.get("id")) in present
     ]
 
 

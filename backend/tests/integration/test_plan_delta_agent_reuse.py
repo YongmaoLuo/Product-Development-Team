@@ -328,6 +328,75 @@ def test_second_round_sees_obsolete(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 纯新增：事件里能直接看出这一轮有没有纯新增
+# ---------------------------------------------------------------------------
+
+
+def _pure_addition_payload(cited: str = "VP-001") -> Dict[str, Any]:
+    """一次**纯新增**：只有 ``add``，没有任何 ``obsolete``。"""
+    return {
+        "add": [{
+            "title": "纯新增：VP-001 覆盖不到的新行为",
+            "verification_method": "code_review",
+            "related_prd_criteria": "验收标准 1",
+            "expected_result": f"审查对象：{REVIEW_TARGET} —— 审查通过",
+            # 纯新增必须点名它核对过的、**当前还活着**的现有 VP。
+            "reason": f"{cited} 只覆盖了旧接口，这个新行为它验不到",
+        }],
+        "obsolete": [],
+    }
+
+
+def test_the_evaluated_event_shows_the_pure_additions(tmp_path: Path) -> None:
+    """``plan_delta_evaluated`` 事件里带着 ``pure_additions``。
+
+    纯新增是"这一轮没有作废任何东西"的那一侧 —— 判据在
+    :func:`verification_plan_delta.parse_delta_payload` 里做完了，摘要上的
+    ``pure_additions`` 那一栏是它的**可见性**：不翻计划文件对账，就能从事件
+    里看出这一轮是不是只增不换。
+
+    替换式的那一轮（``obsolete`` + ``add``）那一栏是空的 —— 两条路径在这里
+    必须说得一模一样。
+    """
+    plan_dir, project_dir = _seed_plan_dir(tmp_path)
+    _run_first_round(plan_dir, project_dir)
+
+    # 修复轮追加了一个任务 → 第 2 轮有"新增任务"，增量评估真的跑。
+    _write_tasks(plan_dir, [
+        {"id": "T-1", "title": "实现功能"},
+        {"id": "repair-r1", "title": "修复鉴权分支"},
+    ])
+
+    # 第 2 轮：一次**纯新增**（没有 obsolete）。
+    second_tool = _FakeCodingTool(_pure_addition_payload())
+    second_agent = _agent(plan_dir, project_dir, second_tool, 2)
+    second_plan = second_agent.generate_verification_plan()
+
+    # 新增落进了计划（纯新增门槛过了：reason 点名了 VP-001）。
+    assert "VP-002" in _by_id(second_plan), second_plan
+
+    evaluated = _events(plan_dir, "plan_delta_evaluated")
+    assert len(evaluated) == 1, evaluated
+    data = evaluated[0]["data"]
+    assert [entry["id"] for entry in data["pure_additions"]] == ["VP-002"], data
+    assert data["pure_additions"][0]["title"] == "纯新增：VP-001 覆盖不到的新行为"
+
+    # 替换式的那一轮：同一栏是空的。
+    _write_tasks(plan_dir, [
+        {"id": "T-1", "title": "实现功能"},
+        {"id": "repair-r1", "title": "修复鉴权分支"},
+        {"id": "repair-r2", "title": "再修一处"},
+    ])
+    third_tool = _FakeCodingTool(_replacement_payload("VP-001"))
+    third_agent = _agent(plan_dir, project_dir, third_tool, 3)
+    third_agent.generate_verification_plan()
+
+    evaluated = _events(plan_dir, "plan_delta_evaluated")
+    assert len(evaluated) == 2, evaluated
+    assert evaluated[1]["data"]["pure_additions"] == [], evaluated[1]["data"]
+
+
+# ---------------------------------------------------------------------------
 # 负控：裸 apply_delta 不落盘 → 下一轮复活
 # ---------------------------------------------------------------------------
 
