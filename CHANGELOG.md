@@ -617,6 +617,31 @@ and this project adheres to
   before this change still carry it, and `backend/failure_review.py` still
   reads them: an old plan's report has to stay readable.
 
+- **The empty-diff gate now honours a task that declared, in advance, that it
+  changes nothing (`backend/agent.py`).**
+  Before the gate reads an empty diff as a failure it asks "is this task
+  audit-style?", and until now that question had two answers only:
+  `verification_only` — stamped by the task generator's post-processing, and
+  only for a task that also carries a non-empty `test_command` — and
+  `_looks_like_audit_task`, which short-circuits to `False` for **every** repair
+  task: a repair that changes nothing leaves the failure set byte-identical,
+  and the loop then reports false convergence.
+  Neither of them can carry the one signal that says "this task owes no diff":
+  the author wrote it down. `files_to_modify` = `__NO_FILE_CHANGES__` is the
+  framework's own read-only sentinel — the generator's prompt asks a read-only
+  task to declare it, and the write guard already refuses every write for such
+  a task.
+  On 2026-12-25 a read-only repair task that declared exactly that sentinel,
+  with no `test_command` and no `verification_only` flag, was failed by the
+  empty-diff gate as `empty_diff_no_changes`; every task that depended on it
+  was then held, and the plan loop stopped with nothing dispatchable.
+  The gate's `is_audit` now reads the sentinel as well — **at the gate**, not
+  by widening the classifier. The repair short-circuit inside
+  `_looks_like_audit_task` is untouched, and so are the other two places that
+  compute `is_audit` (the pre-flight skip and the audit second pass). A repair
+  task whose `files_to_modify` is **not** the sentinel keeps its non-audit
+  verdict, and still fails on an empty diff.
+
 - **Cross-round reuse now takes its conclusions from the previous round only,
   and "this round's own conclusion" is answered by the round's identity rather
   than by its number (`backend/verification_executor.py`,

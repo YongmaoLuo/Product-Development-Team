@@ -437,6 +437,23 @@
   因此 `attempts_exhausted` 不再产生。改动之前写的报告还带着它，
   `backend/failure_review.py` 仍然读它：旧计划的报告必须还读得懂。
 
+- **空 diff 闸门现在认「一开始就声明了自己不改任何文件」的任务
+  （`backend/agent.py`）。**
+  闸门在把空 diff 读成失败之前会先问「这是不是 audit 类任务」，而此前这个问题只有
+  两个答案：`verification_only` —— 由任务生成器的后处理打上，且要求任务还带一条非空
+  `test_command`；以及 `_looks_like_audit_task` —— 它对**每一个** repair 任务都直接
+  短路成 `False`：改不动东西的 repair 会让失败集合字节不变，loop 于是误报收敛。
+  这两个信号都传不出「这个任务不欠一个 diff」这条事实 —— 作者写下来了。
+  `files_to_modify` = `__NO_FILE_CHANGES__` 是框架自己的只读哨兵：生成器的提示词要求
+  只读任务这样声明，写保护对这类任务本来就拒绝每一次写入。
+  2026-12-25，一个正好声明了该哨兵、又没有 `test_command`、也没有 `verification_only`
+  的只读 repair 任务，被空 diff 闸门判成 `empty_diff_no_changes` 失败；依赖它的任务
+  随后被挂起，计划 loop 无可调度而停下。
+  现在闸门的 `is_audit` 也读这个哨兵 —— **在闸门这一处**，而不是去放宽分类器。
+  `_looks_like_audit_task` 里的 repair 短路没动，另外两处计算 `is_audit` 的地方
+  （pre-flight 跳过、audit 第二遍）也没动。`files_to_modify` **不是**哨兵的 repair
+  任务仍然是非 audit，空 diff 仍然失败。
+
 - **跨轮复用现在只从「上一轮」取结论，「本轮已有的结论」也改由这一轮的**身份**
   回答，而不是由它的轮次号回答（`backend/verification_executor.py`、
   `backend/verification_round_scope.py`、`backend/verification_worker.py`、

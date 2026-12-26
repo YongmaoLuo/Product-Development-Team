@@ -89,7 +89,12 @@ from config_paths import resolve_state_db_path
 from git_manager import GitManager
 from refiner import TaskRefiner
 from refiner_necessity import command_source_paths
-from task import SubTask, UNKNOWN_MODIFICATIONS_SENTINEL, NO_FILE_CHANGES_SENTINEL
+from task import (
+    SubTask,
+    UNKNOWN_MODIFICATIONS_SENTINEL,
+    NO_FILE_CHANGES_SENTINEL,
+    is_no_file_changes,
+)
 # 2026-11-06: a report task can reach the executor with its deliverable
 # contract missing (the persistence allow-list has no column for
 # ``deliverable`` / ``report_path``). The marker in the row's own text
@@ -10042,9 +10047,42 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     #
                     # 审计类 task 双判断：test_command 退出码 +
                     # Claude -p 二次对比 spec 完成度.
+                    #
+                    # 2026-12-25: a task that DECLARES the framework's own
+                    # read-only sentinel (``["__NO_FILE_CHANGES__"]``) is
+                    # asking for nothing to change — its deliverable is the
+                    # answer, not a diff.  The gate has to read that
+                    # declaration, because none of the other two signals
+                    # can carry it:
+                    #
+                    #   * ``verification_only`` is stamped by the task
+                    #     GENERATOR's post-processing, and only when the
+                    #     task also has a non-empty ``test_command``.  The
+                    #     verification loop's read-only repair tasks
+                    #     (``repair-108-1``) carry neither.
+                    #   * ``_looks_like_audit_task`` short-circuits to
+                    #     False for EVERY repair task (2026-09-20
+                    #     post-mortem: a repair that changes nothing
+                    #     leaves the failure set byte-identical and the
+                    #     loop reports false convergence).
+                    #
+                    # On 2026-12-25 that combination failed
+                    # ``repair-108-1`` twice as ``empty_diff_no_changes``;
+                    # every task that depended on it was then held, and the
+                    # plan loop stopped with nothing dispatchable.
+                    #
+                    # The sentinel is an EXPLICIT declaration, so it is read
+                    # HERE — and only here — rather than by widening
+                    # ``_looks_like_audit_task``'s repair short-circuit: a
+                    # repair task whose ``files_to_modify`` is NOT the
+                    # sentinel keeps its non-audit verdict.
+                    no_file_changes_sentinel = is_no_file_changes(
+                        getattr(task, "files_to_modify", None) or []
+                    )
                     is_audit = (
                         getattr(task, "verification_only", False)
                         or self._looks_like_audit_task(task)
+                        or no_file_changes_sentinel
                     )
                     # A task whose own test command passes only on a
                     # clean tree is a restore / revert task: an empty
@@ -10266,6 +10304,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     "task_audit_no_diff_accepted",
                                     f"Task [{task.id}] is audit-style "
                                     f"(verification_only={getattr(task, 'verification_only', False)}, "
+                                    f"no_file_changes_sentinel={no_file_changes_sentinel}, "
                                     f"expects_clean_tree={expects_clean_tree}); "
                                     f"empty diff accepted per 2026-08-24 dual-criterion rule. "
                                     f"Completion decided by cross_verify + test_command exit code.",
@@ -10273,6 +10312,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     data={
                                         "attempt": attempt + 1,
                                         "audit": True,
+                                        "no_file_changes_sentinel": (
+                                            no_file_changes_sentinel
+                                        ),
                                         "expects_clean_tree": expects_clean_tree,
                                     },
                                 )
