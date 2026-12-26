@@ -24,9 +24,11 @@ done has no group — it is simply not drawn" (``backend/plan_visibility.py``,
 in a group of its own".  Two answers to one question is how the sidebar, the
 scheduler and the detail card came to disagree in the first place.
 
-The rule has moved on since: the server now sends **three** groups —
-``running``, ``queued`` and ``attention``, the last one for the plans
-that did not finish successfully and that the operator has to deal with.
+The rule has moved on since: the server now sends the groups it draws
+the cards in — ``running``, ``queued`` and ``attention``, the last one
+for the plans that did not finish successfully and that the operator
+has to deal with — plus ``finished``, for the plans that finished
+successfully and are still recent enough to be worth remembering.
 The page still keeps no table of its own, and it still names the groups
 the server sends and nothing else.  What the page may **not** do is
 count them in prose: how many groups the panel has is the server's
@@ -43,19 +45,19 @@ The rule
   ``phase in {...}`` and no ``set.has(phase)`` anywhere in it.  A
   membership question is a decision; the decision belongs to the server.
 * The span vocabulary of the page is **exactly** the server's groups —
-  ``running``, ``queued`` and ``attention`` — in the script's
-  ``SCHEDULER_SPAN_ORDER`` and in the list's ``data-span-order``.  One
-  span too many is a group the server never sends; one too few is a
+  ``running``, ``queued``, ``attention`` and ``finished`` — in the
+  script's ``SCHEDULER_SPAN_ORDER`` and in the list's ``data-span-order``.
+  One span too many is a group the server never sends; one too few is a
   plan the panel cannot place.
 * The page does not read the terminal listing (``/plans?
   include_terminal=true``) any more: the scheduler panel consumes the
   read model the server sends it, and nothing else.
 * The **stylesheet** styles the server's groups and no other: the
   set of ``[data-span="..."]`` selectors it holds is exactly
-  ``running``, ``queued`` and ``attention``.  The quote style is not
-  part of the contract — ``[data-span='terminal']`` names a group just
-  as much as ``[data-span="terminal"]`` does.  Neither is the way the
-  value is written: an unquoted ``[data-span=terminal]`` and a
+  ``running``, ``queued``, ``attention`` and ``finished``.  The quote
+  style is not part of the contract — ``[data-span='terminal']`` names a
+  group just as much as ``[data-span="terminal"]`` does.  Neither is the
+  way the value is written: an unquoted ``[data-span=terminal]`` and a
   case-flagged ``[data-span="terminal" i]`` name it just as much.
 * No comment in the three frontend files may **count** the groups: a
   comment that says ``three groups``, ``third group`` or ``三组`` claims
@@ -127,10 +129,10 @@ _REMOVED_SYMBOLS = (
     "schedulerPlanPhase",
 )
 
-#: The three groups the server sends.  The list is **exactly** these:
-#: one more is a group the server never sends, one fewer is a plan the
+#: The groups the server sends.  The list is **exactly** these: one
+#: more is a group the server never sends, one fewer is a plan the
 #: panel cannot place.
-_SPANS = ("running", "queued", "attention")
+_SPANS = ("running", "queued", "attention", "finished")
 
 #: The attribute selector that names a card's span, in every spelling
 #: CSS allows.  The value may be unquoted, single-quoted or
@@ -167,8 +169,8 @@ _GROUPING_WORDS = ("group", "block", "span", "组")
 #:
 #: Counting the groups is the page's claim about the panel's shape,
 #: and that shape is the server's answer.  The page names the groups
-#: it handles — running, queued, attention — and says nothing about
-#: how many there are.
+#: it handles — running, queued, attention, finished — and says nothing
+#: about how many there are.
 _GROUP_COUNT_CLAIMS = (
     r"three\s+groups",
     r"third\s+group",
@@ -714,8 +716,9 @@ def _stylesheet_span_problems(css: str) -> list[str]:
         return []
     return [
         f"the stylesheet writes a rule for the spans {sorted(spans)!r}, "
-        f"not {sorted(_SPANS)!r}. The server sends three groups and the "
-        "stylesheet describes exactly those three."
+        f"not {sorted(_SPANS)!r}. The stylesheet describes exactly the "
+        "groups the server sends — one more is a group the server never "
+        "sends, one fewer is a card the panel cannot place."
     ]
 
 
@@ -821,11 +824,12 @@ def test_the_frontend_asks_no_membership_question_about_a_phase() -> None:
 def test_the_frontend_span_vocabulary_is_exactly_the_servers_spans() -> None:
     """The page's groups must be the server's, and only those.
 
-    The server sends ``running``, ``queued`` and ``attention``.  A group
-    on the page that the server never sends — the ``terminal`` one that
-    used to be there — is the same defect as a second phase table,
-    spelled differently.  One group too few is just as wrong: a card the
-    panel cannot place is a plan the operator cannot see.
+    The server sends ``running``, ``queued``, ``attention`` and
+    ``finished``.  A group on the page that the server never sends — the
+    ``terminal`` one that used to be there — is the same defect as a
+    second phase table, spelled differently.  One group too few is just
+    as wrong: a card the panel cannot place is a plan the operator
+    cannot see.
 
     Both places the vocabulary is written down are checked: the script's
     order and the list's own attribute.
@@ -834,8 +838,7 @@ def test_the_frontend_span_vocabulary_is_exactly_the_servers_spans() -> None:
 
     assert spans == _SPANS, (
         f"SCHEDULER_SPAN_ORDER holds {spans!r}, not {_SPANS!r}. The "
-        "server sends three groups and the page must know exactly those "
-        "three."
+        "page must know exactly the groups the server sends."
     )
 
     groups = _markup_span_order(_source(_INDEX_HTML))

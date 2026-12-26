@@ -196,7 +196,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from plan_visibility import FINISHED_PHASE
 from quota_resume import select_parked_plans
+
+import scheduler_finished
 
 from .queue import queue_key
 
@@ -311,6 +314,7 @@ _PLAN_FACTS_COLUMNS = (
     "task_count",
     "started_at",
     "project_dir",
+    "completed_at",
 )
 
 #: The columns of ``plan_execution`` this module reads to find the
@@ -359,6 +363,47 @@ def _started_at_text(row: Optional[Dict[str, Any]]) -> Optional[str]:
         return None
     text = str(value)
     return text if text.strip() else None
+
+
+def _completed_at_text(row: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Return the routing row's own last-save stamp, or ``None``.
+
+    For a plan that is ``completed`` this is the moment it finished.
+    The routing row's ``last_updated`` is written by the plan-state save
+    (``plan_state.PlanState._save_state``) and by nothing else, and
+    every production path into ``completed`` is such a save — the
+    promotion in ``verification_loop`` goes through
+    ``transition_to("completed")``, and through
+    ``force_set_phase("completed")`` where the edge does not allow the
+    first — so for a finished plan the stamp is the moment the plan
+    finished.  For a plan in any other phase it is the moment its state
+    was last saved, which is not a completion time at all.
+
+    It is passed through as it was written, for the same reason the
+    start stamp is: the rule for reading a naive stamp belongs to the
+    reader that owns the moment, and the snapshot owns that.
+
+    A row without a stamp answers ``None``: a plan whose completion time
+    nobody knows is not a plan anybody can show as recently finished.
+
+    **What can move the stamp afterwards.**  A plan-state save that is
+    *not* a phase move — the flag setters and the review-round counters
+    — writes this column too, and the one of those reachable on a
+    finished plan is ``POST /api/plan/{id}/state`` carrying
+    ``arch_enabled`` or ``test_enabled``.  Such a save refreshes the
+    stamp without changing anything about the plan's completion, so a
+    finished plan whose knob was turned after the fact can read as more
+    recent than it is.  The drift errs towards **showing** the plan and
+    never towards hiding one that just finished, and it expires with the
+    window.
+    """
+    if row is None:
+        return None
+    value = row.get("completed_at")
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _iso_from_epoch(epoch: float) -> str:
@@ -911,7 +956,15 @@ class PlanFactsReader:
         Returns:
             One dict per plan, each a dict of ``plan_id``, ``phase``,
             ``task_count``, ``has_execution``, ``has_verification``,
-            ``started_at`` and ``workspace``, ordered by plan id.
+            ``started_at``, ``workspace``, ``completed_at`` and
+            ``cleared``, ordered by plan id.
+
+            ``completed_at`` is the routing row's own last-save stamp,
+            passed through as it was written — for a finished plan it is
+            the moment the plan finished.  ``cleared`` says whether the
+            operator cleared the plan from the scheduler page; it is
+            read only for the plans that finished, because a clear is
+            offered there and nowhere else.
         """
         # The one query every plan's facts are read with.
         #
@@ -943,7 +996,8 @@ class PlanFactsReader:
                        AS has_verification,
                    COALESCE(MAX(t.task_count), 0) AS task_count,
                    MAX(e.started_at) AS started_at,
-                   MAX(e.project_dir) AS project_dir
+                   MAX(e.project_dir) AS project_dir,
+                   r.last_updated AS completed_at
               FROM plan_routing r
               LEFT JOIN plan_execution e ON e.plan_id = r.plan_id
               LEFT JOIN plan_verification v ON v.plan_id = r.plan_id
@@ -958,9 +1012,11 @@ class PlanFactsReader:
         facts: List[Dict[str, Any]] = []
         for raw in rows:
             row = _as_dict(_PLAN_FACTS_COLUMNS, raw)
+            plan_id = str(row["plan_id"])
+            phase = str(row["phase"] or "")
             facts.append(
                 {
-                    "plan_id": row["plan_id"],
+                    "plan_id": plan_id,
                     "phase": row["phase"],
                     "task_count": int(row["task_count"] or 0),
                     "has_execution": bool(row["has_execution"]),
@@ -969,9 +1025,28 @@ class PlanFactsReader:
                     "workspace": self._workspace_of(
                         row["project_dir"], row["plan_id"]
                     ),
+                    "completed_at": _completed_at_text(row),
+                    "cleared": self._cleared_of(plan_id, phase),
                 }
             )
         return facts
+
+    def _cleared_of(self, plan_id: str, phase: str) -> bool:
+        """Has the operator cleared this plan from the scheduler page?
+
+        Only a plan that **finished** can have been cleared — the clear
+        is offered on the finished cards and on nothing else — so the
+        record is read for those plans and for no others.  The other
+        plans do not pay for a file read they cannot use.
+
+        A record that cannot be read answers ``False``: the plan stays
+        on the page, which is the recoverable direction.  A clear that
+        cannot be read is a card that comes back, not a plan that is
+        gone for good.
+        """
+        if phase != FINISHED_PHASE:
+            return False
+        return scheduler_finished.is_cleared(plan_id, root=self._project_root)
 
     def _workspace_of(
         self, project_dir: Any, plan_id: str

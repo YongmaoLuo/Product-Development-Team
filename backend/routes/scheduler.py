@@ -19,6 +19,14 @@ on that same document, under ``finishing_plans``.  They are in no queue
 and in no running line, so the read model below cannot name them — a
 plan being finished holds no slot and waits for no capacity.
 
+``POST /api/scheduler/plan/{plan_id}/clear`` — one finished plan's
+dismissal from the scheduler page: the card goes away, the plan does
+not.  It is the smallest write this file has — the phase is not
+stamped, nothing is deleted, and the record is one file in the plan's
+own directory.  Only a plan that finished may be cleared; a plan that
+is running, waiting or asking for a decision is the operator's work,
+and clearing it would be a way of losing it.
+
 ``POST /api/scheduler/capacity`` — the operator's capacity knob: how
 many plans may run at the same time, written while the scheduler runs.
 
@@ -372,7 +380,13 @@ from postprocess.spec import SPEC_FILENAME, Spec, SpecError, freeze, load_spec
 # looked up when the contract is computed, so a rule that is replaced is
 # seen here.
 import plan_visibility
-from plan_visibility import PlanFacts
+from plan_visibility import FINISHED_PHASE, PlanFacts
+
+# The scheduler page's memory of finished work.  The module owns the
+# record — the operator's clear — and both this route and the facts
+# reader go through it, so the card the page draws and the record the
+# clear left behind cannot tell two different stories.
+import scheduler_finished
 
 # Late binding into the application module: ``server`` owns the shared
 # helpers (notably ``_plan_dir``, the one place a request-supplied plan id
@@ -2009,6 +2023,130 @@ def _build_scheduler_plan_detail(plan_id: str) -> Any:
         # value comes from the control point that owns the rule.
         "detail_contract": detail_contract,
     }
+
+
+# ---------------------------------------------------------------------------
+# The clear
+# ---------------------------------------------------------------------------
+
+
+def _routing_row(
+    request: Request, plan_id: str
+) -> Optional[Dict[str, Any]]:
+    """Return this plan's routing row, or ``None`` when there is none.
+
+    The row comes from the routing table — the one the plans listing
+    reads — so the phase this answer is about and the phase in the
+    sidebar are the same fact.
+
+    ``None`` means there is no such plan.  A routing table that cannot
+    be opened is a different answer, and it is a **503**: a plan the
+    operator cannot clear because the database is down is not a plan
+    that does not exist.
+    """
+    try:
+        sm = _server._open_state_machine(request)
+    except Exception:  # noqa: BLE001 — the panel must keep answering
+        logger.exception("the state machine could not be opened")
+        raise HTTPException(503, {"error": "scheduler_unavailable"})
+    try:
+        if sm is None:
+            raise HTTPException(503, {"error": "scheduler_unavailable"})
+        return sm[1].find(plan_id)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 — the panel must keep answering
+        logger.exception(
+            "the routing row of the plan %s could not be read", plan_id
+        )
+        raise HTTPException(503, {"error": "scheduler_unavailable"})
+    finally:
+        _server._close_state_machine(sm)
+
+
+@router.post("/api/scheduler/plan/{plan_id}/clear")
+def clear_finished_plan(plan_id: str, request: Request) -> JSONResponse:
+    """Clear one finished plan from the scheduler page — and nothing else.
+
+    The clear is a **UI dismissal**, and it is the smallest one this
+    backend can write.  The plan's phase is not stamped, nothing is
+    deleted, and the plan does not leave the sidebar or the plan
+    listing: only the scheduler page forgets it.  The plan's own
+    history — that it completed, what it produced, when — is still
+    exactly where it was.
+
+    The record is a **file** in the plan's own directory, written
+    atomically, so it survives a refresh and a restart of the backend.
+    There is no restore button and no undo: the clear is one way.
+
+    Only a plan that **finished** may be cleared.  A plan that is
+    running, waiting or asking for a decision is the operator's work,
+    and clearing it would be a way of losing it — so that is a 409,
+    not a quiet success.
+
+    The answers:
+
+    * **200** — the plan is cleared (clearing one that already was is
+      the same answer);
+    * **404** — there is no such plan;
+    * **409** — the plan is not one that finished;
+    * **503** — the routing table cannot be read, so the phase cannot
+      be known;
+    * **500** — the record could not be written, so the plan is still
+      on the page.
+    """
+    # The id is admitted through the shared guard: ``_plan_dir`` is the
+    # one place a request-supplied id may become a path, and it refuses
+    # a traversal with 400.  That answer is the guard's own and it is
+    # left alone — a malformed id is a bad request, not a missing plan.
+    _server._plan_dir(plan_id)
+
+    row = _routing_row(request, plan_id)
+    if row is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": "not_found",
+                "detail": "there is no such plan: {0!r}".format(plan_id),
+            },
+        )
+
+    phase = str(row.get("current_phase") or "").strip()
+    if phase != FINISHED_PHASE:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "conflict",
+                "detail": (
+                    "only a plan that finished can be cleared from the "
+                    "scheduler page; this plan is {0!r}"
+                ).format(phase),
+            },
+        )
+
+    written = scheduler_finished.clear_plan(plan_id, root=_server.PLANS_DIR)
+    if not written.get("cleared"):
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "clear_failed",
+                "detail": (
+                    "the clear of the plan {0!r} could not be written; the "
+                    "plan is still on the scheduler page"
+                ).format(plan_id),
+            },
+        )
+
+    # The card list is part of the read model, so the cached read model
+    # is stale the moment the record is written: the next request must
+    # see the page without that card, not the page from before the
+    # clear.
+    invalidate_scheduler_state_cache()
+
+    return JSONResponse(
+        status_code=200,
+        content={"plan_id": plan_id, "cleared": True},
+    )
 
 
 # ---------------------------------------------------------------------------

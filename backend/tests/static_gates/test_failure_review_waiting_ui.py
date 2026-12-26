@@ -93,7 +93,13 @@ _FAILURE_REVIEW = "failure_review"
 # `frontend/index.html` 随之把缓存版本号前移到 ``?v=26``。按该 gate 的既定流程
 # 把这个版本号再前移一次——不是抄来的：
 # ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=26``。
-_APP_JS_VERSION = 26
+# 2026-12-26（调度页保留「最近一个月内完成的成功 Plan」+ 清除按钮）：
+# `frontend/app.js` 又改了（`SCHEDULER_SPAN_ORDER` 加上 `finished`、
+# `SCHEDULER_ACTIONS_BY_PHASE` 加上 `completed: ["clear"]`、新增走 `api()` 的
+# `schedulerClear()`），浏览器必须拿到新文件，`frontend/index.html` 随之把缓存
+# 版本号前移到 ``?v=27``。按该 gate 的既定流程把这个版本号再前移一次——不是
+# 抄来的：``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=27``。
+_APP_JS_VERSION = 27
 
 
 # ---------------------------------------------------------------------------

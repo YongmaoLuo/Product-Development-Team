@@ -180,6 +180,13 @@ def test_the_plans_that_are_over_and_done_are_not_drawn():
     answers of a plan nobody has to do anything about: it either
     finished, or it was put away on purpose, or it never became a
     plan.  None of them is drawn — not in the attention group either.
+
+    The ``completed`` case here is the one with **no completion time**:
+    the finished group is drawn from the moment the plan finished, and
+    a plan whose completion time nobody knows cannot be shown to have
+    finished recently.  A plan that finished recently is drawn in the
+    finished group instead — see
+    ``backend/tests/contract/plan_visibility_matrix.py``.
     """
     for phase in ('completed', 'archived', 'import_failed'):
         facts = PlanFacts(phase=phase, has_execution=True)

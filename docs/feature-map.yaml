@@ -78,8 +78,8 @@ features:
     decisions:
       - id: attention-plans-get-a-card
         surface: renderSchedulerCards
-        statement: "调度页画三种卡片：running、queued 与 attention。attention 组是给「没成功结束、需要操作者处理」的计划的——failed、stopped、verification_loop_stopped、postprocess_failed；这类计划不会静默消失。"
-        rationale: "旧的第三组是个洞——计划结束了仍留着执行行，会把它放回进行中的那一组，操作者就分不出哪个还在跑。彻底结束的计划不是画在别处，是不画。但「没成功结束」不等于「结束」：一个被停止或跑挂的计划不会再自己跑起来，要处理它的是操作者；它一死就从页面上消失，操作者就没有任何东西可以处置了。attention 组是给它一个位置——它看起来仍然不像在跑，但操作者看得见它，也拿得到处置它的按钮。"
+        statement: "调度页画四组卡片：running、queued、attention 与 finished。attention 组是给「没成功结束、需要操作者处理」的计划的——failed、stopped、verification_loop_stopped、postprocess_failed；这类计划不会静默消失。"
+        rationale: "旧的第三组是个洞——计划结束了仍留着执行行，会把它放回进行中的那一组，操作者就分不出哪个还在跑。彻底结束又已经过了保留期的计划不是画在别处，是不画。但「没成功结束」不等于「结束」：一个被停止或跑挂的计划不会再自己跑起来，要处理它的是操作者；它一死就从页面上消失，操作者就没有任何东西可以处置了。attention 组是给它一个位置——它看起来仍然不像在跑，但操作者看得见它，也拿得到处置它的按钮。第四组 finished 是给「成功结束、而且还在最近」的计划的（见下一条）。"
         critical: true
         enforced_by:
           - backend/tests/unit/plan_scheduler/test_scheduler_span_visibility.py
@@ -88,6 +88,27 @@ features:
           - backend/tests/static_gates/test_frontend_scheduler_terminal_only.py
         golden:
           - backend/tests/golden/scheduler_card.json
+
+      - id: a-recently-finished-plan-gets-a-card
+        surface: renderSchedulerCards
+        statement: "成功完成（phase=completed）且完成时间在过去 30 天内的计划会画成第四组卡片（data-span=\"finished\"），排在 attention 组之后；超过 30 天的、完成时间谁都读不出来的、或者被操作者「清除」过的，都不画。"
+        rationale: "调度页以前只回答「现在在做什么」和「什么需要我处理」。同时跑着几个计划的操作者会忘记哪几个已经跑完，只能去别处找；这一组就是为了让「刚跑成了什么」留在页面上。完成时间读不出来的计划不画，是因为这一组最不该翻出来的恰恰是那些很久以前跑完的计划——读不出来就不能证明它最近，保守的方向是藏起来而不是翻出来。清除是操作者自己的话，而且是单向的、没有恢复按钮，所以一份读不出来的记录（损坏、版本不认识）按「没清除过」处理：卡片回来，操作者可以再点一次，而不是把一个计划永久藏掉。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/plan_scheduler/test_snapshot_finished.py
+          - backend/tests/unit/test_scheduler_finished.py
+          - backend/tests/contract/test_plan_visibility_matrix.py
+        golden: []
+
+      - id: a-finished-card-offers-the-clear-action
+        surface: renderSchedulerCards
+        statement: "finished 组的卡片带一个「清除」动作；它调 POST /api/scheduler/plan/{id}/clear，只让这张卡片从调度页消失——不改 phase、不删数据，计划也不离开侧栏和计划列表。"
+        rationale: "看得见却动不了是最没用的一种看得见：一个刚跑完的计划留在页面上，是为了让人记得它；不需要它的时候，就得有一个办法把它收起来。但「收起来」在这里是 UI 下架，不是归档：工作流禁止把已完成的计划改写成 archived——那会抹掉「它完成过」这个事实——而计划的数据必须还在。清除只是调度页不再提它，计划本身一点没少。"
+        critical: true
+        enforced_by:
+          - backend/tests/unit/test_scheduler_finished.py
+          - backend/tests/static_gates/test_frontend_scheduler_action_semantics.py
+        golden: []
 
       - id: an-attention-card-offers-the-archive-action
         surface: renderSchedulerCards

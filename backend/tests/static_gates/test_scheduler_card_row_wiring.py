@@ -86,10 +86,9 @@ _SERVER_PHASE_WORDS = (
 )
 
 #: The groups the panel draws, in the order the operator reads them:
-#: what runs, what waits, and what needs the operator.  They are the
-#: three the server sends; a plan that is over **and done** is not
-#: drawn at all.
-_SPANS = ("running", "queued", "attention")
+#: what runs, what waits, what needs the operator, and what has just
+#: finished.  They are the groups the server sends.
+_SPANS = ("running", "queued", "attention", "finished")
 
 #: The attribute that carries the group a card belongs to.
 _SPAN_ATTRIBUTE = "data-span"
@@ -327,8 +326,7 @@ def test_cards_are_drawn_in_span_order() -> None:
     spans = tuple(re.findall(r"\"([^\"]*)\"", order.group(1)))
     assert spans == _SPANS, (
         f"SCHEDULER_SPAN_ORDER holds {spans!r}, not {_SPANS!r}. The "
-        "panel draws what runs, then what waits — and nothing else, "
-        "because the server sends nothing else."
+        "panel must know exactly the groups the server sends."
     )
 
     assert "SCHEDULER_SPAN_ORDER" in renderer, (

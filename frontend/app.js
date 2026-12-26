@@ -2637,6 +2637,7 @@ const SCHEDULER_ACTION_LABELS = {
     start: "立即启动（可抢占）",
     "rerun-verification": "重跑验证",
     archive: "归档",
+    clear: "清除",
 };
 
 /** 每个动作一句话，作为按钮的 tooltip。「恢复排队」和「立即启动」在
@@ -2649,6 +2650,7 @@ const SCHEDULER_ACTION_HINTS = {
     start: "排到队首并尽快运行；名额已满时会抢占一个已运行较久的计划",
     "rerun-verification": "重跑验证轮（不重新排队执行）",
     archive: "把这个计划收起来：它不再出现在侧栏和调度页",
+    clear: "从调度页清除：不再显示",
 };
 
 function schedulerActionHint(action) {
@@ -2671,7 +2673,13 @@ const SCHEDULER_ACTION_LABEL_BY_PHASE = {
 
     The plans that did not finish successfully carry the **archive**
     command: they are the ones the operator has to deal with, and
-    putting one away is one of the ways to deal with it. */
+    putting one away is one of the ways to deal with it.
+
+    The plans that **finished successfully** carry the **clear**
+    command: their card is the page's memory of work that just worked,
+    and the operator is the one who says when that memory is no longer
+    needed.  The clear only takes the card off the page — it changes no
+    phase and deletes nothing. */
 const SCHEDULER_ACTIONS_BY_PHASE = {
     queued: ["promote", "pause", "start"],
     executing: ["pause"],
@@ -2681,6 +2689,7 @@ const SCHEDULER_ACTIONS_BY_PHASE = {
     verification_loop_stopped: ["rerun-verification", "archive"],
     verification_failed: ["rerun-verification"],
     postprocess_failed: ["archive"],
+    completed: ["clear"],
 };
 
 /** The text one action's button carries.  The phase-specific label wins
@@ -3741,16 +3750,18 @@ function schedulerRestoreExpandedCard() {
     card.dataset.expanded = "true";
 }
 
-/** The order the cards are drawn in: what runs, what waits, and what
-    needs the operator.
+/** The order the cards are drawn in: what runs, what waits, what needs
+    the operator, and what has just finished.
 
     These are the spans the server sends, and the page names them one
     by one — it does not count them.  A plan that is over but not
     finished — a stopped or a failed one — is drawn in the attention
     span, because the operator has to be able to see it; a plan that
-    is over and finished is simply not drawn, and that is the server's
-    answer. */
-const SCHEDULER_SPAN_ORDER = ["running", "queued", "attention"];
+    finished successfully and recently is drawn in the finished span,
+    because the operator has to be able to remember what just worked.
+    A plan that is over, done and old is simply not drawn, and that is
+    the server's answer. */
+const SCHEDULER_SPAN_ORDER = ["running", "queued", "attention", "finished"];
 
 /** The label of one of a card's own measurements, or the dash.
 
@@ -3949,11 +3960,11 @@ function renderSchedulerCards(state) {
     }
 
     // The groups come in the order the operator reads them: what runs,
-    // what waits, and what needs a decision.  The sort is a **stable**
-    // one, so the plans of one group keep the order the read model
-    // gave them, and a group the order does not name goes last rather
-    // than not at all: a plan in a group nobody knows about is still a
-    // plan.
+    // what waits, what needs a decision, and what has just finished.
+    // The sort is a **stable** one, so the plans of one group keep the
+    // order the read model gave them, and a group the order does not
+    // name goes last rather than not at all: a plan in a group nobody
+    // knows about is still a plan.
     const spanRank = (span) => {
         const index = SCHEDULER_SPAN_ORDER.indexOf(String(span || ""));
         return index === -1 ? SCHEDULER_SPAN_ORDER.length : index;
@@ -5511,6 +5522,32 @@ async function schedulerArchive(planId) {
     await schedulerActionDone({ outcome: "applied", detail: "archived" });
 }
 
+/** Take one finished plan off the scheduler page.
+
+    The clear is the plan's own **dismissal** and nothing else: the
+    server writes one record and stamps no phase, so the plan's
+    history — that it completed, what it produced, when — stays exactly
+    where it was.  The card goes; the plan does not.
+
+    There is no undo.  The button is the whole of it, so the command is
+    asked for directly and the panel is refreshed afterwards — the card
+    list is part of the read model, and the read model is what says
+    which cards are on the page. */
+async function schedulerClear(planId) {
+    if (!planId) return;
+    try {
+        await api(`/scheduler/plan/${encodeURIComponent(planId)}/clear`, {
+            method: "POST",
+            body: JSON.stringify({}),
+        });
+    } catch (err) {
+        renderSchedulerError(err);
+        return;
+    }
+    await schedulerActionDone({ outcome: "applied", detail: "cleared" });
+}
+
+
 /** Push a wait's deadline out.
 
     The command is the scheduler's own wait endpoint — the panel does
@@ -5644,6 +5681,8 @@ async function schedulerRunAction(action, planId, itemId, scope, button) {
             await schedulerRerunVerification(planId);
         } else if (action === "archive") {
             await schedulerArchive(planId);
+        } else if (action === "clear") {
+            await schedulerClear(planId);
         } else if (action === "extend") {
             await schedulerExtendWait(planId, itemId);
         } else if (action === "terminate") {

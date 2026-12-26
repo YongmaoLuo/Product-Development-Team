@@ -100,10 +100,19 @@ The rules
 
 ``scheduler_span``
     Which group of the scheduler page is this card drawn in?  ``None``
-    means *no card at all* — a plan that is over and done is not drawn
-    in a group of its own, it is not drawn.  (The card read model used
-    to have such a group, and a row that outlived its run could put a
-    finished plan back into the working one.)
+    means *no card at all* — a plan that is over and done, and is not
+    one of the recently finished ones, is not drawn.  (The card read
+    model used to have a group for every plan that was over, and a row
+    that outlived its run could put a finished plan back into the
+    working one.)
+
+    A plan that **finished successfully and recently** is drawn in the
+    **finished** group.  The operator has to be able to remember what
+    just worked without digging through a log — that is the whole
+    reason the scheduler page exists beside the plan list — and the
+    operator is also the one who says when that memory is no longer
+    needed: the page offers a button that clears the card, and a
+    cleared plan does not come back.
 
     **A plan that did not finish successfully is drawn.**  A plan whose
     phase says it failed, was stopped, gave up its verification round
@@ -127,6 +136,13 @@ The rules
     Which contract the detail page renders under: ``live`` while the
     plan is in play, ``history`` once it is not, and ``none`` when
     there is no plan to speak of.
+
+    A plan that finished recently is drawn on the scheduler page and is
+    still **not** in play, so it is rendered under the history
+    contract — the card remembers work that is over, it does not watch
+    it.  The detail endpoint answers the same way, because it does not
+    know when the plan finished and must not answer differently from
+    the panel.
 """
 
 from __future__ import annotations
@@ -173,7 +189,10 @@ __all__ = [
     "SPAN_RUNNING",
     "SPAN_QUEUED",
     "SPAN_ATTENTION",
+    "SPAN_FINISHED",
     "ATTENTION_PHASES",
+    "FINISHED_PHASE",
+    "FINISHED_WINDOW_SECONDS",
     "DETAIL_LIVE",
     "DETAIL_HISTORY",
     "DETAIL_NONE",
@@ -256,13 +275,31 @@ QUEUED_PHASE = "queued"
 #: The phase that says the plan is doing the work right now.
 EXECUTING_PHASE = "executing"
 
-#: The scheduler groups a plan can be drawn in.  There is no group for
-#: a plan that is over and done: a plan that is finished gets no card
-#: (see :func:`scheduler_span`).  A plan that is over but **not done**
-#: gets the third one — :data:`SPAN_ATTENTION`.
+#: The scheduler groups a plan can be drawn in.  A plan that is over but
+#: **not done** gets the attention group (:data:`SPAN_ATTENTION`), and a
+#: plan that **finished successfully and recently** gets the finished
+#: group (:data:`SPAN_FINISHED`).  A plan that is over, done and older
+#: than the window gets no card at all (see :func:`scheduler_span`).
 SPAN_RUNNING = "running"
 SPAN_QUEUED = "queued"
 SPAN_ATTENTION = "attention"
+SPAN_FINISHED = "finished"
+
+#: The phase that says the plan **finished successfully**.  It is the
+#: one phase the finished group is about, and it is named here so that
+#: the group and the phase cannot drift apart.
+FINISHED_PHASE = "completed"
+
+#: How long a finished plan stays on the scheduler page: thirty days.
+#:
+#: The window is counted from the plan's own completion time, and it is
+#: **inclusive**: a plan that finished exactly thirty days ago is still
+#: on the page, and one that finished a second later is not.
+#:
+#: The window is a property of the **contract**, not of the caller: the
+#: control point is handed the moment it is asked at as a fact, and the
+#: same facts answer the same question on every surface.
+FINISHED_WINDOW_SECONDS = 30 * 24 * 60 * 60
 
 #: The phases of a plan that **did not finish successfully** and that
 #: the operator therefore has to deal with.
@@ -280,8 +317,11 @@ SPAN_ATTENTION = "attention"
 #: that needs a decision.
 #:
 #: ``completed`` is **not** in this set, and neither is
-#: ``verification_passed``: those plans are over and done, and they get
-#: no card at all.
+#: ``verification_passed``: those plans are over and done.  A
+#: ``completed`` plan that finished recently is drawn in the **finished**
+#: group instead (:data:`SPAN_FINISHED`) — it is not work that needs a
+#: decision, it is work that just worked.  A ``verification_passed``
+#: plan gets no card at all.
 ATTENTION_PHASES = frozenset({
     "failed",
     "stopped",
@@ -351,6 +391,17 @@ class PlanFacts:
     ``has_execution``
         The plan holds an execution row — a side, whether or not the
         side is running.
+    ``completed_at``
+        When the plan finished, in epoch seconds.  ``None`` means
+        nobody knows: a plan whose completion time cannot be read is
+        not a plan anybody can show as recently finished.
+    ``cleared``
+        The operator cleared this plan from the scheduler page.  A
+        cleared plan is not drawn, and it does not come back.
+    ``now``
+        The moment the question is asked, in epoch seconds.  It is a
+        fact like the others — this module reads no clock — so the
+        surfaces still answer alike when they are handed alike facts.
     """
 
     phase: str = ""
@@ -359,6 +410,9 @@ class PlanFacts:
     stop_reason: str = ""
     archived_flag: bool = False
     has_execution: bool = False
+    completed_at: Optional[float] = None
+    cleared: bool = False
+    now: Optional[float] = None
 
     def __post_init__(self) -> None:
         """Normalise the facts, once, so no reader has to.
@@ -473,7 +527,10 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
     have a third group for the plans that were over, and that group was
     a hole: a finished plan keeps its execution row, and a row that
     outlives its run put the card back into the working group.  A plan
-    that is over now has no group — it is simply not drawn.
+    that is over and done — and old, and not cleared — now has no
+    group: it is simply not drawn.  A plan that finished **recently**
+    is drawn in the finished group instead; see
+    :func:`_finished_span`.
 
     A plan that is in play is drawn in the working group when it holds
     a side (an execution row, a verification row) or when its phase
@@ -493,14 +550,20 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
        will not run again by itself, but the operator is the one who
        has to deal with it — and a plan that vanishes the moment it
        dies is a plan nobody can act on;
-    3. otherwise a plan that is not in play is not drawn;
-    4. otherwise the working and the waiting groups answer as before.
+    3. a plan that **finished successfully** is drawn in the finished
+       group — but only while it is recent enough and the operator has
+       not cleared it (see :func:`_finished_span`);
+    4. otherwise a plan that is not in play is not drawn;
+    5. otherwise the working and the waiting groups answer as before.
     """
     if facts.archived_flag:
         return None
 
     if facts.phase in ATTENTION_PHASES:
         return SPAN_ATTENTION
+
+    if facts.phase == FINISHED_PHASE:
+        return _finished_span(facts)
 
     if not is_active(facts.phase):
         return None
@@ -509,6 +572,35 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
         return SPAN_RUNNING
 
     return SPAN_QUEUED
+
+
+def _finished_span(facts: PlanFacts) -> Optional[str]:
+    """Return the group a recently finished plan is drawn in, or ``None``.
+
+    The order of the rules is the answer:
+
+    1. a plan the operator **cleared** is not drawn: the clear is the
+       operator's own word, it is one way, and it does not come back;
+    2. a plan whose **completion time nobody knows** is not drawn — a
+       plan that finished long ago is the one this group must not dig
+       out, and a time nobody knows cannot be shown to be recent;
+    3. a plan that finished **longer ago** than the window is not
+       drawn.
+
+    The window is measured against the moment the caller handed in, so
+    the answer is the same on every surface and the same facts always
+    answer the same question.
+    """
+    if facts.cleared:
+        return None
+
+    if facts.completed_at is None or facts.now is None:
+        return None
+
+    if facts.now - facts.completed_at > FINISHED_WINDOW_SECONDS:
+        return None
+
+    return SPAN_FINISHED
 
 
 def detail_contract(facts: PlanFacts) -> str:
@@ -524,11 +616,19 @@ def detail_contract(facts: PlanFacts) -> str:
     group is drawn on the scheduler page, so it is drawn under the
     live contract too — a card the operator can open has to open onto
     something.
+
+    The **finished** group is the one that is drawn and is still not
+    in play: the plan is over, and a card that remembers finished work
+    is not a live view of it.  So it is rendered under the history
+    contract — which is what the detail endpoint already answers for a
+    completed plan, because that endpoint cannot know when the plan
+    finished and must not answer differently from the panel.
     """
     if not facts.phase:
         return DETAIL_NONE
 
-    if scheduler_span(facts) is not None:
+    span = scheduler_span(facts)
+    if span in (SPAN_RUNNING, SPAN_QUEUED, SPAN_ATTENTION):
         return DETAIL_LIVE
 
     return DETAIL_HISTORY

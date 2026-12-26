@@ -274,6 +274,8 @@ def test_missing_facts_are_zero(
             "has_verification": False,
             "started_at": None,
             "workspace": None,
+            "completed_at": None,
+            "cleared": False,
         }
     finally:
         conn.close()
@@ -352,6 +354,12 @@ def test_multiple_execution_and_verification_rows_do_not_inflate(
     each — but the *aggregation* must not depend on that.  The rows are
     written into a table without the key here, so the join really does
     fan out, and the answer still has to be one row with one count.
+
+    The table carries the columns the facts query reads, and no more:
+    ``last_updated`` is the routing row's own last-save stamp, which the
+    query reads as the plan's completion time.  It is nullable, exactly
+    as it is in the production schema, and this case writes no plan
+    state — so the stamp stays ``None``.
     """
     conn = sqlite3.connect(tmp_path / "loose.db")
     try:
@@ -360,6 +368,7 @@ def test_multiple_execution_and_verification_rows_do_not_inflate(
             CREATE TABLE plan_routing (
               plan_id TEXT PRIMARY KEY,
               current_phase TEXT NOT NULL DEFAULT 'interview',
+              last_updated TEXT,
               updated_at TEXT NOT NULL
             );
             CREATE TABLE plan_execution (
@@ -435,12 +444,14 @@ def test_started_at_is_passed_through(
 def test_row_keys_are_exactly_the_contract(
     db_factory: Any, tmp_path: Path
 ) -> None:
-    """A fact row carries the seven fields the panel reads, and no more.
+    """A fact row carries the nine fields the panel reads, and no more.
 
     The row is a contract between the reader and everything that shows a
     card.  A field that is not in the contract is a field nobody reads,
     and a field that is missing is a field a reader has to guess the
-    meaning of.
+    meaning of.  The finished-plan fields are part of that contract too:
+    ``completed_at`` says when a plan finished, and ``cleared`` says the
+    operator has dismissed it.
     """
     db = db_factory()
     conn = db.connect()
@@ -459,6 +470,8 @@ def test_row_keys_are_exactly_the_contract(
             "has_verification",
             "started_at",
             "workspace",
+            "completed_at",
+            "cleared",
         }
     finally:
         conn.close()

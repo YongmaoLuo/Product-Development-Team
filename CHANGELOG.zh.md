@@ -102,6 +102,30 @@
   `invalid_project_dir`；既没有显式给的、库里也没有的 plan → 仍然是 400
   `missing_project_dir`。
 
+- **调度页保留刚跑完的计划，操作者可以把它清掉（`backend/plan_visibility.py`、
+  `backend/plan_scheduler/facts.py`、`backend/plan_scheduler/snapshot.py`、
+  `backend/scheduler_finished.py`、`backend/routes/scheduler.py`、
+  `frontend/app.js`、`frontend/index.html`、`frontend/style.css`）。**
+  以前一个跑完的计划**立刻**就从调度页消失了。对一个工作队列来说这是对的，对一个
+  还负责回答「刚跑成了什么」的页面来说这是错的 —— 同时跑着好几个计划的操作者，会
+  忘记哪几个已经跑完，只能再去别处找。
+  **现在调度页会画出「成功完成且还在最近」的这些计划**，单独成组（`finished`），
+  排在 attention 组之后：先看在跑的，再看在等的，再看要人决定的，最后看刚跑成的。
+  **窗口是 30 天，且是闭区间** —— 正好 30 天前跑完的还在页面上，30 天零 1 秒前跑完的
+  就不在了；完成时间谁都读不出来的计划根本不画出来。最后这一条是保守方向：这个组
+  最不该翻出来的是那些很久以前跑完的计划。
+  完成时间取自 routing 行自己的最后保存时间戳 —— 对一个跑完的计划来说，那就是它
+  跑完的那一刻，因为生产上每一条进 `completed` 的路都是一次 plan-state 保存。
+  **「清除」是一次 UI 下架，而且是这个后端能写的最小的那一种**：不改 phase、不删
+  任何数据、计划也不离开侧栏和计划列表 —— 只有调度页忘掉了它。这条记录是计划自己
+  目录里的一个 JSON 文件（`scheduler_cleared.json`），原子写，所以刷新页面、重启
+  后端之后都还在；数据库 schema 一个字节没动，因为一次 UI 下架不是工作流状态的变化。
+  **没有用 `archived`**：工作流禁止把已完成的计划改写成 `archived` —— 那会把「它完成过」
+  这个事实抹掉。
+  `POST /api/scheduler/plan/{plan_id}/clear` 的答案：200（清一个已经清过的，答案一样）、
+  404（没有这个计划）、409（这个计划没有成功完成 —— 清掉一个正在跑的计划等于把它弄丢）、
+  403（请求没带 `X-PDT-Request` 头）。清除是单向的：没有恢复按钮。
+
 ### 修复
 
 - **provider 拒绝续会话时，不再把会话扔掉（`backend/coding_tool.py`）。**
@@ -2308,11 +2332,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3283`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3305`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3385`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3407`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
