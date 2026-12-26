@@ -481,6 +481,20 @@
   回写是尽力而为，绝不把一个已经交付的任务变成失败的任务。`_commit_task_changes`
   本身、以及跳过检查点提交的那个触发条件，都没有动。
 
+- **读任务的 commit SHA 时，不再为「不是仓库的目录」spawn git
+  （`backend/agent.py`）。**
+  从历史里读任务的 commit SHA 意味着要跑一次 `git log` —— 而这个查找此前在拿到的
+  每个目录里都跑，包括根本不是仓库的那些。在那种目录里 `git log` 只会回一句
+  「fatal: not a git repository」，这个回答被丢掉，唯一留下的效果是一个白跑的
+  进程。
+  2026-12-26，这件事在它该被看见的地方被看见了：capacity-wait 的集成测试会数
+  一数重试循环启动了哪些进程，用来证明「provider 回来」这件事的代价只有一次等待
+  和一次重问。那条 `git log` 出现在这个计数里，断言因此破了。
+  现在查找先问文件系统 —— `(project_dir / ".git").exists()` —— 对不是仓库根的目录
+  直接回答「没有这个提交」，什么也不启动。worktree 的 `.git` 是文件而不是目录，
+  所以这个检查两者都认；真实的 PDT `project_dir` 总是仓库或 worktree 的根。
+  答案和以前一样，区别只是那个进程没有了。
+
 - **base drift 合并修复任务不再有次数上限：冲突或合并审计没解决，验证轮就继续写
   下一条修复任务（`backend/verification_agent.py`、`backend/merge_audit.py`、
   `backend/failure_review.py`）。**

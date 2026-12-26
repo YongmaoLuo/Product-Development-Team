@@ -12586,8 +12586,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
 
         Returns:
             The full SHA of the newest matching commit, or ``None``
-            when there is no such commit, when the repo cannot be read,
-            or when git fails or times out.  Never raises.
+            when there is no such commit, when the directory is not a
+            repository, when the repo cannot be read, or when git fails
+            or times out.  Never raises.
         """
         import subprocess
 
@@ -12598,6 +12599,14 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 else self.project_dir
             )
         if not project_dir or not Path(project_dir).exists():
+            return None
+        # A directory that is not a repository root has no history to
+        # read, so there is nothing to ask git about — and asking would
+        # spawn a process only to learn that there is no repository.
+        # A real PDT ``project_dir`` is always a repository or a
+        # worktree root, and a worktree's ``.git`` is a FILE rather
+        # than a directory, so the check has to accept both.
+        if not (Path(project_dir) / ".git").exists():
             return None
         try:
             proc = subprocess.run(

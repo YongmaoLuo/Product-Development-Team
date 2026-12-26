@@ -682,6 +682,24 @@ and this project adheres to
   turns a delivered task into a failed one.  `_commit_task_changes` itself,
   and the condition that skips the checkpoint commit, are unchanged.
 
+- **Reading a task's commit SHA no longer spawns git for a directory that is
+  not a repository (`backend/agent.py`).**
+  Taking the task's commit SHA out of the history means running `git log` — and
+  the lookup used to run it in every directory it was handed, including one that
+  is not a repository at all.  `git log` there answers "fatal: not a git
+  repository", the answer is discarded, and the only lasting effect is a
+  process started for nothing.
+  On 2026-12-26 that showed up where it matters: the capacity-wait
+  integration test counts every process the retry loop starts, to prove that a
+  provider coming back costs a wait and a re-ask and nothing else.  The
+  `git log` appeared in that count and broke the assertion.
+  The lookup now asks the file system first — `(project_dir / ".git").exists()`
+  — and answers "no commit" for a directory that is not a repository root
+  without starting anything.  A worktree's `.git` is a file rather than a
+  directory, so the check accepts both, and a real PDT `project_dir` is always
+  a repository or a worktree root.  The answer is the same as before; only the
+  process is gone.
+
 - **A base-drift merge repair task is no longer capped: while the conflict or
   the merge audit is unresolved, the round writes the next repair task
   (`backend/verification_agent.py`, `backend/merge_audit.py`,

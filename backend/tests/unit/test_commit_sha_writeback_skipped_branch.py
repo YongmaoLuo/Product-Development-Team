@@ -568,6 +568,81 @@ def test_the_helper_returns_none_for_a_directory_that_is_not_a_repository(
     assert agent._latest_task_commit_sha(task) is None
 
 
+def test_the_helper_spawns_no_process_for_a_directory_that_is_not_a_repository(
+    tmp_path: Path, monkeypatch
+):
+    """A directory that is not a repository → no process is started at all.
+
+    The answer is the same (``None``), but the WAY it is reached matters:
+    a directory that is not a repository root has no history to read, so
+    there is nothing to ask git about.  Asking anyway spawns a process
+    that can only report "not a repository" — and a caller that counts
+    the processes it starts (the capacity-wait integration test counts
+    them to prove the recovery path starts no work) would see a
+    ``git log`` appear where there is no git log to make.
+
+    This is why the check happens BEFORE the spawn: "is this a
+    repository root?" is a file-system fact, and reading it costs
+    nothing.
+    """
+    import subprocess as subprocess_module
+
+    not_a_repo = tmp_path / "not-a-repo"
+    not_a_repo.mkdir()
+
+    # ``subprocess.Popen`` is what the capacity-wait integration test
+    # counts, and ``subprocess.run`` spawns through it — so this counts
+    # exactly what that test counts.
+    spawned: list = []
+    real_popen = subprocess_module.Popen
+
+    def _counting_popen(*args, **kwargs):
+        argv = args[0] if args else kwargs.get("args")
+        spawned.append(argv)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess_module, "Popen", _counting_popen)
+
+    agent = _bare_agent(not_a_repo)
+    task = _make_task(f"helper-no-spawn-{uuid.uuid4().hex[:10]}")
+
+    assert agent._latest_task_commit_sha(task) is None
+    assert spawned == [], (
+        "a directory that is not a repository must not spawn git: "
+        f"{spawned!r}"
+    )
+
+
+def test_the_helper_spawns_no_process_for_a_missing_directory(
+    tmp_path: Path, monkeypatch
+):
+    """A directory that does not exist → no process is started either."""
+    import subprocess as subprocess_module
+
+    spawned: list = []
+    real_popen = subprocess_module.Popen
+
+    def _counting_popen(*args, **kwargs):
+        argv = args[0] if args else kwargs.get("args")
+        spawned.append(argv)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess_module, "Popen", _counting_popen)
+
+    agent = _bare_agent(tmp_path)
+    task = _make_task(f"helper-missing-dir-{uuid.uuid4().hex[:10]}")
+
+    assert (
+        agent._latest_task_commit_sha(
+            task, project_dir=tmp_path / "does-not-exist"
+        )
+        is None
+    )
+    assert spawned == [], (
+        f"a directory that does not exist must not spawn git: {spawned!r}"
+    )
+
+
 def test_the_helper_returns_none_for_a_missing_directory(tmp_path: Path):
     """A directory that does not exist → ``None``, and no exception."""
     agent = _bare_agent(tmp_path)
