@@ -1798,6 +1798,61 @@ def _merge_probe_command(merge_target: str) -> str:
     )
 
 
+#: The criterion for "the affected tests" — one list, two descriptions
+#: (2026-12-26).
+#:
+#: "只跑受影响的测试/门禁，不跑全仓" was a slogan, not a criterion, and
+#: the agents that ran these repair tasks read it as "run the whole
+#: directory": one of them ran ``pytest tests/static_gates/`` twice
+#: (177 files, 1500+ cases, 10-25 minutes each), hit the 60-minute
+#: hard timeout, and spent 130 minutes on a five-file conflict; another
+#: ran ``tests/static_gates`` (1504 passed) *and* the whole
+#: ``backend/tests/unit`` (14756 passed) in its first attempt.
+#:
+#: A fixer cannot enumerate "affected" from a slogan, so the criterion
+#: says what counts (three classes), how to find the second one
+#: (``grep -rl`` against the static gates), what is forbidden by name,
+#: how long a single run may take, and what to do with a red light
+#: that belongs to somebody else's merge.
+#:
+#: Both descriptions extend this one list, so the two step-lists cannot
+#: drift apart — the sentence they used to share was duplicated by hand.
+_AFFECTED_TEST_SCOPE_LINES = [
+    "   判定块 —— 「受影响」只有下面三类，跑之前先列清单，"
+    "再把清单、命令、退出码写进报告：",
+    "     (a) 冲突文件本身：清单里的测试文件直接跑它；"
+    "生成物（如 `docs/framework-map/graph.json`）跑它的生成器 `--check`；"
+    "文档/账本文件（如 `CHANGELOG*.md`）跑引用它的门禁。",
+    "     (b) 直接覆盖冲突文件的测试：与冲突的源文件同名的测试"
+    "（`backend/x.py` → `backend/tests/**/test_x*.py`），"
+    "以及点名/钉住该文件路径或哈希的静态门禁 —— "
+    "用 `grep -rl <冲突文件路径> backend/tests/static_gates/` 找。"
+    "（实测：`CHANGELOG.md` 命中 2 个文件，"
+    "`backend/plan_visibility.py` 命中 3 个，"
+    "`graph.json` 命中 1 个；该目录共 177 个文件，"
+    "所以这个映射很窄。）",
+    "     (c) 本任务的 `test_command`（必跑 —— 任务带了它就必须跑）。",
+    "   只有冲突文件对应的这三类。合并自动带进来的其它文件是 base 自己"
+    "合入的提交，不查。",
+    "   不算受影响、不许跑的命令（逐条点名）："
+    "`pytest backend/tests/static_gates`（整目录）、"
+    "`pytest backend/tests/unit`、`pytest backend/tests/integration`、"
+    "`pytest backend/tests`、裸 `pytest`、`scripts/run_tests.sh`、完整 CI。"
+    "理由：这些目录是 1500+ / 14000+ 个用例，对一次合并没有对应关系，"
+    "跑一遍要 10–25 分钟，会把任务拖到 60 分钟硬超时。",
+    "   上限：一条 pytest 命令超过 5 分钟、或一次收集到的用例超过 50 条 "
+    "→ 立即停下，缩小到具体测试文件再跑。",
+    "   不许写轮询循环等大跑结束"
+    "（如 `for i in $(seq 1 60); do pgrep ...; sleep 10; done`）。"
+    "直接前台跑选定的几个测试文件。",
+    "   范围外的红灯：不修，也不为了「证明它是既有问题」去跑全仓，"
+    "只在报告里写一句「不在本次合并范围内」。"
+    "只有确实要证明某一个红灯是既有问题时，才对**那一个测试文件**"
+    "做 baseline A/B（`git archive <ours>` 或 detached worktree 里"
+    "跑同一个文件），不要扫目录。",
+]
+
+
 def _conflict_repair_description(
     *,
     plan_id: str,
@@ -1852,6 +1907,18 @@ def _conflict_repair_description(
     auditor found wrong with each, and says what the fix is: re-resolve
     those files against base/ours/theirs, keep **both** sides' intent,
     and do not invent content neither side wrote.
+
+    **"The affected tests" is a criterion, not a slogan** (2026-12-26).
+    The last step used to say "只跑受影响的测试/门禁，不跑全仓", which
+    the agents running these tasks read as "run the whole directory" —
+    one of them ran the whole ``static_gates`` tree twice and hit the
+    60-minute hard timeout, another ran ``static_gates`` *and* the
+    whole ``backend/tests/unit`` in its first attempt.  The step now
+    carries :data:`_AFFECTED_TEST_SCOPE_LINES`: the three classes that
+    count, how to find the second one, the commands that are forbidden
+    by name, the size ceiling that stops a run before it eats the
+    task's budget, and what to do with a red light that belongs to
+    somebody else's merge.
     """
     evidence = [
         f"base_ref: {base_ref}",
@@ -1913,9 +1980,10 @@ def _conflict_repair_description(
         "一侧改了签名/默认值/返回类型时，另一侧的调用点跟着改。",
         "   - 生成物：重跑它的生成器并跑生成器的 --check"
         "（如 `python3 scripts/generate_framework_map.py --check`）。",
-        "   - 只跑受影响的测试/门禁，不跑全仓。",
-        "6. 跑受影响测试，确认合并之后没有回归（只跑受影响的，不跑全仓）",
+        "   - 受影响的测试/门禁按判定块的三类跑，不跑全仓。",
+        "6. 跑受影响测试，确认合并之后没有回归（只跑受影响的，不跑全仓）：",
     ]
+    lines.extend(_AFFECTED_TEST_SCOPE_LINES)
     return "\n".join(lines)
 
 
@@ -1939,6 +2007,13 @@ def _merge_audit_repair_description(
     ``--remerge-diff`` count, and the generator's own ``--check``.
     A fixer that rewrites a file and reports "fixed" has proved
     nothing; these commands are what turns that into evidence.
+
+    **The affected-test criterion is the same one** (2026-12-26): the
+    audit-failed fixer runs the same three classes and is bound by the
+    same 5-minute / 50-case ceiling as the conflict fixer, because it
+    is the same kind of task — a merge that has to be checked, not a
+    release that has to be certified.  Both descriptions extend
+    :data:`_AFFECTED_TEST_SCOPE_LINES`, so the two cannot drift apart.
     """
     payload = merge_audit if isinstance(merge_audit, Mapping) else {}
     merge_sha = str(payload.get("merge_sha") or "")
@@ -2002,7 +2077,10 @@ def _merge_audit_repair_description(
         "也不要把某一侧整个丢掉",
         "4. 不要凭空造内容：两侧都没有的东西（尤其是生成器/普查脚本的"
         "产物）不能替换掉人工策展的内容",
-        "5. 跑受影响测试，确认修改之后没有回归（只跑受影响的，不跑全仓）",
+        "5. 跑受影响测试，确认修改之后没有回归（只跑受影响的，不跑全仓）：",
+    ])
+    lines.extend(_AFFECTED_TEST_SCOPE_LINES)
+    lines.extend([
         "6. 改完必须自证（下面每条都把命令和原样输出写进报告，"
         "不许只写「已解决」）：",
         "   - 两侧都在：`git diff <ours> HEAD -- <path>` 的 `-` 行里"
@@ -2018,7 +2096,7 @@ def _merge_audit_repair_description(
         "（--remerge-diff 需要 git ≥ 2.38）。",
         "   - 生成物：重跑它的生成器并跑生成器的 --check"
         "（如 `python3 scripts/generate_framework_map.py --check`）。",
-        "   - 只跑受影响的测试/门禁，不跑全仓。",
+        "   - 受影响的测试/门禁按判定块的三类跑，不跑全仓。",
     ])
     return "\n".join(lines)
 

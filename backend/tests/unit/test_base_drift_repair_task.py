@@ -327,3 +327,154 @@ def test_the_audit_repair_description_teaches_the_same_self_proof():
     assert "git ls-files -u" in description
     assert "remerge-diff" in description
     assert "不跑全仓" in description
+
+
+# ---------------------------------------------------------------------------
+# What "the affected tests" means
+# ---------------------------------------------------------------------------
+
+
+def _audit_report():
+    """A report whose merge was **rejected by the audit**.
+
+    The same builder serves the other repair path, so the audit-failed
+    fixer is reached the way production reaches it — through
+    ``build_conflict_repair_task``, not by calling the description
+    helper directly.
+    """
+    return {
+        "status": STATUS_CONFLICTS,
+        "base_ref": "origin/main",
+        "base_sha": BASE_SHA,
+        "behind": 1,
+        "conflict_files": [{"path": "app.py", "conflict_blocks": 0}],
+        "mode": "repair",
+        "merge_audit": {
+            "merge_sha": "abcdef1234567890",
+            "parents": ["p1", "p2"],
+            "base": BASE_SHA,
+            "head": "head1",
+            "verdict": "fail",
+            "reason": "review_failed",
+            "summary": "the merge replaced a curated list",
+            "files": [{
+                "path": "app.py",
+                "category": "synthesized",
+                "problems": ["the result is content neither side wrote"],
+                "evidence": "diff base→result has 1261 entries",
+            }],
+        },
+    }
+
+
+def test_the_description_defines_what_counts_as_affected():
+    """「受影响」has three named classes — not "the whole directory".
+
+    "只跑受影响的测试/门禁，不跑全仓" was a slogan, and the agents
+    that ran these repair tasks read it as "run the directory": one of
+    them ran ``pytest tests/static_gates/`` twice (177 files, 1500+
+    cases, 10-25 minutes each), hit the 60-minute hard timeout and
+    spent 130 minutes on a five-file conflict; another ran
+    ``tests/static_gates`` (1504 passed) *and* the whole
+    ``backend/tests/unit`` (14756 passed) in its first attempt.
+
+    A fixer cannot enumerate "affected" from a slogan, so the
+    description now names the three classes it accepts — the conflict
+    files themselves, the tests that cover them, and the task's own
+    ``test_command`` — and says how to find the second class
+    (``grep -rl`` against the static gates).  It also bounds a run
+    (5 minutes, 50 collected cases) and forbids the polling loop that
+    turns "run the tests" into "wait for the suite".
+    """
+    description = _task()["description"]
+
+    # The three classes, each named.
+    assert "「受影响」" in description
+    assert "三类" in description
+    assert "冲突文件本身" in description
+    assert "直接覆盖冲突文件的测试" in description
+    assert "本任务的 `test_command`" in description
+    # How the second class is found — and the fact that it is narrow.
+    assert "grep -rl <冲突文件路径> backend/tests/static_gates/" in description
+    assert "177" in description
+    # The bound on a single run.
+    assert "5 分钟" in description
+    assert "50 条" in description
+    # No polling loop in front of a suite that takes 10-25 minutes.
+    assert "不许写轮询循环" in description
+    # A red light outside this merge is reported, not chased.
+    assert "不在本次合并范围内" in description
+    assert "baseline A/B" in description
+
+
+def test_the_description_names_the_whole_directory_runs_that_are_forbidden():
+    """The forbidden commands are named one by one, with the reason.
+
+    "不跑全仓" says what must not happen without saying which command
+    *is* the whole repository — and the fixer in question ran exactly
+    one of them.  So the description enumerates them: the whole
+    ``static_gates`` directory, the whole ``unit`` and ``integration``
+    directories, the whole test tree, bare ``pytest``, the test
+    script, the full CI.  The reason is there too, because a fixer
+    that believes the whole suite is cheap will run it.
+    """
+    description = _task()["description"]
+
+    for command in (
+        "`pytest backend/tests/static_gates`",
+        "`pytest backend/tests/unit`",
+        "`pytest backend/tests/integration`",
+        "`pytest backend/tests`",
+        "`pytest`",
+        "`scripts/run_tests.sh`",
+    ):
+        assert command in description, command
+    assert "完整 CI" in description
+    # The reason the whole suite is not run for a merge.
+    assert "10–25 分钟" in description
+    assert "60 分钟硬超时" in description
+
+
+def test_both_repair_descriptions_carry_the_same_affected_test_block():
+    """Both repair paths get the same criterion, from the same list.
+
+    The ordinary conflict description and the audit-failed one are
+    two step-lists in one module, and the sentence they used to share
+    was duplicated by hand — which is how the two drift apart.  The
+    criterion now lives in one list that both descriptions extend, so
+    a fixer who gets the conflict repair and a fixer who gets the
+    audit repair are told the same thing.
+
+    The list has a floor on its size: an empty list would satisfy
+    "every line is in both descriptions" without saying anything, so
+    the floor is what keeps this test from being a tautology.
+    """
+    block = getattr(base_drift, "_AFFECTED_TEST_SCOPE_LINES", None)
+
+    assert isinstance(block, list), (
+        "the affected-test criterion is not a shared list — the two "
+        "descriptions would drift apart again"
+    )
+    assert len(block) >= 8, f"the criterion block is too small to be one: {block}"
+
+    conflict_description = _task()["description"]
+    audit_description = _task(report=_audit_report())["description"]
+
+    for line in block:
+        assert line in conflict_description, line
+        assert line in audit_description, line
+
+
+def test_both_repair_descriptions_keep_the_judgement_strings():
+    """The old wording survives — the criterion is added, not swapped.
+
+    "跑受影响测试" and "不跑全仓" are the strings the existing checks
+    read, and they are still the right summary: the criterion block
+    says what those words mean, so the words stay.
+    """
+    for description in (
+        _task()["description"],
+        _task(report=_audit_report())["description"],
+    ):
+        assert "跑受影响测试" in description
+        assert "不跑全仓" in description
