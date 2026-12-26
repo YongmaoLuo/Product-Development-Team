@@ -208,6 +208,11 @@ def test_hints_say_whether_an_action_preempts() -> None:
         "pause",
         "rerun-verification",
         "archive",
+        # 2026-12-26（调度页保留「最近一个月内完成的成功 Plan」+ 清除按钮）：
+        # 「清除」是这一轮新增的动作，作用在 finished 组的卡片上。它和上面
+        # 几个按钮一样必须带一句 tooltip —— 一个没有提示的按钮，点了之后操作者
+        # 不知道它到底动了什么。
+        "clear",
     ):
         assert hints.get(action), (
             f"the `{action}` action has no hint, so its button's tooltip "

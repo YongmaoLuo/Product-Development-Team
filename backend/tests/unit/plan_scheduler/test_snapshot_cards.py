@@ -287,10 +287,11 @@ def test_span_grouping_and_order() -> None:
 
     The three tables the page used to have are groups of **one** list
     now, and the order is the order the operator reads them in.  A
-    plan that is over **and done** is not drawn at all: a finished
-    plan keeps its execution row, and a row that outlives the run must
-    not put the card back into the working group — nor give it a
-    group of its own.
+    plan that is over **and done** is not drawn at all — unless it
+    finished recently, which is the finished group's business: a
+    finished plan keeps its execution row, and a row that outlives the
+    run must not put the card back into the working group — nor give
+    it a group of its own.
     """
     cards = _cards(
         [

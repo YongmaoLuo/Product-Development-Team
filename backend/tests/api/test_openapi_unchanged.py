@@ -866,7 +866,26 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（本次）：快照文件规范形式的指纹 `4d354e7f…`，与线上 app 实际发布的
 #: schema（`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "0e292dde71e33739108ceec5f271ee59a76d561ac27fce7d5484ceacd8f58768"
+#: 2026-12-26（本分支：调度页新增「最近一个月内完成的成功 Plan」的清除端点
+#: `POST /api/scheduler/plan/{plan_id}/clear`）：本分支**有意**给对外 HTTP 契约加了一个
+#: 端点，因此基线按同一条规矩重取：删掉 `openapi_snapshot.json` 让本门禁由**线上 app**
+#: （独立子进程、调试路由关闭）重新生成一份落盘，再由该快照的规范形式现算指纹，并与线上
+#: app 实际发布的 schema（`openapi_snapshot()`）交叉验证 —— 两者逐项零差异、指纹相同 ——
+#: 才把该值写进本常量。判定强度不变：比对逻辑、负控与指纹比对的强度都未改动，移动的只是
+#: 锚点。
+#:
+#: 差异经**逐条**核对（不只是看门禁自己列的那几行）：
+#:
+#:   * **路径集合**：**增 1 删 0** —— 只多了一条
+#:     `POST /api/scheduler/plan/{plan_id}/clear`（94 → 95 条路径）。
+#:   * **既有路径**：**逐项相等** —— 94 条既有路径一个都没改（逐路径比对，无一不同）。
+#:   * **`components`**：**逐项相等** —— 一个 schema 都没增删。
+#:   * **`info`**：**逐项相等**，其余顶层键的集合也不变。
+#:   * **无路径删除、无字段删除** —— 这是契约**增长**，不是替换。
+#:
+#: 实测（本次）：快照文件规范形式的指纹 `d4ad17e1…`，与线上 app 实际发布的 schema
+#: （`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "d4ad17e1d389d81cb753ea96296b40781d8bea60447fdb264f402975ffc374a5"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

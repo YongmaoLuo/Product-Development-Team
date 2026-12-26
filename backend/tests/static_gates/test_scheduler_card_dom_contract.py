@@ -76,10 +76,10 @@ _REMOVED_PLAN_CONTAINER_IDS = (
     "scheduler-queue-cards",
 )
 
-#: The three groups, in the order the operator reads them: what runs,
-#: what waits, and what needs the operator.  They are the three the
-#: server sends — a plan that is over **and done** is not drawn at all.
-_SPANS = ("running", "queued", "attention")
+#: The groups, in the order the operator reads them: what runs, what
+#: waits, what needs the operator, and what has just finished.  They
+#: are the groups the server sends.
+_SPANS = ("running", "queued", "attention", "finished")
 
 #: The attribute that carries a card's group.
 _SPAN_ATTRIBUTE = "data-span"
@@ -329,8 +329,8 @@ def test_span_grouping_present() -> None:
     )
     assert tuple(order.split()) == _SPANS, (
         f"#{_PLAN_LIST_ID} holds the groups {tuple(order.split())}, not "
-        f"{_SPANS}. The panel draws what runs, then what waits — and "
-        "nothing else, because the server sends nothing else."
+        f"{_SPANS}. The list must say exactly the groups the server "
+        "sends."
     )
 
     for span in _SPANS:

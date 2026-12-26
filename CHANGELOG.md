@@ -144,6 +144,42 @@ and this project adheres to
   — is refused with 400 `invalid_project_dir`; a plan with neither an explicit
   nor a recorded checkout still answers 400 `missing_project_dir`.
 
+- **The scheduler page keeps the plans that just finished, and the operator can
+  clear them (`backend/plan_visibility.py`, `backend/plan_scheduler/facts.py`,
+  `backend/plan_scheduler/snapshot.py`, `backend/scheduler_finished.py`,
+  `backend/routes/scheduler.py`, `frontend/app.js`, `frontend/index.html`,
+  `frontend/style.css`).**
+  A plan that finished successfully used to leave the scheduler page the moment
+  it finished. That is the right answer for a work queue and the wrong answer
+  for a page whose job is also to answer 「what just worked?」 — an operator
+  running several plans at once loses track of the ones that already finished,
+  and has to go looking for them somewhere else.
+  **The page now draws the plans that finished successfully and recently**, in a
+  group of its own (`finished`), drawn after the attention group: what runs,
+  what waits, what needs a decision, and then what just worked.
+  **The window is thirty days and it is inclusive** — a plan that finished
+  exactly thirty days ago is still on the page, one that finished a second
+  later is not, and a plan whose completion time nobody knows is not drawn at
+  all. That last one is the conservative direction: the plans this group must
+  not dig out are the ones that finished long ago.
+  The completion time comes from the routing row's own last-save stamp, which
+  for a plan that finished is the moment it finished — every production path
+  into `completed` is a plan-state save.
+  **The clear is a UI dismissal, and the smallest one this backend can write**:
+  the phase is not stamped, nothing is deleted, and the plan does not leave the
+  sidebar or the plan listing — only the scheduler page forgets it. The record
+  is one JSON file in the plan's own directory (`scheduler_cleared.json`),
+  written atomically, so it survives a refresh and a restart of the backend;
+  the database schema is not touched, because a UI dismissal is not a change to
+  the workflow's state. `archived` is **not** used for it: the workflow forbids
+  rewriting a completed plan as `archived`, because that would erase the fact
+  that it completed.
+  `POST /api/scheduler/plan/{plan_id}/clear` answers 200 — clearing a plan
+  that already was is the same answer — 404 for a plan that is not there, 409
+  for a plan that did not finish successfully (clearing a running plan would be
+  a way of losing it), and 403 for a request that arrives without the
+  `X-PDT-Request` header. The clear is one way: there is no restore button.
+
 ### Fixed
 
 - **A provider that refuses a continued session no longer throws the
@@ -3288,10 +3324,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3283`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3305`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3385`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3407`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

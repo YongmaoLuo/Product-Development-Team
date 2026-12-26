@@ -59,12 +59,15 @@ one read behind all of them.
 The list holds the plans that are **still in play**, and the group each
 of them is drawn in comes from the visibility control point
 (:func:`plan_visibility.scheduler_span`) — the same place the sidebar
-and the detail page ask.  A plan that is over **and done** is not drawn
-in a group of its own: it is not drawn.  A plan that is over but **not
-done** — a failed or a stopped one — is drawn in the attention group,
-because the operator is the one who has to deal with it.  Every row
-also carries the plan's ``lifecycle``, so a consumer can tell which
-side of the workflow the plan is on without deriving it a second time.
+and the detail page ask.  A plan that is over **and done** and older
+than the finished window is not drawn in a group of its own: it is not
+drawn.  A plan that is over but **not done** — a failed or a stopped
+one — is drawn in the attention group, because the operator is the one
+who has to deal with it.  A plan that **finished successfully and
+recently** is drawn in the finished group, so that the operator can
+still see what just worked.  Every row also carries the plan's
+``lifecycle``, so a consumer can tell which side of the workflow the
+plan is on without deriving it a second time.
 
 A folded card shows four things — the plan's name, what the plan is
 doing, how long it has been running, and whether it occupies capacity
@@ -471,26 +474,40 @@ SPAN_ATTENTION = "attention"
 #: The group a card is drawn in: the plans that are over.
 SPAN_TERMINAL = "terminal"
 
+#: The group a card is drawn in: the plans that **finished successfully
+#: and recently**.  The window and the operator's clear are the control
+#: point's business — this module only names the answer it gives.
+SPAN_FINISHED = "finished"
+
 #: The order the groups come out in — working first, waiting second,
-#: the ones that need attention last.
+#: the ones that need attention third, and the ones that just finished
+#: last.
 #: It is the order the operator reads them in, and it is written down
 #: here so that the list and the page cannot disagree about it.
 #:
 #: The third group is the one that needs a decision: the plans that
-#: did not finish successfully.  They are drawn last, because a plan
-#: that needs the operator is read after the plans that are getting on
-#: with the work — but they are drawn at all, because a plan nobody
-#: can see is a plan nobody can deal with.
+#: did not finish successfully.  They are drawn after the plans that
+#: are getting on with the work — but they are drawn at all, because a
+#: plan nobody can see is a plan nobody can deal with.
 #:
-#: The fourth name is the one the card read model used to have: the
+#: The fourth group is the one that remembers: the plans that finished
+#: successfully and are still recent enough to be worth remembering.
+#: They are drawn last of all, because work that is still going on —
+#: and work that needs a decision — comes first.
+#:
+#: The fifth name is the one the card read model used to have: the
 #: plans that are over.  The order still names it, because the page
 #: still knows the word — but no card is drawn in it any more: a plan
 #: that is over and done is not in play, and a plan that is not in
-#: play has no group.  The control point decides that, not this module.
+#: play has no group — except the two the control point names: the one
+#: that did not finish successfully (attention) and the one that
+#: finished successfully and recently (finished).  The control point
+#: decides that, not this module.
 SPAN_ORDER: Tuple[str, ...] = (
     SPAN_RUNNING,
     SPAN_QUEUED,
     SPAN_ATTENTION,
+    SPAN_FINISHED,
     SPAN_TERMINAL,
 )
 
@@ -790,6 +807,44 @@ def _started_epoch(text: Optional[str]) -> Optional[float]:
         return None
 
 
+def _completed_epoch(value: Any) -> Optional[float]:
+    """Return the plan's completion time as epoch seconds, or ``None``.
+
+    The stamp is the routing row's own last-save stamp, and it is read
+    the way it was written: a stamp that carries its own offset is read
+    with that offset, and a **naive** stamp is read as **local time** —
+    the machine's own zone, which is the zone the writer used.  That is
+    the rule :func:`_started_epoch` applies to the very same stamps,
+    and a reader that assumed UTC would move every finished plan by
+    exactly the offset it guessed.
+
+    A stamp that cannot be read answers ``None``: the caller then says
+    "not known", and a plan whose completion time nobody knows is not
+    drawn — the conservative direction, because a plan that finished
+    long ago is the one the finished group must not dig out.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        try:
+            parsed = parsed.astimezone()
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        return parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _running_view(state: Any, now: float, min_runtime: float) -> List[Dict[str, Any]]:
     """Return the running plans as the panel reads them.
 
@@ -965,7 +1020,7 @@ def _holds_side(row: Any) -> bool:
     )
 
 
-def _visibility_facts(row: Any, phase: str) -> PlanFacts:
+def _visibility_facts(row: Any, phase: str, now: Optional[float] = None) -> PlanFacts:
     """Return the plan's facts, as the visibility control point reads them.
 
     The facts are gathered here — out of the row the reader wrote, and
@@ -975,40 +1030,50 @@ def _visibility_facts(row: Any, phase: str) -> PlanFacts:
     the answer cannot depend on when it was asked.
 
     Only the facts this read model actually has are gathered: the
-    phase, the two sides a plan may hold, and the archived flag when
-    the row carries one.  A field that is not there reads as absent —
-    which is what the control point already treats as "not known".
+    phase, the two sides a plan may hold, the archived flag when the
+    row carries one, and — for a plan that finished — when it finished
+    and whether the operator has cleared it.  A field that is not there
+    reads as absent — which is what the control point already treats as
+    "not known".
+
+    The moment the question is asked is handed over as a fact too
+    (``now``), because the finished window is measured against it: the
+    control point reads no clock, and the state this read model is
+    built from carries the moment every card is described by.
     """
     return PlanFacts(
         phase=phase,
         has_verification=bool(_field(row, "has_verification", False)),
         has_execution=bool(_field(row, "has_execution", False)),
         archived_flag=bool(_field(row, "archived_flag", False)),
+        completed_at=_completed_epoch(_field(row, "completed_at", None)),
+        cleared=bool(_field(row, "cleared", False)),
+        now=now,
     )
 
 
-def _card_span(row: Any, phase: str) -> str:
+def _card_span(row: Any, phase: str, now: Optional[float] = None) -> str:
     """Return the group the card is drawn in.
 
     The group comes from the **visibility control point** — the one
     place that answers "is this plan still in play, and if it is, is it
-    working, waiting, or does it need a decision?" — and this function
-    only names that answer in the vocabulary the scheduler page draws
-    in.
+    working, waiting, does it need a decision, or did it just finish?"
+    — and this function only names that answer in the vocabulary the
+    scheduler page draws in.
 
-    The control point has three groups: the plans that are working (the
+    The control point has the groups: the plans that are working (the
     ones that hold a side, or whose phase says they are executing), the
-    plans that are waiting, and the plans that did not finish
-    successfully and need the operator to deal with them.  A plan that
-    is over **and done** gets **no** card, and it is not drawn in a
-    group of its own either.
+    plans that are waiting, the plans that did not finish successfully
+    and need the operator to deal with them, and the plans that
+    finished successfully and are still recent enough to be worth
+    remembering.
 
     The answer is still a **string** here, because that is the contract
     this function has always had: a caller that asks about a plan that
     is not in play reads ``terminal`` rather than ``None``, and the card
     list drops those plans before a card is ever built for them.
     """
-    return scheduler_span(_visibility_facts(row, phase)) or SPAN_TERMINAL
+    return scheduler_span(_visibility_facts(row, phase, now)) or SPAN_TERMINAL
 
 
 def _plan_clock_start(value: Any) -> Optional[float]:
@@ -1118,7 +1183,7 @@ def _card_row(
     return {
         "plan_id": plan_id,
         "plan_name": _card_plan_name(row, plan_id),
-        "span": _card_span(row, phase),
+        "span": _card_span(row, phase, now),
         "phase": phase,
         "label": phase_label(phase),
         "runtime": _card_runtime(row, plan_id, now, plan_starts),
@@ -1165,18 +1230,21 @@ def _plans_view(state: Any, now: float) -> List[Dict[str, Any]]:
       both of them on the page: a finished plan drawn beside the
       working ones, and a plan that will never run drawn as work in
       progress.  The control point says which plans are in play, and
-      the ones it does not name are not drawn.  The one it names that
-      is not in play is the plan that did not finish successfully: it
+      the ones it does not name are not drawn.  The two it names that
+      are not in play are the plan that did not finish successfully: it
       is drawn in the attention group, because the operator is the one
-      who has to deal with it.
+      who has to deal with it; and the plan that finished successfully
+      and recently, which is drawn in the finished group so that the
+      operator can still see what just worked.
 
     The filter decides the cards and nothing else: the fleet reading
     and the count beside it are the same before the filter and after
     it, because neither of them is computed here.
 
-    The list comes out grouped — working first, waiting second, and
-    the ones that need attention last — and the order inside a group
-    is the order the facts were read in, which is the plan id order.
+    The list comes out grouped — working first, waiting second, the
+    ones that need attention third and the ones that just finished
+    last — and the order inside a group is the order the facts were
+    read in, which is the plan id order.
     The grouping is a **stable** sort, so the plans of one group keep
     the order they came in.
     """
@@ -1185,7 +1253,8 @@ def _plans_view(state: Any, now: float) -> List[Dict[str, Any]]:
         _card_row(row, now, plan_starts)
         for row in _entries(state, "plan_facts")
         if in_scheduler_scope(row)
-        and scheduler_span(_visibility_facts(row, _card_phase(row))) is not None
+        and scheduler_span(_visibility_facts(row, _card_phase(row), now))
+        is not None
     ]
     rows.sort(key=lambda card: SPAN_ORDER.index(card["span"]))
     return rows

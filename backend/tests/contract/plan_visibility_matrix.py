@@ -49,10 +49,13 @@ The rules the table obeys
 * **A plan that is not listed is not drawn as work.**  No row expects
   ``sidebar`` to be ``False`` while ``span`` says ``running`` or
   ``queued``: a plan that is not in play is not drawn beside the plans
-  that are.  The **one** exception is the attention group — a plan
-  that did not finish successfully is drawn there, because the
-  operator is the one who has to deal with it, and a plan nobody can
-  see is a plan nobody can act on.
+  that are.  There are **two** exceptions, and they are exceptions for
+  different reasons: the **attention** group — a plan that did not
+  finish successfully is drawn there, because the operator is the one
+  who has to deal with it, and a plan nobody can see is a plan nobody
+  can act on — and the **finished** group — a plan that finished
+  successfully and recently is drawn there, because the operator has to
+  be able to remember what just worked.
 * **The two blind spots are spelled out.**  ``archived`` carrying a
   verification row, and ``import_failed`` — the two combinations the
   three surfaces used to answer differently.
@@ -68,6 +71,18 @@ __all__ = [
     "DECISIONS",
     "COVERED_PHASES",
 ]
+
+
+#: The moment the finished rows are read at — 2026-01-01 00:00:00 UTC.
+#:
+#: It is a fact, like every other one in this table: the control point
+#: reads no clock, and the rows below hand it the moment they are read
+#: at so that the window is measured against a stated time rather than
+#: against whenever the test happened to run.
+FINISHED_NOW = 1_767_225_600.0
+
+#: How long a finished plan stays on the page, in seconds.
+FINISHED_WINDOW = 30 * 24 * 60 * 60
 
 
 #: The rows of the matrix.  Each one is a decision the control point
@@ -458,7 +473,82 @@ DECISIONS: list[dict] = [
     },
     {
         "id": "phase-completed",
+        # The phase alone, with nothing else recorded about the plan.
+        # A plan whose completion time nobody knows is not a plan
+        # anybody can show as recently finished, so the phase on its own
+        # gets no card — the rows below say what a completion time buys.
         "facts": {"phase": "completed"},
+        "sidebar": False,
+        "span": None,
+        "detail": "history",
+    },
+    # -- the finished group -------------------------------------------------
+    #
+    # A plan that finished successfully and recently is drawn in the
+    # **finished** group: the operator has to be able to remember what
+    # just worked without digging through a log.  It is still not in play
+    # — the listing hides it, and so does the detail contract, which
+    # renders it as history rather than as a live view.
+    {
+        "id": "completed-recently",
+        "facts": {
+            "phase": "completed",
+            "completed_at": FINISHED_NOW - 5 * 24 * 60 * 60,
+            "now": FINISHED_NOW,
+        },
+        "sidebar": False,
+        "span": "finished",
+        "detail": "history",
+    },
+    # The window is **inclusive**: a plan that finished exactly thirty
+    # days ago is still on the page.
+    {
+        "id": "completed-at-the-window-edge",
+        "facts": {
+            "phase": "completed",
+            "completed_at": FINISHED_NOW - FINISHED_WINDOW,
+            "now": FINISHED_NOW,
+        },
+        "sidebar": False,
+        "span": "finished",
+        "detail": "history",
+    },
+    # One second later is outside the window: a plan that finished long
+    # ago is the one the finished group must not dig out.
+    {
+        "id": "completed-just-outside-the-window",
+        "facts": {
+            "phase": "completed",
+            "completed_at": FINISHED_NOW - FINISHED_WINDOW - 1,
+            "now": FINISHED_NOW,
+        },
+        "sidebar": False,
+        "span": None,
+        "detail": "history",
+    },
+    # The operator's own word: a cleared plan is not drawn, and it does
+    # not come back.
+    {
+        "id": "completed-cleared-by-the-operator",
+        "facts": {
+            "phase": "completed",
+            "completed_at": FINISHED_NOW - 5 * 24 * 60 * 60,
+            "cleared": True,
+            "now": FINISHED_NOW,
+        },
+        "sidebar": False,
+        "span": None,
+        "detail": "history",
+    },
+    # The moment the plan finished is not known — and without it the
+    # window cannot be measured, so the plan is not drawn.
+    {
+        "id": "completed-with-no-known-completion-time",
+        "facts": {
+            "phase": "completed",
+            "completed_at": None,
+            "now": FINISHED_NOW,
+        },
         "sidebar": False,
         "span": None,
         "detail": "history",

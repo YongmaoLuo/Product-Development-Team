@@ -1255,8 +1255,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是
     # 「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=25` → `?v=26`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-26：因「调度页保留最近一个月内完成的成功 Plan + 清除按钮」改动了
+    # `frontend/app.js`（`SCHEDULER_SPAN_ORDER` 加上 `finished`、`SCHEDULER_ACTIONS_BY_PHASE`
+    # 加上 `completed: ["clear"]`、新增 `schedulerClear()` 走 `api()` 发
+    # `POST /api/scheduler/plan/{id}/clear`），按本 gate 的既定流程把哈希前移到本分支的
+    # 批准态（工作区 `shasum -a 256 frontend/app.js` 实测值 `f1206b3c…`，由
+    # `ab0fcde8…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=26` → `?v=27`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "ab0fcde8b6cb694d0bddc92f615fd5c20e1a40b8adf26f6ca92ec9823c831fe7"
+        "f1206b3cc33cd6381911b3dc51adf0bfed21184e7315eb90ef3894426dafad07"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -1350,8 +1358,15 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `f63e7945…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `style.css?v=18` → `?v=19`：改了 `.css` 就要让浏览器问一次新的文件。
+    # 2026-12-26：因「调度页保留最近一个月内完成的成功 Plan + 清除按钮」给
+    # `frontend/style.css` 加了 `[data-span="finished"]` 的左边框规则（`--success` 色）并
+    # 改写了描述分组的注释，按本 gate 的既定流程把冻结基线前移到本分支的批准态
+    # （工作区 `shasum -a 256 frontend/style.css` 实测值 `3b8519e4…`，由 `169e5b00…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 逐字节比对 —— 这是
+    # 「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `style.css?v=19` → `?v=20`：改了 `.css` 就要让浏览器问一次新的文件。
     "frontend/style.css": (
-        "169e5b003f79232a1f9e84f3b0be8fa79798f50271239d0475355956c80aa39f"
+        "3b8519e4e966ad882780573750454cfda68f764b23b36c9a4c2c38a35e37592c"
     ),
     # 2026-10-31：因本分支新增 `_repair_exit_writer`（修复轮退出事件的单一写入器）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -3159,8 +3174,15 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # `shasum -a 256 frontend/index.html` 实测值 `6a0562b1…`，由 `785e226e…`
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-26：因「调度页保留最近一个月内完成的成功 Plan + 清除按钮」给
+    # `frontend/index.html` 的 `data-span-order` 加上 `finished`、改写了描述分组的注释，
+    # 并把 `app.js` / `style.css` 的缓存版本号分别前移到 `?v=27` / `?v=20`（改了文件就要
+    # 让浏览器问一次新的文件），按本 gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/index.html` 实测值 `f032d4aa…`，由 `6a0562b1…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "6a0562b1c9c7bb6934a3eebb958a159296700a579bc4930401527d1bb172e151"
+        "f032d4aa65ac34d213855d53d2683ae4bb7c85202ca189339f2a4212ed529b0b"
     ),
 }
 
@@ -4365,9 +4387,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "26", (
+    assert version.group(1) == "27", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=26."
+        "changed file must be asked for as ?v=27."
     )
 
     for rel, expected in (

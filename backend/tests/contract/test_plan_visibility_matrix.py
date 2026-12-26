@@ -32,10 +32,12 @@ The properties
 * **the two blind spots are explicit rows** — ``archived`` carrying a
   verification row, and ``import_failed``;
 * **a plan that is not listed is not drawn as work** — no row expects a
-  hidden plan to have a scheduler card beside the working ones; the
-  **one** exception is the attention group, which is for the plans
-  that did not finish successfully and that the operator has to deal
-  with.
+  hidden plan to have a scheduler card beside the working ones; there
+  are **two** exceptions, both for plans the operator has to be able to
+  see: the **attention** group (the plans that did not finish
+  successfully and that the operator has to deal with) and the
+  **finished** group (the plans that finished successfully and recently,
+  which the operator has to be able to remember).
 
 Note on why this is a table and not a pile of test functions
 ============================================================
@@ -79,6 +81,7 @@ if str(_CONTRACT_DIR) not in sys.path:
 from plan_state import VALID_PHASES  # noqa: E402
 from plan_visibility import (  # noqa: E402
     ATTENTION_PHASES,
+    FINISHED_PHASE,
     PlanFacts,
     detail_contract,
     scheduler_span,
@@ -237,14 +240,22 @@ def test_no_row_expects_a_hidden_plan_to_have_a_card():
     row that said otherwise would be asking the control point for two
     different answers to the same question.
 
-    The **one** exception is the attention group.  A plan that did not
-    finish successfully — a failed or a stopped one — is drawn there
-    even though the listing no longer offers it as work: the operator
-    is the one who has to deal with it, and a plan that vanishes the
-    moment it dies is a plan nobody can act on.
+    There are **two** exceptions, and they are exceptions for
+    different reasons.  The first is the attention group.  A plan that
+    did not finish successfully — a failed or a stopped one — is drawn
+    there even though the listing no longer offers it as work: the
+    operator is the one who has to deal with it, and a plan that
+    vanishes the moment it dies is a plan nobody can act on.
+
+    The second is the finished group.  A plan that finished
+    successfully and recently is drawn there even though the listing
+    hides it: the operator has to be able to remember what just worked.
+    Neither exception is a plan drawn **as work** — both are drawn
+    beside the working ones, and both are plans the operator has to be
+    able to see.
     """
     for row in DECISIONS:
-        if row["sidebar"] is False and row["span"] == "attention":
+        if row["sidebar"] is False and row["span"] in ("attention", "finished"):
             continue
         assert not (
             row["sidebar"] is False and row["span"] is not None
@@ -275,4 +286,26 @@ def test_the_attention_rows_are_the_ones_that_need_the_operator():
         f"{sorted(ATTENTION_PHASES)!r}. The group is for the plans that "
         "did not finish successfully, and every one of them has to be "
         "on the table."
+    )
+
+
+def test_the_finished_rows_are_the_plans_that_finished():
+    """Every finished row is a plan that finished successfully.
+
+    The group is not a drawer for plans nobody thought about: it is the
+    group for the plans that **completed** — the one phase
+    ``plan_visibility.FINISHED_PHASE`` names — and every row in it says
+    so.  A row in the group that is about some other phase would be a
+    plan the operator cannot clear and cannot act on.
+    """
+    finished_rows = [row for row in DECISIONS if row["span"] == "finished"]
+
+    assert finished_rows, "the matrix has no finished row at all"
+
+    covered = {row["facts"]["phase"] for row in finished_rows}
+
+    assert covered == {FINISHED_PHASE}, (
+        f"the finished rows cover {sorted(covered)!r}, not "
+        f"{[FINISHED_PHASE]!r}. The group is for the plans that finished "
+        "successfully, and nothing else."
     )

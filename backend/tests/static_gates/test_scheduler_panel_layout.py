@@ -24,9 +24,12 @@ to live.
 The panel is now **one list** (2026-11-16): ``#scheduler-plan-list``
 holds every plan, and the group a plan belongs to — running or queued —
 is the card's own ``data-span`` attribute.  There is no third group: a
-plan that is over is not drawn in a group of its own, it is simply not
-drawn, and that is the server's answer
-(``backend/plan_visibility.py``, ``scheduler_span``).
+plan that is over and done is not drawn in a group of its own, it is
+simply not drawn, and that is the server's answer
+(``backend/plan_visibility.py``, ``scheduler_span``).  The one group
+that was added afterwards — ``finished``, for the plans that finished
+successfully and recently — is a group the server **does** send, so it
+is named here like the others.
 
 These are properties of the *markup*, invisible in a browser and loud
 in a source scan, so they are pinned here rather than at runtime.
@@ -93,10 +96,10 @@ _WAITING_TABLE_ID = "scheduler-waiting-table"
 #: draws them in.
 _SPAN_ORDER_ATTRIBUTE = "data-span-order"
 
-#: The three groups, in the order the operator reads them: what runs,
-#: what waits, and what needs the operator.  They are the three the
-#: server sends — a plan that is over **and done** is not drawn at all.
-_SPANS = ("running", "queued", "attention")
+#: The groups, in the order the operator reads them: what runs, what
+#: waits, what needs the operator, and what has just finished.  They
+#: are the groups the server sends.
+_SPANS = ("running", "queued", "attention", "finished")
 
 #: The panel's three states, each its own element: a refresh that
 #: failed, a read that failed, and a list with nothing in it.
@@ -475,5 +478,6 @@ def test_there_is_no_third_terminal_group() -> None:
 
     assert groups == _SPANS, (
         f"the plan list holds the groups {groups}, not {_SPANS}. The list "
-        "holds the groups the server sends, and the server sends three."
+        "holds the groups the server sends, and the server sends exactly "
+        "these."
     )

@@ -24,9 +24,12 @@ scheduler's read model does with that answer.
 What this file holds down
 =========================
 
-1. **A plan that is over and done is not a card.**  It is not drawn
-   in a group of its own either: the page names the groups the server
-   sends, and a finished plan is in none of them.
+1. **A plan that is over and done is not a card** — unless it finished
+   **recently**, in which case it is drawn in the finished group.  It
+   is not drawn in a group of its own otherwise: the page names the
+   groups the server sends, and a finished plan nobody can place is in
+   none of them.  The case pinned below is the one whose completion
+   time nobody knows, so the finished window cannot be measured.
 2. **A plan that did not finish successfully is a card.**  The failed,
    stopped, verification-gave-up and post-process-failed phases are
    drawn in the attention group — the operator has to be able to see
@@ -109,7 +112,7 @@ def _cards(plan_facts, running=None):
 
 
 # ---------------------------------------------------------------------------
-# 1. A plan that is over and done is not a card
+# 1. A plan that is over and done is not a card — unless it is recent
 # ---------------------------------------------------------------------------
 
 
@@ -121,9 +124,11 @@ def test_terminal_plans_are_not_cards() -> None:
     group: the operator saw 172 cards, and the ones that were over
     looked exactly like the ones that were running.
 
-    A plan that is over **and done** is not drawn at all.  The page
-    draws the groups the server sends, and a finished plan is in none
-    of them.
+    A plan that is over **and done** is not drawn at all — unless it
+    finished recently, which is the finished group's business (and is
+    pinned in ``test_snapshot_finished.py``).  The plan below is one
+    whose completion time nobody knows, so the window cannot be
+    measured: it is in none of the groups the server sends.
     """
     cards = _cards(
         [_fact("p-done", phase="completed", has_execution=True)]
