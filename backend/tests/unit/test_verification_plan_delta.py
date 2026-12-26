@@ -785,7 +785,9 @@ def test_added_vp_without_the_optional_execution_fields_stays_clean() -> None:
     apply_delta(plan, parse_delta_payload({
         "add": [{
             "title": "代码审查",
-            "reason": "本轮新增了批处理路径",
+            # 2026-12-26：这是一次**纯新增**（``obsolete`` 为空），reason 必须
+            # 点名它核对过的现有 VP。
+            "reason": "本轮新增了批处理路径；VP-001 覆盖不到批处理这条路径",
             "verification_method": "code_review",
             "expected_result": "审查对象：tests/security/example.py —— 判据",
         }],
@@ -793,6 +795,9 @@ def test_added_vp_without_the_optional_execution_fields_stays_clean() -> None:
     }, plan), 5)
 
     added = plan["verification_points"][-1]
+    # 这条新增**真的落进来了** —— 否则下面那圈断言量的是上一条 VP（它本来就
+    # 没有那几个键），测试会**空转**成绿的：什么也没验，却看着像通过了。
+    assert added["id"] == "VP-002", added
     for key in ("request", "assertions", "target_url", "execution_group"):
         assert key not in added, (
             f"{key!r} appeared on a VP whose delta never mentioned it"

@@ -397,7 +397,14 @@ def test_delta_added_vp_gets_covers_and_is_persisted(tmp_path):
             "verification_method": "code_review",
             "related_prd_criteria": "验收标准 1",
             "expected_result": "检查 backend/harness/mcode.py 的接线",
-            "reason": "修复轮新增任务需要验证",
+            # 2026-12-26：这是一次**纯新增**（``obsolete`` 为空），所以 reason
+            # 必须点名它核对过的现有 VP —— VP-001 只覆盖
+            # backend/routes/verification.py，验不到 backend/harness/mcode.py
+            # 的接线。
+            "reason": (
+                "修复轮新增任务需要验证；"
+                "VP-001 覆盖不到 backend/harness/mcode.py 的接线"
+            ),
         }],
         "obsolete": [],
     }
