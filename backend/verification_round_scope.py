@@ -67,6 +67,19 @@ CI 工作流）。碰了它们就全量重跑，不再逐个判断范围。清�
 两个 sha 有一个读不出来（不是仓库、没装 git、git 太久）时，变更集就是未知
 的。读记录的人必须按"未知"处理 —— 未知的一律全量重跑。同理，一轮的
 ``head_sha`` 或 ``prev_head_sha`` 为 ``None`` 时，那一轮的变更集不可信。
+
+"不知道"只剩一处
+----------------
+两个 commit **没有共同祖先**时，变更集不是"未知"，是**错误**：理论上分支
+都有共同祖先，没有共同祖先只有两种可能 —— 账本里的基线记的是另一条血统的
+commit，或者 worktree 本身起点就不对。两者都是框架故障，所以
+:func:`changed_files` **抛** :class:`~verification_lineage.UnrelatedHistoryError`，
+不返回空元组。返回空元组的话，每个调用方都会把它读成"安全侧 → 全量重跑"，
+于是同一个错误可以潜伏好几天 —— 那正是这套判定要消灭的事。
+
+唯一保留"未知"语义的地方是 **git 自己问不出来**（没装 git / 超时 / 仓库
+坏了）：那是环境故障，不是"知道是错的"，而且它与上面那个错误**不混同**。
+血统判定只有一份口径，全部在 :mod:`verification_lineage` 里。
 """
 
 from __future__ import annotations
@@ -78,10 +91,25 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from utils.atomic_io import atomic_write_json
+from verification_lineage import (
+    DEFAULT_BASE_REF,
+    LINEAGE_FOREIGN,
+    LINEAGE_UNVERIFIED,
+    LINEAGE_VERIFIED,
+    REASON_UNRELATED_HISTORY,
+    GitUnavailableError,
+    UnrelatedHistoryError,
+    current_head as lineage_current_head,
+    has_common_ancestor,
+    merge_base,
+)
 
 __all__ = [
     "COVERS_MISSING_REASON",
     "COVERS_PATH_NOT_FOUND_REASON",
+    "LINEAGE_FOREIGN",
+    "LINEAGE_UNVERIFIED",
+    "LINEAGE_VERIFIED",
     "ROUND_INSTANCE_FIELD",
     "SCOPE_FILE_NAME",
     "SCOPE_VERSION",
@@ -101,12 +129,13 @@ __all__ = [
     "load_round_scopes",
     "may_reuse",
     "merge_change_sets",
-    "nearest_known_head",
     "normalise_prefix",
     "parse_porcelain",
     "previous_round_instance",
+    "read_scope_document",
     "record_round_scope",
     "scope_file_path",
+    "write_scope_document",
 ]
 
 
@@ -661,14 +690,40 @@ def changed_files(repo_root, prev_head_sha, head_sha) -> Tuple[str, ...]:
     变了（少了）、Y 的内容变了（多了），两个路径都要进变更集 —— 只记新路径
     会让覆盖 X 的验证点以为"我没被碰过"。
 
+    diff 用**三点语义**：先求两个 commit 的共同祖先，再比
+    ``共同祖先 → head``。两点 diff 在分叉时会把基线自身的改动算进来。
+
     任一 sha 未知（``None`` 或空串）→ 变更集**未知**，返回空元组。空变更集
     在这里的含义是"不知道变了什么"，不是"什么都没变"。
+
+    :raises UnrelatedHistoryError: 两个 commit **没有共同祖先**。这不是
+        "未知"，是**错误状态**：``git diff`` 在互不相干的两棵树之间不会
+        失败，它会把整棵树比一遍，于是变更集变成"每个文件都改了"。返回
+        空元组的话，每个调用方都会把它读成"安全侧 → 全量重跑"，错误就
+        这样潜伏下去。所以这里抛，强制每个调用点做选择。
     """
     if not prev_head_sha or not head_sha:
         return ()
 
+    try:
+        base = merge_base(repo_root, prev_head_sha, head_sha)
+    except GitUnavailableError:
+        # git 自己问不出来 → "不知道变了什么"。这是**唯一**保留"未知"语义
+        # 的地方；它与"知道是错的"（上面的 UnrelatedHistoryError）不混同。
+        return ()
+
+    if base is None:
+        raise UnrelatedHistoryError(
+            reason=REASON_UNRELATED_HISTORY,
+            prev_head_sha=prev_head_sha,
+            head_sha=head_sha,
+            merge_base=None,
+            repo_root=str(repo_root),
+            base_ref=DEFAULT_BASE_REF,
+        )
+
     diff_output = _git_output(
-        ["diff", "--no-renames", "--name-only", prev_head_sha, head_sha],
+        ["diff", "--no-renames", "--name-only", base, head_sha],
         repo_root,
     )
     diff_paths = _paths_from_lines(diff_output)
@@ -713,6 +768,27 @@ def _empty_document() -> Dict[str, Any]:
     }
 
 
+def read_scope_document(plan_dir) -> Dict[str, Any]:
+    """读回记录文件**整份**文档（读侧的公开入口）。
+
+    与 :func:`load_round_instances` 的区别：那个只给实例表，这个给整份
+    文档 —— 要改文档（标血统、搬基线）的人需要整份。读不出来或坏了就当
+    空文档，形状与写出去的一致。
+    """
+    return _read_document(scope_file_path(plan_dir))
+
+
+def write_scope_document(plan_dir, document: Dict[str, Any]) -> None:
+    """把整份文档原子写回记录文件。
+
+    版本号由这里统一盖章：调用方改的是内容，版本是格式的事。
+    """
+    path = scope_file_path(plan_dir)
+    payload = dict(document or {})
+    payload["version"] = SCOPE_VERSION
+    atomic_write_json(path, payload, indent=2, ensure_ascii=False)
+
+
 # ---------------------------------------------------------------------------
 # 轮次**实例**
 # ---------------------------------------------------------------------------
@@ -744,7 +820,60 @@ def _instances_of(document: Mapping[str, Any]) -> Dict[int, Dict[str, Any]]:
     return out
 
 
-def _migrate_legacy_rounds(document: Dict[str, Any]) -> Dict[str, Any]:
+def _classify_baseline(
+    repo_root,
+    prev_head_sha: Optional[str],
+    head_sha: Optional[str],
+) -> str:
+    """一条基线的血统状态（:data:`LINEAGE_VERIFIED` 等三个词表成员之一）。
+
+    问不出来的时候是 ``unverified`` —— 不是 ``foreign``：把"不知道"说成
+    "知道是错的"会把一次 git 故障变成一次误报。
+    """
+    if not prev_head_sha or not head_sha:
+        return LINEAGE_UNVERIFIED
+    if repo_root is None:
+        return LINEAGE_UNVERIFIED
+    try:
+        same = has_common_ancestor(repo_root, prev_head_sha, head_sha)
+    except GitUnavailableError:
+        return LINEAGE_UNVERIFIED
+    return LINEAGE_VERIFIED if same else LINEAGE_FOREIGN
+
+
+def _apply_legacy_lineage(
+    entry: Dict[str, Any],
+    repo_root,
+) -> None:
+    """校验一条**迁移过来**的记录带着的基线；不符就不搬它。
+
+    v1 的账本按轮次号记 ``prev_head_sha``，而轮次号不是身份 —— 搬家之后
+    同号轮次会查到旧记录，那条记录里的基线于是是**另一条血统**的 commit。
+    把它原样搬进 v2 的实例表，就等于把它**钉死**：之后的"已带基线就保留"
+    会让每一轮都拿它当基线算变更集，于是变更集变成整棵树。
+
+    所以搬之前先问血统：这条基线与**目标 worktree 的 HEAD** 有没有共同
+    祖先？没有 → **不搬这个基线**，并把该实例记成 ``foreign``（审计留痕，
+    但它不再作基线来源）。
+    """
+    prev = entry.get("prev_head_sha")
+    if not isinstance(prev, str) or not prev.strip():
+        entry["lineage"] = LINEAGE_UNVERIFIED
+        return
+    prev = prev.strip()
+    head = lineage_current_head(repo_root) if repo_root is not None else None
+    status = _classify_baseline(repo_root, prev, head)
+    if status == LINEAGE_FOREIGN:
+        entry.pop("prev_head_sha", None)
+    else:
+        entry["prev_head_sha"] = prev
+    entry["lineage"] = status
+
+
+def _migrate_legacy_rounds(
+    document: Dict[str, Any],
+    repo_root=None,
+) -> Dict[str, Any]:
     """Give a legacy document's round-numbered records an instance identity.
 
     A document written before instances existed holds ``rounds`` — one record
@@ -757,6 +886,11 @@ def _migrate_legacy_rounds(document: Dict[str, Any]) -> Dict[str, Any]:
 
     The migration is idempotent: a document that already has ``instances``
     is left exactly as it is.
+
+    ``repo_root`` 给了就**先校验血统**再搬基线：一条与目标 worktree 的
+    HEAD 没有共同祖先的基线**不搬**（那正是把错误钉死的那一步），该实例
+    记成 ``foreign``。没有 ``repo_root`` 就问不了血统 —— 基线照搬，状态
+    记成 ``unverified``。
 
     Returns the same document (mutated in place).
     """
@@ -782,6 +916,7 @@ def _migrate_legacy_rounds(document: Dict[str, Any]) -> Dict[str, Any]:
             continue
         entry = dict(record)
         entry.setdefault("round", number)
+        _apply_legacy_lineage(entry, repo_root)
         instances[str(index)] = entry
         legacy[str(number)] = index
     document["instances"] = instances
@@ -789,7 +924,7 @@ def _migrate_legacy_rounds(document: Dict[str, Any]) -> Dict[str, Any]:
     return document
 
 
-def load_round_instances(plan_dir) -> Dict[int, Dict[str, Any]]:
+def load_round_instances(plan_dir, repo_root=None) -> Dict[int, Dict[str, Any]]:
     """Every round **instance** on disk (instance id → that instance's record).
 
     The instances are the authority: the round-numbered ``rounds`` map cannot
@@ -799,12 +934,15 @@ def load_round_instances(plan_dir) -> Dict[int, Dict[str, Any]]:
     A legacy document (one written before instances existed) is migrated in
     memory on the way out — the same migration the writer persists, so both
     sides name the same instance.
+
+    ``repo_root`` 给了就**问血统**：一条与它没有共同祖先的基线不搬（见
+    :func:`_migrate_legacy_rounds`）。
     """
     document = _read_document(scope_file_path(plan_dir))
-    return _instances_of(_migrate_legacy_rounds(document))
+    return _instances_of(_migrate_legacy_rounds(document, repo_root))
 
 
-def legacy_round_instances(plan_dir) -> Dict[int, int]:
+def legacy_round_instances(plan_dir, repo_root=None) -> Dict[int, int]:
     """Legacy round number → the instance id it was migrated to.
 
     A verdict written before instances existed carries only its round number.
@@ -817,7 +955,7 @@ def legacy_round_instances(plan_dir) -> Dict[int, int]:
     (the safe side is to re-run).
     """
     document = _read_document(scope_file_path(plan_dir))
-    _migrate_legacy_rounds(document)
+    _migrate_legacy_rounds(document, repo_root)
     raw = document.get("legacy_round_instances")
     if not isinstance(raw, Mapping):
         return {}
@@ -833,6 +971,8 @@ def legacy_round_instances(plan_dir) -> Dict[int, int]:
 def previous_round_instance(
     instances: Mapping[Any, Any],
     instance: int,
+    *,
+    ancestry: Optional[Mapping[Any, bool]] = None,
 ) -> Optional[int]:
     """The instance that ran immediately before ``instance``.
 
@@ -840,6 +980,24 @@ def previous_round_instance(
     round numbers: it is the instance right before this one in the order the
     rounds ran.  The instance ids are monotonic and each round takes the
     next one, so that neighbour is the greatest id below ``instance``.
+
+    **Lineage, not sequence.**  ``ancestry`` maps an instance id to
+    whether that instance's commit shares a common ancestor with the tree
+    the caller is asking about.  When it is given, only instances on the
+    **same lineage** qualify — the neighbour is then "the previous
+    instance *of this lineage*", which is the only neighbour whose change
+    set means anything.  A neighbour from another lineage is not a
+    baseline: diffing against it yields the whole tree.
+
+    The map is **injected**, not asked for here: this function stays a
+    pure function (it reads no environment, no file, no clock and asks no
+    git), and the record layer does the asking.
+
+    ``ancestry`` is ``None`` when the caller could not establish the
+    lineage at all (git unavailable).  Then the answer is the execution
+    order again — the lineage is enforced where the change set is
+    computed, and :func:`changed_files` refuses a baseline that has no
+    common ancestor with the head.
 
     ``None`` when there is none — the first instance ever, or an unknown
     instance.  "No previous round" is the safe side: nothing is reused and
@@ -856,21 +1014,35 @@ def previous_round_instance(
         for key in (instances or {})
         if str(key).lstrip("-").isdigit() and 0 < int(key) < current
     ]
-    return max(below) if below else None
+    if not below:
+        return None
+    if ancestry is None:
+        return max(below)
+    same = [known for known in below if ancestry.get(known)]
+    return max(same) if same else None
 
 
 def nearest_known_instance_head(
     instances: Mapping[Any, Any],
     instance: int,
+    *,
+    ancestry: Optional[Mapping[Any, bool]] = None,
 ) -> Optional[str]:
     """The nearest instance below ``instance`` that knows its own commit.
 
-    The instance-ordered twin of :func:`nearest_known_head`: the commits of
+    The instance-ordered twin of the round-numbered reader: the commits of
     the instances below are still on disk, and the nearest one that knows its
     commit is just as good a baseline as the immediate predecessor would be.
 
-    Returns ``None`` when no instance below knows its commit — the baseline
-    stays unknown, which is the safe side (a full re-run).
+    **Same lineage only.**  ``ancestry`` maps an instance id to whether that
+    instance's commit shares a common ancestor with the tree the caller is
+    asking about; when it is given, only the instances on that lineage are
+    considered, and the nearest of those wins.  The map is injected by the
+    caller so this function stays pure.
+
+    Returns ``None`` when no instance below knows its commit — or when
+    none of them is on the caller's lineage.  The baseline stays unknown,
+    which is the safe side (a full re-run).
     """
     try:
         current = int(instance)
@@ -888,8 +1060,16 @@ def nearest_known_instance_head(
         if isinstance(head, str) and head.strip():
             heads[number] = head.strip()
     for candidate in sorted(heads, reverse=True):
-        if candidate < current:
-            return heads[candidate]
+        if candidate >= current:
+            continue
+        record = instances.get(candidate)
+        if isinstance(record, Mapping) and record.get("lineage") == LINEAGE_FOREIGN:
+            # 标成 foreign 的实例**不得**再作基线来源（它是另一条血统的记录，
+            # 留着只为审计留痕）。
+            continue
+        if ancestry is not None and not ancestry.get(candidate):
+            continue
+        return heads[candidate]
     return None
 
 
@@ -954,6 +1134,7 @@ def allocate_round_instance(
     round_number: int,
     *,
     resume: bool = False,
+    repo_root=None,
 ) -> int:
     """The instance id for the round that is about to run.
 
@@ -972,7 +1153,7 @@ def allocate_round_instance(
     number = int(round_number or 0)
     path = scope_file_path(plan_dir)
     document = _read_document(path)
-    _migrate_legacy_rounds(document)
+    _migrate_legacy_rounds(document, repo_root)
     instances = _instances_of(document)
     stored = document.setdefault("instances", {})
 
@@ -997,44 +1178,6 @@ def allocate_round_instance(
     return instance
 
 
-def nearest_known_head(rounds: Mapping[Any, Any], number: int) -> Optional[str]:
-    """The nearest round below ``number`` that knows its own commit.
-
-    2026-12-23 (defect 4).  A round's baseline (``prev_head_sha``) used to
-    come from round N-1 **only**.  When N-1 was missing (or knew no commit)
-    the baseline was ``None`` — "unknown" — and the round's own record was
-    written without one, which makes every later reader fall back to a
-    full re-run.  But the commits of the rounds below are still on disk: the
-    nearest round below N that knows its commit is just as good a baseline
-    (it is the same tree, a few commits earlier), and it keeps the change
-    set computable instead of throwing it away.
-
-    ``rounds`` is the record table — either the raw ``{"<n>": {...}}`` shape
-    the document holds or the decoded ``{n: {...}}`` shape
-    :func:`load_round_scopes` returns.  Both are accepted: the key is the
-    round number either way.
-
-    Returns ``None`` when no round below N knows its commit — the baseline
-    stays unknown, which is the safe side (a full re-run).
-    """
-    heads: Dict[int, str] = {}
-    for key, record in (rounds or {}).items():
-        try:
-            round_no = int(key)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        head = record.get("head_sha")
-        if isinstance(head, str) and head.strip():
-            heads[round_no] = head.strip()
-    for candidate in range(int(number) - 1, 0, -1):
-        head = heads.get(candidate)
-        if head:
-            return head
-    return None
-
-
 def record_round_scope(
     plan_dir,
     round_number: int,
@@ -1043,6 +1186,9 @@ def record_round_scope(
     head_sha: Optional[str] = None,
     prev_head_sha: Optional[str] = None,
     changed: Iterable[str] = (),
+    lineage: Optional[str] = None,
+    repo_root=None,
+    ancestry: Optional[Mapping[Any, bool]] = None,
 ) -> None:
     """记下某一轮**实例**的轮次作用域。
 
@@ -1057,6 +1203,12 @@ def record_round_scope(
     :param prev_head_sha: **上一个实例**的 commit。不给就从记录里上一个
         实例取；那个实例不在记录里 → 就近回落 → 仍没有 → ``None``。
     :param changed: 本轮变更集（diff ∪ 脏文件，见 :func:`changed_files`）。
+    :param lineage: 这条基线的**血统状态**（:data:`LINEAGE_VERIFIED` 等
+        三个词表成员之一）。不给就由 ``repo_root`` 与 ``head_sha`` 判定。
+    :param repo_root: 判定血统与迁移时问的仓库。给了就能问出基线是不是
+        同血统；不给就只能记"未验证"。
+    :param ancestry: 实例号 → 与本轮是不是同血统。由调用方问 git 后注入
+        （这个模块的判定内核不碰 git）；给了就只接受同血统的候选。
 
     **按实例合并写入**：同一 plan 目录多次调用只改那一个实例的记录，
     其它实例原样保留。轮次号重复不再互相覆盖 —— 旧周期的第 3 轮与新周期
@@ -1070,18 +1222,22 @@ def record_round_scope(
 
     * **就近回落** —— 上一个实例不在记录里、或它没有 ``head_sha`` 时，
       基线取「实例号小于它的最近一个知道自己 commit 的实例」（见
-      :func:`nearest_known_instance_head`）。一个都没有 → 基线保持未知
+      :func:`nearest_known_instance_head`）。**只在同血统内就近** ——
+      ``ancestry`` 给了就只认同血统的候选。一个都没有 → 基线保持未知
       （``None``），读侧因此全量重跑 —— 安全的一侧。
     * **幂等保留** —— 这一实例的记录**已经带着基线**、而这次调用没给
       基线时，旧基线**留着**：一次重写不该把一份已经算好的基线抹成
       「没有基线」，那会让这一轮从「可算变更集」退回到「全量重跑」。
-      明确给了 ``prev_head_sha`` 的调用照旧以调用方为准。
+      **但只对 ``lineage="verified"`` 的基线保留**：一份没验过血统的基线
+      （比如从 v1 账本搬过来的）正是把错误钉死的东西，保留它等于让同一
+      个错误一直传下去。明确给了 ``prev_head_sha`` 的调用照旧以调用方
+      为准。
     """
     number = int(round_number)
     path = scope_file_path(plan_dir)
 
     document = _read_document(path)
-    _migrate_legacy_rounds(document)
+    _migrate_legacy_rounds(document, repo_root)
     instances = _instances_of(document)
     stored = document.setdefault("instances", {})
 
@@ -1102,25 +1258,43 @@ def record_round_scope(
     entry["head_sha"] = head_sha
 
     if prev_head_sha is None:
-        # 这一实例自己的记录已经带着基线 → 留着它。
+        # 这一实例自己的记录已经带着基线 → 留着它，**但只留已验过血统的**。
         kept = entry.get("prev_head_sha")
-        if isinstance(kept, str) and kept.strip():
+        if (
+            isinstance(kept, str)
+            and kept.strip()
+            and entry.get("lineage") == LINEAGE_VERIFIED
+        ):
             prev_head_sha = kept.strip()
     if prev_head_sha is None:
         # 上一个**实例**的 head_sha 是这一轮基线的来源；上一个实例不在
-        # 记录里 → 就近回落。
-        previous = previous_round_instance(instances, instance)
+        # 记录里 → 就近回落（只在同血统内就近）。
+        previous = previous_round_instance(instances, instance, ancestry=ancestry)
         if previous is not None:
-            candidate = instances.get(previous, {}).get("head_sha")
-            if isinstance(candidate, str) and candidate.strip():
+            previous_record = instances.get(previous) or {}
+            candidate = previous_record.get("head_sha")
+            if (
+                isinstance(candidate, str)
+                and candidate.strip()
+                and previous_record.get("lineage") != LINEAGE_FOREIGN
+            ):
                 prev_head_sha = candidate.strip()
         if prev_head_sha is None:
-            prev_head_sha = nearest_known_instance_head(instances, instance)
+            prev_head_sha = nearest_known_instance_head(
+                instances, instance, ancestry=ancestry,
+            )
+
+    status = lineage
+    if status is None:
+        status = _classify_baseline(repo_root, prev_head_sha, head_sha)
+    if status not in (LINEAGE_VERIFIED, LINEAGE_UNVERIFIED, LINEAGE_FOREIGN):
+        status = LINEAGE_UNVERIFIED
 
     if prev_head_sha is not None:
         entry["prev_head_sha"] = prev_head_sha
     else:
         entry.pop("prev_head_sha", None)
+    entry["lineage"] = status
     change_list = list(merge_change_sets(changed))
     if change_list:
         entry["changed"] = change_list
@@ -1139,7 +1313,9 @@ def record_round_scope(
     atomic_write_json(path, document, indent=2, ensure_ascii=False)
 
 
-def load_round_scope(plan_dir, round_number: int) -> Optional[Dict[str, Any]]:
+def load_round_scope(
+    plan_dir, round_number: int, repo_root=None,
+) -> Optional[Dict[str, Any]]:
     """读回某一轮的轮次作用域；读不出来返回 ``None``。
 
     按**轮次号**问，按**实例**存：同一个轮次号可能有两轮（计数器重置过），
@@ -1165,7 +1341,7 @@ def load_round_scope(plan_dir, round_number: int) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(document, dict):
         return None
-    instances = _instances_of(_migrate_legacy_rounds(document))
+    instances = _instances_of(_migrate_legacy_rounds(document, repo_root))
     if instances:
         candidates = [
             known
@@ -1184,7 +1360,7 @@ def load_round_scope(plan_dir, round_number: int) -> Optional[Dict[str, Any]]:
     return entry
 
 
-def load_round_scopes(plan_dir) -> Dict[int, Dict[str, Any]]:
+def load_round_scopes(plan_dir, repo_root=None) -> Dict[int, Dict[str, Any]]:
     """读回**每一轮**的轮次作用域（轮次号 → 那一轮**最近**的记录）。
 
     这是按**轮次号**问的视图。轮次号会重复（计数器被重置过），所以同一个
@@ -1209,7 +1385,7 @@ def load_round_scopes(plan_dir) -> Dict[int, Dict[str, Any]]:
         return {}
     if not isinstance(document, dict):
         return {}
-    instances = _instances_of(_migrate_legacy_rounds(document))
+    instances = _instances_of(_migrate_legacy_rounds(document, repo_root))
     if instances:
         out: Dict[int, Dict[str, Any]] = {}
         for instance in sorted(instances):

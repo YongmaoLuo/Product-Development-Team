@@ -236,13 +236,18 @@ def test_the_scope_record_names_the_tree_the_round_verified(tmp_path):
     instance's own ``prev_head_sha`` is kept, so the change set stays
     "what changed since the last round" and not "what changed since
     nothing".
+
+    The baseline is kept because its **lineage was verified** -- that is
+    the condition the ledger now states.  A baseline nobody checked may be
+    another tree entirely, and keeping it is how one wrong baseline
+    survives every later round.
     """
     orch = _orchestrator(tmp_path)
 
     # What the round writes when it starts: the tree before the merge.
     record_round_scope(
         orch.plan_dir, 1, instance=3, head_sha="pre-merge-head",
-        prev_head_sha="previous-round-head",
+        prev_head_sha="previous-round-head", lineage="verified",
     )
     # What the round writes again after the preflight merged the base in.
     record_round_scope(

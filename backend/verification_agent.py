@@ -261,6 +261,8 @@ from verification_ac_coverage import (  # noqa: E402
 # ``changed`` 就是它算出来的，口径仍然只有这一处。
 from verification_round_scope import (  # noqa: E402
     COVERS_MISSING_REASON,
+    LINEAGE_FOREIGN,
+    LINEAGE_VERIFIED,
     changed_files,
     covers_area_known,
     covers_path_not_found,
@@ -270,11 +272,24 @@ from verification_round_scope import (  # noqa: E402
     load_round_instances,
     load_round_scope,
     load_round_scopes,
-    nearest_known_head,
-    nearest_known_instance_head,
     normalise_prefix,
-    previous_round_instance,
     record_round_scope,
+)
+# 血统：判定只有这一份口径（``verification_lineage``）。两个 commit 没有
+# 共同祖先是**错误状态**，不是"未知" —— 所以它抛，而不被吞。
+from verification_lineage import (  # noqa: E402
+    EVENT_LINEAGE_FOREIGN,
+    EVENT_LINEAGE_REPAIRED,
+    EVENT_LINEAGE_UNREPAIRABLE,
+    GitUnavailableError,
+    LineageUnrepairableError,
+    UnrelatedHistoryError,
+    ancestry_map,
+    diagnose_lineage,
+    merge_base,
+    repair_lineage,
+    resolve_base_commit,
+    select_baseline,
 )
 # 2026-10-25（验证分支输入路径）：判定收敛在 ``plan_artifacts`` 里
 # （纯函数、只读目录、每次重算），这里只消费结果。
@@ -10306,6 +10321,8 @@ class Orchestrator:
         1. **这一实例自己的记录里已经带着的基线** —— 保留它。一次重写不该把
            一份已经算好的基线抹成"没有基线"：那会让这一轮从"变更集算得出"
            退回到"全量重跑"，而且是在没有人要求换基线的情况下退回去。
+           **但只留已经验过血统的**（``lineage="verified"``）：一份没验过
+           的基线正是把错误钉死的东西。
         2. **上一个实例**记录里的 ``head_sha``。
         3. **就近回落** —— 实例号小于本轮的最近一个知道自己 commit 的实例。
            上一个实例没有记录不再等于"不知道变了什么"：盘上更早几轮的 commit
@@ -10313,59 +10330,285 @@ class Orchestrator:
 
         三条都没有 → 基线保持未知（``None``）→ 全量重跑。安全的一侧。
 
+        **血统断裂不是"记录失败"。** 基线与本轮 HEAD 没有共同祖先时，
+        ``changed_files`` 抛 :class:`UnrelatedHistoryError` —— 那是**错误
+        状态**，必须走诊断 → 自愈 → 上报（见
+        :meth:`_repair_round_scope`），**不得**落进下面那个
+        ``except Exception``：那个 except 的语义是"记录写不下去，轮次照
+        跑"，而血统断裂说的是"这棵树根本不是你要的那棵树"。
+
         记录失败不得阻断轮次启动：作用域记录是复用判据的**输入**，缺了它
         只是"下一轮全量跑"，不是"这一轮跑不起来"。
         """
         try:
-            repo_root = Path(self.project_dir)
-            head_sha = current_head_sha(repo_root)
-
-            instance = int(
-                round_instance
-                if round_instance
-                else getattr(self, "_current_round_instance", 0) or 0
-            )
-            instances = load_round_instances(self.plan_dir)
-            if instance <= 0:
-                instance = (max(instances) if instances else 0) + 1
-
-            prev_head_sha: Optional[str] = None
-
-            # 这一实例自己的记录已经带着基线 → 留着它。
-            own = instances.get(instance)
-            if isinstance(own, dict):
-                kept = own.get("prev_head_sha")
-                if isinstance(kept, str) and kept.strip():
-                    prev_head_sha = kept.strip()
-
-            if prev_head_sha is None:
-                previous = previous_round_instance(instances, instance)
-                if previous is not None:
-                    candidate = instances.get(previous, {}).get("head_sha")
-                    if isinstance(candidate, str) and candidate.strip():
-                        prev_head_sha = candidate.strip()
-
-            if prev_head_sha is None:
-                # 就近回落：实例号小于本轮的、最近一个知道自己 commit 的实例。
-                prev_head_sha = nearest_known_instance_head(instances, instance)
-
-            changed: Tuple[str, ...] = ()
-            if head_sha and prev_head_sha:
-                changed = changed_files(repo_root, prev_head_sha, head_sha)
-
-            record_round_scope(
-                self.plan_dir,
-                round_number,
-                instance=instance,
-                head_sha=head_sha,
-                prev_head_sha=prev_head_sha,
-                changed=changed,
-            )
+            self._write_round_scope(round_number, round_instance)
+        except UnrelatedHistoryError as exc:
+            # 血统断裂：豁免于通用 except —— 它是错误状态，不是"记不下来"。
+            self._repair_round_scope(exc, round_number, round_instance)
         except Exception as exc:  # noqa: BLE001 — 记录失败不阻断轮次
             logger.warning(
                 "verification round scope record failed (round=%s): %s",
                 round_number, exc,
             )
+
+    def _write_round_scope(
+        self, round_number: int, round_instance: Optional[int] = None,
+    ) -> None:
+        """把本轮的作用域写到账本上（选基线 → 算变更集 → 写）。
+
+        血统不合格时抛 :class:`UnrelatedHistoryError` —— 由
+        :meth:`_record_round_scope` 接住并走诊断/自愈。
+        """
+        repo_root = Path(self.project_dir)
+        head_sha = current_head_sha(repo_root)
+
+        instance = self._scope_instance(round_instance)
+        instances = load_round_instances(self.plan_dir, repo_root)
+        if instance <= 0:
+            instance = (max(instances) if instances else 0) + 1
+
+        prev_head_sha = self._select_round_baseline(
+            repo_root, instances, instance, head_sha,
+        )
+
+        changed: Tuple[str, ...] = ()
+        if head_sha and prev_head_sha:
+            changed = changed_files(repo_root, prev_head_sha, head_sha)
+
+        record_round_scope(
+            self.plan_dir,
+            round_number,
+            instance=instance,
+            head_sha=head_sha,
+            prev_head_sha=prev_head_sha,
+            changed=changed,
+            lineage=LINEAGE_VERIFIED if prev_head_sha else None,
+            repo_root=repo_root,
+        )
+
+    def _select_round_baseline(
+        self,
+        repo_root,
+        instances: Dict[int, Dict[str, Any]],
+        instance: int,
+        head_sha: Optional[str],
+    ) -> Optional[str]:
+        """这一轮的基线 —— **只接受与本轮 HEAD 同血统**的候选。
+
+        同血统 = 与本轮 HEAD 有共同祖先。异血统的候选不是基线：拿它算
+        变更集等于把两棵不相干的树整个比一遍，变更集于是变成"每个文件都
+        改了"，复用被整片否决，而且**看不出**为什么。
+
+        候选按实例号**降序**取（时间上最近优先），但只在同血统之内取近。
+
+        :raises UnrelatedHistoryError: 候选都在另一条血统上 ——
+            ``reason="no_same_lineage_baseline"``。这不是"不知道基线"，
+            是账本坏了。
+        """
+        own = instances.get(instance)
+        if isinstance(own, dict):
+            kept = own.get("prev_head_sha")
+            if (
+                isinstance(kept, str)
+                and kept.strip()
+                and own.get("lineage") == LINEAGE_VERIFIED
+            ):
+                return kept.strip()
+        if not head_sha:
+            return None
+        candidates = [
+            (known, str(record.get("head_sha")))
+            for known, record in instances.items()
+            if isinstance(record, dict)
+            and isinstance(record.get("head_sha"), str)
+            and record.get("head_sha").strip()
+            and int(known) < int(instance)
+            and record.get("lineage") != LINEAGE_FOREIGN
+        ]
+        if not candidates:
+            return None
+        ancestry = ancestry_map(repo_root, candidates, head_sha)
+        _instance, chosen = select_baseline(candidates, head_sha, ancestry)
+        return chosen
+
+    def _scope_instance(self, round_instance: Optional[int]) -> int:
+        """这一轮**实例**的号（调用方给的就用它，否则读本轮上下文）。"""
+        try:
+            return int(
+                round_instance
+                if round_instance
+                else getattr(self, "_current_round_instance", 0) or 0
+            )
+        except (TypeError, ValueError):
+            return 0
+
+    def _repair_round_scope(
+        self,
+        exc: UnrelatedHistoryError,
+        round_number: int,
+        round_instance: Optional[int] = None,
+    ) -> None:
+        """血统断裂的处置：诊断 → 自愈 → 修不好就中止本轮并上报。
+
+        三步，每一步都留证据：
+
+        1. **诊断**：当前 HEAD 与基线有没有共同祖先 → 两种形态（账本记错
+           了基线 / worktree 起点不对）还是"问不出来"。
+        2. **自愈**：账本记错了就在同血统的实例里找回基线并写回；worktree
+           起点错了要搬树 —— 搬树是工作区层的活，这里**不假装**修好了。
+        3. **上报**：修不好就抛 :class:`LineageUnrepairableError`，轮次
+           编排器把它变成一份 BLOCKED 报告。这一轮**不开始**。
+
+        绝不降级成"全量重跑继续跑"：那正是让同一个错误潜伏好几天的读法。
+        """
+        repo_root = Path(self.project_dir)
+        head_sha = current_head_sha(repo_root)
+        instance = self._scope_instance(round_instance)
+        if instance <= 0:
+            instances = load_round_instances(self.plan_dir, repo_root)
+            instance = (max(instances) if instances else 0) + 1
+        diagnosis = diagnose_lineage(repo_root, exc.prev_head_sha, head_sha)
+        self._log_lineage_event(
+            EVENT_LINEAGE_FOREIGN,
+            {
+                "round": round_number,
+                "instance": instance,
+                "reason": exc.reason,
+                "prev_head_sha": exc.prev_head_sha,
+                "head_sha": exc.head_sha,
+                "merge_base": exc.merge_base,
+                "repo_root": exc.repo_root,
+                "base_ref": exc.base_ref,
+                "diagnosis": diagnosis.get("kind"),
+            },
+        )
+
+        repair = repair_lineage(
+            repo_root,
+            prev_head_sha=exc.prev_head_sha,
+            head_sha=head_sha,
+            plan_dir=self.plan_dir,
+            instance=instance or None,
+        )
+        if repair.get("repaired"):
+            self._log_lineage_event(
+                EVENT_LINEAGE_REPAIRED,
+                {
+                    "round": round_number,
+                    "instance": instance,
+                    "old_prev_head_sha": repair.get("old_prev_head_sha"),
+                    "new_prev_head_sha": repair.get("new_prev_head_sha"),
+                    "reason": exc.reason,
+                    "detected_by": "round_scope",
+                    "repair_kind": repair.get("repair"),
+                    "diagnosis": diagnosis.get("kind"),
+                },
+            )
+            try:
+                self._write_round_scope(round_number, round_instance)
+                return
+            except UnrelatedHistoryError as again:
+                exc = again
+
+        self._log_lineage_event(
+            EVENT_LINEAGE_UNREPAIRABLE,
+            {
+                "round": round_number,
+                "instance": instance,
+                "reason": exc.reason,
+                "prev_head_sha": exc.prev_head_sha,
+                "head_sha": exc.head_sha,
+                "merge_base": exc.merge_base,
+                "diagnosis": diagnosis.get("kind"),
+                "repair": repair.get("repair"),
+                "detail": repair.get("detail") or exc.detail,
+            },
+        )
+        blocked = self._build_lineage_blocked_report(exc, diagnosis, repair)
+        raise LineageUnrepairableError(
+            f"the round's lineage is broken and could not be repaired: "
+            f"{exc.reason}",
+            blocked_report=blocked,
+            repair=repair,
+        )
+
+    def _log_lineage_event(
+        self, event_type: str, data: Dict[str, Any],
+    ) -> None:
+        """把一条血统审计事件写进既有的审计通道。
+
+        走 :meth:`_safe_log_freshness_event` —— 它写的是轮次日志与审计
+        事件，**不新造通知通道**。
+        """
+        try:
+            self._safe_log_freshness_event("__preflight__", event_type, data)
+        except Exception as log_exc:  # noqa: BLE001 — the log never blocks
+            logger.warning(
+                "[lineage] could not write the %s event: %s",
+                event_type, log_exc,
+            )
+
+    def _persist_lineage_block(
+        self, exc: LineageUnrepairableError,
+    ) -> Optional[Dict[str, Any]]:
+        """把"这一轮没跑"写成一份 BLOCKED 报告并返回它。
+
+        走的是 base-drift 阻断走的那条路（``persistence.update_report``）——
+        **不新造上报通道**：读那份报告的人已经在读另一种阻断。
+        """
+        blocked = dict(exc.blocked_report or {})
+        if not blocked:
+            return None
+        try:
+            self.persistence.update_report(blocked)
+        except Exception as report_exc:  # noqa: BLE001 - a report is a nicety
+            logger.warning(
+                "[lineage] could not write the blocked report: %s", report_exc,
+            )
+        print(
+            f"[Verification] Round blocked by lineage: "
+            f"{blocked.get('summary', '')}"
+        )
+        return blocked
+
+    def _build_lineage_blocked_report(
+        self,
+        exc: UnrelatedHistoryError,
+        diagnosis: Dict[str, Any],
+        repair: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """这一轮为什么没跑（血统断了，且修不好）。
+
+        报告只给**摘要 + 证据指针**（两个 sha、一个诊断、一个修复结果），
+        不贴全量的变更集 —— 证据在 git 里，报告指得出复跑的命令就够。
+        """
+        kind = str(diagnosis.get("kind") or "")
+        summary = (
+            "The round dispatched no verification point: the baseline and "
+            "the current HEAD share no common ancestor"
+            f" (diagnosis={kind or 'unknown'}), and no same-lineage "
+            "baseline could be recovered, so the tree under verification "
+            "is not the tree the plan meant to verify."
+        )
+        return {
+            "overall_status": "BLOCKED",
+            "verification_results": [],
+            "requirement_deviations": [],
+            "summary": summary,
+            "stop_reason": "lineage_unrelated_history",
+            "lineage_conflicts": {
+                "reason": exc.reason,
+                "prev_head_sha": exc.prev_head_sha,
+                "head_sha": exc.head_sha,
+                "merge_base": exc.merge_base,
+                "repo_root": exc.repo_root,
+                "base_ref": exc.base_ref,
+                "diagnosis": kind,
+                "repair": repair.get("repair"),
+                "detail": repair.get("detail") or exc.detail,
+            },
+            "execution_profile": {"mode": "lineage_blocked"},
+        }
 
     def execute_verification_plan(self, plan_data: Optional[dict] = None) -> dict:
         """
@@ -10392,7 +10635,11 @@ class Orchestrator:
         allow nested ``run_until_complete`` calls.
         """
         if self.persistence._log_file is None:
-            self.start_verification_round(self._current_round or 1)
+            try:
+                self.start_verification_round(self._current_round or 1)
+            except LineageUnrepairableError as exc:
+                # 血统断了且修不好 → 这一轮不跑，返回那份 BLOCKED 报告。
+                return dict(exc.blocked_report or {})
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -19498,7 +19745,15 @@ class Orchestrator:
         # 本轮自己就把 ``head_sha`` 写上去了，两种轮次再也分不开。
         continues_instance = self._round_continues_existing_instance(instance)
 
-        self.start_verification_round(round_number, instance)
+        try:
+            self.start_verification_round(round_number, instance)
+        except LineageUnrepairableError as exc:
+            # 血统断了且修不好 → 这一轮**不开始**，并把原因写成一份
+            # BLOCKED 报告（与 base-drift 阻断走同一条路）。
+            blocked = self._persist_lineage_block(exc)
+            if blocked is not None:
+                return blocked
+            raise
 
         # 2026-10-14：每一轮开头重置两个「本轮」状态。
         #
@@ -19583,7 +19838,14 @@ class Orchestrator:
         # 东西（含这次合并带进来的上游改动）。本轮实例自己的基线
         # （``prev_head_sha``）留着不动：重写一份已经算好的基线不该把它抹成
         # 「没有基线」（那会让这一轮从「变更集算得出」退回到全量重跑）。
-        self._record_round_scope(round_number, instance)
+        try:
+            self._record_round_scope(round_number, instance)
+        except LineageUnrepairableError as exc:
+            # 合并之后的重记又撞上血统断裂 → 同样阻断这一轮。
+            blocked = self._persist_lineage_block(exc)
+            if blocked is not None:
+                return blocked
+            raise
 
         # 2026-12-24（合并结果审计预检）：base drift 问的是「分支落后了吗」，
         # 这一段问的是「**这次合并的结果对不对**」。
@@ -22242,6 +22504,72 @@ class Orchestrator:
     # tree, a check that is switched off — and none of them is a
     # statement about the product.
 
+    def _check_round_lineage(self) -> Optional[Dict[str, Any]]:
+        """轮首**血统自检**：当前 HEAD 与基线有没有共同祖先。
+
+        没有 → 这一轮**根本不该开始**（树就不对：你要验的不是这棵树）。
+        这与 base-drift 的冲突是同一类事实 —— 那棵树不是 anybody 打算验的
+        那棵树 —— 所以它**阻断**这一轮，而不是记一条日志继续跑。
+
+        git 问不出来（没装 git / 超时 / 基线 ref 没 fetch 过）→ **不知道**
+        → 放行。那是环境故障，不是"知道是错的"，两者不混同。
+
+        返回 BLOCKED 报告（阻断）或 ``None``（放行）。
+        """
+        project_dir = getattr(self, "project_dir", None)
+        if not project_dir:
+            return None
+        try:
+            head = current_head_sha(project_dir)
+        except Exception:  # noqa: BLE001 — a check that cannot read blocks nothing
+            return None
+        if not head:
+            return None
+        base_ref = self._lineage_base_ref()
+        try:
+            base_commit = resolve_base_commit(project_dir, base_ref)
+            ancestor = merge_base(project_dir, head, base_commit)
+        except GitUnavailableError:
+            # 问不出来 → 不知道 → 放行。
+            return None
+        if ancestor is not None:
+            return None
+
+        payload = {
+            "reason": "unrelated_history",
+            "head_sha": head,
+            "base_ref": base_ref,
+            "base_commit": base_commit,
+            "merge_base": None,
+            "repo_root": str(project_dir),
+        }
+        self._log_lineage_event(EVENT_LINEAGE_FOREIGN, dict(payload, detected_by="preflight"))
+        summary = (
+            "The round dispatched no verification point: the current HEAD "
+            f"and the base ({base_ref}) share no common ancestor, so the "
+            "tree under verification is not a tree derived from the "
+            "reviewed base."
+        )
+        return {
+            "overall_status": "BLOCKED",
+            "verification_results": [],
+            "requirement_deviations": [],
+            "summary": summary,
+            "stop_reason": "lineage_unrelated_history",
+            "lineage_conflicts": payload,
+            "execution_profile": {"mode": "lineage_blocked"},
+        }
+
+    def _lineage_base_ref(self) -> str:
+        """The base ref the lineage check compares against."""
+        try:
+            config = base_drift.BaseDriftConfig.from_plan_dir(
+                getattr(self, "plan_dir", None),
+            )
+        except Exception:  # noqa: BLE001 — the default is a safe answer
+            return base_drift.DEFAULT_BASE_REF
+        return str(getattr(config, "base_ref", "") or base_drift.DEFAULT_BASE_REF)
+
     def _run_base_drift_preflight(
         self, *, merge_base: bool = True,
     ) -> Optional[Dict[str, Any]]:
@@ -22284,6 +22612,13 @@ class Orchestrator:
 
         A **fresh** round gets the check as it always had it.
         """
+        # 血统自检在**最前面**：这一轮要验的树必须是从基线派生的。
+        # 它不进下面那个 ``except Exception`` —— 那个 except 的语义是
+        # "检查自己坏了，不阻断"，而血统错误说的是"这棵树不对"，两者
+        # 不是一回事，必须阻断并上报。
+        lineage_blocked = self._check_round_lineage()
+        if lineage_blocked is not None:
+            return lineage_blocked
         if getattr(self, "_base_drift_sync_skipped_this_round", False):
             merge_base = False
         if not merge_base:

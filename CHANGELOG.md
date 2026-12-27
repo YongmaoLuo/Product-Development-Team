@@ -824,6 +824,33 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **Two commits with no common ancestor are an error state, not "unknown"
+  (`backend/verification_round_scope.py`, `backend/verification_lineage.py`).**
+  A round's change set answers "what changed since the previous round", and
+  it only means that when both trees descend from a common ancestor.
+  `git diff A B` does **not** fail when A and B are unrelated — it compares
+  the two whole trees, so the change set becomes "every file changed", every
+  reuse decision is refused, and **nothing says why**.  The round ledger
+  follows the plan directory while the worktree can be replaced, so a ledger
+  written against another repository or another history kept naming a commit
+  that had no common ancestor with the tree under test — and the defect
+  stayed invisible, because the outcome looked like an ordinary full re-run.
+  The change set is now measured from the **merge base** of the two commits,
+  and a pair with **no** common ancestor raises `UnrelatedHistoryError`
+  instead of answering with an empty change set: an empty change set reads
+  as "unknown what changed", and that reading is what let the defect sit
+  unnoticed.  A git that cannot answer at all (not installed, timed out,
+  broken repository) keeps the "unknown" reading, in that one place, and is
+  never confused with "known to be wrong".
+  A baseline is now only taken from an instance on the **same lineage**; the
+  ledger records the lineage status of every baseline (`verified` /
+  `unverified` / `foreign`); only a `verified` baseline survives a rewrite,
+  so a baseline migrated from the round-numbered ledger can no longer be
+  pinned down for every later round; the round-start check refuses to start
+  a round whose tree is not on the base's history; and a round whose ledger
+  names another tree is **blocked and reported** rather than quietly re-run
+  in full.
+
 - **The merge repair's probe now asks the audit's verdict, not "is the merge
   in?" (`backend/base_drift.py`).**
   A merge whose *result* the merge-result audit rejected became a repair task

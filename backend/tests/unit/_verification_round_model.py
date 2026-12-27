@@ -16,8 +16,8 @@ functions answer questions the model cannot answer at all:
 * ``routes.verification._resolve_start_round`` -- "which round does this
   start run, and is it a resumed one?";
 * ``verification_round_scope.record_round_scope`` /
-  ``nearest_known_head`` -- "which commit is this round's change set
-  computed against?".
+  ``nearest_known_instance_head`` -- "which commit is this round's change
+  set computed against?".
 
 So the two abstractions are stated HERE, as models, and
 ``test_verification_protocol_conformance.py`` confronts them with the real
@@ -35,6 +35,13 @@ start skip a round") and the two rules
 ``verification_round_scope.record_round_scope``'s docstring gives for a
 baseline ("就近回落" -- fall back to the nearest round that knows its
 commit -- and "幂等保留" -- keep a baseline that is already there).
+
+The baseline is computed over **instances**, never over round numbers: a
+round number is not an identity, so a reader that picks a baseline by
+number picks a different round's tree once the counter has been reset.
+The rule the model states is also narrower than "keep the baseline this
+round has": only a baseline whose **lineage was verified** is kept, since
+an unverified one may be another tree entirely.
 
 They are **models**, not copies: a frozen statement of the contract, so
 that the real implementation drifting away from it shows up as a
@@ -155,54 +162,14 @@ def resolve_start_round(
 # ---------------------------------------------------------------------------
 
 
-def known_heads(rounds: Optional[Mapping[Any, Any]]) -> Dict[int, str]:
-    """The rounds that know their own commit."""
-    heads: Dict[int, str] = {}
-    for key, record in (rounds or {}).items():
-        try:
-            number = int(key)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        head = record.get("head_sha")
-        if isinstance(head, str) and head.strip():
-            heads[number] = head.strip()
-    return heads
-
-
-def nearest_known_head(
-    rounds: Optional[Mapping[Any, Any]], number: int
-) -> Optional[str]:
-    """The nearest round below ``number`` that knows its own commit.
-
-    The baseline of round N used to come from round N-1 only.  When N-1
-    was missing (or knew no commit) the baseline was unknown, which makes
-    every later reader fall back to a full re-run -- even though the
-    commits of the rounds below are still on disk.  The nearest round
-    below N that knows its commit is just as good a baseline (the same
-    tree, a few commits earlier) and it keeps the change set computable.
-
-    ``None`` when no round below N knows its commit: the baseline stays
-    unknown, which is the safe side.
-
-    This is the ROUND-NUMBERED table's rule.  It stays for the tables that
-    are keyed by round number; the recorder itself works on instances (see
-    :func:`baseline_for_instance`), because a round number is not an
-    identity -- the counter can be reset and the same number can then name
-    two different rounds.
-    """
-    heads = known_heads(rounds)
-    for candidate in range(int(number) - 1, 0, -1):
-        head = heads.get(candidate)
-        if head:
-            return head
-    return None
-
-
-# ---------------------------------------------------------------------------
-# The same contract, stated over round INSTANCES
-# ---------------------------------------------------------------------------
+#: The statuses the round scope's records carry for their baseline.
+#:
+#: Stated here as the model states them -- the model is **not** a copy of
+#: the implementation, so the vocabulary is written out rather than
+#: imported.
+LINEAGE_VERIFIED = "verified"
+LINEAGE_UNVERIFIED = "unverified"
+LINEAGE_FOREIGN = "foreign"
 
 
 def known_instance_heads(
@@ -270,7 +237,10 @@ def baseline_for_instance(
     * an explicitly given baseline wins -- the caller said which commit;
     * a baseline this instance ALREADY carries is kept -- a rewrite must not
       turn a computable change set back into "unknown", and the caller
-      did not ask for a different baseline;
+      did not ask for a different baseline.  **Only a baseline whose
+      lineage was VERIFIED is kept**: an unverified one (migrated from the
+      round-numbered ledger, say) may be the wrong tree entirely, and
+      keeping it is how one wrong baseline survives every later round;
     * otherwise the commit of the **previous instance** -- the round that
       ran immediately before this one, whatever its round number is;
     * otherwise the nearest instance below (in execution order) that knows
@@ -285,7 +255,11 @@ def baseline_for_instance(
     existing = instances.get(str(instance))
     if isinstance(existing, dict):
         kept = existing.get("prev_head_sha")
-        if isinstance(kept, str) and kept.strip():
+        if (
+            isinstance(kept, str)
+            and kept.strip()
+            and existing.get("lineage") == LINEAGE_VERIFIED
+        ):
             return kept.strip()
     previous = previous_instance(instances, instance)
     if previous is not None:
@@ -295,46 +269,12 @@ def baseline_for_instance(
     return nearest_known_instance_head(instances, instance)
 
 
-def baseline_for(
-    rounds: Optional[Mapping[Any, Any]],
-    number: int,
-    prev_head_sha: Optional[str] = None,
-) -> Optional[str]:
-    """The baseline round ``number``'s change set is computed against.
-
-    Three rules, in this order:
-
-    * an explicitly given baseline wins -- the caller said which commit;
-    * a baseline this round ALREADY carries is kept -- a rewrite must not
-      turn a computable change set back into "unknown", and the caller
-      did not ask for a different baseline;
-    * otherwise the nearest round below this one that knows its commit
-      is the baseline -- the same tree, a few commits earlier.
-
-    ``None`` when nothing is known: the baseline stays unknown and the
-    round re-runs in full.
-    """
-    if prev_head_sha is not None:
-        return prev_head_sha
-    rounds = rounds or {}
-    existing = rounds.get(str(number))
-    if isinstance(existing, dict):
-        kept = existing.get("prev_head_sha")
-        if isinstance(kept, str) and kept.strip():
-            return kept.strip()
-    previous = rounds.get(str(number - 1))
-    if isinstance(previous, dict):
-        candidate = previous.get("head_sha")
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
-    return nearest_known_head(rounds, number)
-
-
 def round_entry(
     number: int,
     head_sha: Optional[str],
     prev_head_sha: Optional[str],
     changed: Iterable[str] = (),
+    lineage: str = LINEAGE_UNVERIFIED,
 ) -> Dict[str, Any]:
     """The record one round carries.
 
@@ -342,8 +282,18 @@ def round_entry(
     baseline and no baseline have to read the same, or a reader cannot
     tell "this round had no baseline" from "this round's baseline was
     lost".
+
+    The record also carries the **lineage status** of its baseline:
+    ``verified`` (it was checked against this tree and shares a common
+    ancestor with it), ``unverified`` (nobody could check), or ``foreign``
+    (it was checked and shares **no** common ancestor -- another tree
+    entirely, kept for the audit trail and never a baseline again).
     """
-    entry: Dict[str, Any] = {"round": int(number), "head_sha": head_sha}
+    entry: Dict[str, Any] = {
+        "round": int(number),
+        "head_sha": head_sha,
+        "lineage": lineage,
+    }
     if prev_head_sha is not None:
         entry["prev_head_sha"] = prev_head_sha
     change_list = list(changed)

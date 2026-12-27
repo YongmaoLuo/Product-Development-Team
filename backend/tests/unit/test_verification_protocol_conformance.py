@@ -950,23 +950,32 @@ def test_the_round_scope_baseline_agrees_with_the_model(tmp_path, case):
     )
 
 
-def test_the_nearest_known_head_agrees_with_the_model(tmp_path):
-    """The real reader of the round table, against the model's rule.
+def test_the_round_numbered_baseline_reader_is_gone(tmp_path):
+    """The round-numbered baseline reader no longer exists.
 
-    ``nearest_known_head`` answers "which commit is the nearest one below
-    this round that knows its OWN commit?".  It is fed the table the real
-    recorder wrote, read back through the real ``load_round_scopes``, so
-    both sides are looking at the same ``verification_round_scope.json``.
+    A round number is not an identity -- the counter is reset, and the same
+    number then names two different rounds.  A reader that picks a
+    baseline by round number therefore picks another round's tree, and a
+    baseline picked that way is not checked for lineage at all: the change
+    set computed against it is the difference between two unrelated trees,
+    which is every file in the repository.
 
-    The negative control is in the table itself: round 2 knows a BASELINE
-    (``prev_head_sha``) but not its own commit.  A reader that mixed the
-    two up would answer with round 2's baseline; the rule says only a
-    round's own ``head_sha`` counts, so the answer for round 3 has to
-    come from round 1.
+    The reader is gone rather than guarded, because nothing called it and
+    its only remaining reader would have been a second, divergent answer
+    to "which commit is this round's change set computed against?".
     """
+    import verification_round_scope
+
+    assert not hasattr(verification_round_scope, "nearest_known_head"), (
+        "the round-numbered baseline reader is back; a round number is not "
+        "an identity"
+    )
+    assert "nearest_known_head" not in verification_round_scope.__all__
+
+    # The instance-ordered reader is the one that answers the question.
     from verification_round_scope import (
-        load_round_scopes,
-        nearest_known_head,
+        load_round_instances,
+        nearest_known_instance_head,
         record_round_scope,
     )
 
@@ -976,34 +985,19 @@ def test_the_nearest_known_head_agrees_with_the_model(tmp_path):
     record_round_scope(plan_dir, 2, head_sha=None, prev_head_sha="sha-0")
     record_round_scope(plan_dir, 4, head_sha="sha-4")
 
-    rounds = load_round_scopes(plan_dir)
-    assert sorted(rounds) == [1, 2, 4], (
-        "the real table does not hold the rounds that were written: %r"
-        % (rounds,)
+    instances = load_round_instances(plan_dir)
+    assert sorted(instances) == [1, 2, 3], (
+        "the real table does not hold the instances that were written: %r"
+        % (instances,)
     )
-    assert rounds[2]["prev_head_sha"] == "sha-0", (
-        "the round that knows only a baseline lost it: %r" % (rounds,)
+    # The negative control: instance 2 knows a BASELINE but not its own
+    # commit, so it is not a known head.  The answer for instance 3 comes
+    # from instance 1 -- and never from instance 2's baseline.
+    assert nearest_known_instance_head(instances, 3) == "sha-1", (
+        "the reader answered with an instance that does not know its own "
+        "commit"
     )
-
-    for number in (2, 3, 4, 5):
-        predicted = round_model.nearest_known_head(rounds, number)
-        real = nearest_known_head(rounds, number)
-        assert real == predicted, (
-            "the model and the code disagree about the nearest known head "
-            "below round %r:\n  model: %r\n  code:  %r"
-            % (number, predicted, real)
-        )
-
-    # The negative control: round 2 knows a baseline but not its own
-    # commit, so it is not a known head.  The answer for round 3 comes
-    # from round 1 -- and never from round 2's baseline.
-    assert nearest_known_head(rounds, 3) == "sha-1", (
-        "the reader answered with a round that does not know its own commit"
-    )
-    assert "sha-0" not in (
-        nearest_known_head(rounds, 3),
-        round_model.nearest_known_head(rounds, 3),
-    )
+    assert "sha-0" not in (nearest_known_instance_head(instances, 3),)
 
 
 def test_the_round_scope_record_is_the_one_the_model_describes(tmp_path):
@@ -1027,7 +1021,8 @@ def test_the_round_scope_record_is_the_one_the_model_describes(tmp_path):
     )
 
     predicted = round_model.round_entry(
-        2, "sha-2", round_model.baseline_for({"1": {"head_sha": "sha-1"}}, 2),
+        2, "sha-2",
+        round_model.baseline_for_instance({"1": {"head_sha": "sha-1"}}, 2),
         ["a.py", "b.py"],
     )
     recorded = load_round_scope(plan_dir, 2)
@@ -1050,13 +1045,21 @@ def test_a_rewrite_keeps_the_baseline_the_round_already_has(tmp_path):
     again without one -- a rewrite must not turn a computable change set
     back into "unknown".  A round written with an explicit baseline gets
     that one instead.
+
+    **Only a verified baseline is kept.**  A baseline nobody checked may be
+    another tree entirely (the round-numbered ledger used to carry those,
+    and the migration copied them across); keeping it is how one wrong
+    baseline survives every later round.
     """
     from verification_round_scope import load_round_scope, record_round_scope
 
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir()
     record_round_scope(plan_dir, 1, head_sha="sha-1")
-    record_round_scope(plan_dir, 2, head_sha="sha-2")
+    record_round_scope(
+        plan_dir, 2, head_sha="sha-2", prev_head_sha="sha-1",
+        lineage="verified",
+    )
 
     # Written again, with no baseline of its own: the one it had stays.
     record_round_scope(plan_dir, 2, head_sha="sha-2-again")
@@ -1071,6 +1074,19 @@ def test_a_rewrite_keeps_the_baseline_the_round_already_has(tmp_path):
     )
     explicit = load_round_scope(plan_dir, 2)
     assert explicit["prev_head_sha"] == "sha-explicit"
+
+    # An UNVERIFIED baseline is not kept: it may be another tree, and the
+    # whole point of the lineage status is that an unchecked baseline is
+    # not trusted.
+    record_round_scope(
+        plan_dir, 3, head_sha="sha-3", prev_head_sha="sha-unverified",
+        lineage="unverified",
+    )
+    record_round_scope(plan_dir, 3, head_sha="sha-3-again")
+    unchecked = load_round_scope(plan_dir, 3)
+    assert unchecked.get("prev_head_sha") != "sha-unverified", (
+        "an unverified baseline survived a rewrite: %r" % (unchecked,)
+    )
 
 
 # ---------------------------------------------------------------------------
