@@ -139,16 +139,21 @@ def test_pending_section_silent_when_no_pending():
 
 
 # ---------------------------------------------------------------------------
-# Regression B.2 — historical round summary in body verification section
+# Regression B.2 — the round line is gone, and the execution window
+#                  carries no verification section at all
 # ---------------------------------------------------------------------------
 
 
 def test_historical_verification_section_shows_round_line():
-    """2026-09-12 follow-up: the historical verification section
-    must show the round number + status, otherwise the section
-    is empty (no vps / counts / repair_tasks to render).
+    """2026-12-27: the 「📋 历史轮次：round N/M」 line is GONE.
+
+    It repeated what the header already said, and a plan in the
+    EXECUTION window no longer carries a verification section at all —
+    one card shows one window.  The round counter is not lost: the
+    header says 「round N/M」 while a round is running, and the
+    「♻️ 复用判断」 line names the round it judged.
     """
-    from notifications.cards import _verification_sections, build_card
+    from notifications.cards import build_card
     from status_payload import status_from
 
     summary = {
@@ -185,9 +190,8 @@ def test_historical_verification_section_shows_round_line():
         if isinstance(e, dict) and e.get("tag") == "div"
     ]
     combined = "\n".join(text_chunks)
-    assert "历史轮次" in combined
-    assert "round 3/3" in combined
-    assert "failed" in combined
+    assert "历史轮次" not in combined
+    assert "当前轮次" not in combined
 
 
 # ---------------------------------------------------------------------------
@@ -245,16 +249,25 @@ def test_build_progress_card_renders_verification_history():
         if isinstance(e, dict) and e.get("tag") == "div"
     ]
     combined = "\n".join(text_chunks)
-    # Verification section MUST appear
-    assert "verification" in combined.lower() or "验证" in combined
-    # The historical label distinguishes from live
-    assert "历史" in combined
+    # 2026-12-27: the EXECUTION window carries no verification section.
+    # A plan in the execution phase is executing; the verification
+    # round's history is one API call away, and putting both on one
+    # card is what made the worst card 63 lines long (and what let the
+    # two halves disagree about what the plan was doing).
+    assert "🔍 verification" not in combined
+    assert "总进度" not in combined and "验证进度" not in combined
+    # The execution half IS there.
+    assert "📋 任务执行状态" in combined
+    assert "RP-1" in combined
 
 
 def test_build_progress_card_falls_back_to_summary_state_verification():
-    """If verification_history is not passed but summary.state.verification
-    has data, the section still renders (no data loss on plans that ran
-    verification at least once).
+    """2026-12-27: the execution window carries no verification section,
+    so the summary's verification record is not rendered there either.
+
+    The record itself is not lost — the plan's status payload still
+    carries it, and a card whose phase is in the verification chain
+    shows it.
     """
     from notifications.cards import build_progress_card
 
@@ -285,9 +298,10 @@ def test_build_progress_card_falls_back_to_summary_state_verification():
         if isinstance(e, dict) and e.get("tag") == "div"
     ]
     combined = "\n".join(text_chunks)
-    # Verification section header is the historical-style "🔍 verification 状态（历史）"
-    assert "verification" in combined.lower()
-    assert "历史" in combined
+    # 2026-12-27: the execution window carries no verification section.
+    assert "🔍 verification" not in combined
+    assert "验证进度" not in combined
+    assert "📋 任务执行状态" in combined
 
 
 def test_build_progress_card_no_verification_for_fresh_plan():
@@ -693,14 +707,20 @@ def test_failed_vps_render_titles_even_when_vps_index_empty():
 
 
 def test_operator_guidance_block_surfaces_round_status_and_stop_reason():
-    """The operator-guidance block must include:
-      1. "round N/M 已结束 (status=failed), 不是正在跑" so the operator
-         can see the round has already concluded
-      2. "📎 停止原因: <stop_reason>" so the operator knows the
-         specific terminal branch (no_repair_tasks / max_rounds /
-         same_failure_repeated etc.)
-      3. The failed VP titles inline (not just ids) so the operator
-         can see WHICH VPs blocked the chain without scrolling
+    """The operator-guidance block says WHY it stopped and HOW to unstick it.
+
+    2026-12-28: the block used to narrate the round as well — the
+    「📍 当前轮次 round N/M 已结束」 line, the failed-VP titles and the
+    queued repair-task ids.  That narration is what pushed the live
+    cards past their budget (one of them carried 150 repair ids on a
+    single line), and it repeated what the header and the 「📍 当前状态」
+    line already say.
+
+    What the block keeps is what the operator needs to ACT: the stop
+    reason, the fact that the plan is stuck, and the two commands.  The
+    round is the header's business, the VPs are the round's own
+    evidence (and a round that is not running shows none of them), and
+    the task list is the execution window's business.
     """
     from notifications.cards import build_progress_card
 
@@ -745,25 +765,23 @@ def test_operator_guidance_block_surfaces_round_status_and_stop_reason():
     ]
     combined = "\n".join(text_chunks)
 
-    # (1) Round-status phrase makes the "finished not running" state obvious
-    assert "round 1/3" in combined
-    assert "已结束" in combined, (
-        "operator-guidance block must say the round has already ended, "
-        "not be ambiguous about whether verification is still running"
-    )
-    # The "已结束，不是正在跑" phrase tells the operator the round has
-    # already concluded. The substring "不是正在" appears in this
-    # exact phrase so assert on that fragment instead of an
-    # exclusion test (which is brittle to phrasing changes).
-    assert "不是正在" in combined, (
-        "operator-guidance block must explicitly say the round is "
-        "NOT currently running so the operator does not mistake "
-        "round=1 in the card for an in-progress verification cycle"
-    )
-    # (2) Stop reason must be inline
+    # (1) The stop reason must be inline — it is the branch the plan
+    #     took, and the operator cannot guess it.
     assert "停止原因" in combined
     assert "no_repair_tasks" in combined
-    # (3) Failed VP titles must appear in the guidance block
-    assert "select_entering_consolidation diff 为空" in combined
-    assert "Rust 覆盖率门禁" in combined
-    assert "Nightly CI 全过" in combined
+    # (2) The stuck state and the way out of it.
+    assert "terminal_failed" in combined
+    assert "🔧 解锁指令" in combined
+    assert "/api/verification/{plan_id}/reset_rounds" in combined
+    assert "/api/plan/{plan_id}/accept_failure" in combined
+    # (3) And the narration is GONE: the round line (the header and the
+    #     status line carry the round), the failed-VP titles (a round
+    #     that is not running shows no VP evidence) and the queued
+    #     repair-task ids (the task list is the execution window's).
+    assert "当前轮次" not in combined
+    assert "已结束" not in combined
+    assert "本轮失败 VP" not in combined
+    assert "select_entering_consolidation diff 为空" not in combined
+    assert "Rust 覆盖率门禁" not in combined
+    assert "Nightly CI 全过" not in combined
+    assert "已生成的修复任务" not in combined

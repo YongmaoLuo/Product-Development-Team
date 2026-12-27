@@ -188,7 +188,11 @@ def test_wants_verification_when_verification_status_passed(
     )
     title = _header_title(card)
     body = json.dumps(card, ensure_ascii=False)
-    assert "🔍 verification 状态" in body, (
+    # 2026-12-27: the standalone 「🔍 verification 状态」 heading is
+    # GONE — the header names the window and the body's second half IS
+    # the verification section.  What this test pins is the ROUTING:
+    # the verification section is still there.
+    assert "📊 验证进度" in body, (
         "the verification section must still be rendered — this card is "
         f"the verification card; body={body[:400]!r}"
     )

@@ -139,7 +139,9 @@ def test_disk_failed_task_renders_id_title_and_reason():
     assert "metric field" in text
 
 
-def test_disk_failed_task_long_reason_truncated_to_200_chars():
+def test_disk_failed_task_long_reason_truncated_to_120_chars():
+    """2026-12-27: the reason cap is :data:`MAX_REASON_CHARS` (120) and
+    the cut ends with 「…」."""
     from notifications.cards import build_progress_card
 
     long_reason = "x" * 500
@@ -147,7 +149,7 @@ def test_disk_failed_task_long_reason_truncated_to_200_chars():
     summary = _summary(failed=1, total=1)
 
     text = _card_text(build_progress_card("test-plan", summary, progress=progress))
-    assert "..." in text, "Long failure_reason should be truncated with ..."
+    assert "…" in text, "Long failure_reason should be truncated with an ellipsis"
     assert long_reason not in text, "Full 500-char reason should NOT appear"
 
 

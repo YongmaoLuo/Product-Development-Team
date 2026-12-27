@@ -111,19 +111,23 @@ def _local(stamp: str) -> str:
     return parsed.astimezone().strftime("%m-%d %H:%M")
 
 
-def _plan_status(verification_status: str) -> Any:
+def _plan_status(verification_status: str, phase: str = "verification_failed") -> Any:
     """A snapshot carrying one verification status — the card's input.
 
     The phase is the payload's own, so the card and the panel are
     looking at the same snapshot: the card renders its body from the
     snapshot it is handed, and the panel renders its body from the
     snapshot its own context carries.
+
+    2026-12-27: the phase also decides the card's WINDOW — a
+    verification phase shows the verification blocks, an execution phase
+    shows the task blocks.  The panel shows both.
     """
     from plan_status import PlanStatus
 
     return PlanStatus(
         plan_id="p1",
-        phase="verification_failed",
+        phase=phase,
         verification_status=verification_status,
         verification_round=2,
         verification_max_rounds=4,
@@ -183,11 +187,17 @@ def _activity_payload(**overrides: Any) -> Dict[str, Any]:
 
 
 def _card_with_activity() -> Dict[str, Any]:
-    """The card for the same plan — the panel's other surface."""
+    """The card for the same plan — the panel's other surface.
+
+    2026-12-27: the card is built in the EXECUTION window (phase
+    ``executing``), because that is the window that carries the three
+    shared blocks.  The panel shows every section; the card shows the
+    window the plan is in.
+    """
     payload = _activity_payload()
     return cards.build_card(
         "p1",
-        _plan_status("failed"),
+        _plan_status("failed", phase="executing"),
         summary=payload["summary"],
         execution_progress=payload["execution"],
         verification_progress=payload["verification"],
@@ -427,15 +437,28 @@ def test_section_text_comes_from_builders():
     # comparison below is against a known value and not against
     # whatever the implementation happens to do.
     is_terminal = "failed" in cards._VERIFICATION_TERMINAL_STATUSES
+    # 2026-12-28: the section is rendered with the round's liveness —
+    # the same reading the panel uses, so the two surfaces show the
+    # same round's evidence (or the same absence of it).
+    _v_live = context.get("verification_in_flight")
+    if _v_live is None:
+        _v_live = cards._verification_round_live(context["verification"])
     assert verification["text"] == "\n".join(cards._section_text_lines(
         cards._verification_sections(
             context["verification"], is_terminal, context["status"],
+            verification_in_flight=bool(_v_live),
         )
     ))
 
 
 def test_verification_is_terminal_matches_build_card():
-    """The terminal judgement is the one ``build_card`` makes."""
+    """The terminal judgement is the one ``build_card`` makes.
+
+    2026-12-27: the 「📋 历史轮次」 line is GONE — it repeated the
+    header.  What the card still says about the round is the progress
+    bar and the VP lists, and the panel's verification section is the
+    card's own wording.
+    """
     for verification_status, terminal in (
         ("passed", True),
         ("failed", True),
@@ -455,12 +478,18 @@ def test_verification_is_terminal_matches_build_card():
             verification_progress=payload["verification"],
         )
         card_text = _card_text(card)
-        assert ("📋 历史轮次" in card_text) is terminal, verification_status
+        # The REMOVED line is 「🔄 当前轮次：round N/M（status = …）」.
+        # The stuck-state guidance block still NAMES the round — it says
+        # the round ENDED, which is the disambiguation the removed line
+        # used to provide.
+        assert "当前轮次：round" not in card_text, verification_status
+        assert "历史轮次：round" not in card_text, verification_status
+        # The verdict is in the header, and it is the terminal one.
+        title = card["header"]["title"]["content"]
+        if terminal:
+            assert "验证" in title, (title, verification_status)
 
-        # And the panel says what the card says about the round.
-        assert ("📋 历史轮次" in verification["text"]) is terminal, (
-            verification_status
-        )
+        # And the panel says what the card says.
         assert verification["text"] in card_text, verification_status
 
 
@@ -487,7 +516,7 @@ def test_verification_status_falls_back_to_the_progress_payload():
         _plan_status("failed"),
         verification_progress=payload["verification"],
     )
-    assert "📋 历史轮次" in _card_text(card)
+    assert "❌ 验证失败" in card["header"]["title"]["content"]
 
 
 def test_section_order_is_fixed():

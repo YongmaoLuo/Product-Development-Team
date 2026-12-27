@@ -3365,6 +3365,76 @@ and this project adheres to
   and its `FAILED` still belongs in the skipped bucket, so it keeps
   behaving exactly as it did.
 
+- **The card names one state, shows one window and one progress bar, and
+  is shorter (`backend/notifications/cards.py`).**
+  The header and the body used to answer two different questions. The
+  verification columns decided the header for **any** phase, so a plan
+  whose phase was `failed` — and whose `verification_status` column still
+  read `running` from a round that had already ended — wore a blue
+  「🔄 验证中 · … round 1/4」 header above a body that said
+  「📍 当前状态：失败（failed）」. A plan whose tasks were all finished but
+  whose phase was `failed` wore a **green** 「⚠️ 已完成（N 个失败）」.
+  The phase is the plan's own verdict, and it decides the header now: a
+  terminal non-verification phase (`failed` / `stopped`) is never renamed
+  by a stale `verification_status` — `phase=failed` says 「❌ 失败」 in red,
+  `phase=stopped` says 「⏸ 已停止」, never green. A terminal verification
+  verdict still speaks where the phase has not (the pinned 2026-09-19
+  labels 「❌ 验证失败」 / 「⏹ 循环停止(round 已达上限)」), and the
+  「📍 当前状态」 line under the header carries the same verdict, so the
+  two lines name one state. A 「🔄 验证中」 header now needs a phase in
+  the verification chain — a cached `verification_status=running` alone
+  may not put a plan there — and when `verification_in_flight` is false
+  the card shows **no** live-verification section at all: no VP being
+  verified, no recently finished VPs, no failed VPs as if a round were
+  running.
+  The card also stopped saying the same thing several times over. The
+  standalone 「🔍 verification 状态」 heading and the 「🔄 当前轮次：round N/M
+  (status = …)」 line are gone — the header carries the verdict, the bar
+  carries the counts. A card shows **one** window (the verification window
+  shows the verification lists, the execution window shows the task lists)
+  and **one** progress bar (「📊 验证进度」 in the verification window,
+  「📋 任务执行状态」 in the execution window); the reuse judgement stays
+  with the verification window, and the parallel-VP list shows at most five
+  entries plus 「… 另有 N 个」.
+  The lists are capped now — recent activity, recent VPs, failed tasks,
+  failed VPs and skipped tasks show at most three rows each, reasons are
+  cut to 120 characters and titles to 60 — so the worst card (196 tasks
+  and a stale verification round) went from 63 lines and 6387 characters
+  to 18 lines and 1185 characters.
+
+- **A failed or stopped plan says 「❌ 失败」, and a round that is not
+  running shows none of its evidence (`backend/notifications/cards.py`).**
+  After the state layer's terminal-verdict normalisation landed, the live
+  plans changed shape, and the card was wrong for the new ones.  A plan
+  whose phase is `failed` and whose verification column says `failed`
+  wore 「❌ 验证失败」 — the operator read "the verification failed" where
+  the plan had actually stopped executing — and a plan whose loop had
+  stopped (`loop_stopped`, no round running) wore 「📜 最近完成的 VP」 and
+  「❌ 失败 VP (3)」 about a round nobody was running.
+
+  The **phase** decides the header, and the verdict's nuance rides along
+  on the 「📍 当前状态」 line: `phase=failed` says 「❌ 失败」 in red,
+  `phase=stopped` says 「⏸ 已停止」 in orange, and neither is renamed by
+  the verification columns any more — stale or terminal.  A loop that
+  **stopped** is not a loop that failed, so it says 「⏹ 循环停止」 rather
+  than 「❌ 验证失败」.
+
+  A verification round that is **not running** shows none of its evidence:
+  no VP being verified, no recently finished VPs, no failed VPs, no
+  skipped ones, no splits.  What the card keeps is the round's verdict —
+  the header, the progress bar, the ♻️ reuse judgement — and, for a plan
+  that is stuck, the way out: the stop reason and the two commands.  The
+  guidance block lost its narration along the way (the 「📍 当前轮次 round
+  N/M 已结束」 line, the failed-VP titles and the queued repair-task ids
+  — one live card carried 150 of those ids on a single line): the round is
+  the header's business, the VPs are the round's, and the task list is the
+  execution window's.
+
+  The live cards are back inside their budget: 665 characters for the
+  failed plan, 974 for the other one, 149 for the stopped one, and 1317
+  characters / 20 lines for the busiest (a running round with 21
+  parallel verification points).
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever

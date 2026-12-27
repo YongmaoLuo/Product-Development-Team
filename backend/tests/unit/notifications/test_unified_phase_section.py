@@ -447,16 +447,25 @@ def test_unified_header_is_first_element_in_both_cards():
         )
 
 
-def test_verification_card_section_order_is_unified_then_tasks_then_verification():
-    """Three ordered groups: 1. 📍 当前状态, 2. 📋 任务执行状态,
-    3. 🔍 verification 状态. The verification sub-sections
-    (总进度, 层级进度, 当前 VP, 最近 VP, 失败 VP) MUST come after
-    the "🔍 verification 状态" banner — otherwise the operator
-    sees the verification sub-machine activity without an
-    identifying banner.
+def test_verification_card_section_order_is_unified_then_verification():
+    """2026-12-27: TWO ordered groups — 1. 📍 当前状态, 2. the
+    verification section (📊 验证进度, 当前 VP, 最近 VP, 失败 VP).
+
+    The third group is gone: a card shows ONE window.  The
+    verification card carries the verification bar and the verification
+    lists; the execution card carries the task bar and the task lists.
+    The standalone 「🔍 verification 状态」 banner is gone with it —
+    the header already names the window.
     """
+    progress = _progress("running")
+    # A round that has counted something — the bar is what the card
+    # shows the operator.
+    progress["counts"] = {
+        "total": 10, "completed": 6, "failed": 1,
+        "skipped": 0, "in_progress": 1, "pending": 2,
+    }
     card = build_verification_card(
-        "plan", _progress("running"),
+        "plan", progress,
         tasks_info={"total": 5, "completed": 3, "failed": 0, "in_progress": 1, "pending": 1, "skipped": 0},
         task_progress=[{"id": "v-1", "status": "in_progress", "title": "VP1"}],
         current_phase="verification_running",
@@ -468,23 +477,23 @@ def test_verification_card_section_order_is_unified_then_tasks_then_verification
         for e in card["elements"]
         if e.get("tag") == "div"
     ]
-    # 1. 📍 当前状态 must appear before 2. 📋 任务执行状态.
     i_unified = next(
         (i for i, d in enumerate(divs) if "📍 当前状态" in d), None,
     )
-    i_tasks = next(
-        (i for i, d in enumerate(divs) if "📋 任务执行状态" in d), None,
-    )
     i_verif = next(
-        (i for i, d in enumerate(divs) if "🔍 verification 状态" in d), None,
+        (i for i, d in enumerate(divs) if "📊 验证进度" in d), None,
     )
-    assert i_unified is not None and i_tasks is not None and i_verif is not None, (
-        f"missing one of the 3 banners: {divs!r}"
+    assert i_unified is not None and i_verif is not None, (
+        f"missing one of the 2 banners: {divs!r}"
     )
-    assert i_unified < i_tasks < i_verif, (
-        f"section order broken: unified={i_unified} tasks={i_tasks} "
-        f"verif={i_verif}; divs={divs!r}"
+    assert i_unified < i_verif, (
+        f"section order broken: unified={i_unified} verif={i_verif}; "
+        f"divs={divs!r}"
     )
+    # The execution half is NOT on this card, and there is no second
+    # progress bar.
+    assert "📋 任务执行状态" not in "\n".join(divs), divs
+    assert "🔍 verification 状态" not in "\n".join(divs), divs
 
 
 def test_progress_and_verification_cards_share_unified_helper():

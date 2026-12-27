@@ -173,7 +173,11 @@ def test_failed_task_rows_fall_back_to_unknown_reason():
 
 
 def test_failed_task_rows_truncate_a_long_reason():
-    """A reason over 200 chars is cut, with the ellipsis the card shows."""
+    """A reason over the cap is cut, with the ellipsis the card shows.
+
+    2026-12-27: the cap is ``MAX_REASON_CHARS`` (120), not 200 — the
+    card is a glance, and the ellipsis is counted INTO the budget.
+    """
     rows = cards._failed_task_rows({
         "tasks": [{
             "id": "1-1", "status": "failed", "title": "写门禁",
@@ -181,7 +185,10 @@ def test_failed_task_rows_truncate_a_long_reason():
         }],
     })
 
-    assert rows[0]["reason"] == "x" * 200 + "..."
+    reason = rows[0]["reason"]
+    assert len(reason) == cards.MAX_REASON_CHARS, len(reason)
+    assert reason.endswith("…"), reason[-10:]
+    assert reason[:-1] == "x" * (cards.MAX_REASON_CHARS - 1), reason[:10]
 
 
 def test_failed_task_rows_keep_the_db_orphan_title_fallback():
