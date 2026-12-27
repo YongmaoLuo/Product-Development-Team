@@ -185,6 +185,39 @@ def _in_flight_plans(
     return targets
 
 
+def _in_flight_plans_by_kind(
+    execution_state: Optional[Dict[str, Any]],
+    verification_state: Optional[Dict[str, Any]],
+) -> List[Tuple[str, Dict[str, Dict[str, Any]]]]:
+    """The plans that were still going, as ``(plan_id, {kind: state})``.
+
+    **One entry per plan, not per (plan, kind)** (2026-12-27).
+
+    There is **one checkpoint file per plan**, and the file carries a
+    single ``kind``.  A plan whose server shutdown took down an
+    execution *and* a verification round therefore has room for one of
+    the two in that field — and the sweep used to write the first one
+    and skip the second, so the one kind the file did not name was
+    **invisible to its own recovery**.  The plan then looked like a plan
+    the shutdown never touched: the recovery scan did not find it, the
+    scheduler never admitted it, and the round that was in flight had
+    to be started by a person (the 2026-12-27 incident: the plan's
+    round was taken down at 00:47 and the plan sat there until an
+    operator promoted it by hand at 02:27 — an hour and forty minutes
+    of a round that was not running and not queued).
+
+    The kinds are therefore **collected** here and written as one
+    checkpoint that names them all: ``kind`` stays the primary (the
+    execution's, when there was one — the execution resume path has
+    always been the one that reads a checkpoint written for an
+    execution), and ``kinds`` lists every kind the file really covers.
+    """
+    grouped: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for plan_id, state, kind in _in_flight_plans(execution_state, verification_state):
+        grouped.setdefault(str(plan_id), {})[kind] = state
+    return list(grouped.items())
+
+
 def _failure(plan_id: str, kind: str, exc: BaseException) -> Dict[str, Any]:
     """One entry of the ``failed`` list."""
     return {
@@ -249,7 +282,7 @@ def write_shutdown_checkpoints(
     started = monotonic()
 
     try:
-        for plan_id, state, kind in _in_flight_plans(
+        for plan_id, kinds in _in_flight_plans_by_kind(
             execution_state, verification_state
         ):
             elapsed = monotonic() - started
@@ -271,6 +304,17 @@ def write_shutdown_checkpoints(
             # Everything below is one plan's work, and everything below
             # is isolated: a failure here costs this plan its
             # checkpoint and nothing else.
+            #
+            # The primary kind is the execution's when there was one:
+            # the execution resume path is the one that has always read
+            # a checkpoint written for an execution, and the
+            # verification's own evidence is not lost by that — it
+            # travels in ``kinds``.
+            #
+            # It is computed **before** the try: the failure report
+            # below names the kind, and a report that cannot name it is
+            # a report that says nothing.
+            kind = "execution" if "execution" in kinds else "verification"
             try:
                 plan_dir = Path(plan_dir_for(plan_id))
                 if not plan_dir.exists():
@@ -286,14 +330,13 @@ def write_shutdown_checkpoints(
                     lookup, plan_id, plan_dir
                 )
 
-                project_dir = (
-                    state.get("project_dir") if kind == "execution" else None
-                )
-                verification_round = (
-                    state.get("verification_round")
-                    if kind == "verification"
-                    else None
-                )
+                project_dir = None
+                verification_round = None
+                for covered, state in kinds.items():
+                    if covered == "execution" and state.get("project_dir"):
+                        project_dir = state.get("project_dir")
+                    if covered == "verification":
+                        verification_round = state.get("verification_round")
 
                 write_pause_checkpoint(
                     plan_dir,
@@ -303,6 +346,11 @@ def write_shutdown_checkpoints(
                     interrupted_tasks=interrupted,
                     unfinished_tasks=unfinished,
                     verification_round=verification_round,
+                    # 2026-12-27: the kinds the file really covers.  One
+                    # file, one ``kind`` field — and a plan whose
+                    # shutdown took down an execution *and* a
+                    # verification round needs both to be visible.
+                    kinds=sorted(kinds),
                 )
                 if read_pause_checkpoint(plan_dir) is None:
                     # ``write_pause_checkpoint`` swallows a failing disk
@@ -403,7 +451,11 @@ def is_shutdown_interrupted(
       ``user_requested`` stop is somebody pressing stop, and a
       ``hitl_strict_timeout`` is a third thing again;
     * the checkpoint's ``kind`` is the kind being asked about — a
-      verification checkpoint must not wash an execution clean;
+      verification checkpoint must not wash an execution clean.  The
+      checkpoint's ``kinds`` list counts too (2026-12-27): one file
+      carries one ``kind``, and a plan whose shutdown took down an
+      execution *and* a verification round names both of them there, so
+      neither kind's recovery is left blind;
     * the checkpoint is *fresh*: its ``paused_at`` is not earlier than
       the run's ``run_started_at``. A checkpoint left over from an
       earlier run of the same plan says nothing about this run.
@@ -440,7 +492,7 @@ def is_shutdown_interrupted(
         return False
     if checkpoint.get("reason") != SHUTDOWN_STOP_REASON:
         return False
-    if checkpoint.get("kind") != kind:
+    if not _checkpoint_covers_kind(checkpoint, kind):
         return False
 
     paused_at = _parse_stamp(checkpoint.get("paused_at"))
@@ -449,3 +501,27 @@ def is_shutdown_interrupted(
         return False
 
     return paused_at >= started_at
+
+
+def _checkpoint_covers_kind(checkpoint: Dict[str, Any], kind: str) -> bool:
+    """Does this checkpoint say that the shutdown took down this kind?
+
+    There is one checkpoint file per plan and it carries a single
+    ``kind``.  A plan whose shutdown took down an execution **and** a
+    verification round can only name one of them in that field, so the
+    file also carries ``kinds`` — the list of every kind it really
+    covers (2026-12-27).
+
+    The reader asks about the kind it cares about, and the answer is
+    "yes" when the file names that kind at all.  Before the list
+    existed, the answer was "yes" only when the field named it — so a
+    plan whose verification evidence was masked by its execution
+    evidence looked to the verification recovery like a plan the
+    shutdown never touched.
+    """
+    if checkpoint.get("kind") == kind:
+        return True
+    covered = checkpoint.get("kinds")
+    if isinstance(covered, (list, tuple)):
+        return kind in [str(item) for item in covered]
+    return False

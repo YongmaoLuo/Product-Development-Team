@@ -340,6 +340,7 @@ def write_pause_checkpoint(
     unfinished_tasks: Optional[Iterable[Any]] = None,
     verification_round: Optional[Any] = None,
     decision_id: Optional[str] = None,
+    kinds: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Record what ``stop`` interrupted, and return what was written.
 
@@ -359,6 +360,17 @@ def write_pause_checkpoint(
     decision again instead of guessing which one it was. It is
     **optional**: a pause with no decision behind it (a user-requested
     stop, a crash) writes no such key at all, rather than a null one.
+
+    ``kinds`` names **every** kind of work the pause covered, when the
+    pause covered more than one (2026-12-27).  There is one checkpoint
+    file per plan, and the file carries a single ``kind`` — so a plan
+    whose server shutdown took down an execution *and* a verification
+    round can only name one of them in that field.  The list says
+    which kinds the file really covers, so a reader that asks about the
+    other kind is not told "there was nothing here".  The key is
+    **optional** and absent when the pause covered a single kind: an
+    absent key and a list of one are different statements, and only the
+    absent one is true of a pause that had one kind of work in flight.
 
     The write is atomic (tempfile + ``os.replace``), so a stop killed
     mid-write leaves the previous checkpoint intact rather than a torn
@@ -384,6 +396,12 @@ def write_pause_checkpoint(
     # of a pause that had no decision behind it.
     if decision_id is not None:
         checkpoint[_DECISION_ID_FIELD] = _text(decision_id)
+    # The same rule for the kinds: written only when the pause covered
+    # more than the one kind ``kind`` names.
+    if kinds is not None:
+        covered = [str(item) for item in kinds if str(item or "").strip()]
+        if len(covered) > 1:
+            checkpoint["kinds"] = covered
 
     path = checkpoint_path(plan_dir)
     try:

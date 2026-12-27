@@ -1113,6 +1113,19 @@ def _init_verification_state(
 #: / ``archived``) is a plan that is done, parked on purpose, or put away
 #: -- none of them is work waiting to be picked up, and requeueing them is
 #: how a finished plan gets resurrected.
+#:
+#: 2026-12-27: ``executing`` was **considered** and **left out** on
+#: purpose.  A plan has ONE phase, so an execution started while its
+#: verification round was in flight moves the phase to ``executing`` —
+#: and a plan in that phase at the moment of the shutdown is the case
+#: that was looked at.  It does not belong in this list because the
+#: **execution** side owns it: ``routes.execution._recover_execution_states``
+#: already parks an interrupted run as phase ``queued`` — "the phase the
+#: scheduler waits on" — so the plan is picked up again without this
+#: list, and two lists requeueing the same plan would start it twice.
+#: The whitelist is a pinned contract
+#: (``tests/unit/test_terminal_plan_guards.py``), and the case it
+#: excludes is covered elsewhere.
 _VERIFICATION_RECOVERY_REQUEUE_PHASES = frozenset({
     "verification_running",
     "verification_repairing",
@@ -1591,6 +1604,17 @@ def _has_shutdown_checkpoint(plan_dir: Path) -> bool:
     side (``kind="execution"``): neither says the server went down
     under a verification round.
 
+    **Except when the file says it covers both** (2026-12-27).  There
+    is one checkpoint file per plan and it carries a single ``kind``,
+    so a plan whose shutdown took down an execution *and* a
+    verification round can only name one of them there.  The file also
+    carries ``kinds`` — every kind it really covers — and a file that
+    lists the verification kind **does** say that the server went down
+    under a verification round.  Without that, the plan looked to this
+    scan like a plan the shutdown never touched: it was not recovered,
+    the scheduler never admitted it, and the round that was in flight
+    had to be started by a person.
+
     Never raises: this runs on the recovery path, where an exception
     would cost every plan its recovery.
     """
@@ -1602,10 +1626,14 @@ def _has_shutdown_checkpoint(plan_dir: Path) -> bool:
         return False
     if not isinstance(checkpoint, dict):
         return False
-    return (
-        checkpoint.get("reason") == SHUTDOWN_STOP_REASON
-        and checkpoint.get("kind") == "verification"
-    )
+    if checkpoint.get("reason") != SHUTDOWN_STOP_REASON:
+        return False
+    if checkpoint.get("kind") == "verification":
+        return True
+    covered = checkpoint.get("kinds")
+    if isinstance(covered, (list, tuple)):
+        return "verification" in [str(item) for item in covered]
+    return False
 
 
 def _recover_verification_states(plans_dir: Path) -> None:
@@ -2163,6 +2191,19 @@ def _divergence_gates_pass(
       ``running`` row is exactly what is on disk).  Converging such a
       plan writes off a plan that is still going.
 
+      ``queued`` is the other one (2026-12-27).  A plan in the queue is
+      a plan whose round the server's shutdown interrupted and whose
+      recovery put it back in the queue: its row still says ``running``
+      (the requeue deliberately leaves the round's own record alone),
+      its thread is gone and nothing of it is executing — so the first
+      three gates all pass — and the verdict that "converging" it would
+      write is REFUSED by the very same shutdown evidence that put it
+      in the queue.  The refusal requeues it again, the row still says
+      ``running`` the next tick, and the whole thing repeats every 30
+      seconds: an empty loop that converges nothing and writes nothing.
+      A plan that is waiting in the queue has no verdict to converge —
+      the queue owns it now.
+
     The phase is read LAST on purpose: a candidate the first three
     gates already rejected must not cost an extra database read, and the
     existing negative controls have to keep behaving exactly as they
@@ -2197,8 +2238,9 @@ def _divergence_gates_pass(
             "[verification_divergence] the plan's current phase could not be "
             "read — treating the plan as not repairing plan=%s", plan_id,
         )
-    if phase is not None and plan_state.normalize_phase(phase) == (
-        "verification_repairing"
+    if phase is not None and plan_state.normalize_phase(phase) in (
+        "verification_repairing",
+        "queued",
     ):
         return False
     return True
@@ -4997,6 +5039,23 @@ def _lazy_check_verification(plan_id: str) -> None:
     # Optimistic default: a missing/odd thread object (test doubles, a
     # recovered entry whose thread was never bound) must not be treated
     # as dead — see the AttributeError branch below.
+    #
+    # 2026-12-27: **a RECOVERED entry is the one exception.**  It is a
+    # ghost: the process that was running the round is gone (that is
+    # what "recovered" means — the entry was rebuilt from the row on
+    # disk), and its ``thread`` was never bound.  The optimistic default
+    # therefore said "alive" about a round nobody was running, and the
+    # ladder's post-execution branch held the plan for the whole hard
+    # cap (3600s) — an hour of "stale hold", every 30 seconds, for a
+    # plan whose round was not running at all and was not queued either.
+    # The ghost is judged as what it is: a round that is not running.
+    #
+    # The exception is the one that carries the **shutdown evidence**
+    # (``resumed_from_shutdown``): a plan whose round the server's own
+    # shutdown took down is waiting for the scheduler, and waiting is
+    # not running.  A recovered entry WITHOUT that evidence is a plan
+    # that may still be resumed by a person, and it keeps the old
+    # behaviour — see the branch below.
     thread_alive = True
     if _process_fact is not None and _process_fact.stop_reason:
         # The child has exited and said how.  That ends the ladder here:
@@ -5008,6 +5067,74 @@ def _lazy_check_verification(plan_id: str) -> None:
             "exit_code=%s signal=%s reason=%s",
             plan_id, _process_fact.exit_code, _process_fact.signal,
             stop_reason,
+        )
+    elif (
+        state.get("recovered") is True
+        and thread is None
+        and state.get("resumed_from_shutdown") is True
+    ):
+        # The round this entry names was interrupted by the server's
+        # shutdown and rebuilt from the row on disk.  Nothing of it is
+        # running.
+        #
+        # 2026-12-27: the gate is the **shutdown evidence**, and it is
+        # what keeps this branch to the case it was written for.  A
+        # ``recovered`` entry is not only a shutdown's: the startup
+        # scan also rebuilds one from the plan's own side-channel file
+        # (``.verification_runtime.json``) when the file says "running"
+        # and no checkpoint says the shutdown took the round down.  For
+        # that plan the round may still be resumed by a person, and the
+        # old behaviour — hold it, and give the operator an hour to
+        # start it — is the right one.  Only the plan whose recovery
+        # carries ``resumed_from_shutdown`` is known to be waiting for
+        # the scheduler, and waiting is not running.
+        #
+        # A repair execution in flight is the one thing that would make
+        # it alive again — the hand-off — and it is asked about first,
+        # exactly as the thread-death branch asks.
+        try:
+            _handed_off = bool(_server._plan_execution_in_flight(plan_id))
+        except Exception:  # noqa: BLE001 — a failed read is not a hand-off
+            _handed_off = False
+            _server.logger.exception(
+                "[verification_watchdog] the in-flight execution record "
+                "could not be read plan=%s", plan_id,
+            )
+        if _handed_off:
+            _server.logger.info(
+                "[verification_watchdog] the recovered round of plan %s is "
+                "handed off — a repair execution is still in flight",
+                plan_id,
+            )
+            return
+        # 2026-12-27: a park is not a death (arch decision R1, the
+        # 2026-11-15 post-mortem), and the thread-death branch below
+        # asks the park question before it judges anything.  The
+        # recovered round asks it too: a plan that is waiting for a
+        # quota window is waiting, not dead — and a plan parked for
+        # capacity is not the plan this branch was written for.
+        try:
+            _parked = _plan_parked_for_quota(plan_id)
+        except Exception:  # noqa: BLE001 — an unreadable park is no park
+            _parked = False
+            _server.logger.exception(
+                "[verification_watchdog] the quota park could not be read "
+                "— treating the recovered round as not parked plan=%s",
+                plan_id,
+            )
+        if _parked:
+            _server.logger.info(
+                "[verification_watchdog] the recovered round of plan %s is "
+                "parked for quota — not a death", plan_id,
+            )
+            return
+        thread_alive = False
+        stop_reason = "verification_round_recovered_not_running"
+        _server.logger.warning(
+            "[verification_watchdog] the recovered round of plan %s has no "
+            "live thread — the round was interrupted by the server's "
+            "shutdown; the plan goes back to the queue",
+            plan_id,
         )
     elif thread is not None:
         try:
