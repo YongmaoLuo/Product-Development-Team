@@ -689,6 +689,72 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The merge repair's probe now asks the audit's verdict, not "is the merge
+  in?" (`backend/base_drift.py`).**
+  A merge whose *result* the merge-result audit rejected became a repair task
+  through the same channel as an ordinary conflict repair — and it was given
+  the same probe: `git merge-base --is-ancestor <base> HEAD && test -z
+  "$(git ls-files -u)"`.  That probe answers "is the merge done?", and for an
+  **audit** repair the merge was already done when the task was born: the base
+  was in and nothing was left unmerged.  So the probe was green on the very
+  tree the task had to fix, the pre-flight read green as "already done",
+  skipped the subagent, and the next round built the very same repair task
+  again — 123 rounds of it on 2026-12-27, from 00:29 to 00:47.
+  The audit repair now carries `_merge_audit_probe_command`: the two facts
+  above **and** the audit's own verdict on the current HEAD.  The verdict is
+  read from the plan's `merge_audit.json` — an entry whose `head` is the
+  current HEAD and whose `status` is `review_passed` or `auto_passed`.  It is
+  fail-closed: no record, an unreadable record, no entry for this HEAD, or a
+  `review_failed` / `inconclusive` entry all mean "not done", so the
+  pre-flight cannot skip the work.  A conflict repair keeps its own probe
+  (its criterion really is "the merge is in and nothing is unmerged"), and an
+  audit repair with no plan directory carries **no** probe at all — a task
+  without a `test_command` is never skipped.
+
+- **The merge audit's record is written when a merge passes, not when the
+  loop ends (`backend/verification_agent.py`).**
+  The record used to be written only at the end of the audit loop, so a
+  server that went down between one merge and the next threw the conclusion
+  away: the next boot found no record of the pass and audited every merge
+  again.  On 2026-12-27 five merges were audited and passed between 02:29
+  and 02:45, the server restarted at 03:23, and the record was gone — the
+  next boot re-audited all fourteen merges, about 115 minutes of LLM calls,
+  for a conclusion that had already been reached.  Every pass is now written
+  down where it is reached (`review_passed`, and the `auto_passed` case), so
+  an interrupted audit resumes where it stopped.
+
+- **A restart leaves a plan where the shutdown found it
+  (`backend/shutdown_checkpoint.py`, `backend/pause_state.py`,
+  `backend/verification_loop.py`).**
+  There is one checkpoint file per plan and it carries a single `kind`.  A
+  plan whose shutdown took down an execution **and** a verification round has
+  room for one of them there, and the sweep used to write the first and skip
+  the second — so the verification's own recovery was blind, and the plan
+  waited for an operator to promote it by hand (2026-12-27: the round was
+  taken down at 00:47 and the plan sat there until 02:27).  The file now
+  lists the kinds it covers, and the recovery reads that list.  And a
+  **recovered** entry is a ghost — the process that ran the round is gone —
+  so the watchdog no longer treats it as a live round: it used to hold such
+  a plan for the whole hard cap ("stale hold", every 30 seconds, for an
+  hour) instead of letting the round go back to the queue.
+
+- **A resumed round keeps the tree it picked; a fresh round still syncs
+  (`backend/verification_agent.py`).**
+  Every time the upstream merged a pull request, `origin/main` moved on,
+  and a round resumed after a restart synced the base into the tree it was
+  verifying — so one round ran over two trees: the scope record named the
+  pre-merge HEAD, the verdicts the round had already reached were read as
+  its own conclusions, the verification points that had not run yet ran on
+  the post-merge tree, and every merge brought a round of merge audit with
+  it.  A round that continues an interrupted one now finishes on the tree it
+  picked — the drift is left to the close gate, which merges the base in
+  once and lets the next round re-run only the verification points the merge
+  touched.  "Resumed" is decided by the **round instance** (an instance that
+  already ran is one a round is continuing), not by `resume` and not by the
+  round number.  A fresh round still syncs, and the round's scope record is
+  written **after** the merge, so it names the tree the round actually
+  verified.
+
 - **A shutdown-killed read-only task is not an unexpected kill
   (`backend/server.py`, `backend/retry_ledger.py`, `backend/agent.py`).**
   On 2026-12-26 the 18:30 :8000 restart SIGKILLed an execution
@@ -3631,10 +3697,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3353`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3362`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3455`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3464`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

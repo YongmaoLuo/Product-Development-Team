@@ -2977,8 +2977,17 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 可知之前，账本条目集合按本 gate 既有做法保持不变），最新一条按本 gate 的
     # 配对写法记为 `aaf98c42 → c8613bfcdb3a`，与现钉值一致；前移后的全值是
     # `c8613bfcdb3a5d8e58882194ffbd15a9619a670467e528b8ab016051c24f50d1`。
+    # 2026-12-27（重启透明 + 验证轮边界）：本次改动落在 `backend/verification_loop.py` ——
+    # 恢复轮不再被 stale hold 一小时（`recovered` + `resumed_from_shutdown` 的轮次
+    # 直接判定、parked 的轮次不问死），队列里等待的计划不再每 30 秒被收敛/REFUSED
+    # （`queued` 相位不再算可收敛），恢复与 requeue 走 scheduler admit 接回。按本
+    # gate 的既定流程把冻结基线前移到当前工作区字节的哈希（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）：
+    # 改动该文件的提交清单因此新增一条（由 43 条增至 `共 44 条`），最新一条按本
+    # gate 的配对写法记为 `39f18ded → 8b83abd79e26`，与现钉值一致；前移后的全值是
+    # `8b83abd79e26ae5be47ee96ac1a7e0d3d527ed1f9d3b822aa5a6a143d9680b90`。
     "backend/verification_loop.py": (
-        "c8613bfcdb3a5d8e58882194ffbd15a9619a670467e528b8ab016051c24f50d1"
+        "8b83abd79e26ae5be47ee96ac1a7e0d3d527ed1f9d3b822aa5a6a143d9680b90"
     ),
 }
 
@@ -4106,6 +4115,7 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 R10_LEDGER_COMMITS: tuple[str, ...] = (
     # 2026-12-23：最新一条是改 `backend/verification_loop.py` 的那个提交（见钉值旁
     # 那段记录）。
+    "39f18ded",
     "aaf98c42", "b788039f", "9e52889a", "fec081a8", "7f9dfbe4", "52a2d92b", "bf5c9273", "0a600d82",
     "71e34257", "58625558",
     "151c2eeb",

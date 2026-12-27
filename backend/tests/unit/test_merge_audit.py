@@ -1421,3 +1421,125 @@ def test_the_review_prompt_stays_within_its_budget(tmp_path):
     prompt = merge_audit.build_review_prompt(audit, repo)
 
     assert len(prompt) <= merge_audit.MAX_PROMPT_CHARS
+
+
+# ---------------------------------------------------------------------------
+# The record survives an interruption (2026-12-27)
+# ---------------------------------------------------------------------------
+
+
+def _make_a_merge_on(repo: Path, name: str, branch: str) -> str:
+    """One merge whose result is content neither side wrote.
+
+    The file and the branch are named so a test can build two merges in
+    the same repository.
+    """
+    _git(repo, "checkout", "-b", branch)
+    _write(repo, name, "THEIRS\n")
+    _commit(repo, "theirs change")
+    _git(repo, "checkout", "main")
+    _write(repo, name, "OURS\n")
+    _commit(repo, "ours change")
+    _merge(repo, branch=branch)
+    _write(repo, name, "OURS\nTHEIRS\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "merge")
+    return _head(repo)
+
+
+def _raise_on(merge_sha: str):
+    """A classifier that dies on one merge.
+
+    This is what a server going down looks like from inside the loop:
+    the code that answers the next merge never returns, so the loop
+    never reaches its end — and a conclusion that is only written at
+    the end is a conclusion that is lost.
+    """
+    real = merge_audit.audit_merge
+
+    def _audit(project_dir, sha, head):
+        if sha == merge_sha:
+            raise RuntimeError("the server went down")
+        return real(project_dir, sha, head)
+
+    return _audit
+
+
+def test_a_pass_is_written_down_before_the_loop_finishes(tmp_path, monkeypatch):
+    """A conclusion that was reached is written down **there and then**.
+
+    The record used to be written only when the whole loop finished, so
+    a server that went down between one merge and the next threw the
+    conclusion away: the next boot found no record of the pass and
+    audited every merge again.
+
+    Production (2026-12-27): five merges were audited and passed
+    between 02:29 and 02:45, the server restarted at 03:23, and the
+    record was gone — the next boot re-audited all fourteen merges,
+    about 115 minutes of LLM calls, for a conclusion that had already
+    been reached.
+
+    The interruption here is a classifier that dies on the **second**
+    merge: the loop never reaches its end, so the end-of-loop write
+    never happens.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    # The plan's first run: the baseline.
+    assert orch._run_merge_audit_preflight() is None
+
+    # The merges are audited newest first, so the newer one is the one
+    # that passes and the older one is the one the crash hits.
+    older = _make_a_merge_on(repo, "f.txt", "theirs-old")
+    newer = _make_a_merge_on(repo, "g.txt", "theirs-new")
+
+    monkeypatch.setattr(merge_audit, "audit_merge", _raise_on(older))
+    orch.coding_tool = _FakeTool([_pass_answer(["g.txt"])])
+
+    blocked = orch._run_merge_audit_preflight()
+
+    # The crash is caught by the outer net, and the round is blocked.
+    assert blocked is not None
+
+    # The pass that WAS reached is on disk already.
+    record = merge_audit.load_record(orch.plan_dir)
+    assert record is not None
+    assert record["merges"][newer]["status"] == merge_audit.STATUS_REVIEW_PASSED
+
+
+def test_a_pass_that_survived_an_interruption_is_not_paid_for_twice(
+    tmp_path, monkeypatch
+):
+    """The next run does not ask about the merge that already passed.
+
+    The record is the cache: a merge whose files have not changed is
+    not audited again.  That is what makes the interrupted audit cheap
+    to resume — and it only works because the pass was written down
+    when it was reached.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    older = _make_a_merge_on(repo, "f.txt", "theirs-old")
+    newer = _make_a_merge_on(repo, "g.txt", "theirs-new")
+
+    monkeypatch.setattr(merge_audit, "audit_merge", _raise_on(older))
+    orch.coding_tool = _FakeTool([_pass_answer(["g.txt"])])
+    assert orch._run_merge_audit_preflight() is not None
+
+    # The next boot: the classifier works again, and the auditor is
+    # asked about the merge that was never reached — and about that one
+    # only.  (The older merge's result is flagged on both files: the
+    # audit compares the base with the tree that is on disk now.)
+    monkeypatch.undo()
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt", "g.txt"])])
+    orch._run_merge_audit_preflight()
+
+    assert len(orch.coding_tool.calls) == 1
+    prompt = orch.coding_tool.calls[0]["prompt"]
+    assert "merge_sha: {}".format(newer) not in prompt, (
+        "the merge that already passed was asked again"
+    )
+    record = merge_audit.load_record(orch.plan_dir)
+    assert record["merges"][newer]["status"] == merge_audit.STATUS_REVIEW_PASSED

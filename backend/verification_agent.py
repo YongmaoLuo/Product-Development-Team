@@ -10242,6 +10242,48 @@ class Orchestrator:
                 round_number,
             )
 
+    def _round_continues_existing_instance(self, round_instance: int) -> bool:
+        """这一轮是不是**续跑**一个已经跑过的轮次实例？
+
+        2026-12-27（缺陷 4）。这是「恢复轮 vs 全新一轮」的唯一可靠口径。
+
+        **不是** ``resume``：``round>1`` 的全新一轮也是 ``resume=True``，
+        而 ``resume`` 说的是「verdict 缓存沿用」这件事，跟「这一轮是不是
+        同一个轮次」无关。
+
+        **不是** ``round_num > 1``：一个全新的第 2 轮就是一个全新的轮次，
+        不管它的号是几。
+
+        口径是**实例是不是沿用的**：一个已经跑过的实例，它的轮次作用域记录
+        里已经带着自己的 commit（``head_sha``）—— 那是
+        :meth:`start_verification_round` 写的。一个刚发出来的实例没有：
+        :func:`verification_round_scope.allocate_round_instance` 只往文档里
+        写了一个轮次号。
+
+        所以这个判定必须在 ``start_verification_round`` **之前**问 —— 那之后
+        本轮自己就把 ``head_sha`` 写上去了，两种轮次再也分不开。
+
+        读不出来（记录读不了、实例号没有）→ ``False``：**全新一轮**。
+        安全的一侧 —— 全新一轮会 sync，而 sync 出来的树至少是能验的；反过来
+        把全新一轮当成续跑，就会让它在一棵落后的树上验。
+        """
+        instance = int(round_instance or 0)
+        if instance <= 0:
+            return False
+        try:
+            instances = load_round_instances(self.plan_dir)
+        except Exception as exc:  # noqa: BLE001 — 读不出来就是「全新一轮」
+            logger.warning(
+                "[round_scope] the round instances could not be read "
+                "(instance=%s): %s", instance, exc,
+            )
+            return False
+        record = instances.get(instance)
+        if not isinstance(record, dict):
+            return False
+        head_sha = record.get("head_sha")
+        return isinstance(head_sha, str) and bool(head_sha.strip())
+
     def _record_round_scope(
         self, round_number: int, round_instance: Optional[int] = None,
     ) -> None:
@@ -19443,6 +19485,19 @@ class Orchestrator:
             )
         self._current_round_instance = instance
 
+        # 2026-12-27（缺陷 4）：这一轮是不是**续跑**同一个轮次实例？
+        #
+        # 答案不是 ``resume``（round>1 的全新一轮也是 resume=True），也不是
+        # ``round_num > 1``。唯一可靠的口径是**实例是不是沿用的**：一个已经
+        # 跑过一轮的实例，它的轮次作用域记录里已经带着自己的 commit
+        # （``head_sha``）—— 那是 :func:`start_verification_round` 写的。
+        # 一个刚发出来的实例没有 —— 它是 ``allocate_round_instance`` 刚写进
+        # 文档的，只有一个轮次号。
+        #
+        # 所以这个判定必须在 ``start_verification_round`` **之前**问：那之后
+        # 本轮自己就把 ``head_sha`` 写上去了，两种轮次再也分不开。
+        continues_instance = self._round_continues_existing_instance(instance)
+
         self.start_verification_round(round_number, instance)
 
         # 2026-10-14：每一轮开头重置两个「本轮」状态。
@@ -19478,6 +19533,29 @@ class Orchestrator:
         #
         # 每轮只跑一次，而且不进 VP 循环 —— 跑进循环里会在本轮脚下再合一次
         # base，本轮的报告也会取决于它碰巧有几个验证点。
+        #
+        # 2026-12-27（缺陷 4）：**续跑的轮次不做 base-drift 合并**。
+        #
+        # 事故（2026-12-27）：每一次上游合了一个 PR，origin/main 就往前走一步；
+        # 重启 PDT 时正在验证的那一轮，于是一启动就把 base 合进来 —— 树在轮中
+        # 变了：作用域记录记的是**合并前**的 HEAD；本轮自己的 PASSED（合并前
+        # 跑的）被当成了合并后树上的结论；还没跑的验证点却跑在合并后的树上；
+        # 每次合并还招来一轮 merge audit（实测 14 个 merge 顺序审核 ≈ 115 分钟）。
+        # 一轮混两棵树，谁的结论都不再属于它自己。
+        #
+        # 裁定（2026-12-27，用户第二次）：「我把当前轮次做完，至少可以基于咱们的
+        # 非合并的代码验证我们本地功能的有效性」—— 所以**续跑的轮次在合并前的
+        # 树上跑完**，漂移留给**收口闸门**：本轮收口时发现上游前进 → merge →
+        # 下一轮按现有范围复用判据（``verification_round_scope.may_reuse``）只
+        # 重跑被合并变更影响的 VP。
+        #
+        # 全新一轮（fresh round）仍然照旧 sync —— 它没有「合并前的那一轮」可
+        # 以接着跑。
+        # One call site (the call-site gate counts AST `self._run_base_drift_preflight`
+        # nodes and requires exactly one), and no keyword: existing tests stub the
+        # method with a zero-argument lambda.  Whether this round syncs is carried
+        # on the instance and read by the preflight itself.
+        self._base_drift_sync_skipped_this_round = bool(continues_instance)
         blocked = self._run_base_drift_preflight()
         if blocked is not None:
             try:
@@ -19491,6 +19569,21 @@ class Orchestrator:
                 f"{blocked.get('summary', '')}"
             )
             return blocked
+
+        # 2026-12-27（缺陷 4）：本轮的作用域记录要在**合并之后**再记一次。
+        #
+        # ``start_verification_round`` 记的那一份是合并**前**的 HEAD ——
+        # 它在 preflight 之前写的，而 preflight 会把 base 合进来。于是本轮
+        # 记的 ``head_sha`` 指向的不是本轮要验的那棵树：复用判据拿它跟上一轮
+        # 的结论对照，差集算的是「相对上一轮改了什么」，而本轮真正验的是合并
+        # 之后的树。
+        #
+        # 重记一次把 ``head_sha`` 换成合并后的 HEAD，变更集也跟着换成
+        # 「上一轮的 HEAD → 合并后的 HEAD」—— 那才是本轮相对上一轮真正变了的
+        # 东西（含这次合并带进来的上游改动）。本轮实例自己的基线
+        # （``prev_head_sha``）留着不动：重写一份已经算好的基线不该把它抹成
+        # 「没有基线」（那会让这一轮从「变更集算得出」退回到全量重跑）。
+        self._record_round_scope(round_number, instance)
 
         # 2026-12-24（合并结果审计预检）：base drift 问的是「分支落后了吗」，
         # 这一段问的是「**这次合并的结果对不对**」。
@@ -22149,7 +22242,9 @@ class Orchestrator:
     # tree, a check that is switched off — and none of them is a
     # statement about the product.
 
-    def _run_base_drift_preflight(self) -> Optional[Dict[str, Any]]:
+    def _run_base_drift_preflight(
+        self, *, merge_base: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         """Check the branch against its base; return a BLOCKED report or
         ``None``.
 
@@ -22168,7 +22263,49 @@ class Orchestrator:
         Never raises.  A check that breaks the round it runs in is worse
         than no check at all — a broken check is reported and the round
         continues.
+
+        **``merge_base=False`` means "do not sync at all"** (2026-12-27).
+        The check is not merely "report the drift instead of merging
+        it" — nothing is fetched and nothing is merged, because the
+        point is that the tree must not move under the round.
+
+        It is what a **resumed** round gets: a round that continues an
+        interrupted one has already picked a tree, and it is going to
+        verify that tree — the tree it was verifying when the server
+        went down.  Merging the base in at the start would move that
+        tree in the middle of the round: the round's scope record would
+        name one tree and its verdicts would belong to another, and the
+        verification points that had not run yet would run on the merged
+        tree (one round, two trees).  The drift is not lost by this:
+        the **close gate** finds it when the round ends, merges the base
+        in once, and the next round re-runs only the verification
+        points the merge touched (the reuse criterion in
+        :mod:`verification_round_scope`).
+
+        A **fresh** round gets the check as it always had it.
         """
+        if getattr(self, "_base_drift_sync_skipped_this_round", False):
+            merge_base = False
+        if not merge_base:
+            # 2026-12-27: the round continues an interrupted one, so
+            # the tree it is verifying must not move.  The event is
+            # written anyway: a log that cannot answer "did the check
+            # run?" cannot answer "was it on purpose?".
+            try:
+                self._safe_log_freshness_event(
+                    "__preflight__",
+                    "base_drift_deferred",
+                    {
+                        "reason": "the round continues an interrupted one",
+                        "merge": False,
+                    },
+                )
+            except Exception as log_exc:  # noqa: BLE001 — the log never blocks
+                logger.warning(
+                    "[base_drift] could not write the base_drift_deferred "
+                    "event: %s", log_exc,
+                )
+            return None
         project_dir = getattr(self, "project_dir", None)
         try:
             report = base_drift.check_and_merge_base(
@@ -22478,6 +22615,12 @@ class Orchestrator:
                 round_number=round_number,
                 existing_task_ids=existing_task_ids,
                 attempt=attempt,
+                # 2026-12-27: the plan's own directory is what carries the
+                # merge audit's record, so it is what lets an audit repair
+                # carry a probe that asks the audit's verdict instead of
+                # asking "is the merge in?" — a question this task's
+                # criterion already answered before it was born.
+                plan_dir=getattr(self, "plan_dir", None),
             )
         except Exception as exc:  # noqa: BLE001 — a lost task never blocks
             logger.warning(
@@ -22756,6 +22899,17 @@ class Orchestrator:
                 entries[merge_sha] = merge_audit.merge_entry(
                     audit, merge_audit.STATUS_AUTO_PASSED, head_sha=head,
                 )
+                # 2026-12-27: the record is written **here**, not at the
+                # end of the loop.  A pass that is only written when the
+                # whole loop finishes is a pass that is lost when the
+                # loop does not finish — and the loop does not finish
+                # when the server goes down, which is exactly when the
+                # record matters most (the 2026-12-27 incident: five
+                # merges audited and passed between 02:29 and 02:45,
+                # the server restarted at 03:23, and the record was
+                # gone: the next boot audited all fourteen merges
+                # again, 115 minutes of LLM calls).
+                merge_audit.save_record(plan_dir, {"merges": entries})
                 continue
 
             digest = merge_audit.review_digest(flagged)
@@ -22775,6 +22929,11 @@ class Orchestrator:
                         ),
                         head_sha=head,
                     )
+                    # 2026-12-27: same reason as the auto-pass branch —
+                    # a conclusion that is only written when the whole
+                    # loop finishes is a conclusion that is lost when
+                    # the server goes down in the middle of the loop.
+                    merge_audit.save_record(plan_dir, {"merges": entries})
                     continue
                 if previous_status == merge_audit.STATUS_REVIEW_FAILED:
                     # The very same files, already reviewed, already
@@ -22848,6 +23007,16 @@ class Orchestrator:
                         "summary": verdict.summary,
                     },
                 )
+                # 2026-12-27: the pass is written **here**.  It used to
+                # be written only when the whole loop finished, so a
+                # server that went down between this merge and the last
+                # one threw the conclusion away: the next boot found
+                # no record of the pass and audited every merge again
+                # (the 2026-12-27 incident — five merges passed between
+                # 02:29 and 02:45, the server restarted at 03:23, and
+                # the record was gone; the next boot spent 115 minutes
+                # of LLM calls re-auditing all fourteen merges).
+                merge_audit.save_record(plan_dir, {"merges": entries})
                 continue
 
             entries[merge_sha] = merge_audit.merge_entry(

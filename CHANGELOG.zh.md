@@ -487,6 +487,59 @@
 
 ### 判定语义变更
 
+- **合并修复任务的探针现在问的是审核的结论，而不是「合并进来了吗」
+  （`backend/base_drift.py`）。**
+  一次**内容**被合并结果审核否决的合并，走的是和普通冲突修复一样的通道，
+  拿到的也是同一个探针：`git merge-base --is-ancestor <base> HEAD && test -z
+  "$(git ls-files -u)"`。这个探针回答的是「合并做完了吗」，而对审核修复
+  任务来说，合并在任务出生那一刻**就已经做完了**：base 合进来了，没有
+  未解决的冲突。于是探针在**正要修的那棵树上**是绿的，preflight 读成
+  「已经做完了」，跳过子代理，下一轮又建出同一条修复任务 —— 2026-12-27
+  这么转了 123 轮（00:29 到 00:47）。
+  审核修复任务现在带的是 `_merge_audit_probe_command`：上面那两条事实
+  **加上**审核对当前 HEAD 自己的结论。结论从计划的 `merge_audit.json`
+  里读：一条 `head` 等于当前 HEAD、`status` 是 `review_passed` 或
+  `auto_passed` 的记录。它是 fail closed 的：没有记录、记录读不出来、
+  没有这条 HEAD 的记录、或者记录是 `review_failed` / `inconclusive`，
+  一律算「没做完」，preflight 因此没法再跳过这件活。冲突修复任务保留
+  自己的探针（它的判据确实就是「合并进来了、没有未解决冲突」）；审核
+  修复任务拿不到计划目录时**不带**任何探针 —— 没有 `test_command` 的
+  任务永远不会被跳过。
+
+- **合并审核的记录在「这一次通过」时就落盘，不等整轮循环结束
+  （`backend/verification_agent.py`）。**
+  记录以前只在审核循环走完时写一次，所以服务器在两个合并之间关停，
+  已经得到的结论就丢了：下次开机找不到这条通过记录，于是把所有合并
+  重审一遍。2026-12-27 的现场：02:29–02:45 审过并通过 5 个合并，03:23
+  服务器重启，记录没了 —— 下次开机把 14 个合并重审一遍，约 115 分钟的
+  LLM 调用，去换一个早就已经得到的结论。现在每一次通过都在它被得到
+  的地方落盘（`review_passed`，以及 `auto_passed` 那一支），被打断的
+  审核就从断点接着走。
+
+- **重启之后，计划还停在关停时它所在的地方（`backend/shutdown_checkpoint.py`、
+  `backend/pause_state.py`、`backend/verification_loop.py`）。**
+  一个计划一份 checkpoint 文件，文件里只有一个 `kind`。关停同时带走了
+  一个执行**和**一个验证轮次的计划，那个字段只装得下其中一个，而清扫
+  以前是写下第一个、跳过第二个 —— 验证侧自己的恢复因此是瞎的，计划只能
+  等人来手工 promote（2026-12-27：轮次 00:47 被带走，计划一直坐到
+  02:27）。现在文件会列出它覆盖的 kinds，恢复按这个列表读。而且
+  **recovered** 条目是个鬼 —— 跑那个轮次的进程已经没了 —— 所以 watchdog
+  不再把它当成活着的轮次：以前它会把这样的计划按硬上限整小时按住
+  （每 30 秒一条 stale hold），而不是让轮次回到队列。
+
+- **续跑的那一轮保住它选中的那棵树；全新一轮照旧 sync
+  （`backend/verification_agent.py`）。**
+  上游每合进一个 PR，`origin/main` 就往前走一步，而重启后接着跑的那一轮
+  会把 base 合进它正在验的那棵树 —— 于是一轮验了两棵树：作用域记录记的
+  是合并**前**的 HEAD，这一轮已经得出的结论被当成本轮自己的结论，还没
+  跑的验证点却跑在合并**后**的树上；每一次合并还带来一轮合并审核。
+  现在**续跑**同一轮实例的那一轮就在它自己选中的树上跑完 —— 漂移交给
+  **收口闸门**：闸门在轮次结束时把 base 一次性合进来，下一轮按现有范围
+  复用判据只重跑被合并变更影响的验证点。「续跑」由**轮次实例**决定
+  （已经跑过的实例才是被接着跑的那个），不由 `resume` 决定，也不由轮次号
+  决定。全新一轮照旧 sync，而且这一轮的作用域记录改在**合并之后**写，
+  所以它记的是这一轮真正验的那棵树。
+
 - **被关停杀掉的只读任务，不是「没人声明的杀」（`backend/server.py`、
   `backend/retry_ledger.py`、`backend/agent.py`）。**
   2026-12-26 18:30 :8000 重启 SIGKILL 掉一个执行子进程。它留在盘上的崩溃报告写的是
@@ -2548,11 +2601,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3353`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3362`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3455`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3464`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
