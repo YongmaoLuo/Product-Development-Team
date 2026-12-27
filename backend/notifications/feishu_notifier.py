@@ -139,10 +139,10 @@ if os.environ.get("FEISHU_NOTIFY_DEBUG_LOG"):
 #: The workflow phases that END a plan.
 #:
 #: 2026-11-16: this is a COPY of ``routes.plans.TERMINAL_PHASES`` and
-#: the two must stay equal — a card that rotates on one set of phases
-#: and a listing that filters on another would disagree about which
-#: plans are over, and the disagreement would show up as a plan that
-#: is "finished" to the listing and "still running" to the chat.
+#: the two must stay equal — a card that treats one set of phases as
+#: "over" and a listing that filters on another would disagree about
+#: which plans are over, and the disagreement would show up as a plan
+#: that is "finished" to the listing and "still running" to the chat.
 #:
 #: The copy exists because the notifications layer cannot import
 #: ``routes``: ``routes.plans`` imports ``server`` at module level and
@@ -151,17 +151,26 @@ if os.environ.get("FEISHU_NOTIFY_DEBUG_LOG"):
 #: ``backend/tests/unit/notifications/
 #: test_card_new_message_on_terminal.py``.
 #:
+#: 2026-12-27: a terminal phase no longer RETIRES the card.  The
+#: rule now points the other way round: a plan that stops or
+#: finishes EDITS the card that is already in the chat — it stays
+#: where it is — and only a plan that is started AGAIN earns a new
+#: card at the bottom (see ``_maybe_rotate_card_for_restart``).  What
+#: this set still decides is WHICH phases are an ending.  That is what
+#: ``last_terminal_phase`` records, and the restart rotation reads
+#: that record to tell a NEW run from an internal re-dispatch.
+#:
 #: 2026-11-30: ``postprocess_failed`` joined the set.  The finishing
 #: stage failed, and the card the operator was looking at still said
 #: 「🧹 收尾中」 — the failure never reached the chat.  The phase event
 #: that says so was **throttled away**: it arrived seconds after the
 #: 「收尾中」 card and was dropped by the min-interval gate (60 s), and
-#: the phase was not in this set, so nothing rotated the card and
+#: the phase was not in this set, so nothing recorded the ending and
 #: nothing bypassed the gate either.  A finishing failure is the end of
 #: the finishing stage, and the end of a stage is what this set is
-#: about: the card is rotated (a fresh card at the bottom of the chat)
-#: and the rotation is a bypass, so the 「⚠️ 收尾失败」 card goes out
-#: immediately instead of waiting for the throttle window to close.
+#: about.  (The gate's DROP became a DEFER on 2026-11-30 — see
+#: ``_flush_deferred`` — so a throttled ending is delivered late
+#: rather than never.)
 TERMINAL_PHASES = frozenset({
     "completed", "failed", "stopped",
     "verification_passed",
@@ -187,8 +196,9 @@ TERMINAL_PHASES = frozenset({
 #:
 #: ``verification_failed`` / ``verification_passed`` 刻意不在本集合：
 #: 前者后面跟着修复轮，后者后面跟着收尾阶段，都是同一轮工作的继续。
-#: 本集合只服务于重启旋转；``TERMINAL_PHASES`` 仍驱动终态旋转，保持与
-#: ``routes.plans.TERMINAL_PHASES`` 相等的那份语义（见上）。
+#: 本集合只服务于**重启**那一侧：它是「上一轮真的结束了」的判据；
+#: ``TERMINAL_PHASES`` 是「哪些相位算结束」的清单 —— 两份语义不同，
+#: 后者仍与 ``routes.plans.TERMINAL_PHASES`` 相等（见上）。
 RUN_ENDED_PHASES = frozenset({
     "completed", "failed", "stopped", "postprocess_failed", "archived",
 })
@@ -260,19 +270,23 @@ class PlanCardState:
             it" from "this plan was already over when I first looked
             at it". A plan that is ALREADY terminal the first time it
             is seen only records a baseline: a notifier that has just
-            started must not post a fresh card for every finished
-            plan in the tree.
-        last_terminal_phase: The terminal phase the current card was
-            rotated for. A plan that reaches a terminal phase gets a
-            FRESH card instead of an in-place edit of the card that
-            has been scrolling past for hours, so the operator sees
-            the outcome at the bottom of the chat where the chat is.
+            started must not read every finished plan in the tree as
+            an ending that has just happened.
+        last_terminal_phase: The ending of the run this plan is on.
+
+            2026-12-27: a terminal phase no longer retires the card.
+            The card that is in the chat is EDITED in place — it keeps
+            the place it has — and only a plan that is started AGAIN
+            gets a new card. This field is what tells those two
+            apart: ``_maybe_rotate_card_for_restart`` reads it to
+            decide whether a changed ``started_at`` is a NEW run
+            (→ new card) or an internal re-dispatch such as the repair
+            round after ``verification_failed`` (→ keep the card).
 
             ``None`` means "no terminal phase seen yet". The same
-            terminal phase seen again rotates nothing (the rotation
-            is idempotent); a non-terminal phase clears it, so
-            "finished → started again → finished" gets its own card
-            for the second ending too.
+            terminal phase seen again records nothing new; a
+            non-terminal phase clears it, so "finished → started again
+            → finished" records the second ending as a new one.
         pending_kinds: The event kinds whose update was HELD BACK by
             the min-interval gate and has not been pushed yet.
 
@@ -291,8 +305,9 @@ class PlanCardState:
         pending_phase: The phase the bus reported when the update was
             held back. Kept with ``pending_kinds`` so the deferred
             push knows which phase the held event was about — that is
-            what lets a deferred terminal phase still rotate the card.
-            ``None`` means "no phase was reported".
+            what lets a deferred terminal phase still EDIT the card in
+            place when it is finally delivered. ``None`` means "no
+            phase was reported".
     """
 
     plan_id: str
@@ -368,7 +383,7 @@ def _save_card_state(state: PlanCardState) -> None:
                     # the card is rotated (see PlanCardState).
                     "last_execution_started_at": state.last_execution_started_at,
                     # The workflow phase the notifier last saw, and the
-                    # terminal phase the card was rotated for. Absent in
+                    # ending of the run it is on. Absent in
                     # card-state JSONs written before these fields
                     # existed → loaded as None.
                     "last_observed_phase": state.last_observed_phase,
@@ -1347,10 +1362,10 @@ class FeishuNotifier:
         ``postprocess_failed`` / ``archived``).  ``verification_failed``
         is a STAGE ending — the repair round follows it — and ``None``
         means no ending was ever observed; both keep the live card and
-        only advance the ``started_at`` baseline.  The terminal-card
-        rotation still uses the wider ``TERMINAL_PHASES`` set: a
-        failure card for the stage is still wanted, just not a SECOND
-        card when the repair round resumes the same run.
+        only advance the ``started_at`` baseline.  A failure card for
+        the stage is still wanted — it is written into the live card
+        in place — just not a SECOND card when the repair round
+        resumes the same run.
 
         The rotation is what makes the card correct; the fresh card
         itself comes from the existing push path (see
@@ -1424,10 +1439,10 @@ class FeishuNotifier:
                 state.last_fingerprint = None
                 state.last_execution_started_at = started_at
                 # The run that is starting now is not the run that
-                # ended, so the terminal phase recorded for the old run
-                # must not block the NEW run's ending from getting its
-                # own card. Cleared here, and the terminal rotation
-                # clears it again for the non-terminal phases it sees.
+                # ended, so the ending recorded for the old run must
+                # not be read as the ending of the NEW run. Cleared
+                # here, and a non-terminal phase clears it again
+                # (``_note_terminal_phase``).
                 state.last_terminal_phase = None
                 _save_card_state(state)
         except Exception:
@@ -1451,67 +1466,68 @@ class FeishuNotifier:
         ))
         return True
 
-    def _maybe_rotate_card_for_terminal(
+    def _note_terminal_phase(
         self, plan_id: str, phase: Any,
     ) -> bool:
-        """Rotate the card when the plan has reached a TERMINAL phase.
+        """Record the ending of a plan's run — WITHOUT retiring its card.
 
-        The problem
-        -----------
-        A plan that runs for hours owns ONE card, and that card is
-        edited in place for the whole run. Meanwhile other plans are
-        started, restarted and finished, and each of those pushes its
-        own card — so the long-running plan's card drifts UP the chat
-        and out of sight. When it finally finishes, the result is
-        written into that same old message, which is nowhere near the
-        bottom of the chat any more: the operator never sees "it
-        finished".
+        The rule that changed (2026-12-27)
+        ----------------------------------
+        A plan that reaches a terminal phase (``completed`` / ``failed``
+        / ``stopped`` / ``verification_passed`` / ``verification_failed``
+        / ``postprocess_failed`` / ``archived``) used to ROTATE its
+        card: the persisted message ids were cleared, so the next push
+        took the "no message id yet" branch of the existing push path
+        and sent a FRESH card at the bottom of the chat.
 
-        The fix
-        -------
-        A plan that reaches a terminal phase (``completed`` /
-        ``failed`` / ``stopped`` / ``verification_passed`` /
-        ``verification_failed`` / ``archived``) gets a FRESH card
-        instead: the persisted message ids are cleared, so the next
-        push takes the "no message id yet" branch of the existing push
-        path and sends a NEW message — at the bottom of the chat,
-        where it is visible. No special case is added to
-        ``_push_to_feishu`` / ``_push_to_telegram``; the rotation is
-        what makes the existing path send a new card.
+        The rule now points the other way:
+
+        * a plan that **stops or finishes** must EDIT the card that is
+          already in the chat — it keeps the place it has, and no new
+          card appears in the chat;
+        * a plan that is **started again** must get a NEW card at the
+          bottom — so that the plan that is running right now is the
+          one at the bottom of the chat.
+
+        So the rotation is gone from this side.  Only
+        ``_maybe_rotate_card_for_restart`` posts a new card.
+
+        What is left here is the BOOKKEEPING, and it is not optional:
+        ``last_terminal_phase`` says "the run that this card describes
+        has ended", and ``_maybe_rotate_card_for_restart`` reads it to
+        tell a NEW run (→ new card) from an internal re-dispatch such
+        as the repair round after ``verification_failed`` (→ keep the
+        card).  Without this record a restart would look like a
+        re-dispatch and the running plan would keep the stale card of
+        the run that just ended.
 
         The rules
         ---------
-        * **A terminal phase that differs from the one already
-          recorded** rotates. ``last_terminal_phase`` is what says
-          "this card already IS the card for that ending".
-        * **The same terminal phase seen again** rotates nothing — the
-          rotation is idempotent, and the watch and the push path both
-          look at the same plan repeatedly.
-        * **``verification_passed`` followed by ``completed``** is one
-          ending, not two (2026-12-24).  A plan that passes its
-          verification round and has no finishing stage is written
-          ``verification_passed`` and then ``completed`` — both are
-          terminal phases, and rotating on the second one posted a
-          SECOND fresh card for the same ending.  The two are one
-          ending when the plan goes straight from one to the other, so
-          the message ids are kept and the card is edited in place.
-          A plan WITH a finishing stage passes through
-          ``post_processing``, which is not terminal and clears
-          ``last_terminal_phase`` — its ``completed`` is a new ending
-          and still rotates.
-        * **A non-terminal phase clears** ``last_terminal_phase``, so
-          "finished → started again → finished" gets a card for the
-          second ending too.
+        * **The message ids are NOT touched.**  The card in the chat is
+          the card for this run, so the terminal state is written into
+          it by the ordinary push path (``update_message`` / the
+          Telegram edit) instead of into a new message.
         * **The first sighting of a plan that is ALREADY terminal**
-          only records the baseline and never rotates: a notifier
-          that has just started must not post a fresh card for every
-          finished plan in the tree. This is the same rule the
-          restart rotation follows, for the same reason.
+          only records the baseline: a notifier that has just started
+          must not read every finished plan in the tree as an ending
+          that has just happened.  This is the same rule the restart
+          rotation follows, for the same reason.
+        * **A non-terminal phase clears** ``last_terminal_phase``, so
+          "finished → alive again → finished" records the second ending
+          as a new one.
+        * **The same ending seen again** records nothing new — the
+          watch and the push path both look at the same plan
+          repeatedly.  (``verification_passed`` → ``completed`` is two
+          sightings of one run's end — the recorded ending simply
+          advances to the run's final phase — and it costs ONE card,
+          because no ending costs a card any more.)
         * **The restart rotation clears** ``last_terminal_phase``: a
           plan that was started again is running a NEW run, and that
-          run's ending is not the ending the old card was rotated for.
+          run's ending is not the ending recorded for the old one.
 
-        Returns True when a rotation happened.
+        Returns True when the plan's run ENDED on this call: the phase
+        is terminal, this is not the plan's first sighting, and it
+        differs from the ending already recorded.
         """
         key = str(phase or "").strip()
         if not key:
@@ -1542,7 +1558,8 @@ class FeishuNotifier:
                 if key not in TERMINAL_PHASES:
                     # Not terminal: the plan is alive (or running
                     # again), so a terminal phase seen earlier must not
-                    # block the NEXT ending from getting its own card.
+                    # be read as the ending of the run that is going on
+                    # now.
                     if state.last_terminal_phase is not None:
                         state.last_terminal_phase = None
                         changed = True
@@ -1563,63 +1580,27 @@ class FeishuNotifier:
                         _save_card_state(state)
                     return False
 
-                if prev_terminal == "verification_passed" and key == "completed":
-                    # 2026-12-24: the SAME ending, written in two stages.
-                    #
-                    # A plan that passes its verification round and has
-                    # no finishing stage (``postprocess.json``) goes
-                    # ``verification_running`` → ``verification_passed``
-                    # → ``completed``, and both phases are in
-                    # ``TERMINAL_PHASES``.  Rotating on the second one
-                    # retired the card the FIRST rotation had just
-                    # posted, so the operator got two fresh cards for
-                    # one ending: 「✅ 验证通过」 and then, seconds
-                    # later, a second one for the same plan's end.
-                    #
-                    # ``verification_passed`` is a STAGE of the run
-                    # ending (the same reason it is deliberately absent
-                    # from ``RUN_ENDED_PHASES``); ``completed`` is the
-                    # run ending.  When the plan goes straight from one
-                    # to the other, they are one ending and must cost
-                    # one card: the message ids stay, so the next push
-                    # EDITS the card that is already at the bottom of
-                    # the chat instead of posting a second one.
-                    #
-                    # The finishing-stage plans are unaffected: they
-                    # pass through ``post_processing``, which is not
-                    # terminal and therefore clears
-                    # ``last_terminal_phase`` — so their ``completed``
-                    # is a NEW ending and still gets its own card.
-                    #
-                    # ``last_terminal_phase`` is still advanced to
-                    # ``completed``: the run HAS ended now, and a later
-                    # restart must be able to see that (the restart
-                    # rotation reads ``RUN_ENDED_PHASES``).
-                    state.last_terminal_phase = key
-                    _save_card_state(state)
-                    return False
-
-                # A NEW ending. The card in the chat belongs to the
-                # run that just finished and has been scrolling past
-                # for hours: retire it, so the next push sends a fresh
-                # one at the bottom.
-                state.message_id = None
-                state.telegram_message_id = None
-                state.last_fingerprint = None
+                # A NEW ending.  2026-12-27: the card in the chat is
+                # NOT retired any more — it is the card for this run,
+                # and the terminal state is written into it by the
+                # ordinary push path (``update_message`` / the Telegram
+                # edit).  What is written here is the RECORD of the
+                # ending, which is what the restart rotation reads to
+                # tell a new run from an internal re-dispatch.
                 state.last_terminal_phase = key
                 _save_card_state(state)
         except Exception:
             # Persistence failure must not break the push path — the
             # next tick retries. Never let this kill the tick.
             logger.exception(
-                "[feishu_notifier] terminal card rotation failed for "
-                "plan=%s", plan_id,
+                "[feishu_notifier] recording the terminal phase failed "
+                "for plan=%s", plan_id,
             )
             return False
 
         logger.warning(
             "[feishu_notifier] plan=%s reached the terminal phase %s — "
-            "rotating the card", plan_id, key,
+            "the card is edited in place", plan_id, key,
         )
         return True
 
@@ -1814,19 +1795,24 @@ class FeishuNotifier:
                 or final_flush
             )
 
-            # 2026-11-16 (the completion card has to land NOW): the
-            # phase the bus reported is read BEFORE the gate, because
-            # the gate would otherwise hold the terminal card back for
-            # up to a minute — and a plan that has just finished gets
-            # no further events, so a held card is a card that never
-            # arrives at all. The rotation that a terminal phase
-            # triggers also clears the message ids, so the push that
-            # follows it is a NEW card at the bottom of the chat
-            # instead of an edit of the one that has been scrolling
-            # past for hours.
+            # 2026-11-16 (the completion card has to land): the phase
+            # the bus reported is read BEFORE the gate, because the
+            # gate would otherwise hold the terminal card back for up
+            # to a minute — and a plan that has just finished gets no
+            # further events, so a held card is a card that never
+            # arrives at all.
+            #
+            # 2026-12-27: a terminal phase no longer ROTATES the card,
+            # so it no longer forces a bypass either.  The ending still
+            # reaches the card, by the two routes that are already
+            # there: ``KIND_PLAN_CLOSED`` bypasses the gate outright,
+            # and an update the gate holds is DEFERRED (the kinds and
+            # the phase go into ``pending_kinds`` / ``pending_phase``
+            # and ``_flush_deferred`` delivers it on a later tick —
+            # never dropped).  Either way the card that is already in
+            # the chat is edited in place; no new card goes out.
             if phase_hint:
-                if self._maybe_rotate_card_for_terminal(plan_id, phase_hint):
-                    bypass = True
+                self._note_terminal_phase(plan_id, phase_hint)
 
             if (
                 not bypass
@@ -1881,9 +1867,10 @@ class FeishuNotifier:
 
         # The phase the card was built from is the authority on where
         # the plan is — the hint above is what the bus reported, this
-        # is what the plan says now. The rotation is idempotent, so
-        # running it for both sources is safe.
-        self._maybe_rotate_card_for_terminal(plan_id, phase)
+        # is what the plan says now. Recording it for both sources is
+        # safe: the record is idempotent, and neither of them touches
+        # the message ids.
+        self._note_terminal_phase(plan_id, phase)
 
         fp = card_fingerprint(card)
 

@@ -65,7 +65,11 @@ import pytest
 
 from notifications import feishu_notifier as fn
 from notifications.feishu_notifier import FeishuNotifier
-from notifications.state_events import KIND_PLAN_RESTARTED
+from notifications.state_events import (
+    KIND_PLAN_PHASE_CHANGED,
+    KIND_PLAN_RESTARTED,
+    StateEvent,
+)
 
 PLAN_ID = "plan-restart"
 
@@ -473,3 +477,133 @@ def test_the_bypass_is_what_lets_the_rotation_through_the_gate(
     # ... and with the kind present, the card goes out.
     notifier._handle_plan(PLAN_ID, {KIND_PLAN_RESTARTED}, final_flush=False)
     assert len(notifier._client.sent) == 1
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-27: stopped → restarted, and the repair round
+# ---------------------------------------------------------------------------
+#
+# The rule (2026-12-27): a plan that STOPS edits its card in place, and a
+# plan that is started AGAIN gets a NEW card at the bottom of the chat.
+#
+# Those are the same plan, one run apart, and both halves have to hold at
+# the same time — which is only possible because the ending is RECORDED on
+# the card state (``last_terminal_phase``) and the restart rotation reads
+# that record.
+
+
+def test_a_stopped_plan_that_is_restarted_gets_a_new_card(
+    tmp_path, monkeypatch,
+):
+    """stop → restart: the new run's card is a NEW card at the bottom.
+
+    Both halves of the rule, through the production path: the bus
+    handler → the push, and the exec watch → the push.
+    """
+    monkeypatch.setenv("PDT_PLANS_DIR", str(tmp_path))
+    notifier = FeishuNotifier(
+        coalesce_seconds=0.05, min_interval_seconds=0.0,
+    )
+    _write_state(tmp_path, message_id="om_old", telegram_message_id="1402",
+                 last_fingerprint="sha256:old", chat_id="oc_test",
+                 last_execution_started_at="2026-11-14T00:00:00Z",
+                 last_observed_phase="executing")
+    notifier._client = _FakeClient()
+    phase = {"value": "stopped"}
+    monkeypatch.setattr(
+        notifier, "_rebuild_card",
+        lambda plan_id, kinds: (CARD, phase["value"], None, {"state": {}}),
+    )
+
+    # 1. The plan stops: the card that is in the chat is edited, and NO
+    #    new card goes out.
+    notifier._on_event(StateEvent(
+        kind=KIND_PLAN_PHASE_CHANGED,
+        plan_id=PLAN_ID,
+        payload={"phase": "stopped"},
+    ))
+    notifier._drain_and_push()
+
+    assert notifier._client.sent == [], (
+        "a stopped plan must not post a new card"
+    )
+    assert notifier._client.updated == ["om_old"], (
+        "the card that is already in the chat must be edited in place"
+    )
+    assert notifier._states[PLAN_ID].message_id == "om_old"
+
+    # 2. The plan is started again: the watch sees the new
+    #    ``started_at``, the run really ended (``stopped`` is in
+    #    ``RUN_ENDED_PHASES``), so the card is retired and the new run
+    #    gets its own card.
+    _setup(monkeypatch, _progress("2026-11-14T01:00:00Z"))
+    phase["value"] = "executing"
+    notifier._watch_execution_progress()
+
+    assert notifier._states[PLAN_ID].message_id is None
+    assert _kinds(_peek(notifier)) == [KIND_PLAN_RESTARTED]
+
+    # 3. The push that follows sends the NEW card.
+    notifier._drain_and_push()
+
+    assert len(notifier._client.sent) == 1, (
+        "the restarted run must get a new card at the bottom of the chat"
+    )
+    assert notifier._client.sent[0]["receive_id"] == "oc_test"
+    assert notifier._client.updated == ["om_old"], (
+        "the old card was edited in place when the plan stopped; it is "
+        "not edited again"
+    )
+    assert notifier._states[PLAN_ID].message_id == "om_new"
+
+
+def test_a_repair_round_after_verification_failed_posts_no_new_card(
+    tmp_path, monkeypatch,
+):
+    """``verification_failed`` → repair → executing: the same card is kept.
+
+    The repair round re-dispatches the executor through the same start
+    path, so the watch sees a new ``started_at`` — but it is the SAME
+    work continuing, not a new run.  The live card must be kept: no
+    rotation, no ``plan_restarted`` event, and no new card in the chat.
+    """
+    monkeypatch.setenv("PDT_PLANS_DIR", str(tmp_path))
+    notifier = FeishuNotifier(
+        coalesce_seconds=0.05, min_interval_seconds=0.0,
+    )
+    _write_state(tmp_path, message_id="om_old", telegram_message_id="1402",
+                 last_fingerprint="sha256:old", chat_id="oc_test",
+                 last_execution_started_at="2026-11-14T00:00:00Z",
+                 last_observed_phase="verification_running",
+                 last_terminal_phase="verification_failed")
+    notifier._client = _FakeClient()
+    monkeypatch.setattr(
+        notifier, "_rebuild_card",
+        lambda plan_id, kinds: (CARD, "executing", None, {"state": {}}),
+    )
+    _setup(monkeypatch, _progress("2026-11-14T01:00:00Z"))
+
+    # The watch sees the re-dispatch.  ``verification_failed`` is a STAGE
+    # ending — the repair round follows it — so nothing is rotated.
+    notifier._watch_execution_progress()
+
+    assert _kinds(_peek(notifier)) == [], (
+        "a repair round is not a restart: no plan_restarted event"
+    )
+    assert notifier._states[PLAN_ID].message_id == "om_old"
+
+    # The phase the plan lands on when the repair round resumes it.
+    notifier._on_event(StateEvent(
+        kind=KIND_PLAN_PHASE_CHANGED,
+        plan_id=PLAN_ID,
+        payload={"phase": "executing"},
+    ))
+    notifier._drain_and_push()
+
+    assert notifier._client.sent == [], (
+        "a repair round must not post a new card"
+    )
+    assert notifier._client.updated == ["om_old"], (
+        "the card that is already in the chat must be edited in place"
+    )
+    assert notifier._states[PLAN_ID].message_id == "om_old"
