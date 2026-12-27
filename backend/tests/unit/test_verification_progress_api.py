@@ -47,9 +47,10 @@ already redirects ``PLANS_DIR`` to ``tmp_path / "plans"``).
 """
 
 import json
+import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -129,6 +130,7 @@ def _write_progress(
     updated_at: str = "2026-06-07T10:05:00.000000Z",
     verification_round: int = 0,
     reuse: Any = None,
+    verdicts: Optional[List[Dict[str, Any]]] = None,
 ) -> Path:
     """Write a complete ``verification_progress_state.json`` to ``plan_dir``.
 
@@ -148,6 +150,14 @@ def _write_progress(
     ``progress_state`` (that is where ``update_reuse_state`` puts it)
     and is absent altogether when the round has not judged yet —
     exactly as in production.
+
+    ``verdicts`` appends entries to the row's verdict table through
+    ``append_verdict`` — the same write path the executor uses, so the
+    stored column has exactly the shape production produces
+    (``[{"vp_id", "status", ...}, ...]``).  The three terminal buckets
+    are derived from that table, so a test that needs a VP to be
+    DEFERRED (a verdict that lands in no terminal bucket) writes it
+    here rather than in ``progress_state``'s cached lists.
     """
     progress_payload = {
         "plan_id": plan_id,
@@ -209,8 +219,50 @@ def _write_progress(
             progress_state=progress_payload,
             round=verification_round,
         )
+    for verdict in verdicts or []:
+        repo.append_verdict(plan_id, verdict)
     conn.close()
     return db_path
+
+
+def _write_round_log(
+    plan_dir: Path,
+    *,
+    name: str,
+    entries: List[Dict[str, Any]],
+    mtime: float,
+) -> Path:
+    """Write one round log (JSON lines) and pin its modification time.
+
+    The readers pick the newest round by modification time — the round
+    counter resets on restart, so the time is the only monotonic signal
+    — so a test that leaves the times to the filesystem decides
+    nothing.  ``mtime`` is an epoch stamp, lower for the older round.
+    """
+    logs_dir = plan_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_file = logs_dir / name
+    log_file.write_text(
+        "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries),
+        encoding="utf-8",
+    )
+    os.utime(log_file, (mtime, mtime))
+    return log_file
+
+
+def _vp_event(vp_id: str, event_type: str, timestamp: str) -> Dict[str, Any]:
+    """One ``vp_start`` / ``vp_complete`` entry, in the writer's shape.
+
+    ``verification_persistence.py`` writes
+    ``{"verification_point_id", "event_type", "timestamp", "data"}``,
+    and the readers match ``event_type`` (the 2026-08-25 audit).
+    """
+    return {
+        "event_type": event_type,
+        "verification_point_id": vp_id,
+        "timestamp": timestamp,
+        "data": {},
+    }
 
 
 def _write_vp_start_log(
@@ -850,3 +902,259 @@ def test_obsolete_vp_with_a_stale_start_is_not_counted_as_running(
     assert body["pending_vps"] == ["VP-001"]
     # Nothing is really running — the only candidate was retired.
     assert body["current_vp"] is None
+
+
+# ---------------------------------------------------------------------------
+# Test 5: the running set is the CURRENT round's
+# ---------------------------------------------------------------------------
+#
+# 2026-12-27. The running set was derived from a scan of **every** round
+# log the plan ever wrote: a VP that had ever produced a ``vp_start``
+# and whose current verdict was not PASSED/FAILED/SKIPPED read as
+# ``running`` — forever.  A DEFERRED verdict lands in no terminal
+# bucket, so a VP deferred after an earlier round was a VP that showed
+# as running for the rest of the plan's life.
+#
+# The live plans showed it: one plan reported one VP "running" while its
+# current round log held no ``vp_start`` at all, and another reported
+# 21.  A stale running set also blanks the round's sub-step (the card
+# says nothing but "验证中" while it has a name to give).
+#
+# What is pinned here:
+#
+#   1. a VP that started in an EARLIER round is **pending**, not
+#      running, and does not count towards ``counts.in_progress``;
+#   2. a VP that started in the CURRENT round and has not finished is
+#      still **running**, and ``current_vp`` still names it;
+#   3. a ``vp_start`` the log rotation moved into the round's copy is
+#      still read — the rotation must not hide a running VP.
+
+
+def _stale_running_plan(
+    plan_dir: Path,
+    *,
+    plan_id: str,
+    vps: List[Dict[str, Any]],
+) -> None:
+    """A plan whose two VPs are the two halves of the incident."""
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _write_plan(plan_dir, plan_id=plan_id, vps=vps)
+
+
+def test_a_vp_that_started_in_an_earlier_round_is_not_running(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+    tmp_path: Path,
+) -> None:
+    """A ``vp_start`` from an earlier round does not make a VP running.
+
+    The plan's current round ran ``VP-002`` to the end; ``VP-001``
+    started (and finished) in an **earlier** round and its verdict is
+    DEFERRED — a verdict that lands in no terminal bucket.  The answer
+    for ``VP-001`` is therefore *pending*: it is not running, and it is
+    not finished either.
+    """
+    plan_id = "20261227-stale-running-history"
+    plan_dir = isolated_plans_dir / plan_id
+    _stale_running_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[
+            {"id": "VP-001", "title": "deferred after an earlier round"},
+            {"id": "VP-002", "title": "ran in this round"},
+        ],
+    )
+    _write_progress(
+        plan_dir,
+        plan_id=plan_id,
+        current_vp=None,
+        verdicts=[
+            {"vp_id": "VP-001", "status": "DEFERRED"},
+            {"vp_id": "VP-002", "status": "PASSED"},
+        ],
+    )
+    # An EARLIER round: VP-001 started there, and finished there.
+    _write_round_log(
+        plan_dir,
+        name="verification_1_20260601_090000.log",
+        entries=[
+            _vp_event("VP-001", "vp_start", "2026-06-01T09:00:00"),
+            _vp_event("VP-001", "vp_complete", "2026-06-01T09:30:00"),
+        ],
+        mtime=1000.0,
+    )
+    # The CURRENT round: VP-002 ran and finished; VP-001 never started.
+    _write_round_log(
+        plan_dir,
+        name="verification_1_20260607_100430.log",
+        entries=[
+            _vp_event("VP-002", "vp_start", "2026-06-07T10:04:30"),
+            _vp_event("VP-002", "vp_complete", "2026-06-07T10:09:30"),
+        ],
+        mtime=2000.0,
+    )
+
+    resp = client.get(f"/api/verification/{plan_id}/progress")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    entries = {entry["id"]: entry for entry in body["vps"]}
+    assert entries["VP-001"]["status"] == "pending", (
+        "a VP that started in an EARLIER round is not running now: "
+        f"{entries['VP-001']}"
+    )
+    assert "VP-001" in body["pending_vps"], (
+        f"a deferred VP is pending, not running: {body['pending_vps']}"
+    )
+    assert body["counts"]["in_progress"] == 0, (
+        f"nothing is running in this round: {body['counts']}"
+    )
+    # The VP that really ran in this round is untouched.
+    assert entries["VP-002"]["status"] == "completed"
+    # The round's sub-step is nameable again — a stale running set used
+    # to blank it out, and the card then said nothing but "验证中".
+    assert body["activity"] is not None, (
+        "the round's sub-step must not be blanked out by a stale running set"
+    )
+
+
+def test_the_vp_running_in_the_current_round_is_still_running(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+    tmp_path: Path,
+) -> None:
+    """The fix must not cost the live case: a VP that started in the
+    current round and has not finished is still ``running``, still
+    counts towards ``counts.in_progress``, and still names itself in
+    ``current_vp``."""
+    plan_id = "20261227-stale-running-current"
+    plan_dir = isolated_plans_dir / plan_id
+    _stale_running_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[
+            {"id": "VP-001", "title": "deferred after an earlier round"},
+            {"id": "VP-002", "title": "running right now"},
+        ],
+    )
+    _write_progress(
+        plan_dir,
+        plan_id=plan_id,
+        current_vp=None,
+        verdicts=[{"vp_id": "VP-001", "status": "DEFERRED"}],
+    )
+    _write_round_log(
+        plan_dir,
+        name="verification_1_20260601_090000.log",
+        entries=[
+            _vp_event("VP-001", "vp_start", "2026-06-01T09:00:00"),
+            _vp_event("VP-001", "vp_complete", "2026-06-01T09:30:00"),
+        ],
+        mtime=1000.0,
+    )
+    # The CURRENT round: VP-002 started and has not finished.
+    _write_round_log(
+        plan_dir,
+        name="verification_1_20260607_100430.log",
+        entries=[
+            _vp_event("VP-002", "vp_start", "2026-06-07T10:04:30"),
+        ],
+        mtime=2000.0,
+    )
+
+    resp = client.get(f"/api/verification/{plan_id}/progress")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    entries = {entry["id"]: entry for entry in body["vps"]}
+    assert entries["VP-002"]["status"] == "running", (
+        f"the VP running in this round must read as running: {entries['VP-002']}"
+    )
+    assert body["counts"]["in_progress"] == 1, (
+        f"exactly one VP is running: {body['counts']}"
+    )
+    assert body["current_vp"] is not None, (
+        "the running VP must still be named by current_vp"
+    )
+    assert body["current_vp"]["id"] == "VP-002"
+    assert "VP-002" not in body["pending_vps"]
+    # The stale one is still not running.
+    assert entries["VP-001"]["status"] == "pending"
+    assert "VP-001" in body["pending_vps"]
+
+
+def test_a_vp_running_in_the_current_round_survives_the_log_rotation(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+    tmp_path: Path,
+) -> None:
+    """A ``vp_start`` the rotation moved into the round's copy is read.
+
+    The round log rotates: a ``vp_start`` is written early and its
+    ``vp_complete`` late, so the rotation can land exactly between the
+    two.  Reading only the live file then sees half a VP — a VP that
+    started and never finished.  The reader therefore reads the whole
+    family of the newest round, and the rotation must not hide the VP
+    that is running.
+    """
+    plan_id = "20261227-stale-running-rotation"
+    plan_dir = isolated_plans_dir / plan_id
+    _stale_running_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[
+            {"id": "VP-001", "title": "running right now"},
+            {"id": "VP-002", "title": "deferred after an earlier round"},
+        ],
+    )
+    _write_progress(
+        plan_dir,
+        plan_id=plan_id,
+        current_vp=None,
+        verdicts=[{"vp_id": "VP-002", "status": "DEFERRED"}],
+    )
+    # An EARLIER round, which ran VP-002.
+    _write_round_log(
+        plan_dir,
+        name="verification_1_20260601_090000.log",
+        entries=[
+            _vp_event("VP-002", "vp_start", "2026-06-01T09:00:00"),
+            _vp_event("VP-002", "vp_complete", "2026-06-01T09:30:00"),
+        ],
+        mtime=1000.0,
+    )
+    # The CURRENT round: the rotation moved VP-001's vp_start into the
+    # copy, and the live file kept the newer lines.
+    _write_round_log(
+        plan_dir,
+        name="verification_1_20260607_100430.log.1",
+        entries=[
+            _vp_event("VP-001", "vp_start", "2026-06-07T10:04:30"),
+        ],
+        mtime=1500.0,
+    )
+    _write_round_log(
+        plan_dir,
+        name="verification_1_20260607_100430.log",
+        entries=[
+            _vp_event("VP-002", "vp_start", "2026-06-07T10:10:00"),
+            _vp_event("VP-002", "vp_complete", "2026-06-07T10:20:00"),
+        ],
+        mtime=2000.0,
+    )
+
+    resp = client.get(f"/api/verification/{plan_id}/progress")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    entries = {entry["id"]: entry for entry in body["vps"]}
+    assert entries["VP-001"]["status"] == "running", (
+        "a vp_start the rotation moved aside is still a running VP: "
+        f"{entries['VP-001']}"
+    )
+    assert body["counts"]["in_progress"] == 1, (
+        f"exactly one VP is running: {body['counts']}"
+    )
+    assert body["current_vp"] is not None
+    assert body["current_vp"]["id"] == "VP-001"
+    assert entries["VP-002"]["status"] == "pending"

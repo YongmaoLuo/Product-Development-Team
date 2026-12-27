@@ -294,6 +294,31 @@ and this project adheres to
   `event`, `detail`), so the status endpoint reads it as it always did;
   the notifier's watch fingerprint moves when a run ends, which is what
   replaces the card that carried the wrong wording.
+- **A verification point reads as "running" only while it runs in the
+  current round (`backend/routes/verification.py`).**
+  On 2026-12-27 the operator found a card whose "current verification
+  points" list named a point that had not run for days — and another
+  card naming twenty-one of them, while the round that was running at
+  that moment had not started a single verification point.  The running
+  set was built from a scan of **every** round log the plan ever wrote:
+  a point that had ever produced a `vp_start` and whose current verdict
+  was not PASSED / FAILED / SKIPPED read as running for the rest of the
+  plan's life.  A DEFERRED verdict lands in no terminal bucket, so a
+  point deferred after an earlier round was a point that showed as
+  running forever.
+  The running set is now the **current round's**: the points that have a
+  `vp_start` and no `vp_complete` in the newest round's log — what
+  `_read_latest_round_state` already reads.  A point that started in an
+  earlier round is pending again, and `counts.in_progress` counts only
+  what is really in flight.
+  The stale set had a second effect: `_verification_round_activity`
+  answers "nothing" when it is handed a running set, so one stale id
+  blanked the round's sub-step and the card fell back to a bare
+  "verification in progress" that named nothing at all.  With the stale
+  ids gone the sub-step is nameable again — it is the `activity` field
+  of the same payload.
+  The rotation is still read: a `vp_start` the log rotation moved into
+  the round's copy is still a running verification point.
 
 - **The scheduler's read model and the plan's detail are no longer
   rebuilt by every poll that arrives while the state moves on
