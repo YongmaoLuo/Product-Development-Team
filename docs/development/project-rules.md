@@ -84,9 +84,21 @@ mirror is `project-rules.zh.md`.
     targeted; the full gate runs on push. A public-repo pull request does not
     need the local CI container.
 
+14. **Base synchronisation happens between rounds, never in the middle of
+    one.**
+    A fresh round syncs the base once, at its start; a resumed or continued
+    round does not sync again — it finishes on the tree it started on. When
+    the base has moved by the end of a round, the closing gate merges it and
+    starts the next round, which reuses the previous verdicts whose scope
+    the change cannot have touched and re-runs the rest.
+    *Failure it prevents (2026-12-27):* a resumed round re-synced at its
+    start, so one round measured two trees, and the merge it performed had
+    to be audited before the round could finish. See
+    [Merges happen between rounds](design-notes.md).
+
 ## Agent context and information sources
 
-14. **Hand an agent the information source, not the whole context.**
+15. **Hand an agent the information source, not the whole context.**
     How fast an agent works well depends on its context. Pasting the whole context into
     the prompt is too expensive; the agent has hands and can look things up itself.
     So do only two things: **facts that can be collected deterministically are collected

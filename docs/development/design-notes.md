@@ -53,6 +53,48 @@ that is more interesting than the cap itself:
 A loop without an early exit is not "more thorough", it is a budget with no
 owner.
 
+## Merges happen between rounds, not inside them
+
+A verification round measures **one tree**. Bringing the base into the plan
+branch is therefore a boundary event, never something that happens while a
+round is running.
+
+Where that boundary sits is fixed:
+
+- A **fresh** round syncs once, at its start. Everything that reached the
+  base before that moment comes in with a single merge.
+- A **resumed** round — the one that continues an existing round instance —
+  does not sync again. It finishes on the tree it started on.
+- When the base has moved by the time a round ends, the closing gate merges
+  it and starts the next round. That next round reuses the previous
+  verdicts whose declared scope the change cannot have touched
+  (`may_reuse`), and re-runs the rest; a change that touches a shared
+  surface re-runs everything.
+
+The alternative reads like diligence and is not. Every restart is triggered
+by the base having moved, so syncing on restart merges a fresh tree into a
+round that is already half measured: the verdicts already earned are
+reused as if they belonged to the new tree, while the verification points
+that have not run yet run on it. The round then reports on two trees, and
+the merge it performed has to be audited on top of that.
+
+Interrupting the other way costs as much. Stopping the round as soon as the
+base moves, merging, and re-verifying from scratch throws away verdicts
+that were still true and re-runs verification points that had already
+passed.
+
+The three places that carry this: the round-start preflight in
+`backend/verification_agent.py` (the sync a resumed round skips), the
+closing gate in `backend/verification_loop.py` (the merge between rounds),
+and the reuse decision in `backend/verification_round_scope.py`, which the
+executor applies when it seeds the carried-over verdicts. See
+[Verification](../architecture/verification.md).
+
+*Failure it prevents (2026-12-27):* a resumed round synced the base again
+at its start, so a single round measured two trees; the merge it brought in
+then had to be audited, one pull request at a time, before the round could
+finish.
+
 ## `running` is a claim, not evidence
 
 Status fields are written by a thread that may itself have died. A field
