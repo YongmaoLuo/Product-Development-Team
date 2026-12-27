@@ -51,18 +51,25 @@ from notifications.cards import (
             "⚠️ 已完成（1 个失败） · plan-x",
         ),
         # Execution terminal — dispatcher stopped with pending remain.
+        #
+        # 2026-12-27: the phase's OWN verdict is the header's.  A
+        # failed plan says 「❌ 失败」 — not 「⏸ 暂停（上游阻塞）」,
+        # which reads as "still going" about a plan that already
+        # failed.  WHY it stopped moved to the 「📍 当前状态」 line
+        # under the header (see
+        # ``test_unified_line_carries_the_stop_nuance``).
         (
             {"current_phase": "failed"},
             {"total": 5, "completed": 2, "failed": 1,
              "pending": 2, "in_progress": 0, "skipped": 0},
-            "⏸ 暂停（上游阻塞） · plan-x",
+            "❌ 失败 · plan-x",
         ),
         # Execution terminal — stopped mid-task.
         (
             {"current_phase": "failed"},
             {"total": 5, "completed": 2, "failed": 1,
              "pending": 0, "in_progress": 2, "skipped": 0},
-            "⏸ 暂停（执行中断） · plan-x",
+            "❌ 失败 · plan-x",
         ),
         # Execution terminal — nothing finished.
         (
@@ -150,6 +157,43 @@ def test_unified_line_unchanged_without_current_task():
     assert text.rstrip().endswith("—"), (
         f"the unified line must end with the plan clock slot: {text!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "tasks_info,expected",
+    [
+        # The dispatcher exited before draining the DAG.
+        (
+            {"total": 5, "completed": 2, "failed": 1,
+             "pending": 2, "in_progress": 0, "skipped": 0},
+            "⏸ 上游阻塞",
+        ),
+        # The server died with a task still marked running.
+        (
+            {"total": 5, "completed": 2, "failed": 1,
+             "pending": 0, "in_progress": 2, "skipped": 0},
+            "⏸ 执行中断",
+        ),
+    ],
+)
+def test_unified_line_carries_the_stop_nuance(tasks_info, expected):
+    """The header carries the CONCLUSION, the line under it the NUANCE.
+
+    2026-12-27: the header of a failed plan says 「❌ 失败」, so the
+    reason it stopped has to be said once — and the 「📍 当前状态」
+    line is where it belongs.  Without it the operator would read
+    「失败」 and not know whether the plan is blocked upstream or the
+    executor died mid-task.
+    """
+    elements = _unified_phase_section(
+        "failed",
+        verification_status="",
+        tasks_info=tasks_info,
+        execution_in_flight=False,
+    )
+    text = _line_text(elements)
+    assert "失败（failed）" in text, text
+    assert expected in text, text
 
 
 def test_build_card_derives_current_task_from_progress():

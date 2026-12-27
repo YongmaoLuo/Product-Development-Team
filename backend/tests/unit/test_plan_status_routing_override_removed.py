@@ -493,11 +493,32 @@ def test_a_live_verification_round_still_says_verifying():
 def test_the_degraded_out_of_process_path_keeps_its_header():
     """``_status_from_summary`` documents ``execution_in_flight=False``
     as the safe degraded direction. The header guard keys on that flag,
-    so every shim-built and locally-constructed snapshot keeps the
-    pre-existing label."""
-    title = _header(verification_status="running", execution_in_flight=False)
+    so a plan that really is verifying keeps its label.
+
+    2026-12-27: the header's 「🔄 验证中」 needs a phase in the
+    verification chain — or no phase at all (the legacy shims).  A plan
+    that is EXECUTING is not verifying, and a cached ``running`` verdict
+    may not rename it: that is the stale-column trap this change
+    closes.
+    """
+    title = _header(
+        phase="verification_running",
+        verification_status="running",
+        execution_in_flight=False,
+    )
 
     assert "🔄 验证中" in title
+
+    # The counterpart: an executing plan says what it is doing, even
+    # when the verification column still reads ``running``.
+    executing = _header(
+        phase="executing",
+        verification_status="running",
+        execution_in_flight=False,
+    )
+
+    assert "验证中" not in executing
+    assert "执行中" in executing
 
 
 def test_the_repair_execution_header_carries_the_round():

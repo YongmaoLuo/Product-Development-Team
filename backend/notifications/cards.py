@@ -228,6 +228,140 @@ _TERMINAL_FAILURE_PHASES = frozenset({
     "verification_loop_stopped",
 })
 
+#: The execution-terminal phases — the ones whose OWN name is the plan's
+#: outcome.  2026-12-27: a stale ``verification_status`` column may not
+#: override them.  That override is how a failed plan's card came to say
+#: 「🔄 验证中」 above a body that said 「失败（failed）」 — the card
+#: contradicting itself, which is the one thing a card must never do.
+_EXECUTION_TERMINAL_PHASES = frozenset({
+    "failed",
+    "stopped",
+    "completed",
+})
+
+#: The verification window's own terminal phases.  A stale ``running``
+#: may not turn a finished round back into 「🔄 验证中」 either.
+_VERIFICATION_TERMINAL_PHASES = frozenset({
+    "verification_passed",
+    "verification_failed",
+    "verification_loop_stopped",
+})
+
+#: How many rows ONE card list may show.  2026-12-27: the card is a
+#: summary an operator reads in one glance; the whole list lives in the
+#: plan's own files, and the footer says where to find it.
+MAX_ROWS_RECENT_ACTIVITY = 3
+MAX_ROWS_RECENT_VPS = 3
+MAX_ROWS_FAILED_TASKS = 3
+MAX_ROWS_FAILED_VPS = 3
+MAX_ROWS_SKIPPED_TASKS = 3
+MAX_ROWS_PENDING_TASKS = 3
+MAX_ROWS_PARALLEL_VPS = 5
+
+#: A title, cut to this many characters (the ellipsis included).
+MAX_TITLE_CHARS = 60
+
+#: A failure reason / a quote from the evidence, cut to this many
+#: characters (the ellipsis included).
+MAX_REASON_CHARS = 120
+
+
+def _card_window(
+    phase: Optional[str],
+    verification_status: Optional[str] = None,
+    *,
+    fallback: str = "execution",
+) -> str:
+    """Which window the plan is in — ``"verification"`` or ``"execution"``.
+
+    2026-12-27: one card shows ONE window's content.  A verification
+    card carries the verification lists and the verification progress; an
+    execution card carries the task lists and the task progress.  Both at
+    once is what made the card long enough that the operator stopped
+    reading it — and it is what let the two halves disagree about what
+    the plan was doing (a 「验证中」 header above a 「失败」 body).
+
+    The verification window is the one whose phases belong to the
+    verification chain: ``verification*`` plus the two ``verify_*``
+    spellings the orchestrator really enters.
+
+    One exception, and it is the 2026-09-11 decision: a plan whose
+    execution has finished (``completed``) but whose verification
+    reached a verdict is shown its verification record.  Without it the
+    verdict disappears — the operator sees a card that says 「✅ 已完成」
+    and cannot tell whether the verification passed, failed or never
+    ran.  A terminal EXECUTION failure (``failed`` / ``stopped``) is
+    NOT in that exception: the phase's own verdict wins there, which is
+    the whole point of this change.
+
+    Everything else — the creation phases, the execution phases and the
+    mid-plan ones — is the execution window.
+
+    ``fallback`` answers for a caller that holds **no phase at all**:
+    the two legacy shims know which card they were asked for (the
+    verification shim builds the verification card), and a phase-less
+    caller has nothing else to go on.  A phase that IS known always
+    decides — the fallback is the last resort, not a tie-breaker.
+    """
+    code = str(phase or "")
+    if code.startswith("verification") or code in (
+        "verify_first_pass", "verify_recheck",
+    ):
+        return "verification"
+    if code == "completed" and str(verification_status or "").lower() in (
+        "passed", "failed", "loop_stopped",
+    ):
+        return "verification"
+    if not code:
+        return fallback
+    return "execution"
+
+
+def _in_verification_window(
+    phase: Optional[str],
+    verification_status: Optional[str] = None,
+) -> bool:
+    """Is this plan in the verification window?"""
+    return _card_window(phase, verification_status) == "verification"
+
+
+def _verification_round_live(
+    progress: Optional[Dict[str, Any]],
+) -> bool:
+    """Does the payload itself say a verification round is running?
+
+    2026-12-27: the card must not present a leftover verification
+    payload as if a round were in flight.  The plan whose phase is
+    ``executing`` carried 21 VPs still marked ``running`` from an
+    earlier round, and the card said 「🔄 当前并行验证 (21)」 about a
+    plan that was executing tasks, not verifying anything.
+
+    This is the FALLBACK reading, used only where the caller holds no
+    liveness record of its own: a payload that says ``running`` IS
+    running.  Where the server's record IS available it wins outright
+    — see ``verification_in_flight`` in :func:`build_card`.
+    """
+    return str((progress or {}).get("verification_status") or "").lower() in (
+        "running", "in_progress",
+    )
+
+
+def _cut(text: Any, limit: int) -> str:
+    """Cut ``text`` to ``limit`` characters — the ellipsis included.
+
+    2026-12-27: the card is a glance, not a document.  A title is cut
+    to :data:`MAX_TITLE_CHARS` and a reason / a quote to
+    :data:`MAX_REASON_CHARS`; the card says where the full text lives.
+    The cut is measured in characters (not bytes), so a Chinese title
+    loses as much as an English one does.
+    """
+    raw = str(text or "")
+    if limit <= 0:
+        return ""
+    if len(raw) <= limit:
+        return raw
+    return raw[: limit - 1].rstrip() + "…"
+
 
 def _phase_text(code: Optional[str]) -> str:
     """One phase, in the one form the card renders it: 「标签（原始值）」.
@@ -398,6 +532,8 @@ def _unified_phase_section(
     current_activity: Optional[Dict[str, Any]] = None,
     verification_activity: Optional[str] = None,
     progress_view: Optional[Any] = None,
+    tasks_info: Optional[Dict[str, Any]] = None,
+    execution_in_flight: bool = False,
 ) -> List[Dict[str, Any]]:
     """Build a single, normalized "where am I now" header line.
 
@@ -545,6 +681,46 @@ def _unified_phase_section(
             if activity_line:
                 exec_label = activity_line
         sub_parts.append(exec_label)
+    elif code in _EXECUTION_TERMINAL_PHASES:
+        # 2026-12-27: the header carries the plan's CONCLUSION (the
+        # phase's own name) and this line carries the NUANCE — why the
+        # plan ended the way it did.  The two used to disagree: the
+        # header said 「⏸ 暂停（上游阻塞）」 while the line under it said
+        # 「失败（failed）」, so the card named two different states for
+        # one plan.  Now the header says 「❌ 失败」 and the reason for
+        # the stop rides along here, once.
+        if execution_in_flight:
+            # A live execution outranks the phase (2026-09-23): the plan
+            # was stamped ``completed`` the instant its repair round was
+            # dispatched, and the operator is watching that round now.
+            sub_parts.append("🔧 修复执行中")
+        else:
+            counts = tasks_info or {}
+            pending_n = int(counts.get("pending", 0) or 0)
+            in_progress_n = int(counts.get("in_progress", 0) or 0)
+            if pending_n > 0:
+                # The dispatcher exited before draining the DAG.
+                sub_parts.append("⏸ 上游阻塞")
+            elif in_progress_n > 0:
+                # The server died with a task still marked running.
+                sub_parts.append("⏸ 执行中断")
+        if verification_stop_reason == "max_rounds_reached":
+            # 2026-12-27: the loop is suspended and waiting for
+            # ``/reset_rounds``.  The header may no longer say it (the
+            # phase's own verdict wins there), so it is said HERE — the
+            # one place the operator reads it.
+            sub_parts.append("⏹ round 上限,等待 /reset_rounds")
+        elif verification_status in ("failed", "loop_stopped"):
+            # 2026-12-27: the header may name the verification verdict
+            # (a plan whose execution finished but whose verification
+            # failed says 「❌ 验证失败」).  The line under the header
+            # must name it too — otherwise the card says
+            # 「❌ 验证失败」 above 「已完成（completed）」, which is the
+            # same split this change removes.
+            sub_parts.append(
+                "❌ 验证失败" if verification_status == "failed"
+                else "⏹ 循环停止"
+            )
 
     # The plan's own clock.  The view carries it — a plan that never ran
     # reads the dash, not "0 秒" — so the card shows the same duration
@@ -635,11 +811,10 @@ def _in_progress_tasks_section(
         lines = [heading]
         for row in in_progress:
             tid = row["id"]
-            title = row["title"]
             # Truncate very long titles so the card stays compact
             # (Feishu has a 4 KB element cap and a 30-line/element limit).
-            if len(title) > 80:
-                title = title[:77] + "…"
+            # 2026-12-27: the cut is MAX_TITLE_CHARS (was 80).
+            title = _cut(row["title"], MAX_TITLE_CHARS)
             if title:
                 lines.append(f"- `[{tid}]` {title}")
             else:
@@ -1125,21 +1300,33 @@ def _resolve_header(
          there, and a card that says "✅ 验证通过" about a plan that
          already left the finishing stage is a card that walks the
          operator backwards in time.
-      2. Empty plan (total == 0): smoke-test / fixture plan that
-         never executed tasks → "⚪ 空 plan" regardless of verification
-         status. A verification-status="passed" on a 0-task plan is
-         only meaningful as a smoke-test verdict; showing the verbose
-         "✅ 验证通过 · {plan_id}" header hides that.
-      3. Verification terminal (passed/failed/loop_stopped) →
-         "✅/❌ 验证..." — the strongest signal of plan outcome.
-         2026-11-30: "✅ 验证通过" is only for a plan that has NOT
-         entered the finishing stage; a plan whose phase is
-         ``completed`` never says it (see the finishing branch above).
+      2. The PHASE'S OWN verdict (2026-12-27): a terminal execution
+         phase ("failed" / "stopped" / "completed") and the
+         verification window's terminal phases ("verification_passed" /
+         "verification_failed" / "verification_loop_stopped") are the
+         plan's outcome.  Nothing else may rename them — not a stale
+         ``verification_status``, not the task counts.  This is what
+         makes the header agree with the body's first line, which reads
+         the same phase.
+      3. Verification terminal (passed/failed/loop_stopped/partial) —
+         the strongest signal of plan outcome, for the phases that have
+         no verdict of their own.  A FAILED verification is never
+         masked by 「✅ 已完成」; a PASSED one is not announced either
+         (2026-11-30: 「✅ 验证通过」 is the state BEFORE the finishing
+         stage — a plan that has finished says what it is done with).
       4. Verification active (running/repairing/rerunning/...) →
          "🔧 正在生成修复任务" / "🔁 重跑验证" / "🔍 初次验证" / "🔄 验证中".
-      5. Execution terminal (completed/failed/stopped) →
-         "✅ 已完成" / "⚠️ 已完成(N 个失败)" / "⏸ 暂停...".
-      6. Mid-plan (interview, prd_review, executing, ...) → base phase label.
+         2026-12-27: the generic 「🔄 验证中」 is for a plan whose PHASE
+         is in the verification chain — a cached ``verification_status``
+         alone may not put it there.
+      5. Mid-plan (interview, prd_review, executing, ...) → base phase label.
+
+    2026-12-27: the old order let the verification columns decide the
+    header for ANY phase.  That is how a plan whose phase was
+    ``failed`` got the header 「🔄 验证中」 above a body that said
+    「失败（failed）」 — the card contradicting itself, which is the one
+    thing a card must never do.  The phase decides now; the
+    verification columns speak only where the phase has not spoken.
 
     Returns ``{"title": str, "color": str}`` — the caller wraps the
     title in the Feishu header JSON. Pure function — no I/O.
@@ -1170,6 +1357,34 @@ def _resolve_header(
     # ``plan_status.PlanStatus.post_processing_seen``.
     post_processing_seen = bool(
         getattr(status, "post_processing_seen", False)
+    )
+    # 2026-09-23: the liveness reading comes from the snapshot, never
+    # from the task counts — the counts cannot tell "a repair round is
+    # running" from "the server died with a task stuck at
+    # ``in_progress``".
+    execution_in_flight = status.execution_in_flight
+
+    total = tasks_info.get("total", 0) or 0
+    completed_n = tasks_info.get("completed", 0) or 0
+    failed_n = tasks_info.get("failed", 0) or 0
+    in_progress_n = tasks_info.get("in_progress", 0) or 0
+    pending_n = tasks_info.get("pending", 0) or 0
+    skipped_n = tasks_info.get("skipped", 0) or 0
+    finished = completed_n + failed_n + skipped_n
+
+    # 2026-12-27: the header and the body's first line (「📍 当前状态」)
+    # must name the SAME state — one card, one conclusion.  The header is
+    # decided by the plan's PHASE; the verification columns only decide
+    # it where the phase has not already spoken (the branches above) or
+    # where the phase says the verification chain IS the plan's state.
+    # The window itself (which half of the card the body shows) is
+    # decided by :func:`_card_window` — the same phase.
+
+    _effective_max = max_rounds or 0
+    _round_suffix = (
+        f" round {verification_round}/{_effective_max}"
+        if verification_round and _effective_max
+        else ""
     )
 
     # 1. The finishing (收尾) lifecycle — 2026-11-30.
@@ -1209,20 +1424,153 @@ def _resolve_header(
     if phase == "completed" and post_processing_seen:
         return {"title": f"✅ 收尾成功 · {plan_id}", "color": "green"}
 
-    # 2. Empty plan (total == 0): smoke-test / fixture plan that never
-    # executed tasks → 「⚪ 空 plan」 regardless of verification status.
-    # A verification-status="passed" on a 0-task plan is only
-    # meaningful as a smoke-test verdict; showing the verbose
-    # 「✅ 验证通过 · {plan_id}」 header hides that.
-    total = tasks_info.get("total", 0) or 0
-    if total == 0 and phase in ("failed", "completed"):
+    # 2. THE PHASE'S OWN VERDICT (2026-12-27).
+    #
+    # A terminal EXECUTION phase IS the plan's outcome.  A **stale**
+    # ``verification_status`` — the column still reading ``running``
+    # from a round that ended — may not rename it.  That stale column
+    # is how a failed plan came to wear a blue 「🔄 验证中 · … round 1/4」
+    # header above a body that said 「失败（failed）」: the card
+    # contradicting itself, which is the one thing a card must never do.
+    #
+    # * ``failed`` → 「❌ 失败」, red.  The card used to answer this
+    #   phase with 「⏸ 暂停（上游阻塞）」/「⚠️ 已完成（N 个失败）」 — a
+    #   green 「已完成」 on a failed plan, and a 「暂停」 that reads as
+    #   "still going" on a plan that already failed.  The body says
+    #   「失败（failed）」; the header now says the same thing.  WHY the
+    #   plan stopped (upstream blocked / interrupted) moved to the
+    #   「📍 当前状态」 line, which is where a nuance belongs: the
+    #   header carries the conclusion, the line under it the details.
+    # * ``stopped`` → the phase's own wording (「已停止」), never green.
+    #
+    # A verification verdict does not rename these phases — neither a
+    # stale column (still reading ``running`` from a round that ended)
+    # nor a terminal one.  The phase IS a verdict, and the body under
+    # this header says 「失败（failed）」 / 「已停止（stopped）」; a
+    # header reading 「❌ 验证失败」 above that line is the same split
+    # state this change removes, one layer up.  The verdict's NUANCE
+    # (the verification failed, the loop is waiting for
+    # ``/reset_rounds``) rides along on the 「📍 当前状态」 line — the
+    # header carries the conclusion, the line under it the details.
+    # (A ``passed`` verdict may not rename a failed plan either: that
+    # is the stale-column trap again, wearing the other hat.)
+    if phase in ("failed", "stopped"):
+        # 2026-09-23: a live execution outranks the phase.  The plan was
+        # stamped ``failed``/``stopped`` the instant its repair round was
+        # dispatched, and the operator is watching that round now — the
+        # card that says 「❌ 失败」 above a running repair task is the
+        # split state this whole change removes.
+        if execution_in_flight:
+            return {
+                "title": f"🔧 修复执行中 · {plan_id}{_round_suffix}",
+                "color": "blue",
+            }
+        # 2026-12-28: the phase's own verdict, ALWAYS.  A verification
+        # verdict — stale or terminal — may not rename it: the body
+        # under this header says 「失败（failed）」 / 「已停止（stopped）」,
+        # and a header reading 「❌ 验证失败」 above that line is the same
+        # split state this change removes, one layer up.
+        #
+        # The live payloads (2026-12-28) show why this matters: a plan
+        # whose phase is ``failed`` and whose verification column says
+        # ``failed`` wore 「❌ 验证失败」 — the operator read "the
+        # verification failed" where the plan had actually stopped
+        # executing.  The verdict's NUANCE (the verification failed, the
+        # loop waits for ``/reset_rounds``) rides along on the
+        # 「📍 当前状态」 line instead: the header carries the
+        # conclusion, the line under it the details.
         if phase == "failed":
             return {"title": f"❌ 失败 · {plan_id}", "color": "red"}
-        # completed + (verification passed or not — wrapper may not
-        # have verification data) → smoke-test passed.
-        return {"title": f"⚪ 空 plan · {plan_id}", "color": "green"}
+        return {
+            "title": f"⏸ {_phase_wording('stopped')} · {plan_id}",
+            "color": "orange",
+        }
+    if phase == "completed":
+        # A plan with no tasks is the smoke-test case — the empty-plan
+        # label says so, and it is worth more than 「已完成」.
+        if total == 0:
+            return {"title": f"⚪ 空 plan · {plan_id}", "color": "green"}
+        # A live execution outranks the phase: the plan's phase was
+        # stamped ``completed`` the instant its repair round was
+        # dispatched, and the operator is watching that round now.
+        if execution_in_flight:
+            return {
+                "title": f"🔧 修复执行中 · {plan_id}{_round_suffix}",
+                "color": "blue",
+            }
+        # 2026-12-27: a verification verdict that says the plan FAILED
+        # is never masked by 「已完成」.  The execution did finish — that
+        # is a fact — but the plan did not pass, and a card that says
+        # 「✅ 已完成」 above a failed verification says the opposite of
+        # what happened.  (The ``passed`` verdict is the other way
+        # round: it is the state BEFORE the finishing stage, and a plan
+        # that has finished says what it is done with — see below.)
+        if verification_status in ("failed", "loop_stopped"):
+            # 2026-09-19: the max-rounds label is more specific than the
+            # generic failure label and comes first — a loop that hit
+            # its cap is SUSPENDED, not failed, and the operator has to
+            # know it is waiting for ``/reset_rounds``.
+            if stop_reason == "max_rounds_reached":
+                return {
+                    "title": f"⏹ 循环停止(round 已达上限)· {plan_id}",
+                    "color": "red",
+                }
+            return {"title": f"❌ 验证失败 · {plan_id}", "color": "red"}
+        if finished >= total:
+            if failed_n > 0:
+                # 2026-12-27: orange, not green.  A plan with failed
+                # tasks is not a clean finish, and a green
+                # 「已完成（N 个失败）」 is what an operator reads as
+                # "done, and the N do not matter".
+                return {
+                    "title": f"⚠️ 已完成（{failed_n} 个失败） · {plan_id}",
+                    "color": "orange",
+                }
+            return {"title": f"✅ 已完成 · {plan_id}", "color": "green"}
+        # The phase says done, the counts say otherwise.  Two shapes,
+        # and the card names which one it is:
+        #   * pending tasks remain → the dispatcher exited before
+        #     draining the DAG (upstream blocked);
+        #   * a task is still marked running → the server died with
+        #     one in flight (execution interrupted);
+        #   * neither → the counts do not add up, and the plan is
+        #     broken.
+        if pending_n > 0:
+            return {
+                "title": f"⏸ 暂停（上游阻塞） · {plan_id}",
+                "color": "orange",
+            }
+        if in_progress_n > 0:
+            return {
+                "title": f"⏸ 暂停（执行中断） · {plan_id}",
+                "color": "orange",
+            }
+        return {"title": f"❌ 失败 · {plan_id}", "color": "red"}
 
-    # 3. Verification terminal — strongest signal of plan outcome.
+    # 2b. The verification window's own terminal verdicts.  A stale
+    #     ``running`` may not turn a finished round back into
+    #     「🔄 验证中」 — the body would say 「验证通过（verification_
+    #     passed）」 underneath it.
+    if phase in _VERIFICATION_TERMINAL_PHASES:
+        if phase == "verification_passed":
+            if not post_processing_seen:
+                return {"title": f"✅ 验证通过 · {plan_id}", "color": "green"}
+            # 2026-11-30: 收尾跑过的计划不再说「验证通过」—— 那是收尾
+            # **之前**的状态，一张说它的卡片会把操作者带回计划已经离开
+            # 的阶段。计划此刻停在「验证通过」这一步，所以落回下面
+            # 的基础相位标签：相位原值仍然说得出它是什么。
+        if phase == "verification_failed":
+            return {"title": f"❌ 验证失败 · {plan_id}", "color": "red"}
+        # A max-rounds stop is its own verdict — the operator has to
+        # know the loop is suspended, not that it failed.
+        if stop_reason == "max_rounds_reached":
+            return {
+                "title": f"⏹ 循环停止(round 已达上限)· {plan_id}",
+                "color": "red",
+            }
+        return {"title": f"⏹ 循环停止 · {plan_id}", "color": "red"}
+
+    # 3. Verification terminal — the strongest signal of plan outcome.
     # 2026-09-11 (header staleness): only
     # honor the verification verdict when execution is NOT currently
     # in flight. Previously a plan that had been verified once (so
@@ -1239,30 +1587,25 @@ def _resolve_header(
     # 2026-09-23 to be narrowed to a single branch. It now comes from the
     # snapshot, which reads the same record the watchdog and
     # ``/api/system/active`` read.
-    execution_in_flight = status.execution_in_flight
-
-    # 2026-11-30: 「✅ 验证通过」 is the state BEFORE the finishing
-    # stage, so it belongs to a plan that has not entered it.  Two
-    # guards say so:
     #
-    # * ``phase == "completed"`` — the plan is done, and the card says
-    #   what it is done with: 「✅ 收尾成功」 (finished by the finishing
-    #   stage) or 「✅ 已完成」 (finished without one).  Before this,
-    #   a plan that the finishing stage had closed printed
-    #   「✅ 验证通过」 — the card walked the operator backwards.
-    # * ``post_processing_seen`` — the plan's phase ledger says the
-    #   finishing stage ran for it, so its verification verdict is not
-    #   the plan's outcome any more.
-    if (
-        verification_status == "passed"
-        and not execution_in_flight
-        and phase != "completed"
-        and not post_processing_seen
-    ):
+    # 2026-11-30: 「✅ 验证通过」 is the state BEFORE the finishing
+    # stage, so it belongs to a plan that has not entered it.  The
+    # finishing branch above already took that plan; what is left here
+    # is the guard that a plan whose phase ledger says the finishing
+    # stage ran does not say 「验证通过」 any more.
+    #
+    # 2026-12-27: these branches are reached only where the PHASE has not
+    # already had the last word — the terminal execution phases and the
+    # verification terminal phases both returned above.  A plan in the
+    # execution window with a terminal verification verdict still lands
+    # here, and that is deliberate: a plan whose verification FAILED must
+    # not be announced as 「✅ 已完成」 (see the ``completed`` branch
+    # above, which took the terminal-verdict case first).
+    if verification_status == "passed" and not execution_in_flight and not post_processing_seen:
         return {"title": f"✅ 验证通过 · {plan_id}", "color": "green"}
     # 2026-09-19: the "⏹ 循环停止" check moved ABOVE the generic
-    # failed/loop_stopped branch. It used to sit below it, where it was
-    # unreachable — a max-rounds stop always reports
+    # failed/loop_stopped branch. It used to sit below it, where it
+    # was unreachable — a max-rounds stop always reports
     # ``verification_status == "loop_stopped"``, so the generic branch
     # always won and this label never rendered. It only became visible
     # once ``stop_reason`` actually reached the card (see
@@ -1273,18 +1616,19 @@ def _resolve_header(
             "title": f"⏹ 循环停止(round 已达上限)· {plan_id}",
             "color": "red",
         }
-    if verification_status in ("failed", "loop_stopped") and not execution_in_flight:
+    # 2026-12-28: a loop that STOPPED did not fail.  The two verdicts
+    # said the same thing on the card — 「❌ 验证失败」 for a plan whose
+    # operator stopped the loop — while the 「📍 当前状态」 line under
+    # it said 「⏹ 循环停止」.  One card, one conclusion: the stopped
+    # loop says so.
+    if verification_status == "loop_stopped" and not execution_in_flight:
+        return {"title": f"⏹ 循环停止 · {plan_id}", "color": "red"}
+    if verification_status == "failed" and not execution_in_flight:
         return {"title": f"❌ 验证失败 · {plan_id}", "color": "red"}
     if verification_status == "partial" and not execution_in_flight:
         return {"title": f"⚠️ 部分通过 · {plan_id}", "color": "orange"}
 
     # 4. Verification active — header shows the active sub-stage.
-    _effective_max = max_rounds or 0
-    _round_suffix = (
-        f" round {verification_round}/{_effective_max}"
-        if verification_round and _effective_max
-        else ""
-    )
     if phase == "verification_repairing":
         return {
             "title": f"🔧 正在生成修复任务 · {plan_id}{_round_suffix}",
@@ -1333,22 +1677,23 @@ def _resolve_header(
     # snapshot locally. ``execution_in_flight`` is False in exactly those
     # same degraded paths, so they keep the old header, while a real
     # serving process with a live repair round gets the truthful one.
-    if (
-        phase in VERIFICATION_PHASES or verification_status in (
-            "running", "in_progress",
-        )
-    ) and not execution_in_flight:
+    #
+    # 2026-12-27: and only when the plan is actually IN the verification
+    # chain — a cached ``verification_status=running`` may not put a
+    # 「🔄 验证中」 header above a body that says 「执行中」 or
+    # 「失败」.  That mismatch is the whole bug this change removes.
+    # A caller with NO phase at all (the legacy shims) keeps the old
+    # behaviour: the verification columns are all it has.
+    _verification_active = (
+        phase in VERIFICATION_PHASES
+        if phase
+        else verification_status in ("running", "in_progress")
+    )
+    if _verification_active and not execution_in_flight:
         return {
             "title": f"🔄 验证中 · {plan_id}{_round_suffix}",
             "color": "blue",
         }
-
-    # 2b. Empty plan in mid-plan state (e.g. interview) — show base
-    # phase label, NOT "⚪ 空 plan". This is the regression case
-    # pinned by ``test_total_zero_interview_shows_base_phase_label``.
-    if total == 0:
-        # Fall through to base phase label below.
-        pass
 
     # 4b. A repair round is executing. Reached whenever an execution is
     # live and the plan has already been verified at least once —
@@ -1369,65 +1714,7 @@ def _resolve_header(
             "color": "blue",
         }
 
-    # 5. Execution terminal — decide by counts and stopped-early.
-    #
-    # 2026-09-17 (schema v5): the condition used to be
-    # ``phase in ("failed", "completed") or stage == "terminal_failed"``
-    # — the second clause existed because the routing column could read
-    # ``terminal_failed`` while ``current_phase`` still said
-    # ``verification_running`` (the split-brain this collapse removes).
-    # ``terminal_failed`` projected from four phases, so the faithful
-    # one-column translation is that four-element set spelled out.
-    # ``verification_passed`` is deliberately NOT included: it projected
-    # from ``terminal_done``, which this branch never matched, and it has
-    # its own base label ("✅ 验证通过").
-    if phase in (
-        "failed", "completed", "stopped",
-        "verification_failed", "verification_loop_stopped",
-    ):
-        completed_n = tasks_info.get("completed", 0) or 0
-        failed_n = tasks_info.get("failed", 0) or 0
-        in_progress_n = tasks_info.get("in_progress", 0) or 0
-        pending_n = tasks_info.get("pending", 0) or 0
-        finished = completed_n + failed_n + (tasks_info.get("skipped", 0) or 0)
-        if finished >= total:
-            if failed_n == 0:
-                return {"title": f"✅ 已完成 · {plan_id}", "color": "green"}
-            return {
-                "title": f"⚠️ 已完成（{failed_n} 个失败） · {plan_id}",
-                "color": "green",
-            }
-        # 2026-09-23: a live execution outranks a terminal phase — but
-        # only on THIS branch. Every branch above already consults
-        # ``execution_in_flight``; this one did not, so a plan whose
-        # phase had been stamped ``completed`` while its repair round was
-        # starting rendered "⏸ 暂停（上游阻塞）" next to the ⏳ for that
-        # very round — a live plan showed exactly that split state.
-        #
-        # The guard applies to the whole branch, ``in_progress``
-        # included. The first cut of this fix had to stop short of
-        # that: ``execution_in_flight`` was a task-count proxy, so it
-        # reduced to ``in_progress > 0`` here, and guarding on it made
-        # "⏸ 暂停（执行中断）" unreachable — a label that covers the real
-        # case "the server died with tasks stuck at ``in_progress``".
-        # With liveness read from the execution record instead of
-        # guessed from counts the two cases are finally separable: a
-        # dead executor is not in flight and keeps the interrupted
-        # label.
-        if execution_in_flight:
-            return {
-                "title": f"🔧 修复执行中 · {plan_id}{_round_suffix}",
-                "color": "blue",
-            }
-        # Pending or in_progress remain → dispatcher exited before
-        # draining the DAG.
-        if pending_n > 0:
-            return {"title": f"⏸ 暂停（上游阻塞） · {plan_id}", "color": "orange"}
-        if in_progress_n > 0:
-            return {"title": f"⏸ 暂停（执行中断） · {plan_id}", "color": "orange"}
-        return {"title": f"❌ 失败 · {plan_id}", "color": "red"}
-
-    # 6. Mid-plan — base phase label, from the ONE table.
+    # 5. Mid-plan — base phase label, from the ONE table.
     #
     # The card keeps no copy of the wording: the label comes from
     # ``plan_state.phase_label``.  A phase the table does not know has
@@ -1617,9 +1904,26 @@ def _verification_sections(
     progress: Optional[Dict[str, Any]],
     is_terminal: bool,
     status: PlanStatus = None,
+    *,
+    verification_in_flight: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
-    """Render the verification sub-sections (grouped under the "🔍
-    verification 状态" header) from ``/api/verification/{id}/progress``.
+    """Render the verification sub-sections from ``/api/verification/{id}/progress``.
+
+    2026-12-27: the standalone 「🔍 verification 状态」 heading and the
+    「🔄 当前轮次：round N/M（status = …）」 line are GONE.  Both said
+    what the header already says — the card stated the same fact three
+    times (header, round line, progress bar) and the operator read the
+    three copies instead of the one that mattered.  The header carries
+    the verdict; this function carries the evidence.
+
+    ``verification_in_flight`` says whether a verification round is
+    running RIGHT NOW.  ``None`` means "not known" — the legacy callers
+    that pass a payload without a snapshot keep the old behaviour.
+    ``False`` means the round is not running, and the sections that
+    present a round as live (the VP being verified, the parallel VPs,
+    the recently finished VPs, the failed VPs) are NOT rendered: a
+    plan's leftover verification payload must not be shown as if a
+    round were in flight.
 
     Returns ``[]`` when ``progress`` is None — never rendered for
     plans that have never run verification. The caller decides whether
@@ -1637,6 +1941,26 @@ def _verification_sections(
         return []
     elements: List[Dict[str, Any]] = []
 
+    # Is a verification round running RIGHT NOW?  ``None`` (not known)
+    # keeps the legacy behaviour — the caller that cannot tell does not
+    # get a card that hides its evidence.
+    round_live = (
+        True if verification_in_flight is None else bool(verification_in_flight)
+    )
+    # Does the verification have EVIDENCE to show?  2026-12-28: only a
+    # round that is running RIGHT NOW.  A round that has ENDED leaves
+    # its verdicts behind — the recently finished VPs, the failed VPs,
+    # the skipped ones — and the card used to present them as this
+    # round's results.  On the live payloads (2026-12-28) that is what
+    # a stopped plan's card looked like: 「📜 最近完成的 VP」 and
+    # 「❌ 失败 VP (3)」 about a round nobody was running.
+    #
+    # The record the card keeps for a round that is NOT running is the
+    # verdict itself — the header, the progress bar and the ♻️ reuse
+    # judgement.  The evidence lists are the round's business, and a
+    # round that is not running has no business on a card.
+    has_record = round_live
+
     # 2026-09-11 plan v12: surface the verification round (1/N, 2/N, …)
     # at the top of the verification section so the operator knows which
     # repair-cycle they're on. Before this the round number only
@@ -1650,43 +1974,20 @@ def _verification_sections(
     # so the distinction from a live "🔄 当前轮次" is obvious.
     # (The repair_tasks list that used to be rendered alongside this
     # line moved out of the card entirely — see the note below.)
+    # 2026-12-27: the 「🔄 当前轮次：round N/M（status = …）」 line is
+    # GONE, and so is its 「📋 历史轮次」 twin.  Both repeated what the
+    # header already said — the card stated the round three times
+    # (header, round line, progress bar) and the operator read the
+    # three copies instead of the one that mattered.  The header
+    # carries the verdict, the bar carries the counts; the round line
+    # carried neither.
+    #
+    # The round counter itself is not lost: the header says
+    # 「round N/M」 while a round is running, and the 「♻️ 复用判断」
+    # line below names the round it judged.
     v_round = progress.get("verification_round") or 0
     v_max_rounds = progress.get("max_rounds") or 0
     v_status_str = (progress.get("verification_status") or "").lower()
-    if v_round and v_max_rounds and not is_terminal:
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md",
-                "content": f"**🔄 当前轮次：round {v_round}/{v_max_rounds}**"
-                            f"（status = `{v_status_str or 'pending'}`）"}}
-        )
-        elements.append({"tag": "hr"})
-    elif v_round and not is_terminal:
-        # Max rounds unknown — fall back to just round N.
-        round_line = f"**🔄 当前轮次：round {v_round}**"
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md", "content": round_line}}
-        )
-        elements.append({"tag": "hr"})
-    elif v_round and is_terminal:
-        # 2026-09-12 plan v14: historical round summary so the
-        # operator can see which round concluded with the current
-        # verification status. Without this line the historical
-        # section was empty for plans where the live endpoint's
-        # vps / counts / repair_tasks lists had been flushed.
-        if v_max_rounds:
-            round_line = (
-                f"**📋 历史轮次：round {v_round}/{v_max_rounds}**"
-                f"（status = `{v_status_str or 'unknown'}`）"
-            )
-        else:
-            round_line = (
-                f"**📋 历史轮次：round {v_round}**"
-                f"（status = `{v_status_str or 'unknown'}`）"
-            )
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md", "content": round_line}}
-        )
-        elements.append({"tag": "hr"})
 
     # 2026-12-22: the round's **cross-round reuse judgement** — how many
     # verification points it took from the previous round and how many it
@@ -1747,9 +2048,14 @@ def _verification_sections(
     # the operator never has to guess what the progress bar is
     # measuring. ``current_vp`` is populated by the progress endpoint
     # whenever a VP is mid-flight (re-running VPs included).
+    #
+    # 2026-12-27: only while a round is actually running.  The
+    # endpoint keeps the last ``current_vp`` it saw, so a plan whose
+    # verification has since ended still carries one — and the card
+    # said 「🔄 正在验证」 about a round that was over.
     current_vp = progress.get("current_vp")
-    if isinstance(current_vp, dict) and current_vp.get("id"):
-        cv_title = (current_vp.get("title") or "").strip()
+    if round_live and isinstance(current_vp, dict) and current_vp.get("id"):
+        cv_title = _cut((current_vp.get("title") or "").strip(), MAX_TITLE_CHARS)
         cv_started = (current_vp.get("started_at") or "").strip()
         cv_line = f"**🔄 正在验证：`[{current_vp['id']}]`** {cv_title}"
         if cv_started:
@@ -1758,7 +2064,7 @@ def _verification_sections(
             {"tag": "div", "text": {"tag": "lark_md", "content": cv_line}}
         )
         elements.append({"tag": "hr"})
-    else:
+    elif round_live:
         # No VP is in flight, so ``current_vp`` is None — but the round
         # is not idle: it is planning, judging, or summarizing. The
         # ``activity`` label says which, and names the VP under
@@ -1780,12 +2086,16 @@ def _verification_sections(
     # that list is empty — a pure-split round produces no repair tasks,
     # so without this block the round reads as a silent no-op on the
     # card, with nothing saying which VPs were split or why.
+    #
+    # 2026-12-27: capped like every other list on the card, and it is
+    # a statement about the round — so it renders only while a round
+    # is running.
     vp_splits = progress.get("vp_splits") or []
-    if isinstance(vp_splits, list) and vp_splits:
+    if round_live and isinstance(vp_splits, list) and vp_splits:
         sp_lines: List[str] = [
             f"**🔀 已拆分 VP ({len(vp_splits)})：**"
         ]
-        for sp in vp_splits:
+        for sp in vp_splits[:MAX_ROWS_FAILED_VPS]:
             if not isinstance(sp, dict):
                 continue
             parent = sp.get("vp_id", "")
@@ -1829,16 +2139,16 @@ def _verification_sections(
     # guidance block below — this removed a duplicate rendering, not
     # the data.
 
-    # 2026-09-11: the overall VP progress
-    # bar is rendered FIRST in the verification section, mirroring
-    # the execution task summary bar's position at the top of the
-    # execution section. Symmetric layout: both bars sit directly
-    # under their section header so the operator reads top-to-bottom:
-    # section header → progress bar → detail sections (in-progress /
-    # layer / recent VPs / failed VPs). Terminal plans no longer
-    # render the redundant "📈 总结" line — the bar already shows
-    # completed/failed/skipped counts in the non-zero suffix.
-
+    # 2026-09-11: the overall VP progress bar is rendered FIRST in the
+    # verification section.
+    #
+    # 2026-12-27: it is renamed 「📊 验证进度」 and it is the ONE bar on
+    # the card.  The card used to carry two progress bars at once — the
+    # task bar (「📋 任务执行状态」) and this one — which is how an
+    # operator could not tell which half of the plan the card was
+    # about.  The window (see :func:`_card_window`) now decides which
+    # bar is on the card: the verification window carries this one, the
+    # execution window carries the task bar, and never both.
     overall = _compute_overall_vp_progress(progress)
     if overall is not None and overall["total"] > 0:
         pct = overall["pct"]
@@ -1856,7 +2166,7 @@ def _verification_sections(
         # in a zero digit (10, 20, 30, 70 …) is still shown.
         non_zero = _non_zero_count_chips(status_bits)
         line = (
-            f"**📈 总进度：**{bar} {pct}% "
+            f"**📊 验证进度：**{bar} {pct}% "
             f"({overall['done']}/{overall['total']})　"
             f"{'　'.join(non_zero)}"
         )
@@ -1865,42 +2175,18 @@ def _verification_sections(
         )
         elements.append({"tag": "hr"})
 
-    if not is_terminal:
-        layer_summaries = progress.get("layer_summaries") or {}
-        layer_lines: List[str] = []
-        for layer_key in ("L1", "L2", "L3"):
-            ls = layer_summaries.get(layer_key)
-            if not ls:
-                continue
-            ltotal = ls.get("total", 0) or 0
-            lcompleted = ls.get("completed", 0) or 0
-            lfailed = ls.get("failed", 0) or 0
-            lskipped = ls.get("skipped", 0) or 0
-            lin_progress = ls.get("in_progress", 0) or 0
-            if ltotal > 0:
-                pct = int(lcompleted / ltotal * 100)
-                bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
-            else:
-                bar = "░" * 10
-                pct = 0
-            bits = [
-                (lcompleted, f"✅{lcompleted}"),
-                (lfailed, f"❌{lfailed}"),
-                (lskipped, f"⏭{lskipped}"),
-                (lin_progress, f"⏳{lin_progress}"),
-            ]
-            layer_lines.append(
-                f"- **{layer_key}**: {bar} {pct}% ({lcompleted}/{ltotal})　"
-                f"{'　'.join(_non_zero_count_chips(bits))}"
-            )
-        if layer_lines:
-            elements.append(
-                {"tag": "div", "text": {"tag": "lark_md",
-                                        "content": "**📊 层级进度：**\n" + "\n".join(layer_lines)}}
-            )
-            elements.append({"tag": "hr"})
+    # 2026-12-27: the 「📊 层级进度」 block (one bar per layer, L1/L2/L3)
+    # is GONE.  A card may carry ONE progress bar, and this was a
+    # second set of them: the same counts, split three ways, on top of
+    # the bar above.  The per-layer breakdown still lives in the
+    # verification payload the card is built from.
 
-    if not is_terminal:
+    # 2026-12-28: the VPs that are running RIGHT NOW — a list about a
+    # live round, so it renders only while a round is running.  The
+    # old gate was "the plan's verification is not terminal", which
+    # let a stopped plan's card present leftovers as if they were
+    # this round's running points.
+    if round_live:
         vps_list = progress.get("vps") or []
         in_progress_vps = [
             v for v in vps_list
@@ -1912,14 +2198,22 @@ def _verification_sections(
             else:
                 heading = f"🔄 **当前并行验证 ({len(in_progress_vps)})：**"
             lines = [heading]
-            for v in in_progress_vps:
+            # 2026-12-27: at most five rows, then a count of the rest.
+            # The heading already says how many are running — the rows
+            # are for recognising them, and twenty-one of them was a
+            # page, not a card.
+            shown_vps = in_progress_vps[:MAX_ROWS_PARALLEL_VPS]
+            for v in shown_vps:
                 vid = v.get("id", "")
-                vtitle = v.get("title", "")
+                vtitle = _cut(v.get("title", ""), MAX_TITLE_CHARS)
                 vmethod = v.get("method", "")
                 vlayer = v.get("layer", "")
                 method_tag = f" `{vmethod}`" if vmethod else ""
                 layer_tag = f" ({vlayer})" if vlayer else ""
                 lines.append(f"- `[{vid}]` {vtitle}{layer_tag}{method_tag}")
+            more_vps = len(in_progress_vps) - len(shown_vps)
+            if more_vps > 0:
+                lines.append(f"- … 另有 {more_vps} 个")
             elements.append(
                 {"tag": "div", "text": {"tag": "lark_md",
                                         "content": "\n".join(lines)}}
@@ -1932,7 +2226,7 @@ def _verification_sections(
         if isinstance(v, dict) and v.get("id")
     }
     recent_done: List[Dict[str, Any]] = []
-    for entry in completed_vps[-3:]:
+    for entry in completed_vps[-MAX_ROWS_RECENT_VPS:]:
         if isinstance(entry, dict):
             recent_done.append(entry)
         else:
@@ -1943,11 +2237,16 @@ def _verification_sections(
                 "method": vmeta.get("method", ""),
                 "layer": vmeta.get("layer", ""),
             })
-    if recent_done:
+    # 2026-12-27: the recently finished VPs are a statement about a
+    # round — a running one or one that ended.  They are NOT shown for a
+    # verification that never ran: the payload only carries leftovers
+    # from an older round, and presenting those as this round's results
+    # is the stale-data trap this guard closes.
+    if recent_done and has_record:
         lines = ["📜 **最近完成的 VP：**"]
         for vp in recent_done:
             vid = vp.get("id", "")
-            vtitle = vp.get("title", "")
+            vtitle = _cut(vp.get("title", ""), MAX_TITLE_CHARS)
             vmethod = vp.get("method", "")
             vlayer = vp.get("layer", "")
             method_tag = f" `{vmethod}`" if vmethod else ""
@@ -1993,7 +2292,13 @@ def _verification_sections(
     # scheduler page's plan-detail panel) names them the same way. The
     # wording below is unchanged.
     failed_vp_rows = _failed_vp_rows(progress)
-    if failed_vps:
+    # 2026-12-27: the failed VPs are the evidence of the round — a
+    # running one or one that ended (the card says which).  They are
+    # NOT shown for a verification that never ran: the payload only
+    # carries leftovers from an older round.  At most three rows: the
+    # count in the heading says how many there are, and the full list
+    # lives in the verification report the card points at.
+    if failed_vps and has_record:
         n = len(failed_vps)
         heading = (
             f"**❌ 失败 VP ({n})：**" if n > 1
@@ -2002,9 +2307,9 @@ def _verification_sections(
         elements.append(
             {"tag": "div", "text": {"tag": "lark_md", "content": heading}}
         )
-        for entry, row in zip(failed_vps, failed_vp_rows):
+        for entry, row in list(zip(failed_vps, failed_vp_rows))[:MAX_ROWS_FAILED_VPS]:
             fid = row["id"]
-            ftitle = row["title"]
+            ftitle = _cut(row["title"], MAX_TITLE_CHARS)
             # The method / layer / reason still come from the entry
             # itself (a dict carries them) or from the canonical
             # ``vps_index_fail`` dict built above (a bare id does not).
@@ -2046,8 +2351,12 @@ def _verification_sections(
                                f"{method_tag}{verdict_tag}"}}
             )
             if reason:
-                short_reason = reason[:400]
-                if len(reason) > 400:
+                # 2026-12-27: the quote is cut to 120 characters.  A
+                # 400-character excerpt is a page, and the card is a
+                # glance; the full evidence is one click away in the
+                # verification report named at the end of the section.
+                short_reason = _cut(reason, MAX_REASON_CHARS)
+                if len(reason) > MAX_REASON_CHARS:
                     short_reason += " …(详见 verification_report.json)"
                 elements.append(
                     {"tag": "div", "text": {"tag": "lark_md",
@@ -2059,23 +2368,24 @@ def _verification_sections(
         )
 
     skipped_vps = progress.get("skipped_vps") or []
-    if skipped_vps:
+    if skipped_vps and has_record:
         vps_index_skip = {
             v.get("id"): v
             for v in (progress.get("vps") or [])
             if isinstance(v, dict) and v.get("id")
         }
         s_lines = ["**⏭ 跳过 VP：**"]
-        for entry in skipped_vps:
+        # 2026-12-27: at most three rows, titles cut, reasons cut.
+        for entry in skipped_vps[:MAX_ROWS_SKIPPED_TASKS]:
             if isinstance(entry, dict):
                 sid = entry.get("id", "")
-                stitle = entry.get("title", "")
+                stitle = _cut(entry.get("title", ""), MAX_TITLE_CHARS)
                 smethod = entry.get("method", "")
                 slayer = entry.get("layer", "")
             else:
                 vmeta = vps_index_skip.get(entry, {}) if isinstance(entry, str) else {}
                 sid = entry
-                stitle = vmeta.get("title", "")
+                stitle = _cut(vmeta.get("title", ""), MAX_TITLE_CHARS)
                 smethod = vmeta.get("method", "")
                 slayer = vmeta.get("layer", "")
             method_tag = f" `{smethod}`" if smethod else ""
@@ -2087,8 +2397,8 @@ def _verification_sections(
             else:
                 sreason = (vps_index_skip.get(sid, {}).get("actual_result") or "").strip()
             if sreason:
-                short_sreason = sreason[:400]
-                if len(sreason) > 400:
+                short_sreason = _cut(sreason, MAX_REASON_CHARS)
+                if len(sreason) > MAX_REASON_CHARS:
                     short_sreason += " …(详见 verification_report.json)"
                 s_lines.append(f"    ↳ {short_sreason}")
         elements.append(
@@ -2104,6 +2414,30 @@ def _verification_sections(
     # information as the "通过 X 失败 Y 跳过 Z 总计 N" text line.
     # Symmetric with execution: the execution task summary bar
     # does not have a matching summary text line either.
+
+    elements.extend(
+        _stuck_state_guidance(progress, is_terminal, status)
+    )
+
+    return elements
+
+
+def _stuck_state_guidance(
+    progress: Optional[Dict[str, Any]],
+    is_terminal: bool,
+    status: Optional["PlanStatus"],
+) -> List[Dict[str, Any]]:
+    """The operator's recovery path for a plan that is stuck.
+
+    2026-12-27: this block used to live at the end of
+    :func:`_verification_sections`, which made it a casualty of the
+    window split — a plan whose phase is ``failed`` sits in the
+    EXECUTION window, and the operator lost the 「🔧 解锁指令」 that
+    says how to unstick it.  The recovery path belongs to the PLAN, not
+    to the verification window, so it is rendered from the card builder
+    whichever window the plan is in.
+
+    Returns ``[]`` when the plan is not stuck.
 
     # 2026-09-12: when the plan is in a stuck terminal state the operator needs
     # to know WHAT blocked them and WHAT to do next. Without this
@@ -2132,6 +2466,8 @@ def _verification_sections(
     # one-column spelling (and it subsumes the old
     # ``current_phase == "failed" and verif_status == "failed"`` clause,
     # which was the half-fix for the same split-brain).
+    """
+    elements: List[Dict[str, Any]] = []
     if is_terminal and (progress or status is not None):
         current_phase = status.phase if status is not None else ""
         # The verdict comes from the section's own payload first. The
@@ -2158,36 +2494,20 @@ def _verification_sections(
         )
         if is_terminal_failed or is_max_rounds_hit:
             guidance_lines: List[str] = []
-            # 2026-09-12: operators
-            # saw "round 1" in the card but the operator-guidance
-            # block declared "stuck at terminal_failed" — without
-            # surfacing WHAT actually happened in round 1 (which VPs
-            # failed, whether orchestrator tried to generate repair
-            # tasks, what ``stop_reason`` was set), the diagnosis is
-            # opaque. Make the cause visible inline.
+            # 2026-12-28: this block says HOW to unstick the plan.  It
+            # used to also narrate the round — the 「📍 当前轮次 round
+            # N/M 已结束」 line, the failed-VP list and the queued
+            # repair-task ids — and the narration is what pushed the
+            # live cards past their budget (one of them carried 150
+            # repair ids on one line).  The round is the header's
+            # business, the VPs are the round's own business (and a
+            # round that is not running shows none of them — see
+            # :func:`_verification_sections`), and the task list is
+            # the execution window's business.  What stays is what the
+            # operator needs to ACT: why it stopped, that it is stuck,
+            # and the two commands.
             #
-            # 1. Distinguish "round in progress" from "round finished
-            #    and recorded failed" — the round counter alone is
-            #    ambiguous because verification_status='failed'
-            #    coexists with verification_round=1.
-            v_round = (
-                progress.get("verification_round")
-                or status.verification_round or 0
-            )
-            v_max = (
-                progress.get("max_rounds")
-                or status.verification_max_rounds or 0
-            )
-            if v_round:
-                round_phrase = (
-                    f"round {v_round}/{v_max}" if v_max else f"round {v_round}"
-                )
-                guidance_lines.append(
-                    f"_📍 当前轮次 {round_phrase} **已结束**（"
-                    f"`status={verif_status or 'unknown'}`），"
-                    f"不是正在跑——下面是这一轮记录到的失败原因。_"
-                )
-            # 2. Surface ``stop_reason`` so the operator understands the
+            # 1. Surface ``stop_reason`` so the operator understands the
             #    branch that triggered terminal_failed.
             if verif_stop:
                 guidance_lines.append(
@@ -2199,67 +2519,30 @@ def _verification_sections(
                 )
             if is_terminal_failed:
                 guidance_lines.append(
-                    "**⛔ 计划已卡在 `terminal_failed` — 验证链完全停止，**"
-                    "需要人工介入。"
+                    "**⛔ 计划已卡在 `terminal_failed`，需要人工介入。**"
                 )
             else:
                 guidance_lines.append(
-                    "**⛔ 验证循环已停止（达到 max_rounds 上限）—**"
+                    "**⛔ 验证循环已停止（达到 max_rounds 上限），**"
                     "需要人工介入。"
                 )
-            # 3. Pull failed VPs (titles from the canonical vps index,
-            #    NOT bare ids — same fix as the ❌ failed VPs section
-            #    above) so the operator sees which VPs blocked the
-            #    chain without scrolling.
-            failed_vps_for_guidance = progress.get("failed_vps") or []
-            if failed_vps_for_guidance:
-                vps_index_for_guidance = {
-                    v.get("id"): v
-                    for v in (progress.get("vps") or [])
-                    if isinstance(v, dict) and v.get("id")
-                }
-                fpv_lines: List[str] = ["_📌 本轮失败 VP（标题）：_"]
-                for entry in failed_vps_for_guidance:
-                    if isinstance(entry, dict):
-                        fid = entry.get("id", "")
-                        ftitle = entry.get("title", "")
-                    else:
-                        fid = entry if isinstance(entry, str) else ""
-                        ftitle = vps_index_for_guidance.get(fid, {}).get("title", "")
-                    line = f"- `{fid}`"
-                    if ftitle:
-                        line += f" — {ftitle[:60]}"
-                    fpv_lines.append(line)
-                guidance_lines.append("\n".join(fpv_lines))
-            # Repair tasks line: tell the operator what the executor
-            # WOULD have run if max_rounds had not been hit. Pull from
-            # the synthesised verification_history that the caller
-            # passed via ``progress`` (it carries ``repair_tasks``).
-            queued_repairs = progress.get("repair_tasks") or []
-            if queued_repairs:
-                ids = [rt.get("id") for rt in queued_repairs
-                       if isinstance(rt, dict) and rt.get("id")]
-                if ids:
-                    guidance_lines.append(
-                        f"已生成的修复任务（待执行）：`{', '.join(ids)}`"
-                    )
             # Recovery commands — match the canonical endpoints so
-            # operators can copy-paste without guessing the route.
+            # operators can copy-paste without guessing the route.  The
+            # endpoint carries the meaning, so the trailing clause
+            # only repeats it — and the card is a glance.
             guidance_lines.append("**🔧 解锁指令（二选一）：**")
             if is_max_rounds_hit:
                 guidance_lines.append(
                     "- 重置轮次并重试：`POST /api/verification/{plan_id}/reset_rounds`"
-                    " — 把当前轮次计数重置回 1（`max_rounds` 上限不可改），"
-                    "下一轮自动重跑"
+                    "（轮次计数归 1，下一轮自动重跑）"
                 )
             else:
                 guidance_lines.append(
                     "- 重跑验证：`POST /api/verification/{plan_id}/reset_rounds`"
-                    " — 重新跑一次 verification 链"
                 )
             guidance_lines.append(
                 "- 接受失败：`POST /api/plan/{plan_id}/accept_failure`"
-                " — 关闭 plan（仅在确认无需继续修复时使用）"
+                "（仅在确认无需继续修复时使用）"
             )
             guidance_lines.append(
                 "_完整 endpoint 见 `/api/system/endpoints` 路由表；"
@@ -2341,14 +2624,21 @@ def _failed_task_rows(
             title = t.get("title") or f"Task {tid} (DB-only)"
         else:
             title = t.get("title") or "未知任务"
+        # 2026-12-27: the title in a row is the DISPLAYED title, cut to
+        # MAX_TITLE_CHARS — the card and the plan-detail panel must not
+        # disagree about how much of it is shown.
+        title = _cut(title, MAX_TITLE_CHARS)
         reason = (
             t.get("failure_reason")
             or _extract_failure_context(t.get("description"))
             or "未知原因"
         )
         reason = str(reason)
-        if len(reason) > 200:
-            reason = reason[:200] + "..."
+        # 2026-12-27: the reason is cut to MAX_REASON_CHARS (was 200).
+        # The card is a glance — a 200-character reason is a paragraph,
+        # and three of them are half a page.  The full reason lives in
+        # the plan's own files.
+        reason = _cut(reason, MAX_REASON_CHARS)
         # 2026-09-11: surface
         # the per-task attempt count from the runtime overlay
         # so the operator can see "tried N times before giving
@@ -2373,7 +2663,10 @@ def _failed_task_rows(
             # 字段，缺省就是空字符串（那一行一个字都不变）。
             "end_ts": str(t.get("end_ts") or ""),
         })
-    return rows
+    # 2026-12-27: at most MAX_ROWS_FAILED_TASKS rows.  A plan with ten
+    # failed tasks is a card that says nothing else; the heading counts
+    # them and the plan's own files hold the rest.
+    return rows[:MAX_ROWS_FAILED_TASKS]
 
 
 def _failed_tasks_section(
@@ -2458,7 +2751,7 @@ def _pending_tasks_block(
     ]
     if not pending_tasks:
         return None
-    pending_sorted = pending_tasks[:5]
+    pending_sorted = pending_tasks[:MAX_ROWS_PENDING_TASKS]
     more_n = len(pending_tasks) - len(pending_sorted)
     if len(pending_sorted) == 1:
         heading = "等待中的任务："
@@ -2468,9 +2761,8 @@ def _pending_tasks_block(
     items: List[Dict[str, Any]] = []
     for t in pending_sorted:
         tid = t.get("id", "")
-        title = (t.get("title") or "").strip()
-        if len(title) > 80:
-            title = title[:77] + "…"
+        # 2026-12-27: the title is cut to MAX_TITLE_CHARS (was 80).
+        title = _cut((t.get("title") or "").strip(), MAX_TITLE_CHARS)
         if title:
             lines.append(f"- `[{tid}]` {title}")
         else:
@@ -2533,7 +2825,9 @@ def _recent_completed_tasks_block(
         and t.get("status") != "in_progress"
     ]
     done_tasks.sort(key=lambda t: t.get("end_ts") or "", reverse=True)
-    done_tasks = done_tasks[:5][::-1]
+    # 2026-12-27: at most three rows (was five).  The card is a glance;
+    # the whole activity list lives in the plan's own files.
+    done_tasks = done_tasks[:MAX_ROWS_RECENT_ACTIVITY][::-1]
     if not done_tasks:
         return None
     # 2026-09-11 plan v10: renamed to "最近完成活动" so the label
@@ -2547,7 +2841,8 @@ def _recent_completed_tasks_block(
             "completed": "✅", "failed": "❌",
             "skipped": "⏭",
         }.get(status, "•")
-        title = t.get("title", "")
+        # 2026-12-27: the title is cut to MAX_TITLE_CHARS (was unbounded).
+        title = _cut(t.get("title", ""), MAX_TITLE_CHARS)
         # 2026-12-27: 这一行什么时候结束的。成功的任务与失败的任务都在
         # 同一段里，两行的时间一比就知道「效率」问题出在哪一步。
         end_ts = str(t.get("end_ts") or "")
@@ -2612,10 +2907,11 @@ def _skipped_tasks_block(
         },
     ]
     items: List[Dict[str, Any]] = []
-    for t in skipped_tasks:
+    # 2026-12-27: at most three rows, title cut to MAX_TITLE_CHARS.
+    for t in skipped_tasks[:MAX_ROWS_SKIPPED_TASKS]:
         tid = t.get("id", "?")
         title = t.get("title") or "未知任务"
-        display_title = title if len(title) <= 80 else title[:80] + "..."
+        display_title = _cut(title, MAX_TITLE_CHARS)
         # 2026-12-27: 跳过的任务也带结束时间 —— 跳过的原因值得看，它
         # 是什么时候被跳过的同样值得看。
         end_ts = str(t.get("end_ts") or "")
@@ -2692,13 +2988,12 @@ def _execution_sections(
         lines = [heading]
         for t in in_progress_tasks:
             tid = t.get("id", "")
-            title = (t.get("title") or "").strip()
             # 2026-09-11 plan v14: render the title when present, fall
             # back to the id only when missing (orphan RP-* / db-only
             # tasks). Without the fallback the entire section was
             # silently dropped (filter required truthy title).
-            if len(title) > 80:
-                title = title[:77] + "…"
+            # 2026-12-27: the cut is MAX_TITLE_CHARS (was 80).
+            title = _cut((t.get("title") or "").strip(), MAX_TITLE_CHARS)
             if title:
                 line = f"- `[{tid}]` {title}"
             else:
@@ -2771,6 +3066,8 @@ def build_card(
     *,
     verification_body_only: Optional[Dict[str, Any]] = None,
     now: Optional[float] = None,
+    verification_in_flight: Optional[bool] = None,
+    window: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the single, complete Feishu card for a plan.
 
@@ -2807,6 +3104,17 @@ def build_card(
         is the clock the plan's runtime is measured against, and it is
         an argument on purpose: two renderings of the same snapshot
         must report the same duration.
+      * ``verification_in_flight`` (2026-12-27): whether a verification
+        round is running RIGHT NOW.  ``True`` / ``False`` is the
+        server's liveness record, and it decides whether the card shows
+        the sections that present a round as live.  ``None`` means the
+        caller holds no such record, and the verification payload's own
+        status answers it then.
+      * ``window`` (2026-12-27): which window the CALLER asked for —
+        ``"verification"`` or ``"execution"``.  It is the answer for a
+        caller that holds no phase at all (the two legacy shims know
+        which card they were asked for); a phase that IS known always
+        decides on its own.
 
     Returns a Feishu card dict (the notifier wraps it in
     ``interactive`` message type). Pure function — no I/O.
@@ -2941,20 +3249,17 @@ def build_card(
         current_activity=_activity,
         verification_activity=_v_activity,
         progress_view=progress_view,
+        # 2026-12-27: the line under the header carries the NUANCE of a
+        # terminal phase (why the plan stopped), so it needs the same
+        # counts the header read.
+        tasks_info=tasks_info,
+        execution_in_flight=bool(plan_status.execution_in_flight),
     ))
     # Separator only when the banner actually rendered — a brand-new
     # plan with no state row yet has no stage, and a dangling ``<hr>``
     # would read as a rendering bug.
     if elements:
         elements.append({"tag": "hr"})
-    elements.extend(
-        _execution_sections(
-            tasks_info,
-            execution_progress,
-            activity=_activity,
-            tasks_view=progress_view.tasks,
-        )
-    )
 
     # Pick the body section's source: live verification_progress wins,
     # fall back to verification_body_only (historical record that
@@ -2967,24 +3272,69 @@ def build_card(
         )
     ) in _VERIFICATION_TERMINAL_STATUSES
 
-    if body_verif_progress:
-        # Group separator between execution and verification bodies.
-        elements.append({"tag": "hr"})
-        # 2026-09-11: the previous code rendered the bare
-        # "🔍 verification 状态" header which made it ambiguous
-        # whether verification was live or just a historical record.
-        # Distinguish the two cases so the operator knows whether
-        # to look for in-flight VP updates or just a snapshot of
-        # the last completed round.
-        if body_is_terminal:
-            section_heading = "**🔍 verification 状态（历史）**"
-        else:
-            section_heading = "**🔍 verification 状态**"
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md",
-                                    "content": section_heading}}
+    # 2026-12-27: ONE window per card.
+    #
+    # The card used to render the execution sections AND the
+    # verification sections, side by side, with a progress bar for each
+    # and a 「🔍 verification 状态」 heading to tell them apart.  That
+    # is what made the worst card 63 lines long, and it is what let the
+    # two halves disagree: the header named one window, the body
+    # carried the other one's lists.
+    #
+    # The phase decides the window (:func:`_card_window`), so the body
+    # always shows the half that matches the header.  A verification
+    # card carries the VP progress bar and the verification lists; an
+    # execution card carries the task progress bar and the task lists.
+    #
+    # A plan in the verification window with no verification payload at
+    # all falls back to the execution window — a card that shows
+    # nothing but a status line is not a card.
+    window = _card_window(
+        unified_phase, v_status, fallback=(window or "execution")
+    )
+    if window == "verification" and not body_verif_progress:
+        window = "execution"
+
+    if window == "verification":
+        # 2026-12-27: whether a verification round is running RIGHT NOW
+        # is the server's liveness record when the caller has one.  A
+        # plan whose verification is not in flight must not show the
+        # sections that present a round as live (the VP being verified,
+        # the parallel VPs, the recently finished VPs, the failed VPs).
+        # ``None`` means the caller holds no liveness record — the
+        # payload's own status answers it then.
+        v_live = (
+            _verification_round_live(body_verif_progress)
+            if verification_in_flight is None
+            else bool(verification_in_flight)
         )
-        elements.extend(_verification_sections(body_verif_progress, body_is_terminal, plan_status))
+        elements.extend(
+            _verification_sections(
+                body_verif_progress,
+                body_is_terminal,
+                plan_status,
+                verification_in_flight=v_live,
+            )
+        )
+    else:
+        elements.extend(
+            _execution_sections(
+                tasks_info,
+                execution_progress,
+                activity=_activity,
+                tasks_view=progress_view.tasks,
+            )
+        )
+        # 2026-12-27: the recovery path is rendered in the execution
+        # window too.  It says how to unstick a plan, and a plan whose
+        # phase is ``failed`` is in the execution window — leaving the
+        # guidance inside the verification sections would have taken it
+        # away from exactly the plans that need it.
+        elements.extend(
+            _stuck_state_guidance(
+                body_verif_progress, body_is_terminal, plan_status,
+            )
+        )
 
     elements.append({"tag": "hr"})
     elements.append(
@@ -3147,6 +3497,18 @@ def build_progress_card(
         execution_progress=progress,
         verification_body_only=verification_history,
         now=now,
+        # 2026-12-27: this shim builds the EXECUTION card.  It is the
+        # answer for a caller that holds no phase at all; a phase that
+        # is known decides on its own (see :func:`_card_window`).
+        window="execution",
+        # 2026-12-27: the liveness record travels with the snapshot.
+        # A caller that brought its OWN snapshot has the server's
+        # reading; a caller that made one up from a summary has none,
+        # and the payload's own status answers it then.
+        verification_in_flight=(
+            None if plan_status is None
+            else bool(plan_status.verification_in_flight)
+        ),
     )
 
 
@@ -3213,6 +3575,18 @@ def build_verification_card(
         execution_progress={"tasks": task_progress or []},
         verification_progress=progress,
         now=now,
+        # 2026-12-27: this shim builds the VERIFICATION card.  A
+        # caller that holds no phase (the legacy shape — this shim
+        # predates the unified snapshot) still gets the verification
+        # lists; a phase that IS known decides on its own (see
+        # :func:`_card_window`).
+        window="verification",
+        # 2026-12-27: the liveness record travels with the snapshot —
+        # see :func:`build_progress_card`.
+        verification_in_flight=(
+            None if plan_status is None
+            else bool(plan_status.verification_in_flight)
+        ),
     )
 
 
@@ -3470,6 +3844,16 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "current_vp": current_vp,
         "verification_activity": verification_activity,
         "tasks_info": tasks_info,
+        # 2026-12-28: the payload's own liveness reading for the
+        # verification round — ``None`` when the payload does not carry
+        # it.  The panel renders the verification section with it, so
+        # the panel and the card show the SAME round's evidence (or
+        # the same absence of it).
+        "verification_in_flight": (
+            data.get("verification_in_flight")
+            if isinstance(data.get("verification_in_flight"), bool)
+            else None
+        ),
         # The shared view, read in the same round as everything else
         # above.  Both the lines and the sections are rendered from
         # it, so the two surfaces cannot disagree about the same plan.
@@ -3688,8 +4072,16 @@ def _verification_context_section(
         return None
     facts = _verification_facts(context)
     is_terminal = facts["status"] in _VERIFICATION_TERMINAL_STATUSES
+    # 2026-12-28: the panel renders the SAME evidence the card does.
+    # The payload's liveness reading decides (and the payload's own
+    # status answers when it carries no reading) — a round that is not
+    # running shows none of its VP evidence on either surface.
+    _v_live = context.get("verification_in_flight")
+    if _v_live is None:
+        _v_live = _verification_round_live(verification)
     elements = _verification_sections(
         verification, is_terminal, context["status"],
+        verification_in_flight=bool(_v_live),
     )
     return {
         "kind": "verification",

@@ -112,7 +112,7 @@ def test_failed_task_section_shows_task_id_and_title():
         f"Card must include the failed task title. Got: \n{text}"
     )
     assert "detect_metric_divergences" in text, (
-        f"Card must include the failure reason (truncated to 200 chars). "
+        f"Card must include the failure reason (truncated to 120 chars). "
         f"Got: \n{text}"
     )
 
@@ -171,9 +171,14 @@ def test_skipped_task_section_shows_task_id():
     assert "[5-1]" in text
 
 
-def test_failed_task_long_reason_truncated_to_200_chars():
-    """failure_reason > 200 chars must be truncated for the card."""
-    from notifications.cards import build_progress_card
+def test_failed_task_long_reason_truncated_to_120_chars():
+    """failure_reason > 120 chars must be truncated for the card.
+
+    2026-12-27: the cap is :data:`MAX_REASON_CHARS` (120, was 200) and
+    the cut ends with 「…」.  The card is a glance; a 200-character
+    reason is a paragraph, and three of them are half a page.
+    """
+    from notifications.cards import MAX_REASON_CHARS, build_progress_card
 
     long_reason = "x" * 500
     failed_task = {
@@ -187,9 +192,16 @@ def test_failed_task_long_reason_truncated_to_200_chars():
 
     card = build_progress_card("test-plan", summary, progress=progress)
     text = _card_text(card)
-    assert "..." in text, "Long failure_reason should be truncated with ..."
+    assert "…" in text, "Long failure_reason should be truncated with an ellipsis"
     # The full 500-char reason should not appear verbatim.
     assert long_reason not in text
+    # The rendered reason is at most the cap (plus the marker).
+    reason_line = next(
+        ln for ln in text.splitlines() if "└─" in ln
+    )
+    assert len(reason_line.strip().lstrip("└─ ")) <= MAX_REASON_CHARS + 2, (
+        reason_line
+    )
 
 
 def test_failed_task_missing_reason_shows_unknown():

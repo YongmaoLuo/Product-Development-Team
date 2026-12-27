@@ -39,7 +39,8 @@ What this file pins:
    whose only content is its verification round still renders a card.
 3. ``test_rebuild_card_fallback_uses_authoritative_value`` — the
    notifier's fallback (no verification status on the snapshot) lands
-   on the authoritative value, and the card it builds says so.
+   on the authoritative value, and the card it builds carries none of
+   the mirror's words.
 4. ``test_routing_write_does_not_change_outputs`` — the negative
    control: overwriting the mirror moves nothing.
 5. ``test_missing_row_ignores_routing_value`` — no authoritative row
@@ -367,8 +368,17 @@ def test_rebuild_card_fallback_uses_authoritative_value() -> None:
     the *summary's* block — the authoritative one — and never on the
     routing mirror's stale verdict.
 
-    The card the notifier builds is checked too: it has to say
-    ``passed`` and round 2, not the mirror's ``failed`` / round 9.
+    The card the notifier builds is checked too: it has to say what
+    the plan is doing NOW, and it has to carry nothing of the
+    mirror's stale verdict.
+
+    2026-12-27: the card does not repeat the round any more.  The
+    plan's phase is ``ready`` — the execution window — and a card
+    shows one window: the phase's own facts.  The round the plan ran
+    earlier is not one of them, so the card says nothing about it.
+    What still proves the fallback is the notifier's RETURN value
+    (``passed``), and what still proves the mirror is inert is that
+    none of its words reach the card.
     """
     plan_id = "20261104-neg-rebuild-fallback"
     _plan_dir(plan_id)
@@ -427,14 +437,18 @@ def test_rebuild_card_fallback_uses_authoritative_value() -> None:
     )
 
     text = json.dumps(card, ensure_ascii=False)
-    assert "round 2/3" in text, (
-        f"the card must report the authoritative round; got {text!r}"
+    # The card describes the phase the plan is in right now.
+    assert "ready" in text, (
+        f"the card must report the plan's own phase; got {text!r}"
     )
-    assert "passed" in text, (
-        f"the card must report the authoritative status; got {text!r}"
-    )
+    # And it carries nothing of the mirror: neither its round nor its
+    # verdict.  A card that said 「验证失败」 here would be the mirror
+    # talking — the authoritative row says the round PASSED.
     assert "round 9" not in text, (
         f"the mirror's round must not reach the card; got {text!r}"
+    )
+    assert "验证失败" not in text, (
+        f"the mirror's verdict must not reach the card; got {text!r}"
     )
 
 

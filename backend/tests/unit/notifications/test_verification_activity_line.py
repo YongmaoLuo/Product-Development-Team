@@ -100,15 +100,18 @@ def _card_lines(progress: Optional[Dict[str, Any]]) -> List[str]:
 
 
 def _verification_column_lines(progress: Optional[Dict[str, Any]]) -> List[str]:
-    """Only the lines under the "verification 状态" heading.
+    """Only the lines under the unified header.
 
-    The unified header at the top of the card names the same activity
-    from the same payload, so a whole-card filter counts every line
-    twice and cannot tell the header apart from the column.
+    2026-12-27: the card no longer carries the standalone
+    「🔍 verification 状态」 heading — the header names the window and
+    the body's second half IS the verification column.  The unified
+    header at the top of the card names the same activity from the same
+    payload, so a whole-card filter counts every line twice and cannot
+    tell the header apart from the column.
     """
     lines = _card_lines(progress)
     for idx, line in enumerate(lines):
-        if "verification 状态" in line:
+        if "📍 当前状态" in line:
             return lines[idx + 1:]
     return []
 

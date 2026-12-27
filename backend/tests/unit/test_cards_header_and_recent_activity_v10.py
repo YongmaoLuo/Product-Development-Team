@@ -342,8 +342,14 @@ def test_max_rounds_reached_renders_the_specific_label():
     always reports ``loop_stopped``, so "❌ 验证失败" always won. Only
     fixing the ``stop_reason`` plumbing (``/api/verification/{id}/progress``
     + the ``plan_routing.verification`` mirror) made this reachable at all.
-    """
 
+    2026-12-28: the phase decides the header.  A ``failed`` phase wears
+    「❌ 失败」 whatever the verification column says — the verdict's
+    nuance (the loop is waiting for ``/reset_rounds``) rides along on
+    the 「📍 当前状态」 line.  The max-rounds label still exists, and it
+    still names a loop that stopped — for a phase that has not already
+    spoken (the verification chain's own phases).
+    """
     result = _resolve_header(
         "test-plan",
         {"current_phase": "failed", "stage": "failed"},
@@ -353,14 +359,36 @@ def test_max_rounds_reached_renders_the_specific_label():
         stop_reason="max_rounds_reached",
         execution_in_flight=False,
     )
-    assert "循环停止" in result["title"], (
-        f"a max-rounds stop must render its own label, got {result!r}"
+    assert "❌ 失败" in result["title"], (
+        f"a failed phase must keep its own verdict, got {result!r}"
+    )
+    assert "循环停止" not in result["title"], (
+        f"the verification verdict may not rename a failed phase, "
+        f"got {result!r}"
+    )
+
+    # The verification chain's own phase still names the max-rounds stop.
+    stopped = _resolve_header(
+        "test-plan",
+        {"current_phase": "verification_loop_stopped", "stage": "verification"},
+        {"total": 5, "completed": 5, "in_progress": 0, "pending": 0,
+         "failed": 0, "skipped": 0},
+        verification_status="loop_stopped",
+        stop_reason="max_rounds_reached",
+        execution_in_flight=False,
+    )
+    assert "循环停止" in stopped["title"], (
+        f"a max-rounds stop must render its own label, got {stopped!r}"
     )
 
 
 def test_loop_stopped_without_a_reason_still_reads_as_a_failure():
-    """No ``stop_reason`` → the generic terminal label, not a blank card."""
+    """No ``stop_reason`` → a terminal verdict, not a blank card.
 
+    2026-12-28: the phase decides — a ``failed`` phase says 「❌ 失败」,
+    and the verification verdict's nuance rides along on the status
+    line.  A phase that has NOT spoken still wears the verdict.
+    """
     result = _resolve_header(
         "test-plan",
         {"current_phase": "failed", "stage": "failed"},
@@ -369,9 +397,26 @@ def test_loop_stopped_without_a_reason_still_reads_as_a_failure():
         verification_status="loop_stopped",
         execution_in_flight=False,
     )
-    assert "验证失败" in result["title"], (
-        f"loop_stopped without a reason must still render a terminal "
-        f"verdict, got {result!r}"
+    assert "❌ 失败" in result["title"], (
+        f"a failed phase must keep its own verdict, got {result!r}"
+    )
+    assert "验证失败" not in result["title"], (
+        f"the verification verdict may not rename a failed phase, "
+        f"got {result!r}"
+    )
+
+    # A phase that has not spoken still wears the terminal verdict.
+    stopped = _resolve_header(
+        "test-plan",
+        {"current_phase": "verification", "stage": "verification"},
+        {"total": 5, "completed": 5, "in_progress": 0, "pending": 0,
+         "failed": 0, "skipped": 0},
+        verification_status="loop_stopped",
+        execution_in_flight=False,
+    )
+    assert "循环停止" in stopped["title"], (
+        f"a stopped loop must still render a terminal verdict, "
+        f"got {stopped!r}"
     )
 
 
@@ -436,16 +481,21 @@ def test_a_stalled_terminal_plan_still_reads_paused():
 
 
 def test_a_plan_that_died_mid_task_still_reads_interrupted():
-    """The label this guard must NOT swallow.
+    """The fact this guard must NOT swallow.
 
     Within the execution-terminal branch ``execution_in_flight``
     degenerates to ``in_progress > 0`` (``phase`` is already terminal, so
     the execution-capable clause cannot fire). Guarding the whole branch
-    therefore deletes "⏸ 暂停（执行中断）" — which is the only way this
+    therefore deletes the 「执行中断」 fact — which is the only way this
     card can say "the server died with a task still marked running". The
     first cut of the 2026-09-23 fix did exactly that; the parametrised
     table in ``notifications/test_card_identity_and_current_task.py``
     caught it.
+
+    2026-12-27: the header of a failed plan says 「❌ 失败」 — the
+    phase's own verdict — and the WHY moved to the 「📍 当前状态」 line
+    under it, which is where a nuance belongs.  The label is not
+    swallowed; it changed address.
     """
 
     plan_id = "plan-died-mid-task"
@@ -457,7 +507,21 @@ def test_a_plan_that_died_mid_task_still_reads_interrupted():
         execution_in_flight=False,
     )
 
-    assert result["title"] == f"⏸ 暂停（执行中断） · {plan_id}", result
+    assert result["title"] == f"❌ 失败 · {plan_id}", result
+    # The nuance is still said — in the body, under the header.
+    from notifications.cards import _unified_phase_section
+
+    text = "\n".join(
+        el.get("text", {}).get("content", "")
+        for el in _unified_phase_section(
+            "failed",
+            verification_status="",
+            tasks_info={"total": 5, "completed": 2, "failed": 1,
+                        "in_progress": 2, "pending": 0, "skipped": 0},
+            execution_in_flight=False,
+        )
+    )
+    assert "执行中断" in text, text
 
 
 def test_a_finished_plan_is_unaffected():

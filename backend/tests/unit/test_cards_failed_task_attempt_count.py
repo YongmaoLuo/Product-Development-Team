@@ -6,7 +6,8 @@ Background (2026-09-11): the failed-task section of the card
 must surface:
 
   1. The task id + title.
-  2. The failure reason (truncated to 200 chars).
+  2. The failure reason (truncated to ``MAX_REASON_CHARS`` — 120 chars
+     since 2026-12-27; it was 200 before).
   3. The attempt count when the task was retried more than once
      (``尝试 N/5`` suffix).
 
@@ -45,8 +46,10 @@ def _render_failed_task_line(task: dict, max_retries_default: int = 5) -> str:
         or task.get("description")
         or "未知原因"
     )
-    if len(reason) > 200:
-        reason = reason[:200] + "..."
+    # 2026-12-27: the card's cap is 120 characters, the ellipsis
+    # counted into the budget (``cards.MAX_REASON_CHARS``).
+    if len(reason) > 120:
+        reason = reason[:119].rstrip() + "…"
     attempts_used = task.get("attempts") or task.get("attempt") or 1
     if attempts_used and int(attempts_used) > 1:
         attempt_suffix = f"  (尝试 {int(attempts_used)}/{max_retries_default})"
@@ -111,7 +114,7 @@ def test_failed_task_line_orphan_uses_id_label():
 
 
 def test_failed_task_line_truncates_long_reason():
-    """Reasons > 200 chars are truncated to 200 + "..."."""
+    """Reasons over the cap are truncated to it, ellipsis included."""
     long_reason = "x" * 500
     line = _render_failed_task_line({
         "id": "Y",
@@ -119,12 +122,11 @@ def test_failed_task_line_truncates_long_reason():
         "failure_reason": long_reason,
     })
     # Extract the reason substring (after └─) and strip the leading
-    # space the helper inserts between arrow and reason. 200 chars +
-    # "..." = 203 total content chars (no leading whitespace).
+    # space the helper inserts between arrow and reason. The cap is
+    # 120 characters and the ellipsis is counted into it.
     after_arrow = line.split("└─", 1)[1].lstrip()
-    # 200 chars + "..." = 203.
-    assert len(after_arrow) == 203
-    assert after_arrow.endswith("...")
+    assert len(after_arrow) == 120
+    assert after_arrow.endswith("…")
 
 
 def test_failed_task_line_missing_reason_falls_back_to_description():

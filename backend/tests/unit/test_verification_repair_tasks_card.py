@@ -187,8 +187,15 @@ def test_repair_tasks_dedup_disk_and_memory(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_verification_sections_shows_round_info_when_running():
-    """Round 2/3 line appears at the top when status=running + round set."""
+def test_verification_sections_no_longer_renders_the_round_line():
+    """2026-12-27: the 「🔄 当前轮次：round N/M（status = …）」 line is GONE.
+
+    It repeated what the header already says — the card stated the
+    round three times (header, round line, progress bar) and the
+    operator read the three copies instead of the one that mattered.
+    The round counter is not lost: the header says 「round N/M」 while a
+    round is running, and the 「📍 当前状态」 line says it too.
+    """
     progress = {
         "verification_status": "running",
         "verification_round": 2,
@@ -199,17 +206,16 @@ def test_verification_sections_shows_round_info_when_running():
         "skipped_vps": [],
     }
     elements = _verification_sections(progress, is_terminal=False)
-    # First non-empty div should mention round 2/3.
-    found_round = False
     for e in elements:
-        if isinstance(e, dict) and e.get("tag") == "div":
-            text = e.get("text", {}).get("content", "")
-            if "round 2/3" in text and "当前轮次" in text:
-                found_round = True
-                break
-    assert found_round, (
-        f"expected round 2/3 line in card body, got elements: {elements!r}"
-    )
+        if not isinstance(e, dict) or e.get("tag") != "div":
+            continue
+        text = e.get("text", {}).get("content", "")
+        assert "当前轮次" not in text, (
+            f"the round line must be gone, got: {text!r}"
+        )
+        assert "round 2/3" not in text, (
+            f"the round line must be gone, got: {text!r}"
+        )
 
 
 def test_verification_sections_does_not_render_repair_tasks_section():
@@ -255,21 +261,24 @@ def test_verification_sections_does_not_render_repair_tasks_section():
             f"repair task commands belong to the pending-task list, "
             f"not the verification card, got: {text!r}"
         )
-    # The round line — the part of this section's contract that stays —
-    # is still rendered.
-    assert any(
-        "round 2/3" in (e.get("text", {}).get("content", ""))
+    # 2026-12-27: the round line that used to be here is gone too — it
+    # said what the header says.
+    assert not any(
+        "当前轮次" in (e.get("text", {}).get("content", ""))
         for e in elements
         if isinstance(e, dict) and e.get("tag") == "div"
-    ), f"round line must survive, got: {elements!r}"
+    ), f"the round line must be gone, got: {elements!r}"
 
 
 def test_repair_tasks_payload_still_reaches_the_card_progress():
     """The data is untouched — only the duplicate rendering was removed.
 
-    ``repair_tasks`` still flows into ``_verification_sections`` (used by
-    the stuck-state guidance block) and is still returned by the
-    progress endpoint. Removing the section must not break either.
+    2026-12-28: the queued repair-task ids do not reach the card at
+    all any more.  They were a second list of the plan's work (the
+    execution window's own task list says what is running and what is
+    waiting), and on the live payloads one of them carried 150 ids on
+    a single line.  What the card keeps is the way out: the stop
+    reason and the two commands.
     """
     progress = {
         "verification_status": "loop_stopped",
@@ -308,10 +317,16 @@ def test_repair_tasks_payload_still_reaches_the_card_progress():
         for e in elements
         if isinstance(e, dict) and e.get("tag") == "div"
     )
-    assert "RP-9" in joined, (
-        f"stuck-state guidance should still name the queued repair ids, "
-        f"got: {joined!r}"
+    # The queued ids are NOT on the card any more.
+    assert "RP-9" not in joined, (
+        f"the queued repair ids must not reach the card; got: {joined!r}"
     )
+    assert "已生成的修复任务" not in joined, (
+        f"the queued repair ids must not reach the card; got: {joined!r}"
+    )
+    # What the card keeps is the way out.
+    assert "max_rounds_reached" in joined, joined
+    assert "/api/verification/{plan_id}/reset_rounds" in joined, joined
 
 
 def test_verification_sections_no_round_when_terminal():
