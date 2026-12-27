@@ -3136,6 +3136,36 @@ and this project adheres to
   (`is_round_conclusion`), so the point is dispatched anyway — it is now
   `deferred_this_round`, a reason of its own.
 
+- **The progress payload reports the round it is about
+  (`backend/routes/verification.py`, `backend/verification_buckets.py`,
+  `backend/notifications/cards.py`).**
+  Two of the facts the card prints were not about the round the card was
+  printing them for.
+  The **reuse judgement** is written by the executor's pre-flight, i.e.
+  *after* the round has started — until then `progress_state.reuse` still
+  holds the **previous** round's numbers.  A round that had just begun
+  (or a round reset to 1) therefore printed 「♻️ 复用判断：复用 1 条 …」 under
+  「🔄 当前轮次：round 1」: two different rounds on one card, and the
+  operator had no way to tell which one the numbers belonged to.  The
+  payload now serves the judgement only when `reuse.round` is the
+  `verification_round` it reports, and answers `None` otherwise — the
+  card already renders no reuse line for a missing judgement, so a
+  round that has not judged yet looks exactly as it did before.
+  The **retired points** are the second fact.  An `obsolete` point is
+  never dispatched and never produces a verdict, yet it stayed in
+  `pending_vps`, in `counts.pending` and in `counts.total` for ever — the
+  progress bar could never reach 100%, and the total contradicted the
+  reuse judgement's own work-set count on the very same card.  A
+  `PASSED` verdict on an `obsolete` point was counted as *completed* as
+  well (`bucket_for_status` only knows the `FAILED` rule), so the same
+  point was done and outstanding at the same time.  The `obsolete`
+  points now leave the whole display set: `vps`, `counts`, `pending_vps`,
+  `completed_vps`, `failed_vps` and `skipped_vps` all describe the same
+  set, and `counts.total` is the reuse judgement's own `counts.total`.
+  A `superseded_by` parent is untouched — it carries a verdict of its own
+  and its `FAILED` still belongs in the skipped bucket, so it keeps
+  behaving exactly as it did.
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever

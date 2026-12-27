@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Set, Tuple, Any
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
@@ -5949,6 +5949,71 @@ def _retired_vps_from_plan(plan_vps: List[dict]) -> Dict[str, str]:
     return retired
 
 
+def _obsolete_vps_from_plan(plan_vps: List[dict]) -> Set[str]:
+    """The plan's **obsolete** VP ids — the ones the plan does not want.
+
+    ``obsolete`` means "the plan no longer requires this criterion":
+    the executor never dispatches it
+    (:meth:`VerificationExecutor._build_items_from_plan` drops it) and
+    it therefore never produces a verdict.  ``superseded_by`` (a parent
+    that was split into children) is **not** included — that one has a
+    verdict of its own and keeps its existing bucket rule (a FAILED
+    parent belongs in the skipped bucket).
+
+    :param plan_vps: the plan's VP list.
+    :return: the ids of the obsolete VPs.
+    """
+    return {
+        vp_id
+        for vp_id, marker in _retired_vps_from_plan(plan_vps).items()
+        if marker == RETIRED_OBSOLETE
+    }
+
+
+def _reuse_for_current_round(
+    reuse: Any,
+    verification_round: Any,
+) -> Optional[Dict[str, Any]]:
+    """The round's reuse judgement — but only when it is **this** round's.
+
+    ``plan_verification.progress_state.reuse`` is written by
+    :meth:`VerificationExecutor._run_reuse_preflight`, i.e. **after** the
+    round has started.  Until it does, the column still holds the
+    *previous* round's judgement — so a round that has just begun (or a
+    round that was reset to 1) served a card carrying two different
+    rounds at once::
+
+        「🔄 当前轮次：round 1」        ← this round
+        「♻️ 复用判断：复用 1 条 …」      ← last round's numbers
+
+    A judgement is only true for the round that produced it, so it is
+    served only for that round.  The card already renders no reuse
+    line for a missing judgement, so ``None`` is the right answer.
+
+    :param reuse: ``progress_state``'s ``reuse`` blob (any shape).
+    :param verification_round: the round this payload reports.
+    :return: the reuse payload when it belongs to this round, else
+        ``None``.
+    """
+    if not isinstance(reuse, dict):
+        return None
+    reuse_round = reuse.get("round")
+    if isinstance(reuse_round, bool):
+        # A bool is not a round number — don't guess which one it is.
+        return None
+    if isinstance(reuse_round, str):
+        reuse_round = reuse_round.strip()
+        reuse_round = int(reuse_round) if reuse_round.isdigit() else None
+    if not isinstance(reuse_round, int):
+        # No round on the judgement → it cannot be attributed to one.
+        return None
+    if isinstance(verification_round, bool) or not isinstance(verification_round, int):
+        return None
+    if reuse_round != verification_round:
+        return None
+    return reuse
+
+
 def _verdicts_by_vp_id(
     verification_row: Optional[Dict[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
@@ -6247,11 +6312,28 @@ def _verification_progress_body(
             plan_vps = []
 
     # Index by id for O(1) title lookup.
+    #
+    # 2026-12-27: the plan's **obsolete** VPs are not part of what this
+    # payload shows.  The executor never dispatches them
+    # (``VerificationExecutor._build_items_from_plan`` drops them) and
+    # they never produce a verdict, so they used to sit in
+    # ``pending_vps`` / ``counts.pending`` / ``counts.total`` for ever
+    # — the progress bar could never reach 100%, and the total
+    # contradicted the reuse judgement's own work-set count on the very
+    # same card.
+    #
+    # ``superseded_by`` parents are **not** excluded: they carry a
+    # verdict of their own and their bucket rule (a FAILED parent
+    # belongs in the skipped bucket) is pinned by the write side.
+    _obsolete_vp_ids = _obsolete_vps_from_plan(plan_vps)
+
     plan_index: Dict[str, dict] = {}
     for vp in plan_vps:
         if isinstance(vp, dict):
             vp_id = vp.get("id")
             if isinstance(vp_id, str):
+                if vp_id in _obsolete_vp_ids:
+                    continue
                 plan_index[vp_id] = vp
 
     # 2026-10-23: the three terminal lists are **derived** from the
@@ -6263,6 +6345,17 @@ def _verification_progress_body(
     completed_vps: List[str] = list(_buckets["completed_vps"])
     failed_vps: List[str] = list(_buckets["failed_vps"])
     skipped_vps: List[str] = list(_buckets["skipped_vps"])
+
+    # 2026-12-27: the obsolete VPs leave the terminal lists too.
+    # ``bucket_for_status`` only knows the *FAILED* rule for a retired
+    # VP, so a ``PASSED`` verdict on an obsolete VP used to land in
+    # ``completed_vps`` — the same VP counted as done *and* as
+    # outstanding at the same time.  The legacy path (a row with no
+    # verdicts, whose lists come from ``progress_state``'s cache) is
+    # filtered here as well.
+    completed_vps = [v for v in completed_vps if v not in _obsolete_vp_ids]
+    failed_vps = [v for v in failed_vps if v not in _obsolete_vp_ids]
+    skipped_vps = [v for v in skipped_vps if v not in _obsolete_vp_ids]
 
     current_vp_id = progress.get("current_vp")
     in_flight: Optional[str] = (
@@ -6317,6 +6410,22 @@ def _verification_progress_body(
                 _running_now,
                 key=lambda v: (_latest_activity.get(v) or {}).get("start") or "",
             )[0]
+
+    # 2026-12-27: only the VPs this payload shows can be "running".
+    #
+    # An obsolete VP was dispatched in an earlier round (before the plan
+    # retired it) and will never be dispatched again — but its
+    # ``vp_start`` is still in the log, so the log scan still sees it
+    # and it used to be reported as "in progress" for ever, inflating
+    # ``counts.in_progress`` past the number of VPs the payload lists.
+    #
+    # The **derivation** of ``running_vp_ids`` is not touched here (that
+    # is another fix's ground); this is only the display set: the VPs
+    # ``verification_plan.json`` still asks for.  A retired VP is not in
+    # ``plan_index`` any more, so it leaves here too.
+    running_vp_ids = {
+        vp_id for vp_id in running_vp_ids if vp_id in plan_index
+    }
 
     # 2026-10-23: the verdict table is the **primary** source of the
     # failure reason (same source as the failure bucket). The report
@@ -6407,7 +6516,9 @@ def _verification_progress_body(
     ]
 
     current_vp_payload: Optional[dict] = None
-    if in_flight:
+    # 2026-12-27: a retired VP is never really running, so it must not
+    # be named as the in-flight one either.
+    if in_flight and in_flight not in _obsolete_vp_ids:
         vp_meta = plan_index.get(in_flight, {})
         current_vp_payload = {
             "id": in_flight,
@@ -6658,7 +6769,17 @@ def _verification_progress_body(
         # ones it runs again, each with a normalised reason.  It is
         # ``None`` when the round has not judged yet (the first round has
         # no previous round to reuse from).
-        "reuse": progress.get("reuse"),
+        #
+        # 2026-12-27: it is also ``None`` when the judgement belongs to
+        # **another** round.  The judgement is written by the executor's
+        # pre-flight, i.e. after the round has started — until then the
+        # column still holds the *previous* round's numbers, and serving
+        # them put two different rounds on one card (「当前轮次：round 1」
+        # next to last round's reuse numbers).  The judgement is only
+        # true for the round that produced it.
+        "reuse": _reuse_for_current_round(
+            progress.get("reuse"), verification_round
+        ),
         "last_updated_at": progress.get("updated_at"),
     }
 
