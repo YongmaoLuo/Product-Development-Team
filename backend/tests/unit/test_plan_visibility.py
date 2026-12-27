@@ -60,7 +60,9 @@ from plan_visibility import (
     ATTENTION_PHASES,
     LISTING_TERMINAL_PHASES,
     SPAN_ATTENTION,
+    SPAN_RUNNING,
     TERMINAL_EXEC_STATUSES,
+    VERIFICATION_STAGE_PHASES,
     WORKFLOW_TERMINAL_PHASES,
     PlanFacts,
     detail_contract,
@@ -231,3 +233,125 @@ def test_the_terminal_sets_are_written_out():
     assert TERMINAL_EXEC_STATUSES == frozenset({'failed', 'stopped'})
     assert 'archived' in LISTING_TERMINAL_PHASES
     assert 'verification_failed' in LISTING_TERMINAL_PHASES
+
+
+# ---------------------------------------------------------------------------
+# A plan whose verification round is over
+# ---------------------------------------------------------------------------
+
+
+def test_a_paused_verification_round_is_not_working():
+    """A plan parked in the verification stage is drawn in the attention group.
+
+    The operator stopped the round, and the stop path parks the plan back
+    at ``verification`` — the phase it can be resumed from.  That phase is
+    an **active** one, so the phase alone cannot say the plan is over, and
+    the card used to be drawn in the working group: a plan nobody is
+    working on, holding no slot, drawn as work in progress.
+
+    The round's own state says the round is over, and that is the answer
+    the control point asks for.
+    """
+    facts = PlanFacts(
+        phase='verification',
+        has_verification=True,
+        verification_running=False,
+    )
+
+    assert scheduler_span(facts) == SPAN_ATTENTION
+    # The card the operator opens has to open onto something.
+    assert detail_contract(facts) == 'live'
+
+
+def test_a_running_verification_round_is_still_working():
+    """A round that is running is working, whatever the phase says.
+
+    The phase is only the narrowing: it says which plans the round's own
+    state is asked about.  A round that says it is running, and whose
+    heartbeat is fresh, is working — and the card is drawn in the working
+    group, as it always was.
+    """
+    facts = PlanFacts(
+        phase='verification',
+        has_verification=True,
+        verification_running=True,
+    )
+
+    assert scheduler_span(facts) == SPAN_RUNNING
+
+
+def test_an_unknown_verification_state_changes_nothing():
+    """A round nobody can read about leaves the plan where it was.
+
+    No verification row, a status that is neither in flight nor over, a
+    row written before the fact existed: all of them say nothing about
+    the round, and a plan nobody can read about is grouped the way it was
+    before the fact existed.
+
+    The plan beside it is the contrast: the two differ in one fact, and
+    the one that is known to be over is the one that moves.
+    """
+    for facts in (
+        PlanFacts(phase='verification', has_verification=True),
+        PlanFacts(
+            phase='verification',
+            has_verification=True,
+            verification_running=None,
+        ),
+    ):
+        assert scheduler_span(facts) == SPAN_RUNNING, facts
+
+    known = PlanFacts(
+        phase='verification',
+        has_verification=True,
+        verification_running=False,
+    )
+    assert scheduler_span(known) == SPAN_ATTENTION, known
+
+
+def test_an_over_round_does_not_move_a_plan_out_of_execution():
+    """A plan that is executing is working, whatever its old round says.
+
+    The rule is about the **verification stage**: a plan carrying a
+    verification row from an earlier round is not in it, and a plan that
+    is executing holds its slot.
+    """
+    facts = PlanFacts(
+        phase='executing',
+        has_execution=True,
+        has_verification=True,
+        verification_running=False,
+    )
+
+    assert scheduler_span(facts) == SPAN_RUNNING
+
+
+def test_the_failed_phase_is_still_the_attention_group():
+    """The phases that were attention are attention.
+
+    The new rule does not move them: a plan whose phase says it failed
+    was already drawn beside the plans that need the operator.
+    """
+    for phase in ('failed', 'stopped', 'verification_loop_stopped',
+                  'postprocess_failed'):
+        facts = PlanFacts(phase=phase)
+
+        assert scheduler_span(facts) == SPAN_ATTENTION, phase
+
+
+def test_the_verification_stage_phases_are_written_out():
+    """The narrowing set is literal, so a reader can check it by eye.
+
+    It is the phases of the verification sub-machine — the round running,
+    the round over, the round waiting to be repaired — and it is written
+    out rather than derived, because a derived set would hand every newly
+    added phase a place in the rule for free.
+    """
+    assert VERIFICATION_STAGE_PHASES == frozenset({
+        'verification',
+        'verification_running',
+        'verify_first_pass',
+        'verify_recheck',
+        'verification_failed',
+        'verification_repairing',
+    })

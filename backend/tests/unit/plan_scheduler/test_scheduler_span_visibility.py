@@ -225,6 +225,75 @@ def test_an_attention_card_is_not_drawn_as_work() -> None:
     assert "running" not in [card["span"] for card in cards], cards
 
 
+def test_a_paused_verification_is_not_drawn_as_work() -> None:
+    """A plan whose verification round was stopped is not work in progress.
+
+    The stop path parks the plan back at ``verification`` — the phase it
+    can be resumed from — and that phase is an **active** one, so the
+    phase alone said "working": a plan nobody is working on, holding no
+    slot, was drawn in the working group.
+
+    The round's own state says the round is over, and the card is drawn
+    from that.  A round that is still running is drawn in the working
+    group, as it always was.
+    """
+    cards = _cards(
+        [
+            _fact(
+                "p-paused",
+                phase="verification",
+                has_verification=True,
+                verification_running=False,
+            ),
+            _fact(
+                "p-verifying",
+                phase="verification_running",
+                has_verification=True,
+                verification_running=True,
+            ),
+        ]
+    )
+
+    spans = {card["plan_id"]: card["span"] for card in cards}
+
+    assert spans["p-paused"] == "attention", cards
+    assert spans["p-verifying"] == "running", cards
+
+
+def test_a_row_that_says_nothing_about_the_round_is_left_alone() -> None:
+    """A card written before the round's state was known draws as before.
+
+    A facts row that carries no ``verification_running`` says nothing
+    about the round, so the plan is grouped the way it was before the
+    fact existed — and one plan nobody can read about does not move the
+    others out of their groups.
+
+    The stopped round beside it is the contrast: the two plans differ in
+    one fact, and the one that is known to be over is the one that
+    moves.
+    """
+    cards = _cards(
+        [
+            _fact(
+                "p-unknown",
+                phase="verification",
+                has_verification=True,
+            ),
+            _fact(
+                "p-stopped",
+                phase="verification",
+                has_verification=True,
+                verification_running=False,
+            ),
+        ]
+    )
+
+    spans = {card["plan_id"]: card["span"] for card in cards}
+
+    assert spans["p-unknown"] == "running", cards
+    assert spans["p-stopped"] == "attention", cards
+
+
 # ---------------------------------------------------------------------------
 # 3. Every card says which side of the workflow it is on
 # ---------------------------------------------------------------------------

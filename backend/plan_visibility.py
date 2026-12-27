@@ -124,6 +124,22 @@ The rules
     the scheduler page is where the operator looks for the work that
     needs a decision, and the sidebar is the list of work to do.
 
+    **A plan whose verification round is over is drawn there too.**  A
+    plan parked in the verification stage — the phase the stop path
+    leaves behind, so that the round can be picked up again — is not
+    working: its round is over, and nothing will start another one by
+    itself.  The phase alone does not say so: ``verification`` is an
+    **active** phase, because the round can be resumed.  So the round's
+    own state is asked as well (the ``verification_running`` fact), and a
+    plan in a verification phase whose round is **not** running is drawn
+    in the attention group — beside the plans that failed, because that
+    is what it is: work that stopped and that the operator has to
+    decide about.
+
+    A fact that is **not known** — no verification row, or a status
+    nobody can read — changes nothing: the plan is grouped the way it
+    was before the fact existed.
+
 ``workflow_phase_is_terminal``
     Does the **phase alone** end this plan?  This is the half of the
     listing's verdict that does not look at the run, and it is asked
@@ -191,6 +207,7 @@ __all__ = [
     "SPAN_ATTENTION",
     "SPAN_FINISHED",
     "ATTENTION_PHASES",
+    "VERIFICATION_STAGE_PHASES",
     "FINISHED_PHASE",
     "FINISHED_WINDOW_SECONDS",
     "DETAIL_LIVE",
@@ -329,6 +346,36 @@ ATTENTION_PHASES = frozenset({
     "postprocess_failed",
 })
 
+#: The phases in which the plan's work **is** a verification round.
+#:
+#: These are the phases of the verification sub-machine: the round is
+#: running, or it is over and the plan is waiting for the operator to
+#: say what happens next.  ``verification`` is the phase the stop path
+#: parks a plan in so that the round can be picked up again, and
+#: ``verification_failed`` is the phase a failed round leaves behind.
+#:
+#: A plan in one of these phases is **not** working just because it is
+#: in one of them — the round has to be running for that, and the round
+#: says so itself (``verification_running``).  So the phase here is only
+#: the *narrowing*: it says which plans the round's own state is asked
+#: about.  A plan outside this set is grouped by its phase alone, and a
+#: plan in it whose round is over is drawn in the attention group.
+#:
+#: This set is deliberately **not** the same as the set of phases that
+#: hold compute (:data:`plan_scheduler.facts.VERIFICATION_PHASES`): that
+#: one answers "does this plan hold a slot", and it asks the phase
+#: before the round's own state.  This one answers "is this plan in
+#: the verification stage", which is a question about the workflow, and
+#: it is asked of the phases of the workflow's own vocabulary.
+VERIFICATION_STAGE_PHASES = frozenset({
+    "verification",
+    "verification_running",
+    "verify_first_pass",
+    "verify_recheck",
+    "verification_failed",
+    "verification_repairing",
+})
+
 #: The contracts the detail page renders under.
 DETAIL_LIVE = "live"
 DETAIL_HISTORY = "history"
@@ -391,6 +438,15 @@ class PlanFacts:
     ``has_execution``
         The plan holds an execution row — a side, whether or not the
         side is running.
+    ``verification_running``
+        Whether the plan's verification round is running **right now**:
+        ``True`` when the round is in flight and its heartbeat is fresh,
+        ``False`` when the round is **over** (it reached a verdict, or
+        its thread died behind it), and ``None`` when nobody knows — no
+        verification row, or a status that is neither of the two.  The
+        three answers are three answers, and ``None`` is the third one:
+        a plan whose round nobody can read is grouped the way it was
+        before this fact existed.
     ``completed_at``
         When the plan finished, in epoch seconds.  ``None`` means
         nobody knows: a plan whose completion time cannot be read is
@@ -410,6 +466,7 @@ class PlanFacts:
     stop_reason: str = ""
     archived_flag: bool = False
     has_execution: bool = False
+    verification_running: Optional[bool] = None
     completed_at: Optional[float] = None
     cleared: bool = False
     now: Optional[float] = None
@@ -553,8 +610,15 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
     3. a plan that **finished successfully** is drawn in the finished
        group — but only while it is recent enough and the operator has
        not cleared it (see :func:`_finished_span`);
-    4. otherwise a plan that is not in play is not drawn;
-    5. otherwise the working and the waiting groups answer as before.
+    4. a plan **in the verification stage whose round is over** is
+       drawn in the attention group as well.  The phase says the plan
+       is in the verification stage; the round says whether it is still
+       working, and a round that is over will not start another one by
+       itself — the operator is the one who has to say what happens
+       next.  A plan whose round nobody can read (``None``) is not
+       moved by this rule;
+    5. otherwise a plan that is not in play is not drawn;
+    6. otherwise the working and the waiting groups answer as before.
     """
     if facts.archived_flag:
         return None
@@ -564,6 +628,12 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
 
     if facts.phase == FINISHED_PHASE:
         return _finished_span(facts)
+
+    if (
+        facts.phase in VERIFICATION_STAGE_PHASES
+        and facts.verification_running is False
+    ):
+        return SPAN_ATTENTION
 
     if not is_active(facts.phase):
         return None

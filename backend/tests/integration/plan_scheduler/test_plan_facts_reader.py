@@ -104,13 +104,19 @@ def _verification(
     conn: sqlite3.Connection,
     plan_id: str,
     status: str = "running",
+    updated_at: Optional[str] = None,
 ) -> None:
-    """Write the plan's verification fact: the round and its heartbeat."""
+    """Write the plan's verification fact: the round and its heartbeat.
+
+    The heartbeat is written as it is — ``updated_at`` is when the round
+    last beat, and a row that has not beaten for a quarter of an hour
+    belongs to a thread that died.
+    """
     conn.execute(
         "INSERT INTO plan_verification "
         "(plan_id, verification_status, round, max_rounds, updated_at) "
         "VALUES (?, ?, 0, 3, ?)",
-        (plan_id, status, _iso()),
+        (plan_id, status, updated_at or _iso()),
     )
 
 
@@ -276,6 +282,9 @@ def test_missing_facts_are_zero(
             "workspace": None,
             "completed_at": None,
             "cleared": False,
+            # No verification row: nobody knows whether a round is
+            # running, and "nobody knows" is an answer of its own.
+            "verification_running": None,
         }
     finally:
         conn.close()
@@ -472,6 +481,64 @@ def test_row_keys_are_exactly_the_contract(
             "workspace",
             "completed_at",
             "cleared",
+            "verification_running",
         }
+    finally:
+        conn.close()
+
+
+def test_the_verification_fact_is_read_off_the_row(
+    db_factory: Any, tmp_path: Path
+) -> None:
+    """The card's grouping fact is read off the verification row.
+
+    Three answers, and the third one is the one that matters: a round
+    that is running is ``True``, a round that is over is ``False``, and a
+    round nobody can read about is ``None`` — and a plan nobody can read
+    about is grouped the way it was before the fact existed.
+
+    The heartbeat is part of the answer: a row that says it is running
+    and has not beaten for an hour belongs to a thread that died, and a
+    dead thread holds nothing.
+    """
+    db = db_factory()
+    conn = db.connect()
+    try:
+        plans_root = tmp_path / "plans"
+        _routing(conn, "p-running", "verification_running")
+        _routing(conn, "p-stopped", "verification")
+        _routing(conn, "p-failed", "verification_failed")
+        _routing(conn, "p-pending", "verification")
+        _routing(conn, "p-parked", "verification")
+        _routing(conn, "p-dead-thread", "verification_running")
+        _routing(conn, "p-no-row", "verification")
+
+        _verification(conn, "p-running", "running")
+        _verification(conn, "p-stopped", "loop_stopped")
+        _verification(conn, "p-failed", "failed")
+        _verification(conn, "p-pending", "pending")
+        _verification(conn, "p-parked", "waiting_for_quota")
+        _verification(
+            conn,
+            "p-dead-thread",
+            "running",
+            updated_at=_iso(-3600.0),
+        )
+
+        facts = _reader(conn, plans_root).plan_facts()
+        by_id = {row["plan_id"]: row for row in facts}
+
+        assert by_id["p-running"]["verification_running"] is True
+        assert by_id["p-stopped"]["verification_running"] is False
+        assert by_id["p-failed"]["verification_running"] is False
+        # A round that has not started, and a round parked for quota, are
+        # not over: they move by themselves.
+        assert by_id["p-pending"]["verification_running"] is None
+        assert by_id["p-parked"]["verification_running"] is None
+        # A row that says it is running but has not beaten for an hour
+        # belongs to a thread that died.
+        assert by_id["p-dead-thread"]["verification_running"] is False
+        # No verification row at all: nothing is known.
+        assert by_id["p-no-row"]["verification_running"] is None
     finally:
         conn.close()

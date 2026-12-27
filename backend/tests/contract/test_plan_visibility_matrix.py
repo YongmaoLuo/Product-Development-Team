@@ -82,6 +82,7 @@ from plan_state import VALID_PHASES  # noqa: E402
 from plan_visibility import (  # noqa: E402
     ATTENTION_PHASES,
     FINISHED_PHASE,
+    VERIFICATION_STAGE_PHASES,
     PlanFacts,
     detail_contract,
     scheduler_span,
@@ -269,11 +270,15 @@ def test_the_attention_rows_are_the_ones_that_need_the_operator():
     the group for the plans that failed, that were stopped, that gave
     up their verification round or that could not finish their
     post-processing — the four phases of
-    ``plan_visibility.ATTENTION_PHASES``.
+    ``plan_visibility.ATTENTION_PHASES`` — and for the plans that are
+    parked in the verification stage with their round over, which is the
+    same situation seen from the verification side.
 
-    And every one of those four phases has a row, so the group cannot
-    quietly lose a phase: a phase nobody wrote a row for is a phase
-    nobody decided about.
+    Every one of those phases has a row, so the group cannot quietly
+    lose a phase: a phase nobody wrote a row for is a phase nobody
+    decided about.  And the only other way into the group is the
+    verification stage, so the group cannot quietly become a drawer for
+    plans nobody thought about either.
     """
     attention_rows = [row for row in DECISIONS if row["span"] == "attention"]
 
@@ -281,12 +286,41 @@ def test_the_attention_rows_are_the_ones_that_need_the_operator():
 
     covered = {row["facts"]["phase"] for row in attention_rows}
 
-    assert covered == set(ATTENTION_PHASES), (
-        f"the attention rows cover {sorted(covered)!r}, not "
-        f"{sorted(ATTENTION_PHASES)!r}. The group is for the plans that "
-        "did not finish successfully, and every one of them has to be "
-        "on the table."
+    missing = set(ATTENTION_PHASES) - covered
+    assert not missing, (
+        f"the attention rows cover {sorted(covered)!r}, and "
+        f"{sorted(missing)!r} of them are missing. The group is for the "
+        "plans that did not finish successfully, and every one of them "
+        "has to be on the table."
     )
+
+    extra = covered - set(ATTENTION_PHASES)
+    assert extra <= set(VERIFICATION_STAGE_PHASES), (
+        f"the attention rows carry {sorted(extra)!r}, which are neither "
+        "the phases that say a plan did not finish successfully nor the "
+        "phases of the verification stage. The group is not a drawer for "
+        "plans nobody thought about."
+    )
+
+
+def test_a_stopped_verification_round_is_in_the_attention_group():
+    """The plan the operator stopped is on the table, and it is in the group.
+
+    A round that was stopped by hand is over, and a plan whose round is
+    over will not start another one by itself — so it belongs with the
+    plans that need the operator, not with the plans that are working.
+    """
+    rows = [
+        row
+        for row in DECISIONS
+        if row["facts"].get("phase") == "verification"
+        and row["facts"].get("verification_running") is False
+    ]
+
+    assert rows, "the matrix has no row for a stopped verification round"
+
+    for row in rows:
+        assert row["span"] == "attention", row["id"]
 
 
 def test_the_finished_rows_are_the_plans_that_finished():
