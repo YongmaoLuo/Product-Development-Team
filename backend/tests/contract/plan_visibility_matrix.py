@@ -59,6 +59,11 @@ The rules the table obeys
 * **The two blind spots are spelled out.**  ``archived`` carrying a
   verification row, and ``import_failed`` — the two combinations the
   three surfaces used to answer differently.
+* **A plan parked in the verification stage with its round over is in
+  the attention group.**  The phase says the plan is in the
+  verification stage; the round's own state says the round is over.
+  The two rows that carry the decision are written out: the round over,
+  and the round still running.
 * **A combination row repeats its phase row's answer when the extra
   fact changes nothing.**  That repetition is the pin: an
   ``import_failed`` plan with an execution row answers exactly like an
@@ -225,6 +230,39 @@ DECISIONS: list[dict] = [
         },
         "sidebar": False,
         "span": "attention",
+        "detail": "live",
+    },
+    # -- the verification stage ---------------------------------------------
+    #
+    # A plan parked in the verification stage with its round **over**.
+    # The stop path parks a stopped plan back at ``verification`` — the
+    # phase it can be resumed from — and that phase is an active one, so
+    # the phase alone cannot say the plan is over.  The round's own state
+    # says it is, and a plan whose round is over will not start another
+    # one by itself: the operator is the one who has to deal with it, so
+    # it is drawn in the attention group.
+    {
+        "id": "verification-round-stopped-by-the-operator",
+        "facts": {
+            "phase": "verification",
+            "has_verification": True,
+            "verification_running": False,
+        },
+        "sidebar": True,
+        "span": "attention",
+        "detail": "live",
+    },
+    # The same plan, with its round still running: it is working, and the
+    # card is drawn in the working group as it always was.
+    {
+        "id": "verification-round-running",
+        "facts": {
+            "phase": "verification",
+            "has_verification": True,
+            "verification_running": True,
+        },
+        "sidebar": True,
+        "span": "running",
         "detail": "live",
     },
     # -- one row per phase --------------------------------------------------

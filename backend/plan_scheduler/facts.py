@@ -263,6 +263,35 @@ VERIFICATION_PHASES = frozenset(
 #: every 30 seconds, so a quarter of an hour of silence is not a pause.
 VERIFICATION_STALE_SECONDS = 900.0
 
+#: The one status that means a verification round is **in flight**.
+#:
+#: It is the same word the server's own in-flight set names
+#: (``server._VERIFICATION_IN_FLIGHT_STATUSES``), and it is named here so
+#: that the two places that ask the same question — the capacity ledger
+#: and the card's own grouping — ask it with the same word.
+_RUNNING_VERIFICATION_STATUS = "running"
+
+#: The verification statuses that mean the round is **over**: it reached
+#: a verdict and no further transition is expected.
+#:
+#: The owner of the closed vocabulary is
+#: ``state_machine.repositories.verification_repository`` (its
+#: ``_TERMINAL_VERIFICATION_STATUSES``).  The words are mirrored here
+#: rather than imported at module scope, the way
+#: ``backend/verification_loop.py`` mirrors them, and a unit test pins
+#: the two equal so the copy cannot drift.
+#:
+#: They are the words that make a round **over** — and only those.  A
+#: round that has not started (``not_started`` / ``pending``) and a
+#: round parked for quota (``waiting_for_quota``) are not over: they
+#: will move by themselves, and a plan that is waiting for its turn is
+#: not a plan the operator has to deal with.
+_TERMINAL_VERIFICATION_STATUSES = frozenset({
+    "passed",
+    "failed",
+    "loop_stopped",
+})
+
 #: The ``exec_status`` values that mean "the execution subprocess is
 #: running".  The repository clears ``exec_pid`` when the status turns
 #: terminal, but a crash never gets that far — so the status says what
@@ -315,6 +344,8 @@ _PLAN_FACTS_COLUMNS = (
     "started_at",
     "project_dir",
     "completed_at",
+    "verification_status",
+    "verification_updated_at",
 )
 
 #: The columns of ``plan_execution`` this module reads to find the
@@ -895,14 +926,65 @@ class PlanFactsReader:
         """
         if phase not in VERIFICATION_PHASES:
             return None
-        if row is None:
-            return None
-        status = str(row.get("verification_status") or "").strip().lower()
-        if status != "running":
-            return None
-        if self._is_stale(row.get("updated_at")):
+        if not self._verification_is_running(row):
             return None
         return "verification"
+
+    def _verification_is_running(
+        self, row: Optional[Dict[str, Any]]
+    ) -> bool:
+        """Is this verification row's round running right now?
+
+        Two conditions: the row says the round is running, and the
+        heartbeat is fresh enough to believe.  The second one is what
+        separates a live thread from a thread that died with its row
+        still saying "running" — and a row whose heartbeat cannot be
+        read at all is treated the same way, because a reader that
+        cannot read the heartbeat cannot claim the thread is alive.
+
+        This is the test the capacity ledger uses, and the card's own
+        grouping uses it too, so the two cannot disagree about what is
+        working.
+        """
+        if row is None:
+            return False
+        status = str(row.get("verification_status") or "").strip().lower()
+        if status != _RUNNING_VERIFICATION_STATUS:
+            return False
+        return not self._is_stale(row.get("updated_at"))
+
+    def _verification_round_fact(
+        self,
+        status: Any,
+        updated_at: Any,
+    ) -> Optional[bool]:
+        """Is this plan's verification round running right now?
+
+        Three answers, and the third one is the one that matters most:
+
+        * ``True`` — the round is in flight and its heartbeat is fresh.
+          This is the same test the capacity ledger uses
+          (:meth:`_verification_is_running`), so the card and the ledger
+          cannot disagree about what is working;
+        * ``False`` — the round is **over**: it reached a terminal
+          verdict, or it said it was running and its thread died behind
+          it.  The plan will not start another round by itself, so the
+          operator is the one who has to deal with it;
+        * ``None`` — nobody knows: there is no verification row, or the
+          row says something that is neither in flight nor over (a
+          round that has not started, a round parked for quota, a word
+          nobody knows).  ``None`` says nothing about the round, so the
+          plan is grouped the way it was before this fact existed.
+        """
+        word = str(status or "").strip().lower()
+        if not word:
+            return None
+        if word in _TERMINAL_VERIFICATION_STATUSES:
+            return False
+        if word != _RUNNING_VERIFICATION_STATUS:
+            return None
+        # It says it is running; the heartbeat says whether it still is.
+        return not self._is_stale(updated_at)
 
     def _is_stale(self, updated_at: Any) -> bool:
         """Return whether the verification row is too old to believe.
@@ -997,7 +1079,9 @@ class PlanFactsReader:
                    COALESCE(MAX(t.task_count), 0) AS task_count,
                    MAX(e.started_at) AS started_at,
                    MAX(e.project_dir) AS project_dir,
-                   r.last_updated AS completed_at
+                   r.last_updated AS completed_at,
+                   MAX(v.verification_status) AS verification_status,
+                   MAX(v.updated_at) AS verification_updated_at
               FROM plan_routing r
               LEFT JOIN plan_execution e ON e.plan_id = r.plan_id
               LEFT JOIN plan_verification v ON v.plan_id = r.plan_id
@@ -1027,6 +1111,15 @@ class PlanFactsReader:
                     ),
                     "completed_at": _completed_at_text(row),
                     "cleared": self._cleared_of(plan_id, phase),
+                    # Whether the plan's verification round is running
+                    # right now.  It is the card's own grouping fact, and
+                    # it is read from the row the same read the card's
+                    # other facts come from — so a card cannot show a
+                    # round as running and the ledger as idle.
+                    "verification_running": self._verification_round_fact(
+                        row["verification_status"],
+                        row["verification_updated_at"],
+                    ),
                 }
             )
         return facts

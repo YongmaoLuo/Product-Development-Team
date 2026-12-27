@@ -374,22 +374,105 @@ def test_span_of_a_plan_is_read_from_its_phase() -> None:
 
 
 def test_capacity_says_whether_the_plan_holds_a_slot() -> None:
-    """The card says whether the plan occupies capacity, in the shared words.
+    """The card says whether the plan holds capacity, in the shared words.
 
-    A plan holds a side when it has an execution or a verification; the
-    two words are the ones the detail panel uses for the same fact, so
+    A plan holds capacity when it **holds compute right now** — when it
+    is one of the plans the capacity ledger counts, which is the very set
+    the number beside the cards is counted from.  The flag and the number
+    are read out of one set, so they cannot disagree.
+
+    The two plans below are the two halves of the difference: one is in
+    the set and carries no row of its own, the other carries an
+    execution row and is not in the set.  The rows outlive the work they
+    were written for, and the set is what says whether the work is
+    running.
+
+    The two words are the ones the detail panel uses for the same fact, so
     the same plan is not described two ways on the same screen.
     """
-    cards = _cards(
-        [
-            _fact("busy", phase="executing", has_execution=True),
-            _fact("free", phase="queued"),
-        ]
-    )
+    cards = build(
+        _state(
+            plan_facts=[
+                _fact("working", phase="executing"),
+                _fact("stopped", phase="stopped", has_execution=True),
+            ],
+            live_plan_ids=["working"],
+        )
+    )["plans"]
+    by_id = {card["plan_id"]: card for card in cards}
+
+    assert by_id["working"]["capacity"] == {"occupied": True, "label": "占用"}
+    assert by_id["stopped"]["capacity"] == {
+        "occupied": False,
+        "label": "未占用",
+    }, by_id["stopped"]
+
+
+def test_a_plan_that_holds_nothing_says_it_holds_nothing() -> None:
+    """A stopped plan holds no slot, even with its rows still there.
+
+    The rows outlive the work they were written for: a stopped plan keeps
+    its execution row and a stopped round keeps its verification row.  A
+    card that read "this plan has a row" said 「占用」 about a slot the
+    plan does not hold — beside the number that says the machine is idle.
+
+    The capacity ledger counts the plans that hold compute right now, and
+    a plan that is not among them holds nothing.
+    """
+    cards = build(
+        _state(
+            plan_facts=[
+                _fact(
+                    "p-paused",
+                    phase="verification",
+                    has_verification=True,
+                    verification_running=False,
+                ),
+                _fact("p-failed", phase="failed", has_execution=True),
+            ],
+            live_plan_ids=[],
+        )
+    )["plans"]
+    by_id = {card["plan_id"]: card for card in cards}
+
+    assert by_id["p-paused"]["capacity"] == {
+        "occupied": False,
+        "label": "未占用",
+    }, by_id["p-paused"]
+    assert by_id["p-failed"]["capacity"] == {
+        "occupied": False,
+        "label": "未占用",
+    }, by_id["p-failed"]
+
+
+def test_a_state_without_the_live_set_falls_back_to_the_running_line() -> None:
+    """A state written before the live plan set existed still answers.
+
+    The capacity number itself falls back to the running line when the
+    state carries no live plan set, so the card falls back to it too: the
+    flag and the number are the same reading in every state.
+
+    And the fallback is the running line, not the rows: a plan that
+    carries an execution row and is not on that line holds nothing.
+    """
+    cards = build(
+        _state(
+            plan_facts=[
+                _fact("busy", phase="executing", has_execution=True),
+                _fact("free", phase="queued"),
+                _fact("not-running", phase="stopped", has_execution=True),
+            ],
+            running=[{"plan_id": "busy"}],
+        )
+    )["plans"]
     by_id = {card["plan_id"]: card for card in cards}
 
     assert by_id["busy"]["capacity"] == {"occupied": True, "label": "占用"}
     assert by_id["free"]["capacity"] == {"occupied": False, "label": "未占用"}
+    assert by_id["not-running"]["capacity"] == {
+        "occupied": False,
+        "label": "未占用",
+    }, by_id["not-running"]
 
 
 # ---------------------------------------------------------------------------

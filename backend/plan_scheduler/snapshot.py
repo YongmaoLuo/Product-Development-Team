@@ -357,7 +357,7 @@ import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from plan_state import CREATION_PHASES, phase_label
 
@@ -1008,16 +1008,54 @@ def _card_plan_name(row: Any, plan_id: str) -> str:
     return plan_id
 
 
-def _holds_side(row: Any) -> bool:
-    """Return whether the plan holds a side — an execution or a verification.
+def _occupied_plan_ids(state: Any) -> Set[str]:
+    """Return the plans that hold compute right now.
 
-    The two flags are the facts' own statement that the plan has an
-    execution row or a verification row behind it.  A row that carries
-    neither holds nothing, and a row that carries one holds a side.
+    This is the set the capacity number is counted from: the number the
+    panel draws beside the cards (``capacity.used``) is the size of the
+    fleet's plan count, and the fleet's count is the size of the live
+    plan set — the plans that hold compute, by the facts' own answer
+    unioned with the processes' own.
+
+    The card's ``occupied`` flag says whether **this** plan is one of
+    them, so the flag and the number are read out of the same set and
+    cannot disagree: a plan that is not in it holds nothing, and says
+    so.
+
+    A state that carries no live plan set — an idle scheduler, a state
+    written before the set existed — falls back to the running line,
+    which is what the capacity number itself falls back to.
     """
-    return bool(_field(row, "has_execution", False)) or bool(
-        _field(row, "has_verification", False)
-    )
+    live = _field(state, "live_plan_ids", None)
+    if isinstance(live, (list, tuple, set, frozenset)):
+        return {
+            cleaned
+            for cleaned in (str(plan_id).strip() for plan_id in live)
+            if cleaned
+        }
+    return {
+        cleaned
+        for cleaned in (
+            str(_field(row, "plan_id", "")).strip()
+            for row in _entries(state, "running")
+        )
+        if cleaned
+    }
+
+
+def _verification_running_of(row: Any) -> Optional[bool]:
+    """Return the fact the facts reader wrote about the round.
+
+    Three answers, and only three: ``True`` (the round is running),
+    ``False`` (the round is over) and ``None`` (nobody knows).  A row
+    that carries anything else says nothing about the round, so it is
+    read as "not known" — and a plan nobody can read about is grouped
+    the way it was before the fact existed.
+    """
+    value = _field(row, "verification_running", None)
+    if isinstance(value, bool):
+        return value
+    return None
 
 
 def _visibility_facts(row: Any, phase: str, now: Optional[float] = None) -> PlanFacts:
@@ -1045,6 +1083,7 @@ def _visibility_facts(row: Any, phase: str, now: Optional[float] = None) -> Plan
         phase=phase,
         has_verification=bool(_field(row, "has_verification", False)),
         has_execution=bool(_field(row, "has_execution", False)),
+        verification_running=_verification_running_of(row),
         archived_flag=bool(_field(row, "archived_flag", False)),
         completed_at=_completed_epoch(_field(row, "completed_at", None)),
         cleared=bool(_field(row, "cleared", False)),
@@ -1139,15 +1178,23 @@ def _card_runtime(
     ).to_dict()
 
 
-def _card_capacity(row: Any) -> Dict[str, Any]:
+def _card_capacity(row: Any, occupied_ids: Set[str]) -> Dict[str, Any]:
     """Return the card's capacity occupancy.
 
-    A plan occupies capacity when it holds a side — an execution or a
-    verification.  The two words are the ones the progress view uses
-    for the same fact, so the card and the detail panel do not describe
-    the same plan in two ways.
+    A plan occupies capacity when it **holds compute right now** — when
+    it is one of the plans the capacity ledger counts (see
+    :func:`_occupied_plan_ids`).  The number the panel draws beside the
+    cards is the size of that very set, so the flag and the number are
+    read out of one set and cannot disagree.
+
+    A plan that used to hold a side — an execution row, a verification
+    row — and holds nothing now is **free**: the rows outlive the work
+    they were written for.  A plan that was stopped, or whose
+    verification round gave up, holds nothing, and saying 「占用」 beside
+    it was a claim about a slot it does not hold.
     """
-    occupied = _holds_side(row)
+    plan_id = str(_field(row, "plan_id", "")).strip()
+    occupied = bool(plan_id) and plan_id in occupied_ids
     return CapacityView(
         occupied=occupied,
         label=CAPACITY_OCCUPIED_LABEL if occupied else CAPACITY_FREE_LABEL,
@@ -1158,6 +1205,7 @@ def _card_row(
     row: Any,
     now: float,
     plan_starts: Mapping[str, str],
+    occupied_ids: Set[str],
 ) -> Dict[str, Any]:
     """Return one card row, as the panel draws it.
 
@@ -1187,7 +1235,7 @@ def _card_row(
         "phase": phase,
         "label": phase_label(phase),
         "runtime": _card_runtime(row, plan_id, now, plan_starts),
-        "capacity": _card_capacity(row),
+        "capacity": _card_capacity(row, occupied_ids),
         "lifecycle": classify(phase).value,
     }
 
@@ -1247,10 +1295,17 @@ def _plans_view(state: Any, now: float) -> List[Dict[str, Any]]:
     read in, which is the plan id order.
     The grouping is a **stable** sort, so the plans of one group keep
     the order they came in.
+
+    The cards' **occupancy** is read out of the state as well: it is
+    the set of plans that hold compute right now, which is the very set
+    the capacity number beside them is counted from.  The card and the
+    number are therefore the same reading of one set, and a card cannot
+    claim a slot the number does not count.
     """
     plan_starts = _plan_starts(state)
+    occupied_ids = _occupied_plan_ids(state)
     rows = [
-        _card_row(row, now, plan_starts)
+        _card_row(row, now, plan_starts, occupied_ids)
         for row in _entries(state, "plan_facts")
         if in_scheduler_scope(row)
         and scheduler_span(_visibility_facts(row, _card_phase(row), now))
