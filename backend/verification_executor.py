@@ -170,6 +170,12 @@ from verification_round_scope import (
     normalise_prefix,
     previous_round_instance,
 )
+# 血统：候选实例的 commit 与当前 HEAD 没有共同祖先 = **错误状态**，不是
+# "不知道"。它不中断整个轮次（复用判定失败 = 不复用），但必须留下证据。
+from verification_lineage import (
+    EVENT_LINEAGE_FOREIGN,
+    UnrelatedHistoryError,
+)
 
 #: 视为"终态成功"的状态——Phase 2 门禁只认这些。
 #: ``PASSED`` 通过；``SKIPPED`` 是系统判定的"本轮无需执行"；
@@ -579,6 +585,13 @@ REUSE_REASON_SHARED_SURFACE = "shared_surface"
 
 #: 本轮变更集与这条验证点的**范围相交**。
 REUSE_REASON_CHANGED_INTERSECT = "changed_intersect"
+
+#: 候选实例的 commit 与当前 HEAD **没有共同祖先** —— 候选来自另一条血统。
+#:
+#: 它不是"没有基线"（``no_round_scope``）：那个词说的是"不知道变了什么"，
+#: 这个词说的是"**知道**变了什么，而且那不是同一棵树"。复用被拒，但理由
+#: 得说对，否则读的人以为只是缺记录。
+REUSE_REASON_LINEAGE_UNRELATED = "lineage_unrelated_history"
 
 #: 缺范围的两种说法（``covers_missing`` / ``covers_missing:path_not_found:<path>``）
 #: **不另起词表**：判定内核给的就是原文（见
@@ -4361,6 +4374,21 @@ class VerificationExecutor(BaseExecutor):
         scope = self._reuse_change_set(prev_instance, current)
         if scope is None:
             # 上一轮没有可用的基线 → 不复用（安全的一侧）。
+            #
+            # 其中一种是**上一轮在另一条血统上**：候选的 commit 与当前 HEAD
+            # 没有共同祖先。它的变更集算不出来（算出来也是整棵树），所以这
+            # 一轮不复用 —— 但那不是"没有基线"，是"基线属于另一棵树"，
+            # 证据留在 :meth:`_candidate_lineage_evidence` 里。
+            evidence = self._candidate_lineage_evidence(prev_instance)
+            if evidence is not None:
+                logger.warning(
+                    "[verification_executor] instance %s is not reusable: it "
+                    "is on another lineage (%s vs %s) (plan_id=%s)",
+                    prev_instance,
+                    evidence.get("prev_head_sha"),
+                    evidence.get("head_sha"),
+                    self.plan_id,
+                )
             return set()
         changed, shared_hit = scope
         prev_round = self._instance_round_of(prev_instance)
@@ -4565,10 +4593,76 @@ class VerificationExecutor(BaseExecutor):
             # 记着的那份。问不到**不是**「这一轮全量重跑」的理由 —— 盘上的
             # 变更集仍然是事实，只是它比现场旧一点。
             current_head = current_head_sha(self.project_dir)
-            live = changed_files(self.project_dir, head, current_head)
+            try:
+                live = changed_files(self.project_dir, head, current_head)
+            except UnrelatedHistoryError as exc:
+                # 候选实例在**另一条血统**上：它测的那棵树与现在这棵树没有
+                # 共同祖先。这种 diff 不会失败，它会把整棵树比一遍，于是
+                # 复用被整片否决 —— 而**看不出**为什么。
+                #
+                # 这里不中断整个轮次（复用判定失败 = 不复用），但必须：
+                # (a) 记下明确事件（候选实例号 + 两个 sha）；
+                # (b) 把该候选标成**不可复用**，不再拿它试别的候选。
+                self._mark_candidate_untrusted(candidate, exc)
+                return None
         changed = merge_change_sets(recorded, live)
         shared_hit = any(is_shared_surface(path) for path in changed)
         return changed, shared_hit
+
+    def _mark_candidate_untrusted(
+        self, candidate: int, exc: UnrelatedHistoryError,
+    ) -> None:
+        """记下"这个候选来自另一条血统"，并把它标成不可复用。"""
+        evidence = {
+            "candidate_instance": candidate,
+            "reason": exc.reason,
+            "prev_head_sha": exc.prev_head_sha,
+            "head_sha": exc.head_sha,
+            "merge_base": exc.merge_base,
+            "repo_root": exc.repo_root,
+            "base_ref": exc.base_ref,
+        }
+        untrusted = getattr(self, "_untrusted_candidates", None)
+        if not isinstance(untrusted, dict):
+            untrusted = {}
+            self._untrusted_candidates = untrusted
+        untrusted[int(candidate)] = evidence
+        logger.warning(
+            "[verification_executor] candidate instance %s is on another "
+            "lineage (%s vs %s) — it is not reusable (plan_id=%s)",
+            candidate, exc.prev_head_sha, exc.head_sha, self.plan_id,
+        )
+        self._write_lineage_event(EVENT_LINEAGE_FOREIGN, evidence)
+
+    def _candidate_lineage_evidence(
+        self, candidate: int,
+    ) -> Optional[Dict[str, Any]]:
+        """The evidence a candidate was marked untrustworthy with."""
+        untrusted = getattr(self, "_untrusted_candidates", None)
+        if not isinstance(untrusted, dict):
+            return None
+        evidence = untrusted.get(int(candidate))
+        return evidence if isinstance(evidence, dict) else None
+
+    def _write_lineage_event(
+        self, event_type: str, data: Dict[str, Any],
+    ) -> None:
+        """Write one lineage audit event through the existing round log.
+
+        The executor's round log is ``event_logger`` — the same exit the
+        binary-freshness events use.  No new notification channel is
+        invented here.
+        """
+        event_logger = getattr(self, "_event_logger", None)
+        if not callable(event_logger):
+            return
+        try:
+            event_logger("__preflight__", event_type, dict(data))
+        except Exception as exc:  # noqa: BLE001 — the log never blocks a round
+            logger.warning(
+                "[verification_executor] could not write the %s event: %s",
+                event_type, exc,
+            )
 
     def _reuse_change_sets(
         self,
@@ -4914,7 +5008,16 @@ class VerificationExecutor(BaseExecutor):
             scope = self._reuse_change_set(candidate, current)
             if scope is None:
                 # 这个候选实例没有可知的基线 → 跳过它（安全的一侧）。
-                scope_reason = scope_reason or REUSE_REASON_NO_ROUND_SCOPE
+                #
+                # 候选**在另一条血统上**时理由不一样：不是"没有基线"，是
+                # "基线属于另一棵树"。说法得对，否则读的人以为只是缺记录，
+                # 于是同一个错误可以一直不被看见。
+                if self._candidate_lineage_evidence(candidate) is not None:
+                    scope_reason = (
+                        scope_reason or REUSE_REASON_LINEAGE_UNRELATED
+                    )
+                else:
+                    scope_reason = scope_reason or REUSE_REASON_NO_ROUND_SCOPE
                 continue
             changed, shared_hit = scope
             # 上一轮那一实例的裁决表里没有这条。

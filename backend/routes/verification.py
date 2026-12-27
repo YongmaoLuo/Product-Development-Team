@@ -2422,7 +2422,43 @@ def _materialise_verification_workspace(
             },
         )
 
+    _backfill_plan_lineage(plan_id, plan_dir, workspace.path)
+
     return None
+
+
+def _backfill_plan_lineage(
+    plan_id: str,
+    plan_dir: Path,
+    project_dir: Path,
+) -> None:
+    """搬仓之后立刻校验账本的血统。
+
+    轮次账本**跟着 plan 目录走**，而 worktree 可以换：换仓之后账本里的
+    ``head_sha`` 可能属于**另一条血统**（别的仓库，或别的历史）。这样的
+    实例留着当审计留痕，但**不得**再作基线来源 —— 拿它算变更集等于把两棵
+    不相干的树整个比一遍。
+
+    校验读不出结论时**不动**账本：说不出来不等于判成了异血统。
+    """
+    from verification_lineage import backfill_lineage_status
+
+    try:
+        summary = backfill_lineage_status(plan_dir, project_dir)
+    except Exception as exc:  # noqa: BLE001 — 校验失败不是致命的
+        _server.logger.warning(
+            "[verification] the round ledger's lineage could not be checked "
+            "(plan_id=%s): %s",
+            plan_id, exc,
+        )
+        return
+    marked = summary.get("marked_foreign") or []
+    if marked:
+        _server.logger.warning(
+            "[verification] %s round instance(s) of this plan are on another "
+            "lineage and are no longer baseline sources (plan_id=%s)",
+            len(marked), plan_id,
+        )
 
 
 def _persist_auto_loop_crash(plan_id: str, exc: BaseException) -> None:

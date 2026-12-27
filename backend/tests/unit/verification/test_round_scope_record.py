@@ -126,6 +126,7 @@ def test_record_and_load_round_scope(tmp_path):
         "head_sha": "aaa",
         "prev_head_sha": "bbb",
         "changed": ["backend/server.py"],
+        "lineage": "unverified",
     }
     # 实例是身份：两轮两个实例，轮次号只是记录里的一个属性。
     assert set(document["instances"]) == {"1", "2"}
@@ -365,11 +366,15 @@ def test_an_existing_baseline_is_kept(tmp_path):
 
     一次重写不该把一份算好的基线抹成"没有基线"：没人要求换基线，而基线一
     丢，这一轮就从"变更集算得出"退回到"全量重跑"。
+
+    **只对验过血统的基线保留**：一份没验过的基线可能是另一棵树，保留它
+    就是让同一个错误一轮一轮传下去。
     """
     plan_dir = tmp_path / "plan"
 
     record_round_scope(
         plan_dir, 2, head_sha="head-of-round-2", prev_head_sha="the-baseline",
+        lineage="verified",
     )
     # 不给基线地重写一次。
     record_round_scope(plan_dir, 2, head_sha="head-of-round-2")
@@ -378,6 +383,28 @@ def test_an_existing_baseline_is_kept(tmp_path):
     assert scope is not None
     assert scope["prev_head_sha"] == "the-baseline", (
         f"an existing baseline must survive a rewrite: {scope!r}"
+    )
+
+
+def test_an_unverified_baseline_is_not_kept(tmp_path):
+    """没验过血统的基线 → 重写时**不保留**。
+
+    这是"幂等保留"的那条护栏：保留的是一份**算好的**基线，而一份没验过
+    的基线可能根本不是同一棵树。
+    """
+    plan_dir = tmp_path / "plan"
+
+    record_round_scope(
+        plan_dir, 2, head_sha="head-of-round-2", prev_head_sha="unchecked",
+    )
+    assert load_round_scope(plan_dir, 2)["prev_head_sha"] == "unchecked"
+
+    record_round_scope(plan_dir, 2, head_sha="head-of-round-2")
+
+    scope = load_round_scope(plan_dir, 2)
+    assert scope is not None
+    assert scope.get("prev_head_sha") != "unchecked", (
+        f"an unverified baseline must not survive a rewrite: {scope!r}"
     )
 
 
