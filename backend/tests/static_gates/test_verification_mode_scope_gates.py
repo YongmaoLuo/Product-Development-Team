@@ -1287,8 +1287,15 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=29` → `?v=30`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-27：因「调度页的快照时间戳按操作者自己的钟读」改动了 `frontend/app.js`
+    # （`renderSchedulerCapacity()` 画快照那一行时改用 `schedulerLocalTime()`，面板不再
+    # 把服务器给的 UTC 戳原样印出来），按本 gate 的既定流程把哈希前移到本分支的
+    # 批准态（工作区 `shasum -a 256 frontend/app.js` 实测值 `f0ea5d00…`，由
+    # `3acffe1a…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=30` → `?v=31`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "3acffe1aaf441e3ac1f2e30d5de85173051d153a97a2fd7789e0fd3cd470fbf0"
+        "f0ea5d00cefaf0ed39dcbfee0be7e6bfd2923c42ee4055221f75cad4efdb21d0"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -3238,8 +3245,14 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # `shasum -a 256 frontend/index.html` 实测值 `98aecb12…`，由 `dc826221…`
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-27：因「调度页的快照时间戳按操作者自己的钟读」改动了 `frontend/app.js`，
+    # 把它的缓存版本号前移到 `?v=31`（改了文件就要让浏览器问一次新的文件），
+    # 按本 gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/index.html` 实测值 `125dbcda…`，由 `98aecb12…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "98aecb12f5e63f2fcf21c8e3928cbc5de89ccd92664871306c2f9395d169d09c"
+        "125dbcdafc70ea1d17e3f458507da4a18f1270f19328c3849055ccb670e7ea5f"
     ),
 }
 
@@ -4445,9 +4458,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "30", (
+    assert version.group(1) == "31", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=30."
+        "changed file must be asked for as ?v=31."
     )
 
     for rel, expected in (
