@@ -36,7 +36,7 @@ from typing import Optional
 
 import pytest
 
-from notifications.cards import _unified_phase_section
+from notifications.cards import _activity_label_text, _unified_phase_section
 
 
 @pytest.fixture(scope="module")
@@ -98,6 +98,29 @@ def _judgment(vp: str, ts: str) -> dict:
             "event_type": "judgment_heartbeat",
             "timestamp": ts,
             "data": {"stage": "supplement_review", "vp_id": vp}}
+
+
+def _merge_audit_started(
+    merge_sha: str = "88b103b6c1f2e3d4a5b6c7d8e9f0a1b2c3d4e5f60",
+    flagged_count: int = 22,
+    ts: str = "2026-12-27T17:12:47",
+) -> dict:
+    """The event the audit writes when it hands a merge to the model."""
+    return {"verification_point_id": "__preflight__",
+            "event_type": "merge_audit_started",
+            "timestamp": ts,
+            "data": {"merge_sha": merge_sha, "head": "9be96acb",
+                     "flagged_count": flagged_count}}
+
+
+def _merge_audit_done(
+    event_type: str = "merge_audit_passed", ts: str = "2026-12-27T17:13:02",
+) -> dict:
+    """One of the events that close a merge audit."""
+    return {"verification_point_id": "__preflight__",
+            "event_type": event_type,
+            "timestamp": ts,
+            "data": {"merge_sha": "88b103b6", "head": "9be96acb"}}
 
 
 def _activity_from(entries: list, running: Optional[set] = None) -> dict:
@@ -268,6 +291,194 @@ def test_a_heartbeat_without_a_timestamp_is_not_a_position(
 
 
 # ---------------------------------------------------------------------------
+# The merge audit
+# ---------------------------------------------------------------------------
+#
+# 2026-12-27: a round spent fifteen minutes in the merge audit — twelve
+# merges, each one handed to the model — and the card said
+# 「📋 正在编排本轮验证点」 the whole time.  The round log recorded that
+# the audit had PASSED, but nothing recorded that it had STARTED, so
+# the reader had nothing to say about the window that actually cost the
+# time.
+
+
+def _scan(rv, plan_dir):
+    """The one-pass scan, with the stage half the merge audit writes."""
+    return rv._scan_latest_round_state(plan_dir)
+
+
+def _derive_with_stage(rv, plan_dir, running=None):
+    """Scan once, then derive — the way the endpoint does."""
+    activity, judgment, last_vp, stage = _scan(rv, plan_dir)
+    return rv._verification_round_activity(
+        running if running is not None
+        else rv._running_vps_from_activity(activity),
+        activity, judgment, last_vp, stage=stage,
+    )
+
+
+def test_the_merge_audit_in_flight_is_named(plan_dir: Path, round_mod):
+    """The audit is running: the card says which merge and how much of
+    it is under review."""
+    _write(plan_dir, [_merge_audit_started()])
+
+    _activity, _judgment, _last_vp, stage = _scan(round_mod, plan_dir)
+
+    assert stage is not None
+    assert stage["kind"] == "merge_audit"
+    assert stage["merge_sha"].startswith("88b103b6")
+    assert stage["flagged_count"] == 22
+    assert stage["ts"] == "2026-12-27T17:12:47"
+
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+
+    assert result["kind"] == "merge_audit"
+    assert "合并审计" in result["label"]
+    assert "88b103b6" in result["label"]
+    assert "22" in result["label"]
+    assert result["vp_id"] is None
+    assert result["since"] == "2026-12-27T17:12:47"
+    assert "\n" not in result["label"]
+
+
+def test_a_finished_merge_audit_falls_back_to_planning(
+    plan_dir: Path, round_mod,
+):
+    """``merge_audit_passed`` closes the window: the round is planning
+    again, and the card says so."""
+    _write(plan_dir, [
+        _merge_audit_started(),
+        _merge_audit_done("merge_audit_passed"),
+    ])
+
+    _activity, _judgment, _last_vp, stage = _scan(round_mod, plan_dir)
+
+    assert stage is None
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+    assert result["kind"] == "planning"
+    assert result["label"] == "📋 正在编排本轮验证点"
+
+
+def test_a_clean_merge_audit_falls_back_to_planning(plan_dir: Path, round_mod):
+    """``merge_audit_clean`` closes the window too."""
+    _write(plan_dir, [
+        _merge_audit_started(),
+        _merge_audit_done("merge_audit_clean"),
+    ])
+
+    _activity, _judgment, _last_vp, stage = _scan(round_mod, plan_dir)
+
+    assert stage is None
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+    assert result["kind"] == "planning"
+
+
+def test_the_next_merge_lights_the_audit_again(plan_dir: Path, round_mod):
+    """Twelve merges in one round: the first one closes, the second one
+    lights the row again."""
+    _write(plan_dir, [
+        _merge_audit_started(
+            merge_sha="11a3b78324f4af53c231995a47ea0475862402b7",
+            flagged_count=6, ts="2026-12-27T17:12:45",
+        ),
+        _merge_audit_done("merge_audit_passed", ts="2026-12-27T17:12:45"),
+        _merge_audit_started(ts="2026-12-27T17:12:47"),
+    ])
+
+    _activity, _judgment, _last_vp, stage = _scan(round_mod, plan_dir)
+
+    assert stage["kind"] == "merge_audit"
+    assert stage["merge_sha"].startswith("88b103b6")
+
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+    assert result["kind"] == "merge_audit"
+    assert "88b103b6" in result["label"]
+
+
+def test_a_log_without_the_audit_event_is_unchanged(plan_dir: Path, round_mod):
+    """Every round that predates the event still says 「正在编排本轮验证点」."""
+    _write(plan_dir, [])
+
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+
+    assert result["kind"] == "planning"
+    assert result["label"] == "📋 正在编排本轮验证点"
+
+
+def test_a_stage_without_its_fields_still_names_the_audit(
+    plan_dir: Path, round_mod,
+):
+    """A truncated event must not raise and must not invent a number."""
+    _write(plan_dir, [
+        {"verification_point_id": "__preflight__",
+         "event_type": "merge_audit_started",
+         "timestamp": "2026-12-27T17:12:47",
+         "data": {}},
+    ])
+
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+
+    assert result["kind"] == "merge_audit"
+    assert "合并审计" in result["label"]
+    assert "待审文件" not in result["label"]
+
+
+def test_a_non_numeric_file_count_does_not_raise(plan_dir: Path, round_mod):
+    """Dirty data degrades to a shorter label, never to an exception."""
+    _write(plan_dir, [
+        {"verification_point_id": "__preflight__",
+         "event_type": "merge_audit_started",
+         "timestamp": "2026-12-27T17:12:47",
+         "data": {"merge_sha": "88b103b6", "flagged_count": "many"}},
+    ])
+
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+
+    assert result["kind"] == "merge_audit"
+    assert "88b103b6" in result["label"]
+    assert "待审文件" not in result["label"]
+
+
+def test_the_three_value_reader_keeps_its_shape(plan_dir: Path, round_mod):
+    """The readers that unpack three values are not touched by this."""
+    _write(plan_dir, [_merge_audit_started()])
+
+    activity, judgment, last_vp = round_mod._read_latest_round_state(plan_dir)
+
+    assert activity == {}
+    assert judgment == {}
+    assert last_vp == {}
+    assert round_mod._read_latest_round_vp_activity(plan_dir) == {}
+
+
+def test_the_audit_event_survives_a_log_rotation(plan_dir: Path, round_mod):
+    """The audit runs for fifteen minutes; the round log rotates while
+    it runs.
+
+    A reader that read only the live file would lose the event the
+    rotation moved aside, and the card would fall back to
+    「正在编排本轮验证点」 for the rest of the audit — which is the
+    defect this whole change exists to remove.
+    """
+    logs = plan_dir / "logs"
+    (logs / "verification_1_x.log.1").write_text(
+        json.dumps(_merge_audit_started(), ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (logs / "verification_1_x.log").write_text("", encoding="utf-8")
+
+    _activity, _judgment, _last_vp, stage = _scan(round_mod, plan_dir)
+
+    assert stage is not None
+    assert stage["kind"] == "merge_audit"
+    assert stage["merge_sha"].startswith("88b103b6")
+
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+    assert result["kind"] == "merge_audit"
+    assert "合并审计" in result["label"]
+
+
+# ---------------------------------------------------------------------------
 # Card rendering
 # ---------------------------------------------------------------------------
 
@@ -309,3 +520,20 @@ def test_no_vp_and_no_activity_keeps_the_bare_label():
     line = _unified(None, None)
 
     assert "验证中" in line
+
+
+def test_the_card_names_the_merge_audit(plan_dir: Path, round_mod):
+    """The whole chain: the log says the audit started, the derivation
+    names it, and the card renders the name."""
+    _write(plan_dir, [_merge_audit_started()])
+
+    result = _derive_with_stage(round_mod, plan_dir, running=set())
+
+    text = _activity_label_text(result)
+    assert "合并审计" in text
+    assert "88b103b6" in text
+    assert "22" in text
+
+    line = _unified(None, text)
+    assert "合并审计" in line
+    assert "88b103b6" in line

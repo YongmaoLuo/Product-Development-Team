@@ -243,6 +243,36 @@ and this project adheres to
 
 ### Fixed
 
+- **The card names the merge audit while the merge audit is running
+  (`backend/verification_agent.py`, `backend/routes/verification.py`).**
+  On 2026-12-27 a HITL plan's verification round sat in the merge audit
+  for fifteen minutes — twelve merges handed to the model, one at a
+  time, two minutes to forty minutes each — and the card said
+  「📋 正在编排本轮验证点」 for the whole of it. The operator asked
+  whether the plan was stuck. It was not: it was doing the most
+  expensive thing a round does, and the card could not say so.
+  The round log recorded that the merge audit had PASSED but never that
+  it had STARTED, so the reader had nothing to name. The card fell back
+  to the only label it had, and that label says the round is planning
+  its verification points.
+  **The audit now says it started** (`merge_audit_started`), and it
+  says it *before* it asks the model — the asking is the slow part, so
+  an event written afterwards would name a window that is already over.
+  The event carries the merge (`merge_sha`) and how much of it is under
+  review (`flagged_count`), and not the file list: the round log is
+  rotated and polled, and a list of every path would be read by every
+  reader.
+  The progress endpoint reads that event out of the **same single pass**
+  over the same round log it already makes — no second parse of a log
+  that reaches tens of megabytes — and names the step:
+  「🔎 正在合并审计」, with the merge's short sha and the number of
+  files under review.
+  **Only the merges that cost model time are announced.** A merge whose
+  result is one of its two sides, a merge already reviewed at this head,
+  and a merge whose files have not changed since the last verdict write
+  no event at all — there is no audit running, so the card must not
+  claim one is.
+
 - **The scheduler's read model and the plan's detail are no longer
   rebuilt by every poll that arrives while the state moves on
   (`backend/routes/scheduler.py`, `frontend/app.js`,

@@ -5527,19 +5527,36 @@ def _vp_starts_fingerprint(log_files: List[Any]) -> Tuple[Any, ...]:
     return tuple(marks)
 
 
-def _read_latest_round_state(
+#: The merge-audit events that CLOSE an audit.  One of them after a
+#: ``merge_audit_started`` means the audit is over — whatever the next
+#: merge does, and the next merge lights the row again.
+_MERGE_AUDIT_CLOSING_EVENTS = (
+    "merge_audit_passed",
+    "merge_audit_failed",
+    "merge_audit_unavailable",
+    "merge_audit_clean",
+)
+
+
+def _scan_latest_round_state(
     plan_dir: Path,
-) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Any], Dict[str, Any]]:
+) -> Tuple[
+    Dict[str, Dict[str, str]], Dict[str, Any], Dict[str, Any],
+    Optional[Dict[str, Any]],
+]:
     """One pass over the NEWEST round log →
-    ``(vp_activity, judgment, last_vp_event)``.
+    ``(vp_activity, judgment, last_vp_event, stage)``.
 
     ``vp_activity`` is ``{vp_id: {"start": iso|"", "complete": iso|""}}``.
     ``judgment`` is the most recent ``judgment_heartbeat``
     (``{"stage", "vp_id", "ts"}``), or ``{}`` if there was none.
     ``last_vp_event`` is the most recent ``vp_start`` / ``vp_complete``
     (``{"event_type", "vp_id", "ts"}``), or ``{}``.
+    ``stage`` is the pre-flight step the round is in right now, or
+    ``None``; :func:`_verification_round_activity` says what the stage
+    is used for.
 
-    All three come from the same file in the same pass on purpose. The
+    All four come from the same file in the same pass on purpose. The
     VP lifecycle and the judgment phase are two views of one timeline; a
     reader that returns them separately has to re-parse the file for the
     second, and this runs on ``/api/verification/{id}/progress``, which
@@ -5562,10 +5579,10 @@ def _read_latest_round_state(
     """
     logs_dir = plan_dir / "logs"
     if not logs_dir.exists():
-        return {}, {}, {}
+        return {}, {}, {}, None
     families = _round_log_families(logs_dir)
     if not families:
-        return {}, {}, {}
+        return {}, {}, {}, None
     # The newest round is the family whose newest file was written last:
     # the round counter is not monotonic (it resets on restart), so the
     # modification time is what says which round is the current one.
@@ -5573,6 +5590,7 @@ def _read_latest_round_state(
     activity: Dict[str, Dict[str, str]] = {}
     judgment: Dict[str, Any] = {}
     last_vp: Dict[str, Any] = {}
+    stage: Optional[Dict[str, Any]] = None
     for log_file in family:
         try:
             with open(log_file, "r", encoding="utf-8") as f:
@@ -5589,6 +5607,30 @@ def _read_latest_round_state(
                     et = entry.get("event_type")
                     ts = entry.get("timestamp")
                     vp_id = entry.get("verification_point_id")
+                    if et == "merge_audit_started":
+                        # 2026-12-27: the merge audit announces that it
+                        # has begun.  Until it does, the round's
+                        # longest pre-flight window is invisible — the
+                        # card said 「正在编排本轮验证点」 for fifteen
+                        # minutes of model calls.  The event is written
+                        # before the model is asked, so it is in the log
+                        # for the whole of the asking.
+                        stage = {
+                            "kind": "merge_audit",
+                            "merge_sha": _merge_audit_event_field(
+                                entry, "merge_sha",
+                            ),
+                            "flagged_count": _merge_audit_event_field(
+                                entry, "flagged_count",
+                            ),
+                            "ts": ts if isinstance(ts, str) else None,
+                        }
+                        continue
+                    if et in _MERGE_AUDIT_CLOSING_EVENTS:
+                        # The audit is over — that merge is done, and
+                        # whatever comes next lights the row again.
+                        stage = None
+                        continue
                     if et == "judgment_heartbeat":
                         # Keep the LAST one, and only accept a usable
                         # timestamp — a heartbeat with a malformed ts is not
@@ -5613,6 +5655,39 @@ def _read_latest_round_state(
             # else: the round log is written while the plan runs, and
             # the entries the other files hold are still the answer.
             continue
+    return activity, judgment, last_vp, stage
+
+
+def _merge_audit_event_field(entry: Dict[str, Any], name: str) -> Any:
+    """One field of a merge-audit event's ``data``.
+
+    The event's payload is written by the audit, and a payload that is
+    missing a field — or that is not a dict at all — must not take the
+    reader down: a card that cannot be read is worse than a card that
+    says less.
+    """
+    data = entry.get("data")
+    if not isinstance(data, dict):
+        return None
+    return data.get(name)
+
+
+def _read_latest_round_state(
+    plan_dir: Path,
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Any], Dict[str, Any]]:
+    """One pass over the NEWEST round log →
+    ``(vp_activity, judgment, last_vp_event)``.
+
+    A thin wrapper over :func:`_scan_latest_round_state`, which also
+    returns the round's current pre-flight stage.  The three-value
+    shape is kept because several readers unpack three values, and a
+    fourth one would break every one of them for no gain: they want
+    the VP lifecycle, not the stage.
+
+    See :func:`_scan_latest_round_state` for why the whole round's log
+    family is read in one pass.
+    """
+    activity, judgment, last_vp, _stage = _scan_latest_round_state(plan_dir)
     return activity, judgment, last_vp
 
 
@@ -5663,6 +5738,10 @@ _VERIFICATION_ACTIVITY_LABELS = {
     "running": "🔍 正在验证",
     "judging": "⚖️ 正在复核验证结论",
     "summarizing": "📊 正在汇总本轮结果",
+    # 2026-12-27: the merge audit is the round's longest pre-flight
+    # window — on a live plan, fifteen minutes of model calls over
+    # twelve merges — and the card called all of it 「正在编排本轮验证点」.
+    "merge_audit": "🔎 正在合并审计",
 }
 
 #: How much of a VP title survives into an activity label. Titles run to
@@ -5688,12 +5767,55 @@ def _flatten_vp_title(title: Any) -> str:
     return flat[:_VERIFICATION_ACTIVITY_TITLE_MAX] + "…"
 
 
+def _merge_audit_flagged_count(value: Any) -> Optional[int]:
+    """How many files the merge audit is asking about, or ``None``.
+
+    The count comes out of the round log, so it is data, not a number
+    this module controls.  A value that is not a count shortens the
+    label; it never raises, because a card that cannot be rendered is
+    worse than a card that says one thing less.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        count = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            count = int(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return count if count >= 0 else None
+
+
+def _merge_audit_activity_label(stage: Dict[str, Any]) -> str:
+    """The merge audit's name on the card: which merge, how much of it.
+
+    Both halves are optional — an event that carries neither still
+    names the audit, which is the fact the operator needs; an event
+    that carries one names that one.
+    """
+    label = _VERIFICATION_ACTIVITY_LABELS["merge_audit"]
+    merge_sha = stage.get("merge_sha")
+    if isinstance(merge_sha, str) and merge_sha.strip():
+        # The short sha is what an operator can paste into a git
+        # command; the full one is in the log.
+        label += " `{}`".format(merge_sha.strip()[:8])
+    count = _merge_audit_flagged_count(stage.get("flagged_count"))
+    if count is not None:
+        label += "（{} 个待审文件）".format(count)
+    return label
+
+
 def _verification_round_activity(
     running: set,
     activity: Dict[str, Dict[str, str]],
     judgment: Dict[str, Any],
     last_vp: Dict[str, Any],
     vp_titles: Optional[Dict[str, str]] = None,
+    *,
+    stage: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Describe what the verification round is doing when no VP is in flight.
 
@@ -5730,6 +5852,14 @@ def _verification_round_activity(
     Reading the plan here instead would add a disk read to every poll of
     an endpoint that is already poll-driven. A missing entry degrades to
     the id-only label rather than failing the payload.
+
+    ``stage`` is the round's current pre-flight step, as the log has it:
+    ``{"kind", "merge_sha", "flagged_count", "ts"}`` while the merge
+    audit is running, ``None`` otherwise.  It is what the round says
+    about itself **before** the first VP exists — the merge audit is the
+    one pre-flight step that costs model time (2026-12-27: fifteen
+    minutes, twelve merges), and without it the card said
+    「正在编排本轮验证点」 for the whole of it.
     """
     if running:
         # A VP is genuinely in flight. The caller already names it via
@@ -5739,8 +5869,16 @@ def _verification_round_activity(
 
     if not activity:
         # No VP has started in this round yet. Either the round is being
-        # planned, or the log is unreadable — both mean the same thing to
-        # the card, which is "not far enough along to name anything".
+        # planned, or it is in the merge audit, or the log is unreadable
+        # — the first two are facts the card can name, the third is not.
+        if stage and str(stage.get("kind") or "") == "merge_audit":
+            since = stage.get("ts")
+            return {
+                "kind": "merge_audit",
+                "label": _merge_audit_activity_label(stage),
+                "vp_id": None,
+                "since": since if isinstance(since, str) else None,
+            }
         return {"kind": "planning",
                 "label": _VERIFICATION_ACTIVITY_LABELS["planning"],
                 "vp_id": None, "since": None}
@@ -6161,8 +6299,8 @@ def _verification_progress_body(
     # verdict. Drop it from the persisted terminal lists and add it
     # to the running set; the round's own vp_complete will re-write
     # the verdict when it lands.
-    _latest_activity, _latest_judgment, _latest_vp_event = (
-        _read_latest_round_state(plan_dir)
+    _latest_activity, _latest_judgment, _latest_vp_event, _latest_stage = (
+        _scan_latest_round_state(plan_dir)
     )
     _running_now = _running_vps_from_activity(_latest_activity)
     if _running_now:
@@ -6451,6 +6589,10 @@ def _verification_progress_body(
                     vid: (vp or {}).get("title") or ""
                     for vid, vp in plan_index.items()
                 },
+                # The round's pre-flight stage, from the same single
+                # pass over the same log: the merge audit is running
+                # right now, and the card has to say so.
+                stage=_latest_stage,
             )
         except Exception:
             _server.logger.exception(
