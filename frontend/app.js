@@ -2548,12 +2548,18 @@ function renderStatusDetailPanel(kind, label, items) {
 // interrupted round leaves the old failures and the new work on the same
 // round number); the judgement time can.  Old data carries neither
 // field, so nothing is drawn — the panel reads exactly as it did before.
+//
+// 2026-12-27: 一条**任务**的**结束时间**也走这一行（``end_ts``）。操作者
+// 看任务行是为了判断效率，成功与失败的任务都要看得见时间。旧任务没有
+// 这个字段，那一行与从前逐字相同。
 function renderStatusDetailVerdictMeta(item) {
     const round = Number(item.verdict_round);
     const clock = formatVerdictClock(item.verdict_recorded_at);
     const parts = [];
     if (Number.isInteger(round) && round >= 1) parts.push(`round ${round}`);
     if (clock) parts.push(`${clock} 判`);
+    const taskClock = formatTaskClock(item.end_ts);
+    if (taskClock) parts.push(taskClock);
     if (!parts.length) return "";
     return `<div class="task-status-detail-meta">${esc(parts.join(" · "))}</div>`;
 }
@@ -2570,6 +2576,30 @@ function formatVerdictClock(value) {
     const hh = String(parsed.getHours()).padStart(2, "0");
     const mm = String(parsed.getMinutes()).padStart(2, "0");
     return `${hh}:${mm}`;
+}
+
+// 2026-12-27: a task's own finish time → the local clock's MM-DD HH:MM.
+//
+// The operator reads a task row to judge how long things take, and a
+// row without a time says nothing about that.  The **date** is in
+// there because a run often crosses midnight: HH:MM alone cannot tell
+// yesterday from today.
+//
+// The stamp is UTC (the shape the clock writer produces); the operator
+// reads it on their own clock, so it is converted here rather than
+// printed raw.  An unparsable stamp falls back to the raw text — an
+// unreadable timestamp is better than a wrong one.
+function formatTaskClock(value) {
+    if (!value) return "";
+    const text = String(value).trim();
+    if (!text) return "";
+    const parsed = new Date(text);
+    if (Number.isNaN(parsed.getTime())) return text;
+    const mm = String(parsed.getMonth() + 1).padStart(2, "0");
+    const dd = String(parsed.getDate()).padStart(2, "0");
+    const hh = String(parsed.getHours()).padStart(2, "0");
+    const mi = String(parsed.getMinutes()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 function renderStatusDetailReason(kind, item) {
@@ -3495,10 +3525,14 @@ function schedulerSectionHtml(section) {
             // and the section's own kind for the other two — the
             // stylesheet already colours the rows by it.
             const status = entry.status ? String(entry.status) : kind;
+            // 2026-12-27: 任务行带结束时间 —— 完成的与跳过的都带，操作
+            // 者才谈得上「效率」。旧任务没有这个字段时什么也不画。
+            const clock = formatTaskClock(entry.end_ts);
             return `<div class="scheduler-task-row" data-task-status="${escapeHtml(status)}">
                 <span class="scheduler-task-icon">${escapeHtml(icon)}</span>
                 <span class="scheduler-task-id">${escapeHtml(entry.id || "")}</span>
                 <span class="scheduler-task-title">${escapeHtml(entry.title || "")}</span>
+                ${clock ? `<span class="scheduler-detail-muted">${escapeHtml(clock)}</span>` : ""}
             </div>`;
         }).join("");
         const title = data.title ? String(data.title) : "";
@@ -3579,12 +3613,17 @@ function schedulerSectionHtml(section) {
             const attemptText = attempt > 1
                 ? "（尝试 " + String(attempt) + "/" + String(maxAttempts) + "）"
                 : "";
+            // 2026-12-27: 失败的任务也带结束时间 —— 成功的行有、失败的行
+            // 没有，那正是最需要时间的那一行。旧任务没有这个字段时什么
+            // 也不画。
+            const clock = formatTaskClock(entry.end_ts);
             return `<div class="scheduler-task-row" data-task-status="failed">
                 <span class="scheduler-task-icon">❌</span>
                 <span class="scheduler-task-id">${escapeHtml(entry.id || "")}</span>
                 <span class="scheduler-task-title">${escapeHtml(entry.title || "")}</span>
                 <span class="scheduler-detail-text">${escapeHtml(entry.reason || "")}</span>
                 <span class="scheduler-detail-muted">${escapeHtml(attemptText)}</span>
+                ${clock ? `<span class="scheduler-detail-muted">${escapeHtml(clock)}</span>` : ""}
             </div>`;
         }).join("");
         return '<div class="scheduler-detail-section" data-section="failure">' +

@@ -1474,6 +1474,66 @@ def _verdict_clock(recorded_at: Any) -> str:
         return text
 
 
+def _task_clock(end_ts: Any) -> str:
+    """一条任务的结束时间 → **本地时区**的 ``MM-DD HH:MM``。
+
+    2026-12-27: 操作者看着卡片问的是「这一行是**什么时候**结束的」——
+    成功的行和失败的行都要看得见，「效率」才谈得上（一条任务从开始到
+    结束花了多久，两行一比就知道）。
+
+    时间戳是 UTC（写侧 :func:`framework.clock.utcnow_iso` 的形状），这里
+    转成本地时区 —— 操作者读的是**他自己钟面上的**时间。**带上日期**是
+    因为一个计划常常跑过零点：只有 ``HH:MM`` 的话，昨天和今天分不开。
+
+    **解析不了就退回原样**：时间戳的形状不是这里能保证的，宁可显示一个
+    看不懂的原文，也不显示一个**错的**时间。
+
+    **没有就什么都不加**：旧数据没有 ``end_ts``，那一行一个字都不变。
+    """
+    if end_ts is None:
+        return ""
+    text = str(end_ts).strip()
+    if not text:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return text
+    if parsed.tzinfo is None:
+        # 没有时区的戳按 UTC 读 —— 写侧永远带偏移，这个分支只为旧数据。
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone().strftime("%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return text
+
+
+def _verdict_tag(round_no: Any, recorded_at: Any) -> str:
+    """一条结论的轮次与判定时间 → 行尾那一段后缀。
+
+    2026-12-27: 失败 VP 那一行与最近完成的 VP 那一行说的是**同一种**
+    事实（这条结论属于哪一轮、什么时候判出来的），所以它们用的是**同一个**
+    后缀。两处各写一遍的话，迟早会写成两样 —— 而这两个后缀长得一样正是
+    操作者读懂卡片的前提。
+
+    取不到就不显示那一段 —— 旧结论没有轮次也没有判定时间，缺省就是
+    「不知道」，不许为一个没有时间戳的旧结论编一个时间。
+    """
+    tag = ""
+    clock = _verdict_clock(recorded_at)
+    if (
+        isinstance(round_no, int)
+        and not isinstance(round_no, bool)
+        and round_no >= 1
+    ):
+        tag = f" · round {round_no}"
+        if clock:
+            tag += f" · {clock} 判"
+    elif clock:
+        tag = f" · {clock} 判"
+    return tag
+
+
 def _failed_vp_rows(verification: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The VPs that failed the verification round, as structured rows.
 
@@ -1883,7 +1943,31 @@ def _verification_sections(
             vlayer = vp.get("layer", "")
             method_tag = f" `{vmethod}`" if vmethod else ""
             layer_tag = f" ({vlayer})" if vlayer else ""
-            lines.append(f"- `[{vid}]` {vtitle}{layer_tag}{method_tag}")
+            # 2026-12-27: 这一行也说出「这条结论属于哪一轮、是什么时候判
+            # 出来的」—— 与下面失败 VP 那一行是**同一个**后缀
+            # （:func:`_verdict_tag`），操作者一眼能认出这两行是同一种
+            # 事实：这条结论有多新。
+            #
+            # 取值来自那一轮的 ``vps`` 索引（``verdict_round`` /
+            # ``verdict_recorded_at``）—— 与失败那一行**同一个源**，不会
+            # 两处答案。条目自己带这两个字段时以条目为准。
+            #
+            # 取不到就不显示那一段：旧结论没有这些字段，缺省就是「不知道」。
+            meta: Dict[str, Any] = {}
+            if isinstance(vid, (str, int)):
+                found = vps_index.get(vid)
+                if isinstance(found, dict):
+                    meta = found
+            round_no = vp.get("verdict_round")
+            if round_no is None:
+                round_no = meta.get("verdict_round")
+            recorded_at = vp.get("verdict_recorded_at")
+            if not recorded_at:
+                recorded_at = meta.get("verdict_recorded_at")
+            verdict_tag = _verdict_tag(round_no, recorded_at)
+            lines.append(
+                f"- `[{vid}]` {vtitle}{layer_tag}{method_tag}{verdict_tag}"
+            )
         elements.append(
             {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}
         )
@@ -1942,16 +2026,11 @@ def _verification_sections(
             # 结论与正在跑的那一批轮次号相同），判定时间才答得了。
             #
             # 取不到就不显示那一段 —— 旧结论没有判定时间，缺省就是「不知道」。
-            verdict_tag = ""
-            row_round = row.get("round")
-            row_clock = _verdict_clock(row.get("recorded_at"))
-            if isinstance(row_round, int) and not isinstance(row_round, bool) \
-                    and row_round >= 1:
-                verdict_tag = f" · round {row_round}"
-                if row_clock:
-                    verdict_tag += f" · {row_clock} 判"
-            elif row_clock:
-                verdict_tag = f" · {row_clock} 判"
+            # 2026-12-27: 后缀由 :func:`_verdict_tag` 给出 —— 下面「最近完成
+            # 的 VP」那一行说的是同一种事实，用的是同一个后缀。
+            verdict_tag = _verdict_tag(
+                row.get("round"), row.get("recorded_at"),
+            )
             elements.append(
                 {"tag": "div", "text": {"tag": "lark_md",
                     "content": f"🔴 **`{fid}`** · {ftitle}{layer_tag}"
@@ -2209,6 +2288,10 @@ def _failed_task_rows(
     A task whose attempt count is not a number is read as a single
     attempt: the count is decoration on the card, and a broken count
     must not cost the operator the failure itself.
+
+    2026-12-27: the rows also carry ``end_ts`` — when the task ended.
+    The card prints that time on the line, and the panel draws the same
+    clock from the same field.
     """
     rows: List[Dict[str, Any]] = []
     if not isinstance(execution_progress, dict):
@@ -2276,6 +2359,10 @@ def _failed_task_rows(
             "reason": reason,
             "attempt": attempt,
             "max_attempts": max_attempts,
+            # 2026-12-27: 这一行什么时候结束的 —— 失败的任务也要看得见
+            # 时间，操作者才谈得上「哪一步卡了多久」。旧任务没有这个
+            # 字段，缺省就是空字符串（那一行一个字都不变）。
+            "end_ts": str(t.get("end_ts") or ""),
         })
     return rows
 
@@ -2317,6 +2404,11 @@ def _failed_tasks_section(
         else:
             attempt_suffix = ""
         content = f"• `[{row['id']}]` {row['title']}{attempt_suffix}"
+        # 2026-12-27: 失败的任务也带结束时间 —— 成功的行有、失败的行没有，
+        # 那正是最需要时间的那一行。旧数据没有 ``end_ts`` 时不加任何东西。
+        clock = _task_clock(row.get("end_ts"))
+        if clock:
+            content += f" · {clock}"
         content += f"\n  └─ {row['reason']}"
         elements.append(
             {"tag": "div", "text": {"tag": "lark_md", "content": content}}
@@ -2412,6 +2504,11 @@ def _recent_completed_tasks_block(
     the task's row says, and ``icon`` is the mark the card puts in
     front of it.  The mark is decided here, so the panel does not carry
     a second table of its own.
+
+    2026-12-27: the rows also carry ``end_ts`` — when the task ended.
+    The card prints that time on the line, and the panel draws the same
+    clock from the same field, so the two surfaces cannot disagree about
+    when a task finished.
     """
     done_tasks = [
         t for t in tasks_list
@@ -2442,14 +2539,20 @@ def _recent_completed_tasks_block(
             "skipped": "⏭",
         }.get(status, "•")
         title = t.get("title", "")
+        # 2026-12-27: 这一行什么时候结束的。成功的任务与失败的任务都在
+        # 同一段里，两行的时间一比就知道「效率」问题出在哪一步。
+        end_ts = str(t.get("end_ts") or "")
+        clock = _task_clock(end_ts)
+        clock_tag = f" · {clock}" if clock else ""
         lines.append(
-            f"- {status_emoji} `[{t.get('id', '')}]` {title}"
+            f"- {status_emoji} `[{t.get('id', '')}]` {title}{clock_tag}"
         )
         items.append({
             "id": str(t.get("id", "")),
             "title": str(title),
             "status": str(status),
             "icon": status_emoji,
+            "end_ts": end_ts,
         })
     elements: List[Dict[str, Any]] = [
         {"tag": "hr"},
@@ -2478,6 +2581,10 @@ def _skipped_tasks_block(
 
     A skipped task without a title is named "未知任务" — the card's own
     wording, and the row carries the same words.
+
+    2026-12-27: the rows also carry ``end_ts`` — when the task was
+    skipped.  The card prints that time on the line, and the panel
+    draws the same clock from the same field.
     """
     skipped = tasks_info.get("skipped", 0) or 0
     if skipped <= 0:
@@ -2500,11 +2607,18 @@ def _skipped_tasks_block(
         tid = t.get("id", "?")
         title = t.get("title") or "未知任务"
         display_title = title if len(title) <= 80 else title[:80] + "..."
+        # 2026-12-27: 跳过的任务也带结束时间 —— 跳过的原因值得看，它
+        # 是什么时候被跳过的同样值得看。
+        end_ts = str(t.get("end_ts") or "")
+        clock = _task_clock(end_ts)
+        clock_tag = f" · {clock}" if clock else ""
         elements.append(
             {"tag": "div", "text": {"tag": "lark_md",
-                                    "content": f"• `[{tid}]` {display_title}"}}
+                                    "content": f"• `[{tid}]` {display_title}{clock_tag}"}}
         )
-        items.append({"id": str(tid), "title": str(display_title)})
+        items.append({
+            "id": str(tid), "title": str(display_title), "end_ts": end_ts,
+        })
     return {
         "title": "⏭ 跳过的任务：",
         "items": items,

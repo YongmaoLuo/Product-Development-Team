@@ -1279,8 +1279,16 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=28` → `?v=29`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-27：因「卡片里的任务行带上完成/失败时间」改动了 `frontend/app.js`
+    # （新增 `formatTaskClock()`，最近完成活动 / 跳过的任务 / 失败任务三处任务行
+    # 各多一段本地时间 `MM-DD HH:MM`，明细面板的 meta 行也带上任务的结束时间），
+    # 按本 gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/app.js` 实测值 `3acffe1a…`，由 `8e12cf52…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=29` → `?v=30`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "8e12cf5282c6f9064c61d8fc5cef4dc7b8de1e46ca1be4a62ad21dbc907d7cd9"
+        "3acffe1aaf441e3ac1f2e30d5de85173051d153a97a2fd7789e0fd3cd470fbf0"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -3215,8 +3223,14 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html` 实测值
     # `dc826221…`，由 `22d1808e…` 前移，不是抄来的）。表内条目集合与条目数不变、
     # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-27：因「卡片里的任务行带上完成/失败时间」改动了 `frontend/app.js`，
+    # 把它的缓存版本号前移到 `?v=30`（改了文件就要让浏览器问一次新的文件），
+    # 按本 gate 的既定流程把哈希前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/index.html` 实测值 `98aecb12…`，由 `dc826221…`
+    # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
+    # 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "dc826221d24e86d98ae10d67b5191f37fd013cdde09610a809eae4f615621fd7"
+        "98aecb12f5e63f2fcf21c8e3928cbc5de89ccd92664871306c2f9395d169d09c"
     ),
 }
 
@@ -4421,9 +4435,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "29", (
+    assert version.group(1) == "30", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=29."
+        "changed file must be asked for as ?v=30."
     )
 
     for rel, expected in (

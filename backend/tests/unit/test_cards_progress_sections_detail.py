@@ -97,6 +97,20 @@ def _section(
     return None
 
 
+def _local(stamp: str) -> str:
+    """一个 UTC 戳 → 本地时区的 ``MM-DD HH:MM``（现算，不写死时区）。
+
+    **没有时区的戳按 UTC 读** —— 写侧永远带偏移，这个分支只为旧数据，
+    与 ``cards._task_clock`` 的读法一致（否则卡片与断言会差一个时区）。
+    """
+    from datetime import datetime, timezone
+
+    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone().strftime("%m-%d %H:%M")
+
+
 def _plan_status(verification_status: str) -> Any:
     """A snapshot carrying one verification status — the card's input.
 
@@ -213,21 +227,29 @@ def test_recent_completed_section_lists_finished_tasks():
 
     recent = _section(sections, "recent_completed")
     assert recent is not None, "a payload with a finished task has one"
+    # 2026-12-27: 每行带上**结束时间** —— 完成的与失败的都带。
     assert recent["items"] == [
         {
             "id": "1-2", "title": "跑测试", "status": "completed",
-            "icon": "✅",
+            "icon": "✅", "end_ts": "2026-12-25 10:00:00",
         },
         {
             "id": "1-3", "title": "发布", "status": "failed", "icon": "❌",
+            "end_ts": "2026-12-25 11:00:00",
         },
     ]
     assert recent["title"] == "📜 最近完成活动："
 
     # The wording is the card's own activity block.
     assert "📜 **最近完成活动：**" in recent["text"]
-    assert "- ✅ `[1-2]` 跑测试" in recent["text"]
-    assert "- ❌ `[1-3]` 发布" in recent["text"]
+    assert (
+        f"- ✅ `[1-2]` 跑测试 · {_local('2026-12-25 10:00:00')}"
+        in recent["text"]
+    )
+    assert (
+        f"- ❌ `[1-3]` 发布 · {_local('2026-12-25 11:00:00')}"
+        in recent["text"]
+    )
 
 
 def test_skipped_section_lists_skipped_tasks():
@@ -236,7 +258,11 @@ def test_skipped_section_lists_skipped_tasks():
 
     skipped = _section(sections, "skipped")
     assert skipped is not None, "a payload with a skipped task has one"
-    assert skipped["items"] == [{"id": "1-4", "title": "收尾"}]
+    # 2026-12-27: 行上带结束时间；这个被跳过的任务**没有**结束时间，
+    # 那个字段是空的 —— 那一行与从前逐字相同。
+    assert skipped["items"] == [
+        {"id": "1-4", "title": "收尾", "end_ts": ""},
+    ]
     assert skipped["title"] == "⏭ 跳过的任务："
 
     # The wording is the card's own skipped block.
@@ -271,14 +297,20 @@ def test_the_cards_own_blocks_did_not_move():
     into shared helpers so that the plan-detail panel could render the
     same ones.  The card's own wording must not have moved with them —
     the lines below are frozen, character for character.
+
+    2026-12-27: the finished rows carry the **end time** of the task —
+    the operator reads a task row to judge how long things took, and
+    the failed row is the one that needs it most.  The expected clocks
+    are computed, not typed: a card that showed the wrong local time
+    would be worse than one that showed none.
     """
     card_text = _card_text(_card_with_activity())
 
     assert "📋 **等待中的任务：**\n- `[1-5]` 验收" in card_text, card_text
     assert (
         "📜 **最近完成活动：**\n"
-        "- ✅ `[1-2]` 跑测试\n"
-        "- ❌ `[1-3]` 发布"
+        f"- ✅ `[1-2]` 跑测试 · {_local('2026-12-25 10:00:00')}\n"
+        f"- ❌ `[1-3]` 发布 · {_local('2026-12-25 11:00:00')}"
     ) in card_text, card_text
     assert "**⏭ 跳过的任务：**\n• `[1-4]` 收尾" in card_text, card_text
 

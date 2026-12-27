@@ -12,6 +12,33 @@ and this project adheres to
 
 ### Added
 
+- **A task row on the card says when the task ended — the finished ones and
+  the failed ones alike (`backend/notifications/cards.py`,
+  `frontend/app.js`).**
+  On 2026-12-27 the operator confirmed the failed-verification-point change
+  (the one that shows `round N · HH:MM 判`) and asked for the same thing on
+  task rows: *"不管是失败任务还是成功任务，都在后面加一下具体的时间吧，
+  这样也可以辅助用户去判断效率的问题"*.
+  A task row without a time says nothing about how long the work took, and
+  the **failed** row is the one that needs it most.
+  The card's three task blocks now print the task's end time after the
+  title — 「📜 最近完成活动」, 「❌ 失败任务详情」 and 「⏭ 跳过的任务」 —
+  as `· MM-DD HH:MM` in the **operator's own local time** (the stamp on the
+  wire is UTC; the card shows the reader's clock). The date is part of it
+  because a run often crosses midnight and `HH:MM` alone cannot tell
+  yesterday from today.
+  The 「📜 最近完成的 VP」 row carries the same suffix the failed
+  verification-point row carries (`round N · HH:MM 判`), computed by the
+  **same** helper, so the two rows are visibly the same kind of fact: how
+  new is this conclusion.
+  The scheduler page's plan-detail panel draws the same clock from the same
+  field, and the task page's failed/skipped task panel says when the task
+  ended too.
+  **Old data has no end time, and it degrades gracefully:** a task without
+  `end_ts` keeps its line **character for character** — no time is invented
+  for it — and a stamp that cannot be parsed is shown as it came in rather
+  than as a **wrong** time.
+
 - **A failed verification point says which round produced it and when it
   was judged (`backend/verification_executor.py`,
   `backend/routes/verification.py`, `backend/verification_persistence.py`,
@@ -3569,10 +3596,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3339`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3353`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3441`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3455`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
