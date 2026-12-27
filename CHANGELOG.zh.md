@@ -2184,6 +2184,27 @@
   `_reuse_decision` 也不再把延后的那条说成 `already_concluded_this_round`：
   `DEFERRED` 不是结论（`is_round_conclusion`），那条验证点照样会被派发 —— 它现在
   是 `deferred_this_round`，一个**自己的**理由词。
+- **进度 payload 说的是它自己那一轮的事
+  （`backend/routes/verification.py`、`backend/verification_buckets.py`、
+  `backend/notifications/cards.py`）。**
+  卡片上印的两个事实，说的并不是卡片正在讲的那一轮。
+  **复用判断**由执行器的 pre-flight 写出，也就是**开跑之后**才写 —— 在那之前
+  `progress_state.reuse` 里还是**上一轮**的那份。于是刚开跑的一轮（或者被 reset 成
+  1 的一轮）会在「🔄 当前轮次：round 1」下面印着「♻️ 复用判断：复用 1 条 …」：
+  同一张卡片上两轮的数字，操作者没法分清那些数属于哪一轮。现在 payload 只在
+  `reuse.round` 与它报出的 `verification_round` 相同时才给这份判断，否则一律回答
+  `None` —— 卡片本来就不渲染缺失的复用判断这一行，所以还没判过的那一轮看起来与
+  改动前一模一样。
+  **作废的验证点**是第二个事实。一条 `obsolete` 的验证点永远不会被派发、也永远
+  产生不了裁决，可它一直待在 `pending_vps`、`counts.pending` 和 `counts.total`
+  里 —— 进度条永远到不了 100%，而且这个总数与同一张卡片上复用判断自己的工作集
+  口径互相打架。一条 `obsolete` 验证点上的 `PASSED` 裁决还会被算成**已完成**
+  （`bucket_for_status` 只认 `FAILED` 那条规则），于是同一条验证点同时又是完成
+  又是未完成。现在 `obsolete` 的验证点整体离开展示集合：`vps`、`counts`、
+  `pending_vps`、`completed_vps`、`failed_vps` 与 `skipped_vps` 说的都是**同一个**
+  集合，而 `counts.total` 就是复用判断自己的 `counts.total`。
+  `superseded_by` 的父验证点一个字没动 —— 它自己带着裁决，它的 `FAILED` 仍然进
+  跳过桶，行为与此前完全一致。
 
 ### 临时产物回收
 

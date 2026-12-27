@@ -80,6 +80,7 @@ def _write_row(
     *,
     progress_state: Dict[str, Any],
     verdicts: Optional[List[Dict[str, Any]]] = None,
+    round_no: int = 0,
 ) -> None:
     """Write the ``plan_verification`` row: progress_state + verdicts.
 
@@ -87,6 +88,11 @@ def _write_row(
     ``insert`` for the row itself, then ``append_verdict`` once per
     verdict — so the stored ``verdicts`` column has exactly the shape
     production produces (``[{"vp_id", "status", ...}, ...]``).
+
+    ``round_no`` is the round stamped on the row — the authoritative
+    round the ``/progress`` payload reports.  The default is the
+    column's own default (0), so callers that do not care about the
+    round keep the behaviour they had before the parameter existed.
     """
     import server
     from state_machine.db.connection import open as open_db
@@ -106,6 +112,7 @@ def _write_row(
             verification_status="running",
             progress_state=progress_state,
             verdicts=[],
+            round=round_no,
         )
         for verdict in verdicts or []:
             repo.append_verdict(plan_id, verdict)
@@ -118,15 +125,22 @@ def _progress_state(
     completed: Optional[List[str]] = None,
     failed: Optional[List[str]] = None,
     skipped: Optional[List[str]] = None,
+    reuse: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """A ``progress_state`` payload (the three cached index lists)."""
-    return {
+    state = {
         "current_vp": None,
         "completed_vps": list(completed or []),
         "failed_vps": list(failed or []),
         "skipped_vps": list(skipped or []),
         "updated_at": "2026-10-23T10:00:00.000000Z",
     }
+    # 2026-12-27: the round's reuse judgement lives in progress_state
+    # too (``update_reuse_state`` merges it there).  Absent when the
+    # round has not judged yet.
+    if reuse is not None:
+        state["reuse"] = reuse
+    return state
 
 
 def _vp(vp_id: str, title: str = "some criterion") -> Dict[str, Any]:
@@ -418,4 +432,158 @@ def test_retired_failed_verdict_keeps_write_side_rules(
     assert "VP-OBS" not in payload["failed_vps"]
     assert payload["skipped_vps"] == ["VP-SUP"]
     assert payload["counts"]["failed"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-27: the plan's obsolete VPs leave the display set
+# ---------------------------------------------------------------------------
+#
+# An obsolete VP is never dispatched (``VerificationExecutor.
+# _build_items_from_plan`` drops it) and never produces a verdict, so
+# it used to sit in ``pending_vps`` / ``counts.pending`` /
+# ``counts.total`` for ever — the progress bar could never reach 100%,
+# and the total contradicted the reuse judgement's own work-set count
+# on the very same card.
+#
+# A ``PASSED`` verdict on an obsolete VP used to land in
+# ``completed_vps`` as well (``bucket_for_status`` only knows the
+# *FAILED* rule), so the same VP was counted as done and as
+# outstanding at the same time.
+
+
+def test_obsolete_vps_leave_the_progress_payload(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+) -> None:
+    """The display set is the plan minus its obsolete VPs."""
+    plan_id = "20261227-derive-obsolete"
+    plan_dir = isolated_plans_dir / plan_id
+    _write_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[
+            _vp("VP-OK"),
+            {**_vp("VP-OBS-FAILED"), "obsolete": True},
+            {**_vp("VP-OBS-PASSED"), "obsolete": True},
+            _vp("VP-PENDING"),
+        ],
+    )
+    _write_row(
+        plan_id,
+        progress_state=_progress_state(),
+        verdicts=[
+            {"vp_id": "VP-OK", "status": "PASSED"},
+            {"vp_id": "VP-OBS-FAILED", "status": "FAILED"},
+            {"vp_id": "VP-OBS-PASSED", "status": "PASSED"},
+        ],
+    )
+
+    payload = _get_progress(client, plan_id)
+
+    # The display set is the plan minus its obsolete VPs.
+    assert [v["id"] for v in payload["vps"]] == ["VP-OK", "VP-PENDING"]
+
+    # Neither obsolete VP is in any of the lists.
+    for bucket in ("completed_vps", "failed_vps", "skipped_vps", "pending_vps"):
+        assert "VP-OBS-FAILED" not in payload[bucket], bucket
+        assert "VP-OBS-PASSED" not in payload[bucket], bucket
+
+    # The counts describe exactly that same set.
+    counts = payload["counts"]
+    assert counts["total"] == len(payload["vps"]) == 2
+    assert counts["completed"] == 1
+    assert counts["failed"] == 0
+    assert counts["skipped"] == 0
+    assert counts["in_progress"] == 0
+    assert counts["pending"] == 1
+
+    # ... and each count is the number of VPs in that state.
+    statuses = [v["status"] for v in payload["vps"]]
+    assert counts["completed"] == statuses.count("completed")
+    assert counts["failed"] == statuses.count("failed")
+    assert counts["skipped"] == statuses.count("skipped")
+    assert counts["in_progress"] == statuses.count("running")
+    assert counts["pending"] == statuses.count("pending")
+
+
+def test_superseded_by_vps_keep_their_existing_behaviour(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+) -> None:
+    """``superseded_by`` parents are untouched by the obsolete rule.
+
+    A parent that was split into children is not "a criterion the plan
+    does not want any more": it has a verdict of its own, and its
+    FAILED belongs in the skipped bucket — otherwise the next round
+    re-runs the big parent the split was meant to avoid.  So it stays
+    in the display set.
+    """
+    plan_id = "20261227-derive-superseded"
+    plan_dir = isolated_plans_dir / plan_id
+    _write_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[
+            {**_vp("VP-SUP"), "superseded_by": ["VP-SUP-1"]},
+            _vp("VP-OK"),
+        ],
+    )
+    _write_row(
+        plan_id,
+        progress_state=_progress_state(),
+        verdicts=[
+            {"vp_id": "VP-SUP", "status": "FAILED"},
+            {"vp_id": "VP-OK", "status": "PASSED"},
+        ],
+    )
+
+    payload = _get_progress(client, plan_id)
+
+    assert payload["skipped_vps"] == ["VP-SUP"]
+    assert [v["id"] for v in payload["vps"]] == ["VP-SUP", "VP-OK"]
+    assert payload["counts"]["total"] == 2
+    assert payload["counts"]["skipped"] == 1
+    assert payload["counts"]["completed"] == 1
+    assert payload["counts"]["pending"] == 0
+
+
+def test_progress_total_matches_the_reuse_work_set(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+) -> None:
+    """``counts.total`` and the reuse judgement count the same set.
+
+    The reuse judgement counts the round's **work set** — the VPs the
+    executor really dispatches, which excludes the obsolete ones.  The
+    payload's total used to count the whole plan, so the two numbers
+    printed on the same card disagreed.
+    """
+    plan_id = "20261227-derive-reuse-total"
+    plan_dir = isolated_plans_dir / plan_id
+    _write_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[_vp("VP-OK"), {**_vp("VP-OBS"), "obsolete": True}],
+    )
+    _write_row(
+        plan_id,
+        progress_state=_progress_state(
+            reuse={
+                "round": 1,
+                "prev_round": 0,
+                "counts": {
+                    "total": 1, "reused": 0, "rerun": 1,
+                    "dispatched": 1, "already_concluded": 0,
+                },
+            },
+        ),
+        verdicts=[{"vp_id": "VP-OK", "status": "PASSED"}],
+        round_no=1,
+    )
+
+    payload = _get_progress(client, plan_id)
+
+    assert payload["reuse"] is not None, "the round's own judgement is served"
+    assert payload["counts"]["total"] == 1
+    assert payload["counts"]["total"] == payload["reuse"]["counts"]["total"]
 

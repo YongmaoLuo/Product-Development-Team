@@ -128,6 +128,7 @@ def _write_progress(
     layer_summaries: Dict[str, Dict[str, int]] = None,
     updated_at: str = "2026-06-07T10:05:00.000000Z",
     verification_round: int = 0,
+    reuse: Any = None,
 ) -> Path:
     """Write a complete ``verification_progress_state.json`` to ``plan_dir``.
 
@@ -141,6 +142,12 @@ def _write_progress(
     is 0 — the column's default — so callers that do not care about
     the round keep the behaviour they had before the parameter
     existed.
+
+    ``reuse`` is the round's cross-round reuse judgement as the
+    executor's pre-flight writes it.  It is written **into**
+    ``progress_state`` (that is where ``update_reuse_state`` puts it)
+    and is absent altogether when the round has not judged yet —
+    exactly as in production.
     """
     progress_payload = {
         "plan_id": plan_id,
@@ -152,6 +159,8 @@ def _write_progress(
         "layer_summaries": dict(layer_summaries) if layer_summaries is not None else {},
         "updated_at": updated_at,
     }
+    if reuse is not None:
+        progress_payload["reuse"] = reuse
     # The /progress endpoint reads from the state-machine SQLite row
     # (plan_verification.progress_state) via the VerificationRepository.
     # The fixture (client) redirects ``_state_db_path`` to a per-test
@@ -674,3 +683,170 @@ def test_progress_counts_match_lists(
         + body_b["counts"]["in_progress"]
     )
     assert sum_indices_b == body_b["counts"]["total"]
+
+
+# ---------------------------------------------------------------------------
+# Test 4: the reuse judgement belongs to the round that produced it
+# ---------------------------------------------------------------------------
+#
+# 2026-12-27.  ``progress_state.reuse`` is written by the executor's
+# pre-flight, i.e. **after** the round has started.  Until it does, the
+# column still holds the *previous* round's judgement — and the card
+# then shows two different rounds at once:
+#
+#   「🔄 当前轮次：round 1」        ← this round
+#   「♻️ 复用判断：复用 1 条 …」      ← last round's numbers
+#
+# The judgement is only true for the round that produced it, so the
+# payload serves it only for that round.
+
+
+def _reuse_blob(round_no: int) -> Dict[str, Any]:
+    """A reuse judgement, shaped the way the executor writes it."""
+    return {
+        "round": round_no,
+        "prev_round": max(round_no - 1, 0),
+        "counts": {
+            "total": 3,
+            "reused": 1,
+            "rerun": 2,
+            "dispatched": 2,
+            "already_concluded": 0,
+        },
+        "reused": ["VP-001"],
+        "decisions": [],
+    }
+
+
+def _reuse_plan(client: TestClient, plans_dir: Path, plan_id: str, *,
+                verification_round: int, reuse: Any) -> Dict[str, Any]:
+    """A one-VP plan whose progress state carries ``reuse``."""
+    plan_dir = plans_dir / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _write_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[{"id": "VP-001", "title": "VP-001", "layer": 1}],
+    )
+    _write_progress(
+        plan_dir,
+        plan_id=plan_id,
+        current_vp=None,
+        verification_round=verification_round,
+        reuse=reuse,
+    )
+    resp = client.get(f"/api/verification/{plan_id}/progress")
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_reuse_of_a_previous_round_is_not_served(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+    tmp_path: Path,
+) -> None:
+    """A reuse judgement that belongs to **another** round is not served.
+
+    The round is 1; the judgement says round 3.  Serving it would put
+    round 3's numbers under round 1's heading.
+    """
+    body = _reuse_plan(
+        client,
+        isolated_plans_dir,
+        "20261227-progress-reuse-stale",
+        verification_round=1,
+        reuse=_reuse_blob(3),
+    )
+
+    assert body["verification_round"] == 1
+    assert body["reuse"] is None, (
+        "a reuse judgement from round 3 must not be served as round 1's"
+    )
+
+
+def test_reuse_of_the_current_round_is_served(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+    tmp_path: Path,
+) -> None:
+    """A judgement that belongs to this round is served verbatim."""
+    body = _reuse_plan(
+        client,
+        isolated_plans_dir,
+        "20261227-progress-reuse-current",
+        verification_round=3,
+        reuse=_reuse_blob(3),
+    )
+
+    assert body["verification_round"] == 3
+    assert body["reuse"] == _reuse_blob(3)
+
+
+def test_reuse_without_a_round_is_not_served(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+    tmp_path: Path,
+) -> None:
+    """A judgement with no round cannot be attributed to one.
+
+    A blob without ``round`` says nothing about which round produced
+    it — so it is not this round's judgement and must not be served.
+    """
+    body = _reuse_plan(
+        client,
+        isolated_plans_dir,
+        "20261227-progress-reuse-roundless",
+        verification_round=1,
+        reuse={"counts": {"total": 3, "reused": 1, "rerun": 2}},
+    )
+
+    assert body["verification_round"] == 1
+    assert body["reuse"] is None
+
+
+# ---------------------------------------------------------------------------
+# Test 5: an obsolete VP is not part of what the progress shows
+# ---------------------------------------------------------------------------
+#
+# 2026-12-27.  An obsolete VP is never dispatched
+# (``VerificationExecutor._build_items_from_plan`` drops it) and never
+# produces a verdict — but its ``vp_start`` from the round that
+# dispatched it before the plan retired it is still in the log, so the
+# log scan still sees it and it used to be reported as "in progress"
+# for ever.
+
+
+def test_obsolete_vp_with_a_stale_start_is_not_counted_as_running(
+    client: TestClient,
+    isolated_plans_dir,  # noqa: F841  — autouse fixture; doc reference
+    tmp_path: Path,
+) -> None:
+    """The obsolete VP leaves the display set entirely."""
+    plan_id = "20261227-progress-obsolete-running"
+    plan_dir = isolated_plans_dir / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+
+    _write_plan(
+        plan_dir,
+        plan_id=plan_id,
+        vps=[
+            {"id": "VP-001", "title": "VP-001", "layer": 1},
+            {"id": "VP-002", "title": "VP-002", "layer": 1, "obsolete": True},
+        ],
+    )
+    _write_progress(
+        plan_dir, plan_id=plan_id, current_vp=None, verification_round=1,
+    )
+    # The stale start: VP-002 was dispatched before the plan retired it.
+    _write_vp_start_log(plan_dir, vp_id="VP-002", round_number=1)
+
+    resp = client.get(f"/api/verification/{plan_id}/progress")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert [v["id"] for v in body["vps"]] == ["VP-001"]
+    assert body["counts"]["total"] == 1
+    assert body["counts"]["in_progress"] == 0
+    assert body["pending_vps"] == ["VP-001"]
+    # Nothing is really running — the only candidate was retired.
+    assert body["current_vp"] is None
