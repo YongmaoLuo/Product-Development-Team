@@ -52,7 +52,9 @@
 
 * **什么都没有** → 按这一轮自己的 'api' 服务声明的方式起一个：同一个解释
   器、同一个工程目录、同一棵 ``plans/`` 树、同一个状态库、同一个端口、
-  同样的 ``PDT_ORPHAN_REAPER=0``。
+  同样的 ``PDT_ORPHAN_REAPER=0``。 那棵 ``plans/`` 树与那个状态库是**这一
+  轮自己拥有的临时数据根**（系统临时目录下的一个 scratch 根），不是这个
+  checkout 的生产数据根。
 * **有，而且它是这一轮的**（它公布的 ``plans/`` 树与状态库就是这一轮要用的
   那两个）→ 就用它，一个字都不改。
 * **有，但它是别人的** → **不采纳**，也**不碰**。它服务的是**另一个**
@@ -71,6 +73,20 @@
 两条路径都**显式钉住** ``PDT_PLANS_DIR`` / ``PDT_STATE_DB_PATH``：一次任务运
 行的环境变量把 ``PDT_PLANS_DIR`` 指向**另一个** checkout 的 plans 树，一个照
 它解析的实例会去服务一棵这条链从不碰的树。
+
+没点名数据根的时候，钉住的是**这一轮自己的临时数据根**（系统临时目录下），
+不是 checkout 的 ``plans/`` 树与 ``.pdt/state.db``。 两个理由：
+
+* **活着的服务持着生产数据根的锁。** 本机常驻的 PDT server 在
+  ``plans/.pdt-instance.lock`` 与 ``state.db.instance.lock`` 上持着 flock，
+  新起的实例在同一个根上直接以 ``InstanceLockHeld`` 退出 —— 一台上有常驻服
+  务的机器，nightly 必挂。
+* **这一轮不该写生产数据。** 验收写进去的是夹具计划与它的行，写进生产根就
+  是往操作员的状态里塞测试数据。
+
+这个临时根**跨轮次不变**：上一轮留在默认地址上那个实例公布的就是这两个路
+径，下一轮据此认出它是「这一轮的」而采纳它，而不是在同一个根上再起一个、
+跟它的锁撞上。
 
 替身有两样，都是仓库自己留的缝：
 
@@ -210,6 +226,39 @@ VP_FAILING_ID = "VP-002"
 #: it declares that it runs **after** the failing one, so the round is
 #: still running when the failure is on record.
 VP_PASSING_ID = "VP-003"
+
+#: The verdicts the scripted model gives for the **served** route's
+#: fixture: the point that has to fail, and the one that has to pass.
+#: The failed point's ``actual_result`` is the reason the page paints
+#: next to its icon, so it says what the copy actually answered.
+_SERVED_ROUTE_VERDICTS: Tuple[Dict[str, str], ...] = (
+    {
+        "id": VP_FAILING_ID,
+        "status": "FAILED",
+        "actual_result": (
+            "GET /health 返回 200，但 JSON 里的 status 是 ok、不是 not-ok："
+            "这条断言不成立。"
+        ),
+        "evidence": "见 vp_artifacts/VP-002/api_response.json。",
+    },
+    {
+        "id": VP_PASSING_ID,
+        "status": "PASSED",
+        "actual_result": "GET /health 返回 200，JSON 中 status 为 ok。",
+        "evidence": "见 vp_artifacts/VP-003/api_response.json。",
+    },
+)
+
+#: The verdicts for the **private server** route's fixture: one point,
+#: and it has to pass.
+_PRIVATE_ROUTE_VERDICTS: Tuple[Dict[str, str], ...] = (
+    {
+        "id": VP_ID,
+        "status": "PASSED",
+        "actual_result": "GET /health 返回 200，JSON 中 status 为 ok。",
+        "evidence": "见 vp_artifacts/VP-001/api_response.json。",
+    },
+)
 
 #: The labels the page shows once the round is over.
 FINAL_BADGE_LABELS = {"已通过", "验证失败", "循环停止"}
@@ -501,7 +550,9 @@ def _process_is_alive(pid: int) -> bool:
     return str(pid) in result.stdout
 
 
-def _write_scripted_llm(script_dir: Path) -> None:
+def _write_scripted_llm(
+    script_dir: Path, *, verdicts: Sequence[Dict[str, str]],
+) -> None:
     """Write the scripted answers the server will read instead of a model.
 
     The registry maps a **matcher** (a substring of the prompt) to a
@@ -516,6 +567,15 @@ def _write_scripted_llm(script_dir: Path) -> None:
       (longer, more specific) matcher beats it; it exists so that a
       prompt nobody scripted is answered with *something* instead of
       raising.
+
+    ``verdicts`` -- the points this judgment answers for.  The answer is
+    **per fixture**, and it has to be: the round merges the judgment
+    into its own results and **refuses** a verdict set that does not
+    cover the points it judged (a verdict set that misses one is no
+    verdict set at all).  A judgment that names another fixture's
+    points therefore leaves the round with no verdict -- and the failed
+    point with no reason, which is exactly what the page has to show.
+    The failed point's ``actual_result`` is that reason.
     """
     script_dir.mkdir(parents=True, exist_ok=True)
     registry = {
@@ -527,19 +587,18 @@ def _write_scripted_llm(script_dir: Path) -> None:
     (script_dir / "registry.json").write_text(
         json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    failed = [verdict for verdict in verdicts if verdict.get("status") == "FAILED"]
     (script_dir / "judgment.txt").write_text(
         json.dumps(
             {
-                "overall_status": "PASSED",
-                "summary": "夹具服务的健康探针在重定位后的端口上返回 200 且 status=ok。",
-                "verification_results": [
-                    {
-                        "id": VP_ID,
-                        "status": "PASSED",
-                        "actual_result": "GET /health 返回 200，JSON 中 status 为 ok。",
-                        "evidence": "见 vp_artifacts/VP-001/api_response.json。",
-                    }
-                ],
+                "overall_status": "FAILED" if failed else "PASSED",
+                "summary": (
+                    "夹具服务的健康探针在重定位后的端口上返回 200，"
+                    "但有一个验证点的断言不成立。"
+                    if failed else
+                    "夹具服务的健康探针在重定位后的端口上返回 200 且 status=ok。"
+                ),
+                "verification_results": [dict(verdict) for verdict in verdicts],
                 "requirement_deviations": [],
             },
             ensure_ascii=False,
@@ -902,18 +961,58 @@ def _resolved_path(path: Path) -> Optional[Path]:
         return None
 
 
+def _default_data_root() -> Tuple[Path, Path]:
+    """The data root the served instance gets when the walk names none.
+
+    A ``plans/`` tree and a ``state.db`` that belong to **this**
+    acceptance and to nothing else: a scratch root under the system
+    temp directory, outside the repository and outside every checkout.
+
+    It is deliberately **not** the checkout's own ``plans/`` tree and
+    ``.pdt/state.db``.  Those are the operator's production data root,
+    and two things make them the wrong answer for a walk:
+
+    * the always-on server holds their instance locks, so an instance
+      started on them refuses to boot (``InstanceLockHeld``) for as
+      long as that server lives -- which is exactly what a nightly
+      run on a machine with a resident server runs into;
+    * a walk has no business writing production state in the first
+      place.
+
+    The root is **stable across runs** on purpose: the instance this
+    acceptance leaves running at the default address publishes these
+    two paths, and the next run has to recognise that instance as
+    **its own** (see :func:`_instance_belongs_to_this_walk`) instead
+    of starting a second instance on the same root and colliding with
+    its lock.
+
+    Both places that need the default derive it **here**, so the
+    instance this walk starts and the instance this walk recognises
+    always name one and the same tree.
+    """
+    root = Path(tempfile.gettempdir()) / "pdt-e2e-served-instance" / "data"
+    # The directory is created here so the root exists whatever the
+    # backend does with it; ``mkdir`` is idempotent.
+    root.mkdir(parents=True, exist_ok=True)
+    return root / "plans", root / "state.db"
+
+
 def _expected_data_root(
     plans_dir: Optional[Path] = None, state_db: Optional[Path] = None,
 ) -> Tuple[Path, Path]:
     """The plans tree and the database this walk is allowed to be served.
 
     A walk that names its own data root (the caller passes them) gets
-    exactly those; a walk that names none gets **this checkout's** --
-    the same root :func:`_start_served_instance` serves by default.
+    exactly those; a walk that names none gets **the scratch root this
+    acceptance owns** -- the same root :func:`_start_served_instance`
+    serves by default.  Both derive it from
+    :func:`_default_data_root`, so "the tree this walk means to use"
+    and "the tree this walk serves" can never drift apart.
     """
+    default_plans, default_state_db = _default_data_root()
     return (
-        Path(plans_dir) if plans_dir is not None else PROJECT_ROOT / "plans",
-        Path(state_db) if state_db is not None else PROJECT_ROOT / ".pdt" / "state.db",
+        Path(plans_dir) if plans_dir is not None else default_plans,
+        Path(state_db) if state_db is not None else default_state_db,
     )
 
 
@@ -1019,6 +1118,13 @@ def _start_served_instance(
     **another** checkout's plans tree, and an instance that resolved it
     would serve a tree this acceptance never touches.
 
+    A walk that names no data root of its own gets **this
+    acceptance's own scratch root** (see :func:`_default_data_root`):
+    a temporary tree outside the repository.  It is not the checkout's
+    production data root -- the always-on server holds that root's
+    instance locks, so an instance started there refuses to boot, and
+    a walk must not write production state anyway.
+
     The process outlives the test on purpose -- it is the environment's
     served instance, and the acceptance's last step reads
     ``GET /api/plans`` on it.  Its pid and its log are written next to
@@ -1052,23 +1158,27 @@ def _start_served_instance(
         )
 
     runtime = _served_instance_runtime_dir(port)
+    default_plans, default_state_db = _default_data_root()
     env = dict(os.environ)
     env.update(
         {
-            "PDT_PLANS_DIR": str(plans_dir or (PROJECT_ROOT / "plans")),
+            "PDT_PLANS_DIR": str(
+                plans_dir if plans_dir is not None else default_plans
+            ),
             "PDT_STATE_DB_PATH": str(
-                state_db or (PROJECT_ROOT / ".pdt" / "state.db")
+                state_db if state_db is not None else default_state_db
             ),
             "PDT_HOST": host,
             "PDT_PORT": str(port),
             "PDT_ORPHAN_REAPER": "0",
             "PDT_ALLOWED_HOSTS": "127.0.0.1,localhost,testserver",
-            # The instance serves the operator's **live** state database,
-            # and the framework refuses to open that database from a
+            # The round registers a fixture plan in the database the
+            # instance reads and takes it out again, and the framework
+            # refuses to open the operator's **live** database from a
             # test run unless the operator opted in
             # (``state_machine.db.connection``).  This walk is that
-            # deliberate one-off: it registers a fixture plan in the
-            # database the instance reads and takes it out again.
+            # deliberate one-off, so the opt-in is pinned here whatever
+            # database the instance ends up serving.
             "PDT_ALLOW_REAL_STATE_DB": "1",
             # "inherit" and not a provider: the instance this walk starts
             # exists to serve the relocation, not to exercise provider
@@ -1089,7 +1199,7 @@ def _start_served_instance(
     )
     if scripted:
         script_dir = runtime / "llm"
-        _write_scripted_llm(script_dir)
+        _write_scripted_llm(script_dir, verdicts=_SERVED_ROUTE_VERDICTS)
         env["PDT_LLM_MODE"] = "scripted"
         env["PDT_LLM_SCRIPT_DIR"] = str(script_dir)
     env.pop("ANTHROPIC_BASE_URL", None)
@@ -1136,12 +1246,18 @@ def _ensure_served_instance(
     * **nothing is there** -> the round's own service is started there,
       the way the round's service starts it.  It keeps running: it is
       the environment's served instance, and the acceptance's last step
-      reads ``GET /api/plans`` on it.
+      reads ``GET /api/plans`` on it.  It is started on **this walk's
+      own data root** -- the scratch root of
+      :func:`_default_data_root`, unless the caller named one -- so it
+      never competes for the production data root's instance locks.
 
     * **an instance is there, and it is this walk's** (its tree and its
       database are the ones this walk means to use) -> it is used as it
       is.  That is the case the acceptance is about: the round's own
       service, serving the plans tree this walk puts a fixture into.
+      The instance a previous run left behind on the default address
+      is recognised this way -- its root is the same scratch root, so
+      it is adopted instead of being restarted on top of.
 
     * **an instance is there, and it is somebody else's** -> it is
       **not adopted** and **not touched**.  It may be serving another
@@ -1487,14 +1603,49 @@ def sidebar_error(page):
 
 
 def detail_items(page):
-    """The detail panel's items: the id and the reason text of each."""
+    """The items that carry a failed point's reason: the id and the text.
+
+    The page carries that reason in **one of two places**, and which
+    one it is depends on the plan:
+
+    * the **detail panel** (``#verification-counts-detail``) -- the
+      panel the page has always drawn;
+    * the **card's own verification block**
+      (``#verification-card-detail``) -- since 2026-12-22 the page
+      draws the failed points and their reasons *there*, in the card's
+      own wording, and draws the detail panel only when the plan's
+      detail document could not be read.
+
+    So the reason is looked for in both.  The card's block draws it
+    as the line that **follows** the line naming the point: the
+    server's own wording puts the reason in a quote line under it.
+    """
     return page.evaluate(
-        """() => Array.from(document.querySelectorAll(
+        """() => {
+            const items = Array.from(document.querySelectorAll(
                 '#verification-counts-detail .task-status-detail-item'
-           )).map((el) => ({
+            )).map((el) => ({
                 id: (el.querySelector('.task-status-detail-id') || {}).textContent || '',
                 reason: (el.querySelector('.task-status-detail-reason') || {}).textContent || '',
-           }))"""
+            }));
+            // The card's own block: one text line per line of the
+            // server's wording, and the reason is the quote line under
+            // the line that names the point.
+            const lines = Array.from(document.querySelectorAll(
+                '#verification-card-detail .scheduler-detail-text'
+            )).map((el) => (el.textContent || '').trim());
+            lines.forEach((line, index) => {
+                const match = line.match(/VP-\d+/);
+                if (!match) return;
+                const next = lines[index + 1] || '';
+                if (!next.startsWith('>')) return;
+                items.push({
+                    id: match[0],
+                    reason: next.replace(/^>\s*/, '').trim(),
+                });
+            });
+            return items;
+        }"""
     )
 
 
@@ -1801,11 +1952,12 @@ def test_browser_relocates_a_held_port_and_shows_a_result(
     project_dir = tmp_path / "project"
     pid_dir = project_dir / "tmp" / "pids"
 
-    # The served instance reads the operator's live database; the
-    # fixture has to be registered **there**, and the framework refuses
-    # to open that database from a test run unless the operator opted
-    # in.  This is that opt-in: a deliberate one-off against the live
-    # instance, and the fixture's rows are removed again below.
+    # The fixture has to be registered in **the database the served
+    # instance reads** -- by default this walk's own scratch database,
+    # not the operator's live one.  The framework refuses to open the
+    # live database from a test run unless the operator opted in
+    # (``state_machine.db.connection``); this is that opt-in, and the
+    # fixture's rows are removed again below.
     monkeypatch.setenv("PDT_STATE_DB_PATH", str(state_db))
     monkeypatch.setenv("PDT_ALLOW_REAL_STATE_DB", "1")
 
@@ -2215,7 +2367,7 @@ def test_browser_relocates_a_held_port_on_a_private_server_and_shows_a_result(
     try:
         _wait_for_a_listener(declared_port, stranger)
 
-        _write_scripted_llm(script_dir)
+        _write_scripted_llm(script_dir, verdicts=_PRIVATE_ROUTE_VERDICTS)
         _write_verification_plan(plan_dir, declared_port, state_db, pid_dir)
         plan_sqlite_seeder(
             plan_dir,
