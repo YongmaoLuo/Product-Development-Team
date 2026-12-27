@@ -65,15 +65,23 @@ _ACTIVITY_EVENT_KINDS: Dict[str, str] = {
     "layer_completed": "layer_boundary",
     "task_started": "task",
     "task_completed": "task_done",
-    "execution_completed": "idle",
-    "execution_stopped": "idle",
-    "execution_failed": "idle",
+    "execution_completed": "ended",
+    "execution_stopped": "ended",
+    "execution_failed": "ended",
 }
 
-#: Events that end whatever the executor was doing and leave it with
-#: nothing in flight. After one of these the card should say the run is
-#: over rather than keep naming the last thing it saw.
-_ACTIVITY_TERMINALS = frozenset({"idle"})
+#: Events that end the RUN itself: the executor is finished and nothing
+#: follows them until a new run starts.  This is not the same fact as a
+#: handoff below — a handoff is a gap INSIDE a run that the next unit
+#: will close, a terminal event is the end of the story.
+#:
+#: They are kept apart because the card renders them apart.  Reporting a
+#: terminal event as "idle" made the card claim a temporarily idle
+#: executor, and the clock it renders starts at the terminal event and
+#: is never stopped: the card said the executor was waiting for its
+#: next unit when the run was already over, and the clock it showed
+#: grew for as long as the card stayed on the screen.
+_ACTIVITY_TERMINALS = frozenset({"ended"})
 
 #: Events that hand control back to task dispatch, leaving nothing in
 #: flight. The boundary itself is NOT one of them: crossing a layer is
@@ -809,7 +817,20 @@ class ExecutionLogger:
             kind = _ACTIVITY_EVENT_KINDS.get(event or "")
             if kind is None:
                 continue
-            if kind in _ACTIVITY_TERMINALS or kind in _ACTIVITY_HANDOFFS:
+            if kind in _ACTIVITY_TERMINALS:
+                # The run is over. Nothing follows this event until a
+                # new run starts, so it is reported as its own kind
+                # rather than as the between-units handoff below: the
+                # card has to stop describing a finished execution as
+                # an executor that is waiting for its next unit.
+                return {
+                    "kind": "ended",
+                    "started_at": entry.get("ts"),
+                    "task_id": entry.get("task_id"),
+                    "event": event,
+                    "detail": None,
+                }
+            if kind in _ACTIVITY_HANDOFFS:
                 # The executor has nothing in flight right now. Report
                 # the handoff moment itself so the card can say "just
                 # finished X" rather than an unqualified "idle", and so
