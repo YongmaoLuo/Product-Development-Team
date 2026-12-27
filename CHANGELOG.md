@@ -1755,6 +1755,25 @@ and this project adheres to
   `low` tier (`vp_definition_audit`).
   `backend/tests/unit/test_vp_definition_semantic_audit.py` pins the
   delegation walk, the verdict handling and the dispatch wiring.
+- **The finishing stage now re-verifies after a merge: the tree it delivers
+  must be the tree that was verified.** (`backend/postprocess/reverify.py`,
+  `backend/postprocess/orchestrator.py`, `backend/postprocess/executor.py`)
+  After a merge item and before the push item, the finishing stage compares
+  the current head with the head the last verification round recorded
+  (`verification_round_scope.json`, the last round's `head_sha`). Same head →
+  **the re-verify is skipped** and the evidence records why (the tree did not
+  change); different, or the verified head is simply unknown → the whole-repo
+  gate the plan declares runs once (`verification_plan.json`, the `ci_entry`
+  of the `verification_method == "full_ci"` point, run through the
+  verification round's own runner and budget). A gate that does not come out
+  green → the item fails and the finishing stage stops there, so the squash /
+  commit / push / PR items after it do not run at all. A plan that declares no
+  gate entry → the re-verify is skipped with the reason recorded — **not a
+  failure**. **The judgment really changed**: the finishing stage used to
+  check nothing but the base alignment (`git merge origin/main` had long been
+  replaced by that check), and a merge item whose book names another base is
+  a **real** merge — the tree it produced was never verified again before it
+  was pushed.
 
 - **The quota park now survives the last six branches between the
   provider and the park arm (`backend/verification_agent.py`,

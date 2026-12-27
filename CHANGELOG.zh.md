@@ -1242,6 +1242,18 @@
   判据生效，不只一条计划；审计走 `low` 档（`vp_definition_audit`）。
   `backend/tests/unit/test_vp_definition_semantic_audit.py` 钉住委托链抓取、判定处理
   与分派接线。
+- **收尾阶段在合并之后会重验一次：交付的那棵树必须是被验证过的那棵。**
+  （`backend/postprocess/reverify.py`、`backend/postprocess/orchestrator.py`、
+  `backend/postprocess/executor.py`）合并条目跑完之后、push 条目跑之前，收尾阶段
+  会比一次当前的头与最近一轮验证记下的头（`verification_round_scope.json` 最后一轮
+  的 `head_sha`）。两个头相同 → **跳过重验**，证据里记下「无需重验（树未变）」；
+  不同，或者根本不知道被验证过的头 → 跑一次计划自己声明的整仓门禁
+  （`verification_plan.json` 里 `verification_method == "full_ci"` 的 `ci_entry`，
+  走验证轮同一条执行路径与同一套预算）；门禁没绿 → 这一条判 FAIL，收尾阶段到此为止，
+  后面的 squash / commit / push / PR **一项都不许跑**。计划没有声明门禁入口 → 跳过
+  并把原因记进证据，**不是失败**。**判定确实变了**：过去收尾阶段只核验基准是否对齐
+  （`git merge origin/main` 那一条早已被基准对齐核验取代），而要求书写的是别的基线
+  时那一条合并是**真合并** —— 合完的树没有任何一步重新验证，就那么被推了出去。
 
 - **配额停驻现在能穿过「provider → 停驻臂」之间的最后六条支路
   （`backend/verification_agent.py`、`backend/verification_subagent.py`、

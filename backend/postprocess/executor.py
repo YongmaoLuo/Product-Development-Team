@@ -93,6 +93,11 @@ from postprocess.conflict_resolve import (
     pending_merge as _pending_merge,
 )
 from postprocess.models import AuditRecord, EvidenceRecord
+from postprocess.reverify import (
+    CI_ENTRY_FIELD,
+    FULL_CI_METHOD,
+    SKIPPED_NO_CI_ENTRY,
+)
 
 
 #: 本模块的 logger —— 缺省产品代码路径的 warning、声明文件里写坏的行，
@@ -279,6 +284,34 @@ class NeedsApproval:
 
     question: str
     command: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReverifyOutcome:
+    """一次「合并后重验」跑出来的结果。
+
+    Attributes:
+        ran: 门禁**真的跑了没有**。没跑（计划没有声明 full_ci、runner
+            加载不了、跑崩了）时是 ``False``。
+        exit_code: 门禁的退出码 —— 没跑时是 0（没跑不是失败；但"跑崩了"
+            是 1：那一次重验没有结论，交付不能当作有结论）。
+        stdout: 门禁的输出（头）。
+        stderr: 门禁的错流（头）。
+        status: 门禁自己的结论（``PASSED`` / ``FAILED`` / ``INCONCLUSIVE``）。
+        reason: 一句话 —— 这条结果说明了什么。
+    """
+
+    ran: bool
+    exit_code: int = 0
+    stdout: str = ""
+    stderr: str = ""
+    status: str = ""
+    reason: str = ""
+
+    @property
+    def passed(self) -> bool:
+        """这一次重验有没有给出「绿」的结论。"""
+        return self.ran and self.exit_code == 0
 
 
 class CommandRunner:
@@ -546,6 +579,148 @@ class CommandRunner:
             target=declared_target or item_id,
         )
         return evidence, audit
+
+    def current_head(self) -> str:
+        """当前的头 —— ``git rev-parse HEAD`` 的结果。
+
+        **只读**：这条命令只问 git 一个问题，不碰工作树、不碰历史。
+
+        「合并后重验」要的就是这个数：收尾阶段把上游合进来之后，树是不是
+        还停在被验证过的那个提交上。问不出来（不是仓库、没有 commit、git
+        不可用）时是**空串** —— 「不知道」是一个合法答案，调用方据此知道
+        无从判断，而不是拿到一个假的 sha。
+
+        Returns:
+            那个 sha；问不出来时是 ``""``。
+        """
+        try:
+            completed = self._run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(self.workspace),
+                shell=False,
+                capture_output=True,
+                text=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — 问不出来就是问不出来
+            logger.warning(
+                "[postprocess] workspace=%s: git rev-parse HEAD failed: %s",
+                self.workspace,
+                exc,
+            )
+            return ""
+        if _returncode(completed) != 0:
+            return ""
+        return _stream_text(completed, "stdout").strip()
+
+    def run_reverify(
+        self,
+        entry: Any,
+        *,
+        plan_dir: Any = None,
+    ) -> "ReverifyOutcome":
+        """跑一次「合并后重验」—— 整仓门禁（``full_ci``）。
+
+        收尾阶段唯一 spawn 的地方是这里（:mod:`postprocess.executor`），所以
+        这一跑也走这里。跑法与**验证轮一致**：同一条
+        ``verification_ci_runner.run_ci_verification``、同一份契约
+        （``<plan_dir>/ci_contract.json``）、同一套预算口径，判定只看退出码。
+
+        入口是**一条 shell 命令行**（真实计划里有 ``&&`` 与 ``source``），而
+        验证轮就是把它交给 shell 跑的（``run_bounded(entry, shell=True)``）——
+        这里复用同一条路径，所以两条链路的语义逐字相同。
+
+        没有入口（计划没有声明 ``full_ci``）→ **不跑**，返回一条「没跑」的
+        结果，理由写清楚：没有声明就没有可跑的门禁，这不是错误。
+
+        Args:
+            entry: 计划声明的那条门禁入口（:class:`postprocess.reverify.CiEntry`）。
+            plan_dir: 计划自己的目录（契约与机器计划住在它下面）。
+
+        Returns:
+            :class:`ReverifyOutcome` —— 跑了就是退出码与两段输出，没跑就是
+            ``ran=False`` 与一句理由。
+        """
+        if entry is None:
+            return ReverifyOutcome(
+                ran=False,
+                exit_code=0,
+                stdout="",
+                stderr="",
+                reason=SKIPPED_NO_CI_ENTRY,
+            )
+
+        # The import lives here, not at module level: the finishing stage
+        # must not drag the whole verification runner in just to be able to
+        # start — and a broken verification subsystem must not keep the
+        # finishing stage from running at all.
+        try:
+            from verification_ci_runner import (  # noqa: PLC0415
+                STATUS_PASSED,
+                run_ci_verification,
+            )
+        except Exception as exc:  # noqa: BLE001 — 跑不起来也要有说法
+            logger.exception(
+                "[postprocess] the verification CI runner could not be loaded",
+            )
+            return ReverifyOutcome(
+                ran=False,
+                exit_code=1,
+                stdout="",
+                stderr=f"{type(exc).__name__}: {exc}",
+                reason=f"重验跑不起来：{type(exc).__name__}: {exc}",
+            )
+
+        vp = dict(getattr(entry, "vp", {}) or {})
+        vp.setdefault("verification_method", FULL_CI_METHOD)
+        vp.setdefault(CI_ENTRY_FIELD, str(getattr(entry, "entry", "") or ""))
+        vp.setdefault("id", str(getattr(entry, "vp_id", "") or "full-ci"))
+
+        project_dir = Path(self.workspace)
+        try:
+            result = run_ci_verification(
+                vp,
+                project_dir=project_dir,
+                # No artifact directory: the gate's own artifact belongs to
+                # the verification round, and this run must not overwrite
+                # the evidence that round left behind.
+                artifact_dir=None,
+                plan_dir=Path(plan_dir) if plan_dir is not None else None,
+            )
+        except Exception as exc:  # noqa: BLE001 — 崩了也是一条失败结果
+            logger.exception("[postprocess] the post-merge re-verify crashed")
+            return ReverifyOutcome(
+                ran=False,
+                exit_code=1,
+                stdout="",
+                stderr=f"{type(exc).__name__}: {exc}",
+                reason=f"重验崩了：{type(exc).__name__}: {exc}",
+            )
+
+        evidence = dict(getattr(result, "evidence", {}) or {})
+        passed = str(getattr(result, "status", "") or "") == STATUS_PASSED
+        raw_exit = evidence.get("exit_code")
+        try:
+            exit_code = int(raw_exit)
+        except (TypeError, ValueError):
+            exit_code = 0 if passed else 1
+        if passed:
+            exit_code = 0
+        stdout = str(evidence.get("stdout_head") or evidence.get("stdout_tail") or "")
+        stderr = str(evidence.get("stderr_head") or evidence.get("stderr_tail") or "")
+        reasons = list(getattr(result, "reasons", []) or [])
+        reason = (
+            "重验通过"
+            if passed
+            else ("重验失败：" + ("; ".join(reasons) if reasons else "门禁未通过"))
+        )
+        return ReverifyOutcome(
+            ran=True,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            status=str(getattr(result, "status", "") or ""),
+            reason=reason,
+        )
 
     def abort_pending_merge(self) -> Optional[EvidenceRecord]:
         """清掉上一次被杀留下的合并残局，产出一条审计证据。
@@ -1397,6 +1572,38 @@ def _is_upstream_merge(item: Any) -> bool:
     except TypeError:
         return False
     return argv == UPSTREAM_MERGE_COMMAND
+
+
+def _is_merge_command(item: Any) -> bool:
+    """这一条是不是一条「合并」命令（``git merge <某处>``）。
+
+    与 :func:`_is_upstream_merge` 分开，因为两件事问的不是同一个问题：
+
+    * ``_is_upstream_merge`` 决定的是「这条命令被**基准对齐核验**取代了」
+      —— 只对 ``origin/main`` 成立（收尾阶段只交付不合并）。
+    * 这一条问的是「**树有没有被合并改动过**」—— 合并的是哪个基线与它无关：
+      要求书里写 ``git merge github/master`` 的那一条，同样会把上游的内容
+      合进工作树，同样会让「被验证过的那棵树」不再是交付的那棵。
+
+    判据是 argv 的形状：``git merge`` 之后至少有一个**不是选项**的词
+    （``git merge --abort`` 没有 —— 它不合并任何东西）。
+
+    Args:
+        item: 要求书条目。
+
+    Returns:
+        ``True`` 表示这一条是一条合并命令。
+    """
+    command = _field(item, "command")
+    if command is None or isinstance(command, (str, bytes)):
+        return False
+    try:
+        argv = tuple(str(token) for token in command)
+    except TypeError:
+        return False
+    if len(argv) < 3 or argv[0] != "git" or argv[1] != "merge":
+        return False
+    return any(not token.startswith("-") for token in argv[2:])
 
 
 def _is_origin_refresh(item: Any) -> bool:
