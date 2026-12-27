@@ -22615,6 +22615,12 @@ class Orchestrator:
                 round_number=round_number,
                 existing_task_ids=existing_task_ids,
                 attempt=attempt,
+                # 2026-12-27: the plan's own directory is what carries the
+                # merge audit's record, so it is what lets an audit repair
+                # carry a probe that asks the audit's verdict instead of
+                # asking "is the merge in?" — a question this task's
+                # criterion already answered before it was born.
+                plan_dir=getattr(self, "plan_dir", None),
             )
         except Exception as exc:  # noqa: BLE001 — a lost task never blocks
             logger.warning(

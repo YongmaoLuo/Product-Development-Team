@@ -96,7 +96,9 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -1784,17 +1786,145 @@ def _conflict_repair_title(
 
 
 def _merge_probe_command(merge_target: str) -> str:
-    """The command that answers "is the merge done?".
+    """The command that answers "is the merge done?" — and only that.
 
     Two facts have to hold: the base commit is now an ancestor of HEAD
     (the base was really merged in, not merely fetched), and no path is
     left unmerged (the conflicts were resolved, not just staged away).
     The command says exactly that, so a reviewer reading it knows what
     a green result means for this task.
+
+    **Those two facts are the whole criterion for a CONFLICT repair**
+    (2026-12-27).  The task's deliverable *is* the merge: the base is
+    in, and the conflicts are resolved.  Nothing else has to be true
+    about the tree for the task to be done.
+
+    **They are NOT the criterion for a task whose deliverable is the
+    CONTENT of a merge.**  A merge whose result the audit rejected was
+    already "done" the moment the task was born: the base was in and
+    nothing was left unmerged.  So a probe that asks only the two
+    questions above is **green on the very tree the task has to fix** —
+    the pre-flight (``agent.py::_preflight_test_command_skip``) reads
+    green as "already done", skips the subagent, writes no commit, and
+    the next round builds the very same repair task again.  That is the
+    2026-12-27 loop: 123 rounds of "the merge is done" on a merge
+    whose *result* was wrong.
+
+    The task that fixes an audited merge therefore carries a **completed
+    probe**: :func:`_merge_audit_probe_command`, which asks the two
+    questions above **and** the audit's own verdict on the current HEAD.
     """
     return (
         f'git merge-base --is-ancestor {merge_target} HEAD '
         '&& test -z "$(git ls-files -u)"'
+    )
+
+
+#: The name of the merge audit's record inside a plan directory.
+#:
+#: It is spelled out here rather than imported: ``merge_audit`` imports
+#: this module, so importing it back would close the cycle.  The name is
+#: ``merge_audit.RECORD_FILENAME`` — the two are asserted to be the same
+#: string by the regression test that runs the probe.
+MERGE_AUDIT_RECORD_FILENAME = "merge_audit.json"
+
+#: The statuses an audit entry may carry and still mean "this merge is
+#: right".  Anything else — ``review_failed``, ``inconclusive`` — is a
+#: red light, and so is the absence of an entry altogether.
+_MERGE_AUDIT_PASSING_STATUSES = ("review_passed", "auto_passed")
+
+#: The same list as a Python literal, for the probe script below.  It is
+#: built from the tuple so the two cannot drift apart: a status that is
+#: in the tuple and missing from the script would be a status the probe
+#: calls a failure.
+_MERGE_AUDIT_PASSING_STATUSES_LITERAL = (
+    "(" + ", ".join(repr(status) for status in _MERGE_AUDIT_PASSING_STATUSES) + ")"
+)
+
+#: The script the audit probe runs.
+#:
+#: It answers ONE question: **does the audit's own record say that the
+#: tree at the current HEAD passed?**  The record is the audit's own
+#: conclusion, so it is the only thing that can say whether *this*
+#: task's deliverable is there.
+#:
+#: It is **fail-closed by construction**: a record that is missing, a
+#: record that cannot be read, a record with no entry for the current
+#: HEAD, an entry whose status is not a passing one, and an entry that
+#: is not a dict at all — every one of them leaves ``ok`` false and
+#: exits non-zero.  A probe that cannot read its evidence must not say
+#: "done".
+#:
+#: The record's path arrives as ``sys.argv[1]`` rather than inside the
+#: script, so the shell quoting of the path is the shell's business and
+#: a path with a quote in it cannot break the command.
+_MERGE_AUDIT_PROBE_SCRIPT = (
+    "import json, subprocess, sys\n"
+    "try:\n"
+    "    head = subprocess.run(\n"
+    "        [\"git\", \"rev-parse\", \"HEAD\"],\n"
+    "        capture_output=True, text=True,\n"
+    "    ).stdout.strip()\n"
+    "    record = json.load(open(sys.argv[1], encoding=\"utf-8\"))\n"
+    "    merges = (record or {}).get(\"merges\") or {}\n"
+    "    entries = [\n"
+    "        entry for entry in merges.values()\n"
+    "        if isinstance(entry, dict)\n"
+    "        and str(entry.get(\"head\") or \"\") == head\n"
+    "    ]\n"
+    "    ok = bool(entries) and all(\n"
+    "        str(entry.get(\"status\") or \"\") in "
+    + _MERGE_AUDIT_PASSING_STATUSES_LITERAL
+    + "\n"
+    "        for entry in entries\n"
+    "    )\n"
+    "except Exception:\n"
+    "    ok = False\n"
+    "sys.exit(0 if ok else 1)\n"
+)
+
+
+def _merge_audit_probe_command(merge_target: str, plan_dir: Any) -> str:
+    """The probe for a task whose deliverable is a merge's **content**.
+
+    It is :func:`_merge_probe_command` — the merge is in and nothing is
+    left unmerged — **and** the audit's verdict on the tree at the
+    current HEAD.
+
+    The second half is what makes the probe this task's own completion
+    criterion.  The audit records one entry per merge, and each entry
+    carries the ``head`` it was reviewed against and the ``status`` the
+    audit reached.  So "the audit says this tree is fine" is exactly
+    "there is an entry for the current HEAD whose status is
+    ``review_passed`` or ``auto_passed``".
+
+    The sequence this produces is the one the loop needs:
+
+    * the task is born: the entry for the current HEAD says
+      ``review_failed`` → the probe is **red** → the pre-flight does
+      not skip it → the fixer runs;
+    * the fixer commits: the HEAD moves, so the old entry no longer
+      speaks about the tree that is on disk → the probe is still red;
+    * the next round audits the new HEAD and passes it → the entry for
+      the new HEAD says ``review_passed`` → the probe is **green** →
+      the pre-flight may skip the task, because the thing the task was
+      for has been done.
+
+    The fail-closed rule is what keeps the middle step honest: no
+    entry for the current HEAD is a red light, so a task can never be
+    "done" on the strength of a record that never looked at the tree
+    the work was done on.
+
+    ``plan_dir`` is the directory the record lives in.  ``None`` means
+    "no record to read" — the caller must then not hang a probe on the
+    task at all (see :func:`build_conflict_repair_task`).
+    """
+    record = Path(plan_dir) / MERGE_AUDIT_RECORD_FILENAME
+    python = sys.executable or "python3"
+    return (
+        f'{_merge_probe_command(merge_target)} '
+        f'&& {shlex.quote(python)} -c {shlex.quote(_MERGE_AUDIT_PROBE_SCRIPT)} '
+        f'{shlex.quote(str(record))}'
     )
 
 
@@ -2110,6 +2240,7 @@ def build_conflict_repair_task(
     seq: Optional[int] = None,
     existing_task_ids: Optional[Sequence[str]] = None,
     attempt: Optional[int] = None,
+    plan_dir: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Turn a conflicting base-drift report into one executable task.
 
@@ -2159,6 +2290,13 @@ def build_conflict_repair_task(
     orphan rows merges a row's real content only when a title and a
     description are both present, and the round needs a command that
     says "the merge is done" rather than one that passes by default.
+
+    **``plan_dir`` is the plan's own directory** — the one the merge
+    audit's record (``merge_audit.json``) lives in.  It is what lets an
+    audit repair carry a probe that says something about the *audit's*
+    verdict (2026-12-27); without it the task carries no probe at all,
+    which is the safe side: no probe means the pre-flight cannot skip
+    the task.
     """
     entries = _conflict_entries(report)
     if not entries:
@@ -2227,7 +2365,33 @@ def build_conflict_repair_task(
     # The probe is only worth running when there is something to probe:
     # an empty target makes the ancestor check vacuously true, and a
     # command that always passes is worse than no command at all.
+    #
+    # **Which** probe depends on what the task is for (2026-12-27).
+    #
+    # A conflict repair is done when the merge is in and nothing is left
+    # unmerged — that is the whole of its criterion, and
+    # :func:`_merge_probe_command` says exactly that.
+    #
+    # An audit repair is done when **the audit's verdict on the current
+    # HEAD is no longer "failed"**.  "The merge is in and nothing is
+    # unmerged" was already true when this task was born, so a probe
+    # that only says that is green on the tree the task has to fix: the
+    # pre-flight reads green as "already done", skips the subagent, and
+    # the round writes the same task again (the 123-round loop).
+    #
+    # When the plan directory is not known there is no record to read,
+    # and a probe that cannot read its evidence must not be hung on the
+    # task: **no probe at all** is the honest answer, and a task with no
+    # ``test_command`` is never skipped by the pre-flight — which is the
+    # safe side, because the work then gets done instead of being
+    # declared done.
     if merge_target:
-        task["test_command"] = _merge_probe_command(merge_target)
+        if merge_audit:
+            if plan_dir:
+                task["test_command"] = _merge_audit_probe_command(
+                    merge_target, plan_dir,
+                )
+        else:
+            task["test_command"] = _merge_probe_command(merge_target)
 
     return task
