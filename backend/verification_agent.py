@@ -22756,6 +22756,17 @@ class Orchestrator:
                 entries[merge_sha] = merge_audit.merge_entry(
                     audit, merge_audit.STATUS_AUTO_PASSED, head_sha=head,
                 )
+                # 2026-12-27: the record is written **here**, not at the
+                # end of the loop.  A pass that is only written when the
+                # whole loop finishes is a pass that is lost when the
+                # loop does not finish — and the loop does not finish
+                # when the server goes down, which is exactly when the
+                # record matters most (the 2026-12-27 incident: five
+                # merges audited and passed between 02:29 and 02:45,
+                # the server restarted at 03:23, and the record was
+                # gone: the next boot audited all fourteen merges
+                # again, 115 minutes of LLM calls).
+                merge_audit.save_record(plan_dir, {"merges": entries})
                 continue
 
             digest = merge_audit.review_digest(flagged)
@@ -22775,6 +22786,11 @@ class Orchestrator:
                         ),
                         head_sha=head,
                     )
+                    # 2026-12-27: same reason as the auto-pass branch —
+                    # a conclusion that is only written when the whole
+                    # loop finishes is a conclusion that is lost when
+                    # the server goes down in the middle of the loop.
+                    merge_audit.save_record(plan_dir, {"merges": entries})
                     continue
                 if previous_status == merge_audit.STATUS_REVIEW_FAILED:
                     # The very same files, already reviewed, already
@@ -22848,6 +22864,16 @@ class Orchestrator:
                         "summary": verdict.summary,
                     },
                 )
+                # 2026-12-27: the pass is written **here**.  It used to
+                # be written only when the whole loop finished, so a
+                # server that went down between this merge and the last
+                # one threw the conclusion away: the next boot found
+                # no record of the pass and audited every merge again
+                # (the 2026-12-27 incident — five merges passed between
+                # 02:29 and 02:45, the server restarted at 03:23, and
+                # the record was gone; the next boot spent 115 minutes
+                # of LLM calls re-auditing all fourteen merges).
+                merge_audit.save_record(plan_dir, {"merges": entries})
                 continue
 
             entries[merge_sha] = merge_audit.merge_entry(
