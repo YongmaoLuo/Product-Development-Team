@@ -32,6 +32,7 @@ from typing import Any, Dict
 
 import pytest
 
+from notifications import cards
 from notifications.cards import (
     _task_summary_section,
     _verification_sections,
@@ -140,14 +141,15 @@ def _find_verif_section_text(card: Dict[str, Any]) -> str:
     2026-12-27: the card no longer carries the standalone
     「🔍 verification 状态」 heading — the header names the window and
     the body's second half IS the verification section.
+
+    2026-12-28: the body is under ``body.elements`` (Card JSON 2.0)
+    and the detail sections are FOLDED into ``collapsible_panel`` — a
+    folded section is still ON the card, so the section's text is read
+    out of the panels too.
     """
-    body = card.get("elements", [])
     chunks: list[str] = []
     in_section = False
-    for e in body:
-        if not isinstance(e, dict):
-            continue
-        text = e.get("text", {}).get("content", "") if isinstance(e.get("text"), dict) else ""
+    for text in cards.card_text_runs(card):
         if "📍 当前状态" in text:
             in_section = True
             continue
@@ -240,13 +242,10 @@ def test_terminal_verification_bar_is_above_vp_sections() -> None:
         execution_progress={"tasks": []},
         verification_progress=_verification_payload,
     )
-    body = card.get("elements", [])
+    body = cards.card_text_runs(card)
     # Find the indexes of the unified line and the progress bar.
     unified_idx = bar_idx = None
-    for i, e in enumerate(body):
-        if not isinstance(e, dict):
-            continue
-        text = e.get("text", {}).get("content", "") if isinstance(e.get("text"), dict) else ""
+    for i, text in enumerate(body):
         if "📍 当前状态" in text:
             unified_idx = i
         elif "📊 验证进度" in text and unified_idx is not None:
@@ -281,13 +280,10 @@ def test_live_verification_bar_is_above_vp_sections() -> None:
         verification_progress=_verification_payload,
         verification_in_flight=True,
     )
-    body = card.get("elements", [])
+    body = cards.card_text_runs(card)
     # Find indexes of the unified line, the progress bar and the recent VPs
     unified_idx = bar_idx = recent_vp_idx = None
-    for i, e in enumerate(body):
-        if not isinstance(e, dict):
-            continue
-        text = e.get("text", {}).get("content", "") if isinstance(e.get("text"), dict) else ""
+    for i, text in enumerate(body):
         if "📍 当前状态" in text:
             unified_idx = i
         elif "📊 验证进度" in text and unified_idx is not None:
@@ -494,11 +490,7 @@ def test_card_shows_the_counts_that_end_in_zero() -> None:
         verification_progress=verification,
     )
 
-    text = "\n".join(
-        str(e.get("text", {}).get("content", ""))
-        for e in card.get("elements", [])
-        if isinstance(e, dict) and isinstance(e.get("text"), dict)
-    )
+    text = "\n".join(cards.card_text_runs(card))
     assert "✅20" in text, f"the card must show the task count; got: {text!r}"
     assert "⏭0" not in text, f"a zero count must stay hidden; got: {text!r}"
     assert "📋0" not in text, f"a zero count must stay hidden; got: {text!r}"
@@ -513,11 +505,7 @@ def test_card_shows_the_counts_that_end_in_zero() -> None:
         execution_progress={"tasks": []},
         verification_progress=verification,
     )
-    verif_text = "\n".join(
-        str(e.get("text", {}).get("content", ""))
-        for e in verif_card.get("elements", [])
-        if isinstance(e, dict) and isinstance(e.get("text"), dict)
-    )
+    verif_text = "\n".join(cards.card_text_runs(verif_card))
     assert "✅70" in verif_text, (
         f"the card must show the completed count; got: {verif_text!r}"
     )

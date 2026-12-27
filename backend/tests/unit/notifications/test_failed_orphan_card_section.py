@@ -42,16 +42,18 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
+from notifications import cards  # noqa: E402
+
 
 def _card_text(card: dict) -> str:
-    """Concatenate every ``text.content`` line in the card body."""
-    parts: list = []
-    for el in card.get("elements", []):
-        if el.get("tag") == "div":
-            content = el.get("text", {}).get("content", "")
-            if content:
-                parts.append(content)
-    return "\n".join(parts)
+    """Concatenate every text the card carries — the folded sections too.
+
+    2026-12-28: the card speaks Card JSON 2.0 (its body is under
+    ``body.elements``) and its detail sections are FOLDED into
+    ``collapsible_panel``.  A folded section is still ON the card, so
+    the text is read out of the panels too.
+    """
+    return "\n".join(cards.card_text_runs(card))
 
 
 def _summary(failed: int = 0, total: int = 5) -> dict:

@@ -138,8 +138,14 @@ def _plan_status(verification_status: str, phase: str = "verification_failed") -
 
 
 def _card_text(card: Dict[str, Any]) -> str:
-    """Everything the card rendered, as one string."""
-    return "\n".join(cards._section_text_lines(card["elements"]))
+    """Everything the card rendered, as one string.
+
+    2026-12-28: the card speaks Card JSON 2.0 (its body is under
+    ``body.elements``) and its detail sections are FOLDED into
+    ``collapsible_panel`` — a folded section is still ON the card, so
+    the text is read out of the panels too.
+    """
+    return "\n".join(cards._section_text_lines(card["body"]["elements"]))
 
 
 # ---------------------------------------------------------------------------

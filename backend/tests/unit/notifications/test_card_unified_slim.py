@@ -37,6 +37,7 @@ from unittest.mock import patch as _mock_patch
 
 import pytest
 
+from notifications import cards
 from notifications.feishu_notifier import FeishuNotifier
 from status_payload import build_payload
 
@@ -192,15 +193,15 @@ def _template(card: Dict[str, Any]) -> str:
 
 
 def _text(card: Dict[str, Any]) -> str:
-    chunks: List[str] = []
-    for element in card.get("elements", []) or []:
-        if not isinstance(element, dict):
-            continue
-        text = element.get("text")
-        content = text.get("content") if isinstance(text, dict) else None
-        if isinstance(content, str):
-            chunks.append(content)
-    return "\n".join(chunks)
+    """Every word the card carries — the folded sections included.
+
+    2026-12-28: the card speaks Card JSON 2.0 (its body is under
+    ``body.elements``) and its detail sections are FOLDED into
+    ``collapsible_panel``.  A folded section is still ON the card, so
+    the text a test reads must include it — that is what
+    ``cards.card_text_runs`` walks.
+    """
+    return "\n".join(cards.card_text_runs(card))
 
 
 def _status_line(card: Dict[str, Any]) -> str:
@@ -693,17 +694,33 @@ def test_a_title_is_cut_to_the_cap():
 
 
 def test_the_card_carries_its_footer_and_note():
-    """The refresh note is the card's last word — it is not a casualty."""
+    """The refresh stamp is the card's last word — it is not a casualty.
+
+    2026-12-28: the ``note`` component is GONE in Card JSON 2.0 — the
+    docs' own replacement is a plain-text component with notation font
+    size and a grey font colour.  The words are unchanged; only the
+    component is new.
+    """
     card = _build(
         _summary(phase="executing", verification_status=None),
     )
 
-    notes = [
-        el for el in card.get("elements", []) or []
-        if isinstance(el, dict) and el.get("tag") == "note"
+    footers = [
+        el for el in card["body"]["elements"]
+        if isinstance(el, dict)
+        and el.get("tag") == "div"
+        and "刷新于" in ((el.get("text") or {}).get("content") or "")
     ]
-    assert notes, card.get("elements")
-    assert "刷新于" in json.dumps(notes, ensure_ascii=False)
+    assert footers, card["body"]["elements"]
+    footer_text = (footers[0].get("text") or {})
+    assert footer_text.get("tag") == "plain_text", footer_text
+    assert footer_text.get("text_size") == "notation", footer_text
+    assert footer_text.get("text_color") == "grey", footer_text
+    # The 1.0 component is gone — 2.0 does not know it.
+    assert not [
+        el for el in card["body"]["elements"]
+        if isinstance(el, dict) and el.get("tag") == "note"
+    ], "the note component does not exist in Card JSON 2.0"
 
 
 # ---------------------------------------------------------------------------

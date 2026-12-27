@@ -68,14 +68,13 @@ def _local(stamp: str) -> str:
 
 
 def _content(elements: Any) -> str:
-    """一个卡片 section 渲染出来的文字，拼成一段。"""
-    parts: List[str] = []
-    for element in elements or []:
-        text = element.get("text") if isinstance(element, dict) else None
-        content = text.get("content") if isinstance(text, dict) else None
-        if content:
-            parts.append(str(content))
-    return "\n".join(parts)
+    """一个卡片 section 渲染出来的文字，拼成一段。
+
+    2026-12-28：明细区块现在折进了 ``collapsible_panel`` —— 折起来不等于
+    不在了，所以文字要从面板里一起读出来（``element_text_runs`` 连面板
+    一起走，行内的换行与缩进原样保留）。
+    """
+    return "\n".join(cards.element_text_runs(elements))
 
 
 def _plan_status(verification_status: str = "failed") -> Any:
@@ -323,7 +322,7 @@ def test_the_card_shows_the_time_on_its_task_rows() -> None:
         execution_progress=_execution(),
     )
 
-    text = _content(card["elements"])
+    text = _content(card["body"]["elements"])
     assert f"- ✅ `[1-1]` 跑测试 · {_local(STAMP)}" in text, text
     assert (
         f"• `[1-2]` 发布  (尝试 3/5) · {_local('2026-12-26T19:55:00Z')}"
@@ -372,7 +371,7 @@ def test_the_panel_and_the_card_say_the_same_time() -> None:
         summary=_summary(),
         execution_progress=_execution(),
     )
-    card_text = _content(card["elements"])
+    card_text = _content(card["body"]["elements"])
 
     # 这两个区块的**整段**文字：面板画的就是卡片画的那一段。
     for kind in ("recent_completed", "skipped"):

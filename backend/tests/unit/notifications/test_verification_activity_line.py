@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
+from notifications import cards
 from notifications.cards import build_card
 from status_payload import status_from
 
@@ -84,7 +85,14 @@ def _progress(activity: Any = None, current_vp: Any = None) -> Dict[str, Any]:
 
 
 def _card_lines(progress: Optional[Dict[str, Any]]) -> List[str]:
-    """Render the verification card and return its div text lines."""
+    """Render the verification card and return its text lines.
+
+    2026-12-28: the card speaks Card JSON 2.0 (its body is under
+    ``body.elements``) and its detail sections are FOLDED into
+    ``collapsible_panel``.  A folded section is still ON the card, so
+    the lines are read out of the panels too — ``cards.card_text_runs``
+    walks the whole body.
+    """
     card = build_card(
         "test-plan",
         status_from(_summary(), verification=_progress()),
@@ -92,11 +100,7 @@ def _card_lines(progress: Optional[Dict[str, Any]]) -> List[str]:
         execution_progress={"tasks": []},
         verification_progress=progress,
     )
-    return [
-        (el.get("text") or {}).get("content") or ""
-        for el in card["elements"]
-        if el.get("tag") == "div"
-    ]
+    return cards.card_text_runs(card)
 
 
 def _verification_column_lines(progress: Optional[Dict[str, Any]]) -> List[str]:

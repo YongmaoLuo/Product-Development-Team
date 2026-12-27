@@ -35,6 +35,7 @@ from typing import Any, Dict, Optional
 
 import pytest
 
+from notifications import cards
 from notifications.cards import (
     _in_progress_tasks_section,
     _unified_phase_section,
@@ -64,14 +65,14 @@ def _progress(verification_status: str = "running") -> Dict[str, Any]:
 
 
 def _flatten_card_text(card: Dict[str, Any]) -> str:
-    """Concatenate every ``lark_md`` content for substring searches."""
-    out: list[str] = []
-    for e in card.get("elements", []):
-        if e.get("tag") == "div":
-            text = e.get("text", {}).get("content", "")
-            if text:
-                out.append(text)
-    return "\n".join(out)
+    """Concatenate every text the card carries, for substring searches.
+
+    2026-12-28: the card speaks Card JSON 2.0 (the body is under
+    ``body.elements``) and its detail sections are FOLDED into
+    ``collapsible_panel`` — a folded section is still ON the card, so
+    the text is read out of the panels too.
+    """
+    return "\n".join(cards.card_text_runs(card))
 
 
 # ---------------------------------------------------------------------------
@@ -437,9 +438,9 @@ def test_unified_header_is_first_element_in_both_cards():
         current_phase="verification_running",
         max_rounds_override=3,
     )
-    # The first non-empty div content must be the unified header.
+    # The first body element must be the unified header.
     for name, card in (("progress", prog_card), ("verification", verif_card)):
-        first = card["elements"][0]
+        first = card["body"]["elements"][0]
         content = first.get("text", {}).get("content", "")
         assert "📍 当前状态" in content, (
             f"{name} card: first element should be the unified header, "
@@ -471,10 +472,10 @@ def test_verification_card_section_order_is_unified_then_verification():
         current_phase="verification_running",
         max_rounds_override=3,
     )
-    # Extract every div content in order.
+    # Extract every top-level div content in order.
     divs = [
         e.get("text", {}).get("content", "")
-        for e in card["elements"]
+        for e in card["body"]["elements"]
         if e.get("tag") == "div"
     ]
     i_unified = next(
