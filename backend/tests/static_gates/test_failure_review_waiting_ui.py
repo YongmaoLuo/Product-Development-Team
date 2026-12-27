@@ -116,7 +116,12 @@ _FAILURE_REVIEW = "failure_review"
 # 必须拿到新文件，`frontend/index.html` 随之把缓存版本号前移到 ``?v=30``。按该 gate
 # 的既定流程把这个版本号再前移一次——不是抄来的：
 # ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=30``。
-_APP_JS_VERSION = 30
+# 2026-12-27（调度页的快照时间戳按操作者自己的钟读）：`frontend/app.js` 又改了
+# （`renderSchedulerCapacity()` 画快照那一行时改用 `schedulerLocalTime()`，面板不再把
+# 服务器给的 UTC 戳原样印出来），浏览器必须拿到新文件，`frontend/index.html` 随之把
+# 缓存版本号前移到 ``?v=31``。按该 gate 的既定流程把这个版本号再前移一次——不是抄来的：
+# ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=31``。
+_APP_JS_VERSION = 31
 
 
 # ---------------------------------------------------------------------------

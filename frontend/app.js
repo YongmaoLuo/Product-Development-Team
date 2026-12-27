@@ -2931,7 +2931,14 @@ function renderSchedulerCapacity(snapshot) {
     const capacity = (snapshot && snapshot.capacity) || {};
     const total = Number(capacity.total) || 0;
 
-    schedulerSetText("#scheduler-view-generated-at", (snapshot && snapshot.generated_at) || "—");
+    // The stamp is UTC on the wire; the operator reads their own clock.
+    // The same helper draws the finishing row's time, so the two say the
+    // same thing in the same way.  A stamp that cannot be read is a dash
+    // — never the raw string, which would be a time in no one's timezone.
+    schedulerSetText(
+        "#scheduler-view-generated-at",
+        schedulerLocalTime(snapshot && snapshot.generated_at),
+    );
 
     // Where the number in force came from.  The operator's own number
     // is marked, so a configured capacity is never passed off as an

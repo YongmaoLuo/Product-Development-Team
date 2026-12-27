@@ -319,6 +319,34 @@ and this project adheres to
   of the same payload.
   The rotation is still read: a `vp_start` the log rotation moved into
   the round's copy is still a running verification point.
+- **The scheduler panel's snapshot stamp reads on the operator's clock
+  (`frontend/app.js`,
+  `frontend-dom/tests/dom/scheduler-snapshot-clock.test.mjs`).**
+  On 2026-12-27 the operator pointed at the 「快照」 stamp in the
+  scheduler view's corner: it read `2026-12-27T09:48:55Z` — the
+  server's UTC stamp, verbatim — eight hours behind the wall clock of
+  every reader east of Greenwich. The server writes UTC (the wire
+  format is UTC everywhere), but the person reading the panel reads
+  **their own** clock, and a raw stamp makes them do the arithmetic
+  themselves before they can believe it.
+  The stamp is now drawn by `schedulerLocalTime()` — the **same** helper
+  that draws the finishing row's time — so the two corners of the panel
+  say the same kind of fact in the same way. The value on the wire does
+  not change: `generated_at` is still UTC ISO-8601, and only the
+  display is converted.
+  **An unreadable stamp is a dash, never the raw string.** The raw
+  string of a stamp that cannot be parsed is a time in no timezone at
+  all, and a dash says 「the server did not say」 without pretending
+  otherwise.
+  The contract is pinned twice.
+  `frontend-dom/tests/dom/scheduler-snapshot-clock.test.mjs` reads the
+  stamp the panel draws, with the reader's timezone pinned, so the test
+  proves the conversion on a runner whose own clock is UTC.
+  `backend/tests/e2e/plan_scheduler/test_scheduler_operator_e2e.py` took
+  the panel's moment off the panel's own text, which is a local reading
+  now and not a stamp it could parse; it takes the moment from the
+  model the panel was fed instead — the very stamp the panel drew, in
+  UTC.
 
 - **The scheduler's read model and the plan's detail are no longer
   rebuilt by every poll that arrives while the state moves on
@@ -3804,10 +3832,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3362`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3375`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3464`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3477`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

@@ -225,6 +225,27 @@
   抹掉了，卡片退回到一句什么都不指的「验证中」。陈旧 id 没了，小步骤又说得出来
   了 —— 它就是同一份载荷里的 `activity` 字段。
   日志轮转照旧读得到：被轮转挪进副本里的 `vp_start`，仍然是一个正在跑的验证点。
+- **调度面板的快照时间戳按操作者自己的钟读
+  （`frontend/app.js`、
+  `frontend-dom/tests/dom/scheduler-snapshot-clock.test.mjs`）。**
+  2026-12-27 操作者指着调度视图右上角的「快照」：上面写的是
+  `2026-12-27T09:48:55Z` —— 服务器那个 UTC 戳**原样**上了屏，比每一个
+  在格林尼治以东读面板的人自己的钟**慢了八个小时**。服务器写的是 UTC
+  （线上格式一律是 UTC），可读面板的人读的是**自己的**钟；戳要是原样印
+  出来，就得由读者自己先做一遍减法，才敢信它。
+  现在这个戳由 `schedulerLocalTime()` 画 —— 画「收尾」那一行时间的
+  **同一个** helper —— 于是面板的这两个角落说的是同一类事实、用的也是
+  同一种说法。线上那个值不变：`generated_at` 仍然是 UTC ISO-8601，
+  只有显示这一层做了换算。
+  **读不出来的戳是破折号，不是原串。** 解析不了的戳，它的原串是一个
+  不属于任何时区的时间；破折号说的是「服务器没说」，而不是假装说过。
+  这条契约被钉了两处。
+  `frontend-dom/tests/dom/scheduler-snapshot-clock.test.mjs` 读的是面板画出来的那串
+  时间，并把读者所在的时区钉死，所以在一台自己就是 UTC 的机器上也能证明换算真的
+  发生了。
+  `backend/tests/e2e/plan_scheduler/test_scheduler_operator_e2e.py` 此前是从面板自己的
+  文字上取那一刻 —— 而那串文字现在是一段本地读数，不是它能解析的戳；它改为从
+  「面板被喂到的那份模型」取那一刻 —— 也就是面板画过的那个戳，只不过是 UTC 的写法。
 
 - **状态在动的时候，调度读模型与计划详情不再被每一个轮询请求同步重建
   （`backend/routes/scheduler.py`、`frontend/app.js`、
@@ -2675,11 +2696,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3362`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3375`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3464`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3477`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

@@ -393,9 +393,11 @@ GUARD_VALUE = "1"
 def stamp_seconds(text):
     """The moment a stamp names, in seconds since the epoch.
 
-    The panel and the read model both carry the moment their model
-    was made, in one format: UTC, to the second.  A stamp that cannot
-    be read is no stamp, and says nothing.
+    The stamps read here are the **models' own** — UTC, to the second.
+    (The panel *draws* the moment in the reader's own timezone, so its
+    drawing is not one of these; the model the panel was fed carries the
+    same moment in the form a stamp can be read in.)  A stamp that
+    cannot be read is no stamp, and says nothing.
     """
     raw = str(text or "").strip()
     if not raw or raw == "—":
@@ -800,8 +802,9 @@ with sync_playwright() as driver:
     page.wait_for_timeout(1000)
 
     # The moment the model behind the panel was made.  The panel draws
-    # it, so it is read from the panel — the panel's own answer, not a
-    # reading of the clock by this script.
+    # it, and the model it was fed carries the very same moment — in
+    # UTC, which is the form a stamp can be read in (see the note on
+    # the moment below).
     read_started = time.monotonic()
 
     if parity:
@@ -811,12 +814,12 @@ with sync_playwright() as driver:
         running, panel_state = _wait_for_panel_parity(page, served_states)
         # The panel has just drawn that model, so the stamp it carries
         # now is that model's own moment.
-        panel_stamp = page.inner_text("#scheduler-view-generated-at").strip()
+        panel_drawn = page.inner_text("#scheduler-view-generated-at").strip()
     else:
         # The moment the model behind the panel was made is read
         # **before** the rows: the stamp is never newer than the rows
         # it goes with.
-        panel_stamp = page.inner_text("#scheduler-view-generated-at").strip()
+        panel_drawn = page.inner_text("#scheduler-view-generated-at").strip()
         # The number of the answers the server gave the panel is counted
         # **before** the panel is read: an answer that lands during the
         # reading was never fed to the panel, so it is not among the
@@ -828,6 +831,17 @@ with sync_playwright() as driver:
         # panel draws what it read at its last poll, so this is the
         # model the rows above were drawn from.
         panel_state = served_state(served_states[:served_count], time.time())
+
+    # The moment, in the form a stamp can be read in.
+    #
+    # The panel **draws** the moment in the reader's own timezone — the
+    # server writes UTC and the operator reads their own clock — so the
+    # text on the panel is a local reading and not a stamp this driver
+    # could parse.  The moment is therefore taken from the model the
+    # panel was fed: it carries the very stamp the panel drew, in UTC.
+    # What the panel shows is kept beside it as the evidence of what
+    # the operator actually reads.
+    panel_stamp = (panel_state or {}).get("generated_at") or panel_drawn
 
     # The capacity widgets and the line, read now.  The panel draws
     # them in one pass, out of one read model, so reading them here
@@ -929,6 +943,7 @@ with sync_playwright() as driver:
         "cards": cards,
         "api": api_state,
         "panel_generated_at": panel_stamp,
+        "panel_generated_at_drawn": panel_drawn,
         "api_generated_at": api_state.get("generated_at"),
         "read_gap_seconds": model_gap,
         "client_read_gap_seconds": client_gap,
