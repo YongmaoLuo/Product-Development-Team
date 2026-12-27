@@ -689,6 +689,41 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A shutdown-killed read-only task is not an unexpected kill
+  (`backend/server.py`, `backend/retry_ledger.py`, `backend/agent.py`).**
+  On 2026-12-26 the 18:30 :8000 restart SIGKILLed an execution
+  subprocess.  The crash report it left on disk said `killed_unexpected`
+  — a signal nobody declared — and the read-only repair task that was
+  running was re-launched, once per audit, until the brake tripped and
+  a human was asked about a task the server had taken down on its way
+  out.  Two framework defects produced that, and both are fixed here.
+  **The shutdown did not declare the stop it was about to perform.**
+  `stop_intent` is the ledger that tells a crash report whether anybody
+  *meant* the death, and every other kill path writes to it before the
+  signal goes out; the shutdown did not.  `_shutdown_all_executions`
+  now calls `declare_stop_batch` for the pid it is about to signal, and
+  for the executors the ledger sweep is about to reap, with the reason
+  `server_shutdown` — never `stalled`, which would read as a stall and
+  re-launch the task with a shorter timeout.  A declared death is
+  `stopped_expected`: the task waits for the resume.
+  **A crash record that the task's own completion overtook was still
+  read as the task's death.**  `death_class_for_task` returned the
+  newest crash record naming the task whatever happened afterwards, so
+  the 10:30 crash record judged the task that completed at 10:48, 13:19
+  and 14:10.  It now answers `None` when the record's `crashed_at` is
+  older than a `task_completed` fact for the same task in
+  `executor_facts.jsonl`; a stamp that cannot be read leaves the old
+  behaviour in place.
+  **A read-only task had no output evidence, so it could never be
+  completed.**  `TaskEvidence` now carries `no_file_changes`, filled
+  from `files_to_modify` when it is exactly the `__NO_FILE_CHANGES__`
+  sentinel, and `has_output_evidence` counts it: such a task hands
+  back an answer, not a diff, so "there is no commit" says nothing
+  about whether it did its work.  The empty diff was already accepted
+  for it at the gate that reads the same sentinel.  A task that names
+  real files, or that declares the unknown-modifications sentinel,
+  keeps the old verdict.
+
 - **The merge repair prompt now says what "the affected tests" means — and what
   it does not (`backend/base_drift.py`).**
   The repair descriptions used to end with one sentence telling the fixer to run

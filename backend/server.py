@@ -32,6 +32,7 @@ from typing import (
     Callable,
     Deque,
     Dict,
+    Iterable,
     List,
     Literal,
     NamedTuple,
@@ -7160,6 +7161,141 @@ def _current_round_plan_ids() -> set[str]:
     return plan_ids
 
 
+#: Who a shutdown kill says it is.
+SHUTDOWN_STOP_REQUESTED_BY = "server.shutdown"
+
+# The reason a shutdown kill writes into the stop-intent ledger is
+# ``SHUTDOWN_STOP_REASON`` — the same word the checkpoint's own reason
+# uses (:data:`shutdown_checkpoint.SHUTDOWN_STOP_REASON`, imported at the
+# top of this module).  It is deliberately **not**
+# :data:`stop_intent.STALLED_REASON` ("stalled"): the classifier reads
+# this string, and a shutdown is not a stall.  A stall means "the work
+# stopped making progress and the watchdog wrote it off"; a shutdown
+# means "the server is going away and it took the work with it".  The
+# two ask for different things afterwards — a stall re-launches once
+# with a shorter timeout, a declared stop holds the task for the
+# resume.
+
+
+def _declare_shutdown_stop(plan_id: str, pids: Any) -> None:
+    """Declare that the shutdown is about to signal these processes.
+
+    The stop-intent ledger is what tells a crash report whether anybody
+    **meant** the death.  The shutdown kills an executor on purpose, so
+    it has to say so in the ledger **before** the signal goes out — a
+    declaration written afterwards is a guess about a process that is
+    already gone.
+
+    Without this declaration the shutdown's own SIGKILL reads as
+    ``killed_unexpected`` ("a signal nobody declared"), and the task
+    that was running is re-launched, then re-launched again, until the
+    brake trips and a human is asked about a task the server took down
+    on its way out.  That is the 2026-12-26 incident: a read-only
+    repair task completed three times and was judged "killed behind our
+    back" three times, because the only crash record on disk was the
+    one the shutdown itself wrote.
+
+    The declaration is **best effort**: a ledger that cannot be written
+    is a warning, not a reason to stand the shutdown down.  The kill
+    goes ahead either way, and the death then reads as unexpected —
+    which is the safe side.
+
+    **Never raises.**  This runs on the shutdown path, where an
+    exception would cost the shutdown every remaining plan its SIGTERM.
+    """
+    try:
+        import stop_intent
+
+        wanted = []
+        for pid in (pids or []):
+            if pid is None:
+                continue
+            try:
+                wanted.append(int(pid))
+            except (TypeError, ValueError):
+                continue
+        if not wanted:
+            return
+        plan_dir = _plan_dir(str(plan_id))
+        stop_intent.declare_stop_batch(
+            plan_dir,
+            wanted,
+            reason=SHUTDOWN_STOP_REASON,
+            requested_by=SHUTDOWN_STOP_REQUESTED_BY,
+        )
+    except Exception:  # noqa: BLE001 - a declaration never blocks a kill
+        logger.warning(
+            "[shutdown_stop] could not declare the shutdown stop plan=%s",
+            plan_id, exc_info=True,
+        )
+
+
+def _declare_swept_executors(plan_ids: Iterable[str]) -> None:
+    """Declare the executors the ledger sweep is about to signal.
+
+    The shutdown has a second kill path: the **ledger sweep**
+    (:func:`_sweep_process_ledgers`), which walks the plan's own
+    process ledger and reaps what it names.  It runs after the
+    in-memory pass, so the plan's own executor is already dead by then
+    and the reaper's identity check refuses to signal it — the ledger
+    still names the pid, but there is no process left to signal.
+
+    What the sweep **can** still find alive is an executor of a plan
+    that is in the sweep's scope for another reason:
+
+    * a **repair executor** — the one a verification round runs its
+      repair in (``role="repair_executor"``).  It is alive while the
+      round runs, and the round is exactly what keeps the plan in the
+      sweep's scope;
+    * an executor this backend **adopted** — one that a previous
+      backend started and that survived it.  The recovery scan puts it
+      back into ``_execution_state`` with ``process=None`` (there is no
+      :class:`subprocess.Popen` to hand), so the in-memory pass cannot
+      touch it, and a scheduler-held plan stays in the sweep's scope.
+
+    Those kills are just as much the shutdown's own doing as the
+    in-memory one, and their deaths are classified exactly the same
+    way, so they have to be declared exactly the same way.
+
+    Only the **executor** roles are declared.  The sweep's other
+    victims — sub-agents, VP services, coding tools — never write a
+    crash report, so no death of theirs is ever classified through the
+    stop-intent ledger, and declaring them would only widen the window
+    in which a recycled pid could be read as an expected stop.
+
+    **Never raises**, for the same reason the in-memory declaration
+    never raises: this runs on the shutdown path.
+    """
+    try:
+        import process_ledger
+        from plan_status import EXECUTOR_LEDGER_ROLES
+    except Exception:  # noqa: BLE001 - the sweep runs without them
+        logger.warning(
+            "[shutdown_stop] the process ledger is unavailable; the "
+            "swept executors are not declared",
+            exc_info=True,
+        )
+        return
+
+    for plan_id in sorted({str(pid) for pid in (plan_ids or [])}):
+        try:
+            plan_dir = _plan_dir(plan_id)
+            live = process_ledger.live_records(plan_dir)
+            pids = [
+                int(record.pid)
+                for record in live.values()
+                if str(getattr(record, "role", "") or "") in EXECUTOR_LEDGER_ROLES
+            ]
+        except Exception:  # noqa: BLE001 - the sweep runs without them
+            logger.warning(
+                "[shutdown_stop] could not read the executors of plan=%s",
+                plan_id, exc_info=True,
+            )
+            continue
+        if pids:
+            _declare_shutdown_stop(plan_id, pids)
+
+
 def _shutdown_all_executions() -> None:
     """Terminate all running execution and verification subprocesses.
 
@@ -7197,6 +7333,7 @@ def _shutdown_all_executions() -> None:
         proc = state.get("process")
         if proc and proc.poll() is None:
             logger.info("Shutting down execution subprocess for plan %s (pid=%s)", plan_id, proc.pid)
+            _declare_shutdown_stop(str(plan_id), [getattr(proc, "pid", None)])
             _kill_process_tree(proc)
     # Clear background manager references held by any in-memory agents
     # (agents are ephemeral per-thread, but the BackgroundManager's
@@ -7227,6 +7364,17 @@ def _shutdown_all_executions() -> None:
     # tokens still name this (live) pid and the sweep would consider
     # those entries the property of a running round — and leave the
     # backend's own services holding their ports after it exited.
+    #
+    # The sweep signals what the ledger names, and a death it causes is
+    # classified exactly like any other signal death: through the
+    # stop-intent ledger.  So the executors it is about to signal are
+    # declared **before** it runs — the same declaration the in-memory
+    # kill above makes, for the same reason.  Without it, a repair
+    # executor (or an executor this backend adopted) would be killed by
+    # the sweep and read as ``killed_unexpected`` — a kill the shutdown
+    # performed, judged as a kill nobody declared.
+    sweep_plan_ids = _current_round_plan_ids()
+    _declare_swept_executors(sweep_plan_ids)
     try:
         reports = _sweep_process_ledgers(
             resolve_plans_dir(),
@@ -7238,7 +7386,7 @@ def _shutdown_all_executions() -> None:
             # it is not on anyone's way out, and the shutdown is (2026-12-25:
             # the full sweep did not finish inside the watchdog's
             # patience, and the backup and the lock release never ran).
-            plan_ids=_current_round_plan_ids(),
+            plan_ids=sweep_plan_ids,
             # The second belt: even the scoped sweep may not hold the
             # shutdown hostage.
             budget_seconds=SHUTDOWN_SWEEP_BUDGET_SECONDS,

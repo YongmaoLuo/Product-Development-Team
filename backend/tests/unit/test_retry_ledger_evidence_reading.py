@@ -110,6 +110,154 @@ def test_no_logs_directory_reads_as_no_records(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# a crash record that the task's own completion overtook
+# ---------------------------------------------------------------------------
+
+
+def _write_facts(plan_dir: Path, *facts: dict) -> Path:
+    """Write the plan's fact file — one JSON object per line."""
+    path = plan_dir / "executor_facts.jsonl"
+    lines = [json.dumps(fact) for fact in facts]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_a_crash_record_older_than_the_completion_is_stale(tmp_path: Path):
+    """The executor died, and a later run finished the task anyway.
+
+    This is the 2026-12-26 shape: the shutdown SIGKILLed the executor
+    while the task was running, the crash record says
+    ``killed_unexpected``, and the task was then completed twice more.
+    The record describes how that one executor died — it does not
+    describe how the task ended, and reading it as the task's ending
+    sends a finished task back to the queue.
+    """
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="repair-108-3-6",
+        crashed_at="2026-12-26T10:30:46.226842+00:00",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    _write_facts(
+        tmp_path,
+        {"epoch": 51, "seq": 414, "kind": "task_completed",
+         "task_id": "repair-108-3-6", "ts": "2026-12-26T10:48:34Z"},
+    )
+
+    assert death_class_for_task(tmp_path, "repair-108-3-6") is None
+
+
+def test_a_completion_older_than_the_crash_still_counts(tmp_path: Path):
+    """A crash that came **after** the completion is the task's ending."""
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="t1",
+        crashed_at="2026-12-26T10:30:46.226842+00:00",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    _write_facts(
+        tmp_path,
+        {"kind": "task_completed", "task_id": "t1",
+         "ts": "2026-12-26T10:25:00Z"},
+    )
+
+    assert death_class_for_task(tmp_path, "t1") == STATE_KILLED_UNEXPECTED
+
+
+def test_a_crash_without_any_completion_still_counts(tmp_path: Path):
+    """No completion fact at all: the crash is the only ending there is."""
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="t1",
+        crashed_at="2026-12-26T10:30:46.226842+00:00",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+
+    assert death_class_for_task(tmp_path, "t1") == STATE_KILLED_UNEXPECTED
+
+
+def test_another_tasks_completion_does_not_excuse_this_crash(tmp_path: Path):
+    """Only **this** task's completion makes the record stale."""
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="t1",
+        crashed_at="2026-12-26T10:30:46.226842+00:00",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    _write_facts(
+        tmp_path,
+        {"kind": "task_completed", "task_id": "other",
+         "ts": "2026-12-26T10:48:34Z"},
+    )
+
+    assert death_class_for_task(tmp_path, "t1") == STATE_KILLED_UNEXPECTED
+
+
+def test_a_crash_record_without_a_timestamp_is_never_stale(tmp_path: Path):
+    """A record that cannot be placed on the timeline keeps the old verdict."""
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="t1",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    _write_facts(
+        tmp_path,
+        {"kind": "task_completed", "task_id": "t1",
+         "ts": "2026-12-26T10:48:34Z"},
+    )
+
+    assert death_class_for_task(tmp_path, "t1") == STATE_KILLED_UNEXPECTED
+
+
+def test_an_unreadable_completion_timestamp_keeps_the_old_verdict(tmp_path: Path):
+    """A stamp that cannot be read is not evidence of anything."""
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="t1",
+        crashed_at="2026-12-26T10:30:46.226842+00:00",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    _write_facts(
+        tmp_path,
+        {"kind": "task_completed", "task_id": "t1", "ts": "not a timestamp"},
+    )
+
+    assert death_class_for_task(tmp_path, "t1") == STATE_KILLED_UNEXPECTED
+
+
+def test_an_unreadable_fact_file_keeps_the_old_verdict(tmp_path: Path):
+    """A damaged fact file is skipped, not fatal."""
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="t1",
+        crashed_at="2026-12-26T10:30:46.226842+00:00",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    (tmp_path / "executor_facts.jsonl").write_text(
+        "{not json\n", encoding="utf-8",
+    )
+
+    assert death_class_for_task(tmp_path, "t1") == STATE_KILLED_UNEXPECTED
+
+
+def test_a_task_started_fact_is_not_a_completion(tmp_path: Path):
+    """Only ``task_completed`` completes a task."""
+    _write_record(
+        tmp_path, "20261226T103046234173Z",
+        active_task_id="t1",
+        crashed_at="2026-12-26T10:30:46.226842+00:00",
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    _write_facts(
+        tmp_path,
+        {"kind": "task_started", "task_id": "t1",
+         "ts": "2026-12-26T10:48:34Z"},
+    )
+
+    assert death_class_for_task(tmp_path, "t1") == STATE_KILLED_UNEXPECTED
+
+
+# ---------------------------------------------------------------------------
 # the task commit
 # ---------------------------------------------------------------------------
 
