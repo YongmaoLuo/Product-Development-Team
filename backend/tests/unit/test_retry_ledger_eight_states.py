@@ -203,9 +203,54 @@ def test_output_evidence_never_consults_dispatch_history():
 
 
 # ---------------------------------------------------------------------------
-# negative control 1 — "no output evidence" must not read as completed
+# a read-only task is completed by its own declaration
 # ---------------------------------------------------------------------------
 
+
+def test_a_read_only_task_is_completed_without_a_commit():
+    """A task that declares it changes no file has produced its output.
+
+    ``files_to_modify == ["__NO_FILE_CHANGES__"]`` means the task hands
+    back an answer, not a diff: there is no commit to make and no
+    report file to write, so "there is no commit" says nothing about
+    whether it did its work.  The empty diff was already accepted for
+    it at the gate that reads the same sentinel; the terminal state has
+    to agree, or the task is re-dispatched for ever.
+    """
+    evidence = TaskEvidence(
+        task_id="t1",
+        no_file_changes=True,
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    assert has_output_evidence(evidence) is True
+
+    verdict = classify_terminal_state(evidence)
+    assert verdict.state == STATE_COMPLETED
+    assert verdict.action == ACTION_CONTINUE
+
+
+def test_a_task_that_is_not_read_only_keeps_the_old_verdict():
+    """The control: without the declaration, nothing changes.
+
+    The same task without the sentinel is an ordinary repair task: it
+    was killed unexpectedly, and it is re-launched once under the
+    brake.
+    """
+    evidence = TaskEvidence(
+        task_id="t1",
+        no_file_changes=False,
+        death_class=STATE_KILLED_UNEXPECTED,
+    )
+    assert has_output_evidence(evidence) is False
+
+    verdict = classify_terminal_state(evidence)
+    assert verdict.state == STATE_KILLED_UNEXPECTED
+    assert verdict.action == ACTION_RETRY_ONCE
+
+
+# ---------------------------------------------------------------------------
+# negative control 1 — "no output evidence" must not read as completed
+# ---------------------------------------------------------------------------
 
 def test_negative_control_output_evidence_is_what_completes_a_task():
     """Break the evidence test and the ``completed_empty`` case goes red.

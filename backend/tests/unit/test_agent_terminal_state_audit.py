@@ -48,6 +48,7 @@ class _FakeTask:
         self.deliverable = fields.get("deliverable", "code")
         self.report_path = fields.get("report_path")
         self.verification_only = fields.get("verification_only", False)
+        self.files_to_modify = fields.get("files_to_modify")
 
 
 class _FakeTaskManager:
@@ -529,3 +530,65 @@ def test_a_missing_fact_file_never_reads_as_never_dispatched(plan_dir, monkeypat
         # The whole point: a finished task is not put back in the schedule.
         assert agent.task_manager.status_writes == []
         assert task.status == "completed"
+
+
+# ---------------------------------------------------------------------------
+# the read-only sentinel
+# ---------------------------------------------------------------------------
+
+
+def test_a_read_only_task_is_left_alone(plan_dir, monkeypatch):
+    """A task that declares it changes no file is not re-dispatched.
+
+    This is the 2026-12-26 shape end to end: the shutdown SIGKILLed
+    the executor while the task was running, and the task is
+    ``["__NO_FILE_CHANGES__"]`` — it hands back an answer, not a diff.
+    It has no commit and no report file, so the terminal-state audit
+    used to read "no output evidence", call it ``killed_unexpected``
+    and put it back in the queue, once per audit, until the brake
+    tripped and a human was asked about a task the server had taken
+    down on its way out.
+    """
+    _write_facts(plan_dir, [
+        {"kind": "task_started", "task_id": "t1"},
+        {"kind": "task_completed", "task_id": "t1"},
+    ])
+    task = _FakeTask(
+        "t1", status="completed", files_to_modify=["__NO_FILE_CHANGES__"],
+    )
+    agent = _agent(plan_dir, [task], monkeypatch)
+    agent._request_terminal_state_decision = lambda *a, **k: pytest.fail(
+        "a read-only task must not ask a human"
+    )
+
+    summary = agent._audit_task_terminal_states()
+
+    assert summary["audited"] == 1
+    assert agent.task_manager.status_writes == []
+    assert task.status == "completed"
+    assert "t1" not in summary["actions"]
+
+
+def test_a_task_that_is_not_read_only_keeps_the_old_verdict(plan_dir, monkeypatch):
+    """The control: only the exact sentinel counts.
+
+    A task that names real files has the old verdict, and so does a
+    task that declares the *unknown* sentinel — that one says "I do not
+    know what I touch", which is the opposite of "I touch nothing".
+    """
+    for files_to_modify in (None, ["src/app.py"], ["__UNKNOWN_MODIFICATIONS__"]):
+        _write_facts(plan_dir, [
+            {"kind": "task_started", "task_id": "t1"},
+            {"kind": "task_completed", "task_id": "t1"},
+        ])
+        task = _FakeTask(
+            "t1", status="completed", files_to_modify=files_to_modify,
+        )
+        agent = _agent(plan_dir, [task], monkeypatch)
+
+        summary = agent._audit_task_terminal_states()
+
+        assert summary["actions"]["t1"]["state"] == (
+            retry_ledger.STATE_COMPLETED_EMPTY
+        ), files_to_modify
+        assert agent.task_manager.status_writes == [("t1", "pending")]

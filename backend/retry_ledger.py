@@ -108,6 +108,7 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -342,6 +343,21 @@ class TaskEvidence:
         Whether that file is actually there.
     verification_only:
         Whether the task is declared as producing no file diff.
+    no_file_changes:
+        Whether the task **declares** that it changes no file at all —
+        ``files_to_modify`` is exactly ``["__NO_FILE_CHANGES__"]``.
+
+        Such a task hands back an answer, not a diff: it has no commit
+        to make and no report file to write, so "there is no commit"
+        says nothing at all about whether it did its work.  The empty
+        diff was already accepted for it at the gate that reads the
+        same sentinel (``backend/agent.py``); refusing to call it
+        ``completed`` here would re-dispatch a task that was told to
+        change nothing and did exactly that.
+
+        Only the exact sentinel counts.  A task that declares the
+        *unknown* sentinel (``["__UNKNOWN_MODIFICATIONS__"]``), or a
+        task that names real files, keeps the old verdict.
     deliverable_present:
         Whether an audit-style deliverable was recorded for the task.
     death_class:
@@ -386,6 +402,7 @@ class TaskEvidence:
     report_path: Optional[str] = None
     report_exists: bool = False
     verification_only: bool = False
+    no_file_changes: bool = False
     deliverable_present: bool = False
     death_class: Optional[str] = None
     agent_aborted: bool = False
@@ -446,7 +463,7 @@ def _non_empty_text(value: Any) -> bool:
 def has_output_evidence(evidence: TaskEvidence) -> bool:
     """Whether ``evidence`` shows the task produced something.
 
-    This is the **whole** of the ``completed`` test.  Three shapes
+    This is the **whole** of the ``completed`` test.  Four shapes
     count:
 
     * a commit — a non-empty ``commit_sha``, or a ``[task-<id>]``
@@ -461,7 +478,15 @@ def has_output_evidence(evidence: TaskEvidence) -> bool:
       never arrive;
     * for a task that does not produce a commit (an audit task, a
       ``verification_only`` task, a ``report`` deliverable) — the
-      deliverable itself.
+      deliverable itself;
+    * a task that **declares** that it changes no file at all
+      (``files_to_modify == ["__NO_FILE_CHANGES__"]``).  Its output is
+      the answer, not a diff, so there is no commit to find and no
+      report file to look for: the declaration is the evidence.  The
+      empty diff was already accepted for such a task at the gate that
+      reads the same sentinel, and a terminal state that cannot tell a
+      read-only task from a task that produced nothing is what turns a
+      finished task into a re-dispatch.
 
     Nothing else counts, and nothing else is consulted.  In particular
     the absence of a ``task_started`` fact is not evidence against
@@ -472,6 +497,13 @@ def has_output_evidence(evidence: TaskEvidence) -> bool:
     if evidence.has_task_commit:
         return True
     if evidence.preflight_passed:
+        return True
+    if bool(getattr(evidence, "no_file_changes", False)):
+        # The read-only sentinel is its own branch rather than one more
+        # member of the audit-shaped family: the audit-shaped branch
+        # still asks whether a **deliverable file** is there, and a
+        # read-only task has no deliverable file by construction.  Its
+        # declaration is the evidence.
         return True
     audit_shaped = bool(evidence.verification_only) or evidence.deliverable == "report"
     if audit_shaped:
@@ -502,6 +534,9 @@ def _verdict(
             "deliverable": evidence.deliverable,
             "report_exists": bool(evidence.report_exists),
             "verification_only": bool(evidence.verification_only),
+            "no_file_changes": bool(
+                getattr(evidence, "no_file_changes", False)
+            ),
             "deliverable_present": bool(evidence.deliverable_present),
             "death_class": evidence.death_class,
             "agent_aborted": bool(evidence.agent_aborted),
@@ -678,11 +713,102 @@ def read_crash_records(plan_dir: Any) -> List[Dict[str, Any]]:
     return records
 
 
+def _parse_timestamp(value: Any) -> Optional[datetime]:
+    """``value`` as an aware datetime, or ``None`` when it cannot be read.
+
+    Two shapes are on disk and they are not the same: a crash record
+    carries an ISO-8601 stamp with an offset
+    (``2026-12-26T10:30:46.226842+00:00``) and a fact carries a
+    second-resolution UTC stamp (``2026-12-26T10:48:34Z``).  A stamp
+    that is neither is **not read** — the caller falls back to the old
+    behaviour rather than guessing which is later.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    try:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+    except (AttributeError, ValueError):
+        return None
+    return parsed
+
+
+def _latest_completion(plan_dir: Any, task_id: str) -> Optional[datetime]:
+    """When the task last completed, as the plan's own fact file records it.
+
+    The fact file is the plan's record of what the executor did: one
+    ``task_completed`` row per finished task.  A row whose timestamp
+    cannot be read is skipped rather than guessed at, and a file that
+    cannot be read at all answers ``None`` — "we do not know", which
+    leaves the caller on its old behaviour.
+    """
+    try:
+        from executor_facts import read_facts
+
+        latest: Optional[datetime] = None
+        for fact in read_facts(plan_dir):
+            if not isinstance(fact, dict):
+                continue
+            if str(fact.get("kind") or "") != "task_completed":
+                continue
+            if str(fact.get("task_id") or "") != str(task_id):
+                continue
+            moment = _parse_timestamp(fact.get("ts"))
+            if moment is None:
+                continue
+            if latest is None or moment > latest:
+                latest = moment
+        return latest
+    except Exception:  # noqa: BLE001 - an unreadable fact file is not a verdict
+        return None
+
+
+def _death_is_stale(plan_dir: Any, task_id: str, record: Dict[str, Any]) -> bool:
+    """Whether this crash record was overtaken by the task's own completion.
+
+    A crash record says the executor died **while this task was
+    running**.  It says nothing about what happened to the task
+    afterwards — and the task may well have been finished by a later
+    run of the same executor.  Reading the old record as the task's
+    death is what turns a finished task into a re-dispatch: the
+    terminal-state audit takes the crash's ``death_class`` at face
+    value, and a record that says ``killed_unexpected`` sends the task
+    back to the queue, again and again, until the brake trips.
+
+    So a record whose ``crashed_at`` is **older** than a
+    ``task_completed`` fact for the same task is stale, and this
+    module answers "no death class" for it.
+
+    A stamp that cannot be read — on either side — leaves the old
+    behaviour in place: the record is used as it always was.  A record
+    with no ``crashed_at`` at all cannot be placed on the timeline, so
+    it is not treated as stale.
+    """
+    crashed_at = _parse_timestamp(record.get("crashed_at"))
+    if crashed_at is None:
+        return False
+    completed_at = _latest_completion(plan_dir, task_id)
+    if completed_at is None:
+        return False
+    return completed_at > crashed_at
+
+
 def death_class_for_task(plan_dir: Any, task_id: Any) -> Optional[str]:
     """The ``death_class`` of the newest crash record naming ``task_id``.
 
     ``None`` means no crash record names this task, or none of them
-    carries a ``death_class``.  The field is **read**, never re-derived:
+    carries a ``death_class`` — or the record that names it was
+    **overtaken by the task's own completion** (see
+    :func:`_death_is_stale`): the executor died while the task was
+    running, and a later run finished the task anyway, so the death is
+    not this task's ending.  The field is **read**, never re-derived:
     :mod:`stop_intent` already classified the death and this module must
     not second-guess it.
 
@@ -696,9 +822,11 @@ def death_class_for_task(plan_dir: Any, task_id: Any) -> Optional[str]:
         if not _non_empty_text(active) or str(active) != wanted:
             continue
         death_class = record.get("death_class")
-        if _non_empty_text(death_class):
-            return str(death_class)
-        return None
+        if not _non_empty_text(death_class):
+            return None
+        if _death_is_stale(plan_dir, wanted, record):
+            return None
+        return str(death_class)
     return None
 
 

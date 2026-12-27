@@ -8210,6 +8210,19 @@ class AutonomousAgent:
             self._task_dispatch_facts(plan_dir, task_id)
         )
 
+        # 2026-12-26: a task that declares the read-only sentinel
+        # (``files_to_modify == ["__NO_FILE_CHANGES__"]``) hands back an
+        # answer, not a diff.  It has no commit to make and no report
+        # file to write, so the terminal-state classifier must not read
+        # "there is no commit" as "there is no output" — the empty diff
+        # was already accepted for it at the gate that reads the same
+        # sentinel (see the empty-diff gate below).  Only the exact
+        # sentinel counts: the unknown-modifications sentinel and a
+        # task that names real files keep the old verdict.
+        no_file_changes = is_no_file_changes(
+            getattr(task, "files_to_modify", None) or []
+        )
+
         return TaskEvidence(
             task_id=task_id,
             commit_sha=commit_sha if isinstance(commit_sha, str) else None,
@@ -8218,6 +8231,7 @@ class AutonomousAgent:
             report_path=report_path if isinstance(report_path, str) else None,
             report_exists=report_exists,
             verification_only=bool(getattr(task, "verification_only", False)),
+            no_file_changes=no_file_changes,
             deliverable_present=report_exists,
             death_class=death_class_for_task(plan_dir, task_id),
             agent_aborted=False,
