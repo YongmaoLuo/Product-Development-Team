@@ -22959,6 +22959,32 @@ class Orchestrator:
                         return blocked
                     continue
 
+            # 2026-12-27: the audit says it STARTED before it asks the
+            # model.  The asking is the slow part — a round spent
+            # fifteen minutes here, twelve merges, one model call
+            # each — and the round log recorded that the audit had
+            # PASSED but never that it had begun, so the card could
+            # not name the audit while it ran: it said
+            # 「📋 正在编排本轮验证点」 for the whole of it.
+            #
+            # Only the merges that actually reach the model are
+            # announced.  The branches above it — a merge whose result
+            # is one of its two sides, a merge already reviewed at
+            # this head, a merge whose files have not changed since
+            # the last verdict — cost no model time, so there is no
+            # audit running to report.  The event carries the merge
+            # and the size of the review, not the file list: the
+            # round log is rotated and polled, and a list of every
+            # path would be read by every reader.
+            self._merge_audit_log(
+                "merge_audit_started",
+                {
+                    "merge_sha": merge_sha,
+                    "head": head,
+                    "flagged_count": len(flagged),
+                },
+            )
+
             verdict, error = self._merge_audit_ask(audit, project_dir)
             if verdict is None:
                 # The auditor could not be reached, or never answered in

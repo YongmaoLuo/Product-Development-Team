@@ -701,6 +701,124 @@ def test_a_reviewed_merge_that_passes_is_not_reviewed_again(tmp_path):
     assert len(orch.coding_tool.calls) == 1
 
 
+# ---------------------------------------------------------------------------
+# The "the audit started" event
+# ---------------------------------------------------------------------------
+#
+# 2026-12-27: the round log recorded that the merge audit had PASSED
+# but never that it had STARTED, so the card could not name the audit
+# while it ran — and the audit is the part of the round that costs the
+# most time (fifteen minutes, twelve merges, one model call each).
+# The event has to be written BEFORE the model is asked, because the
+# asking is the slow part.
+
+
+def _events_of(orch, event_type):
+    """Every ``(vp_id, data)`` logged under one event type."""
+    return [
+        (vp_id, data)
+        for vp_id, event, data in orch.persistence.events
+        if event == event_type
+    ]
+
+
+def test_the_audit_says_it_started_before_it_asks_the_model(tmp_path):
+    """The event that lets the card name the audit — written before the
+    slow part, and carrying which merge and how much of it."""
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    _make_a_synthesized_merge(repo)
+    merge = _head(repo)
+
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+
+    assert orch._run_merge_audit_preflight() is None
+
+    started = _events_of(orch, "merge_audit_started")
+    assert len(started) == 1, started
+    vp_id, data = started[0]
+    assert vp_id == "__preflight__"
+    assert data["merge_sha"] == merge
+    assert len(data["merge_sha"]) == 40
+    assert data["flagged_count"] == 1
+    assert data["head"] == _head(repo)
+
+    # It precedes the verdict: the card has to learn about the audit
+    # while it runs, not after it is over.
+    names = [event for _, event, _ in orch.persistence.events]
+    assert names.index("merge_audit_started") < names.index(
+        "merge_audit_passed"
+    )
+
+
+def test_a_merge_that_costs_no_model_time_writes_no_start_event(tmp_path):
+    """A merge whose result is one of the two sides needs no agent, so
+    there is nothing to report and the card must not say otherwise."""
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    _make_a_trivial_merge(repo)
+
+    assert orch._run_merge_audit_preflight() is None
+
+    assert orch.coding_tool.calls == []
+    assert _events_of(orch, "merge_audit_started") == []
+
+
+def test_a_merge_that_is_not_reviewed_again_writes_no_second_start_event(
+    tmp_path,
+):
+    """The same files, already passed: the model is not asked again, so
+    the audit is not running again either."""
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    _make_a_synthesized_merge(repo)
+
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+    assert orch._run_merge_audit_preflight() is None
+    assert len(_events_of(orch, "merge_audit_started")) == 1
+
+    # The next round, with nothing changed: no second opinion.
+    assert orch._run_merge_audit_preflight() is None
+
+    assert len(orch.coding_tool.calls) == 1
+    assert len(_events_of(orch, "merge_audit_started")) == 1
+
+
+def test_a_rejected_answer_is_asked_again_without_a_second_start_event(
+    tmp_path,
+):
+    """The re-ask belongs to the audit, not to a second audit.
+
+    The auditor's answer that does not satisfy the contract is asked
+    again **inside** the model call, so the audit is still the same
+    audit: the card must not see the audit start twice, or it would
+    read as two different merges under review.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    _make_a_synthesized_merge(repo)
+
+    orch.coding_tool = _FakeTool([
+        # "maybe" is not a verdict the contract knows: it is rejected,
+        # and the auditor is asked again with the reason attached.
+        {"verdict": "maybe", "summary": "not sure", "files": []},
+        _pass_answer(["f.txt"]),
+    ])
+
+    assert orch._run_merge_audit_preflight() is None
+
+    assert len(orch.coding_tool.calls) == 2
+    assert len(_events_of(orch, "merge_audit_started")) == 1
+
+
 def test_a_reviewed_merge_that_fails_blocks_the_round(tmp_path, monkeypatch):
     """The fail path: BLOCKED, with the findings in the report."""
     repo = _repo_with_base(tmp_path)
