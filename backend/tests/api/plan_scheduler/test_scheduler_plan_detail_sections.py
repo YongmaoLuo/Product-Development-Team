@@ -221,6 +221,25 @@ def _section(sections: List[Dict[str, Any]], kind: str) -> Optional[Dict[str, An
     return None
 
 
+def _local(stamp: str) -> str:
+    """A UTC stamp → the local clock's ``MM-DD HH:MM`` (computed, not typed).
+
+    **A stamp without a timezone is read as UTC** — the writer always
+    carries an offset, so that branch is only for old data, and it is the
+    same reading ``cards._task_clock`` does.  A helper that read it as
+    local time would put the panel and the assertion an hour apart (and
+    an hour is exactly the kind of difference nobody notices).
+
+    The expected value is computed rather than written down: the card is
+    read on the **operator's own** clock, so a hard-coded expectation
+    would only be right in one timezone.
+    """
+    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone().strftime("%m-%d %H:%M")
+
+
 def _plan_files_bytes(plan_id: str) -> Dict[str, bytes]:
     """Every file of one plan, read as bytes — the plan's own content."""
     from server import PLANS_DIR
@@ -289,6 +308,12 @@ def test_execution_activity_sections_are_the_cards_own(stub_status):
     The wording is the card's: every section's ``text`` is a part of
     the card's own rendering, and the rows are the rows the card's
     blocks name.
+
+    2026-12-27: the rows carry the **end time** of the task as well
+    (``end_ts``), and the finished task's line says the local clock —
+    the operator reads a task row to judge how long things took, and a
+    row without a time says nothing about that.  A task that has no end
+    time (the skipped one here) keeps its line exactly as it was.
     """
     payload = _plan_status_payload(
         summary={
@@ -326,16 +351,29 @@ def test_execution_activity_sections_are_the_cards_own(stub_status):
 
     recent = _section(sections, "recent_completed")
     assert recent is not None, sections
+    # 2026-12-27: the rows carry the **end time** of the task, so the
+    # panel can draw the same clock the card prints.
     assert recent["items"] == [
         {
             "id": "1-2", "title": "跑测试", "status": "completed",
-            "icon": "✅",
+            "icon": "✅", "end_ts": "2026-11-14T10:01:00",
         },
     ], recent
+    # ... and the wording says it: the finished task's line carries the
+    # local clock, so the operator can see when it ended without asking.
+    assert (
+        f"- ✅ `[1-2]` 跑测试 · {_local('2026-11-14T10:01:00')}"
+        in recent["text"]
+    ), recent["text"]
 
     skipped = _section(sections, "skipped")
     assert skipped is not None, sections
-    assert skipped["items"] == [{"id": "1-4", "title": "收尾"}], skipped
+    # This task has no end time, so the field is empty and the line reads
+    # exactly as it did before.
+    assert skipped["items"] == [
+        {"id": "1-4", "title": "收尾", "end_ts": ""},
+    ], skipped
+    assert "• `[1-4]` 收尾" in skipped["text"], skipped["text"]
 
     # The wording is the card's own — the same builder, fed the same
     # status, produces exactly these sections.
