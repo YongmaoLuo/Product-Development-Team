@@ -66,6 +66,14 @@ IN_PROGRESS_TITLE = "🔄 **正在执行：**"
 #: parallel. ``{n}`` is the number of running tasks.
 IN_PROGRESS_PARALLEL_TITLE = "🔄 **正在执行（{n} 个并行）：**"
 
+#: The headings of the three blocks that are FOLDED into a panel.
+#: 2026-12-28: the panel's header says the heading, so the heading is
+#: not repeated inside the panel — and these are the strings the fold
+#: matches on.
+FAILED_TASKS_HEADING = "**❌ 失败任务详情：**"
+BLOCKED_TASKS_HEADING = "**🚧 被阻塞的待执行任务：**"
+SKIPPED_TASKS_HEADING = "**⏭ 跳过的任务：**"
+
 
 def drop_terminal_db_orphans(
     summary: Optional[Dict[str, Any]],
@@ -264,6 +272,179 @@ MAX_TITLE_CHARS = 60
 #: A failure reason / a quote from the evidence, cut to this many
 #: characters (the ellipsis included).
 MAX_REASON_CHARS = 120
+
+
+# ---------------------------------------------------------------------------
+# Card structure — Card JSON 2.0
+# ---------------------------------------------------------------------------
+#
+# 2026-12-28.  The cards were Card JSON **1.0**:
+# ``{"config": …, "header": …, "elements": [...]}``.  2.0 differs in three
+# ways that matter here, all three of them from the official 2.0 docs:
+#
+#   * the body moved under ``body.elements`` ("JSON 2.0 version adds a
+#     body field, with the elements attribute placed under the body
+#     level");
+#   * the ``note`` component is gone — "the 2.0 structure no longer
+#     supports the note component and the interaction module", and the
+#     docs' own replacement is "a regular text component with notation
+#     font size, grey font color, and icon attributes";
+#   * **an unknown property is an error**: "In JSON 2.0 version, passing
+#     unsupported properties will result in an error" (1.0 ignored them).
+#     The card dict carries private keys of ours — the ``_heartbeat``
+#     marker — so those must never reach the API.
+#
+# ``collapsible_panel`` exists ONLY in 2.0, so folding the card's long
+# sections away and speaking 2.0 are one change, not two.
+
+#: The Card JSON version this module speaks.
+CARD_SCHEMA_VERSION = "2.0"
+
+#: The top-level keys a Card JSON 2.0 card may carry.  Everything else on
+#: the card dict is OURS (``_heartbeat``) and must not reach the API:
+#: 2.0 errors on a property it does not know, where 1.0 ignored it.
+CARD_TOP_LEVEL_KEYS = ("schema", "config", "header", "body")
+
+
+def _element_content(element: Any) -> Optional[str]:
+    """The text an element carries, whichever component it is.
+
+    One reading of "what does this element say", so the card's own
+    helpers (the text walker, the panel builder) cannot disagree about
+    where the text of a component lives.
+    """
+    if not isinstance(element, dict):
+        return None
+    text = element.get("text")
+    if isinstance(text, dict):
+        content = text.get("content")
+    elif isinstance(text, str):
+        content = text
+    else:
+        content = element.get("content")
+    return content if isinstance(content, str) else None
+
+
+def _element_with_content(element: Dict[str, Any], content: str) -> Dict[str, Any]:
+    """The same element, carrying different text."""
+    new = dict(element)
+    text = element.get("text")
+    if isinstance(text, dict):
+        new_text = dict(text)
+        new_text["content"] = content
+        new["text"] = new_text
+    else:
+        new["content"] = content
+    return new
+
+
+def _collapsible_panel(
+    heading: str,
+    elements: List[Dict[str, Any]],
+    *,
+    title: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fold a section's body into a collapsed ``collapsible_panel``.
+
+    ``heading`` is the section's **own** heading line — the card's
+    wording, the very same string the scheduler page's plan-detail
+    panel shows.  It becomes the panel's header and is dropped from
+    the body, so the section's words are on the card exactly once: a
+    panel that repeats its own title looks like a rendering bug, and
+    the Telegram mirror — which has no folding at all — must not show
+    the same words twice either.
+
+    Because the heading IS the card's wording, the count in the panel's
+    header is the count the card itself names — the panel invents no
+    second number, and the card and the page cannot disagree.
+
+    ``title`` overrides the header for a block that has no heading of
+    its own (the unlock instructions).
+
+    Returns ``None`` when there is nothing to fold: a panel with an
+    empty body is an empty box, and an empty box is noise.
+    """
+    children: List[Dict[str, Any]] = []
+    for element in elements or []:
+        if not isinstance(element, dict):
+            continue
+        if element.get("tag") == "hr":
+            # The panel's own border separates it from what is above
+            # it; a rule inside it says nothing.
+            continue
+        content = _element_content(element)
+        if heading and content is not None:
+            if content.strip() == heading.strip():
+                # The heading is a component of its own — the panel's
+                # header says it, so the body does not.
+                continue
+            if content.startswith(heading):
+                # The heading is the first line of a text block — the
+                # rows under it stay.
+                rest = content[len(heading):].lstrip("\n")
+                if rest:
+                    children.append(_element_with_content(element, rest))
+                continue
+        children.append(element)
+    if not children:
+        return None
+    return {
+        "tag": "collapsible_panel",
+        # Collapsed by default: the card is a glance, and the detail
+        # is one click away.
+        "expanded": False,
+        "header": {
+            # The heading is markdown (it carries the card's own
+            # ``**bold**`` markers), so the header is a markdown title.
+            "title": {"tag": "markdown", "content": title or heading},
+        },
+        "elements": children,
+    }
+
+
+def card_text_runs(card: Dict[str, Any]) -> List[str]:
+    """Every text run the card carries, in reading order.
+
+    Walks the Card JSON 2.0 body — including the text inside a
+    ``collapsible_panel``, because a folded section is still ON the
+    card, and a consumer that cannot fold (the Telegram mirror) must
+    still show it.
+    """
+    body = card.get("body")
+    elements = body.get("elements") if isinstance(body, dict) else None
+    return element_text_runs(elements)
+
+
+def element_text_runs(elements: Any) -> List[str]:
+    """The text runs a list of card elements carries, in order.
+
+    Only the components the card actually writes are read: ``div``
+    (one text node), ``markdown`` (the content itself) and
+    ``collapsible_panel`` (its header, then its children).  Anything
+    else is skipped rather than guessed at — a card that grows a
+    ``button`` should lose that element in the mirror, not render a
+    repr of its raw dict.
+    """
+    runs: List[str] = []
+    for element in elements or []:
+        if not isinstance(element, dict):
+            continue
+        tag = element.get("tag")
+        if tag == "collapsible_panel":
+            header = element.get("header") or {}
+            title = (header.get("title") or {}).get("content")
+            if title:
+                runs.append(str(title))
+            runs.extend(element_text_runs(element.get("elements")))
+        elif tag == "div":
+            content = _element_content(element)
+            if content:
+                runs.append(str(content))
+        elif tag == "markdown":
+            content = element.get("content")
+            if content:
+                runs.append(str(content))
+    return runs
 
 
 def _card_window(
@@ -1127,7 +1308,7 @@ def _blocked_tasks_section(progress: Optional[Dict[str, Any]]) -> List[Dict[str,
         blocked_lines.append(f"• `{row['id']}` {row['title']}　↳ {block_reason}")
     return [
         {"tag": "hr"},
-        {"tag": "div", "text": {"tag": "lark_md", "content": "**🚧 被阻塞的待执行任务：**"}},
+        {"tag": "div", "text": {"tag": "lark_md", "content": BLOCKED_TASKS_HEADING}},
         {
             "tag": "div",
             "text": {"tag": "lark_md", "content": "\n".join(blocked_lines)},
@@ -2116,11 +2297,15 @@ def _verification_sections(
             if detail:
                 line += f"（{detail}）"
             sp_lines.append(line)
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md",
-                                    "content": "\n".join(sp_lines)}}
+        # 2026-12-28: the split list is FOLDED away — it is the round's
+        # bookkeeping, not the round's state.
+        panel = _collapsible_panel(
+            sp_lines[0],
+            [{"tag": "div", "text": {"tag": "lark_md",
+                                     "content": "\n".join(sp_lines)}}],
         )
-        elements.append({"tag": "hr"})
+        if panel is not None:
+            elements.append(panel)
 
     # 2026-09-18: the "🔧 反思生成修复任务" section used
     # to be rendered here, listing every repair task with its title,
@@ -2214,10 +2399,15 @@ def _verification_sections(
             more_vps = len(in_progress_vps) - len(shown_vps)
             if more_vps > 0:
                 lines.append(f"- … 另有 {more_vps} 个")
-            elements.append(
-                {"tag": "div", "text": {"tag": "lark_md",
-                                        "content": "\n".join(lines)}}
+            # 2026-12-28: the running VPs are FOLDED away — twenty-one
+            # of them was a page, not a card.
+            panel = _collapsible_panel(
+                heading,
+                [{"tag": "div", "text": {"tag": "lark_md",
+                                         "content": "\n".join(lines)}}],
             )
+            if panel is not None:
+                elements.append(panel)
 
     completed_vps = progress.get("completed_vps") or []
     vps_index = {
@@ -2276,9 +2466,16 @@ def _verification_sections(
             lines.append(
                 f"- `[{vid}]` {vtitle}{layer_tag}{method_tag}{verdict_tag}"
             )
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}
+        # 2026-12-28: the finished VPs are FOLDED away — they are the
+        # round's history, and history is what the operator scrolls back
+        # through.
+        panel = _collapsible_panel(
+            lines[0],
+            [{"tag": "div", "text": {"tag": "lark_md",
+                                     "content": "\n".join(lines)}}],
         )
+        if panel is not None:
+            elements.append(panel)
 
     failed_vps = progress.get("failed_vps") or []
     vps_list = progress.get("vps") or []
@@ -2304,9 +2501,11 @@ def _verification_sections(
             f"**❌ 失败 VP ({n})：**" if n > 1
             else "**❌ 失败 VP：**"
         )
-        elements.append(
+        # 2026-12-28: the failed VPs are FOLDED into a panel — the
+        # block that made the verification card a page.
+        failed_elements: List[Dict[str, Any]] = [
             {"tag": "div", "text": {"tag": "lark_md", "content": heading}}
-        )
+        ]
         for entry, row in list(zip(failed_vps, failed_vp_rows))[:MAX_ROWS_FAILED_VPS]:
             fid = row["id"]
             ftitle = _cut(row["title"], MAX_TITLE_CHARS)
@@ -2345,7 +2544,7 @@ def _verification_sections(
             verdict_tag = _verdict_tag(
                 row.get("round"), row.get("recorded_at"),
             )
-            elements.append(
+            failed_elements.append(
                 {"tag": "div", "text": {"tag": "lark_md",
                     "content": f"🔴 **`{fid}`** · {ftitle}{layer_tag}"
                                f"{method_tag}{verdict_tag}"}}
@@ -2358,14 +2557,20 @@ def _verification_sections(
                 short_reason = _cut(reason, MAX_REASON_CHARS)
                 if len(reason) > MAX_REASON_CHARS:
                     short_reason += " …(详见 verification_report.json)"
-                elements.append(
+                failed_elements.append(
                     {"tag": "div", "text": {"tag": "lark_md",
                         "content": f"> {short_reason}"}}
                 )
-        elements.append(
+        failed_elements.append(
             {"tag": "div", "text": {"tag": "lark_md",
                 "content": "_完整证据见 plans/<plan_id>/verification_report.json_"}}
         )
+        panel = _collapsible_panel(
+            heading,
+            failed_elements,
+        )
+        if panel is not None:
+            elements.append(panel)
 
     skipped_vps = progress.get("skipped_vps") or []
     if skipped_vps and has_record:
@@ -2401,9 +2606,14 @@ def _verification_sections(
                 if len(sreason) > MAX_REASON_CHARS:
                     short_sreason += " …(详见 verification_report.json)"
                 s_lines.append(f"    ↳ {short_sreason}")
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(s_lines)}}
+        # 2026-12-28: the skipped VPs are FOLDED like every other list.
+        panel = _collapsible_panel(
+            s_lines[0],
+            [{"tag": "div", "text": {"tag": "lark_md",
+                                     "content": "\n".join(s_lines)}}],
         )
+        if panel is not None:
+            elements.append(panel)
 
     counts = progress.get("counts") or {}
     # 2026-09-11: drop the redundant
@@ -2548,10 +2758,17 @@ def _stuck_state_guidance(
                 "_完整 endpoint 见 `/api/system/endpoints` 路由表；"
                 "或直接告诉我「重跑验证」/「接受失败」我会代你执行。_"
             )
-            elements.append(
-                {"tag": "div", "text": {"tag": "lark_md",
-                                        "content": "\n".join(guidance_lines)}}
+            # 2026-12-28: the guidance is FOLDED like every other detail
+            # block — but its HEADER says that a human is needed, so a
+            # collapsed card still shouts that the plan is stuck.
+            panel = _collapsible_panel(
+                "",
+                [{"tag": "div", "text": {"tag": "lark_md",
+                                         "content": "\n".join(guidance_lines)}}],
+                title="🔧 解锁指令（需人工介入）",
             )
+            if panel is not None:
+                elements.append(panel)
 
     return elements
 
@@ -2690,7 +2907,7 @@ def _failed_tasks_section(
         {"tag": "hr"},
         {
             "tag": "div",
-            "text": {"tag": "lark_md", "content": "**❌ 失败任务详情：**"},
+            "text": {"tag": "lark_md", "content": FAILED_TASKS_HEADING},
         },
     ]
     for row in rows:
@@ -2781,6 +2998,9 @@ def _pending_tasks_block(
     ]
     return {
         "title": f"📋 {heading}",
+        # 2026-12-28: the heading line, so the card can FOLD this block
+        # into a panel without repeating the heading inside it.
+        "heading": lines[0],
         "items": items,
         "elements": elements,
     }
@@ -2867,6 +3087,9 @@ def _recent_completed_tasks_block(
     ]
     return {
         "title": "📜 最近完成活动：",
+        # 2026-12-28: the heading line, so the card can FOLD this block
+        # into a panel without repeating the heading inside it.
+        "heading": lines[0],
         "items": items,
         "elements": elements,
     }
@@ -2903,7 +3126,7 @@ def _skipped_tasks_block(
         {"tag": "hr"},
         {
             "tag": "div",
-            "text": {"tag": "lark_md", "content": "**⏭ 跳过的任务：**"},
+            "text": {"tag": "lark_md", "content": SKIPPED_TASKS_HEADING},
         },
     ]
     items: List[Dict[str, Any]] = []
@@ -2926,6 +3149,9 @@ def _skipped_tasks_block(
         })
     return {
         "title": "⏭ 跳过的任务：",
+        # 2026-12-28: the heading line, so the card can FOLD this block
+        # into a panel without repeating the heading inside it.
+        "heading": SKIPPED_TASKS_HEADING,
         "items": items,
         "elements": elements,
     }
@@ -3001,9 +3227,16 @@ def _execution_sections(
             if t.get("attempts"):
                 line += f"　(尝试 {t.get('attempts')}/5)"
             lines.append(line)
-        elements.append(
-            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}
+        # 2026-12-28: the running tasks are FOLDED away.  The status
+        # line above the card already names the task that is running,
+        # so the list behind it is detail — detail the operator opens
+        # when they want it, not detail they scroll past every push.
+        panel = _collapsible_panel(
+            heading,
+            [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}],
         )
+        if panel is not None:
+            elements.append(panel)
     else:
         # No task row is in_progress. Say what the executor IS doing, so
         # this block is never simply absent while the plan is running.
@@ -3012,6 +3245,10 @@ def _execution_sections(
         # those windows this block used to show a progress bar, a
         # "最近完成活动" list, and no indication that anything was
         # happening.
+        #
+        # 2026-12-28: this one line STAYS OPEN.  It is not a list, it
+        # is the answer to "is anything happening at all", and it is
+        # the only thing on the card when the executor holds the plan.
         _activity_text = _activity_line(activity)
         if _activity_text:
             elements.append(
@@ -3030,29 +3267,61 @@ def _execution_sections(
     # ``_pending_tasks_block`` — the plan-detail panel renders the
     # same block, so the two surfaces cannot disagree about which
     # tasks are waiting.
+    #
+    # 2026-12-28: the block is FOLDED into a panel.  The plan-detail
+    # panel still renders the very same block, unfolded — the fold is
+    # the card's own business.
     pending_block = _pending_tasks_block(tasks_list)
     if pending_block is not None:
-        elements.extend(pending_block["elements"])
+        panel = _collapsible_panel(
+            pending_block["heading"],
+            pending_block["elements"],
+        )
+        if panel is not None:
+            elements.append(panel)
 
     # 2026-12-25: the same move — the recently finished tasks are
     # chosen and worded in ``_recent_completed_tasks_block``, and the
     # plan-detail panel renders the same block.
     recent_block = _recent_completed_tasks_block(tasks_list)
     if recent_block is not None:
-        elements.extend(recent_block["elements"])
+        panel = _collapsible_panel(
+            recent_block["heading"],
+            recent_block["elements"],
+        )
+        if panel is not None:
+            elements.append(panel)
 
     failed_n = tasks_info.get("failed", 0) or 0
     if failed_n > 0:
         # 2026-11-14: the wording lives in one builder now — the one
         # the plan-detail panel renders too.
-        elements.extend(_failed_tasks_section(execution_progress))
-        elements.extend(_blocked_tasks_section(execution_progress))
+        # 2026-12-28: the failure detail is FOLDED — it is the block
+        # that made the card a page.
+        panel = _collapsible_panel(
+            FAILED_TASKS_HEADING,
+            _failed_tasks_section(execution_progress),
+        )
+        if panel is not None:
+            elements.append(panel)
+        panel = _collapsible_panel(
+            BLOCKED_TASKS_HEADING,
+            _blocked_tasks_section(execution_progress),
+        )
+        if panel is not None:
+            elements.append(panel)
 
     # 2026-12-25: the same move — the skipped tasks are chosen and
     # worded in ``_skipped_tasks_block``.
+    # 2026-12-28: the block is FOLDED like every other detail list.
     skipped_block = _skipped_tasks_block(tasks_info, tasks_list)
     if skipped_block is not None:
-        elements.extend(skipped_block["elements"])
+        panel = _collapsible_panel(
+            skipped_block["heading"],
+            skipped_block["elements"],
+        )
+        if panel is not None:
+            elements.append(panel)
 
     return elements
 
@@ -3337,21 +3606,55 @@ def build_card(
         )
 
     elements.append({"tag": "hr"})
+    # 2026-12-28: the ``note`` component is GONE in Card JSON 2.0.  The
+    # docs' own replacement is "a regular text component with notation
+    # font size, grey font color" — so the footer's words are unchanged
+    # and only its component is new.
     elements.append(
-        {"tag": "note", "elements": [{"tag": "plain_text",
-                                      "content": f"🕐 刷新于 {_format_now()}"}]}
+        {
+            "tag": "div",
+            "text": {
+                "tag": "plain_text",
+                "content": f"🕐 刷新于 {_format_now()}",
+                "text_size": "notation",
+                "text_color": "grey",
+            },
+        }
     )
 
     card: Dict[str, Any] = {
+        # 2026-12-28: Card JSON 2.0.  The body lives under
+        # ``body.elements``, and the ``schema`` says so explicitly.
+        "schema": CARD_SCHEMA_VERSION,
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": header["title"]},
             "template": header["color"],
         },
-        "elements": elements,
+        "body": {"elements": elements},
     }
+    # The heartbeat marker is OURS, not Feishu's: Card JSON 2.0 errors on
+    # a property it does not know, so it must never reach the API.  It
+    # stays on the dict for the fingerprint (which strips it) and is
+    # dropped by :func:`card_payload`.
     card["_heartbeat"] = f"heartbeat:{_format_now()}"
     return card
+
+
+def card_payload(card: Dict[str, Any]) -> Dict[str, Any]:
+    """The card as the Card JSON 2.0 object Feishu accepts.
+
+    Card JSON 2.0 **rejects** a property it does not know ("In JSON 2.0
+    version, passing unsupported properties will result in an error";
+    1.0 ignored them).  The card dict carries private keys of ours — the
+    ``_heartbeat`` marker — so the payload is built from the four
+    top-level keys a 2.0 card may carry.
+    """
+    return {
+        key: value
+        for key, value in (card or {}).items()
+        if key in CARD_TOP_LEVEL_KEYS
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3614,6 +3917,13 @@ def _section_text_lines(elements: Any) -> List[str]:
 
     Elements that carry no text (the ``<hr>`` separators) contribute
     nothing.
+
+    2026-12-28: a section that is FOLDED (a ``collapsible_panel``)
+    still says its words, so the lines are read out of the panel's
+    header and its body.  The scheduler page's plan-detail panel reads
+    the sections through this function, and a folded section must not
+    make the page lose a word — the heading lives in the panel's
+    header now, so the header is part of the section's text.
     """
     if isinstance(elements, str):
         elements = [{"text": {"content": elements}}]
@@ -3621,13 +3931,14 @@ def _section_text_lines(elements: Any) -> List[str]:
     for element in elements or []:
         if not isinstance(element, dict):
             continue
-        text = element.get("text")
-        if isinstance(text, dict):
-            content = text.get("content")
-        elif isinstance(text, str):
-            content = text
-        else:
-            content = element.get("content")
+        if element.get("tag") == "collapsible_panel":
+            header = element.get("header") or {}
+            title = (header.get("title") or {}).get("content")
+            if isinstance(title, str) and title.strip():
+                lines.append(title.strip())
+            lines.extend(_section_text_lines(element.get("elements")))
+            continue
+        content = _element_content(element)
         if not isinstance(content, str):
             continue
         for raw in content.splitlines():

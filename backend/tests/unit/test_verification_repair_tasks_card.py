@@ -34,7 +34,26 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+from notifications import cards
 from notifications.cards import _verification_sections
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _card_text(elements) -> str:
+    """The text a card section rendered, as one string.
+
+    2026-12-28: the card speaks Card JSON 2.0 and its detail sections
+    are FOLDED into ``collapsible_panel`` — a folded section is still ON
+    the card, so the text is read out of the panels too.  Reading only
+    the top-level ``div``s is the 1.0-shaped reading: it sees the status
+    line and the progress bar, and it cannot see anything that was
+    folded away.
+    """
+    return "\n".join(cards.element_text_runs(elements))
 
 # ---------------------------------------------------------------------------
 # Fix #1 — server.py persists repair_tasks; _build_verification_progress
@@ -206,16 +225,13 @@ def test_verification_sections_no_longer_renders_the_round_line():
         "skipped_vps": [],
     }
     elements = _verification_sections(progress, is_terminal=False)
-    for e in elements:
-        if not isinstance(e, dict) or e.get("tag") != "div":
-            continue
-        text = e.get("text", {}).get("content", "")
-        assert "当前轮次" not in text, (
-            f"the round line must be gone, got: {text!r}"
-        )
-        assert "round 2/3" not in text, (
-            f"the round line must be gone, got: {text!r}"
-        )
+    text = _card_text(elements)
+    assert "当前轮次" not in text, (
+        f"the round line must be gone, got: {text!r}"
+    )
+    assert "round 2/3" not in text, (
+        f"the round line must be gone, got: {text!r}"
+    )
 
 
 def test_verification_sections_does_not_render_repair_tasks_section():
@@ -250,24 +266,17 @@ def test_verification_sections_does_not_render_repair_tasks_section():
         "skipped_vps": [],
     }
     elements = _verification_sections(progress, is_terminal=False)
-    for e in elements:
-        if not isinstance(e, dict) or e.get("tag") != "div":
-            continue
-        text = e.get("text", {}).get("content", "")
-        assert "反思生成修复任务" not in text, (
-            f"repair tasks must not get a dedicated section, got: {text!r}"
-        )
-        assert "cargo test --test divergence" not in text, (
-            f"repair task commands belong to the pending-task list, "
-            f"not the verification card, got: {text!r}"
-        )
+    text = _card_text(elements)
+    assert "反思生成修复任务" not in text, (
+        f"repair tasks must not get a dedicated section, got: {text!r}"
+    )
+    assert "cargo test --test divergence" not in text, (
+        f"repair task commands belong to the pending-task list, "
+        f"not the verification card, got: {text!r}"
+    )
     # 2026-12-27: the round line that used to be here is gone too — it
     # said what the header says.
-    assert not any(
-        "当前轮次" in (e.get("text", {}).get("content", ""))
-        for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ), f"the round line must be gone, got: {elements!r}"
+    assert "当前轮次" not in text, f"the round line must be gone, got: {text!r}"
 
 
 def test_repair_tasks_payload_still_reaches_the_card_progress():
@@ -312,11 +321,7 @@ def test_repair_tasks_payload_still_reaches_the_card_progress():
             verification_stop_reason=state["verification"]["stop_reason"],
         ),
     )
-    joined = "\n".join(
-        e.get("text", {}).get("content", "")
-        for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    )
+    joined = _card_text(elements)
     # The queued ids are NOT on the card any more.
     assert "RP-9" not in joined, (
         f"the queued repair ids must not reach the card; got: {joined!r}"
@@ -341,12 +346,10 @@ def test_verification_sections_no_round_when_terminal():
         "skipped_vps": [],
     }
     elements = _verification_sections(progress, is_terminal=True)
-    for e in elements:
-        if isinstance(e, dict) and e.get("tag") == "div":
-            text = e.get("text", {}).get("content", "")
-            assert "当前轮次" not in text, (
-                f"terminal card should not show '当前轮次', got: {text!r}"
-            )
+    text = _card_text(elements)
+    assert "当前轮次" not in text, (
+        f"terminal card should not show '当前轮次', got: {text!r}"
+    )
 
 
 def test_verification_sections_empty_repair_tasks_no_section():
@@ -362,9 +365,7 @@ def test_verification_sections_empty_repair_tasks_no_section():
         "skipped_vps": [],
     }
     elements = _verification_sections(progress, is_terminal=False)
-    for e in elements:
-        if isinstance(e, dict) and e.get("tag") == "div":
-            text = e.get("text", {}).get("content", "")
-            assert "反思生成修复任务" not in text, (
-                f"empty repair_tasks must not render a section, got: {text!r}"
-            )
+    text = _card_text(elements)
+    assert "反思生成修复任务" not in text, (
+        f"empty repair_tasks must not render a section, got: {text!r}"
+    )

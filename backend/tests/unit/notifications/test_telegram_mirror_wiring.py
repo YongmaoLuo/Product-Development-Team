@@ -36,7 +36,12 @@ def _card(
 ) -> dict:
     """A card shaped like the ones ``notifications/cards.py`` builds.
 
-    ``elements``, **not** ``sections``. Until 2026-10-11 this fixture
+    Card JSON **2.0** (2026-12-28): the body lives under
+    ``body.elements``, and the ``note`` component is gone — the docs'
+    own replacement is a plain-text component with notation font size
+    and a grey font colour.
+
+    Until 2026-10-11 this fixture
     built ``sections`` — a key no card builder in this repo writes —
     and the renderer read exactly that key, so the two agreed with each
     other and neither agreed with production. Every real render came
@@ -50,18 +55,24 @@ def _card(
     emphasis markup — useful when a test is auditing the body alone.
     """
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True},
         "header": {"title": {"tag": "plain_text", "content": title}, "template": "red"},
-        "elements": [
-            {"tag": "div", "text": {"tag": "lark_md", "content": body}},
-            {"tag": "hr"},
-            {
-                "tag": "note",
-                "elements": [
-                    {"tag": "plain_text", "content": "🕐 刷新于 10-11 09:03:40"}
-                ],
-            },
-        ],
+        "body": {
+            "elements": [
+                {"tag": "div", "text": {"tag": "lark_md", "content": body}},
+                {"tag": "hr"},
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": "🕐 刷新于 10-11 09:03:40",
+                        "text_size": "notation",
+                        "text_color": "grey",
+                    },
+                },
+            ],
+        },
     }
     if tag is not None:
         card["plan_id_tag"] = tag
@@ -120,13 +131,16 @@ def test_truncation_never_leaves_a_dangling_escape():
 
 
 def test_render_reads_the_elements_a_card_actually_has():
-    """The regression: a card's body lives in ``elements``.
+    """The regression: a card's body lives in ``body.elements``.
 
     2026-10-11. The renderer read ``card["sections"]``, which nothing
     writes. The loop never ran, every render was the title line, and
     the mirror froze at the last phase transition — the title line only
     changes when the phase does, so Telegram kept being handed the same
     body and kept answering ``message is not modified``.
+
+    2026-12-28: the card speaks Card JSON 2.0, so the body is under
+    ``body.elements``.
     """
     rendered = fn._render_card_as_markdown(_card(), "plan-a")
 
@@ -135,7 +149,7 @@ def test_render_reads_the_elements_a_card_actually_has():
         "line is the frozen-card bug"
     )
     assert "刷新于 10\\-11 09:03:40" in rendered, (
-        "the note's text must reach the mirror — it is what tells an "
+        "the footer's text must reach the mirror — it is what tells an "
         "operator the card is alive"
     )
 
@@ -150,7 +164,7 @@ def test_render_drops_the_rule_but_keeps_the_order():
 def test_render_skips_element_tags_it_does_not_know():
     """A card that grows a button loses the button, not the message."""
     card = _card()
-    card["elements"].insert(
+    card["body"]["elements"].insert(
         0, {"tag": "action", "actions": [{"tag": "button", "text": {"content": "x"}}]}
     )
 
@@ -158,6 +172,34 @@ def test_render_skips_element_tags_it_does_not_know():
 
     assert "1\\.0 done\\!" in rendered
     assert "button" not in rendered
+
+
+def test_render_flattens_a_folded_section():
+    """Telegram has no folding — a folded section still has to arrive.
+
+    2026-12-28: the card's detail sections are FOLDED into
+    ``collapsible_panel`` so the card itself stays short.  The mirror
+    cannot fold, so the panel's title AND the text inside it must
+    reach Telegram — otherwise the channel would lose exactly the
+    detail the fold was hiding from the card.
+    """
+    card = _card()
+    card["body"]["elements"].insert(
+        1,
+        {
+            "tag": "collapsible_panel",
+            "expanded": False,
+            "header": {"title": {"tag": "plain_text", "content": "📋 等待中的任务 (2)"}},
+            "elements": [
+                {"tag": "div", "text": {"tag": "lark_md", "content": "- `[T-1]` 跑测试"}},
+            ],
+        },
+    )
+
+    rendered = fn._render_card_as_markdown(card, "plan-a")
+
+    assert "📋 等待中的任务 \\(2\\)" in rendered, rendered
+    assert "`[T-1]` 跑测试" in rendered, rendered
 
 
 def test_lark_bold_becomes_markdown_v2_bold():

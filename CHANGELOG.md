@@ -12,6 +12,40 @@ and this project adheres to
 
 ### Added
 
+- **The progress card folds its long sections away — and speaks Card JSON
+  2.0 (`backend/notifications/cards.py`,
+  `backend/notifications/feishu_notifier.py`).**
+  The card was one long unfoldable block, so scrolling back through
+  the chat's history was work:
+  *"卡片太长了，其实不太方便往回去翻历史，能不能够做到可折叠的卡片"*.
+  The card now says the same things in a shape the reader can open
+  only where they need to.
+  **The glance stays a glance:** the status line, the ONE progress bar
+  and the refresh stamp stay open, at the top of the card, exactly
+  where they were.  Everything below them — the running tasks, the
+  waiting tasks, the recently finished ones, the failure detail, the
+  blocked tasks, the skipped ones, the verification lists — is folded
+  into a `collapsible_panel` that is **collapsed by default** and
+  carries the section's own name as its header, so a folded card still
+  says what is folded away.
+  A panel's header is the section's **own** heading — the very string
+  the scheduler page's plan-detail panel shows — so the two surfaces
+  of one plan cannot drift apart, and the count in a header is the
+  count the card itself names.  The Telegram mirror, which has no
+  folding at all, still shows every word, folded sections included.
+  **The card speaks Card JSON 2.0** (`backend/notifications/cards.py`,
+  `backend/notifications/feishu_notifier.py`): the body moved under
+  `body.elements`, and the `note` component — gone in 2.0 — is
+  replaced by the docs' own prescription, a plain-text component with
+  notation font size and a grey font colour.  The footer's words are
+  unchanged; only its component is new.
+  Two things the 2.0 rules make load-bearing rather than cosmetic:
+  **2.0 ERRORS on a property it does not know** (1.0 ignored them), so
+  the notifier now sends only the four top-level keys a 2.0 card may
+  carry — the card's own `_heartbeat` marker stays in memory and never
+  reaches the API — and **2.0 has no `note`**, so the footer is a real
+  component again.
+
 - **A task row on the card says when the task ended — the finished ones and
   the failed ones alike (`backend/notifications/cards.py`,
   `frontend/app.js`).**

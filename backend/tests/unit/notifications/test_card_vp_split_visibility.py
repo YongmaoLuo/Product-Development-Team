@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import server as server_mod
+from notifications import cards
 from notifications.cards import _verification_sections
 
 
@@ -25,11 +26,12 @@ PLAN_ID = "plan-split-card"
 
 
 def _line_text(elements) -> str:
-    return "\n".join(
-        e.get("text", {}).get("content", "")
-        for e in elements
-        if isinstance(e, dict)
-    )
+    """Every text a card section carries — the folded sections included.
+
+    2026-12-28: the detail sections are FOLDED into
+    ``collapsible_panel``, so the text is one level down.
+    """
+    return "\n".join(cards._section_text_lines(elements))
 
 
 @pytest.fixture

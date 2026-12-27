@@ -38,14 +38,13 @@ from notifications import cards
 
 
 def _content(elements: Any) -> str:
-    """The text a card section rendered, as one string."""
-    parts: List[str] = []
-    for element in elements or []:
-        text = element.get("text") if isinstance(element, dict) else None
-        content = text.get("content") if isinstance(text, dict) else None
-        if content:
-            parts.append(str(content))
-    return "\n".join(parts)
+    """The text a card section rendered, as one string.
+
+    2026-12-28: the detail sections are FOLDED into
+    ``collapsible_panel`` — a folded section is still ON the card, so
+    the text is read out of the panels too.
+    """
+    return "\n".join(cards.element_text_runs(elements))
 
 
 def _blocked_progress() -> Dict[str, Any]:

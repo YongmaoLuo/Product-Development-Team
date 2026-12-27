@@ -21,6 +21,7 @@ from typing import Any, Dict
 import pytest
 
 from status_payload import status_from
+from notifications import cards
 from notifications.cards import (
     _resolve_header,
     _unified_phase_section,
@@ -222,11 +223,7 @@ def test_build_card_derives_current_task_from_progress():
         summary,
         execution_progress=execution_progress,
     )
-    body_text = "\n".join(
-        e.get("text", {}).get("content", "")
-        for e in card.get("elements", [])
-        if isinstance(e, dict)
-    )
+    body_text = "\n".join(cards.card_text_runs(card))
     assert "正在跑 `[1-2]` 修复登录跳转" in body_text
 
 

@@ -70,6 +70,8 @@ from .cards import (
     VERIFICATION_TERMINAL_STATUSES,
     build_progress_card,
     build_verification_card,
+    card_payload,
+    card_text_runs,
     drop_terminal_db_orphans,
 )
 from .feishu_client import (
@@ -614,7 +616,8 @@ def _escape_lark_text(content: str) -> str:
 def _card_text_runs(card: dict) -> list:
     """Every text run a Feishu card holds, in reading order.
 
-    Feishu cards put their content in ``elements``. Until 2026-10-11
+    Feishu cards put their content in ``body.elements`` (Card JSON
+    2.0). Until 2026-10-11
     this renderer read ``card["sections"]`` instead — a key nothing in
     this repo has ever written (``notifications/cards.py`` builds
     ``elements``; only two test fixtures ever built ``sections``). The
@@ -624,35 +627,25 @@ def _card_text_runs(card: dict) -> list:
     forever: ``400 Bad Request: message is not modified`` on every push
     and a mirror frozen at the last phase transition.
 
-    ``cards.py`` emits three element tags and no others:
+    2026-12-28: the walk itself moved into
+    :func:`notifications.cards.card_text_runs` — the card's own
+    module knows its own shape, and the mirror must not know it twice.
+    The card now speaks Card JSON 2.0, so the body is under
+    ``body.elements``, and the sections that are FOLDED
+    (``collapsible_panel``) still carry their text: Telegram has no
+    folding, so everything the card says reaches the mirror.
+
+    ``cards.py`` emits three component tags and no others:
 
     * ``div`` — one ``text`` node, whose ``content`` is lark_md;
-    * ``note`` — a list of ``plain_text`` nodes (the ``🕐 刷新于``
-      stamp lives here, and it is what tells an operator the card is
-      alive);
-    * ``hr`` — a rule. Dropped: the ``div`` bodies already open with a
-      bold heading, so a rule carries no information once the sections
-      are stacked in a plain-text message.
+    * ``markdown`` — the content itself;
+    * ``collapsible_panel`` — its header, then the components inside.
 
     Anything else is skipped rather than guessed at. A card that grows
     a ``button`` or a ``column_set`` should lose that element in the
     mirror, not render a repr of its raw dict.
     """
-    runs: list[str] = []
-    for element in card.get("elements") or []:
-        if not isinstance(element, dict):
-            continue
-        tag = element.get("tag")
-        if tag == "div":
-            content = (element.get("text") or {}).get("content")
-            if content:
-                runs.append(str(content))
-        elif tag == "note":
-            for node in element.get("elements") or []:
-                content = (node or {}).get("content")
-                if content:
-                    runs.append(str(content))
-    return runs
+    return card_text_runs(card)
 
 
 def _render_card_as_markdown(card: dict, plan_id: str) -> str:
@@ -2297,7 +2290,11 @@ class FeishuNotifier:
             self._record_error("client is None", plan_id=state.plan_id)
             return False
 
-        payload = json.dumps(card, ensure_ascii=False)
+        # 2026-12-28: the card speaks Card JSON 2.0, and 2.0 ERRORS on a
+        # property it does not know (1.0 ignored them).  The card dict
+        # carries private keys of ours — the ``_heartbeat`` marker — so
+        # the payload is built from the keys a 2.0 card may carry.
+        payload = json.dumps(card_payload(card), ensure_ascii=False)
 
         if state.message_id is None:
             new_id = self._client.send_message(

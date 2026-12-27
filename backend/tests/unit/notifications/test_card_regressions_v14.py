@@ -27,6 +27,18 @@ import pytest
 
 from status_payload import status_from  # noqa: E402
 
+from notifications import cards  # noqa: E402
+
+
+def _body_text(elements) -> str:
+    """Every line a card body renders — the FOLDED sections included.
+
+    2026-12-28: the card speaks Card JSON 2.0 and its detail sections
+    live inside a ``collapsible_panel``, so the text is one level down.
+    ``cards._section_text_lines`` walks into the panels.
+    """
+    return "\n".join(cards._section_text_lines(elements))
+
 
 # ---------------------------------------------------------------------------
 # Regression A — task title fallback
@@ -51,11 +63,7 @@ def test_in_progress_section_renders_when_title_missing():
     }
 
     elements = _execution_sections(tasks_info, execution_progress)
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     assert "RP-1" in combined
     # The fallback line should still mention the id even without title.
     assert "当前任务" in combined
@@ -75,11 +83,7 @@ def test_in_progress_section_renders_with_title_when_present():
     }
 
     elements = _execution_sections(tasks_info, execution_progress)
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     assert "RP-1" in combined
     assert "修复合盘整信号 ratio 阈值" in combined
 
@@ -109,11 +113,7 @@ def test_pending_section_renders_titles():
     }
 
     elements = _execution_sections(tasks_info, execution_progress)
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     assert "等待中的任务" in combined
     assert "[RP-1]" in combined
     assert "修复 signal.rs ratio 阈值" in combined
@@ -130,11 +130,7 @@ def test_pending_section_silent_when_no_pending():
     execution_progress = {"tasks": []}
 
     elements = _execution_sections(tasks_info, execution_progress)
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     assert "等待中的任务" not in combined
 
 
@@ -185,11 +181,7 @@ def test_historical_verification_section_shows_round_line():
         verification_progress=None,
         verification_body_only=body_only,
     )
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in card["elements"]
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(card["body"]["elements"])
     assert "历史轮次" not in combined
     assert "当前轮次" not in combined
 
@@ -243,12 +235,8 @@ def test_build_progress_card_renders_verification_history():
         verification_history=verification_history,
     )
 
-    elements = card.get("elements", [])
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    elements = card["body"]["elements"]
+    combined = _body_text(elements)
     # 2026-12-27: the EXECUTION window carries no verification section.
     # A plan in the execution phase is executing; the verification
     # round's history is one API call away, and putting both on one
@@ -292,12 +280,8 @@ def test_build_progress_card_falls_back_to_summary_state_verification():
         # No verification_history kwarg — must fall back to summary
     )
 
-    elements = card.get("elements", [])
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    elements = card["body"]["elements"]
+    combined = _body_text(elements)
     # 2026-12-27: the execution window carries no verification section.
     assert "🔍 verification" not in combined
     assert "验证进度" not in combined
@@ -326,12 +310,8 @@ def test_build_progress_card_no_verification_for_fresh_plan():
         "plan-fresh", summary, progress=progress,
     )
 
-    elements = card.get("elements", [])
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    elements = card["body"]["elements"]
+    combined = _body_text(elements)
     # Verification section should NOT appear
     assert "🔍 verification" not in combined
     assert "verification 状态" not in combined
@@ -368,11 +348,7 @@ def test_pending_section_renders_real_title_for_orphan_with_runtime_title():
     }
 
     elements = _execution_sections(tasks_info, execution_progress)
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     assert "等待中的任务" in combined
     # Real title from runtime overlay must appear (not the placeholder)
     assert "修复 VP-006 函数体 diff" in combined, (
@@ -410,11 +386,7 @@ def test_pending_section_falls_back_to_placeholder_when_runtime_title_empty():
     }
 
     elements = _execution_sections(tasks_info, execution_progress)
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     assert "等待中的任务" in combined
     assert "[RP-7]" in combined
     # Placeholder preserved as fallback
@@ -476,11 +448,7 @@ def test_failed_block_renders_unlock_instructions():
         "test-terminal-failed", summary, progress=progress,
         verification_history=verification_history,
     )
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in card["elements"]
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(card["body"]["elements"])
 
     # Header warning
     assert "failed" in combined, (
@@ -539,11 +507,7 @@ def test_max_rounds_reached_block_renders_extend_instruction():
         "test-max-rounds", summary, progress=progress,
         verification_history=verification_history,
     )
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in card["elements"]
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(card["body"]["elements"])
 
     assert "max_rounds" in combined
     assert "/api/verification/{plan_id}/reset_rounds" in combined
@@ -586,11 +550,7 @@ def test_unstuck_plan_does_not_render_guidance_block():
         "test-active", summary, progress=progress,
         verification_history=verification_history,
     )
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in card["elements"]
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(card["body"]["elements"])
 
     # Active plan — no unlock-instructions block
     assert "/api/plan/{plan_id}/accept_failure" not in combined
@@ -647,11 +607,7 @@ def test_failed_vps_render_titles_when_progress_uses_bare_id_strings():
         status_from({"state": state}, verification=progress,
                     plan_id="plan-x"),
     )
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     # Every failed VP must surface its title — NOT a blank line.
     assert "select_entering_consolidation 函数体对 9/2 commit diff 为空" in combined
     assert "Rust 覆盖率门禁" in combined
@@ -686,11 +642,7 @@ def test_failed_vps_render_titles_even_when_vps_index_empty():
         status_from({"state": state}, verification=progress,
                     plan_id="plan-x"),
     )
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in elements
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(elements)
     # Id line must still appear even when title lookup fails.
     assert "`VP-006`" in combined
 
@@ -759,11 +711,7 @@ def test_operator_guidance_block_surfaces_round_status_and_stop_reason():
         "20260101-test", summary, progress=progress,
         verification_history=verification_history,
     )
-    text_chunks = [
-        e.get("text", {}).get("content", "") for e in card["elements"]
-        if isinstance(e, dict) and e.get("tag") == "div"
-    ]
-    combined = "\n".join(text_chunks)
+    combined = _body_text(card["body"]["elements"])
 
     # (1) The stop reason must be inline — it is the branch the plan
     #     took, and the operator cannot guess it.

@@ -53,13 +53,14 @@ def _status(**overrides: Any) -> PlanStatus:
 
 
 def _card_text(card: Dict[str, Any]) -> str:
-    """Every line the card's body renders, joined."""
-    lines: List[str] = []
-    for element in card.get("elements") or []:
-        text = element.get("text") if isinstance(element, dict) else None
-        content = text.get("content") if isinstance(text, dict) else None
-        lines.extend(str(content or "").splitlines())
-    return "\n".join(lines)
+    """Every line the card's body renders, joined.
+
+    2026-12-28: the card speaks Card JSON 2.0 (its body is under
+    ``body.elements``) and its detail sections are FOLDED into
+    ``collapsible_panel`` — a folded section is still ON the card, so
+    the lines are read out of the panels too.
+    """
+    return "\n".join(cards.card_text_runs(card))
 
 
 def _card_line(card: Dict[str, Any], marker: str) -> str:
@@ -254,7 +255,15 @@ def test_every_card_builder_can_be_pinned_to_one_instant():
 #: It was taken from the pre-change module — the same card built from
 #: the old and the new code produced byte-identical skeletons, and
 #: only the wording differed.
+#:
+#: 2026-12-28: the card speaks Card JSON **2.0** now, so the shape
+#: carries the ``schema`` and the body's components live under
+#: ``body.elements``.  The FOOTER changed with it: the ``note``
+#: component does not exist in 2.0, so it is a plain-text component
+#: with notation font size and a grey font colour — the docs' own
+#: replacement.  Everything else is the same skeleton.
 _EXPECTED_CARD_SHAPE = {
+    "schema": "2.0",
     "config": {"wide_screen_mode": True},
     "header_template": "blue",
     "header_title": "🔄 验证中 · p1 round 2/3",
@@ -264,7 +273,7 @@ _EXPECTED_CARD_SHAPE = {
         {"tag": "div", "text_keys": ["content", "tag"]},
         {"tag": "hr"},
         {"tag": "hr"},
-        {"tag": "note", "inner_tags": ["plain_text"]},
+        {"tag": "div", "text_keys": ["content", "tag", "text_color", "text_size"]},
     ],
 }
 
@@ -272,12 +281,12 @@ _EXPECTED_CARD_SHAPE = {
 def _card_shape(card: Dict[str, Any]) -> Dict[str, Any]:
     """The card's shape — everything that is NOT wording.
 
-    The timestamp in the footer note is the one part of the shape that
-    moves on its own, so the note's inner TEXT is left out while the
-    elements it holds are still counted.
+    The timestamp in the footer is the one part of the shape that
+    moves on its own, so the footer's inner TEXT is left out while the
+    components it holds are still counted.
     """
     elements: List[Dict[str, Any]] = []
-    for element in card.get("elements") or []:
+    for element in (card.get("body") or {}).get("elements") or []:
         item: Dict[str, Any] = {"tag": element.get("tag")}
         for key, value in element.items():
             if key == "text":
@@ -290,6 +299,7 @@ def _card_shape(card: Dict[str, Any]) -> Dict[str, Any]:
     header = card.get("header") or {}
     title = header.get("title")
     return {
+        "schema": card.get("schema"),
         "config": card.get("config"),
         "header_template": header.get("template"),
         "header_title": title.get("content") if isinstance(title, dict) else title,

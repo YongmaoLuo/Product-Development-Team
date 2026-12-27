@@ -28,7 +28,38 @@ import pytest
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from notifications.cards import _resolve_header as _header_from_status
+from notifications import cards  # noqa: E402
+from notifications.cards import _resolve_header as _header_from_status  # noqa: E402
+
+
+def _element_text(element) -> str:
+    """The text an element carries — a div's content or a panel's title.
+
+    2026-12-28: the detail sections are FOLDED into
+    ``collapsible_panel``, and the section's NAME moved into the
+    panel's header — so a section's heading is read from there.
+    """
+    if not isinstance(element, dict):
+        return ""
+    if element.get("tag") == "collapsible_panel":
+        header = element.get("header") or {}
+        return str((header.get("title") or {}).get("content") or "")
+    text = element.get("text")
+    return str(text.get("content") or "") if isinstance(text, dict) else ""
+
+
+def _panel_text(elements, title_part: str) -> str:
+    """The text of the folded panel whose header names *title_part*."""
+    for element in elements or []:
+        if not isinstance(element, dict):
+            continue
+        if element.get("tag") != "collapsible_panel":
+            continue
+        header = element.get("header") or {}
+        title = str((header.get("title") or {}).get("content") or "")
+        if title_part in title:
+            return "\n".join(cards._section_text_lines(element.get("elements")))
+    return ""
 
 
 def _resolve_header(
@@ -83,16 +114,15 @@ def test_execution_sections_renames_recent_activity_to_completed():
         ]
     }
     elements = _execution_sections(tasks_info, progress)
-    # find the "最近完成活动" div
+    # find the "最近完成活动" panel
     found_completed_label = False
     found_old_label = False
     for e in elements:
-        if isinstance(e, dict) and e.get("tag") == "div":
-            text = e.get("text", {}).get("content", "")
-            if "最近完成活动" in text:
-                found_completed_label = True
-            if "最近活动：" in text and "最近完成" not in text:
-                found_old_label = True
+        text = _element_text(e)
+        if "最近完成活动" in text:
+            found_completed_label = True
+        if "最近活动：" in text and "最近完成" not in text:
+            found_old_label = True
     assert found_completed_label, "card must include '最近完成活动' label"
     assert not found_old_label, "card must NOT include the old '最近活动' label"
 
@@ -112,17 +142,16 @@ def test_execution_sections_excludes_in_progress_from_completed_list():
         ]
     }
     elements = _execution_sections(tasks_info, progress)
-    for e in elements:
-        if isinstance(e, dict) and e.get("tag") == "div":
-            text = e.get("text", {}).get("content", "")
-            if "最近完成活动" in text:
-                # The in_progress task must NOT appear under this label.
-                assert "currently-running" not in text, (
-                    f"in_progress task leaked into 最近完成活动: {text!r}"
-                )
-                # Both completed tasks should be present.
-                assert "done-1" in text
-                assert "done-2" in text
+    # The rows under the "最近完成活动" panel.
+    text = _panel_text(elements, "最近完成活动")
+    assert text, "the 最近完成活动 panel must exist"
+    # The in_progress task must NOT appear under this label.
+    assert "currently-running" not in text, (
+        f"in_progress task leaked into 最近完成活动: {text!r}"
+    )
+    # Both completed tasks should be present.
+    assert "done-1" in text
+    assert "done-2" in text
 
 
 def test_execution_sections_no_double_hr_before_current_task():
@@ -136,17 +165,16 @@ def test_execution_sections_no_double_hr_before_current_task():
         ]
     }
     elements = _execution_sections(tasks_info, progress)
-    # find the index of 任务执行状态 div and 当前任务 div, ensure no two
+    # find the index of 任务执行状态 div and 当前任务 block, ensure no two
     # consecutive <hr> between them
     summary_idx = None
     current_idx = None
     for i, e in enumerate(elements):
-        if isinstance(e, dict) and e.get("tag") == "div":
-            text = e.get("text", {}).get("content", "")
-            if "任务执行状态" in text and summary_idx is None:
-                summary_idx = i
-            if "当前任务" in text and current_idx is None:
-                current_idx = i
+        text = _element_text(e)
+        if "任务执行状态" in text and summary_idx is None:
+            summary_idx = i
+        if "当前任务" in text and current_idx is None:
+            current_idx = i
     assert summary_idx is not None
     assert current_idx is not None
     # slice elements[summary_idx+1 .. current_idx] and count <hr>
@@ -195,9 +223,7 @@ def test_header_and_body_read_one_task_snapshot():
     }})
 
     title = card["header"]["title"]["content"]
-    body = " ".join(
-        str(el.get("text", {}).get("content", "")) for el in card["elements"]
-    )
+    body = " ".join(cards.card_text_runs(card))
 
     # 2026-11-27 (VP-027): the bar spells its counts 「19/22 完成」 — the
     # two numbers and the word 完成, no brackets around them.
