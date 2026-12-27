@@ -83,6 +83,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from postprocess.executor import (
     NeedsApproval,
     ProductCodeModified,
+    ReverifyOutcome,
+    _append_line,
+    _is_merge_command,
     _is_origin_refresh,
     _is_upstream_merge,
     product_diff_guard,
@@ -105,6 +108,7 @@ from postprocess.report import (
     write_report,
 )
 from postprocess.pr_ref import extract_pr_ref
+from postprocess.reverify import REVERIFY_ITEM_ID, decide_reverify
 from postprocess.spec import SpecItem, freeze, load_spec
 from postprocess.waits import (
     ITEM_STATUS_BY_WAIT_STATUS,
@@ -313,6 +317,12 @@ class PostProcessOrchestrator:
         # status is a failure even when the item was optional: the tree
         # this stage would deliver is not the tree that was verified.
         self._base_misaligned: bool = False
+        # 2026-12-27: the post-merge re-verify did not come out green, and
+        # the item it belongs to.  The tree this stage would deliver is not
+        # the tree that was verified, so the stage stops there — the same
+        # semantics the base-misalignment case has.
+        self._reverify_failed: bool = False
+        self._reverify_item_id: str = ""
 
     # ------------------------------------------------------------------
     # The public surface
@@ -339,6 +349,8 @@ class PostProcessOrchestrator:
         self._violation = None
         self._halted = False
         self._base_misaligned = False
+        self._reverify_failed = False
+        self._reverify_item_id = ""
 
         items = list(self._frozen.spec.items)
 
@@ -424,6 +436,8 @@ class PostProcessOrchestrator:
         self._violation = None
         self._halted = False
         self._base_misaligned = False
+        self._reverify_failed = False
+        self._reverify_item_id = ""
 
         items = list(self._frozen.spec.items)
 
@@ -902,6 +916,12 @@ class PostProcessOrchestrator:
             spec_sha256=self._frozen.spec_sha256,
         )
 
+        # The head this item starts from.  A merge item can change the
+        # tree, and "the tree changed" is the first criterion of the
+        # post-merge re-verify — so the head is read **before** the item
+        # runs, not after.
+        head_before = self._current_head() if _is_merge_command(item) else ""
+
         # The product-code guard goes around the execution: it reads the
         # working tree before and after, and a product code that was
         # touched raises.  The outcome is kept even when the guard
@@ -929,6 +949,13 @@ class PostProcessOrchestrator:
         self._evidence.setdefault(item.id, []).append(evidence)
         self._audits[item.id] = _audit_triple(audit, item)
 
+        # 2026-12-27（合并后重验）：合并条目跑完之后、push 条目跑之前，
+        # 核验一次「交付的那棵树是不是被验证过的那棵」。重验自己的证据也是
+        # 这一条的证据 —— 判定器读**最新**那一条记录，所以重验的退出码就是
+        # 这一条判 PASS/FAIL 的依据。
+        if _is_merge_command(item):
+            self._reverify_after_merge(item, head_before=head_before)
+
         verdict = self._judge_item(item)
         self._verdicts[item.id] = verdict
         # 2026-12-01（基准对齐归验证，收尾只交付不合并）：基准没对齐时，
@@ -948,6 +975,124 @@ class PostProcessOrchestrator:
             "passed" if verdict.passed else "failed",
             attempts=attempt,
             spec_sha256=self._frozen.spec_sha256,
+        )
+
+    # ------------------------------------------------------------------
+    # 合并后重验
+    # ------------------------------------------------------------------
+
+    def _reverify_after_merge(self, item: SpecItem, *, head_before: str) -> None:
+        """合并之后重验一次：交付的那棵树是不是被验证过的那棵。
+
+        2026-12-27：收尾阶段交付的是**被验证过的那棵树**。合并条目可能
+        改动它 —— 要求书里写的是哪个基线就合哪个（``origin/main`` 那一条
+        已经被基准对齐核验取代了，别的基线仍然是真合并），改动之后交付的
+        就不再是验证轮验过的那棵。
+
+        三种结局：
+
+        * **树没变** → 跳过重验，证据里记「无需重验（树未变）」；
+        * **树变了 / 无从判断** → 跑一次整仓门禁（与验证轮同一条执行
+          路径、同一份契约、同一套预算）；
+        * **门禁没过** → 这一条判 FAIL，收尾阶段到此为止：后面那条
+          squash / commit / push / PR **一项都不许跑**。
+
+        Args:
+            item: 刚跑完的那条合并条目。
+            head_before: 这一条跑之前的头。
+        """
+        head_after = self._current_head()
+        decision = decide_reverify(
+            self._plan_dir, head_after, head_before=head_before,
+        )
+        if not decision.should_run:
+            self._note_reverify(item, decision.reason)
+            return
+        if decision.entry is None:
+            # 没有声明门禁入口 → 跳过，并记下原因。**不是错误**：没有声明
+            # 就没有可跑的门禁，收尾阶段不自己找一条命令来跑。
+            self._note_reverify(item, decision.reason)
+            return
+
+        outcome = self._run_reverify(decision.entry)
+        self._evidence.setdefault(item.id, []).append(
+            EvidenceRecord(
+                item_id=item.id,
+                command=list(decision.entry.argv),
+                exit_code=outcome.exit_code,
+                stdout=outcome.stdout,
+                stderr=outcome.stderr,
+            )
+        )
+        if outcome.passed:
+            self._note_reverify(item, f"{decision.reason}；{outcome.reason}")
+            return
+        # 门禁没过（或这一次重验没有结论）→ 这一条判 FAIL，收尾阶段到此
+        # 为止。「不许继续 push」是这一条存在的全部理由。
+        self._reverify_failed = True
+        self._reverify_item_id = item.id
+        self._halted = True
+        self._note_reverify(item, f"{decision.reason}；{outcome.reason}")
+
+    def _current_head(self) -> str:
+        """当前的头 —— 问执行器要（收尾阶段唯一 spawn 的地方是它）。
+
+        问不出来（执行器没有这个能力、git 不可用、目录不是仓库）时是空串：
+        「不知道」是一个合法答案，判据据此走「无从判断」那一条。
+        """
+        probe = getattr(self._executor, "current_head", None)
+        if not callable(probe):
+            return ""
+        try:
+            return str(probe() or "").strip()
+        except Exception as exc:  # noqa: BLE001 — 问不出来就是问不出来
+            logger.warning(
+                "[postprocess] plan=%s: the current head could not be read: %s",
+                self._plan_id,
+                exc,
+            )
+            return ""
+
+    def _run_reverify(self, entry: Any) -> Any:
+        """跑一次整仓门禁 —— 执行器是收尾阶段唯一 spawn 的地方。
+
+        执行器没有这个能力时（测试替身、老版本）返回一条「没跑成」的
+        结果：退出码非 0，所以这一条判 FAIL —— **没有结论的重验不许当成
+        通过**。
+        """
+        runner = getattr(self._executor, "run_reverify", None)
+        if not callable(runner):
+            return ReverifyOutcome(
+                ran=False,
+                exit_code=1,
+                reason="这一版执行器没有重验的能力：没有结论的重验不许当成通过",
+            )
+        try:
+            return runner(entry, plan_dir=self._plan_dir)
+        except Exception as exc:  # noqa: BLE001 — 崩了也是一条失败结果
+            logger.exception(
+                "[postprocess] plan=%s: the post-merge re-verify crashed",
+                self._plan_id,
+            )
+            return ReverifyOutcome(
+                ran=False,
+                exit_code=1,
+                stderr=f"{type(exc).__name__}: {exc}",
+                reason=f"重验崩了：{type(exc).__name__}: {exc}",
+            )
+
+    def _note_reverify(self, item: SpecItem, reason: str) -> None:
+        """把重验的结论写进这一条的证据里（放在最前面）。
+
+        判据的摘录只取输出流的前几百字，所以回执必须排在最前面，否则读者
+        在收尾报告里看不到「为什么跳过」或「为什么停下」。
+        """
+        records = self._evidence.get(item.id) or []
+        if not records:
+            return
+        last = records[-1]
+        last.stdout = _append_line(
+            f"[{REVERIFY_ITEM_ID}] {reason}", last.stdout or "",
         )
 
     # ------------------------------------------------------------------
@@ -1364,7 +1509,12 @@ class PostProcessOrchestrator:
         required_failed = [item.id for item in failed if item.required]
         waiting = [item for item in items if self._verdict_of(item) == VERDICT_WAITING]
 
-        if required_failed or self._violation is not None or self._base_misaligned:
+        if (
+            required_failed
+            or self._violation is not None
+            or self._base_misaligned
+            or self._reverify_failed
+        ):
             # A product-code violation fails the stage even when the item
             # that caused it was optional: the finishing stage is not
             # allowed to change the product code, and that is a fact
@@ -1468,6 +1618,10 @@ class PostProcessOrchestrator:
             # a FAIL, not a SKIPPED — the item ran, it ran into a fact it
             # could not fix, and the stage stopped there.
             or (self._base_misaligned and _is_upstream_merge(item))
+            # 2026-12-27: same for the post-merge re-verify — the item ran,
+            # it ran into a fact it could not fix (the gate did not come
+            # out green), and the stage stopped there.
+            or (self._reverify_failed and item.id == self._reverify_item_id)
         ):
             return VERDICT_FAIL
         return VERDICT_SKIPPED
