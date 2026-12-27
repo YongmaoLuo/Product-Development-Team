@@ -814,6 +814,107 @@ CREATION_PHASES: frozenset[str] = frozenset({
     "verification_generation",
 })
 
+
+# ---------------------------------------------------------------------------
+# 计划结束之后，验证行该写什么（写侧与读侧共用的一份词表）
+# ---------------------------------------------------------------------------
+#
+# 一条计划以「不是验证裁决」的相位结束时，验证轮次也随之结束 —— 轮次
+# 活不过计划。``plan_verification`` 这一行用一列（``verification_status``）
+# 说出这件事；当计划的结局与那一行的结局不一致时，**错的是那一行**：相位
+# 已经是 ``failed`` 的计划没有在验证任何东西，而仍然写着 ``running`` 的
+# 行让每个读者都报出一轮并不存在的验证。
+#
+# 下面这张集合是「结束计划、但不是验证裁决」的相位：
+#
+# * ``failed`` / ``stopped`` / ``archived`` / ``import_failed`` /
+#   ``postprocess_failed`` —— 计划结束了，而验证子机器没有给出任何裁决；
+# * ``completed`` —— 计划做完了。它在这里的理由与仓库里已有的那条规则
+#   一致（``verification_loop._settle_verification_row_for_completed_phase``）：
+#   **计划走到 ``completed``，就是一轮通过的验证挣来的**；所以停在
+#   ``completed`` 而验证行还写着 ``running`` 的计划，收尾的裁决是
+#   ``passed``，不是编出来的失败；
+# * ``verification_passed`` / ``verification_loop_stopped`` **故意不在这里**：
+#   它们**就是**验证自己的结局，那一行的裁决归它们写（``_persist_verification_terminal``
+#   先写行、后写相位，所以它们的相位一动，行早就终局了）；
+# * ``verification_failed`` 也不在这里：它根本不是结局（失败的轮次会安排修复
+#   工作 —— 见 ``plan_lifecycle.ACTIVE_PHASES``）。
+#
+# 收尾的裁决用的是那一列**已经有的**词（``passed`` / ``failed`` /
+# ``loop_stopped`` —— 见
+# ``state_machine.repositories.verification_repository``）：以失败结束的计划
+# 把它那一轮收成 ``failed``（这一轮没有通过）；被停下或被收起来的计划把它
+# 收成 ``loop_stopped``（这一轮是被截断的，它没有在自己的账上失败）。
+
+#: 结束计划、但不是验证裁决的相位。
+TERMINAL_NON_VERIFICATION_PHASES: frozenset = frozenset({
+    "completed",
+    "failed",
+    "stopped",
+    "archived",
+    "import_failed",
+    "postprocess_failed",
+})
+
+#: 声称「这一轮还活着」的验证状态。
+LIVE_VERIFICATION_STATUSES: frozenset = frozenset({"running", "in_progress"})
+
+#: 相位 → （验证状态，停止原因）。
+#:
+#: 停止原因是**新词**，但它说的是一件旧事：计划已经结束，所以那一轮被收尾
+#: 了。词表里已有的停止原因（``max_rounds_reached`` / ``user_stopped`` /
+#: ``exception`` …）说的都是「验证自己走到头了」，而这里说的是「计划先没了」
+#: —— 这是两件事，两个词表。
+TERMINAL_VERIFICATION_CLOSURES: Dict[str, tuple] = {
+    "completed": ("passed", "plan_completed"),
+    "failed": ("failed", "plan_failed"),
+    "stopped": ("loop_stopped", "plan_stopped"),
+    "archived": ("loop_stopped", "plan_archived"),
+    "import_failed": ("failed", "plan_import_failed"),
+    "postprocess_failed": ("failed", "plan_postprocess_failed"),
+}
+
+
+def terminal_verification_closure(phase: Optional[str]) -> Optional[tuple]:
+    """计划结束之后，验证行该带的那份裁决。
+
+    ``None`` 表示「这个相位不是那种结束」 —— 计划还在，或者它的结局就是
+    验证自己的结局（那一行的裁决不归这里写）。
+    """
+    normalized = str(phase or "").strip().lower()
+    return TERMINAL_VERIFICATION_CLOSURES.get(normalized)
+
+
+def normalized_verification_verdict(
+    phase: Optional[str],
+    verification_status: Optional[str],
+    verification_stop_reason: Optional[str] = None,
+    *,
+    verification_in_flight: bool = False,
+) -> tuple:
+    """读侧必须报出的验证裁决（状态，停止原因）。
+
+    纯函数：只读传进来的事实，不读库、不读钟。
+
+    规则只有一条：**计划已经结束，而那一行还在声称一轮活着的验证** —— 报出来
+    的必须是那份终局裁决，而不是 ``running``。一个还在飞的验证轮次不受这条
+    规则约束（``verification_in_flight=True``）：它有权利自己写下它的裁决。
+
+    写侧（``state_authority``）落下的是同一份裁决，所以一次读与一次写不会
+    说出两个答案。
+    """
+    status = str(verification_status or "").strip()
+    reason = verification_stop_reason
+    if verification_in_flight:
+        return status, reason
+    closure = terminal_verification_closure(phase)
+    if closure is None:
+        return status, reason
+    if status.lower() not in LIVE_VERIFICATION_STATUSES:
+        return status, reason
+    return closure[0], closure[1]
+
+
 #: 稳定标签映射：阶段名 → 展示用的稳定标签。**相位标签的唯一真源。**
 #:
 #: 2026-10-25: 新增 ``verification_plan_review``（计划书待审）。展示面此前按

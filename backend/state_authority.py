@@ -201,10 +201,12 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from config_paths import resolve_state_db_path
 from phase_vocabulary import LEGACY_READY, QUEUED, normalize_waiting_phase
 from plan_state import (
+    LIVE_VERIFICATION_STATUSES,
     PHASE_TRANSITIONS,
     TERMINAL_PHASES,
     VALID_PHASES,
     VERIFICATION_PHASE_TRANSITIONS,
+    terminal_verification_closure,
 )
 from state_machine.db.connection import open as open_state_db
 from state_machine.db.schema import migrate as migrate_state_db
@@ -1838,6 +1840,113 @@ def _in_transaction(
     return result, event
 
 
+def _phase_the_write_lands_on(
+    target_phase: Optional[str],
+    current_phase: str,
+    new_phase: str,
+) -> Optional[str]:
+    """The phase this write **sets**, or ``None`` when it sets no phase.
+
+    A write that names no target (``target_phase=None``) writes
+    metadata; it does not set the phase.  A write that names the phase
+    the plan is already in does not move it either.  Neither of them is
+    "the plan's phase was set to something", so neither of them closes
+    anything.
+
+    The distinction matters for one case in particular: a plan whose
+    phase is ALREADY terminal and whose verification row is still live
+    is a row that the NEXT terminal write heals — not one that every
+    metadata write has to reach for.
+    """
+    if target_phase is None:
+        return None
+    if new_phase == current_phase:
+        return None
+    return new_phase
+
+
+def _close_live_verification_row(
+    conn: sqlite3.Connection,
+    plan_id: str,
+    phase: Optional[str],
+    now: str,
+    *,
+    executor_role: Optional[str] = None,
+) -> bool:
+    """Close a verification row that still claims a live round.
+
+    **The one place that does this.**  Every write that moves a plan's
+    phase into a terminal-non-verification phase calls it, so the rule
+    is a property of the system and not of one call site: a plan whose
+    phase says ``failed`` does not have a verification round running,
+    and the row that says otherwise is the half that is wrong.
+
+    Why the authority owns it
+    -------------------------
+    The verdict and the phase are two halves of one fact ("this plan
+    ended, and this is how its verification ended"), and
+    :func:`finish_stage`'s own contract says they must land together
+    or not at all.  A helper that ran somewhere else would have to open
+    a second transaction and race the phase write it is supposed to
+    describe — so it lives here, inside the transaction that writes the
+    phase.
+
+    The three guards, each one load-bearing
+    ---------------------------------------
+    **The phase.**  Only a terminal-non-verification phase closes a row
+    (:func:`plan_state.terminal_verification_closure` owns the set and
+    the reason).  A resume, a re-queue, a move into the verification
+    sub-machine — none of them is an ending, and none of them closes
+    anything.
+
+    **The row.**  Only a row that still says ``running`` / ``in_progress``
+    is closed.  A row that already carries a verdict is left alone: the
+    verification's own writers own that verdict, and a second opinion
+    about it is exactly the split-brain this helper exists to end.  The
+    write-once rule the repository keeps (``mark_stopped``) is the same
+    rule seen from the other side — the first ending wins.
+
+    **The worker.**  A row whose plan is still owned by a verification
+    executor (``executor_role == "verification"``) is a round that is
+    in flight: that round writes its own verdict when it ends, and a
+    second writer taking the verdict away from it would lose the reason
+    it really ended for.
+
+    Never raises.  A missing table, a missing row, a row that cannot be
+    read — all of them mean "there is nothing to close", and a helper
+    that could cost the plan its phase must not be the thing that
+    raises.
+    """
+    closure = terminal_verification_closure(phase)
+    if closure is None:
+        return False
+    if executor_role == "verification":
+        # A verification round owns this plan: it is in flight, and its
+        # own ending is the only thing allowed to write its verdict.
+        return False
+    try:
+        row = conn.execute(
+            "SELECT verification_status FROM plan_verification "
+            "WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        # The table is not there (a database that predates it): there is
+        # no row to close, and saying so is not a failure.
+        return False
+    if row is None:
+        return False
+    status = str(row[0] or "").strip().lower()
+    if status not in LIVE_VERIFICATION_STATUSES:
+        return False
+    conn.execute(
+        "UPDATE plan_verification SET verification_status = ?, "
+        "verification_stop_reason = ?, updated_at = ? WHERE plan_id = ?",
+        (closure[0], closure[1], now, plan_id),
+    )
+    return True
+
+
 def _apply_in_transaction(
     conn: sqlite3.Connection,
     plan_id: str,
@@ -1850,7 +1959,8 @@ def _apply_in_transaction(
 
     row = conn.execute(
         "SELECT current_phase, version, executor_epoch, last_applied_seq, "
-        "completed_phases FROM plan_routing WHERE plan_id = ?",
+        "completed_phases, executor_role "
+        "FROM plan_routing WHERE plan_id = ?",
         (plan_id,),
     ).fetchone()
 
@@ -1876,6 +1986,7 @@ def _apply_in_transaction(
     current_epoch: Optional[int] = None if row[2] is None else int(row[2])
     last_applied_seq: int = 0 if row[3] is None else int(row[3])
     completed = _decode_completed_phases(row[4])
+    executor_role: Optional[str] = None if row[5] is None else str(row[5])
 
     # 1. The phase the caller saw.
     if expect.phase is not None and _normalize_phase(
@@ -2041,6 +2152,19 @@ def _apply_in_transaction(
         if table == "plan_routing":
             continue
         _upsert_row(conn, table, plan_id, columns, now)
+
+    # The plan ended, so a verification round that still claims to be
+    # live has to be closed — in the SAME transaction as the phase, so
+    # the two halves of the fact cannot disagree.  It runs after the
+    # caller's own writes, so a caller that wrote the verdict itself
+    # (the verification's own ending) is the one that wins.
+    _close_live_verification_row(
+        conn,
+        plan_id,
+        _phase_the_write_lands_on(target_phase, current_phase, new_phase),
+        now,
+        executor_role=executor_role,
+    )
 
     _write_audit(
         conn,
@@ -3174,7 +3298,8 @@ def _finish_in_transaction(
 
     row = conn.execute(
         "SELECT current_phase, version, executor_epoch, executor_token, "
-        "last_applied_seq, completed_phases FROM plan_routing WHERE plan_id = ?",
+        "last_applied_seq, completed_phases, executor_role "
+        "FROM plan_routing WHERE plan_id = ?",
         (plan_id,),
     ).fetchone()
 
@@ -3201,6 +3326,7 @@ def _finish_in_transaction(
     current_token: Optional[str] = row[3]
     last_applied_seq: int = 0 if row[4] is None else int(row[4])
     completed = _decode_completed_phases(row[5])
+    executor_role: Optional[str] = None if row[6] is None else str(row[6])
 
     # 1. The fact has already been applied: a replay.  Nothing is
     #    written, nothing is audited, the version does not move.
@@ -3327,6 +3453,17 @@ def _finish_in_transaction(
         if table == "plan_routing":
             continue
         _upsert_row(conn, table, plan_id, table_columns, now)
+
+    # The ending set the plan's phase: a verification round that still
+    # claims to be live is closed here, in the same transaction as the
+    # phase — the two halves of one fact.
+    _close_live_verification_row(
+        conn,
+        plan_id,
+        _phase_the_write_lands_on(target_phase, current_phase, new_phase),
+        now,
+        executor_role=executor_role,
+    )
 
     _write_audit(
         conn,
@@ -3947,6 +4084,19 @@ def _infer_terminal_state(
                 inferred_phase = resolved
                 break
 
+    # Who owned the plan a moment ago — read BEFORE the write below
+    # clears the executor columns, because it is the answer to "was a
+    # verification round in flight when this plan was inferred to have
+    # ended", and after the write the row says nobody owns it.
+    owner_row = conn.execute(
+        "SELECT executor_role FROM plan_routing WHERE plan_id = ?",
+        (handle.plan_id,),
+    ).fetchone()
+    executor_role: Optional[str] = (
+        None if owner_row is None or owner_row[0] is None
+        else str(owner_row[0])
+    )
+
     new_version = current_version + 1
     columns: dict[str, Any] = {
         "version": new_version,
@@ -3971,6 +4121,17 @@ def _infer_terminal_state(
     conn.execute(
         f"UPDATE plan_routing SET {assignments} WHERE plan_id = ?",
         tuple(columns.values()) + (handle.plan_id,),
+    )
+
+    # The plan was inferred to have ended, so a verification round that
+    # still claims to be live is closed here — same transaction as the
+    # phase, same rule as every other terminal write.
+    _close_live_verification_row(
+        conn,
+        handle.plan_id,
+        inferred_phase if inferred_phase != current_phase else None,
+        now,
+        executor_role=executor_role,
     )
 
     transition = Transition(

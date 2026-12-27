@@ -77,6 +77,12 @@ from phase_vocabulary import (  # noqa: E402
     normalize_waiting_phase,
 )
 
+# 2026-12-27: 「结束的计划不是还在验证」——读侧的那一半（纯规则住在
+# ``plan_state``，写侧在 ``state_authority``）。两个读点（这里的状态块与
+# ``routes/verification`` 的进度载荷）用的是同一份规则，所以摘要、状态接口与
+# 进度接口不会对同一条计划说出两个答案。
+from plan_state import normalized_verification_verdict  # noqa: E402
+
 # The single control point for "is this plan still in play?".
 #
 # The three vocabularies this module used to own — the phases that end a
@@ -3950,8 +3956,21 @@ def _authoritative_verification_block(
         )
         stop_reason = record.get("verification_stop_reason")
 
-    if _summary_current_phase(routing_repo, plan_id) == "verification_running":
+    current_phase = _summary_current_phase(routing_repo, plan_id)
+    if current_phase == "verification_running":
         status = "running"
+
+    # The read side of "an ended plan is not still verifying": a plan
+    # whose phase is terminal has ended, so a row that still says
+    # "running" is the half that is wrong.  The rule is the one the
+    # writer uses (``plan_state``), so the summary and the status
+    # endpoint cannot answer differently about one plan.
+    status, stop_reason = normalized_verification_verdict(
+        current_phase,
+        status,
+        stop_reason,
+        verification_in_flight=_server._plan_verification_in_flight(plan_id),
+    )
 
     block["status"] = status
     block["round"] = round_n
