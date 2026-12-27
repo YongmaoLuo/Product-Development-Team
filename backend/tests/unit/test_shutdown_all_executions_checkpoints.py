@@ -924,3 +924,189 @@ def test_the_repair_watcher_fails_a_crashed_repair_while_the_server_runs(
     assert state.get("status") == "failed"
     assert state.get("stop_reason") == "repair_signal:15"
     assert fired == [-15], "the round still has to re-enter verification"
+
+
+# ---------------------------------------------------------------------------
+# the shutdown declares the stop it is about to perform
+# ---------------------------------------------------------------------------
+
+
+def test_the_shutdown_declares_the_kill_it_is_about_to_send(env):
+    """The death the shutdown causes must read as an expected stop.
+
+    The stop-intent ledger is what tells a crash report whether anybody
+    **meant** the death.  The shutdown kills an executor on purpose, so
+    it declares the pid **before** the signal goes out: a declaration
+    written afterwards would be a guess about a process that is already
+    gone.
+
+    Without the declaration the shutdown's own SIGKILL reads as
+    ``killed_unexpected`` — a signal nobody declared — and the task
+    that was running is re-launched, again and again, until the brake
+    trips.  That is the 2026-12-26 incident.
+    """
+    import stop_intent
+
+    proc = _FakeProc(pid=4242)
+    env.execution_state["p1"] = {"status": "running", "process": proc}
+    env.plan_dir("p1")
+
+    declared_at_kill_time = []
+
+    def _observe(killed):
+        # The declaration has to be on the ledger **before** the kill:
+        # the ledger is read by the process that is dying.
+        declared_at_kill_time.append(
+            stop_intent.classify_executor_death(
+                env.root / "p1", killed.pid, killed_by="signal",
+            )
+        )
+
+    env.kills.observe = _observe
+
+    server._shutdown_all_executions()
+
+    assert env.kills.calls == [proc]
+    assert declared_at_kill_time == [stop_intent.DEATH_STOPPED_EXPECTED], (
+        "the stop was not declared before the signal went out"
+    )
+
+    # The ledger says who asked and why — the classifier reads the
+    # reason, and "stalled" would make this death a stall.
+    document = json.loads(
+        (env.root / "p1" / "stop_intent.json").read_text(encoding="utf-8")
+    )
+    batch = document["batches"][0]
+    assert batch["reason"] == server.SHUTDOWN_STOP_REASON
+    assert batch["requested_by"] == server.SHUTDOWN_STOP_REQUESTED_BY
+    assert "4242" in batch["pids"]
+
+
+def test_a_shutdown_declaration_is_not_a_stall(env):
+    """A shutdown is not a stall: the two ask for different things.
+
+    ``stalled`` means "the watchdog wrote the work off" and re-launches
+    it once with a shorter timeout.  A shutdown means "the server is
+    going away and it took the work with it", and the task waits for
+    the resume.  The reason string is what tells the two apart.
+    """
+    import stop_intent
+
+    proc = _FakeProc(pid=4343)
+    env.execution_state["p1"] = {"status": "running", "process": proc}
+    env.plan_dir("p1")
+
+    server._shutdown_all_executions()
+
+    death = stop_intent.classify_executor_death(
+        env.root / "p1", 4343, killed_by="signal",
+    )
+    assert death == stop_intent.DEATH_STOPPED_EXPECTED
+    assert death != stop_intent.DEATH_STALLED
+
+
+def test_the_shutdown_declares_the_executors_the_sweep_will_signal(env):
+    """An executor the sweep signals is declared too.
+
+    The shutdown has a second kill path: the **ledger sweep**, which
+    walks the plan's own process ledger and reaps what it names.  A
+    repair executor that a verification round is running right now is
+    alive, ledger-recorded under the ``repair_executor`` role, and the
+    sweep signals it.  That kill is just as much the shutdown's own
+    doing as the in-memory one, and its death is classified exactly the
+    same way, so it has to be declared exactly the same way.
+    """
+    import process_ledger
+    import stop_intent
+    from process_ledger import ProcessRecord
+
+    env.plan_dir("p1")
+    process_ledger.record_spawn(
+        env.root / "p1",
+        ProcessRecord(
+            plan_id="p1",
+            role="repair_executor",
+            pid=4444,
+            pgid=4444,
+            create_time=1.0,
+            cmdline=("python", "cli.py", "--recover"),
+            cwd=str(env.root),
+            owner_pid=1,
+            owner_role="backend",
+        ),
+    )
+    # A verification round of this plan was interrupted by the shutdown,
+    # so the plan is in the sweep's scope.
+    server._verification_shutdown_interrupted_plans.add("p1")
+
+    server._shutdown_all_executions()
+
+    assert (
+        stop_intent.classify_executor_death(
+            env.root / "p1", 4444, killed_by="signal",
+        )
+        == stop_intent.DEATH_STOPPED_EXPECTED
+    )
+
+
+def test_a_swept_service_is_not_declared(env):
+    """Only the executor roles are declared.
+
+    A VP service or a sub-agent never writes a crash report, so no
+    death of theirs is ever classified through the stop-intent ledger.
+    Declaring them would only widen the window in which a recycled pid
+    could be read as an expected stop.
+    """
+    import process_ledger
+    import stop_intent
+    from process_ledger import ProcessRecord
+
+    env.plan_dir("p1")
+    process_ledger.record_spawn(
+        env.root / "p1",
+        ProcessRecord(
+            plan_id="p1",
+            role="vp_service",
+            pid=4555,
+            pgid=4555,
+            create_time=1.0,
+            cmdline=("python", "service.py"),
+            cwd=str(env.root),
+            owner_pid=1,
+            owner_role="backend",
+        ),
+    )
+    server._verification_shutdown_interrupted_plans.add("p1")
+
+    server._shutdown_all_executions()
+
+    assert (
+        stop_intent.classify_executor_death(
+            env.root / "p1", 4555, killed_by="signal",
+        )
+        == stop_intent.DEATH_KILLED_UNEXPECTED
+    )
+
+
+def test_a_declaration_that_cannot_be_written_does_not_stop_the_kill(
+    env, monkeypatch
+):
+    """A ledger that cannot be written is a warning, not a failed kill.
+
+    The caller is on its way to signalling processes: a declaration
+    that raised would stand between the operator and the stop they
+    asked for.  So the failure is logged and the kill goes ahead — and
+    the death then reads as unexpected, which is the safe side.
+    """
+    def _boom(plan_id):
+        raise RuntimeError("no plan dir for you")
+
+    monkeypatch.setattr(server, "_plan_dir", _boom)
+
+    proc = _FakeProc(pid=4646)
+    env.execution_state["p1"] = {"status": "running", "process": proc}
+    env.plan_dir("p1")
+
+    server._shutdown_all_executions()
+
+    assert env.kills.calls == [proc], "the kill did not happen"
