@@ -6371,18 +6371,14 @@ def _verification_progress_body(
     # executor instance and not persisted.
     terminal = set(completed_vps) | set(failed_vps) | set(skipped_vps)
 
-    # Scan logs once for every VP's ``vp_start`` timestamp. Used
-    # below to (a) expose a per-VP ``running`` status (the executor's
-    # ``current_vp`` field only mirrors the semaphore's "primary"
-    # current VP, so VPs running in parallel would otherwise show as
-    # ``pending``) and (b) correct ``in_progress_count`` to match the
-    # actual number of concurrent VPs the dashboard cares about.
+    # Scan the logs once for every VP's ``vp_start`` timestamp. It
+    # fills the per-VP ``started_at`` below. It does **not** say which
+    # VPs are running: it spans every round the plan ever ran, so a VP
+    # that started in an earlier round would read as running for the
+    # rest of the plan's life (2026-12-27 — a live plan reported one
+    # VP "running" and another reported 21, while neither current
+    # round log held a single ``vp_start``).
     vp_starts: Dict[str, str] = _read_all_vp_starts(plan_dir)
-    running_vp_ids: set = {
-        vp_id
-        for vp_id in vp_starts
-        if vp_id not in terminal
-    }
 
     # 2026-09-14: the persisted terminal
     # verdicts may belong to a PREVIOUS round that was interrupted
@@ -6392,15 +6388,26 @@ def _verification_progress_body(
     # verdict. Drop it from the persisted terminal lists and add it
     # to the running set; the round's own vp_complete will re-write
     # the verdict when it lands.
+    #
+    # 2026-12-27: the running set is the CURRENT round's, and only the
+    # current round's. It used to be every VP that had ever started and
+    # was not in a terminal bucket — which is a set that only ever
+    # grows, because a DEFERRED verdict lands in no terminal bucket and
+    # a VP that started in round 1 keeps its ``vp_start`` forever. Such
+    # a VP read as running for the rest of the plan's life, and the
+    # stale id also blanked the round's sub-step (see
+    # :func:`_verification_round_activity`, which answers "nothing" when
+    # it is handed a running set) — so the card fell back to a bare
+    # "🔄 验证中" and named nothing at all.
     _latest_activity, _latest_judgment, _latest_vp_event, _latest_stage = (
         _scan_latest_round_state(plan_dir)
     )
     _running_now = _running_vps_from_activity(_latest_activity)
+    running_vp_ids: set = set(_running_now)
     if _running_now:
         completed_vps = [v for v in completed_vps if v not in _running_now]
         failed_vps = [v for v in failed_vps if v not in _running_now]
         skipped_vps = [v for v in skipped_vps if v not in _running_now]
-        running_vp_ids |= _running_now
         # The persisted ``current_vp`` only mirrors the executor's
         # "primary" semaphore VP and is often None/stale; fall back
         # to the earliest-started currently-running VP so the card
