@@ -22,6 +22,9 @@ What is pinned here:
   * it reports ``idle`` (not the last thing it saw) once the handoff
     event lands, so a stalled executor is distinguishable from one
     between units of work;
+  * a run that has ENDED is not an idle executor — the terminal event
+    is reported as its own kind, and the card drops the "temporarily
+    idle" wording (and the clock that grew with it);
   * an unreadable / absent log degrades to ``unknown`` rather than
     raising — the card falls back to the bare phase label;
   * the watch fingerprint moves when the activity changes, which is
@@ -38,7 +41,12 @@ from pathlib import Path
 import pytest
 
 from execution_logger import ExecutionLogger, _read_tail
-from notifications.cards import _activity_line, _unified_phase_section
+from notifications.cards import (
+    _activity_line,
+    _execution_sections,
+    _in_progress_tasks_section,
+    _unified_phase_section,
+)
 from notifications.feishu_notifier import FeishuNotifier
 
 
@@ -284,6 +292,112 @@ def test_idle_activity_is_distinguishable_from_silence():
 
 
 # ---------------------------------------------------------------------------
+# A run that ended
+# ---------------------------------------------------------------------------
+#
+# 「⏸ 执行器暂时空闲（刚完成上一单元）」 describes the gap BETWEEN two
+# units of work: the refiner rewrote the task list, the executor has not
+# picked up the next unit yet, and the next unit will come.  A terminal
+# event is not that gap.  Nothing follows it until a new run starts, so
+# the clock that starts at the terminal event only ever grows — and
+# what it grows into is a card claiming an executor that has been
+# waiting for its next unit for a long time, when the run finished long
+# ago.
+#
+# The handoff wording stays exactly as it was: the gap between two
+# units of ONE run is still a real gap, and the card still says so.
+
+
+_TERMINAL_EVENTS = ("execution_completed", "execution_stopped", "execution_failed")
+
+
+@pytest.mark.parametrize("event", _TERMINAL_EVENTS)
+def test_ended_execution_is_not_reported_as_a_temporarily_idle_executor(
+    plans_dir: Path, event: str,
+):
+    """A finished run is its own kind, and the card says nothing about it.
+
+    The clock is the part that hurt: measured from the terminal event
+    it grows without bound, so a card that was already wrong became
+    more wrong every minute it stayed up.
+    """
+    _write_log(plans_dir, [
+        _ev("task_started", "2026-12-27T09:00:00", title="t"),
+        _ev(event, "2026-12-27T09:09:17"),
+    ])
+
+    activity = ExecutionLogger.current_activity("p1", plans_dir)
+
+    assert activity["kind"] == "ended", activity
+    line = _activity_line(activity)
+    assert "暂时空闲" not in line
+    assert "已 " not in line, "the elapsed clock must not survive the run"
+    assert line == ""
+
+
+@pytest.mark.parametrize("event", _TERMINAL_EVENTS)
+def test_ended_execution_renders_no_current_task_section(plans_dir: Path, event: str):
+    """Neither surface may carry a "current task" block for a run that ended.
+
+    The card's own section and the shared one (progress sections,
+    scheduler page) render the same wording, so both are checked.
+    """
+    _write_log(plans_dir, [_ev(event, "2026-12-27T09:09:17")])
+
+    activity = ExecutionLogger.current_activity("p1", plans_dir)
+
+    assert _in_progress_tasks_section([], activity) == []
+
+    elements = _execution_sections(
+        {"total": 178, "completed": 175, "failed": 2, "in_progress": 0,
+         "pending": 0, "skipped": 1},
+        {"tasks": []},
+        activity=activity,
+    )
+    combined = "\n".join(
+        el.get("text", {}).get("content", "")
+        for el in elements
+        if isinstance(el, dict) and el.get("tag") == "div"
+    )
+    assert "当前任务" not in combined
+    assert "暂时空闲" not in combined
+
+
+def test_ended_execution_does_not_reach_the_unified_header(plans_dir: Path):
+    """The header shares the activity line — it inherits the wording too."""
+    _write_log(plans_dir, [_ev("execution_completed", "2026-12-27T09:09:17")])
+
+    activity = ExecutionLogger.current_activity("p1", plans_dir)
+
+    line = _unified(current_task=None, current_activity=activity)
+
+    assert "空闲" not in line
+    assert "已 " not in line
+
+
+@pytest.mark.parametrize("event", ["task_completed", "refine_structure_applied"])
+def test_handoff_still_reports_idle_with_its_elapsed(plans_dir: Path, event: str):
+    """The gap BETWEEN two units of work is still an idle executor.
+
+    The fix is about the end of a run; the between-units gap is a real
+    gap, and the card still says "the executor just finished a unit
+    and has not picked up the next one yet" — with the clock that
+    tells the operator how long it has been waiting.
+    """
+    _write_log(plans_dir, [
+        _ev("task_started", "2026-12-27T09:00:00", title="t"),
+        _ev(event, "2026-12-27T09:09:17"),
+    ])
+
+    activity = ExecutionLogger.current_activity("p1", plans_dir)
+
+    assert activity["kind"] == "idle", activity
+    line = _activity_line(activity)
+    assert "暂时空闲" in line
+    assert "已 " in line
+
+
+# ---------------------------------------------------------------------------
 # Elapsed time
 # ---------------------------------------------------------------------------
 #
@@ -425,3 +539,20 @@ def test_fingerprint_tolerates_a_missing_activity_field():
     assert FeishuNotifier._execution_state_fingerprint(
         _progress(_TASKS),
     ) is not None
+
+
+def test_fingerprint_moves_when_a_run_ends():
+    """The card that claims an idle executor has to be replaced.
+
+    The watch only pushes when the fingerprint moves, so a terminal
+    event that did not move it would leave the wrong card in place —
+    and the card is the thing the operator reads.
+    """
+    handoff = FeishuNotifier._execution_state_fingerprint(
+        _progress(_TASKS, activity={"kind": "idle", "started_at": "t1"}),
+    )
+    ended = FeishuNotifier._execution_state_fingerprint(
+        _progress(_TASKS, activity={"kind": "ended", "started_at": "t1"}),
+    )
+
+    assert handoff != ended

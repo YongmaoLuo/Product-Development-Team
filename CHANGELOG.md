@@ -273,6 +273,28 @@ and this project adheres to
   no event at all — there is no audit running, so the card must not
   claim one is.
 
+- **An execution that ended is not an executor that is temporarily idle
+  (`backend/execution_logger.py`, `backend/notifications/cards.py`).**
+  A card that reads 「⏸ 执行器暂时空闲（刚完成上一单元）」 is describing the
+  gap BETWEEN two units of work — the refiner rewrote the task list, the
+  executor has not picked up the next unit yet, and the next unit will
+  come. A run's terminal event is not that gap: nothing follows it until
+  a new run starts. The two were reported under one kind, so a finished
+  run rendered the handoff wording, and the clock that goes with it
+  started at the terminal event and was never stopped — the card claimed
+  an executor that had been waiting for its next unit for as long as the
+  card had been up.
+  **The terminal events have their own kind now** (`ended`), and a
+  finished run renders no activity line at all: there is no current task
+  to name, and the execution progress bar already says the run finished.
+  The handoff is untouched — the gap between two units of ONE run is
+  still a real gap, and the card still says "temporarily idle", with the
+  clock that tells the operator how long it has been waiting.
+  `current_activity` keeps its shape (`kind`, `started_at`, `task_id`,
+  `event`, `detail`), so the status endpoint reads it as it always did;
+  the notifier's watch fingerprint moves when a run ends, which is what
+  replaces the card that carried the wrong wording.
+
 - **The scheduler's read model and the plan's detail are no longer
   rebuilt by every poll that arrives while the state moves on
   (`backend/routes/scheduler.py`, `frontend/app.js`,

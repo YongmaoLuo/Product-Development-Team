@@ -338,6 +338,15 @@ def _activity_line(activity: Optional[Dict[str, Any]]) -> str:
     if not isinstance(activity, dict):
         return ""
     kind = str(activity.get("kind") or "")
+    if kind == "ended":
+        # The run is over, so there is no current task to name. The
+        # wording the between-units handoff uses ("temporarily idle")
+        # would be a lie here, and so would its clock: the clock starts
+        # at the terminal event and is never stopped, so a finished
+        # execution reads as an executor that has been waiting for its
+        # next unit for as long as the card has been up. The execution
+        # progress bar already says the run finished.
+        return ""
     base = _ACTIVITY_LABEL.get(kind)
     if base is None:
         if kind == "idle":
