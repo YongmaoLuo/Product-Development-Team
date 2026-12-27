@@ -11,6 +11,26 @@
 
 ### 新增
 
+- **卡片上的任务行说得出「它是什么时候结束的」—— 完成的与失败的都算
+  （`backend/notifications/cards.py`、`frontend/app.js`）。**
+  2026-12-27 操作者确认了「失败的验证点显示它属于哪一轮、是什么时候判出来的」
+  那一项之后，提了同一个要求：「不管是失败任务还是成功任务，都在后面加一下
+  具体的时间吧，这样也可以辅助用户去判断效率的问题」。
+  一行任务没有时间，就说不出来这件事花了多久；而**失败**的那一行恰恰是最需要
+  时间的。
+  卡片上三个任务区块现在都在标题后面印上任务的结束时间 —— 「📜 最近完成活动」、
+  「❌ 失败任务详情」与「⏭ 跳过的任务」—— 写成 `· MM-DD HH:MM`，时间是
+  **操作者自己的本地时间**（线上传的是 UTC，卡片上显示的是读者钟面上的时间）。
+  带上日期是因为一个计划常常跑过零点，只有 `HH:MM` 的话，昨天和今天分不开。
+  「📜 最近完成的 VP」那一行带的是与失败验证点那一行**同款**的后缀
+  （`round N · HH:MM 判`），而且是**同一个 helper** 算出来的 —— 两行于是
+  明明白白是同一种事实：这条结论有多新。
+  调度页面那块计划详情面板画的是同一份字段算出来的同一个时间；任务页上
+  「失败的任务 / 跳过的任务」那块面板也说得清任务是什么时候结束的。
+  **旧数据没有结束时间，而它们优雅降级**：没有 `end_ts` 的任务，那一行
+  **逐字不变** —— 不为它编一个时间出来；解析不了的戳按原文显示，而不是显示
+  一个**错的**时间。
+
 - **失败的验证点说得出「哪一轮判的、什么时候判的」
   （`backend/verification_executor.py`、`backend/routes/verification.py`、
   `backend/verification_persistence.py`、`backend/notifications/cards.py`、
@@ -2528,11 +2548,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3339`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3353`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3441`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3455`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

@@ -110,7 +110,13 @@ _FAILURE_REVIEW = "failure_review"
 # `frontend/index.html` 随之把缓存版本号前移到 ``?v=29``。按该 gate 的既定流程把
 # 这个版本号再前移一次——不是抄来的：``grep 'app.js?v=' frontend/index.html`` 读出
 # ``?v=29``。
-_APP_JS_VERSION = 29
+# 2026-12-27（卡片里的任务行带上完成/失败时间）：`frontend/app.js` 又改了（新增
+# `formatTaskClock()`，最近完成活动 / 跳过的任务 / 失败任务三处任务行各多一段本地
+# 时间 `MM-DD HH:MM`，失败任务与跳过任务的明细面板也带上任务的结束时间），浏览器
+# 必须拿到新文件，`frontend/index.html` 随之把缓存版本号前移到 ``?v=30``。按该 gate
+# 的既定流程把这个版本号再前移一次——不是抄来的：
+# ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=30``。
+_APP_JS_VERSION = 30
 
 
 # ---------------------------------------------------------------------------
