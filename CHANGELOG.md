@@ -243,6 +243,43 @@ and this project adheres to
 
 ### Fixed
 
+- **A plan that has ended is not still verifying, and its clock stops
+  (`backend/plan_state.py`, `backend/state_authority.py`,
+  `backend/plan_status.py`, `backend/routes/verification.py`,
+  `backend/routes/plans.py`).**
+  On 2026-12-27 two live plans carried one shape: the phase said
+  `failed` — the executor's provider chain had failed at 18:52 — and
+  the `plan_verification` row still said `running`, from a round that
+  was long gone. Every reader that repeated that row reported a
+  verification that was not there, and the plan's duration kept
+  growing for as long as anybody polled it, so the number on the card
+  stopped meaning anything.
+  **The write side closes the row, in the same transaction as the
+  phase.** Every path that writes a terminal phase goes through one
+  door — the state authority — and that door now closes a verification
+  row that still claims a live round: the verdict and the phase land
+  together or not at all, which is what the ending of a stage has
+  always promised. A plan that ended in failure closes its round as
+  `failed`; a plan that was stopped or put away closes it as
+  `loop_stopped`; the reason says which (`plan_failed`, `plan_stopped`,
+  `plan_archived`). The rule is closed in three places on purpose: a
+  transition that is not an ending (a re-queue, a move into the
+  verification sub-machine) closes nothing, a row that already carries
+  a verdict is left exactly as it is (the verification's own writers
+  own that verdict), and a round that is still in flight is never
+  closed by somebody else.
+  **The read side fixes the rows that are already stale on disk,**
+  without writing to the database: a plan in a terminal phase reports
+  the verdict its row should have carried — in the status endpoint's
+  top-level fields, in the nested `verification` section and in the
+  summary's `state.verification` block. The two sides use one rule, so
+  a read and a write cannot answer differently about one plan.
+  **And the clock stops.** `progress_view.runtime.elapsed_sec` is
+  measured against the moment the plan ended — the routing row's own
+  last-write stamp, carried by the snapshot as `terminal_at` — so a
+  plan that died two days ago reports the duration it took instead of
+  the time since the operator last looked at it. A plan that is still
+  in play keeps counting, exactly as before.
 - **A plan that stops or finishes edits the card it already has; only a
   plan that is started AGAIN gets a new card
   (`backend/notifications/feishu_notifier.py`).**
@@ -824,6 +861,39 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A plan in a terminal phase reports the verdict its verification row
+  should have carried, and a duration that has stopped
+  (`backend/plan_state.py`, `backend/state_authority.py`,
+  `backend/plan_status.py`, `backend/routes/verification.py`,
+  `backend/routes/plans.py`).**
+  Two judgments change here, and both are about what a reader is told
+  about a plan that has ended.
+  The first is the **verification verdict**. A plan whose phase is
+  terminal has ended, so a `plan_verification` row that still says
+  `running` is the half that is wrong. The vocabulary is one table
+  (`plan_state.TERMINAL_VERIFICATION_CLOSURES`): `completed` earns
+  `passed` (the plan reached it — that is what a passed round earns,
+  and the repository already settles it that way), `failed`,
+  `import_failed` and `postprocess_failed` earn `failed`, and
+  `stopped` and `archived` earn `loop_stopped` (the round was cut
+  short; it did not fail on its own merits). The reason says which:
+  `plan_completed`, `plan_failed`, `plan_import_failed`,
+  `plan_postprocess_failed`, `plan_stopped`, `plan_archived`. The
+  phases that are the verification's OWN endings (`verification_passed`,
+  `verification_loop_stopped`) and the phases that are not an ending at
+  all (`verification_failed`, `executing`, the re-queue) are not in
+  that table: the first two write their own verdict, and the others
+  close nothing.
+  The second is the **duration**. `progress_view.runtime.elapsed_sec`
+  used to be `now` minus `started_at` for every plan, forever, so the
+  duration of a plan that died two days ago kept growing and stopped
+  meaning anything. A plan in a terminal phase is now measured against
+  the moment it ended — `plan_status._frozen_now` reads the routing
+  row's last-write stamp (`terminal_at`) and measures against it — and
+  a plan that is still in play is measured against `now`, as before.
+  A terminal plan whose end cannot be read keeps the old behaviour: a
+  frozen duration is a claim about when the plan ended, and a claim
+  nobody can back is worse than a clock that ticks.
 - **Two commits with no common ancestor are an error state, not "unknown"
   (`backend/verification_round_scope.py`, `backend/verification_lineage.py`).**
   A round's change set answers "what changed since the previous round", and
@@ -3813,7 +3883,7 @@ half the readers never see.*
     `backend/routes/verification.py`, which explains why a phase reset must not
     clear the `verification` column, is not in the merged tree in its original
     wording. **Not restored verbatim**: the merged note
-    (`backend/routes/verification.py:573-577`) states the same rule — the
+    (`backend/routes/verification.py:578-582`) states the same rule — the
     column holds the frozen baseline, and a phase reset does not invalidate it
     — but a reader looking for the upstream sentence will not find it.
     **The element is still unrestored**: the upstream wording is not in the

@@ -1036,7 +1036,7 @@
       "file": "backend/plan_state.py",
       "id": "interview",
       "label": "需求澄清",
-      "line": 848,
+      "line": 949,
       "product_label": "需求澄清",
       "stage": "interview",
       "terminal": false
@@ -1047,7 +1047,7 @@
       "file": "backend/plan_state.py",
       "id": "interview_complete",
       "label": "需求完成",
-      "line": 849,
+      "line": 950,
       "product_label": "需求完成",
       "stage": "interview",
       "terminal": false
@@ -1058,7 +1058,7 @@
       "file": "backend/plan_state.py",
       "id": "prd_generation",
       "label": "PRD 生成",
-      "line": 850,
+      "line": 951,
       "product_label": "PRD 生成",
       "stage": "prd",
       "terminal": false
@@ -1069,7 +1069,7 @@
       "file": "backend/plan_state.py",
       "id": "prd_review",
       "label": "PRD 审阅",
-      "line": 851,
+      "line": 952,
       "product_label": "PRD 审阅",
       "stage": "prd",
       "terminal": false
@@ -1080,7 +1080,7 @@
       "file": "backend/plan_state.py",
       "id": "prd_refining",
       "label": "PRD 修订中",
-      "line": 852,
+      "line": 953,
       "product_label": "PRD 修订中",
       "stage": "prd",
       "terminal": false
@@ -1091,7 +1091,7 @@
       "file": "backend/plan_state.py",
       "id": "prd_approved",
       "label": "PRD 通过",
-      "line": 853,
+      "line": 954,
       "product_label": "PRD 通过",
       "stage": "prd",
       "terminal": false
@@ -1102,7 +1102,7 @@
       "file": "backend/plan_state.py",
       "id": "arch_generation",
       "label": "架构设计",
-      "line": 854,
+      "line": 955,
       "product_label": "架构设计",
       "stage": "arch",
       "terminal": false
@@ -1113,7 +1113,7 @@
       "file": "backend/plan_state.py",
       "id": "arch_review",
       "label": "架构审阅",
-      "line": 855,
+      "line": 956,
       "product_label": "架构审阅",
       "stage": "arch",
       "terminal": false
@@ -1124,7 +1124,7 @@
       "file": "backend/plan_state.py",
       "id": "arch_refining",
       "label": "架构修订中",
-      "line": 856,
+      "line": 957,
       "product_label": "架构修订中",
       "stage": "arch",
       "terminal": false
@@ -1135,7 +1135,7 @@
       "file": "backend/plan_state.py",
       "id": "arch_approved",
       "label": "架构通过",
-      "line": 857,
+      "line": 958,
       "product_label": "架构通过",
       "stage": "arch",
       "terminal": false
@@ -1146,7 +1146,7 @@
       "file": "backend/plan_state.py",
       "id": "test_generation",
       "label": "测试设计",
-      "line": 858,
+      "line": 959,
       "product_label": "测试设计",
       "stage": "test",
       "terminal": false
@@ -1157,7 +1157,7 @@
       "file": "backend/plan_state.py",
       "id": "test_review",
       "label": "测试审阅",
-      "line": 859,
+      "line": 960,
       "product_label": "测试审阅",
       "stage": "test",
       "terminal": false
@@ -1168,7 +1168,7 @@
       "file": "backend/plan_state.py",
       "id": "test_refining",
       "label": "测试修订中",
-      "line": 860,
+      "line": 961,
       "product_label": "测试修订中",
       "stage": "test",
       "terminal": false
@@ -1179,7 +1179,7 @@
       "file": "backend/plan_state.py",
       "id": "test_approved",
       "label": "测试通过",
-      "line": 861,
+      "line": 962,
       "product_label": "测试通过",
       "stage": "test",
       "terminal": false
@@ -1190,7 +1190,7 @@
       "file": "backend/plan_state.py",
       "id": "preflight_review",
       "label": "预检审阅",
-      "line": 862,
+      "line": 963,
       "product_label": "预检审阅",
       "stage": "tasks",
       "terminal": false
@@ -1201,7 +1201,7 @@
       "file": "backend/plan_state.py",
       "id": "tasks_generation",
       "label": "任务生成",
-      "line": 863,
+      "line": 964,
       "product_label": "任务生成",
       "stage": "tasks",
       "terminal": false
@@ -1212,7 +1212,7 @@
       "file": "backend/plan_state.py",
       "id": "verification_generation",
       "label": "验证任务生成",
-      "line": 864,
+      "line": 965,
       "product_label": "验证任务生成",
       "stage": "tasks",
       "terminal": false
@@ -1223,7 +1223,7 @@
       "file": "backend/plan_state.py",
       "id": "queued",
       "label": "排队中",
-      "line": 868,
+      "line": 969,
       "product_label": "排队中",
       "stage": "queue",
       "terminal": false
@@ -1234,7 +1234,7 @@
       "file": "backend/plan_state.py",
       "id": "executing",
       "label": "执行中",
-      "line": 872,
+      "line": 973,
       "product_label": "执行中",
       "stage": "execution",
       "terminal": false
@@ -1245,7 +1245,7 @@
       "file": "backend/plan_state.py",
       "id": "waiting_for_quota",
       "label": "等待配额",
-      "line": 875,
+      "line": 976,
       "product_label": "等待配额",
       "stage": "execution",
       "terminal": false
@@ -1256,7 +1256,7 @@
       "file": "backend/plan_state.py",
       "id": "verification_plan_review",
       "label": "计划书待审",
-      "line": 877,
+      "line": 978,
       "product_label": "计划书待审",
       "stage": "plan_review",
       "terminal": false
@@ -1267,7 +1267,7 @@
       "file": "backend/plan_state.py",
       "id": "verification",
       "label": "待验证",
-      "line": 878,
+      "line": 979,
       "product_label": "初次验证",
       "stage": "verification",
       "terminal": false
@@ -1278,7 +1278,7 @@
       "file": "backend/plan_state.py",
       "id": "verification_running",
       "label": "验证中",
-      "line": 879,
+      "line": 980,
       "product_label": "验证中",
       "stage": "verification",
       "terminal": false
@@ -1289,7 +1289,7 @@
       "file": "backend/plan_state.py",
       "id": "verify_first_pass",
       "label": "初次验证",
-      "line": 880,
+      "line": 981,
       "product_label": "初次验证",
       "stage": "verification",
       "terminal": false
@@ -1300,7 +1300,7 @@
       "file": "backend/plan_state.py",
       "id": "verify_recheck",
       "label": "重跑验证",
-      "line": 881,
+      "line": 982,
       "product_label": "重跑验证",
       "stage": "verification",
       "terminal": false
@@ -1311,7 +1311,7 @@
       "file": "backend/plan_state.py",
       "id": "verification_passed",
       "label": "验证通过",
-      "line": 882,
+      "line": 983,
       "product_label": "验证通过",
       "stage": "verification",
       "terminal": false
@@ -1322,7 +1322,7 @@
       "file": "backend/plan_state.py",
       "id": "verification_failed",
       "label": "验证失败",
-      "line": 883,
+      "line": 984,
       "product_label": "验证失败",
       "stage": "verification",
       "terminal": false
@@ -1333,7 +1333,7 @@
       "file": "backend/plan_state.py",
       "id": "verification_repairing",
       "label": "生成修复任务",
-      "line": 884,
+      "line": 985,
       "product_label": "生成修复任务",
       "stage": "verification",
       "terminal": false
@@ -1344,7 +1344,7 @@
       "file": "backend/plan_state.py",
       "id": "blocked_on_framework_fix",
       "label": "被框架缺陷阻塞",
-      "line": 926,
+      "line": 1027,
       "product_label": "被框架缺陷阻塞",
       "stage": "blocked",
       "terminal": false
@@ -1355,7 +1355,7 @@
       "file": "backend/plan_state.py",
       "id": "user_stopping",
       "label": "正在停止",
-      "line": 920,
+      "line": 1021,
       "product_label": "正在停止",
       "stage": "verification",
       "terminal": false
@@ -1366,7 +1366,7 @@
       "file": "backend/plan_state.py",
       "id": "verification_loop_stopped",
       "label": "循环停止",
-      "line": 885,
+      "line": 986,
       "product_label": "循环停止",
       "stage": "verification",
       "terminal": false
@@ -1377,7 +1377,7 @@
       "file": "backend/plan_state.py",
       "id": "import_failed",
       "label": "导入失败",
-      "line": 905,
+      "line": 1006,
       "product_label": "导入失败",
       "stage": "queue",
       "terminal": false
@@ -1388,7 +1388,7 @@
       "file": "backend/plan_state.py",
       "id": "completed",
       "label": "已完成",
-      "line": 907,
+      "line": 1008,
       "product_label": "已完成",
       "stage": "terminal",
       "terminal": true
@@ -1399,7 +1399,7 @@
       "file": "backend/plan_state.py",
       "id": "failed",
       "label": "失败",
-      "line": 908,
+      "line": 1009,
       "product_label": "失败",
       "stage": "terminal",
       "terminal": true
@@ -1410,7 +1410,7 @@
       "file": "backend/plan_state.py",
       "id": "stopped",
       "label": "已停止",
-      "line": 909,
+      "line": 1010,
       "product_label": "已停止",
       "stage": "terminal",
       "terminal": true
@@ -1421,7 +1421,7 @@
       "file": "backend/plan_state.py",
       "id": "archived",
       "label": "已归档",
-      "line": 915,
+      "line": 1016,
       "product_label": "已归档",
       "stage": "terminal",
       "terminal": true
@@ -1432,7 +1432,7 @@
       "file": "backend/plan_state.py",
       "id": "post_processing",
       "label": "收尾中",
-      "line": 896,
+      "line": 997,
       "product_label": "收尾中",
       "stage": "postprocess",
       "terminal": false
@@ -1443,7 +1443,7 @@
       "file": "backend/plan_state.py",
       "id": "postprocess_failed",
       "label": "收尾失败",
-      "line": 897,
+      "line": 998,
       "product_label": "收尾失败",
       "stage": "postprocess",
       "terminal": false
@@ -1454,7 +1454,7 @@
     "base_drift.py": "8334ead33e1bc69b4bfca8dcdaff6ef1259b9557d84f76fca3aec8ae5a20d17c",
     "engine.py": "352cbf5cd91151c0497cce44cb5e9eb1fcb3abb1f102dbd500885db386b6aa8d",
     "plan_scheduler/capacity.py": "4501ca4d4c2db9035a8b468c2778ae35ed3402fab0fac6ae61c3ead30f688cf1",
-    "plan_state.py": "3b062da88fdbc00110f756eab3aba487d448afd41642b246e515b898383ecc98",
+    "plan_state.py": "784686eb4ac7f52fdb8034931ab57b11b3a9ed9045fceb585bb7b603a39028af",
     "provider_concurrency.py": "90175ae23cf632765c4fd613170a6dfe3c486c5ae5cba1ccbf935b66b2b9fec3"
   },
   "stage_edges": [

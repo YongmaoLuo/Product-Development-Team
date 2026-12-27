@@ -109,7 +109,8 @@ from plan_artifacts import (
 #: The one phase-label table.  Every phase that is shown to a human is
 #: translated here and nowhere else, so a card and a page cannot end up
 #: calling the same phase two different names.
-from plan_state import phase_label
+from plan_lifecycle import TERMINAL_PHASES as LIFECYCLE_TERMINAL_PHASES
+from plan_state import normalized_verification_verdict, phase_label
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +486,19 @@ class PlanStatus:
     #: newer one.
     generated_at: str = ""
 
+    #: **When the plan ended** — the routing row's own last-write stamp,
+    #: carried only while the plan sits in a terminal phase.
+    #:
+    #: It is what makes the plan's clock stop: a plan that has ended
+    #: reports the duration it took, not the time since the operator
+    #: last looked at it.  Without it the duration of a plan that died
+    #: two days ago keeps growing for as long as anybody polls it, and
+    #: the number stops meaning anything.
+    #:
+    #: Empty for a plan that is still in play: there is no end to
+    #: measure against yet.
+    terminal_at: str = ""
+
     #: ``plan_verification`` row.
     verification_status: str = ""
     verification_round: int = 0
@@ -559,6 +573,7 @@ class PlanStatus:
             "epoch": self.epoch,
             "executor": self.executor.to_dict() if self.executor else None,
             "generated_at": self.generated_at,
+            "terminal_at": self.terminal_at,
             "verification_status": self.verification_status,
             "verification_round": self.verification_round,
             "verification_max_rounds": self.verification_max_rounds,
@@ -630,6 +645,7 @@ def from_payload(payload: Mapping[str, Any]) -> PlanStatus:
             if isinstance(executor, Mapping) else None
         ),
         generated_at=str(payload.get("generated_at") or ""),
+        terminal_at=str(payload.get("terminal_at") or ""),
         verification_status=str(payload.get("verification_status") or ""),
         verification_round=_int(payload.get("verification_round")),
         verification_max_rounds=_int(payload.get("verification_max_rounds")),
@@ -2096,6 +2112,43 @@ def build_plan_status(
         )
         current_activity = None
 
+    # 2026-11-13 (process facts first): the verification round runs
+    # in a child process, so "is a round outstanding?" is answered by
+    # the process — the handle's ``poll()`` — and not by a status
+    # string that was copied out of an earlier moment.  A plan whose
+    # worker has exited is not in flight, whatever the string says.
+    #
+    # It is read ONCE here, because two readers of the same snapshot
+    # must not see two different answers: the normalisation below asks
+    # whether a round is still live, and the snapshot reports the same
+    # answer.
+    verification_in_flight = _server._plan_verification_in_flight(plan_id)
+
+    # The read side of "an ended plan is not still verifying".
+    #
+    # A plan whose phase is terminal has ended; a verification row that
+    # still says ``running`` is the half that is wrong, and every
+    # reader that repeats it reports a round that is not there.  The
+    # write side closes that row (see ``state_authority``); this is
+    # the half that fixes the rows that are ALREADY stale on disk,
+    # without anybody writing to the database.
+    #
+    # The rule is the same one the writer uses, so a read and a write
+    # cannot answer differently about one plan.
+    v_status, v_stop = normalized_verification_verdict(
+        phase,
+        v_status,
+        v_stop,
+        verification_in_flight=verification_in_flight,
+    )
+
+    # When the plan ended.  The routing row's own last-write stamp, and
+    # only while the plan sits in a terminal phase: a plan that is still
+    # in play has no end to measure its clock against.
+    terminal_at = ""
+    if phase in LIFECYCLE_TERMINAL_PHASES and route:
+        terminal_at = str(route.get("updated_at") or "")
+
     status_snapshot = PlanStatus(
         plan_id=plan_id,
         phase=phase,
@@ -2104,17 +2157,13 @@ def build_plan_status(
         epoch=_snapshot_epoch(ownership),
         executor=_executor_view(ownership),
         generated_at=_now_iso(),
+        terminal_at=terminal_at,
         verification_status=v_status,
         verification_round=v_round,
         verification_max_rounds=v_max,
         verification_stop_reason=v_stop,
         execution_in_flight=_server._plan_execution_in_flight(plan_id),
-        # 2026-11-13 (process facts first): the verification round runs
-        # in a child process, so "is a round outstanding?" is answered by
-        # the process — the handle's ``poll()`` — and not by a status
-        # string that was copied out of an earlier moment.  A plan whose
-        # worker has exited is not in flight, whatever the string says.
-        verification_in_flight=_server._plan_verification_in_flight(plan_id),
+        verification_in_flight=verification_in_flight,
         tasks=_task_counts(rows, _read_disk_task_ids(plan_id)),
         current_task=current_task,
         next_task=next_task,
@@ -2562,6 +2611,23 @@ RENDER_VIEWS = ("plan", "execution", "verification", "state")
 #: The facts each view publishes beyond the envelope.
 _VIEW_FACTS: Dict[str, Tuple[str, ...]] = {
     "plan": (
+        # When the plan ended, for a plan that has ended.
+        #
+        # It is a **view fact** and not an envelope field, and the
+        # difference is a contract.  The envelope is in EVERY answer,
+        # and two of those answers publish a **closed** key set: the
+        # verification status endpoint and the execution status
+        # endpoint each pin their published shape, key for key.  A
+        # field in the envelope grows those answers, and growing a
+        # published shape is not this change's business — the end
+        # stamp rides only in the view that carries the plan's clock.
+        #
+        # The plan view is that view, and its answer is the open one:
+        # its legacy keys are pinned (a key that disappears breaks a
+        # reader), its key set is not (a key that appears is additive).
+        # So the plan's status endpoint publishes the moment the plan
+        # ended, and the clock that is measured against it stops.
+        "terminal_at",
         "verification_status",
         "verification_round",
         "verification_max_rounds",
@@ -3182,6 +3248,48 @@ def _recent_activity_views(progress: Any) -> Tuple[RecentActivityView, ...]:
     return tuple(items[:RECENT_ACTIVITY_LIMIT])
 
 
+#: The keys that carry the moment a plan ENDED.  The snapshot's own
+#: ``terminal_at`` is the one that matters; the spellings below are
+#: what a caller that assembled its own snapshot may hand over.
+_TERMINAL_AT_KEYS = ("terminal_at", "ended_at")
+
+
+def _frozen_now(
+    status: Any,
+    progress: Any,
+    now: Optional[float],
+) -> Optional[float]:
+    """The moment the plan's clock is measured against.
+
+    A plan that has ended has a clock that **stopped**.  The duration
+    it reports is the duration it took — not the time since the
+    operator last looked at it — so the clock is measured against the
+    moment the plan ended (the routing row's own last-write stamp,
+    carried by the snapshot as ``terminal_at``) instead of against
+    ``now``.
+
+    A plan that is still in play keeps today's behaviour: its clock is
+    measured against ``now``, and it keeps counting.
+
+    A terminal plan whose end cannot be read is measured against
+    ``now`` — the clock keeps counting.  That is the old behaviour and
+    the safe one: a frozen duration is a claim about when the plan
+    ended, and a claim nobody can back is worse than a clock that
+    ticks.
+    """
+    phase = _norm(
+        _lookup(status, "phase") or _lookup(status, "current_phase")
+    )
+    if phase not in LIFECYCLE_TERMINAL_PHASES:
+        return now
+    stamp = _first_epoch(status, _TERMINAL_AT_KEYS)
+    if stamp is None:
+        stamp = _first_epoch(_mapping(progress), _TERMINAL_AT_KEYS)
+    if stamp is None:
+        return now
+    return stamp
+
+
 def _plan_clock_seconds(
     status: Any,
     progress: Any,
@@ -3202,12 +3310,19 @@ def _plan_clock_seconds(
 
     1. an explicit plan-clock duration (``running_sec`` and its
        spellings);
-    2. the plan clock's origin (``started_at``), read against ``now``;
+    2. the plan clock's origin (``started_at``), read against the
+       moment the clock is measured against;
     3. a **positive** slot clock — the one case in which the slot clock
        is evidence of anything: the scheduler holding a slot for a plan
        means the plan has run.  A slot clock of ``0`` is ambiguous (a
        restart resets it), so it is not evidence and is not read.
+
+    The moment the clock is measured against is **not always ``now``**:
+    a plan that has ended is measured against the moment it ended
+    (:func:`_frozen_now`), so its duration stops growing instead of
+    counting the days since the operator last looked at it.
     """
+    now = _frozen_now(status, progress, now)
     progress_map = _mapping(progress)
     runtime_map = _mapping(progress_map.get("runtime"))
     holders = (

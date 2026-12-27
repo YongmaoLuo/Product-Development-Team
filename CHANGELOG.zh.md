@@ -173,6 +173,32 @@
 
 ### 修复
 
+- **结束的计划不是还在验证，而它的计时器会停
+  （`backend/plan_state.py`、`backend/state_authority.py`、
+  `backend/plan_status.py`、`backend/routes/verification.py`、
+  `backend/routes/plans.py`）。**
+  2026-12-27，两条线上计划带着同一个形状：相位写着 `failed` ——
+  执行器的 provider 链在 18:52 挂了 —— 而 `plan_verification` 那一行
+  还写着 `running`，来自早就没了的一轮。于是每个照抄那一行的读者都在
+  报一轮并不存在的验证；而这条计划的时长只要有人轮询就一直涨，卡片上
+  那个数字于是不再说明任何事。
+  **写侧把那一行收掉，与相位在同一个事务里落地。** 所有写终态相位的
+  路径都走同一扇门 —— 状态权威 —— 而那扇门现在会收掉一行仍在声称
+  「有一轮活着」的验证行：裁决与相位要么一起落地、要么一起不落地，
+  这正是阶段收尾一直承诺的事。以失败结束的计划把它那一轮收成
+  `failed`；被停下或被收起来的计划收成 `loop_stopped`；停止原因说的是
+  哪一种（`plan_failed`、`plan_stopped`、`plan_archived`）。这条规则在
+  三个地方刻意关死：不是结局的转移（重新排队、进入验证子机器）什么也
+  不收；已经带着裁决的行原封不动（那个裁决归验证自己的写者管）；还在
+  飞的那一轮绝不由别人替它收尾。
+  **读侧修好盘上已经陈旧的行，** 不写数据库：处于终态相位的计划报出
+  它那一行本该带的裁决 —— 状态接口的顶层字段、嵌套的 `verification`
+  段，以及摘要里的 `state.verification` 块。两侧用同一条规则，所以一次
+  读与一次写不会对同一条计划说出两个答案。
+  **而且计时器会停。** `progress_view.runtime.elapsed_sec` 现在是拿
+  「计划结束的那一刻」量的 —— 路由行自己的最后写入戳，由快照以
+  `terminal_at` 带出来 —— 于是两天前挂掉的计划报出的是它花掉的时长，
+  而不是操作者上次看它之后过去了多久。还在进行中的计划照旧继续走表。
 - **计划停下来或者跑完，改的是它已经有的那张卡；只有**重新启动**的计划才
   弹新卡（`backend/notifications/feishu_notifier.py`）。**
   2026-12-27 操作员看着聊天说：「如果说某个plan停止了，它也会弹个新卡片。
@@ -584,6 +610,34 @@
 
 ### 判定语义变更
 
+- **处于终态相位的计划，报出它那一行本该带的裁决，以及一个已经停下的
+  时长（`backend/plan_state.py`、`backend/state_authority.py`、
+  `backend/plan_status.py`、`backend/routes/verification.py`、
+  `backend/routes/plans.py`）。**
+  这里改了两处判定，两处都是关于「读者被告知了一条已经结束的计划什么
+  样子」。
+  第一处是**验证裁决**。相位处于终态的计划已经结束，所以一行仍然写着
+  `running` 的 `plan_verification` 是错的那一半。词表只有一张表
+  （`plan_state.TERMINAL_VERIFICATION_CLOSURES`）：`completed` 挣到
+  `passed`（计划走到了那里 —— 那正是通过的轮次挣来的东西，而仓储早
+  就按这个说法收尾）；`failed`、`import_failed`、`postprocess_failed`
+  挣到 `failed`；`stopped` 与 `archived` 挣到 `loop_stopped`（这一轮
+  是被截断的，它没有在自己的账上失败）。停止原因说的是哪一种：
+  `plan_completed`、`plan_failed`、`plan_import_failed`、
+  `plan_postprocess_failed`、`plan_stopped`、`plan_archived`。那些
+  **就是**验证自己的结局的相位（`verification_passed`、
+  `verification_loop_stopped`），以及那些根本不是结局的相位
+  （`verification_failed`、`executing`、重新排队）都不在那张表里：前两
+  个写下自己的裁决，后面的什么也不收。
+  第二处是**时长**。`progress_view.runtime.elapsed_sec` 此前对每一条
+  计划都是 `now` 减 `started_at`，永远算下去，于是两天前挂掉的计划的
+  时长一直涨，涨到不再说明任何事。处于终态相位的计划现在拿「它结束
+  的那一刻」来量 —— `plan_status._frozen_now` 读路由行自己的最后写入
+  戳（`terminal_at`），并拿它当量尺 —— 而还在进行中的计划照旧拿
+  `now` 量，与从前一样。
+  读不出「结束那一刻」的终态计划保持旧行为：冻结的时长是一个关于
+  「计划何时结束」的说法，而没人能背书的说法，比一个还在走的计时器更
+  糟。
 - **两个没有共同祖先的 commit 是错误状态，不是「未知」
   （`backend/verification_round_scope.py`、`backend/verification_lineage.py`）。**
   一轮的变更集回答的是「相对上一轮改了什么」，而这件事只有两棵树同源时才
@@ -2676,7 +2730,7 @@
     `backend/state_machine/repositories/routing_repository.py:862` 与 `:909`。
   - *上游侧 ——* `backend/routes/verification.py` 里 2026-11-04 那十行理由（解释
     相位重置为什么不能清 `verification` 列）没有以原文形态进树。**不逐字恢复**：
-    合并后的注记（`backend/routes/verification.py:573-577`）陈述的是同一条规则
+    合并后的注记（`backend/routes/verification.py:578-582`）陈述的是同一条规则
     —— 这一列装的是冻结基线，而相位重置并不作废它 —— 但想找上游那句话的读者
     找不到它。**元素仍未恢复**：树里没有上游那句原文，只有陈述同一条规则的
     合并后注记。

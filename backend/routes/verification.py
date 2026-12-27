@@ -70,6 +70,11 @@ from verification_buckets import (
 # 不变，但「这个文件叫什么」不再有两份抄写）。
 from plan_artifacts import BRANCH_VERIFICATION, MACHINE_PLAN_FILENAME, detect
 
+# 2026-12-27: 「结束的计划不是还在验证」——读侧的那一半。写侧在
+# ``state_authority``，读侧在 ``plan_state`` 的这一份纯规则里；两边用的是
+# 同一份规则，所以一次读与一次写不会对同一条计划说出两个答案。
+from plan_state import normalized_verification_verdict
+
 # 2026-12-26: 裁决表里那两个字段名 —— 从**写侧**借，不在这里写第二遍
 # （字段名漂一次，写侧盖了戳、读侧认不出来，失败 VP 的轮次与判定时间就
 # 凭空消失）。执行器不 import ``server``，所以这里模块级导入不会闭环。
@@ -6711,6 +6716,19 @@ def _verification_progress_body(
             and route.get("current_phase") == "verification_running"
         ):
             verification_status = "running"
+        # The read side of "an ended plan is not still verifying": a
+        # plan whose phase is terminal has ended, so a row that still
+        # says "running" is the half that is wrong.  The rule is the
+        # one the writer uses (see ``plan_state``), so a read and a
+        # write cannot answer differently about one plan.
+        verification_status, stop_reason = normalized_verification_verdict(
+            str((route or {}).get("current_phase") or ""),
+            verification_status,
+            stop_reason,
+            verification_in_flight=_server._plan_verification_in_flight(
+                plan_id
+            ),
+        )
     else:
         try:
             ps = _server.PlanState(plan_dir)
