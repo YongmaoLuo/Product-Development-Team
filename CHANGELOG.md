@@ -243,6 +243,36 @@ and this project adheres to
 
 ### Fixed
 
+- **A plan that stops or finishes edits the card it already has; only a
+  plan that is started AGAIN gets a new card
+  (`backend/notifications/feishu_notifier.py`).**
+  On 2026-12-27 the operator, looking at the chat: *"如果说某个plan停止了，
+  它也会弹个新卡片。但是我不太希望它弹个新卡片。但如果它重新启动了，我倒
+  希望它弹个新卡片。这样的话就可以保证我在最下面就可以刷到正在运行的plan"*
+  — a plan that stops popped a NEW card, and the operator did not want
+  that; but a plan that is started again should pop one, so that the
+  plan that is RUNNING is the one at the bottom of the chat.
+  A terminal phase used to **rotate** the card: the persisted message
+  ids were cleared, so the next push took the "no message id yet"
+  branch and sent a fresh message at the bottom of the chat.
+  **A terminal phase no longer rotates anything.** It records the
+  ending (`last_terminal_phase`), and the card that is already in the
+  chat is edited in place with the terminal state (`update_message`,
+  and the Telegram mirror edits the message it already has). The card
+  keeps the place it has, and the chat gets no second card.
+  **Only a restart earns a new card.** The record of the ending is
+  what tells the two apart: the exec watch sees a changed
+  `started_at` and rotates the card only when the previous run really
+  ENDED (`completed` / `failed` / `stopped` / `postprocess_failed` /
+  `archived`) — a repair round after `verification_failed` is the same
+  work continuing, so it keeps the card.
+  **A terminal card is no longer swallowed by the throttle.** The
+  rotation used to be a bypass, and it is not any more, so a terminal
+  update that lands inside the min-interval window is **deferred**
+  (`pending_kinds` / `pending_phase`) and delivered on a later tick —
+  it is never dropped, and what is delivered is an edit of the card
+  that is already there, not a second card.
+
 - **The card names the merge audit while the merge audit is running
   (`backend/verification_agent.py`, `backend/routes/verification.py`).**
   On 2026-12-27 a HITL plan's verification round sat in the merge audit

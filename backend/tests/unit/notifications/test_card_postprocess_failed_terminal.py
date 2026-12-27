@@ -1,4 +1,4 @@
-"""收尾失败（``postprocess_failed``）必须出现在飞书卡片上。
+"""收尾失败（``postprocess_failed``）必须出现在飞书卡片上 —— 改旧卡，不弹新卡。
 
 事故
 ----
@@ -8,29 +8,44 @@
 * 23:25:18 与 23:25:33 各推过一张 ``post_processing`` 的卡；
 * 7 秒后 ``postprocess_failed`` 的相位事件到达，被 min_interval（60 s）
   的节流跳过；
-* 该相位**不在** ``TERMINAL_PHASES`` 里，所以
-  ``_maybe_rotate_card_for_terminal`` 不会为它开 bypass —— 跳过分支
-  当时是一个裸 return，那一版卡片永远补不回来。
+* 该相位**不在** ``TERMINAL_PHASES`` 里，所以当时没有任何东西为它开
+  bypass —— 跳过分支当时是一个裸 return，那一版卡片永远补不回来。
 
-对照：2026-11-30 09:22 同一个计划再次进入 ``postprocess_failed`` 时
-（距上次推送已经很久，节流窗口早过了），卡片就正常推出了 ——
-所以问题只出在「节流窗口内的终态事件」。
-
-修法
-----
+修法（第一版，2026-11-30）
+--------------------------
 ``postprocess_failed`` 进 ``TERMINAL_PHASES``（通知层一份、
 ``routes.plans`` 一份，两边相等由既有的 pin 测试钉住）。终态相位会
 旋转卡片（清掉 message id，于是下一次推送走「还没有 message id」
 那条路，发一张**新卡**），而旋转同时就是一次 bypass —— 失败卡立刻
 出，不被 60 s 节流挡住。
 
+规则变了（2026-12-27）
+---------------------
+操作员的要求：「某个plan停止了……我不太希望它弹个新卡片；但如果它
+重新启动了，我倒希望它弹个新卡片。」
+
+所以终态**不再旋转卡片**了：终态相位只**记下**这次结束
+（``last_terminal_phase``），卡还是原来那张卡，终态写进那张卡里
+（``update_message``），聊天里不再多出一张卡。只有**重新启动**才
+发新卡 —— 见 ``_maybe_rotate_card_for_restart`` 与
+``test_card_new_message_on_restart.py``。
+
+于是在节流窗口里的终态事件，走的是**延后**那条路（2026-11-30 的
+修法：跳过分支不再丢弃，而是把事件种类与相位记在计划的卡片状态上，
+worker 每个 tick 在窗口到期后补推一次）：补推改的是**旧卡**，不是
+新卡 —— 一张被压住的卡是晚到的卡，不是丢掉的卡，更不是第二张卡。
+
 这里钉住的是：
 
 * ``postprocess_failed`` 在终态集合里；
-* 落在节流窗口内的 ``postprocess_failed`` 事件**立刻**推出卡片，而且
-  推的是一张**新卡**（不是改旧卡）；
-* 对照组：非终态相位落在窗口内依旧被挡住 —— bypass 来自旋转，不是
-  把闸门拆了。
+* 落在节流窗口内的 ``postprocess_failed`` 事件**不会丢**：它被记下来，
+  窗口一过就补推，补推的是**改旧卡**（``update_message``），不是
+  发新卡；
+* 终态的结束被记下来了 —— 续跑（``postprocess_failed`` →
+  ``post_processing``）之后再次收尾失败，仍然被记成一次新的结束，
+  而重启旋转读的就是这份记录；
+* 对照组：非终态相位落在窗口内依旧被挡住（bypass 只属于
+  ``KIND_PLAN_CLOSED`` / ``plan_restarted`` / ``stale_refresh``）。
 
 没有真实网络调用：飞书客户端、卡片重建都被替换掉。
 """
@@ -135,8 +150,9 @@ def _finishing_card(tmp_path: Path) -> None:
 def test_postprocess_failed_is_a_terminal_phase() -> None:
     """收尾失败是收尾阶段的**结束**，它必须落在终态集合里。
 
-    终态相位会旋转卡片（清掉 message id，发一张新卡），旋转同时
-    就是一次 bypass（推送不等节流窗口）。
+    终态相位不再旋转卡片了，但它**记下**这次结束 —— 而重启旋转读的
+    就是这份记录：没有它，一次「停掉之后再启动」会被当成内部重发，
+    正在跑的计划就会顶着上一轮那张卡。
     """
     assert "postprocess_failed" in TERMINAL_PHASES, (
         f"postprocess_failed must be a terminal phase, got {TERMINAL_PHASES}"
@@ -166,12 +182,16 @@ def test_the_two_terminal_phase_sets_still_agree() -> None:
 def test_the_postprocess_failed_card_is_not_swallowed_by_the_min_interval(
     tmp_path, monkeypatch,
 ) -> None:
-    """失败卡必须**立刻**出 —— 事故就出在这个窗口里。
+    """失败卡不能丢 —— 晚到可以，丢掉不行。
 
     计划刚推过「收尾中」的卡片（``last_push_ts`` 是现在），收尾失败
-    的相位事件落在 min_interval（这里设成 1 小时）窗口之内。旋转是
-    bypass，所以这张「收尾失败」的新卡立刻推出，而不是等窗口过去
-    —— 而且窗口过去也不会有第二个事件来救它。
+    的相位事件落在 min_interval（这里设成 1 小时）窗口之内。终态相位
+    不再是 bypass（2026-12-27），所以闸门把它**延后**：事件种类与相位
+    被记在计划的卡片状态上，窗口一过 worker 就补推一次 —— 不需要任何
+    新事件。
+
+    补推改的是**旧卡**：收尾失败写进「收尾中」那张卡里，聊天里不再
+    多出一张卡。
     """
     monkeypatch.setenv("PDT_PLANS_DIR", str(tmp_path))
     notifier = FeishuNotifier(
@@ -191,16 +211,29 @@ def test_the_postprocess_failed_card_is_not_swallowed_by_the_min_interval(
     notifier._drain_and_push()
 
     client = notifier._client
-    assert len(client.sent) == 1, (
-        "the 收尾失败 card must not wait for the min-interval window"
+    # 窗口之内不推 —— 节流依旧是节流。
+    assert client.sent == []
+    assert client.updated == []
+    # 但它被记下来了，不是凭空消失。
+    state = notifier._states[PLAN_ID]
+    assert state.pending_kinds == [KIND_PLAN_PHASE_CHANGED]
+    assert state.pending_phase == "postprocess_failed"
+
+    # 窗口过去 —— 补推一次，不需要新事件。
+    state.last_push_ts = time.time() - 3601.0
+    notifier._flush_deferred()
+
+    assert client.updated == ["om_old"], (
+        "the 收尾失败 card must patch the 收尾中 card that is already "
+        "in the chat"
     )
-    assert client.updated == [], (
-        "the card must be a NEW card at the bottom of the chat, "
-        "not an edit of the 收尾中 one"
+    assert client.sent == [], (
+        "a throttled terminal update must never cost a second card"
     )
-    assert notifier._states[PLAN_ID].message_id == "om_new"
+    # 卡片还是原来那张。
+    assert notifier._states[PLAN_ID].message_id == "om_old"
     # 终态相位被记下来了 —— 续跑（postprocess_failed → post_processing）
-    # 之后再次收尾失败，仍然会旋转出自己的一张卡。
+    # 之后再次收尾失败，仍然会被记成一次新的结束。
     assert notifier._states[PLAN_ID].last_terminal_phase == "postprocess_failed"
     assert _read_state(tmp_path)["last_terminal_phase"] == "postprocess_failed"
 
@@ -208,10 +241,9 @@ def test_the_postprocess_failed_card_is_not_swallowed_by_the_min_interval(
 def test_a_non_terminal_phase_is_still_gated(
     tmp_path, monkeypatch,
 ) -> None:
-    """对照组：bypass 来自**旋转**，不是把闸门拆了。
+    """对照组：闸门依旧是闸门。
 
-    没有终态相位就没有旋转，没有旋转就要受节流管 —— 窗口内的更新
-    依旧被挡住（它会被**延后**，见
+    非终态相位落在窗口内依旧被挡住（它会被**延后**，见
     ``test_deferred_push_after_gate.py``，但不会立刻推）。
     """
     monkeypatch.setenv("PDT_PLANS_DIR", str(tmp_path))
