@@ -280,7 +280,9 @@ from verification_round_scope import (  # noqa: E402
     load_round_scope,
     load_round_scopes,
     normalise_prefix,
+    read_scope_document,
     record_round_scope,
+    write_scope_document,
 )
 # 2026-12-28（范围自愈）：失败判断时把失败证据点名、却不在 ``covers_paths``
 # 里的仓库文件补进该验证点的范围（只加不减）。见
@@ -7470,6 +7472,277 @@ def _ci_runner_kwargs(
     kwargs["round_no"] = round_no
     return kwargs
 
+
+# ---------------------------------------------------------------------------
+# The round-start preflight — the entry the loop and the executor share
+# (2026-12-28, P7)
+# ---------------------------------------------------------------------------
+#
+# The preflight used to live only inside the executor: the loop had
+# already written the round number, already started the worker and
+# already said "this round started" before anybody asked whether the
+# branch was even fit to verify.  A round that the preflight refuses
+# had therefore already produced a round number, a worker and a
+# ``verification_round_started`` fact — noise about a round that never
+# measured anything.
+#
+# The check itself is now run at the loop's **decision point**: after
+# the round lease, before the round number is written, before the worker
+# is started.  That means the check has to be callable from two places —
+# the loop's decision point and the executor's own entry — and it has
+# to run **once**: the round is measured in a child process, so a check
+# that ran in both would merge the base twice, and the second merge
+# would move the tree under the round's own feet (the accident of
+# 2026-12-27, defect 4).
+#
+# The "once" is kept by a **per-round marker**: the loop's decision
+# point writes it, the executor's entry reads it, and the check itself
+# is skipped when the marker says this round already had it.
+
+#: The key under which a round's scope record says that this round's
+#: preflight has already run.
+#:
+#: The scope record is the one per-round artefact both processes can
+#: see: the parent writes the marker into the round **instance**'s
+#: record, the child reads it back.  It is written into the instance
+#: record (not beside it) so that it is keyed by the round's identity:
+#: the round number repeats, the instance number does not.
+ROUND_PREFLIGHT_MARKER_KEY = "base_drift_preflight"
+
+
+def round_preflight_marker(
+    plan_dir: Any, round_instance: int,
+) -> Optional[Dict[str, Any]]:
+    """The marker the loop's decision point left for this round.
+
+    ``None`` means "this round's preflight has not run yet" — which is
+    the answer that lets the executor's entry do the check itself.
+
+    A marker that cannot be read is no marker: the check runs, which is
+    the same answer the round would have got before the marker existed.
+    """
+    instance = int(round_instance or 0)
+    if instance <= 0:
+        return None
+    try:
+        instances = load_round_instances(plan_dir)
+    except Exception:  # noqa: BLE001 — a marker that cannot be read is no marker
+        return None
+    record = instances.get(instance)
+    if not isinstance(record, dict):
+        return None
+    marker = record.get(ROUND_PREFLIGHT_MARKER_KEY)
+    return marker if isinstance(marker, dict) else None
+
+
+def mark_round_preflight_done(
+    plan_dir: Any, round_instance: int, **info: Any,
+) -> bool:
+    """Say that this round's preflight has already run.
+
+    Best-effort: the marker is an optimisation of *where* the check
+    runs, never a gate.  A marker that cannot be written means the
+    executor's entry runs the check itself — the same answer the round
+    got before the marker existed.
+
+    The marker is written **into the round instance's own record**,
+    and only when that record is already there: a scope document that
+    does not hold this instance is not this round's document, and
+    replacing it would throw somebody else's round history away.
+    """
+    instance = int(round_instance or 0)
+    if instance <= 0:
+        return False
+    try:
+        document = read_scope_document(plan_dir)
+        instances = document.get("instances")
+        if not isinstance(instances, dict):
+            return False
+        key = str(instance)
+        record = instances.get(key)
+        if not isinstance(record, dict):
+            return False
+        merged = dict(record)
+        merged[ROUND_PREFLIGHT_MARKER_KEY] = dict(info, ran=True)
+        instances[key] = merged
+        write_scope_document(plan_dir, document)
+        return True
+    except Exception as exc:  # noqa: BLE001 — the marker never blocks a round
+        logger.warning(
+            "[base_drift] the round's preflight marker could not be "
+            "written (instance=%s): %s", instance, exc,
+        )
+        return False
+
+
+def clear_round_preflight_marker(
+    plan_dir: Any, round_instance: int,
+) -> bool:
+    """Take the round's preflight marker back.
+
+    The marker says one thing: **this round's preflight already ran, so
+    the round may go on**.  A round the preflight *refused* never went
+    on — so the marker must not stand for it.  A marker left behind by a
+    refused round would tell a later round that continues the same
+    instance that the check had already run, and that later round would
+    skip it — including the **lineage** check, which is the one that says
+    "this tree is not a tree anybody meant to verify".
+
+    Best-effort, like the marker itself: a marker that cannot be taken
+    back is a warning, never an exception.
+    """
+    instance = int(round_instance or 0)
+    if instance <= 0:
+        return False
+    try:
+        document = read_scope_document(plan_dir)
+        instances = document.get("instances")
+        if not isinstance(instances, dict):
+            return False
+        key = str(instance)
+        record = instances.get(key)
+        if not isinstance(record, dict):
+            return False
+        if ROUND_PREFLIGHT_MARKER_KEY not in record:
+            return False
+        merged = dict(record)
+        merged.pop(ROUND_PREFLIGHT_MARKER_KEY, None)
+        instances[key] = merged
+        write_scope_document(plan_dir, document)
+        return True
+    except Exception as exc:  # noqa: BLE001 — the marker never blocks a round
+        logger.warning(
+            "[base_drift] the round's preflight marker could not be "
+            "cleared (instance=%s): %s", instance, exc,
+        )
+        return False
+
+
+def run_base_drift_preflight(
+    agent: Any, *, merge_base: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """The round-start preflight — the entry the loop and the executor share.
+
+    Returns the BLOCKED report when the round must not start, or
+    ``None`` when the round may go on.
+
+    ``agent`` is the :class:`Orchestrator` the check runs against: it
+    owns the plan directory, the tree and the event log the check
+    writes into.  The loop's decision point passes the agent it holds;
+    the executor's entry passes ``self``.
+
+    **The check runs once per round.**  The **loop's decision point**
+    runs it — before the round number is written, before the worker is
+    started — and leaves a marker on the round's scope record.  The
+    **executor's entry** (:meth:`Orchestrator._run_base_drift_preflight`)
+    reads that marker and does not run the check a second time: the
+    round is measured in a child process, and a check that ran in both
+    would merge the base twice — the second merge moving the tree under
+    the round's own feet.
+
+    Never raises.  A check that breaks the round it runs in is worse
+    than no check at all — a broken check is reported and the round
+    continues.  The **lineage** check is the one exception: it is not
+    inside that ``except``, because "the tree is not a tree anybody
+    meant to verify" is a fact about the tree, not a broken check.
+    """
+    # 血统自检在**最前面**：这一轮要验的树必须是从基线派生的。
+    # 它不进下面那个 ``except Exception`` —— 那个 except 的语义是
+    # "检查自己坏了，不阻断"，而血统错误说的是"这棵树不对"，两者
+    # 不是一回事，必须阻断并上报。
+    lineage_blocked = agent._check_round_lineage()
+    if lineage_blocked is not None:
+        return lineage_blocked
+    if getattr(agent, "_base_drift_sync_skipped_this_round", False):
+        merge_base = False
+    if not merge_base:
+        # 2026-12-27: the round continues an interrupted one, so
+        # the tree it is verifying must not move.  The event is
+        # written anyway: a log that cannot answer "did the check
+        # run?" cannot answer "was it on purpose?".
+        try:
+            agent._safe_log_freshness_event(
+                "__preflight__",
+                "base_drift_deferred",
+                {
+                    "reason": "the round continues an interrupted one",
+                    "merge": False,
+                },
+            )
+        except Exception as log_exc:  # noqa: BLE001 — the log never blocks
+            logger.warning(
+                "[base_drift] could not write the base_drift_deferred "
+                "event: %s", log_exc,
+            )
+        return None
+    project_dir = getattr(agent, "project_dir", None)
+    try:
+        report = base_drift.check_and_merge_base(
+            project_dir,
+            config=base_drift.BaseDriftConfig.from_plan_dir(
+                getattr(agent, "plan_dir", None)
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 — a broken check never blocks
+        logger.warning(
+            "[base_drift] the base-drift check raised (%s: %s); "
+            "the round continues",
+            type(exc).__name__, exc,
+        )
+        try:
+            agent._safe_log_freshness_event(
+                "__preflight__", "base_drift_failed",
+                {"error": f"{type(exc).__name__}: {exc}"},
+            )
+        except Exception as log_exc:  # noqa: BLE001 — the log never blocks
+            logger.warning(
+                "[base_drift] could not write the base_drift_failed "
+                "event: %s", log_exc,
+            )
+        return None
+
+    # The report is kept before anything else looks at it: it is the
+    # round's drift record, whether or not the round goes on.
+    agent._last_base_drift_report = report
+
+    payload = agent._base_drift_report_payload(report)
+    status = str(payload.get("status") or "")
+    event = str(
+        agent._base_drift_field(report, "event", "") or "base_drift_failed"
+    )
+    try:
+        agent._safe_log_freshness_event("__preflight__", event, payload)
+    except Exception as exc:  # noqa: BLE001 — the log never blocks
+        logger.warning(
+            "[base_drift] could not write the %s event: %s", event, exc,
+        )
+
+    if status != base_drift.STATUS_CONFLICTS:
+        return None
+
+    # The repair task is written **first**: the blocked report's
+    # summary has to say whether a task exists, and whether the
+    # plan refused to write one (and why).  Building the report
+    # first would mean writing the summary before the fact it
+    # describes exists.
+    repair_task_id = agent._persist_base_drift_repair_task(report)
+    blocked = agent._build_base_drift_blocked_report(report)
+    if repair_task_id:
+        blocked["base_drift_repair_task_id"] = repair_task_id
+        blocked["base_drift_conflicts"]["base_drift_repair_task_id"] = (
+            repair_task_id
+        )
+    else:
+        # No task id — but the plan may have *refused* to write one
+        # for a reason worth telling.  The reason travels with the
+        # report: the failure review reads it and says what really
+        # happened instead of falling back to "re-run and see".
+        declined = getattr(agent, "_last_base_drift_repair_declined", None)
+        if declined:
+            blocked["base_drift_conflicts"][
+                "base_drift_repair_task_declined"
+            ] = dict(declined)
+    return blocked
 
 
 class Orchestrator:
@@ -19893,7 +20166,18 @@ class Orchestrator:
         # method with a zero-argument lambda.  Whether this round syncs is carried
         # on the instance and read by the preflight itself.
         self._base_drift_sync_skipped_this_round = bool(continues_instance)
-        blocked = self._run_base_drift_preflight()
+        # 2026-12-28（P7）：轮首预检现在跑在 **loop 的决策点**（租约之后、
+        # 轮次号之前、派发 worker 之前）。如果那一侧已经跑过这一轮的预检，
+        # 这里**不再跑第二次**：一次轮次只做一次 base-drift 合并/修复任务写入。
+        #
+        # 跑两次就是把 base 合两次，而第二次会在轮次脚下动树 —— 树在轮中变了，
+        # 作用域记录记的树和这一轮的结论就分属两棵树（2026-12-27 缺陷 4）。
+        #
+        # 判据是这一轮**实例**的标记（轮次号会重复，实例号不会）。
+        if self._round_preflight_already_ran(instance):
+            blocked = None
+        else:
+            blocked = self._run_base_drift_preflight()
         if blocked is not None:
             try:
                 self.persistence.update_report(blocked)
@@ -21222,15 +21506,50 @@ class Orchestrator:
         The freshness check must NEVER abort VP execution because
         the audit log isn't open — the operator catches the
         warning via stderr instead.
+
+        2026-12-28 (F2): an event that cannot go into the **round log**
+        does not vanish either.  It goes into the plan's **durable audit
+        trail** (``logs/audit_events.jsonl``), which — unlike the round
+        log — does not need an open round (``start_round``) to write
+        into.
+
+        This matters because the round-start preflight now runs at the
+        **loop's decision point**: the round's own log does not exist
+        there yet (the child opens it, later, when the round starts),
+        so every ``base_drift_*`` event of that path used to be dropped
+        on the floor.  And a log that cannot answer "did the check run?"
+        cannot answer "was it on purpose?" — the contract every outcome
+        of the check owes.
         """
         try:
             self.persistence.write_verification_point_log(
                 vp_id, event_type, data,
             )
+            return
         except RuntimeError as exc:
             logger.debug(
                 "vp=%s freshness event %s not logged: %s",
                 vp_id, event_type, exc,
+            )
+        # No round log is open: the event goes to the plan's audit trail
+        # instead — the same idiom the plan-delta audit uses (see
+        # ``verification/orchestrator.py``).
+        try:
+            from verification_persistence import write_audit_event
+
+            written = write_audit_event(
+                getattr(self, "plan_dir", None), vp_id, event_type, data,
+            )
+        except Exception as exc:  # noqa: BLE001 — the trail is best-effort
+            logger.debug(
+                "vp=%s freshness event %s not audited: %s",
+                vp_id, event_type, exc,
+            )
+            return
+        if not written:
+            logger.warning(
+                "vp=%s freshness event %s could not reach the plan's "
+                "audit trail", vp_id, event_type,
             )
 
     # ------------------------------------------------------------------
@@ -22658,6 +22977,12 @@ class Orchestrator:
         """Check the branch against its base; return a BLOCKED report or
         ``None``.
 
+        This is the **executor's** entry into the round-start preflight.
+        The check itself lives in :func:`run_base_drift_preflight` — the
+        entry the loop's decision point and this one share — so that the
+        check has exactly one implementation and the loop can run it
+        before the round is allocated.
+
         ``None`` means "the round may go on" — the branch was in sync,
         the base was merged in, the working tree was dirty, a git call
         failed, the directory is not a work tree, or the check is
@@ -22693,104 +23018,40 @@ class Orchestrator:
         :mod:`verification_round_scope`).
 
         A **fresh** round gets the check as it always had it.
+
+        The call site of this method stays **one** — the call-site gate
+        counts the ``self._run_base_drift_preflight`` nodes in
+        :meth:`run_full_verification` and requires exactly one — and it
+        takes no keyword: the existing tests stub the method with a
+        zero-argument lambda.  Whether this round syncs is carried on
+        the instance and read by the preflight itself.
+
+        This method is the **executor's** entry; the loop's decision
+        point calls it too, so the check has one implementation and one
+        set of semantics whichever side runs it.
         """
-        # 血统自检在**最前面**：这一轮要验的树必须是从基线派生的。
-        # 它不进下面那个 ``except Exception`` —— 那个 except 的语义是
-        # "检查自己坏了，不阻断"，而血统错误说的是"这棵树不对"，两者
-        # 不是一回事，必须阻断并上报。
-        lineage_blocked = self._check_round_lineage()
-        if lineage_blocked is not None:
-            return lineage_blocked
-        if getattr(self, "_base_drift_sync_skipped_this_round", False):
-            merge_base = False
-        if not merge_base:
-            # 2026-12-27: the round continues an interrupted one, so
-            # the tree it is verifying must not move.  The event is
-            # written anyway: a log that cannot answer "did the check
-            # run?" cannot answer "was it on purpose?".
-            try:
-                self._safe_log_freshness_event(
-                    "__preflight__",
-                    "base_drift_deferred",
-                    {
-                        "reason": "the round continues an interrupted one",
-                        "merge": False,
-                    },
-                )
-            except Exception as log_exc:  # noqa: BLE001 — the log never blocks
-                logger.warning(
-                    "[base_drift] could not write the base_drift_deferred "
-                    "event: %s", log_exc,
-                )
-            return None
-        project_dir = getattr(self, "project_dir", None)
-        try:
-            report = base_drift.check_and_merge_base(
-                project_dir,
-                config=base_drift.BaseDriftConfig.from_plan_dir(
-                    getattr(self, "plan_dir", None)
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 — a broken check never blocks
-            logger.warning(
-                "[base_drift] the base-drift check raised (%s: %s); "
-                "the round continues",
-                type(exc).__name__, exc,
-            )
-            try:
-                self._safe_log_freshness_event(
-                    "__preflight__", "base_drift_failed",
-                    {"error": f"{type(exc).__name__}: {exc}"},
-                )
-            except Exception as log_exc:  # noqa: BLE001 — the log never blocks
-                logger.warning(
-                    "[base_drift] could not write the base_drift_failed "
-                    "event: %s", log_exc,
-                )
-            return None
+        return run_base_drift_preflight(self, merge_base=merge_base)
 
-        # The report is kept before anything else looks at it: it is the
-        # round's drift record, whether or not the round goes on.
-        self._last_base_drift_report = report
+    def _round_preflight_already_ran(self, round_instance: int) -> bool:
+        """Whether this round's preflight has already run.
 
-        payload = self._base_drift_report_payload(report)
-        status = str(payload.get("status") or "")
-        event = str(
-            self._base_drift_field(report, "event", "") or "base_drift_failed"
-        )
-        try:
-            self._safe_log_freshness_event("__preflight__", event, payload)
-        except Exception as exc:  # noqa: BLE001 — the log never blocks
-            logger.warning(
-                "[base_drift] could not write the %s event: %s", event, exc,
-            )
+        The **loop's decision point** runs the check — before the round
+        number is written, before the worker is started — and leaves a
+        marker on the round's scope record.  The round is measured in a
+        child process, so the executor's own entry has to know: a check
+        that ran in both would merge the base twice, and the second
+        merge would move the tree under the round's own feet (the
+        accident of 2026-12-27, defect 4).
 
-        if status != base_drift.STATUS_CONFLICTS:
-            return None
-
-        # The repair task is written **first**: the blocked report's
-        # summary has to say whether a task exists, and whether the
-        # plan refused to write one (and why).  Building the report
-        # first would mean writing the summary before the fact it
-        # describes exists.
-        repair_task_id = self._persist_base_drift_repair_task(report)
-        blocked = self._build_base_drift_blocked_report(report)
-        if repair_task_id:
-            blocked["base_drift_repair_task_id"] = repair_task_id
-            blocked["base_drift_conflicts"]["base_drift_repair_task_id"] = (
-                repair_task_id
-            )
-        else:
-            # No task id — but the plan may have *refused* to write one
-            # for a reason worth telling.  The reason travels with the
-            # report: the failure review reads it and says what really
-            # happened instead of falling back to "re-run and see".
-            declined = getattr(self, "_last_base_drift_repair_declined", None)
-            if declined:
-                blocked["base_drift_conflicts"][
-                    "base_drift_repair_task_declined"
-                ] = dict(declined)
-        return blocked
+        The marker is keyed by the round **instance**: the round number
+        repeats, the instance number does not.
+        """
+        instance = int(round_instance or 0)
+        if instance <= 0:
+            return False
+        return round_preflight_marker(
+            getattr(self, "plan_dir", None), instance,
+        ) is not None
 
     def _base_drift_blocked_summary(
         self,

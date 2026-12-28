@@ -263,9 +263,20 @@ def world(monkeypatch: Any, tmp_path: Path, isolated_data_root, make_plan):
     # --- the dispatch ------------------------------------------------------
     def _dispatch(
         _pid: str, _plan_dir: Path, _orch: Any, round_number: int,
-        **_kwargs: Any,
+        init_round: bool = False, max_rounds: int = 0, **_kwargs: Any,
     ):
         w.dispatched.append({"round_number": round_number})
+        if init_round:
+            # 2026-12-28（P7/F4）：轮次号由**派发**在预检放行之后写 ——
+            # 与主 loop 同一条路。这个替身要站住这一边：真派发写的正是
+            # 这一行，而这一行就是「重入轮把权威行推进到下一轮」这件事。
+            conn = isolated_data_root.connect()
+            try:
+                VerificationRepository(conn).init_round(
+                    _pid, round_n=round_number, max_rounds=max_rounds,
+                )
+            finally:
+                conn.close()
         return {}, None
 
     monkeypatch.setattr(vl, "_dispatch_verification_round", _dispatch)

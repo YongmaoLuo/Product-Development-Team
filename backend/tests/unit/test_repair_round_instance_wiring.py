@@ -81,6 +81,13 @@ import verification_loop as vl  # noqa: E402
 import round_process_ledger  # noqa: E402
 
 
+#: The **production** dispatch, captured before the fixture replaces it.
+#:
+#: The round-number case has to go through the real dispatch: that is
+#: where the preflight sits and where the round number is written.
+_REAL_DISPATCH = vl._dispatch_verification_round
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -523,3 +530,110 @@ def test_pure_split_recursion_mints_a_second_token(world: _World) -> None:
         f"expected exactly one reap, got {world.reaps!r}"
     )
     assert world.reaps[0]["owner_token"] == second
+
+
+# ---------------------------------------------------------------------------
+# The re-entry's round number (2026-12-28, P7 / F4)
+# ---------------------------------------------------------------------------
+
+
+def test_a_refused_reentry_spends_no_round_number(
+    world: _World, monkeypatch: Any,
+) -> None:
+    """A re-entry the preflight refuses must not cost the plan a round.
+
+    The round number is the plan's **budget**.  This re-entry is refused
+    by the preflight (the tree under verification is not a tree anybody
+    meant to verify), so it measured nothing — it never started a
+    worker and never dispatched a verification point — and a round that
+    measured nothing must not spend one of the plan's rounds.
+
+    The number is written by the **dispatch**, after the preflight lets
+    the round go on (2026-12-28, P7).  It used to be written by the
+    callback, before the dispatch: a refused re-entry then kept the
+    number, and nothing gave it back.
+    """
+    init_rounds: List[Any] = []
+
+    class _RecordingRepository:
+        def __init__(self, conn: Any) -> None:
+            self._conn = conn
+
+        def current(self, _pid: str) -> Dict[str, Any]:
+            return {"round": 1, "max_rounds": 5}
+
+        def init_round(
+            self, _pid: str, round_n: int, max_rounds: int,
+        ) -> None:
+            init_rounds.append((_pid, round_n, max_rounds))
+
+    import state_machine.repositories.verification_repository as _vr_mod
+
+    monkeypatch.setattr(
+        _vr_mod, "VerificationRepository", _RecordingRepository,
+    )
+
+    class _VerifState:
+        def init_round(
+            self, plan_id: str, round_n: int, max_rounds: int,
+        ) -> None:
+            init_rounds.append((plan_id, round_n, max_rounds))
+
+    monkeypatch.setattr(
+        server, "_open_verification_state",
+        lambda: (None, None, _VerifState()),
+    )
+
+    class _NoopPersistence:
+        def update_report(self, report_data: Any) -> None:
+            return None
+
+    class _BlockingAgent:
+        """The agent whose preflight refuses the round."""
+
+        def __init__(self) -> None:
+            self.plan_dir = world.plan_dir
+            self.persistence = _NoopPersistence()
+
+        def _run_base_drift_preflight(self) -> Dict[str, Any]:
+            return {
+                "overall_status": "BLOCKED",
+                "verification_results": [],
+                "requirement_deviations": [],
+                "summary": "the tree under verification is not derived "
+                           "from the base",
+                "stop_reason": "lineage_unrelated_history",
+                "lineage_conflicts": {
+                    "reason": "unrelated_history",
+                    "head_sha": "deadbee",
+                    "base_ref": "origin/main",
+                    "merge_base": None,
+                },
+                "execution_profile": {"mode": "lineage_blocked"},
+            }
+
+    class _BlockingOrchestrator:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.verification_agent = _BlockingAgent()
+
+        def check_cycle_conditions(
+            self, _report: Any, round_number: Optional[int] = None,
+        ) -> Dict[str, Any]:
+            return {"status": "passed", "repair_tasks": []}
+
+    monkeypatch.setattr(
+        server, "VerificationOrchestrator", _BlockingOrchestrator,
+    )
+    monkeypatch.setattr(vl, "_dispatch_verification_round", _REAL_DISPATCH)
+
+    _callback(world)(0)
+
+    assert init_rounds == [], (
+        f"the refused re-entry spent a round number: {init_rounds!r} — a "
+        f"round that measured nothing must not cost the plan one of its "
+        f"rounds"
+    )
+    assert world.terminals, "the refusal was not written down"
+    assert world.last_terminal["stop_reason"] == (
+        "lineage_unrelated_history"
+    ), world.last_terminal
