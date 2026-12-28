@@ -895,6 +895,28 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **Every verdict in the ledger carries the instance of the round it
+  belongs to — the identity, not the number
+  (`backend/verification_executor.py`, `backend/verification_agent.py`,
+  `backend/verification_round_scope.py`).**
+  The round counter can be reset, so the same round *number* names two
+  different rounds; the **instance** is what says which round a
+  conclusion belongs to.  Both sides of the handover bucket by it: the
+  executor's instance buckets answer "this round already concluded it"
+  and "what may be reused".
+  Two writers stamped the instance onto the verdict and then dropped it
+  when they copied the fields into the ledger payload by hand — the
+  executor's production path (`_record_result`) and the re-run's verdict
+  (`_record_rerun_verdict`).  Both stamped it through `_stamp_round`.
+  The parent's `SPLIT` verdict
+  (`backend/vp_split.py`) carried neither the round nor the instance.
+  A verdict without an instance **cannot be placed**: the round number
+  alone cannot say which round it belongs to once two rounds share it,
+  and an unplaceable verdict is neither a reuse source nor a
+  current-round conclusion.  The safe side is "re-run" — so a resumed
+  round was handed **zero** verdicts and ran every verification point
+  again, from the first one.
+
 - **A plan in a terminal phase reports the verdict its verification row
   should have carried, and a duration that has stopped
   (`backend/plan_state.py`, `backend/state_authority.py`,

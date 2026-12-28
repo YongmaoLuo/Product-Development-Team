@@ -121,6 +121,7 @@ __all__ = [
     "covers_path_not_found",
     "covers_paths_for_files",
     "current_head_sha",
+    "instance_of_round",
     "instance_of_verdict",
     "is_shared_surface",
     "legacy_round_instances",
@@ -1127,6 +1128,37 @@ def instance_of_verdict(
     if len(candidates) != 1:
         return 0
     return candidates[0]
+
+
+def instance_of_round(
+    plan_dir, round_number: int, repo_root=None,
+) -> int:
+    """The instance that ran ``round_number`` — the most recent one, 0 if none.
+
+    The round **number** is not an identity (the counter is reset, so the
+    same number names two rounds), but it does say *which* rounds ran.
+    The instance ids are monotonic and every round takes the next one, so
+    the **most recent** instance recorded for that number is the one that
+    ran it last — the same answer :func:`load_round_scope` gives for that
+    round's scope record.
+
+    0 when nothing on record ran that round number: the identity is
+    unknown, and the safe side is "unknown" (nothing may claim to be that
+    round).
+    """
+    number = int(round_number)
+    if number <= 0:
+        return 0
+    try:
+        instances = load_round_instances(plan_dir, repo_root=repo_root)
+    except Exception:  # noqa: BLE001 — an unreadable record is "unknown"
+        return 0
+    candidates = [
+        known
+        for known, record in instances.items()
+        if isinstance(record, Mapping) and record.get("round") == number
+    ]
+    return max(candidates) if candidates else 0
 
 
 def allocate_round_instance(
