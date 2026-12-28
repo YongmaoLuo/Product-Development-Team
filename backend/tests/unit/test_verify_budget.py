@@ -101,7 +101,13 @@ def test_env_overrides_both_lanes():
         7,
         14,
     )
-    assert verify_budget.budget_ladder("pytest tests/unit -q", env=env) == (7, 7, 14)
+    # Contract change (2026-12-29): the heavy lane's own budget is the
+    # heavy budget, so the raw ladder 7 → 7 → 14 has two rungs that ask
+    # for the same number of seconds.  They are folded into one, which
+    # makes the sequence strictly increasing.  The **budgets** are not
+    # weakened: 7 and 14 are still there, and the third rung of the old
+    # ladder was the same 7 seconds the first one already spent.
+    assert verify_budget.budget_ladder("pytest tests/unit -q", env=env) == (7, 14)
 
 
 def test_invalid_env_falls_back():
@@ -111,9 +117,21 @@ def test_invalid_env_falls_back():
 
 
 def test_heavy_lane_ladder():
-    """The heavy lane starts at the heavy budget, and escalates from there."""
+    """The heavy lane starts at the heavy budget, and escalates from there.
+
+    Contract change (2026-12-29): the full-suite lane's own budget *is*
+    the heavy budget, so the raw ladder is 1800 → 1800 → 3600 — the
+    second rung asks for exactly the seconds the first one already
+    spent and was killed at, so it bought nothing but a second wait.
+    Adjacent rungs that ask for the same number of seconds are now
+    folded into one, and the lane escalates 1800 → 3600.
+
+    This is a **narrowing of the rungs, not of the budgets**: 1800 and
+    3600 are both still there, and 3600 — the budget that used to be
+    the third rung — is still the largest one.  What is gone is the
+    rung that spent the same 1800 seconds a second time.
+    """
     assert verify_budget.budget_ladder("pytest tests/unit -q", env={}) == (
-        1800,
         1800,
         3600,
     )
@@ -140,10 +158,21 @@ def test_env_missing_key_falls_back_to_the_other_tier_default():
 
 
 def test_ladder_is_non_decreasing():
-    """The rungs are budgets to escalate through, so they never shrink."""
+    """The rungs are budgets to escalate through, so they never shrink.
+
+    Contract change (2026-12-29): the ladder is a **variable-length**
+    sequence now — the adjacent rungs that ask for the same number of
+    seconds are folded into one — so the assertion walks the sequence
+    instead of unpacking three positions.  The property it pins is the
+    same one, and it is stronger: every rung is strictly larger than
+    the one before it, so no rung ever spends a budget that has already
+    been spent.
+    """
     for command in ("pytest tests/unit -q", "pytest tests/unit/test_x.py -q"):
-        first, second, third = verify_budget.budget_ladder(command, env={})
-        assert first <= second <= third
+        rungs = verify_budget.budget_ladder(command, env={})
+        assert rungs, "the ladder must have at least one rung"
+        for earlier, later in zip(rungs, rungs[1:]):
+            assert earlier < later, rungs
 
 
 def test_env_defaults_to_the_process_environment():

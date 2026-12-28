@@ -11681,10 +11681,26 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
 
         A timeout is also the one symptom that more budget can fix, so
         it is not the end of the verification: the commands are re-run on
-        a ladder of budgets (base → heavy → 2×heavy) and only the
+        a ladder of budgets (base → heavy → 2×heavy, with the rungs that
+        ask for the same number of seconds folded into one) and only the
         verification is re-run — never the task.  A real exit code is an
         answer rather than a symptom, so a run that produced one (exit 0
         or a failure) is never re-verified.
+
+        The rungs of that ladder are not fixed in number, so the loop
+        below maps a rung to its budget through the sequence
+        ``budget_ladder`` returned rather than through three assumed
+        positions.
+
+        What an earlier rung already finished is not thrown away: the
+        upgrade chain keeps a checkpoint of it, keyed by ``(command,
+        tree sha)``, so the next rung skips the commands that already
+        passed and runs only the part of the suite that is left.  The
+        checkpoint never widens what is judged — the verdict is the
+        union of what the checkpoint holds and what this chain added,
+        computed by the same rules a full run would use, so a partial
+        pass can never cover a failure.  It also never crosses a chain:
+        it is removed when the chain ends.
 
         Args:
             task: SubTask carrying ``project_dir`` and ``get_test_commands()``.
@@ -11752,11 +11768,16 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # A timeout is not a verdict — it is the verifier running out of
         # budget — so it gets the one remedy that more budget can
         # actually fix: a bigger budget.  The ladder below is tried in
-        # order (base → heavy → 2×heavy) and ONLY the verification is
-        # re-run.  The task itself is never re-executed: a task that
-        # ran out of budget would hit the same wall at the same budget,
-        # and re-running it would burn the second occurrence that turns
-        # "the budget was too small" into "the task is too big".
+        # order and ONLY the verification is re-run.  The task itself
+        # is never re-executed: a task that ran out of budget would hit
+        # the same wall at the same budget, and re-running it would
+        # burn the second occurrence that turns "the budget was too
+        # small" into "the task is too big".
+        #
+        # The ladder is not a fixed number of rungs: ``budget_ladder``
+        # folds the rungs that ask for the same number of seconds, so
+        # the full-suite lane escalates 1800 → 3600 and every rung of
+        # it is a budget that has not already been spent.
         ladder = budget_ladder(' '.join(test_cmds))
         aggregate_exit = 0
         failure_tail = ""
@@ -11792,95 +11813,227 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # only thing known is that the command ran out of budget, so
         # the verdict is the inconclusive one.
         ever_timed_out = False
-        for attempt, budget in enumerate(ladder):
-            # Every round starts from a clean slate: the state below
-            # describes THIS attempt.  A stale exit code or a stale
-            # output tail left over from an earlier round would decide
-            # the verdict for a later one — and the timeout check has to
-            # be able to see that a later round produced a real answer.
-            aggregate_exit = 0
-            failure_tail = ""
-            passing_output = ""
-            timed_out = False
-            attempts_used = attempt + 1
-            runner_failed = False
-            for cmd in test_cmds:
-                # The budget is configuration, not a constant: a single
-                # test file and a whole test directory do not have the
-                # same runtime magnitude, and both numbers are read from
-                # the environment (see ``verify_budget``).  The rung is
-                # a FLOOR, not a replacement: a heavy-lane command must
-                # never get less than the heavy budget just because the
-                # ladder starts at the light one.
-                cmd_budget = max(timeout_seconds(cmd), budget)
-                try:
-                    proc = run_bounded(
-                        cmd,
-                        cwd=str(project_dir),
-                        text=True,
-                        timeout=cmd_budget,
-                    )
-                except subprocess.TimeoutExpired:
-                    # Keep 124 as the exit code — an earlier leg may have
-                    # exited 0, and dropping it would let the timeout read as
-                    # a PASSED run.  The ``timed_out`` flag below is what
-                    # actually decides the verdict.
-                    aggregate_exit = 124  # convention: timeout
-                    timed_out = True
-                    ever_timed_out = True
-                    timed_out_cmd = cmd
-                    timeout_used = cmd_budget
-                    failure_tail = f"[timeout after {cmd_budget}s] {cmd}"
-                    break
-                except Exception as e:
-                    aggregate_exit = 1
-                    runner_failed = True
-                    failure_tail = f"[runner error: {e}] {cmd}"
-                    break
-                if proc.returncode != 0:
-                    aggregate_exit = proc.returncode
-                    # Keep last 1000 chars of output for diagnostics
-                    tail = (proc.stdout or "")[-1000:] + (proc.stderr or "")[-500:]
-                    failure_tail = f"[exit {proc.returncode}] {cmd}\n{tail}"
-                    break
-                _leg = (proc.stdout or "") + "\n" + (proc.stderr or "")
-                passing_output += _leg[:4000] + "\n…\n" + _leg[-2000:] + "\n"
+        # The memory of this upgrade chain: what an earlier rung
+        # already finished, keyed by ``(command, tree sha)``.  It lives
+        # exactly as long as this chain does — it goes when the chain
+        # ends, so the next chain and the next round instance start
+        # with nothing to read.
+        checkpoint = self._open_verification_checkpoint(task, project_dir)
 
-            if not timed_out and not runner_failed:
-                # The command produced an answer — exit 0 or a real
-                # failure.  Escalating here would re-run a verdict we
-                # already have, and a failure is an answer, not a
-                # symptom of an insufficient budget.
-                verdict_exit = aggregate_exit
-                break
-            if runner_failed and not ever_timed_out:
-                # The runner could not run the command at all and no
-                # earlier rung timed out, so there is nothing to
-                # escalate towards: the verification never started.
-                # This is the ordinary failure it has always been.
-                verdict_exit = aggregate_exit
-                break
-            if attempt + 1 >= len(ladder):
-                # The ladder is exhausted without a verdict: the last
-                # rung produced neither an exit code nor a timeout that
-                # could be cured.  The verdict below is the inconclusive
-                # one.
-                break
-            next_timeout = ladder[attempt + 1]
-            if self.logger:
-                self.logger.warning(
-                    "test_cross_verify_reverify",
-                    "验证未产生结论（超时或执行器异常），按预算阶梯重跑验证（不重跑任务）",
-                    task_id=task.id,
-                    data={
-                        "attempt": attempt + 1,
-                        "timeout_used": timeout_used,
-                        "next_timeout": next_timeout,
-                        "timed_out_cmd": timed_out_cmd[:300],
-                        "test_commands": [c[:300] for c in test_cmds],
-                    },
+        def _execute(
+            command_text: str, identity: str, budget_sec: int
+        ) -> tuple[Any, bool, Any, str]:
+            """Run one command under a budget.
+
+            ``command_text`` is what runs; ``identity`` is the command the
+            work **is** — the original text, even when the run was
+            narrowed.  The two differ when the flags that skip the
+            finished nodes are appended, and the checkpoint is keyed by
+            the identity: a node result produced by a narrowed run
+            belongs to the command that was narrowed, not to the flags
+            that narrowed it.
+
+            Returns ``(proc, timed_out, error, output)``.  ``proc`` is
+            the completed process when the command ran to the end;
+            ``timed_out`` says it ran out of budget; ``error`` is the
+            exception the runner raised when it could not run the
+            command at all; ``output`` is what the killed run had
+            produced before it was killed.
+            """
+            try:
+                proc = run_bounded(
+                    command_text,
+                    cwd=str(project_dir),
+                    text=True,
+                    timeout=budget_sec,
+                    env=self._verification_child_env(checkpoint, identity),
                 )
-            continue
+            except subprocess.TimeoutExpired as exc:
+                stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+                stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+                return None, True, None, stdout + "\n" + stderr
+            except Exception as exc:  # noqa: BLE001 - a broken runner is a failure
+                return None, False, exc, ""
+            return proc, False, None, ""
+
+        try:
+            for attempt, budget in enumerate(ladder):
+                # Every round starts from a clean slate: the state below
+                # describes THIS attempt.  A stale exit code or a stale
+                # output tail left over from an earlier round would decide
+                # the verdict for a later one — and the timeout check has to
+                # be able to see that a later round produced a real answer.
+                aggregate_exit = 0
+                failure_tail = ""
+                passing_output = ""
+                timed_out = False
+                attempts_used = attempt + 1
+                runner_failed = False
+                # What the earlier rungs already finished.  The tree sha
+                # is read again here rather than once for the whole
+                # chain: a tree that changed between two rungs
+                # invalidates every result the checkpoint holds, and a
+                # checkpoint that describes another tree is dropped
+                # whole.  A sha that cannot be read names no tree at
+                # all, so nothing in the checkpoint may be believed
+                # either — the same answer, one step further.
+                if checkpoint is not None:
+                    checkpoint.tree_sha = self._verification_tree_sha(project_dir)
+                    if not checkpoint.tree_sha:
+                        checkpoint.discard()
+                    checkpoint.load()
+                for cmd in test_cmds:
+                    # The budget is configuration, not a constant: a single
+                    # test file and a whole test directory do not have the
+                    # same runtime magnitude, and both numbers are read from
+                    # the environment (see ``verify_budget``).  The rung is
+                    # a FLOOR, not a replacement: a heavy-lane command must
+                    # never get less than the heavy budget just because the
+                    # ladder starts at the light one.
+                    cmd_budget = max(timeout_seconds(cmd), budget)
+
+                    # A command that already finished **and passed** on
+                    # this tree is not run again: its result stands, and
+                    # its output still counts towards the vacuity gate
+                    # below, which reads the union of what the commands
+                    # produced rather than only what this rung produced.
+                    reused = (
+                        checkpoint.record_for(cmd)
+                        if checkpoint is not None
+                        else None
+                    )
+                    if reused is not None and reused.passed:
+                        leg = checkpoint.read_output(reused)
+                        passing_output += leg[:4000] + "\n…\n" + leg[-2000:] + "\n"
+                        continue
+
+                    # A command that ran out of budget may have got
+                    # through part of the suite before it was killed.  The
+                    # nodes that passed are known, so this attempt runs
+                    # only what is left of them.  The command text is
+                    # never rewritten — the flags are appended, and the
+                    # command the checkpoint is keyed by, and the one
+                    # that is reported, stays the original.
+                    narrowed = None
+                    if checkpoint is not None:
+                        from verification_checkpoint import narrow_to_pending_nodes
+
+                        passed_nodes = checkpoint.passed_nodes(cmd)
+                        if passed_nodes:
+                            narrowed = narrow_to_pending_nodes(cmd, passed_nodes)
+                    execution_cmd = cmd if narrowed is None else narrowed[0]
+
+                    proc, did_timeout, error, timed_out_output = _execute(
+                        execution_cmd, cmd, cmd_budget
+                    )
+                    if narrowed is not None and (
+                        error is not None
+                        or (proc is not None and proc.returncode in (4, 5))
+                    ):
+                        # The narrowed run did not resolve: pytest exits 4
+                        # on a usage error (a node id that no longer
+                        # exists) and 5 when it collected nothing at all
+                        # (every node had already been deselected), and a
+                        # runner that could not start the narrowed
+                        # command at all says nothing about the code
+                        # either — a command too long for the operating
+                        # system, for instance.  None of those is
+                        # evidence, so the whole command runs again,
+                        # unnarrowed.
+                        proc, did_timeout, error, timed_out_output = _execute(
+                            cmd, cmd, cmd_budget
+                        )
+                    if did_timeout:
+                        # Keep 124 as the exit code — an earlier leg may have
+                        # exited 0, and dropping it would let the timeout read as
+                        # a PASSED run.  The ``timed_out`` flag below is what
+                        # actually decides the verdict.
+                        aggregate_exit = 124  # convention: timeout
+                        timed_out = True
+                        ever_timed_out = True
+                        timed_out_cmd = cmd
+                        timeout_used = cmd_budget
+                        failure_tail = f"[timeout after {cmd_budget}s] {cmd}"
+                        self._record_checkpoint(
+                            checkpoint,
+                            cmd,
+                            attempt=attempts_used,
+                            exit_code=None,
+                            timed_out=True,
+                            output=timed_out_output,
+                        )
+                        break
+                    if error is not None:
+                        aggregate_exit = 1
+                        runner_failed = True
+                        failure_tail = f"[runner error: {error}] {cmd}"
+                        break
+                    if proc.returncode != 0:
+                        aggregate_exit = proc.returncode
+                        # Keep last 1000 chars of output for diagnostics
+                        tail = (proc.stdout or "")[-1000:] + (proc.stderr or "")[-500:]
+                        failure_tail = f"[exit {proc.returncode}] {cmd}\n{tail}"
+                        self._record_checkpoint(
+                            checkpoint,
+                            cmd,
+                            attempt=attempts_used,
+                            exit_code=proc.returncode,
+                            timed_out=False,
+                            output=tail,
+                        )
+                        break
+                    _leg = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                    passing_output += _leg[:4000] + "\n…\n" + _leg[-2000:] + "\n"
+                    self._record_checkpoint(
+                        checkpoint,
+                        cmd,
+                        attempt=attempts_used,
+                        exit_code=0,
+                        timed_out=False,
+                        output=_leg,
+                    )
+
+                if not timed_out and not runner_failed:
+                    # The command produced an answer — exit 0 or a real
+                    # failure.  Escalating here would re-run a verdict we
+                    # already have, and a failure is an answer, not a
+                    # symptom of an insufficient budget.
+                    verdict_exit = aggregate_exit
+                    break
+                if runner_failed and not ever_timed_out:
+                    # The runner could not run the command at all and no
+                    # earlier rung timed out, so there is nothing to
+                    # escalate towards: the verification never started.
+                    # This is the ordinary failure it has always been.
+                    verdict_exit = aggregate_exit
+                    break
+                if attempt + 1 >= len(ladder):
+                    # The ladder is exhausted without a verdict: the last
+                    # rung produced neither an exit code nor a timeout that
+                    # could be cured.  The verdict below is the inconclusive
+                    # one.
+                    break
+                next_timeout = ladder[attempt + 1]
+                if self.logger:
+                    self.logger.warning(
+                        "test_cross_verify_reverify",
+                        "验证未产生结论（超时或执行器异常），按预算阶梯重跑验证（不重跑任务）",
+                        task_id=task.id,
+                        data={
+                            "attempt": attempt + 1,
+                            "timeout_used": timeout_used,
+                            "next_timeout": next_timeout,
+                            "timed_out_cmd": timed_out_cmd[:300],
+                            "test_commands": [c[:300] for c in test_cmds],
+                        },
+                    )
+                continue
+        finally:
+            # The chain is over — a verdict was reached or the ladder was
+            # exhausted.  The checkpoint goes with it: the next chain and
+            # the next round instance must not read it.
+            if checkpoint is not None:
+                checkpoint.cleanup()
 
         # Decision table
         #
@@ -12066,6 +12219,175 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         "On the lines BEFORE the verdict you may add evidence "
         "references (file paths, line numbers) that justify your call."
     )
+
+    # ------------------------------------------------------------------
+    # The verification checkpoint — the upgrade chain's memory
+    # ------------------------------------------------------------------
+    #
+    # A timeout is the one symptom more budget can fix, so the
+    # verification is re-run on a bigger budget.  What the previous
+    # rung already finished does not have to be finished again: the
+    # checkpoint remembers it, keyed by ``(command, tree sha)``, and the
+    # next rung spends its budget on what is left.
+    #
+    # Every reason the checkpoint cannot be used lead to the same
+    # answer — do not use it, and run the verification exactly as it
+    # ran before.  A checkpoint that cannot be trusted must never be
+    # read as if it could.
+    #
+    # These helpers sit **after** ``_cross_verify_test_result`` and
+    # import ``verification_checkpoint`` where they are used, on
+    # purpose: the framework map cites this file by line number
+    # (``docs/framework-map/annotations.json``), and a citation that
+    # drifts is a map that describes code that is no longer there.  The
+    # helpers belong to the chain that uses them, and they are placed
+    # where they can be added without moving anything the map points
+    # at.
+
+    def _verification_tree_sha(self, project_dir: Any) -> str:
+        """The HEAD of the tree the verification runs against.
+
+        The sha is the other half of the checkpoint key: a result
+        describes the tree it was produced against, and a result from
+        another tree describes code that is no longer there.  A tree
+        whose sha cannot be read has no key at all, and a checkpoint
+        without a key is never used.
+        """
+        try:
+            from verification_lineage import current_head
+
+            head = current_head(str(project_dir))
+        except Exception:  # noqa: BLE001 - a missing sha is not a failure
+            return ""
+        return str(head or "")
+
+    def _verification_checkpoint_root(self, project_dir: Any) -> Optional[Path]:
+        """The directory this plan's checkpoints live in.
+
+        The plan directory is the framework's own state area — the
+        same place a round's logs and artifacts go — and **not** the
+        verified tree: a checkpoint written into the tree would be a
+        change to the very thing the verification is a statement about.
+        When the plan directory sits inside the tree, the tree's own
+        ignore rules have to cover it; when they do not, there is no
+        checkpoint, because writing one would dirty the tree.
+        """
+        from verification_checkpoint import (
+            CHECKPOINT_DIR_NAME,
+            is_inside,
+            path_is_ignored,
+        )
+
+        tasks_file = getattr(
+            getattr(self, "task_manager", None), "tasks_file", None
+        )
+        if not isinstance(tasks_file, (str, Path)):
+            return None
+        text = str(tasks_file).strip()
+        # An empty path and ``.`` are the same path — the current
+        # directory — and a relative path names a directory that depends
+        # on where the process happens to be started.  A checkpoint
+        # written there would land in the working directory of whoever
+        # ran the framework, which is nowhere the plan directory is
+        # supposed to be.  Only an absolute path names a place.
+        if not text or text == ".":
+            return None
+        path = Path(text)
+        if not path.is_absolute():
+            return None
+        root = path.parent / CHECKPOINT_DIR_NAME
+        if is_inside(root, project_dir) and not path_is_ignored(
+            project_dir, root
+        ):
+            return None
+        return root
+
+    def _record_checkpoint(
+        self,
+        checkpoint: Optional["VerificationCheckpoint"],
+        command: str,
+        *,
+        attempt: int,
+        exit_code: Optional[int],
+        timed_out: bool,
+        output: str,
+    ) -> None:
+        """Record one attempt in the checkpoint — best effort.
+
+        A checkpoint that cannot be written is a fact about the disk,
+        not about the code being verified: the verification continues,
+        and the next rung simply runs the command again, which is
+        always correct, just slower.  Nothing a checkpoint does may
+        turn into a failed verification.
+        """
+        if checkpoint is None:
+            return
+        try:
+            checkpoint.record_command(
+                command,
+                attempt=attempt,
+                exit_code=exit_code,
+                timed_out=timed_out,
+                output=output,
+            )
+        except Exception:  # noqa: BLE001 - a checkpoint never fails a run
+            return
+
+    def _open_verification_checkpoint(
+        self, task: "SubTask", project_dir: Any
+    ) -> Optional["VerificationCheckpoint"]:
+        """The checkpoint of this upgrade chain, or ``None``.
+
+        ``None`` means there is no checkpoint at all: the verification
+        then runs exactly as it did before.  Every reason for it — no
+        plan directory, a tree whose sha cannot be read, a directory
+        that would land inside the verified tree — is a reason to run
+        without one rather than a reason to guess.
+        """
+        from verification_checkpoint import VerificationCheckpoint
+
+        tree_sha = self._verification_tree_sha(project_dir)
+        if not tree_sha:
+            return None
+        root = self._verification_checkpoint_root(project_dir)
+        if root is None:
+            return None
+        # One directory per chain: the next chain, and the next round
+        # instance, must not read this one's results.
+        directory = root / ("chain-{0}-{1}".format(os.getpid(), time.time_ns()))
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        checkpoint = VerificationCheckpoint(directory, tree_sha)
+        checkpoint.load()
+        return checkpoint
+
+    def _verification_child_env(
+        self, checkpoint: Optional["VerificationCheckpoint"], command: str
+    ) -> Dict[str, str]:
+        """The environment a verification command runs under.
+
+        The parent's environment, plus the two variables that let a
+        pytest run report which nodes it finished — and only when there
+        is a checkpoint to report to.
+
+        Without a checkpoint the two variables are **removed** rather
+        than left alone: they name the log of the process that started
+        this one, and a child that inherited them would append its own
+        node results to a log that belongs to somebody else, under a
+        command that is not its own.
+        """
+        from verification_checkpoint import NODE_COMMAND_ENV, NODE_LOG_ENV
+
+        env = dict(os.environ)
+        if checkpoint is not None:
+            env[NODE_LOG_ENV] = str(checkpoint.nodes_path)
+            env[NODE_COMMAND_ENV] = str(command)
+        else:
+            env.pop(NODE_LOG_ENV, None)
+            env.pop(NODE_COMMAND_ENV, None)
+        return env
 
     def _audit_task_second_pass(
         self,

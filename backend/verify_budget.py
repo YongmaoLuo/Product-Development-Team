@@ -44,11 +44,21 @@ magnitude and takes the light lane.
 
 The ladder
 ----------
-:func:`budget_ladder` returns three rungs: the tier's own budget, the
-heavy budget, and twice the heavy budget.  A caller that escalates
-needs the rungs to be non-decreasing, and needs them *known* rather
-than guessed per call site — the next rung is the next attempt, and
-the rungs are where that answer comes from.
+:func:`budget_ladder` returns the rungs to escalate through: the tier's
+own budget, the heavy budget, and twice the heavy budget — with the
+adjacent rungs that ask for the *same* number of seconds folded into
+one.  A caller that escalates needs the rungs to be non-decreasing, and
+needs them *known* rather than guessed per call site — the next rung is
+the next attempt, and the rungs are where that answer comes from.
+
+The folding is what makes the sequence worth escalating through.  The
+full-suite lane's own budget *is* the heavy budget, so the raw ladder
+is 1800 → 1800 → 3600: the second rung asks for exactly the number of
+seconds the first one already spent and was killed at, so it buys
+nothing but a second wait.  Folded, the lane escalates 1800 → 3600 and
+every rung is a genuinely larger budget than the one before it.  The
+lanes whose budgets differ are unaffected — 600 → 1800 → 3600 stays
+three rungs, because each of them is a different number of seconds.
 """
 
 from __future__ import annotations
@@ -186,16 +196,32 @@ def timeout_seconds(command: str, env: Optional[Mapping[str, Any]] = None) -> in
 
 def budget_ladder(
     command: str, env: Optional[Mapping[str, Any]] = None
-) -> tuple[int, int, int]:
-    """The three budgets to try for ``command``, smallest first.
+) -> tuple[int, ...]:
+    """The budgets to try for ``command``, smallest first.
 
-    The first rung is the budget the command's own tier gets; the
-    second is the heavy budget; the third is twice the heavy budget.
-    Each rung is at least the one before it, so a caller that escalates
-    never spends a smaller budget than the one that already failed.
+    The raw ladder is three rungs: the budget the command's own tier
+    gets, the heavy budget, and twice the heavy budget.  Each rung is
+    at least the one before it, so a caller that escalates never spends
+    a smaller budget than the one that already failed.
+
+    Rungs that ask for the *same* number of seconds are then folded
+    into one, so the returned sequence is strictly increasing and every
+    rung of it is a budget the caller has not already spent.  The
+    full-suite lane folds 1800 → 1800 → 3600 into 1800 → 3600; a lane
+    whose own budget differs from the heavy one keeps every rung,
+    because each of them is a different number of seconds.
+
+    The sequence is at least one rung long and never empty: a caller
+    that escalates needs at least one budget to spend, and a ladder
+    with no rungs would leave the caller with nothing to run.
     """
     base = timeout_seconds(command, env)
     heavy = _positive_seconds(
         _env_lookup(env, HEAVY_TIMEOUT_ENV), DEFAULT_HEAVY_TIMEOUT_SEC
     )
-    return (base, max(base, heavy), max(base, 2 * heavy))
+    raw = (base, max(base, heavy), max(base, 2 * heavy))
+    folded: list[int] = []
+    for rung in raw:
+        if not folded or folded[-1] != rung:
+            folded.append(rung)
+    return tuple(folded)

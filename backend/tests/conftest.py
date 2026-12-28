@@ -679,6 +679,44 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         terminalreporter.write_line(f"REASON: pytest exited with code {exitstatus}")
 
 
+# ---------------------------------------------------------------------------
+# Per-node results for the verification checkpoint
+# ---------------------------------------------------------------------------
+#
+# The cross-verify step runs a task's own ``test_command`` on a ladder of
+# budgets.  When the first rung times out, the next rung starts from
+# zero — every command runs again, and every test node that already
+# passed runs again.  The checkpoint (``backend/verification_checkpoint.py``)
+# is what lets the next rung skip the work that is already finished, and
+# this hook is where the "already finished" is learned: only the pytest
+# process knows which node finished.
+#
+# The hook is **inert by default**.  With
+# ``PDT_VERIFICATION_CHECKPOINT_NODE_LOG`` unset there is nowhere to
+# write, so nothing is written and nothing is created — a whole suite
+# runs through here, and a hook that wrote a file per node would make
+# every test run pay for a feature nobody asked for.
+#
+# The writing itself lives in ``backend/verification_checkpoint.py``, so
+# that the same protocol is available to a project whose own pytest runs
+# are the ones being checkpointed; this file is the framework's own
+# instance of it.
+
+
+def pytest_runtest_logreport(report) -> None:
+    """Record one finished pytest node — when a checkpoint log is named.
+
+    Never raises: a checkpoint that cannot be written is a fact about
+    the disk, and it must not fail the run that was being measured.
+    """
+    try:
+        from verification_checkpoint import record_pytest_report
+
+        record_pytest_report(report)
+    except Exception:  # noqa: BLE001 - a checkpoint never fails a run
+        pass
+
+
 #: Whether the scrub DB has had its schema migrated in this session.
 #: ``_scrub_fixture_plan_ids`` runs per test; re-running the DDL every
 #: time was a per-test disk cost that dominated the suite on CI.
