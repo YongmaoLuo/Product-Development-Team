@@ -4050,8 +4050,8 @@ class TasksGenerator:
     # references extracted 0 paths and every task degraded to the
     # ``__UNKNOWN_MODIFICATIONS__`` sentinel.
     #
-    # The ``(?![./])`` lookahead rejects two shapes the caller must not
-    # mistake for a module:
+    # The lookahead rejects the shapes the caller must not mistake for
+    # a module:
     #   * a trailing ``/`` (``backend/failure_miner/``) — the directory
     #     itself, not a file inside it;
     #   * a trailing ``.<ext>`` (``scripts/runners/run_x.sh``) — a real
@@ -4060,10 +4060,34 @@ class TasksGenerator:
     #     would still pass validator step-3 via the "parent exists →
     #     file to be created" rule, so the executor would build the
     #     wrong artefact).
+    #
+    # 2026-12-28: the lookahead also refuses to continue into the SAME
+    # token. It used to be ``(?![./])``, which refused only ``.`` and
+    # ``/``: on ``docs/framework-map/annotations.json`` the engine
+    # backtracked the last segment down to ``docs/framework-`` (the
+    # ``-`` is a non-word character, so the trailing ``\b`` still
+    # held), and pass 2b appended ``.py`` → ``docs/framework-.py``.
+    # ``docs/`` exists, so the "parent exists → file to be created"
+    # rule accepted it, and the scope check then killed the plan with
+    # ``scope violation: id=13 -> docs/framework-.py``.
+    #
+    # Refusing every further path character (``[A-Za-z0-9_./-]``) means
+    # a match can only ever END at a real token boundary — it can never
+    # be a prefix of a longer path.
     _MODULE_PATH_REGEX = re.compile(
         r"\b((?:backend|frontend|tools|scripts|tests|docs)"
-        r"(?:/[A-Za-z0-9_-]+)+)\b(?![./])"
+        r"(?:/[A-Za-z0-9_-]+)+)\b(?![A-Za-z0-9_./-])"
     )
+
+    #: The last character of a module-path segment must be an
+    #: identifier character. The module regex above matches ASCII
+    #: segments only, so a segment ending in ``-`` (``docs/framework-``)
+    #: is a truncated token — the path was cut off mid-word — and
+    #: ``docs/framework-.py`` is a fabricated path. The regex boundary
+    #: cannot always see the continuation (a CJK character right after
+    #: the path does not trip the ASCII-only lookahead), so pass 2b
+    #: checks the tail itself.
+    _MODULE_SEGMENT_TAIL_RE = re.compile(r"[A-Za-z0-9_]\Z")
 
     # 2026-09-15: "creates a package / package directory" statements in
     # the 修改位置 section, e.g. ``新建包目录 `backend/failure_miner/```.
@@ -4456,6 +4480,25 @@ class TasksGenerator:
                     # file — guessing ``X.py`` would fabricate a path.
                     line_start = scope.rfind("\n", 0, match.start()) + 1
                     if "目录" in scope[line_start : match.start()]:
+                        continue
+                    # 2026-12-28: belt and suspenders for the module
+                    # regex. A candidate whose last segment does not end
+                    # in an identifier character is a truncated token
+                    # (``docs/framework-``), never a module name; the
+                    # regex boundary cannot see every continuation (a
+                    # CJK character right after the path does not trip
+                    # its ASCII-only lookahead). Guessing ``.py`` for it
+                    # fabricates a path no scope covers.
+                    last_segment = mod.rsplit("/", 1)[-1]
+                    if not self._MODULE_SEGMENT_TAIL_RE.search(last_segment):
+                        continue
+                    # 2026-12-28: the candidate is an existing
+                    # DIRECTORY (``docs/framework-map``), not a module
+                    # inside it — ``docs/framework-map.py`` would be a
+                    # sibling file that exists nowhere, and the scope
+                    # check would reject it exactly like the truncated
+                    # ``docs/framework-.py`` did.
+                    if (repo_root / mod).is_dir():
                         continue
                     py_path = f"{mod}.py"
                     if py_path in seen:
