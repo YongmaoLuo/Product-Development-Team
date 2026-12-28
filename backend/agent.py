@@ -9409,6 +9409,12 @@ After implementing the change:
      writing.
   3. Paste the exact command you ran and its real, unedited output. A claim
      without its terminal output does not count as verification.
+  4. If this change adds or modifies a gate / audit / loop / cache / persisted
+     field, paste one more piece of evidence: a test or a command output that
+     proves EITHER that the same input does not repeat the expensive work
+     (the same input → no second model call / scan / network hit) OR that the
+     new field really reaches the store (the field is visible in the persisted
+     record, read back through the real write path).
 
 Two things that do NOT count, and that a reviewer will reject:
 

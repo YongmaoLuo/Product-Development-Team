@@ -895,6 +895,44 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The executor and the inline self-check now judge a change by its
+  lifecycle, not only by its lines (`backend/agent.py`,
+  `backend/framework/prompts.py`, `backend/config_registry.py`,
+  `backend/configs/coding.yaml`).**
+  Three defects of the "every line is right, the whole thing is wrong"
+  family reached the framework in the days before this change: a merge
+  audit that recorded "reviewed at HEAD=<sha>" re-audited every
+  historical merge whenever HEAD moved; a verdict persisted without its
+  `instance` field re-ran everything after a restart; and a gate that
+  could not tell passed instead of blocking. Each one is a line that
+  reads correctly — the defect lives in what the code does over time,
+  not in what any single line says.
+  **The executor prompt now carries four rules for any change that adds
+  or modifies a gate / audit / check / loop / cache / persisted record**
+  (`backend/configs/coding.yaml`, `backend/config_registry.py`): the
+  "already done" mark must be keyed by the immutable identity of the
+  thing being checked (commit SHA, record id, content hash) and never by
+  ambient state that moves for unrelated reasons (current HEAD,
+  timestamp, run id, mtime, "the latest row"); the same input must not
+  be paid for twice (no second model call, network call or full scan),
+  every event / round / plan needs an explicit call cap, and a removed
+  cap needs a named replacement stop condition; a new field added to a
+  persisted record must be copied by **every** write path (each sibling
+  serializer's field whitelist), with the test going through the real
+  writer entry point; and a check that cannot tell must fail **closed**.
+  The report has to state the trigger condition and the re-trigger
+  condition of such a change.
+  **The inline adversarial self-check asks the same four questions**
+  (`backend/framework/prompts.py`) whenever the diff adds or changes
+  such a record, and a hit is recorded as `code_quality = "high"` — the
+  value the prompt's own rule 3 lets `should_block` act on — with the
+  `reason` naming the check that hit. The JSON envelope is unchanged:
+  the four fields and the high/medium/low scale are exactly what
+  `agent._inline_spec_code_review` parses.
+  **A task with no `test_command` is asked for the evidence** that
+  either the same input does not repeat the expensive work or the new
+  field really lands in the store (`backend/agent.py`).
+
 - **A verification point's scope is a list of concrete files — a directory
   entry is no longer a scope, and a verdict's evidence widens the scope it
   actually used (`backend/verification_round_scope.py`,

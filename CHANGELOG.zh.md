@@ -635,6 +635,32 @@
 
 ### 判定语义变更
 
+- **编码 agent 与自检 agent 现在按「生命周期」而不是按「单行」来判断一次改动
+  （`backend/agent.py`、`backend/framework/prompts.py`、
+  `backend/config_registry.py`、`backend/configs/coding.yaml`）。**
+  这次改动之前的几天里，框架里出现了三类「每行都对、整体错」的缺陷：合并审计
+  把「已在 HEAD=<sha> 审过」记成依据，于是每换一次 HEAD 就把历史合并全部重审
+  一遍；裁决落库时漏掉了 `instance` 字段，重启后全部重跑；判不出来的时候门禁
+  选择了放行而不是阻断。每一处单看一行都是对的 —— 缺陷不在某一行写了什么，而在
+  这段代码**随时间**做了什么。
+  **编码 prompt 现在为「新增或修改了门禁 / 审计 / 检查 / 循环 / 缓存 / 持久化
+  记录」的改动带上四条规矩**（`backend/configs/coding.yaml`、
+  `backend/config_registry.py`）：「已做过」必须按被检查对象自身的不可变身份
+  （commit SHA、记录 id、内容哈希）来记，绝不能按会因无关操作而变化的环境状态
+  （当前 HEAD、时间戳、run id、mtime、「最新一条」）来记；同一输入不得重复付费
+  （不得重复调模型、联网或全量扫描），每次事件 / 每轮 / 每个计划都要有明确的
+  调用次数上限，去掉上限就必须写出替代的停止条件；给持久化记录新增的字段必须被
+  **所有**写路径拷贝（逐个 sibling serializer 的字段白名单），测试必须走真实写
+  入口；判不出来时必须 fail **closed**（阻断）。报告里还要写出这类改动的触发
+  条件与再次触发条件。
+  **对抗性自检 prompt 问的是同样这四个问题**（`backend/framework/prompts.py`）——
+  只要本次改动新增或修改了这类记录就逐条过；命中即记为 `code_quality = "high"`
+  （正是自检自己第 3 条规则允许 `should_block` 生效的那一档），`reason` 必须
+  点名命中的那一条。JSON 契约没有变：四个字段与 high/medium/low 档位仍然正是
+  `agent._inline_spec_code_review` 解析的那一份。
+  **没有 `test_command` 的任务会被要求给出证据**：要么证明同一输入不会重复做
+  昂贵工作，要么证明新字段真的落进了存储（`backend/agent.py`）。
+
 - **验证点的范围是一份具体文件清单 —— 目录条目不再是范围，且裁决的证据会
   把它实际用到的文件补进范围（`backend/verification_round_scope.py`、
   `backend/verification_agent.py`、`backend/verification_covers_selfheal.py`、
