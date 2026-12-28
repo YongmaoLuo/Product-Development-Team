@@ -420,19 +420,21 @@ def _infer_with_layout(
 
     prefixes: List[str] = []
     basis_parts: List[str] = []
+    ignored_dirs: List[str] = []
     for path in sorted(mentions):
         record = mentions[path]
-        # 点名了文件就写那个文件，点名了目录就写那个目录：文本里**明确点名**
-        # 的路径就是范围本身的证据，不再降级成父目录。
+        tokens = ", ".join(sorted(record["tokens"]))
+        # 2026-12-28：``covers_paths`` 只接受具体文件 —— 文本里点名的**目录**
+        # 不写进范围（目录是粗估；读侧遇到目录条目会判无效）。不降级、也不
+        # 展开成目录里所有文件：只认文本里点名的文件路径。
+        if record["kind"] == "dir":
+            ignored_dirs.append(f"{path} (directory; mentioned as {tokens})")
+            continue
         prefix = normalise_prefix(path)
         if not isinstance(prefix, str) or not prefix:
             continue
         prefixes.append(prefix)
-        tokens = ", ".join(sorted(record["tokens"]))
-        if record["kind"] == "dir":
-            basis_parts.append(f"{path} (directory; mentioned as {tokens}) -> {prefix}")
-        else:
-            basis_parts.append(f"{path} (file; mentioned as {tokens}) -> {prefix}")
+        basis_parts.append(f"{path} (file; mentioned as {tokens}) -> {prefix}")
 
     normalised = normalise_prefix(prefixes)
     covers = list(normalised) if isinstance(normalised, tuple) else ([normalised] if normalised else [])
@@ -441,6 +443,11 @@ def _infer_with_layout(
     if unresolved:
         shown = sorted(unresolved)[:_MAX_IGNORED_IN_BASIS]
         ignored_note = "; unresolved/ambiguous mentions ignored: " + ", ".join(shown)
+    if ignored_dirs:
+        ignored_note += (
+            "; directory mentions ignored (covers_paths takes files only): "
+            + ", ".join(ignored_dirs[:_MAX_IGNORED_IN_BASIS])
+        )
 
     if covers:
         basis = "explicit repo paths in VP text: " + "; ".join(basis_parts) + ignored_note

@@ -1,4 +1,4 @@
-"""``covers_paths`` 的失败自愈：失败证据点名、却不在范围里的文件 → 补进范围。
+"""``covers_paths`` 的证据自愈：证据点名、却不在范围里的文件 → 补进范围。
 
 背景
 ----
@@ -9,11 +9,15 @@
 
 生成期提示词要求逐条列出具体文件（``prompts.py`` / ``verification_plan_delta``），
 但提示词不可能兜住百分之百：模型可能漏列、材料可能没点名。所以机制上再兜
-一层 —— **一条验证点 FAILED 时，它的失败证据点名的仓库文件，就应该是它的
-范围**：失败证据里出现、却不在 ``covers_paths`` 里的文件 → 声明过窄 → 补上。
+一层 —— **一条验证点的证据点名的仓库文件，就应该是它的范围**：证据里出现、
+却不在 ``covers_paths`` 里的文件 → 声明过窄 → 补上。
 
-哪些算「失败证据」
-------------------
+2026-12-28：从「只对 FAILED 补」扩成**对所有裁决补**（PASSED 也补）。
+一轮验证跑完，每条 VP 的 citations / 证据就是它**实际验证了什么**的事后
+事实 —— 它与规划期声明的 ``covers_paths`` 并起来，才是一份完整的范围。
+
+哪些算「证据」
+--------------
 * 裁决条目里的证据文本（``evidence`` / ``actual_result``，JSON 字符串或字典
   都认）—— 证据里的 ``path:line`` 引用逐条扫出来；
 * ``vp_artifacts/<vp_id>/citations.json`` 里每条引用的 ``file``（code_review
@@ -217,14 +221,20 @@ def _covered_by(path: str, covers: Sequence[str]) -> bool:
     return False
 
 
-def widen_covers_from_failures(
+#: 哪些裁决的状态参与证据自愈（2026-12-28：PASSED 也补 —— 它的证据同样
+#: 说明了它实际验证了哪些文件）。DEFERRED / UNKNOWN / SKIPPED 不补：它们
+#: 本身不参与复用，补了没有意义。
+_WIDEN_STATUSES = frozenset({"PASSED", "FAILED"})
+
+
+def widen_covers_from_results(
     plan_file: Any,
     results: Sequence[Dict[str, Any]],
     *,
     plan_dir: Any,
     project_root: Any,
 ) -> List[Dict[str, Any]]:
-    """把 FAILED 验证点的失败证据点名的仓库文件补进它的 ``covers_paths``。
+    """把验证点证据点名、却不在范围里的仓库文件补进它的 ``covers_paths``。
 
     :param plan_file: ``verification_plan.json`` 的路径。
     :param results: 本轮报告的 ``verification_results``（每项 ``id`` /
@@ -233,9 +243,10 @@ def widen_covers_from_failures(
     :param project_root: 项目树根 —— 候选文件必须真实存在于这里。
     :returns: 被补过范围的验证点记录 ``[{"vp_id", "added"}]``；没有补 → ``[]``。
 
-    只处理 ``status == "FAILED"`` 的条目；没有声明范围（空 ``covers_paths``）
-    的验证点是另一类问题（每轮重跑，安全侧），这里不碰。补完把计划文件
-    原子写回；写不进去时返回 ``[]``（报告不声称补过）。
+    PASSED 与 FAILED 的裁决都补（2026-12-28：以前只补 FAILED）；没有声明
+    范围（空 ``covers_paths``）的验证点是另一类问题（每轮重跑，安全侧），
+    这里不碰。补完把计划文件原子写回；写不进去时返回 ``[]``（报告不声称
+    补过）。
     """
     try:
         root = Path(str(project_root))
@@ -262,7 +273,7 @@ def widen_covers_from_failures(
         for entry in results or []:
             if not isinstance(entry, dict):
                 continue
-            if str(entry.get("status") or "").upper() != "FAILED":
+            if str(entry.get("status") or "").upper() not in _WIDEN_STATUSES:
                 continue
             vp_id = str(entry.get("id") or entry.get("vp_id") or "").strip()
             vp = by_id.get(vp_id)
@@ -314,7 +325,7 @@ def widen_covers_from_failures(
         for record in widened:
             logger.info(
                 "[verification_covers_selfheal] VP %s covers_paths widened by "
-                "failure evidence: %s",
+                "evidence: %s",
                 record["vp_id"],
                 ", ".join(record["added"]),
             )

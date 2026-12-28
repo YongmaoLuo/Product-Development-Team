@@ -1003,20 +1003,19 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
     文件；点不到名（或点名了本轮根本没改的文件）的 `code_review`，它连 id
     都拿不到。
 
-12. **新增的验证点要声明 `covers_paths`**（它管的仓库路径）。每个条目可以是
-    **具体文件**（例如 `backend/prompts.py`）或**目录**（例如
-    `backend/verification/`）：文件条目只覆盖那一个文件，目录条目覆盖该目录
-    及其下面的所有文件。
+12. **新增的验证点要声明 `covers_paths`**（它管的仓库文件）。**每个条目都必须
+    是一个具体文件的仓库相对路径**（例如 `backend/prompts.py`）—— **不允许写
+    目录**（例如 `backend/verification/`）：目录只是粗估，会把整片目录都算进
+    范围；框架会直接拒绝目录条目。
 
-    - **逐条列出这条验证点真正负责的具体文件。** 不允许拿目录条目当退路：
-      列不出文件就去材料里找（本轮新增任务的 `files_to_modify` 或文档里
-      点名的路径）。**不要因为不确定就写成目录。**
-    - 目录条目只接受一种情形：这条验证点**本身就是整目录关卡**（例如「整仓
-      门禁」「整套 e2e 套件」），并在判据里说明为什么覆盖整个目录。
+    - **逐条列出这条验证点真正负责的具体文件。** 列不出文件就去材料里找（本轮
+      新增任务的 `files_to_modify` 或文档里点名的路径）。**不要因为不确定就写
+      成目录。**
+    - 即使是「整仓门禁」「整套 e2e 套件」这类天然覆盖整目录的关卡验证点，也
+      **逐个列出**它实际跑到的文件（门禁脚本、工作流文件、套件里的测试文件
+      等），不允许写目录本身。
     - 文件路径必须**逐字来自本次材料**（本轮新增任务的 `files_to_modify`，
       或 PRD / 架构设计 / 测试设计文档里点名的路径），**不得编造**。
-    - 同一条验证点里目录与它里面的文件并存时**以目录为准**（目录已经包含
-      里面所有文件）。
     - 每个验证点至少一条范围，**不要写空数组 `[]`**。
 
 输出必须是**纯 JSON**（不要 markdown 代码块）：
@@ -1043,7 +1042,7 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
         {{"name": "响应类型是 JSON", "header": "content-type", "contains": "json"}}
       ],
       "ci_entry": "bash scripts/ci_gate.sh",   // full_ci 必填
-      "covers_paths": ["backend/prompts.py", "backend/verification/orchestrator.py"]  // 新增必填：逐条列出负责的具体文件（整目录关卡才写目录）
+      "covers_paths": ["backend/prompts.py", "backend/verification/orchestrator.py"]  // 新增必填：逐条列出负责的具体文件（只写文件，不写目录）
     }}
   ],
   "obsolete": [
@@ -1415,10 +1414,9 @@ def apply_delta(
             if key not in item:
                 continue
             if key == "covers_paths":
-                # 范围不原样搬运：与生成侧同一口径 —— 先归一化，再按生效
-                # 规则收缩（目录条目吸收落在它里面的文件条目）。原样搬运
-                # 会把同一条里并存的目录与文件原封不动写进计划，读侧于是
-                # 看着两条范围，实际只有一条生效。
+                # 范围不原样搬运：与生成侧同一口径 —— 先归一化、去重保序。
+                # 2026-12-28 起 ``covers_paths`` 只接受具体文件（目录条目在
+                # 读侧由 ``covers_path_not_a_file`` 判无效，fail closed）。
                 raw_covers = item[key]
                 if isinstance(raw_covers, (list, tuple, str)):
                     vp[key] = list(

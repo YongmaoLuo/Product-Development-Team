@@ -85,7 +85,7 @@ pytestmark = pytest.mark.unit
 PLAN_ID = "verdict-instance-persist"
 
 #: The scope the conclusions are responsible for.
-COVERS = ("backend/verification/",)
+COVERS = ("backend/verification/module.py",)
 
 #: A change outside that scope and outside the shared surface — so the
 #: conclusion may be reused.

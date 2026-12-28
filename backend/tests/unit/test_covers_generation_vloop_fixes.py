@@ -149,7 +149,7 @@ def test_require_non_empty_covers_accepts_a_fully_scoped_plan():
 
 def test_generation_derives_prefix_from_source_task_ids():
     """作者没声明 → 由 ``source_task_ids`` 对应任务的 ``files_to_modify``
-    推导目录前缀（去重保序，不跨目录合并）。"""
+    取文件本身（2026-12-28 起不再取父目录）。"""
     plan = [{"id": "VP-001", "source_task_ids": ["task-2"], "covers_paths": []}]
     task_rows = [
         {
@@ -164,8 +164,8 @@ def test_generation_derives_prefix_from_source_task_ids():
     result = _attach_covers_paths(plan, task_rows)
 
     assert result[0]["covers_paths"] == [
-        "backend/verification/",
-        "backend/tests/unit/",
+        "backend/verification/orchestrator.py",
+        "backend/tests/unit/test_x.py",
     ]
 
 
@@ -227,13 +227,13 @@ def test_generation_persists_a_fully_scoped_plan(tmp_path):
     plan = agent.generate_verification_plan(retry_llm=1)
 
     assert plan["verification_points"][0]["covers_paths"] == [
-        "backend/verification/",
+        "backend/verification/orchestrator.py",
     ]
     persisted = json.loads(
         (plan_dir / "verification_plan.json").read_text(encoding="utf-8")
     )
     assert persisted["verification_points"][0]["covers_paths"] == [
-        "backend/verification/",
+        "backend/verification/orchestrator.py",
     ]
 
 
@@ -303,10 +303,10 @@ def test_out_of_tree_prefix_is_rejected():
 
 
 def test_legal_prefix_survives_the_strict_check():
-    """项目树内的相对前缀不受严格检查影响。"""
+    """项目树内的真实文件路径不受严格检查影响（默认树根 = 本仓）。"""
     assert _authored_covers_paths(
-        ["backend/verification/", "backend/tests/unit"], strict=True,
-    ) == ["backend/verification", "backend/tests/unit"]
+        ["backend/verification_agent.py", "backend/prompts.py"], strict=True,
+    ) == ["backend/verification_agent.py", "backend/prompts.py"]
 
 
 # ---------------------------------------------------------------------------
@@ -314,34 +314,37 @@ def test_legal_prefix_survives_the_strict_check():
 # ---------------------------------------------------------------------------
 
 
-def test_authored_covers_pointing_at_a_missing_path_is_widened_to_its_ancestor(tmp_path):
-    """声明的范围指向树内不存在的路径 → **降级**到它最近的已存在祖先目录。
+def test_authored_covers_pointing_at_a_missing_path_is_refused(tmp_path):
+    """声明的范围指向树内不存在的路径 → 判非法（不再放宽成祖先目录）。
 
-    范围偏宽的代价只是多跑几条；范围偏窄或写错的代价是**本不该复用的结论被
-    复用** —— 那才是错的方向。所以"作者写错了一个文件名"不再整份卡掉计划，
-    而是放宽成那条路径所在的目录（并记一条 warning）。
-
-    树里**认识**这个区域（``backend/`` 在），所以"这条路径在不在树里"答得
-    出来 —— 答出来是"不在"，而它最近的已存在祖先目录（``backend``）就在树
-    里 → 降级到那个目录。
+    2026-12-28：``covers_paths`` 只接受具体文件 —— 旧口径「降级到最近已存在
+    的祖先目录」只会产出一条目录范围，随该口径一起拆掉。树里**认识**这个
+    区域（``backend/`` 在），所以"这条路径在不在树里"答得出来：不在 →
+    fail closed。
     """
     repo = tmp_path / "repo"
     (repo / "backend" / "harness").mkdir(parents=True)
 
-    assert _authored_covers_paths(
-        ["backend/definitely_not_a_dir_zzz"], strict=True, project_root=repo,
-    ) == ["backend"]
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        _authored_covers_paths(
+            ["backend/definitely_not_a_dir_zzz"], strict=True, project_root=repo,
+        )
+
+    assert "definitely_not_a_dir_zzz" in str(excinfo.value), excinfo.value
 
 
-def test_authored_covers_missing_path_is_widened_without_an_explicit_root():
-    """调用方没给树根 → 用本模块所在的项目根，降级照旧成立。
+def test_authored_covers_missing_path_is_refused_without_an_explicit_root():
+    """调用方没给树根 → 用本模块所在的项目根，判非法照旧成立。
 
     兜底树根取自模块自身的位置（进程就跑在这棵树上），不是"当前工作目录"
     —— 后者可能是任何地方。
     """
-    assert _authored_covers_paths(
-        ["backend/definitely_not_a_dir_zzz"], strict=True,
-    ) == ["backend"]
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        _authored_covers_paths(
+            ["backend/definitely_not_a_dir_zzz"], strict=True,
+        )
+
+    assert "definitely_not_a_dir_zzz" in str(excinfo.value), excinfo.value
 
 
 def test_authored_covers_in_an_unknown_area_is_not_judged(tmp_path):
@@ -396,20 +399,21 @@ def test_authored_covers_still_refused_when_no_ancestor_directory_exists(tmp_pat
     assert "never_created.py" in str(excinfo.value), excinfo.value
 
 
-def test_generation_widens_a_missing_covers_path_instead_of_rejecting(tmp_path):
-    """作者声明了不存在的路径 → **降级**后落盘（计划不再被拒）。
+def test_generation_refuses_a_missing_covers_path_instead_of_widening(tmp_path):
+    """作者声明了不存在的路径 → 生成被拒、计划不落盘（不再放宽成目录）。
 
-    降级后的范围是那条路径最近的已存在祖先目录 —— 宽的那一侧。范围猜错的
-    代价只是多跑几条；把整份计划拒掉的代价是这一轮白跑。
+    2026-12-28：旧口径把它降级成祖先目录后落盘；「只接受具体文件」之后
+    没有可以落脚的目录，只能 fail closed。
     """
     agent, plan_dir = _make_agent(
         tmp_path, _llm_vp(covers_paths=["backend/definitely_not_a_dir_zzz"]),
         project_files=("backend/harness/mcode.py",),
     )
 
-    plan = agent.generate_verification_plan(retry_llm=1)
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        agent.generate_verification_plan(retry_llm=1)
 
-    assert plan["verification_points"][0]["covers_paths"] == ["backend"]
-    assert (plan_dir / "verification_plan.json").exists(), (
-        "降级后的计划应当落盘"
+    assert "definitely_not_a_dir_zzz" in str(excinfo.value), excinfo.value
+    assert not (plan_dir / "verification_plan.json").exists(), (
+        "被拒的计划不许落盘"
     )

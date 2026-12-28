@@ -80,7 +80,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_attach_covers_paths_from_tasks():
-    """VP 声明了对应任务 → 范围 = 那些任务 ``files_to_modify`` 的目录前缀。"""
+    """VP 声明了对应任务 → 范围 = 那些任务 ``files_to_modify`` 的文件本身。"""
     plan = [{"id": "VP-001", "source_task_ids": ["3"]}]
     tasks = [
         {
@@ -95,13 +95,13 @@ def test_attach_covers_paths_from_tasks():
     result = _attach_covers_paths(plan, tasks)
 
     assert result[0]["covers_paths"] == [
-        "backend/verification/",
-        "backend/tests/unit/",
+        "backend/verification/orchestrator.py",
+        "backend/tests/unit/x.py",
     ]
 
 
 def test_attach_covers_paths_uses_every_source_task():
-    """一条 VP 可以对应多个任务：范围是它们目录前缀的并集（去重保序）。"""
+    """一条 VP 可以对应多个任务：范围是它们 ``files_to_modify`` 的并集。"""
     plan = [{"id": "VP-001", "source_task_ids": ["3", "4"]}]
     tasks = [
         {"id": "3", "files_to_modify": ["backend/verification/orchestrator.py"]},
@@ -110,28 +110,30 @@ def test_attach_covers_paths_uses_every_source_task():
 
     result = _attach_covers_paths(plan, tasks)
 
-    # 同一目录（"backend/verification" 与它的子目录不是同一个目录）→ 两条
     assert result[0]["covers_paths"] == [
-        "backend/verification/",
-        "backend/verification/sub/",
+        "backend/verification/orchestrator.py",
+        "backend/verification/sub/other.py",
     ]
 
 
-def test_attach_covers_paths_dedupes_same_directory():
-    """同一目录下的多个文件 / 多个任务 → 只产生一条范围。"""
+def test_attach_covers_paths_dedupes_the_same_file():
+    """两个任务声明了同一个文件 → 范围里只有一条（去重保序）。"""
     plan = [{"id": "VP-001", "source_task_ids": ["3", "4"]}]
     tasks = [
         {"id": "3", "files_to_modify": ["backend/verification/a.py"]},
-        {"id": "4", "files_to_modify": ["backend/verification/b.py"]},
+        {"id": "4", "files_to_modify": ["backend/verification/a.py", "backend/verification/b.py"]},
     ]
 
     result = _attach_covers_paths(plan, tasks)
 
-    assert result[0]["covers_paths"] == ["backend/verification/"]
+    assert result[0]["covers_paths"] == [
+        "backend/verification/a.py",
+        "backend/verification/b.py",
+    ]
 
 
-def test_attach_covers_paths_does_not_merge_across_directories():
-    """不跨目录合并：``backend/verification`` 与 ``backend/tests`` 各自一条。"""
+def test_attach_covers_paths_does_not_collapse_to_directories():
+    """范围不折叠成目录：每个文件各是一条，不会出现父目录。"""
     plan = [{"id": "VP-001", "source_task_ids": ["3"]}]
     tasks = [
         {
@@ -146,23 +148,21 @@ def test_attach_covers_paths_does_not_merge_across_directories():
     result = _attach_covers_paths(plan, tasks)
 
     assert result[0]["covers_paths"] == [
-        "backend/verification/",
-        "backend/tests/unit/",
+        "backend/verification/orchestrator.py",
+        "backend/tests/unit/x.py",
     ]
     assert "backend/" not in result[0]["covers_paths"]
 
 
 def test_derived_paths_match_the_scope_helper():
-    """派生结果与 :func:`covers_paths_for_files` 的口径一致（只是写成目录前缀）。"""
+    """派生结果与 :func:`covers_paths_for_files` 的口径一致（文件本身）。"""
     files = ["backend/verification/orchestrator.py", "backend/tests/unit/x.py"]
     plan = [{"id": "VP-001", "source_task_ids": ["3"]}]
     tasks = [{"id": "3", "files_to_modify": files}]
 
     result = _attach_covers_paths(plan, tasks)
 
-    assert result[0]["covers_paths"] == [
-        f"{prefix}/" for prefix in covers_paths_for_files(files)
-    ]
+    assert result[0]["covers_paths"] == list(covers_paths_for_files(files))
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +234,7 @@ def test_sentinel_files_ignored():
 
 
 def test_sentinel_mixed_with_real_files_keeps_real_ones():
-    """哨兵与真实文件混在一起 → 只取真实文件所在目录。"""
+    """哨兵与真实文件混在一起 → 只取真实文件本身。"""
     plan = [{"id": "VP-001", "source_task_ids": ["3"]}]
     tasks = [
         {
@@ -248,7 +248,7 @@ def test_sentinel_mixed_with_real_files_keeps_real_ones():
 
     result = _attach_covers_paths(plan, tasks)
 
-    assert result[0]["covers_paths"] == ["backend/verification/"]
+    assert result[0]["covers_paths"] == ["backend/verification/orchestrator.py"]
 
 
 # ---------------------------------------------------------------------------
@@ -322,11 +322,11 @@ def test_authored_file_entry_is_preserved():
     assert "backend/verification" not in result[0]["covers_paths"]
 
 
-def test_authored_directory_absorbs_the_file_inside_it():
-    """作者同时声明目录与它里面的文件 → 入库只剩那条目录。
+def test_authored_entries_are_not_absorbed_by_a_directory():
+    """2026-12-28：不再有「目录吸收文件条目」—— 声明了几条就是几条（去重保序）。
 
-    生效规则是**目录优先**：目录已经包含里面所有文件，那条文件条目不再
-    单独生效 —— 报告与证据里也不该把它当成生效范围。
+    读侧会给目录条目判无效（``covers_missing:not_a_file``），这里不再把它
+    当成能吞掉文件条目的条目。
     """
     plan = [
         {
@@ -340,25 +340,32 @@ def test_authored_directory_absorbs_the_file_inside_it():
 
     result = _attach_covers_paths(plan, [])
 
-    assert result[0]["covers_paths"] == ["backend/verification"]
+    assert result[0]["covers_paths"] == [
+        "backend/verification/orchestrator.py",
+        "backend/verification",
+    ]
 
 
-def test_authored_missing_file_path_is_widened_to_its_parent_directory(tmp_path):
-    """作者声明了一个**不存在**的文件路径 → 降级到它所在的目录。
+def test_authored_missing_file_path_is_refused_not_widened_to_a_directory(tmp_path):
+    """作者声明了一个**不存在**的文件路径（区域已知）→ 判非法，不再放宽成目录。
 
-    范围猜错的代价只是多跑几条；把整份计划拒掉的代价是这一轮白跑。
+    2026-12-28：旧的「降级到最近已存在祖先目录」只会产出目录条目 —— 随
+    「只接受具体文件」拆掉；写错的文件名照失败关闭处理。
     """
+    from verification_agent import CoversPathsContractError
+
     repo = tmp_path / "repo"
     (repo / "backend").mkdir(parents=True)
 
-    result = _attach_covers_paths(
-        [{"id": "VP-001", "covers_paths": ["backend/never_created.py"]}],
-        [],
-        strict=True,
-        project_root=repo,
-    )
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        _attach_covers_paths(
+            [{"id": "VP-001", "covers_paths": ["backend/never_created.py"]}],
+            [],
+            strict=True,
+            project_root=repo,
+        )
 
-    assert result[0]["covers_paths"] == ["backend"]
+    assert "never_created.py" in str(excinfo.value), excinfo.value
 
 
 def test_authored_paths_win_over_derived():
@@ -541,8 +548,8 @@ def test_generate_verification_plan_derives_covers_paths(tmp_path):
 
     point = plan["verification_points"][0]
     assert point["covers_paths"] == [
-        "backend/verification/",
-        "backend/tests/unit/",
+        "backend/verification/orchestrator.py",
+        "backend/tests/unit/x.py",
     ]
 
 
@@ -592,7 +599,7 @@ def test_generate_verification_plan_persists_covers_paths(tmp_path):
         (tmp_path / "plan" / "verification_plan.json").read_text(encoding="utf-8")
     )
     assert saved["verification_points"][0]["covers_paths"] == [
-        "backend/verification/",
+        "backend/verification/orchestrator.py",
     ]
 
 
@@ -739,7 +746,8 @@ def test_system_prompt_requires_authored_covers_paths():
     assert "宁宽勿窄" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     assert "尽量只指定文件" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     assert "两步法" not in VERIFICATION_PLAN_SYSTEM_PROMPT
-    assert "整目录关卡" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "不允许写目录" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "整目录关卡" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     # 旧口径（"不是你写的字段 / 你写了也会被覆盖"）必须不在提示词里。
     assert "`covers_paths` 不是你写的字段" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     assert "你写了也会" not in VERIFICATION_PLAN_SYSTEM_PROMPT
@@ -754,11 +762,11 @@ def test_system_prompt_lists_files_without_a_directory_fallback():
     from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
 
     assert "逐条列出这条验证点真正负责的具体文件" in VERIFICATION_PLAN_SYSTEM_PROMPT
-    assert "不允许拿目录条目当退路" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "把目录写进去" in VERIFICATION_PLAN_SYSTEM_PROMPT
     # 文件路径必须逐字来自材料（存在性校验会拒掉编造的路径）。
     assert "逐字来自本次材料" in VERIFICATION_PLAN_SYSTEM_PROMPT
-    # 目录优先：同一条里目录与它里面的文件并存时以目录为准。
-    assert "以目录为准" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    # 旧的「目录为准」口径不再出现。
+    assert "以目录为准" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     # 旧口径（"找不到范围写空数组"）与落盘闸门冲突，必须不在提示词里。
     assert "确实找不到范围时 `covers_paths` 写成空数组" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     assert "不要写空数组 `[]`" in VERIFICATION_PLAN_SYSTEM_PROMPT
@@ -871,4 +879,6 @@ def test_reuse_path_derives_a_scope_when_none_is_authored(tmp_path):
 
     plan = agent.generate_verification_plan(retry_llm=1)
 
-    assert plan["verification_points"][0]["covers_paths"] == ["backend/verification/"]
+    assert plan["verification_points"][0]["covers_paths"] == [
+        "backend/verification/orchestrator.py"
+    ]

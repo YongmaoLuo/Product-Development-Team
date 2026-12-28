@@ -22,10 +22,11 @@ TDD contract — 5 条主线 + 若干补充
    之后去重且保序。
 5. ``test_shared_surface_list_matches_exact_files_and_prefixes`` — 共享面
    清单逐字固定；目录项用 ``startswith``、文件项用相等匹配。
-6. ``test_file_entry_matches_only_that_exact_file`` — 范围条目可以是**文件**：
+6. ``test_file_entry_matches_only_that_exact_file`` — 范围条目是**具体文件**：
    精确命中那一个文件，不命中 ``.bak`` 或同名无后缀的路径。
-7. ``test_effective_covers_paths_absorbs_files_covered_by_a_directory`` —
-   **目录优先**：目录条目吸收落在它里面的文件条目（生效规则），去重保序。
+7. ``test_effective_covers_paths_no_longer_absorbs_files_under_a_directory`` —
+   2026-12-28 起目录条目不再是合法范围（旧「目录吸收文件条目」规则已拆）；
+   ``test_a_directory_entry_is_not_a_valid_scope`` 钉住读侧的 fail closed。
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from verification_round_scope import (  # noqa: E402
     SHARED_SURFACE_PREFIXES,
+    covers_missing_reason,
     covers_paths_for_files,
     effective_covers_paths,
     is_shared_surface,
@@ -101,14 +103,18 @@ def test_prefix_normalisation_and_dedup():
     # 去重保序：先出现的排前面
     assert normalise_prefix(["b/", "a/", "b"]) == ("b", "a")
 
-    # 文件清单派生的范围同样归一化去重
+    # 文件清单派生的范围同样归一化去重（2026-12-28：返回文件本身）
     assert covers_paths_for_files(
         [
             "backend/verification/a.py",
             "backend\\verification\\b.py",
             "backend/verification/c.py",
         ]
-    ) == ("backend/verification",)
+    ) == (
+        "backend/verification/a.py",
+        "backend/verification/b.py",
+        "backend/verification/c.py",
+    )
 
 
 def test_shared_surface_list_matches_exact_files_and_prefixes():
@@ -162,19 +168,23 @@ def test_sibling_directory_is_not_covered():
     )
 
 
-def test_covers_paths_for_files_derives_directory_prefixes():
-    """范围由文件所在目录派生，按目录去重保序，不跨目录合并。"""
+def test_covers_paths_for_files_derives_the_files_themselves():
+    """范围由文件清单直接派生 —— 返回文件本身（2026-12-28 起不再取父目录）。"""
     assert covers_paths_for_files(
         ["backend/verification/orchestrator.py", "backend/tests/unit/x.py"]
-    ) == ("backend/verification", "backend/tests/unit")
+    ) == ("backend/verification/orchestrator.py", "backend/tests/unit/x.py")
 
-    # 同一目录下的多个文件只产生一个前缀
+    # 同一目录下的多个文件各是一条（不再折叠成目录）
     assert covers_paths_for_files(["backend/verification/a.py", "backend/verification/b.py"]) == (
-        "backend/verification",
+        "backend/verification/a.py",
+        "backend/verification/b.py",
     )
 
-    # 仓库根目录下的文件没有目录前缀 → 没有范围
-    assert covers_paths_for_files(["README.md"]) == ()
+    # 仓库根目录下的文件也是一条范围（旧口径会把它丢掉 —— 根文件没有父目录）
+    assert covers_paths_for_files(["README.md"]) == ("README.md",)
+
+    # 绝对路径 / 越界路径不是范围
+    assert covers_paths_for_files(["/etc/passwd", "../outside.py"]) == ()
 
     # 哨兵不是文件路径
     assert covers_paths_for_files(["__NO_FILE_CHANGES__"]) == ()
@@ -248,28 +258,29 @@ def test_may_reuse_with_file_entries_follows_the_four_criteria():
     assert may_reuse("PASSED", scope, ("backend/other.py",), False) is True
 
 
-def test_effective_covers_paths_absorbs_files_covered_by_a_directory():
-    """**目录优先**：目录条目吸收落在它里面的文件条目。
+def test_effective_covers_paths_no_longer_absorbs_files_under_a_directory():
+    """2026-12-28：范围只接受具体文件 —— 「目录吸收文件条目」的规则已拆。
 
-    目录已经包含里面所有文件，那条文件条目不再单独生效 —— 报告与证据里
-    也不该把它当成生效范围。
+    以前（#372）目录条目会吸收落在它里面的文件条目；现在没有目录条目这
+    回事，条目按原样保序留下（目录条目读侧另由
+    :func:`covers_path_not_a_file` 判无效）。
     """
-    # 目录吸收它里面的文件。
-    assert effective_covers_paths(["backend/prompts.py", "backend/"]) == ("backend/",)
-    # 不在目录里的文件条目照旧生效（两条都在）。
-    assert effective_covers_paths(
-        ["backend/prompts.py", "backend/tests/unit/verification/"]
-    ) == ("backend/prompts.py", "backend/tests/unit/verification/")
-    # 同目录的另一个文件也在目录里 → 两条都被吸收。
-    assert effective_covers_paths(
-        ["backend/prompts.py", "backend/verification_agent.py", "backend/"]
-    ) == ("backend/",)
+    assert effective_covers_paths(["backend/prompts.py", "backend/"]) == (
+        "backend/prompts.py",
+        "backend/",
+    )
+    assert effective_covers_paths(["backend/prompts.py", "backend/verification_agent.py"]) == (
+        "backend/prompts.py",
+        "backend/verification_agent.py",
+    )
 
 
 def test_effective_covers_paths_dedupes_and_keeps_order():
-    """去重保序：同一条范围的两种写法折叠成一条，活着的条目保持原来的先后。"""
-    # 归一化后同一条 → 只留第一次出现的那条。
-    assert effective_covers_paths(["backend/", "backend", "backend/a.py"]) == ("backend/",)
+    """去重保序：同一条范围的两种写法折叠成一条，其余保留原来的先后。"""
+    assert effective_covers_paths(["backend/", "backend", "backend/a.py"]) == (
+        "backend/",
+        "backend/a.py",
+    )
     # 顺序保持：先出现的排前面。
     assert effective_covers_paths(["a/b.py", "c/d.py"]) == ("a/b.py", "c/d.py")
     # 形状认不出来 → 空范围（fail closed），不抛异常。
@@ -278,14 +289,28 @@ def test_effective_covers_paths_dedupes_and_keeps_order():
     assert effective_covers_paths([]) == ()
 
 
-def test_effective_covers_paths_leaves_may_reuse_semantics_unchanged():
-    """收缩前后，**并集匹配**的语义不变（被吸收的文件目录也覆盖得到）。"""
-    scope = ("backend/prompts.py", "backend/")
-    assert effective_covers_paths(scope) == ("backend/",)
-    # 目录覆盖着它里面的文件 → 变更落在范围里 → 不复用。
-    assert may_reuse("PASSED", scope, ("backend/prompts.py",), False) is False
-    # 目录里面的另一个文件同样落在范围里 → 不复用（被吸收的文件条目
-    # 不生效，但吸收它的目录照样覆盖得到）。
-    assert may_reuse("PASSED", scope, ("backend/other.py",), False) is False
-    # 目录外面的文件 → 不相交 → 可复用。
-    assert may_reuse("PASSED", scope, ("frontend/app.py",), False) is True
+def test_a_directory_entry_is_not_a_valid_scope(tmp_path):
+    """目录条目不是范围：给了项目根时，复用被拒，原因说得出。"""
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+    (repo / "backend" / "a.py").write_text("a = 1\n", encoding="utf-8")
+
+    # 文件条目：变更在别处 → 可复用。
+    assert (
+        may_reuse(
+            "PASSED", ("backend/a.py",), ("backend/b.py",), False,
+            project_root=repo,
+        )
+        is True
+    )
+    # 目录条目 → 不是范围 → 不复用（fail closed）。
+    assert (
+        may_reuse(
+            "PASSED", ("backend",), ("backend/b.py",), False,
+            project_root=repo,
+        )
+        is False
+    )
+    assert covers_missing_reason(
+        "PASSED", ("backend",), (), False, project_root=repo,
+    ) == "covers_missing:not_a_file:backend"

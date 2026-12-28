@@ -270,6 +270,7 @@ from verification_round_scope import (  # noqa: E402
     LINEAGE_VERIFIED,
     changed_files,
     covers_area_known,
+    covers_path_not_a_file,
     covers_path_not_found,
     covers_paths_for_files,
     current_head_sha,
@@ -286,7 +287,7 @@ from verification_round_scope import (  # noqa: E402
 # :mod:`verification_covers_selfheal`。
 from verification_covers_selfheal import (  # noqa: E402
     REPORT_WIDENED_FIELD,
-    widen_covers_from_failures,
+    widen_covers_from_results,
 )
 # 血统：判定只有这一份口径（``verification_lineage``）。两个 commit 没有
 # 共同祖先是**错误状态**，不是"未知" —— 所以它抛，而不被吞。
@@ -1040,8 +1041,8 @@ class CoversPathsContractError(ValueError):
 
     新契约是 **fail closed**：新计划里每条验证点都必须带非空范围 ——
     作者声明优先，其次由 ``source_task_ids`` 对应任务的 ``files_to_modify``
-    推导目录前缀；两者皆无（或者声明的形状认不出来、路径越出项目树）就在
-    **持久化前**拒绝：抛这个异常，计划**不落盘**。
+    取文件本身；两者皆无（或者声明的形状认不出来、路径越出项目树、声明的是
+    目录而不是具体文件）就在**持久化前**拒绝：抛这个异常，计划**不落盘**。
 
     与 :class:`ApiTestSchemaViolation` 同一性质：一份计划带着"注定跑不成
     / 注定判不了"的缺陷时，**拒绝落盘**比"落一份看起来能跑的"更诚实。
@@ -1575,13 +1576,13 @@ def _render_change_surface(surface: Optional[ChangeSurface]) -> str:
 # （``covers_paths``）。范围的口径是"宁宽勿窄"：偏宽只是多跑几条，偏窄会让
 # 本不该复用的结论被复用。
 #
-# 因此范围的第一来源是**验证点自己声明的文件夹列表**（作者声明，归一化后
+# 因此范围的第一来源是**验证点自己声明的具体文件列表**（作者声明，归一化后
 # 原样保留）；作者没声明时，才从它对应任务的 ``files_to_modify`` 派生
-# （文件所在的目录前缀）作为兜底 —— VP 管的是一个功能点，任务可以拆得很
-# 细，二者不是绑定关系。
+# （就是那些文件本身，2026-12-28 起不再取所在目录）作为兜底 —— VP 管的是
+# 一个功能点，任务可以拆得很细，二者不是绑定关系。
 #
 # 派生口径在 :mod:`verification_round_scope`（``covers_paths_for_files``），
-# 与复用判据那一侧共用同一份实现：去重保序、不跨目录合并、哨兵不是路径。
+# 与复用判据那一侧共用同一份实现：去重保序、只认文件、哨兵不是路径。
 
 #: "这不是文件路径"的哨兵值 —— 提示词里不显示它们（显示出来只会让生成器
 #: 以为那是真路径）。
@@ -1639,96 +1640,21 @@ def _prefix_outside_tree(prefix: str) -> bool:
 _DEFAULT_COVERS_PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _nearest_existing_ancestor_dir(prefix: str, root: Any) -> Optional[str]:
-    """``prefix`` 不在树里时，它最近的**已存在**祖先目录（仓库相对路径）。
-
-    没有 → ``None``。仓库根**不算**祖先：根不是一条范围（没有前缀的条目
-    匹配不上任何路径），所以顶层文件（``README.md``）降级无门可降。
-
-    逐级往上剥：``backend/verification/missing.py`` 先看
-    ``backend/verification``，再看 ``backend`` —— 第一个在树里存在的那个
-    目录就是答案。
-    """
-    try:
-        base = Path(str(root))
-    except (TypeError, ValueError):
-        return None
-    parts = [part for part in str(prefix).split("/") if part]
-    for cut in range(len(parts) - 1, 0, -1):
-        ancestor = "/".join(parts[:cut])
-        try:
-            if (base / ancestor).is_dir():
-                return ancestor
-        except OSError:
-            continue
-    return None
-
-
-def _downgrade_missing_covers(prefixes: List[str], root: Any) -> List[str]:
-    """声明的范围里指向**树内不存在**路径的那些 → 降级 / 判非法。
-
-    三条分支，按"答得出什么"分：
-
-    * **答得出"它该落在哪"**（最近的已存在祖先目录在树里）→ **降级**成那个
-      目录，记一条 warning。范围宽的代价只是多跑几条；范围窄或猜错的代价
-      是本不该复用的结论被复用 —— 降级落在安全的那一侧。
-    * **答得出"它不在树里"**（区域已知，路径却不存在）→ 判非法，抛
-      :class:`CoversPathsContractError`。
-    * **答不出**（区域本身树里就没有）→ 原样保留并记 warning：那个区域
-      可能正是这次要新建的模块，替树猜它"不存在"等于卡掉一份正常的计划。
-
-    返回降级后的范围（去重保序）。形状与越界的判定不在这里 —— 那两件事
-    在 :func:`_authored_covers_paths` 里已经处理过了。
-    """
-    kept: List[str] = []
-    seen: Set[str] = set()
-    for prefix in prefixes:
-        if covers_path_not_found([prefix], project_root=root) is None:
-            if prefix not in seen:
-                seen.add(prefix)
-                kept.append(prefix)
-            continue
-        ancestor = _nearest_existing_ancestor_dir(prefix, root)
-        if ancestor:
-            logger.warning(
-                "[Verification] covers prefix %r does not exist in the project "
-                "tree — widened to its nearest existing ancestor directory %r "
-                "(a wide scope only re-runs more)",
-                prefix,
-                ancestor,
-            )
-            if ancestor not in seen:
-                seen.add(ancestor)
-                kept.append(ancestor)
-            continue
-        if covers_area_known([prefix], project_root=root):
-            raise CoversPathsContractError(
-                "covers_paths 指向项目树里不存在的路径："
-                f"{prefix!r}（path_not_found）",
-            )
-        logger.warning(
-            "[Verification] covers prefix %r points into an area the "
-            "project tree does not have — existence is not decidable "
-            "at generation time (kept as authored)",
-            prefix,
-        )
-        if prefix not in seen:
-            seen.add(prefix)
-            kept.append(prefix)
-    return kept
-
-
 def _authored_covers_paths(
     value: Any,
     *,
     strict: bool = False,
     project_root: Any = None,
 ) -> List[str]:
-    """验证点**自己声明**的范围 → 归一化且去重后的前缀列表。
+    """验证点**自己声明**的范围 → 归一化且去重后的**文件清单**。
 
-    声明的形状是目录前缀的列表（``list[str]``）；裸字符串也认（当成单个
-    前缀）。归一化的口径与读侧共用 :func:`normalise_prefix`（反斜杠转正
-    斜杠、去掉尾斜杠与 ``./`` 前缀）—— 同一片代码因此只有一种写法。
+    声明的形状是**具体文件路径**的列表（``list[str]``）；裸字符串也认（当成
+    单个路径）。归一化的口径与读侧共用 :func:`normalise_prefix`（反斜杠转
+    正斜杠、去掉尾斜杠与 ``./`` 前缀）—— 同一片代码因此只有一种写法。
+
+    2026-12-28：``covers_paths`` 只接受**具体文件**。目录条目不是范围
+    （生成路径上由下面的严格检查判非法；读侧由
+    ``verification_round_scope.covers_path_not_a_file`` 拒复用）。
 
     归一化后为空 → 这条验证点**没有声明**范围（调用方退回派生逻辑）。
 
@@ -1741,8 +1667,7 @@ def _authored_covers_paths(
           与"越出项目树"在读侧是同一件事（缺范围），在生成侧就不该被
           悄悄当成"作者没声明"。
     :param project_root: 项目树根（**可选**）。给了它，"这条范围指向的路径
-        在不在树里"就答得出来 → 指向**不存在**路径的范围按非法处理
-        （2026-12-21，见 :func:`verification_round_scope.covers_path_not_found`）。
+        在不在树里 / 是不是目录"就答得出来（2026-12-21 / 2026-12-28）。
 
         没给 → 用本模块所在的项目根（:data:`_DEFAULT_COVERS_PROJECT_ROOT`）
         —— 进程就跑在这棵树上，比"猜当前工作目录"稳。
@@ -1789,6 +1714,14 @@ def _authored_covers_paths(
             continue
         legal.append(prefix)
 
+    # 2026-12-28：``covers_paths`` 只接受**具体文件**。
+    #
+    # 目录条目不是范围：它是生成时省事写的粗估（也是旧的「拿不准就写目录」
+    # 那条兜底），旧口径里还会把同一验证点里更细的文件条目吸收掉（「目录
+    # 优先」，已拆）。生成路径上遇到树里真实存在的目录 → 判非法（fail
+    # closed）。生成端与读侧读同一份事实
+    # （``verification_round_scope.covers_path_not_a_file``）。
+    #
     # 2026-12-21（缺陷 3 · 第三种形态）：声明的范围指向**树内不存在的路径**
     # → 与越界路径同一条路判非法。
     #
@@ -1805,18 +1738,35 @@ def _authored_covers_paths(
     # 时才判（``covers_area_known``）；读侧不依赖这条判定：读侧只要路径不在
     # 树里就 fail closed（宁可重跑，不复用空转的范围）。
     #
-    # **降级优先于抛错**：路径不存在、但它最近的**已存在**祖先目录在树里
-    # 时，把这条范围**放宽**成那个祖先目录（并记一条 warning）—— 范围宽的
-    # 代价只是多跑几条，范围窄/猜错的代价是本不该复用的结论被复用。
-    # 猜错的文件名（模型编了一个还没建的文件名）因此不再整份卡掉计划。
-    # 祖先目录也不在树里 → 答不出"它该落在哪"，保留原判定（区域已知则
-    # 非法；区域未知则原样保留）。
+    # 2026-12-28：旧口径在路径不存在时会把它**放宽成最近的已存在祖先目录**
+    # （「降级」）—— 那条兜底只会产出目录条目，随「只接受具体文件」一起
+    # 拆掉：写错/还没建的文件名照原样留（区域已知时仍按上面的规则判非法），
+    # 不再变成一条目录范围。
     if strict and legal:
         root = (
             project_root if project_root is not None
             else _DEFAULT_COVERS_PROJECT_ROOT
         )
-        legal = _downgrade_missing_covers(legal, root)
+        directory = covers_path_not_a_file(legal, project_root=root)
+        if directory is not None:
+            raise CoversPathsContractError(
+                "covers_paths 只能指向具体文件，不接受目录："
+                f"{directory!r}（not_a_file）",
+            )
+        for prefix in legal:
+            if covers_path_not_found([prefix], project_root=root) is None:
+                continue
+            if covers_area_known([prefix], project_root=root):
+                raise CoversPathsContractError(
+                    "covers_paths 指向项目树里不存在的路径："
+                    f"{prefix!r}（path_not_found）",
+                )
+            logger.warning(
+                "[Verification] covers prefix %r points into an area the "
+                "project tree does not have — existence is not decidable "
+                "at generation time (kept as authored)",
+                prefix,
+            )
     return legal
 
 
@@ -1855,13 +1805,10 @@ def _attach_covers_paths(
     优先级（三条，都往安全的一侧偏）：
 
     1. **验证点自己声明了非空 ``covers_paths`` → 保留它**，只做归一化与去重
-       （:func:`_authored_covers_paths`），再按**生效规则**收缩
-       （:func:`effective_covers_paths`：目录条目吸收落在它里面的文件条目），
-       **不被**任务派生结果覆盖。
+       （:func:`_authored_covers_paths`），**不被**任务派生结果覆盖。
     2. 没有声明 / 声明为空 → 退回派生：范围 = 那些任务的
-       ``files_to_modify`` 所在目录，去重保序，**不跨目录合并**
-       （``backend/verification/`` 与 ``backend/tests/unit/`` 是两条，不会
-       合并成 ``backend/``）。
+       ``files_to_modify`` 里的**文件本身**，去重保序（2026-12-28 起不再
+       取所在目录 —— 范围只由具体文件组成）。
     3. 两者都得不到范围 → 空（该验证点每轮重跑，安全的一侧）。
 
     为什么让作者自己声明范围
@@ -1871,8 +1818,8 @@ def _attach_covers_paths(
     关系，范围因此不能只由任务派生。
 
     范围偏宽的代价只是多跑几条；范围偏窄的代价是**本不该复用的结论被
-    复用** —— 那才是错的方向。所以口径是"宁宽勿窄"，作者声明的范围原样
-    保留（只归一化），派生结果只在作者没声明时兜底。
+    复用** —— 那才是错的方向。所以作者声明的范围原样保留（只归一化），
+    派生结果只在作者没声明时兜底。
     """
     files_by_task: Dict[str, List[str]] = {}
     for row in task_rows or []:
@@ -1896,9 +1843,9 @@ def _attach_covers_paths(
             vp.get("covers_paths"), strict=strict, project_root=project_root,
         )
         if authored:
-            # 归一化之后按**生效规则**收缩：目录条目吸收落在它里面的文件
-            # 条目（目录已经包含里面所有文件，那条文件条目不再单独生效）。
-            # 派生分支不动 —— 它本来就是目录级的。
+            # 归一化之后去重保序即可 —— 范围就是一份文件清单（目录条目
+            # 已在 ``_authored_covers_paths`` 的严格检查里拒掉；这里不再有
+            # 「目录吸收文件条目」的规则）。
             vp["covers_paths"] = list(effective_covers_paths(authored))
             continue
         # 2. 没声明 → 从任务声明派生（兜底）。
@@ -1911,14 +1858,12 @@ def _attach_covers_paths(
         files: List[str] = []
         for task_id in source_ids:
             files.extend(files_by_task.get(task_id, ()))
-        # 目录前缀写成"目录"的形状（带尾斜杠），与
-        # ``verification_round_scope.SHARED_SURFACE_PREFIXES`` 里目录项的
-        # 写法一致；读侧 ``normalise_prefix`` 会把尾斜杠归一化掉，两种写法
-        # 都认。
+        # 2026-12-28：派生的是 ``files_to_modify`` 的文件本身（以前是每个
+        # 文件所在的父目录 —— 一条范围于是放大成整片目录）。
         derived = [
-            f"{prefix}/"
-            for prefix in covers_paths_for_files(files)
-            if not _prefix_outside_tree(prefix)
+            path
+            for path in covers_paths_for_files(files)
+            if not _prefix_outside_tree(path)
         ]
         if derived or create_empty or "covers_paths" in vp:
             vp["covers_paths"] = derived
@@ -8959,9 +8904,9 @@ class Orchestrator:
 
         print("[Verification] Phase 1: Generating verification plan...")
 
-        # 验证点的范围（``covers_paths``）由**验证点自己声明**（目录级），
+        # 验证点的范围（``covers_paths``）由**验证点自己声明**（具体文件级），
         # 派生只是兜底（作者没声明时，从 ``source_task_ids`` 对应任务的
-        # ``files_to_modify`` 算）。
+        # ``files_to_modify`` 取文件本身）。
         #
         # 任务行读自 plan 目录的 ``tasks.json``。读不到 / 解析失败 → **空表**，
         # 不是错误：派生不出范围 → 那些验证点每轮重跑 —— 这是安全的一侧。
@@ -17866,18 +17811,20 @@ class Orchestrator:
     # Phase 3: Judgment
     # -----------------------------------------------------------------------
 
-    def _widen_covers_from_failures(self, report: dict) -> List[Dict[str, Any]]:
-        """本轮 FAILED 验证点的失败证据点名了范围外的文件 → 补进它声明的
-        ``covers_paths``（见 :mod:`verification_covers_selfheal`）。
+    def _widen_covers_from_results(self, report: dict) -> List[Dict[str, Any]]:
+        """本轮验证点的证据点名了范围外的文件 → 补进它声明的 ``covers_paths``
+        （见 :mod:`verification_covers_selfheal`）。
 
-        只加不减：已有条目不动，只把失败证据（裁决的 ``evidence`` /
-        ``actual_result``、``citations.json``、修复任务的 ``files_to_modify``）
-        点名、却不在范围里的仓库文件补成文件级条目，并原子写回
-        ``verification_plan.json``。返回值是补过的记录（没有补 → ``[]``），
-        由调用方带进报告。任何失败只记 warning —— 自愈绝不阻断报告落盘。
+        PASSED 与 FAILED 都补（2026-12-28：以前只补 FAILED）—— 一轮验证跑完，
+        每条裁决的证据 / citations 就是它**实际验证了什么**的事实。只加不减：
+        已有条目不动，只把证据（裁决的 ``evidence`` / ``actual_result``、
+        ``citations.json``、修复任务的 ``files_to_modify``）点名、却不在范围
+        里的仓库文件补成文件级条目，并原子写回 ``verification_plan.json``。返回
+        值是补过的记录（没有补 → ``[]``），由调用方带进报告。任何失败只记
+        warning —— 自愈绝不阻断报告落盘。
         """
         try:
-            return widen_covers_from_failures(
+            return widen_covers_from_results(
                 self.verification_plan_file,
                 report.get("verification_results") or [],
                 plan_dir=self.plan_dir,
@@ -18320,7 +18267,7 @@ class Orchestrator:
                 # 证据点名的文件如果不在 ``covers_paths`` 里，说明声明的
                 # 范围过窄（漏了一个真正参与判定的文件）—— 把漏掉的文件
                 # 补进范围并落盘。只加不减；补了什么带进报告，不静默。
-                _widened_covers = self._widen_covers_from_failures(report_data)
+                _widened_covers = self._widen_covers_from_results(report_data)
                 if _widened_covers:
                     report_data[REPORT_WIDENED_FIELD] = _widened_covers
 
@@ -19675,7 +19622,7 @@ class Orchestrator:
 
         # 2026-12-28（范围自愈）：与正常报告同一条路 —— 降级报告里的
         # FAILED 同样把失败证据点名的范围外文件补进 ``covers_paths``。
-        _widened_covers = self._widen_covers_from_failures(report)
+        _widened_covers = self._widen_covers_from_results(report)
         if _widened_covers:
             report[REPORT_WIDENED_FIELD] = _widened_covers
 
