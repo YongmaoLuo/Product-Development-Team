@@ -40,9 +40,10 @@ What is pinned here:
 * the **baseline** — the merges a plan already carried when the audit
   started looking are recorded and never reviewed;
 * the **idempotence** — a merge that was reviewed and passed is not
-  reviewed again while its files have not changed; a merge that failed
-  blocks again with the *same* findings and without paying for a
-  second opinion;
+  reviewed again, on any later head; a merge that failed is audited
+  again against the current head, and blocks again with the *same*
+  findings and without paying for a second opinion when its files
+  have not changed;
 * the **preflight** — a pass lets the round go on, a fail blocks it
   and turns into a repair task whose title says what it is, and an
   auditor that cannot be reached blocks it too.
@@ -883,8 +884,22 @@ def test_a_failed_review_blocks_again_without_a_second_opinion(tmp_path):
     assert second["merge_audit"]["files"][0]["path"] == "f.txt"
 
 
-def test_a_changed_flagged_file_is_reviewed_again(tmp_path):
-    """A repair commit that changes the file gets a second opinion."""
+def test_a_pass_is_not_paid_for_again_when_a_later_commit_changes_the_file(
+    tmp_path,
+):
+    """A merge is audited **once** — a later commit does not re-open it.
+
+    The old contract asked the auditor again whenever the flagged file
+    changed after the pass.  That asks the wrong question: the audit
+    judges the **merge** — "did this merge keep both sides' intent?" —
+    and a merge commit is immutable.  A later ordinary commit that
+    changes the file is the business of the verification points, which
+    run on the tree as it is; the merge audit does not re-litigate the
+    merge because somebody edited the file afterwards.
+
+    (2026-12-28: the preflight re-asked about every merge on every
+    new head and ran for 2.5 hours without finishing.)
+    """
     repo = _repo_with_base(tmp_path)
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
@@ -895,14 +910,119 @@ def test_a_changed_flagged_file_is_reviewed_again(tmp_path):
     assert orch._run_merge_audit_preflight() is None
     assert len(orch.coding_tool.calls) == 1
 
-    # The fixer changed the file: the digest changes, so the audit
-    # looks again.
+    # The fixer changed the file: the digest changes — and under the
+    # old contract that was enough to look again.  It is not.
     _write(repo, "f.txt", "OURS\nb\nTHEIRS\nFIXED\n")
     _commit(repo, "fix the merge result")
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
     assert orch._run_merge_audit_preflight() is None
+    assert orch.coding_tool.calls == [], (
+        "the auditor was asked about a merge that already passed"
+    )
+
+
+def test_a_merge_that_passed_is_not_asked_about_after_a_later_merge(tmp_path):
+    """A second merge does not re-open the first one's verdict.
+
+    The first merge here touched ``f.txt`` and the second one touches
+    it too, so on the new head the first merge classifies **differently**
+    than the head it passed on — which is exactly what used to make its
+    digest stop matching and the model get asked again.
+
+    Only the new merge is asked about.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    first = _make_a_synthesized_merge(repo)
+
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+    assert orch._run_merge_audit_preflight() is None
     assert len(orch.coding_tool.calls) == 1
+
+    second = _make_a_merge_on(repo, "f.txt", "theirs-second")
+
+    orch.coding_tool = _FakeTool([
+        _pass_answer(["f.txt"]),
+        _pass_answer(["f.txt"]),
+    ])
+    assert orch._run_merge_audit_preflight() is None
+    assert len(orch.coding_tool.calls) == 1, (
+        "the merge that already passed was asked about again"
+    )
+    prompt = orch.coding_tool.calls[0]["prompt"]
+    assert "merge_sha: {}".format(second) in prompt
+    assert "merge_sha: {}".format(first) not in prompt
+
+
+def test_a_pass_recorded_on_an_older_head_is_not_asked_about_again(tmp_path):
+    """The head the pass was recorded on does not decide anything.
+
+    The record keeps the head each verdict was reached on, and a merge
+    is audited once: a pass written down on the head before the last
+    commit is still that pass on the head after it.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    merge = _make_a_synthesized_merge(repo)
+    passed_on = _head(repo)
+
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+    assert orch._run_merge_audit_preflight() is None
+    assert len(orch.coding_tool.calls) == 1
+
+    # A later commit moves the head and changes the tree the merge is
+    # classified against.
+    _write(repo, "f.txt", "OURS\nb\nTHEIRS\nFIXED\n")
+    _commit(repo, "a later change")
+    assert _head(repo) != passed_on
+
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+    assert orch._run_merge_audit_preflight() is None
+    assert orch.coding_tool.calls == [], (
+        "the auditor was asked about a merge that already passed"
+    )
+
+    record = merge_audit.load_record(orch.plan_dir)
+    assert record["merges"][merge]["status"] == merge_audit.STATUS_REVIEW_PASSED
+    # The verdict keeps the head it was reached on: it does not expire.
+    assert record["merges"][merge]["head"] == passed_on
+
+
+def test_a_failed_merge_is_audited_again_on_a_later_head(tmp_path):
+    """The repair loop still works: a failed merge is judged again.
+
+    ``review_failed`` is the one status the review-once rule does not
+    touch.  A repair commit that changed the flagged file has to be
+    able to come back green, and it can only come back green if the
+    auditor is asked about it again.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    merge = _make_a_synthesized_merge(repo)
+
+    orch.coding_tool = _FakeTool([_fail_answer(["f.txt"])])
+    blocked = orch._run_merge_audit_preflight()
+    assert blocked is not None
+    assert len(orch.coding_tool.calls) == 1
+
+    # The fixer changed the flagged file and committed: the head moved.
+    _write(repo, "f.txt", "OURS\nb\nTHEIRS\nFIXED\n")
+    _commit(repo, "fix the merge result")
+
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+    assert orch._run_merge_audit_preflight() is None
+    assert len(orch.coding_tool.calls) == 1, (
+        "the failed merge was not judged again on the new head"
+    )
+    record = merge_audit.load_record(orch.plan_dir)
+    assert record["merges"][merge]["status"] == merge_audit.STATUS_REVIEW_PASSED
 
 
 def test_an_answer_that_breaks_the_contract_is_asked_again(tmp_path):

@@ -997,6 +997,27 @@ and this project adheres to
   and the "widen a missing path to its nearest ancestor directory" fallback
   is gone. The old "a directory absorbs the files inside it" rule (#372) is
   removed with it.
+- **A merge that passed the audit is never audited again
+  (`backend/verification_agent.py`).**
+  A plan's merge audit asked the auditor about **every** merge on the
+  branch, on **every** new head, and the preflight ran for 2.5 hours
+  without finishing: four of the twenty non-baseline merges had already
+  been found right on an earlier head, and the new head changed their
+  flagged set — the classification reads the **current HEAD's tree** —
+  so their digest stopped matching and the model was asked about them
+  again.
+  A merge commit is immutable, and the question this audit asks — *did
+  this merge keep both sides' intent?* — does not change when something
+  else is merged on top of it.  A `review_passed` entry is therefore
+  skipped: not re-classified, not re-asked.  What happened to the tree
+  afterwards belongs to the **verification points**, which run on the
+  tree as it is.
+  The other statuses keep their behaviour: a merge that **failed** is
+  audited again against the current head — so a repair commit that
+  changed the flagged files can still come back green — a merge that
+  resolved to one of its two sides is re-classified on each new head
+  (git plumbing, no model call), and a merge the record says nothing
+  about is audited.
 
 - **A verification point's scope is no longer allowed to fall back to a
   directory, and a FAILED verdict widens a scope that was too narrow
