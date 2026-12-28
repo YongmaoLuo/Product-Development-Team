@@ -63,6 +63,7 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Tuple
@@ -71,7 +72,9 @@ from typing import Any, Dict, Iterator, List, Mapping, Tuple
 __all__ = [
     "FACTS_FILENAME",
     "FactEmitter",
+    "elapsed_ms",
     "facts_path",
+    "monotonic_now",
     "read_facts",
     "read_facts_from",
 ]
@@ -138,6 +141,38 @@ def _append_line(path: Path, payload: Mapping[str, Any]) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# The clock
+# ---------------------------------------------------------------------------
+#
+# How long something took is a fact about the round, and it is measured
+# with the standard library's monotonic clock: that clock does not move
+# when the wall clock is adjusted, and it needs no process-resource
+# statistics (``psutil`` / ``getrusage``), so nothing new has to be
+# installed to ask it.
+
+
+def monotonic_now() -> float:
+    """The monotonic clock, in seconds."""
+    return time.monotonic()
+
+
+def elapsed_ms(started: float) -> int:
+    """Milliseconds elapsed since ``started`` — never negative.
+
+    ``started`` is a sample of :func:`monotonic_now`.  The answer is
+    whole milliseconds, and it is never negative: a clock that went
+    backwards must not turn a duration into a number that reads as
+    "less than no time at all".
+    """
+    try:
+        start = float(started)
+    except (TypeError, ValueError):
+        return 0
+    elapsed = (monotonic_now() - start) * 1000.0
+    return max(0, int(round(elapsed)))
 
 
 # ---------------------------------------------------------------------------

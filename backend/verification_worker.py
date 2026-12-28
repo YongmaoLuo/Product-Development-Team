@@ -217,6 +217,7 @@ __all__ = [
     "EXIT_QUOTA_WAIT",
     "EXIT_ROUND_ERROR",
     "EXIT_ROUND_FINISHED",
+    "FACT_COMMAND_TIMED",
     "FACT_EXECUTION_RESULTS",
     "FACT_PROGRESS_UPDATED",
     "FACT_REUSE_JUDGED",
@@ -226,6 +227,7 @@ __all__ = [
     "FACT_ROUND_REPORT",
     "FACT_ROUND_STARTED",
     "FACT_VERDICT_APPENDED",
+    "FACT_VP_TIMED",
     "FactVerifRepo",
     "ROUND_RUNNER",
     "SERVICE_PREFLIGHT_ERROR_KIND",
@@ -376,6 +378,27 @@ FACT_ROUND_QUOTA_EXHAUSTED = "verification_round_quota_exhausted"
 #: running and the card can say *why* a point ran again.
 FACT_REUSE_JUDGED = "verification_reuse_judged"
 
+#: One verification **command** finished, and this is how long it took.
+#:
+#: 2026-12-29.  The round's cost was never observable per command: the
+#: facts said a round happened, not what inside it was slow.  So the
+#: elapsed time of every command the framework runs is written here —
+#: the exit code it produced, whether it ran out of budget, which
+#: attempt of the budget ladder it was, and the tree it ran against.
+#: The number is an **observation**, never a judgement: the parent's
+#: dispatch tolerates unknown kinds, so these facts advance the
+#: sequence and change no state.
+FACT_COMMAND_TIMED = "command_timed"
+
+#: One verification **point** reached its conclusion, and this is how
+#: long it took.
+#:
+#: The same observation one level up: the point's own elapsed time,
+#: the status it concluded with, and how many commands it ran.  It is
+#: what makes a slow point attributable to a slow command rather than
+#: to the point's own overhead.
+FACT_VP_TIMED = "vp_timed"
+
 
 # ---------------------------------------------------------------------------
 # The exit codes
@@ -463,6 +486,31 @@ def _as_int(value: Any, default: int = 0) -> int:
         return int(str(value).strip())
     except (TypeError, ValueError):
         return default
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    """Read a number out of a value."""
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_exit_code(value: Any) -> Optional[int]:
+    """The exit code a command produced, or ``None`` when it produced none.
+
+    ``None`` is not "zero": a command that was killed before it could
+    report, or one that never started, has **no** exit code, and
+    recording zero for it would claim the command succeeded.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -866,6 +914,77 @@ class FactVerifRepo:
         self._reuse = payload
         self._context.emit(
             FACT_REUSE_JUDGED, plan_id=str(plan_id), reuse=payload,
+        )
+
+    # -- the timing observations ------------------------------------
+    #
+    # How long a command took, and how long a verification point
+    # took, are facts about the round — and they are facts the parent
+    # does not apply: the parent's dispatch tolerates unknown kinds, so
+    # these two advance the sequence number and change no state.  They
+    # are written **here**, through the one emitter that owns
+    # ``epoch``/``seq``, because a second writer would be a second
+    # numbering of the same history.
+    #
+    # The field contract lives with the writer, not with the caller:
+    # the caller says what it observed, and this method says what a
+    # timing fact looks like.  A duration is never negative, an exit
+    # code that was never produced is ``None`` (not ``0`` — "the
+    # command did not finish" and "the command succeeded" are two
+    # different observations), and a timeout is a flag.
+
+    def record_command_timing(
+        self,
+        *,
+        vp_id: str,
+        round: Any,
+        round_instance: Any,
+        command_index: int,
+        command: str,
+        duration_ms: int,
+        exit_code: Optional[int],
+        timed_out: bool,
+        attempt: int,
+        budget_sec: Any,
+        tree_sha: str,
+    ) -> int:
+        """Record one command's elapsed time as a fact."""
+        return self._context.emit(
+            FACT_COMMAND_TIMED,
+            vp_id=str(vp_id),
+            round=_as_int(round, 0),
+            round_instance=_as_int(round_instance, 0),
+            command_index=max(0, _as_int(command_index, 0)),
+            command=str(command),
+            duration_ms=max(0, _as_int(duration_ms, 0)),
+            exit_code=_as_exit_code(exit_code),
+            timed_out=bool(timed_out),
+            attempt=max(1, _as_int(attempt, 1)),
+            budget_sec=_as_float(budget_sec, 0.0),
+            tree_sha=str(tree_sha),
+        )
+
+    def record_vp_timing(
+        self,
+        *,
+        vp_id: str,
+        round: Any,
+        round_instance: Any,
+        duration_ms: int,
+        status: str,
+        command_count: int,
+        tree_sha: str,
+    ) -> int:
+        """Record one verification point's elapsed time as a fact."""
+        return self._context.emit(
+            FACT_VP_TIMED,
+            vp_id=str(vp_id),
+            round=_as_int(round, 0),
+            round_instance=_as_int(round_instance, 0),
+            duration_ms=max(0, _as_int(duration_ms, 0)),
+            status=str(status),
+            command_count=max(0, _as_int(command_count, 0)),
+            tree_sha=str(tree_sha),
         )
 
     def summary(self, plan_id: str) -> Dict[str, Any]:
