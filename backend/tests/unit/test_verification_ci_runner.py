@@ -1664,6 +1664,13 @@ class TestRunnerProvenance:
             def _record_verifier_provenance(self, *args, **kwargs):
                 return None
 
+            # The gate's own elapsed time is a fact the round writes on
+            # its fact channel; this stand-in has no channel, so the
+            # observation goes nowhere — which is exactly what "the
+            # write is best effort" means.
+            def _record_command_timing(self, *args, **kwargs):
+                return None
+
         _Agent._classify_full_ci_verdict = staticmethod(
             VerificationAgent._classify_full_ci_verdict,
         )

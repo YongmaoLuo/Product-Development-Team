@@ -12,6 +12,33 @@ and this project adheres to
 
 ### Added
 
+- **The round now says how long it took — one command at a time and one
+  verification point at a time (`backend/verification_agent.py`,
+  `backend/verification_worker.py`, `backend/executor_facts.py`).**
+  A round said **that** it ran and **what** it concluded, but never **how
+  long** anything took: the fact channel carried verdicts, progress and a
+  round report, and the cost of a round could not be attributed to the
+  command inside it that was slow. Two new fact kinds close that gap on
+  the channel that already exists — `command_timed` (one verification
+  command finished: its elapsed time, the exit code it produced, whether
+  it ran out of budget, which attempt of the budget ladder it was, and
+  the tree it ran against) and `vp_timed` (one verification point
+  concluded: its elapsed time, the status it concluded with, and how many
+  commands it ran).
+  **The facts observe; they do not decide.** No verdict changes, no
+  comparison standard moves, and the cross-round metric names stay
+  exactly as they were — the parent tolerates the two new kinds the way
+  it tolerates every unknown kind: the sequence number advances and no
+  state is written back.
+  The clock is the standard library's monotonic clock, read through
+  `executor_facts` so that one place turns two samples into a duration;
+  no new runtime dependency and no process-resource statistics. The
+  emitter still owns `epoch` and `seq` — a fact that carried its own
+  would be a second source of truth for the two fields a replay compares.
+  Writing a fact is **best effort**: a disk that cannot take one is a
+  fact about the disk, and the verification point's conclusion does not
+  move because of it.
+
 - **The progress card folds its long sections away — and speaks Card JSON
   2.0 (`backend/notifications/cards.py`,
   `backend/notifications/feishu_notifier.py`).**

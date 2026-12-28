@@ -84,6 +84,12 @@ from config_paths import resolve_plans_dir, resolve_state_db_path
 # missing ``failed`` and ``superseded``.
 from task_status import EXECUTOR_TERMINAL_TASK_STATUSES
 import provider_capacity
+# 2026-12-29 (P12): the timing facts.  The clock is read through the
+# fact channel's own module, so there is ONE helper that turns two
+# clock samples into a duration, and the facts themselves are written
+# through the repository the worker handed over — the emitter that
+# owns ``epoch``/``seq``.
+import executor_facts
 from verification_config import TimeoutPolicy
 # 2026-11-20（VP 派发闸门 + 派发台账）：派发是这一轮最贵的一件事 —— 它起
 # 子 agent、占 provider 槽位、花操作员的 token。所以派发前要问一次「这个 plan
@@ -7745,6 +7751,104 @@ def run_base_drift_preflight(
     return blocked
 
 
+# ---------------------------------------------------------------------------
+# The timing facts' helpers (P12)
+# ---------------------------------------------------------------------------
+#
+# How long a verification command took, and how long a verification
+# point took, are facts about the round.  They are **observations**:
+# nothing here decides anything, and nothing here may fail a round.
+#
+# The helpers below read a value out of a runner's answer without
+# trusting it: a runner that says something else (an older copy of the
+# runner, a stub in a test) must not be able to put a wrong type into
+# a fact.
+
+
+def _timing_int(value: Any, default: int = 0) -> int:
+    """An integer out of a value — the default when it is not one."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _timing_number(value: Any) -> Optional[float]:
+    """A number out of a value — ``None`` when the value is not one."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _timing_exit_code(value: Any) -> Optional[int]:
+    """The exit code a command produced, or ``None`` when it produced none.
+
+    ``None`` is not "zero": a command that was killed, or one that
+    never started, has **no** exit code, and recording zero for it
+    would claim that the command succeeded.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _timing_evidence(result: Any) -> Dict[str, Any]:
+    """The evidence a runner produced — an empty dict when it has none."""
+    evidence = getattr(result, "evidence", None)
+    if isinstance(evidence, dict):
+        return evidence
+    if isinstance(result, dict):
+        candidate = result.get("evidence")
+        if isinstance(candidate, dict):
+            return candidate
+    return {}
+
+
+def _ci_command_text(vp: dict, result: Any = None) -> str:
+    """The command a ``full_ci`` gate ran.
+
+    The runner's own evidence names the entry it ran, and the VP names
+    the same entry.  Either is the answer; when neither says, the
+    command is unknown and the fact says so rather than guessing.
+    """
+    evidence = _timing_evidence(result)
+    for key in ("ci_entry", "entry_command"):
+        value = evidence.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    for key in ("ci_entry", "entry_command"):
+        value = vp.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _ci_budget_seconds(vp: dict, result: Any = None) -> float:
+    """The budget the gate ran under, in seconds.
+
+    The runner resolved the budget (the VP's own number, raised to the
+    floor the gate needs); its evidence carries the number it actually
+    used.  When the runner said nothing, the VP's own declaration is
+    the next best answer, and zero says "no budget was known".
+    """
+    evidence = _timing_evidence(result)
+    for key in ("timeout_seconds", "ci_timeout_seconds"):
+        value = _timing_number(evidence.get(key))
+        if value is not None:
+            return value
+    value = _timing_number(vp.get("ci_timeout_seconds"))
+    if value is not None:
+        return value
+    return 0.0
+
+
 class Orchestrator:
     """Three-phase verification orchestrator for quality assurance.
 
@@ -7906,6 +8010,20 @@ class Orchestrator:
         # so the same number then names two different rounds.  The instance
         # number is monotonic and survives the reset.
         self._current_round_instance = 0
+
+        # 2026-12-29 (P12): the timing facts' own bookkeeping.
+        #
+        # ``_timing_command_counts`` says how many commands each
+        # verification point ran — it is what the point's own timing
+        # fact reports, and it is reset when the point is dispatched
+        # again (a point that runs again starts from zero).
+        #
+        # ``_timing_tree_sha_cache`` holds the tree's HEAD sha, read
+        # once per round: the round verifies one tree, and a git call
+        # per verification point would be a cost the measurement itself
+        # created.
+        self._timing_command_counts: Dict[str, int] = {}
+        self._timing_tree_sha_cache: Optional[Tuple[int, str]] = None
 
         # 2026-11-09（VP-049）：本轮判定用的模块的解析缓存（按
         # ``(project_dir, round)`` 记）。轮次开始时整个丢掉，每轮重新解析
@@ -11669,6 +11787,152 @@ class Orchestrator:
                 "directly from async code."
             )
 
+    # ------------------------------------------------------------------
+    # The timing facts (P12)
+    # ------------------------------------------------------------------
+    #
+    # How long a verification command took, and how long a verification
+    # point took, are facts about the round — and they are facts the
+    # parent only **observes**: the parent's dispatch tolerates unknown
+    # kinds, so these two advance the sequence number and change no
+    # state.  Nothing in this section decides anything.
+    #
+    # Two rules hold the layer together:
+    #
+    # * **The clock is the standard library's monotonic clock**, read
+    #   through :mod:`executor_facts` so that one helper turns two
+    #   samples into a duration.
+    # * **A write that fails never touches the verdict.**  A fact is
+    #   an observation; a disk that cannot take it is a fact about the
+    #   disk, not about the product.  Every write here is best-effort.
+
+    def _timing_repository(self) -> Optional[Any]:
+        """The repository that can write a timing fact — or ``None``.
+
+        The worker hands the round a repository that turns facts into
+        lines (see ``FactVerifRepo``); a round that runs inside the
+        parent has a database-backed repository that knows nothing
+        about timing facts, and a repository that knows nothing must
+        not be asked to write one.
+        """
+        repo = getattr(self, "verif_repo", None)
+        if repo is None:
+            return None
+        if not hasattr(repo, "record_command_timing") and not hasattr(
+            repo, "record_vp_timing"
+        ):
+            return None
+        return repo
+
+    def _timing_round(self) -> Tuple[int, int]:
+        """This round's number, and this round's **instance**."""
+        return (
+            _timing_int(getattr(self, "_current_round", 0), 0),
+            _timing_int(getattr(self, "_current_round_instance", 0), 0),
+        )
+
+    def _timing_tree_sha(self) -> str:
+        """The tree's HEAD sha — the other half of the checkpoint key.
+
+        ``(command, tree sha)`` is what a later attempt's checkpoint is
+        keyed by, so the sha has to name the tree the command ran
+        against.  It is read once per round: the round verifies one
+        tree, and a git call per verification point would be a cost the
+        measurement itself created.
+
+        A tree that is not a repository (or a git that is not there) has
+        no sha, and an empty string says exactly that.
+        """
+        round_no, _ = self._timing_round()
+        cache = getattr(self, "_timing_tree_sha_cache", None)
+        if isinstance(cache, tuple) and cache[0] == round_no:
+            return cache[1]
+        sha = ""
+        try:
+            from verification_lineage import current_head
+
+            head = current_head(str(self.project_dir))
+            sha = str(head or "")
+        except Exception:  # noqa: BLE001 — a missing sha is not a failure
+            sha = ""
+        self._timing_tree_sha_cache = (round_no, sha)
+        return sha
+
+    def _record_command_timing(
+        self,
+        vp_id: str,
+        *,
+        command: str,
+        exit_code: Optional[int],
+        timed_out: bool,
+        budget_sec: Any,
+        started: float,
+    ) -> None:
+        """Record one command's elapsed time — best effort, never raises.
+
+        ``started`` is a sample of the monotonic clock taken **before**
+        the command ran; the duration is measured when this is called.
+
+        ``attempt`` is always ``1`` here: this path runs a command once,
+        and the budget ladder that gives a command more than one attempt
+        is a later change.  The field is written now so that the ladder
+        has a column to fill rather than a column to invent.
+        """
+        repo = self._timing_repository()
+        if repo is None:
+            return
+        index = int(self._timing_command_counts.get(str(vp_id), 0))
+        self._timing_command_counts[str(vp_id)] = index + 1
+        round_no, round_instance = self._timing_round()
+        try:
+            repo.record_command_timing(
+                vp_id=str(vp_id),
+                round=round_no,
+                round_instance=round_instance,
+                command_index=index,
+                command=str(command),
+                duration_ms=executor_facts.elapsed_ms(started),
+                exit_code=exit_code,
+                timed_out=bool(timed_out),
+                attempt=1,
+                budget_sec=budget_sec,
+                tree_sha=self._timing_tree_sha(),
+            )
+        except Exception:  # noqa: BLE001 — a fact that cannot be written
+            logger.debug(
+                "[timing] the command timing fact for %s could not be "
+                "written", vp_id, exc_info=True,
+            )
+
+    def _record_vp_timing(
+        self, vp_id: str, verdict: Any, *, started: float,
+    ) -> None:
+        """Record one verification point's elapsed time — best effort."""
+        repo = self._timing_repository()
+        if repo is None:
+            return
+        round_no, round_instance = self._timing_round()
+        status = ""
+        if isinstance(verdict, dict):
+            status = str(verdict.get("status") or "")
+        try:
+            repo.record_vp_timing(
+                vp_id=str(vp_id),
+                round=round_no,
+                round_instance=round_instance,
+                duration_ms=executor_facts.elapsed_ms(started),
+                status=status,
+                command_count=int(
+                    self._timing_command_counts.get(str(vp_id), 0)
+                ),
+                tree_sha=self._timing_tree_sha(),
+            )
+        except Exception:  # noqa: BLE001 — a fact that cannot be written
+            logger.debug(
+                "[timing] the verification point timing fact for %s "
+                "could not be written", vp_id, exc_info=True,
+            )
+
     def _attach_evidence_command(self, vp: dict, verdict: dict) -> dict:
         """Run the VP's optional ``evidence_command`` and attach the result.
 
@@ -11689,14 +11953,40 @@ class Orchestrator:
         if not command:
             return verdict
         vp_id = str(vp.get("id", "unknown"))
+        # 2026-12-29 (P12): the command's own elapsed time is measured
+        # around the run, and the budget is the ceiling it was given.
+        started = executor_facts.monotonic_now()
+        budget = 0.0
         try:
-            from verification_evidence import attach_evidence_command
-            return attach_evidence_command(verdict, vp, self.project_dir)
+            from verification_evidence import (
+                EVIDENCE_COMMAND_TIMEOUT_SECONDS,
+                attach_evidence_command,
+            )
+            budget = float(EVIDENCE_COMMAND_TIMEOUT_SECONDS)
+            result = attach_evidence_command(verdict, vp, self.project_dir)
         except Exception:  # pragma: no cover - attach never raises
             logger.exception(
                 "[evidence_command] attach failed for %s", vp_id,
             )
             return verdict
+        # The runner recorded the exit code and the timeout flag it
+        # observed; the fact carries the same two numbers, so a reader
+        # does not have to dig through the verdict's evidence.
+        outcome: Dict[str, Any] = {}
+        evidence = result.get("evidence") if isinstance(result, dict) else None
+        if isinstance(evidence, dict):
+            candidate = evidence.get("evidence_command")
+            if isinstance(candidate, dict):
+                outcome = candidate
+        self._record_command_timing(
+            vp_id,
+            command=str(outcome.get("command") or command),
+            exit_code=_timing_exit_code(outcome.get("exit_code")),
+            timed_out=bool(outcome.get("timed_out")),
+            budget_sec=budget,
+            started=started,
+        )
+        return result
 
     def _effective_declarations(self) -> Dict[str, Any]:
         """The declarations as this round actually runs them.
@@ -16638,12 +16928,28 @@ class Orchestrator:
             and _runner_accepts_kwarg(run_ci_verification, "plan_dir")
         ):
             run_kwargs["plan_dir"] = self.plan_dir
+        # 2026-12-29 (P12): the gate's own elapsed time is measured
+        # around the run.  The gate is the round's one command whose
+        # exit code *is* its verdict, so it is the one command whose
+        # cost a reader most needs to see.
+        started = executor_facts.monotonic_now()
         try:
             result = run_ci_verification(vp, **run_kwargs)
 
         except Exception as exc:  # noqa: BLE001 - runner never raises
             logger.exception(
                 "[ci_runner] unexpected failure for %s", vp_id,
+            )
+            # The runner died before it could say anything: the gate
+            # produced no exit code and no timeout flag, and the fact
+            # says exactly that rather than inventing either.
+            self._record_command_timing(
+                vp_id,
+                command=_ci_command_text(vp),
+                exit_code=None,
+                timed_out=False,
+                budget_sec=_ci_budget_seconds(vp),
+                started=started,
             )
             return {
                 "status": "FAILED",
@@ -16656,6 +16962,19 @@ class Orchestrator:
                     "verifier_source": provenance,
                 },
             }
+
+        # The runner recorded what the gate produced: the exit code it
+        # exited with, whether it ran out of its budget, and the budget
+        # it was given.
+        gate_evidence = _timing_evidence(result)
+        self._record_command_timing(
+            vp_id,
+            command=_ci_command_text(vp, result),
+            exit_code=_timing_exit_code(gate_evidence.get("exit_code")),
+            timed_out=bool(gate_evidence.get("timed_out")),
+            budget_sec=_ci_budget_seconds(vp, result),
+            started=started,
+        )
 
         verdict = result.to_verdict_dict()
         # 2026-11-05: the verdict names the file that judged it.  The
@@ -20866,7 +21185,7 @@ class Orchestrator:
         #: round's plan does not change under it.
         plan_definitions = self._plan_vp_definitions()
 
-        async def _dispatch_vp(vp_node: dict) -> dict:
+        async def _dispatch_vp_inner(vp_node: dict) -> dict:
             # 2026-11-20（派发闸门）：**最先**问一次「这个 plan 还在停吗」。
             # 停下来的 plan 不再派发 —— 派出去的那一条没人会读，而它烧的是
             # 操作员刚要求省下来的 token。被拒的派发以
@@ -21259,6 +21578,27 @@ class Orchestrator:
                     vp, await self._run_single_vp_async(vp),
                 ),
             )
+
+        async def _dispatch_vp(vp_node: dict) -> dict:
+            """Dispatch one verification point, and say how long it took.
+
+            2026-12-29 (P12): the point's elapsed time is a fact about
+            the round, written on the same channel the round's own facts
+            travel.  It is written **after** the verdict is produced: a
+            point that never concluded has no verdict to time, and the
+            exception that stopped it belongs to the round, not to the
+            timing layer.
+
+            The command counter is per point and starts at zero here,
+            so a point that runs again reports the commands **it** ran
+            rather than the ones an earlier attempt ran.
+            """
+            vp_id = str(vp_node.get("id", "unknown"))
+            started = executor_facts.monotonic_now()
+            self._timing_command_counts[vp_id] = 0
+            verdict = await _dispatch_vp_inner(vp_node)
+            self._record_vp_timing(vp_id, verdict, started=started)
+            return verdict
 
         async def _sub_agent_runner(vp_node: dict) -> dict:
             """One dispatch — with the instance on **both** sides of it.
