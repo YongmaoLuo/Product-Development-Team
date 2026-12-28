@@ -114,6 +114,11 @@ from verification_executor import (
     # 写侧标了复用、读侧认不出来，报告里就看不出哪条是复用的。
     REUSED_FROM_ROUND_FIELD,
     VERDICT_ROUND_FIELD,
+    # 2026-12-28（重跑判定落库）：轮次**实例**同样从执行侧借 —— 它才是
+    # 「哪一轮」的身份（轮次号会被重置，同一个号指着两轮不同的轮次）。
+    # 少了它，重跑的结论归不了位：既不是本轮已判，也不是上一轮可复用的
+    # 结论。字段名同样不写第二遍。
+    VERDICT_INSTANCE_FIELD,
     # 2026-11-09（判定/记账层）：「终态成功」的集合同样从执行侧借 ——
     # 门禁的语义（什么算通过）是执行器定的，记账层只是照着它判
     # 「这个关卡的前置是不是都好了」。这里写第二份，两边迟早漂。
@@ -14972,6 +14977,12 @@ class Orchestrator:
             # cannot say which round produced it reads as a previous
             # round's answer.
             VERDICT_ROUND_FIELD: stamped.get(VERDICT_ROUND_FIELD, 0),
+            # 轮次**实例**同理（与 ``record_verdict`` 同一组键）—— 它才是
+            # 「哪一轮」的身份。不落库的话，重跑的结论归不了位：轮次号
+            # 会被重置，``instance_of_verdict`` 分不出它属于哪一轮。
+            VERDICT_INSTANCE_FIELD: stamped.get(
+                VERDICT_INSTANCE_FIELD, 0,
+            ),
             # 2026-12-26: 判定时间（同一组键，与 ``record_verdict`` 一致）——
             # 不落库的话，重跑的结论答不出「它是**什么时候**判出来的」。
             VERDICT_RECORDED_AT_FIELD: stamped.get(

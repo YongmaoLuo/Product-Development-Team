@@ -9909,6 +9909,7 @@ class VerificationOrchestrator:
         stays in the repair set — declining is always safe.
         """
         from vp_split import ACTION_SPLIT, VpSplitJudge, VpSplitter
+        from verification_round_scope import instance_of_round
 
         judge = VpSplitJudge(self.coding_tool, self.plan_dir)
         candidates: List[Dict[str, Any]] = []
@@ -9978,6 +9979,11 @@ class VerificationOrchestrator:
             persisted = VpSplitter.persist_split(
                 self.verif_repo, self.plan_dir.name, vp_id, children,
                 reason=reason,
+                # 这一轮是哪一轮 —— 落库的裁决按**实例**分桶，父 VP 的
+                # SPLIT 结论归不了位就进不了下一轮的交接，父 VP 会被重跑。
+                # 口径与执行器问「本轮实例」的那一份**同一处**。
+                round_no=round_number,
+                instance=instance_of_round(self.plan_dir, round_number),
             )
             print(
                 f"[Repair] round {round_number}: split {vp_id} into "

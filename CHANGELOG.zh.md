@@ -635,6 +635,21 @@
 
 ### 判定语义变更
 
+- **落库的每一条裁决都带着它所属轮次的实例 —— 身份，不是轮次号
+  （`backend/verification_executor.py`、`backend/verification_agent.py`、
+  `backend/verification_round_scope.py`）。**
+  轮次计数器会被重置，所以同一个轮次**号**指着两轮不同的轮次；
+  **实例**才是说「这条结论属于哪一轮」的东西。交接的两侧都按它分桶：
+  执行器的实例桶回答「本轮是否已经判过它」与「哪些可以复用」。
+  两个写入点先把实例盖在结论上（`_stamp_round`），再把字段手抄进落库
+  的 payload 时把它丢了：执行器的生产路径（`_record_result`）与重跑
+  出来的结论（`_record_rerun_verdict`）。父 VP 的 `SPLIT` 裁决
+  （`backend/vp_split.py`）连轮次号与实例都没有。
+  没有实例的结论**归不了位**：轮次号被两轮共用之后它就答不出自己属
+  于哪一轮，而归不了位的结论既不是复用来源，也不是本轮已判。安全的
+  一侧是「重跑」—— 于是续跑的那一轮被交出**零条**结论，从第一个验证
+  点起全量重跑。
+
 - **处于终态相位的计划，报出它那一行本该带的裁决，以及一个已经停下的
   时长（`backend/plan_state.py`、`backend/state_authority.py`、
   `backend/plan_status.py`、`backend/routes/verification.py`、

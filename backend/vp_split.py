@@ -590,6 +590,7 @@ class VpSplitter:
     def persist_split(
         verif_repo: Any, plan_id: str, parent_id: str,
         children: Sequence[Dict[str, Any]], reason: str = "",
+        round_no: int = 0, instance: int = 0,
     ) -> bool:
         """Record the parent's ``SPLIT`` verdict in state.db.
 
@@ -598,6 +599,14 @@ class VpSplitter:
         with SKIPPED) while the children — already in
         ``verification_plan.json`` — become the run universe. Without
         this row the executor would re-run the giant parent forever.
+
+        ``round_no`` / ``instance`` say **which round** produced the
+        split.  The instance is the identity (the round number is reset
+        sometimes, so the same number names two rounds), and the ledger
+        is bucketed by it: a verdict that cannot say which round it
+        belongs to is in no bucket at all, so the handover that carries
+        it to the next round leaves it behind — and the parent runs
+        again.
 
         Returns ``True`` when the row was written. Never raises: a repo
         without the plan row (KeyError) or any SQLite hiccup is logged
@@ -616,6 +625,10 @@ class VpSplitter:
                 *([f"reason: {reason}"] if reason else []),
             ],
             "evidence": {"child_vp_ids": child_ids},
+            # 这一轮是哪一轮 —— 与其它裁决落库**同一组键**。实例是身份：
+            # 轮次号会被重置，同一个号指着两轮不同的轮次。
+            "round": int(round_no or 0),
+            "instance": int(instance or 0),
         }
         try:
             verif_repo.append_verdict(plan_id, verdict)

@@ -164,6 +164,7 @@ from verification_round_scope import (
     is_shared_surface,
     legacy_round_instances,
     load_round_instances,
+    instance_of_round,
     instance_of_verdict,
     may_reuse,
     merge_change_sets,
@@ -3095,6 +3096,15 @@ class VerificationExecutor(BaseExecutor):
                     # 2026-11-05: 轮次同理 —— 不落库的话，重启后从 DB
                     # 水合回来的结论就分不出本轮与历史轮。
                     VERDICT_ROUND_FIELD: result.get(VERDICT_ROUND_FIELD, 0),
+                    # 轮次**实例**同理 —— 它才是「哪一轮」的身份（轮次号
+                    # 会被重置，同一个号指着两轮不同的轮次）。不落库的话，
+                    # 这条结论**归不了位**：``instance_of_verdict`` 退到
+                    # 旧数据兼容映射，轮次号被两个实例共用时它就分不出
+                    # 属于哪一轮 —— 既不是本轮已判，也不是上一轮可复用的
+                    # 结论，于是续跑交接交出 0 条、本轮全量重跑。
+                    VERDICT_INSTANCE_FIELD: result.get(
+                        VERDICT_INSTANCE_FIELD, 0,
+                    ),
                     # 2026-12-26: 判定时间（理由同 ``record_verdict``）——
                     # 不落库的话，生产路径写出来的结论在水合回来后答不出
                     # 「它是**什么时候**判出来的」。
@@ -3906,16 +3916,10 @@ class VerificationExecutor(BaseExecutor):
         else:
             current = self._verdict_round_no()
             if current > 0:
-                try:
-                    instances = load_round_instances(self.plan_dir)
-                except Exception:  # noqa: BLE001 -- 读不到记录不是致命的
-                    instances = {}
-                candidates = [
-                    instance
-                    for instance, record in instances.items()
-                    if record.get("round") == current
-                ]
-                resolved = max(candidates) if candidates else 0
+                # 口径在 :func:`verification_round_scope.instance_of_round`
+                # 里 —— 与拆分落库那条路径共用**同一份**「这一轮号最近记下
+                # 的那个实例」的读法，两边不会各答一个。
+                resolved = instance_of_round(self.plan_dir, current)
         self._round_instance_cache = resolved if resolved > 0 else 0
         return self._round_instance_cache
 
