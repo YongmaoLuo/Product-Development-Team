@@ -62,6 +62,27 @@ sys.modules["partial_completion_path_test_server"] = _server_module
 _SPEC.loader.exec_module(_server_module)
 SERVER = _server_module
 
+# ``server.py`` installs its handler-thread counter onto
+# ``fastapi.routing.run_in_threadpool`` as a side effect of import.
+# Executing this second (alias) copy runs that side effect again and
+# would leave the alias's wrapper on the module-level seam.  A test
+# that imports the canonical ``server`` later finds it already cached
+# in ``sys.modules`` and compares function identity — it would see the
+# alias's wrapper instead.  Put the canonical wrapper back when the
+# canonical module is already loaded; if it is not loaded yet, its own
+# import will install its wrapper when it runs.
+_canonical_server = sys.modules.get("server")
+if (
+    _canonical_server is not None
+    and getattr(_canonical_server, "_counting_run_in_threadpool", None)
+    is not None
+):
+    import fastapi.routing as _fastapi_routing
+
+    _fastapi_routing.run_in_threadpool = (
+        _canonical_server._counting_run_in_threadpool
+    )
+
 # Same isolation for ``state_machine.*`` — cycle_guard's
 # ``sys.path.insert`` would otherwise let ``state_machine`` resolve
 # to the dev tree, whose ``ALLOWED_TASK_FIELDS`` frozenset is missing
