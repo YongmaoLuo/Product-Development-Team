@@ -2993,8 +2993,50 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 改动该文件的提交清单因此新增一条（由 43 条增至 `共 44 条`），最新一条按本
     # gate 的配对写法记为 `39f18ded → 8b83abd79e26`，与现钉值一致；前移后的全值是
     # `8b83abd79e26ae5be47ee96ac1a7e0d3d527ed1f9d3b822aa5a6a143d9680b90`。
+    # 2026-12-28（轮首预检前移到 loop 决策点）：本次改动落在
+    # `backend/verification_loop.py` —— 轮首预检从 worker 里的验证执行器前移到
+    # loop 的决策点：**租约之后、轮次号之前、派发 worker 之前**。被预检拒绝的
+    # 一轮不写轮次号、不起 worker、不发 `verification_round_started`；放行的一轮
+    # 按原顺序写轮次号再派发。轮次号（`init_round`）因此从 auto-loop 搬进派发，
+    # 排在预检之后 —— 被预检拒绝的一轮不该花掉一轮预算。血统阻断在 loop 侧新增
+    # 一条终态路径（`lineage_unrelated_history`），判定段不跑。按本 gate 的既定
+    # 流程把冻结基线前移到当前工作区字节的哈希（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）：
+    # 改动该文件的提交清单仍为 `共 44 条`（本次改动随本提交落地，记录写在提交号
+    # 可知之前，账本条目集合按本 gate 既有做法保持不变），最新一条按本 gate 的
+    # 配对写法记为 `39f18ded → 8509e37e6b36`，与现钉值一致；前移后的全值是
+    # `8509e37e6b36c50d5059a76c9a71fdf2e745ca6dd6d8dbc17d17384d05b3dccf`。
+    # 2026-12-28（预检前移之后的副作用补齐：报告落盘、事件落盘、标记先占、
+    # 修复回调不再白花轮次号）：本次改动落在 `backend/verification_loop.py` ——
+    # 预检前移之后，loop 这一侧少了执行器那侧原本有的两个副作用，而「一轮只跑
+    # 一次」的边界在两处没守住：
+    #
+    # * `_run_round_preflight` 在拿到被阻断的报告后补上 `persistence.update_report`
+    #   —— 与执行器那条路同一句。少这一句，`plan_dir/verification_report.json`
+    #   （及它的 Markdown 视图）停在上一轮，被拒的那一轮没人读得到，而复盘读的
+    #   正是那个文件。
+    # * 标记改成**先占后跑**：标记是子进程唯一能看到的「这一轮已经查过了」的凭据。
+    #   先跑后写、写失败就等于没跑过 —— 子进程会再跑一次，两次合并就是 2026-12-27
+    #   缺陷 4 的形状（第二次合并在本轮脚下动树）。所以没有实例号、或者标记写不
+    #   下去时，loop 这一侧**不跑**检查，把检查交给执行器那侧按旧路跑一次（只跑
+    #   一次）。被拒绝的一轮不留标记（`clear_round_preflight_marker`），后面续跑
+    #   同一实例的一轮才会再跑一次检查 —— 血统自检也在内。
+    # * 修复回调的重入轮不再在派发之前写轮次号：轮次号改由派发在**预检放行之后**
+    #   写（`init_round=True`），于是被预检拒绝的重入轮也不花轮次号 —— 与其它
+    #   被预检拒绝的轮一样。
+    #
+    # 审计事件（`base_drift_*`）现在落到计划的持久审计轨迹
+    # （`logs/audit_events.jsonl`，不依赖已打开的轮日志）—— 那一句改在
+    # `backend/verification_agent.py`（`_safe_log_freshness_event`），本门禁只钉
+    # `backend/verification_loop.py`。按本 gate 的既定流程把冻结基线前移到当前工作区
+    # 字节的哈希（`shasum -a 256 backend/verification_loop.py` 的实测输出，也是本记录里
+    # 最后一个 sha256）：改动该文件的提交清单因此新增两条（由 44 条增至 `共 46 条`
+    # —— 两条是轮首预检前移那一次 `63eacce3` 与本次收尾 `eed88ece`；它们的提交号在
+    # 写这段记录时已经可知，所以账本这一次跟得上），最新一条按本 gate 的配对写法记为
+    # `eed88ece → e48221328a6e`，与现钉值一致；前移后的全值是
+    # `e48221328a6e4d8e40cb42112c22b3897251665009514f57b59fbbdf6f7d2db4`。
     "backend/verification_loop.py": (
-        "8b83abd79e26ae5be47ee96ac1a7e0d3d527ed1f9d3b822aa5a6a143d9680b90"
+        "e48221328a6e4d8e40cb42112c22b3897251665009514f57b59fbbdf6f7d2db4"
     ),
 }
 
@@ -4126,6 +4168,12 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    # 2026-12-28：最新两条是改 `backend/verification_loop.py` 的那两个提交 ——
+    # 轮首预检前移那一次（`63eacce3`）与它的收尾（`eed88ece`，见钉值旁那段
+    # 记录）。它们的提交号在写这段记录时**已经可知**（记录写在提交之后），
+    # 所以账本这一次跟得上：账本记的就是「哪一次改动写出了这段字节」。
+    "eed88ece",
+    "63eacce3",
     # 2026-12-23：最新一条是改 `backend/verification_loop.py` 的那个提交（见钉值旁
     # 那段记录）。
     "39f18ded",

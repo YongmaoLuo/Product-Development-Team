@@ -12602,6 +12602,8 @@ def _dispatch_verification_round(
     tool_type: Optional[str] = None,
     round_token: str = "",
     continue_instance: bool = False,
+    max_rounds: int = 0,
+    init_round: bool = False,
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     """Run ONE verification round while holding the plan's round lease.
 
@@ -12612,6 +12614,14 @@ def _dispatch_verification_round(
     * ``(None, conflict)`` — another live round owns this plan.
       ``conflict["reason"]`` is ``"round_already_running"`` and **no VP
       was dispatched**: the orchestrator was never called.
+
+    A round the **preflight** refuses is the third answer: it comes back
+    as ``(report, None)`` too, with the preflight's own BLOCKED report.
+    The report is the round's report — the existing structure, unchanged
+    — and the caller judges it the way it judges every other blocked
+    round.  What the refusal does **not** do is spend a round number or
+    start a worker: the round never began, so it never measured
+    anything.
 
     2026-11-20 (VP-013): the round is **delegated** — it runs in a child
     process — and only the round is delegated.  The chain (the judgment,
@@ -12668,7 +12678,53 @@ def _dispatch_verification_round(
         )
         round_instance = 0
 
+    # 2026-12-28（P7）：**轮首预检前移到 loop 的决策点**。
+    #
+    # 预检原来跑在 worker 里面（验证执行器的轮首），那时候轮次号已经写了、
+    # worker 已经起了、"本轮开始"的事实也已经发出去了 —— 预检拒绝的一轮照样
+    # 留下了一轮次号、一个 worker 和一条事实，而它一条验证点都没跑。
+    #
+    # 现在预检在**租约之后**、**轮次号之前**跑：被拒绝的一轮不写轮次号、
+    # 不起 worker、不发 round_started。
+    #
+    # 租约仍然先于预检：两个轮次同时做预检（一个合 base、一个写修复任务）
+    # 正是 2026-10-24 那次事故的形状。
+    #
+    # 预检与轮次号都在 ``try`` 里面：这个 ``try`` 的 ``finally`` 归还租约 ——
+    # 被预检拒绝的一轮也持有过租约，它必须把计划还回去。
     try:
+        blocked = _run_round_preflight(
+            orch, plan_dir, round_instance, round_number,
+        )
+        if blocked is not None:
+            # 预检拒绝的这一轮**没有开始**：没有轮次号、没有 worker、没有事实。
+            # 报告是预检写的那一份（既有结构，原样返回），调用方按对待其它被
+            # 阻断轮次的方式判它。
+            return blocked, None
+
+        # 2026-12-28（P7）：轮次号在**预检放行之后**才写。
+        #
+        # ``init_round`` 是唯一花掉轮次号的东西，所以它必须排在预检后面 ——
+        # 被预检拒绝的一轮不该花掉一轮预算。而它在租约后面：被租约拒绝的一轮
+        # 同样没有跑过，同样不该花掉一轮（这是 2026-11-01「归还轮次号」那套
+        # 办法的由来，现在连花都不用花了）。
+        if init_round:
+            try:
+                from state_machine.repositories.verification_repository import (
+                    VerificationRepository as _VR,
+                )
+                _, _routing_cl, _verif_cl = _server._open_verification_state()
+                try:
+                    _verif_cl.init_round(
+                        plan_id,
+                        round_n=round_number,
+                        max_rounds=max_rounds,
+                    )
+                finally:
+                    pass
+            except Exception:
+                pass
+
         if _round_delegation_allowed(plan_dir):
             report = _dispatch_round_in_child(
                 plan_id, plan_dir, orch, round_number,
@@ -13878,6 +13934,210 @@ def _base_drift_round_action(report: Any) -> Optional[str]:
         return None
     task_id = (report.get("base_drift_repair_task_id") or "").strip()
     return "repair" if task_id else "stop"
+
+
+# ---------------------------------------------------------------------------
+# The loop's round-start decision point (2026-12-28, P7)
+# ---------------------------------------------------------------------------
+#
+# The round-start preflight — the branch/freshness check that says whether
+# the tree under verification is a tree anybody meant to verify — used to
+# run **inside the worker**: the loop had already written the round
+# number, already started the worker and already said "this round
+# started" before anybody asked the question.  A round the preflight
+# refuses had therefore already produced a round number, a worker and a
+# ``verification_round_started`` fact — noise about a round that never
+# measured anything.
+#
+# The check now runs **here**, at the loop's decision point:
+#
+#   lease → preflight → blocked? → (allowed) init_round → dispatch
+#
+# so a refused round costs no round number, no worker and no fact.  The
+# check itself is the **shared** entry
+# (:func:`verification_agent.run_base_drift_preflight`), and it runs
+# **once** per round: the marker it leaves on the round's scope record
+# is what tells the executor's entry — in the child process — not to
+# run it a second time.
+
+#: The ``stop_reason`` a round blocked by the lineage check carries.
+#:
+#: It is the same word the blocked report itself carries (see
+#: :meth:`verification_agent.Orchestrator._check_round_lineage`), so the
+#: report and the loop say the same thing.
+LINEAGE_UNRELATED_HISTORY_STOP_REASON = "lineage_unrelated_history"
+
+
+def _lineage_blocked_report(report: Any) -> Optional[Dict[str, Any]]:
+    """The lineage conflict a lineage-blocked round carries, or ``None``.
+
+    A report whose ``stop_reason`` is ``lineage_unrelated_history`` says
+    the round never dispatched a verification point: the current HEAD
+    and the base share no common ancestor, so the tree under
+    verification is not a tree derived from the reviewed base.
+
+    Only that one ``stop_reason`` counts.  A round that ran, a round
+    blocked by its services, a round blocked by a base-drift conflict:
+    none of them is this function's business.
+    """
+    if not isinstance(report, dict):
+        return None
+    if str(report.get("stop_reason") or "") != (
+        LINEAGE_UNRELATED_HISTORY_STOP_REASON
+    ):
+        return None
+    conflicts = report.get("lineage_conflicts")
+    blocked = dict(conflicts) if isinstance(conflicts, dict) else {}
+    if not blocked:
+        blocked["reason"] = LINEAGE_UNRELATED_HISTORY_STOP_REASON
+    return blocked
+
+
+def _persist_blocked_preflight_report(
+    agent: Any, blocked: Dict[str, Any],
+) -> bool:
+    """Write the blocked report where the readers of a blocked round look.
+
+    2026-12-28 (F1): the executor's own path writes the report before it
+    returns (``persistence.update_report``) — a BLOCKED round nobody can
+    read is a round that looks like it never happened, and the reader
+    (``failure_review.load_sources``) reads exactly that file.
+
+    The check moved to the loop's decision point, so the loop's side owes
+    the same write: without it ``plan_dir/verification_report.json`` (and
+    its Markdown view) keep the **previous** round's content, and the
+    failure review misreports the round that was actually refused.
+
+    Best-effort: the report is a nicety, the round's refusal is not.
+    """
+    persistence = getattr(agent, "persistence", None)
+    if persistence is None:
+        return False
+    try:
+        persistence.update_report(blocked)
+    except Exception as exc:  # noqa: BLE001 — a report is a nicety
+        _server.logger.warning(
+            "[base_drift] could not write the blocked report: %s", exc,
+        )
+        return False
+    return True
+
+
+def _run_round_preflight(
+    orch: Any, plan_dir: Path, round_instance: int, round_number: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """The loop's round-start decision point: the preflight.
+
+    Returns the BLOCKED report when the round must not start, and
+    ``None`` when it may go on.
+
+    The check runs **here** — after the round lease, before the round
+    number is written, before the worker is started — so a round the
+    check refuses costs no round number, no worker and no
+    ``verification_round_started`` fact.
+
+    The check runs **once**: this is the loop's side of it, and the
+    marker it leaves on the round's scope record is what tells the
+    executor's entry — in the child process — that the check has
+    already run.
+
+    **The marker is claimed BEFORE the check runs** (2026-12-28, F3).
+    The marker is the only thing the child can see, so a check that ran
+    here without a marker standing would be run a **second** time in the
+    child — and the second merge moves the tree under the round's own
+    feet (2026-12-27, defect 4).  So this side runs the check only
+    when it can say so: no instance, or a marker that cannot be
+    written, means the executor's own entry runs the check — once, the
+    way it ran before the check moved here.
+
+    An orchestrator with no agent under it (a test double) has no
+    check to run: the round is dispatched exactly as it was.
+    """
+    # The import is late: ``verification_agent`` is a heavy module and
+    # the loop must not pay for it at import time.
+    from verification_agent import (
+        clear_round_preflight_marker,
+        mark_round_preflight_done,
+    )
+
+    agent = getattr(orch, "verification_agent", None)
+    if agent is None:
+        return None
+    # An agent with no preflight entry has no check to run: the round is
+    # dispatched exactly as it was.  (A test double is the usual such
+    # agent; the real one always has the entry.)
+    entry = getattr(agent, "_run_base_drift_preflight", None)
+    if not callable(entry):
+        return None
+    instance = int(round_instance or 0)
+    scope_dir = getattr(agent, "plan_dir", None) or plan_dir
+    if instance <= 0:
+        # 没有实例号 → 没有地方写标记 → 子进程读不到标记 → 它会**再跑一次**
+        # 检查（两次合并 = 2026-12-27 缺陷 4 的形状）。所以这一侧**不跑**：
+        # 让执行器按旧路自己跑一次（只跑一次）。
+        _server.logger.warning(
+            "[verification_loop] the round has no instance — the loop's "
+            "preflight is skipped, so the executor's own entry runs the "
+            "check exactly once (round=%s)", round_number,
+        )
+        return None
+    # 血统/合并的身份口径与执行器**同一处**：本轮是不是续跑同一轮实例，
+    # 问的是实例记录里有没有自己的 head_sha —— 不是轮次号，也不是
+    # ``resume``。问的时机也一样：必须在 ``start_verification_round``
+    # 写下 head_sha **之前**问。
+    #
+    # 读不出来（agent 上没有这个口径、或者它抛了）→ **全新一轮**：全新一轮
+    # 会 sync，而 sync 出来的树至少是能验的；反过来把全新一轮当成续跑，就
+    # 会让它在一棵落后的树上验。安全的一侧。
+    continues_instance = False
+    _continues = getattr(agent, "_round_continues_existing_instance", None)
+    if callable(_continues):
+        try:
+            continues_instance = bool(_continues(instance))
+        except Exception:  # noqa: BLE001 — 读不出来就是「全新一轮」
+            continues_instance = False
+    agent._current_round_instance = instance
+    # The round number the agent is **in**: the conflict's repair task is
+    # allocated against it (``next_repair_seq_base``), so it has to be
+    # this round's number and not the one the agent carried from an
+    # earlier round.
+    if round_number:
+        agent._current_round = int(round_number)
+    agent._base_drift_sync_skipped_this_round = continues_instance
+    # **先占标记，再跑检查**：标记是子进程唯一能看到的「这一轮已经查过了」
+    # 的凭据。先跑后写，写不进去就等于没跑过 —— 子进程会再跑一次（两次
+    # 合并）。标记写不进去 → 这一侧**不跑**检查，交给执行器按旧路跑一次。
+    claimed = mark_round_preflight_done(
+        scope_dir, instance, merge=not continues_instance,
+    )
+    if not claimed:
+        _server.logger.warning(
+            "[verification_loop] the round's preflight marker could not be "
+            "written (instance=%s) — the loop's preflight is skipped, so "
+            "the executor's own entry runs the check exactly once",
+            instance,
+        )
+        return None
+    # The agent's **own** entry into the check — the same one the round
+    # uses, so the two sides cannot drift apart.
+    try:
+        blocked = entry()
+    except Exception:
+        # 检查自己炸了：标记不能留着 —— 它说的是「查过了」，而这一轮其实
+        # 没查成。留着它，后面续跑同一实例的一轮会因此跳过检查。
+        clear_round_preflight_marker(scope_dir, instance)
+        raise
+    if blocked is not None:
+        # 这一轮被拒绝了：标记同样要撤掉 —— 它说的是「查过了、这一轮可以
+        # 继续」，而这一轮没有继续。留着它，后面续跑同一实例的一轮会因此
+        # **跳过**血统自检。
+        clear_round_preflight_marker(scope_dir, instance)
+        # 被拒绝的报告要落到读者看的那份文件里（与执行器那条路一样）。
+        _persist_blocked_preflight_report(agent, blocked)
+        return blocked
+    # The check ran and the round may go on: the marker says so, so the
+    # executor's entry does not run it a second time.
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -16526,12 +16786,14 @@ def _make_repair_on_complete(
                     _new_max,
                     _round_budget_exhausted,
                 ) = _plan_next_round(_cur)
-                if not _round_budget_exhausted:
-                    _vr.init_round(
-                        plan_id,
-                        round_n=_next_round,
-                        max_rounds=_new_max,
-                    )
+                # 2026-12-28（P7，F4）：轮次号**不在这里写**了。
+                #
+                # 它由派发在**预检放行之后**写（``init_round=True``，见下面
+                # 那次 ``_dispatch_verification_round``）—— 与主 loop 走的是
+                # 同一条路。这一轮被预检拒绝（base drift / 血统）时，它连
+                # worker 都没起、验证点一个没跑，不该花掉一轮预算；以前这里
+                # 先写轮次号，被拒绝的一轮就白白花掉一轮，而且没有东西可归还
+                # （轮次号已经是当前轮次，归还等于把它减回去，减的是别人）。
             finally:
                 _v_conn.close()
 
@@ -16707,6 +16969,12 @@ def _make_repair_on_complete(
                         project_dir=project_dir,
                         tool_type=tool,
                         round_token=round_token,
+                        # 2026-12-28（P7，F4）：轮次号由派发在**预检放行
+                        # 之后**写 —— 与主 loop 同一条路。被预检拒绝的一轮
+                        # 不写轮次号、不起 worker、不发事实，也不花掉一轮
+                        # 预算。
+                        max_rounds=_new_max,
+                        init_round=True,
                     )
                 finally:
                     _close_round_in_ledger(plan_dir, _instance_token)
@@ -16832,6 +17100,24 @@ def _make_repair_on_complete(
                     )
                     _record_terminal(
                         "loop_stopped", BASE_DRIFT_CONFLICTS_STOP_REASON,
+                        token=_instance_token,
+                    )
+                    _instance_terminal = True
+                    return
+                # 2026-12-28（P7）：这一轮被**血统自检**拒绝（血统自检现在跑
+                # 在 loop 的决策点，也就是预检里）。这一轮根本没有开始：没有
+                # 轮次号、没有 worker、没有验证点 —— 判定段不能跑，轮次号也
+                # 没有花掉过、没有东西要归还。
+                _lineage_blocked = _lineage_blocked_report(_report)
+                if _lineage_blocked is not None:
+                    _server.logger.warning(
+                        "[Auto-Verification] repair callback: round blocked "
+                        "by lineage — the tree under verification does not "
+                        "descend from the base; stopping plan=%s",
+                        plan_id,
+                    )
+                    _record_terminal(
+                        "loop_stopped", LINEAGE_UNRELATED_HISTORY_STOP_REASON,
                         token=_instance_token,
                     )
                     _instance_terminal = True
@@ -17865,21 +18151,11 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
             # endpoint then reported ``round=1`` for round 2 regardless of
             # how many rounds actually ran. Persist the round to the
             # authoritative SQLite store before each cycle.
-            try:
-                from state_machine.repositories.verification_repository import (
-                    VerificationRepository as _VR,
-                )
-                _, _routing_cl, _verif_cl = _server._open_verification_state()
-                try:
-                    _verif_cl.init_round(
-                        plan_id,
-                        round_n=round_num,
-                        max_rounds=max_rounds,
-                    )
-                finally:
-                    pass
-            except Exception:
-                pass
+            #
+            # 2026-12-28（P7）：这一段**搬进派发**了 —— 轮次号在**预检放行
+            # 之后**才写（见 ``_dispatch_verification_round``）。被预检拒绝的
+            # 一轮不该花掉一轮预算：``init_round`` 是唯一花掉轮次号的东西，
+            # 所以它必须排在预检后面。
             try:
                 # 2026-08-25: pass ``resume=True`` for round > 1 so the
                 # executor reuses the verdict cache (already-PASSED
@@ -17929,6 +18205,9 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                     project_dir=project_dir,
                     tool_type=tool,
                     round_token=round_token,
+                    # 2026-12-28（P7）：轮次号由派发在**预检放行之后**写。
+                    max_rounds=max_rounds,
+                    init_round=True,
                 )
                 if _round_conflict is not None:
                     # 2026-10-25: another live round owns this plan.  The
@@ -18079,6 +18358,27 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                         plan_id, round_num,
                         BASE_DRIFT_CONFLICTS_STOP_REASON,
                         report=report,
+                    )
+                    return
+                # 2026-12-28（P7）：这一轮被**血统自检**拒绝 —— 当前 HEAD 与
+                # 基线没有共同祖先，验的不是 anybody 打算验的那棵树。
+                #
+                # 血统自检现在跑在 loop 的决策点（预检里），所以这一轮**根本没
+                # 开始**：没有轮次号、没有 worker、没有验证点。它没有结论，所以
+                # 判定段不能跑 —— 跑了会把一个没人看过的产品当成失败送去修复。
+                #
+                # 轮次号也不归还：这一轮没有花掉过轮次号（``init_round`` 在
+                # 预检放行之后才跑），没有东西要归还。
+                _lineage_blocked = _lineage_blocked_report(report)
+                if _lineage_blocked is not None:
+                    _server.logger.warning(
+                        "[Auto-Verification] Round %d blocked by lineage "
+                        "— the tree under verification does not descend "
+                        "from the base; stopping plan=%s",
+                        round_num, plan_id,
+                    )
+                    _record_terminal(
+                        "loop_stopped", LINEAGE_UNRELATED_HISTORY_STOP_REASON,
                     )
                     return
                 # The round has run against the addresses the ledger names —
