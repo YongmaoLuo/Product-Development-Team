@@ -895,6 +895,50 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The round-start preflight now runs at the loop's decision point: a round
+  the preflight refuses costs no round number, no worker and no "this round
+  started" fact (`backend/verification_loop.py`,
+  `backend/verification_agent.py`).**
+  The preflight — the check that says whether the tree under verification is
+  a tree anybody meant to verify — used to run inside the worker: the loop
+  had already written the round number, already started the worker and
+  already said that the round started before anybody asked the question. A
+  round the preflight refused had therefore already produced a round number,
+  a worker and a `verification_round_started` fact — noise about a round
+  that measured nothing. The check now runs at the loop's decision point —
+  after the round lease, before `init_round`, before the worker is
+  dispatched — so a refused round spends nothing. The lease still comes
+  first: two rounds doing the preflight at once (one merging the base, one
+  writing the repair task) is the shape of the 2026-10-24 accident. The
+  check is now one shared entry (`run_base_drift_preflight`) and it runs
+  **once** per round: the loop's decision point leaves a marker on the
+  round's scope record, and the executor's entry — in the child process —
+  reads that marker instead of running the check a second time, because a
+  check that ran in both would merge the base twice, and the second merge
+  would move the tree under the round's own feet. The blocked report is the
+  one the preflight already wrote, unchanged: `stop_reason`
+  `base_drift_conflicts`, overall status BLOCKED, execution profile mode
+  `base_drift_blocked`.
+  **A round the lineage check refuses now stops the plan** instead of
+  falling through to the judgment phase: the tree under verification does
+  not descend from the reviewed base, so the round has no conclusion, and a
+  round with no conclusion must not be judged a failure and sent to repair.
+  The check's side effects came with it. The report a refused round writes
+  now reaches `plan_dir/verification_report.json` (and its Markdown view)
+  from the loop's side too — a BLOCKED round nobody can read is a round that
+  looks like it never happened — and the check's `base_drift_*` events reach
+  the plan's **durable audit trail** (`logs/audit_events.jsonl`), which needs
+  no open round log: the check runs at the loop's decision point, where the
+  round's own log does not exist yet. The "once per round" rule holds even
+  when the marker cannot be written: the marker is **claimed before** the
+  check runs, so a round with no instance — or a marker that cannot be
+  written — leaves the check to the executor's own entry, which runs it once,
+  the way it ran before the check moved. A round the check refuses leaves no
+  marker behind, so a later round that continues the same instance runs the
+  check again, the lineage check included. The repair callback's re-entry
+  now spends no round number when the preflight refuses it, like every other
+  round the preflight refuses.
+
 - **The executor and the inline self-check now judge a change by its
   lifecycle, not only by its lines (`backend/agent.py`,
   `backend/framework/prompts.py`, `backend/config_registry.py`,
@@ -4224,10 +4268,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3375`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3417`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3477`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3519`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

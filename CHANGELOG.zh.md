@@ -635,6 +635,36 @@
 
 ### 判定语义变更
 
+- **轮首预检现在跑在 loop 的决策点上：被预检拒绝的一轮不花轮次号、不起
+  worker、也不发「本轮开始」的事实（`backend/verification_loop.py`、
+  `backend/verification_agent.py`）。**
+  预检 —— 那句「要验的这棵树是不是别人打算验的那棵树」的检查 —— 原来跑在
+  worker 里面：loop 已经写了轮次号、已经起了 worker、已经说了本轮开始，
+  才有人问这个问题。于是被预检拒绝的一轮照样留下了一个轮次号、一个 worker
+  和一条 `verification_round_started` 事实 —— 一轮什么也没测的噪音。
+  现在这次检查跑在 loop 的**决策点**上 —— 轮次租约之后、`init_round` 之前、
+  worker 派发之前 —— 所以被拒绝的一轮什么都不花。租约仍然排在最前面：
+  两轮同时做预检（一个合 base、一个写修复任务）正是 2026-10-24 那次事故
+  的形状。这次检查现在是一个共享入口（`run_base_drift_preflight`），而且
+  一轮只跑**一次**：loop 的决策点把标记留在该轮的作用域记录上，执行器那侧
+  （子进程里）读到标记就不跑第二次 —— 两边都跑会把 base 合两次，第二次
+  会在轮次脚下动树。被阻断时的那份报告仍是预检原本写好的那一份，结构一字
+  未改：`stop_reason` `base_drift_conflicts`、整体状态 BLOCKED、执行档位
+  `base_drift_blocked`。
+  **被血统自检拒绝的一轮现在会停下计划**，而不是掉进判定段：要验的树不是
+  从被审过的基线派生的，于是这一轮没有结论；而没有结论的一轮不能被判成
+  失败送去修复。
+  检查的副作用也跟着一起搬过来了。被拒绝的一轮写的那份报告现在从 loop
+  这一侧也落到 `plan_dir/verification_report.json`（以及它的 Markdown 视图）——
+  没人读得到的被阻断轮次，看起来就像从没发生过；而检查写下的 `base_drift_*`
+  事件落到计划的**持久审计轨迹**（`logs/audit_events.jsonl`），它不依赖已打开
+  的轮日志：检查跑在 loop 的决策点上，那里的轮次日志还不存在。「一轮只跑一次」
+  这条在标记写不进去时照样成立：标记是**先占后跑**的，所以没有实例号的一轮
+  —— 或者标记写不下去的一轮 —— 把检查交给执行器那侧自己跑一次，跑法和检查
+  搬家之前一样。被检查拒绝的一轮不留标记，于是后面续跑同一实例的一轮会再跑
+  一次检查，血统自检也在内。修复回调的重入轮现在在被预检拒绝时也不花轮次号，
+  与其它被预检拒绝的轮一样。
+
 - **编码 agent 与自检 agent 现在按「生命周期」而不是按「单行」来判断一次改动
   （`backend/agent.py`、`backend/framework/prompts.py`、
   `backend/config_registry.py`、`backend/configs/coding.yaml`）。**
@@ -2972,11 +3002,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3375`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3417`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3477`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3519`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

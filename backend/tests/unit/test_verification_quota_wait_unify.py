@@ -411,6 +411,29 @@ def test_the_unreadable_default_defaults_to_the_capacity_default():
 # ---------------------------------------------------------------------------
 
 
+def _write_round_number(
+    db_path: Path, plan_id: str, round_n: int, max_rounds: int,
+) -> None:
+    """Write the round number the way the dispatch writes it.
+
+    2026-12-28（P7/F4）：轮次号由**派发**在预检放行之后写 —— 与主 loop 同
+    一条路。真派发写完这一行才去跑那一轮，于是被停驻的那一轮带的是**它自
+    己**的轮次号。这个替身要站住这一边。
+    """
+    from state_machine.db.connection import open as open_db
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+
+    conn = open_db(str(db_path))
+    try:
+        VerificationRepository(conn).init_round(
+            plan_id, round_n=round_n, max_rounds=max_rounds,
+        )
+    finally:
+        conn.close()
+
+
 def _run_post_repair_callback(plan_env, monkeypatch, signal) -> MagicMock:
     """Drive the post-repair callback with the round raising ``signal``.
 
@@ -423,7 +446,14 @@ def _run_post_repair_callback(plan_env, monkeypatch, signal) -> MagicMock:
         server_mod, "_record_verification_terminal", terminal,
     )
 
-    def _boom(*args, **kwargs):
+    def _boom(
+        _pid: str, _plan_dir: Path, _orch: Any, round_number: int,
+        init_round: bool = False, max_rounds: int = 0, **_kwargs: Any,
+    ):
+        if init_round:
+            _write_round_number(
+                plan_env["db_path"], PLAN_ID, round_number, max_rounds,
+            )
         raise signal
 
     monkeypatch.setattr(
