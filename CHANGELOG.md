@@ -922,6 +922,48 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **The verification's budget ladder no longer spends the same seconds twice —
+  and an upgrade chain resumes instead of starting over
+  (`backend/verify_budget.py`, `backend/agent.py`,
+  `backend/verification_checkpoint.py`).**
+  `budget_ladder` returned three rungs — the tier's own budget, the heavy
+  budget, and twice the heavy budget — and the full-suite lane's own budget
+  *is* the heavy budget, so that lane's ladder was 1800 → 1800 → 3600: the
+  second rung asked for exactly the seconds the first one had already spent
+  and been killed at. Adjacent rungs that ask for the same number of seconds
+  are now folded into one, so the lane escalates 1800 → 3600 and every rung
+  is a budget that has not already been spent. A lane whose own budget
+  differs from the heavy one keeps every rung it had. **The budgets did not
+  move**: the first rung and the last rung are the ones the ladder always
+  had, and what is gone is the rung that repeated one of them.
+  **The upgrade chain now resumes.** The next rung used to start from zero —
+  every command ran again, and every test node that had already passed ran
+  again. A checkpoint now remembers what an earlier rung finished, keyed by
+  `(command, tree_sha)`: a command that already passed is not run again, and
+  the pytest nodes that already passed are skipped so that only the rest of
+  the suite runs. The checkpoint is written by `VerificationCheckpoint`, and
+  the per-node results arrive through `record_pytest_report`, which a pytest
+  run only produces when `PDT_VERIFICATION_CHECKPOINT_NODE_LOG` names a
+  file — with no file named, the hook writes nothing at all.
+  **Nothing about the verdict changes.** The result is the union of what the
+  checkpoint holds and what this chain added, computed by the same rules a
+  full run would use: a partial pass never covers a failure, and a timeout
+  is still inconclusive. A tree sha that changed, a command that changed, or
+  a checkpoint that cannot be read makes the whole checkpoint be dropped and
+  every command run again — the reuse fails closed. The checkpoint lives in
+  the plan directory for the length of one chain and is removed when that
+  chain ends, so the next chain and the next round instance never read it.
+  **The command is never narrowed.** The flags that skip the finished nodes
+  are appended to the run; the command the checkpoint is keyed by, and the
+  command it records, stay the original — and the numbering of the attempt
+  (1 for the first rung) is the numbering the `command_timed` fact carries.
+  This path records that attempt in the checkpoint's `progress.jsonl` rather
+  than emitting the fact itself.
+  **A checkpoint never fails a verification.** Everything it writes is best
+  effort: a disk that refuses it leaves the verification running exactly as
+  it ran before, and a plan directory that is empty or relative names no
+  place for a checkpoint — so none is written.
+
 - **A failure now says what the attempt hit — and a transport failure stops
   buying a repair task (`backend/verification/failure_history.py`,
   `backend/verification_agent.py`,

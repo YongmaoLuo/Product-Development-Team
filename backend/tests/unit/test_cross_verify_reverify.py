@@ -17,8 +17,11 @@ suite was about to finish and was killed instead.  The evidence was
 "the budget was too small".
 
 So a timeout gets a ladder of budgets — base → heavy → 2×heavy — and the
-*verification* is re-run on each rung.  Three properties make this
-safe, and each is a test here:
+*verification* is re-run on each rung.  The rungs that ask for the same
+number of seconds are folded into one (contract change, 2026-12-29), so
+the ladder is a variable-length sequence and the full-suite lane
+escalates 1800 → 3600 instead of 1800 → 1800 → 3600.  Three properties
+make this safe, and each is a test here:
 
 1. **Only a timeout escalates.**  A real exit code is an answer, not a
    symptom: a suite that failed with exit 1 must be reported as failed
@@ -34,14 +37,16 @@ safe, and each is a test here:
 
 What these tests hold in place
 ------------------------------
-* a timeout escalates base → heavy → 2×heavy, three runner calls, and
-  ends as ``verifier_timeout:`` with two ``test_cross_verify_reverify``
-  events and one ``test_cross_verify_inconclusive``;
+* a timeout escalates base → heavy → 2×heavy, one runner call per rung,
+  and ends as ``verifier_timeout:`` with one ``test_cross_verify_reverify``
+  event per escalation and one ``test_cross_verify_inconclusive``;
 * a genuine failure is NOT re-verified — one runner call;
 * a timeout that clears on the second rung is a PASSED verdict, in two
   runner calls;
-* the heavy lane's ladder is ``[1800, 1800, 3600]`` — the first rung
-  is the heavy budget already, because the command's own lane is heavy;
+* the heavy lane's ladder is ``[1800, 3600]`` — the first rung is the
+  heavy budget already, because the command's own lane is heavy, and
+  the rung that used to spend the same 1800 seconds again is folded
+  away;
 * an environment that lowers ``heavy`` cannot shrink the ladder.
 """
 
@@ -184,7 +189,7 @@ def _budgets(calls: List[Dict[str, Any]]) -> List[Any]:
 
 
 def test_timeout_escalates_three_budgets(monkeypatch, tmp_path):
-    """Three timeouts → three budgets → one inconclusive verdict."""
+    """Three timeouts → one budget per rung → one inconclusive verdict."""
     monkeypatch.delenv("PDT_CROSS_VERIFY_TIMEOUT_SEC", raising=False)
     monkeypatch.delenv("PDT_CROSS_VERIFY_HEAVY_TIMEOUT_SEC", raising=False)
     calls = _install_runner(monkeypatch, ["timeout", "timeout", "timeout"])
@@ -230,7 +235,13 @@ def test_reverify_event_records_the_budgets(monkeypatch, tmp_path):
 
 
 def test_heavy_lane_ladder(monkeypatch, tmp_path):
-    """A whole test directory starts at the heavy budget."""
+    """A whole test directory starts at the heavy budget.
+
+    Contract change (2026-12-29): the heavy lane's own budget *is* the
+    heavy budget, so the rung that used to spend the same 1800 seconds
+    again is folded away and the lane escalates 1800 → 3600.  The
+    budgets are unchanged; the rung that repeated one of them is not.
+    """
     monkeypatch.delenv("PDT_CROSS_VERIFY_TIMEOUT_SEC", raising=False)
     monkeypatch.delenv("PDT_CROSS_VERIFY_HEAVY_TIMEOUT_SEC", raising=False)
     calls = _install_runner(monkeypatch, ["timeout", "timeout", "timeout"])
@@ -243,12 +254,21 @@ def test_heavy_lane_ladder(monkeypatch, tmp_path):
 
     assert passed is False
     assert reason.startswith("verifier_timeout:"), reason
-    assert _budgets(calls) == [1800, 1800, 3600]
-    assert len(calls) == 3
+    assert _budgets(calls) == [1800, 3600]
+    assert len(calls) == 2
 
 
 def test_lowered_heavy_budget_cannot_shrink_the_ladder(monkeypatch, tmp_path):
-    """A ``heavy`` budget below ``base`` does not pull the ladder down."""
+    """A ``heavy`` budget below ``base`` does not pull the ladder down.
+
+    The heavy budget is 100 seconds and the light one is 600, so every
+    rung of the raw ladder is 600 seconds — the escalation is not
+    allowed to spend less than the run that already timed out.  With
+    the folding (contract change, 2026-12-29) the three identical
+    rungs become one, so there is a single rung left and a single
+    runner call: re-running at the same 600 seconds would buy nothing
+    but a second wait.
+    """
     monkeypatch.setenv("PDT_CROSS_VERIFY_TIMEOUT_SEC", "600")
     monkeypatch.setenv("PDT_CROSS_VERIFY_HEAVY_TIMEOUT_SEC", "100")
     calls = _install_runner(monkeypatch, ["timeout", "timeout", "timeout"])
@@ -259,8 +279,8 @@ def test_lowered_heavy_budget_cannot_shrink_the_ladder(monkeypatch, tmp_path):
 
     _verify(agent, task, ai_claimed_passed=True)
 
-    assert _budgets(calls) == [600, 600, 600]
-    assert len(calls) == 3
+    assert _budgets(calls) == [600]
+    assert len(calls) == 1
 
 
 # ---------------------------------------------------------------------------

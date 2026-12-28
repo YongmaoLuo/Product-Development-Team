@@ -286,9 +286,12 @@ def test_negative_control_timeout_is_inconclusive(monkeypatch, tmp_path):
     )
 
     # The ladder ran: base → heavy → 2×heavy, with the configured 5s
-    # budget (and 2×5s on the last rung).
-    assert len(calls) == 3, calls
-    assert [c["timeout"] for c in calls] == [5, 5, 10], calls
+    # budget (and 2×5s on the last rung).  Contract change
+    # (2026-12-29): the rungs that ask for the same number of seconds
+    # are folded into one, so 5 → 5 → 10 is 5 → 10 and there are two
+    # runner calls rather than three.
+    assert len(calls) == 2, calls
+    assert [c["timeout"] for c in calls] == [5, 10], calls
 
     # The failure classifies as the timeout kind, with the remedy that
     # says "give it a bigger budget" rather than "split it".
@@ -505,11 +508,14 @@ def test_e2e_task_once_verification_three_times(monkeypatch, tmp_path):
         f"got {agent.coding_tool.query.call_count} runs"
     )
 
-    # The verification ran THREE times — the ladder.
-    assert len(calls) == 3, (
+    # The verification ran ONCE PER RUNG of the ladder.  Contract change
+    # (2026-12-29): the rungs that ask for the same number of seconds
+    # are folded into one, so 5 → 5 → 10 is 5 → 10 — two rungs, two
+    # runner calls.
+    assert len(calls) == 2, (
         f"the verification must run once per rung of the ladder: {calls}"
     )
-    assert [c["timeout"] for c in calls] == [5, 5, 10], calls
+    assert [c["timeout"] for c in calls] == [5, 10], calls
 
     # The refiner was never called.
     assert agent.refiner.refine.call_count == 0, (
