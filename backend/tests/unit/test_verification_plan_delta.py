@@ -45,18 +45,21 @@ def _vp(vp_id, title="t", **extra):
 
 
 def test_the_delta_prompt_teaches_the_covers_rules() -> None:
-    """增量提示词教了 ``covers_paths`` 的口径（文件或目录、宁宽勿窄）。
+    """增量提示词教了 ``covers_paths`` 的口径：逐条列具体文件，不开回退口子。
 
     增量新增的验证点自己声明范围；提示词不教这件事，模型就不写，写了也
     可能是"目录级"的旧习惯 —— 那条新判据于是每轮都白跑一遍。
+    2026-12-28：不再教「拿不准就写目录」—— 目录条目只用于整目录关卡。
     """
     from verification_plan_delta import DELTA_SYSTEM_PROMPT
 
     assert "covers_paths" in DELTA_SYSTEM_PROMPT
-    assert "尽量只指定文件" in DELTA_SYSTEM_PROMPT
-    assert "回退成目录" in DELTA_SYSTEM_PROMPT
-    assert "宁宽勿窄" in DELTA_SYSTEM_PROMPT
+    assert "逐条列出这条验证点真正负责的具体文件" in DELTA_SYSTEM_PROMPT
+    assert "整目录关卡" in DELTA_SYSTEM_PROMPT
     assert "以目录为准" in DELTA_SYSTEM_PROMPT
+    assert "回退成目录" not in DELTA_SYSTEM_PROMPT
+    assert "宁宽勿窄" not in DELTA_SYSTEM_PROMPT
+    assert "尽量只指定文件" not in DELTA_SYSTEM_PROMPT
     # 落盘闸门拒收没有范围的验证点 —— 提示词不能教相反的话。
     assert "写成空数组 `[]`" not in DELTA_SYSTEM_PROMPT
     assert "不要写空数组 `[]`" in DELTA_SYSTEM_PROMPT

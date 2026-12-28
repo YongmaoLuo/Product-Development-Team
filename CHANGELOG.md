@@ -895,6 +895,25 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification point's scope is no longer allowed to fall back to a
+  directory, and a FAILED verdict widens a scope that was too narrow
+  (`backend/verification_covers_selfheal.py`,
+  `backend/verification_agent.py`, `backend/prompts.py`,
+  `backend/verification_plan_delta.py`).**
+  Both prompts used to say "prefer files; fall back to a directory when you
+  cannot tell". The fallback is what a model reaches for when it has not
+  thought the scope through, so both prompts now ask for the concrete files
+  the point is responsible for and accept a directory entry only when the
+  point is itself a whole-directory gate. Because a prompt cannot be perfect,
+  the mechanism now has a backstop: when a point is judged FAILED, the
+  repository files its failure evidence names (the verdict evidence text, the
+  code_review citations artifact, and the repair tasks' `files_to_modify`)
+  are compared with its declared `covers_paths`; any such file the scope does
+  not cover is appended as a file-level entry. Only additions, the plan file
+  is rewritten atomically, and the report records `covers_paths_widened`.
+  A scope that is wide only re-runs a little; a scope that is narrow reuses a
+  verdict that no longer holds.
+
 - **A verification point's scope may name a file, not just a directory, and
   a directory absorbs the files inside it
   (`backend/verification_round_scope.py`, `backend/verification_agent.py`,
