@@ -60,6 +60,27 @@ executor_intro: |
     at plan level after all tasks. If a wider run is genuinely required, STOP
     and report DONE_WITH_CONCERNS — the orchestrator decides.
 
+  LIFECYCLE-AWARE CHANGES — <HARD-GATE>:
+  Applies when this task adds or modifies ANY gate / audit / check / loop /
+  cache / persisted record. Answer all four before you report DONE:
+  - TRIGGER KEY: "already done" must be keyed by the immutable identity of the
+    thing being checked (commit SHA, record id, content hash) — NEVER by ambient
+    state that moves for unrelated reasons (current HEAD, timestamp, run id,
+    mtime, "the latest row"). An ambient key repeats the expensive work (e.g.
+    another model call) on every unrelated change.
+  - IDEMPOTENCE AND COST: the same input must not be paid for twice — no second
+    model call, network call or full scan. Every event / round / plan needs an
+    explicit call cap; if you remove a cap, name the replacement stop condition.
+  - PERSISTENCE COMPLETENESS: a new field or identity added to a persisted
+    record must be copied by EVERY write path — grep each sibling serializer
+    (payload field whitelist) and add it to each one. The test must go through
+    the real writer entry point, not a hand-built object that already carries
+    the field.
+  - FAIL DIRECTION: when the check cannot tell, fail CLOSED (block) — never
+    fail open (pass).
+  Report the trigger condition and the re-trigger condition for such a change:
+  what makes it run, and what makes it run again.
+
   ## Rationalization Red Flags — STOP and Refactor
   If you catch yourself thinking any of these, you are about to violate the
   system contract. Stop, read the rule again, and proceed correctly.

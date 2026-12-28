@@ -186,6 +186,12 @@ CRITICAL RULES:
 3. Do NOT create new pages, routes, or entry points that are not part of the subtask.
 4. Do NOT change the existing UI interaction patterns (e.g., replacing radio-button navigation with URL routing).
 5. Verification scope: run ONLY this task's `test_command` and the test files you touch. Do NOT run the repository-wide test suite, the CI entry, or `tests/ci` meta-tests — the plan-level gate runs them once at the end. If a wider run is genuinely required, stop and report it instead of running it.
+6. Lifecycle-aware changes: if you add or modify ANY gate / audit / check / loop / cache / persisted record, answer these four in your report before you call the task done.
+   a. Trigger key: "already done" MUST be keyed by the immutable identity of the thing being checked (commit SHA, record id, content hash) and NEVER by ambient state that moves for unrelated reasons (current HEAD, timestamp, run id, mtime, "the latest row") — an ambient key repeats the expensive work (e.g. another model call) on every unrelated change.
+   b. Idempotence and cost: the same input MUST NOT be paid for twice — no second model call, network call or full scan; every event / round / plan needs an explicit call cap; if you remove a cap, you MUST name the replacement stop condition.
+   c. Persistence completeness: a new field or identity added to a persisted record MUST be copied by EVERY write path — grep each sibling serializer (payload field whitelist) and add it to each one; the test MUST go through the real writer entry point, not a hand-built object that already carries the field.
+   d. Fail direction: when the check cannot tell, fail CLOSED (block) — never fail open (pass).
+   Also state, for such a change, its trigger condition and its re-trigger condition (what makes it run, and what makes it run again).
 
 Provide a list of files to be created or modified, with their FULL content.
 IMPORTANT: All file paths must be RELATIVE to the project directory. Do NOT use absolute paths.
