@@ -88,7 +88,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from utils.atomic_io import atomic_write_json
 from verification_lineage import (
@@ -278,12 +278,20 @@ def _prefix_covers(prefix: str, path: str) -> bool:
     ``prefix`` 既可以是目录（``backend/verification``）也可以是文件
     （``backend/prompts.py``）。目录只匹配它自己加上它下面的东西 ——
     ``backend/verification_extra/x.py`` 不在 ``backend/verification`` 里。
+
+    ``prefix`` 的**尾斜杠不影响**判定：``backend/`` 与 ``backend`` 指的是
+    同一片范围。范围条目带着尾斜杠存着（作者的原样写法），判定时把它
+    归一化掉 —— 否则 ``backend/`` 永远匹配不上任何路径（``backend/`` 加上
+    ``/`` 成了 ``backend//``）。
     """
     if not prefix or not path:
         return False
-    if path == prefix:
+    scope = _normalise_one(prefix)
+    if not scope:
+        return False
+    if path == scope:
         return True
-    return path.startswith(prefix + "/")
+    return path.startswith(scope + "/")
 
 
 def _prefix_escapes_tree(prefix: str) -> bool:
@@ -330,7 +338,7 @@ def _cover_path_not_found(
         if _prefix_escapes_tree(prefix):
             return str(prefix)
         try:
-            if not (root / str(prefix)).exists():
+            if not (root / _normalise_one(str(prefix))).exists():
                 return str(prefix)
         except OSError:
             return str(prefix)
@@ -391,7 +399,7 @@ def covers_area_known(
     except OSError:
         return False
     for prefix in covers:
-        head = str(prefix).split("/", 1)[0].strip()
+        head = _normalise_one(str(prefix)).split("/", 1)[0].strip()
         if not head:
             return False
         try:
@@ -420,6 +428,67 @@ def normalise_prefix(prefix: Union[str, Iterable[str]]) -> Union[str, Tuple[str,
     if isinstance(prefix, str):
         return _normalise_one(prefix)
     return _dedupe(_normalise_one(item) for item in prefix if isinstance(item, str))
+
+
+def effective_covers_paths(entries: Any) -> Tuple[str, ...]:
+    """范围条目里**实际生效**的那些（目录吸收落在它里面的文件条目）。
+
+    ``covers_paths`` 的条目既可以是**目录**（``backend/verification/``）也可以
+    是**文件**（``backend/prompts.py``）。两种条目混在一条验证点里时**目录
+    优先**：目录条目吸收落在它里面的文件条目 —— 目录已经包含里面所有文件，
+    那条文件条目不再单独生效。只有**不被任何目录条目覆盖**的文件条目才生效。
+
+    判据是**纯字符串**的（与 :func:`_prefix_covers` 同形）：条目 ``f`` 被
+    条目 ``d`` 覆盖 ⇔ ``f == d`` 或 ``f.startswith(d + "/")``。不读磁盘 ——
+    "这条范围是目录还是文件"由声明它的人知道，读盘会把范围判断变成事实查询。
+
+    语义上与"把范围并起来匹配"**等价**（被吸收的文件条目匹配到的文件，目录
+    条目同样匹配到）。区别只在**哪个条目实际生效**：报告与证据里不再把被
+    吸收的文件当成生效范围。
+
+    归一化口径与 :func:`normalise_prefix` 一致（反斜杠转正斜杠、去掉开头的
+    ``./``）；**尾斜杠保留** —— 归一化后的形式只用来比较，返回的是活下来
+    那条的**原样写法**（``backend/`` 进来，``backend/`` 出去）。
+
+    形状认不出来（数字、字典…）→ 空元组，也就是"没有范围"：范围只用来
+    **缩小**复用的可能，认不出来时一律按"没有范围"处理 —— 那是安全的一侧
+    （与 :func:`_effective_covers` 同口径）。
+    """
+    if entries is None:
+        return ()
+    if isinstance(entries, str):
+        raw: Iterable[Any] = (entries,)
+    elif isinstance(entries, (list, tuple)):
+        raw = entries
+    else:
+        return ()
+
+    # 归一化后去重保序，同时记住每条归一化形式对应的**原样写法**。
+    pairs: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        scope = _normalise_one(text)
+        if not scope or scope in seen:
+            continue
+        seen.add(scope)
+        pairs.append((scope, text))
+    if not pairs:
+        return ()
+
+    scopes = [scope for scope, _text in pairs]
+    survivors = [
+        text
+        for scope, text in pairs
+        if not any(
+            other != scope and _prefix_covers(other, scope) for other in scopes
+        )
+    ]
+    return tuple(survivors)
 
 
 def covers_paths_for_files(files: Iterable[str]) -> Tuple[str, ...]:
@@ -513,6 +582,8 @@ def may_reuse(
         只在本轮内有效，不参与跨轮复用。
     :param covers_paths: 该 VP 声明的范围（前缀）。为空 → 一律重跑；形状
         认不出来（数字、字典…）同样按"没有范围"处理，**不抛异常**。
+        条目既可以是目录也可以是文件；**目录优先** —— 目录条目吸收落在它
+        里面的文件条目（见 :func:`effective_covers_paths`）。
     :param changed: 本轮变更集（相对上一轮）。形状认不出来 → 同样拒绝复用
         （"不知道变了什么"答不出"范围够不够小"）。
     :param shared_hit: 变更集是否命中共享面。调用方按
@@ -522,6 +593,10 @@ def may_reuse(
         向的路径在树里**不存在** → 拒绝复用（fail closed）。不给 → 不做
         存在性判定（内核答不出"路径在不在"，不替调用方猜）。
     :return: True 表示本轮可以复用上一轮的结论。
+
+    范围条目里目录与文件混着时，按 :func:`effective_covers_paths` 收缩过
+    再判 —— 被目录吸收的文件条目不再单独生效，也不再单独参与存在性判定
+    （它本来就不生效）。
 
     2026-12-20（缺陷 3）：本函数**仍然是布尔判据** —— 缺范围 → ``False``。
     "为什么不可复用"由 :func:`covers_missing_reason` 回答（缺范围 →
@@ -538,7 +613,7 @@ def may_reuse(
     if str(prev_status or "").strip() != "PASSED":
         return False
 
-    covers = _effective_covers(covers_paths)
+    covers = effective_covers_paths(covers_paths)
     if not covers:
         return False
     if _cover_path_not_found(covers, project_root) is not None:
@@ -589,7 +664,7 @@ def covers_missing_reason(
     :param project_root: 项目树根（**可选**）。给了它就多判一条"路径存不
         存在"；不给 → 答不了这个问题，判据只到"范围齐不齐"。
     """
-    covers = _effective_covers(covers_paths)
+    covers = effective_covers_paths(covers_paths)
     if not covers:
         return COVERS_MISSING_REASON
     missing_path = _cover_path_not_found(covers, project_root)

@@ -134,11 +134,11 @@ def test_generated_vp_gets_covers_from_explicit_text_path(tmp_path):
     plan = agent.generate_verification_plan(retry_llm=1)
 
     point = plan["verification_points"][0]
-    assert point["covers_paths"] == ["backend/harness"]
+    assert point["covers_paths"] == ["backend/harness/mcode.py"]
     saved = json.loads(
         (plan_dir / "verification_plan.json").read_text(encoding="utf-8")
     )
-    assert saved["verification_points"][0]["covers_paths"] == ["backend/harness"]
+    assert saved["verification_points"][0]["covers_paths"] == ["backend/harness/mcode.py"]
 
 
 def test_generated_vp_with_unresolvable_text_is_rejected_before_persist(tmp_path):
@@ -231,7 +231,7 @@ def test_fill_empty_switch_distinguishes_generation_from_stock_backfill():
     stock_vps = {vp["id"]: vp for vp in stock["verification_points"]}
     assert set(stock_written) == {"VP-2"}
     assert stock_vps["VP-1"]["covers_paths"] == []
-    assert stock_vps["VP-2"]["covers_paths"] == ["backend/harness"]
+    assert stock_vps["VP-2"]["covers_paths"] == ["backend/harness/mcode.py"]
     assert stock_vps["VP-3"]["covers_paths"] == ["frontend/src"]
 
     # infer_plan_covers 的默认口径也不把已有空列表的 VP 列进来。
@@ -245,8 +245,8 @@ def test_fill_empty_switch_distinguishes_generation_from_stock_backfill():
     )
     generation_vps = {vp["id"]: vp for vp in generation["verification_points"]}
     assert set(generation_written) == {"VP-1", "VP-2"}
-    assert generation_vps["VP-1"]["covers_paths"] == ["backend/harness"]
-    assert generation_vps["VP-2"]["covers_paths"] == ["backend/harness"]
+    assert generation_vps["VP-1"]["covers_paths"] == ["backend/harness/mcode.py"]
+    assert generation_vps["VP-2"]["covers_paths"] == ["backend/harness/mcode.py"]
     # 已有非空仍然不动。
     assert generation_vps["VP-3"]["covers_paths"] == ["frontend/src"]
 
@@ -285,7 +285,7 @@ def test_reuse_path_fills_empty_covers_on_disk_plan(tmp_path):
 
     plan = agent.generate_verification_plan(retry_llm=1)
 
-    assert plan["verification_points"][0]["covers_paths"] == ["backend/harness"]
+    assert plan["verification_points"][0]["covers_paths"] == ["backend/harness/mcode.py"]
 
 
 def test_reuse_path_fills_missing_covers_key(tmp_path):
@@ -322,7 +322,7 @@ def test_reuse_path_fills_missing_covers_key(tmp_path):
 
     plan = agent.generate_verification_plan(retry_llm=1)
 
-    assert plan["verification_points"][0]["covers_paths"] == ["backend/harness"]
+    assert plan["verification_points"][0]["covers_paths"] == ["backend/harness/mcode.py"]
 
 
 # ---------------------------------------------------------------------------
@@ -418,15 +418,15 @@ def test_delta_added_vp_gets_covers_and_is_persisted(tmp_path):
     plan = round2.generate_verification_plan()
 
     by_id = {vp["id"]: vp for vp in plan["verification_points"]}
-    assert by_id["VP-001"]["covers_paths"] == ["backend/routes"]
-    assert by_id["VP-002"]["covers_paths"] == ["backend/harness"]
+    assert by_id["VP-001"]["covers_paths"] == ["backend/routes/verification.py"]
+    assert by_id["VP-002"]["covers_paths"] == ["backend/harness/mcode.py"]
 
     on_disk = json.loads(
         (plan_dir / "verification_plan.json").read_text(encoding="utf-8")
     )
     disk_by_id = {vp["id"]: vp for vp in on_disk["verification_points"]}
-    assert disk_by_id["VP-001"]["covers_paths"] == ["backend/routes"]
-    assert disk_by_id["VP-002"]["covers_paths"] == ["backend/harness"]
+    assert disk_by_id["VP-001"]["covers_paths"] == ["backend/routes/verification.py"]
+    assert disk_by_id["VP-002"]["covers_paths"] == ["backend/harness/mcode.py"]
 
 
 # ---------------------------------------------------------------------------

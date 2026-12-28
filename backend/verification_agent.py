@@ -274,6 +274,7 @@ from verification_round_scope import (  # noqa: E402
     covers_paths_for_files,
     current_head_sha,
     allocate_round_instance,
+    effective_covers_paths,
     load_round_instances,
     load_round_scope,
     load_round_scopes,
@@ -1631,6 +1632,85 @@ def _prefix_outside_tree(prefix: str) -> bool:
 _DEFAULT_COVERS_PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _nearest_existing_ancestor_dir(prefix: str, root: Any) -> Optional[str]:
+    """``prefix`` 不在树里时，它最近的**已存在**祖先目录（仓库相对路径）。
+
+    没有 → ``None``。仓库根**不算**祖先：根不是一条范围（没有前缀的条目
+    匹配不上任何路径），所以顶层文件（``README.md``）降级无门可降。
+
+    逐级往上剥：``backend/verification/missing.py`` 先看
+    ``backend/verification``，再看 ``backend`` —— 第一个在树里存在的那个
+    目录就是答案。
+    """
+    try:
+        base = Path(str(root))
+    except (TypeError, ValueError):
+        return None
+    parts = [part for part in str(prefix).split("/") if part]
+    for cut in range(len(parts) - 1, 0, -1):
+        ancestor = "/".join(parts[:cut])
+        try:
+            if (base / ancestor).is_dir():
+                return ancestor
+        except OSError:
+            continue
+    return None
+
+
+def _downgrade_missing_covers(prefixes: List[str], root: Any) -> List[str]:
+    """声明的范围里指向**树内不存在**路径的那些 → 降级 / 判非法。
+
+    三条分支，按"答得出什么"分：
+
+    * **答得出"它该落在哪"**（最近的已存在祖先目录在树里）→ **降级**成那个
+      目录，记一条 warning。范围宽的代价只是多跑几条；范围窄或猜错的代价
+      是本不该复用的结论被复用 —— 降级落在安全的那一侧。
+    * **答得出"它不在树里"**（区域已知，路径却不存在）→ 判非法，抛
+      :class:`CoversPathsContractError`。
+    * **答不出**（区域本身树里就没有）→ 原样保留并记 warning：那个区域
+      可能正是这次要新建的模块，替树猜它"不存在"等于卡掉一份正常的计划。
+
+    返回降级后的范围（去重保序）。形状与越界的判定不在这里 —— 那两件事
+    在 :func:`_authored_covers_paths` 里已经处理过了。
+    """
+    kept: List[str] = []
+    seen: Set[str] = set()
+    for prefix in prefixes:
+        if covers_path_not_found([prefix], project_root=root) is None:
+            if prefix not in seen:
+                seen.add(prefix)
+                kept.append(prefix)
+            continue
+        ancestor = _nearest_existing_ancestor_dir(prefix, root)
+        if ancestor:
+            logger.warning(
+                "[Verification] covers prefix %r does not exist in the project "
+                "tree — widened to its nearest existing ancestor directory %r "
+                "(a wide scope only re-runs more)",
+                prefix,
+                ancestor,
+            )
+            if ancestor not in seen:
+                seen.add(ancestor)
+                kept.append(ancestor)
+            continue
+        if covers_area_known([prefix], project_root=root):
+            raise CoversPathsContractError(
+                "covers_paths 指向项目树里不存在的路径："
+                f"{prefix!r}（path_not_found）",
+            )
+        logger.warning(
+            "[Verification] covers prefix %r points into an area the "
+            "project tree does not have — existence is not decidable "
+            "at generation time (kept as authored)",
+            prefix,
+        )
+        if prefix not in seen:
+            seen.add(prefix)
+            kept.append(prefix)
+    return kept
+
+
 def _authored_covers_paths(
     value: Any,
     *,
@@ -1703,7 +1783,7 @@ def _authored_covers_paths(
         legal.append(prefix)
 
     # 2026-12-21（缺陷 3 · 第三种形态）：声明的范围指向**树内不存在的路径**
-    # → 判为非法，与越界路径同一条路。
+    # → 与越界路径同一条路判非法。
     #
     # 这样的范围永远匹配不上任何变更路径 —— 它等于"没有范围"，只是**看
     # 起来像**声明过。作者声明的范围是最权威的一条来源（优先于任务派生），
@@ -1717,24 +1797,19 @@ def _authored_covers_paths(
     # 这次要新建的模块，替树猜它"不存在"等于卡掉一份正常的计划。区域已知
     # 时才判（``covers_area_known``）；读侧不依赖这条判定：读侧只要路径不在
     # 树里就 fail closed（宁可重跑，不复用空转的范围）。
+    #
+    # **降级优先于抛错**：路径不存在、但它最近的**已存在**祖先目录在树里
+    # 时，把这条范围**放宽**成那个祖先目录（并记一条 warning）—— 范围宽的
+    # 代价只是多跑几条，范围窄/猜错的代价是本不该复用的结论被复用。
+    # 猜错的文件名（模型编了一个还没建的文件名）因此不再整份卡掉计划。
+    # 祖先目录也不在树里 → 答不出"它该落在哪"，保留原判定（区域已知则
+    # 非法；区域未知则原样保留）。
     if strict and legal:
         root = (
             project_root if project_root is not None
             else _DEFAULT_COVERS_PROJECT_ROOT
         )
-        missing = covers_path_not_found(legal, project_root=root)
-        if missing is not None:
-            if covers_area_known([missing], project_root=root):
-                raise CoversPathsContractError(
-                    "covers_paths 指向项目树里不存在的路径："
-                    f"{missing!r}（path_not_found）",
-                )
-            logger.warning(
-                "[Verification] covers prefix %r points into an area the "
-                "project tree does not have — existence is not decidable "
-                "at generation time (kept as authored)",
-                missing,
-            )
+        legal = _downgrade_missing_covers(legal, root)
     return legal
 
 
@@ -1773,7 +1848,9 @@ def _attach_covers_paths(
     优先级（三条，都往安全的一侧偏）：
 
     1. **验证点自己声明了非空 ``covers_paths`` → 保留它**，只做归一化与去重
-       （:func:`_authored_covers_paths`），**不被**任务派生结果覆盖。
+       （:func:`_authored_covers_paths`），再按**生效规则**收缩
+       （:func:`effective_covers_paths`：目录条目吸收落在它里面的文件条目），
+       **不被**任务派生结果覆盖。
     2. 没有声明 / 声明为空 → 退回派生：范围 = 那些任务的
        ``files_to_modify`` 所在目录，去重保序，**不跨目录合并**
        （``backend/verification/`` 与 ``backend/tests/unit/`` 是两条，不会
@@ -1812,7 +1889,10 @@ def _attach_covers_paths(
             vp.get("covers_paths"), strict=strict, project_root=project_root,
         )
         if authored:
-            vp["covers_paths"] = authored
+            # 归一化之后按**生效规则**收缩：目录条目吸收落在它里面的文件
+            # 条目（目录已经包含里面所有文件，那条文件条目不再单独生效）。
+            # 派生分支不动 —— 它本来就是目录级的。
+            vp["covers_paths"] = list(effective_covers_paths(authored))
             continue
         # 2. 没声明 → 从任务声明派生（兜底）。
         raw_ids = vp.get("source_task_ids")

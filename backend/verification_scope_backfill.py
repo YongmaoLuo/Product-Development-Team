@@ -16,8 +16,11 @@
 解析只接受**唯一命中**（精确路径，或全布局里唯一的后缀/裸文件名命中）——
 有歧义、解析不到、或带 ``<id>`` / ``{{...}}`` 这类占位符的提及一律不算。
 
-范围写法与 :func:`verification_round_scope.covers_paths_for_files` 同一口径：
-文件 → 所在目录前缀，目录 → 目录自身，统一过 :func:`normalise_prefix`。
+范围写法与 :func:`verification_round_scope.normalise_prefix` 同一口径：
+**点名了文件就写那个文件**，点名了目录就写那个目录，统一过
+:func:`normalise_prefix`。文本里**明确点名**的文件不再降级成父目录 ——
+有明确证据时范围就该窄（窄到那个文件）；只有名字对不上具体文件、或者文本里
+根本只有功能名时，才拿不到范围。
 口径是 **宁宽勿窄**：偏宽只是多跑几条；偏窄会让本不该复用的结论被复用。
 拿不准就不写（返回空范围）→ 该 VP 每轮重跑，这是安全的一侧。
 
@@ -46,7 +49,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from utils.atomic_io import atomic_write_json
-from verification_round_scope import covers_paths_for_files, normalise_prefix
+from verification_round_scope import normalise_prefix
 
 __all__ = [
     "VP_TEXT_FIELDS",
@@ -419,11 +422,9 @@ def _infer_with_layout(
     basis_parts: List[str] = []
     for path in sorted(mentions):
         record = mentions[path]
-        if record["kind"] == "dir":
-            prefix = normalise_prefix(path)
-        else:
-            derived = covers_paths_for_files([path])
-            prefix = derived[0] if derived else ""
+        # 点名了文件就写那个文件，点名了目录就写那个目录：文本里**明确点名**
+        # 的路径就是范围本身的证据，不再降级成父目录。
+        prefix = normalise_prefix(path)
         if not isinstance(prefix, str) or not prefix:
             continue
         prefixes.append(prefix)

@@ -895,6 +895,48 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification point's scope may name a file, not just a directory, and
+  a directory absorbs the files inside it
+  (`backend/verification_round_scope.py`, `backend/verification_agent.py`,
+  `backend/verification_executor.py`, `backend/verification_plan_delta.py`,
+  `backend/verification_scope_backfill.py`, `backend/prompts.py`,
+  `backend/verification/terminal_analysis.py`).**
+  A verification point declares the slice of the repository it is
+  responsible for in `covers_paths`. Until now every entry had to be a
+  directory: the prompt said so, the text inference degraded a named file
+  to its parent directory, and the scope a verification point carried could
+  therefore never be narrower than "a folder".
+  **An entry may now be a file** (`backend/prompts.py`) or a directory
+  (`backend/verification/`) — no new field and no new object, the list
+  entry itself is both. A file entry covers exactly that file; a directory
+  entry covers that directory and everything below it.
+  **A directory absorbs the files inside it.** When one verification point
+  lists both, the file entry no longer takes effect on its own, because the
+  directory already contains every file in it. Only a file entry that no
+  directory entry covers stays in effect. The judgement is a plain string
+  comparison (`f == d` or `f.startswith(d + "/")`) and reads no disk, so
+  the same rule sits on both sides of the decision — the scope a report
+  shows and the scope the reuse decision reads.
+  **The prompt teaches two steps:** list the files it can be sure of first,
+  then fill in the rest with directories — prefer a file, fall back to a
+  directory only when the file cannot be determined. A file path has to be
+  copied verbatim from the material the prompt hands over, and the old
+  wording ("find no scope and write `[]`") contradicted the persist-time
+  gate, which refuses a verification point that carries no scope.
+  **A named file that does not exist is widened, not refused.** The
+  generation side used to reject the whole plan when an authored path
+  pointed at a file the tree does not have. It now widens that entry to the
+  nearest existing ancestor directory and records a warning: a wide scope
+  only re-runs more, while a wrong one lets conclusions that should not be
+  reused be reused. The path-notation and out-of-tree checks stay
+  fail-closed.
+  **A file named in the text keeps its file.** The text inference used to
+  degrade a file named in a verification point's text to its parent
+  directory; a named file is now kept as a file entry, because evidence
+  points at a narrower scope. The delta prompt gained the same rules, and
+  the scope of an added verification point is normalised and shrunk on the
+  way in instead of being carried over verbatim.
+
 - **Every verdict in the ledger carries the instance of the round it
   belongs to — the identity, not the number
   (`backend/verification_executor.py`, `backend/verification_agent.py`,

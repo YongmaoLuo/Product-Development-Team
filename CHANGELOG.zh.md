@@ -635,6 +635,33 @@
 
 ### 判定语义变更
 
+- **验证点的范围可以点名文件，不必只点名目录；目录吸收它里面的文件
+  （`backend/verification_round_scope.py`、`backend/verification_agent.py`、
+  `backend/verification_executor.py`、`backend/verification_plan_delta.py`、
+  `backend/verification_scope_backfill.py`、`backend/prompts.py`、
+  `backend/verification/terminal_analysis.py`）。**
+  一条验证点用 `covers_paths` 声明它负责的那一片仓库代码。以前每个条目都
+  只能是目录：提示词这么写，文本推断把点名的文件降级成父目录，于是验证点
+  带着的范围永远不可能比「一个文件夹」更细。
+  **条目现在可以是文件**（`backend/prompts.py`）也可以是目录
+  （`backend/verification/`）—— 不新增字段、不新增对象，列表条目本身就两者
+  兼是。文件条目只覆盖那一个文件；目录条目覆盖该目录及其下面的所有文件。
+  **目录吸收它里面的文件**：同一条验证点两个都写了时，那条文件条目不再
+  单独生效 —— 目录已经包含里面所有文件。只有不被任何目录条目覆盖的文件
+  条目才生效。判据是纯字符串比较（`f == d` 或 `f.startswith(d + "/")`），
+  不读磁盘，于是报告里显示的范围与复用判定读到的范围是同一条规则。
+  **提示词教的是两步**：先列能确定的文件，再把剩下的用目录补上 ——
+  尽量只指定文件，实在判断不了才回退成目录。文件路径必须逐字来自提示词
+  给出的材料；而旧口径（「找不到范围写 `[]`」）与落盘闸门是冲突的：闸门
+  拒收没有范围的验证点。
+  **点名了不存在的文件，是放宽，不是拒收。** 生成端以前会在作者声明的
+  路径指向树里没有的文件时拒掉整份计划；现在把那条放宽成它最近的已存在
+  祖先目录并记一条 warning：范围宽最多多跑几条，范围猜错会让不该复用的
+  结论被复用。形状错与越界的判定仍然是 fail closed。
+  **文本里点名的文件仍然是文件**：文本推断以前把点名的文件降级成父目录，
+  现在保留成文件条目 —— 有明确证据时范围就该更细。增量提示词补上了同样
+  的规则，增量新增验证点的范围落地时会被归一化并收缩，不再原样搬运。
+
 - **落库的每一条裁决都带着它所属轮次的实例 —— 身份，不是轮次号
   （`backend/verification_executor.py`、`backend/verification_agent.py`、
   `backend/verification_round_scope.py`）。**
