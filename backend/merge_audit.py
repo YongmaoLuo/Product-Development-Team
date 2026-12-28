@@ -40,7 +40,10 @@ and merge base ``B``:
     (``B``), ``ours`` (``P1``), ``theirs`` (``P2``) and ``result``
     (**the current HEAD's tree**, not ``M``'s own tree — the repair
     round may have appended commits on top of the merge, and HEAD is
-    the tree that is about to be verified);
+    the tree that is about to be verified).  The ``result`` side is
+    therefore a property of the **HEAD**, not of the merge: the same
+    merge classifies differently once something else is merged on top
+    of it (see "How often a merge is audited" below);
   * the classification follows from those four blobs:
 
     ==================  ==========================================
@@ -79,9 +82,39 @@ not believed.  An agent that cannot be reached, or that never answers
 in the shape the contract demands, does not get to say "pass": the
 audit is **fail-closed** — an uncertain audit blocks the round.
 
+How often a merge is audited
+----------------------------
+The ``result`` side of the comparison reads the **current HEAD's tree**,
+so the classification of a merge is a property of the HEAD it is
+classified on: a merge that was "trivially right" yesterday can come
+back "synthesized" tomorrow, because a later commit changed the blob
+the comparison looks at.  That is why the record carries the ``head``
+each verdict was reached on.
+
+**A merge that passed is never audited again** (2026-12-28).  The
+incident: a plan's merge audit re-asked about every one of the branch's
+20 non-baseline merges on every new HEAD, and the preflight ran for 2.5
+hours without finishing.  Four of those merges had already been found
+right on an earlier head; the new head changed their flagged set and
+their digest with it, so the model was asked about them again.  A merge
+commit is immutable, and the question it answers — *did this merge keep
+both sides' intent?* — does not change when something else is merged on
+top of it.  So a ``review_passed`` entry is skipped: not re-classified,
+not re-asked.  What happened to the tree afterwards is the business of
+the **verification points**, not of this audit.
+
+A merge that **failed** keeps the old behaviour: it is audited again
+against the current HEAD, so a repair commit that changed the flagged
+files can still be judged right later.  A merge that resolved to one of
+its two sides (``auto_passed``) is re-classified on every new HEAD —
+that costs git plumbing, not a model call.
+
 What this module deliberately does **not** do
 ---------------------------------------------
 * It does not merge, revert, or touch the working tree.  It reads.
+* It does not ask about the same merge twice **once an agent has found
+  it right**.  A merge that failed is asked again; see "How often a
+  merge is audited".
 * It does not audit the merge history that arrives from the other
   side: only **first-parent** merges are in scope (``git rev-list
   --first-parent --merges HEAD``).  The second parent's history is
@@ -626,8 +659,9 @@ def review_digest(flagged: Iterable[PathAudit]) -> str:
 
     Two answers matter:
 
-    * the digest did not change and the last verdict was ``pass`` —
-      the audit does not need to run again;
+    * the last verdict was ``pass`` — the merge is not looked at
+      again at all (since 2026-12-28 a merge is audited **once**,
+      whatever the digest says);
     * the digest did not change and the last verdict was ``fail`` —
       the audit does not need to run again either, and the round is
       blocked with the **same** findings.  A merge that was repaired

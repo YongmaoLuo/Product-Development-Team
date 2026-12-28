@@ -23166,6 +23166,20 @@ class Orchestrator:
     #   reached, or never answered in the right shape — is
     #   **fail-closed**: the round is blocked.
     #
+    # **A merge is audited once.**  A merge that an agent already looked
+    # at and found right is never looked at again — not on a later HEAD,
+    # not because a later commit changed one of the files it touched.
+    # The merge commit is immutable, and the question it answers ("did
+    # this merge keep both sides' intent?") does not change when
+    # something else is merged on top of it.  Before 2026-12-28 the
+    # preflight re-asked about every merge on every new HEAD, because
+    # the verdict was keyed by the HEAD it was reached on and the
+    # classification reads the **current** HEAD's tree: a plan with 20
+    # merges spent 2.5 hours asking about merges it had already been
+    # told were right.  A merge that **failed** is the exception: it is
+    # audited again against the current HEAD, so a repair commit that
+    # changed the flagged files can still be judged right later.
+    #
     # Never raises: a broken audit must not take the round down.  But
     # it never *passes* on an error either — "I could not tell" is not
     # "it is fine".
@@ -23175,8 +23189,10 @@ class Orchestrator:
         report or ``None``.
 
         ``None`` means "the round may go on": there is no merge to
-        look at, every merge resolved to one of its two sides, or an
-        agent looked at a merge and said it is right.
+        look at, every merge resolved to one of its two sides, every
+        merge this audit already found right is still right (a merge is
+        audited once), or an agent looked at a merge and said it is
+        right.
 
         A report means the round is blocked: an agent said a merge
         result is wrong, or the audit could not settle the question.
@@ -23320,6 +23336,34 @@ class Orchestrator:
                 merge_audit.STATUS_BASELINE
             ):
                 # A merge that predates the audit stays a baseline.
+                continue
+            if entry is not None and str(entry.get("status") or "") == (
+                merge_audit.STATUS_REVIEW_PASSED
+            ):
+                # 2026-12-28: **一个合并只审一次。**
+                #
+                # 事故（2026-12-28 17:42 恢复后的 preflight）：计划的
+                # first-parent 历史上 20 个非基线合并，在**每一个**新 head
+                # 上都被重新审了一遍 —— preflight 跑了 2.5 小时还没跑完。
+                # 其中 4 个合并在旧 head ``cb8aa87b`` 上已经 ``review_passed``，
+                # 这一轮 head 变成 ``f6befab2`` 之后又被问了一遍。
+                #
+                # 原因就在下面那一行：判定「这个合并在当前 head 上审过没有」
+                # 用的是 ``entry["head"] == head``。而 ``audit_merge`` 的
+                # result 侧读的是**当前 HEAD 的树**（base→HEAD），所以 head
+                # 一变，同一个合并的 flagged 集合和 digest 就跟着变（实测：
+                # 按自己的树 classify 是 0–7 个 flagged，按当前 head classify
+                # 是 94–176 个），digest 对不上 → 又调一次模型。
+                #
+                # **合并 commit 自身是不可变的**：它问的是「这次合并有没有把
+                # 两侧的意图留下来」，而这个结论不因为后面又多了一个合并而
+                # 改变。所以 ``review_passed`` 的条目在这里直接跳过 —— 不看
+                # head，不重新 classify，不问模型。
+                #
+                # 后续的普通提交由**验证点**负责（那是它们的工作），不是
+                # 合并审计的工作；``review_failed`` 的条目也不走这条路：
+                # 它按当前 HEAD 重审（修复回路，见下面），所以修复提交改过
+                # flagged 文件之后仍然能被重新判过。
                 continue
             if entry is not None and str(entry.get("head") or "") == head:
                 # Nothing moved since the last look at this merge, so
