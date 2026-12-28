@@ -55,6 +55,24 @@ VP 的历史在 ``prune`` 时丢弃，避免 prompt 被陈旧失败污染。
 （``infra`` / ``deliverable_defect`` / ``criterion_defect`` /
 ``out_of_scope``）。缺字段的历史文件读回来不崩，按
 ``deliverable_defect`` 解读 —— 那是计数的那一档，保守。
+
+attempt 级错误字段
+==================
+
+分类（``failure_class``）回答的是"这次失败算谁的"；attempt 级字段回答
+的是"这次尝试撞上了什么"。两者正交：同一次失败可以既是
+``deliverable_defect``（产物坏了），撞上的又是一次 HTTP 500
+（``failure_error_class = "api_error"``）。
+
+每条记录因此多带三个键：``failure_error_class``（受控词汇表
+:data:`KNOWN_FAILURE_ERROR_CLASSES`）、``failure_error_excerpt``（错误
+原文，**先脱敏再截断**）、``failure_error_source``（采集来源，标明它
+来自执行器的实际观测）。旧记录没有这三个键，读回来照旧，不推定、不改写。
+
+只有 ``transport`` 参与规则判定（见 :func:`rule_failure_class`）：请求
+根本没送到服务面前，那就不是关于产品的判决 —— 和"分派在飞行中被取消"
+一样，是 ``infra``。规则**只读** ``failure_error_class``，绝不拿
+excerpt 的散文去做匹配：散文是上游写的，上游改一次措辞规则就翻一次。
 """
 
 from __future__ import annotations
@@ -127,6 +145,58 @@ DEFAULT_FAILURE_CLASS_SOURCE = SOURCE_DEFAULTED
 KNOWN_FAILURE_CLASSES = frozenset(ALL_FAILURE_CLASSES)
 
 
+# ---------------------------------------------------------------------------
+# attempt 级错误字段（2026-12-29）
+# ---------------------------------------------------------------------------
+#
+# ``failure_class`` 回答"这次失败算谁的"；attempt 级字段回答"这次尝试
+# 撞上了什么"。两者正交 —— 同一次失败可以既是 ``deliverable_defect``
+# （产物坏了），撞上的又是一次 HTTP 500（``api_error``）。
+
+#: attempt 级错误类别的受控词汇表。
+#:
+#: 表外的值按**缺字段**处理，不落到任何默认类别上。这与
+#: :data:`KNOWN_FAILURE_CLASSES` 的处理不同，理由也不同：缺
+#: ``failure_class`` 的记录要按 ``deliverable_defect`` 解读，因为那
+#: 一档会计数、不计数就等于把失败藏起来；而缺 ``failure_error_class``
+#: 的记录只是**没说明**这次尝试撞上了什么 —— 那里没有类别要计数，
+#: 臆造一个比缺一个更坏。
+#:
+#: 词汇表由下面四个常量**导出**，而不是另抄一遍字面量：写这份表的人
+#: （``verification_agent``）从**这里**取同样的四个常量，两边各写一份
+#: 迟早漂 —— 而漂了不会报错，只会让新类别被静默丢弃。
+#:
+#: :data:`FAILURE_ERROR_CLASS_TRANSPORT` 是其中**唯一**参与规则判定的那
+#: 一个：请求根本没送到服务面前，这次尝试压根没问过产品。
+FAILURE_ERROR_CLASS_TRANSPORT = "transport"
+FAILURE_ERROR_CLASS_TIMEOUT = "timeout"
+FAILURE_ERROR_CLASS_API_ERROR = "api_error"
+FAILURE_ERROR_CLASS_EMPTY_RESPONSE = "empty_response"
+
+KNOWN_FAILURE_ERROR_CLASSES = frozenset({
+    FAILURE_ERROR_CLASS_TRANSPORT,
+    FAILURE_ERROR_CLASS_TIMEOUT,
+    FAILURE_ERROR_CLASS_API_ERROR,
+    FAILURE_ERROR_CLASS_EMPTY_RESPONSE,
+})
+
+#: ``failure_error_excerpt`` 的字符上限（**含**截断标记）。
+#:
+#: 错误原文是上游返回的，可能是整个响应体。不设上限，历史文件会跟着
+#: 上游的脾气长；截断了又要说截断了（见
+#: :data:`FAILURE_ERROR_EXCERPT_TRUNCATION_MARKER`），所以标记是**算在**
+#: 这条上限里面的，不是加在它外面的。
+FAILURE_ERROR_EXCERPT_MAX_CHARS = 2000
+
+#: 截断标记。静默切片和"原文就这么多"在读者眼里没有区别：修复 agent
+#: 会把一段残缺当成完整来推理，然后照着残缺去修。
+FAILURE_ERROR_EXCERPT_TRUNCATION_MARKER = "…[truncated]"
+
+#: ``failure_error_source`` 的取值：这三个字段是**执行器实际观测**到的，
+#: 不是谁事后推断的。
+FAILURE_ERROR_SOURCE_EXECUTOR_ATTEMPT = "executor_attempt"
+
+
 #: 每个 VP 最多保留多少条历史。修复 prompt 会把它们全部渲染出来，
 #: 无上限会让长跑计划的 prompt 线性膨胀。
 MAX_ENTRIES_PER_VP = 5
@@ -154,6 +224,196 @@ def _clamp_history_text(text: str, label: str) -> str:
         f"此处保留前 {MAX_HISTORY_TEXT_CHARS}]"
     )
     return rendered[:MAX_HISTORY_TEXT_CHARS] + notice
+
+
+# ---------------------------------------------------------------------------
+# 脱敏
+# ---------------------------------------------------------------------------
+#
+# 错误原文是上游的原文，而上游的原子里经常带着凭据（API key、Bearer
+# token、带 userinfo 的 URL）。历史文件是给人和给模型读的，不是给凭据
+# 保管的 —— 所以落盘之前先脱敏。
+#
+# 脱敏规则**建在本模块里**，不另起一个共享工具模块：它服务的是这一条
+# 落盘路径（excerpt），别的模块各有自己的边界（``context_pack`` 的
+# 那一套服务于它的扫描面，规则并不相同）。共用一份"看起来一样"的
+# 正则，最后是两边各自漂移。
+
+#: 凭据被替换成什么。它本身不含任何被扫的形状，所以脱敏后的文本再脱
+#: 一次还是它（脱敏是幂等的 —— 落盘路径会脱敏不止一次）。
+_REDACTED = "[redacted]"
+
+#: ``-----BEGIN ... PRIVATE KEY-----`` 到 ``-----END ...``。
+_CREDENTIAL_PEM_RE = re.compile(
+    r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
+    r"(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+)
+
+#: ``Authorization: Bearer <token>`` —— **整段**是凭据，不管值多短。
+#:
+#: 散文里的 "bearer token" 不带冒号、不带等号，所以这一支只在
+#: ``Authorization`` 这个头名后面才认。值再短也是凭据：这一段是
+#: 请求头，出现在这里的 ``Bearer`` 后面跟着的就是 token，没有第二种
+#: 读法。（``_CREDENTIAL_BEARER_RE`` 那一支要 8 个字符以上，是为了
+#: 不把散文吃掉；这里不一样，语境本身已经说明了它是凭据。）
+_CREDENTIAL_AUTH_BEARER_RE = re.compile(
+    r"(?i)\bauthorization\s*[:=]\s*bearer\s+\S+"
+)
+
+#: ``Bearer <token>``。
+#:
+#: 值要够长（8 个字符以上）才当凭据：短的那个形状和普通散文里的
+#: "bearer token" 长得一样，而把散文吃掉就是另一种失败 —— 错误原文
+#: 读不出来，就没人能判断这次失败是什么了。
+_CREDENTIAL_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+#: ``<name><separator><value>``，name 里有凭据字样。
+#:
+#: 整个匹配被替换，不只是它的值：留下的名字就是留下的形状。
+#:
+#: 值的三种写法里，``[...]`` / ``{...}`` 那一支是为了让**已经脱敏过**
+#: 的占位符被当成一个整体：值如果按"非空白字符"来读，``[redacted]``
+#: 会在 ``]`` 前面停下，把那个 ``]`` 留在替换之外 —— 脱敏跑第二遍
+#: （落盘路径会跑不止一遍）时读到的就是 ``[redacted]]``。
+#:
+#: 2026-12-29：这一支**不再是**一条正则。正则的写法是
+#: ``[A-Za-z0-9_.\-]*`` 开头 —— 无界，于是每一个起始位置都要把整段
+#: 名字回溯一遍才能排除掉"关键字不在这里"：O(n²)。而契约是**先脱敏
+#: 再截断**，所以跑正则的是**没截断的原文**，上游给一段 20KB 的错误
+#: 文本就够让验证 worker 同步停顿十几秒（200KB 量级是几十分钟）。
+#: 名字于是被拆成三样：名字的**形状**（:data:`_CREDENTIAL_NAME_RUN_RE`）、
+#: 名字里的**关键字**（:data:`_CREDENTIAL_NAME_KEYWORD_RE`）、以及
+#: 名字后面跟着的**分隔符与值**（:data:`_CREDENTIAL_ASSIGNMENT_TAIL_RE`），
+#: 由 :func:`_redact_credential_assignments` 线性地扫一遍。
+
+#: 一个"名字"由哪些字符组成 —— 凭据的名字是标识符形状的
+#: （``api_key`` / ``X-Api-Key`` / ``access_token``）。
+_CREDENTIAL_NAME_RUN_RE = re.compile(r"[A-Za-z0-9_.\-]+")
+
+#: 名字里出现这些字样，它才是一个凭据的名字。
+_CREDENTIAL_NAME_KEYWORD_RE = re.compile(
+    r"(?i)(?:token|authorization|cookie|password|passwd|secret|apikey|api_key|"
+    r"access_key|private_key|bearer)"
+)
+
+#: 名字后面的分隔符与值。
+_CREDENTIAL_ASSIGNMENT_TAIL_RE = re.compile(
+    r"\s*[=:]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|\{[^\}]*\}|[^\s,;)\]}]+)"
+)
+
+#: ``sk-`` 开头的 API key。
+_CREDENTIAL_API_KEY_RE = re.compile(r"(?i)\bsk-[A-Za-z0-9_\-]{6,}")
+
+#: ``scheme://user:password@host`` —— URL 的 userinfo 部分。
+_CREDENTIAL_URL_USERINFO_RE = re.compile(r"(?i)(://)[^\s/:@]+:[^\s/@]+@")
+
+
+def _redact_credential_assignments(text: str) -> str:
+    """Redact ``<name><separator><value>`` where the name says credential.
+
+    **Linear** in the length of the text — that is the whole reason this
+    is not one regex (see :data:`_CREDENTIAL_NAME_RUN_RE`).
+
+    The rule is the one the old regex expressed, written out:
+
+      * a **name** is a maximal run of ``[A-Za-z0-9_.-]``;
+      * it is a credential's name when one of the credential words
+        appears inside it;
+      * the credential is the whole name, the separator (``=`` / ``:``)
+        and the value that follows it — the **whole** span is replaced,
+        because a name that is left behind is the shape of a credential
+        that is left behind.
+
+    The old regex matched the same spans: its leading ``[A-Za-z0-9_.-]*``
+    could only reach a keyword inside the same run, and its trailing
+    ``[A-Za-z0-9_.-]*`` always ran to the end of that run, so the
+    separator had to follow the run — which is exactly what is checked
+    here.  ``tests/unit/test_failure_history_class.py`` pins the two
+    against each other on a corpus.
+
+    Never raises.
+    """
+    if not text:
+        return text
+    out: List[str] = []
+    pos = 0
+    for run in _CREDENTIAL_NAME_RUN_RE.finditer(text):
+        if run.start() < pos:
+            # Already inside a span that was replaced.
+            continue
+        if not _CREDENTIAL_NAME_KEYWORD_RE.search(run.group(0)):
+            continue
+        tail = _CREDENTIAL_ASSIGNMENT_TAIL_RE.match(text, run.end())
+        if tail is None:
+            # A credential-looking name with no value behind it is
+            # prose ("the token was missing"), not a credential.
+            continue
+        out.append(text[pos:run.start()])
+        out.append(_REDACTED)
+        pos = tail.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_failure_error_text(text: str) -> str:
+    """Strip credential-shaped content out of one error excerpt.
+
+    Never raises, and an empty/blank text comes back empty.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    out = _CREDENTIAL_PEM_RE.sub(_REDACTED, text)
+    # The ``Authorization: Bearer <token>`` shape runs **before** the
+    # bearer shape and before the assignment shape: in
+    # ``Authorization: Bearer <token>`` the assignment rule would stop
+    # at the space and leave the token itself behind — and the bearer
+    # rule needs 8 characters to recognise a value as a credential, so
+    # a short one would survive it as well.
+    out = _CREDENTIAL_AUTH_BEARER_RE.sub(_REDACTED, out)
+    out = _CREDENTIAL_BEARER_RE.sub(_REDACTED, out)
+    out = _redact_credential_assignments(out)
+    out = _CREDENTIAL_API_KEY_RE.sub(_REDACTED, out)
+    out = _CREDENTIAL_URL_USERINFO_RE.sub(r"\1" + _REDACTED + "@", out)
+    return out
+
+
+def clamp_failure_error_excerpt(text: Any) -> str:
+    """The excerpt that may land on disk: **redacted first, then cut**.
+
+    Public because the **producers** of the excerpt need it too: the
+    attempt-level facts are written onto a report entry before the
+    history ever sees them, and an excerpt that sits on a report entry
+    with a credential in it is a credential on disk whether or not the
+    history redacts it later. One implementation, two call sites, no
+    drift.
+
+    The order is not a preference. Cutting first and redacting after
+    would leave a credential that straddles the cut — the head of the
+    key on one side of the boundary, its tail on the other, neither
+    side recognisable as a credential and neither side harmless.
+
+    The marker is counted **inside** the cap, so the stored string is
+    never longer than :data:`FAILURE_ERROR_EXCERPT_MAX_CHARS`.
+    """
+    redacted = _redact_failure_error_text(str(text or "")).strip()
+    if len(redacted) <= FAILURE_ERROR_EXCERPT_MAX_CHARS:
+        return redacted
+    keep = max(
+        0,
+        FAILURE_ERROR_EXCERPT_MAX_CHARS - len(
+            FAILURE_ERROR_EXCERPT_TRUNCATION_MARKER
+        ),
+    )
+    kept = redacted[:keep]
+    # The cut may land **inside** a redaction placeholder ("[reda|cted]").
+    # A half placeholder is worse than none: it reads like ordinary text,
+    # and a reader cannot tell it was a redaction.  The cut is pulled back
+    # to the placeholder's opening bracket instead.
+    open_bracket = kept.rfind("[")
+    if open_bracket != -1 and "]" not in kept[open_bracket:]:
+        kept = kept[:open_bracket]
+    return kept + FAILURE_ERROR_EXCERPT_TRUNCATION_MARKER
 
 
 def history_path(plan_dir: Path) -> Path:
@@ -191,6 +451,49 @@ def _normalize_failure_class_source(value) -> str:
     """
     text = str(value or "").strip().lower()
     return text or DEFAULT_FAILURE_CLASS_SOURCE
+
+
+def _normalize_failure_error_class(value: Any) -> Optional[str]:
+    """The canonical attempt-level error class for ``value``.
+
+    ``None`` when the value names no class this module knows — a
+    missing key and a spelling outside the vocabulary are the same fact
+    here: nobody said which kind of failure this was.
+
+    Deliberately **not** folded into a default (see
+    :data:`KNOWN_FAILURE_ERROR_CLASSES`): unlike ``failure_class``,
+    this field does not count anything, so a wrong guess costs a
+    classification the reader cannot undo.
+    """
+    if value is None:
+        return None
+    key = re.sub(r"[\s\-]+", "_", str(value).strip().lower()).strip("_")
+    return key if key in KNOWN_FAILURE_ERROR_CLASSES else None
+
+
+def _normalize_failure_error_source(value: Any) -> str:
+    """The canonical source tag for ``value``; ``""`` when it names none.
+
+    Lower-cased like every other source tag in this module. It is not a
+    controlled vocabulary: it says **where** the attempt-level facts
+    were observed, and a caller that knows a provenance this module has
+    never heard of is still telling the truth.
+    """
+    return str(value or "").strip().lower()
+
+
+def _failure_error_class_of(entry: Any) -> Optional[str]:
+    """The attempt-level error class the record names, or ``None``.
+
+    **Only** ``failure_error_class`` is read — never the excerpt. The
+    excerpt is prose the upstream wrote, and a rule that matched on
+    prose would re-decide itself every time the upstream reworded its
+    error message. The class is the machine-written half; the excerpt
+    is the evidence for it.
+    """
+    if not isinstance(entry, Mapping):
+        return None
+    return _normalize_failure_error_class(entry.get("failure_error_class"))
 
 
 def failure_class_of(
@@ -331,13 +634,24 @@ def rule_failure_class(
     default. The rules are, in order:
 
     1. the point has **no definition** in the plan → ``criterion_defect``;
-    2. the attempt was **cancelled in flight** → ``infra``.
+    2. the attempt was **cancelled in flight** → ``infra``;
+    3. the attempt **never reached the service** (its recorded
+       ``failure_error_class`` is ``transport``) → ``infra``.
 
     Rule 1 comes first because it is the durable fact: a point with no
     definition stays undefined until the plan's owner writes one, while
     a cancellation is a property of one attempt. A record that is both
     undefined and cancelled is undefined — retrying it would run the
     same missing criterion again.
+
+    Rule 3 (2026-12-29) comes last because it is the **weakest** claim:
+    it is about one attempt, and it is read off a machine-written field
+    rather than off the plan. It says the request never arrived, so
+    nothing about the deliverable was judged — the same reasoning that
+    puts a cancelled attempt in ``infra``. It reads
+    ``failure_error_class`` and **nothing else**: the excerpt is
+    upstream prose, and a rule that matched on prose would flip every
+    time the upstream reworded its error message.
 
     ``defined_vp_ids`` is ``None`` when the plan could not be read: an
     unknown plan is not an empty plan, so rule 1 stays silent then.
@@ -356,6 +670,8 @@ def rule_failure_class(
         if point not in known:
             return CRITERION_DEFECT
     if is_dispatch_cancelled(entry):
+        return INFRA
+    if _failure_error_class_of(entry) == FAILURE_ERROR_CLASS_TRANSPORT:
         return INFRA
     return None
 
@@ -602,6 +918,13 @@ def save(plan_dir: Path, history: Mapping[str, Sequence[Dict[str, Any]]]) -> Non
             rows.append(dict(entry))
         rows_by_vp[str(vp_id)] = _sorted_by_round(rows)[-MAX_ENTRIES_PER_VP:]
 
+    # 2026-12-29: the write throat. Every excerpt that reaches the file
+    # is redacted and truncated here, whatever route it took into the
+    # record — the merge, an older file read back, a hand-written file.
+    for rows in rows_by_vp.values():
+        for row in rows:
+            _clamp_row_failure_error_excerpt(row)
+
     payload = {
         "version": _SCHEMA_VERSION,
         "plan_id": plan_dir.name,
@@ -678,6 +1001,83 @@ def _collect_round_failures(
     return records
 
 
+def _carry_failure_error_fields(
+    entry: Dict[str, Any], source: Any,
+) -> None:
+    """Copy the attempt-level error facts from ``source`` into ``entry``.
+
+    A field the source does not carry is **not** written. A record that
+    says nothing about the attempt must not grow a key that says
+    "nothing happened": the absence is the fact, and a key carrying an
+    empty string is a claim the module cannot back up.
+
+    The class is normalised on the way in (an out-of-vocabulary spelling
+    is dropped rather than stored — it reads as missing either way, and
+    storing it would put a name in the file that no reader recognises),
+    and the excerpt is redacted and truncated here so that the value the
+    caller holds is already the value that may be persisted.
+    """
+    if not isinstance(source, Mapping):
+        return
+    error_class = _normalize_failure_error_class(
+        source.get("failure_error_class")
+    )
+    if error_class:
+        entry["failure_error_class"] = error_class
+    excerpt = clamp_failure_error_excerpt(source.get("failure_error_excerpt"))
+    if excerpt:
+        entry["failure_error_excerpt"] = excerpt
+    error_source = _normalize_failure_error_source(
+        source.get("failure_error_source")
+    )
+    if error_source:
+        entry["failure_error_source"] = error_source
+
+
+def _clamp_row_failure_error_excerpt(
+    row: Dict[str, Any],
+    _seen: Optional[Set[int]] = None,
+) -> None:
+    """Redact and truncate the excerpt of one record, in place.
+
+    :func:`save` is the **write throat** of the history file: every
+    excerpt that lands on disk passes through here, whichever route it
+    took into the record — the merge, a record read back from an older
+    file, a hand-written file. Nothing reaches the file without being
+    redacted first.
+
+    The **nested** verdict travels too.  A record that is replaced keeps
+    the verdict it replaced under ``superseded_verdict`` (see
+    :func:`merge_round`), and that nested dict carries its own
+    ``failure_error_excerpt`` — so a credential that came in with an
+    older file would sit in the file, unredacted, one level down.  The
+    throat therefore recurses; the depth is bounded by the records
+    themselves, and a cycle cannot make it loop forever.
+    """
+    if not isinstance(row, dict):
+        return
+    if _seen is None:
+        _seen = set()
+    marker = id(row)
+    if marker in _seen:
+        # A record that contains itself — only possible in memory, but
+        # the throat must not hang on it.
+        return
+    _seen.add(marker)
+    if "failure_error_excerpt" in row:
+        row["failure_error_excerpt"] = clamp_failure_error_excerpt(
+            row.get("failure_error_excerpt")
+        )
+    nested = row.get("superseded_verdict")
+    if isinstance(nested, dict):
+        _clamp_row_failure_error_excerpt(nested, _seen)
+    elif isinstance(nested, Mapping):
+        # A mapping that is not a dict cannot be updated in place.
+        copied = dict(nested)
+        row["superseded_verdict"] = copied
+        _clamp_row_failure_error_excerpt(copied, _seen)
+
+
 def merge_round(
     history: Dict[str, List[Dict[str, Any]]],
     round_failed_vps: Optional[Union[Mapping[str, Mapping[str, Any]], int]] = None,
@@ -719,6 +1119,12 @@ def merge_round(
     pair a legacy record (one written before the class existed) reads
     as.
 
+    The attempt-level error fields (``failure_error_class`` /
+    ``failure_error_excerpt`` / ``failure_error_source``) travel the same
+    way: they are copied when the caller has them and **left out** when
+    it does not, so a record written before them existed keeps exactly
+    the keys it had.
+
     Args:
         history: The history to record into, mutated in place.
         round_failed_vps: The round's failures, keyed by VP id. This is
@@ -759,6 +1165,10 @@ def merge_round(
                     "repair_status", "repair_failure_reason"):
             if key in vp_data and vp_data[key]:
                 entry[key] = vp_data[key]
+        # 2026-12-29: the attempt-level error facts, when the caller
+        # observed them. Absent → absent (see
+        # :func:`_carry_failure_error_fields`).
+        _carry_failure_error_fields(entry, vp_data)
         for index, existing in enumerate(entries):
             if existing.get("round") == round_number:
                 # 2026-10-29 (VP-030, R7): the freshest verdict wins (the
@@ -785,6 +1195,13 @@ _VERDICT_FIELDS = (
     "evidence",
     "failure_class",
     "failure_class_source",
+    # 2026-12-29: the attempt-level error facts describe **this**
+    # failure — what the attempt hit, not what happened to the record
+    # afterwards. A superseded verdict that lost them would describe a
+    # failure nobody could diagnose.
+    "failure_error_class",
+    "failure_error_excerpt",
+    "failure_error_source",
 )
 
 
@@ -944,6 +1361,97 @@ def reconcile_history(
         "superseded": superseded,
         "live": live,
         "plan_known": defined_vp_ids is not None,
+    }
+
+
+def failure_class_stats(
+    plan_dir: Path,
+    *,
+    include_superseded: bool = False,
+) -> Dict[str, Any]:
+    """What the history's records are, counted by class — **read-only**.
+
+    The attempt-level fields can only be judged against a count of what
+    the classes are *now*, and that count must never be a side effect
+    of looking: this function reads the file and nothing else. It does
+    not settle a record, does not mark one, does not write.
+
+    **A defaulted record is not a repair task.** The two numbers answer
+    different questions. This one counts what the history *says*; the
+    repair gate
+    (:func:`repair_generator.select_repairable_failed_vps`) decides
+    what may be repaired, and it refuses records whose point the plan
+    does not define as well — so ``defaulted`` is not "these will be
+    repaired", and neither is ``deliverable_defect`` a count of repair
+    tasks. Reading the first as the second is exactly the mistake this
+    function exists not to invite.
+
+    **This is a diagnostic entry point, and it says what it is not.**
+    It has no production caller: it is the counter a human (or a test)
+    reads.  Three limits follow from that, and they are the reason the
+    numbers here may not be quoted as anything else:
+
+      * **it counts the history's own verdict, not the repair gate's.**
+        There is **no repair count** in what this returns, and there
+        cannot be one without the gate's own inputs (the plan's
+        definitions, the repair records).  ``by_class`` /
+        ``defaulted`` answer "what does the history say", never "how
+        many repairs will run";
+      * **the classes are judged with the plan in hand.** The plan's
+        defined points are read (the same way :func:`save` and
+        :func:`reconcile_history` read them), so a record about a point
+        the plan does not define reads as ``criterion_defect`` — the
+        same口径 the write throat uses.  Without the plan the rule
+        stays silent and the record reads as the default;
+      * **it is a snapshot of the live view** (or of the whole file
+        with ``include_superseded``), taken without settling or
+        marking anything — so a record the rules *would* reconcile away
+        is counted here before it is reconciled.
+
+    Args:
+        plan_dir: the plan's directory — where the history file lives.
+        include_superseded: count the reconciled-away records too. The
+            default is the **live** view, the one the repair chain
+            reads.
+
+    Returns:
+        ``{"records": int, "by_class": {...}, "by_source": {...},
+        "defaulted": int, "attempt_error_records": int}``.
+    """
+    plan_dir = Path(plan_dir)
+    history = load(plan_dir, include_superseded=include_superseded)
+    # The same authority the write throat uses: a record about a point
+    # the plan does not define is a criterion defect, not a defect of
+    # the deliverable.
+    defined_vp_ids = plan_defined_vp_ids(plan_dir)
+    by_class: Dict[str, int] = {}
+    by_source: Dict[str, int] = {}
+    records = 0
+    defaulted = 0
+    attempt_error_records = 0
+    for vp_id, entries in history.items():
+        for entry in entries or []:
+            records += 1
+            failure_class, failure_class_source = classify_failure(
+                entry, defined_vp_ids=defined_vp_ids, vp_id=str(vp_id),
+            )
+            by_class[failure_class] = by_class.get(failure_class, 0) + 1
+            by_source[failure_class_source] = (
+                by_source.get(failure_class_source, 0) + 1
+            )
+            if (
+                failure_class == DEFAULT_FAILURE_CLASS
+                and failure_class_source == DEFAULT_FAILURE_CLASS_SOURCE
+            ):
+                defaulted += 1
+            if _failure_error_class_of(entry):
+                attempt_error_records += 1
+    return {
+        "records": records,
+        "by_class": by_class,
+        "by_source": by_source,
+        "defaulted": defaulted,
+        "attempt_error_records": attempt_error_records,
     }
 
 

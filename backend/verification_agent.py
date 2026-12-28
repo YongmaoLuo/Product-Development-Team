@@ -3501,6 +3501,268 @@ def _failed_assertions_of(result: Any) -> Optional[List[str]]:
     return [str(value)]
 
 
+# ---------------------------------------------------------------------------
+# attempt 级错误事实（2026-12-29）
+# ---------------------------------------------------------------------------
+#
+# 分类（``failure_class``）回答"这次失败算谁的"；attempt 级字段回答
+# "这次尝试撞上了什么"。两者正交 —— 同一次失败可以既是
+# ``deliverable_defect``（产物坏了），撞上的又是一次 HTTP 500。
+#
+# 这三个字段是**执行器实际观测**到的，不是谁事后推断的：信号是机器写的，
+# 状态码是机器写的，异常类型是机器写的。推导不出来就不写 —— 一个臆造的
+# 类别比没有类别更坏，因为没有类别只说明"没人说"，臆造的类别是一句
+# 没有依据的话，而且会被下游当成依据。
+
+# attempt 级错误类别的受控词汇表**不在这里**。
+#
+# 权威的一份在 ``verification.failure_history``（那边落盘前会再校验一次），
+# 这里**从那边取**，不再抄一份字面量：抄一份迟早漂 —— agent 侧加了一个
+# 类别而 ``KNOWN_FAILURE_ERROR_CLASSES`` 没同步时，
+# ``_normalize_failure_error_class`` 会静默返回 ``None``，那个类别在
+# ``merge_round`` 被丢弃，**无错误、无日志**。
+#
+# 取的方式是**函数内** import：``verification`` 包的 ``__init__`` 导入
+# orchestrator，orchestrator 导入本模块，模块级 import 会成环（和
+# ``repair_generator`` 把同样的 import 放在函数里是同一个理由）。
+
+#: 执行器写的机器可读信号：请求**根本没送到**服务面前。
+#:
+#: 名字取自 ``verification_api_runner`` 的 ``TRANSPORT_SIGNALS``，外加
+#: 分诊表里同样指这一件事的两个名字。注意 ``timeout`` **不在**这里 ——
+#: 它在 :data:`_TIMEOUT_FAILURE_SIGNALS` 里：服务可能是好的，只是太慢，
+#: 而"服务慢"与"服务不在"是两件事（这与
+#: :meth:`Orchestrator._classify_transport_failure` 的排除项一致）。
+_TRANSPORT_FAILURE_SIGNALS = frozenset({
+    "connection_refused",
+    "connection_reset",
+    "dns_error",
+    "name_resolution_error",
+    "transport_error",
+})
+
+#: 执行器写的机器可读信号：这次尝试**用完了时间**。
+_TIMEOUT_FAILURE_SIGNALS = frozenset({
+    "timeout",
+    "timed_out",
+    "hard_timeout",
+})
+
+#: 这些状态码**本来就不带 body** —— 响应是空的不是服务没答话。
+_NO_BODY_STATUS_CODES = frozenset({204, 304})
+
+
+def _failure_error_facts_of(result: Any) -> Tuple[Optional[str], str]:
+    """``(failure_error_class, failure_error_excerpt)`` for one result.
+
+    The class is derived from what the executor actually observed, in a
+    fixed order, and from the **machine-written** facts wherever there
+    are any:
+
+      1. a transport signal → ``transport`` — the request never arrived;
+      2. a timeout signal → ``timeout`` — the attempt ran out of time;
+      3. an HTTP 4xx/5xx → ``api_error`` — the service answered with an
+         error;
+      4. the runner raised → ``api_error`` — the attempt itself broke;
+      5. an empty body on a response that should have had one →
+         ``empty_response`` — the service answered with nothing.
+
+    Nothing matching → **no class at all**. The field is then not
+    written, which says "nobody observed which kind of failure this
+    was" — the honest answer, and the one the history reads as missing.
+
+    The excerpt is the error text itself: the transport's own words, the
+    exception's own message, or the reasons the verdict carries. It is
+    redacted and capped **here**, by
+    ``verification.failure_history.clamp_failure_error_excerpt`` — the
+    history owns those rules, so the excerpt is already safe wherever it
+    lands (the report entry, the history file, the repair prompt), and
+    the history clamps it again on the way to disk.
+
+    Never raises.
+    """
+    # The redaction and the cap belong to
+    # ``verification.failure_history`` — the module that owns the landing
+    # path — so there is one implementation, not two that drift.  The
+    # vocabulary belongs there too (one controlled vocabulary, not two).
+    # The import is inside the function because ``verification``'s ``__init__``
+    # imports the orchestrator, which imports this module: a module-level
+    # import would be a cycle (the same reason ``repair_generator`` keeps
+    # its copy of that import inside the function).
+    from verification.failure_history import (
+        FAILURE_ERROR_CLASS_API_ERROR,
+        FAILURE_ERROR_CLASS_EMPTY_RESPONSE,
+        FAILURE_ERROR_CLASS_TIMEOUT,
+        FAILURE_ERROR_CLASS_TRANSPORT,
+        clamp_failure_error_excerpt,
+    )
+
+    evidence = _result_evidence(result)
+    signal = str(evidence.get("signal") or "").strip().lower()
+    error_text = str(evidence.get("error") or "")
+
+    failure_class: Optional[str] = None
+    if signal in _TRANSPORT_FAILURE_SIGNALS:
+        failure_class = FAILURE_ERROR_CLASS_TRANSPORT
+    elif signal in _TIMEOUT_FAILURE_SIGNALS:
+        failure_class = FAILURE_ERROR_CLASS_TIMEOUT
+    elif "status_code" not in evidence and _is_transport_failure(error_text):
+        # The text fallback, guarded exactly like
+        # :meth:`Orchestrator._classify_transport_failure` guards it: no
+        # ``status_code`` means no response came back, so the transport
+        # is the one talking. With a status code the assertions decided
+        # and the prose may well be the *product's* words.
+        failure_class = FAILURE_ERROR_CLASS_TRANSPORT
+
+    if failure_class is None:
+        status_code = evidence.get("status_code")
+        try:
+            code = int(status_code) if status_code is not None else None
+        except (TypeError, ValueError):
+            code = None
+        if code is not None and code >= 400:
+            failure_class = FAILURE_ERROR_CLASS_API_ERROR
+        elif evidence.get("exception_type") or evidence.get("exception_message"):
+            # The runner itself broke (see
+            # ``verification_executor``: a raised exception is turned
+            # into a FAILED verdict carrying the exception's type and
+            # message).
+            failure_class = FAILURE_ERROR_CLASS_API_ERROR
+        elif (
+            code is not None
+            and code not in _NO_BODY_STATUS_CODES
+            and "response_body" in evidence
+            and not str(evidence.get("response_body") or "")
+        ):
+            failure_class = FAILURE_ERROR_CLASS_EMPTY_RESPONSE
+
+    return failure_class, clamp_failure_error_excerpt(
+        _failure_error_excerpt_of(result, evidence)
+    )
+
+
+def _failure_error_excerpt_of(result: Any, evidence: Dict[str, Any]) -> str:
+    """The error text one result carries — the raw original.
+
+    In order: the transport's own words, the exception's type and
+    message, the reasons the verdict carries, then the verdict's own
+    summary. The first one that says something wins; the rest would be
+    the same failure told again.
+
+    The **reasons** come before the summary because they are the error
+    text: an executor that rejects a malformed verdict says so in its
+    reasons (``status=FAILED, reasons=["verdict schema rejected: …"]``)
+    and has no evidence at all — so a fallback that read only the
+    summary would write nothing, and the one sentence that says what
+    went wrong would be lost.
+
+    Never raises.
+    """
+    error_text = str(evidence.get("error") or "").strip()
+    if error_text:
+        return error_text
+    exception_type = str(evidence.get("exception_type") or "").strip()
+    exception_message = str(evidence.get("exception_message") or "").strip()
+    if exception_type and exception_message:
+        return f"{exception_type}: {exception_message}"
+    if exception_message:
+        return exception_message
+    if exception_type:
+        return exception_type
+    reasons = _result_reasons_of(result)
+    if reasons:
+        return reasons
+    actual_result = ""
+    if isinstance(result, dict):
+        actual_result = str(result.get("actual_result") or "").strip()
+    return actual_result
+
+
+def _result_reasons_of(result: Any) -> str:
+    """The reasons one result carries — joined, or ``""``.
+
+    The executor's verdict carries its reasons as a list; some
+    projections keep them under ``reasons`` and some fold them into
+    ``actual_result``. Both spellings are read here, and the list form
+    is joined the same way the projections join it.
+
+    Never raises.
+    """
+    if not isinstance(result, dict):
+        return ""
+    raw = result.get("reasons")
+    if isinstance(raw, (list, tuple)):
+        return "\n".join(
+            str(item).strip() for item in raw if str(item).strip()
+        ).strip()
+    if raw:
+        return str(raw).strip()
+    return ""
+
+
+def _drop_failure_error_facts(entry: Dict[str, Any]) -> None:
+    """Take the attempt-level error facts off *entry*, in place.
+
+    Used where the framework **knows** there is no observation to write:
+    a passed point, a point that established nothing, and a point the
+    executor never judged.  Whatever the entry carries under those three
+    keys came from somewhere else — the judgment LLM, which is not the
+    observer — so it goes.
+
+    Never raises.
+    """
+    if not isinstance(entry, dict):
+        return
+    for key in (
+        "failure_error_class",
+        "failure_error_excerpt",
+        "failure_error_source",
+    ):
+        entry.pop(key, None)
+
+
+def _apply_failure_error_facts(entry: Dict[str, Any], source: Any) -> None:
+    """Write the attempt-level error facts onto *entry*, in place.
+
+    The three fields are **observations**, and the executor is the only
+    observer — so whatever the entry arrived with is dropped **first**.
+    A judgment LLM that answers with a ``failure_error_class`` of its
+    own (the output schema never asks for one, but nothing forbids it)
+    must not be able to reclassify the failure: ``transport`` is the one
+    class the history's rules read, and a forged one turns a
+    ``deliverable_defect`` into an ``infra`` — a failure nobody may
+    repair.
+
+    What is written is what the executor observed, and only that: no
+    class and no excerpt means **no field** — "nobody observed which
+    kind of failure this was" is the honest answer, and an invented one
+    would be a claim without evidence.
+
+    Never raises.
+    """
+    from verification.failure_history import FAILURE_ERROR_SOURCE_EXECUTOR_ATTEMPT
+
+    if not isinstance(entry, dict):
+        return
+    for key in (
+        "failure_error_class",
+        "failure_error_excerpt",
+        "failure_error_source",
+    ):
+        entry.pop(key, None)
+    error_class, error_excerpt = _failure_error_facts_of(source)
+    if error_class:
+        entry["failure_error_class"] = error_class
+    if error_excerpt:
+        entry["failure_error_excerpt"] = error_excerpt
+    if error_class or error_excerpt:
+        # The source says **where** the attempt-level facts were
+        # observed — so it travels with whichever of them there is. A
+        # class without a source would be a fact nobody knows the origin
+        # of.
+        entry["failure_error_source"] = FAILURE_ERROR_SOURCE_EXECUTOR_ATTEMPT
+
+
 def _result_serving_handover(result: Any) -> bool:
     """Did the address change hands during the look that produced *result*?
 
@@ -14309,7 +14571,22 @@ class Orchestrator:
           * **a point the executor never judged is left alone.**  The
             backfill copies what the executor said; it does not invent
             a verdict for a point the executor has no verdict for.  Such
-            an entry keeps every field it came with.
+            an entry keeps every field it came with — **except** the
+            attempt-level error facts, which are *observations* and are
+            therefore dropped rather than kept (see
+            :func:`_apply_failure_error_facts`).
+          * **the attempt-level error facts are the executor's
+            observations, and only the executor's.**  Whatever the
+            entry arrived with under ``failure_error_class`` /
+            ``failure_error_excerpt`` / ``failure_error_source`` is
+            dropped first, and the derived facts replace it.  The
+            judgment LLM is never asked for these three keys, but
+            nothing stops it from answering with one — and
+            ``failure_error_class: "transport"`` is exactly the value
+            the history's rule reads: a forged one turns a
+            ``deliverable_defect`` into an ``infra``, and an ``infra``
+            buys no repair task.  A failure nobody may repair is a
+            product that stays broken.
           * **an UNKNOWN entry is ``infra``, not a defect.**
             ``UNKNOWN`` is what the sub-agent writes when its answer was
             not a verdict at all — the point established **nothing**
@@ -14375,11 +14652,19 @@ class Orchestrator:
                 # 「没有账本条目就跳过」之前。
                 entry["failure_class"] = INFRA_FAILURE_CLASS
                 entry["failure_class_source"] = DETERMINISTIC_FAILURE_CLASS_SOURCE
+                # A point that established nothing carries no attempt
+                # facts either — and whatever it arrived with is not an
+                # observation (see :func:`_apply_failure_error_facts`).
+                _drop_failure_error_facts(entry)
                 continue
             source = executor_entries.get(entry_id)
             if source is None:
                 # The executor never judged this point — there is
-                # nothing to copy, and nothing to invent either.
+                # nothing to copy, and nothing to invent either.  The
+                # attempt-level fields are observations, and nobody
+                # observed this one, so they go (see
+                # :func:`_apply_failure_error_facts`).
+                _drop_failure_error_facts(entry)
                 continue
             if str(entry.get("status") or "").strip().upper() == "PASSED":
                 # A passed point has no failure to classify.  The empty
@@ -14388,6 +14673,10 @@ class Orchestrator:
                 # source is what the executor's projection gives it.
                 entry["failure_class"] = ""
                 entry["failure_class_source"] = DEFAULT_FAILURE_CLASS_SOURCE
+                # A passed point has no failure to **observe** either —
+                # a class the judgment LLM made up on a passed point is
+                # cleared, exactly as the class above is.
+                _drop_failure_error_facts(entry)
                 continue
             raw_class = source.get("failure_class")
             failure_class = str(raw_class).strip() if raw_class else ""
@@ -14397,6 +14686,23 @@ class Orchestrator:
                 failure_class_source = DEFAULT_FAILURE_CLASS_SOURCE
             entry["failure_class"] = failure_class
             entry["failure_class_source"] = failure_class_source
+            # 2026-12-29: the attempt-level error facts — what this
+            # attempt hit, as the executor observed it.  They are
+            # **additional** to the class above, not a replacement for
+            # it: the class says whose failure it is, these say what it
+            # ran into.  Only ``transport`` has any say downstream (the
+            # history's rule reads it and nothing else), so a failed
+            # assertion with an ``api_error`` excerpt changes nobody's
+            # verdict.
+            #
+            # A point the executor ran but whose facts cannot be
+            # derived gets **no** field — "nobody observed which kind of
+            # failure this was" is the honest answer, and an invented
+            # one would be a claim without evidence.  And whatever the
+            # entry arrived with is dropped first: these are
+            # observations, and the judgment LLM is not the observer
+            # (see :func:`_apply_failure_error_facts`).
+            _apply_failure_error_facts(entry, source)
             # 2026-11-04: the failing ids travel with the class — see the
             # docstring.  Only the executor's own ids are copied, and
             # only when it named some: an entry without them keeps the
@@ -20117,7 +20423,28 @@ class Orchestrator:
         # its own.  Without it the fallback report's failure has nothing
         # but prose to fingerprint, and the prose is reworded every
         # round.
-        return self._attach_failed_assertions(report, execution_results)
+        report = self._attach_failed_assertions(report, execution_results)
+        # 2026-12-29: the attempt-level error facts, the same way the
+        # normal path derives them.  The fallback report is the
+        # executor's own entries, so the executor's own observations
+        # are what they are derived from — the same source, the same
+        # derivation (:func:`_apply_failure_error_facts`).  Without
+        # this, every round that degraded (the judgment LLM unreachable,
+        # a chunk that never came back whole, a refused merge) would
+        # land in the history with no attempt evidence at all: the one
+        # path where the failure is *most* likely to be infrastructural
+        # is the one that recorded nothing about it.
+        for entry in execution_results_list:
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status") or "").strip().upper()
+            if status in ("PASSED", VERDICT_UNKNOWN):
+                # A passed point has no failure to observe, and an
+                # UNKNOWN one established nothing — same rule as the
+                # normal path's backfill.
+                continue
+            _apply_failure_error_facts(entry, entry)
+        return report
 
     def _persist_fallback_report(
         self,

@@ -10331,6 +10331,25 @@ class VerificationOrchestrator:
                     "failure_class_source": str(
                         r.get("failure_class_source", "") or ""
                     ),
+                    # 2026-12-29: the attempt-level error facts — what
+                    # this attempt hit, as the executor observed it.
+                    # The history's ``transport`` rule reads
+                    # ``failure_error_class`` and nothing else, so this
+                    # is the field that lets the history tell "the
+                    # request never arrived" from "the deliverable is
+                    # broken".  The excerpt travels with it as the
+                    # evidence for that class; it is already redacted
+                    # and capped, and the history clamps it again on the
+                    # way to disk.
+                    "failure_error_class": str(
+                        r.get("failure_error_class", "") or ""
+                    ),
+                    "failure_error_excerpt": str(
+                        r.get("failure_error_excerpt", "") or ""
+                    ),
+                    "failure_error_source": str(
+                        r.get("failure_error_source", "") or ""
+                    ),
                 }
 
         # 2026-12-12 — a requirement deviation is a failure like any

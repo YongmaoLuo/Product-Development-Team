@@ -922,6 +922,89 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A failure now says what the attempt hit — and a transport failure stops
+  buying a repair task (`backend/verification/failure_history.py`,
+  `backend/verification_agent.py`,
+  `backend/verification/orchestrator.py`).**
+  The failure history recorded **that** a point failed and **whose** failure
+  it was, but never **what the attempt ran into**: the error's own text and
+  the kind of error were dropped at the attempt boundary, so a request that
+  never reached the service looked exactly like a broken deliverable — and
+  bought a repair task against a product nobody had asked.
+  Each failure record now carries three attempt-level fields:
+  `failure_error_class` (a controlled vocabulary — `transport` / `timeout` /
+  `api_error` / `empty_response`), `failure_error_excerpt` (the error's own
+  text, **redacted before it lands** and capped at 2000 characters) and
+  `failure_error_source` (where the facts were observed — the executor's own
+  verdict). A class outside the vocabulary reads as **missing**: nobody
+  observed which kind of failure this was, and an invented one would be a
+  claim without evidence.
+  **The rule reads the class and nothing else.** The excerpt is upstream
+  prose; a rule that matched on prose would re-decide itself every time the
+  upstream reworded its error message. One new deterministic rule follows
+  the two existing ones: a failure whose `failure_error_class` is
+  `transport` reads as `infra` — the request never arrived, so the attempt
+  established nothing about the deliverable, and the remedy is another
+  attempt rather than a rework. A timeout is **not** a transport failure:
+  the service may be up and merely slow, and that can be a real defect.
+  **Old history is not rewritten.** A v1 record that carries none of the
+  three fields reads exactly as it did — `classify_failure` returns the same
+  answer for every one of them, and settling a record adds no new key to it.
+  The schema version stays `1`: the new fields are a backward-compatible
+  extension, and a file written before they existed is read as a file that
+  lacks them. The historical `defaulted` records stay `defaulted` — they are
+  not re-judged in bulk, because 206 defaulted records and 123 repair tasks
+  were never a 1:1 pair to begin with.
+  **The repair gate is unchanged.** Only `deliverable_defect` buys a repair
+  task, and the three new fields take part in no pass/fail decision: the
+  other three attempt-level classes are evidence, not verdicts.
+
+- **The attempt-level error facts survive every route into the history file —
+  and the redaction that protects them is now linear
+  (`backend/verification/failure_history.py`, `backend/verification_agent.py`).**
+  The three attempt-level fields shipped, but two routes into the file were
+  still open, and one of them was slow enough to stop a round:
+  * **The write throat did not reach the nested verdict.** A record that is
+    replaced keeps the verdict it replaced under `superseded_verdict`, and that
+    nested dict carries its own `failure_error_excerpt` — so a credential that
+    came in with an older file sat in the file, unredacted, one level down. The
+    throat now recurses, so every excerpt that reaches the disk was redacted
+    first, whichever route it took.
+  * **The redaction was quadratic on unbounded input.** The contract is *redact
+    first, then cut*, so the redaction ran on the **untruncated** original — and
+    upstream error text is not bounded by this repository. The credential rule
+    was one regex with an unbounded name, so every start position backtracked
+    the whole span: 20KB took 13 seconds, and the verification worker stood
+    still for it. The rule is now a **linear scan** — the same spans redacted,
+    checked against the previous regex over a corpus of inputs — and
+    `Authorization: Bearer <short value>` is now redacted whole: the header
+    context says the value is a credential however short it is.
+  **The facts are the executor's observations, and only the executor's.** The
+  judgment LLM is never asked for `failure_error_*`, but nothing stopped it from
+  answering with one — and `transport` is exactly the value the history's rule
+  reads, so a forged one turned a `deliverable_defect` into an `infra`, and an
+  `infra` buys no repair task: the product stays broken. Whatever an entry
+  arrives with under those three keys is now dropped before the derived facts
+  are written, and a point with no observation gets no field at all.
+  **The degraded round now records what it hit.** A round whose judgment failed
+  (the LLM unreachable, a chunk that never came back whole, a refused merge)
+  falls back to a report built from the executor's own entries — and that path
+  wrote no attempt-level facts, so the one path most likely to be
+  infrastructural was the one that recorded nothing about it. The fallback now
+  derives them from the same executor entries, with the same rule.
+  **One controlled vocabulary.** The agent takes the four attempt-level class
+  names from `verification.failure_history` instead of keeping its own copy:
+  two copies drift, and a drifted class is dropped **silently** — no error and
+  no log. The verdict's own `reasons` are read as the error text too, so a
+  verdict the executor rejected for a malformed schema still says what went
+  wrong.
+  **The statistics read the plan.** `failure_class_stats` now judges a record
+  against the plan's defined points, the same way the write throat does, so a
+  point the plan does not define reads as `criterion_defect` in the count as
+  well as on disk. It remains a diagnostic entry point with no production
+  caller, and it reports **no** repair count — a defaulted record is not a
+  repair task.
+
 - **The round-start preflight now runs at the loop's decision point: a round
   the preflight refuses costs no round number, no worker and no "this round
   started" fact (`backend/verification_loop.py`,
