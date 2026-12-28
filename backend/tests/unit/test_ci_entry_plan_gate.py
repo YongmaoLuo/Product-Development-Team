@@ -320,10 +320,10 @@ class _FakeCodingTool:
 def _plan_with(entry: str) -> dict:
     # 2026-12-22: the point declares the scope it covers — the generator
     # refuses to persist a point without a usable scope, and the authored
-    # declaration is its first-priority source.  ``scripts/`` really exists
+    # declaration is its first-priority source.  ``scripts/ci_gate.sh`` really exists
     # in these fixtures' project tree (``_adapter_project`` writes
     # ``scripts/ci_gate.sh`` there).
-    return {"verification_points": [_vp(ci_entry=entry, covers_paths=["scripts"])]}
+    return {"verification_points": [_vp(ci_entry=entry, covers_paths=["scripts/ci_gate.sh"])]}
 
 
 def test_the_generation_loop_rejects_a_compound_entry_and_re_asks(tmp_path: Path):

@@ -895,6 +895,26 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A verification point's scope is a list of concrete files — a directory
+  entry is no longer a scope, and a verdict's evidence widens the scope it
+  actually used (`backend/verification_round_scope.py`,
+  `backend/verification_agent.py`, `backend/verification_covers_selfheal.py`,
+  `backend/verification_scope_backfill.py`, `backend/prompts.py`,
+  `backend/verification_plan_delta.py`).**
+  `covers_paths` is the estimate made when the plan is written; the files a
+  verdict cites are what it actually checked. The two are now combined:
+  after a round, the repository files named by each verdict's evidence /
+  citations are appended to its scope (PASSED as well as FAILED — the widen
+  used to run on FAILED only), so a later change to a file the verdict
+  relied on re-runs the point instead of reusing the old conclusion. And a
+  scope may only name a concrete file: a directory entry is rejected at
+  generation (`CoversPathsContractError`), refused on the reuse side
+  (`covers_missing:not_a_file`), the task-derived scope returns the
+  `files_to_modify` entries themselves instead of their parent directories,
+  text inference no longer writes a directory it saw named in the VP text,
+  and the "widen a missing path to its nearest ancestor directory" fallback
+  is gone. The old "a directory absorbs the files inside it" rule (#372) is
+  removed with it.
 - **A merge that passed the audit is never audited again
   (`backend/verification_agent.py`).**
   A plan's merge audit asked the auditor about **every** merge on the

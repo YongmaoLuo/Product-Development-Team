@@ -106,6 +106,7 @@ from verification_lineage import (
 
 __all__ = [
     "COVERS_MISSING_REASON",
+    "COVERS_PATH_NOT_A_FILE_REASON",
     "COVERS_PATH_NOT_FOUND_REASON",
     "LINEAGE_FOREIGN",
     "LINEAGE_UNVERIFIED",
@@ -119,6 +120,7 @@ __all__ = [
     "covers_area_known",
     "covers_missing_reason",
     "covers_path_not_found",
+    "covers_path_not_a_file",
     "covers_paths_for_files",
     "current_head_sha",
     "instance_of_round",
@@ -183,6 +185,16 @@ COVERS_MISSING_REASON = "covers_missing"
 #: （读侧按它认"这条验证点没有可用的范围"），后面跟可读细节
 #: ``path_not_found`` 与那条路径。既有匹配口径不变，细节是新加的。
 COVERS_PATH_NOT_FOUND_REASON = "covers_missing:path_not_found"
+
+#: 范围指向**目录**时的原因标识（2026-12-28）。
+#:
+#: ``covers_paths`` 只接受**具体文件** —— 目录条目不构成范围：它要么是
+#: 生成时省事写的粗估，要么是「目录优先 / 目录吸收文件条目」那套旧口径的
+#: 残留（那套口径已拆，见 :func:`effective_covers_paths`）。读侧遇到目录
+#: 条目一律拒绝复用（fail closed），生成端把它判非法。
+#:
+#: 口径与 :data:`COVERS_MISSING_REASON` 同源：以 ``covers_missing`` 开头。
+COVERS_PATH_NOT_A_FILE_REASON = "covers_missing:not_a_file"
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +377,44 @@ def covers_path_not_found(
     return _cover_path_not_found(covers, project_root)
 
 
+def covers_path_not_a_file(
+    covers_paths: Sequence[str],
+    *,
+    project_root: Any = None,
+) -> Optional[str]:
+    """范围里指向**目录**的那一条（没有 → ``None``）。
+
+    ``covers_paths`` 只接受**具体文件**（2026-12-28）。指向目录的条目不是
+    范围：它要么是生成时省事写的粗估，要么是旧口径（目录吸收文件条目）的
+    残留。读侧（:func:`may_reuse` / :func:`covers_missing_reason`）据此拒绝
+    复用并给出原因；生成端（``verification_agent._authored_covers_paths``）
+    据此把目录声明判为非法 —— 两边读同一个函数，不各写一套。
+
+    没有项目根 → 答不了"这条是文件还是目录" → ``None``（不判）。
+    """
+    covers = _effective_covers(covers_paths)
+    if not covers or project_root is None:
+        return None
+    try:
+        root = Path(str(project_root))
+    except (TypeError, ValueError):
+        return None
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+    for prefix in covers:
+        if _prefix_escapes_tree(str(prefix)):
+            continue
+        try:
+            if (root / _normalise_one(str(prefix))).is_dir():
+                return str(prefix)
+        except OSError:
+            continue
+    return None
+
+
 def covers_area_known(
     covers_paths: Sequence[str],
     *,
@@ -431,24 +481,18 @@ def normalise_prefix(prefix: Union[str, Iterable[str]]) -> Union[str, Tuple[str,
 
 
 def effective_covers_paths(entries: Any) -> Tuple[str, ...]:
-    """范围条目里**实际生效**的那些（目录吸收落在它里面的文件条目）。
+    """范围条目里**实际生效**的那些 —— 归一化、去重、保序。
 
-    ``covers_paths`` 的条目既可以是**目录**（``backend/verification/``）也可以
-    是**文件**（``backend/prompts.py``）。两种条目混在一条验证点里时**目录
-    优先**：目录条目吸收落在它里面的文件条目 —— 目录已经包含里面所有文件，
-    那条文件条目不再单独生效。只有**不被任何目录条目覆盖**的文件条目才生效。
+    2026-12-28：``covers_paths`` 只接受**具体文件**（见
+    :func:`covers_paths_for_files` 与 ``verification_agent._authored_covers_paths``）。
+    以前这里还有一条「目录优先：目录条目吸收落在它里面的文件条目」的规则
+    —— 那条规则已拆：一份范围就是一份文件清单，没有"目录条目"
+    这种写法了。旧数据里残留的目录写法这里照原样保留（读侧在给了项目根时
+    由 :func:`covers_path_not_a_file` 判无效，fail closed）。
 
-    判据是**纯字符串**的（与 :func:`_prefix_covers` 同形）：条目 ``f`` 被
-    条目 ``d`` 覆盖 ⇔ ``f == d`` 或 ``f.startswith(d + "/")``。不读磁盘 ——
-    "这条范围是目录还是文件"由声明它的人知道，读盘会把范围判断变成事实查询。
-
-    语义上与"把范围并起来匹配"**等价**（被吸收的文件条目匹配到的文件，目录
-    条目同样匹配到）。区别只在**哪个条目实际生效**：报告与证据里不再把被
-    吸收的文件当成生效范围。
-
-    归一化口径与 :func:`normalise_prefix` 一致（反斜杠转正斜杠、去掉开头的
-    ``./``）；**尾斜杠保留** —— 归一化后的形式只用来比较，返回的是活下来
-    那条的**原样写法**（``backend/`` 进来，``backend/`` 出去）。
+    归一化口径与 :func:`normalise_prefix` 一致（反斜杠转正斜杠、去掉尾斜杠、
+    去掉开头的 ``./``）；去重按归一化形式比较，返回的是每条的**原样写法**
+    （声明时怎么写，报告与证据里就怎么显示）。
 
     形状认不出来（数字、字典…）→ 空元组，也就是"没有范围"：范围只用来
     **缩小**复用的可能，认不出来时一律按"没有范围"处理 —— 那是安全的一侧
@@ -479,26 +523,21 @@ def effective_covers_paths(entries: Any) -> Tuple[str, ...]:
         pairs.append((scope, text))
     if not pairs:
         return ()
-
-    scopes = [scope for scope, _text in pairs]
-    survivors = [
-        text
-        for scope, text in pairs
-        if not any(
-            other != scope and _prefix_covers(other, scope) for other in scopes
-        )
-    ]
-    return tuple(survivors)
+    return tuple(text for _scope, text in pairs)
 
 
 def covers_paths_for_files(files: Iterable[str]) -> Tuple[str, ...]:
-    """从文件清单派生 ``covers_paths``：文件所在的目录，去重且保序。
+    """从文件清单派生 ``covers_paths``：**文件本身**，去重且保序。
+
+    2026-12-28：``covers_paths`` 只指向具体文件 —— 这里以前返回每个文件所在
+    的**父目录**（``backend/a.py`` → ``backend``），一条范围于是放大成整片
+    目录。现在逐条返回文件本身。
 
     哨兵值（"这个任务不改文件" / "作者没能列出要改哪些文件"）不是路径，跳过。
-    仓库根目录下的文件没有目录前缀 —— 它不属于任何子目录范围，因此不产生
-    范围；没有范围的验证点每轮重跑，这是安全的一侧。
+    绝对路径 / 越出树（``..``）的条目跳过 —— 留着它们等于写一条永远匹配
+    不上的范围。
     """
-    prefixes: List[str] = []
+    paths: List[str] = []
     for raw in files or ():
         if not isinstance(raw, str):
             continue
@@ -508,11 +547,12 @@ def covers_paths_for_files(files: Iterable[str]) -> Tuple[str, ...]:
         path = _normalise_one(text)
         if not path:
             continue
-        parent = path.rsplit("/", 1)[0] if "/" in path else ""
-        if not parent:
+        if path.startswith("/") or path.startswith("~"):
             continue
-        prefixes.append(parent)
-    return _dedupe(prefixes)
+        if any(part == ".." for part in path.split("/")):
+            continue
+        paths.append(path)
+    return _dedupe(paths)
 
 
 def parse_porcelain(text: str) -> Tuple[str, ...]:
@@ -594,10 +634,6 @@ def may_reuse(
         存在性判定（内核答不出"路径在不在"，不替调用方猜）。
     :return: True 表示本轮可以复用上一轮的结论。
 
-    范围条目里目录与文件混着时，按 :func:`effective_covers_paths` 收缩过
-    再判 —— 被目录吸收的文件条目不再单独生效，也不再单独参与存在性判定
-    （它本来就不生效）。
-
     2026-12-20（缺陷 3）：本函数**仍然是布尔判据** —— 缺范围 → ``False``。
     "为什么不可复用"由 :func:`covers_missing_reason` 回答（缺范围 →
     ``covers_missing``），两者分开，缺范围就不再被静默降级成"普通重跑"。
@@ -607,6 +643,9 @@ def may_reuse(
     原因（``covers_missing:path_not_found:…``）由
     :func:`covers_missing_reason` 回答，两边读的是**同一份事实**
     （同一个 ``project_root``、同一份范围）。
+
+    2026-12-28：范围里出现**目录**条目 → 同样 ``False``（只接受具体文件，
+    见 :func:`covers_path_not_a_file`）。
     """
     if shared_hit:
         return False
@@ -618,6 +657,9 @@ def may_reuse(
         return False
     if _cover_path_not_found(covers, project_root) is not None:
         # 范围指向树内不存在的路径 → 没有可用的范围 → 不复用（fail closed）。
+        return False
+    if covers_path_not_a_file(covers, project_root=project_root) is not None:
+        # 目录条目不是范围（只接受具体文件）→ 不复用（fail closed）。
         return False
 
     changes = _safe_changes(changed)
@@ -651,6 +693,8 @@ def covers_missing_reason(
     * 范围指向**树内不存在**的路径 → :data:`COVERS_PATH_NOT_FOUND_REASON`
       加那条路径（``covers_missing:path_not_found:<path>``）—— 口径与缺
       范围同源（都以 ``covers_missing`` 开头），细节可读；
+    * 范围指向**目录**（只接受具体文件）→ :data:`COVERS_PATH_NOT_A_FILE_REASON`
+      加那条路径（``covers_missing:not_a_file:<path>``）；
     * 范围齐全 → ``None``（此时的不可复用另有原因：状态不是 ``PASSED``、
       变更集命中共享面或与范围相交、变更集读不出来）。
 
@@ -670,6 +714,9 @@ def covers_missing_reason(
     missing_path = _cover_path_not_found(covers, project_root)
     if missing_path is not None:
         return f"{COVERS_PATH_NOT_FOUND_REASON}:{missing_path}"
+    not_a_file = covers_path_not_a_file(covers, project_root=project_root)
+    if not_a_file is not None:
+        return f"{COVERS_PATH_NOT_A_FILE_REASON}:{not_a_file}"
     return None
 
 

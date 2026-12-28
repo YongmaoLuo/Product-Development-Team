@@ -155,7 +155,7 @@ def test_the_reused_plan_keeps_its_derived_covers_paths(tmp_path):
         (plan_dir / MACHINE_PLAN).read_text(encoding="utf-8")
     )
     assert persisted["verification_points"][0]["covers_paths"] == [
-        "backend/verification/",
+        "backend/verification/orchestrator.py",
     ], persisted
 
     tool.query_json.reset_mock()
@@ -166,17 +166,10 @@ def test_the_reused_plan_keeps_its_derived_covers_paths(tmp_path):
         assert vp.get("covers_paths"), (
             "复用路径上范围不许丢；实际是 %r" % (vp,)
         )
-    # 形状上有一处差别，是**既有**的归一化，不是丢东西：生成路径把目录前缀写成
-    # 「目录」的形状（带尾斜杠），复用路径把它归一化掉尾斜杠。两种写法读侧都认
-    # （``normalise_prefix``），所以**范围本身**没变。
+    # 复用路径不改写计划的结构：范围原样带着（文件清单，2026-12-28 起只认文件）。
     assert reused["verification_points"][0]["covers_paths"] == [
-        "backend/verification",
+        "backend/verification/orchestrator.py",
     ], reused
-    assert normalise_prefix(
-        ["backend/verification/"]
-    ) == tuple(reused["verification_points"][0]["covers_paths"]), (
-        "归一化之后两份写法必须是同一个范围"
-    )
 
 
 # ---------------------------------------------------------------------------

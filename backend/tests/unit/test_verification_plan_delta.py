@@ -45,18 +45,20 @@ def _vp(vp_id, title="t", **extra):
 
 
 def test_the_delta_prompt_teaches_the_covers_rules() -> None:
-    """增量提示词教了 ``covers_paths`` 的口径：逐条列具体文件，不开回退口子。
+    """增量提示词教了 ``covers_paths`` 的口径：只列具体文件，目录条目被拒。
 
     增量新增的验证点自己声明范围；提示词不教这件事，模型就不写，写了也
     可能是"目录级"的旧习惯 —— 那条新判据于是每轮都白跑一遍。
-    2026-12-28：不再教「拿不准就写目录」—— 目录条目只用于整目录关卡。
+    2026-12-28：``covers_paths`` 只接受具体文件 —— 目录条目一律拒绝。
     """
     from verification_plan_delta import DELTA_SYSTEM_PROMPT
 
     assert "covers_paths" in DELTA_SYSTEM_PROMPT
     assert "逐条列出这条验证点真正负责的具体文件" in DELTA_SYSTEM_PROMPT
-    assert "整目录关卡" in DELTA_SYSTEM_PROMPT
-    assert "以目录为准" in DELTA_SYSTEM_PROMPT
+    assert "具体文件的仓库相对路径" in DELTA_SYSTEM_PROMPT
+    assert "框架会直接拒绝目录条目" in DELTA_SYSTEM_PROMPT
+    assert "整目录关卡" not in DELTA_SYSTEM_PROMPT
+    assert "以目录为准" not in DELTA_SYSTEM_PROMPT
     assert "回退成目录" not in DELTA_SYSTEM_PROMPT
     assert "宁宽勿窄" not in DELTA_SYSTEM_PROMPT
     assert "尽量只指定文件" not in DELTA_SYSTEM_PROMPT
@@ -65,12 +67,8 @@ def test_the_delta_prompt_teaches_the_covers_rules() -> None:
     assert "不要写空数组 `[]`" in DELTA_SYSTEM_PROMPT
 
 
-def test_apply_delta_normalises_and_shrinks_the_new_covers_paths() -> None:
-    """增量新增的范围落地时：归一化 + 按生效规则收缩（目录吸收里面的文件）。
-
-    原样搬运会把"同一条里并存的目录与文件"原封不动写进计划 —— 读侧于是
-    看着两条范围，实际只有一条生效。
-    """
+def test_apply_delta_normalises_and_dedupes_the_new_covers_paths() -> None:
+    """增量新增的范围落地时：归一化 + 去重保序（2026-12-28 起不再有目录吸收）。"""
     from verification_plan_delta import apply_delta, parse_delta_payload
 
     plan = _plan(_vp("VP-001"))
@@ -96,12 +94,16 @@ def test_apply_delta_normalises_and_shrinks_the_new_covers_paths() -> None:
         if vp["id"] != "VP-001"
     ]
     assert len(added) == 1, plan["verification_points"]
-    # 归一化：``./`` 与尾斜杠去掉；收缩：目录吸收它里面的文件条目。
+    # 归一化：``./`` 与尾斜杠去掉；两条同样的写法折叠成一条。
     assert added[0]["covers_paths"] == ["backend/prompts.py", "backend/verification"]
 
 
-def test_apply_delta_absorbs_a_file_inside_the_declared_directory() -> None:
-    """增量声明的目录吸收它里面的文件条目 —— 只剩那条目录。"""
+def test_apply_delta_keeps_both_entries_without_directory_absorption() -> None:
+    """增量声明的文件与目录条目都原样留下 —— 2026-12-28 起不再有目录吸收。
+
+    读侧会把目录条目判无效（``covers_missing:not_a_file``），归一化这一步
+    不再替它吞掉同一列表里的文件条目。
+    """
     from verification_plan_delta import apply_delta, parse_delta_payload
 
     plan = _plan(_vp("VP-001"))
@@ -125,7 +127,10 @@ def test_apply_delta_absorbs_a_file_inside_the_declared_directory() -> None:
         vp for vp in plan["verification_points"]
         if vp["id"] != "VP-001"
     ]
-    assert added[0]["covers_paths"] == ["backend/verification"]
+    assert added[0]["covers_paths"] == [
+        "backend/verification/orchestrator.py",
+        "backend/verification",
+    ]
 
 
 # ---------------------------------------------------------------------------

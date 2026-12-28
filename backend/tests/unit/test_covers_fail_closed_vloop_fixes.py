@@ -163,9 +163,12 @@ def _executor(
 
 
 def _project_tree(tmp_path: Path) -> Path:
-    """一棵最小的项目树：``backend/verification/`` 存在，其余不存在。"""
+    """一棵最小的项目树：``backend/verification/worker.py`` 存在，其余不存在。"""
     project = tmp_path / "project"
     (project / "backend" / "verification").mkdir(parents=True)
+    (project / "backend" / "verification" / "worker.py").write_text(
+        "x = 1\n", encoding="utf-8",
+    )
     return project
 
 
@@ -366,13 +369,16 @@ def test_covers_pointing_at_a_missing_path_is_not_reusable(tmp_path: Path) -> No
     assert "path_not_found" in reason, reason
     assert MISSING_PATH in reason, reason
 
-    # 指向**存在**路径的范围不受这条判据影响（口径不被放宽）。
+    # 指向**存在**的具体文件不受这条判据影响（口径不被放宽）。
+    # 2026-12-28：范围只接受具体文件 —— 这里用树里真实存在的一个文件。
     ok_reason = covers_missing_reason(
-        "PASSED", ["backend/verification"], changed, False, project_root=project,
+        "PASSED", ["backend/verification/worker.py"], changed, False,
+        project_root=project,
     )
     assert ok_reason is None, ok_reason
     assert may_reuse(
-        "PASSED", ["backend/verification"], changed, False, project_root=project,
+        "PASSED", ["backend/verification/worker.py"], changed, False,
+        project_root=project,
     ) is True
 
 

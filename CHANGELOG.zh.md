@@ -635,6 +635,20 @@
 
 ### 判定语义变更
 
+- **验证点的范围是一份具体文件清单 —— 目录条目不再是范围，且裁决的证据会
+  把它实际用到的文件补进范围（`backend/verification_round_scope.py`、
+  `backend/verification_agent.py`、`backend/verification_covers_selfheal.py`、
+  `backend/verification_scope_backfill.py`、`backend/prompts.py`、
+  `backend/verification_plan_delta.py`）。**
+  `covers_paths` 是规划时做出的估计；裁决记下的 citations / 证据才是它实际
+  验过的文件。现在两者合起来用：一轮结束后，每条裁决的证据点名的仓库文件会
+  补进它的范围（PASSED 与 FAILED 都补 —— 以前只补 FAILED），于是之后改到
+  它的结论依赖的文件会重跑这条验证点，而不是复用旧结论。同时范围只能指向
+  具体文件：目录条目在生成端被拒（`CoversPathsContractError`）、在读侧被拒
+  复用（`covers_missing:not_a_file`）；任务派生改为返回 `files_to_modify`
+  的文件本身（不再取父目录）；文本推断不再写它看到的目录；「不存在的路径
+  放宽成最近祖先目录」的兜底与被它依赖的「目录吸收里面的文件条目」规则
+  （#372）一并拆掉。
 - **审过的合并不再审第二次（`backend/verification_agent.py`）。**
   某个计划的合并审计在**每一个**新 head 上，把分支上的**每一个**合并都问了一遍
   模型，preflight 跑了 2.5 小时还没跑完：20 个非基线合并里有 4 个在更早的那个

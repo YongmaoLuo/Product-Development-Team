@@ -588,7 +588,7 @@ def test_machine_only_keeps_legacy_cache_semantics(
     # 范围那一趟真的跑了：作者自己声明的那两条被**归一化**（尾斜杠去掉），没
     # 声明的那条按任务清单**派生**出 ``backend/``。
     assert plan["verification_points"][0]["covers_paths"] == ["src"]
-    assert plan["verification_points"][2]["covers_paths"] == ["backend/"]
+    assert plan["verification_points"][2]["covers_paths"] == ["backend/feature.py"]
 
 
 # ---------------------------------------------------------------------------

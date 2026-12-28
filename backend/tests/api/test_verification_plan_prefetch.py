@@ -726,7 +726,7 @@ def test_prefetch_writes_the_machine_plan_with_covers_paths(
         )
     # 范围是**派生**出来的：从任务声明的 ``files_to_modify`` 来，不是模型
     # 凭空发明的路径。
-    assert points[0]["covers_paths"] == ["backend/verification/"], points[0]
+    assert points[0]["covers_paths"] == ["backend/verification/orchestrator.py"], points[0]
 
     # 载荷给出可观测信息。
     assert body["verification_plan_path"] == MACHINE_PLAN, body
@@ -736,7 +736,7 @@ def test_prefetch_writes_the_machine_plan_with_covers_paths(
         "with_covers_paths": len(points),
         "without_covers_paths": 0,
     }, body
-    assert body["covers_paths"]["VP-001"] == ["backend/verification/"], body
+    assert body["covers_paths"]["VP-001"] == ["backend/verification/orchestrator.py"], body
 
     # 不改相位：生成机器计划是附加动作。
     assert body["current_phase"] == phase_before, body

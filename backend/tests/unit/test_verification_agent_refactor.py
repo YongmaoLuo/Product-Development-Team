@@ -125,7 +125,7 @@ def _sample_plan() -> Dict[str, Any]:
         "verification_points": [
             {
                 "id": "VP-001",
-                "covers_paths": ["tests"],
+                "covers_paths": ["tests/test_auth.py"],
                 "title": "Login API contract",
                 "related_prd_criteria": "PRD §1.1",
                 "verification_method": "automated_test",
@@ -135,7 +135,7 @@ def _sample_plan() -> Dict[str, Any]:
             },
             {
                 "id": "VP-002",
-                "covers_paths": ["tests"],
+                "covers_paths": ["tests/test_auth.py"],
                 "title": "Login password hashing",
                 "related_prd_criteria": "PRD §1.2",
                 "verification_method": "code_review",
