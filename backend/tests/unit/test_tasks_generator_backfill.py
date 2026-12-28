@@ -665,3 +665,175 @@ def test_generate_writes_the_unprefixed_path_it_found_in_the_description(
         "a list that stays inside its scope must not cost a rewrite; got: "
         f"{tool.stages}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-28: a module-path match must never be a partial token
+# ---------------------------------------------------------------------------
+#
+# Plan 20261228-pdt-optimization-prd died twice with
+# ``scope violation: id=13 -> docs/framework-.py``.  The generator
+# fabricated that path itself: the extensionless-module pass (pass 2b)
+# matched ``docs/framework-`` — the module regex backtracked the last
+# segment of ``docs/framework-map/annotations.json`` down to the ``-``,
+# which the trailing ``\b`` still accepted because ``-`` is not a word
+# character — and appended ``.py``.  ``docs/`` exists, so the "parent
+# exists → file to be created" rule accepted the fabricated path, and
+# the scope check then rejected the whole plan.
+#
+# The fix has two halves and both are pinned below: the regex boundary
+# refuses to continue into the same token, and pass 2b refuses a
+# candidate whose tail is truncated (or whose path is an existing
+# directory).
+
+
+@pytest.fixture
+def repo_gen(tmp_path):
+    """A generator whose plan_dir sits inside a synthetic repo.
+
+    ``_find_repo_root`` walks up from ``plan_dir`` and stops at the
+    first ancestor holding a ``.git`` directory, so pass 2b's
+    parent-exists guard is active.  The tree mirrors the repo that
+    produced the violation: a real ``docs/framework-map/`` directory
+    (so a fabricated ``docs/….py`` WOULD pass the parent guard) and a
+    real ``backend/failure_miner/`` package directory (so a genuine
+    extensionless module path still backfills).
+    """
+    from tasks_generator import TasksGenerator
+
+    (tmp_path / ".git").mkdir()
+    framework_map = tmp_path / "docs" / "framework-map"
+    framework_map.mkdir(parents=True)
+    (framework_map / "annotations.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "backend" / "failure_miner").mkdir(parents=True)
+    plan_dir = tmp_path / "plans" / "plan-x"
+    plan_dir.mkdir(parents=True)
+    (plan_dir / "prd.md").write_text("# PRD\n", encoding="utf-8")
+    return TasksGenerator(
+        coding_tool=_StubCodingTool(response={}), plan_dir=plan_dir
+    )
+
+
+def test_module_path_regex_never_matches_a_partial_token():
+    """The scanner's contract, one level below the helper.
+
+    A module path that is really a longer path must not match at all —
+    not even a truncated prefix of it.
+    """
+    from tasks_generator import TasksGenerator
+
+    regex = TasksGenerator._MODULE_PATH_REGEX
+    # The two shapes that produced ``docs/framework-.py``:
+    assert regex.findall("docs/framework-map/annotations.json") == []
+    assert regex.findall("docs/framework-map/") == []
+    # A bare path is still a path — pass 2b decides what to do with it:
+    assert regex.findall("docs/framework-map") == ["docs/framework-map"]
+    # And a real module path still matches whole:
+    assert regex.findall("backend/failure_miner/normalizer") == [
+        "backend/failure_miner/normalizer"
+    ]
+
+
+def test_backfill_does_not_fabricate_a_partial_module_path(repo_gen):
+    """``docs/framework-map/annotations.json`` must not yield
+    ``docs/framework-.py``.
+
+    This is the production entry: the helper the generator calls on
+    every task it writes.
+    """
+    tasks = [
+        {
+            "id": "13",
+            "title": "update framework map",
+            "description": (
+                "## 修改位置\n"
+                "- 更新 `docs/framework-map/annotations.json`\n"
+                "- 更新 `docs/framework-map/` 下的产物"
+            ),
+            "files_to_modify": [],
+        }
+    ]
+    out = repo_gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "docs/framework-.py" not in files, f"got: {files}"
+    assert not any(
+        f.startswith("docs/framework") and f.endswith(".py") for f in files
+    ), f"got: {files}"
+    # The real file the description names is still extracted:
+    assert "docs/framework-map/annotations.json" in files, f"got: {files}"
+
+
+def test_backfill_does_not_fabricate_a_sibling_of_an_existing_directory(
+    repo_gen,
+):
+    """``docs/framework-map`` is a real DIRECTORY.
+
+    ``docs/framework-map.py`` would be a sibling file that exists
+    nowhere — the same fabrication, one shape later.
+    """
+    tasks = [
+        {
+            "id": "13",
+            "title": "update framework map",
+            "description": (
+                "## 修改位置\n"
+                "- 更新 `docs/framework-map` 下的产物"
+            ),
+            "files_to_modify": [],
+        }
+    ]
+    out = repo_gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "docs/framework-map.py" not in files, f"got: {files}"
+
+
+def test_backfill_does_not_fabricate_a_module_from_a_truncated_token(repo_gen):
+    """A path cut off mid-word, with a CJK character right after it.
+
+    The regex boundary cannot see that continuation — the lookahead is
+    ASCII-only, and ``\\b`` holds because ``-`` is not a word character
+    — so pass 2b has to refuse the truncated tail itself.  The path is
+    written WITHOUT backticks on purpose: a backtick after the ``-``
+    makes ``\\b`` fail, so the regex would not match at all and the
+    test would pass without ever reaching the guard.
+    """
+    tasks = [
+        {
+            "id": "13",
+            "title": "update framework map",
+            "description": (
+                "## 修改位置\n"
+                "- 修正 docs/framework-条目"
+            ),
+            "files_to_modify": [],
+        }
+    ]
+    out = repo_gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "docs/framework-.py" not in files, f"got: {files}"
+    assert not any(
+        f.startswith("docs/framework") and f.endswith(".py") for f in files
+    ), f"got: {files}"
+
+
+def test_backfill_still_backfills_a_real_extensionless_module_path(repo_gen):
+    """The fix must not cost the behaviour the pass exists for.
+
+    ``backend/failure_miner/normalizer`` is a module path with no
+    extension and its parent directory exists in the repo, so pass 2b
+    still backfills ``backend/failure_miner/normalizer.py``.
+    """
+    tasks = [
+        {
+            "id": "1",
+            "title": "new module",
+            "description": (
+                "## 修改位置\n"
+                "- 新建模块 `backend/failure_miner/normalizer`"
+            ),
+            "files_to_modify": [],
+        }
+    ]
+    out = repo_gen._backfill_files_to_modify_from_description(tasks)
+    files = out[0]["files_to_modify"]
+    assert "backend/failure_miner/normalizer.py" in files, f"got: {files}"
