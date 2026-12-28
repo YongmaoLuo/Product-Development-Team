@@ -281,6 +281,13 @@ from verification_round_scope import (  # noqa: E402
     normalise_prefix,
     record_round_scope,
 )
+# 2026-12-28（范围自愈）：失败判断时把失败证据点名、却不在 ``covers_paths``
+# 里的仓库文件补进该验证点的范围（只加不减）。见
+# :mod:`verification_covers_selfheal`。
+from verification_covers_selfheal import (  # noqa: E402
+    REPORT_WIDENED_FIELD,
+    widen_covers_from_failures,
+)
 # 血统：判定只有这一份口径（``verification_lineage``）。两个 commit 没有
 # 共同祖先是**错误状态**，不是"未知" —— 所以它抛，而不被吞。
 from verification_lineage import (  # noqa: E402
@@ -17859,6 +17866,29 @@ class Orchestrator:
     # Phase 3: Judgment
     # -----------------------------------------------------------------------
 
+    def _widen_covers_from_failures(self, report: dict) -> List[Dict[str, Any]]:
+        """本轮 FAILED 验证点的失败证据点名了范围外的文件 → 补进它声明的
+        ``covers_paths``（见 :mod:`verification_covers_selfheal`）。
+
+        只加不减：已有条目不动，只把失败证据（裁决的 ``evidence`` /
+        ``actual_result``、``citations.json``、修复任务的 ``files_to_modify``）
+        点名、却不在范围里的仓库文件补成文件级条目，并原子写回
+        ``verification_plan.json``。返回值是补过的记录（没有补 → ``[]``），
+        由调用方带进报告。任何失败只记 warning —— 自愈绝不阻断报告落盘。
+        """
+        try:
+            return widen_covers_from_failures(
+                self.verification_plan_file,
+                report.get("verification_results") or [],
+                plan_dir=self.plan_dir,
+                project_root=self.project_dir,
+            )
+        except Exception as exc:  # noqa: BLE001 — 自愈是辅助事实
+            logger.warning(
+                "[Verification] covers_paths self-heal failed: %s", exc,
+            )
+            return []
+
     def generate_verification_report(self, execution_results: Optional[dict] = None,
                                       retry_llm: int = 3) -> dict:
         """
@@ -18285,6 +18315,14 @@ class Orchestrator:
                     report_data["covers_missing_reasons"] = {
                         str(k): str(v) for k, v in _covers_reasons.items()
                     }
+
+                # 2026-12-28（范围自愈）：本轮 FAILED 的验证点，它的失败
+                # 证据点名的文件如果不在 ``covers_paths`` 里，说明声明的
+                # 范围过窄（漏了一个真正参与判定的文件）—— 把漏掉的文件
+                # 补进范围并落盘。只加不减；补了什么带进报告，不静默。
+                _widened_covers = self._widen_covers_from_failures(report_data)
+                if _widened_covers:
+                    report_data[REPORT_WIDENED_FIELD] = _widened_covers
 
                 # Save report using persistence manager
                 self.persistence.update_report(report_data)
@@ -19634,6 +19672,12 @@ class Orchestrator:
             logging.getLogger(__name__).warning(
                 "fallback_report_read_error: %s", read_exc,
             )
+
+        # 2026-12-28（范围自愈）：与正常报告同一条路 —— 降级报告里的
+        # FAILED 同样把失败证据点名的范围外文件补进 ``covers_paths``。
+        _widened_covers = self._widen_covers_from_failures(report)
+        if _widened_covers:
+            report[REPORT_WIDENED_FIELD] = _widened_covers
 
         try:
             self.persistence.update_report(report)

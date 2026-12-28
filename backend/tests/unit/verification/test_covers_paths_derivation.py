@@ -723,18 +723,23 @@ def test_generation_never_reads_covers_back_from_the_historical_plan(tmp_path):
 
 
 def test_system_prompt_requires_authored_covers_paths():
-    """规划提示词要求每条验证点声明 ``covers_paths``（宁宽勿窄）。
+    """规划提示词要求每条验证点声明 ``covers_paths``。
 
     提示词是这条链路的**生产入口**：范围的第一来源是验证点自己声明的
     路径，提示词必须把它说清楚 —— 包括"不再是被覆盖的字段"。
 
-    范围条目既可以是文件也可以是目录：提示词要教会模型**先列文件、再补
-    目录**这两步，以及"实在判断不了才回退成目录"。
+    2026-12-28：不再为「拿不准」开回退口子（模型会偷懒）—— 目录条目只用于
+    本身就是整目录关卡的验证点；提示词里不得再出现「回退成目录 / 宁宽勿窄 /
+    尽量只指定文件 / 两步法」这类允许回退的说法。
     """
     from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
 
     assert "必须声明 `covers_paths`" in VERIFICATION_PLAN_SYSTEM_PROMPT
-    assert "宁宽勿窄" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "回退成目录" not in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "宁宽勿窄" not in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "尽量只指定文件" not in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "两步法" not in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "整目录关卡" in VERIFICATION_PLAN_SYSTEM_PROMPT
     # 旧口径（"不是你写的字段 / 你写了也会被覆盖"）必须不在提示词里。
     assert "`covers_paths` 不是你写的字段" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     assert "你写了也会" not in VERIFICATION_PLAN_SYSTEM_PROMPT
@@ -744,14 +749,12 @@ def test_system_prompt_requires_authored_covers_paths():
     assert '"covers_paths"' in VERIFICATION_PLAN_SYSTEM_PROMPT
 
 
-def test_system_prompt_teaches_the_two_step_file_first_rule():
-    """提示词教的是**两步法**：先列文件，再补目录；判断不了才回退成目录。"""
+def test_system_prompt_lists_files_without_a_directory_fallback():
+    """提示词教的是**逐条列具体文件**；「拿不准就写目录」的口子已封死。"""
     from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
 
-    # 两步法与"先文件后目录"的口径。
-    assert "两步法" in VERIFICATION_PLAN_SYSTEM_PROMPT
-    assert "尽量只指定文件" in VERIFICATION_PLAN_SYSTEM_PROMPT
-    assert "回退成目录" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "逐条列出这条验证点真正负责的具体文件" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "不允许拿目录条目当退路" in VERIFICATION_PLAN_SYSTEM_PROMPT
     # 文件路径必须逐字来自材料（存在性校验会拒掉编造的路径）。
     assert "逐字来自本次材料" in VERIFICATION_PLAN_SYSTEM_PROMPT
     # 目录优先：同一条里目录与它里面的文件并存时以目录为准。
@@ -761,12 +764,13 @@ def test_system_prompt_teaches_the_two_step_file_first_rule():
     assert "不要写空数组 `[]`" in VERIFICATION_PLAN_SYSTEM_PROMPT
 
 
-def test_system_prompt_example_shows_a_file_and_a_directory():
-    """输出格式模板里的示例是**文件 + 目录并存**的形状（两步法的写法）。"""
+def test_system_prompt_example_shows_file_entries():
+    """输出格式模板里的示例是**具体文件**的形状（目录只留给整目录关卡）。"""
     from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
 
     assert (
-        '"covers_paths": ["backend/prompts.py", "backend/tests/unit/verification/"]'
+        '"covers_paths": ["backend/prompts.py", '
+        '"backend/tests/unit/verification/test_covers_paths_derivation.py"]'
         in VERIFICATION_PLAN_SYSTEM_PROMPT
     )
 

@@ -635,6 +635,19 @@
 
 ### 判定语义变更
 
+- **验证点的范围不再允许「拿不准就写目录」；一条 FAILED 裁决会给声明过窄的
+  范围补上漏掉的文件（`backend/verification_covers_selfheal.py`、
+  `backend/verification_agent.py`、`backend/prompts.py`、
+  `backend/verification_plan_delta.py`）。**
+  两份提示词以前都写着「尽量只指定文件；拿不准就回退成目录」。这个回退口子
+  正是模型没想清楚范围时会去抓的东西，于是两份提示词现在都要求逐条列出这条
+  验证点真正负责的具体文件，目录条目只在验证点本身就是整目录关卡时才接受。
+  提示词不可能百分之百，所以机制上再兜一层：一条验证点被判 FAILED 时，它的
+  失败证据点名的仓库文件（裁决的 evidence 文本、code_review 的 citations 产物、
+  修复任务的 `files_to_modify`）会与它声明的 `covers_paths` 比对；落不进范围
+  的文件会补成文件级条目。只加不减，计划文件原子写回，报告里记下
+  `covers_paths_widened`。范围宽最多多跑几条；范围窄会让不该复用的结论被复用。
+
 - **验证点的范围可以点名文件，不必只点名目录；目录吸收它里面的文件
   （`backend/verification_round_scope.py`、`backend/verification_agent.py`、
   `backend/verification_executor.py`、`backend/verification_plan_delta.py`、
