@@ -69,9 +69,10 @@ CURRENT_ROUND = 1
 #: ``covers_paths``, so the scopes differ per round — that is what makes
 #: "this round's conclusion is stale but the previous round's is not"
 #: expressible.
-COVERS_B = ("backend/b/",)
-COVERS_A = ("backend/a/",)
-COVERS_C = ("backend/c/",)
+# 2026-12-28：``covers_paths`` 只接受具体文件 —— 范围写成轮次真正量过的文件。
+COVERS_B = ("backend/b/kept.py",)
+COVERS_A = ("backend/a/touched.py",)
+COVERS_C = ("backend/c/quiet.py",)
 
 
 # ---------------------------------------------------------------------------

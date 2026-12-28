@@ -120,7 +120,8 @@ def test_placeholders_urls_and_unresolved_paths_leave_covers_empty():
 
 
 def test_prefix_normalisation_and_directory_mentions():
-    # 布局里的反斜杠 / ./ 前缀同样归一化；目录提及时直接用目录自身。
+    # 布局里的反斜杠 / ./ 前缀同样归一化；**目录提及不再写进范围**
+    # （2026-12-28：covers_paths 只接受具体文件）。
     layout = ["./backend\\harness\\mcode.py", "backend/verification/"]
     vp = {
         "id": "VP-4",
@@ -129,10 +130,11 @@ def test_prefix_normalisation_and_directory_mentions():
 
     entry = infer_covers_for_vp(vp, layout)
 
-    assert entry["covers_paths"] == ["backend/harness/mcode.py", "backend/verification"]
+    assert entry["covers_paths"] == ["backend/harness/mcode.py"]
     for prefix in entry["covers_paths"]:
         assert "\\" not in prefix
         assert not prefix.endswith("/")
+    assert "directory mentions ignored" in entry["basis"]
 
 
 def test_task_rows_extend_the_layout():
