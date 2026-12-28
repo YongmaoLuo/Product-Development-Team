@@ -40,6 +40,92 @@ def _vp(vp_id, title="t", **extra):
 
 
 # ---------------------------------------------------------------------------
+# 增量新增的 ``covers_paths``：提示词教了口径，落地时也按那个口径归一化
+# ---------------------------------------------------------------------------
+
+
+def test_the_delta_prompt_teaches_the_covers_rules() -> None:
+    """增量提示词教了 ``covers_paths`` 的口径（文件或目录、宁宽勿窄）。
+
+    增量新增的验证点自己声明范围；提示词不教这件事，模型就不写，写了也
+    可能是"目录级"的旧习惯 —— 那条新判据于是每轮都白跑一遍。
+    """
+    from verification_plan_delta import DELTA_SYSTEM_PROMPT
+
+    assert "covers_paths" in DELTA_SYSTEM_PROMPT
+    assert "尽量只指定文件" in DELTA_SYSTEM_PROMPT
+    assert "回退成目录" in DELTA_SYSTEM_PROMPT
+    assert "宁宽勿窄" in DELTA_SYSTEM_PROMPT
+    assert "以目录为准" in DELTA_SYSTEM_PROMPT
+    # 落盘闸门拒收没有范围的验证点 —— 提示词不能教相反的话。
+    assert "写成空数组 `[]`" not in DELTA_SYSTEM_PROMPT
+    assert "不要写空数组 `[]`" in DELTA_SYSTEM_PROMPT
+
+
+def test_apply_delta_normalises_and_shrinks_the_new_covers_paths() -> None:
+    """增量新增的范围落地时：归一化 + 按生效规则收缩（目录吸收里面的文件）。
+
+    原样搬运会把"同一条里并存的目录与文件"原封不动写进计划 —— 读侧于是
+    看着两条范围，实际只有一条生效。
+    """
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "新增判据",
+            "reason": "VP-001 覆盖不到它",
+            "verification_method": "code_review",
+            "expected_result": "审查对象：backend/prompts.py —— 判据",
+            "covers_paths": [
+                "backend/prompts.py",
+                "./backend/verification/",
+                "backend/verification/",
+            ],
+        }],
+        "obsolete": [{"id": "VP-001", "reason": "被新判据取代"}],
+    }, plan)
+
+    apply_delta(plan, delta, round_number=2)
+
+    added = [
+        vp for vp in plan["verification_points"]
+        if vp["id"] != "VP-001"
+    ]
+    assert len(added) == 1, plan["verification_points"]
+    # 归一化：``./`` 与尾斜杠去掉；收缩：目录吸收它里面的文件条目。
+    assert added[0]["covers_paths"] == ["backend/prompts.py", "backend/verification"]
+
+
+def test_apply_delta_absorbs_a_file_inside_the_declared_directory() -> None:
+    """增量声明的目录吸收它里面的文件条目 —— 只剩那条目录。"""
+    from verification_plan_delta import apply_delta, parse_delta_payload
+
+    plan = _plan(_vp("VP-001"))
+    delta = parse_delta_payload({
+        "add": [{
+            "title": "新增判据",
+            "reason": "VP-001 覆盖不到它",
+            "verification_method": "code_review",
+            "expected_result": "审查对象：backend/prompts.py —— 判据",
+            "covers_paths": [
+                "backend/verification/orchestrator.py",
+                "backend/verification",
+            ],
+        }],
+        "obsolete": [{"id": "VP-001", "reason": "被新判据取代"}],
+    }, plan)
+
+    apply_delta(plan, delta, round_number=2)
+
+    added = [
+        vp for vp in plan["verification_points"]
+        if vp["id"] != "VP-001"
+    ]
+    assert added[0]["covers_paths"] == ["backend/verification"]
+
+
+# ---------------------------------------------------------------------------
 # 输入采集
 # ---------------------------------------------------------------------------
 

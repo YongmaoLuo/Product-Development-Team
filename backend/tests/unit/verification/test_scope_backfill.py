@@ -8,8 +8,9 @@
 
 1. 只从 VP 文本里**明确点名**、能在 repo 布局里**唯一解析**的路径推断；
    占位符 / URL / 歧义 / 解析不到 → 不写（空保持空，安全侧）。
-2. 输出是与 ``covers_paths_for_files`` 同口径的目录前缀，过
-   ``normalise_prefix``（反斜杠、尾斜杠、``./`` 归一化）。
+2. 输出与 :func:`normalise_prefix` 同口径：**点名了文件就写那个文件**，点名
+   了目录就写那个目录（反斜杠、尾斜杠、``./`` 归一化）。文本里明确点名的
+   文件不再降级成父目录 —— 有明确证据时范围就该窄到那个文件。
 3. 已有 ``covers_paths`` 的 VP 一律不动；只新增 ``covers_paths`` 一个字段；
    幂等。
 4. 填上 covers 之后 ``may_reuse`` 对给定 changed 的真假：
@@ -73,14 +74,15 @@ def test_infer_covers_from_explicit_paths_has_auditable_basis():
     entry = infer_covers_for_vp(vp, layout)
 
     assert entry["covers_paths"] == [
-        "backend/harness",
-        "backend/routes",
-        "backend/tests/static_gates",
+        "backend/harness/mcode.py",
+        "backend/harness/runner.py",
+        "backend/routes/verification.py",
+        "backend/tests/static_gates/test_single_spawn_point.py",
     ]
     # 依据点名了「提及 → 仓库路径 → 前缀」，可逐条复核。
     assert "backend/harness/mcode.py" in entry["basis"]
     assert "backend/tests/static_gates/test_single_spawn_point.py" in entry["basis"]
-    assert "-> backend/harness" in entry["basis"]
+    assert "-> backend/harness/mcode.py" in entry["basis"]
 
 
 def test_bare_basename_resolves_only_when_unique():
@@ -92,7 +94,7 @@ def test_bare_basename_resolves_only_when_unique():
     unique_entry = infer_covers_for_vp(unique_vp, layout)
     ambiguous_entry = infer_covers_for_vp(ambiguous_vp, layout)
 
-    assert unique_entry["covers_paths"] == ["backend"]
+    assert unique_entry["covers_paths"] == ["backend/server.py"]
     assert "server.py" in unique_entry["basis"]
     # 歧义 → 拿不准，不写。
     assert ambiguous_entry["covers_paths"] == []
@@ -127,7 +129,7 @@ def test_prefix_normalisation_and_directory_mentions():
 
     entry = infer_covers_for_vp(vp, layout)
 
-    assert entry["covers_paths"] == ["backend/harness", "backend/verification"]
+    assert entry["covers_paths"] == ["backend/harness/mcode.py", "backend/verification"]
     for prefix in entry["covers_paths"]:
         assert "\\" not in prefix
         assert not prefix.endswith("/")
@@ -140,7 +142,7 @@ def test_task_rows_extend_the_layout():
 
     entry = infer_covers_for_vp(vp, layout, task_rows=tasks)
 
-    assert entry["covers_paths"] == ["backend/tests/unit"]
+    assert entry["covers_paths"] == ["backend/tests/unit/test_future.py"]
 
 
 def test_discover_repo_paths_walks_a_plain_directory(tmp_path):
@@ -202,7 +204,7 @@ def test_backfill_only_adds_covers_paths_and_respects_existing():
 
     vps = {vp["id"]: vp for vp in plan["verification_points"]}
     assert set(written) == {"VP-1"}
-    assert vps["VP-1"]["covers_paths"] == ["backend/harness"]
+    assert vps["VP-1"]["covers_paths"] == ["backend/harness/mcode.py"]
     # 已有（非空 / 空列表）一律不动 —— 连归一化都不做。
     assert vps["VP-2"]["covers_paths"] == ["backend/auth/"]
     assert vps["VP-3"]["covers_paths"] == []
@@ -241,7 +243,7 @@ def test_infer_plan_covers_only_reports_missing_keys():
     entries = infer_plan_covers(plan, layout)
 
     assert set(entries) == {"VP-1", "VP-4"}
-    assert entries["VP-1"]["covers_paths"] == ["backend/harness"]
+    assert entries["VP-1"]["covers_paths"] == ["backend/harness/mcode.py"]
     assert entries["VP-4"]["covers_paths"] == []
     assert entries["VP-4"]["basis"]
 
@@ -258,7 +260,7 @@ def _covers_after_backfill():
         "assertions": [],
     }
     entry = infer_covers_for_vp(vp, ["backend/harness/mcode.py"])
-    assert entry["covers_paths"] == ["backend/harness"]
+    assert entry["covers_paths"] == ["backend/harness/mcode.py"]
     return entry["covers_paths"]
 
 
@@ -343,7 +345,7 @@ def test_cli_outputs_basis_json_and_apply_is_idempotent(tmp_path):
     assert plan_path.read_text(encoding="utf-8") == original_plan_text
     covers = json.loads(out.read_text(encoding="utf-8"))
     assert set(covers) == {"VP-1", "VP-2"}
-    assert covers["VP-1"]["covers_paths"] == ["backend/harness"]
+    assert covers["VP-1"]["covers_paths"] == ["backend/harness/mcode.py"]
     assert "backend/harness/mcode.py" in covers["VP-1"]["basis"]
     assert covers["VP-2"]["covers_paths"] == []
     assert covers["VP-2"]["basis"]
@@ -352,7 +354,7 @@ def test_cli_outputs_basis_json_and_apply_is_idempotent(tmp_path):
     assert main(["--plan-dir", str(plan_dir), "--repo-root", str(repo), "--apply"]) == 0
     applied = json.loads(plan_path.read_text(encoding="utf-8"))
     vp1 = applied["verification_points"][0]
-    assert vp1["covers_paths"] == ["backend/harness"]
+    assert vp1["covers_paths"] == ["backend/harness/mcode.py"]
     assert vp1["priority"] == "high"
     assert "covers_paths" not in applied["verification_points"][1]
     applied_text = plan_path.read_text(encoding="utf-8")

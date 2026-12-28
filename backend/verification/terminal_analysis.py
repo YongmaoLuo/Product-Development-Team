@@ -2248,7 +2248,8 @@ class TerminalDecisionJudge:
                 '"verification_method": "<api_test|code_review|ui_validation|e2e|full_ci>", '
                 '"verification_phase": 1, "priority": "<high|medium|low>", '
                 '"expected_result": "<判据正文，一条条可判定>", '
-                '"reason": "<为什么新增它>", "covers_paths": ["<目录前缀>"]}]}}',
+                '"reason": "<为什么新增它>", '
+                '"covers_paths": ["<文件或目录前缀>"]}]}}',
             ]
         )
         return "\n".join(parts)

@@ -22,6 +22,10 @@ TDD contract — 5 条主线 + 若干补充
    之后去重且保序。
 5. ``test_shared_surface_list_matches_exact_files_and_prefixes`` — 共享面
    清单逐字固定；目录项用 ``startswith``、文件项用相等匹配。
+6. ``test_file_entry_matches_only_that_exact_file`` — 范围条目可以是**文件**：
+   精确命中那一个文件，不命中 ``.bak`` 或同名无后缀的路径。
+7. ``test_effective_covers_paths_absorbs_files_covered_by_a_directory`` —
+   **目录优先**：目录条目吸收落在它里面的文件条目（生效规则），去重保序。
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ if str(BACKEND_DIR) not in sys.path:
 from verification_round_scope import (  # noqa: E402
     SHARED_SURFACE_PREFIXES,
     covers_paths_for_files,
+    effective_covers_paths,
     is_shared_surface,
     may_reuse,
     merge_change_sets,
@@ -201,3 +206,86 @@ def test_merge_change_sets_dedups_preserving_order():
     assert merge_change_sets(("a.py", "b.py"), ("b.py", "c.py")) == ("a.py", "b.py", "c.py")
     assert merge_change_sets((), ("b.py",)) == ("b.py",)
     assert merge_change_sets() == ()
+
+
+# ---------------------------------------------------------------------------
+# 3. 文件级范围条目：精确命中 + 生效规则（目录吸收）
+# ---------------------------------------------------------------------------
+
+
+def test_file_entry_matches_only_that_exact_file():
+    """文件条目**精确命中**那一个文件；同名不同后缀 / 同名无后缀都不命中。
+
+    ``backend/prompts.py`` 是文件条目 —— 它覆盖 ``backend/prompts.py``，
+    但不覆盖 ``backend/prompts.py.bak``（备份文件是另一个文件），也不覆盖
+    ``backend/prompts``（那是另一个路径）。
+    """
+    scope = ("backend/verification/scoped.py",)
+
+    # 精确命中 → 变更集落在范围里 → 不复用。
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py",), False) is False
+    # 备份文件是另一个文件 → 不相交 → 可复用。
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py.bak",), False) is True
+    # 同名但没有那个后缀 → 另一个路径 → 可复用。
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped",), False) is True
+    # 同目录的另一个文件 → 可复用。
+    assert may_reuse("PASSED", scope, ("backend/verification/other.py",), False) is True
+
+
+def test_may_reuse_with_file_entries_follows_the_four_criteria():
+    """文件条目上，四条判据照样逐条成立。"""
+    scope = ("backend/verification/scoped.py",)
+
+    # 判据 1：上轮不是 PASSED。
+    assert may_reuse("FAILED", scope, (), False) is False
+    # 判据 2：没有范围。
+    assert may_reuse("PASSED", (), ("backend/verification/scoped.py",), False) is False
+    # 判据 3：变更集落在范围里。
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py",), False) is False
+    # 判据 4：共享面命中。
+    assert may_reuse("PASSED", scope, (), True) is False
+    # 四条全真 → 复用。
+    assert may_reuse("PASSED", scope, ("backend/other.py",), False) is True
+
+
+def test_effective_covers_paths_absorbs_files_covered_by_a_directory():
+    """**目录优先**：目录条目吸收落在它里面的文件条目。
+
+    目录已经包含里面所有文件，那条文件条目不再单独生效 —— 报告与证据里
+    也不该把它当成生效范围。
+    """
+    # 目录吸收它里面的文件。
+    assert effective_covers_paths(["backend/prompts.py", "backend/"]) == ("backend/",)
+    # 不在目录里的文件条目照旧生效（两条都在）。
+    assert effective_covers_paths(
+        ["backend/prompts.py", "backend/tests/unit/verification/"]
+    ) == ("backend/prompts.py", "backend/tests/unit/verification/")
+    # 同目录的另一个文件也在目录里 → 两条都被吸收。
+    assert effective_covers_paths(
+        ["backend/prompts.py", "backend/verification_agent.py", "backend/"]
+    ) == ("backend/",)
+
+
+def test_effective_covers_paths_dedupes_and_keeps_order():
+    """去重保序：同一条范围的两种写法折叠成一条，活着的条目保持原来的先后。"""
+    # 归一化后同一条 → 只留第一次出现的那条。
+    assert effective_covers_paths(["backend/", "backend", "backend/a.py"]) == ("backend/",)
+    # 顺序保持：先出现的排前面。
+    assert effective_covers_paths(["a/b.py", "c/d.py"]) == ("a/b.py", "c/d.py")
+    # 形状认不出来 → 空范围（fail closed），不抛异常。
+    assert effective_covers_paths({"backend": "verification"}) == ()
+    assert effective_covers_paths(None) == ()
+    assert effective_covers_paths([]) == ()
+
+
+def test_effective_covers_paths_leaves_may_reuse_semantics_unchanged():
+    """收缩前后，**并集匹配**的语义不变（被吸收的文件目录也覆盖得到）。"""
+    scope = ("backend/prompts.py", "backend/")
+    assert effective_covers_paths(scope) == ("backend/",)
+    # 目录覆盖着它里面的文件 → 变更落在范围里 → 不复用。
+    assert may_reuse("PASSED", scope, ("backend/prompts.py",), False) is False
+    # 目录里面的另一个文件同样落在范围里 → 不复用（被吸收的文件条目
+    # 不生效，但吸收它的目录照样覆盖得到）。
+    assert may_reuse("PASSED", scope, ("backend/other.py",), False) is False
+    # 目录外面的文件 → 不相交 → 可复用。
+    assert may_reuse("PASSED", scope, ("frontend/app.py",), False) is True

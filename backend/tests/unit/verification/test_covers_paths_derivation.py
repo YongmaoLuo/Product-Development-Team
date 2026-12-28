@@ -297,6 +297,70 @@ def test_authored_paths_survive_when_nothing_derivable():
     assert result[0]["covers_paths"] == ["frontend/src"]
 
 
+def test_authored_file_entry_is_preserved():
+    """作者声明的**文件**条目被保留 —— 不降级成父目录。
+
+    范围条目既可以是目录也可以是文件：文件条目只覆盖那一个文件。
+    """
+    plan = [
+        {
+            "id": "VP-001",
+            "source_task_ids": ["3"],
+            "covers_paths": ["backend/prompts.py"],
+        }
+    ]
+    tasks = [
+        {
+            "id": "3",
+            "files_to_modify": ["backend/verification/orchestrator.py"],
+        }
+    ]
+
+    result = _attach_covers_paths(plan, tasks)
+
+    assert result[0]["covers_paths"] == ["backend/prompts.py"]
+    assert "backend/verification" not in result[0]["covers_paths"]
+
+
+def test_authored_directory_absorbs_the_file_inside_it():
+    """作者同时声明目录与它里面的文件 → 入库只剩那条目录。
+
+    生效规则是**目录优先**：目录已经包含里面所有文件，那条文件条目不再
+    单独生效 —— 报告与证据里也不该把它当成生效范围。
+    """
+    plan = [
+        {
+            "id": "VP-001",
+            "covers_paths": [
+                "backend/verification/orchestrator.py",
+                "backend/verification",
+            ],
+        }
+    ]
+
+    result = _attach_covers_paths(plan, [])
+
+    assert result[0]["covers_paths"] == ["backend/verification"]
+
+
+def test_authored_missing_file_path_is_widened_to_its_parent_directory(tmp_path):
+    """作者声明了一个**不存在**的文件路径 → 降级到它所在的目录。
+
+    范围猜错的代价只是多跑几条；把整份计划拒掉的代价是这一轮白跑。
+    """
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+
+    result = _attach_covers_paths(
+        [{"id": "VP-001", "covers_paths": ["backend/never_created.py"]}],
+        [],
+        strict=True,
+        project_root=repo,
+    )
+
+    assert result[0]["covers_paths"] == ["backend"]
+
+
 def test_authored_paths_win_over_derived():
     """同时有声明的 ``covers_paths`` 与 ``source_task_ids`` → 声明胜出。
 
@@ -659,10 +723,13 @@ def test_generation_never_reads_covers_back_from_the_historical_plan(tmp_path):
 
 
 def test_system_prompt_requires_authored_covers_paths():
-    """规划提示词要求每条验证点声明 ``covers_paths``（目录级，宁宽勿窄）。
+    """规划提示词要求每条验证点声明 ``covers_paths``（宁宽勿窄）。
 
     提示词是这条链路的**生产入口**：范围的第一来源是验证点自己声明的
-    文件夹，提示词必须把它说清楚 —— 包括"不再是被覆盖的字段"。
+    路径，提示词必须把它说清楚 —— 包括"不再是被覆盖的字段"。
+
+    范围条目既可以是文件也可以是目录：提示词要教会模型**先列文件、再补
+    目录**这两步，以及"实在判断不了才回退成目录"。
     """
     from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
 
@@ -671,8 +738,37 @@ def test_system_prompt_requires_authored_covers_paths():
     # 旧口径（"不是你写的字段 / 你写了也会被覆盖"）必须不在提示词里。
     assert "`covers_paths` 不是你写的字段" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     assert "你写了也会" not in VERIFICATION_PLAN_SYSTEM_PROMPT
+    # 旧口径（"只准目录、不准具体文件"）也必须不在提示词里。
+    assert "不是具体文件" not in VERIFICATION_PLAN_SYSTEM_PROMPT
     # 输出格式模板里也要有那个字段 —— 模型才知道要写它。
     assert '"covers_paths"' in VERIFICATION_PLAN_SYSTEM_PROMPT
+
+
+def test_system_prompt_teaches_the_two_step_file_first_rule():
+    """提示词教的是**两步法**：先列文件，再补目录；判断不了才回退成目录。"""
+    from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
+
+    # 两步法与"先文件后目录"的口径。
+    assert "两步法" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "尽量只指定文件" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "回退成目录" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    # 文件路径必须逐字来自材料（存在性校验会拒掉编造的路径）。
+    assert "逐字来自本次材料" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    # 目录优先：同一条里目录与它里面的文件并存时以目录为准。
+    assert "以目录为准" in VERIFICATION_PLAN_SYSTEM_PROMPT
+    # 旧口径（"找不到范围写空数组"）与落盘闸门冲突，必须不在提示词里。
+    assert "确实找不到范围时 `covers_paths` 写成空数组" not in VERIFICATION_PLAN_SYSTEM_PROMPT
+    assert "不要写空数组 `[]`" in VERIFICATION_PLAN_SYSTEM_PROMPT
+
+
+def test_system_prompt_example_shows_a_file_and_a_directory():
+    """输出格式模板里的示例是**文件 + 目录并存**的形状（两步法的写法）。"""
+    from prompts import VERIFICATION_PLAN_SYSTEM_PROMPT
+
+    assert (
+        '"covers_paths": ["backend/prompts.py", "backend/tests/unit/verification/"]'
+        in VERIFICATION_PLAN_SYSTEM_PROMPT
+    )
 
 
 # ---------------------------------------------------------------------------

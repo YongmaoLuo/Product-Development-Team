@@ -249,6 +249,97 @@ def test_groups_are_ordered_by_first_member_position():
 
 
 # ---------------------------------------------------------------------------
+# 覆盖面是**文件**条目时（范围条目既可以是目录也可以是文件）
+# ---------------------------------------------------------------------------
+
+
+def test_same_file_entry_forms_group():
+    """同一个**文件**条目 + 方法相同 + 标题相似 → 一个组。
+
+    文件条目的覆盖面归一化后就是那个文件本身（不是它的父目录）——
+    两条验证点验的是同一个文件，就是同一件事被写了两遍。
+    """
+    points = [
+        {
+            "id": "VP-060",
+            "title": "验证登录流程",
+            "covers_paths": ["backend/auth/token.py"],
+            "verification_method": "api_test",
+        },
+        {
+            "id": "VP-061",
+            "title": "登录流程验证",
+            "covers_paths": ["backend/auth/token.py"],
+            "verification_method": "api_test",
+        },
+    ]
+
+    groups = detect_duplicate_points(points)
+
+    assert len(groups) == 1
+    assert groups[0]["member_ids"] == ["VP-060", "VP-061"]
+    assert groups[0]["reason"] == (
+        "same_covers_and_method: covers_paths=['backend/auth/token.py'] "
+        "method=api_test"
+    )
+
+
+def test_sibling_files_in_the_same_directory_are_not_a_clear_conflict():
+    """同一个父目录下的两个**文件**条目 → 不是"明显冲突"（R5 例外不触发）。
+
+    文件条目的父目录就是它所在的目录 —— 两个文件住在同一个父目录里，
+    与"同父目录的兄弟目录"同口径：同一片代码里的两个模块，不是两件
+    明显不同的事。
+    """
+    points = [
+        {
+            "id": "VP-062",
+            "title": "验证登录流程",
+            "covers_paths": ["backend/auth/token.py"],
+            "verification_method": "api_test",
+            "ci_entry": "pytest a",
+        },
+        {
+            "id": "VP-063",
+            "title": "验证刷新令牌",
+            "covers_paths": ["backend/auth/refresh.py"],
+            "verification_method": "api_test",
+            "ci_entry": "pytest a",
+        },
+    ]
+
+    groups = detect_duplicate_points(points)
+
+    assert [group["member_ids"] for group in groups] == [["VP-062", "VP-063"]]
+
+
+def test_files_in_different_directories_trigger_the_r5_exception():
+    """不同目录下的**文件**条目 → 明显冲突 → R5 例外触发（不判重）。
+
+    命令相同但两条验证的是两片完全不同的代码，标题也不同 ——
+    那不是同一件事。
+    """
+    points = [
+        {
+            "id": "VP-064",
+            "title": "验证登录流程",
+            "covers_paths": ["backend/auth/token.py"],
+            "verification_method": "api_test",
+            "ci_entry": "pytest a",
+        },
+        {
+            "id": "VP-065",
+            "title": "验证前端渲染",
+            "covers_paths": ["frontend/src/app.py"],
+            "verification_method": "api_test",
+            "ci_entry": "pytest a",
+        },
+    ]
+
+    assert detect_duplicate_points(points) == []
+
+
+# ---------------------------------------------------------------------------
 # normalize_title
 # ---------------------------------------------------------------------------
 

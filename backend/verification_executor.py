@@ -161,6 +161,7 @@ from verification_round_scope import (
     changed_files,
     covers_missing_reason,
     current_head_sha,
+    effective_covers_paths,
     is_shared_surface,
     legacy_round_instances,
     load_round_instances,
@@ -168,7 +169,6 @@ from verification_round_scope import (
     instance_of_verdict,
     may_reuse,
     merge_change_sets,
-    normalise_prefix,
     previous_round_instance,
 )
 # 血统：候选实例的 commit 与当前 HEAD 没有共同祖先 = **错误状态**，不是
@@ -5223,8 +5223,9 @@ class VerificationExecutor(BaseExecutor):
         prefixes.extend(
             _prefix_list(self._disk_plan_covers_paths().get(str(vp_id)))
         )
-        normalised = normalise_prefix(prefixes)
-        return normalised if isinstance(normalised, tuple) else (normalised,)
+        # 三个来源并起来之后按**生效规则**收缩（目录吸收它里面的文件条目）：
+        # 被吸收的文件条目不单独生效，报告与证据里也不该把它当成生效范围。
+        return effective_covers_paths(prefixes)
 
     def _covers_missing_reason_for_vp(
         self,

@@ -274,8 +274,8 @@ def test_fill_covers_paths_from_text_fills_empty_only(tmp_path):
     )
 
     assert written == 2, written
-    assert points[0]["covers_paths"] == ["backend/harness"]
-    assert points[1]["covers_paths"] == ["backend/harness"]
+    assert points[0]["covers_paths"] == ["backend/harness/mcode.py"]
+    assert points[1]["covers_paths"] == ["backend/harness/mcode.py"]
     # 已有非空范围：文本推断不碰它。
     assert points[2]["covers_paths"] == ["frontend/src"]
 
@@ -314,38 +314,34 @@ def test_legal_prefix_survives_the_strict_check():
 # ---------------------------------------------------------------------------
 
 
-def test_authored_covers_pointing_at_a_missing_path_is_rejected(tmp_path):
-    """声明的范围指向树内不存在的路径 → 判为非法（与越界路径同一条路）。
+def test_authored_covers_pointing_at_a_missing_path_is_widened_to_its_ancestor(tmp_path):
+    """声明的范围指向树内不存在的路径 → **降级**到它最近的已存在祖先目录。
 
-    这样的范围永远匹配不上任何变更路径 —— 它等于"没有范围"，只是**看
-    起来像**声明过。生成端与既有的绝对路径 / 越界路径拒绝一致：不落盘。
+    范围偏宽的代价只是多跑几条；范围偏窄或写错的代价是**本不该复用的结论被
+    复用** —— 那才是错的方向。所以"作者写错了一个文件名"不再整份卡掉计划，
+    而是放宽成那条路径所在的目录（并记一条 warning）。
 
     树里**认识**这个区域（``backend/`` 在），所以"这条路径在不在树里"答得
-    出来 —— 答出来是"不在" → 非法。
+    出来 —— 答出来是"不在"，而它最近的已存在祖先目录（``backend``）就在树
+    里 → 降级到那个目录。
     """
     repo = tmp_path / "repo"
     (repo / "backend" / "harness").mkdir(parents=True)
 
-    with pytest.raises(CoversPathsContractError) as excinfo:
-        _authored_covers_paths(
-            ["backend/definitely_not_a_dir_zzz"], strict=True, project_root=repo,
-        )
-
-    assert "definitely_not_a_dir_zzz" in str(excinfo.value), excinfo.value
+    assert _authored_covers_paths(
+        ["backend/definitely_not_a_dir_zzz"], strict=True, project_root=repo,
+    ) == ["backend"]
 
 
-def test_authored_covers_missing_path_is_rejected_without_an_explicit_root():
-    """调用方没给树根 → 用本模块所在的项目根，判定照旧成立。
+def test_authored_covers_missing_path_is_widened_without_an_explicit_root():
+    """调用方没给树根 → 用本模块所在的项目根，降级照旧成立。
 
     兜底树根取自模块自身的位置（进程就跑在这棵树上），不是"当前工作目录"
     —— 后者可能是任何地方。
     """
-    with pytest.raises(CoversPathsContractError) as excinfo:
-        _authored_covers_paths(
-            ["backend/definitely_not_a_dir_zzz"], strict=True,
-        )
-
-    assert "definitely_not_a_dir_zzz" in str(excinfo.value), excinfo.value
+    assert _authored_covers_paths(
+        ["backend/definitely_not_a_dir_zzz"], strict=True,
+    ) == ["backend"]
 
 
 def test_authored_covers_in_an_unknown_area_is_not_judged(tmp_path):
@@ -366,16 +362,54 @@ def test_authored_covers_in_an_unknown_area_is_not_judged(tmp_path):
     ) == ["frontend/src"]
 
 
-def test_generation_rejects_a_missing_covers_path_before_persist(tmp_path):
-    """作者声明了不存在的路径 → **持久化前**拒绝，计划不落盘。"""
+def test_authored_covers_at_the_repository_root_is_kept_as_authored(tmp_path):
+    """仓库**根**下的文件没有祖先目录可降级 → 原样保留（不判非法）。
+
+    仓库根不是一条范围（没有前缀的条目匹配不上任何路径），所以顶层文件
+    没有"就近放宽"的地方可去 —— 答不出"它该落在哪"，就不替它猜。
+    """
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+
+    assert _authored_covers_paths(
+        ["README.md"], strict=True, project_root=repo,
+    ) == ["README.md"]
+
+
+def test_authored_covers_still_refused_when_no_ancestor_directory_exists(tmp_path):
+    """连祖先**目录**都不存在、而区域又是"已知"的 → 仍然判非法。
+
+    降级需要一条能落脚的祖先目录。没有它就答不出"这条范围该落在哪"，
+    于是保留原来的判定（fail closed）：区域已知却答不出路径在不在树里，
+    那是计划缺陷，不该被悄悄放宽成别的东西。
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    # ``backend`` 在树里，但它**不是目录** —— 踩不到"祖先目录"这一条。
+    (repo / "backend").write_text("x", encoding="utf-8")
+
+    with pytest.raises(CoversPathsContractError) as excinfo:
+        _authored_covers_paths(
+            ["backend/never_created.py"], strict=True, project_root=repo,
+        )
+
+    assert "never_created.py" in str(excinfo.value), excinfo.value
+
+
+def test_generation_widens_a_missing_covers_path_instead_of_rejecting(tmp_path):
+    """作者声明了不存在的路径 → **降级**后落盘（计划不再被拒）。
+
+    降级后的范围是那条路径最近的已存在祖先目录 —— 宽的那一侧。范围猜错的
+    代价只是多跑几条；把整份计划拒掉的代价是这一轮白跑。
+    """
     agent, plan_dir = _make_agent(
         tmp_path, _llm_vp(covers_paths=["backend/definitely_not_a_dir_zzz"]),
         project_files=("backend/harness/mcode.py",),
     )
 
-    with pytest.raises(CoversPathsContractError):
-        agent.generate_verification_plan(retry_llm=1)
+    plan = agent.generate_verification_plan(retry_llm=1)
 
-    assert not (plan_dir / "verification_plan.json").exists(), (
-        "拒绝落盘的计划不许在盘上留一份"
+    assert plan["verification_points"][0]["covers_paths"] == ["backend"]
+    assert (plan_dir / "verification_plan.json").exists(), (
+        "降级后的计划应当落盘"
     )

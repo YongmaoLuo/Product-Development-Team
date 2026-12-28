@@ -79,6 +79,9 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set
 
 from utils import atomic_io
 from verification_phases import PHASE_CORE, PHASE_FINAL_GATE
+# 范围的口径只有这一份：增量新增的 ``covers_paths`` 与生成侧走同一个归一化
+# 与"生效规则"（目录条目吸收落在它里面的文件条目），两边不会分叉。
+from verification_round_scope import effective_covers_paths, normalise_prefix
 
 #: 已废弃 VP 的标记字段（执行器据此跳过，不进任何统计桶）。
 OBSOLETE_FIELD = "obsolete"
@@ -1000,6 +1003,21 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
     文件；点不到名（或点名了本轮根本没改的文件）的 `code_review`，它连 id
     都拿不到。
 
+12. **新增的验证点要声明 `covers_paths`**（它管的仓库路径）。每个条目可以是
+    **具体文件**（例如 `backend/prompts.py`）或**目录**（例如
+    `backend/verification/`）：文件条目只覆盖那一个文件，目录条目覆盖该目录
+    及其下面的所有文件。
+
+    - **两步法**：先列**能确定的具体文件**，再把**无法定位到文件的部分**用
+      目录补上。**尽量只指定文件，不指定目录**；实在无法判断才回退成目录。
+    - 文件路径必须**逐字来自本次材料**（本轮新增任务的 `files_to_modify`，
+      或 PRD / 架构设计 / 测试设计文档里点名的路径），**不得编造**。
+    - **宁宽勿窄**：范围宽最多多跑几条，范围窄或写错会让不该复用的结论被
+      复用。不确定时宁可写目录（宽）也不要写一个可能错的文件（窄）。
+    - 同一条验证点里目录与它里面的文件并存时**以目录为准**（目录已经包含
+      里面所有文件）。
+    - 每个验证点至少一条范围，**不要写空数组 `[]`**。
+
 输出必须是**纯 JSON**（不要 markdown 代码块）：
 
 {{
@@ -1023,7 +1041,8 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
         {{"name": "状态码", "status": 200}},
         {{"name": "响应类型是 JSON", "header": "content-type", "contains": "json"}}
       ],
-      "ci_entry": "bash scripts/ci_gate.sh"   // full_ci 必填
+      "ci_entry": "bash scripts/ci_gate.sh",   // full_ci 必填
+      "covers_paths": ["backend/prompts.py", "backend/verification/"]  // 新增必填：文件或目录，宁宽勿窄
     }}
   ],
   "obsolete": [
@@ -1392,8 +1411,20 @@ def apply_delta(
         }
         # 2026-10-14: 判据载荷原样透传。见 ADD_THROUGH_FIELDS。
         for key in ADD_THROUGH_FIELDS:
-            if key in item:
-                vp[key] = item[key]
+            if key not in item:
+                continue
+            if key == "covers_paths":
+                # 范围不原样搬运：与生成侧同一口径 —— 先归一化，再按生效
+                # 规则收缩（目录条目吸收落在它里面的文件条目）。原样搬运
+                # 会把同一条里并存的目录与文件原封不动写进计划，读侧于是
+                # 看着两条范围，实际只有一条生效。
+                raw_covers = item[key]
+                if isinstance(raw_covers, (list, tuple, str)):
+                    vp[key] = list(
+                        effective_covers_paths(normalise_prefix(raw_covers))
+                    )
+                    continue
+            vp[key] = item[key]
         # 2026-10-24（VP-031）：**先看定义，再发号**。
         #
         # 以前是"先发号、再由护栏整条丢掉"。于是分配账本上留下了一个没有
