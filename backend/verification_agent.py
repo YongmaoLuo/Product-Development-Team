@@ -67,10 +67,16 @@ from coding_tool import (
 # chunk's session id across the restart, the same way the executor's
 # per-task sessions do (``agent._make_task_session``).
 from plan_sessions import (
+    KEY_MERGE_AUDIT,
+    KEY_VERIFICATION_PLANNING,
     persisted_session,
     persist_session,
     save_session_id,
     stable_session_id,
+)
+from dispatch_sessions import (
+    finish_dispatch,
+    open_dispatch_session,
 )
 # 2026-12-12: the exhaustion signal is imported from its own home rather
 # than through ``coding_tool``'s re-exports, so the type this module
@@ -9758,12 +9764,31 @@ class Orchestrator:
         # 所以在循环外探测一次即可（几十次 stat）。缺失的关卡进与「服务引用
         # 违规」「api_test 断言不合规」同一条重生成回路。
         _gate_entries = detect_full_gate_entries(self.project_dir)
+        # 2026-12-29: the planning call now runs in a session that is
+        # pinned and recorded **before** the dispatch goes out, and the
+        # planning is marked in flight until it reaches its end.  Before
+        # this the call passed no session at all: an interrupted
+        # planning lost the whole question, and the next attempt asked
+        # it again from nothing.
+        #
+        # The key is per plan, and the marker is what tells the next
+        # process "this planning was cut off": a planning that
+        # **finished** leaves no record, so a later regeneration is a
+        # fresh conversation (the "显式重新生成" rule) rather than a
+        # continuation of the previous one.
+        planning_session = open_dispatch_session(
+            self.plan_dir,
+            key=KEY_VERIFICATION_PLANNING,
+            kind="verification_planning",
+            anchor="为这个计划生成验证计划",
+        )
         for attempt in range(retry_llm):
             try:
                 plan_data = self._query_with_heartbeat(
                     prompt=prompt,
                     system_instruction=VERIFICATION_PLAN_SYSTEM_PROMPT,
                     phase="planning",
+                    session=planning_session,
                 )
 
                 # Validate structure
@@ -10105,6 +10130,15 @@ class Orchestrator:
 
                 # Save plan
                 self._persist_verification_plan(plan_data)
+
+                # 2026-12-29: the plan is on disk, so the planning
+                # reached its end — it is no longer in flight.  Clearing
+                # the record is what makes a later regeneration a fresh
+                # conversation rather than a continuation of this one.
+                finish_dispatch(
+                    self.plan_dir, KEY_VERIFICATION_PLANNING,
+                    planning_session,
+                )
 
                 # NOTE: legacy double-write to
                 # ``plan_dir/project/verification_plan.json`` was removed
@@ -24543,6 +24577,26 @@ class Orchestrator:
 
         flagged_paths = [item.path for item in audit.flagged]
         last_error = ""
+        # 2026-12-29: the auditor now runs in a session that is pinned
+        # and recorded **before** the dispatch goes out, and the audit is
+        # marked in flight until it reaches its end.  Before this the
+        # call passed no session: an audit that was cut off mid-answer
+        # lost the whole review, and the next attempt asked it again
+        # from nothing.
+        #
+        # The key names **this merge**: two merges are two subjects, and
+        # a conversation that carried one merge's review must not carry
+        # another's.  The marker is what tells the next process "this
+        # audit was cut off" — an audit that **finished** leaves no
+        # record, so the next one starts a fresh conversation.
+        audit_session = open_dispatch_session(
+            self.plan_dir,
+            key="{}:{}".format(
+                KEY_MERGE_AUDIT, str(getattr(audit, "merge_sha", "") or ""),
+            ),
+            kind="merge_audit",
+            anchor="审查这个合并提交里被标记的改动",
+        )
         for attempt in range(max(1, merge_audit.MAX_REVIEW_ATTEMPTS)):
             ask = prompt if attempt == 0 else (
                 prompt + merge_audit.retry_hint(last_error)
@@ -24552,6 +24606,7 @@ class Orchestrator:
                     ask,
                     system_instruction=merge_audit.REVIEW_SYSTEM_PROMPT,
                     phase="merge_audit",
+                    session=audit_session,
                     **self._merge_audit_tool_kwargs(),
                 )
             except Exception as exc:  # noqa: BLE001 — no answer is no verdict
@@ -24568,6 +24623,17 @@ class Orchestrator:
                 response, flagged_paths,
             )
             if verdict is not None:
+                # 2026-12-29: the audit reached its end — it is no
+                # longer in flight, so the next process must not mistake
+                # it for an interrupted one.
+                finish_dispatch(
+                    self.plan_dir,
+                    "{}:{}".format(
+                        KEY_MERGE_AUDIT,
+                        str(getattr(audit, "merge_sha", "") or ""),
+                    ),
+                    audit_session,
+                )
                 return verdict, ""
             last_error = error
             logger.warning(

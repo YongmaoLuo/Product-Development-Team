@@ -1013,6 +1013,21 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **Every sub-agent dispatch records its session before it goes out, and a
+  restart continues it instead of starting over (`backend/dispatch_sessions.py`,
+  `backend/restart_scan.py`, `backend/verification_agent.py`,
+  `backend/plan_sessions.py`, `backend/repair_generator.py`,
+  `backend/postprocess/conflict_resolve.py`).**
+  A planning call or audit cut off mid-answer left nothing on disk: the next
+  attempt asked the whole question again from nothing. The verification
+  planning and merge-audit dispatches now pin a session and write it down
+  **before** the dispatch, keep an in-flight record until the answer is
+  consumed, and clear it once the work reaches its end — a restart finds the
+  interrupted agent in the restart scan and continues the same conversation,
+  while a finished one leaves no record. The conflict resolver keys its
+  session per merge, and the repair command-fill sub-dispatch has a key of
+  its own.
+
 - **A round that never ran leaves no round instance behind — and the reuse
   judgement reads the round that really ran (`backend/verification_loop.py`,
   `backend/verification_round_scope.py`, `backend/verification_executor.py`,

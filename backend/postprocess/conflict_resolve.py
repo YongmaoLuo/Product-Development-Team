@@ -338,6 +338,42 @@ class MergeConflictResolver:
         self._plan_dir.mkdir(parents=True, exist_ok=True)
 
         agent: Any = None
+        # 2026-12-29: the resolution agent now runs in a session that is
+        # pinned and recorded **before** the dispatch goes out, and the
+        # resolution is marked in flight until it reaches its end.
+        # Before this the call passed no session at all: an agent that
+        # was cut off mid-resolution lost everything it had read, and
+        # the next attempt started from nothing.
+        #
+        # The imports are lazy on purpose — this module is import-light
+        # and the finishing package must not drag the whole tool stack
+        # into import time (see ``_default_agent_factory``).
+        from coding_tool import query_in_session
+        from dispatch_sessions import (
+            finish_dispatch,
+            open_dispatch_session,
+        )
+        from plan_sessions import KEY_POSTPROCESS_CONFLICT
+
+        # The key names **this conflict**, not the plan.  A plan can
+        # have several conflicts to resolve, and a session that carried
+        # one conflict's context must not carry another's: the second
+        # conflict would be asked inside the first one's conversation.
+        # The merge head is the conflict's identity (the same idea the
+        # merge audit uses for its per-merge keys); the requirement-book
+        # entry's id is the fallback for a conflict whose merge head
+        # could not be read.
+        conflict_id = str(merge_head or "").strip() or str(
+            _field(item, "id") or ""
+        ).strip() or "unknown"
+        conflict_key = "{}:{}".format(KEY_POSTPROCESS_CONFLICT, conflict_id)
+
+        resolution_session = open_dispatch_session(
+            self._plan_dir,
+            key=conflict_key,
+            kind="postprocess_conflict",
+            anchor="解决合并冲突 {}".format(conflict_id),
+        )
         for attempt in range(1, attempts + 1):
             result.attempts = attempt
             brief = build_brief(
@@ -351,7 +387,9 @@ class MergeConflictResolver:
             try:
                 if agent is None:
                     agent = self._agent_factory(root)
-                output = agent.query(brief, timeout=timeout)
+                output = query_in_session(
+                    agent, resolution_session, brief, timeout=timeout,
+                )
             except Exception as exc:  # noqa: BLE001 — reported, never raised
                 result.errors.append(
                     f"attempt {attempt}: the resolution agent failed: {exc}"
@@ -371,6 +409,13 @@ class MergeConflictResolver:
             result.verification = verification
             if _verification_passed(verification):
                 result.resolved = True
+                # 2026-12-29: the conflict is resolved, so the agent's
+                # work reached its end — it must not look interrupted to
+                # the next process.
+                finish_dispatch(
+                    self._plan_dir, conflict_key,
+                    resolution_session,
+                )
                 break
             result.errors.append(
                 f"attempt {attempt}: the merge did not complete "

@@ -81,11 +81,16 @@ from typing import (
 
 from coding_tool import CodingTool, JsonSession, query_json_in_session
 from config_paths import PROJECT_ROOT, resolve_config_dir
+from dispatch_sessions import (
+    finish_dispatch,
+    mark_dispatch_running,
+    open_dispatch_session,
+)
 # ``stable_session_id`` is re-exported from ``plan_sessions`` rather than
 # defined here: the id belongs to the session, and the task-execution
 # path needs it without importing this module's verification stack. The
 # name stays importable from here for the callers that already use it.
-from plan_sessions import stable_session_id
+from plan_sessions import KEY_REPAIR_COMMAND_FILL, stable_session_id
 from test_command_quality import (
     check_falsifiable,
     covers_failing_cases,
@@ -168,28 +173,46 @@ def repair_content_session(plan_dir: Path) -> JsonSession:
     step — the same id every time, so two processes that both start
     this step for this plan land in the same session rather than in
     two.
+
+    2026-12-29 — the id is now recorded **before** the dispatch goes
+    out, and the dispatch is marked in flight until it finishes.  The
+    old order (record after the dispatch returns) meant an interrupted
+    dispatch left nothing behind: the sidecar had no id, so the next
+    round started a fresh conversation and the context the interrupted
+    round had built was paid for twice.
+
+    The two records answer different questions and both are needed:
+
+    * the **in-flight** record says "a repair-content dispatch is
+      running" — it is removed when the dispatch finishes, so what
+      survives a restart is exactly the dispatch that was cut off;
+    * the **session** record says "this is the plan's repair-content
+      conversation" — it survives on purpose, because the rounds are
+      meant to continue one conversation.
+
+    So a restart resumes the interrupted dispatch (the in-flight record
+    wins), and a round that starts with nothing in flight continues the
+    plan's conversation (the session record).
     """
     key = str(Path(plan_dir).resolve())
     session = _REPAIR_CONTENT_SESSIONS.get(key)
     if session is None:
-        persisted = None
-        try:
-            from plan_sessions import load_session_id
-            persisted = load_session_id(
-                plan_dir, _REPAIR_CONTENT_SESSION_KEY,
-            )
-        except Exception:  # noqa: BLE001 — a missing sidecar is not an error
-            persisted = None
-        if persisted:
-            # The session exists (or did): re-open it rather than
-            # creating a new one under the derived id.
-            session = JsonSession(persisted)
-        else:
-            session = JsonSession(
-                pinned_session_id=stable_session_id(
-                    Path(plan_dir).name, _REPAIR_CONTENT_SESSION_KEY,
-                )
-            )
+        session = open_dispatch_session(
+            plan_dir,
+            key=_REPAIR_CONTENT_SESSION_KEY,
+            kind="repair_content",
+            # The repair-content conversation is meant to span rounds,
+            # so a round that starts with nothing in flight continues
+            # the plan's conversation rather than starting a new one.
+            resume_from=_REPAIR_CONTENT_SESSION_KEY,
+            # The id is derived from the plan and the step, on purpose:
+            # two processes that both start this step for this plan
+            # have to land in the same session.
+            pinned_id=stable_session_id(
+                Path(plan_dir).name, _REPAIR_CONTENT_SESSION_KEY,
+            ),
+            anchor="为这个计划的失败验证点生成修复内容",
+        )
         _REPAIR_CONTENT_SESSIONS[key] = session
     return session
 
@@ -211,6 +234,25 @@ def persist_repair_content_session(plan_dir: Path, session: JsonSession) -> None
             f"for {Path(plan_dir).name}; the next round will start a "
             f"fresh session"
         )
+
+
+def finish_repair_content_dispatch(plan_dir: Path, session: JsonSession) -> None:
+    """The repair-content dispatch reached its end: it is no longer in
+    flight.
+
+    2026-12-29.  The in-flight record is what tells the next process
+    "this dispatch was cut off"; leaving it behind after a dispatch
+    that *finished* would make the next round believe an agent was
+    interrupted when it was not.
+    """
+    try:
+        from dispatch_sessions import finish_dispatch
+        finish_dispatch(
+            plan_dir, _REPAIR_CONTENT_SESSION_KEY, session,
+            record_key=_REPAIR_CONTENT_SESSION_KEY,
+        )
+    except Exception:  # noqa: BLE001 — persistence is an optimisation
+        pass
 
 
 def _clamp_for_prompt(text: Any, limit: int = _MAX_REPAIR_PROMPT_CHARS,
@@ -2112,7 +2154,31 @@ class RepairTaskGenerator:
         # the model is correcting its own answer rather than re-rolling
         # it. That holds for the batch, not per point: the call covers
         # every outstanding point at once, and the loop is what repeats.
-        session = JsonSession()
+        #
+        # 2026-12-29: this is a **separate** operation from the
+        # repair-content call above — it runs after that call's answer
+        # has landed and that call's in-flight record has been cleared —
+        # so it needs a record of its own.  Without one, a process
+        # killed during this dispatch leaves nothing on disk: there is
+        # no in-flight record naming it, and the next round re-asks the
+        # whole question.
+        #
+        # The key is per plan, like the repair-content conversation it
+        # belongs to: an interrupted fill is continued by the next
+        # round, and a fill that finished leaves no record, so the next
+        # one opens a fresh conversation.  A per-round key would be
+        # tidier but would leave a record nobody can ever clear — the
+        # round it belonged to is gone — and a record that can never be
+        # cleared is a permanent false "interrupted" report.
+        session = open_dispatch_session(
+            self.plan_dir,
+            key=KEY_REPAIR_COMMAND_FILL,
+            kind="repair_command_fill",
+            anchor="为这些修复点补上验收命令",
+        )
+        #: A dispatch that failed is not the operation reaching its end,
+        #: so its record stays and the next round continues it.
+        dispatch_failed = False
 
         for attempt in range(1, self.MAX_TEST_COMMAND_FILL_ATTEMPTS + 1):
             pending: List[Dict[str, Any]] = []
@@ -2164,6 +2230,7 @@ class RepairTaskGenerator:
                 # whatever they had (nothing) and the assembler labels
                 # them; losing the fill loop is strictly better than
                 # losing the round.
+                dispatch_failed = True
                 print(
                     f"[Repair] test_command fill attempt "
                     f"{attempt}/{self.MAX_TEST_COMMAND_FILL_ATTEMPTS} "
@@ -2216,6 +2283,15 @@ class RepairTaskGenerator:
                 f"{self.MAX_TEST_COMMAND_FILL_ATTEMPTS} fill attempt(s) "
                 f"for {len(reasons)} VP(s); the assembler will label them "
                 f"by category"
+            )
+        if not dispatch_failed:
+            # 2026-12-29: the fill reached its end — every attempt
+            # either answered or was skipped — so it is no longer in
+            # flight.  A dispatch that *failed* keeps its record, so
+            # the next round continues the same conversation instead of
+            # asking the whole question again.
+            finish_dispatch(
+                self.plan_dir, KEY_REPAIR_COMMAND_FILL, session,
             )
         return filled
 
@@ -4586,6 +4662,15 @@ class _RepairContentGeneratorMixin:
         # not: a call that died after dispatching still leaves behind a
         # session that exists and is worth re-asking in.
         session = repair_content_session(self.plan_dir)
+        # 2026-12-29 — mark the dispatch in flight with the id it is
+        # really running under.  ``repair_content_session`` records the
+        # id when it first creates the handle; this re-marks it with the
+        # live id, so a round that follows another round in the same
+        # process is marked too.
+        mark_dispatch_running(
+            self.plan_dir, _REPAIR_CONTENT_SESSION_KEY, session,
+            kind="repair_content",
+        )
         try:
             response = query_json_in_session(
                 self.coding_tool,
@@ -4616,7 +4701,16 @@ class _RepairContentGeneratorMixin:
         # 2026-10-22 — record the session id in the plan's sidecar so a
         # ``/start`` in another process can re-open this conversation
         # instead of paying for the whole context again.
+        #
+        # 2026-12-29 — the id was already recorded **before** the
+        # dispatch went out (see ``repair_content_session``), so a
+        # dispatch that was cut off leaves a session behind.  This call
+        # records the id the dispatch *really* used (a provider
+        # fallback may have switched it) and clears the in-flight
+        # record: the dispatch finished, so it must not look interrupted
+        # to the next process.
         persist_repair_content_session(self.plan_dir, session)
+        finish_repair_content_dispatch(self.plan_dir, session)
         # 2026-12-05 — observability, before the parse. The raw reply is
         # written FIRST and unconditionally: a parse that raises, or a
         # reply that leaves nothing usable, is exactly the case the file
