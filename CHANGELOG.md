@@ -12,6 +12,40 @@ and this project adheres to
 
 ### Added
 
+- **The framework map may no longer cite a module the product does not run
+  (`scripts/generate_framework_map.py`,
+  `docs/framework-map/annotations.json`).**
+  The map's `ver-round` node described a verification round as "first pass
+  + one recheck" and pointed at `backend/verification_orchestrator.py` — a
+  module that is still on disk, still has the right line on it, and that
+  nothing imports any more. The pointer was *valid*, so every check the
+  generator made passed; the map was describing a program that does not
+  exist.
+  **A citation is now checked twice over.** `citation` still proves that
+  the file, the line and the anchor still agree — that is the drift check.
+  A second, independent step (`check_annotation_reachability`) reads the
+  `backend/` import graph with `ast` — it parses the sources, it never
+  imports them — and asks whether the module a citation names is
+  reachable from a production entry point (`PRODUCTION_ENTRIES`:
+  `backend/server.py`, `backend/verification/__init__.py`,
+  `backend/cli.py`, `backend/file_lock_cli.py`,
+  `backend/secret_launcher.py`, `backend/verification_api_runner.py`).
+  An unreachable module without an explicit mark is a failure that names
+  the reference and the module.
+  **The generate path and `--check` fail identically**, because both run
+  the same check inside `build_graph`.
+  An entry that is *meant* to describe something the program no longer
+  does says so explicitly: `"status": "historical"` plus a
+  `historical_note` saying why. The mark is greppable and statically
+  checked — the generator refuses any other `status`, and refuses a
+  historical entry that does not say why — and there is no filename
+  whitelist hiding in the generator.
+  **No annotation is marked historical today.** The one dead reference
+  was corrected rather than excused: `ver-round` now points at
+  `backend/verification_loop.py`, at the loop that really runs a round
+  (lease → preflight → round number → dispatch), and says what a round
+  is now instead of repeating a shape the backend stopped using.
+
 - **The round now says how long it took — one command at a time and one
   verification point at a time (`backend/verification_agent.py`,
   `backend/verification_worker.py`, `backend/executor_facts.py`).**
