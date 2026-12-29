@@ -1244,6 +1244,16 @@ Description 规则：
    一个任务实施多条决策点时全部列出；一条决策点被多个任务实施时各自列出。
 4. 该节放在 description 内即可，不影响其他小节；不要用表格或变体格式。
 
+## 同类扫描（CRITICAL —— 一个任务修一类问题，不修一处）
+
+每个任务修的是「一类问题」时，任务必须覆盖这一类的**所有**出现点（同类位置），不能只改被提到的那一处。
+- `files_to_modify` 必须列出这一类**落在本任务 scope 内**的全部出现点所在文件
+  （路径要真的在磁盘上 —— 存在性由 validator step-3 查；**范围由 R2.3 的 scope 包含性查**：
+  `files_to_modify` 必须是该 scope 的 `files` 的子集，越界会先被重写一次，再越界整轮生成失败）。
+- description 的 `## 修改位置` 一节必须逐条列出这些位置（文件 + 函数 + `文件:行号`），并写明「这一类共 N 处」。
+- **落在 scope 外的**同类出现点，写进 description 并注明「范围外 + 原因」，**不进 `files_to_modify`**，
+  不许静默省略。
+
 ## files_to_modify 字段（CRITICAL — validator step-3 强约束）
 
 `framework/task_output_validator.py` step-3 会强校验 `files_to_modify`：
