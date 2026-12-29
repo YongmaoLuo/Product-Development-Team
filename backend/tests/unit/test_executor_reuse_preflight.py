@@ -139,13 +139,27 @@ def _plan(
 
 
 def _verdict(
+    plan: Dict[str, Any],
     vp_id: str,
     status: str = "PASSED",
     *,
     round_no: int = PREV_ROUND,
     covers: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """A schema-shaped verdict, stamped with its round and its scope."""
+    """A schema-shaped verdict, stamped with its round and its scope.
+
+    It also carries the plan's **current definition fingerprint** — the
+    executor stamps that on every conclusion it records
+    (:meth:`VerificationExecutor._stamp_definition_fingerprint`).  A
+    verdict without it cannot prove which definition it was earned
+    under, so the resume path treats it as "unknown" and **re-runs** the
+    point (the same rule :class:`BaseExecutor` applies).  A fixture
+    without it would therefore measure something production never does.
+    """
+    vp = next(
+        (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
+    )
+    assert vp is not None, f"the plan must define {vp_id!r}"
     return {
         "vp_id": vp_id,
         "status": status,
@@ -153,28 +167,8 @@ def _verdict(
         "evidence": {},
         "round": round_no,
         "covers_paths": list(covers if covers is not None else COVERS),
+        "definition_fingerprint": definition_fingerprint_for_vp(vp),
     }
-
-
-def _with_fingerprint(
-    verdict: Dict[str, Any],
-    plan: Dict[str, Any],
-) -> Dict[str, Any]:
-    """The verdict with the plan's **current** definition fingerprint.
-
-    Production verdicts carry it — the executor stamps it on every
-    conclusion it records.  The resume path treats a cached verdict with
-    **no** fingerprint as "the definition it was earned under is unknown"
-    and re-runs the point, so a fixture without it would make the round
-    run more points than the judgement counts.
-    """
-    vp_id = str(verdict.get("vp_id") or "")
-    vp = next(
-        (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
-    )
-    assert vp is not None, f"the plan must define {vp_id!r}"
-    verdict["definition_fingerprint"] = definition_fingerprint_for_vp(vp)
-    return verdict
 
 
 def _plan_dir(tmp_path: Path) -> Path:
@@ -319,7 +313,7 @@ def test_the_judgement_reaches_the_ledger(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -344,7 +338,7 @@ def test_the_judgement_is_emitted_only_once(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -364,7 +358,7 @@ def test_the_judgement_reaches_the_round_log(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     events: List[Tuple[Any, Any, Any]] = []
     ex = _executor(
@@ -387,7 +381,7 @@ def test_a_broken_round_log_does_not_break_the_judgement(tmp_path: Path) -> None
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
 
     def _boom(*args: Any, **kwargs: Any):
@@ -409,7 +403,7 @@ def test_the_judgement_is_readable_on_the_executor(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -425,7 +419,7 @@ def test_reset_state_clears_the_judgement(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -472,11 +466,11 @@ def test_the_reasons_name_every_cause(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
                      covers=["backend/other/"]),
-            _verdict("VP-CHANGED", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-FAILED", "FAILED", round_no=PREV_ROUND),
-            _verdict("VP-NO-SCOPE", "PASSED", round_no=PREV_ROUND, covers=[]),
+            _verdict(plan, "VP-CHANGED", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-FAILED", "FAILED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-NO-SCOPE", "PASSED", round_no=PREV_ROUND, covers=[]),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -510,7 +504,7 @@ def test_a_shared_surface_change_is_named(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, SHARED_SURFACE_CHANGE)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -534,7 +528,7 @@ def test_a_missing_round_scope_is_named(tmp_path: Path) -> None:
         plan_dir, CURRENT_ROUND, head_sha=f"sha-of-round-{CURRENT_ROUND}",
     )
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -553,8 +547,8 @@ def test_the_counts_add_up(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-002", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-002", "PASSED", round_no=PREV_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -585,9 +579,15 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
 
     2026-12-29：第二条那条的措辞从「判过」改成「**做成**」了 ——
     派发侧只跳过做成的那些（``BaseExecutor._resumable_completed_ids``：
-    「skip the green ones, re-run the red ones」），而 ``FAILED`` **要重跑**。
-    那条分界由 :func:`test_a_point_that_failed_this_round_is_dispatched_again`
-    钉住。
+    「skip the green ones, re-run the red ones」），而 ``FAILED`` 在**全新
+    一轮**里**要重跑**。
+
+    2026-12-29（恢复同一轮）：那条规则只属于**全新一轮**。**恢复同一轮**
+    （同一实例）里本轮**已经有结论**的那些 —— 绿的红的 alike —— 就是这一轮
+    的裁决，**不再派发**。那条分界由
+    :func:`test_a_point_that_failed_this_round_is_not_dispatched_again`
+    （恢复同一轮）与 :func:`test_a_point_that_failed_this_round_is_named_as_a_rerun`
+    （全新一轮里的理由）一起钉住。
     """
     plan = _plan(
         "VP-REUSED", "VP-JUDGED", "VP-NEW",
@@ -603,11 +603,11 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
                      covers=["backend/other/"]),
-            _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
             # 本轮已经**做成**（绿的）—— 不派发，也不复用。
-            _verdict("VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -666,8 +666,8 @@ def test_a_point_that_failed_this_round_is_not_dispatched_again(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
-            _verdict("VP-PASSED", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-PASSED", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -724,8 +724,8 @@ def test_a_point_that_failed_this_round_is_named_as_a_rerun(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-001", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-001", "FAILED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -753,8 +753,8 @@ def test_a_point_this_round_finished_is_named_as_concluded(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-001", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -787,10 +787,10 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
                      covers=["backend/other/"]),
-            _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -880,18 +880,11 @@ async def test_the_dispatched_count_is_what_the_round_really_dispatched(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _with_fingerprint(
-                _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
-                         covers=["backend/other/"]),
-                plan,
-            ),
-            _with_fingerprint(
-                _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND), plan,
-            ),
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
+                     covers=["backend/other/"]),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
             # 本轮已经**答过**（绿的）—— 不派发，也不复用。
-            _with_fingerprint(
-                _verdict("VP-JUDGED", "PASSED", round_no=CURRENT_ROUND), plan,
-            ),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
 
@@ -954,7 +947,7 @@ def test_a_deferred_point_is_named_as_deferred_not_as_concluded(
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
         plan_dir,
-        [_verdict("VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND)],
+        [_verdict(plan, "VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -1014,9 +1007,9 @@ def test_the_predicted_dispatch_set_is_the_set_that_runs(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-DONE", "PASSED", round_no=CURRENT_ROUND),
-            _verdict("VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
-            _verdict("VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-DONE", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -1098,7 +1091,7 @@ def test_a_removed_point_is_not_judged(tmp_path: Path, monkeypatch) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
     ex._removed_vp_ids = {"VP-002"}
@@ -1131,7 +1124,7 @@ async def test_the_judgement_runs_before_the_first_point_is_dispatched(
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
 
     order: List[str] = []

@@ -2522,7 +2522,9 @@ class VerificationExecutor(BaseExecutor):
             )
         ]
         for vp_id in stale_ids:
-            stale_round = self._verdict_round_of(self._verdicts.get(vp_id))
+            stale_verdict = self._verdicts.get(vp_id)
+            stale_round = self._verdict_round_of(stale_verdict)
+            stale_instance = self._verdict_instance_of(stale_verdict)
             self._verdicts.pop(vp_id, None)
             # 2026-11-05（轮次作用域）：轮次表里那一份也要摘 —— 桶只喂本轮
             # 的结论，留在轮次表里的话本轮视图会读到一条出处过期的结论。
@@ -2539,6 +2541,19 @@ class VerificationExecutor(BaseExecutor):
                 if self._verdict_round_of(entry) != stale_round:
                     continue
                 round_verdicts.pop(vp_id, None)
+            # 2026-12-29（独立审查 P1）：**实例桶**里那一份也要摘 ——
+            # 「本轮已经有结论」那份口径读的是实例桶（:meth:`_current_round_bucket`）。
+            # 摘漏了它，那条出处过期的结论就冒充成「本轮已判」：恢复同一实例时
+            # 它不再被派发 —— 而契约要求：命令变了要重跑。
+            if stale_instance > 0:
+                instance_verdicts = self._verdicts_by_instance.get(stale_instance)
+                if instance_verdicts is not None:
+                    entry = instance_verdicts.get(vp_id)
+                    if (
+                        entry is not None
+                        and self._verdict_round_of(entry) == stale_round
+                    ):
+                        instance_verdicts.pop(vp_id, None)
 
         # 2026-10-14：计划自己已经作废的 VP，它的裁决同样不进失败桶。判据是
         # **计划有没有标记**，不是命令有没有变过 —— 一个被 ``obsolete`` 的
@@ -4225,18 +4240,84 @@ class VerificationExecutor(BaseExecutor):
             return False
         return verdict_round != current_round
 
+    def _current_instance_is_anchored(self) -> bool:
+        """当前实例是不是**有自己那棵树**的实例。
+
+        口径与 agent 层**同一份**（``verification_agent.
+        _round_continues_existing_instance``）：这个实例的轮次作用域记录存在，
+        且带着自己的 ``head_sha`` —— 那是 ``start_verification_round`` 写的。
+        一个刚发出来、还没开跑的实例没有。
+
+        读不出来（记录不在、实例号没有、记录里没有 ``head_sha``）→ **False**。
+
+        **为什么这道闸承重**：实例号是**按计划目录**单调递增的（轮次作用域
+        记录 ``verification_round_scope.json`` 在那个目录里）。那份记录不在了
+        —— 计划目录换了、记录被清掉 —— 号就从 1 重新数，新一轮拿到的号与上一轮
+        **撞上**；轮次号再撞上（计数器被重置、重新进入同一轮号），旧周期那条
+        结论的**两个戳**都与本轮一致，「本轮已有结论」就认了它 —— 那条验证点
+        整轮不跑，而报告把旧周期的裁决当成本轮的。
+
+        所以「本轮身份」必须锚在**不可变的树指纹**上：读不出来时，安全的一侧
+        是**重跑**（本轮桶当空）。
+        """
+        instance = self._current_instance()
+        if instance <= 0:
+            return False
+        record = self._reuse_instance_records().get(instance)
+        if not isinstance(record, dict):
+            return False
+        head_sha = record.get("head_sha")
+        return isinstance(head_sha, str) and bool(head_sha.strip())
+
+    def _current_commands_by_vp(self) -> Dict[str, Optional[str]]:
+        """计划里每个验证点**现在**的 ``test_command``（算一次，全桶共用）。
+
+        :meth:`_current_command_for` 是同一个口径，但它是**逐条**扫计划 ——
+        一轮几百条结论时那是几百次扫描。这里一次算完，桶里逐条查表。
+        """
+        commands: Dict[str, Optional[str]] = {}
+        vps = (
+            self.verification_plan.get("vps")
+            or self.verification_plan.get("verification_points")
+            or []
+        )
+        for vp in vps:
+            if isinstance(vp, dict):
+                commands[str(vp.get("id") or "")] = vp.get("test_command")
+        return commands
+
     def _current_round_entries(self) -> Dict[str, Dict[str, Any]]:
-        """本轮桶 —— 去掉轮次号与本轮**矛盾**的那些。
+        """本轮桶 —— 去掉**不是本轮**的那些。
+
+        三道筛：
+
+        * **本轮身份要有锚**（:meth:`_current_instance_is_anchored`）——
+          实例**说得出来**、却**没有自己的树**（轮次作用域记录不在、或没有
+          ``head_sha``）时，本轮桶**当空**：那一轮可能是**旧周期**那一轮
+          （实例号重新数过、轮次号又撞上）。分不出来时，**重跑**是安全的一侧。
+          实例**说不出来**时（0）不走这道闸 —— 那时桶本来就是按轮次号取的
+          （:meth:`_current_round_bucket` 的旧口径），保持原样。
+        * **轮次号不许与本轮矛盾**（:meth:`_verdict_contradicts_current_round`）。
+        * **出处不许过期**（:func:`verification_verdict_provenance.is_stale`）
+          —— 命令变了，那条结论说的就是**另一件事**，它得重跑。
 
         「本轮」在派发侧、预判侧与复用判断侧必须是**同一份**：两边各答一个
         「本轮已经答过吗」，预判的派发集与真的派发集就又对不上（2026-12-26
         与 2026-12-29 各出过一次）。
         """
+        if self._current_instance() > 0 and not self._current_instance_is_anchored():
+            return {}
         current = self._verdict_round_no()
+        commands = self._current_commands_by_vp()
         return {
             vp_id: entry
             for vp_id, entry in self._current_round_bucket().items()
-            if not self._verdict_contradicts_current_round(entry, current)
+            if (
+                not self._verdict_contradicts_current_round(entry, current)
+                and not verdict_provenance.is_stale(
+                    entry, commands.get(vp_id),
+                )
+            )
         }
 
     def _current_round_conclusions(self) -> Dict[str, Dict[str, Any]]:
@@ -5245,18 +5326,26 @@ class VerificationExecutor(BaseExecutor):
     ) -> bool:
         """Is the conclusion carried by ``entry`` about the **current** definition?
 
-        Three answers, and only the middle one changes anything:
+        Two answers, and only the second one lets the conclusion stand:
 
-        * no fingerprint to compare (the old cache format) → **True**,
-          the pre-existing judgement: the conclusion stands;
         * the fingerprints differ → **False**: the conclusion is about
           another definition, so the verification point must be run
           again;
         * the fingerprints match → **True**.
+
+        2026-12-29（独立审查 P2）：**没有指纹**（旧格式的结论）现在也是
+        **False** —— 与 :meth:`BaseExecutor._resumable_completed_ids` **同一份**
+        口径：一份没有指纹的缓存条目「不能证明它是在哪条定义下挣来的」，
+        于是**重跑**（安全的一侧：宁可多跑一次，不许拿一条身份不明的结论
+        替这一轮说话）。
+
+        生产路径写的结论**都带**指纹（:meth:`record_verdict` 与
+        :meth:`_record_result` 各盖一次），所以这道闸只影响**旧数据**。
         """
         recorded = str(entry.get(DEFINITION_FINGERPRINT_FIELD) or "").strip()
         if not recorded:
-            return True
+            # 定义未知 = 不匹配（重跑）。
+            return False
         if definitions is None:
             definitions = self._current_definition_fingerprints()
         current = str((definitions or {}).get(vp_id) or "").strip()

@@ -1060,6 +1060,17 @@ and this project adheres to
   dispatched **nothing** at all. A verdict whose round number contradicts
   this round's is therefore not this round's verdict, and that point runs
   again.
+  **"This round" is also anchored on the tree it measured.** The current
+  instance must carry a round-scope record with its own `head_sha` (the
+  same rule the agent layer applies when it asks "does this round
+  continue an existing instance?"). A record that is missing — or that has
+  no `head_sha` — means the instance number was handed out again: this
+  round's bucket is then treated as empty and every point runs again,
+  which is the safe side. Two more answers follow the same principle: a
+  conclusion whose **acceptance command** changed is stale (it answers
+  another question), and a conclusion that carries **no definition
+  fingerprint** cannot prove which definition it was earned under — both
+  are re-run, the same rule the base executor applies to its cache.
   **The judgement's numbers follow the same predicate**, so 「本轮派发 N 条」
   is again the number of points the round really dispatches. The card's
   cell for that number reads 「本轮已判」 now: it counts the points this

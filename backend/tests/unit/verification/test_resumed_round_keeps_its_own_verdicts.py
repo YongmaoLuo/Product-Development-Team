@@ -66,6 +66,10 @@ from verification_round_scope import (  # noqa: E402
     allocate_round_instance,
     record_round_scope,
 )
+from verification_verdict_provenance import (  # noqa: E402
+    FINGERPRINT_FIELD as COMMAND_FINGERPRINT_FIELD,
+    command_fingerprint,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -88,27 +92,34 @@ DISJOINT_CHANGES = ("backend/server.py",)
 # ---------------------------------------------------------------------------
 
 
-def _plan(*vp_ids: str) -> Dict[str, Any]:
+def _plan(*vp_ids: str, test_command: Optional[str] = None) -> Dict[str, Any]:
     """一份只含给定验证点的计划。
 
     计划**必须**定义这些 id —— 计划没定义的 id，它的裁决会被当成孤儿隔离掉
     （``_quarantine_orphan_verdicts``），那测的就不是派发了。
+
+    ``test_command`` 给那条验证点一条**验收命令**（生产里 ``api_test`` 之类
+    的方法都带它）。命令是「结论的出处」：命令变了，那条结论说的就是另一件事，
+    它得重跑（``verification_verdict_provenance``）。
     """
+    vps = []
+    for vp_id in vp_ids:
+        vp = {
+            "id": vp_id,
+            "title": f"验证点 {vp_id}",
+            "related_prd_criteria": ["AC-001"],
+            "verification_method": "api_test",
+            "verification_phase": 1,
+            "priority": "medium",
+            "expected_result": "通过",
+            "covers_paths": list(COVERS),
+        }
+        if test_command is not None:
+            vp["test_command"] = test_command
+        vps.append(vp)
     return {
         "plan_id": PLAN_ID,
-        "vps": [
-            {
-                "id": vp_id,
-                "title": f"验证点 {vp_id}",
-                "related_prd_criteria": ["AC-001"],
-                "verification_method": "api_test",
-                "verification_phase": 1,
-                "priority": "medium",
-                "expected_result": "通过",
-                "covers_paths": list(COVERS),
-            }
-            for vp_id in vp_ids
-        ],
+        "vps": vps,
         "criteria": [{"id": "AC-001", "text": "系统可用"}],
     }
 
@@ -559,7 +570,214 @@ async def test_a_recycled_instance_number_does_not_masquerade_as_this_round(
 
 
 # ---------------------------------------------------------------------------
-# 3. 理由词表一个字没动
+# 3. 「本轮已判」的三道旁证：出处、身份、定义
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stale_verdict_is_still_dispatched(tmp_path: Path) -> None:
+    """**出处过期**的那条结论 —— 照旧派发。
+
+    命令变了，那条结论说的就是**另一件事**：它挣的是旧命令的功劳。契约是
+    「命令变了要重跑」（``verification_verdict_provenance``）。旧代码靠
+    ``_backfill_index_lists_from_verdicts`` 的摘除循环做到这件事 —— 而那个
+    循环只摘了 ``_verdicts`` 与**轮次表**，漏了**实例桶**：而「本轮已经有
+    结论」那份口径读的正是实例桶。于是恢复同一实例时，那条过期结论冒充成
+    「本轮已判」→ 不再派发。
+    """
+    plan = _plan("VP-STALE", "VP-NEW", test_command="pytest -q")
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, PREV_ROUND, DISJOINT_CHANGES)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    instance = _instance_of(plan_dir, CURRENT_ROUND)
+
+    conn, repo = _db(tmp_path)
+    try:
+        stale = _verdict(
+            "VP-STALE", plan, "FAILED",
+            round_no=CURRENT_ROUND, instance=instance,
+        )
+        # 这条结论挣的是**另一条命令**的功劳 → 出处过期。
+        stale[COMMAND_FINGERPRINT_FIELD] = command_fingerprint("pytest --lf")
+        repo.append_verdict(PLAN_ID, stale)
+        conn.commit()
+
+        dispatched: List[str] = []
+        ex = _executor(
+            plan_dir, plan, repo, instance=instance, dispatched=dispatched,
+        )
+
+        # 那条过期结论**不进本轮桶** —— 摘除循环要把实例桶里那一份也摘掉
+        # （它只摘 ``_verdicts`` 与轮次表时，这条结论就留在桶里冒充「本轮已判」）。
+        assert "VP-STALE" not in ex._current_round_bucket(), (
+            "a stale conclusion must not stay in this round's bucket — got "
+            f"{sorted(ex._current_round_bucket())!r}"
+        )
+
+        await ex.run()
+
+        assert "VP-STALE" in dispatched, (
+            "a conclusion earned under another command must be run again — "
+            f"dispatched {dispatched!r}"
+        )
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_without_a_scope_record_does_not_masquerade(
+    tmp_path: Path,
+) -> None:
+    """**本轮身份没有锚**时，旧周期的结论不冒充本轮的裁决。
+
+    实例号是**按计划目录**单调递增的：那份轮次作用域记录不在了（计划目录
+    换了、记录被清掉），号就从 1 重新数 —— 新一轮拿到的号与上一轮**撞上**。
+    轮次号再撞上（计数器被重置、重新进入同一轮号），旧周期那条结论的**两个
+    戳**都与本轮一致 —— 「实例号 + 轮次号」答不出「是不是本轮」。
+
+    所以「本轮身份」必须锚在**不可变的树指纹**上：当前实例的作用域记录
+    存在且带着 ``head_sha``（agent 层 ``_round_continues_existing_instance``
+    是同一份口径）。读不出来 → 本轮桶当空 → **重跑**（安全的一侧）。
+    """
+    plan = _plan("VP-OLD", "VP-NEW")
+    plan_dir = _plan_dir(tmp_path)
+    # **不写**轮次作用域记录 —— 盘上根本没有这个计划的实例记录。
+    recycled = 1
+
+    conn, repo = _db(tmp_path)
+    try:
+        repo.append_verdict(
+            PLAN_ID,
+            _verdict(
+                "VP-OLD", plan, "FAILED",
+                round_no=CURRENT_ROUND, instance=recycled,
+            ),
+        )
+        conn.commit()
+
+        dispatched: List[str] = []
+        ex = _executor(
+            plan_dir, plan, repo, instance=recycled, dispatched=dispatched,
+        )
+
+        await ex.run()
+
+        assert "VP-OLD" in dispatched, (
+            "a verdict from another cycle must not answer this round — "
+            f"dispatched {dispatched!r}"
+        )
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_without_a_definition_fingerprint_is_still_dispatched(
+    tmp_path: Path,
+) -> None:
+    """**没有定义指纹**的那条结论 —— 照旧派发（fail closed）。
+
+    它不能证明自己是在**现在这条定义**下挣来的（生产上每条结论都盖了指纹
+    —— ``_stamp_definition_fingerprint``；旧数据没有）。基类那份规则是
+    「无指纹 = 重跑」（``BaseExecutor._resumable_completed_ids``），这里与它
+    **同一份**：否则跳过集与派发集各答一个，结论就漏下去了。
+    """
+    plan = _plan("VP-OLD", "VP-NEW")
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, PREV_ROUND, DISJOINT_CHANGES)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    instance = _instance_of(plan_dir, CURRENT_ROUND)
+
+    conn, repo = _db(tmp_path)
+    try:
+        entry = _verdict(
+            "VP-OLD", plan, "FAILED",
+            round_no=CURRENT_ROUND, instance=instance,
+        )
+        entry.pop("definition_fingerprint", None)
+        repo.append_verdict(PLAN_ID, entry)
+        conn.commit()
+
+        dispatched: List[str] = []
+        ex = _executor(
+            plan_dir, plan, repo, instance=instance, dispatched=dispatched,
+        )
+
+        await ex.run()
+
+        assert "VP-OLD" in dispatched, (
+            "a conclusion that cannot prove its definition must be run again "
+            f"— dispatched {dispatched!r}"
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. R7：本轮全部有结论 → 一条都不派发
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_round_whose_every_point_is_concluded_dispatches_nothing(
+    tmp_path: Path,
+) -> None:
+    """本轮**每一条**都判过了 —— 这一轮**一条都不用派发**。
+
+    用户那句原则：「停下来时状态冻结落盘，重启时像从没停过一样接着跑」——
+    恢复的那一轮不该再派任何 ``vp_start``，直接进 ``report_judgment``。
+
+    预判的派发数也必须是 0（它与真的派发集是同一个 predicate）。
+    """
+    plan = _plan("VP-PASSED", "VP-FAILED", "VP-UNKNOWN")
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, PREV_ROUND, DISJOINT_CHANGES)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    instance = _instance_of(plan_dir, CURRENT_ROUND)
+
+    conn, repo = _db(tmp_path)
+    try:
+        for vp_id, status in (
+            ("VP-PASSED", "PASSED"),
+            ("VP-FAILED", "FAILED"),
+            ("VP-UNKNOWN", "UNKNOWN"),
+        ):
+            repo.append_verdict(
+                PLAN_ID,
+                _verdict(
+                    vp_id, plan, status,
+                    round_no=CURRENT_ROUND, instance=instance,
+                ),
+            )
+        conn.commit()
+
+        dispatched: List[str] = []
+        ex = _executor(
+            plan_dir, plan, repo, instance=instance, dispatched=dispatched,
+        )
+
+        await ex.run()
+
+        assert dispatched == [], (
+            "a round whose every point is already concluded dispatches "
+            f"nothing — dispatched {dispatched!r}"
+        )
+        counts = ex.reuse_judgement["counts"]
+        assert counts["dispatched"] == 0, (
+            f"the predicted dispatch count must be zero too — got {counts!r}"
+        )
+        assert counts["already_concluded"] == 3, (
+            f"all three verdicts are this round's own — got {counts!r}"
+        )
+        assert set(ex._dispatch_required_ids) == set(), (
+            f"the required set must be empty too — got "
+            f"{sorted(ex._dispatch_required_ids)!r}"
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. 理由词表一个字没动
 # ---------------------------------------------------------------------------
 
 
