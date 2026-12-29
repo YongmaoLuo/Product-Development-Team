@@ -3097,8 +3097,28 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 这一次跟得上），最新一条按本 gate 的配对写法记为 `e980e8dc → 34ce4c13a6eb`，
     # 与现钉值一致；前移后的全值是
     # `34ce4c13a6eb7e7f6a8f4da399d5b255e44d215dff47438fa97b02b9900010f0`。
+    # 2026-12-30（停止后的轮次记录收敛）：本次改动落在
+    # `backend/verification_loop.py` —— 自动验证入口的防重判据原来读的是进程内
+    # 轮次记录里的**状态字符串**（`verification_status == "running"`），而那个
+    # 字符串是旧时刻的副本：线程结束、修复执行器被 stop 杀掉之后没有人改它，
+    # 它就一直写着 running。于是同一个事实有了两个读者两个答案 —— 入口读字符串
+    # 说「在跑，别动」，watchdog 读线程说「死了，写失败」，同一个进程里被 stop
+    # 之后又 start 的 plan 最后被写成 failed。
+    # 本次把判据改成问**活体事实**：线程是否还活着、有没有 execution 在飞、有没有
+    # 被配额 park；三个都不是的旧记录降级为 pending 并继续启动（轮次号与该轮已得
+    # 出的结果保留，续跑不重问已经答过的验证点）。stop 边界同时收敛这条记录
+    # （停执行与取消修复各一处），stop 写的 checkpoint 也不再覆盖验证侧的轮次号与
+    # verdicts；lifecycle 门面改问与状态端点、watchdog 同一个「这个计划有没有验证
+    # 轮次在飞」的问题，于是门面与执行侧的 stop 对同一个 plan 给出同一个答案。
+    # 按本 gate 的既定流程把冻结基线前移到当前工作区字节的哈希（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）：
+    # 改动该文件的提交清单因此新增一条（由 47 条增至 `共 48 条` —— 那一条是
+    # `111e2079`；它的提交号在写这段记录时已经可知，所以账本这一次跟得上），
+    # 最新一条按本 gate 的配对写法记为 `111e2079 → 8916de6cb11e`，与现钉值一致；
+    # 前移后的全值是
+    # `8916de6cb11ef35a0b8a3a6fd1b8fec491dbb3758f0dbd1e092a6e41161ac86b`。
     "backend/verification_loop.py": (
-        "34ce4c13a6eb7e7f6a8f4da399d5b255e44d215dff47438fa97b02b9900010f0"
+        "8916de6cb11ef35a0b8a3a6fd1b8fec491dbb3758f0dbd1e092a6e41161ac86b"
     ),
 }
 
@@ -4248,6 +4268,10 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    # 2026-12-30：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
+    # 停止后的轮次记录收敛（见钉值旁那段记录）。它的提交号在写这段记录时
+    # **已经可知**（记录写在提交之后），所以账本这一次跟得上。
+    "111e2079",
     # 2026-12-29：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
     # 被预检拒绝的轮次不再留下轮次实例（见钉值旁那段记录）。它的提交号在写
     # 这段记录时**已经可知**（记录写在提交之后），所以账本这一次跟得上。

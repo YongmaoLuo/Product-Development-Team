@@ -7093,7 +7093,7 @@ def _stop_running_execution(
         ExecutionRepository,
         PlanNotFoundError as ExecPlanNotFoundError,
     )
-    from pause_state import clear_pause_checkpoint, write_pause_checkpoint
+    from pause_state import clear_pause_checkpoint
 
     # --- 0. what the row looked like before the mark ------------------
     # The mark below has to happen BEFORE the kill (step 2) — the
@@ -7252,6 +7252,43 @@ def _stop_running_execution(
         )
         return STOP_STATUS_KILL_INCOMPLETE, survivors
 
+    # --- 2c. the verification round this stop interrupted --------------
+    # 2026-12-29 (the hand-off incident).  The stop above killed the
+    # plan's execution tree — and the plan's verification round may have
+    # been IN that tree's place: the round's own thread had already
+    # ended (it handed the plan to a repair execution) and the repair
+    # executor is what this stop just killed.  Nothing of that round was
+    # running any more, but its in-memory record still said "running",
+    # and that record outlived the stop:
+    #
+    # * the automatic verification entry read it and SKIPPED the round
+    #   nobody was running (the duplicate-start guard), and
+    # * the watchdog read it and wrote the plan ``failed``
+    #   (``verification_thread_died_unexpectedly``).
+    #
+    # So the stop converges the record: a round a stop interrupted is
+    # frozen ("pending"), it keeps its number and its verdicts, and it is
+    # not written off as a failure.  A stop is a pause, not a verdict.
+    #
+    # This happens only when the tree really died: a stop that could not
+    # kill everything did NOT stop the plan, so it must not freeze its
+    # round either (that branch returned above).
+    interrupted_round: Optional[int] = None
+    try:
+        converged = _server._converge_stopped_verification_round(
+            plan_id, reason="the operator stopped the plan",
+        )
+    except Exception:  # noqa: BLE001 — the stop must not fail over this
+        _server.logger.exception(
+            "stop_execution: the stopped verification round's record could "
+            "not be converged plan=%s", plan_id,
+        )
+        converged = None
+    if isinstance(converged, dict):
+        round_n = converged.get("verification_round")
+        if isinstance(round_n, int) and round_n > 0:
+            interrupted_round = round_n
+
     # --- 3. checkpoint ------------------------------------------------
     # Written AFTER the termination completed, so it describes the
     # interruption as it actually ended: a hard kill is a different
@@ -7264,13 +7301,12 @@ def _stop_running_execution(
         # "Throw it away" — the resume point goes with the work.
         clear_pause_checkpoint(plan_dir)
     else:
-        write_pause_checkpoint(
+        _write_execution_pause_checkpoint(
             plan_dir,
-            kind="execution",
             project_dir=project_dir,
-            reason="user_requested",
             interrupted_tasks=interrupted,
             unfinished_tasks=unfinished,
+            verification_round=interrupted_round,
         )
 
     # --- 4. the pause is over ----------------------------------------
@@ -7282,6 +7318,108 @@ def _stop_running_execution(
     # refusal has to reach the answer as ``phase_transition_error`` —
     # the caller is what builds the answer.
     return STOP_STATUS_STOPPED, []
+
+
+def _write_execution_pause_checkpoint(
+    plan_dir: Path,
+    *,
+    project_dir: Optional[str],
+    interrupted_tasks: Any,
+    unfinished_tasks: Any,
+    verification_round: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Write the execution's pause point WITHOUT losing the verification's.
+
+    There is ONE checkpoint file per plan, and the two sides write
+    different documents into it: the execution stop writes
+    ``kind="execution"``, the verification stop writes
+    ``kind="verification"`` plus the round it interrupted and the
+    verdicts that round had already reached
+    (``routes.verification._write_verification_checkpoint``).
+
+    2026-12-29: the two can land on the same plan.  The lifecycle
+    facade's "both" branch stops the verification FIRST and the
+    execution SECOND — so the execution's write landed ON TOP of the
+    verification's document, and the round number and the verdicts were
+    gone.  The verdicts are the round's work: a resume that lost them
+    re-asked the verification points the round had already answered,
+    which is the whole point of a checkpoint.
+
+    So the execution's write **carries the verification side's content
+    forward**: the round number and the verdicts it finds in the
+    checkpoint that is already there, and ``kinds`` records that the
+    pause covered both kinds of work.
+
+    What is NOT changed:
+
+    * the document's ``kind`` stays ``"execution"`` — the execution is
+      what this stop interrupted, and the execution side is what reads
+      this file (``_read_execution_checkpoint`` accepts
+      ``kind="execution"``); and
+    * the plan's ``plan_verification`` row is NOT rewritten.  That row
+      is the verification side's own durable trace — it names the round
+      that was in flight and holds the verdicts the executor appended as
+      it went — and ``routes.verification._resolve_start_round`` reads
+      it to resume an interrupted round.  Rewriting it here would make
+      the next start run round N+1 and throw the interrupted round's
+      verdicts away.
+
+    The verdicts are re-added with a second atomic write, exactly as
+    ``routes.verification._write_verification_checkpoint`` does: the
+    document's shape belongs to ``pause_state``, and the verdict list is
+    verification-specific.
+    """
+    from pause_state import (
+        checkpoint_path,
+        read_pause_checkpoint,
+        write_pause_checkpoint,
+    )
+    from utils.atomic_io import atomic_write_json
+
+    preserved_round = verification_round
+    preserved_verdicts: List[Dict[str, Any]] = []
+    try:
+        existing = read_pause_checkpoint(plan_dir)
+    except Exception:  # noqa: BLE001 — an unreadable checkpoint is no checkpoint
+        existing = None
+    if isinstance(existing, dict):
+        covered = existing.get("kinds")
+        covers_verification = (
+            existing.get("kind") == "verification"
+            or (isinstance(covered, list) and "verification" in covered)
+        )
+        if covers_verification:
+            if preserved_round is None:
+                existing_round = existing.get("verification_round")
+                if isinstance(existing_round, int) and existing_round > 0:
+                    preserved_round = existing_round
+            existing_verdicts = existing.get("verdicts")
+            if isinstance(existing_verdicts, list):
+                preserved_verdicts = [
+                    verdict for verdict in existing_verdicts
+                    if isinstance(verdict, dict)
+                ]
+
+    checkpoint = write_pause_checkpoint(
+        plan_dir,
+        kind="execution",
+        project_dir=project_dir,
+        reason="user_requested",
+        interrupted_tasks=interrupted_tasks,
+        unfinished_tasks=unfinished_tasks,
+        verification_round=preserved_round,
+        kinds=(
+            ["execution", "verification"]
+            if preserved_round is not None or preserved_verdicts
+            else None
+        ),
+    )
+    if preserved_verdicts:
+        checkpoint["verdicts"] = preserved_verdicts
+        atomic_write_json(
+            checkpoint_path(plan_dir), checkpoint, logger=_server.logger,
+        )
+    return checkpoint
 
 
 def _request_verification_cancel(plan_id: str) -> None:

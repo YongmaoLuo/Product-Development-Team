@@ -11140,7 +11140,10 @@ def _handle_passed_round(
             project_dir = None
         tool = None
         try:
-            tool = (_server._verification_state.get(plan_id) or {}).get(
+            # 2026-12-29: the tool is read from the record the round
+            # OWNS (the legacy table), through the ladder — the auto
+            # loop wrote it there, and the handle table never held it.
+            tool = (_server._legacy_round_record(plan_id) or {}).get(
                 "tool"
             )
         except Exception:  # noqa: BLE001 — 工具名拿不到就用缺省的
@@ -16691,6 +16694,27 @@ def _make_repair_on_complete(
                     "[Auto-Verification] stop requested — not "
                     "re-entering verification plan=%s", plan_id,
                 )
+                # 2026-12-29 (the hand-off incident): the stop froze the
+                # round, but the round's own record still said "running".
+                # Nothing was running it — this thread had already ended
+                # (the hand-off) — so the record was a lie that outlived
+                # the stop: the automatic entry's duplicate guard read it
+                # and skipped the round nobody was running, and the
+                # watchdog read it and wrote the plan ``failed``.
+                #
+                # This is a **state convergence**, not a verdict: no
+                # terminal write, no re-entry, no failure.  The round is
+                # frozen ("pending"), it keeps its number and its
+                # verdicts, and the next start resumes it.
+                try:
+                    _server._converge_stopped_verification_round(
+                        plan_id, reason="the operator stopped the plan",
+                    )
+                except Exception:  # noqa: BLE001 — a convergence is best effort
+                    _server.logger.exception(
+                        "[Auto-Verification] the stopped round's record could "
+                        "not be converged plan=%s", plan_id,
+                    )
                 return
         except Exception:  # noqa: BLE001
             pass
@@ -17720,6 +17744,109 @@ def _make_repair_on_complete(
     return _on_repair_complete
 
 
+#: What the record of a round says about the round — the answers the
+#: automatic entry's duplicate-start guard distinguishes.
+_AUTO_ROUND_GHOST = "ghost"
+_AUTO_ROUND_LIVE = "live"
+_AUTO_ROUND_HANDOFF = "handoff"
+_AUTO_ROUND_PARKED = "parked"
+_AUTO_ROUND_DEAD = "dead"
+
+
+def _classify_existing_auto_round(
+    plan_id: str, existing: Dict[str, Any],
+) -> str:
+    """What the record of the round this start would duplicate REALLY is.
+
+    The duplicate-start guard used to ask one question — "does the record
+    say ``running``?" — and the answer was a **copy of an older moment**.
+    A record says ``running`` for as long as nobody changes it, so a
+    round whose thread ended (a hand-off that finished, a round the
+    operator stopped, a round whose repair executor was killed) still
+    says ``running``.  The guard then skipped the round nobody was
+    running, and the plan sat there with nothing running it (the
+    2026-12-29 hand-off incident).
+
+    So the guard asks a **live fact** instead, and the answers come from
+    the handles — the same handles the watchdog's death ladder reads, so
+    the two cannot disagree about the same plan:
+
+    * ``_AUTO_ROUND_GHOST`` — a recovered record with no thread: the
+      round was rebuilt from disk after the process that ran it died, and
+      nobody is running it.  (2026-12-24, the boot-299 incident.)
+    * ``_AUTO_ROUND_LIVE`` — the round's thread is alive, or it has not
+      bound one yet, or its thread cannot be asked.  A live round owns
+      the plan and the start is refused.
+    * ``_AUTO_ROUND_HANDOFF`` — the round's thread is gone, but a repair
+      execution is still in flight: the round handed the plan over and
+      is not over.  It is not dead either — a second round on top of it
+      would run the same plan twice.
+    * ``_AUTO_ROUND_PARKED`` — the round is waiting for a quota window.
+      Waiting is not dead, and a parked round must not be started a
+      second time.
+    * ``_AUTO_ROUND_DEAD`` — the round's thread is gone, nothing of it
+      is in flight and it is not parked: **nobody is running this
+      round**.  This is the case the status string cannot express.
+
+    The hand-off is asked first and the park second, exactly as the
+    watchdog's ladder asks them, and a read that fails is read the way
+    the ladder reads it: a failed in-flight read is not a hand-off, and a
+    failed park read is not a park.  The ladder judges such a round dead
+    and writes the plan ``failed``; if this guard called it live, the two
+    would contradict each other within seconds — the guard would refuse
+    the start and the watchdog would write the failure.
+    """
+    if existing.get("recovered") is True and existing.get("thread") is None:
+        return _AUTO_ROUND_GHOST
+    if _server._legacy_round_blocks_a_second_start(existing):
+        return _AUTO_ROUND_LIVE
+    try:
+        if _server._plan_execution_in_flight(plan_id):
+            return _AUTO_ROUND_HANDOFF
+    except Exception:  # noqa: BLE001 — a failed read is not a hand-off
+        _server.logger.exception(
+            "[verification_loop] the in-flight execution record could not "
+            "be read plan=%s — the round is judged dead", plan_id,
+        )
+    try:
+        if _plan_parked_for_quota(plan_id):
+            return _AUTO_ROUND_PARKED
+    except Exception:  # noqa: BLE001 — an unreadable park is no park
+        _server.logger.exception(
+            "[verification_loop] the quota park could not be read plan=%s "
+            "— the round is judged dead", plan_id,
+        )
+    return _AUTO_ROUND_DEAD
+
+
+def _demote_stale_round_to_pending(
+    existing: Dict[str, Any], plan_id: str, why: str,
+) -> None:
+    """A round nobody is running does not own the plan — say "pending".
+
+    The demotion is the manual route's, word for word
+    (``routes.verification``'s ``/start``): the round this start is
+    about to run IS the running one, so the field that says "running" is
+    the one that lies.  ``pending`` is the repo's one word for "this
+    round is not running, and the next start picks it up".
+
+    What is cleared: the leftovers of the round that is over
+    (``repair_tasks`` / ``stop_reason`` / ``repair_generation_error``) —
+    a card that renders them would show the previous cycle's work as
+    this cycle's.  What is KEPT: the round number and the results —
+    that record IS the round the next start resumes, and its verdicts
+    are its own.
+    """
+    existing["verification_status"] = "pending"
+    existing["repair_tasks"] = []
+    existing.pop("stop_reason", None)
+    existing.pop("repair_generation_error", None)
+    _server.logger.info(
+        "[verification_loop] the round of plan %s is %s — it is resumed "
+        "instead of skipping the duplicate auto-start", plan_id, why,
+    )
+
+
 def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None, outcome: Optional[_VerificationLoopOutcome] = None, round_token: str = "", resumed: Optional[bool] = None):
     """Run verification loop automatically after execution completes.
 
@@ -17853,19 +17980,46 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
             # real thread, no ``recovered`` marker) still skips — that
             # guard is the duplicate-start guard and it stays.
             if existing.get("recovered") is True and existing.get("thread") is None:
-                existing["verification_status"] = "pending"
-                existing["repair_tasks"] = []
-                existing.pop("stop_reason", None)
-                existing.pop("repair_generation_error", None)
+                # The 2026-12-24 ghost: a RECOVERED entry with no thread.
+                # The demotion is the manual route's, word for word.
+                _demote_stale_round_to_pending(
+                    existing, plan_id,
+                    "a ghost (recovered, no live thread)",
+                )
                 _server.logger.info(
                     "[verification_loop] the recovered round of plan %s is a "
                     "ghost (recovered, no live thread) — resuming it instead "
                     "of skipping the duplicate auto-start",
                     plan_id,
                 )
+            elif _classify_existing_auto_round(plan_id, existing) == _AUTO_ROUND_DEAD:
+                # 2026-12-29 (the hand-off incident): the record says
+                # "running", but its thread is GONE and nothing of the
+                # round is in flight — no repair execution is running and
+                # the plan is not parked for quota.  So nobody is running
+                # this round, and the status string is the only thing
+                # that says otherwise.
+                #
+                # The guard used to read that string and skip, and the
+                # round nobody was running never ran: the plan sat there
+                # with nothing running it, and the watchdog — which asks
+                # the very same question with the very same handles —
+                # wrote the plan ``failed`` a minute later
+                # (``verification_thread_died_unexpectedly``).
+                #
+                # A round nobody is running is resumed, exactly as the
+                # ghost is: the record is demoted to "pending" (the
+                # round number and its verdicts are kept) and the round
+                # this start is about to run IS the round that was
+                # interrupted.
+                _demote_stale_round_to_pending(
+                    existing, plan_id,
+                    "its thread is gone and nothing of it is in flight",
+                )
             else:
-                # A live round owns the plan and this run dispatched
-                # nothing: that is a **refusal**, not an ending
+                # A live round (or a hand-off, or a parked round) owns the
+                # plan and this run dispatched nothing: that is a
+                # **refusal**, not an ending
                 # (:class:`_VerificationLoopOutcome`).  The plan's
                 # verification workflow is still running — it is just not
                 # THIS run — so the caller must not promote the plan to
@@ -17885,9 +18039,19 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
     # the round the close gate starts (the base was merged in, so the
     # round has to run again) uses the SAME tool as the round it
     # follows.
+    #
+    # 2026-12-29: the write goes onto the record this loop OWNS — the
+    # legacy table's — not onto the handle table.  The auto loop's round
+    # lives in the legacy table (``_init_verification_state`` puts it
+    # there), so a write aimed at the handle table landed on nothing:
+    # the tool was lost, and the close gate — which read it back from
+    # the same wrong place — ran the next round with the default tool
+    # instead of the tool of the round it follows.  The reader is the
+    # ladder (``_legacy_round_record``), so it finds the record in
+    # whichever table it was filed in.
     try:
         with _server._verification_lock:
-            _v_state = _server._verification_state.get(plan_id)
+            _v_state = _server._legacy_round_record(plan_id)
             if isinstance(_v_state, dict):
                 _v_state["tool"] = tool
     except Exception:  # noqa: BLE001 — 工具名写不上就用缺省的
