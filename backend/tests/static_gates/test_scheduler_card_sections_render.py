@@ -23,6 +23,11 @@ Five things are pinned here:
   section carrying its own wording — a branch per known kind is not
   enough on its own, because the unknown kind would otherwise leave
   the renderer with nothing said;
+* the section's own wording is drawn in **blocks** — the card folds its
+  own blocks (the points that are running, the points that finished,
+  the points that failed) and the page folds the same ones, so a
+  heading that stands on a line of its own opens a fold and the lines
+  under it are what the fold holds;
 * everything the panel interpolates has been through
   :func:`escapeHtml`, because every one of these values comes from the
   server;
@@ -93,6 +98,17 @@ _UNKNOWN_KIND_COMMENT = "A kind the panel does not know is still a section"
 
 #: The attribute the generic section carries its kind in.
 _LABEL_ATTRIBUTE = 'data-section="'
+
+#: The helpers that draw a section's own wording.  The wording is
+#: drawn line by line (``escapeHtmlTextLines``) or grouped into the
+#: card's own blocks (``escapeHtmlTextBlocks``) — a heading that
+#: stands on a line of its own opens a fold, the way the card folds
+#: its own blocks.  Either way the wording comes from the server and
+#: is escaped on the way in.
+_TEXT_DRAWERS = (
+    "escapeHtmlTextLines",
+    "escapeHtmlTextBlocks",
+)
 
 #: The paragraph a card shows when it has nothing to show at all.
 _EMPTY_DETAIL = "这个计划还没有进度信息"
@@ -524,7 +540,18 @@ def check_unknown_kind_has_a_fallback(body: str) -> None:
         "server, so it is escaped on the way in."
     )
 
-    assert re.search(r"escapeHtmlTextLines\(\s*data\.text\s*\)", fallback), (
+    # 2026-12-29: the wording is drawn through the **blocks** helper
+    # now — the section's own wording is grouped into the card's own
+    # blocks (a heading that stands on its own line opens a fold) and
+    # every line under it is escaped on the way in.  The contract this
+    # check protects did not change: the generic section still carries
+    # the wording it was sent, and that wording still comes from the
+    # server escaped — only the helper that draws it is a different
+    # one.
+    assert any(
+        re.search(re.escape(drawer) + r"\(\s*data\.text\s*\)", fallback)
+        for drawer in _TEXT_DRAWERS
+    ), (
         f"{_SECTION_HTML_FUNCTION}() draws an unknown kind without its "
         "wording. The generic section carries the text it was sent, and "
         "that text comes from the server."

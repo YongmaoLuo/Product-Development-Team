@@ -15,6 +15,15 @@ tasks in the same colour as the running ones.
 So the section styles are pinned here:
 
 * every class the card's sections are drawn with has a rule of its own;
+* a line of the section's own wording takes a **row of its own** — the
+  section is a flex row, so a line that does not take the whole width
+  shares its row with the line above it, and a list of sentences that
+  runs together is a paragraph the operator has to read twice;
+* a **folded block** takes a row of its own too, and the line that
+  opens it looks like something to open — the card folds its own
+  blocks (the points that are running, the points that finished, the
+  points that failed) and the page folds the same ones, so a fold
+  nobody discovers is not a fold;
 * the status colour is drawn with the palette the panel already has —
   five colours, each mapped to one variable, and a colour the panel
   does not know falls back to the quiet one;
@@ -72,6 +81,27 @@ _SIDECAR_CLASSES = (
     "scheduler-detail-counts",
     "scheduler-task-id",
     "scheduler-task-title",
+)
+
+#: The class one line of the section's own wording is drawn with.  The
+#: wording is a list of lines, and this is what keeps a line from
+#: sharing its row with the line above it.
+_TEXT_LINE_CLASS = "scheduler-detail-text-line"
+
+#: The class a folded block of the section's own wording is drawn
+#: with.  The card folds its own blocks — the points that are running,
+#: the points that finished, the points that failed — and the page
+#: folds the same ones.
+_FOLDED_BLOCK_CLASS = "scheduler-detail-block"
+
+#: The class the line that opens a folded block carries.
+_FOLD_SUMMARY_CLASS = "scheduler-detail-block-summary"
+
+#: The declarations that make a line take the whole width of the
+#: section — the two ways to say it.
+_FULL_WIDTH_DECLARATIONS = (
+    "flex: 0 0 100%",
+    "flex-basis: 100%",
 )
 
 #: Every class the section styles are allowed to touch.
@@ -382,6 +412,77 @@ def check_task_status_icons_use_semantic_vars(css: str) -> None:
         )
 
 
+def check_text_lines_take_a_row(css: str) -> None:
+    """A line of the section's wording must take a row of its own.
+
+    The section is a flex row: its pieces sit side by side and wrap
+    when they run out of width.  A line of the wording that does not
+    take the whole width therefore shares its row with the line above
+    it — and the wording is a *list* (the round in flight, the progress
+    bar, the points that failed), so a list that runs together is a
+    paragraph the operator has to read twice.  The failed points read
+    as if they belonged to the point on the line before them.
+    """
+    _check_takes_a_row(css, _TEXT_LINE_CLASS, "a line of the wording")
+
+
+def check_folded_blocks_take_a_row(css: str) -> None:
+    """A folded block must take a row of its own.
+
+    The block is a block of its own under the section, the way its
+    lines are: a fold that shares its row with the line above it is a
+    fold whose contents run together with the wording around it.
+    """
+    _check_takes_a_row(css, _FOLDED_BLOCK_CLASS, "a folded block")
+
+
+def _check_takes_a_row(css: str, class_name: str, what: str) -> None:
+    """Whether *class_name* takes the whole width of the section.
+
+    A block that does not take the whole width shares its row with
+    what is beside it, so the two run together on the screen.
+    """
+    bodies = _bodies_for_class(css, class_name)
+    assert bodies, (
+        f"style.css has no .{class_name} rule. {what} is drawn with this "
+        "class, and without a rule it shares its row with what is beside it."
+    )
+    declarations = {
+        declaration for body in bodies for declaration in _declarations(body)
+    }
+    assert any(
+        declaration in _FULL_WIDTH_DECLARATIONS for declaration in declarations
+    ), (
+        f"the .{class_name} rule does not give {what} the whole width of "
+        f"the section; it declares {sorted(declarations)}. It shares its "
+        "row with what is beside it instead of taking a row of its own."
+    )
+
+
+def check_a_fold_is_discoverable(css: str) -> None:
+    """The line that opens a fold must look like something to open.
+
+    A fold nobody discovers is not a fold: the browser's own marker
+    says that the line opens something, and the pointer says that it
+    is a thing on the screen.  A summary drawn as ordinary text is a
+    line the operator reads and moves past.
+    """
+    bodies = _bodies_for_class(css, _FOLD_SUMMARY_CLASS)
+    assert bodies, (
+        f"style.css has no .{_FOLD_SUMMARY_CLASS} rule. The line that "
+        "opens a fold is drawn with this class, and without a rule the "
+        "operator has nothing that says it opens."
+    )
+    declarations = {
+        declaration for body in bodies for declaration in _declarations(body)
+    }
+    assert "cursor: pointer" in declarations, (
+        f"the .{_FOLD_SUMMARY_CLASS} rule does not give the fold a "
+        f"pointer; it declares {sorted(declarations)}. A line that opens "
+        "a fold must look like something to open."
+    )
+
+
 def check_no_new_dependency_or_framework(css: str, html: str) -> None:
     """The front end must stay four hand-written files.
 
@@ -463,6 +564,36 @@ def test_task_status_icons_use_semantic_vars() -> None:
     icon is the only thing that says which one it is.
     """
     check_task_status_icons_use_semantic_vars(_source(_STYLE_CSS))
+
+
+def test_text_lines_take_a_row() -> None:
+    """A line of the wording must take a row of its own.
+
+    The wording is a list of lines, and the section lays its pieces out
+    in a row that wraps.  Without the full width a line shares its row
+    with the line above it, and the list reads as one paragraph.
+    """
+    check_text_lines_take_a_row(_source(_STYLE_CSS))
+
+
+def test_folded_blocks_take_a_row() -> None:
+    """A folded block must take a row of its own.
+
+    The card folds its own blocks and the page folds the same ones, so
+    a fold is a block of its own under the section — not something that
+    shares its row with the wording beside it.
+    """
+    check_folded_blocks_take_a_row(_source(_STYLE_CSS))
+
+
+def test_a_fold_is_discoverable() -> None:
+    """The line that opens a fold must look like something to open.
+
+    The browser's marker says the line opens something; the pointer
+    says it is a thing on the screen.  A fold nobody discovers is not
+    a fold.
+    """
+    check_a_fold_is_discoverable(_source(_STYLE_CSS))
 
 
 def test_no_new_dependency_or_framework() -> None:
@@ -562,3 +693,72 @@ def test_the_task_status_gate_has_teeth() -> None:
 
     with pytest.raises(AssertionError):
         check_task_status_icons_use_semantic_vars(broken)
+
+
+def test_the_text_line_gate_has_teeth() -> None:
+    """Negative control: a line that shares its row must fail.
+
+    The fixture is the stylesheet with the line's full width taken away
+    — the rule is still there, so a gate that only looked for the rule
+    would accept it.
+    """
+    css = _source(_STYLE_CSS)
+
+    broken = css.replace(
+        ".scheduler-detail-text-line {\n    flex: 0 0 100%;",
+        ".scheduler-detail-text-line {\n    flex: 0 0 auto;",
+        1,
+    )
+    assert broken != css, (
+        "the fixture no longer takes the line's full width away, so the "
+        "negative control would prove nothing."
+    )
+
+    with pytest.raises(AssertionError):
+        check_text_lines_take_a_row(broken)
+
+
+def test_the_folded_block_gate_has_teeth() -> None:
+    """Negative control: a block that shares its row must fail.
+
+    The fixture is the stylesheet with the block's full width taken
+    away — the rule is still there, so a gate that only looked for the
+    rule would accept it.
+    """
+    css = _source(_STYLE_CSS)
+
+    broken = css.replace(
+        ".scheduler-detail-block {\n    flex: 0 0 100%;",
+        ".scheduler-detail-block {\n    flex: 0 0 auto;",
+        1,
+    )
+    assert broken != css, (
+        "the fixture no longer takes the block's full width away, so the "
+        "negative control would prove nothing."
+    )
+
+    with pytest.raises(AssertionError):
+        check_folded_blocks_take_a_row(broken)
+
+
+def test_the_fold_discoverability_gate_has_teeth() -> None:
+    """Negative control: a fold that looks like ordinary text must fail.
+
+    The fixture is the stylesheet with the pointer taken away — the
+    rule is still there, so a gate that only looked for the rule would
+    accept it.
+    """
+    css = _source(_STYLE_CSS)
+
+    broken = css.replace(
+        ".scheduler-detail-block-summary {\n    cursor: pointer;",
+        ".scheduler-detail-block-summary {\n    cursor: auto;",
+        1,
+    )
+    assert broken != css, (
+        "the fixture no longer takes the pointer away, so the negative "
+        "control would prove nothing."
+    )
+
+    with pytest.raises(AssertionError):
+        check_a_fold_is_discoverable(broken)

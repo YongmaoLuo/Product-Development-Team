@@ -121,7 +121,23 @@ _FAILURE_REVIEW = "failure_review"
 # 服务器给的 UTC 戳原样印出来），浏览器必须拿到新文件，`frontend/index.html` 随之把
 # 缓存版本号前移到 ``?v=31``。按该 gate 的既定流程把这个版本号再前移一次——不是抄来的：
 # ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=31``。
-_APP_JS_VERSION = 31
+# 2026-12-29（调度页 / 计划页的验证状态文本行逐行成行）：`frontend/app.js` 又改了
+# （`escapeHtmlTextLines()` 的每一行改成一个自己的块，卡片自己的 markdown 记号画成
+# 卡片画的样子，验证段不再把失败 VP 画第二遍），浏览器必须拿到新文件，
+# `frontend/index.html` 随之把缓存版本号前移到 ``?v=32``。按该 gate 的既定流程把
+# 这个版本号再前移一次——不是抄来的：
+# ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=32``。
+# 2026-12-29（第二次，前端的分节可折叠）：`frontend/app.js` 又改了（服务端文案按标题
+# 分组、每组一个 `<details>`，验证段整块也折），浏览器必须拿到新文件，
+# `frontend/index.html` 随之把缓存版本号前移到 ``?v=33``。按该 gate 的既定流程把
+# 这个版本号再前移一次——不是抄来的：
+# ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=33``。
+# 2026-12-29（第三次，独立审查的修复）：`frontend/app.js` 又改了（轮询重渲染后保留
+# 各 `<details>` 的展开/收起状态；文案没有点名的失败 VP 不许从页面上消失），浏览器
+# 必须拿到新文件，`frontend/index.html` 随之把缓存版本号前移到 ``?v=34``。按该 gate
+# 的既定流程把这个版本号再前移一次——不是抄来的：
+# ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=34``。
+_APP_JS_VERSION = 34
 
 
 # ---------------------------------------------------------------------------

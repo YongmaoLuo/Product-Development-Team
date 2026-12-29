@@ -2017,6 +2017,47 @@ main#app > .loading {
     font-size: 12px;
 }
 
+/* One line of the section's own wording, on a line of its own.  The
+   section is a flex row, so a line that does not take the whole width
+   shares its row with the line above it — and a list of sentences that
+   runs together is a paragraph the operator has to read twice.  A long
+   line wraps instead of running past the edge of the panel. */
+.scheduler-detail-text-line {
+    flex: 0 0 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+/* The card's own markdown, drawn as the card draws it: a heading is
+   bold, a name is code. */
+.scheduler-detail-text-line code {
+    color: var(--text-dim);
+    font-family: ui-monospace, Menlo, monospace;
+}
+
+/* A foldable block: the card's own wording, folded the way the card
+   folds its own blocks.  It takes the whole width of the section — it
+   is a block of its own, like the lines under it. */
+.scheduler-detail-block {
+    flex: 0 0 100%;
+    min-width: 0;
+}
+
+/* The line that opens a folded block.  The browser's own marker says
+   that it opens: a fold nobody discovers is not a fold. */
+.scheduler-detail-block-summary {
+    cursor: pointer;
+    color: var(--text);
+    font-size: 12px;
+}
+
+/* The pieces of a summary — the section's title, its state, its round —
+   are set apart from each other, the way the section's own row sets
+   them apart. */
+.scheduler-detail-block-summary > * {
+    margin-right: 8px;
+}
+
 /* One task row: its icon, its id, its title, and what is known about
    why it is the way it is. */
 .scheduler-task-row {

@@ -1294,8 +1294,37 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `3acffe1a…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=30` → `?v=31`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-29：因「调度页 / 计划页的验证状态文本行逐行成行」改动了 `frontend/app.js`
+    # （`escapeHtmlTextLines()` 产出的每一行改成一个自己的块 `<div>`，并加
+    # `renderEscapedMarkdown()`：先 `escapeHtml()` 再把卡片自己的 markdown 记号
+    # （`**粗体**` / `` `代码` ``）画成卡片画的样子；验证段不再把失败 VP 画第二遍
+    # ——卡片自己的文案已经逐条点了名，还带着失败原因），按本 gate 的既定流程把哈希
+    # 前移到本分支的批准态（工作区 `shasum -a 256 frontend/app.js` 实测值
+    # `1727bf20…`，由 `f0ea5d00…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=31` → `?v=32`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-29（第二次）：因「前端的分节可折叠，照飞书卡片」又改动了 `frontend/app.js`
+    # （`escapeHtmlTextBlocks()`：把服务端文案按**独立成行的标题**分组，每组一个
+    # `<details>`（照卡片折叠自己的块）；验证段整块也折 —— 标题/状态/轮次留在
+    # `<summary>` 里，折起来也读得到），按本 gate 的既定流程把哈希前移到本分支的
+    # 批准态（工作区 `shasum -a 256 frontend/app.js` 实测值 `ab66dbbb…`，由
+    # `1727bf20…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节
+    # 比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=32` → `?v=33`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-29（第三次，独立审查的修复）：因「轮询重渲染后保留折叠状态」与
+    # 「文案没点名的失败 VP 不许消失」又改动了 `frontend/app.js`（新增
+    # `schedulerFoldKey()` / `schedulerFoldState()` / `schedulerRestoreFolds()`：
+    # 三个写入点（计划页 `#verification-card-detail`、调度页 `.scheduler-plan-detail`、
+    # 任务活动 `#tasks-activity-detail`）在重写 `innerHTML` 之前读出每个 `<details>`
+    # 的展开态、重写之后写回；调度页的折叠态在**列表重绘之前**读出 —— 重绘会把卡片
+    # 整个换掉，重绘之后读到的折叠态是重绘自己的，不是操作者的；验证段重新画出
+    # 「文案没有点名」的失败 VP，文案点名的不再画第二遍），按本 gate 的既定流程把
+    # 哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/app.js` 实测值
+    # `13e82bd8…`，由 `ab66dbbb…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `app.js?v=33` → `?v=34`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "f0ea5d00cefaf0ed39dcbfee0be7e6bfd2923c42ee4055221f75cad4efdb21d0"
+        "13e82bd845d33eaa8eff81756af48c610e0024208abd3c35bd2ded53e50871e8"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -1403,8 +1432,24 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `3b8519e4…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节
     # 比对 —— 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `style.css?v=20` → `?v=21`：改了 `.css` 就要让浏览器问一次新的文件。
+    # 2026-12-29：因「调度页 / 计划页的验证状态文本行逐行成行」给 `frontend/style.css`
+    # 加了 `.scheduler-detail-text-line`（一行占满整节：`flex: 0 0 100%`、超长行换行
+    # 而不是溢出）与 `.scheduler-detail-text-line code`（卡片自己的 markdown 里
+    # `` `代码` `` 画成等宽的弱化色），按本 gate 的既定流程把冻结基线前移到本分支的
+    # 批准态（工作区 `shasum -a 256 frontend/style.css` 实测值 `96105bba…`，由
+    # `3adc7126…` 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节
+    # 比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `style.css?v=21` → `?v=22`：改了 `.css` 就要让浏览器问一次新的文件。
+    # 2026-12-29（第二次）：因「前端的分节可折叠，照飞书卡片」给 `frontend/style.css`
+    # 加了 `.scheduler-detail-block`（折叠块占满整节）与 `.scheduler-detail-block-summary`
+    # （打开折叠的那一行：`cursor: pointer`，浏览器自己的三角标说它能打开），
+    # 按本 gate 的既定流程把冻结基线前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/style.css` 实测值 `ce5494e5…`，由 `96105bba…` 前移，
+    # 不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是「移动冻结」
+    # 不是「放松门禁」。
+    # 缓存版本号 `style.css?v=22` → `?v=23`：改了 `.css` 就要让浏览器问一次新的文件。
     "frontend/style.css": (
-        "3adc7126c8bc9664a3cd23effb23fb4e909b0abe3354190ef0878a450f9b2bf3"
+        "ce5494e531e11a1192920bfd2184840fa6a08dc21dc844d4a711c031410bc68c"
     ),
     # 2026-10-31：因本分支新增 `_repair_exit_writer`（修复轮退出事件的单一写入器）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -3310,8 +3355,26 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # `shasum -a 256 frontend/index.html` 实测值 `125dbcda…`，由 `98aecb12…`
     # 前移，不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 ——
     # 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-29：因「调度页 / 计划页的验证状态文本行逐行成行」同时改动了
+    # `frontend/app.js` 与 `frontend/style.css`，把两个文件的缓存版本号分别前移到
+    # `?v=32` / `?v=22`（改了文件就要让浏览器问一次新的文件），按本 gate 的既定流程
+    # 把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html` 实测值
+    # `6d08de1b…`，由 `125dbcda…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-29（第二次）：因「前端的分节可折叠，照飞书卡片」同时改动了
+    # `frontend/app.js` 与 `frontend/style.css`，把两个文件的缓存版本号分别前移到
+    # `?v=33` / `?v=23`（改了文件就要让浏览器问一次新的文件），按本 gate 的既定流程
+    # 把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html` 实测值
+    # `c164d54b…`，由 `6d08de1b…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-29（第三次，独立审查的修复）：因「轮询重渲染后保留折叠状态」与
+    # 「文案没点名的失败 VP 不许消失」又改动了 `frontend/app.js`，把它的缓存版本号
+    # 前移到 `?v=34`（改了文件就要让浏览器问一次新的文件），按本 gate 的既定流程
+    # 把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html` 实测值
+    # `f3c24afe…`，由 `c164d54b…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "125dbcdafc70ea1d17e3f458507da4a18f1270f19328c3849055ccb670e7ea5f"
+        "f3c24afe8c274dd7fc4ae1b45990ee3039f13ed9a82f3682ce2f919ce49f731e"
     ),
 }
 
@@ -4527,9 +4590,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "31", (
+    assert version.group(1) == "34", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=31."
+        "changed file must be asked for as ?v=34."
     )
 
     for rel, expected in (
