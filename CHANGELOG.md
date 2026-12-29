@@ -338,6 +338,39 @@ and this project adheres to
 
 ### Fixed
 
+- **The scheduler panel no longer contradicts itself
+  (`backend/server.py`, `backend/routes/scheduler.py`,
+  `backend/routes/verification.py`, `backend/notifications/cards.py`,
+  `backend/plan_scheduler/fleet.py`).**
+  Four things on one card disagreed with each other:
+  - **「并行 Agent 0」 while the judge was working.** The load counted
+    tasks and verification points, and the round's own model steps (the
+    judgment, the merge audit, the plan generation) are neither — so the
+    one sub-agent that was really busy was the one the number could not
+    see. A round in a model step now carries one point of load, and
+    only while no verification point is in flight (the points in flight
+    are counted already — counting them twice is how a panel invents
+    agents). The label the number travels with says so too.
+  - **Two clocks for one plan.** The status header showed the
+    execution block's own duration (「2m 4s」) while the phase row
+    beside it showed the plan clock (「已运行 1 小时 19 分」). Both now
+    read the plan clock the status payload already carries
+    (`progress_view.runtime`) — one measurement, two places, and no
+    second clock to drift.
+  - **「⚖️ 正在复核验证结论 `[-]`」.** The judgment heartbeat belongs to
+    the round, and the round log writes `"-"` for it; `"-"` is not a
+    verification point's id, so the label named a point that does not
+    exist and the operator went looking for a `VP-`. It reads as "no
+    point" now, and the label says only what it can stand behind.
+  - **「📜 最近完成的 VP」 listed the last three, not the three most
+    recent.** The completed list carries the verdict table's write
+    order — a contract other consumers own — so "the last three" is not
+    "the three most recently judged" (a live round showed 07:00, 07:08
+    and 07:19 while its newest verdicts were 08:26, 08:31 and 09:45).
+    The three rows are now the three most recent **verdicts**
+    (`verdict_recorded_at`), and an entry with no timestamp goes last,
+    in the order it came in.
+
 - **A plan that has ended is not still verifying, and its clock stops
   (`backend/plan_state.py`, `backend/state_authority.py`,
   `backend/plan_status.py`, `backend/routes/verification.py`,
@@ -1004,6 +1037,38 @@ and this project adheres to
   ran before this one" no longer answers for it. A placeholder is not a
   source either: it has no commit and no conclusion, so it can neither
   provide a baseline nor a verdict.
+- **The reuse judgement now counts what the round will really dispatch
+  (`backend/verification_executor.py`, `backend/notifications/cards.py`).**
+  `counts.dispatched` and `counts.already_concluded` were read off "does
+  this round have a **conclusion** for that point" — and a `FAILED`,
+  `UNKNOWN` or `BLOCKED` verdict *is* a conclusion. The dispatch side
+  skips only what this round **finished** (`PASSED` / `SKIPPED` /
+  `SPLIT`): `BaseExecutor._resumable_completed_ids` says it in its own
+  words — "skip the green ones, re-run the red ones". Two answers to
+  one question, so the prediction and the round disagreed: a live round
+  predicted "4 to dispatch" and ran 5 *other* points instead — the two
+  sets did not even overlap.
+  **The counts now use the dispatch side's own predicate**
+  (`is_terminal_success`): `dispatched` is the set the executor will
+  really dispatch, `already_concluded` is the set it will really skip.
+  **A point that failed this round is no longer named "already
+  concluded".** `decisions[].reason` said `already_concluded_this_round`
+  for every conclusion, which told the reader the point was done while
+  it was about to run again. A point whose verdict is not a terminal
+  success now carries `not_passed_this_round` — the reason words are a
+  cross-module contract, so this one has a word of its own.
+  **A point deferred this round is neither.** `DEFERRED` says "this
+  round it did not run" (a gate upstream is holding it back until its
+  precondition clears), so it is now a number of its own —
+  `counts.deferred` — and `reused + dispatched + already_concluded + deferred`
+  still equals `total`. The card's line says all four
+  (「复用 0 条 · 本轮派发 5 条 · 本轮已做成 120 条 · 本轮延后 4 条」),
+  and the one that counted *conclusions* now says 「本轮已做成」 — the
+  points that finished, not the points that merely have a verdict.
+  **The dispatch itself did not change.** Which points run is still the
+  executor's own resume filter's business, and the queue and the reuse
+  judgement are untouched: only the count and the explanation now
+  describe the same set the executor works from.
 
 - **The verification's budget ladder no longer spends the same seconds twice —
   and an upgrade chain resumes instead of starting over

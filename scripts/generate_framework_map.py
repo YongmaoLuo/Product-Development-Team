@@ -1190,7 +1190,7 @@ def build_facts(
                         "unit": "",
                         "source": citation(
                             "backend/server.py",
-                            8452,
+                            8495,
                             "def _read_dynamic_provider_limits",
                         ),
                     },

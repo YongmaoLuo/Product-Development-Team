@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,7 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 #     the round and the duration on the card are the very strings the
 #     page shows.
 from plan_state import UNKNOWN_PHASE_LABEL, phase_label
-from plan_status import PlanStatus, build_progress_view
+from plan_status import PlanStatus, RuntimeView, build_progress_view
 
 
 # ---------------------------------------------------------------------------
@@ -1951,6 +1952,74 @@ def _verdict_clock(recorded_at: Any) -> str:
         return text
 
 
+def _verdict_epoch(recorded_at: Any) -> Optional[float]:
+    """一条裁决的判定时间 → epoch 秒；没有（或看不懂）就 ``None``。
+
+    排序用的是**解析出来的时刻**，不是字符串：写侧一会儿写 ``…Z``、一会儿
+    写 ``…+00:00``，而这两种写法按字符串比大小与按时刻比大小不是一回事 ——
+    ``"…:00Z"`` 排在 ``"…:00.123456"`` 后面，而它们说的是同一秒里的两件事。
+
+    没有时区的戳按 UTC 读（写侧永远带偏移，这个分支只为旧数据）；解析不了
+    的戳**不参与排序** —— 宁可少排一条，也不排错一条。
+    """
+    if recorded_at is None:
+        return None
+    text = str(recorded_at).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _most_recent_first(
+    entries: List[Any],
+    vps_index: Dict[Any, Any],
+) -> List[Any]:
+    """The entries, **newest verdict first**.
+
+    The order is the verdict's own moment (``verdict_recorded_at``): the
+    entry's own field wins, and the round's ``vps`` index is the fallback
+    — the same source the row's 「· HH:MM 判」 suffix reads.
+
+    An entry with no usable timestamp has no place in a "most recent"
+    list, so it goes **last**, in the order it came in — the list stays
+    stable and the old entries stay where they were.
+    """
+    def _recorded_at(entry: Any) -> Optional[float]:
+        if isinstance(entry, dict):
+            recorded = entry.get("verdict_recorded_at")
+            vp_id = entry.get("id")
+        else:
+            recorded = None
+            vp_id = entry
+        if not recorded:
+            found = vps_index.get(vp_id)
+            if isinstance(found, dict):
+                recorded = found.get("verdict_recorded_at")
+        return _verdict_epoch(recorded)
+
+    decorated = [
+        (_recorded_at(entry), index, entry)
+        for index, entry in enumerate(entries)
+    ]
+    decorated.sort(
+        key=lambda item: (
+            item[0] is None,
+            -(item[0] if item[0] is not None else 0.0),
+            item[1],
+        )
+    )
+    return [entry for _stamp, _index, entry in decorated]
+
+
 def _task_clock(end_ts: Any) -> str:
     """一条任务的结束时间 → **本地时区**的 ``MM-DD HH:MM``。
 
@@ -2199,6 +2268,17 @@ def _verification_sections(
             dispatched_count = int(reuse_counts.get("dispatched"))
         except (TypeError, ValueError):
             dispatched_count = None
+        # 2026-12-29: 新账本多一个数 —— ``deferred``（本轮**延后**、这一轮
+        # 没跑的那些）。它在的时候，这一行说的是**四**个数：
+        # 复用 / 派发 / 已做成 / 延后，加起来正好是总数。
+        #
+        # 少了它就说不清：延后的那些既不是「派发」（这一轮真没跑）也不是
+        # 「已判」（这一轮还没跑），硬塞进哪一头都会让这一行与轮次日志
+        # 对不上。
+        try:
+            deferred_count = int(reuse_counts.get("deferred"))
+        except (TypeError, ValueError):
+            deferred_count = None
         if total_count or reused_count or rerun_count:
             if dispatched_count is None:
                 reuse_line = (
@@ -2206,7 +2286,8 @@ def _verification_sections(
                     f"本轮待派发 {rerun_count} 条"
                     f"（共 {total_count} 个 VP）"
                 )
-            else:
+            elif deferred_count is None:
+                # 旧账本（2026-12-29 之前）：三个数，加起来正好是总数。
                 # 「本轮已判」= 总数 − 复用的 − 真要派发的。兜底不小于 0。
                 already_count = max(
                     total_count - reused_count - dispatched_count, 0,
@@ -2215,6 +2296,27 @@ def _verification_sections(
                     f"♻️ **复用判断：** 复用 {reused_count} 条 · "
                     f"本轮派发 {dispatched_count} 条 · "
                     f"本轮已判 {already_count} 条"
+                    f"（共 {total_count} 个 VP）"
+                )
+            else:
+                # 新账本：四个数说的是**同一个集合**（工作集）。
+                #
+                # 「本轮已做成」而不是「本轮已判」：这一格数的是**做成**的
+                # 那几条（``PASSED`` / ``SKIPPED`` / ``SPLIT``）—— 没过的那
+                # 几条**要重跑**，它们在「本轮派发」里，不在这里。
+                try:
+                    already_count = int(reuse_counts.get("already_concluded"))
+                except (TypeError, ValueError):
+                    already_count = max(
+                        total_count - reused_count - dispatched_count
+                        - deferred_count,
+                        0,
+                    )
+                reuse_line = (
+                    f"♻️ **复用判断：** 复用 {reused_count} 条 · "
+                    f"本轮派发 {dispatched_count} 条 · "
+                    f"本轮已做成 {already_count} 条 · "
+                    f"本轮延后 {deferred_count} 条"
                     f"（共 {total_count} 个 VP）"
                 )
             elements.append(
@@ -2416,7 +2518,18 @@ def _verification_sections(
         if isinstance(v, dict) and v.get("id")
     }
     recent_done: List[Dict[str, Any]] = []
-    for entry in completed_vps[-MAX_ROWS_RECENT_VPS:]:
+    # 「最近」是**按时间**说的（2026-12-29）。
+    #
+    # ``completed_vps`` 的顺序是**裁决表的写入顺序**（:func:
+    # `verification_buckets.derive_index_buckets` 的「顺序保留」契约）——
+    # 那个契约属于别处的消费者，不动它。于是「最后 3 个」不是「最近判出的
+    # 3 个」：现场那一轮的最后三条是 07:00 / 07:08 / 07:19 判的，而同一份
+    # payload 里最近判出的三条是 08:26 / 08:31 / 09:45。
+    #
+    # 排序读的是**结论自己的时间**（``verdict_recorded_at``，条目自己带的
+    # 优先，否则取那一轮的 ``vps`` 索引 —— 与下面那一行的后缀**同一个源**）。
+    # 没有时间戳的条目没有资格进「最近」，排在最后，并保持它原来的次序。
+    for entry in _most_recent_first(completed_vps, vps_index)[:MAX_ROWS_RECENT_VPS]:
         if isinstance(entry, dict):
             recent_done.append(entry)
         else:
@@ -3956,6 +4069,40 @@ def _int_or(value: Any, default: int) -> int:
         return default
 
 
+def _runtime_from_view(view: Any) -> Optional[RuntimeView]:
+    """The runtime a progress view carries — ``None`` when it carries none.
+
+    The plan status payload publishes the server's own plan clock as
+    ``progress_view.runtime`` (``elapsed_sec`` / ``label`` / ``has_run``).
+    This reads that block back into the object the card renders, so the
+    panel's header and the panel's phase row can be the **same** reading
+    rather than two clocks measured a moment apart.
+
+    A view without a usable runtime answers ``None`` — the caller then
+    keeps the clock it measured itself.  A view that says the plan never
+    ran (``elapsed_sec`` is ``None``) is **not** that case: it is the
+    server's own reading of "this plan has no duration", and it is kept
+    as it is (``0`` says "started less than a second ago", which is a
+    different fact).
+    """
+    if not isinstance(view, Mapping):
+        return None
+    runtime = view.get("runtime")
+    if not isinstance(runtime, Mapping):
+        return None
+    elapsed = runtime.get("elapsed_sec")
+    if elapsed is not None and (
+        isinstance(elapsed, bool) or not isinstance(elapsed, int)
+    ):
+        return None
+    label = runtime.get("label")
+    return RuntimeView(
+        elapsed_sec=elapsed,
+        label=str(label) if isinstance(label, str) else "",
+        has_run=bool(runtime.get("has_run")),
+    )
+
+
 def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Everything the progress area reads off one payload — read once.
 
@@ -4094,6 +4241,24 @@ def _progress_context(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         },
         now=time.time(),
     )
+    # The **clock** comes from the payload's own view when the payload
+    # carries one.
+    #
+    # 2026-12-29: the panel's status header showed 「2m 4s」 (the
+    # execution block's own duration) while the phase row beside it said
+    # 「已运行 1 小时 19 分」 — two clocks for one plan on one card.  The
+    # plan status payload already carries the server's plan clock
+    # (``progress_view.runtime``, measured from the plan's own start and
+    # frozen at the plan's end), so the row reads **that** number instead
+    # of measuring a second one: the header and the row are then the same
+    # reading by construction.
+    #
+    # A payload without a view (a caller that assembled its own snapshot)
+    # keeps the clock this builder measured — the view is built for it
+    # either way.
+    payload_runtime = _runtime_from_view(data.get("progress_view"))
+    if payload_runtime is not None:
+        progress_view = replace(progress_view, runtime=payload_runtime)
     verification_status = str(
         data.get("verification_status") or status.verification_status or ""
     )

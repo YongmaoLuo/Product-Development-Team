@@ -308,6 +308,80 @@ def test_recently_finished_vps_without_verdict_fields_stay_unchanged() -> None:
     assert "判" not in text, text
 
 
+def test_the_recently_finished_vps_are_the_most_recent_ones() -> None:
+    """「最近完成的 VP」是**按判定时间**取的最近三条。
+
+    2026-12-29：这一段列的是 ``completed_vps`` 的**最后三条**，而那个顺序
+    是**裁决表的写入顺序**（``verification_buckets.derive_index_buckets``
+    的「顺序保留」契约）—— 于是「最后 3 个」不是「最近判出的 3 个」。现场
+    那一轮列的是 07:00 / 07:08 / 07:19 判的三条，而同一份 payload 里最近
+    判出的是 08:26 / 08:31 / 09:45 的那三条。
+
+    判据是**结论自己的时间**（``verdict_recorded_at``），取最新的三条。
+    """
+    progress = {
+        # 写入顺序与判定时间**故意不一致**：写入顺序里最新的那条，判得最早。
+        "completed_vps": ["VP-OLD", "VP-MID", "VP-NEW"],
+        "vps": [
+            {"id": "VP-OLD", "title": "最早判的",
+             "verdict_recorded_at": "2026-12-29T07:00:00Z"},
+            {"id": "VP-MID", "title": "中间判的",
+             "verdict_recorded_at": "2026-12-29T07:08:00Z"},
+            {"id": "VP-NEW", "title": "最近判的",
+             "verdict_recorded_at": "2026-12-29T09:45:00Z"},
+        ],
+    }
+
+    text = _content(cards._verification_sections(progress, is_terminal=False))
+
+    assert text.index("`[VP-NEW]`") < text.index("`[VP-MID]`"), text
+    assert text.index("`[VP-MID]`") < text.index("`[VP-OLD]`"), text
+
+
+def test_only_three_recently_finished_vps_are_shown() -> None:
+    """只列三条 —— 但列的是**最近判出的**那三条。"""
+    progress = {
+        "completed_vps": ["VP-1", "VP-2", "VP-3", "VP-4"],
+        "vps": [
+            {"id": "VP-1", "title": "一",
+             "verdict_recorded_at": "2026-12-29T07:00:00Z"},
+            {"id": "VP-2", "title": "二",
+             "verdict_recorded_at": "2026-12-29T08:00:00Z"},
+            {"id": "VP-3", "title": "三",
+             "verdict_recorded_at": "2026-12-29T09:00:00Z"},
+            {"id": "VP-4", "title": "四",
+             "verdict_recorded_at": "2026-12-29T10:00:00Z"},
+        ],
+    }
+
+    text = _content(cards._verification_sections(progress, is_terminal=False))
+
+    assert "`[VP-4]`" in text, text
+    assert "`[VP-3]`" in text, text
+    assert "`[VP-2]`" in text, text
+    assert "`[VP-1]`" not in text, text
+
+
+def test_a_point_without_a_timestamp_goes_last() -> None:
+    """没有判定时间的那些**排在最后**，并保持它们原来的次序。
+
+    没有时间戳就没有资格进「最近」—— 排在哪都是编的，而把它们排在前面
+    就是把一条旧结论说成新的。
+    """
+    progress = {
+        "completed_vps": ["VP-NO-STAMP", "VP-NEW"],
+        "vps": [
+            {"id": "VP-NO-STAMP", "title": "没有时间"},
+            {"id": "VP-NEW", "title": "最近判的",
+             "verdict_recorded_at": "2026-12-29T09:45:00Z"},
+        ],
+    }
+
+    text = _content(cards._verification_sections(progress, is_terminal=False))
+
+    assert text.index("`[VP-NEW]`") < text.index("`[VP-NO-STAMP]`"), text
+
+
 # ---------------------------------------------------------------------------
 # The production paths — 绿着但什么也没发生，是最坏的一种绿
 # ---------------------------------------------------------------------------

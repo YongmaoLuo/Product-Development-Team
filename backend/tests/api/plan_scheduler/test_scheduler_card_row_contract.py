@@ -139,7 +139,7 @@ def _fleet(plan_count: int) -> Dict[str, Any]:
         "over_capacity": False,
         "high_load": False,
         "agent_load": 5,
-        "agent_load_label": "并发任务/验证点数（约等于子 agent 数）",
+        "agent_load_label": "并发任务/验证点数与轮内模型步骤（约等于子 agent 数）",
         "active_entries": plan_count,
         "active_entries_label": "活动条目数（执行与验证条目累加）",
         "stale_plans": [],

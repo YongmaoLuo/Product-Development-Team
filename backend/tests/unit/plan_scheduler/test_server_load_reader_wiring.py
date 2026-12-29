@@ -53,7 +53,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Optional
 
 import pytest
 
@@ -269,6 +269,173 @@ def test_a_plan_that_has_not_started_verifying_carries_no_verification_load(
     )
 
     assert engine._load_reader(PLAN_ID) == 1
+
+
+# ---------------------------------------------------------------------------
+# 2b — the round's own model step is load too
+# ---------------------------------------------------------------------------
+#
+# 2026-12-29: the panel said 「并行 Agent 0」 for twenty minutes while the
+# judge was working.  The load counted verification *points*, and the judge
+# is not a verification point — so the one sub-agent that was really busy
+# was the one the number could not see.
+#
+# The step is read off the progress payload's own ``activity`` block, and
+# it counts **once** — and only when no verification point is in flight
+# (the points in flight are counted already).
+
+
+def _progress(activity: Optional[Dict[str, Any]], in_progress: int) -> Dict[str, Any]:
+    """A verification progress payload with the given activity."""
+    payload: Dict[str, Any] = {
+        "plan_id": PLAN_ID,
+        "counts": {
+            "total": 5,
+            "completed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "in_progress": in_progress,
+            "pending": 1,
+        },
+    }
+    if activity is not None:
+        payload["activity"] = activity
+    return payload
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["planning", "judging", "merge_audit"],
+)
+def test_the_round_model_step_is_load(
+    engine: Any, monkeypatch, kind: str,
+) -> None:
+    """A round in a model step carries one sub-agent — even with no VP in flight.
+
+    ``planning`` is the round asking the model for the verification plan,
+    ``judging`` is the report judgment, ``merge_audit`` is the audit over
+    the merged files.  In all three a model is working while
+    ``counts["in_progress"]`` is zero.
+    """
+    monkeypatch.setattr(
+        server,
+        "_read_task_rows",
+        lambda plan_id: {"t-1": {"status": "pending"}},
+    )
+    monkeypatch.setattr(
+        server,
+        "get_verification_progress",
+        lambda plan_id: _progress({"kind": kind, "label": "…"}, 0),
+    )
+
+    assert engine._load_reader(PLAN_ID) == 1, (
+        f"the round's {kind} step runs a model — it is load, even with no "
+        "verification point in flight"
+    )
+
+
+def test_a_model_step_is_not_counted_twice(
+    engine: Any, monkeypatch,
+) -> None:
+    """Points in flight are already counted — the step is not added on top.
+
+    While verification points are running, the activity block is absent
+    (the round names the point, not the step), so the load stays the
+    points' own count.
+    """
+    monkeypatch.setattr(
+        server,
+        "_read_task_rows",
+        lambda plan_id: {"t-1": {"status": "pending"}},
+    )
+    monkeypatch.setattr(
+        server,
+        "get_verification_progress",
+        lambda plan_id: _progress({"kind": "judging", "label": "…"}, 3),
+    )
+
+    assert engine._load_reader(PLAN_ID) == 3, (
+        "the three points in flight are the three sub-agents — the step "
+        "must not be added on top of them"
+    )
+
+
+def test_a_step_that_runs_no_model_is_not_load(
+    engine: Any, monkeypatch,
+) -> None:
+    """``summarizing`` is the executor's own bookkeeping — no model runs.
+
+    It is the window between the last verification point and the
+    judgment: aggregating verdicts.  Counting it would invent an agent.
+    """
+    monkeypatch.setattr(
+        server,
+        "_read_task_rows",
+        lambda plan_id: {"t-1": {"status": "pending"}},
+    )
+    monkeypatch.setattr(
+        server,
+        "get_verification_progress",
+        lambda plan_id: _progress({"kind": "summarizing", "label": "…"}, 0),
+    )
+
+    assert engine._load_reader(PLAN_ID) == 0
+
+
+def test_a_finished_round_carries_no_load(
+    engine: Any, monkeypatch,
+) -> None:
+    """A round that is over carries no activity at all — so no load.
+
+    The progress payload only carries an ``activity`` block while the
+    round is live.  A finished round that still says 「正在复核验证结论」
+    in its log must not make the plan look busy.
+    """
+    monkeypatch.setattr(
+        server,
+        "_read_task_rows",
+        lambda plan_id: {"t-1": {"status": "pending"}},
+    )
+    monkeypatch.setattr(
+        server,
+        "get_verification_progress",
+        lambda plan_id: _progress(None, 0),
+    )
+
+    assert engine._load_reader(PLAN_ID) == 0
+
+
+def test_the_panel_sees_the_round_that_is_judging(
+    live_plan: str, engine: Any, monkeypatch
+) -> None:
+    """The panel's 「并行 Agent」 counts the round that is judging.
+
+    This is the **production path**: the read model the panel's endpoint
+    serves, read through the engine the production builder produced.
+    A round in the judgment phase has no verification point in flight —
+    the judge is not a point — and the panel used to say 「并行 Agent 0」
+    for the twenty minutes the judgment took.
+    """
+    monkeypatch.setattr(
+        server,
+        "_read_task_rows",
+        lambda plan_id: {"t-1": {"status": "pending"}},
+    )
+    monkeypatch.setattr(
+        server,
+        "get_verification_progress",
+        lambda plan_id: _progress(
+            {"kind": "judging", "label": "⚖️ 正在复核验证结论"}, 0,
+        ),
+    )
+
+    document = engine.snapshot()
+    fleet = document["fleet"]
+
+    assert fleet["agent_load"] == 1, (
+        f"the round that is judging is work the fleet carries — got {fleet!r}"
+    )
+    assert fleet["stale_plans"] == [], fleet
 
 
 # ---------------------------------------------------------------------------

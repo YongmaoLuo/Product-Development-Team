@@ -23,6 +23,7 @@ import types
 import uuid
 import atexit
 from collections import deque
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1714,7 +1715,8 @@ def _plan_load(plan_id: str) -> int:
     * the **verification points** in progress — the verification
       progress read (:func:`routes.verification.get_verification_progress`),
       whose ``counts["in_progress"]`` is the number of verification
-      points running right now.
+      points running right now, **plus** the round's own model step (see
+      :func:`_verification_points_in_progress`).
 
     Without a reader the engine reads no load at all: every live plan
     is then reported as unreadable and 「并行 Agent 数」 is a permanent
@@ -1758,6 +1760,21 @@ def _verification_points_in_progress(plan_id: str) -> int:
     built from, so the panel's number and the scheduler's number cannot
     disagree about the same plan.
 
+    **The round's own model step counts as one** (2026-12-29).  The
+    round spends most of its wall-clock time in steps that are not
+    verification points: the judgment (the report is written by a
+    model), the merge audit, the plan generation.  In those windows
+    ``counts["in_progress"]`` is zero, so the panel said 「并行 Agent
+    0」 while a model was working — the one sub-agent the number could
+    not see.
+
+    The step is read off the progress payload's own ``activity`` block
+    (:data:`routes.verification.VERIFICATION_MODEL_STEP_KINDS`), and it
+    is added **only** when no verification point is in flight: the
+    points in flight are counted already, and counting them twice is
+    how a panel invents agents.  The payload carries no ``activity``
+    at all unless the round is live, so a finished round adds nothing.
+
     A plan that has **not started verifying** carries no verification
     load at all, and that is an *answer* rather than a fault — it is
     the normal state of every plan that is still executing — so it
@@ -1773,7 +1790,32 @@ def _verification_points_in_progress(plan_id: str) -> int:
             return 0
         raise
     counts = progress.get("counts") or {}
-    return int(counts.get("in_progress") or 0)
+    in_progress = int(counts.get("in_progress") or 0)
+    return in_progress + _round_model_step_load(progress, in_progress)
+
+
+def _round_model_step_load(progress: Any, in_progress: int) -> int:
+    """The round's model step — one sub-agent the point count cannot see.
+
+    ``1`` when the round is in a step that runs a model
+    (:data:`routes.verification.VERIFICATION_MODEL_STEP_KINDS`) and no
+    verification point is in flight; ``0`` otherwise.
+
+    The two conditions are both needed.  A step that runs a model while
+    points are in flight is already counted by ``counts["in_progress"]``
+    — the points *are* the sub-agents then — so adding one more would
+    invent an agent.  And a payload with no ``activity`` block carries
+    no live round at all, so nothing is running.
+    """
+    if in_progress > 0:
+        return 0
+    activity = progress.get("activity") if isinstance(progress, Mapping) else None
+    if not isinstance(activity, Mapping):
+        return 0
+    kind = str(activity.get("kind") or "")
+    if kind not in VERIFICATION_MODEL_STEP_KINDS:
+        return 0
+    return 1
 
 
 def _build_scheduler_engine() -> _SchedulerRuntime:
@@ -8110,6 +8152,7 @@ from routes.verification import (  # noqa: E402,F401
     get_verification_repair_tasks,
     stop_verification,
     force_verification_terminal,
+    VERIFICATION_MODEL_STEP_KINDS,
 )
 
 app.include_router(_routes_verification.router)

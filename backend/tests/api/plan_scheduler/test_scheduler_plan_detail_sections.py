@@ -550,6 +550,72 @@ def test_running_sec_counts_to_now_when_the_run_has_not_ended():
     assert abs(seconds - expected) <= 2, (seconds, expected)
 
 
+def test_the_status_header_and_the_phase_row_show_the_same_duration(
+    stub_status,
+):
+    """面板上的两个时长是**一个**时长。
+
+    2026-12-29：状态栏写着「2m 4s」（execution 块自己的时长），而同一张
+    卡片的 phase 行写着「已运行 1 小时 19 分」—— 一个计划、两把钟，操作者
+    不知道该信哪一个。
+
+    计划状态里已经带着**服务器自己的**计划时钟（``progress_view.runtime``），
+    所以两处读的是**同一个读数**：状态栏读秒，phase 行读标签，而那个标签
+    就是那秒数格式化出来的。
+    """
+    payload = _plan_status_payload()
+    payload["progress_view"] = {
+        "runtime": {
+            "elapsed_sec": 4839,
+            "label": "1 小时 20 分",
+            "has_run": True,
+        },
+    }
+    stub_status(payload)
+
+    response = _detail("p1")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["running_sec"] == 4839, (
+        f"the status header must show the plan clock the phase row shows — "
+        f"got {body['running_sec']!r}"
+    )
+    phase_line = next(
+        line["text"] for line in body["lines"] if line["kind"] == "phase"
+    )
+    assert "已运行 1 小时 20 分" in phase_line, (
+        f"the phase row must carry the same duration — got {phase_line!r}"
+    )
+    assert body["sections"][0]["running_sec"] == body["running_sec"], body
+
+
+def test_a_plan_that_never_ran_has_no_duration(stub_status):
+    """一个从没跑过的计划没有时长 —— 两处都这么说。
+
+    ``progress_view.runtime`` 说「没跑过」（``elapsed_sec`` 是 ``None``）时，
+    状态栏与 phase 行都不许编一个时长出来。
+    """
+    payload = _plan_status_payload()
+    payload["progress_view"] = {
+        "runtime": {"elapsed_sec": None, "label": "—", "has_run": False},
+    }
+    stub_status(payload)
+
+    response = _detail("p1")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["running_sec"] is None, body
+    phase_line = next(
+        line["text"] for line in body["lines"] if line["kind"] == "phase"
+    )
+    assert "已运行" not in phase_line, (
+        f"a plan that never ran carries no duration — got {phase_line!r}"
+    )
+    assert phase_line.endswith("—"), phase_line
+
+
 # ---------------------------------------------------------------------------
 # 3 — reading writes nothing
 # ---------------------------------------------------------------------------

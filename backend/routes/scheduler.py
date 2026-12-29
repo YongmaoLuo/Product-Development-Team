@@ -1595,10 +1595,20 @@ def _detail_running_sec(payload: Any) -> Optional[int]:
     and "the run's age is zero" are different statements, and only the
     first one is true when the run never started.
 
-    The stamps are read off the plan status' **execution** block, and
-    off the summary's own execution block when the first one carries
-    none — the status carries the run's stamps in two places, and the
-    one that has them wins.
+    **The number is the plan clock the panel's phase row shows.**
+    2026-12-29: the status header said 「2m 4s」 (the execution block's
+    own duration) while the phase row beside it said 「已运行 1 小时 19
+    分」 — two clocks for one plan on one card, and the operator could
+    not tell which one was wrong.  The plan status payload already
+    carries the server's plan clock (``progress_view.runtime``: measured
+    from the plan's own start, frozen when the plan ends), so this reads
+    **that** number: the header and the row are then the same reading,
+    not two measurements a moment apart.
+
+    A payload that carries no view keeps the older reading — the
+    execution block's own stamps, and the summary's block when the
+    first one carries none (the status carries the run's stamps in two
+    places, and the one that has them wins).
 
     A run that has not ended yet is measured against the current time.
     A duration that comes out negative (a stamp from the future, or a
@@ -1607,6 +1617,17 @@ def _detail_running_sec(payload: Any) -> Optional[int]:
     """
     if not isinstance(payload, Mapping):
         return None
+
+    # The payload's own plan clock wins — and it wins **whole**: a view
+    # that says the plan never ran answers ``None``, which is a
+    # different statement from "it ran for zero seconds".
+    view = payload.get("progress_view")
+    runtime = view.get("runtime") if isinstance(view, Mapping) else None
+    if isinstance(runtime, Mapping):
+        elapsed = runtime.get("elapsed_sec")
+        if not isinstance(elapsed, int) or isinstance(elapsed, bool):
+            return None
+        return elapsed if elapsed > 0 else 0
 
     blocks: List[Mapping] = []
     execution = payload.get("execution")

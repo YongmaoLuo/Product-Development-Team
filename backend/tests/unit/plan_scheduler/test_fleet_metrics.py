@@ -285,7 +285,7 @@ def test_to_dict_keys_exact() -> None:
     assert isinstance(payload["over_capacity"], bool)
     assert isinstance(payload["computed_at"], str)
 
-    assert AGENT_LOAD_LABEL == "并发任务/验证点数（约等于子 agent 数）"
+    assert AGENT_LOAD_LABEL == "并发任务/验证点数与轮内模型步骤（约等于子 agent 数）"
     assert ACTIVE_ENTRIES_LABEL == "活动条目数（执行与验证条目累加）"
     assert metrics.agent_load_label == AGENT_LOAD_LABEL
     assert metrics.active_entries_label == ACTIVE_ENTRIES_LABEL

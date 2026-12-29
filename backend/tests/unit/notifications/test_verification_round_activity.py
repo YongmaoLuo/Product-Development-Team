@@ -290,6 +290,62 @@ def test_a_heartbeat_without_a_timestamp_is_not_a_position(
     assert "[VP-007]" in result["label"]
 
 
+def test_the_round_level_placeholder_is_not_a_verification_point(
+    plan_dir: Path, round_mod,
+):
+    """``-`` 不是验证点 id —— 标签里不许出现 ``[-]``。
+
+    2026-12-29：现场那条卡片写着「⚖️ 正在复核验证结论 `[-]`」。判定心跳
+    写的是**轮次级**的事件（它复核的是这一轮的结论，不是某一条验证点），
+    轮次日志于是给它写了 ``"-"`` 作为 ``verification_point_id`` ——
+    而 ``"-"`` 不是一个验证点的 id。把它当 id 存下来，标签就会拼出
+    ``[-]``：操作者读它像是在找一条叫 ``VP-`` 的验证点，而那个计划从来
+    没有过那样的验证点。
+
+    所以 ``"-"``（以及空白）读作「没有验证点」：标签回到「⚖️ 正在复核验证
+    结论」，``vp_id`` 是 ``None``。
+    """
+    entries = [
+        _vp_start("VP-001", "2026-10-05T20:40:00"),
+        _vp_complete("VP-001", "2026-10-05T20:47:00"),
+        {"verification_point_id": "-", "event_type": "judgment_heartbeat",
+         "timestamp": "2026-10-05T21:35:13", "data": {"stage": "report_judgment"}},
+    ]
+    _write(plan_dir, entries)
+
+    result = _derive(round_mod, plan_dir, running=set())
+
+    assert result["kind"] == "judging"
+    assert result["vp_id"] is None, (
+        f"the round-level placeholder must not become a point id — got "
+        f"{result!r}"
+    )
+    assert "[-]" not in result["label"], (
+        f"the label must not name a point that does not exist — got "
+        f"{result['label']!r}"
+    )
+    assert result["label"] == "⚖️ 正在复核验证结论", result
+
+
+def test_a_blank_point_id_is_not_a_verification_point(
+    plan_dir: Path, round_mod,
+):
+    """空白也不是验证点 id —— 与 ``-`` 同一条规则。"""
+    entries = [
+        _vp_start("VP-001", "2026-10-05T20:40:00"),
+        _vp_complete("VP-001", "2026-10-05T20:47:00"),
+        {"verification_point_id": "   ", "event_type": "judgment_heartbeat",
+         "timestamp": "2026-10-05T21:35:13", "data": {"stage": "report_judgment"}},
+    ]
+    _write(plan_dir, entries)
+
+    result = _derive(round_mod, plan_dir, running=set())
+
+    assert result["kind"] == "judging"
+    assert result["vp_id"] is None
+    assert "[" not in result["label"]
+
+
 # ---------------------------------------------------------------------------
 # The merge audit
 # ---------------------------------------------------------------------------
