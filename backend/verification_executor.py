@@ -188,7 +188,10 @@ from verification_lineage import (
 #: 是「skip the green ones, re-run the red ones」）。它与
 #: :data:`CONCLUSIVE_VERDICT_STATUSES`（「报告里有没有这一条」）**不是同一
 #: 件事**：``FAILED`` / ``UNKNOWN`` / ``BLOCKED`` 在后者里、不在这里 ——
-#: 它们的**后果是重跑**，不是「不用跑」。两处各写一份就漂移了。
+#: 在**全新一轮**里，它们的后果是重跑；在**恢复同一轮**里，它们是这一轮
+#: 自己的裁决，不再重跑（见
+#: :meth:`VerificationExecutor._current_round_conclusions`）。两处各写一份
+#: 就漂移了。
 TERMINAL_SUCCESS_STATUSES = frozenset({"PASSED", "SKIPPED", "SPLIT"})
 
 #: 旧名 —— 保留给既有调用点（:mod:`verification_agent` 从这里导入它）。
@@ -572,23 +575,32 @@ REUSE_REASON_REUSED_FROM_ROUND = "reused_from_round"
 #: （``decision`` = ``rerun``）。
 #:
 #: 2026-12-29：这条词原来覆盖的是「本轮有**结论**」——而结论不等于做成：
-#: ``FAILED`` / ``UNKNOWN`` / ``BLOCKED`` 也是结论，可它们**要重跑**
-#: （派发侧只跳过做成的那些）。把它们说成「已经答过」，读的人以为那条验证点
-#: 不用再跑了，而它明明还会再跑一次 —— 于是预判的派发数与真的派发数对不上
+#: ``FAILED`` / ``UNKNOWN`` / ``BLOCKED`` 也是结论。把它们说成「已经答过」，
+#: 读的人以为那条验证点不用再跑了 —— 于是预判的派发数与真的派发数对不上
 #: （现场：预判「本轮派发 4 条」，实际跑的是另外 5 条）。
 #:
 #: 现在这个词只说**做成**的那部分；没做成的走
 #: :data:`REUSE_REASON_NOT_PASSED_THIS_ROUND`。
+#:
+#: 2026-12-29（恢复同一轮）：「做成」与「不派发」不再是同一件事了 ——
+#: **全新一轮**里，做成的那些不派发、没做成的要重跑（「skip the green ones,
+#: re-run the red ones」）；而**被打断后恢复的同一轮**里，本轮**已经有结论**
+#: 的那些（绿的红的都一样）就是这一轮的裁决，**不再派发**
+#: （:meth:`VerificationExecutor._current_round_conclusions`）。
 REUSE_REASON_ALREADY_CONCLUDED = "already_concluded_this_round"
 
 #: 本轮落过一条结论，但那条结论**不结这条验证点** —— 没过（``FAILED`` /
 #: ``UNKNOWN`` / ``BLOCKED`` / ``INCONCLUSIVE``），或者说的不是**现在这条**
 #: 定义（:meth:`VerificationExecutor._definition_still_matches`）。
 #:
-#: 2026-12-29：这一条**会重跑** —— 派发侧只跳过做成的那些
-#: （``BaseExecutor._resumable_completed_ids``：「skip the green ones, re-run
-#: the red ones」）。所以理由不能说成「已经答过」：那是在说一件没有发生过
-#: 的事。
+#: 2026-12-29：这个理由**只说结论本身**（「本轮判过，没过」），不说它会不会
+#: 再跑一次 —— 会不会再跑由派发侧那份口径说（见
+#: :meth:`VerificationExecutor._dispatch_skip_ids`）。所以理由不能说成
+#: 「已经答过」：那是在说一件没有发生过的事（那条结论没过，不是做成了）。
+#:
+#: 2026-12-29（恢复同一轮）：**全新一轮**里这条要重跑；**恢复同一轮**里它
+#: 不再派发（它已经是这一轮的裁决）。两种轮次走的是同一个词 —— 词表是跨模块
+#: 的契约，父侧按它落库，卡片按它渲染。
 REUSE_REASON_NOT_PASSED_THIS_ROUND = "not_passed_this_round"
 
 #: 本轮**还没跑**（``DEFERRED``）—— 与「已经答过」是两件事（``decision`` =
@@ -739,14 +751,18 @@ def is_round_conclusion(verdict: Any) -> bool:
 def is_terminal_success(verdict: Any) -> bool:
     """这条裁决算不算「这一轮已经**做成**，不必再跑」。
 
-    这是**派发侧**的那份口径（:meth:`BaseExecutor._resumable_completed_ids`）：
+    这是**全新一轮**的那份口径（:meth:`BaseExecutor._resumable_completed_ids`）：
     ``PASSED`` / ``SKIPPED`` / ``SPLIT`` 是终态成功，下一轮跳过它们；
     ``FAILED`` / ``UNKNOWN`` / ``BLOCKED`` / ``DEFERRED`` / ``INCONCLUSIVE``
-    都要**重跑**（「skip the green ones, re-run the red ones」）。
+    在**全新一轮**里都要**重跑**（「skip the green ones, re-run the red
+    ones」）。
+
+    **恢复同一轮**（同一实例）里另有一份口径：本轮**已经有结论**的那些
+    （绿的红的都一样）都不再派发 —— 见
+    :meth:`VerificationExecutor._current_round_conclusions`。
 
     与 :func:`is_round_conclusion` 的区别就是「有没有结论」与「做没做成」
-    的区别 —— 两者在 ``FAILED`` 上分道扬镳，而 ``FAILED`` 的后果正是
-    **重跑**：把它算成「已经答过」，预判的派发数就与真的派发数对不上。
+    的区别 —— 两者在 ``FAILED`` 上分道扬镳。
 
     坏数据一律不算 —— 宁可多跑一次，不许把一条看不懂的结论当成「做完了」。
     """
@@ -2506,7 +2522,9 @@ class VerificationExecutor(BaseExecutor):
             )
         ]
         for vp_id in stale_ids:
-            stale_round = self._verdict_round_of(self._verdicts.get(vp_id))
+            stale_verdict = self._verdicts.get(vp_id)
+            stale_round = self._verdict_round_of(stale_verdict)
+            stale_instance = self._verdict_instance_of(stale_verdict)
             self._verdicts.pop(vp_id, None)
             # 2026-11-05（轮次作用域）：轮次表里那一份也要摘 —— 桶只喂本轮
             # 的结论，留在轮次表里的话本轮视图会读到一条出处过期的结论。
@@ -2523,6 +2541,19 @@ class VerificationExecutor(BaseExecutor):
                 if self._verdict_round_of(entry) != stale_round:
                     continue
                 round_verdicts.pop(vp_id, None)
+            # 2026-12-29（独立审查 P1）：**实例桶**里那一份也要摘 ——
+            # 「本轮已经有结论」那份口径读的是实例桶（:meth:`_current_round_bucket`）。
+            # 摘漏了它，那条出处过期的结论就冒充成「本轮已判」：恢复同一实例时
+            # 它不再被派发 —— 而契约要求：命令变了要重跑。
+            if stale_instance > 0:
+                instance_verdicts = self._verdicts_by_instance.get(stale_instance)
+                if instance_verdicts is not None:
+                    entry = instance_verdicts.get(vp_id)
+                    if (
+                        entry is not None
+                        and self._verdict_round_of(entry) == stale_round
+                    ):
+                        instance_verdicts.pop(vp_id, None)
 
         # 2026-10-14：计划自己已经作废的 VP，它的裁决同样不进失败桶。判据是
         # **计划有没有标记**，不是命令有没有变过 —— 一个被 ``obsolete`` 的
@@ -4178,6 +4209,177 @@ class VerificationExecutor(BaseExecutor):
             for vp_id, verdict in self._verdicts_by_round[latest].items()
         }
 
+    def _verdict_contradicts_current_round(
+        self, entry: Any, current_round: int,
+    ) -> bool:
+        """这条结论的**轮次号**是不是与本轮**矛盾**。
+
+        实例是身份（:meth:`_current_round_bucket`），轮次号是**旁证** ——
+        两者必须不打架。
+
+        打架的样子：同一个实例号指着**两轮**不同的轮次。轮次作用域记录
+        （``verification_round_scope.json``）是**按计划目录**记的，实例号在
+        它里面单调递增；那份记录不在了（计划目录换了、记录被清掉）时，号从
+        1 重新数 —— 于是新一轮拿到的号与上一轮撞上，上一轮那几条结论的
+        实例戳就冒充成了本轮的（2026-12-29：修复后重新进入的那一轮因此
+        一条验证点都没跑）。
+
+        两边都说得出轮次号且**不相等** → 矛盾 → 那条结论不是本轮的。
+        有一边说不出（「轮次未知」）→ 那是**不知道**，不是矛盾：实例已经
+        答过「这条属于哪一轮」了。
+
+        Args:
+            entry: 一条裁决。
+            current_round: 本轮的轮次号（算一次，全桶共用 —— 问状态库不
+                便宜）。
+        """
+        if current_round <= 0:
+            return False
+        verdict_round = self._verdict_round_of(entry)
+        if verdict_round <= 0:
+            return False
+        return verdict_round != current_round
+
+    def _current_instance_is_anchored(self) -> bool:
+        """当前实例是不是**有自己那棵树**的实例。
+
+        口径与 agent 层**同一份**（``verification_agent.
+        _round_continues_existing_instance``）：这个实例的轮次作用域记录存在，
+        且带着自己的 ``head_sha`` —— 那是 ``start_verification_round`` 写的。
+        一个刚发出来、还没开跑的实例没有。
+
+        读不出来（记录不在、实例号没有、记录里没有 ``head_sha``）→ **False**。
+
+        **为什么这道闸承重**：实例号是**按计划目录**单调递增的（轮次作用域
+        记录 ``verification_round_scope.json`` 在那个目录里）。那份记录不在了
+        —— 计划目录换了、记录被清掉 —— 号就从 1 重新数，新一轮拿到的号与上一轮
+        **撞上**；轮次号再撞上（计数器被重置、重新进入同一轮号），旧周期那条
+        结论的**两个戳**都与本轮一致，「本轮已有结论」就认了它 —— 那条验证点
+        整轮不跑，而报告把旧周期的裁决当成本轮的。
+
+        所以「本轮身份」必须锚在**不可变的树指纹**上：读不出来时，安全的一侧
+        是**重跑**（本轮桶当空）。
+        """
+        instance = self._current_instance()
+        if instance <= 0:
+            return False
+        record = self._reuse_instance_records().get(instance)
+        if not isinstance(record, dict):
+            return False
+        head_sha = record.get("head_sha")
+        return isinstance(head_sha, str) and bool(head_sha.strip())
+
+    def _current_commands_by_vp(self) -> Dict[str, Optional[str]]:
+        """计划里每个验证点**现在**的 ``test_command``（算一次，全桶共用）。
+
+        :meth:`_current_command_for` 是同一个口径，但它是**逐条**扫计划 ——
+        一轮几百条结论时那是几百次扫描。这里一次算完，桶里逐条查表。
+        """
+        commands: Dict[str, Optional[str]] = {}
+        vps = (
+            self.verification_plan.get("vps")
+            or self.verification_plan.get("verification_points")
+            or []
+        )
+        for vp in vps:
+            if isinstance(vp, dict):
+                commands[str(vp.get("id") or "")] = vp.get("test_command")
+        return commands
+
+    def _current_round_entries(self) -> Dict[str, Dict[str, Any]]:
+        """本轮桶 —— 去掉**不是本轮**的那些。
+
+        三道筛：
+
+        * **本轮身份要有锚**（:meth:`_current_instance_is_anchored`）——
+          实例**说得出来**、却**没有自己的树**（轮次作用域记录不在、或没有
+          ``head_sha``）时，本轮桶**当空**：那一轮可能是**旧周期**那一轮
+          （实例号重新数过、轮次号又撞上）。分不出来时，**重跑**是安全的一侧。
+          实例**说不出来**时（0）不走这道闸 —— 那时桶本来就是按轮次号取的
+          （:meth:`_current_round_bucket` 的旧口径），保持原样。
+        * **轮次号不许与本轮矛盾**（:meth:`_verdict_contradicts_current_round`）。
+        * **出处不许过期**（:func:`verification_verdict_provenance.is_stale`）
+          —— 命令变了，那条结论说的就是**另一件事**，它得重跑。
+
+        「本轮」在派发侧、预判侧与复用判断侧必须是**同一份**：两边各答一个
+        「本轮已经答过吗」，预判的派发集与真的派发集就又对不上（2026-12-26
+        与 2026-12-29 各出过一次）。
+        """
+        if self._current_instance() > 0 and not self._current_instance_is_anchored():
+            return {}
+        current = self._verdict_round_no()
+        commands = self._current_commands_by_vp()
+        return {
+            vp_id: entry
+            for vp_id, entry in self._current_round_bucket().items()
+            if (
+                not self._verdict_contradicts_current_round(entry, current)
+                and not verdict_provenance.is_stale(
+                    entry, commands.get(vp_id),
+                )
+            )
+        }
+
+    def _current_round_conclusions(self) -> Dict[str, Dict[str, Any]]:
+        """本轮**已经有结论**的那些验证点 —— 结论说的还是**现在这条**定义。
+
+        这是**派发侧**与**预判侧**共用的**同一份**口径（:func:
+        `vps_requiring_dispatch` 用的就是它）：一条验证点本轮有了结论，它
+        就**已经被这一轮答过了** —— 绿的红的一样。
+
+        **「本轮」按实例说**（:meth:`_current_round_bucket`），轮次号不许与
+        本轮**矛盾**（:meth:`_current_round_entries`）。实例说得出来时，桶里
+        装的就是**这一轮自己**的结论：被打断后恢复的那一轮，它中断前判过
+        的那几条就在里面（裁决落库时盖了实例戳，见 :meth:`_stamp_round`；
+        worker 侧的交接也按实例分桶，见
+        :func:`routes.verification._write_worker_resume_verdicts`）。
+
+        实例**说不出**时返回空：按轮次号取的那一份可能装着**旧周期同轮次号**
+        的结论 —— 让它冒充「本轮已判」，那条验证点就根本不会跑（2026-12-24
+        的 content-hub 现场：VP-038 在新一轮是 FAILED，却被旧周期第 3 轮的
+        PASSED 顶成「本轮已判」）。分不出来时，**重跑**是安全的一侧。
+
+        口径里的「结论」= :func:`is_round_conclusion`：``PASSED`` /
+        ``FAILED`` / ``UNKNOWN`` / ``BLOCKED`` / ``SKIPPED`` /
+        ``INCONCLUSIVE``。``DEFERRED`` **不算** —— 它说的是「这一轮还没跑」
+        （:meth:`_mark_layer_deferred`），那条验证点照旧要被派发。
+        """
+        if self._current_instance() <= 0:
+            # 「本轮」分不出来 —— 不许拿一条身份不明的结论替本轮说话。
+            return {}
+        definitions = self._current_definition_fingerprints()
+        return {
+            vp_id: entry
+            for vp_id, entry in self._current_round_entries().items()
+            if (
+                is_round_conclusion(entry)
+                and self._definition_still_matches(vp_id, entry, definitions)
+            )
+        }
+
+    def _dispatch_concluded_ids(self, view: Mapping[str, Any]) -> Set[str]:
+        """本轮**已经有结论**、因而不派发的那些（**预判侧**用这一份）。
+
+        与派发侧（:meth:`_dispatch_skip_ids`）**同一份**口径：
+
+        * 实例说得出来 → 本轮**已经有结论**的那些（``PASSED`` / ``FAILED`` /
+          ``UNKNOWN`` / ``BLOCKED`` / ``SKIPPED`` / ``INCONCLUSIVE``）——
+          这一轮的裁决，绿的红的一样，**不再派发**（口径只有一份：
+          :meth:`_current_round_conclusions`）；
+        * 实例**说不出**时 → 退回旧口径：只跳过**做成**的那些（终态成功）。
+          「本轮」分不出来时，**重跑**是安全的一侧。
+
+        Args:
+            view: 本轮视图（``{vp_id: 裁决}``，已经过定义指纹那道筛）——
+                只有实例说不出来的那条分支用得上它。
+        """
+        if self._current_instance() > 0:
+            return set(self._current_round_conclusions())
+        return {
+            vp_id for vp_id, entry in view.items()
+            if is_terminal_success(entry)
+        }
+
     # ------------------------------------------------------------------
     # Cross-round reuse (2026-11-05)
     # ------------------------------------------------------------------
@@ -4213,19 +4415,55 @@ class VerificationExecutor(BaseExecutor):
         2026-11-08：再加一道 —— **派发集**（:func:`vps_requiring_dispatch`）
         说「必须跑」的验证点不许出现在「可以跳过」里。判据不同、方向相反：
         上一条问「这条结论能不能算数」，这一条问「这一轮到底跑没跑过」。
+
+        2026-12-29（缺陷：恢复同一轮把本轮已有的红结论又派了一遍）：本轮
+        **已经有结论**的那些 —— 绿的红的一样 —— 就是**这一轮**的裁决，
+        **不再派发**。现场那一轮（129 条）被打断后恢复，把本轮自己判过的
+        4 条 ``FAILED`` + 1 条 ``UNKNOWN`` 又派了一遍，跑出来的结论一模一样
+        （VP 的代码与验收口径一个字没动，重跑买不到任何新信息）。
+
+        「本轮」按**实例**说（:meth:`_current_round_conclusions`）：实例说得
+        出来时，这一轮自己判过的那几条就在桶里；分不出来时（实例未知）退回
+        旧口径 —— 只跳过**做成**的那些。那时的安全的一侧是重跑。
         """
-        resumable = super()._resumable_completed_ids(items)
-        resumable = {
-            item_id for item_id in resumable
-            if self._is_current_round_verdict(item_id)
-        }
+        skip = self._dispatch_skip_ids(items)
         required = self._dispatch_required_ids
         if not required:
-            return resumable
+            return skip
         return {
-            item_id for item_id in resumable
+            item_id for item_id in skip
             if item_id not in required
         }
+
+    def _dispatch_skip_ids(
+        self, items: Optional[List[Dict[str, Any]]] = None,
+    ) -> Set[str]:
+        """派发侧会**跳过**的那些验证点 —— 预判侧与派发侧共用的**同一份**口径。
+
+        两部分：
+
+        * **本轮已经有结论**的那些（:meth:`_current_round_conclusions`）——
+          这一轮的裁决，绿的红的一样，**不再派发**；
+        * **做成**的那些（``PASSED`` / ``SKIPPED`` / ``SPLIT``，基类那份规则，
+          见 :meth:`BaseExecutor._resumable_completed_ids`）—— 终态成功，
+          下一轮不必再跑。
+
+        「本轮」分不出来时（实例未知）只剩第二部分。
+        """
+        if items is None:
+            items = self._build_items_from_plan()
+        skip = {
+            item_id for item_id in super()._resumable_completed_ids(items)
+            if self._is_current_round_verdict(item_id)
+        }
+        conclusions = self._current_round_conclusions()
+        if conclusions:
+            plan_ids = {str(self._derive_item_id(item)) for item in items}
+            skip |= {
+                vp_id for vp_id in conclusions
+                if vp_id in plan_ids
+            }
+        return skip
 
     def _dispatch_work_set(self) -> List[str]:
         """这一轮**会被派发**的那个工作集里的验证点 id（按计划顺序）。
@@ -4279,7 +4517,7 @@ class VerificationExecutor(BaseExecutor):
         definitions = self._current_definition_fingerprints()
         current_view = {
             vp_id: entry
-            for vp_id, entry in self._current_round_bucket().items()
+            for vp_id, entry in self._current_round_entries().items()
             if self._definition_still_matches(vp_id, entry, definitions)
         }
         required = vps_requiring_dispatch(
@@ -4867,10 +5105,13 @@ class VerificationExecutor(BaseExecutor):
           「本轮待派发」：里面既有真的要跑的，也有「本轮已经判过、
           不用再跑」的；
         * ``dispatched`` —— 这一轮**真的会被派发**的条数（与派发侧同一份
-          口径：:func:`is_terminal_success` —— 派发侧只跳过**做成**的那些，
-          工作集 :meth:`_dispatch_work_set`）；
-        * ``already_concluded`` —— 本轮**已经做成、不派发**的条数
-          （``PASSED`` / ``SKIPPED`` / ``SPLIT``）；
+          口径：:meth:`VerificationExecutor._dispatch_skip_ids` —— 派发侧跳过
+          的那些，工作集 :meth:`_dispatch_work_set`）；
+        * ``already_concluded`` —— 本轮**已经有结论、不派发**的条数。
+          **全新一轮**里那是**做成**的那些（``PASSED`` / ``SKIPPED`` /
+          ``SPLIT``）；**恢复同一轮**（同一实例）里那是本轮**已经判过**的
+          那些 —— 绿的红的一样（:meth:
+          `VerificationExecutor._current_round_conclusions`）；
         * ``deferred`` —— 本轮**延后、这一轮没跑**的条数（``DEFERRED``：
           被上游的关卡挡着，等前提消失才在下一轮真跑）。
 
@@ -4886,14 +5127,18 @@ class VerificationExecutor(BaseExecutor):
           被算成「不用再跑」，而派发侧**会把它们重跑**（:meth:
           `BaseExecutor._resumable_completed_ids`：「skip the green ones,
           re-run the red ones」）；
-        * 现在的口径是「本轮**做没做成**」（:func:`is_terminal_success`）+
-          「本轮**延没延后**」（:func:`is_deferred_verdict`）——
-          做成的跳过，延后的这一轮没跑，**剩下的才是真的会被派发**。
+        * 现在的口径是**派发侧自己的那份**（:meth:`_dispatch_skip_ids`）：
+          **全新一轮**里是「本轮**做没做成**」（:func:`is_terminal_success`）
+          + 「本轮**延没延后**」（:func:`is_deferred_verdict`）；**恢复同一轮**
+          （同一实例）里是「本轮**有没有结论**」（:func:`is_round_conclusion`）
+          —— 本轮判过的那几条（绿的红的一样）就是这一轮的裁决，不再派发。
 
         现场那一轮（129 条）就是这笔账：120 条做成的、5 条**没过要重跑**的
         （预判说「已经答过」，其实它们又跑了一遍）、4 条**延后**的（预判说
         「要派发」，其实一条都没跑）。轮次日志里那 5 条 ``vp_start`` 就是
-        「要重跑」的那 5 条。
+        「要重跑」的那 5 条 —— 而那一轮是**被打断后恢复的同一轮**：那 5 条
+        本轮自己已经判过（4 条 ``FAILED`` + 1 条 ``UNKNOWN``），重跑出来的
+        结论一模一样（2026-12-29 的现场）。
 
         **只发一次**：播种在一轮里跑两遍（构造时一次、开跑时一次），发两遍
         就会让读侧数出两个判断。这一轮以**开跑时**这次为准 —— 那一刻移除集
@@ -4922,7 +5167,10 @@ class VerificationExecutor(BaseExecutor):
         reused = self._seed_reused_verdicts_for_current_round()
 
         candidates = self._reuse_candidate_instances(current)
-        current_bucket = self._current_round_bucket()
+        # 本轮桶 —— 去掉轮次号与本轮**矛盾**的那些（:meth:
+        # `_current_round_entries`）。派发侧、预判侧与复用判断侧问的是同一
+        # 个问题（「本轮已经答过它了吗」），必须答成同一个。
+        current_bucket = self._current_round_entries()
         # 2026-12-24: 每条验证点**现在**的定义指纹 —— 「本轮已经判过它」
         # 要问的是「它判的是不是现在这条定义」。算一次，全轮共用。
         definitions = self._current_definition_fingerprints()
@@ -4958,8 +5206,7 @@ class VerificationExecutor(BaseExecutor):
 
         total = len(decisions)
         # 2026-12-29：「这一轮**真的**会派发多少条」—— 与派发侧**同一份**
-        # 口径（:meth:`BaseExecutor._resumable_completed_ids`：只跳过**做成**
-        # 的那些 ——「skip the green ones, re-run the red ones」）。
+        # 口径（:meth:`_dispatch_skip_ids`）。
         #
         # 为什么要有这个数：``rerun`` 回答的是**另一个**问题 ——「有多少条
         # **没复用**」。它把「本轮已经判过、不用再跑」的那些也算进去了
@@ -4972,16 +5219,14 @@ class VerificationExecutor(BaseExecutor):
         #
         #   * 2026-12-26：口径是「本轮有没有**结论**」（:func:
         #     `vps_requiring_dispatch` + :func:`is_round_conclusion`）。
-        #   * 2026-12-29：口径是「本轮有没有**做成**」（:func:
-        #     `is_terminal_success`）—— 与派发侧同一份判据；再加上
+        #   * 2026-12-29：口径是**派发侧自己的那份**（:meth:
+        #     `_dispatch_skip_ids`）—— **全新一轮**里是「本轮有没有**做成**」
+        #     （:func:`is_terminal_success`）—— 与派发侧同一份判据；再加上
         #     「本轮**延没延后**」（:func:`is_deferred_verdict`）——
         #     延后的这一轮**没跑**，它不是「要派发」。
-        #
-        # 后者为什么对：``FAILED`` / ``UNKNOWN`` / ``BLOCKED`` 在「有没有
-        # 结论」那份名单里（报告里确实有这一条），却**不在**「做成」那份
-        # 名单里 —— 派发侧会把它们**重跑**。用「有没有结论」数派发，于是
-        # 一条 FAILED 被算成「不用跑」，而它明明会再跑一次（现场：预判
-        # 「本轮派发 4 条」、实际跑的是另外 5 条，两批**完全不重叠**）。
+        #   * 2026-12-29（恢复同一轮）：**同一实例**里本轮**已经有结论**的
+        #     那些（绿的红的一样）不再派发（:meth:`_current_round_conclusions`）
+        #     —— 于是这一轮的 ``dispatched`` 与真的派发数又对上了。
         #
         # ``DEFERRED`` 反过来：它**没有**结论（所以旧口径把它算成「要派
         # 发」），可它这一轮**真的没跑**（上游的关卡挡着）。它是第三个数 ——
@@ -4994,13 +5239,14 @@ class VerificationExecutor(BaseExecutor):
             for vp_id, entry in current_bucket.items()
             if self._definition_still_matches(vp_id, entry, definitions)
         }
-        # 「做成」的那些 —— 本轮**不派发**。复用的那几条不在里面（它们
-        # 已经被 ``reused`` 数过了，两处都数就是数重了）。
+        # 「本轮**已经有结论**」的那些 —— 本轮**不派发**。复用的那几条不在
+        # 里面（它们已经被 ``reused`` 数过了，两处都数就是数重了）。
         reused_set = set(reused_ids)
+        concluded = self._dispatch_concluded_ids(current_view)
         already_concluded = [
             vp_id for vp_id in plan_ids
             if vp_id not in reused_set
-            and is_terminal_success(current_view.get(vp_id))
+            and vp_id in concluded
         ]
         # 「延后」的那些 —— 本轮**没跑**它（上游的关卡挡着，等前提消失才在
         # 下轮真跑）。它们同样不在「派发」里：现场那一轮预判的 4 条
@@ -5036,7 +5282,9 @@ class VerificationExecutor(BaseExecutor):
                 "rerun": total - len(reused_ids),
                 # ``dispatched`` = 这一轮**真的会被派发**的条数（派发集本身）。
                 "dispatched": dispatched,
-                # ``already_concluded`` = 本轮**已经做成、不派发**的条数。
+                # ``already_concluded`` = 本轮**已经有结论、不派发**的条数。
+                # **全新一轮**里那是**做成**的那些；**恢复同一轮**（同一实例）
+                # 里那是本轮**已经判过**的那些 —— 绿的红的一样。
                 "already_concluded": len(already_concluded),
                 # ``deferred`` = 本轮**延后、这一轮没跑**的条数（2026-12-29
                 # 新增）。它必须单列 —— 不单列的话，这几条要么被算进
@@ -5078,18 +5326,26 @@ class VerificationExecutor(BaseExecutor):
     ) -> bool:
         """Is the conclusion carried by ``entry`` about the **current** definition?
 
-        Three answers, and only the middle one changes anything:
+        Two answers, and only the second one lets the conclusion stand:
 
-        * no fingerprint to compare (the old cache format) → **True**,
-          the pre-existing judgement: the conclusion stands;
         * the fingerprints differ → **False**: the conclusion is about
           another definition, so the verification point must be run
           again;
         * the fingerprints match → **True**.
+
+        2026-12-29（独立审查 P2）：**没有指纹**（旧格式的结论）现在也是
+        **False** —— 与 :meth:`BaseExecutor._resumable_completed_ids` **同一份**
+        口径：一份没有指纹的缓存条目「不能证明它是在哪条定义下挣来的」，
+        于是**重跑**（安全的一侧：宁可多跑一次，不许拿一条身份不明的结论
+        替这一轮说话）。
+
+        生产路径写的结论**都带**指纹（:meth:`record_verdict` 与
+        :meth:`_record_result` 各盖一次），所以这道闸只影响**旧数据**。
         """
         recorded = str(entry.get(DEFINITION_FINGERPRINT_FIELD) or "").strip()
         if not recorded:
-            return True
+            # 定义未知 = 不匹配（重跑）。
+            return False
         if definitions is None:
             definitions = self._current_definition_fingerprints()
         current = str((definitions or {}).get(vp_id) or "").strip()
@@ -5133,7 +5389,8 @@ class VerificationExecutor(BaseExecutor):
         更早一轮的复用盖掉，也不会被误说成「要重跑」。定义指纹变了的那
         几条不算数 —— 它们判的是另一条定义（:meth:`_definition_still_matches`）。
 
-        **「本轮」按实例说**：本轮桶是**当前实例**的那一份（:meth:`_current_round_bucket`）。
+        **「本轮」按实例说**：本轮桶是**当前实例**的那一份（:meth:`_current_round_bucket`），
+        轮次号不许与本轮**矛盾**（:meth:`_current_round_entries`）。
         轮次号会重复 —— 旧周期的第 3 轮与新周期的第 3 轮共用一个轮次号，
         却不共用一个实例；按轮次号取桶，旧周期那条 PASSED 会被当成本轮
         已经答过，那条验证点于是**不被派发**（2026-12-24 的 content-hub
@@ -5153,14 +5410,16 @@ class VerificationExecutor(BaseExecutor):
                 vp_id, current_entry, definitions,
             )
         ):
-            # 本轮**做成**了（PASSED / SKIPPED）→ 不派发。
+            # 本轮**做成**了（PASSED / SKIPPED）→ 本轮**已有结论**，不派发。
             #
-            # 本轮**没做成**（FAILED / UNKNOWN / BLOCKED）→ 那不是结论
-            # 「不用跑」，那是**要重跑**：派发侧只跳过做成的那些
-            # （:meth:`BaseExecutor._resumable_completed_ids`：「skip the
-            # green ones, re-run the red ones」）。理由得跟着事实走 ——
-            # 说成「已经答过」就是在说一件没发生过的事（那条验证点明明
-            # 还会再跑一次）。
+            # 本轮**没做成**（FAILED / UNKNOWN / BLOCKED）→ 同样**已有结论**：
+            # 恢复同一轮时它就是这一轮的裁决，不再派发（2026-12-29 的现场：
+            # 本轮自己判过的 4 条 ``FAILED`` + 1 条 ``UNKNOWN`` 被重跑了一遍，
+            # 结论一模一样）。
+            #
+            # **理由词说的是结论本身**（「本轮判过，没过」），不是「它会不会
+            # 再跑」—— 会不会再跑由派发侧那份口径说（:meth:`_dispatch_skip_ids`）。
+            # 词表是跨模块的契约（父侧按它落库，卡片按它渲染），一个字不改。
             #
             # DEFERRED 时**既不是结论也不是做成**（:func:`is_round_conclusion`
             # 说得很清楚：DEFERRED 只说明「这一轮还没跑」）—— 那条验证点
@@ -5242,9 +5501,9 @@ class VerificationExecutor(BaseExecutor):
             #
             # 「落过账」≠「做成了」：DEFERRED 只是「这一轮还没跑」的记号，
             # 那条验证点照样会被派发（:func:`vps_requiring_dispatch` 只认
-            # 结论）；FAILED / UNKNOWN 那些**要重跑**（派发侧只跳过做成的
-            # 那些）。理由得说对，否则读的人以为它跑完了 —— 而它明明还会
-            # 再跑一次。
+            # 结论）。理由说的是**结论本身**（「本轮判过，没过」），会不会
+            # 再跑由派发侧说 —— 读的人看到的是「这一轮答过它」，不是「它还
+            # 要跑一次」。
             #
             # 定义对不上的那条**不算数**（它说的是另一条定义）—— 它会重跑。
             landed_entry = current_bucket.get(vp_id)

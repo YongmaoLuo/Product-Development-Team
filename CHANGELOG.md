@@ -1028,6 +1028,57 @@ and this project adheres to
   session per merge, and the repair command-fill sub-dispatch has a key of
   its own.
 
+- **A resumed round does not re-run its own conclusive verdicts
+  (`backend/verification_executor.py`, `backend/notifications/cards.py`).**
+  A verification round was interrupted by a `:8000` restart and the loop
+  resumed **the same round** — the same round instance, the same tree
+  (`head_sha` unchanged). The resumed round dispatched the five points it
+  had **already judged**: four `FAILED` and one `UNKNOWN`. Nothing about
+  those points had changed — the code and the acceptance criteria were
+  identical — so the re-run produced the same verdicts and cost a full
+  re-verification for nothing.
+  The rule that sent them there was written for the **next** round ("skip
+  the green ones, re-run the red ones") and was applied to the **resumed**
+  round as well: the dispatch filter skipped only the points this round
+  **finished** (`PASSED` / `SKIPPED` / `SPLIT`), so a point this round had
+  already judged — a red one — was dispatched again.
+  **A conclusion this round already has is this round's verdict.** The
+  dispatch side and the judgement side now read the **same** predicate
+  (`VerificationExecutor._current_round_conclusions`): the points this
+  round already concluded — green, red, `UNKNOWN`, `BLOCKED` alike — are
+  not dispatched again. `DEFERRED` still is (it says "this round has not
+  run it yet"), and so does a point whose **definition** changed (that
+  conclusion is about another question). A **brand new** round is
+  unchanged: it still re-runs the previous round's red ones — those live
+  in the **previous instance's** bucket, so they are not this round's
+  verdicts, and another cycle's verdicts never masquerade as this
+  round's.
+  **"This round" is the instance *and* the round number.** An instance
+  number alone is not an identity: it is monotonic **per plan directory**,
+  so a lost scope record restarts it at 1 and the new round's number
+  collides with the previous round's — the post-repair re-entry then
+  dispatched **nothing** at all. A verdict whose round number contradicts
+  this round's is therefore not this round's verdict, and that point runs
+  again.
+  **"This round" is also anchored on the tree it measured.** The current
+  instance must carry a round-scope record with its own `head_sha` (the
+  same rule the agent layer applies when it asks "does this round
+  continue an existing instance?"). A record that is missing — or that has
+  no `head_sha` — means the instance number was handed out again: this
+  round's bucket is then treated as empty and every point runs again,
+  which is the safe side. Two more answers follow the same principle: a
+  conclusion whose **acceptance command** changed is stale (it answers
+  another question), and a conclusion that carries **no definition
+  fingerprint** cannot prove which definition it was earned under — both
+  are re-run, the same rule the base executor applies to its cache.
+  **The judgement's numbers follow the same predicate**, so 「本轮派发 N 条」
+  is again the number of points the round really dispatches. The card's
+  cell for that number reads 「本轮已判」 now: it counts the points this
+  round already concluded (it read 「本轮已做成」 — the *finished* ones —
+  while the count was the *concluded* ones). The reason words are
+  unchanged: a point this round failed still carries
+  `not_passed_this_round` — that word describes the **verdict**, not
+  whether the point runs again.
 - **A round that never ran leaves no round instance behind — and the reuse
   judgement reads the round that really ran (`backend/verification_loop.py`,
   `backend/verification_round_scope.py`, `backend/verification_executor.py`,

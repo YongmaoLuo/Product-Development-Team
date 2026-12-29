@@ -139,13 +139,27 @@ def _plan(
 
 
 def _verdict(
+    plan: Dict[str, Any],
     vp_id: str,
     status: str = "PASSED",
     *,
     round_no: int = PREV_ROUND,
     covers: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """A schema-shaped verdict, stamped with its round and its scope."""
+    """A schema-shaped verdict, stamped with its round and its scope.
+
+    It also carries the plan's **current definition fingerprint** — the
+    executor stamps that on every conclusion it records
+    (:meth:`VerificationExecutor._stamp_definition_fingerprint`).  A
+    verdict without it cannot prove which definition it was earned
+    under, so the resume path treats it as "unknown" and **re-runs** the
+    point (the same rule :class:`BaseExecutor` applies).  A fixture
+    without it would therefore measure something production never does.
+    """
+    vp = next(
+        (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
+    )
+    assert vp is not None, f"the plan must define {vp_id!r}"
     return {
         "vp_id": vp_id,
         "status": status,
@@ -153,28 +167,8 @@ def _verdict(
         "evidence": {},
         "round": round_no,
         "covers_paths": list(covers if covers is not None else COVERS),
+        "definition_fingerprint": definition_fingerprint_for_vp(vp),
     }
-
-
-def _with_fingerprint(
-    verdict: Dict[str, Any],
-    plan: Dict[str, Any],
-) -> Dict[str, Any]:
-    """The verdict with the plan's **current** definition fingerprint.
-
-    Production verdicts carry it — the executor stamps it on every
-    conclusion it records.  The resume path treats a cached verdict with
-    **no** fingerprint as "the definition it was earned under is unknown"
-    and re-runs the point, so a fixture without it would make the round
-    run more points than the judgement counts.
-    """
-    vp_id = str(verdict.get("vp_id") or "")
-    vp = next(
-        (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
-    )
-    assert vp is not None, f"the plan must define {vp_id!r}"
-    verdict["definition_fingerprint"] = definition_fingerprint_for_vp(vp)
-    return verdict
 
 
 def _plan_dir(tmp_path: Path) -> Path:
@@ -319,7 +313,7 @@ def test_the_judgement_reaches_the_ledger(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -344,7 +338,7 @@ def test_the_judgement_is_emitted_only_once(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -364,7 +358,7 @@ def test_the_judgement_reaches_the_round_log(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     events: List[Tuple[Any, Any, Any]] = []
     ex = _executor(
@@ -387,7 +381,7 @@ def test_a_broken_round_log_does_not_break_the_judgement(tmp_path: Path) -> None
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
 
     def _boom(*args: Any, **kwargs: Any):
@@ -409,7 +403,7 @@ def test_the_judgement_is_readable_on_the_executor(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -425,7 +419,7 @@ def test_reset_state_clears_the_judgement(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -472,11 +466,11 @@ def test_the_reasons_name_every_cause(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
                      covers=["backend/other/"]),
-            _verdict("VP-CHANGED", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-FAILED", "FAILED", round_no=PREV_ROUND),
-            _verdict("VP-NO-SCOPE", "PASSED", round_no=PREV_ROUND, covers=[]),
+            _verdict(plan, "VP-CHANGED", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-FAILED", "FAILED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-NO-SCOPE", "PASSED", round_no=PREV_ROUND, covers=[]),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -510,7 +504,7 @@ def test_a_shared_surface_change_is_named(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, SHARED_SURFACE_CHANGE)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -534,7 +528,7 @@ def test_a_missing_round_scope_is_named(tmp_path: Path) -> None:
         plan_dir, CURRENT_ROUND, head_sha=f"sha-of-round-{CURRENT_ROUND}",
     )
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -553,8 +547,8 @@ def test_the_counts_add_up(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-002", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-002", "PASSED", round_no=PREV_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -585,9 +579,15 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
 
     2026-12-29：第二条那条的措辞从「判过」改成「**做成**」了 ——
     派发侧只跳过做成的那些（``BaseExecutor._resumable_completed_ids``：
-    「skip the green ones, re-run the red ones」），而 ``FAILED`` **要重跑**。
-    那条分界由 :func:`test_a_point_that_failed_this_round_is_dispatched_again`
-    钉住。
+    「skip the green ones, re-run the red ones」），而 ``FAILED`` 在**全新
+    一轮**里**要重跑**。
+
+    2026-12-29（恢复同一轮）：那条规则只属于**全新一轮**。**恢复同一轮**
+    （同一实例）里本轮**已经有结论**的那些 —— 绿的红的 alike —— 就是这一轮
+    的裁决，**不再派发**。那条分界由
+    :func:`test_a_point_that_failed_this_round_is_not_dispatched_again`
+    （恢复同一轮）与 :func:`test_a_point_that_failed_this_round_is_named_as_a_rerun`
+    （全新一轮里的理由）一起钉住。
     """
     plan = _plan(
         "VP-REUSED", "VP-JUDGED", "VP-NEW",
@@ -603,11 +603,11 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
                      covers=["backend/other/"]),
-            _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
             # 本轮已经**做成**（绿的）—— 不派发，也不复用。
-            _verdict("VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -636,19 +636,22 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
     assert counts["deferred"] == 0
 
 
-def test_a_point_that_failed_this_round_is_dispatched_again(tmp_path: Path) -> None:
-    """本轮**判过但没过**的那条 —— **要重跑**，所以它算「本轮派发」。
+def test_a_point_that_failed_this_round_is_not_dispatched_again(
+    tmp_path: Path,
+) -> None:
+    """本轮**判过但没过**的那条 —— **不再派发**：它是这一轮的裁决。
 
-    2026-12-29：预判的派发集与真的派发集**不是同一个集合**，两批完全不
-    重叠（现场：预判「本轮派发 4 条」，实际跑的是另外 5 条）。
+    2026-12-29（现场）：一轮验证被 :8000 重启打断，恢复后（**同一实例**）
+    把它自己已经判过的那几条又派了一遍 —— 4 条 ``FAILED`` + 1 条
+    ``UNKNOWN``。VP 的代码与验收口径一个字没动，重跑出来的结论一模一样。
 
-    根因是**两套口径**：预判数的是「本轮有没有**结论**」
-    （:func:`is_round_conclusion` —— ``FAILED`` 也算结论），而派发侧数的是
-    「本轮有没有**做成**」（:meth:`BaseExecutor._resumable_completed_ids`
-    —— 只跳过 ``PASSED`` / ``SKIPPED``）。``FAILED`` 在第一份名单里、不在
-    第二份里，而它的后果正是**重跑**。
+    所以本轮**已经有结论**的那些 —— 绿的红的一样 —— 就是**这一轮**的裁决
+    （:meth:`VerificationExecutor._current_round_conclusions`）。派发侧与
+    预判侧用**同一份**口径（:func:`vps_requiring_dispatch`）：本轮有没有
+    结论。
 
-    于是这里钉住新的那条界：``FAILED`` **计入**派发，``PASSED`` 不计。
+    理由词表一个字没动：没过的那条仍然带 ``not_passed_this_round`` ——
+    那个词说的是**结论本身**（本轮判过，没过），不是「它会不会再跑」。
     """
     plan = _plan(
         "VP-FAILED", "VP-PASSED", "VP-NEW",
@@ -663,8 +666,8 @@ def test_a_point_that_failed_this_round_is_dispatched_again(tmp_path: Path) -> N
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
-            _verdict("VP-PASSED", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-PASSED", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -674,14 +677,14 @@ def test_a_point_that_failed_this_round_is_dispatched_again(tmp_path: Path) -> N
     reasons = _reasons(payload)
 
     assert counts["total"] == 3
-    # VP-FAILED（要重跑）+ VP-NEW（没判过）—— 两条都要派发。
-    assert counts["dispatched"] == 2, (
-        f"a point this round failed is run again — got {counts!r}"
+    # VP-FAILED（本轮判过，没过）+ VP-PASSED（本轮做成）—— 两条都是这一轮
+    # 自己的裁决，不派发；VP-NEW 没判过，要派发。
+    assert counts["dispatched"] == 1, (
+        f"a point this round already answered is not asked again — got "
+        f"{counts!r}"
     )
-    # VP-PASSED 做成过了 —— 不派发。
-    assert counts["already_concluded"] == 1, (
-        f"only the point this round finished may be counted as concluded — "
-        f"got {counts!r}"
+    assert counts["already_concluded"] == 2, (
+        f"both verdicts this round already has are its own — got {counts!r}"
     )
     assert (
         counts["reused"] + counts["dispatched"] + counts["already_concluded"]
@@ -690,9 +693,9 @@ def test_a_point_that_failed_this_round_is_dispatched_again(tmp_path: Path) -> N
     ), f"the five numbers must describe one set — got {counts!r}"
 
     # 理由也得跟着事实走：没过的那条**不能说**成「已经答过」——
-    # 说成那样，读的人以为它不用再跑，而它明明还会再跑一次。
+    # 说成那样，读的人以为它做成了。
     assert reasons["VP-FAILED"] == REUSE_REASON_NOT_PASSED_THIS_ROUND, (
-        f"a point that failed this round is named as a re-run — got "
+        f"a point that failed this round is named as not passed — got "
         f"{reasons!r}"
     )
     assert reasons["VP-FAILED"] != REUSE_REASON_ALREADY_CONCLUDED
@@ -708,8 +711,12 @@ def test_a_point_that_failed_this_round_is_named_as_a_rerun(
 
     2026-12-29：``already_concluded_this_round`` 这个词原来覆盖的是「本轮
     有**结论**」。而结论不等于做成：``FAILED`` / ``UNKNOWN`` / ``BLOCKED``
-    都**要重跑**（派发侧只跳过做成的那些）。说成「已经答过」就是在说一件
-    没有发生过的事 —— 读的人以为那条验证点不用再跑了。
+    都**没做成**。说成「已经答过」就是在说一件没有发生过的事 —— 读的人以为
+    那条验证点做成了。
+
+    那个理由词说的是**结论本身**（「本轮判过，没过」），不是「它会不会再跑」
+    —— 会不会再跑由派发侧那份口径说（**全新一轮**里要重跑，**恢复同一轮**
+    里不重跑）。
     """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     plan_dir = _plan_dir(tmp_path)
@@ -717,8 +724,8 @@ def test_a_point_that_failed_this_round_is_named_as_a_rerun(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-001", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-001", "FAILED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -727,7 +734,7 @@ def test_a_point_that_failed_this_round_is_named_as_a_rerun(
 
     assert _reasons(payload)["VP-001"] == REUSE_REASON_NOT_PASSED_THIS_ROUND
     assert _reasons(payload)["VP-001"] != REUSE_REASON_ALREADY_CONCLUDED, (
-        "a point that failed this round is run again — it must not be "
+        "a point that failed this round did not succeed — it must not be "
         "named as already concluded"
     )
 
@@ -737,7 +744,7 @@ def test_a_point_this_round_finished_is_named_as_concluded(
 ) -> None:
     """本轮**做成**的那条 —— 不重跑，理由是「已经答过」。
 
-    这是 :func:`test_a_point_that_failed_this_round_is_dispatched_again`
+    这是 :func:`test_a_point_that_failed_this_round_is_not_dispatched_again`
     的另一半：``PASSED`` 与 ``FAILED`` 走的是两条路。
     """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
@@ -746,8 +753,8 @@ def test_a_point_this_round_finished_is_named_as_concluded(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-001", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-001", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -780,10 +787,10 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
                      covers=["backend/other/"]),
-            _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
+            _verdict(plan, "VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -799,13 +806,13 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
         f"a retired point is outside the working set — got {counts!r}"
     )
     assert counts["reused"] == 1
-    # 2026-12-29：VP-JUDGED 本轮**FAILED** —— 它**要重跑**（派发侧只跳过
-    # 做成的那些），所以它算「本轮派发」；VP-NEW 没判过，也算。
-    assert counts["dispatched"] == 2, (
-        f"the point that failed this round is run again, and so is the one "
-        f"this round never answered — got {counts!r}"
+    # 2026-12-29：VP-JUDGED 本轮**FAILED** —— 它是**这一轮**自己的裁决，
+    # 不派发；VP-NEW 没判过，要派发。
+    assert counts["dispatched"] == 1, (
+        f"the point this round already judged is not asked again, and the "
+        f"one this round never answered is — got {counts!r}"
     )
-    assert counts["already_concluded"] == 0
+    assert counts["already_concluded"] == 1
     assert counts["deferred"] == 0
     assert (
         counts["reused"] + counts["dispatched"] + counts["already_concluded"]
@@ -817,9 +824,8 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
     # 续跑时算出来的那一份（``BaseExecutor.run`` 的 pending：工作集减去
     # 「可以跳过」的那些）。
     #
-    # 2026-12-29：这里比的不再是 ``_dispatch_required_ids``（那是「一条结论
-    # 都没有」的那份，与**实际跑什么**不是一回事 —— ``FAILED`` 有结论，可它
-    # 照样要重跑），而是执行器自己的续跑过滤。
+    # 2026-12-29：这里比的是执行器自己的续跑过滤（**不是**
+    # ``_dispatch_required_ids`` —— 那是「一条结论都没有」的那份）。
     ex._rebuild_dispatch_set(set(payload["reused"]))
     items = ex._build_items_from_plan()
     resumable = ex._resumable_completed_ids(items)
@@ -831,7 +837,9 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
     # 它们；这个夹具没有播种，所以它们还在 pending 里 —— 减掉它们，两边
     # 说的就是同一个集合。
     dispatched_ids = pending_ids - set(payload["reused"])
-    assert dispatched_ids == {"VP-JUDGED", "VP-NEW"}, (
+    # VP-JUDGED 本轮**判过**（FAILED）—— 它是这一轮自己的裁决，不派发；
+    # VP-NEW 没判过，要派发。
+    assert dispatched_ids == {"VP-NEW"}, (
         f"the dispatched count must be the dispatch set itself — got "
         f"{sorted(pending_ids)!r} vs {counts!r}"
     )
@@ -872,18 +880,11 @@ async def test_the_dispatched_count_is_what_the_round_really_dispatched(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _with_fingerprint(
-                _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
-                         covers=["backend/other/"]),
-                plan,
-            ),
-            _with_fingerprint(
-                _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND), plan,
-            ),
+            _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
+                     covers=["backend/other/"]),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
             # 本轮已经**答过**（绿的）—— 不派发，也不复用。
-            _with_fingerprint(
-                _verdict("VP-JUDGED", "PASSED", round_no=CURRENT_ROUND), plan,
-            ),
+            _verdict(plan, "VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
 
@@ -946,7 +947,7 @@ def test_a_deferred_point_is_named_as_deferred_not_as_concluded(
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
         plan_dir,
-        [_verdict("VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND)],
+        [_verdict(plan, "VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
 
@@ -985,8 +986,10 @@ def test_the_predicted_dispatch_set_is_the_set_that_runs(
 
     四种命运各摆一条，这里钉住它们的去处：
 
-    * 做成（``PASSED``）—— 不派发（「已做成」）；
-    * 没做成（``FAILED``）—— **要重跑**，算派发；
+    * 做成（``PASSED``）—— 不派发；
+    * 没做成（``FAILED``）—— 本轮**已经判过**，它是这一轮的裁决，不派发
+      （**全新一轮**里它要重跑 —— 见
+      ``tests/unit/verification/test_resumed_round_keeps_its_own_verdicts.py``）；
     * 延后（``DEFERRED``）—— 这一轮**没跑**，单列（「延后」）；
     * 没判过 —— 算派发。
     """
@@ -1004,9 +1007,9 @@ def test_the_predicted_dispatch_set_is_the_set_that_runs(
     repo, _context = _worker_repo(
         plan_dir,
         [
-            _verdict("VP-DONE", "PASSED", round_no=CURRENT_ROUND),
-            _verdict("VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
-            _verdict("VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-DONE", "PASSED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict(plan, "VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -1017,12 +1020,13 @@ def test_the_predicted_dispatch_set_is_the_set_that_runs(
 
     assert counts["total"] == 4
     assert counts["reused"] == 0
-    # 真跑的就是这两条：没过要重跑的那条 + 没判过的那条。
-    assert counts["dispatched"] == 2, (
+    # 真跑的就是这一条：没判过的那条。
+    assert counts["dispatched"] == 1, (
         f"the predicted dispatch set must be the set that runs — got {counts!r}"
     )
-    assert counts["already_concluded"] == 1, (
-        f"only the point this round finished is 'done' — got {counts!r}"
+    assert counts["already_concluded"] == 2, (
+        f"the two points this round already answered are its own — got "
+        f"{counts!r}"
     )
     assert counts["deferred"] == 1, (
         f"the deferred point is its own number — got {counts!r}"
@@ -1087,7 +1091,7 @@ def test_a_removed_point_is_not_judged(tmp_path: Path, monkeypatch) -> None:
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, _context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
     ex = _executor(plan_dir, plan, repo=repo)
     ex._removed_vp_ids = {"VP-002"}
@@ -1120,7 +1124,7 @@ async def test_the_judgement_runs_before_the_first_point_is_dispatched(
     plan_dir = _plan_dir(tmp_path)
     _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
     repo, context = _worker_repo(
-        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
 
     order: List[str] = []

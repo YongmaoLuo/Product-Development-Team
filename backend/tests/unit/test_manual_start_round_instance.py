@@ -63,6 +63,7 @@ from verification_executor import (  # noqa: E402
     REUSE_REASON_ALREADY_CONCLUDED,
     VERDICT_INSTANCE_FIELD,
     VerificationExecutor,
+    definition_fingerprint_for_vp,
 )
 from verification_round_scope import (  # noqa: E402
     allocate_round_instance,
@@ -172,6 +173,7 @@ def _plan(*vp_ids: str) -> Dict[str, Any]:
 
 
 def _verdict(
+    plan: Dict[str, Any],
     vp_id: str,
     *,
     status: str = "PASSED",
@@ -179,7 +181,19 @@ def _verdict(
     instance: int,
     covers: Tuple[str, ...] = COVERS,
 ) -> Dict[str, Any]:
-    """A verdict as the ledger stores it: its round, its instance, its scope."""
+    """A verdict as the ledger stores it: its round, its instance, its scope.
+
+    It also carries the plan's **current definition fingerprint** — the
+    executor stamps that on every conclusion it records.  A verdict without
+    it cannot prove which definition it was earned under, so the resume
+    path treats it as "unknown" and **re-runs** the point (the same rule
+    :class:`BaseExecutor` applies): a fixture without it would measure
+    something production never does.
+    """
+    vp = next(
+        (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
+    )
+    assert vp is not None, f"the plan must define {vp_id!r}"
     return {
         "vp_id": vp_id,
         "status": status,
@@ -188,6 +202,7 @@ def _verdict(
         "round": round_no,
         VERDICT_INSTANCE_FIELD: instance,
         "covers_paths": list(covers),
+        "definition_fingerprint": definition_fingerprint_for_vp(vp),
     }
 
 
@@ -469,7 +484,7 @@ def test_the_old_cycles_passed_is_not_this_rounds_own_conclusion(old_cycle):
             (
                 "VP-038",
                 _verdict(
-                    "VP-038", round_no=2,
+                    _plan("VP-038"), "VP-038", round_no=2,
                     instance=OLD_ROUND_TWO_INSTANCE,
                 ),
             ),
@@ -517,7 +532,7 @@ def test_under_the_old_instance_the_verdict_did_silence_the_point(old_cycle):
             (
                 "VP-038",
                 _verdict(
-                    "VP-038", round_no=2,
+                    _plan("VP-038"), "VP-038", round_no=2,
                     instance=OLD_ROUND_TWO_INSTANCE,
                 ),
             ),
