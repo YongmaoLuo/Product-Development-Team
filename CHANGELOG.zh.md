@@ -682,6 +682,41 @@
 
 ### 判定语义变更
 
+- **没跑起来的轮次不再留下轮次实例 —— 复用判定读到的是真的跑过的那一轮
+  （`backend/verification_loop.py`、`backend/verification_round_scope.py`、
+  `backend/verification_executor.py`、`backend/routes/verification.py`、
+  `backend/verification_agent.py`）。**
+  一轮的身份是它的**轮次实例** —— `verification_round_scope.json` 的
+  `instances` 里那个单调递增的号，不是轮次号（计数器会被重置，同一个号指着
+  两轮不同的轮次）。实例号是**轮次开始之前**发下去的：轮首预检要往实例记录上
+  写标记，所以号不能排在检查之后再发。
+  **被预检拒绝的一轮过去把这个号留住了。** 盘上留下的记录只有一个轮次号 ——
+  没有 `head_sha`、没有 `prev_head_sha`、没有 `changed`、没有 `lineage`、
+  没有结论 —— 一个**空壳**。2026-12-29 的现场正是如此：实例 19 是个空壳，
+  之后每一轮问「上一轮是哪一轮」都问错了。
+  **两个口径，两个答案。** 写侧（`record_round_scope`）问的是「最近一个知道自己
+  commit 的实例」，它越过空壳回落到了真正跑过的那一轮（实例 18）；读侧 ——
+  复用判定与交给 worker 的交接 —— 问的是「实例号紧挨在下面那个」，拿到的是
+  空壳。从空壳里读出的是**空桶**，于是判据答「没有上一轮」：129 条结论被一个
+  从没量过任何东西的空壳挡在后面重跑了一遍，而一个根本没碰共享面的变更集本该
+  可以复用。
+  **两侧现在说同一句话。** 写侧在轮次没跑起来时把号还回去
+  （`release_round_instance`），而且**只还空壳**：带着 commit、变更集、血统状态
+  或预检标记的实例一律不动 —— 续跑的那一轮保留被中断那一轮自己的实例与它已经
+  得出的一切。号不浪费也不跳号：发号取 `max + 1`，还回去的号下一次再发出去。
+  读侧问的是「最近一个**真的跑过**的实例」（`previous_scoped_instance`）：
+  它必须知道自己的 commit，且血统不是 `foreign` —— 与基线那一侧同一份口径。
+  交给 worker 的交接也用这一份读法，于是 worker 的「上一轮桶」就是真的跑过的那
+  一轮。
+  **同一套回收也用在另外三个发号点上。** 起不来的 worker 与没跑起来就炸掉的
+  轮次（`backend/routes/verification.py`）各自攥着一个自己没用过的实例号；
+  agent 内部被血统检查拒绝的那一轮（`backend/verification_agent.py`）也是 ——
+  它同样没开始，只是被拒的理由与预检不同。
+  **复用判据一个字没动。** 那四条（`may_reuse`）、共享面、范围，以及「默认重跑」
+  的默认都还是原来那些；跑了却没落裁决的实例仍然读作 `prev_verdict_missing` ——
+  「上一轮是哪一轮」这个问题不再替它回答。空壳也不是来源：它没有 commit、没有
+  结论，既当不了基线也当不了裁决。
+
 - **验证的预算阶梯不再把同样的秒数花两遍 —— 升档链也改成续跑，而不是从头再来
   （`backend/verify_budget.py`、`backend/agent.py`、
   `backend/verification_checkpoint.py`）。**
@@ -3151,11 +3186,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3417`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3434`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3519`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3536`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

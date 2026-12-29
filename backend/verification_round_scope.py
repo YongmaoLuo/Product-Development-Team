@@ -112,6 +112,7 @@ __all__ = [
     "LINEAGE_UNVERIFIED",
     "LINEAGE_VERIFIED",
     "ROUND_INSTANCE_FIELD",
+    "ROUND_PREFLIGHT_MARKER_KEY",
     "SCOPE_FILE_NAME",
     "SCOPE_VERSION",
     "SHARED_SURFACE_PREFIXES",
@@ -135,8 +136,10 @@ __all__ = [
     "normalise_prefix",
     "parse_porcelain",
     "previous_round_instance",
+    "previous_scoped_instance",
     "read_scope_document",
     "record_round_scope",
+    "release_round_instance",
     "scope_file_path",
     "write_scope_document",
 ]
@@ -742,6 +745,38 @@ SCOPE_VERSION = 2
 #: 实例**说话，而不必问它的轮次号是几。
 ROUND_INSTANCE_FIELD = "instance"
 
+#: 轮次记录里「这一轮的轮首预检已经跑过」这个标记的键名。
+#:
+#: 它住在**轮次实例**的记录里（不是记录旁边），因为两边都要按轮次的**身份**
+#: 找它：父侧（loop 的决策点）写进去，子进程（worker）读回来 —— 而轮次号会
+#: 重复，实例号不会。
+#:
+#: 常量住在**记录层**（这个模块），因为键名是记录结构的一部分：谁写这条
+#: 记录，谁就得认这个键。``verification_agent`` 从这里 import 它，
+#: 两个模块因此不会各说各的。
+ROUND_PREFLIGHT_MARKER_KEY = "base_drift_preflight"
+
+#: 一条**空壳**轮次记录允许带的字段：只有轮次号。
+#:
+#: 空壳 = 这个实例号发出去了，而这一轮**一条结论也没有**：没有 ``head_sha``
+#: （这一轮从没站到任何一棵树上）、没有 ``prev_head_sha``、没有 ``changed``、
+#: 没有 ``lineage``，也没有轮首预检的标记残留（:data:`ROUND_PREFLIGHT_MARKER_KEY`）。
+#: 带着其中任何一项的实例都**不是**空壳 —— 它跑过，收回它会抹掉真东西。
+_SHELL_INSTANCE_FIELDS = frozenset({"round"})
+
+#: 作用域记录层写进一条实例记录的字段。
+#:
+#: :func:`record_round_scope` 是唯一写它们的人，而它写的时候这一轮**已经
+#: 开始**了。于是「这条记录里有没有它们」= 「这一轮开始过没有」—— 这正是
+#: 「上一轮」要问的事（见 :func:`previous_scoped_instance`）：只有轮次号的
+#: 记录是**空壳**，是一个发出去却没人用的号。
+_SCOPE_INSTANCE_FIELDS = frozenset({
+    "head_sha",
+    "prev_head_sha",
+    "changed",
+    "lineage",
+})
+
 #: git 探测的超时（秒）。问 git 的代价必须封顶：问不出来就当"不知道"，
 #: 不能让一轮验证卡在一个不响的 git 上。
 _GIT_TIMEOUT_SECONDS = 10
@@ -1196,6 +1231,91 @@ def nearest_known_instance_head(
     return None
 
 
+def previous_scoped_instance(
+    instances: Mapping[Any, Any],
+    instance: int,
+    *,
+    ancestry: Optional[Mapping[Any, bool]] = None,
+) -> Optional[int]:
+    """The nearest instance below ``instance`` that **really ran** a round.
+
+    "The previous round" asked twice gets two different answers, and the
+    second one is the one that decides whether a conclusion may be
+    reused:
+
+    * the **execution order** answers "which instance number came
+      before this one" (:func:`previous_round_instance`);
+    * this function answers "which instance before this one actually
+      measured something".
+
+    They differ whenever an instance number was handed out to a round
+    that **never ran** — a round the preflight refused, a worker that
+    could not be started.  Such an instance sits on disk with nothing
+    but a round number (and possibly the preflight's marker): a
+    **placeholder**.  The execution-order answer points at it, the reuse
+    judgement then reads an empty bucket out of it and says "there is
+    no previous round", so the round that really ran is invisible and
+    every conclusion it reached is thrown away.  That is the 2026-12-29
+    incident: instance 19 was a placeholder, and 129 verdicts were
+    re-run behind it.
+
+    **The qualification: this instance ran.**  The scope writer
+    (:func:`record_round_scope`) is the only thing that puts a scope
+    field into an instance's record, and it does that when the round
+    starts — so a record carrying none of them is a number that was
+    handed out and never used.  A record that does carry them is a
+    round that began, and its **own** conclusions are the most recent
+    ones on disk.
+
+    A round that began but whose commit could **not** be read is still
+    that round: it is the previous round, and the fact that its change
+    set cannot be computed is reported by the reuse judgement itself
+    (``no_round_scope`` — "we do not know what changed"), which is the
+    safe side.  Substituting an older round's conclusions for it would
+    answer a question nobody asked.
+
+    ``lineage`` must not be ``foreign`` (another lineage's record is
+    kept for the audit trail only), and ``ancestry`` filters by
+    lineage the same way the baseline reader does.
+
+    A verdict is **not** part of the qualification: a round that ran and
+    landed no verdict is still a round that ran, and its absence of a
+    verdict is reported by the reuse judgement itself
+    (``prev_verdict_missing``), not by pretending the round never
+    happened.
+
+    Pure function: the map is injected, no file, no git, no clock.
+    ``None`` when nothing below qualifies — the safe side (no reuse).
+    """
+    try:
+        current = int(instance)
+    except (TypeError, ValueError):
+        return None
+    if current <= 0:
+        return None
+    qualified: List[int] = []
+    for key, record in (instances or {}).items():
+        try:
+            number = int(key)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0 or number >= current:
+            continue
+        if not isinstance(record, Mapping):
+            continue
+        if not _SCOPE_INSTANCE_FIELDS.intersection(record):
+            # 作用域记录层**从没写过**这一条 —— 实例号发出去了，别的什么
+            # 都没写：这一轮没开始。它不是「上一轮」。
+            continue
+        if record.get("lineage") == LINEAGE_FOREIGN:
+            # 另一条血统的记录：留着只为审计留痕，它不作「上一轮」。
+            continue
+        if ancestry is not None and not ancestry.get(number):
+            continue
+        qualified.append(number)
+    return max(qualified) if qualified else None
+
+
 def instance_of_verdict(
     verdict: Any,
     legacy_map: Optional[Mapping[int, int]] = None,
@@ -1330,6 +1450,102 @@ def allocate_round_instance(
     document["version"] = SCOPE_VERSION
     atomic_write_json(path, document, indent=2, ensure_ascii=False)
     return instance
+
+
+def release_round_instance(plan_dir, instance: int) -> bool:
+    """Give back an instance number that was handed out but never used.
+
+    A round that never ran — the preflight refused it, the worker could
+    not be started — still holds an instance number on disk, and the
+    record of that instance carries **nothing but a round number**.  That
+    record is a **placeholder**: it has no commit, no change set, no
+    conclusion.  Left on disk it becomes the next round's "previous
+    round" (the execution-order reading of that question), the reuse
+    judgement then reads an empty bucket out of it and answers "there is
+    no previous round" — so the round that really ran is invisible and
+    every conclusion it reached is thrown away.  That is the 2026-12-29
+    incident: instance 19 was a placeholder, and 129 verdicts were re-run
+    for nothing.
+
+    **Only a placeholder is released.**  An instance that carries any
+    other field — ``head_sha`` (the round stood on a tree),
+    ``prev_head_sha``, ``changed``, ``lineage``, or the round-start
+    preflight's marker (:data:`ROUND_PREFLIGHT_MARKER_KEY`) — is left
+    alone and the answer is ``False``.  That matters for a **resumed**
+    round: ``resume=True`` hands back the instance the interrupted round
+    already had, and a refusal must not erase what that round reached.
+
+    The number is not wasted and no id is skipped: the next
+    :func:`allocate_round_instance` takes ``max + 1`` again, so the
+    released number is handed out once more.
+
+    Best effort, like every other write in this module: a release that
+    cannot land is a warning for the caller, never an exception.
+    Returns ``True`` when the placeholder was removed.
+    """
+    try:
+        number = int(instance)
+    except (TypeError, ValueError):
+        return False
+    if number <= 0:
+        return False
+    path = scope_file_path(plan_dir)
+    try:
+        document = _read_document(path)
+    except Exception:  # noqa: BLE001 — 读不出来就不动它
+        return False
+    stored = document.get("instances")
+    if not isinstance(stored, Mapping):
+        return False
+    key = str(number)
+    record = stored.get(key)
+    if not isinstance(record, Mapping):
+        return False
+    if not _is_placeholder_instance(record):
+        # 这一轮跑过（或者还带着预检的标记）—— 它不是空壳，不动它。
+        return False
+
+    # 删掉它。``stored`` 是文档里的那一份映射，删键就是删记录。
+    del stored[key]
+    # 旧视图（按**轮次号**的那份镜像）里若也只躺着同一个空壳，一并拿走 ——
+    # 否则实例表空下来时，迁移会把这份镜像当成旧账本搬回实例表（见
+    # ``_migrate_legacy_rounds``），空壳就又回来了。镜像里若是一条**跑过**
+    # 的记录，那是别的实例的旧视图，不动。
+    rounds = document.get("rounds")
+    if isinstance(rounds, dict):
+        mirror = rounds.get(str(record.get("round")))
+        if isinstance(mirror, Mapping) and _is_placeholder_instance(mirror):
+            rounds.pop(str(record.get("round")), None)
+    document["version"] = SCOPE_VERSION
+    try:
+        atomic_write_json(path, document, indent=2, ensure_ascii=False)
+    except Exception:  # noqa: BLE001 — 写不下去就不算数
+        return False
+    return True
+
+
+def _is_placeholder_instance(record: Mapping[Any, Any]) -> bool:
+    """Whether a record is a **placeholder** — an instance that never ran.
+
+    A placeholder carries nothing but the round number.  Any other field
+    means the round left something behind: its commit (``head_sha``),
+    its baseline (``prev_head_sha``), its change set (``changed``), its
+    lineage status, or the round-start preflight's marker.  The marker
+    is called out on purpose: a round the preflight refused clears its
+    marker, but a marker that could **not** be cleared is still there,
+    and a record that still carries it must not be taken back.
+    """
+    if not isinstance(record, Mapping):
+        return False
+    for field in record:
+        if field in _SHELL_INSTANCE_FIELDS:
+            continue
+        # 任何别的字段都说明这一轮**留下了东西**：它的 commit、它的基线、
+        # 它的变更集、它的血统状态，或者轮首预检的标记残留
+        # （:data:`ROUND_PREFLIGHT_MARKER_KEY` —— 被拒绝的一轮会撤掉那个
+        # 标记，但撤不掉时它还在，那种记录不能收回）。
+        return False
+    return True
 
 
 def record_round_scope(

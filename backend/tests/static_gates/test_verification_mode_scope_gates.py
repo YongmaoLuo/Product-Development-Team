@@ -3035,8 +3035,25 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 写这段记录时已经可知，所以账本这一次跟得上），最新一条按本 gate 的配对写法记为
     # `eed88ece → e48221328a6e`，与现钉值一致；前移后的全值是
     # `e48221328a6e4d8e40cb42112c22b3897251665009514f57b59fbbdf6f7d2db4`。
+    #
+    # 2026-12-29（被预检拒绝的轮次不再留下轮次实例，复用判定跳过空壳实例）：本次
+    # 改动落在 `backend/verification_loop.py` —— 轮首预检被拒的一轮把它的**轮次
+    # 实例号**还回去了（`_release_refused_round_instance` → 记录层的
+    # `release_round_instance`，只删「除轮次号外什么都没有」的空壳记录），读侧
+    # （`verification_executor._reuse_previous_instance` 与
+    # `routes/verification._write_worker_resume_verdicts`）的「上一轮」也改成
+    # 「最近一个真的跑过的实例」（记录层的 `previous_scoped_instance`）。写侧与读侧
+    # 此前是两个口径：写侧取「最近一个知道 commit 的实例」（会越过空壳），读侧取
+    # 「实例号紧挨在下面那个」（正好是空壳）—— 于是空壳挡住复用（2026-12-29 现场：
+    # 实例 19 是空壳，129 条结论被白白重跑）。按本 gate 的既定流程把冻结基线前移到
+    # 当前工作区字节的哈希（`shasum -a 256 backend/verification_loop.py` 的实测输出，
+    # 也是本记录里最后一个 sha256）：改动该文件的提交清单因此新增一条（由 46 条增至
+    # `共 47 条` —— 那一条是 `e980e8dc`；它的提交号在写这段记录时已经可知，所以账本
+    # 这一次跟得上），最新一条按本 gate 的配对写法记为 `e980e8dc → 34ce4c13a6eb`，
+    # 与现钉值一致；前移后的全值是
+    # `34ce4c13a6eb7e7f6a8f4da399d5b255e44d215dff47438fa97b02b9900010f0`。
     "backend/verification_loop.py": (
-        "e48221328a6e4d8e40cb42112c22b3897251665009514f57b59fbbdf6f7d2db4"
+        "34ce4c13a6eb7e7f6a8f4da399d5b255e44d215dff47438fa97b02b9900010f0"
     ),
 }
 
@@ -4168,6 +4185,10 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    # 2026-12-29：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
+    # 被预检拒绝的轮次不再留下轮次实例（见钉值旁那段记录）。它的提交号在写
+    # 这段记录时**已经可知**（记录写在提交之后），所以账本这一次跟得上。
+    "e980e8dc",
     # 2026-12-28：最新两条是改 `backend/verification_loop.py` 的那两个提交 ——
     # 轮首预检前移那一次（`63eacce3`）与它的收尾（`eed88ece`，见钉值旁那段
     # 记录）。它们的提交号在写这段记录时**已经可知**（记录写在提交之后），
