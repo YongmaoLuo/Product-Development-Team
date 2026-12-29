@@ -208,11 +208,14 @@ def test_a_round_is_cut_into_small_chunks_with_every_id_covered(tmp_path: Path):
     assert len(carried) == len(set(carried)), "an id went out twice"
 
     # And the round is judged **in those chunks** — one call per chunk,
-    # each call carrying that chunk's ids and no other.
+    # each call carrying that chunk's ids and no other.  The chunks are
+    # asked at the same time (2026-12-29), so which call comes first is
+    # not a thing the test can rely on.
     report = agent.generate_verification_report(envelope)
     assert len(tool.prompts) == len(chunks), tool.calls
-    for call, (_prompt, ids) in zip(tool.calls, chunks):
-        assert call == ids, (call, ids)
+    assert sorted(tool.calls) == sorted(
+        ids for _prompt, ids in chunks
+    ), tool.calls
     ids = [entry["id"] for entry in report["verification_results"]]
     assert ids == expected, ids
 
@@ -421,16 +424,25 @@ def test_the_chunks_extra_fields_land_in_the_report(tmp_path: Path):
 def test_a_bad_chunk_is_asked_again_and_the_other_chunks_are_not(tmp_path: Path):
     """The retry is per chunk: only the bad chunk is asked a second time.
 
-    The round's chunks come back one after the other; the second one
-    comes back short of the ids it was asked about.  The chunk is
-    asked again **with the reason**, and the third call carries the
-    bad chunk's ids and nothing else — the chunk that came back whole
-    is not asked again.
+    One of the round's chunks comes back short of the ids it was asked
+    about.  The chunk is asked again **with the reason**, and the second
+    ask carries the bad chunk's ids and nothing else — the chunk that
+    came back whole is not asked again.
+
+    The chunks are asked **at the same time** (2026-12-29), so "the
+    chunk that comes back short" is named here rather than "the second
+    call": which call comes second is not a thing the test can rely on.
     """
     envelope = _envelope(_results(8))
 
+    bad = ["VP-005", "VP-006", "VP-007", "VP-008"]
+    good = ["VP-001", "VP-002", "VP-003", "VP-004"]
+    asks: Dict[str, int] = {}
+
     def _answer(ids: List[str], attempt: int) -> Dict[str, Any]:
-        if ids == ["VP-005", "VP-006", "VP-007", "VP-008"] and attempt == 2:
+        key = ",".join(ids)
+        asks[key] = asks.get(key, 0) + 1
+        if ids == bad and asks[key] == 1:
             # The chunk that comes back short: one id never answered.
             return {"verification_results": _verdicts(ids)[:2]}
         return {"verification_results": _verdicts(ids)}
@@ -441,14 +453,16 @@ def test_a_bad_chunk_is_asked_again_and_the_other_chunks_are_not(tmp_path: Path)
     report = agent.generate_verification_report(envelope)
 
     assert len(tool.prompts) == 3, tool.calls
-    # The third call carries the bad chunk's ids ...
-    assert tool.calls[2] == ["VP-005", "VP-006", "VP-007", "VP-008"], tool.calls
-    # ... and not the chunk that already came back whole.
-    for vp_id in ("VP-001", "VP-002", "VP-003", "VP-004"):
-        assert vp_id not in tool.calls[2], tool.calls
-    # The second ask says what was wrong with the first one.
-    assert "VP-008" in tool.prompts[2]
-    assert "verification_results" in tool.prompts[2]
+    # The bad chunk is asked twice ...
+    assert tool.calls.count(bad) == 2, tool.calls
+    # ... and the chunk that came back whole is asked once.
+    assert tool.calls.count(good) == 1, tool.calls
+    # The second ask says what was wrong with the first one.  It is the
+    # only prompt that names the contract the answer has to meet.
+    retry_prompts = [prompt for prompt in tool.prompts
+                     if "verification_results" in prompt]
+    assert len(retry_prompts) == 1, tool.prompts
+    assert "VP-008" in retry_prompts[0]
 
     # And the round's report is whole.
     ids = [entry["id"] for entry in report["verification_results"]]

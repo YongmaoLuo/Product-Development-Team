@@ -2,8 +2,8 @@
 
 Background
 ----------
-The judgment phase asks the model for the round's verdicts **one chunk
-at a time** (:meth:`Orchestrator._query_judgment_prompts`), and every
+The judgment phase asks the model for the round's verdicts **at the same
+time** (:meth:`Orchestrator._query_judgment_prompts`), and every
 chunk that comes back whole is checked against the chunk contract
 before it is used.
 
@@ -248,13 +248,18 @@ def test_a_second_pass_over_the_same_plan_asks_nothing(tmp_path: Path):
 def test_an_interrupted_judgment_asks_only_what_is_missing(tmp_path: Path):
     """The incident itself: the round is interrupted, and picks up where it was.
 
-    The first chunk came back whole and was written down; the provider
-    died on the second one.  The next attempt pays for the second chunk
-    only -- the first one is already on disk.
+    One chunk came back whole and was written down; the provider died on
+    the other one.  The next attempt pays for the dead chunk only -- the
+    one that came back whole is already on disk.
+
+    The provider dies on the chunk that carries VP-005..VP-008 --
+    named, not "whichever call came second": the chunks are asked at
+    the same time (2026-12-29), so which call comes second is not a
+    thing the test can rely on.
     """
 
     class _InterruptedTool:
-        """Answers the first chunk, then the provider goes away."""
+        """Answers one chunk; the provider goes away on the other."""
 
         def __init__(self) -> None:
             self.calls: List[List[str]] = []
@@ -262,7 +267,7 @@ def test_an_interrupted_judgment_asks_only_what_is_missing(tmp_path: Path):
         def query_json(self, prompt=None, system_instruction=None, **kwargs):
             ids = _ids_in_prompt(prompt or "")
             self.calls.append(ids)
-            if len(self.calls) > 1:
+            if ids == ["VP-005", "VP-006", "VP-007", "VP-008"]:
                 raise RuntimeError("the provider went away")
             return {"verification_results": _verdicts(ids)}
 

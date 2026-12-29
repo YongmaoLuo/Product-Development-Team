@@ -12,6 +12,17 @@ Phases:
 """
 
 import asyncio
+# 2026-12-29: the judgment chunks are asked at the same time, and a
+# worker's context (the plan scope, the task id) has to travel with the
+# work into the thread that asks it — ``contextvars.copy_context`` is
+# how that is done.
+import contextvars
+# 2026-12-29: a chunk that runs beside another chunk needs its own copy
+# of the coding tool, because the tool's per-dispatch state (the
+# subprocess handle, the provider label) can only describe one dispatch
+# at a time.  ``copy.copy`` makes that copy without knowing the tool's
+# constructor.
+import copy
 import functools
 import hashlib
 import inspect
@@ -24,6 +35,7 @@ import re
 import sys
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 # 2026-10-26 (merge): main 的 ``_service_recovery_locks`` / ``_recover_service_port``
 # 用到 ``threading.Lock``，本分支用到 ``uuid`` / ``dataclass`` —— 两边都要。
@@ -4169,6 +4181,74 @@ JUDGMENT_CHUNK_MAX_RESULT_CHARS = 6000
 #: keep their verdicts, and the round is not started over because one
 #: chunk was bad.
 JUDGMENT_CHUNK_MAX_ATTEMPTS = 2
+
+#: How many judgment chunks are asked **at the same time**.
+#:
+#: 2026-12-29: the judgment used to be asked one chunk at a time, and
+#: a chunk that carries a single verification point costs about two
+#: minutes of model time — so a 129-point round spent three and a half
+#: hours asking questions whose answers do not depend on each other.
+#: The chunks ARE independent: each one is its own question, its own
+#: session, its own answer, its own cache entry, and a chunk that comes
+#: back broken costs that chunk and nothing else.  Nothing in the
+#: framework makes them wait for each other.
+#:
+#: The width is **bounded**, not open-ended.  Each chunk is a
+#: tool-using dispatch (it reads the plan, runs git, looks at the
+#: code), so the width is the number of provider-facing dispatches
+#: this phase may have in flight.  Four is the default because it is
+#: the width the executor's own rounds have used; the provider pool
+#: (:mod:`dynamic_provider_concurrency`) is what actually bounds how
+#: many of them reach a provider at once, so this number is the
+#: ceiling on the framework's own fan-out and not a claim about the
+#: provider's capacity.
+JUDGMENT_CHUNK_CONCURRENCY = 4
+
+#: The **ceiling** on the width.
+#:
+#: The default above is the width the framework asks for; this is the
+#: most it will ever ask for, whatever the environment says.  A round
+#: of 129 points is 129 chunks, and a width of 129 would put 129
+#: tool-using dispatches in flight at once — the framework's own
+#: fan-out, which is what this number bounds (the provider pool is
+#: what bounds how many of them reach a provider).  So the width is
+#: clamped to at least one and at most this many.
+JUDGMENT_CHUNK_CONCURRENCY_MAX = 16
+
+#: The environment variable that moves the width.
+#:
+#: A width of 1 puts the judgment back where it was before 2026-12-29
+#: (one chunk at a time), and a width nobody chose is not a width
+#: anybody should pay for — so the value is read once per judgment and
+#: clamped to at least one and at most
+#: :data:`JUDGMENT_CHUNK_CONCURRENCY_MAX`.
+JUDGMENT_CHUNK_CONCURRENCY_ENV = "PDT_JUDGMENT_CHUNK_CONCURRENCY"
+
+#: The per-dispatch state a coding tool instance carries.
+#:
+#: 2026-12-29: a dispatch writes the subprocess it started on the
+#: **tool** (``self._current_process``), the provider it landed on
+#: (``self.current_call_provider``) and the reporter watching it
+#: (``self._current_query_reporter``).  One instance carrying that
+#: state can only describe ONE dispatch at a time: two chunks on one
+#: instance overwrite each other's process handle, and the timeout path
+#: then kills the wrong child while the other one is orphaned.
+#:
+#: So a chunk that runs beside another chunk runs on its own copy of the
+#: tool, and the copy gets a fresh set of these attributes.  What the
+#: copy SHARES is what is a process fact rather than a dispatch fact:
+#: the provider pool (``_concurrency_tracker``), the logger and the
+#: configuration.
+_JUDGMENT_TOOL_DISPATCH_STATE: Dict[str, Any] = {
+    "_current_process": None,
+    "current_call_provider": None,
+    "current_call_model": None,
+    "current_prompt_chars": 0,
+    "_current_query_reporter": None,
+    "_excluded_provider_kinds": {},
+    "_quota_readmitted_providers": set(),
+    "_work_clock": None,
+}
 
 #: The statuses a chunk's answer may carry.
 #:
@@ -19665,11 +19745,101 @@ class Orchestrator:
             "也不要在回答里提到它们。\n"
         ).format(count=chunk_count, ids=", ".join(chunk_ids))
 
+    # ------------------------------------------------------------------
+    # 2026-12-29 — the judgment chunks are asked at the same time
+    # ------------------------------------------------------------------
+    #
+    # The chunking (2026-12-23) solved the wrong thing well: it stopped
+    # the round's answer from running past the output token limit, and
+    # it did that by making every chunk a separate question.  What it
+    # did NOT do is make those questions run together — the loop over
+    # the chunks was serial, so a 129-point round (129 chunks, because
+    # a chunk carries as much result text as 6000 characters and one
+    # verification point is usually bigger than that) asked 129
+    # questions one after the other at about two minutes each.  Three
+    # and a half hours to check a round that was already computed.
+    #
+    # The chunks do not depend on each other: each one is its own
+    # question, its own session, its own answer and its own cache
+    # entry.  So they are asked concurrently, at a **bounded** width.
+
+    def _judgment_chunk_concurrency(self) -> int:
+        """How many judgment chunks may be asked at the same time.
+
+        The width is read from the environment so an operator can turn
+        it down (to 1, which puts the judgment back where it was
+        before 2026-12-29) without a code change.  A value nobody
+        chose is not a width anybody should pay for, so the number is
+        clamped to at least one — and to at most
+        :data:`JUDGMENT_CHUNK_CONCURRENCY_MAX`, so there is no
+        "unbounded" setting either.
+        """
+        raw = str(os.environ.get(JUDGMENT_CHUNK_CONCURRENCY_ENV, "") or "").strip()
+        try:
+            width = int(raw) if raw else JUDGMENT_CHUNK_CONCURRENCY
+        except (TypeError, ValueError):
+            # A width that is not a number is not a reason to ask the
+            # model more questions than the default — it is a reason to
+            # use the default.
+            width = JUDGMENT_CHUNK_CONCURRENCY
+        return max(1, min(width, JUDGMENT_CHUNK_CONCURRENCY_MAX))
+
+    def _judgment_chunk_tool(self) -> Optional[Any]:
+        """A coding tool copy one judgment chunk may dispatch on.
+
+        ``None`` means "this tool cannot be copied" — and then the
+        judgment stays serial, because a chunk that ran beside another
+        chunk on ONE instance would take the other chunk's subprocess
+        handle with it (see
+        :data:`_JUDGMENT_TOOL_DISPATCH_STATE`).
+
+        The copy is a shallow one on purpose: it gives the chunk its
+        own dispatch state while it SHARES what is a process fact — the
+        provider pool, the logger, the configuration — and a deep copy
+        would clone the provider pool with it, so the pool would stop
+        counting the dispatches this phase makes.
+        """
+        tool = getattr(self, "coding_tool", None)
+        if tool is None:
+            return None
+        try:
+            clone = copy.copy(tool)
+        except Exception:  # noqa: BLE001 — an uncopyable tool is not a broken chunk
+            logger.warning(
+                "[Verification] the coding tool could not be copied for a "
+                "judgment chunk; the judgment stays serial",
+                exc_info=True,
+            )
+            return None
+        for name, fresh in _JUDGMENT_TOOL_DISPATCH_STATE.items():
+            if hasattr(clone, name):
+                # A fresh container for the mutable ones: a dict or a
+                # set that two chunks share is exactly the clobbering
+                # this copy exists to prevent.
+                setattr(clone, name, copy.copy(fresh))
+        return clone
+
+    def _judgment_chunk_tools(self, count: int) -> List[Any]:
+        """One coding tool copy per chunk, or ``[]`` when they cannot be made.
+
+        ``[]`` is the answer that keeps the judgment honest: a chunk
+        that cannot be given its own dispatch state is not asked beside
+        another chunk.
+        """
+        tools: List[Any] = []
+        for _ in range(max(0, count)):
+            clone = self._judgment_chunk_tool()
+            if clone is None:
+                return []
+            tools.append(clone)
+        return tools
+
     def _query_judgment_chunk(
         self,
         prompt: str,
         chunk_ids: List[str],
         scope_ids: Optional[Iterable[str]] = None,
+        tool: Optional[Any] = None,
     ) -> Mapping[str, Any]:
         """Ask for one chunk's verdicts, and check them against the chunk.
 
@@ -19682,6 +19852,13 @@ class Orchestrator:
         Only this chunk is asked again.  The chunks that already came
         back whole keep their verdicts: the round is not started over
         because one chunk was bad.
+
+        ``tool`` is the coding tool this chunk dispatches on.  It is
+        ``None`` for the caller's own tool — the single-chunk path, and
+        every caller that asks one chunk at a time.  A chunk that runs
+        beside another chunk is given a copy of it, because one tool
+        instance can only describe one dispatch at a time (see
+        :data:`_JUDGMENT_TOOL_DISPATCH_STATE`).
         """
         ask = prompt
         last_error: Optional[JudgmentChunkInvalid] = None
@@ -19696,7 +19873,7 @@ class Orchestrator:
         for attempt in range(max(1, JUDGMENT_CHUNK_MAX_ATTEMPTS)):
             try:
                 response = self._query_judgment_chunk_in_session(
-                    ask, prompt, chunk_ids,
+                    ask, prompt, chunk_ids, tool=tool,
                 )
             except json.JSONDecodeError as exc:
                 # The answer was not JSON at all — a truncation the
@@ -19915,6 +20092,7 @@ class Orchestrator:
 
     def _query_judgment_chunk_in_session(
         self, ask: str, prompt: str, chunk_ids: Iterable[str],
+        tool: Optional[Any] = None,
     ) -> dict:
         """Ask one judgment chunk inside its own resumable session.
 
@@ -19928,6 +20106,11 @@ class Orchestrator:
         The session id is written back after the dispatch, on the
         failure path too, so a chunk that was interrupted mid-question
         leaves a session behind that the next attempt can re-open.
+
+        ``tool`` is the coding tool the dispatch goes out on; ``None``
+        means the agent's own tool.  Each chunk has its own session and
+        its own session key, so two chunks running at the same time
+        never touch the same record.
         """
         # A list, so the anchor's join cannot consume an iterator the
         # caller still needs for the chunk contract check.
@@ -19939,6 +20122,7 @@ class Orchestrator:
                 system_instruction=VERIFICATION_JUDGMENT_SYSTEM_PROMPT,
                 phase="judgment",
                 session=session,
+                tool=tool,
             )
         finally:
             self._persist_judgment_chunk_session(prompt, session)
@@ -20048,7 +20232,7 @@ class Orchestrator:
     def _query_judgment_prompts(
         self, chunks: List[Tuple[str, List[str]]],
     ) -> Dict[str, Any]:
-        """Ask the judgment LLM for this round's verdicts — one chunk at a time.
+        """Ask the judgment LLM for this round's verdicts — at the same time.
 
         Every chunk is asked on its own, and every chunk is checked on
         its own: a chunk whose answer is truncated, malformed, short of
@@ -20073,34 +20257,53 @@ class Orchestrator:
         The verdict set is checked before the report is sealed: the
         merge for a multi-chunk round, the single-batch gate for a round
         judged in one chunk.
+
+        The chunks are asked **at the same time** (2026-12-29), at the
+        width :meth:`_judgment_chunk_concurrency` names.  Nothing about
+        the judgment is order-dependent: each chunk is its own question,
+        its own session and its own cache entry, so a chunk that comes
+        back broken costs that chunk and nothing else — whether the
+        chunks ran one after the other or all at once.
+
+        A failure that is **not** a chunk failure — the provider went
+        away, the operator stopped the round — ends the round the way
+        the serial loop ended it: the chunks that have not started are
+        not asked, and the failure is raised without waiting for the
+        pool to drain (see :meth:`_judgment_chunks_asked`).
         """
-        parts: List[Optional[Mapping[str, Any]]] = []
+        parts: List[Optional[Mapping[str, Any]]] = [None] * len(chunks)
         failures: List[JudgmentChunkFailed] = []
-        for prompt, ids in chunks:
+
+        # The cached chunks are read first, and they are read on this
+        # thread: a cache hit is a local file read, and a chunk that was
+        # already judged in this round is **not** asked again — that is
+        # the whole point of the cache, and it holds for the parallel
+        # path exactly as it held for the serial one.
+        pending: List[Tuple[int, str, List[str]]] = []
+        for index, (prompt, ids) in enumerate(chunks):
             chunk_ids = list(ids)
             cached = self._judgment_chunk_cache_read(prompt, chunk_ids)
             if cached is not None:
                 # This chunk was already judged in this round: its
                 # conclusion is on disk, so the model is not asked
                 # again.
-                parts.append(cached)
+                parts[index] = cached
                 continue
-            try:
-                part = self._query_judgment_chunk(prompt, chunk_ids)
-            except JudgmentChunkFailed as failure:
-                # The chunk is recorded and the round goes on to the
-                # next one: the other chunks were going to be asked
-                # anyway, and their verdicts are what the round's
-                # evidence is built from.  The round's verdict set is
-                # checked once every chunk has been asked.
-                failures.append(failure)
-                parts.append(None)
-                continue
-            # The chunk came back whole, so it is written down before
-            # the next chunk is asked: an interruption from here on
-            # costs the round only what it has not paid for yet.
-            self._judgment_chunk_cache_write(prompt, chunk_ids, part)
-            parts.append(part)
+            pending.append((index, prompt, chunk_ids))
+
+        asked, chunk_failures, fatal = self._judgment_chunks_asked(pending)
+        for slot, (index, _prompt, _ids) in enumerate(pending):
+            parts[index] = asked[slot]
+        failures.extend(chunk_failures)
+
+        if fatal is not None:
+            # Something that is not a chunk failure — the provider went
+            # away, the round was cancelled.  It is raised as it is, so
+            # the round's own error handling sees the same exception it
+            # saw when the chunks were asked one at a time.  The chunks
+            # that did come back whole are already written down, so the
+            # retry does not pay for them twice.
+            raise fatal
 
         if failures:
             # The round's evidence: which verdicts never came back, and
@@ -20127,6 +20330,181 @@ class Orchestrator:
             merged["overall_status"],
         )
         return merged
+
+    def _judgment_chunk_asked(
+        self,
+        prompt: str,
+        chunk_ids: List[str],
+        tool: Optional[Any] = None,
+    ) -> Tuple[Optional[Mapping[str, Any]], Optional[JudgmentChunkFailed]]:
+        """Ask one chunk, and write down what came back.
+
+        A chunk that never came back whole is **this chunk's** failure:
+        the other chunks keep their verdicts, and the round's evidence
+        says which ids never came back.  That is the isolation the
+        serial loop had, and it is the isolation the parallel one has.
+
+        The chunk that came back whole is written down **before** the
+        next chunk is asked: an interruption from here on costs the
+        round only what it has not paid for yet.
+        """
+        try:
+            part = self._query_judgment_chunk(prompt, chunk_ids, tool=tool)
+        except JudgmentChunkFailed as failure:
+            return None, failure
+        self._judgment_chunk_cache_write(prompt, chunk_ids, part)
+        return part, None
+
+    def _judgment_chunks_asked(
+        self,
+        pending: List[Tuple[int, str, List[str]]],
+    ) -> Tuple[
+        List[Optional[Mapping[str, Any]]],
+        List[JudgmentChunkFailed],
+        Optional[BaseException],
+    ]:
+        """Ask the chunks that are not cached yet, several at a time.
+
+        Returns the chunks' parts (aligned with ``pending``), the chunks
+        that failed, and the first exception that was **not** a chunk
+        failure.
+
+        Three things make this safe to run at the same time:
+
+        * **each chunk is its own question.**  Its prompt, its session,
+          its answer and its cache entry are its own, so two chunks
+          never contend for the same record.
+        * **each chunk dispatches on its own copy of the coding tool.**
+          The tool's per-dispatch state (the subprocess handle, the
+          provider label, the reporter) lives on the instance, so one
+          instance can only describe one dispatch at a time.  A tool
+          that cannot be copied puts the judgment back on one chunk at
+          a time, which is where it was before 2026-12-29.
+        * **each chunk's failure is its own.**  A chunk that never came
+          back whole is recorded and the others keep their verdicts.
+
+        A failure that is **not** a chunk failure — the provider went
+        away, the operator stopped the round — ends the round the way
+        the serial loop ended it: the chunks that have not started are
+        not asked at all, and the failure is handed back to the caller
+        instead of waiting for the pool to drain.  The chunks that were
+        already running are left to finish; what they wrote down is
+        kept, and their own exceptions cannot replace the first one.
+        """
+        asked: List[Optional[Mapping[str, Any]]] = [None] * len(pending)
+        failures: List[JudgmentChunkFailed] = []
+        if not pending:
+            return asked, failures, None
+
+        width = min(self._judgment_chunk_concurrency(), len(pending))
+        tools: List[Any] = []
+        if width > 1:
+            tools = self._judgment_chunk_tools(len(pending))
+            if not tools:
+                # No copy could be made, so no chunk may run beside
+                # another chunk.  The judgment stays serial.
+                width = 1
+
+        if width <= 1:
+            for slot, (_index, prompt, chunk_ids) in enumerate(pending):
+                part, failure = self._judgment_chunk_asked(
+                    prompt, chunk_ids, tool=None,
+                )
+                asked[slot] = part
+                if failure is not None:
+                    failures.append(failure)
+            return asked, failures, None
+
+        fatal: Optional[BaseException] = None
+        # The abort gate.
+        #
+        # A chunk that has **not started asking yet** is not asked once
+        # the round has hit a fatal failure — the serial loop never
+        # reached it either, and a provider that just went away must not
+        # be handed the rest of the round's questions.
+        #
+        # The gate is closed by the worker that hit the fatal (see
+        # ``_ask_one``), which is the earliest moment the failure is
+        # known: the worker closes it before it goes back to the pool
+        # for the next chunk, so a chunk that is picked up afterwards
+        # sees the gate and returns without asking.  Closing it in the
+        # main thread instead would be too late — the pool's other
+        # workers take the next queued chunk the moment they are free,
+        # and they would take it before the main thread is even awake.
+        aborted = threading.Event()
+
+        def _ask_one(
+            slot: int,
+            prompt: str,
+            chunk_ids: List[str],
+        ) -> Tuple[Optional[Mapping[str, Any]], Optional[JudgmentChunkFailed]]:
+            if aborted.is_set():
+                # Not asked: the round is already over.
+                return None, None
+            try:
+                return self._judgment_chunk_asked(
+                    prompt, chunk_ids, tool=tools[slot],
+                )
+            except BaseException:
+                # A fatal failure — the provider went away, the round was
+                # cancelled.  The gate is closed here, where the failure
+                # is caught, so the chunks that have not started are not
+                # asked.
+                aborted.set()
+                raise
+
+        with ThreadPoolExecutor(
+            max_workers=width,
+            thread_name_prefix="judgment-chunk",
+        ) as pool:
+            futures = []
+            for slot, (_index, prompt, chunk_ids) in enumerate(pending):
+                # The worker's context (the plan scope, the task id) is
+                # the caller's context: a thread that started with an
+                # empty context would answer questions about a plan
+                # nobody bound it to.
+                context = contextvars.copy_context()
+                futures.append((
+                    slot,
+                    pool.submit(
+                        context.run,
+                        _ask_one,
+                        slot,
+                        prompt,
+                        chunk_ids,
+                    ),
+                ))
+            for slot, future in futures:
+                try:
+                    part, failure = future.result()
+                except Exception as exc:  # noqa: BLE001 — one chunk's crash
+                    # is not the round's: the other chunks keep their
+                    # verdicts, and the round's own error handling sees
+                    # this exception when it is raised below.
+                    if fatal is None:
+                        fatal = exc
+                    asked[slot] = None
+                    # The round is over.  The chunks that have not
+                    # started are not asked, and the ones that are
+                    # running are left to run out their own time (a
+                    # thread cannot be cancelled) — their exceptions
+                    # stay inside their own futures and cannot replace
+                    # this one.
+                    break
+                asked[slot] = part
+                if failure is not None:
+                    failures.append(failure)
+            if fatal is not None:
+                # Close the gate for the chunks that are still queued and
+                # cancel the futures that have not started.  The gate is
+                # what makes this deterministic: a cancelled future is
+                # one the pool never runs, but a future the pool has
+                # already handed to a worker cannot be cancelled, and
+                # the gate is what stops that worker from asking.
+                aborted.set()
+                for _slot, future in futures:
+                    future.cancel()
+        return asked, failures, fatal
 
     def _judgment_chunk_failure(
         self,
@@ -20394,6 +20772,7 @@ class Orchestrator:
         system_instruction: Optional[str] = None,
         phase: str = "elapsed",
         session: Optional[JsonSession] = None,
+        tool: Optional[Any] = None,
         **kwargs,
     ) -> dict:
         """调用 ``coding_tool.query_json``，期间周期性地写一行进度。
@@ -20408,18 +20787,25 @@ class Orchestrator:
         **可续跑**的会话里（见 :func:`coding_tool.query_json_in_session`），
         于是被 SIGTERM 打断之后，同一块可以接着问同一个会话；没给就是
         原来那一次"一个全新会话、不留 id"的裸调用 —— 行为不变。
+
+        ``tool``（2026-12-29）也是可选的：它决定这次调用**用哪个**
+        coding tool 实例。``None`` 就是 agent 自己的那个（行为不变）；
+        给了就用给的那个 —— 判定块并发时，每一块拿一份自己的拷贝，
+        因为一个 tool 实例同时只能描述一次 dispatch（进程句柄、
+        provider 名这些都是写在实例上的）。
         """
+        dispatch_tool = tool if tool is not None else self.coding_tool
         reporter = self._make_query_progress_reporter(phase)
         reporter.start()
         try:
             if session is None:
-                return self.coding_tool.query_json(
+                return dispatch_tool.query_json(
                     prompt=prompt,
                     system_instruction=system_instruction,
                     **kwargs,
                 )
             return query_json_in_session(
-                self.coding_tool,
+                dispatch_tool,
                 session,
                 prompt=prompt,
                 system_instruction=system_instruction,

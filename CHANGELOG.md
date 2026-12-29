@@ -1079,6 +1079,43 @@ and this project adheres to
   unchanged: a point this round failed still carries
   `not_passed_this_round` — that word describes the **verdict**, not
   whether the point runs again.
+- **The judgment asks its chunks at the same time now, instead of one
+  after the other (`backend/verification_agent.py`).**
+  The judgment layer cuts a round's results into **chunks** (a few
+  verification points each, one answer per chunk) — and then asked those
+  chunks **one after the other**: a chunk was answered before the next
+  one was asked.
+  **The chunks never depended on each other** to begin with: each one is
+  its own question, its own session, its own answer, its own cache
+  entry, and a chunk that comes back broken costs that chunk and nothing
+  else — the other chunks keep their verdicts.
+  The field on 2026-12-29: a round of 129 verification points was cut
+  into 129 chunks (a chunk carries at most 6000 characters of result
+  text, and one verification point's result is usually bigger than that,
+  so a chunk carried one point), about two minutes a chunk — three and a
+  half hours to review a conclusion that was already computed.
+  **Those chunks are now asked together.** The width is bounded
+  (four by default; `PDT_JUDGMENT_CHUNK_CONCURRENCY` moves it, and one
+  puts the judgment back where it was), and the provider pool
+  (`dynamic_provider_concurrency`) is still what decides how many
+  dispatches reach a provider at once — it hands out slots against the
+  remaining quota, so this number is the ceiling on the framework's own
+  fan-out and not a claim about the provider's capacity.
+  **Each chunk dispatches on its own copy of the coding tool.** A
+  dispatch writes the subprocess handle, the provider name and the
+  heartbeat reporter on the **instance**, so one instance can only
+  describe one dispatch at a time: two chunks on one instance overwrite
+  each other's process handle, and the timeout path then kills the wrong
+  child while the other one is orphaned. So each chunk gets a copy: the
+  dispatch state is its own, and the **provider pool is shared** — the
+  pool has to keep counting every dispatch this phase makes.
+  **Not one word of the judgement semantics changed.** The same questions
+  go out about the same verification points; the answer's contract
+  check, the re-ask of a bad chunk only, the cached chunk that is not
+  asked again, and the round's own derivation of its verdict are all
+  exactly what they were. What changed is **when** those chunks are
+  asked.
+
 - **A round that never ran leaves no round instance behind — and the reuse
   judgement reads the round that really ran (`backend/verification_loop.py`,
   `backend/verification_round_scope.py`, `backend/verification_executor.py`,
