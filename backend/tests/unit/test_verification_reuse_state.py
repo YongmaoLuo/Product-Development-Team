@@ -373,11 +373,17 @@ def test_a_judgement_without_dispatched_falls_back_to_the_old_sentence() -> None
 
 
 def test_the_card_shows_the_four_numbers_of_the_new_judgement() -> None:
-    """新账本的那一行说**四个**数：复用 / 派发 / 已做成 / 延后。
+    """新账本的那一行说**四个**数：复用 / 派发 / 已判 / 延后。
 
     2026-12-29：延后的那些（``DEFERRED``）既不是「派发」（这一轮真没跑）
     也不是「已判」（这一轮还没跑）—— 单列成第四个数，这一行的四个数才
     加得齐总数，读的人才分得清「哪几条这轮真跑了」。
+
+    「已判」那一格数的是**本轮已经有结论、不再派发**的那些：全新一轮里
+    那是**做成**的那些，恢复同一轮（同一实例）里那是本轮**已经判过**的
+    那些 —— 绿的红的一样。2026-12-29 之前这一格叫「本轮已做成」，数的是
+    **做成**的（#386 的口径）；恢复同一轮不再重跑本轮判过的红结论，于是
+    词跟着数走。
     """
     judgement = {
         "round": 2,
@@ -402,12 +408,12 @@ def test_the_card_shows_the_four_numbers_of_the_new_judgement() -> None:
     text = _card_text(elements)
     assert "复用 0 条" in text
     assert "本轮派发 5 条" in text
-    assert "本轮已做成 120 条" in text
+    assert "本轮已判 120 条" in text
     assert "本轮延后 4 条" in text
     assert "共 129 个 VP" in text
-    # 旧的措辞不再出现 —— 它数的是「有结论」的那些，与新口径不是一回事。
-    assert "本轮已判" not in text, (
-        f"the old wording counts the concluded, not the finished — got {text!r}"
+    # 旧的措辞不再出现 —— 它数的是「做成」的那些，与现在的口径不是一回事。
+    assert "本轮已做成" not in text, (
+        f"the old wording counts the finished, not the judged — got {text!r}"
     )
 
 

@@ -2374,7 +2374,7 @@
       "stage": "verification"
     },
     {
-      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:237）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
+      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:240）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
       "facts": [
         {
           "label": "裁决闭集大小",
@@ -2390,7 +2390,7 @@
       "file": "backend/verification_executor.py",
       "id": "ver-verdicts",
       "label": "裁决闭集",
-      "line": 247,
+      "line": 250,
       "stage": "verification"
     },
     {

@@ -2395,9 +2395,16 @@ def _verification_sections(
             else:
                 # 新账本：四个数说的是**同一个集合**（工作集）。
                 #
-                # 「本轮已做成」而不是「本轮已判」：这一格数的是**做成**的
-                # 那几条（``PASSED`` / ``SKIPPED`` / ``SPLIT``）—— 没过的那
-                # 几条**要重跑**，它们在「本轮派发」里，不在这里。
+                # 「本轮已判」：这一格数的是**本轮已经有结论、不再派发**的
+                # 那几条。**全新一轮**里那是**做成**的那些（``PASSED`` /
+                # ``SKIPPED`` / ``SPLIT``）；**恢复同一轮**（同一实例）里
+                # 那是本轮**已经判过**的那些 —— 绿的红的一样（那一轮的裁决
+                # 就是它们，重跑买不到任何新信息）。
+                #
+                # 2026-12-29：这一格原来叫「本轮已做成」，数的是**做成**的
+                # 那几条（全新一轮里没做成的要重跑，它们在「本轮派发」里）。
+                # 恢复同一轮不再重跑本轮判过的红结论，于是这一格数的是
+                # 「已经有结论」的那些 —— 词跟着数走。
                 try:
                     already_count = int(reuse_counts.get("already_concluded"))
                 except (TypeError, ValueError):
@@ -2409,7 +2416,7 @@ def _verification_sections(
                 reuse_line = (
                     f"♻️ **复用判断：** 复用 {reused_count} 条 · "
                     f"本轮派发 {dispatched_count} 条 · "
-                    f"本轮已做成 {already_count} 条 · "
+                    f"本轮已判 {already_count} 条 · "
                     f"本轮延后 {deferred_count} 条"
                     f"（共 {total_count} 个 VP）"
                 )
