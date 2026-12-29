@@ -956,6 +956,55 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A round that never ran leaves no round instance behind — and the reuse
+  judgement reads the round that really ran (`backend/verification_loop.py`,
+  `backend/verification_round_scope.py`, `backend/verification_executor.py`,
+  `backend/routes/verification.py`, `backend/verification_agent.py`).**
+  A round's identity is its **round instance** — the monotonic number in
+  `verification_round_scope.json`'s `instances`, not the round number (the
+  counter is reset, so the same number names two different rounds). The
+  instance is handed out **before** the round starts, because the round-start
+  preflight has to write its marker on the instance's own record; the number
+  therefore cannot be allocated after the check.
+  **A round the preflight refused used to keep that number.** The record left
+  on disk carried nothing but a round number — no `head_sha`, no
+  `prev_head_sha`, no `changed`, no `lineage`, no conclusion — a
+  **placeholder**. The 2026-12-29 incident is exactly that: instance 19 was
+  a placeholder, and every later round asked "which round ran before this
+  one?" and got it wrong.
+  **Two calibres, two answers.** The write side (`record_round_scope`) asks
+  for "the nearest instance that knows its own commit" and falls back past the
+  placeholder to the round that really ran (instance 18). The read side — the
+  reuse judgement and the handover to the worker — asked for "the instance
+  right below this one" and got the placeholder. Reading an empty bucket out
+  of it, the judgement answered "there is no previous round": 129 verdicts
+  were re-run behind a placeholder that had never measured anything, and a
+  change set that touched no shared surface could not have been reused at all.
+  **Both sides now agree.** The write side gives the number back when the
+  round did not start (`release_round_instance`), and it gives back **only a
+  placeholder**: an instance that carries a commit, a change set, a lineage
+  status or a preflight marker is left alone — a resumed round keeps the
+  interrupted round's own instance and everything it reached. The number is
+  not wasted and no id is skipped: the allocator hands out `max + 1`, so a
+  released number is handed out again. The read side asks for "the nearest
+  instance that **really ran**" (`previous_scoped_instance`): it must know its
+  own commit and must not be `foreign` — the same calibre the baseline
+  reader uses. The handover to the worker uses that same reader, so the
+  worker's "previous round" bucket is the round that really ran.
+  **The same reclaim runs on the other three allocation points.** A worker
+  that could not be spawned and a cycle that raised before it began
+  (`backend/routes/verification.py`) each hold an instance they never used,
+  and so does a round the lineage check refuses inside the agent
+  (`backend/verification_agent.py`) — a round that never began, refused on
+  a different ground than the preflight.
+  **The reuse criteria did not move.** The four conditions
+  (`may_reuse`), the shared surface, the scopes and the "re-run by default"
+  default are exactly as they were, and a round that ran without landing a
+  verdict still reads as `prev_verdict_missing` — the question "which round
+  ran before this one" no longer answers for it. A placeholder is not a
+  source either: it has no commit and no conclusion, so it can neither
+  provide a baseline nor a verdict.
+
 - **The verification's budget ladder no longer spends the same seconds twice —
   and an upgrade chain resumes instead of starting over
   (`backend/verify_budget.py`, `backend/agent.py`,
@@ -4475,10 +4524,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3417`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3434`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3519`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3536`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

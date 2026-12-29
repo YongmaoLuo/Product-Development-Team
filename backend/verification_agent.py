@@ -290,6 +290,11 @@ from verification_round_scope import (  # noqa: E402
     record_round_scope,
     write_scope_document,
 )
+# 轮首预检标记的键名住在**记录层**（它是轮次作用域记录的一个字段）——
+# 这里 import 它，两侧因此不会各说各的。
+from verification_round_scope import (  # noqa: E402
+    ROUND_PREFLIGHT_MARKER_KEY as _ROUND_PREFLIGHT_MARKER_KEY,
+)
 # 2026-12-28（范围自愈）：失败判断时把失败证据点名、却不在 ``covers_paths``
 # 里的仓库文件补进该验证点的范围（只加不减）。见
 # :mod:`verification_covers_selfheal`。
@@ -7775,7 +7780,13 @@ def _ci_runner_kwargs(
 #: record, the child reads it back.  It is written into the instance
 #: record (not beside it) so that it is keyed by the round's identity:
 #: the round number repeats, the instance number does not.
-ROUND_PREFLIGHT_MARKER_KEY = "base_drift_preflight"
+#:
+#: The key itself belongs to the **record layer** — it is a field of the
+#: scope record, so the module that owns the record owns the name of
+#: that field.  It is imported here (see the import block above) so that
+#: both sides of the marker agree on it by construction rather than by
+#: two literals happening to be equal.
+ROUND_PREFLIGHT_MARKER_KEY = _ROUND_PREFLIGHT_MARKER_KEY
 
 
 def round_preflight_marker(
@@ -11131,6 +11142,43 @@ class Orchestrator:
             )
         except (TypeError, ValueError):
             return 0
+
+    def _release_unstarted_round_instance(self, instance: int) -> bool:
+        """把一个**没跑起来**的轮次留下的实例号还回去。
+
+        实例号是轮次开始之前发下去的（scope 记录要写在实例记录上），所以
+        一轮没开始，盘上留下的是个**空壳**：只有轮次号，没有 commit、没有
+        变更集、没有结论。空壳留在盘上，它就成了下一轮的「上一轮」——
+        复用判据从它读到的是空桶，于是判「没有上一轮」，真正跑过的那一轮
+        被挡住（2026-12-29 现场：实例 19 是空壳，129 条结论被白白重跑）。
+
+        **只还空壳**：这一轮若已经写下了自己的 scope 记录，它带着 commit、
+        基线、变更集与血统状态 —— 那不是空壳，收回它会抹掉真东西。判定在
+        记录层（``release_round_instance``）。
+
+        尽力而为：收不回来是一句 warning，不抛异常，也不改变调用方的返回。
+        """
+        number = int(instance or 0)
+        if number <= 0:
+            return False
+        try:
+            from verification_round_scope import release_round_instance
+
+            released = release_round_instance(self.plan_dir, number)
+        except Exception:  # noqa: BLE001 — 收不回来不是致命的
+            logger.warning(
+                "[verification_agent] the unstarted round's instance could "
+                "not be released (plan_dir=%s, instance=%s) — the "
+                "placeholder stays on disk", self.plan_dir, number,
+            )
+            return False
+        if released:
+            logger.info(
+                "[verification_agent] the unstarted round's placeholder "
+                "instance was released (plan_dir=%s, instance=%s)",
+                self.plan_dir, number,
+            )
+        return bool(released)
 
     def _repair_round_scope(
         self,
@@ -20751,6 +20799,17 @@ class Orchestrator:
         except LineageUnrepairableError as exc:
             # 血统断了且修不好 → 这一轮**不开始**，并把原因写成一份
             # BLOCKED 报告（与 base-drift 阻断走同一条路）。
+            #
+            # 这一轮既然没开始，它的**轮次实例**也不该留在盘上：实例号是
+            # 轮次开始之前发下去的（scope 记录要写在实例记录上），于是没开始
+            # 的轮次留下的是一个**空壳** —— 只有轮次号，没有 commit、没有
+            # 变更集、没有结论。空壳留在盘上，它就成了下一轮的「上一轮」，
+            # 真正跑过的那一轮被它挡住（2026-12-29 现场：实例 19 是空壳，
+            # 129 条结论被白白重跑）。
+            #
+            # 回收**只删空壳**：这一轮若已经写下了自己的 scope 记录（它在
+            # 血统检查之前就写了），那就不是空壳，不动它。
+            self._release_unstarted_round_instance(instance)
             blocked = self._persist_lineage_block(exc)
             if blocked is not None:
                 return blocked

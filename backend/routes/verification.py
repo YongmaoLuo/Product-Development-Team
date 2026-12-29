@@ -2674,6 +2674,52 @@ def _park_verification_round_for_quota(
     )
 
 
+def _release_unstarted_round_instance(plan_dir: Any, round_instance: int) -> bool:
+    """Give back the instance number a round that **never started** was given.
+
+    An instance number is handed out before the round begins, because the
+    round needs it to write its scope record on.  When the round then
+    does not start — the worker could not be spawned, the cycle raised
+    before a single verification point ran — the instance on disk carries
+    **nothing but a round number**.  That is a **placeholder**.
+
+    A placeholder left on disk becomes the next round's "previous round"
+    (the execution-order reading of that question).  The reuse judgement
+    then reads an empty bucket out of it and answers "there is no
+    previous round" — so the round that really ran is invisible and its
+    conclusions are re-run for nothing.  That is the 2026-12-29 incident:
+    instance 19 was a placeholder, and 129 verdicts were re-run behind it.
+
+    **Only a placeholder is released.**  A round that got as far as
+    standing on a tree wrote its own ``head_sha``, and a resumed round
+    holds the instance the interrupted round already had — neither is a
+    placeholder, and the record layer refuses to release them.
+
+    Best effort: a release that cannot land is a warning, never an
+    exception, and it never changes what the caller returns.
+    """
+    instance = int(round_instance or 0)
+    if instance <= 0:
+        return False
+    try:
+        from verification_round_scope import release_round_instance
+
+        released = release_round_instance(plan_dir, instance)
+    except Exception:  # noqa: BLE001 — 收不回来不是致命的
+        _server.logger.warning(
+            "[verification] the unstarted round's instance could not be "
+            "released (plan=%s, instance=%s) — the placeholder stays on disk",
+            plan_dir, instance,
+        )
+        return False
+    if released:
+        _server.logger.info(
+            "[verification] the unstarted round's placeholder instance was "
+            "released (plan=%s, instance=%s)", plan_dir, instance,
+        )
+    return bool(released)
+
+
 @router.post("/api/verification/{plan_id}/start", deprecated=True)
 def start_verification(
     plan_id: str,
@@ -3935,6 +3981,12 @@ def start_verification(
                 conn.close()
             except Exception:  # noqa: BLE001 — closing must not raise
                 pass
+            # The worker never started, so the instance this round was
+            # given is a **placeholder** — a round number and nothing
+            # else.  Give it back: a placeholder left on disk becomes the
+            # next round's "previous round" and hides the round that
+            # really ran.
+            _release_unstarted_round_instance(plan_dir, round_instance)
             # The worker never started, so there is no handle to take
             # over from the claim: the claim goes back (see the note at
             # the ``project_dir`` refusal above).
@@ -4104,12 +4156,18 @@ def start_verification(
                     plan_id, next_round,
                 )
                 round_instance = 0
-            report = orch.start_verification_cycle(
-                round_number=next_round,
-                force=force_verify,
-                resume=(resumed or next_round > 1),
-                round_instance=round_instance,
-            )
+            try:
+                report = orch.start_verification_cycle(
+                    round_number=next_round,
+                    force=force_verify,
+                    resume=(resumed or next_round > 1),
+                    round_instance=round_instance,
+                )
+            except Exception:
+                # 这一轮**没跑起来** —— 它没写下自己的 commit，实例号留在盘上
+                # 就是个**空壳**。空壳回收（只删空壳：跑过的不动）。
+                _release_unstarted_round_instance(plan_dir, round_instance)
+                raise
             result = orch.check_cycle_conditions(report, round_number=next_round)
             _status = result.get("status", "failed")
             # 2026-11-27: the round's ending goes through the GUARD.
@@ -7909,10 +7967,14 @@ def _write_worker_resume_verdicts(
 
     交接着**两样**东西：
 
-    * **上一轮实例**的结论 —— 执行顺序上紧挨着当前轮的那一个实例
-      （:func:`verification_round_scope.previous_round_instance`）。它们是
+    * **上一轮实例**的结论 —— 最近一个**真的跑过验证**的实例
+      （:func:`verification_round_scope.previous_scoped_instance`）。它们是
       **跨轮复用**的输入：执行器按实例入桶，才读得到「上一轮那一个桶」。
       少了一样，复用判据永远读到空桶，``reused_from_round`` 恒为 0。
+      **跳空壳**：实例号是在轮次开始之前发下去的，而轮次可能没开始
+      （预检拒绝了它、worker 没起来）—— 那种实例在盘上只剩一个轮次号。
+      按执行顺序读，它正好挡在真正跑过的那一轮前面，worker 的「上一轮桶」
+      于是又是空的（2026-12-29 现场：实例 19 是空壳）。
     * **本轮实例**的结论 —— 只在**续跑**时给（``include_current_round``）：
       续跑的是被中断的那一轮，它自己已经跑出来的那部分必须回到它手里，
       否则它把跑过的再跑一遍。一轮**不是**续跑时它自己什么都还没跑，
@@ -7965,7 +8027,7 @@ def _write_worker_resume_verdicts(
             instance_of_verdict,
             legacy_round_instances,
             load_round_instances,
-            previous_round_instance,
+            previous_scoped_instance,
         )
     except Exception:  # noqa: BLE001 — 读不到口径不是致命的
         _server.logger.exception(
@@ -7989,7 +8051,11 @@ def _write_worker_resume_verdicts(
     current_instance = int(round_instance or 0)
     previous_instance = 0
     if current_instance > 0:
-        found = previous_round_instance(instances, current_instance)
+        # 「上一轮」= 最近一个**真的跑过验证**的实例（跳空壳）——
+        # 口径与执行器那一侧同一份（``verification_executor.
+        # _reuse_previous_instance``），否则父侧交出去的桶是空的，而
+        # worker 读的也正是那个桶。
+        found = previous_scoped_instance(instances, current_instance)
         previous_instance = int(found or 0)
 
     # (实例, vp) → 那一条。**按实例**分开存：同一个 VP 在两轮各有一条

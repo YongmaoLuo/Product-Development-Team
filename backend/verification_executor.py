@@ -169,7 +169,7 @@ from verification_round_scope import (
     instance_of_verdict,
     may_reuse,
     merge_change_sets,
-    previous_round_instance,
+    previous_scoped_instance,
 )
 # 血统：候选实例的 commit 与当前 HEAD 没有共同祖先 = **错误状态**，不是
 # "不知道"。它不中断整个轮次（复用判定失败 = 不复用），但必须留下证据。
@@ -4358,7 +4358,7 @@ class VerificationExecutor(BaseExecutor):
         （``covers_missing``）—— 缺范围是**计划缺陷**，不能与"范围与变更集
         相交"混成一句"不复用"（见 :meth:`_covers_missing_reason_for_vp`）。
 
-        来源是**一个**实例 —— 执行顺序上紧挨着当前轮的那一个（见
+        来源是**一个**实例 —— 最近一个**真的跑过**的那个（见
         :meth:`_reuse_previous_instance`）。轮次号不参与：旧周期的第 4 轮与
         新周期的第 4 轮是**两个**轮次，只有一个是「上一轮」。
         """
@@ -4463,11 +4463,27 @@ class VerificationExecutor(BaseExecutor):
         return reused
 
     def _reuse_previous_instance(self) -> Optional[int]:
-        """**上一轮** —— 执行顺序上紧挨着当前轮的那一个实例。
+        """**上一轮** —— 最近一个**真的跑过验证**的实例。
 
         只有**一个**。轮次号不参与：计数器被重置之后，旧周期的第 4 轮与
         新周期的第 4 轮共用一个轮次号，而它们是**两轮**不同的轮次 ——
         只有其中一个是「上一轮」。
+
+        **跳空壳**（2026-12-29）：「上一轮」不是「实例号紧挨在下面那个」，
+        而是「下面那些里**真的跑过**的那个」。实例号是在轮次**开始之前**
+        发下去的，而轮次可能没开始：预检拒绝了它（轮首预检要在实例记录上
+        写标记，所以发号排在预检前面），或者 worker 没能起起来。那种实例
+        在盘上只剩一个轮次号 —— 一个**空壳**。按执行顺序读，空壳正好挡在
+        真正跑过的那一轮前面：读侧拿到它，取不到它的 commit，也就取不到它
+        的结论，于是判「没有上一轮」—— 本该复用的验证点被白白重跑
+        （2026-12-29 现场：实例 19 是空壳，129 条结论全被挡在它后面）。
+
+        合格的判据与记录层同一份（:func:`previous_scoped_instance`）：这一条
+        实例的记录里**有作用域字段** —— 也就是说这一轮真的**开始过**
+        （作用域记录层是唯一写这些字段的人，它写的时候轮次已经开工了）。
+        血统不是 ``foreign``。**不要求**有裁决 —— 跑了没落裁决的实例本来
+        就该走 ``prev_verdict_missing``，那是复用判定自己的理由，不该由
+        「上一轮」这个问法来替它回答。
 
         没有 → ``None``（第一轮，或身份未知）：不复用，正常重跑。
         """
@@ -4475,7 +4491,7 @@ class VerificationExecutor(BaseExecutor):
         if current <= 0:
             return None
         records = self._reuse_instance_records()
-        return previous_round_instance(records, current)
+        return previous_scoped_instance(records, current)
 
     def _instance_round_of(self, instance: int) -> int:
         """The round **number** an instance was run under.
@@ -4504,14 +4520,20 @@ class VerificationExecutor(BaseExecutor):
     def _reuse_candidate_instances(self, current: int) -> List[int]:
         """这一轮可以复用结论的**候选实例** —— 至多**一个**。
 
-        「上一轮」= **执行顺序上紧挨着当前轮的那个轮次实例**。轮次号不
-        参与：计数器被重置之后，旧周期的第 4 轮与新周期的第 4 轮共用一个
-        轮次号，而它们是**两轮**不同的轮次 —— 只有其中一个是「上一轮」。
+        「上一轮」= **最近一个真的跑过验证的轮次实例**。轮次号不参与：计数器
+        被重置之后，旧周期的第 4 轮与新周期的第 4 轮共用一个轮次号，而它们是
+        **两轮**不同的轮次 —— 只有其中一个是「上一轮」。
 
         所以来源**不是**「所有 ≠ current 的轮次按轮号倒序挑第一个」：那样
         旧周期的结论会被当成本轮的来源，本轮该重跑的验证点会被旧结论顶掉
         （2026-12-24 的 content-hub 现场：VP-038 在新一轮是 FAILED，却被旧
         周期第 3 轮的 PASSED 顶成「本轮已判」，于是它根本没被派发）。
+
+        同样**不是**「实例号紧挨在下面那个」：那个位置可能坐着一次**没跑成**
+        的轮次留下的**空壳**（预检拒绝了它，或 worker 没起来）。空壳没有
+        commit、没有结论，读它等于读到「没有上一轮」—— 本该复用的结论被
+        挡在它后面（2026-12-29 现场：实例 19 是空壳，129 条结论全被挡住）。
+        跳空壳的读法见 :meth:`_reuse_previous_instance`。
 
         没有上一轮（第一轮，或身份未知）→ 空列表：一条都不复用。
         """
@@ -4707,7 +4729,7 @@ class VerificationExecutor(BaseExecutor):
     def _seed_reused_verdicts_for_current_round(self) -> Set[str]:
         """复用**上一轮**（上一个实例）的结论。
 
-        来源只有**一个** —— 执行顺序上紧挨着当前轮的那个实例
+        来源只有**一个** —— 最近一个**真的跑过验证**的实例
         （:meth:`_reuse_previous_instance`）。判据一个字都没改，改的只是
         「去哪一轮找」：轮次号不参与，因为计数器被重置之后同一个轮次号
         指着**两轮**不同的轮次。

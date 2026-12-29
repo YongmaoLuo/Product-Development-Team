@@ -12700,6 +12700,15 @@ def _dispatch_verification_round(
             # 预检拒绝的这一轮**没有开始**：没有轮次号、没有 worker、没有事实。
             # 报告是预检写的那一份（既有结构，原样返回），调用方按对待其它被
             # 阻断轮次的方式判它。
+            #
+            # 它也**不该留下轮次实例**。实例号留在盘上，它就成了下一轮的
+            # 「上一轮」—— 而它一条结论都没有：于是复用判据读到的是空桶，
+            # 真正跑过的那一轮被挡住（2026-12-29 现场：实例 19 是个空壳，
+            # 129 条验证点全都「没有上一轮的结论」）。
+            #
+            # 回收**只删空壳**：续跑（``resume=True``）拿到的是被中断那一轮
+            # 自己的实例，它带着自己的 commit 与结论 —— 那不是空壳，不动它。
+            _release_refused_round_instance(plan_dir, round_instance)
             return blocked, None
 
         # 2026-12-28（P7）：轮次号在**预检放行之后**才写。
@@ -12781,6 +12790,55 @@ def _dispatch_verification_round(
     # 没有原因时什么都不做（绝大多数轮次）。
     _record_round_covers_missing(plan_id, plan_dir, report)
     return report, None
+
+
+def _release_refused_round_instance(plan_dir, round_instance: int) -> bool:
+    """Give back the instance number a **refused** round was holding.
+
+    A round the preflight refuses never began: it has no round number,
+    no worker and no conclusion.  Its **instance number** is a different
+    matter — it was handed out before the preflight ran, because the
+    preflight needs an instance to write its marker on.  Left on disk,
+    that instance is a **placeholder**: a round number and nothing else.
+
+    The next round then reads the placeholder as "the previous round"
+    (the execution-order reading), finds no commit and no conclusion in
+    it, and answers "there is no previous round" — so the round that
+    really ran is invisible and its conclusions are re-run for nothing.
+    That is the 2026-12-29 incident: instance 19 was a placeholder, and
+    129 verdicts were re-run behind it.
+
+    **Only a placeholder is released.**  A resumed round
+    (``continue_instance=True``) holds the instance the interrupted
+    round already had — with its own commit and its own conclusions —
+    and a refusal must not erase those.  The record layer decides that:
+    it refuses to release anything but an empty record.
+
+    Best effort: a release that cannot land is a warning, never an
+    exception, and it never changes what the caller returns.  The
+    instance number is not wasted either — the next allocation takes
+    ``max + 1`` again and hands the number out once more.
+    """
+    instance = int(round_instance or 0)
+    if instance <= 0:
+        return False
+    try:
+        from verification_round_scope import release_round_instance
+
+        released = release_round_instance(plan_dir, instance)
+    except Exception:  # noqa: BLE001 — 收不回来不是致命的
+        _server.logger.warning(
+            "[verification_loop] the refused round's instance could not be "
+            "released (plan=%s, instance=%s) — the placeholder stays on "
+            "disk", plan_dir, instance,
+        )
+        return False
+    if released:
+        _server.logger.info(
+            "[verification_loop] the refused round's placeholder instance was "
+            "released (plan=%s, instance=%s)", plan_dir, instance,
+        )
+    return bool(released)
 
 
 # ---------------------------------------------------------------------------
