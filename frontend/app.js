@@ -285,6 +285,38 @@ function escapeHtml(value) {
         .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+// The card's own markdown, drawn the way the card draws it.
+//
+// The wording the server sends is the card's wording, and the card
+// (Feishu, lark_md) draws a heading as bold and a name as code.  The
+// panel draws the same two, so the operator reads the sentence instead
+// of the markers — a line that says 「**📊 验证进度：**」 on screen is
+// a line the operator has to decode.
+//
+// The value handed in must ALREADY be escaped: the caller escapes it
+// first (escapeHtml) and this only turns the markers into tags, so the
+// only tags that can reach the DOM are the ones written here.  A raw
+// value would carry its own tags onto the page, which is why the name
+// says what the value is.
+//
+// Two markers, two tags: `**x**` is bold and `x` is code.  The scan
+// takes the leftmost marker first, so a marker inside a code span is
+// part of that span and not a marker of its own; and a code span
+// inside a bold one is drawn too — the card's own wording has both
+// (``**🔄 正在验证：`[VP-066]`**``).
+function renderEscapedMarkdown(escaped) {
+    const codeSpans = (text) => String(text).replace(
+        /`([^`]+)`/g,
+        (match, inner) => "<code>" + inner + "</code>",
+    );
+    return String(escaped == null ? "" : escaped).replace(
+        /(\*\*[^*]+\*\*|`[^`]+`)/g,
+        (match) => (match.charAt(0) === "`"
+            ? codeSpans(match)
+            : "<strong>" + codeSpans(match.slice(2, -2)) + "</strong>"),
+    );
+}
+
 // --- Step indicator ownership ---
 //
 // The step indicator (`#steps-nav`) sits in `<main>`, above every
@@ -1821,7 +1853,13 @@ function renderVerificationPanel(data) {
         const cardSection = verificationCardSection(data.plan_detail);
         const cardDetail = $("#verification-card-detail");
         if (cardDetail) {
+            // 2026-12-29: this block is redrawn on every tick, so the
+            // folds the operator opened are read before the redraw and
+            // written back after it — a fold that closed itself under
+            // the operator's hand is a fold nobody opened.
+            const folds = schedulerFoldState(cardDetail);
             cardDetail.innerHTML = cardSection ? schedulerSectionHtml(cardSection) : "";
+            schedulerRestoreFolds(cardDetail, folds);
         }
 
         // 2026-08-25: surface failed/skipped VPs as a dedicated
@@ -2421,7 +2459,11 @@ function renderTaskActivity(detail) {
     const html = taskActivitySections(detail)
         .map((section) => schedulerSectionHtml(section))
         .join("");
+    // 2026-12-29: the same folds are read and written back here — the
+    // activity block is redrawn whenever the plan's tasks are read.
+    const folds = schedulerFoldState(container);
     container.innerHTML = html;
+    schedulerRestoreFolds(container, folds);
     return html;
 }
 
@@ -3398,13 +3440,73 @@ function schedulerSectionHtml(section) {
     // The section's own wording, one line per entry.  The wording is
     // the card's own and it comes from the server, so it is escaped
     // here — the same way every other renderer escapes what it is
-    // handed.
+    // handed — and the card's own markdown is drawn on top of it, the
+    // way the card draws it.
+    //
+    // Each line is a block of its own.  The section is a flex row, so
+    // a line that does not take the whole width shares its row with
+    // the line above it — and a list of sentences that runs together
+    // is a paragraph the operator has to read twice.
     const escapeHtmlTextLines = (value) => String(value == null ? "" : value)
         .split("\n")
         .map((line) => line.trim())
         .filter((line) => line !== "")
-        .map((line) => `<span class="scheduler-detail-text">${escapeHtml(line)}</span>`)
+        .map((line) => `<div class="scheduler-detail-text scheduler-detail-text-line">${renderEscapedMarkdown(escapeHtml(line))}</div>`)
         .join("");
+
+    // The section's own wording, grouped into the blocks the card
+    // groups it into.  The card folds the points that are running, the
+    // points that finished and the points that failed — they are the
+    // round's history, and history is what the operator scrolls back
+    // through.  The page folds the same blocks: a heading that stands
+    // on a line of its own opens a block, and the lines under it are
+    // what the block holds.
+    //
+    // A heading is a **bold** span that ends in a colon and stands
+    // alone on its line.  A line that carries its heading AND its
+    // content on one line (「♻️ **复用判断：** 复用 0 条 …」,
+    // 「**📊 验证进度：**███████░ 93% …」) is not a heading: there is
+    // nothing under it to fold, and it stays the line it is.
+    //
+    // A block with nothing under it is drawn as the line it is — an
+    // empty fold is a line the operator opens and finds nothing.
+    const HEADING_LINE = /^([^*]*)\*\*([^*]+)\*\*\s*$/;
+    const isHeadingLine = (line) => {
+        const match = HEADING_LINE.exec(line);
+        if (!match) return false;
+        const title = match[2];
+        return title.endsWith("：") || title.endsWith(":");
+    };
+    const escapeHtmlTextBlocks = (value) => {
+        const lines = String(value == null ? "" : value)
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line !== "");
+        const open = [];
+        const blocks = [];
+        let current = null;
+        for (const line of lines) {
+            if (isHeadingLine(line)) {
+                current = { heading: line, lines: [] };
+                blocks.push(current);
+                continue;
+            }
+            (current ? current.lines : open).push(line);
+        }
+        const openHtml = open
+            .map((line) => escapeHtmlTextLines(line))
+            .join("");
+        const blocksHtml = blocks.map((block) => {
+            if (!block.lines.length) {
+                return escapeHtmlTextLines(block.heading);
+            }
+            return '<details class="scheduler-detail-block">' +
+                `<summary class="scheduler-detail-text scheduler-detail-block-summary">${renderEscapedMarkdown(escapeHtml(block.heading))}</summary>` +
+                block.lines.map((line) => escapeHtmlTextLines(line)).join("") +
+                '</details>';
+        }).join("");
+        return openHtml + blocksHtml;
+    };
 
     // The failure review: what went wrong with the plan, and what to
     // do about it.  It is drawn as a **foldable** block — the operator
@@ -3460,7 +3562,7 @@ function schedulerSectionHtml(section) {
     if (kind === "phase") {
         return '<div class="scheduler-detail-section" data-section="phase">' +
             '<span class="scheduler-detail-section-title">当前状态</span>' +
-            escapeHtmlTextLines(data.text) +
+            escapeHtmlTextBlocks(data.text) +
             '</div>';
     }
 
@@ -3511,7 +3613,7 @@ function schedulerSectionHtml(section) {
         }).join("");
         return '<div class="scheduler-detail-section" data-section="in_progress">' +
             '<span class="scheduler-detail-section-title">正在执行</span>' +
-            (rows || escapeHtmlTextLines(data.text)) +
+            (rows || escapeHtmlTextBlocks(data.text)) +
             '</div>';
     }
 
@@ -3545,7 +3647,7 @@ function schedulerSectionHtml(section) {
         const title = data.title ? String(data.title) : "";
         return '<div class="scheduler-detail-section" data-section="' + escapeHtml(kind) + '">' +
             '<span class="scheduler-detail-section-title">' + escapeHtml(title) + '</span>' +
-            (rows || escapeHtmlTextLines(data.text)) +
+            (rows || escapeHtmlTextBlocks(data.text)) +
             '</div>';
     }
 
@@ -3580,30 +3682,74 @@ function schedulerSectionHtml(section) {
     // stopped, and the VPs this round failed.  The wording is drawn
     // as well — it carries what the round is doing right now (the VP
     // in flight, the activity), which the fields do not.
+    //
+    // The failed VPs are part of that wording: the card's own block
+    // names them one by one, with the reason each one failed.  The
+    // page used to draw them a second time as rows of their own, and
+    // the operator read the same points twice — once with their
+    // reasons and once without.
+    //
+    // But the wording does not always name them.  A round that is not
+    // running carries no failure block at all (the card says a round
+    // that is over has no business on the card), and a round with more
+    // failures than the card lists names only the first few.  A failed
+    // point the wording does NOT name is therefore drawn as a row of
+    // its own — otherwise it would disappear from the page, and a
+    // failed point that cannot be seen is a failure nobody knows
+    // about.  A point the wording names is not drawn again.
+    //
+    // The whole section folds, the way the card folds its own body:
+    // the header — the title, the state, the round — stays readable
+    // when it is folded, and the wording under it opens.
     if (kind === "verification") {
         const status = data.status ? String(data.status) : "";
         const round = Number(data.round) || 0;
         const maxRounds = Number(data.max_rounds) || 0;
         const stopReason = data.stop_reason ? String(data.stop_reason) : "";
-        const failedVps = Array.isArray(data.failed_vps) ? data.failed_vps : [];
-        const rows = failedVps.map((item) => {
-            const entry = item && typeof item === "object" ? item : {};
-            return `<div class="scheduler-task-row" data-task-status="failed">
-                <span class="scheduler-task-icon">❌</span>
-                <span class="scheduler-task-id">${escapeHtml(entry.id || "")}</span>
-                <span class="scheduler-task-title">${escapeHtml(entry.title || "")}</span>
-            </div>`;
-        }).join("");
         const roundText = maxRounds > 0
             ? "round " + String(round) + "/" + String(maxRounds)
             : "round " + String(round);
+        const wording = String(data.text == null ? "" : data.text);
+        const failedVps = Array.isArray(data.failed_vps) ? data.failed_vps : [];
+        // The ids the wording names, WHOLE: 「VP-003」 is one id and
+        // 「VP-0031」 is another one — a prefix is not a match, and a
+        // match on a prefix would call a failed point named when the
+        // wording never named it.
+        const NAMED_ID = /[A-Za-z][A-Za-z0-9]*-\d+/g;
+        const namedIds = new Set(wording.match(NAMED_ID) || []);
+        // The list carries either dicts (the section builder's own rows)
+        // or bare ids (the progress endpoint's own list).  Both name a
+        // point, so both are read the same way.
+        const failedId = (item) => {
+            if (item && typeof item === "object") return String(item.id || "");
+            return String(item == null ? "" : item);
+        };
+        const failedTitle = (item) => {
+            if (item && typeof item === "object") return String(item.title || "");
+            return "";
+        };
+        const unnamedFailed = failedVps.filter((item) => {
+            const id = failedId(item);
+            return id !== "" && !namedIds.has(id);
+        });
+        const failedRows = unnamedFailed.map((item) => {
+            return `<div class="scheduler-task-row" data-task-status="failed">
+                <span class="scheduler-task-icon">❌</span>
+                <span class="scheduler-task-id">${escapeHtml(failedId(item))}</span>
+                <span class="scheduler-task-title">${escapeHtml(failedTitle(item))}</span>
+            </div>`;
+        }).join("");
         return '<div class="scheduler-detail-section" data-section="verification">' +
+            '<details class="scheduler-detail-block" open>' +
+            '<summary class="scheduler-detail-block-summary">' +
             '<span class="scheduler-detail-section-title">验证状态</span>' +
             `<span class="scheduler-detail-phase-badge">${escapeHtml(status)}</span>` +
             `<span class="scheduler-detail-muted">${escapeHtml(roundText)}</span>` +
             (stopReason ? `<span class="scheduler-detail-text">${escapeHtml(stopReason)}</span>` : "") +
-            rows +
-            escapeHtmlTextLines(data.text) +
+            '</summary>' +
+            failedRows +
+            escapeHtmlTextBlocks(data.text) +
+            '</details>' +
             '</div>';
     }
 
@@ -3644,8 +3790,56 @@ function schedulerSectionHtml(section) {
     // the panel from drawing the rest of the answer.
     return '<div class="scheduler-detail-section" data-section="' + escapeHtml(kind) + '">' +
         '<span class="scheduler-detail-section-title">' + escapeHtml(kind) + '</span>' +
-        escapeHtmlTextLines(data.text) +
+        escapeHtmlTextBlocks(data.text) +
         '</div>';
+}
+
+/** Which fold is this one?
+
+    A fold is known by its section and by what its summary says: the
+    summary is the card's own wording, so it says which block it is
+    (「🔄 当前并行验证 (2)」、 「❌ 失败 VP (4)」).
+
+    The numbers in it are not part of that identity.  A block whose
+    count changed (「❌ 失败 VP (4)」 → 「❌ 失败 VP (5)」) is the same
+    block, and the operator had it open. */
+function schedulerFoldKey(details) {
+    const summary = details.querySelector(":scope > summary");
+    const section = details.closest("[data-section]");
+    const kind = section ? String(section.getAttribute("data-section") || "") : "";
+    const text = summary ? String(summary.textContent || "") : "";
+    return kind + "|" + text.replace(/\d+/g, "");
+}
+
+/** Which folds the operator opened, and which they closed.
+
+    The panel re-reads the plan every few seconds and redraws the whole
+    block — a fold the operator opened would close under their hand
+    without anything being said, and a section they folded away would
+    open again by itself.  So the state of every fold is read before
+    the redraw and written back after it. */
+function schedulerFoldState(container) {
+    const state = new Map();
+    if (!container) return state;
+    for (const details of container.querySelectorAll("details")) {
+        state.set(schedulerFoldKey(details), details.open);
+    }
+    return state;
+}
+
+/** Put the operator's folds back after a redraw.
+
+    A fold the operator opened stays open; a fold they closed stays
+    closed.  A fold the redraw brought that was not on the page before
+    keeps the state it was drawn with — the card's own wording decides
+    which blocks are folded away, not the redraw. */
+function schedulerRestoreFolds(container, state) {
+    if (!container || !state || !state.size) return;
+    for (const details of container.querySelectorAll("details")) {
+        const was = state.get(schedulerFoldKey(details));
+        if (was === undefined) continue;
+        details.open = was;
+    }
 }
 
 /** The plan's progress a card shows when it is open.
@@ -3702,14 +3896,37 @@ function schedulerCardErrorHtml(message) {
 
     A card that is no longer the open one is left alone: the operator
     folded it, or opened another one, while the answer was on its way,
-    and a word written into a folded card is a word nobody asked for. */
-function schedulerWriteCardDetail(detail) {
+    and a word written into a folded card is a word nobody asked for.
+
+    The folds go with the answer: the folds the operator opened are
+    read before the write and written back after it, so a fold stays
+    the way the operator left it.  The caller that redraws the list
+    reads the folds itself and hands them over — the redraw replaces
+    the card the folds were on, and a fold read after the redraw is the
+    redraw's own fold. */
+function schedulerWriteCardDetail(detail, folds) {
     if (!detail) return;
     if (_expandedPlanId !== detail.planId) return;
     const card = schedulerCardElement(detail.planId);
     if (!card) return;
     const box = card.querySelector(".scheduler-plan-detail");
-    if (box) box.innerHTML = detail.html;
+    if (box) {
+        const state = folds && folds.size ? folds : schedulerFoldState(box);
+        box.innerHTML = detail.html;
+        schedulerRestoreFolds(box, state);
+    }
+}
+
+/** The folds the operator left on a plan's card.
+
+    Read **before** the list is redrawn: the redraw replaces the
+    cards, and the card the operator opened a fold in is not on the
+    page any more by the time the answer comes back. */
+function schedulerPlanFolds(planId) {
+    const card = schedulerCardElement(planId);
+    if (!card) return new Map();
+    const box = card.querySelector(".scheduler-plan-detail");
+    return schedulerFoldState(box);
 }
 
 /** Ask the open plan how it is doing.
@@ -5321,8 +5538,12 @@ async function refreshScheduler() {
     _schedulerRefreshInFlight = true;
     try {
         const detail = await refreshExpandedPlan();
+        // The list is redrawn below, and the redraw replaces the cards
+        // themselves — so the folds the operator opened are read here,
+        // before the redraw, and handed to the write below.
+        const folds = schedulerPlanFolds(detail && detail.planId);
         await loadSchedulerState({ quiet: true });
-        schedulerWriteCardDetail(detail);
+        schedulerWriteCardDetail(detail, folds);
     } finally {
         _schedulerRefreshInFlight = false;
     }
@@ -6278,8 +6499,11 @@ function init() {
         // failure is painted onto the card instead of only logged.
         loadInBackground(async () => {
             const detail = await refreshExpandedPlan();
+            // The list is redrawn below, and the redraw replaces the
+            // cards — so the folds are read before it.
+            const folds = schedulerPlanFolds(detail && detail.planId);
             await loadSchedulerState();
-            schedulerWriteCardDetail(detail);
+            schedulerWriteCardDetail(detail, folds);
         }, "scheduler state");
     });
     safeBind("#btn-scheduler-back-home", "click", goHome);
