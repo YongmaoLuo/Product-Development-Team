@@ -62,7 +62,7 @@ curl -H 'X-PDT-Request: 1' http://localhost:8000/api/plans
 | 步骤 | 调用 |
 |---|---|
 | 用一行需求创建 plan | `POST /api/interview/{plan_id}/start` |
-| 回答澄清问题 | `POST /api/interview/{plan_id}/answer` |
+| 回答澄清问题（默认） | `POST /api/interview/{plan_id}/continue` |
 | 生成 PRD | `POST /api/prd/{plan_id}/generate` |
 | 取出每个决策点 | `GET /api/review/{plan_id}/review/items` |
 | ……然后逐个接受 / 修订 / 跳过 | `POST /api/review/{plan_id}/review/item/{index}` |
@@ -70,6 +70,17 @@ curl -H 'X-PDT-Request: 1' http://localhost:8000/api/plans
 | 启动执行 | `POST /api/execution/{plan_id}/start` |
 | 观察进度 | `GET /api/execution/{plan_id}/progress` |
 | 启动验证 | `POST /api/verification/{plan_id}/start` |
+
+**第一阶段有两个入口，默认是 `/continue`。**
+`POST /api/interview/{plan_id}/continue` 是一段对话：它抛出下一批澄清问题，
+你一直回答，直到它回报 `complete`。此后计划自己推进到 `interview_complete`，
+所以下一步（生成 PRD）是一次合法迁移。
+
+`POST /api/interview/{plan_id}/answer` 是例外，不是平替：**只有**当任务本身
+已经明确、且用户明确要求直接生成 PRD 时才用它。这时你自己逐个维度填写 ——
+`background`、`goals`、`scope`、`constraints`、`acceptance` —— 第五个维度填完后，
+计划同样自动推进到 `interview_complete`，然后
+`POST /api/prd/{plan_id}/generate`。
 
 评审后的文档在 `GET /api/prd/{id}`、`GET /api/arch/{id}`、`GET /api/test/{id}`；
 `GET /api/plan/{id}/summary` 是能一句话告诉你计划当前状态的那个调用。

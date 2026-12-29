@@ -56,6 +56,11 @@ requirement
 | 6 | 自主执行 | 代码、`execution.log` | 否 |
 | 7 | 验证 | `verification_report.json` | 否 |
 
+第一阶段是一段对话：`POST /api/interview/{plan_id}/continue` 不断抛出澄清问题，
+直到五个维度都填满，计划随后自动推进到 `interview_complete`。
+`POST /api/interview/{plan_id}/answer` 是例外 —— 它直接把同样的五个维度填完，
+用于任务已经明确、且明确要求生成 PRD 的场景。
+
 各阶段**互相承重**。验证是拿运行中的代码去比前面阶段产出的文档 —— 所以改了 PRD
 生成却没有配套的验收测试，会**通过 `pytest` 而依然是错的**。这在实践里意味着什么，
 见[贡献](development/contributing.md)。

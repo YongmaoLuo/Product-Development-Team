@@ -58,6 +58,13 @@ requirement
 | 6 | Autonomous execution | code, `execution.log` | no |
 | 7 | Verification | `verification_report.json` | no |
 
+Phase 1 is a conversation: `POST /api/interview/{plan_id}/continue` asks the
+next clarifying question(s) until the five dimensions are covered, and the
+plan then advances itself to `interview_complete`. `POST
+/api/interview/{plan_id}/answer` is the exception — it fills those same five
+dimensions directly, for the case where the task is already clear and a PRD
+was explicitly asked for.
+
 Phases are **load-bearing on each other**. Verification compares the running
 code against the documents the earlier phases produced — which is why a
 change to PRD generation without a matching acceptance test will pass

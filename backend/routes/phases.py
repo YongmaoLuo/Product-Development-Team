@@ -401,6 +401,38 @@ def start_interview(req: StartInterviewRequest):
     }
 
 
+def _advance_to_interview_complete(plan_dir: Path, is_complete: bool) -> str:
+    """Advance the plan to ``interview_complete`` once the interview is done.
+
+    Both ways of finishing an interview land here:
+
+    * ``POST /api/interview/{plan_id}/answer`` — the caller fills the five
+      dimensions directly, one call per dimension;
+    * ``POST /api/interview/{plan_id}/continue`` — the conversational path,
+      one question per turn, until the interviewer says it is complete.
+
+    They have to end in the same place.  Before this helper existed the
+    direct path moved the plan on and the conversational path did not, so
+    a plan whose interview had finished sat in ``interview`` while its
+    ``interview.json`` said ``complete`` — and the very next call,
+    ``POST /api/prd/{id}/generate``, died on
+    ``Illegal transition from 'interview' to 'prd_generation'``.
+
+    The transition is **guarded by the current phase**: only a plan that
+    is still in ``interview`` moves.  A plan that already moved on
+    (``interview_complete``, ``prd_review``, …) is left exactly where it
+    is — the transition table has no edge back into ``interview_complete``,
+    so an unguarded call would raise ``Illegal transition`` instead of
+    doing nothing.
+
+    Returns the plan's phase after the call.
+    """
+    state = _server.PlanState(plan_dir)
+    if is_complete and state._state.get("current_phase") == "interview":
+        state.transition_to("interview_complete")
+    return state._state.get("current_phase")
+
+
 @router.post("/api/interview/{plan_id}/continue")
 def continue_interview(plan_id: str, req: _server.ContinueInterviewRequest):
     """Continue an interview."""
@@ -422,6 +454,13 @@ def continue_interview(plan_id: str, req: _server.ContinueInterviewRequest):
                 "retry_after": 60,
             },
         )
+
+    # The interview is over — move the plan on, exactly like the direct
+    # answer path does.  Without this the plan stayed in ``interview``
+    # while its ``interview.json`` said ``complete``, and the next call
+    # (``POST /api/prd/{id}/generate``) hit an illegal transition.
+    if interviewer.is_complete():
+        _advance_to_interview_complete(plan_dir, True)
 
     return {
         "plan_id": plan_id,
@@ -556,15 +595,14 @@ def answer_interview(plan_id: str, req: _server.AnswerInterviewRequest):
     with open(interview_file, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
 
-    # Update plan state when interview becomes complete.
-    state = _server.PlanState(plan_dir)
-    if is_complete:
-        if state._state.get("current_phase") == "interview":
-            state.transition_to("interview_complete")
+    # Update plan state when interview becomes complete.  This is the
+    # same helper the conversational path (``/continue``) uses, so both
+    # ways of finishing an interview land in the same phase.
+    current_phase = _advance_to_interview_complete(plan_dir, is_complete)
 
     return {
         "plan_id": plan_id,
-        "current_phase": state._state.get("current_phase"),
+        "current_phase": current_phase,
         "dimensions_covered": covered_list,
         "complete": is_complete,
     }
