@@ -2,8 +2,8 @@
 
 Background
 ----------
-The judgment phase asks the model for a round's verdicts **one chunk
-at a time** (:meth:`Orchestrator._query_judgment_prompts`).  Each
+The judgment phase asks the model for a round's verdicts **at the same
+time** (:meth:`Orchestrator._query_judgment_prompts`).  Each
 chunk used to be asked in a brand-new conversation: a bare
 ``coding_tool.query_json`` that left no id behind, so the next chunk
 started from nothing and -- worse -- a chunk that was **interrupted**
