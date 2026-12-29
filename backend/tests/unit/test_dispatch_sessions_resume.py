@@ -329,3 +329,53 @@ def test_the_scan_of_an_empty_tree_is_empty(tmp_path):
     plans_dir.mkdir()
 
     assert scan_interrupted_agents(plans_dir) == []
+
+
+def test_a_stale_list_is_overwritten_with_an_empty_one(tmp_path):
+    """The written list must never disagree with the live answer.
+
+    A plan whose interrupted agents have since finished keeps a file
+    that still names them, while the live scan answers "nothing is
+    interrupted" — two answers to the same question that disagree.
+    """
+    from restart_scan import (
+        interrupted_path,
+        read_interrupted_file,
+        scan_and_record,
+    )
+
+    plans_dir = _plan_tree(tmp_path)
+    plan_dir = plans_dir / "plan-a"
+    open_dispatch_session(
+        plan_dir, key=KEY_PRD, kind="prd_generation",
+    )
+    scan_and_record(plans_dir)
+    assert len(read_interrupted_file(plan_dir)) == 1
+
+    # The agent finishes: the operation reached its terminal state, so
+    # the in-flight record is gone.
+    session = open_dispatch_session(
+        plan_dir, key=KEY_PRD, kind="prd_generation",
+    )
+    session.session_id = session.pinned_session_id
+    finish_dispatch(plan_dir, KEY_PRD, session)
+
+    scan_and_record(plans_dir)
+
+    assert interrupted_path(plan_dir).exists()
+    assert read_interrupted_file(plan_dir) == [], (
+        "the written list must not keep naming an agent that finished"
+    )
+
+
+def test_a_clean_plan_gets_no_file(tmp_path):
+    """No file for a plan that never had one: the answer "nothing was
+    interrupted" needs no file, and writing one into every plan
+    directory on every boot would cost one fsync per plan."""
+    from restart_scan import interrupted_path, scan_and_record
+
+    plans_dir = _plan_tree(tmp_path)
+
+    scan_and_record(plans_dir)
+
+    assert not interrupted_path(plans_dir / "plan-a").exists()

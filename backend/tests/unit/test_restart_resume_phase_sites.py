@@ -3,13 +3,15 @@ dispatch — so a cut-off agent is resumed instead of restarted.
 
 The defect this file nails
 --------------------------
-Eight dispatch sites recorded the session id **after** the dispatch
+Nine dispatch sites recorded the session id **after** the dispatch
 returned, or not at all:
 
 * ``prd_generator`` / ``arch_generator`` / ``test_design_generator``
   opened a bare ``JsonSession()`` and persisted it after the answer;
 * ``tasks_generator`` persisted nothing at all;
-* ``repair_generator``'s repair-content call persisted after the answer;
+* ``repair_generator``'s repair-content call persisted after the answer,
+  and the repair step's "fill in the acceptance command" sub-dispatch
+  had no record of its own at all;
 * the verification round's planning and the merge audit passed **no**
   session;
 * the postprocess conflict resolver passed no session either.
@@ -64,6 +66,7 @@ from plan_sessions import (  # noqa: E402
     KEY_MERGE_AUDIT,
     KEY_PRD,
     KEY_POSTPROCESS_CONFLICT,
+    KEY_REPAIR_COMMAND_FILL,
     KEY_TASKS,
     KEY_TEST_DESIGN,
     KEY_VERIFICATION_PLANNING,
@@ -84,6 +87,11 @@ class _FakeTool:
     ``error`` makes the dispatch raise — that is how a cut-off dispatch
     is simulated: the code after it never runs, which is exactly what a
     kill does.
+
+    ``fail_from`` is the 1-based index of the dispatch that starts
+    failing, so a case can let the first dispatch answer and have the
+    **second** one cut off — which is what the repair step's two calls
+    (the content call, then the acceptance-command fill) need.
     """
 
     def __init__(
@@ -92,10 +100,12 @@ class _FakeTool:
         *,
         replies: Optional[List[Any]] = None,
         error: Optional[BaseException] = None,
+        fail_from: int = 1,
     ) -> None:
         self.plan_dir = Path(plan_dir)
         self.replies = list(replies or [])
         self.error = error
+        self.fail_from = int(fail_from)
         self.dispatches: List[Dict[str, Any]] = []
 
     def _record(self, kind: str, prompt: Any) -> Dict[str, Any]:
@@ -110,7 +120,7 @@ class _FakeTool:
             "inflight": load_inflight(self.plan_dir),
         }
         self.dispatches.append(row)
-        if self.error is not None:
+        if self.error is not None and len(self.dispatches) >= self.fail_from:
             raise self.error
         if handle is not None and not handle.session_id:
             # What the real tool does at every dispatch.
@@ -405,7 +415,6 @@ def test_an_interrupted_repair_content_call_is_resumed(tmp_path):
     plan_dir.mkdir()
     first = repair_content_session(plan_dir)
     pinned = first.pinned_session_id
-
     # A new process: the in-process cache is gone, and only the sidecar
     # is left.
     _REPAIR_CONTENT_SESSIONS.clear()
@@ -416,6 +425,145 @@ def test_an_interrupted_repair_content_call_is_resumed(tmp_path):
         "restarted"
     )
     assert second.stage == "resumed"
+
+
+# ---------------------------------------------------------------------------
+# 5b. The repair step's "fill in the acceptance command" sub-dispatch
+# ---------------------------------------------------------------------------
+
+
+def _repair_generator(plan_dir: Path, tool: Any) -> Any:
+    from repair_generator import RepairTaskGenerator
+
+    project_dir = plan_dir / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    return RepairTaskGenerator(tool, plan_dir, project_dir)
+
+
+def _fill_arguments() -> tuple:
+    """One content row with no acceptance command, and its VP."""
+    contents = [{
+        "failed_vp_id": "VP-001",
+        "test_command": "",
+        "test_command_source": "",
+    }]
+    failed_vps = [{"id": "VP-001"}]
+    return contents, failed_vps
+
+
+def test_the_command_fill_records_its_session_before_the_dispatch(tmp_path):
+    """The fill is a separate operation from the repair-content call.
+
+    It runs after that call's answer has landed and that call's
+    in-flight record has been cleared, so without a record of its own
+    a process killed during it leaves nothing on disk at all.
+    """
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    tool = _FakeTool(plan_dir, error=RuntimeError("the dispatch was killed"))
+    generator = _repair_generator(plan_dir, tool)
+    contents, failed_vps = _fill_arguments()
+
+    generator._fill_missing_test_commands(contents, failed_vps, 1)
+
+    assert tool.dispatches, "the fill never dispatched"
+    seen = tool.dispatches[0]["inflight"]
+    assert KEY_REPAIR_COMMAND_FILL in seen, (
+        "the fill's session id must be on disk BEFORE its dispatch goes "
+        f"out; the dispatch saw {sorted(seen)!r}"
+    )
+    record = load_inflight_record(plan_dir, KEY_REPAIR_COMMAND_FILL)
+    assert record is not None and record["session_id"]
+    # The failed dispatch keeps its record, so the next round continues
+    # the same conversation.
+    assert record is not None
+
+
+def test_the_command_fill_resumes_after_an_interruption(tmp_path):
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    killed = _FakeTool(plan_dir, error=RuntimeError("the dispatch was killed"))
+    generator = _repair_generator(plan_dir, killed)
+    contents, failed_vps = _fill_arguments()
+    generator._fill_missing_test_commands(contents, failed_vps, 1)
+
+    pinned = load_inflight_record(plan_dir, KEY_REPAIR_COMMAND_FILL)[
+        "session_id"
+    ]
+
+    second = _FakeTool(plan_dir, replies=[{}])
+    generator = _repair_generator(plan_dir, second)
+    contents, failed_vps = _fill_arguments()
+    generator._fill_missing_test_commands(contents, failed_vps, 1)
+
+    assert second.dispatches[0]["stage"] == "resumed"
+    assert second.dispatches[0]["session_id"] == pinned
+
+
+def test_a_finished_command_fill_leaves_no_record(tmp_path):
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    tool = _FakeTool(plan_dir, replies=[{}])
+    generator = _repair_generator(plan_dir, tool)
+    contents, failed_vps = _fill_arguments()
+
+    generator._fill_missing_test_commands(contents, failed_vps, 1)
+
+    assert load_inflight_record(plan_dir, KEY_REPAIR_COMMAND_FILL) is None, (
+        "a fill that reached its end must not look interrupted"
+    )
+
+
+def test_the_command_fill_is_reached_from_the_repair_content_entry(tmp_path):
+    """The fill is a step **inside** the repair-content operation.
+
+    The three cases above drive the fill directly: they say what the
+    record means, not that the path the product runs reaches it.  This
+    one enters through the public ``generate_repair_contents`` — the
+    content call answers, the fill is cut off — so the record is proved
+    on the live path.
+    """
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    tool = _FakeTool(
+        plan_dir,
+        replies=[{
+            "tasks": [{
+                "failed_vp_id": "VP-001",
+                "title": "修好这个点",
+                "description": "描述",
+                "acceptance_criteria": "验收",
+            }],
+        }],
+        error=RuntimeError("the dispatch was killed"),
+        # The content call (dispatch 1) answers; the fill (dispatch 2)
+        # is the one that gets cut off.
+        fail_from=2,
+    )
+    generator = _repair_generator(plan_dir, tool)
+    failed_vps = [{
+        "id": "VP-001",
+        "title": "某个验证点",
+        "actual_result": "failed",
+        "evidence": "backend/x.py::test_y failed",
+    }]
+
+    generator.generate_repair_contents(failed_vps, 1)
+
+    assert len(tool.dispatches) == 2, (
+        f"the fill never dispatched; the dispatches were "
+        f"{[d['kind'] for d in tool.dispatches]!r}"
+    )
+    fill_dispatch = tool.dispatches[1]
+    assert KEY_REPAIR_COMMAND_FILL in fill_dispatch["inflight"], (
+        "the fill's session id must be on disk BEFORE its dispatch goes "
+        f"out; the dispatch saw {sorted(fill_dispatch['inflight'])!r}"
+    )
+    # The content call finished, so its own record is gone: the fill is
+    # a separate operation, not a continuation of the content call's.
+    assert load_inflight_record(plan_dir, "repair_content") is None
+    record = load_inflight_record(plan_dir, KEY_REPAIR_COMMAND_FILL)
+    assert record is not None and record["session_id"]
 
 
 # ---------------------------------------------------------------------------
@@ -541,12 +689,17 @@ def test_the_merge_audit_resumes_after_an_interruption(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _conflicted_repo(root: Path) -> Path:
+def _conflicted_repo(root: Path, marker: str = "base") -> Path:
     """A repository with a real merge conflict in progress.
 
     The resolver's own gates are git's: it collects the unmerged paths
     and verifies the merge afterwards, so a case that wants to reach
     the agent call has to hand it a real conflict.
+
+    ``marker`` makes the repository's content (and therefore its merge
+    head) different from another one's — two conflicts that share a
+    merge head would share a session key, which is the thing the
+    per-conflict key exists to prevent.
     """
     import subprocess
 
@@ -562,14 +715,14 @@ def _conflicted_repo(root: Path) -> Path:
     git("init", "-b", "main")
     git("config", "user.email", "test@example.invalid")
     git("config", "user.name", "PDT Test")
-    (repo / "module.py").write_text("base\n", encoding="utf-8")
+    (repo / "module.py").write_text(f"{marker}\n", encoding="utf-8")
     git("add", ".")
     git("commit", "-m", "base")
     git("checkout", "-b", "feature")
-    (repo / "module.py").write_text("feature\n", encoding="utf-8")
+    (repo / "module.py").write_text(f"{marker}-feature\n", encoding="utf-8")
     git("commit", "-am", "feature")
     git("checkout", "main")
-    (repo / "module.py").write_text("main\n", encoding="utf-8")
+    (repo / "module.py").write_text(f"{marker}-main\n", encoding="utf-8")
     git("commit", "-am", "main")
     # This one conflicts, and leaves the merge in progress.
     subprocess.run(
@@ -577,6 +730,43 @@ def _conflicted_repo(root: Path) -> Path:
         capture_output=True, text=True,
     )
     return repo
+
+
+def _merge_head(repo: Path) -> str:
+    """The sha the conflicted merge is bringing in.
+
+    It has to be read while the merge is still in progress: the
+    resolver aborts the merge it could not finish, and ``git merge
+    --abort`` takes ``MERGE_HEAD`` with it.
+    """
+    import subprocess
+
+    out = subprocess.run(
+        ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+        cwd=repo, capture_output=True, text=True,
+    )
+    return out.stdout.strip()
+
+
+def _conflict_key(repo: Path) -> str:
+    """The sidecar key one conflict's session is recorded under."""
+    return "{}:{}".format(KEY_POSTPROCESS_CONFLICT, _merge_head(repo))
+
+
+def _restart_conflict(repo: Path) -> None:
+    """Put the conflicted merge back in progress.
+
+    The resolver aborts the merge it could not finish, and the abort
+    clears ``MERGE_HEAD``.  A retry runs the same merge again: the same
+    commit comes in, so the conflict keeps its identity — and the
+    session it was running under is still the one to resume.
+    """
+    import subprocess
+
+    subprocess.run(
+        ["git", "merge", "feature"], cwd=repo,
+        capture_output=True, text=True,
+    )
 
 
 def test_the_conflict_resolver_records_its_session_before_the_dispatch(
@@ -590,6 +780,9 @@ def test_the_conflict_resolver_records_its_session_before_the_dispatch(
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir()
     repo = _conflicted_repo(tmp_path)
+    # Read the conflict's identity while the merge is still in progress:
+    # the resolver aborts it, and the abort clears MERGE_HEAD.
+    key = _conflict_key(repo)
     tool = _FakeTool(plan_dir, error=RuntimeError("the dispatch was killed"))
     resolver = MergeConflictResolver(
         plan_id="plan-a",
@@ -605,7 +798,7 @@ def test_the_conflict_resolver_records_its_session_before_the_dispatch(
 
     assert result.errors, "the failed attempt must be reported"
     _assert_recorded_before_dispatch(
-        plan_dir, tool, KEY_POSTPROCESS_CONFLICT,
+        plan_dir, tool, key,
     )
 
 
@@ -616,6 +809,8 @@ def test_the_conflict_resolver_resumes_after_an_interruption(tmp_path):
 
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir()
+    repo = _conflicted_repo(tmp_path / "first")
+    key = _conflict_key(repo)
     killed = _FakeTool(plan_dir, error=RuntimeError("the dispatch was killed"))
     resolver = MergeConflictResolver(
         plan_id="plan-a",
@@ -623,17 +818,13 @@ def test_the_conflict_resolver_resumes_after_an_interruption(tmp_path):
         agent_factory=lambda root: killed,
     )
     item = {"id": "merge-1", "command": ["git", "merge", "feature"]}
-    resolver.resolve(
-        item=item, workspace=_conflicted_repo(tmp_path / "first"),
-        run=subprocess.run,
-    )
+    resolver.resolve(item=item, workspace=repo, run=subprocess.run)
 
-    pinned = load_inflight_record(plan_dir, KEY_POSTPROCESS_CONFLICT)[
-        "session_id"
-    ]
+    pinned = load_inflight_record(plan_dir, key)["session_id"]
 
-    # A second conflict: the first attempt aborted the merge it could
-    # not finish, so the retry needs a conflict to work on again.
+    # The retry runs the same merge again: the same commit comes in, so
+    # the conflict keeps its identity and the session continues.
+    _restart_conflict(repo)
     second = _FakeTool(plan_dir, replies=["resolved"])
     second_resolver = MergeConflictResolver(
         plan_id="plan-a",
@@ -641,9 +832,55 @@ def test_the_conflict_resolver_resumes_after_an_interruption(tmp_path):
         agent_factory=lambda root: second,
     )
     second_resolver.resolve(
-        item=item, workspace=_conflicted_repo(tmp_path / "second"),
-        run=subprocess.run,
+        item=item, workspace=repo, run=subprocess.run,
     )
 
     assert second.dispatches[0]["stage"] == "resumed"
     assert second.dispatches[0]["session_id"] == pinned
+
+
+def test_two_conflicts_do_not_share_one_session(tmp_path):
+    """A plan can have several conflicts; one conflict's context must
+    not become another's.
+
+    The key names the conflict, so the second conflict opens its own
+    conversation instead of continuing the first one's.
+    """
+    import subprocess
+
+    from postprocess.conflict_resolve import MergeConflictResolver
+
+    plan_dir = tmp_path / "plan"
+    plan_dir.mkdir()
+    item = {"id": "merge-1", "command": ["git", "merge", "feature"]}
+
+    # The first conflict exhausts its attempts: the agent fails every
+    # time, so its in-flight record stays behind.
+    first_repo = _conflicted_repo(tmp_path / "one", "one")
+    first_key = _conflict_key(first_repo)
+    killed = _FakeTool(plan_dir, error=RuntimeError("the dispatch was killed"))
+    MergeConflictResolver(
+        plan_id="plan-a", plan_dir=plan_dir,
+        agent_factory=lambda root: killed,
+    ).resolve(
+        item=item, workspace=first_repo, run=subprocess.run,
+    )
+    assert load_inflight_record(plan_dir, first_key)
+
+    # A different conflict (a different merge head) must not inherit it.
+    second_repo = _conflicted_repo(tmp_path / "two", "two")
+    other = _FakeTool(plan_dir, replies=["resolved"])
+    MergeConflictResolver(
+        plan_id="plan-a", plan_dir=plan_dir,
+        agent_factory=lambda root: other,
+    ).resolve(
+        item=item, workspace=second_repo, run=subprocess.run,
+    )
+
+    assert other.dispatches[0]["stage"] == "pinned", (
+        "a different conflict must open its own conversation, not "
+        "continue the previous conflict's"
+    )
+    assert other.dispatches[0]["session_id"] is None
+    # The first conflict's record is still there, under its own key.
+    assert load_inflight_record(plan_dir, first_key)

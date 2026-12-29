@@ -725,6 +725,16 @@
 
 ### 判定语义变更
 
+- **每个子 agent 派出前先把它这次 dispatch 的会话落盘，重启后接着用它，而不是从零
+  重来（`backend/dispatch_sessions.py`、`backend/restart_scan.py`、
+  `backend/verification_agent.py`、`backend/plan_sessions.py`、
+  `backend/repair_generator.py`、`backend/postprocess/conflict_resolve.py`）。**
+  规划调用或审计被从回答中间打断时，盘上没有留下任何东西：下一次尝试只能把整个
+  问题再问一遍。验证规划与合并审计的 dispatch 现在会先固定一个会话并**在派出之前**
+  写下来，在回答被消费之前保留在飞记录，工作走到终点时清掉它 —— 重启时启动扫描
+  能找到被打断的 agent 并续用同一段对话，已经做完的则不留记录。冲突解决按 merge
+  分会话，repair 的「补验收命令」子 dispatch 也有自己的键。
+
 - **没跑起来的轮次不再留下轮次实例 —— 复用判定读到的是真的跑过的那一轮
   （`backend/verification_loop.py`、`backend/verification_round_scope.py`、
   `backend/verification_executor.py`、`backend/routes/verification.py`、

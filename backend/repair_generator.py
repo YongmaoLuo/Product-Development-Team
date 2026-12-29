@@ -82,6 +82,7 @@ from typing import (
 from coding_tool import CodingTool, JsonSession, query_json_in_session
 from config_paths import PROJECT_ROOT, resolve_config_dir
 from dispatch_sessions import (
+    finish_dispatch,
     mark_dispatch_running,
     open_dispatch_session,
 )
@@ -89,7 +90,7 @@ from dispatch_sessions import (
 # defined here: the id belongs to the session, and the task-execution
 # path needs it without importing this module's verification stack. The
 # name stays importable from here for the callers that already use it.
-from plan_sessions import stable_session_id
+from plan_sessions import KEY_REPAIR_COMMAND_FILL, stable_session_id
 from test_command_quality import (
     check_falsifiable,
     covers_failing_cases,
@@ -2153,7 +2154,31 @@ class RepairTaskGenerator:
         # the model is correcting its own answer rather than re-rolling
         # it. That holds for the batch, not per point: the call covers
         # every outstanding point at once, and the loop is what repeats.
-        session = JsonSession()
+        #
+        # 2026-12-29: this is a **separate** operation from the
+        # repair-content call above — it runs after that call's answer
+        # has landed and that call's in-flight record has been cleared —
+        # so it needs a record of its own.  Without one, a process
+        # killed during this dispatch leaves nothing on disk: there is
+        # no in-flight record naming it, and the next round re-asks the
+        # whole question.
+        #
+        # The key is per plan, like the repair-content conversation it
+        # belongs to: an interrupted fill is continued by the next
+        # round, and a fill that finished leaves no record, so the next
+        # one opens a fresh conversation.  A per-round key would be
+        # tidier but would leave a record nobody can ever clear — the
+        # round it belonged to is gone — and a record that can never be
+        # cleared is a permanent false "interrupted" report.
+        session = open_dispatch_session(
+            self.plan_dir,
+            key=KEY_REPAIR_COMMAND_FILL,
+            kind="repair_command_fill",
+            anchor="为这些修复点补上验收命令",
+        )
+        #: A dispatch that failed is not the operation reaching its end,
+        #: so its record stays and the next round continues it.
+        dispatch_failed = False
 
         for attempt in range(1, self.MAX_TEST_COMMAND_FILL_ATTEMPTS + 1):
             pending: List[Dict[str, Any]] = []
@@ -2205,6 +2230,7 @@ class RepairTaskGenerator:
                 # whatever they had (nothing) and the assembler labels
                 # them; losing the fill loop is strictly better than
                 # losing the round.
+                dispatch_failed = True
                 print(
                     f"[Repair] test_command fill attempt "
                     f"{attempt}/{self.MAX_TEST_COMMAND_FILL_ATTEMPTS} "
@@ -2257,6 +2283,15 @@ class RepairTaskGenerator:
                 f"{self.MAX_TEST_COMMAND_FILL_ATTEMPTS} fill attempt(s) "
                 f"for {len(reasons)} VP(s); the assembler will label them "
                 f"by category"
+            )
+        if not dispatch_failed:
+            # 2026-12-29: the fill reached its end — every attempt
+            # either answered or was skipped — so it is no longer in
+            # flight.  A dispatch that *failed* keeps its record, so
+            # the next round continues the same conversation instead of
+            # asking the whole question again.
+            finish_dispatch(
+                self.plan_dir, KEY_REPAIR_COMMAND_FILL, session,
             )
         return filled
 

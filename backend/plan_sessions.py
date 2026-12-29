@@ -123,6 +123,12 @@ KEY_VERIFICATION_PLANNING = "verification_planning"
 KEY_MERGE_AUDIT = "merge_audit"
 #: The postprocess conflict-resolution conversation.
 KEY_POSTPROCESS_CONFLICT = "postprocess_conflict"
+#: The repair step's "give these outstanding points an acceptance
+#: command" conversation.  2026-12-29: it is a **separate** operation
+#: from the repair-content call (it runs after that one's answer has
+#: landed), so it needs a record of its own — otherwise a process
+#: killed during that dispatch leaves nothing on disk at all.
+KEY_REPAIR_COMMAND_FILL = "repair_command_fill"
 
 #: The sidecar's second section: the dispatches that were **in flight**
 #: when the last process stopped.

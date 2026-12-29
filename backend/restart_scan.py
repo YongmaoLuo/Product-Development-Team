@@ -203,6 +203,8 @@ def scan_and_record(
                 row.get("source"),
             )
 
+    _clear_stale_lists(Path(plans_dir), set(by_plan), sink)
+
     if entries:
         sink.warning(
             "[restart_scan] %d interrupted agent(s) found across %d plan(s)",
@@ -211,6 +213,44 @@ def scan_and_record(
     else:
         sink.info("[restart_scan] no interrupted agent found")
     return entries
+
+
+def _clear_stale_lists(
+    plans_dir: Path, with_entries: set, sink: Any,
+) -> None:
+    """Overwrite the lists of the plans that no longer have an entry.
+
+    2026-12-29.  The written list is a **snapshot**, and a snapshot
+    that is never refreshed becomes a lie: a plan whose interrupted
+    agents have since finished keeps a file that still names them,
+    while the live scan (``GET /api/plan/{plan_id}/interrupted-agents``)
+    answers "nothing is interrupted".  Two answers to the same question
+    that disagree is worse than either of them.
+
+    So a plan whose file exists but whose current answer is empty gets
+    an **empty** list written over it.  A plan that never had a file is
+    left alone: there is nothing to correct, and writing a file into
+    every plan directory on every boot would cost one fsync per plan
+    (the operator's tree holds hundreds of them) for a file nobody
+    asked for.
+    """
+    try:
+        plan_dirs = [path for path in plans_dir.iterdir() if path.is_dir()]
+    except OSError:
+        return
+    for plan_dir in plan_dirs:
+        if plan_dir.name in with_entries:
+            continue
+        if not interrupted_path(plan_dir).exists():
+            continue
+        try:
+            _write_interrupted_file(plan_dir, [])
+        except Exception as exc:  # noqa: BLE001 — a list is an optimisation
+            sink.warning(
+                "[restart_scan] the stale interrupted-agent list for %s "
+                "could not be cleared (%s)", plan_dir.name,
+                type(exc).__name__,
+            )
 
 
 def last_scan() -> Dict[str, List[Dict[str, Any]]]:

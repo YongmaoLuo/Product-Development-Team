@@ -355,11 +355,24 @@ class MergeConflictResolver:
         )
         from plan_sessions import KEY_POSTPROCESS_CONFLICT
 
+        # The key names **this conflict**, not the plan.  A plan can
+        # have several conflicts to resolve, and a session that carried
+        # one conflict's context must not carry another's: the second
+        # conflict would be asked inside the first one's conversation.
+        # The merge head is the conflict's identity (the same idea the
+        # merge audit uses for its per-merge keys); the requirement-book
+        # entry's id is the fallback for a conflict whose merge head
+        # could not be read.
+        conflict_id = str(merge_head or "").strip() or str(
+            _field(item, "id") or ""
+        ).strip() or "unknown"
+        conflict_key = "{}:{}".format(KEY_POSTPROCESS_CONFLICT, conflict_id)
+
         resolution_session = open_dispatch_session(
             self._plan_dir,
-            key=KEY_POSTPROCESS_CONFLICT,
+            key=conflict_key,
             kind="postprocess_conflict",
-            anchor="解决这个合并冲突",
+            anchor="解决合并冲突 {}".format(conflict_id),
         )
         for attempt in range(1, attempts + 1):
             result.attempts = attempt
@@ -400,7 +413,7 @@ class MergeConflictResolver:
                 # work reached its end — it must not look interrupted to
                 # the next process.
                 finish_dispatch(
-                    self._plan_dir, KEY_POSTPROCESS_CONFLICT,
+                    self._plan_dir, conflict_key,
                     resolution_session,
                 )
                 break
