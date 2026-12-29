@@ -11,6 +11,26 @@
 
 ### 新增
 
+- **卡片现在带折叠箭头，而且整张卡片可以折叠
+  （`backend/notifications/cards.py`）。**
+  折叠起来的板块本来没有箭头，于是卡片看上去就是一行字：上面没有任何
+  东西说明标题可以展开 —— 而没人发现的折叠等于没有折叠。现在每个面板的
+  header 都带上飞书官方 Card JSON 2.0 示例用的那个图标
+  （`down-small-ccm_outlined`），配上 `icon_position: "right"` 与
+  `icon_expanded_angle: -180`；面板还画出可见边框
+  （`{"color": "grey", "corner_radius": "5px"}`），让人知道标题后面
+  藏着东西。
+  **卡片本身现在可以折叠。** `body.elements` 里只剩**一个**元素 ——
+  一个 `expanded: false` 的 `collapsible_panel`，它的 header 就是状态行
+  （「📍 当前状态：…」）。进度条、各个明细面板和页脚都放进它里面，点开
+  一步可达；状态行本身就是那个 header，所以它在卡片上只出现一次，也是
+  折叠状态下不点就能看到的那一行。没有状态行的卡片（还没写过相位行的
+  计划）照样折叠，用一个固定标题，并且不丢任何元素。
+  内层板块保留自己的折叠：每一个仍然是它自己的 `collapsible_panel`，
+  只是往里嵌了一层 —— 飞书允许容器嵌套五层，卡片用的是两层。卡片的文字
+  没有变：每一段文字仍然按阅读顺序在卡片上出现一次，所以不会折叠的
+  Telegram 镜像仍然看得到全部内容。
+
 - **框架地图不再允许引用产品根本不会跑的模块
   （`scripts/generate_framework_map.py`、
   `docs/framework-map/annotations.json`）。**

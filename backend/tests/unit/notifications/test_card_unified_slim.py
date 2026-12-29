@@ -700,26 +700,37 @@ def test_the_card_carries_its_footer_and_note():
     docs' own replacement is a plain-text component with notation font
     size and a grey font colour.  The words are unchanged; only the
     component is new.
+
+    2026-12-29: the whole card folds, so the footer now lives inside
+    the fold.  It is still ON the card, and it is still the last word.
     """
     card = _build(
         _summary(phase="executing", verification_status=None),
     )
 
+    def walk(elements):
+        for element in elements or []:
+            if not isinstance(element, dict):
+                continue
+            yield element
+            if element.get("tag") == "collapsible_panel":
+                yield from walk(element.get("elements"))
+
+    found = list(walk(card["body"]["elements"]))
     footers = [
-        el for el in card["body"]["elements"]
-        if isinstance(el, dict)
-        and el.get("tag") == "div"
+        el for el in found
+        if el.get("tag") == "div"
         and "刷新于" in ((el.get("text") or {}).get("content") or "")
     ]
-    assert footers, card["body"]["elements"]
+    assert footers, found
     footer_text = (footers[0].get("text") or {})
     assert footer_text.get("tag") == "plain_text", footer_text
     assert footer_text.get("text_size") == "notation", footer_text
     assert footer_text.get("text_color") == "grey", footer_text
     # The 1.0 component is gone — 2.0 does not know it.
     assert not [
-        el for el in card["body"]["elements"]
-        if isinstance(el, dict) and el.get("tag") == "note"
+        el for el in found
+        if el.get("tag") == "note"
     ], "the note component does not exist in Card JSON 2.0"
 
 
