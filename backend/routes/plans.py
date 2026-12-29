@@ -4338,6 +4338,52 @@ def get_plan_usage(plan_id: str, refresh: bool = False):
     return report
 
 
+@router.get("/api/plan/{plan_id}/interrupted-agents")
+def get_plan_interrupted_agents(plan_id: str):
+    """The agents that were interrupted when the server last stopped.
+
+    2026-12-29.  The boot recovery restores the plan's execution and
+    verification states, but it says nothing about the **agents**: until
+    now nothing read the plan's session sidecar at boot, so "which agent
+    was interrupted?" only surfaced when some component happened to need
+    its own key again.
+
+    This endpoint answers it from the persistent state:
+
+    * the sidecar's in-flight section — a dispatch that started and
+      never reached its terminal state (this is the source that
+      survives a hard kill, because the record is written before the
+      dispatch goes out);
+    * the verification point attempt records — a key that is still
+      there after a restart is an attempt that never finished;
+    * the shutdown checkpoint — the executor's tasks a graceful stop
+      caught in flight.
+
+    The answer is a list, and an empty list is an answer: "nothing was
+    interrupted".  Nothing here starts anything — the executor's tasks
+    continue when the plan is started again, and the other agents
+    continue when their phase is entered, because the session they were
+    interrupted in was recorded before their dispatch went out.
+    """
+    plan_dir = _server._plan_dir(plan_id)
+    if not plan_dir.exists():
+        raise HTTPException(404, "Plan not found")
+    try:
+        from restart_scan import scan_plan_interrupted_agents
+    except Exception as exc:  # noqa: BLE001 — the module is ours
+        raise HTTPException(
+            503, f"interrupted-agent scan unavailable: {exc}"
+        )
+    # The live answer, not the boot snapshot: an operator asking why an
+    # agent is not moving wants the state as it is now.
+    rows = scan_plan_interrupted_agents(plan_dir)
+    return {
+        "plan_id": plan_id,
+        "interrupted": rows,
+        "count": len(rows),
+    }
+
+
 @router.get("/api/plan/{plan_id}/tasks")
 def get_plan_tasks(plan_id: str):
     """Return a summary of the plan's tasks with lifecycle counts."""

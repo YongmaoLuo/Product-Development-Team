@@ -18,6 +18,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from coding_tool import (
     CodingTool, JsonSession, query_in_session, query_json_in_session,
 )
+from dispatch_sessions import (
+    finish_dispatch,
+    mark_dispatch_running,
+    open_dispatch_session,
+)
 from framework.task_output_validator import is_to_be_created_path
 from test_command_quality import (
     check_falsifiable,
@@ -40,6 +45,7 @@ from execution_logger import get_logger
 from plan_state import MIGRATION_AUDIT_SCHEMA as _MIGRATION_AUDIT_SCHEMA
 from plan_state import migration_audit as _migration_audit
 from plan_dedup_report import write_tasks_dedup_report
+from plan_sessions import KEY_TASKS
 
 
 # Re-export the shared schema constant under the local name so
@@ -1599,8 +1605,30 @@ class TasksGenerator:
         # brought a handle, in which case this run *is* that
         # conversation (the fast lane's revise path hands over the
         # session its import ran in).
+        #
+        # 2026-12-29: when this method makes the handle, the id is
+        # pinned and recorded **before** the dispatch goes out (a
+        # dispatch that is cut off never returns, so a write-back after
+        # it would never run), and the generation is marked in flight
+        # until it reaches its end.  So a generation that is killed
+        # mid-flight is **resumed** by the next entry into this phase,
+        # and a generation that **finished** leaves no in-flight record
+        # — so the next one starts a fresh conversation.  A caller that
+        # brings its own handle keeps it (the fast lane's revise path
+        # continues the conversation its import ran in); that handle is
+        # still marked in flight, so an interruption of it is visible.
         if session is None:
-            session = JsonSession()
+            session = open_dispatch_session(
+                self.plan_dir,
+                key=KEY_TASKS,
+                kind="tasks_generation",
+                anchor="为这个计划生成任务清单",
+            )
+        else:
+            mark_dispatch_running(
+                self.plan_dir, KEY_TASKS, session,
+                kind="tasks_generation",
+            )
 
         scopes: Optional[List[Dict[str, Any]]] = None
         if self.import_mode:
@@ -1639,6 +1667,14 @@ class TasksGenerator:
         # plan's fact report and in the execution log, and the
         # operator — not the framework — decides what to do about it.
         self._record_tasks_repo_facts(tasks_data)
+
+        # 2026-12-29: the generation reached its end, so it is no
+        # longer in flight.  Clearing the record here is what makes the
+        # *next* generation a fresh conversation — a record left behind
+        # would make the next entry resume this one.
+        finish_dispatch(
+            self.plan_dir, KEY_TASKS, session, record_key=KEY_TASKS,
+        )
 
         return tasks_data
 

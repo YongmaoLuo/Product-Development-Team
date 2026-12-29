@@ -3620,6 +3620,33 @@ async def _lifespan(app):
     # the in-memory watchdog: the card sticks at
     # "failed" while the routing stage still says "running".
     _reconcile_orphaned_verification_stages()
+    # 2026-12-29: the boot recovery above restores the **plans** — the
+    # execution states and the verification states.  It does not say
+    # anything about the **agents**: nothing read the plan's session
+    # sidecar at boot, so "which agent was interrupted?" only ever
+    # surfaced when some component happened to need its own key again.
+    # The scan answers it from the persistent state — the sidecar's
+    # in-flight section (a dispatch that started and never finished),
+    # the verification point attempt records (cleared when the attempt
+    # ends, so a leftover key is an attempt that was cut off) and the
+    # shutdown checkpoint (the executor's tasks) — and writes the list
+    # out so it can be asked for later.
+    #
+    # It starts nothing.  The executor's tasks are parked by the boot
+    # recovery above and continue when the plan is started again; the
+    # other agents continue when their phase is entered, because the
+    # session they were interrupted in was recorded before their
+    # dispatch went out.  Kicking a generation phase off on the
+    # operator's behalf would spend model budget on documents nobody
+    # asked for, on a plan that may be waiting for a human review.
+    try:
+        from restart_scan import scan_and_record
+        scan_and_record(PLANS_DIR, log=logger)
+    except Exception:
+        logger.exception(
+            "[restart_scan] the interrupted-agent scan failed; "
+            "continuing boot",
+        )
 
     heartbeat_monitor.start()
     # Initialise the provider chain via the consumer layer. Both

@@ -338,6 +338,29 @@ class MergeConflictResolver:
         self._plan_dir.mkdir(parents=True, exist_ok=True)
 
         agent: Any = None
+        # 2026-12-29: the resolution agent now runs in a session that is
+        # pinned and recorded **before** the dispatch goes out, and the
+        # resolution is marked in flight until it reaches its end.
+        # Before this the call passed no session at all: an agent that
+        # was cut off mid-resolution lost everything it had read, and
+        # the next attempt started from nothing.
+        #
+        # The imports are lazy on purpose — this module is import-light
+        # and the finishing package must not drag the whole tool stack
+        # into import time (see ``_default_agent_factory``).
+        from coding_tool import query_in_session
+        from dispatch_sessions import (
+            finish_dispatch,
+            open_dispatch_session,
+        )
+        from plan_sessions import KEY_POSTPROCESS_CONFLICT
+
+        resolution_session = open_dispatch_session(
+            self._plan_dir,
+            key=KEY_POSTPROCESS_CONFLICT,
+            kind="postprocess_conflict",
+            anchor="解决这个合并冲突",
+        )
         for attempt in range(1, attempts + 1):
             result.attempts = attempt
             brief = build_brief(
@@ -351,7 +374,9 @@ class MergeConflictResolver:
             try:
                 if agent is None:
                     agent = self._agent_factory(root)
-                output = agent.query(brief, timeout=timeout)
+                output = query_in_session(
+                    agent, resolution_session, brief, timeout=timeout,
+                )
             except Exception as exc:  # noqa: BLE001 — reported, never raised
                 result.errors.append(
                     f"attempt {attempt}: the resolution agent failed: {exc}"
@@ -371,6 +396,13 @@ class MergeConflictResolver:
             result.verification = verification
             if _verification_passed(verification):
                 result.resolved = True
+                # 2026-12-29: the conflict is resolved, so the agent's
+                # work reached its end — it must not look interrupted to
+                # the next process.
+                finish_dispatch(
+                    self._plan_dir, KEY_POSTPROCESS_CONFLICT,
+                    resolution_session,
+                )
                 break
             result.errors.append(
                 f"attempt {attempt}: the merge did not complete "

@@ -12,9 +12,14 @@ import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from coding_tool import CodingTool, JsonSession, query_json_in_session
+from coding_tool import CodingTool, query_json_in_session
+from dispatch_sessions import (
+    finish_dispatch,
+    open_dispatch_session,
+    record_dispatch_session,
+)
 from framework.text import circled_list
-from plan_sessions import KEY_PRD, persist_session
+from plan_sessions import KEY_PRD
 from self_review import run_doc_self_review, write_self_review_report
 from execution_logger import get_logger
 
@@ -439,9 +444,29 @@ class PRDGenerator:
         # below: the second pass audits the document the first pass just
         # wrote, so it is a new ask about the same subject rather than a
         # fresh one, and re-reading everything the first pass read is the
-        # cost this avoids. Scoped to this ``generate()`` call — a later
-        # generation of the same plan is a different subject.
-        session = JsonSession()
+        # cost this avoids.
+        #
+        # 2026-12-29: the handle is no longer a bare ``JsonSession()``.
+        # The id is pinned and recorded **before** the dispatch goes out
+        # (a dispatch that is cut off never returns, so a write-back
+        # after it would never run), and the dispatch is marked in
+        # flight until the generation reaches its end.  So:
+        #
+        #   * a generation that is killed mid-flight is **resumed** — the
+        #     next entry into this phase re-opens the same conversation
+        #     instead of paying for the whole document again;
+        #   * a generation that **finished** leaves no in-flight record,
+        #     so the next one starts a fresh conversation.  That is the
+        #     "scoped to this generate() call" rule above, kept: the
+        #     PRD refine's contract (it re-opens the conversation that
+        #     wrote the document) is the ``sessions`` record's job, and
+        #     the two records do not answer the same question.
+        session = open_dispatch_session(
+            self.plan_dir,
+            key=KEY_PRD,
+            kind="prd_generation",
+            anchor="为这个计划生成 PRD 文档",
+        )
 
         prd_data = query_json_in_session(
             self.coding_tool, session,
@@ -458,7 +483,14 @@ class PRDGenerator:
         # self-review below: that pass is a different subject (audit
         # this document), and this id is the one whose conversation
         # produced the document a revise has to rewrite.
-        persist_session(self.plan_dir, KEY_PRD, session)
+        #
+        # 2026-12-29: the in-flight record is refreshed with the id the
+        # dispatch really used, so a process that is killed during the
+        # self-review resumes the conversation that answered rather than
+        # the one it was going to answer in.
+        record_dispatch_session(
+            self.plan_dir, KEY_PRD, session, record_key=KEY_PRD,
+        )
 
         # Defensive: some providers occasionally return a raw string
         # instead of a parsed dict (e.g. when the model emits prose
@@ -564,6 +596,14 @@ class PRDGenerator:
         # self_review rewrite if it succeeded).
         with open(self.prd_md_file, "w", encoding="utf-8") as f:
             f.write(content_to_write)
+
+        # 2026-12-29: the generation reached its end, so it is no
+        # longer in flight.  Clearing the record here is what makes the
+        # *next* generation a fresh conversation — a record left behind
+        # would make the next entry resume this one.
+        finish_dispatch(
+            self.plan_dir, KEY_PRD, session, record_key=KEY_PRD,
+        )
 
         return prd_data
 

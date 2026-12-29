@@ -9,8 +9,13 @@ import logging
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from coding_tool import CodingTool, JsonSession, query_in_session
-from plan_sessions import KEY_TEST_DESIGN, persist_session
+from coding_tool import CodingTool, query_in_session
+from dispatch_sessions import (
+    finish_dispatch,
+    open_dispatch_session,
+    record_dispatch_session,
+)
+from plan_sessions import KEY_TEST_DESIGN
 from repo_fact_check import (
     REPO_FACT_VERIFICATION_REQUIREMENT,
     Finding,
@@ -245,7 +250,25 @@ class TestDesignGenerator:
         # is the session's opening turn and the review its resume; scoped
         # to this call, because a later regeneration of the same plan is
         # a different conversation.
-        session = JsonSession()
+        #
+        # 2026-12-29: the handle is no longer a bare ``JsonSession()``.
+        # The id is pinned and recorded **before** the dispatch goes out
+        # (a dispatch that is cut off never returns, so a write-back
+        # after it would never run), and the dispatch is marked in
+        # flight until the generation reaches its end.  So a generation
+        # that is killed mid-flight is **resumed** by the next entry
+        # into this phase, and a generation that **finished** leaves no
+        # in-flight record — so the next one starts a fresh
+        # conversation.  That is the "scoped to this call" rule above,
+        # kept: the test-design revise's contract (it re-opens the
+        # conversation that wrote the design) is the ``sessions``
+        # record's job, and the two records answer different questions.
+        session = open_dispatch_session(
+            self.plan_dir,
+            key=KEY_TEST_DESIGN,
+            kind="test_design_generation",
+            anchor="为这个计划生成测试设计文档",
+        )
 
         arch_content = self._load_arch()
         project = self._load_project_context()
@@ -326,7 +349,15 @@ class TestDesignGenerator:
         # nothing user-facing lists it. Placed after the format re-ask
         # above so the recorded id is the one the surviving document
         # came out of, not the one the rejected draft came out of.
-        persist_session(self.plan_dir, KEY_TEST_DESIGN, session)
+        #
+        # 2026-12-29: the in-flight record is refreshed with the id the
+        # dispatch really used, so a process that is killed during the
+        # self-review resumes the conversation that answered rather than
+        # the one it was going to answer in.
+        record_dispatch_session(
+            self.plan_dir, KEY_TEST_DESIGN, session,
+            record_key=KEY_TEST_DESIGN,
+        )
 
         self.plan_dir.mkdir(parents=True, exist_ok=True)
 
@@ -474,6 +505,15 @@ class TestDesignGenerator:
 
         with open(self.test_design_file, "w", encoding="utf-8") as f:
             f.write(content_to_write)
+
+        # 2026-12-29: the generation reached its end, so it is no
+        # longer in flight.  Clearing the record here is what makes the
+        # *next* generation a fresh conversation — a record left behind
+        # would make the next entry resume this one.
+        finish_dispatch(
+            self.plan_dir, KEY_TEST_DESIGN, session,
+            record_key=KEY_TEST_DESIGN,
+        )
 
         return test_content
 

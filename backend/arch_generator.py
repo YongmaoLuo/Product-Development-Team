@@ -31,7 +31,12 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from coding_tool import CodingTool, JsonSession, query_in_session
-from plan_sessions import KEY_ARCH, persist_session
+from dispatch_sessions import (
+    finish_dispatch,
+    open_dispatch_session,
+    record_dispatch_session,
+)
+from plan_sessions import KEY_ARCH
 from repo_fact_check import (
     REPO_FACT_VERIFICATION_REQUIREMENT,
     Finding,
@@ -205,7 +210,25 @@ class ArchGenerator:
         # and it raises ``ArchHardGateError`` after a bounded number of
         # regenerate attempts — a different shape of ask (rewrite this
         # chapter for this one principle) from "audit what you wrote".
-        session = JsonSession()
+        #
+        # 2026-12-29: the handle is no longer a bare ``JsonSession()``.
+        # The id is pinned and recorded **before** the dispatch goes out
+        # (a dispatch that is cut off never returns, so a write-back
+        # after it would never run), and the dispatch is marked in
+        # flight until the generation reaches its end.  So a generation
+        # that is killed mid-flight is **resumed** by the next entry
+        # into this phase, and a generation that **finished** leaves no
+        # in-flight record — so the next one starts a fresh
+        # conversation.  That is the "scoped to this call" rule above,
+        # kept: the arch revise's contract (it re-opens the
+        # conversation that wrote the design) is the ``sessions``
+        # record's job, and the two records answer different questions.
+        session = open_dispatch_session(
+            self.plan_dir,
+            key=KEY_ARCH,
+            kind="arch_generation",
+            anchor="为这个计划生成架构设计文档",
+        )
 
         arch_md = self._render_markdown(session=session)
 
@@ -214,8 +237,12 @@ class ArchGenerator:
         # than paste the whole design back into a fresh prompt. That
         # revise is a separate request, so the handle above is out of
         # reach by then — see ``plan_sessions`` for the file and for why
-        # nothing user-facing lists it.
-        persist_session(self.plan_dir, KEY_ARCH, session)
+        # nothing user-facing lists it.  The in-flight record is
+        # refreshed with the id the dispatch really used, so a process
+        # that is killed later resumes the conversation that answered.
+        record_dispatch_session(
+            self.plan_dir, KEY_ARCH, session, record_key=KEY_ARCH,
+        )
 
         if not is_legacy:
             arch_md = self._apply_design_principles_gate(arch_md)
@@ -379,6 +406,14 @@ class ArchGenerator:
 
         with open(self.arch_file, "w", encoding="utf-8") as f:
             f.write(content_to_write)
+
+        # 2026-12-29: the generation reached its end, so it is no
+        # longer in flight.  Clearing the record here is what makes the
+        # *next* generation a fresh conversation — a record left behind
+        # would make the next entry resume this one.
+        finish_dispatch(
+            self.plan_dir, KEY_ARCH, session, record_key=KEY_ARCH,
+        )
 
         return arch_md
 

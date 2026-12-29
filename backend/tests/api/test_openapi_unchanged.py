@@ -885,7 +885,25 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（本次）：快照文件规范形式的指纹 `d4ad17e1…`，与线上 app 实际发布的 schema
 #: （`openapi_snapshot()`）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "d4ad17e1d389d81cb753ea96296b40781d8bea60447fdb264f402975ffc374a5"
+#:
+#: 2026-12-29（重启接续跑 / 被打断的 agent 清单）：本指纹**重新钉过一次**，
+#: 与 ``openapi_snapshot.json`` 在**同一个 commit** 内更新。重新钉的理由是
+#: 本次批准的 HTTP 面变更：
+#:
+#:   * ``GET /api/plan/{plan_id}/interrupted-agents`` —— 新增的只读端点，
+#:     回答「哪些 agent 被打断了」。
+#:
+#: 差异经**逐条**核对：
+#:
+#:   * **路径集合**：**增 1 删 0** —— 只多了一条
+#:     `GET /api/plan/{plan_id}/interrupted-agents`。
+#:   * **既有路径**：**逐项相等** —— 既有路径一个都没改（逐路径比对，无一不同）。
+#:   * **`components`**：**逐项相等** —— 一个 schema 都没增删。
+#:   * **无路径删除、无字段删除** —— 这是契约**增长**，不是替换。
+#:
+#: 实测（本次）：快照文件规范形式的指纹 `6e7ec6e0…`，与线上 app 实际发布的
+#: schema（``openapi_snapshot()``）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "6e7ec6e0c1a18fd17bc618d740f82e92324d995253a1fafdb3c4c1f352a36137"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

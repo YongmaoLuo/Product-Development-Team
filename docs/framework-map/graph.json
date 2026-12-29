@@ -911,7 +911,7 @@
             "source": {
               "anchor": "def _read_dynamic_provider_limits",
               "file": "backend/server.py",
-              "line": 8495
+              "line": 8522
             },
             "unit": "",
             "value": "按 provider 配置"
@@ -1876,7 +1876,7 @@
         "value": "refresh_config → read_state → reconcile_queue → reconcile_capacity → converge → fill → execute → record"
       },
       {
-        "label": "允许开始执行的源相位（server.py:6193）",
+        "label": "允许开始执行的源相位（server.py:6220）",
         "value": "queued / failed / stopped / verification_failed / verification_loop_stopped / completed / verification_passed / waiting_for_quota"
       }
     ],
@@ -2370,7 +2370,7 @@
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 21061,
+      "line": 21095,
       "stage": "verification"
     },
     {
