@@ -339,6 +339,51 @@ def _element_with_content(element: Dict[str, Any], content: str) -> Dict[str, An
     return new
 
 
+#: The fold arrow a collapsed panel carries.
+#:
+#: 2026-12-29: without it a panel does not LOOK foldable.  The
+#: operator has to guess that the title line opens something, and a
+#: fold nobody discovers is not a fold.  The token is the one Feishu's
+#: own Card JSON 2.0 example uses (``down-small-ccm_outlined``), and
+#: the three fields that place the arrow — ``icon`` /
+#: ``icon_position`` / ``icon_expanded_angle`` — all live in
+#: ``header`` (NOT in the title).
+PANEL_FOLD_ICON_TOKEN = "down-small-ccm_outlined"
+
+#: The visible edge a folded panel draws around itself.  Without it a
+#: collapsed panel is a bare line of text, which is exactly what the
+#: operator mistook for "nothing to open here".
+PANEL_BORDER = {"color": "grey", "corner_radius": "5px"}
+
+#: The title the whole-card panel carries when the card has no status
+#: line to name it (a plan that never wrote a phase row).
+WHOLE_CARD_FALLBACK_TITLE = "📋 卡片详情"
+
+
+def _panel_header(title: str) -> Dict[str, Any]:
+    """The header of a folded panel — its title plus a visible arrow.
+
+    One builder for every panel the card writes, so the arrow cannot
+    be forgotten on one of them: the header of a panel is what the
+    operator sees, and the arrow is what says "this opens".
+    """
+    return {
+        # The heading is markdown (it carries the card's own
+        # ``**bold**`` markers), so the header is a markdown title.
+        "title": {"tag": "markdown", "content": title},
+        "icon": {
+            "tag": "standard_icon",
+            "token": PANEL_FOLD_ICON_TOKEN,
+            "size": "16px 16px",
+        },
+        # The arrow sits on the right of the title and turns when the
+        # panel opens (``-180`` = counter-clockwise, the docs' own
+        # example).
+        "icon_position": "right",
+        "icon_expanded_angle": -180,
+    }
+
+
 def _collapsible_panel(
     heading: str,
     elements: List[Dict[str, Any]],
@@ -361,6 +406,11 @@ def _collapsible_panel(
 
     ``title`` overrides the header for a block that has no heading of
     its own (the unlock instructions).
+
+    2026-12-29: the panel's header carries a VISIBLE arrow
+    (:func:`_panel_header`).  A collapsed panel with no arrow is a
+    line of text the operator has to guess about, and a fold nobody
+    discovers is not a fold.
 
     Returns ``None`` when there is nothing to fold: a panel with an
     empty body is an empty box, and an empty box is noise.
@@ -394,13 +444,57 @@ def _collapsible_panel(
         # Collapsed by default: the card is a glance, and the detail
         # is one click away.
         "expanded": False,
-        "header": {
-            # The heading is markdown (it carries the card's own
-            # ``**bold**`` markers), so the header is a markdown title.
-            "title": {"tag": "markdown", "content": title or heading},
-        },
+        "header": _panel_header(title or heading),
+        # 2026-12-29: the visible edge.  A folded panel without one
+        # reads as a line of text, and the operator cannot tell that
+        # there is anything behind it.
+        "border": dict(PANEL_BORDER),
         "elements": children,
     }
+
+
+def _fold_whole_card(
+    elements: List[Dict[str, Any]],
+    status_elements: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Fold the card's WHOLE body into one collapsed panel.
+
+    2026-12-29: the card's detail sections folded away, but the card
+    itself did not — the status line, the progress bar and the footer
+    stayed open, so the chat still carried one unfolded block per
+    plan.  The WHOLE card has to fold, not only its inner modules.
+
+    So the body is ONE panel.  Its header is the status line — the one
+    line that answers "where am I" — and everything else (the progress
+    bar, the detail panels, the footer) lives inside it.  The status
+    line is the header, not a child of it, so it is on the card exactly
+    once: the same rule :func:`_collapsible_panel` follows for a
+    section's heading.
+
+    A card with no status line (a plan that never wrote a phase row)
+    still folds — the title falls back to a fixed label, and NO
+    element is dropped to pay for it: everything else stays in the
+    panel, in the order it had.
+    """
+    children = list(elements or [])
+    title: Optional[str] = None
+    if status_elements:
+        status_line = status_elements[0]
+        if children and children[0] is status_line:
+            title = _element_content(status_line)
+            children = children[1:]
+    if not children:
+        # Nothing to fold: a panel with an empty body is an empty box.
+        return children
+    return [
+        {
+            "tag": "collapsible_panel",
+            "expanded": False,
+            "header": _panel_header(title or WHOLE_CARD_FALLBACK_TITLE),
+            "border": dict(PANEL_BORDER),
+            "elements": children,
+        }
+    ]
 
 
 def card_text_runs(card: Dict[str, Any]) -> List[str]:
@@ -3620,7 +3714,12 @@ def build_card(
             break
 
     elements: List[Dict[str, Any]] = []
-    elements.extend(_unified_phase_section(
+    # 2026-12-29: the status line is kept apart from the rest of the
+    # body because it becomes the WHOLE-CARD panel's header (see
+    # ``_fold_whole_card``).  It is the one line that answers "where am
+    # I", so it is the thing the operator sees while the card is
+    # folded.
+    status_elements = _unified_phase_section(
         unified_phase,
         verification_status=v_status,
         verification_round=v_round,
@@ -3636,7 +3735,8 @@ def build_card(
         # counts the header read.
         tasks_info=tasks_info,
         execution_in_flight=bool(plan_status.execution_in_flight),
-    ))
+    )
+    elements.extend(status_elements)
     # Separator only when the banner actually rendered — a brand-new
     # plan with no state row yet has no stage, and a dangling ``<hr>``
     # would read as a rendering bug.
@@ -3744,7 +3844,11 @@ def build_card(
             "title": {"tag": "plain_text", "content": header["title"]},
             "template": header["color"],
         },
-        "body": {"elements": elements},
+        # 2026-12-29: the WHOLE card folds.  The body is ONE panel:
+        # its header is the status line (with the fold arrow), and
+        # everything else — the progress bar, the detail panels, the
+        # footer — lives inside it.
+        "body": {"elements": _fold_whole_card(elements, status_elements)},
     }
     # The heartbeat marker is OURS, not Feishu's: Card JSON 2.0 errors on
     # a property it does not know, so it must never reach the API.  It

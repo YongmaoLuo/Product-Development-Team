@@ -262,20 +262,45 @@ def test_every_card_builder_can_be_pinned_to_one_instant():
 #: component does not exist in 2.0, so it is a plain-text component
 #: with notation font size and a grey font colour — the docs' own
 #: replacement.  Everything else is the same skeleton.
+#:
+#: 2026-12-29: the WHOLE card folds, so the body is ONE
+#: ``collapsible_panel``.  Its header carries the status line, and the
+#: status line carries the plan's RUNTIME — wording that moves on its
+#: own, so the shape records the header's KEYS and not its content
+#: (the same rule the footer's timestamp follows).  The sections
+#: themselves are unchanged: the same components, in the same order,
+#: one level down.
 _EXPECTED_CARD_SHAPE = {
     "schema": "2.0",
     "config": {"wide_screen_mode": True},
     "header_template": "blue",
     "header_title": "🔄 验证中 · p1 round 2/3",
     "elements": [
-        {"tag": "div", "text_keys": ["content", "tag"]},
-        {"tag": "hr"},
-        {"tag": "div", "text_keys": ["content", "tag"]},
-        {"tag": "hr"},
-        {"tag": "hr"},
-        {"tag": "div", "text_keys": ["content", "tag", "text_color", "text_size"]},
+        {
+            "tag": "collapsible_panel",
+            "expanded": False,
+            "header_keys": ["icon", "icon_expanded_angle", "icon_position", "title"],
+            "title_keys": ["content", "tag"],
+            "border": {"color": "grey", "corner_radius": "5px"},
+            "elements": [
+                {"tag": "hr"},
+                {"tag": "div", "text_keys": ["content", "tag"]},
+                {"tag": "hr"},
+                {"tag": "hr"},
+                {"tag": "div", "text_keys": ["content", "tag", "text_color", "text_size"]},
+            ],
+        },
     ],
 }
+
+
+def _element_shape(element: Dict[str, Any]) -> Dict[str, Any]:
+    """One component's shape — its tag and the keys of its text."""
+    item: Dict[str, Any] = {"tag": element.get("tag")}
+    text = element.get("text")
+    if isinstance(text, dict):
+        item["text_keys"] = sorted(text.keys())
+    return item
 
 
 def _card_shape(card: Dict[str, Any]) -> Dict[str, Any]:
@@ -283,18 +308,30 @@ def _card_shape(card: Dict[str, Any]) -> Dict[str, Any]:
 
     The timestamp in the footer is the one part of the shape that
     moves on its own, so the footer's inner TEXT is left out while the
-    components it holds are still counted.
+    components it holds are still counted.  2026-12-29: the whole-card
+    panel's header carries the status line, and the status line carries
+    the plan's runtime — so the header's title CONTENT is left out the
+    same way, and the header's KEYS are counted instead.
     """
     elements: List[Dict[str, Any]] = []
     for element in (card.get("body") or {}).get("elements") or []:
         item: Dict[str, Any] = {"tag": element.get("tag")}
-        for key, value in element.items():
-            if key == "text":
-                item["text_keys"] = sorted(value.keys())
-            elif key == "elements":
-                item["inner_tags"] = [inner.get("tag") for inner in value]
-            else:
-                item[key] = value
+        if element.get("tag") == "collapsible_panel":
+            item["expanded"] = element.get("expanded")
+            header = element.get("header") or {}
+            item["header_keys"] = sorted(header.keys())
+            title = header.get("title")
+            item["title_keys"] = (
+                sorted(title.keys()) if isinstance(title, dict) else []
+            )
+            item["border"] = element.get("border")
+            item["elements"] = [
+                _element_shape(inner) for inner in element.get("elements") or []
+            ]
+        else:
+            text = element.get("text")
+            if isinstance(text, dict):
+                item["text_keys"] = sorted(text.keys())
         elements.append(item)
     header = card.get("header") or {}
     title = header.get("title")

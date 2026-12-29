@@ -12,6 +12,30 @@ and this project adheres to
 
 ### Added
 
+- **The card shows a fold arrow, and the WHOLE card folds
+  (`backend/notifications/cards.py`).**
+  A collapsed section carried no arrow, so the card looked like a line
+  of text: there was nothing on it that said the title opened
+  something, and a fold nobody discovers is not a fold. Every panel's
+  header now carries the icon Feishu's own Card JSON 2.0 example uses
+  (`down-small-ccm_outlined`), with `icon_position: "right"` and
+  `icon_expanded_angle: -180`, and the panel draws the visible border
+  (`{"color": "grey", "corner_radius": "5px"}`) that says there is
+  something behind the title.
+  **The card itself now folds.** `body.elements` holds exactly ONE
+  element — a `collapsible_panel` with `expanded: false`, whose header
+  is the status line (「📍 当前状态：…」). The progress bar, the detail
+  panels and the footer live inside it, one click away; the status line
+  IS the header, so it is on the card exactly once and is the one thing
+  a folded card shows without a click. A card with no status line (a
+  plan that never wrote a phase row) still folds, under a fixed title,
+  and loses no element.
+  The inner sections keep their own folds: each is still its own
+  `collapsible_panel`, now nested one level down — Feishu allows five
+  container levels and the card uses two. The card's text is unchanged:
+  every run is still on the card once, in reading order, so the Telegram
+  mirror (which cannot fold) still shows everything.
+
 - **The framework map may no longer cite a module the product does not run
   (`scripts/generate_framework_map.py`,
   `docs/framework-map/annotations.json`).**

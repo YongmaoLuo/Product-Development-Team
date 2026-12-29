@@ -414,9 +414,12 @@ def test_verification_card_max_rounds_reached_flips_header_to_capped_loop():
 
 
 def test_unified_header_is_first_element_in_both_cards():
-    """The card should answer "where am I" before anything else. The
-    unified header is the FIRST body element of both cards (right
-    after the colored header banner).
+    """The card should answer "where am I" before anything else.
+
+    2026-12-29: the whole card folds, so the unified line is the
+    whole-card panel's HEADER — the one line the operator reads without
+    clicking.  It is still first (the header sits above the panel's
+    content), and it is still said exactly once.
     """
     summary = {
         "state": {
@@ -438,14 +441,24 @@ def test_unified_header_is_first_element_in_both_cards():
         current_phase="verification_running",
         max_rounds_override=3,
     )
-    # The first body element must be the unified header.
+    # The body holds ONE panel, and that panel's header is the unified
+    # header.
     for name, card in (("progress", prog_card), ("verification", verif_card)):
-        first = card["body"]["elements"][0]
-        content = first.get("text", {}).get("content", "")
-        assert "📍 当前状态" in content, (
-            f"{name} card: first element should be the unified header, "
-            f"got {content!r}"
+        body = card["body"]["elements"]
+        assert len(body) == 1, (
+            f"{name} card: the body must hold one whole-card panel: {body!r}"
         )
+        panel = body[0]
+        assert panel.get("tag") == "collapsible_panel", f"{name} card: {panel!r}"
+        title = (panel.get("header") or {}).get("title") or {}
+        content = title.get("content", "")
+        assert "📍 当前状态" in content, (
+            f"{name} card: the whole-card panel's header should be the "
+            f"unified header, got {content!r}"
+        )
+        # Said once: the header says it, the panel's body does not.
+        inner = "\n".join(cards.element_text_runs(panel.get("elements") or []))
+        assert "📍 当前状态" not in inner, f"{name} card: {inner!r}"
 
 
 def test_verification_card_section_order_is_unified_then_verification():
@@ -457,6 +470,10 @@ def test_verification_card_section_order_is_unified_then_verification():
     lists; the execution card carries the task bar and the task lists.
     The standalone 「🔍 verification 状态」 banner is gone with it —
     the header already names the window.
+
+    2026-12-29: the whole card folds, so group 1 is the panel's
+    HEADER and group 2 lives in the panel's body.  The order is
+    unchanged: the unified line is read first.
     """
     progress = _progress("running")
     # A round that has counted something — the bar is what the card
@@ -472,24 +489,22 @@ def test_verification_card_section_order_is_unified_then_verification():
         current_phase="verification_running",
         max_rounds_override=3,
     )
-    # Extract every top-level div content in order.
+    panel = card["body"]["elements"][0]
+    assert panel.get("tag") == "collapsible_panel", panel
+    # Group 1 — the unified banner — is the panel's header.
+    header_title = (panel.get("header") or {}).get("title") or {}
+    assert "📍 当前状态" in header_title.get("content", ""), header_title
+    # Group 2 — the verification section — is in the panel's body.
     divs = [
         e.get("text", {}).get("content", "")
-        for e in card["body"]["elements"]
+        for e in panel.get("elements") or []
         if e.get("tag") == "div"
     ]
-    i_unified = next(
-        (i for i, d in enumerate(divs) if "📍 当前状态" in d), None,
-    )
     i_verif = next(
         (i for i, d in enumerate(divs) if "📊 验证进度" in d), None,
     )
-    assert i_unified is not None and i_verif is not None, (
-        f"missing one of the 2 banners: {divs!r}"
-    )
-    assert i_unified < i_verif, (
-        f"section order broken: unified={i_unified} verif={i_verif}; "
-        f"divs={divs!r}"
+    assert i_verif is not None, (
+        f"missing the verification banner: {divs!r}"
     )
     # The execution half is NOT on this card, and there is no second
     # progress bar.

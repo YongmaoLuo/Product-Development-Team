@@ -10,20 +10,31 @@ through the chat's history was work.  Two things had to change for that to be fi
    ``body.elements``, dropped the ``note`` component, and made an
    unknown property an ERROR (1.0 ignored it).  So folding the card
    and speaking 2.0 are one change, not two.
-2. **The long sections are FOLDED.**  The status line, the progress
-   bar and the footer stay open; the task lists, the failure details,
-   the VP lists and the unlock instructions go into collapsed panels.
+2. **The long sections are FOLDED.**  The task lists, the failure
+   details, the VP lists and the unlock instructions go into collapsed
+   panels.
+3. **The WHOLE card folds.**  The body is ONE panel whose header is
+   the status line, so a folded card shows the card's coloured header
+   plus the one line that answers "where am I".
+4. **Every panel shows its arrow.**  A fold nobody can see is not a
+   fold: each panel's header carries the icon, its position and its
+   expanded angle.
 
 What this file pins
 -------------------
 * every card the builders produce is Card JSON 2.0 — ``schema``,
   ``body.elements``, no 1.0 ``elements``, no ``note``;
-* the detail sections are inside ``collapsible_panel`` with
+* ``body.elements`` holds exactly ONE element — the whole-card
+  ``collapsible_panel``, with ``expanded is False``;
+* that panel's header IS the status line, and the status line is on
+  the card exactly once;
+* every panel — the whole-card one and the detail ones — carries the
+  fold arrow (``down-small-ccm_outlined``, ``icon_position`` ``right``,
+  ``icon_expanded_angle`` ``-180``);
+* the detail sections are inside the fold, each its own panel with
   ``expanded is False`` and a header that names the section;
-* the status line, the progress bar and the footer stay at the top
-  level;
-* panels never nest, and the card stays well under Feishu's
-  200-element budget;
+* the panels nest only two deep — Feishu allows five container levels
+  — and the card stays well under the 200-element budget;
 * the payload the notifier sends carries no private key of ours —
   2.0 errors on a property it does not know;
 * the Telegram mirror still shows everything, folded sections
@@ -52,6 +63,11 @@ PLAN_ID = "plan-card-v2"
 #: Feishu's own cap: "In the Card JSON 2.0 structure, a card supports up
 #: to 200 elements or components."  The card must stay well under it.
 FEISHU_ELEMENT_BUDGET = 200
+
+#: Feishu's own cap on nesting: "Container components support a maximum
+#: of five layers of nested components."  The card uses two — the
+#: whole-card panel and the detail panels inside it.
+FEISHU_CONTAINER_DEPTH_LIMIT = 5
 
 
 # ---------------------------------------------------------------------------
@@ -221,11 +237,43 @@ def _elements(card: Dict[str, Any]) -> List[Dict[str, Any]]:
     return elements
 
 
+def _all_elements(elements: Any) -> List[Dict[str, Any]]:
+    """Every component of a card — the panels' children included."""
+    found: List[Dict[str, Any]] = []
+    for element in elements or []:
+        if not isinstance(element, dict):
+            continue
+        found.append(element)
+        if element.get("tag") == "collapsible_panel":
+            found.extend(_all_elements(element.get("elements")))
+    return found
+
+
+def _outer_panel(card: Dict[str, Any]) -> Dict[str, Any]:
+    """The card's whole-body panel — the one element the body holds."""
+    elements = _elements(card)
+    assert len(elements) == 1, (
+        "the card's body must be ONE whole-card panel; got "
+        f"{len(elements)} elements"
+    )
+    panel = elements[0]
+    assert panel.get("tag") == "collapsible_panel", panel
+    return panel
+
+
 def _panels(card: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """The folded sections of the card."""
+    """Every folded panel of the card — the whole-card one and its inner ones."""
     return [
-        element for element in _elements(card)
-        if isinstance(element, dict) and element.get("tag") == "collapsible_panel"
+        element for element in _all_elements(_elements(card))
+        if element.get("tag") == "collapsible_panel"
+    ]
+
+
+def _inner_panels(card: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The folded sections INSIDE the whole-card panel."""
+    return [
+        element for element in _all_elements(_outer_panel(card).get("elements"))
+        if element.get("tag") == "collapsible_panel"
     ]
 
 
@@ -235,18 +283,15 @@ def _panel_title(panel: Dict[str, Any]) -> str:
     return str(title.get("content") or "")
 
 
-def _top_level_text(card: Dict[str, Any]) -> str:
-    """The text of the card's OPEN sections only (the panels excluded)."""
-    runs: List[str] = []
-    for element in _elements(card):
-        if not isinstance(element, dict):
-            continue
-        if element.get("tag") == "collapsible_panel":
-            continue
-        content = cards._element_content(element)
-        if content:
-            runs.append(str(content))
-    return "\n".join(runs)
+def _folded_text(card: Dict[str, Any]) -> str:
+    """The text the operator sees while the card is folded.
+
+    The whole-card panel's header IS the status line, so a folded card
+    shows the coloured header plus this one line — the glance the card
+    exists for.
+    """
+    header = _outer_panel(card).get("header") or {}
+    return str((header.get("title") or {}).get("content") or "")
 
 
 def _count_elements(elements: Any) -> int:
@@ -333,13 +378,16 @@ def test_the_footer_is_a_notation_plain_text_block():
 
     The docs' own replacement for the ``note`` component is "a regular
     text component with notation font size, grey font color".
+
+    2026-12-29: the footer now lives INSIDE the whole-card panel —
+    it is one click away, not gone.  The assertion that matters is
+    that it is still a notation/grey plain-text block wherever it sits.
     """
     card = _build(_summary(), execution=_execution_payload())
 
     footers = [
-        element for element in _elements(card)
-        if isinstance(element, dict)
-        and element.get("tag") == "div"
+        element for element in _all_elements(_elements(card))
+        if element.get("tag") == "div"
         and "刷新于" in (cards._element_content(element) or "")
     ]
     assert footers, "the card lost its refresh stamp"
@@ -368,7 +416,7 @@ def test_the_detail_sections_are_folded_panels():
     """The lists go into panels, collapsed, each with a titled header."""
     card = _build(_summary(), execution=_execution_payload())
 
-    panels = _panels(card)
+    panels = _inner_panels(card)
     assert panels, "a card with task lists has no folded section"
 
     titles = [_panel_title(panel) for panel in panels]
@@ -393,21 +441,42 @@ def test_the_detail_sections_are_folded_panels():
 
 
 def test_the_status_line_the_bar_and_the_footer_stay_open():
-    """The glance stays glanceable: three things are never folded."""
+    """The glance stays glanceable — the status line needs no click.
+
+    2026-12-29: the whole card folds, so the bar and the footer are
+    one click away.  The status line is NOT: it is the whole-card
+    panel's HEADER, so it is on the card while the card is folded.  It
+    is the one line that answers "where am I", and it is on the card
+    exactly once.
+    """
     card = _build(_summary(), execution=_execution_payload())
 
-    open_text = _top_level_text(card)
-    assert "📍 当前状态" in open_text, open_text
-    assert "📋 任务执行状态" in open_text, open_text
-    assert "刷新于" in open_text, open_text
+    folded = _folded_text(card)
+    assert "📍 当前状态" in folded, folded
+
+    # The bar and the footer are inside the fold — present, not open.
+    inside = "\n".join(cards.element_text_runs(_outer_panel(card)["elements"]))
+    assert "📋 任务执行状态" in inside, inside
+    assert "刷新于" in inside, inside
+
+    # And the status line is said once — the header says it, the body
+    # does not say it again.
+    runs = cards.card_text_runs(card)
+    assert sum(1 for run in runs if "📍 当前状态" in run) == 1, runs
 
 
 def test_the_status_line_is_the_first_body_element():
-    """The unified line stays first — the card's own contract."""
+    """The unified line stays first — the card's own contract.
+
+    2026-12-29: "first" is now "the header of the one panel the body
+    holds".  The status line is still the first thing the operator
+    reads, and it is still said once.
+    """
     card = _build(_summary(), execution=_execution_payload())
 
-    first = _elements(card)[0]
-    assert "📍 当前状态" in (cards._element_content(first) or ""), first
+    panel = _outer_panel(card)
+    assert "📍 当前状态" in _panel_title(panel), _panel_title(panel)
+    assert panel.get("expanded") is False, panel.get("expanded")
 
 
 def test_the_folded_text_is_still_on_the_card():
@@ -431,7 +500,7 @@ def test_the_verification_lists_are_folded_too():
         verification_in_flight=True,
     )
 
-    titles = [_panel_title(panel) for panel in _panels(card)]
+    titles = [_panel_title(panel) for panel in _inner_panels(card)]
     for wanted in ("最近完成的 VP", "失败 VP", "跳过 VP"):
         assert any(wanted in title for title in titles), (
             f"the {wanted} section is not folded: {titles}"
@@ -439,40 +508,157 @@ def test_the_verification_lists_are_folded_too():
 
 
 def test_the_progress_bar_stays_open_on_the_verification_card():
-    """The bar is a glance, not a detail."""
+    """The bar is on the card — one click away, not gone.
+
+    2026-12-29: the whole card folds, so the verification bar lives
+    inside the fold.  What must not happen is that it disappears: a
+    card that shows nothing but a status line is not a card.
+    """
     card = _build(
         _summary(phase="verification", verification_status="running"),
         verification=_verification_payload(),
         verification_in_flight=True,
     )
 
-    open_text = _top_level_text(card)
-    assert "📊 验证进度" in open_text, open_text
+    inside = "\n".join(cards.element_text_runs(_outer_panel(card)["elements"]))
+    assert "📊 验证进度" in inside, inside
 
 
 # ---------------------------------------------------------------------------
-# 3. The shape the API accepts
+# 3. The whole card folds
 # ---------------------------------------------------------------------------
 
 
-def test_panels_never_nest():
-    """``collapsible_panel`` inside ``collapsible_panel`` — no."""
+def test_the_body_is_one_whole_card_panel():
+    """The body holds ONE element — the panel that folds the whole card."""
     card = _build(_summary(), execution=_execution_payload())
 
-    def walk(elements: Any) -> None:
+    elements = _elements(card)
+    assert len(elements) == 1, (
+        "the whole card must fold as one panel; the body holds "
+        f"{len(elements)} elements"
+    )
+    panel = elements[0]
+    assert panel.get("tag") == "collapsible_panel", panel.get("tag")
+    assert panel.get("expanded") is False, panel.get("expanded")
+    assert panel.get("elements"), "the whole-card panel holds nothing"
+
+
+def test_the_whole_card_panel_is_titled_with_the_status_line():
+    """The panel's header is the status line — said once, not twice."""
+    card = _build(_summary(), execution=_execution_payload())
+
+    panel = _outer_panel(card)
+    title = _panel_title(panel)
+    assert "📍 当前状态" in title, title
+
+    # The header says it, so the body must not say it again.
+    inside = "\n".join(cards.element_text_runs(panel.get("elements") or []))
+    assert "📍 当前状态" not in inside, inside
+
+
+def test_a_card_without_a_status_line_still_folds():
+    """A plan with no phase row still folds — and loses nothing.
+
+    2026-12-29: there is no status line to name the panel, so the
+    header falls back to a fixed label.  What must NOT happen is an
+    element going missing to pay for the label.
+    """
+    card = _build(
+        _summary(phase="", verification_status=None),
+        execution=_execution_payload(),
+    )
+
+    panel = _outer_panel(card)
+    assert "📍 当前状态" not in _panel_title(panel), _panel_title(panel)
+    assert _panel_title(panel).strip(), "the panel must say what it holds"
+
+    # Nothing was dropped: the bar and the footer are still inside.
+    inside = "\n".join(cards.element_text_runs(panel.get("elements") or []))
+    assert "📋 任务执行状态" in inside, inside
+    assert "刷新于" in inside, inside
+
+
+def test_every_panel_carries_the_fold_arrow():
+    """A fold nobody can see is not a fold.
+
+    2026-12-29: the panel's header carries the arrow.  ``icon``,
+    ``icon_position`` and ``icon_expanded_angle`` all live in
+    ``header`` — NOT in the title — and they are what tells the
+    operator that the line opens something.
+    """
+    card = _build(_summary(), execution=_execution_payload())
+
+    panels = _panels(card)
+    assert len(panels) >= 2, (
+        "the card must have the whole-card panel AND its inner ones: "
+        f"{[_panel_title(p) for p in panels]}"
+    )
+    for panel in panels:
+        header = panel.get("header") or {}
+        icon = header.get("icon") or {}
+        assert icon.get("tag") == "standard_icon", header
+        assert icon.get("token") == "down-small-ccm_outlined", header
+        assert icon.get("size") == "16px 16px", header
+        assert header.get("icon_position") == "right", header
+        assert header.get("icon_expanded_angle") == -180, header
+
+
+def test_the_whole_card_panel_carries_the_arrow_too():
+    """The OUTER panel is the one the operator sees first — it too
+    carries the arrow, or the whole-card fold is invisible."""
+    card = _build(_summary(), execution=_execution_payload())
+
+    header = _outer_panel(card).get("header") or {}
+    assert (header.get("icon") or {}).get("token") == "down-small-ccm_outlined", header
+    assert header.get("icon_position") == "right", header
+    assert header.get("icon_expanded_angle") == -180, header
+
+
+def test_every_panel_has_a_visible_border():
+    """A collapsed panel without an edge is a line of text.
+
+    The docs' own example draws the panel with
+    ``{"color": "grey", "corner_radius": "5px"}``; without it the
+    operator cannot tell there is anything behind the title.
+    """
+    card = _build(_summary(), execution=_execution_payload())
+
+    for panel in _panels(card):
+        assert panel.get("border") == {"color": "grey", "corner_radius": "5px"}, (
+            f"the {_panel_title(panel)!r} panel has no visible border"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. The shape the API accepts
+# ---------------------------------------------------------------------------
+
+
+def test_the_panels_nest_only_two_deep():
+    """Panels nest now — but only two deep.
+
+    The docs allow five container levels; the card uses two: the
+    whole-card panel and the detail panels inside it.  A deeper nest
+    would be a card the client may refuse.
+    """
+    card = _build(_summary(), execution=_execution_payload())
+
+    def depth(elements: Any, level: int = 0) -> int:
+        deepest = level
         for element in elements or []:
             if not isinstance(element, dict):
                 continue
-            if element.get("tag") != "collapsible_panel":
-                continue
-            for child in element.get("elements") or []:
-                if isinstance(child, dict) and child.get("tag") == "collapsible_panel":
-                    raise AssertionError(
-                        f"a panel nests another panel: {_panel_title(element)!r}"
-                    )
-            walk(element.get("elements"))
+            if element.get("tag") == "collapsible_panel":
+                deepest = max(deepest, depth(element.get("elements"), level + 1))
+        return deepest
 
-    walk(_elements(card))
+    deepest = depth(_elements(card))
+    assert deepest == 2, (
+        f"the card nests {deepest} container levels — the contract is two "
+        "(the whole-card panel and its inner panels)"
+    )
+    assert deepest <= FEISHU_CONTAINER_DEPTH_LIMIT, deepest
 
 
 def test_the_card_stays_well_under_the_element_budget():
@@ -507,7 +693,7 @@ def test_the_payload_carries_no_private_key():
 
 
 # ---------------------------------------------------------------------------
-# 4. The Telegram mirror
+# 5. The Telegram mirror
 # ---------------------------------------------------------------------------
 
 
