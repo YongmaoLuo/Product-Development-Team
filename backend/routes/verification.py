@@ -5626,6 +5626,33 @@ def _vp_starts_fingerprint(log_files: List[Any]) -> Tuple[Any, ...]:
     return tuple(marks)
 
 
+#: The placeholder the round log writes for an event that belongs to the
+#: **round** rather than to one verification point.  The judgment
+#: heartbeat is one of them: the judgment walks the round's verdicts, so
+#: the event it writes names the round, not a point.
+ROUND_LEVEL_VP_ID = "-"
+
+
+def _verification_point_id(value: Any) -> Optional[str]:
+    """The event's verification-point id — ``None`` when it names none.
+
+    The round log writes ``"-"`` for the events that belong to the round
+    itself (:data:`ROUND_LEVEL_VP_ID`).  ``"-"`` is **not** a verification
+    point's id, and a label that says ``[-]`` names a point that does not
+    exist: the operator reads it as ``VP-`` and goes looking for a
+    verification point the plan has never had.
+
+    So the placeholder is read as "no point" — and the activity says
+    only what it can stand behind: 「⚖️ 正在复核验证结论」.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or text == ROUND_LEVEL_VP_ID:
+        return None
+    return text
+
+
 #: The merge-audit events that CLOSE an audit.  One of them after a
 #: ``merge_audit_started`` means the audit is over — whatever the next
 #: merge does, and the next merge lights the row again.
@@ -5734,11 +5761,17 @@ def _scan_latest_round_state(
                         # Keep the LAST one, and only accept a usable
                         # timestamp — a heartbeat with a malformed ts is not
                         # a position in the timeline.
+                        #
+                        # The point id is read through the one rule that
+                        # knows a placeholder from an id: the judgment
+                        # heartbeat belongs to the **round**, so the log
+                        # writes ``"-"`` for it.  Storing that verbatim
+                        # would put ``[-]`` into the card's label.
                         if isinstance(ts, str):
                             judgment = {
                                 "stage": (entry.get("data") or {}).get("stage")
                                 if isinstance(entry.get("data"), dict) else None,
-                                "vp_id": vp_id if isinstance(vp_id, str) else None,
+                                "vp_id": _verification_point_id(vp_id),
                                 "ts": ts,
                             }
                         continue
@@ -5842,6 +5875,44 @@ _VERIFICATION_ACTIVITY_LABELS = {
     # twelve merges — and the card called all of it 「正在编排本轮验证点」.
     "merge_audit": "🔎 正在合并审计",
 }
+
+#: The round's sub-steps that are **model calls** — the windows in which
+#: a model sub-agent is running even though **no verification point** is
+#: in flight.
+#:
+#: 2026-12-29: the panel said 「并行 Agent 0」 for twenty minutes while
+#: the judge was working.  The load counted verification points, and the
+#: judge is not a verification point — so the one sub-agent that was
+#: really busy was the one the number could not see.
+#:
+#: These three are the windows in which the round asks a model:
+#:
+#: * ``planning`` — the round's Phase 1 asks the model for the
+#:   verification plan (:meth:`verification_agent.VerificationAgent.
+#:   generate_verification_plan`, which calls the model with
+#:   ``phase="planning"``);
+#: * ``judging`` — the round's Phase 3 asks the model for the report
+#:   (``_query_judgment_prompts``); the heartbeat that names this step
+#:   is written immediately before that call, so the step is named for
+#:   the whole of the call;
+#: * ``merge_audit`` — the merge audit asks a model about the merged
+#:   files.
+#:
+#: ``running`` is **not** in here: the verification points in flight are
+#: already counted (``counts["in_progress"]``), and counting them twice
+#: is how a panel invents agents.  ``summarizing`` is not in here
+#: either: it is the executor's own bookkeeping between the last
+#: verification point and the judgment — no model call of its own.
+#:
+#: One caveat, stated because it is a fact: ``planning`` is also what
+#: the activity says when the round log cannot be read at all.  Then the
+#: step may be a model call or may not — the log is the only witness,
+#: and it is silent.
+VERIFICATION_MODEL_STEP_KINDS = frozenset({
+    "planning",
+    "judging",
+    "merge_audit",
+})
 
 #: How much of a VP title survives into an activity label. Titles run to
 #: several clauses, and the label is rendered as one card row: an
@@ -5988,7 +6059,11 @@ def _verification_round_activity(
     # "judging" would name a phase that already ended.
     if judgment and (not last_vp or judgment["ts"] >= last_vp["ts"]):
         label = _VERIFICATION_ACTIVITY_LABELS["judging"]
-        vp_id = judgment.get("vp_id")
+        # The id is read through the one rule that knows a placeholder
+        # from an id: the judgment heartbeat belongs to the **round**, so
+        # the log writes ``"-"`` for it, and a label that says ``[-]``
+        # names a verification point that does not exist.
+        vp_id = _verification_point_id(judgment.get("vp_id"))
         if vp_id:
             label += f" `[{vp_id}]`"
             # The id alone does not say what is under review. The

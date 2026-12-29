@@ -32,10 +32,10 @@ into one another:
 
 ``agent_load``
     How much **work** those plans carry: the sum over live plans of
-    (tasks in progress + verification points in progress).  It is an
-    approximation of the number of sub-agents and carries
-    :data:`AGENT_LOAD_LABEL` so no consumer can call it "the number of
-    agents" without the unit travelling with it.
+    (tasks in progress + verification points in progress + the round's
+    own model step).  It is an approximation of the number of
+    sub-agents and carries :data:`AGENT_LOAD_LABEL` so no consumer can
+    call it "the number of agents" without the unit travelling with it.
 
 ``active_entries``
     How many **entries** the backend is tracking — execution entries and
@@ -105,10 +105,11 @@ __all__ = [
 
 
 #: The unit of :attr:`FleetMetrics.agent_load`.  It is an approximation
-#: — concurrent tasks and verification points, roughly the number of
-#: sub-agents — and the label says so, so no consumer can shorten it to
-#: "Agent 数" and drop the unit on the floor.
-AGENT_LOAD_LABEL = "并发任务/验证点数（约等于子 agent 数）"
+#: — concurrent tasks, verification points and the round's own model
+#: step, roughly the number of sub-agents — and the label says so, so
+#: no consumer can shorten it to "Agent 数" and drop the unit on the
+#: floor.
+AGENT_LOAD_LABEL = "并发任务/验证点数与轮内模型步骤（约等于子 agent 数）"
 
 #: The unit of :attr:`FleetMetrics.active_entries`.  It counts entries,
 #: not plans and not agents: one plan executing and verifying at the

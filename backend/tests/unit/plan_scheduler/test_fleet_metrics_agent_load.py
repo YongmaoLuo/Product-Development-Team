@@ -154,7 +154,7 @@ def test_labels_are_fixed_and_non_empty() -> None:
     The wording is written out here verbatim, because a label that
     drifts is a label the operator stops recognising.
     """
-    assert AGENT_LOAD_LABEL == "并发任务/验证点数（约等于子 agent 数）"
+    assert AGENT_LOAD_LABEL == "并发任务/验证点数与轮内模型步骤（约等于子 agent 数）"
     assert ACTIVE_ENTRIES_LABEL == "活动条目数（执行与验证条目累加）"
     assert AGENT_LOAD_LABEL.strip()
     assert ACTIVE_ENTRIES_LABEL.strip()

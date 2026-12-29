@@ -61,6 +61,7 @@ from verification_executor import (  # noqa: E402
     REUSE_REASON_ALREADY_CONCLUDED,
     REUSE_REASON_CHANGED_INTERSECT,
     REUSE_REASON_DEFERRED_THIS_ROUND,
+    REUSE_REASON_NOT_PASSED_THIS_ROUND,
     REUSE_REASON_NO_PREVIOUS_ROUND,
     REUSE_REASON_NO_ROUND_SCOPE,
     REUSE_REASON_PREV_NOT_PASSED,
@@ -542,25 +543,6 @@ def test_a_missing_round_scope_is_named(tmp_path: Path) -> None:
     assert _reasons(payload)["VP-001"] == REUSE_REASON_NO_ROUND_SCOPE
 
 
-def test_a_point_already_concluded_this_round_is_named(tmp_path: Path) -> None:
-    """A point this round already concluded is not re-run and not reused."""
-    plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
-    plan_dir = _plan_dir(tmp_path)
-    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
-    repo, _context = _worker_repo(
-        plan_dir,
-        [
-            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
-            _verdict("VP-001", "FAILED", round_no=CURRENT_ROUND),
-        ],
-    )
-    ex = _executor(plan_dir, plan, repo=repo)
-
-    payload = ex._run_reuse_preflight()
-
-    assert _reasons(payload)["VP-001"] == REUSE_REASON_ALREADY_CONCLUDED
-
-
 def test_the_counts_add_up(tmp_path: Path) -> None:
     """The counts describe the decisions, and they add up."""
     plan = _plan(
@@ -587,6 +569,7 @@ def test_the_counts_add_up(tmp_path: Path) -> None:
     # 2026-12-26: 两条都被复用了 → 这一轮**一条都不用派发**。
     assert counts["dispatched"] == 0
     assert counts["already_concluded"] == 0
+    assert counts["deferred"] == 0
 
 
 def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
@@ -597,8 +580,14 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
     在卡片上，读的人看见的数与实际派发的数对不上（现场：卡片写着
     「本轮待派发 63 条」，那一轮只派发了 25 条）。
 
-    这里摆出三种命运各一条：复用的（不派发）、本轮已经判过的（不派发）、
+    这里摆出三种命运各一条：复用的（不派发）、本轮**做成**的（不派发）、
     没判过的（**要派发**）。
+
+    2026-12-29：第二条那条的措辞从「判过」改成「**做成**」了 ——
+    派发侧只跳过做成的那些（``BaseExecutor._resumable_completed_ids``：
+    「skip the green ones, re-run the red ones」），而 ``FAILED`` **要重跑**。
+    那条分界由 :func:`test_a_point_that_failed_this_round_is_dispatched_again`
+    钉住。
     """
     plan = _plan(
         "VP-REUSED", "VP-JUDGED", "VP-NEW",
@@ -617,8 +606,8 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
             _verdict("VP-REUSED", "PASSED", round_no=PREV_ROUND,
                      covers=["backend/other/"]),
             _verdict("VP-JUDGED", "PASSED", round_no=PREV_ROUND),
-            # 本轮已经判过 —— 不派发，也不复用。
-            _verdict("VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
+            # 本轮已经**做成**（绿的）—— 不派发，也不复用。
+            _verdict("VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
         ],
     )
     ex = _executor(plan_dir, plan, repo=repo)
@@ -644,6 +633,128 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
     assert counts["already_concluded"] == (
         counts["total"] - counts["reused"] - counts["dispatched"]
     ) == 1
+    assert counts["deferred"] == 0
+
+
+def test_a_point_that_failed_this_round_is_dispatched_again(tmp_path: Path) -> None:
+    """本轮**判过但没过**的那条 —— **要重跑**，所以它算「本轮派发」。
+
+    2026-12-29：预判的派发集与真的派发集**不是同一个集合**，两批完全不
+    重叠（现场：预判「本轮派发 4 条」，实际跑的是另外 5 条）。
+
+    根因是**两套口径**：预判数的是「本轮有没有**结论**」
+    （:func:`is_round_conclusion` —— ``FAILED`` 也算结论），而派发侧数的是
+    「本轮有没有**做成**」（:meth:`BaseExecutor._resumable_completed_ids`
+    —— 只跳过 ``PASSED`` / ``SKIPPED``）。``FAILED`` 在第一份名单里、不在
+    第二份里，而它的后果正是**重跑**。
+
+    于是这里钉住新的那条界：``FAILED`` **计入**派发，``PASSED`` 不计。
+    """
+    plan = _plan(
+        "VP-FAILED", "VP-PASSED", "VP-NEW",
+        covers={
+            "VP-FAILED": list(COVERS),
+            "VP-PASSED": list(COVERS),
+            "VP-NEW": list(COVERS),
+        },
+    )
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [
+            _verdict("VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict("VP-PASSED", "PASSED", round_no=CURRENT_ROUND),
+        ],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+    counts = payload["counts"]
+    reasons = _reasons(payload)
+
+    assert counts["total"] == 3
+    # VP-FAILED（要重跑）+ VP-NEW（没判过）—— 两条都要派发。
+    assert counts["dispatched"] == 2, (
+        f"a point this round failed is run again — got {counts!r}"
+    )
+    # VP-PASSED 做成过了 —— 不派发。
+    assert counts["already_concluded"] == 1, (
+        f"only the point this round finished may be counted as concluded — "
+        f"got {counts!r}"
+    )
+    assert (
+        counts["reused"] + counts["dispatched"] + counts["already_concluded"]
+        + counts["deferred"]
+        == counts["total"]
+    ), f"the five numbers must describe one set — got {counts!r}"
+
+    # 理由也得跟着事实走：没过的那条**不能说**成「已经答过」——
+    # 说成那样，读的人以为它不用再跑，而它明明还会再跑一次。
+    assert reasons["VP-FAILED"] == REUSE_REASON_NOT_PASSED_THIS_ROUND, (
+        f"a point that failed this round is named as a re-run — got "
+        f"{reasons!r}"
+    )
+    assert reasons["VP-FAILED"] != REUSE_REASON_ALREADY_CONCLUDED
+    assert reasons["VP-PASSED"] == REUSE_REASON_ALREADY_CONCLUDED, (
+        f"a point this round finished is named as concluded — got {reasons!r}"
+    )
+
+
+def test_a_point_that_failed_this_round_is_named_as_a_rerun(
+    tmp_path: Path,
+) -> None:
+    """本轮**判过但没过**的那条 —— 理由是「没通过」，不是「已经答过」。
+
+    2026-12-29：``already_concluded_this_round`` 这个词原来覆盖的是「本轮
+    有**结论**」。而结论不等于做成：``FAILED`` / ``UNKNOWN`` / ``BLOCKED``
+    都**要重跑**（派发侧只跳过做成的那些）。说成「已经答过」就是在说一件
+    没有发生过的事 —— 读的人以为那条验证点不用再跑了。
+    """
+    plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [
+            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict("VP-001", "FAILED", round_no=CURRENT_ROUND),
+        ],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+
+    assert _reasons(payload)["VP-001"] == REUSE_REASON_NOT_PASSED_THIS_ROUND
+    assert _reasons(payload)["VP-001"] != REUSE_REASON_ALREADY_CONCLUDED, (
+        "a point that failed this round is run again — it must not be "
+        "named as already concluded"
+    )
+
+
+def test_a_point_this_round_finished_is_named_as_concluded(
+    tmp_path: Path,
+) -> None:
+    """本轮**做成**的那条 —— 不重跑，理由是「已经答过」。
+
+    这是 :func:`test_a_point_that_failed_this_round_is_dispatched_again`
+    的另一半：``PASSED`` 与 ``FAILED`` 走的是两条路。
+    """
+    plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [
+            _verdict("VP-001", "PASSED", round_no=PREV_ROUND),
+            _verdict("VP-001", "PASSED", round_no=CURRENT_ROUND),
+        ],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+
+    assert _reasons(payload)["VP-001"] == REUSE_REASON_ALREADY_CONCLUDED
 
 
 def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
@@ -688,23 +799,48 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
         f"a retired point is outside the working set — got {counts!r}"
     )
     assert counts["reused"] == 1
-    assert counts["dispatched"] == 1, (
-        f"only the point this round never answered may be dispatched — got "
-        f"{counts!r}"
+    # 2026-12-29：VP-JUDGED 本轮**FAILED** —— 它**要重跑**（派发侧只跳过
+    # 做成的那些），所以它算「本轮派发」；VP-NEW 没判过，也算。
+    assert counts["dispatched"] == 2, (
+        f"the point that failed this round is run again, and so is the one "
+        f"this round never answered — got {counts!r}"
     )
-    assert counts["already_concluded"] == 1
+    assert counts["already_concluded"] == 0
+    assert counts["deferred"] == 0
     assert (
         counts["reused"] + counts["dispatched"] + counts["already_concluded"]
+        + counts["deferred"]
         == counts["total"]
-    ), f"the four numbers must describe one set — got {counts!r}"
+    ), f"the five numbers must describe one set — got {counts!r}"
 
-    # 「真的会被派发」不能是一个近似说法 —— 它就是**派发集本身**。
+    # 「真的会被派发」不能是一个近似说法 —— 它就是**派发集本身**：执行器
+    # 续跑时算出来的那一份（``BaseExecutor.run`` 的 pending：工作集减去
+    # 「可以跳过」的那些）。
+    #
+    # 2026-12-29：这里比的不再是 ``_dispatch_required_ids``（那是「一条结论
+    # 都没有」的那份，与**实际跑什么**不是一回事 —— ``FAILED`` 有结论，可它
+    # 照样要重跑），而是执行器自己的续跑过滤。
     ex._rebuild_dispatch_set(set(payload["reused"]))
-    assert len(ex._dispatch_required_ids) == counts["dispatched"], (
+    items = ex._build_items_from_plan()
+    resumable = ex._resumable_completed_ids(items)
+    pending_ids = {
+        ex._derive_item_id(item) for item in items
+        if ex._derive_item_id(item) not in resumable
+    }
+    # 复用的那几条在生产里由「复用播种」写成本轮的结论，续跑时于是跳过
+    # 它们；这个夹具没有播种，所以它们还在 pending 里 —— 减掉它们，两边
+    # 说的就是同一个集合。
+    dispatched_ids = pending_ids - set(payload["reused"])
+    assert dispatched_ids == {"VP-JUDGED", "VP-NEW"}, (
         f"the dispatched count must be the dispatch set itself — got "
-        f"{sorted(ex._dispatch_required_ids)!r} vs {counts!r}"
+        f"{sorted(pending_ids)!r} vs {counts!r}"
+    )
+    assert counts["dispatched"] == len(dispatched_ids), (
+        f"the dispatched count must be the dispatch set itself — got "
+        f"{sorted(dispatched_ids)!r} vs {counts!r}"
     )
     assert "VP-RETIRED" not in ex._dispatch_required_ids
+    assert "VP-RETIRED" not in pending_ids
 
 
 @pytest.mark.asyncio
@@ -779,8 +915,10 @@ async def test_the_dispatched_count_is_what_the_round_really_dispatched(
     )
     assert counts["dispatched"] == len(ex._dispatch_required_ids)
     assert counts["total"] == 3
+    assert counts["deferred"] == 0
     assert (
         counts["reused"] + counts["dispatched"] + counts["already_concluded"]
+        + counts["deferred"]
         == counts["total"]
     )
 
@@ -788,12 +926,17 @@ async def test_the_dispatched_count_is_what_the_round_really_dispatched(
 def test_a_deferred_point_is_named_as_deferred_not_as_concluded(
     tmp_path: Path,
 ) -> None:
-    """本轮只有一条 DEFERRED —— 那不是「已经答过」，是「还没跑」。
+    """本轮只有一条 DEFERRED —— 那不是「已经答过」，也不是「这一轮要跑」。
 
-    ``DEFERRED`` 不算结论（:func:`is_round_conclusion`），所以那条验证点
-    **照样会被派发**（:func:`vps_requiring_dispatch` 只认结论）。把它说成
-    ``already_concluded_this_round`` 就是在说一件没发生过的事 —— 而且卡片
-    上的派发数会与实际对不上。
+    ``DEFERRED`` 不算结论（:func:`is_round_conclusion`），所以旧口径把它算成
+    「要派发」（:func:`vps_requiring_dispatch` 只认结论）。把它说成
+    ``already_concluded_this_round`` 就是在说一件没发生过的事 —— 而且卡片上
+    的派发数会与实际对不上。
+
+    2026-12-29：它**也不是**「这一轮要跑」。``DEFERRED`` 说的是「这一轮还
+    没跑」（上游的关卡挡着，等前提消失才在下一轮真跑），所以它单列成
+    ``deferred`` 那一格 —— 现场那一轮预判「派发 4 条」，而那 4 条一条都
+    没跑（轮次日志里是另外 5 条 ``vp_start``）。
     """
     plan = _plan(
         "VP-DEFERRED", "VP-NEW",
@@ -814,13 +957,86 @@ def test_a_deferred_point_is_named_as_deferred_not_as_concluded(
         f"a deferred point must say so — got {_reasons(payload)!r}"
     )
     assert _reasons(payload)["VP-DEFERRED"] != REUSE_REASON_ALREADY_CONCLUDED
-    # 它**要跑** —— 所以它算在派发数里。
-    assert counts["dispatched"] == 2, (
-        f"a deferred point is dispatched — it has no conclusion — got "
-        f"{counts!r}"
+    # 它这一轮**没跑** —— 所以它不在派发数里，单列成「延后」。
+    assert counts["dispatched"] == 1, (
+        f"a deferred point does not run this round — it waits for its "
+        f"blocker — got {counts!r}"
+    )
+    assert counts["deferred"] == 1, (
+        f"a deferred point must be counted as deferred — got {counts!r}"
     )
     assert counts["already_concluded"] == 0
     assert counts["rerun"] == counts["total"] - counts["reused"] == 2
+    assert (
+        counts["reused"] + counts["dispatched"] + counts["already_concluded"]
+        + counts["deferred"]
+        == counts["total"]
+    ), f"the five numbers must describe one set — got {counts!r}"
+
+
+def test_the_predicted_dispatch_set_is_the_set_that_runs(
+    tmp_path: Path,
+) -> None:
+    """预判的派发集 = 真的跑了的那几条 —— 一个不多一个不少。
+
+    2026-12-29 的现场（129 条验证点）：预判说「派发 4 条」，轮次日志里却是
+    另一批 5 条的 ``vp_start``，两批**完全不重叠** —— 预判的那 4 条被上游的
+    关卡挡着，一条都没跑；真跑的 5 条预判却说它们「已经答过」。
+
+    四种命运各摆一条，这里钉住它们的去处：
+
+    * 做成（``PASSED``）—— 不派发（「已做成」）；
+    * 没做成（``FAILED``）—— **要重跑**，算派发；
+    * 延后（``DEFERRED``）—— 这一轮**没跑**，单列（「延后」）；
+    * 没判过 —— 算派发。
+    """
+    plan = _plan(
+        "VP-DONE", "VP-FAILED", "VP-DEFERRED", "VP-NEW",
+        covers={
+            "VP-DONE": list(COVERS),
+            "VP-FAILED": list(COVERS),
+            "VP-DEFERRED": list(COVERS),
+            "VP-NEW": list(COVERS),
+        },
+    )
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, DISJOINT_CHANGES)
+    repo, _context = _worker_repo(
+        plan_dir,
+        [
+            _verdict("VP-DONE", "PASSED", round_no=CURRENT_ROUND),
+            _verdict("VP-FAILED", "FAILED", round_no=CURRENT_ROUND),
+            _verdict("VP-DEFERRED", "DEFERRED", round_no=CURRENT_ROUND),
+        ],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+    counts = payload["counts"]
+    reasons = _reasons(payload)
+
+    assert counts["total"] == 4
+    assert counts["reused"] == 0
+    # 真跑的就是这两条：没过要重跑的那条 + 没判过的那条。
+    assert counts["dispatched"] == 2, (
+        f"the predicted dispatch set must be the set that runs — got {counts!r}"
+    )
+    assert counts["already_concluded"] == 1, (
+        f"only the point this round finished is 'done' — got {counts!r}"
+    )
+    assert counts["deferred"] == 1, (
+        f"the deferred point is its own number — got {counts!r}"
+    )
+    assert (
+        counts["reused"] + counts["dispatched"] + counts["already_concluded"]
+        + counts["deferred"]
+        == counts["total"]
+    ), f"the five numbers must describe one set — got {counts!r}"
+
+    # 理由也得跟去处一致 —— 读的人照着理由就知道它跑没跑。
+    assert reasons["VP-DONE"] == REUSE_REASON_ALREADY_CONCLUDED
+    assert reasons["VP-FAILED"] == REUSE_REASON_NOT_PASSED_THIS_ROUND
+    assert reasons["VP-DEFERRED"] == REUSE_REASON_DEFERRED_THIS_ROUND
 
 
 # ---------------------------------------------------------------------------

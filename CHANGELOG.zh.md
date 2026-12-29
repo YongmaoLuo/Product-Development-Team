@@ -245,6 +245,29 @@
 
 ### 修复
 
+- **调度面板不再自相矛盾
+  （`backend/server.py`、`backend/routes/scheduler.py`、
+  `backend/routes/verification.py`、`backend/notifications/cards.py`、
+  `backend/plan_scheduler/fleet.py`）。**
+  同一张卡片上有四处互相打架：
+  - **判官在干活，面板却写「并行 Agent 0」。** 负载数的是任务与验证点，而
+    轮内那些**由模型执行的步骤**（复核报告、合并审计、生成验证计划）两样都
+    不是 —— 于是唯一真正在忙的那个子 agent，恰好是那个数看不见的。一轮处在
+    模型步骤里时，现在算一份负载，而且**只在没有验证点在飞时**算（在飞的验证点
+    已经数过了 —— 数两遍就是凭空造 agent）。这个数随行的单位标签也照实改了。
+  - **一个计划两把钟。** 状态栏写的是 execution 块自己的时长（「2m 4s」），
+    而旁边的 phase 行写的是计划时钟（「已运行 1 小时 19 分」）。现在两处读的都是
+    计划状态里本来就带着的那把计划时钟（`progress_view.runtime`）—— 一个读数，
+    两处显示，也就没有第二把钟可漂。
+  - **「⚖️ 正在复核验证结论 `[-]`」。** 判定心跳属于**轮次**，轮次日志给它写的
+    是 `"-"` —— 而 `"-"` 不是验证点的 id，于是那行标签点名了一条并不存在的验证点，
+    操作者去找一条叫 `VP-` 的验证点。现在它读作「没有验证点」，标签只说它撑得住的话。
+  - **「📜 最近完成的 VP」列的是最后三条，不是最近判出的三条。** 完成列表带着的是
+    裁决表的**写入顺序**（那份顺序是别的消费者的契约，不动它），于是「最后 3 个」
+    不是「最近判出的 3 个」（现场那一轮列的是 07:00、07:08、07:19，而它最近判出的
+    是 08:26、08:31、09:45）。现在这三行是**最近判出的三条**（`verdict_recorded_at`），
+    没有时间戳的条目排在最后，并保持它原来的次序。
+
 - **结束的计划不是还在验证，而它的计时器会停
   （`backend/plan_state.py`、`backend/state_authority.py`、
   `backend/plan_status.py`、`backend/routes/verification.py`、
@@ -716,6 +739,28 @@
   的默认都还是原来那些；跑了却没落裁决的实例仍然读作 `prev_verdict_missing` ——
   「上一轮是哪一轮」这个问题不再替它回答。空壳也不是来源：它没有 commit、没有
   结论，既当不了基线也当不了裁决。
+- **复用判断现在数的是这一轮**真的**会派发的那些
+  （`backend/verification_executor.py`、`backend/notifications/cards.py`）。**
+  `counts.dispatched` 与 `counts.already_concluded` 原本读的是「这一轮对这条验证点
+  有没有**结论**」—— 而 `FAILED`、`UNKNOWN`、`BLOCKED` **就是**结论。派发侧跳过的却
+  只是这一轮**做成**的那些（`PASSED` / `SKIPPED` / `SPLIT`）：
+  `BaseExecutor._resumable_completed_ids` 的原话是「skip the green ones, re-run the
+  red ones」。一个问题两个答案，于是预判与那一轮对不上：现场预判「本轮派发 4 条」，
+  实际跑的却是**另外** 5 条 —— 两批完全不重叠。
+  **现在这两个数用派发侧自己的判据**（`is_terminal_success`）：`dispatched` 是执行器
+  真会派发的那个集合，`already_concluded` 是它真会跳过的那个。
+  **本轮判过的那条不再被说成「已经答过」。** `decisions[].reason` 原先对每一条结论
+  都写 `already_concluded_this_round` —— 读的人以为那条验证点做完了，而它马上就要
+  再跑一遍。结论不是终态成功的那几条现在带的是 `not_passed_this_round` ——
+  理由词表是跨模块的契约，所以这一条有自己的词。
+  **本轮延后的那条两者都不是。** `DEFERRED` 说的是「这一轮它没跑」（上游的关卡挡着，
+  等前提消失才在下一轮真跑），于是它现在单列成一个数 —— `counts.deferred` ——
+  `reused + dispatched + already_concluded + deferred` 仍然等于 `total`。
+  卡片上那一行把四个数都说出来（「复用 0 条 · 本轮派发 5 条 · 本轮已做成 120 条 ·
+  本轮延后 4 条」），而原先数「结论」的那一格改叫「本轮已做成」—— 数的是**做成**的
+  那些，不是「有结论」的那些。
+  **派发本身一个字没改。** 哪些验证点会跑，仍由执行器自己的续跑过滤决定，队列与复用
+  判断也没动：改的只是**计数与解释** —— 它们现在描述的是执行器真正据以工作的那个集合。
 
 - **验证的预算阶梯不再把同样的秒数花两遍 —— 升档链也改成续跑，而不是从头再来
   （`backend/verify_budget.py`、`backend/agent.py`、

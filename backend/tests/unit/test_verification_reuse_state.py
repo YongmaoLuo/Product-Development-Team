@@ -372,6 +372,45 @@ def test_a_judgement_without_dispatched_falls_back_to_the_old_sentence() -> None
     assert "本轮派发" not in text
 
 
+def test_the_card_shows_the_four_numbers_of_the_new_judgement() -> None:
+    """新账本的那一行说**四个**数：复用 / 派发 / 已做成 / 延后。
+
+    2026-12-29：延后的那些（``DEFERRED``）既不是「派发」（这一轮真没跑）
+    也不是「已判」（这一轮还没跑）—— 单列成第四个数，这一行的四个数才
+    加得齐总数，读的人才分得清「哪几条这轮真跑了」。
+    """
+    judgement = {
+        "round": 2,
+        "prev_round": 1,
+        "counts": {
+            "total": 129, "reused": 0, "rerun": 129,
+            "dispatched": 5, "already_concluded": 120, "deferred": 4,
+        },
+        "reused": [],
+        "decisions": [],
+    }
+    elements = _verification_sections(
+        {
+            "verification_round": 2,
+            "max_rounds": 3,
+            "verification_status": "running",
+            "reuse": judgement,
+        },
+        is_terminal=False,
+    )
+
+    text = _card_text(elements)
+    assert "复用 0 条" in text
+    assert "本轮派发 5 条" in text
+    assert "本轮已做成 120 条" in text
+    assert "本轮延后 4 条" in text
+    assert "共 129 个 VP" in text
+    # 旧的措辞不再出现 —— 它数的是「有结论」的那些，与新口径不是一回事。
+    assert "本轮已判" not in text, (
+        f"the old wording counts the concluded, not the finished — got {text!r}"
+    )
+
+
 def test_a_card_without_a_judgement_is_unchanged() -> None:
     """No judgement → the card looks exactly as it did before."""
     progress = {
