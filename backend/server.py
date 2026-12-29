@@ -5381,6 +5381,105 @@ def _legacy_round_record(plan_id: str) -> Optional[dict]:
     return None
 
 
+def _converge_stopped_verification_round(
+    plan_id: str, *, reason: str = "stopped",
+) -> Optional[dict]:
+    """A stopped plan's verification round is not running any more — say so.
+
+    2026-12-29 (the hand-off incident).  A stop that freezes the plan's
+    **execution** side changes nothing on the verification side by
+    itself: the round's own thread had already ended (the loop handed the
+    plan to a repair execution and returned), so nothing of that round
+    was running — but its record still said ``"running"``, and that
+    record is what two readers read.
+
+    The two readers then disagreed with the world in opposite ways:
+
+    * the automatic verification entry saw ``"running"`` and **skipped**
+      the round it was about to run (the duplicate-start guard), so the
+      round nobody was running never ran; and
+    * the watchdog saw a dead thread under a ``"running"`` record, found
+      no execution in flight, and wrote the plan **failed**
+      (``verification_thread_died_unexpectedly``) — a stop that turned
+      into a failure.
+
+    A record that says "running" for a round nobody runs is a lie that
+    survives the stop, and both readers fall for it.  This converges it:
+    a stopped round is not running, and the record says so.
+
+    What is converged, and what is kept:
+
+    * ``verification_status`` → ``"pending"``.  That is the repo's one
+      word for "this round is not running and the next start picks it
+      up": the recovered-ghost demotion in ``verification_loop``'s
+      automatic entry uses it, and so does the manual ``/start`` route
+      in ``routes.verification``.
+    * ``repair_tasks`` / ``stop_reason`` / ``repair_generation_error``
+      are cleared — they belong to the round that was interrupted, and a
+      card that renders them would show this round's leftovers as the
+      next round's work.
+    * the round number and the results are **kept**.  The round this
+      stop interrupted is still the round the next start resumes, and
+      its verdicts are its own.
+
+    The plan's own row is NOT touched.  ``routes.verification``'s
+    ``_resolve_start_round`` resumes an interrupted round from that row
+    (``running`` / ``loop_stopped`` / ``waiting_for_quota`` with a round
+    > 0), and the row is the durable trace of "which round was in
+    flight".  Writing "pending" there would make the next start run
+    round N+1 and throw the interrupted round's verdicts away — the
+    very loss this convergence exists to prevent.
+
+    Returns the converged record, or ``None`` when there was nothing to
+    converge:
+
+    * no record, or a record that is not running;
+    * a round whose thread is **alive** — a live round is not stopped by
+      this, and the lifecycle facade stops that one through the
+      verification stop (it asks this question first);
+    * a round that has not bound its thread yet — it may be starting
+      right now, and the stop's own cancel flag is what governs it;
+    * a thread that cannot be asked whether it is alive — "not known to
+      be dead" is not "stopped".
+    """
+    plan_key = str(plan_id)
+    record = _legacy_round_record(plan_key)
+    if not isinstance(record, dict):
+        return None
+    if record.get("verification_status") != "running":
+        return None
+    thread = record.get("thread")
+    if thread is None:
+        # No thread: either a round that has not bound one yet (it may
+        # be starting right now — not ours to converge) or a recovered
+        # ghost (nobody is running it — ours).
+        if record.get("recovered") is not True:
+            return None
+    else:
+        try:
+            if thread.is_alive():
+                return None
+        except Exception:  # noqa: BLE001 — a thread that cannot be asked
+            logger.info(
+                "[verification] the round's thread could not be asked "
+                "whether it is alive plan=%s — the record is left alone",
+                plan_key,
+            )
+            return None
+    with _verification_lock:
+        record["verification_status"] = "pending"
+        record["repair_tasks"] = []
+        record.pop("stop_reason", None)
+        record.pop("repair_generation_error", None)
+        record["updated_at"] = datetime.now().isoformat()
+    logger.info(
+        "[verification] the round of plan %s is not running any more "
+        "(%s) — its record is converged to 'pending' so that the next "
+        "start resumes it instead of skipping it", plan_key, reason,
+    )
+    return record
+
+
 def _verification_process_is_alive(plan_id: str) -> bool:
     """Is this plan's verification round actually running? — by handles only.
 
@@ -5694,6 +5793,44 @@ def _is_legacy_verification_in_flight(state: Optional[dict]) -> bool:
         return bool(thread.is_alive())
     except Exception:  # noqa: BLE001 — a thread that cannot be asked is not alive
         return False
+
+
+def _legacy_round_blocks_a_second_start(state: Optional[dict]) -> bool:
+    """Does this round still OWN the plan? — the duplicate-start guard's question.
+
+    :func:`_is_legacy_verification_in_flight` answers a DIFFERENT
+    question — "is a round in flight?" — and it answers it with a
+    conservative direction of its own: a thread that cannot be asked is
+    NOT alive, so a broken handle does not inflate the count of running
+    rounds the status endpoints report.
+
+    The duplicate-start guard asks "may a SECOND round start on top of
+    this one?", and its conservative direction is the opposite one: a
+    round whose thread cannot be asked still OWNS the plan, because a
+    second round over a live one is worse than a skipped round.  That is
+    the same rule the watchdog's thread-death ladder follows (a thread
+    that cannot be asked is treated as alive there — see
+    ``verification_loop._lazy_check_verification``).
+
+    So the round owns the plan when:
+
+    * its thread is alive;
+    * it has not bound a thread yet — then the status string is all
+      there is (the same fallback
+      :func:`_is_legacy_verification_in_flight` uses); or
+    * its thread cannot be asked at all.
+
+    Only a thread that is **known to be gone** releases the plan.
+    """
+    if not isinstance(state, dict):
+        return False
+    thread = state.get("thread")
+    if thread is None:
+        return _is_legacy_verification_in_flight(state)
+    try:
+        return bool(thread.is_alive())
+    except Exception:  # noqa: BLE001 — not known to be dead is not free
+        return True
 
 
 def _process_of(candidate: Any) -> Any:

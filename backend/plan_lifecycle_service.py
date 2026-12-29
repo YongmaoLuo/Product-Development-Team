@@ -1341,17 +1341,26 @@ class PlanLifecycleService:
     def _verification_alive(plan_id: str) -> bool:
         """验证轮次是不是正在跑。
 
-        判定用 ``server`` 自己的谓词（``_is_verification_in_flight``），
+        判定用 ``server`` 自己的谓词（``_plan_verification_in_flight``），
         不在这里重写一份 —— 那份状态只有进程内有，重写一份就多一个会
         漂移的真相来源。
+
+        2026-12-29：问的是**整张表**，不是句柄表。``server`` 有两张表：
+        句柄表 ``_verification_state``（委派轮次的进程句柄）和遗留表
+        ``_verification_legacy_state``（进程内轮次：状态、轮次号、线程）。
+        这里原来只读句柄表，于是**进程内的验证轮次对门面是不存在的** ——
+        生命周期 stop 看不到它，``stop_plan`` 会派给执行侧，而直接调
+        ``routes.execution.stop_execution`` 又是另一套判据：同一个计划，
+        两套答案。
+
+        ``_plan_verification_in_flight`` 是进程内**唯一**一个回答「这个
+        计划有没有验证轮次在跑」的地方（状态端点、卡片渲染器、watchdog
+        都问它），门面也问它 —— 于是 ``lifecycle/stop`` 与
+        ``routes.execution.stop_execution`` 用的是同一套判据。
         """
         import server as _server
 
-        return bool(
-            _server._is_verification_in_flight(
-                _server._verification_state.get(plan_id)
-            )
-        )
+        return bool(_server._plan_verification_in_flight(plan_id))
 
     @staticmethod
     def _execution_alive(plan_id: str) -> bool:
