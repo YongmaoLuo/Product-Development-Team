@@ -72,7 +72,7 @@ A minimal round trip:
 | Step | Call |
 |---|---|
 | Create a plan from a one-line requirement | `POST /api/interview/{plan_id}/start` |
-| Answer the clarifying questions | `POST /api/interview/{plan_id}/answer` |
+| Answer the clarifying questions (the default) | `POST /api/interview/{plan_id}/continue` |
 | Generate the PRD | `POST /api/prd/{plan_id}/generate` |
 | Review each decision point | `GET /api/review/{plan_id}/review/items` |
 | …then accept / revise / skip each one | `POST /api/review/{plan_id}/review/item/{index}` |
@@ -80,6 +80,20 @@ A minimal round trip:
 | Start execution | `POST /api/execution/{plan_id}/start` |
 | Watch it | `GET /api/execution/{plan_id}/progress` |
 | Start verification | `POST /api/verification/{plan_id}/start` |
+
+**Phase 1 has two doors, and `/continue` is the default.**
+`POST /api/interview/{plan_id}/continue` is a conversation: it asks the next
+clarifying question(s), and you keep replying until it reports `complete`.
+The plan then advances itself to `interview_complete`, so the next call —
+the PRD — is a legal move.
+
+`POST /api/interview/{plan_id}/answer` is the exception, not the
+alternative: use it **only** when the task is already clear *and* the user
+explicitly asked for the PRD to be generated directly. Then you fill the
+five dimensions yourself, one call per dimension — `background`, `goals`,
+`scope`, `constraints`, `acceptance` — and the fifth answer advances the
+plan to `interview_complete` just the same. Then
+`POST /api/prd/{plan_id}/generate`.
 
 The reviewed documents are at `GET /api/prd/{id}`, `GET /api/arch/{id}` and
 `GET /api/test/{id}`; `GET /api/plan/{id}/summary` is the single call that
