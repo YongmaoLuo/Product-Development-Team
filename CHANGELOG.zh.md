@@ -11,6 +11,35 @@
 
 ### 新增
 
+- **框架地图不再允许引用产品根本不会跑的模块
+  （`scripts/generate_framework_map.py`、
+  `docs/framework-map/annotations.json`）。**
+  地图的 `ver-round` 节点把一轮验证讲成「first_pass + 至多一次
+  recheck」，并指向 `backend/verification_orchestrator.py` —— 那个模块
+  还在盘上、那一行还在、可是已经没有任何东西 import 它了。那个指针
+  **是有效的**，所以生成器做的每一项检查都通过了；地图讲的是一个根本
+  不存在的程序。
+  **一条引用从此要过两关。** `citation` 仍然证明文件、行号与 anchor
+  三者仍然对得上 —— 那是「漂移」这一关。第二关是独立的
+  （`check_annotation_reachability`）：用 `ast` 读 `backend/` 的 import
+  图 —— 它只解析源码，从不 import —— 然后问一句，这条引用指到的模块
+  能不能从某个生产入口走到（`PRODUCTION_ENTRIES`：
+  `backend/server.py`、`backend/verification/__init__.py`、
+  `backend/cli.py`、`backend/file_lock_cli.py`、
+  `backend/secret_launcher.py`、`backend/verification_api_runner.py`）。
+  走不到的模块若没有显式标记就是失败，失败信息会点名是哪条引用、哪个
+  模块。
+  **生成路径与 `--check` 的失败完全一致**，因为两者跑的是 `build_graph`
+  里同一项检查。
+  确实是在讲「程序早就不这么做了」的条目，必须自己讲出来：带上
+  `"status": "historical"`，再带上说明为什么的 `historical_note`。这个
+  标记可以 grep、可以静态校验 —— 生成器拒绝任何别的 `status`，也拒绝
+  不说为什么的历史条目 —— 生成器里没有藏着的文件名白名单。
+  **今天没有任何条目被标为历史。** 那一条指向死模块的引用是被改正，
+  不是被开脱：`ver-round` 现在指向 `backend/verification_loop.py` ——
+  真正跑一轮的那个循环（租约 → 预检 → 轮次号 → 派发），并说清一轮
+  现在是什么，而不是复述后端早已不用的形状。
+
 - **一轮现在说得清自己花了多久 —— 一条命令一条命令地说，一条验证点一条
   验证点地说（`backend/verification_agent.py`、
   `backend/verification_worker.py`、`backend/executor_facts.py`）。**

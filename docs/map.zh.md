@@ -63,3 +63,11 @@
 `scripts/generate_framework_map.py`。`docs/framework-map/graph.json` 由
 `python3 scripts/generate_framework_map.py` 重新生成；它一旦和源码对不上，
 CI 的门禁就会拦下这次提交。
+
+地图上的一条引用要过两关。第一关是漂移：它指到的文件要在、行号要在范围
+里、anchor 要落在那一行上。第二关是死代码：生成器用 `ast` 读 `backend/`
+的 import 图 —— 它只解析源码，从不 import —— 问一句这条引用指到的模块还能
+不能从某个生产入口走到。引用一个已经没人跑的模块，讲的是一个根本不存在的
+程序，所以生成器拒绝生成这样的地图。确实是在讲「程序早就不这么做了」的
+条目必须自己讲出来（`"status": "historical"`，外加一句说明为什么），才被
+放行；没有任何东西会被悄悄放过。

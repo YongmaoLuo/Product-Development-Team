@@ -34,6 +34,42 @@ Usage::
 exit status is 1 when the file is stale.  CI runs it (see
 ``backend/tests/static_gates/test_framework_map_is_fresh.py``).
 
+The citations are checked twice over
+-----------------------------------
+
+A ``file:line`` pointer in ``docs/framework-map/annotations.json`` is
+checked in two independent steps, and both of them run in the generate
+path *and* in the ``--check`` path, so the two modes fail on exactly the
+same problem with exactly the same message.
+
+1. **The pointer still exists.**  :func:`citation` refuses a file that
+   is gone, a line that is out of range and an anchor that no longer
+   sits on the line it names.  This is the *drift* check: the code moved
+   and the map did not.
+
+2. **The module is still live.**  :func:`check_annotation_reachability`
+   reads the ``backend/`` import graph with :mod:`ast` -- it parses the
+   sources, it never imports them -- and asks whether the module the
+   citation names can be reached from a production entry point.  This is
+   the *deadness* check: the code is still there, but nothing runs it
+   any more, so the map is describing a program that does not exist.
+
+The historical mark
+-------------------
+
+An annotation entry that is *meant* to describe something the program no
+longer does may carry::
+
+    "status": "historical",
+    "historical_note": "why the entry is kept"
+
+The entry is then exempt from the reachability check, and the mark is
+copied into the published ``graph.json`` so a reader can see it.  The
+mark is explicit, greppable and statically checked: the generator
+refuses an entry whose ``status`` is anything but ``"historical"``, and
+refuses a historical entry that does not say why.  There is no filename
+whitelist hiding in the generator.
+
 Standard library only.
 """
 
@@ -43,9 +79,10 @@ import argparse
 import ast
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OUT_PATH = REPO_ROOT / "docs" / "framework-map" / "graph.json"
@@ -629,6 +666,367 @@ def read_annotations() -> Dict[str, Any]:
     if not ANNOTATIONS_PATH.exists():
         raise SystemExit("missing {}".format(ANNOTATIONS_PATH))
     return json.loads(ANNOTATIONS_PATH.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Reachability: is the module a citation names part of the running program?
+# ---------------------------------------------------------------------------
+
+#: The production entry points of ``backend/``: the processes the backend
+#: really starts.  Reachability is judged from these, because a module no
+#: running process can reach is dead code, and a map that cites dead code
+#: describes a program that does not exist.
+#:
+#: Each entry is a process that really starts:
+#:
+#: ``backend/server.py``
+#:     The HTTP server -- everything the product does at runtime hangs off
+#:     it.
+#: ``backend/verification/__init__.py``
+#:     The verification package's facade.  It is listed on its own so the
+#:     package stays reachable even if ``server.py`` stops importing it
+#:     by name: the facade is part of the published import surface.
+#: ``backend/cli.py``
+#:     Spawned as a subprocess by ``backend/routes/execution.py``.
+#: ``backend/file_lock_cli.py``
+#:     Spawned as a subprocess by ``backend/coding_tool.py`` (the file
+#:     lock broker).
+#: ``backend/secret_launcher.py``
+#:     The launcher an operator runs; it ``execv``s ``python -m server``.
+#: ``backend/verification_api_runner.py``
+#:     Spawned as ``python -m verification_api_runner`` by
+#:     ``backend/repair_generator.py``.
+PRODUCTION_ENTRIES = (
+    "backend/server.py",
+    "backend/verification/__init__.py",
+    "backend/cli.py",
+    "backend/file_lock_cli.py",
+    "backend/secret_launcher.py",
+    "backend/verification_api_runner.py",
+)
+
+#: Directories under ``backend/`` that hold no production code: the test
+#: tree and the scratch directory.
+NON_PRODUCTION_DIRS = ("tests", "tmp")
+
+#: The status an annotation entry may carry to be exempt from the
+#: reachability gate.  See :func:`check_annotation_reachability`.
+HISTORICAL_STATUS = "historical"
+
+#: A ``backend/....py`` path inside an annotation's prose.
+_BACKEND_MODULE_RE = re.compile(r"backend/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*\.py")
+
+
+def _backend_module_paths(backend_root: Path) -> List[Path]:
+    """Every production ``.py`` file under ``backend/``, relative to it.
+
+    The test tree and the scratch directory are left out: they are not
+    part of the running program, so a module only they import is not
+    "unreachable production code" -- it is simply not production code.
+    """
+    out: List[Path] = []
+    for path in backend_root.rglob("*.py"):
+        rel = path.relative_to(backend_root)
+        if any(
+            part in NON_PRODUCTION_DIRS or part == "__pycache__"
+            for part in rel.parts[:-1]
+        ):
+            continue
+        out.append(rel)
+    return sorted(out)
+
+
+def _module_dotted_name(rel: Path) -> str:
+    """The import name of a module (``verification/arch.py`` -> ``verification.arch``)."""
+    parts = list(rel.parts)
+    if parts[-1] == "__init__.py":
+        parts = parts[:-1]
+    else:
+        parts[-1] = parts[-1][: -len(".py")]
+    return ".".join(parts)
+
+
+def _module_package(rel: Path) -> str:
+    """The package a module belongs to (``""`` for a top-level module)."""
+    parts = list(rel.parts)
+    if parts[-1] == "__init__.py":
+        parts = parts[:-1]
+    else:
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _resolve_module(name: Optional[str], index: Dict[str, str]) -> Optional[str]:
+    """A dotted import name -> the backend-relative module it names."""
+    if not name:
+        return None
+    if name in index:
+        return index[name]
+    # ``backend/`` is the import root in production, so ``from backend.x
+    # import y`` names the same module as ``from x import y``.
+    if name.startswith("backend."):
+        rest = name[len("backend.") :]
+        if rest in index:
+            return index[rest]
+    return None
+
+
+def _relative_package(package: str, level: int) -> str:
+    """The package a relative import is anchored in."""
+    parts = package.split(".") if package else []
+    drop = level - 1
+    if drop:
+        parts = parts[:-drop] if drop <= len(parts) else []
+    return ".".join(parts)
+
+
+def _module_imports(
+    backend_root: Path,
+    rel: Path,
+    index: Dict[str, str],
+    root_module: str = "",
+) -> Set[str]:
+    """The modules one module imports, read with :mod:`ast`.
+
+    Nothing is imported and no module is executed: the file is parsed and
+    its import statements are read as syntax.  A module whose top level
+    raises is read just the same.
+    """
+    path = backend_root / rel
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return set()
+    package = _module_package(rel)
+    out: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                target = _resolve_module(alias.name, index)
+                if target is None:
+                    target = _resolve_module(alias.name.split(".")[0], index)
+                if target is not None:
+                    out.add(target)
+                if root_module and alias.name.startswith("backend."):
+                    # Importing through the package runs its __init__.
+                    out.add(root_module)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                base = _resolve_module(node.module, index)
+            else:
+                anchor = _relative_package(package, node.level)
+                name = anchor + "." + node.module if node.module else anchor
+                base = _resolve_module(name, index)
+            if base is not None:
+                out.add(base)
+            if (
+                root_module
+                and node.level == 0
+                and node.module
+                and node.module.startswith("backend.")
+            ):
+                out.add(root_module)
+            # ``from pkg import submodule`` also names the submodule.
+            for alias in node.names:
+                if node.level == 0:
+                    candidate = node.module + "." + alias.name if node.module else None
+                else:
+                    anchor = _relative_package(package, node.level)
+                    candidate = anchor + "." + alias.name if anchor else alias.name
+                target = _resolve_module(candidate, index)
+                if target is not None:
+                    out.add(target)
+    return out
+
+
+def reachable_backend_modules(
+    backend_root: Path, entries: Sequence[str]
+) -> Set[str]:
+    """The production modules reachable from ``entries``.
+
+    ``entries`` are repository-relative paths (``backend/server.py``); the
+    result holds backend-relative paths (``verification_loop.py``).  The
+    walk follows the import graph the source really declares -- it does
+    not import anything, so a module that would explode on import is
+    still just a node in the graph.
+    """
+    modules = _backend_module_paths(backend_root)
+    index = {_module_dotted_name(rel): str(rel) for rel in modules}
+    root_module = index.get("", "")
+    graph: Dict[str, Set[str]] = {
+        str(rel): _module_imports(backend_root, rel, index, root_module)
+        for rel in modules
+    }
+
+    reachable: Set[str] = set()
+    pending: List[str] = []
+    for entry in entries:
+        prefix = "backend/"
+        if not entry.startswith(prefix):
+            raise SystemExit(
+                "production entry {!r} is not a backend module".format(entry)
+            )
+        rel = entry[len(prefix) :]
+        if rel not in graph:
+            raise SystemExit("production entry {!r} does not exist".format(entry))
+        pending.append(rel)
+    while pending:
+        current = pending.pop()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        for nxt in graph.get(current, ()):
+            if nxt not in reachable:
+                pending.append(nxt)
+    return reachable
+
+
+def _is_historical(entry: Dict[str, Any]) -> bool:
+    """Whether an annotation entry carries the explicit historical mark."""
+    return entry.get("status") == HISTORICAL_STATUS
+
+
+def annotation_module_references(
+    annotations: Dict[str, Any]
+) -> List[Tuple[str, str]]:
+    """Every backend module an annotation names, with the entry it came from.
+
+    Returns ``(location, module)`` pairs.  ``location`` is the path of
+    the entry inside ``annotations.json`` (``structural_nodes.ver-round``,
+    ``structural_edges[4]``), so a failure can point at the line a human
+    has to edit.  Both the structured ``file`` citation and the
+    ``backend/....py`` paths inside an entry's prose are collected: a
+    prose citation to a dead module is the same defect as a structured
+    one.
+
+    An entry that carries the explicit historical mark contributes **no**
+    references at all: it is allowed to describe something the program
+    no longer does.  That exemption lives here and nowhere else, so
+    there is exactly one place to look when asking "why was this one
+    let through?".
+    """
+    refs: List[Tuple[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+
+    def record(location: str, module: str) -> None:
+        key = (location, module)
+        if key not in seen:
+            seen.add(key)
+            refs.append(key)
+
+    def scan_text(location: str, text: str) -> None:
+        for match in _BACKEND_MODULE_RE.finditer(text):
+            record(location, match.group(0))
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            historical = _is_historical(node)
+            for key, value in node.items():
+                child = "{}.{}".format(path, key) if path else key
+                if isinstance(value, str):
+                    if historical:
+                        # The one place the historical mark is honoured.
+                        continue
+                    # The structured citation is reported against the
+                    # entry itself; the prose against the field it is in.
+                    if key == "file":
+                        scan_text(path or key, value)
+                    else:
+                        scan_text(child, value)
+                elif isinstance(value, (dict, list)):
+                    walk(value, child)
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                child = "{}[{}]".format(path, i)
+                if isinstance(item, str):
+                    scan_text(child, item)
+                elif isinstance(item, (dict, list)):
+                    walk(item, child)
+
+    walk(annotations, "")
+    return refs
+
+
+def _iter_annotation_entries(annotations: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """Every object in the annotation tree, with the path it sits at."""
+    out: List[Tuple[str, Dict[str, Any]]] = []
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            out.append((path or "<root>", node))
+            for key, value in node.items():
+                child = "{}.{}".format(path, key) if path else key
+                if isinstance(value, (dict, list)):
+                    walk(value, child)
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                child = "{}[{}]".format(path, i)
+                if isinstance(item, (dict, list)):
+                    walk(item, child)
+
+    walk(annotations, "")
+    return out
+
+
+def check_annotation_reachability(
+    annotations: Dict[str, Any],
+    backend_root: Path,
+    entries: Sequence[str] = PRODUCTION_ENTRIES,
+) -> List[str]:
+    """Check that every backend module an annotation names is live.
+
+    Returns a list of human-readable problems -- empty when every
+    annotation points at code the running program can reach.  An entry
+    that carries the explicit historical mark is exempt: it is allowed
+    to describe something the program no longer does, as long as it says
+    so.
+
+    **The historical mark.**  An annotation entry may carry
+    ``"status": "historical"``.  It has to carry a ``historical_note``
+    saying why, and the generator refuses an entry whose ``status`` is
+    anything but ``historical`` -- so the mark is explicit, greppable and
+    statically checkable, and never a filename whitelist hiding in the
+    generator.
+    """
+    problems: List[str] = []
+    for location, entry in _iter_annotation_entries(annotations):
+        status = entry.get("status")
+        if status is None:
+            continue
+        if status != HISTORICAL_STATUS:
+            problems.append(
+                "{}: unknown status {!r} (the only status an annotation may "
+                "carry is {!r})".format(location, status, HISTORICAL_STATUS)
+            )
+            continue
+        note = entry.get("historical_note")
+        if not isinstance(note, str) or not note.strip():
+            problems.append(
+                "{}: a historical entry must say why "
+                "('historical_note')".format(location)
+            )
+    if problems:
+        return problems
+
+    reachable = reachable_backend_modules(backend_root, entries)
+    known = {
+        "backend/" + str(rel)
+        for rel in _backend_module_paths(backend_root)
+    }
+    for location, module in annotation_module_references(annotations):
+        if module not in known:
+            # Not a module of this backend at all -- not this gate's
+            # business (the citation check covers structured pointers).
+            continue
+        if module[len("backend/") :] in reachable:
+            continue
+        problems.append(
+            "{}: cites {}, which no production entry point can reach "
+            "(entries: {})".format(
+                location, module, ", ".join(entries)
+            )
+        )
+    return problems
 
 
 def build_facts(
@@ -1401,16 +1799,37 @@ def build_graph() -> Tuple[Dict[str, Any], List[str]]:
         # The citation is checked against the file it points at: a map
         # whose evidence has drifted is worse than no map.
         cited = citation(entry["file"], entry["line"], entry.get("anchor"))
-        structural_nodes.append(
-            {
-                "id": node_id,
-                "label": entry["label"],
-                "stage": entry["stage"],
-                "desc": entry.get("desc", ""),
-                "file": cited["file"],
-                "line": cited["line"],
-                "facts": facts["structural"].get(node_id, []),
-            }
+        node = {
+            "id": node_id,
+            "label": entry["label"],
+            "stage": entry["stage"],
+            "desc": entry.get("desc", ""),
+            "file": cited["file"],
+            "line": cited["line"],
+            "facts": facts["structural"].get(node_id, []),
+        }
+        # A historical node says so in the published map too -- a reader
+        # must be able to see that the entry describes something the
+        # program no longer does.
+        if "status" in entry:
+            node["status"] = entry["status"]
+        structural_nodes.append(node)
+
+    # -- reachability ----------------------------------------------------
+    #
+    # The citation check above proves the pointer still *exists*.  This
+    # one proves the module it names is part of the running program: a
+    # map that cites a module nothing can reach describes a program that
+    # does not exist.  It runs here -- after the citations are checked,
+    # as its own step -- so both the generate path and ``--check`` fail
+    # on exactly the same problem, with exactly the same message.
+    unreachable = check_annotation_reachability(
+        annotations, REPO_ROOT / "backend", PRODUCTION_ENTRIES
+    )
+    if unreachable:
+        raise SystemExit(
+            "annotations cite backend modules no production entry point can "
+            "reach:\n  " + "\n  ".join(unreachable)
         )
 
     # -- structural edges -----------------------------------------------
@@ -1425,14 +1844,15 @@ def build_graph() -> Tuple[Dict[str, Any], List[str]]:
                         endpoint
                     )
                 )
-        structural_edges.append(
-            {
-                "source": edge["source"],
-                "target": edge["target"],
-                "label": edge.get("label", ""),
-                "desc": edge.get("desc", ""),
-            }
-        )
+        serialized_edge = {
+            "source": edge["source"],
+            "target": edge["target"],
+            "label": edge.get("label", ""),
+            "desc": edge.get("desc", ""),
+        }
+        if "status" in edge:
+            serialized_edge["status"] = edge["status"]
+        structural_edges.append(serialized_edge)
 
     # -- workflows ------------------------------------------------------
 
