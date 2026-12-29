@@ -911,13 +911,13 @@
             "source": {
               "anchor": "def _read_dynamic_provider_limits",
               "file": "backend/server.py",
-              "line": 8522
+              "line": 8659
             },
             "unit": "",
             "value": "按 provider 配置"
           }
         ],
-        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8452，8503 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
+        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8589，8640 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
         "scope": "每计划 · 执行"
       },
       {
@@ -973,7 +973,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:8452（8489、8503 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:8589（8626、8640 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -1876,7 +1876,7 @@
         "value": "refresh_config → read_state → reconcile_queue → reconcile_capacity → converge → fill → execute → record"
       },
       {
-        "label": "允许开始执行的源相位（server.py:6220）",
+        "label": "允许开始执行的源相位（server.py:6357）",
         "value": "queued / failed / stopped / verification_failed / verification_loop_stopped / completed / verification_passed / waiting_for_quota"
       }
     ],
@@ -2270,7 +2270,7 @@
       "stage": "execution"
     },
     {
-      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8172）。",
+      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8309）。",
       "facts": [
         {
           "label": "全局上限 · MAX_PARALLEL_TASKS 未设置时的默认",
@@ -2284,7 +2284,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:8452（8489、8503 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:8589（8626、8640 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -2330,7 +2330,7 @@
       "stage": "execution"
     },
     {
-      "desc": "一轮 = 验证子机跑完的一整轮验证点：自动循环按 `for round_num in range(start_round, max_rounds + 1)` 逐轮推进（backend/verification_loop.py:16212）。每轮的顺序是「先拿计划级轮次租约 → 轮首预检 → 预检放行才写轮次号 → 派发验证点」：被预检拒绝的一轮没有轮次号、没有 worker，也没有花掉轮次预算（backend/verification_loop.py:12696、backend/verification_loop.py:12727、backend/verification_loop.py:12738）；它也不留下轮次实例 —— 空壳实例会让下一轮把「上一轮」读成空桶，真正跑过的那一轮被挡住（backend/verification_loop.py:12711）。轮数上限默认 4 轮（backend/server.py:963），单计划可在 /start 传 max_rounds 覆盖。",
+      "desc": "一轮 = 验证子机跑完的一整轮验证点：自动循环按 `for round_num in range(start_round, max_rounds + 1)` 逐轮推进（backend/verification_loop.py:16215）。每轮的顺序是「先拿计划级轮次租约 → 轮首预检 → 预检放行才写轮次号 → 派发验证点」：被预检拒绝的一轮没有轮次号、没有 worker，也没有花掉轮次预算（backend/verification_loop.py:12699、backend/verification_loop.py:12730、backend/verification_loop.py:12741）；它也不留下轮次实例 —— 空壳实例会让下一轮把「上一轮」读成空桶，真正跑过的那一轮被挡住（backend/verification_loop.py:12714）。轮数上限默认 4 轮（backend/server.py:963），单计划可在 /start 传 max_rounds 覆盖。",
       "facts": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4153-4162），4 只是默认",
@@ -2341,7 +2341,7 @@
       "file": "backend/verification_loop.py",
       "id": "ver-round",
       "label": "验证轮次",
-      "line": 16212,
+      "line": 16215,
       "stage": "verification"
     },
     {

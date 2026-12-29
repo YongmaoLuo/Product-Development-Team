@@ -4103,6 +4103,46 @@ and this project adheres to
   characters / 20 lines for the busiest (a running round with 21
   parallel verification points).
 
+- **The auto-verification entry asks whether a round is really alive, and the
+  stop boundary settles the record of a round it interrupted
+  (`backend/verification_loop.py`, `backend/routes/execution.py`,
+  `backend/server.py`, `backend/plan_lifecycle_service.py`).**
+  The duplicate guard asked the record instead of the world: a round record
+  whose `verification_status` still said `running` was taken to mean that a
+  round was running. That string is a copy of an earlier moment — nothing
+  rewrites it when the thread ends or the repair executor is killed — so
+  after a stop it went on saying `running` while nothing was running. Two
+  readers of one record then disagreed: the entry said 「a round is running,
+  do not touch it」 and skipped the round, while the watchdog, reading the
+  thread, said 「the thread is dead」 and wrote the plan `failed`. A plan that
+  was stopped and started again in the same process ended up failed, and the
+  round that should have run never ran.
+
+  **A record is not evidence; the world is.** The guard now asks about the
+  world. A thread that is still alive, an execution still in flight (a
+  hand-off) and a round parked for quota still own the plan and still refuse
+  the second start, and the recovered ghost is still demoted and resumed
+  exactly as before. A record whose thread is gone, with no execution in
+  flight and no park, is demoted to `pending` and the round starts — keeping
+  its round number and the results it had already produced, so the resumed
+  round continues the work it had already done instead of asking again what
+  it had already answered. The plan's own row is left alone: that row is the
+  durable truth about which round was interrupted and what it had concluded.
+
+  The stop boundary settles that record where the stop happens. Stopping an
+  execution (`backend/routes/execution.py`) and cancelling a repair
+  (`_on_repair_complete` in `backend/verification_loop.py`) each converge the
+  round they interrupted, and the checkpoint the stop writes keeps the
+  verification side's round number and verdicts instead of overwriting them
+  — the verdicts are the work this round had already finished, and losing
+  them made the resume ask for them again. The lifecycle facade now asks the
+  same in-flight question the status endpoint and the watchdog ask
+  (`_plan_verification_in_flight`), so `lifecycle/stop` and the execution
+  stop route no longer answer differently about one plan. The tool name the
+  round runs with is read and written through the same ladder the round
+  record itself lives in, so a round no longer runs with a default tool that
+  is not the one it was following.
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever
@@ -4716,10 +4756,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3497`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3517`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3599`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3619`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

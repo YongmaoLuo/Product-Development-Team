@@ -2862,6 +2862,31 @@
   live 卡片回到预算之内：失败的那张 665 字，另一张 974 字，停止的那张 149 字，最忙的
   那张（一轮 21 个并行验证点）1317 字 / 20 行。
 
+- **自动验证入口问的是「这一轮是不是真的在跑」，被 stop 打断的轮次记录在 stop
+  边界收敛（`backend/verification_loop.py`、`backend/routes/execution.py`、
+  `backend/server.py`、`backend/plan_lifecycle_service.py`）。**
+  防重判据原来问的是记录而不是世界：轮次记录里的 `verification_status` 还写着
+  `running`，就被当成「有一轮在跑」。而那个字符串是旧时刻的副本 —— 线程结束、修复执行器
+  被杀掉之后没有人改它 —— 于是 stop 过去了，它还写着 running，而实际上没有任何东西在跑。
+  同一个记录于是有了两个读者两个答案：入口说「在跑，别动」并跳过这一轮，watchdog 读线程
+  说「死了」，把计划写成 failed。同一个进程里被 stop 之后又 start 的计划，最后是 failed；
+  本该跑的那一轮根本没跑。
+
+  **记录不是证据，世界才是。** 判据改成问世界。线程还活着、有 execution 在飞
+  （hand-off）、被配额 park 的轮次仍然拥有这个计划，仍然拒绝第二次启动；recovered
+  幽灵仍然照旧降级并续跑。一个线程已经不在、没有 in-flight、也不是 park 的旧记录降级为
+  `pending` 并把这一轮跑起来，**保留轮次号与该轮已得出的结果** —— 于是续跑的这一轮接着
+  自己已经做完的活往下做，不再把已经答过的验证点重问一遍。计划自己那一行不动：那一行是
+  「哪一轮被打断了、它已经答出了什么」的持久真相。
+
+  stop 边界在 stop 发生的地方收敛这条记录。停执行（`backend/routes/execution.py`）与
+  取消修复（`backend/verification_loop.py` 的 `_on_repair_complete`）各自收敛被打断的
+  那一轮；stop 写的 checkpoint 也保留验证侧的轮次号与 verdicts，不再把它们覆盖掉 ——
+  verdicts 就是这一轮已经做完的活，丢了它，续跑就会把它们重问一遍。lifecycle 门面改问与
+  状态端点、watchdog 同一个问题（`_plan_verification_in_flight`），于是 `lifecycle/stop`
+  与执行侧的 stop 对同一个计划不再给出不同答案。轮次用的工具名也改走轮次记录所在的那条
+  读法，于是这一轮不再拿着一个默认工具，去跑它本该跟的那一轮。
+
 ### 临时产物回收
 
 - **验证链路不再永远地堆临时产物（`backend/verification_tree_guard.py`、
@@ -3315,11 +3340,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3497`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3517`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3599`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3619`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

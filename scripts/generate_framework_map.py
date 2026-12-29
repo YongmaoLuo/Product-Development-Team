@@ -414,7 +414,7 @@ MANUAL_STAGE_EDGES = list(BACKWARD_STAGE_EDGES) + [
 
 #: The phases the executor may be started from.  This mirrors the
 #: backend's own list -- ``_EXECUTION_START_SOURCE_PHASES`` at
-#: ``backend/server.py:5576``: a plan can only start running when it is
+#: ``backend/server.py:5675``: a plan can only start running when it is
 #: queued, or when it comes back from a phase that may be re-run
 #: (``failed`` / ``stopped`` / ``verification_failed`` /
 #: ``verification_loop_stopped`` / ``completed`` / ``verification_passed``
@@ -1190,7 +1190,7 @@ def build_facts(
                         "unit": "",
                         "source": citation(
                             "backend/server.py",
-                            8522,
+                            8659,
                             "def _read_dynamic_provider_limits",
                         ),
                     },
@@ -1198,7 +1198,7 @@ def build_facts(
                 "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS"
                     "（backend/provider_concurrency.py:64，272 行读取）；"
                     "每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency"
-                    "（backend/server.py:8452，8503 行组装成 PROVIDER_LIMITS），"
+                    "（backend/server.py:8589，8640 行组装成 PROVIDER_LIMITS），"
                     "读不到才回退 PROVIDER_LIMITS 环境变量"
                     "（backend/provider_concurrency.py:65，286 行读取）或默认 {}。"
                     "任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。".format(
@@ -1273,7 +1273,7 @@ def build_facts(
                 "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
                 "value": "按 provider 配置",
                 "source": (
-                    "backend/server.py:8452（8489、8503 行组装）；读不到才回退 "
+                    "backend/server.py:8589（8626、8640 行组装）；读不到才回退 "
                     "PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）"
                     "或默认 5（backend/provider_concurrency.py:60）"
                 ),
@@ -1604,7 +1604,7 @@ def build_graph() -> Tuple[Dict[str, Any], List[str]]:
             )
             continue
         # The executor only starts from the phases in
-        # ``EXECUTION_START_SOURCE_PHASES`` (backend/server.py:5576), so a
+        # ``EXECUTION_START_SOURCE_PHASES`` (backend/server.py:5675), so a
         # stage that owns none of them cannot go straight into 执行: the
         # task list has to be queued first.  The transition table has the
         # row (``prd_approved -> executing`` and its three siblings), but
