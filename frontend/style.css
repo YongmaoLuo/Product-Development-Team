@@ -1838,9 +1838,9 @@ main#app > .loading {
     border-left: 3px solid var(--success);
 }
 
-/* The panel's three states.  They are three elements, each with a class
-   of its own, so the script can show one of them without the other two
-   saying anything. */
+/* The panel's four states.  They are four elements, each with a class
+   of its own, so the script can show one of them without the other
+   three saying anything. */
 .scheduler-error {
     text-align: center;
     padding: 60px 20px;
@@ -1888,6 +1888,30 @@ main#app > .loading {
 /* The reason the refresh failed, next to the moment of the last good
    read. */
 .scheduler-stale-reason {
+    margin-left: 10px;
+    opacity: 0.85;
+}
+
+/* The reconnect notice: the read never reached the server.  It is not
+   drawn like the stale banner on purpose — that one says the update
+   failed, and this one says the connection was interrupted, which is
+   a fact about the connection and not about the data. */
+.scheduler-reconnect-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    margin-bottom: 16px;
+    background: var(--info-bg);
+    border: 1px solid var(--info);
+    border-radius: var(--radius);
+    font-size: 13px;
+    color: var(--info);
+}
+
+/* The moment of the last good frame, or the failure of the attempt
+   that did not get through. */
+.scheduler-reconnect-detail {
     margin-left: 10px;
     opacity: 0.85;
 }

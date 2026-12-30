@@ -1,4 +1,4 @@
-"""The scheduler panel has three states, and it must be able to say which
+"""The scheduler panel has four states, and it must be able to say which
 one it is in.
 
 Why this gate exists
@@ -12,7 +12,7 @@ the backend was down read 「当前没有计划」 — *there is no plan* — an
 concluded that every plan had finished.  Nothing on the page said
 otherwise, and the truth was the opposite: nobody knew.
 
-So the panel has three states, and they are three different elements:
+So the panel has four states, and they are four different elements:
 
 * **空态** — the read succeeded and it carried no plan.  The operator
   is told so, and offered the way out: 新建计划.
@@ -21,15 +21,23 @@ So the panel has three states, and they are three different elements:
 * **过期态** — the read failed but the panel still holds the last good
   frame.  The frame is kept, and the banner says when it was read, so
   the operator knows it is old instead of guessing.
+* **重连态** — the read never reached the server: the connection was
+  refused or cut.  Nothing was refused, so nothing failed to update —
+  the panel says it is reconnecting and waits for the next read.
 
 The third one is the one a panel is tempted to get wrong: throwing the
 frame away and showing the error instead is *worse* than showing
 nothing, because the frame is the last thing the server said about the
 fleet and the operator is looking at a plan that may be running.
 
+The fourth one is the one a panel is tempted to get wrong in the other
+direction: a backend restart is a connection that was cut, and a panel
+that reads it as a failed update sends the operator looking for a
+fault in their own setup that is not there.
+
 The rule
 --------
-* The three states are three **different elements**, each with a class
+* The four states are four **different elements**, each with a class
   of its own, and exactly one of them is on screen at a time.
 * The empty state is **hidden in the markup**: before any read has
   landed, the panel says nothing at all.  A panel that says 「当前没有
@@ -81,11 +89,12 @@ from test_frontend_scheduler_poll_resilience import _catch_block  # noqa: E402
 from test_scheduler_view_present import _function_body, _source  # noqa: E402
 
 
-#: The panel's three states, each its own element.
+#: The panel's four states, each its own element.
 _STATE_IDS = (
     "scheduler-stale-banner",
     "scheduler-error",
     "scheduler-empty",
+    "scheduler-reconnect-banner",
 )
 
 #: The button in the error state: the operator asks for another read.
@@ -97,18 +106,24 @@ _NEW_PLAN_BUTTON_ID = "scheduler-empty-new-plan"
 #: The element that carries the moment the last good frame was read.
 _STALE_TIME_ID = "scheduler-stale-time"
 
-#: The renderer of each state.  Three renderers, three states: a
+#: The renderer of each state.  Four renderers, four states: a
 #: branch that drew two of them at once would be a branch that cannot
 #: tell the operator which one happened.
 _EMPTY_RENDERER = "renderSchedulerEmptyState"
 _ERROR_RENDERER = "renderSchedulerErrorState"
 _STALE_RENDERER = "renderSchedulerStaleState"
+_RECONNECT_RENDERER = "renderSchedulerReconnectState"
+
+#: The question the failure path asks before it draws a failed update:
+#: did the request reach the server at all?  A failure that never got
+#: through is a reconnect, not a failed update.
+_TRANSPORT_CHECK = "isTransportFailure"
 
 #: The renderer that draws the panel's one list of cards — the success
 #: path's own drawing.
 _CARDS_RENDERER = "renderSchedulerCards"
 
-#: The renderer that shows exactly one of the three states.
+#: The renderer that shows exactly one of the four states.
 _STATE_RENDERER = "renderSchedulerState"
 
 #: The failure path's decision: an error state or a stale banner.
@@ -207,14 +222,14 @@ def test_empty_state_distinct_from_error() -> None:
     html = _source(_INDEX_HTML)
     js = _source(_APP_JS)
 
-    # The three states are three different elements, each with a class
+    # The four states are four different elements, each with a class
     # of its own.
     state_offsets = []
     for state_id in _STATE_IDS:
         attributes = _element_attributes(html, state_id)
         classes = _classes(attributes)
         assert classes, (
-            f"#{state_id} carries no class at all. The three states are "
+            f"#{state_id} carries no class at all. The four states are "
             "told apart by their own class, not by their text."
         )
         state_offsets.append((state_id, classes))
@@ -225,7 +240,7 @@ def test_empty_state_distinct_from_error() -> None:
                 others |= set(other_classes)
         assert set(classes) - others, (
             f"#{state_id} shares every class it carries with another "
-            "state container. The three states have to be told apart by a "
+            "state container. The four states have to be told apart by a "
             "class of their own."
         )
 
@@ -449,7 +464,7 @@ def test_retry_clears_error() -> None:
     has to go — the panel is not broken any more, and a banner that
     outlived its failure is a lie of its own.
 
-    The three states are shown one at a time, and the success path
+    The four states are shown one at a time, and the success path
     asks for a state that is not the error one, so the error cannot
     survive a successful read.
     """
@@ -466,9 +481,9 @@ def test_retry_clears_error() -> None:
         "again. A retry that reads nothing retries nothing."
     )
 
-    # Exactly one of the three states is on screen: each container is
-    # shown only when the state is its own, and the three states are
-    # three different constants.
+    # Exactly one of the four states is on screen: each container is
+    # shown only when the state is its own, and the four states are
+    # four different constants.
     state_body = _function_body(js, _STATE_RENDERER)
     pairs = re.findall(
         r"schedulerToggle\(\s*\$\(\"#([a-z-]+)\"\)\s*,\s*state\s*===\s*"
@@ -476,7 +491,7 @@ def test_retry_clears_error() -> None:
         state_body,
     )
     assert len(pairs) == len(_STATE_IDS), (
-        f"{_STATE_RENDERER}() asks for {len(pairs)} of the three states, "
+        f"{_STATE_RENDERER}() asks for {len(pairs)} of the four states, "
         f"not {len(_STATE_IDS)}. A container that is not asked for is a "
         "container whose showing is up to whatever happened to it last."
     )
@@ -513,3 +528,67 @@ def test_retry_clears_error() -> None:
         f"{_EMPTY_RENDERER}() asks for the error state. A read that "
         "succeeded and carried no plan is not a failed read."
     )
+
+
+def test_a_cut_connection_is_a_reconnect_and_not_a_failed_update() -> None:
+    """A read that never reached the server is drawn as the reconnect state.
+
+    A backend restart is a connection that was refused or cut: the
+    request never came back with a response, so nothing was refused and
+    no update failed.  The panel that says 「数据更新失败」 for that sends
+    the operator looking for a fault that is not there — the server is
+    restarting, and the next read will say so by succeeding.
+
+    So the failure path asks **what answered** before it draws anything:
+    a failure that never got through is the reconnect state, and a
+    failure the server did answer keeps the semantics it always had —
+    the stale banner over the frame it kept, the error state when it
+    has nothing to keep.
+
+    The reconnect state keeps the frame for the same reason the stale
+    banner does: it is the last thing the server said about the fleet,
+    and the operator may be looking at a plan that is running right now.
+    """
+    js = _source(_APP_JS)
+
+    failure_body = _function_body(js, _FAILURE_RENDERER)
+
+    # The failure path asks whether anything answered at all.
+    assert _TRANSPORT_CHECK in failure_body, (
+        f"{_FAILURE_RENDERER}() never asks whether the read reached the "
+        "server. A connection that was cut and a refusal the server "
+        "answered with are different facts, and the panel cannot tell "
+        "them apart without asking."
+    )
+    assert _RECONNECT_RENDERER in failure_body, (
+        f"{_FAILURE_RENDERER}() never reaches {_RECONNECT_RENDERER}(). A "
+        "read that never reached the server has to be drawn as the "
+        "reconnect state, not as a failed update."
+    )
+
+    # The question comes first: the reconnect branch is taken before
+    # the scene is asked, so a cut connection never reaches the stale
+    # banner or the error state at all.
+    transport_at = failure_body.find(_TRANSPORT_CHECK)
+    error_at = failure_body.find(_ERROR_RENDERER)
+    stale_at = failure_body.find(_STALE_RENDERER)
+    assert transport_at < error_at < stale_at, (
+        f"{_FAILURE_RENDERER}() draws the error state at {error_at} and the "
+        f"stale state at {stale_at}, but it only asks about the transport "
+        f"at {transport_at}. The question comes first: a cut connection "
+        "must never be drawn as a failed update."
+    )
+
+    # And the reconnect state keeps the frame.
+    reconnect_body = _function_body(js, _RECONNECT_RENDERER)
+    assert "clearSchedulerPlans" not in reconnect_body, (
+        f"{_RECONNECT_RENDERER}() empties the plan list. The frame the "
+        "panel holds is the last thing the server said about the fleet; "
+        "throwing it away leaves the operator with nothing at all."
+    )
+    assert "SCHEDULER_STATE_RECONNECT" in reconnect_body, (
+        f"{_RECONNECT_RENDERER}() does not ask for the reconnect state. The "
+        "branch that says 「the connection is interrupted」 must say it in "
+        "the reconnect state, and not in one of the others."
+    )
+

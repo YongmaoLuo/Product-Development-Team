@@ -137,7 +137,12 @@ _FAILURE_REVIEW = "failure_review"
 # 必须拿到新文件，`frontend/index.html` 随之把缓存版本号前移到 ``?v=34``。按该 gate
 # 的既定流程把这个版本号再前移一次——不是抄来的：
 # ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=34``。
-_APP_JS_VERSION = 34
+# 2026-12-30（本次，传输层失败不再显示「数据更新失败」）：`frontend/app.js` 又改了
+# （`api()` 在 fetch 边界给传输层失败打标记，失败路径分流到重连态：重启期间不再显示
+# 「数据更新失败」），浏览器必须拿到新文件，`frontend/index.html` 随之把缓存版本号
+# 前移到 ``?v=35``。按该 gate 的既定流程把这个版本号再前移一次——不是抄来的：
+# ``grep 'app.js?v=' frontend/index.html`` 读出 ``?v=35``。
+_APP_JS_VERSION = 35
 
 
 # ---------------------------------------------------------------------------
