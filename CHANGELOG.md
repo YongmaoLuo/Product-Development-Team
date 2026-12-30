@@ -1073,6 +1073,22 @@ and this project adheres to
 
 ### 判定语义变更
 
+- **A cancelled round no longer refuses the dispatch of a task list it never
+  started (`backend/coding_tool.py`).**
+  The operator stopped a plan, and the stop left the round-level cancel flag up.
+  That flag is only cleared by `/start` — and the fast lane has no `/start` — so
+  every later `POST /api/plan/{id}/revise` on the stopped plan was answered
+  **422** (`verification cancelled for plan '…' while vp_dispatch`) for as long as
+  the server process lived. The only way to revise a stopped plan was to restart
+  the server, and that restart tore down every other plan's executor on the way.
+  The flag says "the operator stopped this plan's **verification round**"; the
+  spawn gate read it as "this plan may not dispatch anything", and a task-list
+  generation is not part of any round. So the flag's reach is narrowed to the
+  dispatches of the round it cancelled: the fast lane's `tasks_generation` scene
+  is no longer refused by it, and **every other scene is refused exactly as
+  before** — the verification points, the repair-task generation and the command
+  audit are untouched, and the plan-level stop record (`stop_state`) still
+  refuses **every** dispatch of that plan while a stop is in progress.
 - **A re-ensure that adopted a listener that does not answer now reclaims it
   and starts the service once more (`backend/verification_agent.py`,
   `reensure_preflight_service`, `_reclaim_adopted_listener`,

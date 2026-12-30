@@ -37,6 +37,8 @@ never reads the operator's live ``plans/`` tree or ``state.db``.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -48,6 +50,9 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import server  # noqa: E402
+import stop_state  # noqa: E402
+import verification_cancel  # noqa: E402
+from coding_tool import ClaudeCodingTool  # noqa: E402
 from request_guard import REQUEST_HEADER  # noqa: E402
 from routes import fast_lane as routes_fast_lane  # noqa: E402
 from tasks_generator import SCOPE_ESTIMATE_SYSTEM_INSTRUCTION  # noqa: E402
@@ -59,6 +64,18 @@ client = TestClient(server.app)
 #: The session id the fake tool mints. Fixed, so a test can assert that
 #: the id a revision resumed is the id the import created.
 FAKE_SESSION_ID = "sess-fake-0001"
+
+#: The checkout the real coding tool dispatches from.  A coding tool
+#: cannot be born without a named working root — a root that is not
+#: named runs the child in the backend server's directory instead.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+#: The endpoint the real coding tool dispatches against.  The provider
+#: layer fails closed (a call with no selected provider and no endpoint
+#: of its own is refused), so a tool built here has to name one.  It is
+#: a fixed dummy: the fake ``claude`` on ``PATH`` is what answers.
+_TEST_BASE_URL = "https://test.invalid/anthropic"
+_TEST_AUTH_TOKEN = "test-token"
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +554,241 @@ def test_a_revision_without_feedback_is_refused(plans_root, checkout, monkeypatc
         for problem in response.json()["problems"]
     )
     assert tool.json_calls == []
+
+
+# ---------------------------------------------------------------------------
+# 5 — a plan the operator stopped can still be revised
+# ---------------------------------------------------------------------------
+#
+# 2026-12-30. The stop leaves a round-level cancel flag behind
+# (``verification_cancel``), and the flag is only cleared by ``/start``.
+# The fast lane has no ``/start``, so a stopped plan could never be
+# revised again: every revise was answered 422
+# ("verification cancelled for plan '…' while vp_dispatch") until the
+# server was restarted — and a restart tore down every other plan's
+# executor on the way.
+#
+# The lane's own promise says a revision keeps the plan's directory,
+# phase and execution state, so a stopped plan is a plan a revision is
+# meant to work on.
+#
+# These tests drive the PRODUCTION path — the mounted route, the real
+# generator, and the real ``ClaudeCodingTool`` dispatching to a fake
+# ``claude`` on ``PATH``.  The fake tool the rest of this file uses
+# never reaches the dispatch, so it cannot see the cancellation gate at
+# all.
+
+
+@pytest.fixture
+def cancel_registry():
+    """The two process-global stop registries, emptied around the test.
+
+    Both are process-wide: a flag left up by one test would make the
+    next test's dispatch look cancelled (or stopping) when it is not.
+    """
+    stop_state._reset_for_tests()
+    verification_cancel._reset_for_tests()
+    yield
+    stop_state._reset_for_tests()
+    verification_cancel._reset_for_tests()
+
+
+def _install_fake_claude_cli(tmp_path, monkeypatch, *, first, later):
+    """Put an executable ``claude`` first on ``PATH``.
+
+    The generator asks twice: once for the list, once for the mandatory
+    self-review.  The script answers the first call with the list and
+    every later call with the review — a review that echoes the list
+    back unchanged, which is the idempotent rewrite the generator
+    accepts.
+
+    The launch log is the evidence that a process was created at all:
+    a dispatch refused by the gate never starts the CLI.
+    """
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    launches = tmp_path / "launches.log"
+    launches.write_text("", encoding="utf-8")
+    counter = tmp_path / "calls.txt"
+    first_file = tmp_path / "first.jsonl"
+    later_file = tmp_path / "later.jsonl"
+
+    def _result_line(payload: dict) -> str:
+        return json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "result": json.dumps(payload, ensure_ascii=False),
+            },
+            ensure_ascii=False,
+        ) + "\n"
+
+    first_file.write_text(_result_line(first), encoding="utf-8")
+    later_file.write_text(_result_line(later), encoding="utf-8")
+
+    script = "\n".join([
+        "#!/bin/sh",
+        f"echo launch >> '{launches}'",
+        "sid=''",
+        "prev=''",
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--session-id" ] || [ "$prev" = "--resume" ];'
+        ' then sid="$a"; fi',
+        '  prev="$a"',
+        "done",
+        'if [ -n "$sid" ]; then',
+        ' echo "{\\"type\\":\\"system\\",\\"subtype\\":\\"init\\",'
+        '\\"session_id\\":\\"$sid\\"}"; fi',
+        f"n=$(cat '{counter}' 2>/dev/null || echo 0)",
+        "n=$((n + 1))",
+        f"echo \"$n\" > '{counter}'",
+        'if [ "$n" -le 1 ]; then',
+        f"  cat '{first_file}'",
+        "else",
+        f"  cat '{later_file}'",
+        "fi",
+    ]) + "\n"
+    fake = bindir / "claude"
+    fake.write_text(script, encoding="utf-8")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv(
+        "PATH", str(bindir) + os.pathsep + os.environ.get("PATH", "")
+    )
+    # The provider layer is not what these tests measure.  A
+    # scene-active dispatch resolves its provider chain from the
+    # deployment's routing table, and a deployment without one refuses
+    # the dispatch for a reason that has nothing to do with the
+    # cancellation gate.  ``inherit`` mode steps that layer out of the
+    # way, so what is left is the gate and the generator.
+    monkeypatch.setenv("PDT_PROVIDER_MODE", "inherit")
+    return launches
+
+
+def _launches(log: Path) -> int:
+    """How many times the CLI was started."""
+    return len(log.read_text(encoding="utf-8").split())
+
+
+def _install_real_coding_tool(monkeypatch):
+    """Point ``server.create_coding_tool`` at a REAL coding tool.
+
+    The scene is the one the route asks for — the route's own choice is
+    what makes the dispatch part of the fast lane, so the tool must not
+    be given one the route did not ask for.
+    """
+    asked = {}
+
+    def _factory(**kwargs):
+        asked["scene"] = kwargs.get("scene")
+        return ClaudeCodingTool(
+            cwd=_REPO_ROOT,
+            base_url=_TEST_BASE_URL,
+            auth_token=_TEST_AUTH_TOKEN,
+            scene=kwargs.get("scene"),
+        )
+
+    monkeypatch.setattr(server, "create_coding_tool", _factory)
+    return asked
+
+
+def test_a_stopped_plan_can_be_revised_without_a_server_restart(
+    plans_root, checkout, monkeypatch, tmp_path, cancel_registry,
+):
+    """The operator stopped the plan; the revision still goes through.
+
+    The stop left the round-level cancel flag up, and the flag used to
+    refuse *every* dispatch of that plan — including the fast lane's,
+    which is not part of any round.  The revise was answered 422, and
+    the only way to unblock it was to restart the server.
+
+    So: the flag is up (the stop happened), and the revision answers
+    200 with the plan's task list replaced.
+    """
+    plan_id, _import_tool = _import(
+        [_tasks_payload()], checkout, monkeypatch, title="Fast lane revise"
+    )
+    launches = _install_fake_claude_cli(
+        tmp_path, monkeypatch,
+        first=_revised_payload(),
+        later={"findings": [], "fixed_content": _revised_payload()},
+    )
+    asked = _install_real_coding_tool(monkeypatch)
+
+    # The stop the operator made: the cancel flag is up, and the plan
+    # is parked (the stop record itself is already gone — the stop
+    # finished, which is exactly the state that used to be permanent).
+    verification_cancel.request_cancel(plan_id)
+
+    response = _revise(plan_id, "把测试也拆开，单独一个任务")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["plan_id"] == plan_id
+
+    # The dispatch really went out — the CLI was started, and the list
+    # on disk is the revised one.
+    assert _launches(launches) >= 1, (
+        "the revision answered 200 without dispatching anything — the "
+        "generation never ran"
+    )
+    saved = json.loads(
+        (plans_root / plan_id / "tasks.json").read_text(encoding="utf-8")
+    )
+    assert [row["id"] for row in saved["tasks"]] == ["T1", "T2", "T3"], (
+        "the revised list is not the one on disk — the revision did not "
+        "land"
+    )
+
+    # The route asked for the fast lane's scene, which is what puts the
+    # dispatch outside the cancelled round.
+    assert asked["scene"] == "tasks_generation", (
+        f"the route asked for the scene {asked['scene']!r}, so this "
+        "test did not exercise the fast lane's dispatch"
+    )
+
+
+def test_a_stop_in_progress_still_refuses_the_revision(
+    plans_root, checkout, monkeypatch, tmp_path, cancel_registry,
+):
+    """The negative control: while the stop runs, nothing is dispatched.
+
+    The plan-level stop record is a different fact from the round-level
+    cancel flag, and it is NOT narrowed: the plan's processes are still
+    being shut down, so no dispatch of that plan goes out — not the
+    round's, and not the fast lane's either.
+    """
+    plan_id, _import_tool = _import(
+        [_tasks_payload()], checkout, monkeypatch, title="Fast lane revise"
+    )
+    launches = _install_fake_claude_cli(
+        tmp_path, monkeypatch,
+        first=_revised_payload(),
+        later={"findings": [], "fixed_content": _revised_payload()},
+    )
+    _install_real_coding_tool(monkeypatch)
+
+    stop_state.begin(
+        plan_id,
+        scope=stop_state.SCOPE_VERIFICATION,
+        previous_phase="verification_running",
+        dispatch_baseline=0,
+    )
+    verification_cancel.request_cancel(plan_id)
+
+    response = _revise(plan_id, "把测试也拆开，单独一个任务")
+
+    assert response.status_code == 422, response.text
+    assert "verification cancelled" in response.json()["detail"], response.text
+    assert _launches(launches) == 0, (
+        "a plan that is being stopped got a process — the stop record "
+        "is not narrowed by the scene"
+    )
+    saved = json.loads(
+        (plans_root / plan_id / "tasks.json").read_text(encoding="utf-8")
+    )
+    assert [row["id"] for row in saved["tasks"]] == ["T1", "T2"], (
+        "the refused revision replaced the plan's task list — a "
+        "refused revision changes nothing"
+    )
 
 
 # ---------------------------------------------------------------------------
