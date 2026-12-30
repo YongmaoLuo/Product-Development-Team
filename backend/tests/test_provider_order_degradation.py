@@ -119,7 +119,7 @@ def _stub_api(monkeypatch, *, body=None, exc=None):
 
 
 def test_connection_refused_is_reported_as_api_unreachable(
-    tmp_path, monkeypatch, caplog, real_cc_switch
+    tmp_path, monkeypatch, caplog, real_cc_switch, retry_sleeps
 ):
     """Nothing listening: the service is not running.
 
@@ -145,7 +145,7 @@ def test_connection_refused_is_reported_as_api_unreachable(
 
 
 def test_timeout_is_reported_as_api_unreachable(
-    tmp_path, monkeypatch, caplog, real_cc_switch
+    tmp_path, monkeypatch, caplog, real_cc_switch, retry_sleeps
 ):
     """A CC Switch that accepts the connection and never answers.
 
@@ -343,6 +343,7 @@ def test_the_failure_sentinel_set_is_closed():
     assert all(isinstance(r, str) and r for r in known)
 
     source = inspect.getsource(provider_order._chain_from_api)
+    source += inspect.getsource(provider_order._read_chain_response)
     for line in source.splitlines():
         stripped = line.strip()
         if stripped.startswith("ProviderOrderError("):
