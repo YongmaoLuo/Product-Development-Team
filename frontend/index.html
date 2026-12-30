@@ -8,7 +8,7 @@
     <meta http-equiv="Expires" content="0">
     <title>Spec-Driven Dev System</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%234f46e5'/%3E%3Ctext x='8' y='12' font-size='10' text-anchor='middle' fill='white' font-family='sans-serif'%3ES%3C/text%3E%3C/svg%3E">
-    <link rel="stylesheet" href="style.css?v=23">
+    <link rel="stylesheet" href="style.css?v=24">
 </head>
 <body>
     <div id="app-layout">
@@ -155,19 +155,33 @@
                     <span id="scheduler-action-detail" class="scheduler-action-detail"></span>
                 </div>
 
-                <!-- The panel's three states.  They are three different
-                     elements, not one element with three texts: 「没读到
+                <!-- The panel's four states.  They are four different
+                     elements, not one element with four texts: 「没读到
                      计划」 and 「没有计划」 are different facts, and an
                      operator who reads the first one when the second one
                      happened believes every plan has finished.
 
-                     All three start hidden.  Before the first read has
+                     The fourth one is not a failed read: it is a read
+                     that never reached the server.  The connection was
+                     refused or cut — what a restart looks like from the
+                     browser — so the panel says it is reconnecting
+                     instead of saying that the data update failed.
+
+                     All four start hidden.  Before the first read has
                      landed the panel knows nothing, and a panel that
                      says 「当前没有计划」 before it has read anything is
-                     not reporting a fact — it is making one up. -->
+                     not reporting a fact — it is making one up.
+
+                     It is a div, like the three states around it: the
+                     scheduler view holds no nested section — five sibling
+                     gates read it as "everything up to its first closing
+                     tag", and a nested one would cut the view in half. -->
                 <div id="scheduler-stale-banner" class="scheduler-stale-banner hidden">
                     <p>数据更新失败，最后成功时间 <span id="scheduler-stale-time">—</span><span id="scheduler-stale-reason" class="scheduler-stale-reason"></span></p>
                     <button type="button" id="scheduler-stale-retry" class="btn btn-outline">重试</button>
+                </div>
+                <div id="scheduler-reconnect-banner" class="scheduler-reconnect-banner hidden">
+                    <p>与服务的连接中断，正在自动重连…<span id="scheduler-reconnect-detail" class="scheduler-reconnect-detail"></span></p>
                 </div>
                 <div id="scheduler-error" class="scheduler-error hidden">
                     <p class="scheduler-error-title">调度数据读取失败</p>
@@ -555,6 +569,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=34"></script>
+    <script src="app.js?v=35"></script>
 </body>
 </html>
