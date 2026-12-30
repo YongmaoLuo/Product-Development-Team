@@ -64,7 +64,6 @@ imported without the server's dependency graph.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -402,24 +401,20 @@ def _crash_report_name(plan_dir: Any) -> str:
 def _verification_round(plan_dir: Any) -> int:
     """The verification round the plan is on, or ``0``.
 
-    Read from the plan's own state file. A plan whose file is missing,
-    unreadable, or carries no round is on round ``0`` -- the number is
+    Read through :class:`plan_state.PlanState` -- the reader every other
+    reader of a plan's state goes through -- so the number the hold
+    carries is the number the authoritative store holds, not a second
+    opinion derived from a sidecar file.
+
+    A plan whose state cannot be read is on round ``0``: the number is
     bookkeeping for the hold, and a hold on the wrong round is still a
     hold.
     """
     try:
-        path = Path(plan_dir) / "plan_state.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, TypeError, ValueError):
-        return 0
-    if not isinstance(data, dict):
-        return 0
-    verification = data.get("verification")
-    if not isinstance(verification, dict):
-        return 0
-    try:
-        return int(verification.get("round", 0))
-    except (TypeError, ValueError):
+        from plan_state import PlanState
+
+        return int(PlanState(Path(plan_dir)).get_verification_round())
+    except Exception:  # noqa: BLE001 — a hold on the wrong round is still a hold
         return 0
 
 

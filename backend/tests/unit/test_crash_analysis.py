@@ -102,6 +102,53 @@ def _plan_traceback(project_dir: Path) -> str:
     ])
 
 
+def _seed_verification_round(plan_id: str, round_n: int) -> None:
+    """Put the plan's verification row at ``round_n`` in the throwaway store.
+
+    The round lives in the plan's own state, in the authoritative
+    ``plan_verification`` row, and the plan's routing row is what makes
+    the state readable at all.  The suite's hermetic environment points
+    that store at a scratch database, so this writes nothing an operator
+    would ever read.
+    """
+    from config_paths import resolve_state_db_path
+    from state_machine.db.connection import open as open_db
+    from state_machine.db.schema import migrate
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
+    from tests.fixtures.authority_harness import insert_plan_routing_row
+
+    conn = open_db(resolve_state_db_path())
+    try:
+        migrate(conn)
+        insert_plan_routing_row(
+            conn,
+            plan_id,
+            replace=True,
+            substage=None,
+            current_phase="executing",
+            version=0,
+            completed_phases="[]",
+            review_rounds="{}",
+            flags="{}",
+            verification=json.dumps({
+                "status": "pending",
+                "round": round_n,
+                "max_rounds": 3,
+                "stop_reason": None,
+            }),
+            last_updated="2026-12-30T00:00:00",
+            updated_at="2026-12-30T00:00:00Z",
+        )
+        VerificationRepository(conn).insert(
+            plan_id, "running", round=round_n, max_rounds=3
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 @pytest.fixture
 def dispatched(monkeypatch):
     """Record the dispatches instead of making them.
@@ -427,13 +474,15 @@ def test_no_fix_plan_means_no_hold(tmp_path: Path, monkeypatch) -> None:
 def test_the_hold_carries_the_plans_verification_round(
     tmp_path: Path, dispatched
 ) -> None:
-    """The round the plan is on is the round the hold is recorded against."""
+    """The round the plan is on is the round the hold is recorded against.
+
+    The round comes from the plan's own state, read through the reader
+    every other reader goes through -- not from a sidecar file.
+    """
+    _seed_verification_round("plan-1", 4)
     framework_root = tmp_path / "framework"
-    plan_dir = tmp_path / "plan"
+    plan_dir = tmp_path / "plan-1"
     plan_dir.mkdir()
-    (plan_dir / "plan_state.json").write_text(
-        json.dumps({"verification": {"round": 4}}), encoding="utf-8"
-    )
 
     crash_analysis.route_crash(
         "plan-1",
@@ -450,12 +499,12 @@ def test_the_hold_carries_the_plans_verification_round(
     assert dispatched["hold"][0]["round_no"] == 4
 
 
-def test_a_plan_without_a_state_file_is_held_on_round_zero(
+def test_a_plan_without_state_is_held_on_round_zero(
     tmp_path: Path, dispatched
 ) -> None:
-    """No state file is round zero, not a failed hold."""
+    """No state is round zero, not a failed hold."""
     framework_root = tmp_path / "framework"
-    plan_dir = tmp_path / "plan"
+    plan_dir = tmp_path / "plan-1"
     plan_dir.mkdir()
 
     crash_analysis.route_crash(
