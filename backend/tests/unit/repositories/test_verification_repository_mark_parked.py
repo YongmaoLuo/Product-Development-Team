@@ -86,13 +86,18 @@ def test_mark_parked_keeps_round_and_verdicts(repo):
         max_rounds=5,
         verdicts=[{"seq": 1, "verdict": "fail"}],
     )
+    repo.append_verdict("p1", {"seq": 2, "verdict": "pass"})
 
     repo.mark_parked("p1", reason=PARKED_STATUS)
 
     row = repo.current("p1")
     assert row["round"] == 2
     assert row["max_rounds"] == 5
-    assert row["verdicts"] == [{"seq": 1, "verdict": "fail"}]
+    # 裁决账本已经搬到 ``plan_verdict_ledger``：停放只改状态，不许动账本。
+    assert repo.verdicts("p1") == [
+        {"seq": 1, "verdict": "fail"},
+        {"seq": 2, "verdict": "pass"},
+    ]
     assert row["results"] is None
 
 

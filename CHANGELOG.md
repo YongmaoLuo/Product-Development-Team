@@ -362,6 +362,29 @@ and this project adheres to
 
 ### Fixed
 
+- **The verdict history lives in its own table now, so an append no longer
+  rewrites the whole thing under the write lock
+  (`backend/state_machine/db/schema.py`,
+  `backend/state_machine/repositories/verification_repository.py`).**
+  `plan_verification.verdicts` was one JSON array per plan, only ever appended
+  to: the busiest production plan carried 24.35 MB in that single column (2 705
+  verdicts for 133 verification points). Every append read the whole column,
+  decoded it, appended one dict and re-encoded the whole thing inside
+  SQLite's write lock — and every read paid that decode again.
+  **The ledger (`plan_verdict_ledger`) holds the same facts one row per
+  verdict.** The verdict dict is kept whole in `verdict_json`, and the fields a
+  reader filters on (`vp_id` / `status` / `round` / `recorded_at`) are lifted
+  out for the index. Schema v8 moves every legacy column into the ledger once
+  — the list shape and the older `{vp_id: verdict}` map shape alike — and the
+  move is idempotent; `updated_at` is left alone.
+  **What it buys.** `append_verdict` is one INSERT instead of a 24 MB
+  re-encode, and "every VP's latest verdict" is an index scan instead of a
+  decode of the whole history. Measured on a copy of the production snapshot,
+  the append drops from 0.59–1.31 s to 0.005 s, and
+  `GET /api/verification/{id}/progress` from 0.40 s to 0.26 s.
+  **Nothing in the response changed** — same fields, same published OpenAPI
+  shape.
+
 - **A re-ensure that adopted a listener that does not answer now takes the
   port back and starts the service once more
   (`backend/verification_agent.py`).**

@@ -801,7 +801,14 @@ def _seed_verification_row(
 def _read_verification_row(db_path: Path) -> Dict[str, Any]:
     conn = open_db(db_path)
     try:
-        return dict(VerificationRepository(conn).current(PLAN_ID) or {})
+        repo = VerificationRepository(conn)
+        row = dict(repo.current(PLAN_ID) or {})
+        # 裁决账本已经搬到 ``plan_verdict_ledger``（一行一条裁决），
+        # ``plan_verification.verdicts`` 这一列不再存历史。测试断言的
+        # 是"这一轮收过的裁决还在不在"，所以这里从账本把完整历史取回
+        # 放在同一个键上——列的位置换了，断言的语义不变。
+        row["verdicts"] = repo.verdicts(PLAN_ID)
+        return row
     finally:
         conn.close()
 

@@ -265,6 +265,24 @@
 
 ### 修复
 
+- **裁决历史搬进自己的表了 —— 追加一条不再在写锁里把整份历史重写一遍
+  （`backend/state_machine/db/schema.py`、
+  `backend/state_machine/repositories/verification_repository.py`）。**
+  `plan_verification.verdicts` 一直是每个计划一个 JSON 数组，只增不减：最忙的那个
+  生产计划在这一个列里装着 24.35 MB（2 705 条裁决，只对应 133 个验证点）。每次追加
+  都要把整列读出来、解码、追加一条、再把整份重新编码写回去，全程持着 SQLite 的写锁
+  —— 而每一次读也要再付一次解码。
+  **账本（`plan_verdict_ledger`）把同样的事实一行一条地存着。** 整条裁决原样留在
+  `verdict_json` 里，读的时候要过滤的字段（`vp_id` / `status` / `round` /
+  `recorded_at`）单独提出来做索引。schema v8 把每一列旧内容一次性搬进账本 ——
+  列表形状和更早的 `{vp_id: 裁决}` 映射形状都接 —— 而且搬一次就好；`updated_at`
+  一点不动。
+  **换来的是什么。** `append_verdict` 变成一条 INSERT，而不是 24 MB 的重新编码；
+  「每个验证点最新一条裁决」变成一次索引扫描，而不是解一遍整段历史。在生产快照的
+  副本上实测：追加从 0.59–1.31 s 降到 0.005 s，`GET /api/verification/{id}/progress`
+  从 0.40 s 降到 0.26 s。
+  **响应一个字都没变** —— 字段一样，公开的 OpenAPI 形状一样。
+
 - **一次「领养」了不响应的监听进程的 re-ensure，现在会把端口收回来并重新起一次服务
   （`backend/verification_agent.py`）。**
   2026-12-30，一个生产计划（2026-12-14 那个）连着四轮验证失败，

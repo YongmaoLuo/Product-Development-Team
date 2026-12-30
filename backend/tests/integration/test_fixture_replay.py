@@ -742,7 +742,9 @@ def _replay_in(
                 "counts": _same_failure_counts(plan_dir),
             })
         obsolete, replacements = _obsolete_and_replacements(plan_dir)
-        verdicts = (repo.current(plan_id) or {}).get("verdicts") or []
+        # 2026-12-30: 裁决账本搬到 ``plan_verdict_ledger`` 之后，
+        # ``plan_verification.verdicts`` 这一列不再存历史。
+        verdicts = repo.verdicts(plan_id)
     finally:
         conn.close()
 

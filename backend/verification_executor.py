@@ -655,6 +655,10 @@ REUSE_REASON_LINEAGE_UNRELATED = "lineage_unrelated_history"
 #: 本轮那一个桶），跨轮复用永远是 0。
 ALL_VERDICTS_SUMMARY_KEY = "all_verdicts"
 
+#: 「这一行还没读」的记号 —— 与「读过了、这一行没有」区分开。
+#: ``None`` 是一个合法答案（没有行），所以不能拿它当「没给」。
+_UNREAD_ROW = object()
+
 #: 裁决里带"它负责哪一片"（``covers_paths``）的字段名。
 #:
 #: 范围是**框架**从任务声明派生的（见
@@ -2348,7 +2352,11 @@ class VerificationExecutor(BaseExecutor):
                 # 2026-12-20（缺陷 2）：还要把**跨轮历史**接住 ——
                 # ``summary`` 的 ``verdicts`` 只是本轮视图，历史那一份在
                 # ``all_verdicts`` 里（见 :meth:`_loaded_verdict_entries`）。
-                loaded = self._loaded_verdict_entries(row)
+                #
+                # 2026-12-30：裁决住在**账本**里（``plan_verdict_ledger``），
+                # 旧的 ``verdicts`` 列从 v8 起是空的 —— 装载必须走账本，
+                # 否则执行器装不到任何结论，轮次作用域与跨轮复用一起空掉。
+                loaded = self._verdict_entries_from_store(row)
                 # 2026-11-05: 轮次作用域 —— 折叠成 ``{vp_id: v}`` 会把先写
                 # 的那条弄丢，于是同一个 VP 在两轮各有一条结论时，分不出
                 # 哪条属于哪一轮。``_adopt_loaded_verdicts`` 两份表一起建：
@@ -3660,6 +3668,40 @@ class VerificationExecutor(BaseExecutor):
         entries.extend(verdict_entries(row.get("verdicts")))
         return entries
 
+    def _verdict_entries_from_store(
+        self, row: Any = _UNREAD_ROW,
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        """持久化存储里的裁决 → ``(vp_id, 裁决)`` 序列。
+
+        2026-12-30：状态库那一侧的裁决住在**账本**里
+        （``plan_verdict_ledger``，一行一条，跨轮都在），旧的
+        ``plan_verification.verdicts`` 列从 v8 起是空的 —— 只读它，
+        执行器就装不到任何结论：轮次作用域表空掉，跨轮复用判据也空掉
+        （那是 2026-12-20 缺陷 2 的老路）。
+
+        账本里没有这个方法的仓库（worker 侧的事实仓库）走 ``summary()``：
+        它的 ``all_verdicts`` 才是它的跨轮历史。
+
+        ``row`` 是调用方**已经读过**的那一行（``_load_or_init_state``
+        不想把同一行再读一遍）；不给就自己读。
+        """
+        if self.verif_repo is None:
+            return []
+        ledger = getattr(self.verif_repo, "verdicts", None)
+        if callable(ledger):
+            try:
+                stored = ledger(self.plan_id)
+            except Exception:  # noqa: BLE001 - 存储读不到不是致命的
+                stored = None
+            if stored:
+                return verdict_entries(stored)
+        if row is _UNREAD_ROW:
+            try:
+                row = self.verif_repo.summary(self.plan_id)
+            except Exception:  # noqa: BLE001 - 存储读不到不是致命的
+                row = None
+        return self._loaded_verdict_entries(row)
+
     def _stored_verdicts(self) -> List[Tuple[str, Dict[str, Any]]]:
         """持久化存储里的裁决 → ``(vp_id, 裁决)`` 序列（**含跨轮历史**）。
 
@@ -3684,19 +3726,7 @@ class VerificationExecutor(BaseExecutor):
         （``all_verdicts`` 才是它的跨轮历史）。
         """
         if self.verif_repo is not None:
-            ledger = getattr(self.verif_repo, "verdicts", None)
-            if callable(ledger):
-                try:
-                    stored = ledger(self.plan_id)
-                except Exception:  # noqa: BLE001 - 存储读不到不是致命的
-                    stored = None
-                if stored:
-                    return verdict_entries(stored)
-            try:
-                row = self.verif_repo.summary(self.plan_id)
-            except Exception:  # noqa: BLE001 - 存储读不到不是致命的
-                row = None
-            return self._loaded_verdict_entries(row)
+            return self._verdict_entries_from_store()
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):

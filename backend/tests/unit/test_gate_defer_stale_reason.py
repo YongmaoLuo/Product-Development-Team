@@ -312,8 +312,10 @@ def test_a_deferral_reason_never_names_a_verdict_the_executor_cannot_see(
             "reasons": ["重试通过"],
             "evidence": {},
         })
+        # 2026-12-30：裁决住在账本里（``plan_verdict_ledger``），旧的
+        # ``verdicts`` 列从 v8 起是空的。
         stored = [
-            v for v in (repo.summary(_PLAN_ID) or {}).get("verdicts", [])
+            v for v in repo.verdicts(_PLAN_ID)
             if isinstance(v, dict) and v.get("vp_id") == "VP-001"
         ]
         assert stored and stored[-1].get("status") == "PASSED", (

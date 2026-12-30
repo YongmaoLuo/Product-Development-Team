@@ -183,6 +183,20 @@ def _row(db_path: Path) -> Dict[str, Any]:
         conn.close()
 
 
+def _verdicts(db_path: Path) -> List[Dict[str, Any]]:
+    """The plan's verdicts, read from the ledger.
+
+    2026-12-30: the verdicts live in ``plan_verdict_ledger`` (one row
+    per verdict); the legacy ``plan_verification.verdicts`` column is
+    empty from v8 on.
+    """
+    conn = open_db(db_path)
+    try:
+        return list(VerificationRepository(conn).verdicts(PLAN_ID))
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # 1. The live pump applies facts while the worker is alive
 # ---------------------------------------------------------------------------
@@ -214,13 +228,13 @@ def test_the_live_pump_applies_facts_while_the_worker_is_alive(
         "not the child"
     )
 
-    row = _row(db_path)
-    assert len(row["verdicts"]) == 1, (
+    verdicts = _verdicts(db_path)
+    assert len(verdicts) == 1, (
         "the verdict must be in the database while the round is still "
-        f"running — got {row['verdicts']!r}"
+        f"running — got {verdicts!r}"
     )
-    assert row["verdicts"][0]["vp_id"] == "VP-001"
-    progress = row["progress_state"]
+    assert verdicts[0]["vp_id"] == "VP-001"
+    progress = _row(db_path)["progress_state"]
     assert isinstance(progress, dict) and progress, (
         f"the progress view must be there too — got {progress!r}"
     )
@@ -246,7 +260,7 @@ def test_the_live_pump_writes_no_duplicate_verdict_after_the_exit(
     routes_verification.wait_verification_worker(
         handle, budget_seconds=0.2, pump_interval_seconds=0.0,
     )
-    assert len(_row(db_path)["verdicts"]) == 1
+    assert len(_verdicts(db_path)) == 1
 
     # The child writes one more verdict and exits; the parent pumps again.
     _verdict_fact(plan_dir, 2, "VP-002")
@@ -265,7 +279,7 @@ def test_the_live_pump_writes_no_duplicate_verdict_after_the_exit(
         f"pump — got {applied}"
     )
     assert last_seq == 2
-    verdicts = _row(db_path)["verdicts"]
+    verdicts = _verdicts(db_path)
     assert [v["vp_id"] for v in verdicts] == ["VP-001", "VP-002"], (
         f"each verdict must be applied exactly once — got {verdicts!r}"
     )
@@ -351,7 +365,7 @@ def test_the_live_pump_reads_only_what_arrived(tmp_path: Path, monkeypatch) -> N
     assert applied == 1, "only the new fact is applied"
     assert last_seq == 2
     assert new_offset == (plan_dir / executor_facts.FACTS_FILENAME).stat().st_size
-    assert [v["vp_id"] for v in _row(db_path)["verdicts"]] == ["VP-001", "VP-002"]
+    assert [v["vp_id"] for v in _verdicts(db_path)] == ["VP-001", "VP-002"]
 
 
 # ---------------------------------------------------------------------------
@@ -525,7 +539,7 @@ def test_the_reap_resumes_from_the_sidecar_when_the_handle_is_gone(
     routes_verification.wait_verification_worker(
         handle, budget_seconds=0.2, pump_interval_seconds=0.0,
     )
-    assert len(_row(db_path)["verdicts"]) == 1
+    assert len(_verdicts(db_path)) == 1
 
     # The parent restarts: the handle is gone, the routing cursor knows
     # nothing, but the sidecar does.
@@ -572,7 +586,7 @@ def test_the_reap_resumes_from_the_sidecar_when_the_handle_is_gone(
         "the reaper must resume from the sidecar's cursor — otherwise the "
         f"verdict is applied a second time (after_seq={seen!r})"
     )
-    assert [v["vp_id"] for v in _row(db_path)["verdicts"]] == ["VP-001"], (
+    assert [v["vp_id"] for v in _verdicts(db_path)] == ["VP-001"], (
         "the verdict must be applied exactly once across the restart"
     )
 

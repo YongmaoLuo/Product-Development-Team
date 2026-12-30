@@ -196,11 +196,16 @@ def _drive_verification_worker(
             # there are exactly ``i+1`` entries. Cumulative
             # accumulation across rounds is asserted here per round;
             # the outer test body asserts the final-round snapshot.
-            assert len(cur["verdicts"]) == i + 1, (
+            #
+            # 2026-12-30: 裁决账本搬到 ``plan_verdict_ledger`` 之后，
+            # ``plan_verification.verdicts`` 这一列不再存历史，完整历史
+            # 走 ``repo.verdicts()``。
+            stored = vrepo.verdicts(plan_id)
+            assert len(stored) == i + 1, (
                 "verdicts must accumulate across rounds (init_round "
                 "preserves them for the resume path); after round %d "
                 "expected %d entries, got %d: %r"
-                % (i + 1, i + 1, len(cur["verdicts"]), cur["verdicts"])
+                % (i + 1, i + 1, len(stored), stored)
             )
     except BaseException as exc:  # noqa: BLE001
         errors.append(exc)

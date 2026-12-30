@@ -134,21 +134,28 @@ def _open_repo(plan_id: str, *, db_path: Optional[Path] = None):
 
 
 def _stored_verdicts(plan_id: str) -> List[Dict[str, Any]]:
-    """把裁决表从 DB 里读回来（证明它真的落库了，不只是内存里的字典）。"""
+    """把裁决表从 DB 里读回来（证明它真的落库了，不只是内存里的字典）。
+
+    2026-12-30：裁决住在 ``plan_verdict_ledger``（一行一条裁决），
+    ``plan_verification.verdicts`` 那一列从 v8 起是空的 —— 读账本。
+    """
     import server
     from state_machine.db.connection import open as open_db
+    from state_machine.repositories.verification_repository import (
+        VerificationRepository,
+    )
 
     conn = open_db(server._state_db_path(None))
     try:
+        repo = VerificationRepository(conn)
         row = conn.execute(
-            "SELECT verdicts FROM plan_verification WHERE plan_id = ?",
+            "SELECT 1 FROM plan_verification WHERE plan_id = ?",
             (plan_id,),
         ).fetchone()
+        assert row is not None, "the plan_verification row must exist"
+        return list(repo.verdicts(plan_id))
     finally:
         conn.close()
-    assert row is not None, "the plan_verification row must exist"
-    raw = row[0]
-    return json.loads(raw) if raw else []
 
 
 def _write_plan(plan_dir: Path, *, plan_id: str, vps: List[Dict[str, Any]]) -> None:

@@ -442,7 +442,7 @@ def test_confirm_obsoletes_and_replaces(
 
     # (2) The verdict store: the OBSOLETE verdict is the last one, and it
     # names the point, the class and the replacement.
-    verdicts = verif_repo.current("test-plan")["verdicts"]
+    verdicts = verif_repo.verdicts("test-plan")
     assert len(verdicts) == 1, (
         "the round's only verdict is the OBSOLETE one — nothing else "
         "claimed anything about this point"
@@ -510,7 +510,7 @@ def test_weaker_method_rejected(
 
     # No OBSOLETE verdict either — the plan says nothing, so the verdict
     # store must say nothing.
-    verdicts = verif_repo.current("test-plan")["verdicts"]
+    verdicts = verif_repo.verdicts("test-plan")
     assert not [v for v in verdicts if v.get("vp_id") == VP_ID], (
         "a refused replacement must not record an OBSOLETE verdict"
     )
@@ -577,7 +577,7 @@ def test_persist_failure_no_obsolete_verdict(
         "failure is not what this test exercises"
     )
 
-    verdicts = verif_repo.current("test-plan")["verdicts"]
+    verdicts = verif_repo.verdicts("test-plan")
     assert not [v for v in verdicts if v.get("vp_id") == VP_ID], (
         "a replacement that was not persisted must not record an OBSOLETE "
         "verdict"
@@ -657,7 +657,7 @@ def test_triage_exception_never_obsoletes(
     assert not [vp for vp in by_id.values() if vp.get("replacement_for")]
 
     # And nothing is claimed about it either.
-    verdicts = verif_repo.current("test-plan")["verdicts"]
+    verdicts = verif_repo.verdicts("test-plan")
     assert not [v for v in verdicts if v.get("vp_id") == VP_ID], (
         "a malfunctioning triage must not record an OBSOLETE verdict"
     )
@@ -742,7 +742,7 @@ def test_persist_failure_is_audited(
         "a failed write must not mark the criterion obsolete"
     )
     assert not [vp for vp in by_id.values() if vp.get("replacement_for")]
-    verdicts = verif_repo.current("test-plan")["verdicts"]
+    verdicts = verif_repo.verdicts("test-plan")
     assert not [v for v in verdicts if v.get("vp_id") == VP_ID], (
         "a failed write must not record an OBSOLETE verdict"
     )

@@ -776,7 +776,9 @@ def test_chain3_quota_wait_sec_roundtrip(state_db, plan_dir):
     assert row["round"] == QUOTA_ROUND, (
         "the park must not move the round — it resumes in place"
     )
-    assert row["verdicts"] == seeded_verdicts, (
+    assert VerificationRepository(state_db).verdicts(
+        QUOTA_VERIFICATION_PLAN_ID
+    ) == seeded_verdicts, (
         "the verdicts the round already collected must survive the park"
     )
     reason = row.get("verification_stop_reason") or ""
@@ -1115,7 +1117,9 @@ def test_chain5_cross_round_reuse_nonzero(state_db, plan_dir):
     )
     row = VerificationRepository(state_db).current(REUSE_PLAN_ID)
     assert row is not None, "the plan must have a verification row"
-    stored = row["verdicts"]
+    # 2026-12-30: 裁决账本搬到 ``plan_verdict_ledger`` 之后，这一列
+    # 不再存历史，完整历史走 ``repo.verdicts()``（账本空时回退旧列）。
+    stored = VerificationRepository(state_db).verdicts(REUSE_PLAN_ID)
     assert len(stored) == 2, (
         f"the previous round's conclusions must be in the row (got {stored!r})"
     )

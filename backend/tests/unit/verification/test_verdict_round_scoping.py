@@ -141,10 +141,12 @@ def _db(tmp_path: Path, round_n: int) -> Any:
 
 
 def _stored(repo: Any) -> List[Dict[str, Any]]:
-    """状态库里那条 ``verdicts`` 列表（append-only 的原始形状）。"""
-    row = repo.summary(PLAN_ID) or {}
-    raw = row.get("verdicts") or []
-    return list(raw) if isinstance(raw, list) else []
+    """状态库里的裁决账本（append-only 的原始形状）。
+
+    2026-12-30：裁决住在 ``plan_verdict_ledger``（一行一条），旧的
+    ``plan_verification.verdicts`` 列从 v8 起是空的 —— 读账本。
+    """
+    return list(repo.verdicts(PLAN_ID))
 
 
 # ---------------------------------------------------------------------------
