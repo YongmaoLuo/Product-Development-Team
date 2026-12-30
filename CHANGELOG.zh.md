@@ -2887,6 +2887,21 @@
   与执行侧的 stop 对同一个计划不再给出不同答案。轮次用的工具名也改走轮次记录所在的那条
   读法，于是这一轮不再拿着一个默认工具，去跑它本该跟的那一轮。
 
+- **新的一轮不再因为旧一轮的日志旧而被判为 stale
+  （`backend/verification_loop.py`、`backend/routes/verification.py`、
+  `backend/server.py`）。**
+  watchdog 原来拿「这个计划目录里最新的那个文件有多旧」当本轮的静默时长 —— 而计划
+  目录是**这个计划跑过的每一轮**共用的。2026-12-30，一轮已经跑了 82 秒的验证被写成
+  `verification_log_stale`，死亡序列顺手判死了八个验证点：读到的全是**上一轮**的日志，
+  那是三天前的。
+
+  **这条阶梯量的是这一轮，不是这个计划的目录。** 只有本轮开始之后写下的文件才算这一轮
+  的产出；本轮还没写出任何一份时，就从本轮自己的开始时刻算（82 秒的静默，不是 63 小时
+  的静默）。分诊用的「在飞的验证点」也只从本轮日志里读，于是上一轮那条没有配对的
+  `vp_start` 不再被当成在飞的活，也不再被点名杀掉。轮次的起点改由一个 helper 读，启动
+  宽限期这道守卫与 stale 阶梯从此不可能对「本轮从什么时候开始」各说各话；轮次活跃度
+  的读者多了一个可选的下限，进度端点与卡片都不传这个下限，行为逐字节不变。
+
 ### 临时产物回收
 
 - **验证链路不再永远地堆临时产物（`backend/verification_tree_guard.py`、
@@ -3340,11 +3355,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3517`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3536`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3619`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3638`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
