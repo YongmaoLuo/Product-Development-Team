@@ -911,13 +911,13 @@
             "source": {
               "anchor": "def _read_dynamic_provider_limits",
               "file": "backend/server.py",
-              "line": 8659
+              "line": 8677
             },
             "unit": "",
             "value": "按 provider 配置"
           }
         ],
-        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8589，8640 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
+        "note": "全局上限读自环境变量 MAX_PARALLEL_TASKS（backend/provider_concurrency.py:64，272 行读取）；每 provider 的实际上限优先取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8607，8658 行组装成 PROVIDER_LIMITS），读不到才回退 PROVIDER_LIMITS 环境变量（backend/provider_concurrency.py:65，286 行读取）或默认 5。任务图分层与文件冲突微层决定这一轮实际并发多少，provider 槽位决定它最多能并发多少。",
         "scope": "每计划 · 执行"
       },
       {
@@ -973,7 +973,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:8589（8626、8640 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:8607（8644、8658 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -1876,7 +1876,7 @@
         "value": "refresh_config → read_state → reconcile_queue → reconcile_capacity → converge → fill → execute → record"
       },
       {
-        "label": "允许开始执行的源相位（server.py:6357）",
+        "label": "允许开始执行的源相位（server.py:6375）",
         "value": "queued / failed / stopped / verification_failed / verification_loop_stopped / completed / verification_passed / waiting_for_quota"
       }
     ],
@@ -2252,7 +2252,7 @@
   ],
   "structural_nodes": [
     {
-      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2454）。",
+      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2504）。",
       "facts": [],
       "file": "backend/agent.py",
       "id": "exec-taskgraph",
@@ -2261,16 +2261,16 @@
       "stage": "execution"
     },
     {
-      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2209），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2195），因此哨兵任务之间不冲突，可以并行。冲突图只对还没终态的任务建——已终态的任务不会再被调度，它的声明却会把整层连成一个连通分量，把本可并行的任务串成一条链；外层的依赖拓扑仍然按全量任务解析，所以指向已完成任务的 `depends_on` 不会悬空。",
+      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2259），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2245），因此哨兵任务之间不冲突，可以并行。冲突图只对还没终态的任务建——已终态的任务不会再被调度，它的声明却会把整层连成一个连通分量，把本可并行的任务串成一条链；外层的依赖拓扑仍然按全量任务解析，所以指向已完成任务的 `depends_on` 不会悬空。",
       "facts": [],
       "file": "backend/agent.py",
       "id": "exec-micro",
       "label": "文件冲突微层",
-      "line": 2078,
+      "line": 2128,
       "stage": "execution"
     },
     {
-      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8309）。",
+      "desc": "微层里的任务由 provider 槽池并发跑：全局上限默认 5（backend/provider_concurrency.py:52，未设置 MAX_PARALLEL_TASKS 时），每 provider 上限默认 5（backend/provider_concurrency.py:60，未配置时）。两层上限互相独立，可以分别调；每 provider 的实际上限取 CC Switch 里该 provider 的 max_concurrency（backend/server.py:8327）。",
       "facts": [
         {
           "label": "全局上限 · MAX_PARALLEL_TASKS 未设置时的默认",
@@ -2284,7 +2284,7 @@
         },
         {
           "label": "每 provider 实际上限 · CC Switch 的 max_concurrency",
-          "source": "backend/server.py:8589（8626、8640 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
+          "source": "backend/server.py:8607（8644、8658 行组装）；读不到才回退 PROVIDER_LIMITS（backend/provider_concurrency.py:65，286 行读取）或默认 5（backend/provider_concurrency.py:60）",
           "value": "按 provider 配置"
         }
       ],
@@ -2295,7 +2295,7 @@
       "stage": "execution"
     },
     {
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:9985）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:10035）。",
       "facts": [
         {
           "label": "权威判据",
@@ -2306,7 +2306,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 11721,
+      "line": 11771,
       "stage": "execution"
     },
     {
@@ -2330,7 +2330,7 @@
       "stage": "execution"
     },
     {
-      "desc": "一轮 = 验证子机跑完的一整轮验证点：自动循环按 `for round_num in range(start_round, max_rounds + 1)` 逐轮推进（backend/verification_loop.py:16215）。每轮的顺序是「先拿计划级轮次租约 → 轮首预检 → 预检放行才写轮次号 → 派发验证点」：被预检拒绝的一轮没有轮次号、没有 worker，也没有花掉轮次预算（backend/verification_loop.py:12699、backend/verification_loop.py:12730、backend/verification_loop.py:12741）；它也不留下轮次实例 —— 空壳实例会让下一轮把「上一轮」读成空桶，真正跑过的那一轮被挡住（backend/verification_loop.py:12714）。轮数上限默认 4 轮（backend/server.py:963），单计划可在 /start 传 max_rounds 覆盖。",
+      "desc": "一轮 = 验证子机跑完的一整轮验证点：自动循环按 `for round_num in range(start_round, max_rounds + 1)` 逐轮推进（backend/verification_loop.py:16310）。每轮的顺序是「先拿计划级轮次租约 → 轮首预检 → 预检放行才写轮次号 → 派发验证点」：被预检拒绝的一轮没有轮次号、没有 worker，也没有花掉轮次预算（backend/verification_loop.py:12794、backend/verification_loop.py:12825、backend/verification_loop.py:12836）；它也不留下轮次实例 —— 空壳实例会让下一轮把「上一轮」读成空桶，真正跑过的那一轮被挡住（backend/verification_loop.py:12809）。轮数上限默认 4 轮（backend/server.py:963），单计划可在 /start 传 max_rounds 覆盖。",
       "facts": [
         {
           "label": "默认轮数上限 · 单计划可在 /start 传 max_rounds 覆盖（backend/server.py:4153-4162），4 只是默认",
@@ -2341,7 +2341,7 @@
       "file": "backend/verification_loop.py",
       "id": "ver-round",
       "label": "验证轮次",
-      "line": 16215,
+      "line": 16310,
       "stage": "verification"
     },
     {
@@ -2394,12 +2394,12 @@
       "stage": "verification"
     },
     {
-      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:10121），交给修复执行器跑完后回到执行轮，再重跑验证。",
+      "desc": "验证失败生成 RP-* 修复任务（backend/verification_loop.py:10216），交给修复执行器跑完后回到执行轮，再重跑验证。",
       "facts": [],
       "file": "backend/verification_loop.py",
       "id": "ver-repair",
       "label": "修复回流",
-      "line": 10248,
+      "line": 10343,
       "stage": "verification"
     }
   ],

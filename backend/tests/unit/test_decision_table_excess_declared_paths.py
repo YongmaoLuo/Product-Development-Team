@@ -36,6 +36,13 @@ there:
   PDT's own state, lock files and log files belong to the runtime, not
   to the task's deliverable: flagging them would make the gate fire on
   the runtime's own bookkeeping;
+* ``tool-caches-ignored`` — and so do the tools' own caches: the
+  byte-compiled modules and the test/lint tool caches that a
+  repository without a ``.gitignore`` lists as untracked files.  A task
+  that merely *ran* the test suite was failed for having run it;
+* ``an-undeclared-source-file-is-still-excess`` — the caches are an
+  exception, not an amnesty: a source file nobody declared is still an
+  undeclared write;
 * ``duplicates-collapsed-sorted`` — one file written three ways is one
   path, and the answer comes back in a fixed order;
 * ``windows-separator-matches-the-declaration`` — a path that came back
@@ -158,6 +165,29 @@ CASES = [
             ["a.py"],
         ),
         expected=[],
+    ),
+    Case(
+        id="tool-caches-ignored",
+        inputs=(
+            [
+                "pipeline/__pycache__/__init__.cpython-311.pyc",
+                "tests/unit/__pycache__/test_x.cpython-311-pytest-9.0.3.pyc",
+                ".pytest_cache/v/cache/lastfailed",
+                "backend/.ruff_cache/0.1.0/manifest.json",
+                ".mypy_cache/3.11/builtins.data.json",
+                ".benchmarks/results.json",
+            ],
+            ["a.py"],
+        ),
+        expected=[],
+    ),
+    Case(
+        id="an-undeclared-source-file-is-still-excess",
+        inputs=(
+            ["pipeline/cameras.py", "pipeline/__pycache__/cameras.cpython-311.pyc"],
+            ["a.py"],
+        ),
+        expected=["pipeline/cameras.py"],
     ),
     Case(
         id="duplicates-collapsed-sorted",

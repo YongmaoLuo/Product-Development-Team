@@ -405,6 +405,22 @@ and this project adheres to
     the pid and the signal.
   A re-ensure that ends in failure still says what the first attempt said
   **and** what the second one said.
+- **A fast-lane import now estimates its file scope, and Python's own
+  caches stop counting as undeclared writes (`backend/tasks_generator.py`,
+  `backend/agent.py`).**
+  `POST /api/plan/import` skipped the file-scope estimate the generated
+  lane runs first, so a fast-lane task list was written under no scope
+  map at all: its `files_to_modify` was never checked against one, and
+  the model was never told that the files a task *produces* (renders,
+  exported models, reports, new test files) belong in `files_to_modify`.
+  The import door now asks the same estimate and carries the same rules;
+  `scopes=None` keeps the prompt byte-for-byte what it was. The estimate
+  and the constraint now say that runtime-created outputs belong in
+  `files_to_modify` (a directory claim is allowed). And the
+  undeclared-write gate now counts `__pycache__/`, `.pytest_cache/`,
+  `.benchmarks/`, `.mypy_cache/`, `.ruff_cache/` path segments and
+  `.pyc`/`.pyo` suffixes as runtime artifacts — running the test suite
+  is not a task writing files.
 
 - **The scheduler panel no longer contradicts itself
   (`backend/server.py`, `backend/routes/scheduler.py`,
@@ -4248,6 +4264,27 @@ and this project adheres to
   sentinel still conflicts with nothing; a directory claim still covers the
   subtree it names.
 
+- **A fresh round is no longer written off as stale because an older round's logs
+  are old (`backend/verification_loop.py`, `backend/routes/verification.py`,
+  `backend/server.py`).**
+  The watchdog measured 「how long has this round been silent?」 against the
+  newest file in the plan directory — and a plan directory is shared by every
+  round the plan ever ran. On 2026-12-30 a round that had been running for 82
+  seconds was written off with `verification_log_stale`, and the death sequence
+  killed eight verification points with it: all of it was read from the
+  *previous* round's log, three days old.
+
+  **The ladder measures this round, not the plan's directory.** Only files
+  written at or after the round's own start count as this round's output, and
+  a round that has written none of them yet is measured from its own start (82
+  seconds of silence, not 63 hours of it). The triage's 「verification points in
+  flight」 come from this round's log only, so an earlier round's unpaired
+  `vp_start` is no longer read as work in flight — nor killed by name. The
+  round's start is read through one helper, so the startup-grace guard and the
+  staleness ladder cannot disagree about it; the round-activity readers take an
+  optional floor, and the progress endpoint and the cards pass nothing and
+  keep their behaviour byte for byte.
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever
@@ -4861,10 +4898,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3517`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3536`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3619`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3638`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

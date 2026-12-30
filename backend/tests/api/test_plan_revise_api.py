@@ -50,6 +50,7 @@ if str(_BACKEND_DIR) not in sys.path:
 import server  # noqa: E402
 from request_guard import REQUEST_HEADER  # noqa: E402
 from routes import fast_lane as routes_fast_lane  # noqa: E402
+from tasks_generator import SCOPE_ESTIMATE_SYSTEM_INSTRUCTION  # noqa: E402
 
 
 client = TestClient(server.app)
@@ -114,6 +115,17 @@ class FakeCodingTool:
             "system_instruction": system_instruction,
         })
         self._bind_session()
+        if system_instruction == SCOPE_ESTIMATE_SYSTEM_INSTRUCTION:
+            # The import lane asks for the file-scope estimate before it
+            # asks for the task list.  The estimate is answered with a
+            # reply that cannot be used — no ``scopes`` key — so the
+            # lane falls back to generating as before.  It deliberately
+            # does NOT consume a scripted reply: the queue holds the
+            # task lists, one per question about the list (the import,
+            # then each revision), and the estimate asks a different
+            # question.  It also does not become ``self._current``:
+            # the self-review echoes the task list, not the estimate.
+            return {"notes": "no scopes in this one"}
         reply = self._replies.pop(0) if self._replies else {"tasks": []}
         self._current = reply
         return reply
