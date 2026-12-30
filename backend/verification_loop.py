@@ -4840,6 +4840,46 @@ def _plan_parked_for_quota(plan_id: str) -> bool:
         conn.close()
 
 
+def _round_start_anchor(state: dict) -> Optional[float]:
+    """The moment THIS round began — the anchor for everything the
+    watchdog measures about it.
+
+    2026-12-30 (the 12:08 incident).  The watchdog used to measure a
+    round's silence against **the plan directory**: the newest mtime
+    among the files the plan ever wrote.  A plan directory is shared by
+    every round the plan ever ran, so the moment a new round begins the
+    newest file in it is the PREVIOUS round's log — and a round that had
+    been running for 82 s was condemned on the strength of a log file
+    63 hours old (``age=229149.9s``, ``verification_log_stale``).
+
+    The anchor is the round's own start, and it is read from the same
+    field the startup-grace guard already reads
+    (``started_at_ts``, with the ISO ``started_at`` as its fallback), so
+    there is ONE answer to "when did this round begin" and the grace
+    guard and the staleness ladder cannot disagree about it.
+
+    ``None`` when the record carries no usable start stamp: a legacy
+    record without ``started_at`` keeps the old behaviour (the grace
+    guard is skipped), and the staleness ladder — which only runs past
+    the grace guard — never sees ``None`` either.
+    """
+    started_at_ts = state.get("started_at_ts")
+    if started_at_ts is None:
+        # Legacy state dict without the cached epoch float — derive it
+        # lazily from the ISO timestamp. Missing / malformed → skip
+        # this check entirely (better to under-protect than to crash
+        # on a clock string we don't recognise).
+        iso_started = state.get("started_at")
+        if iso_started:
+            try:
+                started_at_ts = datetime.fromisoformat(iso_started).timestamp()
+            except ValueError:
+                started_at_ts = None
+            if started_at_ts is not None:
+                state["started_at_ts"] = started_at_ts
+    return started_at_ts
+
+
 def _lazy_check_verification(plan_id: str) -> None:
     """Probe a single running verification by inspecting its background thread
     AND the freshness of its log / results files.
@@ -5239,7 +5279,17 @@ def _lazy_check_verification(plan_id: str) -> None:
             # VPs that were in flight, which is what the sequence kills.
             try:
                 _dead_running = _server._running_vps_from_activity(
-                    _server._read_latest_round_vp_activity(_server._plan_dir(plan_id))
+                    _server._read_latest_round_vp_activity(
+                        _server._plan_dir(plan_id),
+                        # 2026-12-30: only THIS round's log may say which
+                        # VPs were in flight.  The plan directory still
+                        # holds the previous round's log, and a
+                        # ``vp_start`` that round never completed reads
+                        # as "a VP is running" long after that round
+                        # ended — the cleanup then killed VPs that
+                        # belonged to a round which finished days ago.
+                        since_ts=_round_start_anchor(state),
+                    )
                 )
                 running_vp_ids = sorted(_dead_running)
             except Exception:
@@ -5266,20 +5316,13 @@ def _lazy_check_verification(plan_id: str) -> None:
         # "failed" before the orchestrator has even had a chance to log
         # anything. Thread-death above does NOT honour this guard — see
         # the comment there for why.
-        started_at_ts = state.get("started_at_ts")
-        if started_at_ts is None:
-            # Legacy state dict without the cached epoch float — derive it
-            # lazily from the ISO timestamp. Missing / malformed → skip
-            # this check entirely (better to under-protect than to crash
-            # on a clock string we don't recognise).
-            iso_started = state.get("started_at")
-            if iso_started:
-                try:
-                    started_at_ts = datetime.fromisoformat(iso_started).timestamp()
-                except ValueError:
-                    started_at_ts = None
-                if started_at_ts is not None:
-                    state["started_at_ts"] = started_at_ts
+        #
+        # 2026-12-30: the same stamp is now the ANCHOR of the whole
+        # staleness ladder, not only the grace guard's input — see
+        # :func:`_round_start_anchor`.  One answer to "when did this
+        # round begin", so the grace guard and the ladder below cannot
+        # disagree about it.
+        started_at_ts = _round_start_anchor(state)
 
         past_grace = (
             started_at_ts is not None
@@ -5409,15 +5452,55 @@ def _lazy_check_verification(plan_id: str) -> None:
                 ),
                 ("verification_execution_results.json", "verification_results_stale"),
             ):
-                latest = _server._latest_mtime(plan_dir, glob_pattern)
-                if (
-                    reason == "verification_log_stale"
-                    and _execution_evidence_ts is not None
-                ):
-                    latest = (
-                        _execution_evidence_ts if latest is None
-                        else max(latest, _execution_evidence_ts)
+                if reason == "verification_log_stale":
+                    # 2026-12-30 (the 12:08 incident): this ladder
+                    # measures how long **THIS round** has been silent,
+                    # and "the newest file in the plan directory" is not
+                    # that.  The plan directory is shared by every round
+                    # the plan ever ran, so the moment a round begins the
+                    # newest file in it is the PREVIOUS round's log: the
+                    # round that had been running for 82 s was condemned
+                    # on the strength of a log file 63 hours old
+                    # (``age=229149.9s`` → ``verification_log_stale`` →
+                    # the death sequence, while its own worker was still
+                    # starting up).
+                    #
+                    # So the evidence set is FLOORED at the round's own
+                    # start: only a file this round wrote counts as this
+                    # round's output, and a round that has written
+                    # nothing yet is measured from its own start — the
+                    # silence of a round that began 82 s ago is 82 s of
+                    # silence, not 63 hours of it.
+                    #
+                    # The floor is the round's start, not the newest
+                    # file: a file written BEFORE the round began says
+                    # nothing about how long this round has been quiet,
+                    # and taking the newest of them is exactly what the
+                    # incident was.
+                    latest = _server._latest_mtime(
+                        plan_dir, glob_pattern, not_before=started_at_ts,
                     )
+                    if latest is None:
+                        # This round has written none of these files
+                        # yet: its silence is measured from its own
+                        # start.
+                        latest = started_at_ts
+                    if (
+                        _execution_evidence_ts is not None
+                        and _execution_evidence_ts >= started_at_ts
+                    ):
+                        # The heartbeat's evidence counts only while it
+                        # is THIS round's: evidence from before the round
+                        # began must not pull the age back into the
+                        # previous round's timeline.
+                        latest = max(latest, _execution_evidence_ts)
+                else:
+                    # The results file keeps the old semantics: it is the
+                    # round's own verdict file, and its own age is what
+                    # says whether the round's results are stale.  It is
+                    # not floored here — see the same-class scan in
+                    # result.md.
+                    latest = _server._latest_mtime(plan_dir, glob_pattern)
                 if latest is not None and (
                     time.time() - latest
                 ) > _server.VERIFICATION_WATCHDOG_STALENESS_SECONDS:
@@ -5483,8 +5566,20 @@ def _lazy_check_verification(plan_id: str) -> None:
             if stop_reason in (
                 "verification_log_stale", "verification_results_stale",
             ):
+                # 2026-12-30: "the VPs in flight" is a question about
+                # THIS round.  The plan directory still holds the
+                # previous round's log, and a ``vp_start`` that round
+                # never completed reads as "a VP is running" long after
+                # that round ended — so the triage saw eight VPs in
+                # flight (production, 2026-12-30 12:09) that belonged
+                # to a round which had finished three days earlier, and
+                # the "truly dead past hard cap" branch killed them by
+                # name.  The floor is the round's own start: a log the
+                # current round wrote, or nothing.
                 _triage_running = _server._running_vps_from_activity(
-                    _server._read_latest_round_vp_activity(plan_dir)
+                    _server._read_latest_round_vp_activity(
+                        plan_dir, since_ts=started_at_ts,
+                    )
                 )
                 _stale_age = (
                     time.time() - stale_latest

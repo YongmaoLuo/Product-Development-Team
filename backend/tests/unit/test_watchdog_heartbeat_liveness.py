@@ -200,7 +200,12 @@ def _run_watchdog_tick(plan_id: str) -> None:
     )
     thread.start()
     try:
-        past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
+        # 2026-12-30: the round's start is the ANCHOR of the staleness
+        # ladder, so the round must have begun before its log fell
+        # silent — otherwise the log file predates the round and is not
+        # this round's output at all.  Two hours ago puts the round's
+        # start well before the 1000 s silence these tests write.
+        past_iso = (datetime.now() - timedelta(hours=2)).isoformat()
         _server._verification_state[plan_id] = {
             "plan_id": plan_id,
             "verification_status": "running",
