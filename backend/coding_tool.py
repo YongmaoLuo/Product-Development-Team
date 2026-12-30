@@ -141,6 +141,47 @@ logger = logging.getLogger(__name__)
 _DISPATCH_SEQ = itertools.count(1)
 
 
+#: The scenes whose dispatches are **not** part of a verification round.
+#:
+#: 2026-12-30. The cancel flag (``verification_cancel``) is a *round*
+#: fact: "the operator stopped this plan's verification round".  The
+#: spawn gate read it as a *plan* fact — "this plan may not dispatch
+#: anything" — and the fast lane inherited the consequence: a plan the
+#: operator had stopped could never be revised again, because the flag
+#: is only cleared by ``/start`` and the fast lane has no ``/start``.
+#: The revise request was refused with 422 until the server was
+#: restarted, which is not an answer an operator can be asked to give.
+#:
+#: So the flag's scope is narrowed to what it actually says: it refuses
+#: the dispatches of the round it cancelled, and it says nothing about
+#: the plan's task list.  The task-list generation is a different kind
+#: of work — the fast lane's own door — and the operator asking for a
+#: new list is not the operator resuming a round.
+#:
+#: The list is a **whitelist**, on purpose: a dispatch whose scene is
+#: not named here is refused exactly as it was before, so a scene added
+#: later is gated until somebody says otherwise.  The plan-level stop
+#: record (``stop_state``) is untouched by this: while a stop is in
+#: progress it refuses **every** dispatch of that plan, whatever scene
+#: the dispatch belongs to.
+#:
+#: No round dispatch runs under one of these scenes: the verification
+#: points use ``verification``, the repair-task generation uses
+#: ``repair_generation``, and the command audit uses
+#: ``verification_command_audit``.
+_CANCEL_EXEMPT_SCENES = frozenset({"tasks_generation"})
+
+
+def _cancel_exempt_scene(scene: Optional[str]) -> bool:
+    """Whether ``scene``'s dispatches sit outside a cancelled round.
+
+    ``None`` is not exempt: a dispatch with no scene is a dispatch
+    nobody has classified, and an unclassified dispatch keeps the old
+    behaviour (refused when the flag is set).
+    """
+    return bool(scene) and scene in _CANCEL_EXEMPT_SCENES
+
+
 def _dispatch_plan_id() -> Optional[str]:
     """The plan this dispatch belongs to, or ``None``.
 
@@ -168,9 +209,20 @@ def _dispatch_plan_id() -> Optional[str]:
         return None
 
 
-def _dispatch_cancelled(plan_id: Optional[str]) -> bool:
-    """True when the operator has cancelled ``plan_id``'s round."""
+def _dispatch_cancelled(
+    plan_id: Optional[str], scene: Optional[str] = None,
+) -> bool:
+    """True when the operator has cancelled ``plan_id``'s round.
+
+    ``scene`` narrows the flag's reach (2026-12-30): a dispatch that
+    belongs to the fast lane's task-list generation is not part of the
+    round the flag cancelled, so the flag does not refuse it.  Every
+    other dispatch — including one with no scene at all — is refused
+    exactly as it was before.
+    """
     if not plan_id:
+        return False
+    if _cancel_exempt_scene(scene):
         return False
     try:
         import verification_cancel
@@ -189,19 +241,26 @@ def _cancellation_message(plan_id: str, what: str) -> str:
     return f"verification cancelled for plan {plan_id!r} while {what}"
 
 
-def _raise_if_cancelled(plan_id: Optional[str], what: str) -> None:
+def _raise_if_cancelled(
+    plan_id: Optional[str], what: str, scene: Optional[str] = None,
+) -> None:
     """Raise :class:`VerificationCancelled` when the round was stopped.
 
     The flag itself is read through :func:`_dispatch_cancelled`, which
     imports ``verification_cancel`` lazily — the module is stdlib-only,
     but a dispatch that has no plan never needs it.
+
+    ``scene`` narrows the flag's reach the same way it does in
+    :func:`_dispatch_cancelled` (2026-12-30).
     """
-    if not plan_id or not _dispatch_cancelled(plan_id):
+    if not plan_id or not _dispatch_cancelled(plan_id, scene):
         return
     raise VerificationCancelled(plan_id, _cancellation_message(plan_id, what))
 
 
-def _assert_spawn_allowed(plan_id: Optional[str], what: str) -> None:
+def _assert_spawn_allowed(
+    plan_id: Optional[str], what: str, scene: Optional[str] = None,
+) -> None:
     """Refuse to spawn a process for a plan that is being stopped.
 
     2026-11-20. The cancellation flag was read at three call sites,
@@ -224,9 +283,17 @@ def _assert_spawn_allowed(plan_id: Optional[str], what: str) -> None:
 
     * ``stop_state.is_stopping(plan_id)`` — the plan-level record.  It
       names the plan, so a stop of one plan never reaches sideways
-      into another plan's work;
+      into another plan's work.  It is **not** narrowed by ``scene``:
+      while a stop is in progress, no dispatch of that plan runs,
+      whatever kind of dispatch it is;
     * ``verification_cancel.is_cancelled(plan_id)`` — the round-level
       cancel flag, which is what the dispatch path already consulted.
+      It **is** narrowed by ``scene`` (2026-12-30): it refuses the
+      dispatches of the round it cancelled, and it says nothing about
+      the fast lane's task-list generation, which is not part of that
+      round.  Without that narrowing a stopped plan could never be
+      revised again — the flag is only cleared by ``/start``, and the
+      fast lane has no ``/start``.
 
     An unreadable registry is not a stop: both predicates are
     documented never to raise, and a flag that cannot be read must not
@@ -245,7 +312,7 @@ def _assert_spawn_allowed(plan_id: Optional[str], what: str) -> None:
     except Exception:  # noqa: BLE001 — an unreadable registry is not a stop
         stopping = False
 
-    if not stopping and not _dispatch_cancelled(plan_id):
+    if not stopping and not _dispatch_cancelled(plan_id, scene):
         return
 
     # The audit line: which plan was refused, and what it was refused
@@ -338,7 +405,14 @@ def _register_dispatch(scoped_tool, plan_id: Optional[str]):
     # 2026-11-20 — fail-closed. The cancellation is read *before* the
     # registry is touched: a round the operator has already stopped has
     # nothing to register, and nothing that may run.
-    _raise_if_cancelled(plan_id, "registering the dispatch")
+    #
+    # 2026-12-30 — the flag's reach is narrowed by the tool's scene:
+    # the fast lane's task-list generation is not part of the round
+    # the flag cancelled, so it is not refused here.
+    _raise_if_cancelled(
+        plan_id, "registering the dispatch",
+        getattr(scoped_tool, "scene", None),
+    )
     try:
         from sub_agent_registry import sub_agent_registry
 
@@ -5523,7 +5597,16 @@ class ClaudeCodingTool(CodingTool):
         # The dispatch kind is what the refusal is logged as: this is
         # the Claude CLI dispatch the verification round runs its
         # verification points through.
-        _assert_spawn_allowed(dispatch_plan_id, "vp_dispatch")
+        #
+        # 2026-12-30 — the scene narrows the *cancel flag's* reach
+        # (not the stop record's): the fast lane's task-list
+        # generation is not part of the round the flag cancelled, so a
+        # stopped plan can still be revised.  The effective scene is
+        # the per-call one when there is one, exactly as the provider
+        # routing resolves it.
+        _assert_spawn_allowed(
+            dispatch_plan_id, "vp_dispatch", scene or self.scene,
+        )
 
         # Sub-agent authorization: same iron rule as _run_claude_interactive.
         if self.hook_stdin:
@@ -8057,6 +8140,7 @@ class ClaudeCodingTool(CodingTool):
         if not (result_text or "").strip():
             _raise_if_cancelled(
                 dispatch_plan_id, "the dispatch was in flight",
+                scene or self.scene,
             )
 
         # 2026-09-06 — If the read loop exited because the total-timeout
@@ -8572,9 +8656,15 @@ class ClaudeCodingTool(CodingTool):
                 # cancellation, not an empty reply. The empty-response
                 # retry below would dispatch again, which is exactly
                 # what a stop forbids.
-                if _dispatch_cancelled(_dispatch_plan_id()):
+                #
+                # 2026-12-30 — the flag's reach is narrowed by the
+                # scene: a fast-lane task-list generation is not part
+                # of the round the flag cancelled, so an empty reply
+                # there is an empty reply.
+                if _dispatch_cancelled(_dispatch_plan_id(), scene or self.scene):
                     _raise_if_cancelled(
                         _dispatch_plan_id(), "the dispatch was in flight",
+                        scene or self.scene,
                     )
                 # 2026-11-01 — an empty reply from a dispatch the WALL
                 # CAP killed is not an empty reply: it is the cap. The
@@ -8651,9 +8741,13 @@ class ClaudeCodingTool(CodingTool):
                 # lives: a cancelled dispatch is re-raised as a
                 # cancellation, is not recorded as a failure, and is not
                 # retried.
-                if _dispatch_cancelled(_dispatch_plan_id()):
+                #
+                # 2026-12-30 — the scene narrows the flag's reach, as
+                # it does everywhere else the flag is read.
+                if _dispatch_cancelled(_dispatch_plan_id(), scene or self.scene):
                     _raise_if_cancelled(
                         _dispatch_plan_id(), "the dispatch was in flight",
+                        scene or self.scene,
                     )
                 # Timeouts, ApiError, HardTimeoutError, … — record the
                 # failed attempt (the session may still exist and CC

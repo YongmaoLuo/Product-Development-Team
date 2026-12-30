@@ -373,3 +373,146 @@ def test_a_stop_gates_only_its_own_plan():
     assert coding_tool._assert_spawn_allowed(OTHER_PLAN, "vp_dispatch") is None, (
         "the stop of one plan gated another plan's dispatch"
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. The cancel flag reaches the round it cancelled — and no further.
+# ---------------------------------------------------------------------------
+#
+# 2026-12-30. The flag says "the operator stopped this plan's
+# *verification round*".  The gate read it as a plan-level fact, and the
+# fast lane paid for the difference: a stopped plan could never be
+# revised again, because the flag is only cleared by ``/start`` and the
+# fast lane has no ``/start``.  The revise request was answered 422
+# until the server was restarted.
+#
+# So the flag's reach is narrowed to the dispatches of the round it
+# cancelled.  The fast lane's task-list generation is a different kind
+# of work, and the operator asking for a new list is not the operator
+# resuming a round.
+#
+# The contracts here:
+#
+# 1. **The fast lane's generation dispatch runs.**  The cancel flag is
+#    set (the operator stopped the plan) and the dispatch goes out.
+# 2. **The round's own dispatches are still refused.**  The same flag,
+#    a dispatch that belongs to the round — refused, no process.
+# 3. **A stop in progress still refuses everything.**  The plan-level
+#    stop record is NOT narrowed by the scene: while a stop is in
+#    progress, no dispatch of that plan runs, whatever kind it is.
+#
+# The dispatch is driven through the PRODUCTION entry
+# (``ClaudeCodingTool.query_json`` → … → ``_run_claude_interactive``),
+# so a gate that was wired into the wrong place fails here.
+
+
+#: The scene the fast lane's task-list generation runs under.
+FAST_LANE_SCENE = "tasks_generation"
+
+
+def _inherit_mode(monkeypatch):
+    """Pin the provider mode so the gate is what the test measures.
+
+    A scene-active dispatch resolves its provider chain from the
+    deployment's routing table, and a deployment without one fails the
+    dispatch closed — for a reason that has nothing to do with the
+    cancellation gate.  ``inherit`` mode steps the provider layer out of
+    the way, so what the test observes is the gate and nothing else.
+    """
+    monkeypatch.setenv("PDT_PROVIDER_MODE", "inherit")
+
+
+def test_the_fast_lane_generation_dispatch_survives_a_cancelled_round(
+    tmp_path, monkeypatch, spawn_gate_log,
+):
+    """A stopped plan can still be revised: the flag is a round fact.
+
+    This is the regression the 422 was: the operator stopped the plan,
+    the flag went up, and every later dispatch of that plan was
+    refused — including the fast lane's, which is not part of any
+    round.  The refusal was permanent (only ``/start`` clears the
+    flag, and the fast lane has no ``/start``), so the only way to
+    revise a stopped plan was to restart the server.
+    """
+    _inherit_mode(monkeypatch)
+    verification_cancel.request_cancel(PLAN)
+    launches = _install_fake_claude(tmp_path, monkeypatch)
+
+    tool = _tool(scene=FAST_LANE_SCENE)
+    result = tool.query_json(prompt="hello", system_instruction="sys")
+
+    assert result == {"ok": True}, (
+        "the fast lane's dispatch was refused by a cancellation that "
+        f"belongs to another round; it answered {result!r}"
+    )
+    assert _launches(launches) == 1, (
+        "the fast lane's dispatch did not reach the CLI — the gate is "
+        "still refusing a dispatch that is not part of the round"
+    )
+    assert _spawn_gate_rejections(spawn_gate_log) == [], (
+        "the fast lane's dispatch was logged as refused"
+    )
+
+
+def test_the_cancelled_round_still_refuses_its_own_dispatch(
+    tmp_path, monkeypatch, spawn_gate_log,
+):
+    """The negative control: the flag still refuses the round it cancelled.
+
+    Narrowing the flag's reach must not narrow it to nothing.  A
+    verification point runs under the ``verification`` scene, and it
+    must be refused exactly as it was before the narrowing.
+    """
+    _inherit_mode(monkeypatch)
+    verification_cancel.request_cancel(PLAN)
+    launches = _install_fake_claude(tmp_path, monkeypatch)
+
+    tool = _tool(scene="verification")
+    with pytest.raises(VerificationCancelled) as excinfo:
+        tool.query_json(prompt="hello", system_instruction="sys")
+
+    assert excinfo.value.plan_id == PLAN
+    assert _launches(launches) == 0, (
+        "the cancelled round's dispatch ran the CLI — the flag has to "
+        "keep refusing the round it cancelled"
+    )
+    rejections = _spawn_gate_rejections(spawn_gate_log)
+    assert rejections, (
+        "the refusal was not audited — the log has to say which plan "
+        "was refused and what it was refused for"
+    )
+
+
+def test_a_stop_in_progress_refuses_the_fast_lane_too(
+    tmp_path, monkeypatch, spawn_gate_log,
+):
+    """The negative control: a stop in progress refuses EVERY dispatch.
+
+    The plan-level stop record is a different fact from the round-level
+    cancel flag, and it is not narrowed: while the stop is running, the
+    plan's processes are still being shut down, so no dispatch of that
+    plan goes out — not the round's, and not the fast lane's either.
+    """
+    _inherit_mode(monkeypatch)
+    stop_state.begin(
+        PLAN,
+        scope=stop_state.SCOPE_VERIFICATION,
+        previous_phase="verification_running",
+        dispatch_baseline=0,
+    )
+    launches = _install_fake_claude(tmp_path, monkeypatch)
+
+    tool = _tool(scene=FAST_LANE_SCENE)
+    with pytest.raises(VerificationCancelled) as excinfo:
+        tool.query_json(prompt="hello", system_instruction="sys")
+
+    assert excinfo.value.plan_id == PLAN
+    assert _launches(launches) == 0, (
+        "a plan that is being stopped got a process — the stop record "
+        "is not narrowed by the scene"
+    )
+    rejections = _spawn_gate_rejections(spawn_gate_log)
+    assert rejections, (
+        "the refusal was not audited — a refusal that leaves no trace "
+        "is indistinguishable from a dispatch that never happened"
+    )
