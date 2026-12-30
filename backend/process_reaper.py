@@ -63,11 +63,21 @@ tree.
 
 And because the shape of a process can be faked — the same program in
 the same directory has the same shape whoever started it — the scan
-asks the kernel who started what. The plan's processes hang off the
-process that owns the plan, so a candidate whose ancestors lead
-nowhere near the plan is somebody else's, and naming it would be
-crying wolf: a plan that looks like it has a survivor it does not have
-is not a plan that gets stopped.
+asks the kernel who started what. A candidate whose ancestors lead
+nowhere near **this plan's own** processes is somebody else's, and
+naming it would be crying wolf: a plan that looks like it has a
+survivor it does not have is not a plan that gets stopped.
+
+The ancestors that count are the plan's **own** processes — and not the
+process that owns the plan. The backend runs many plans at once, and
+every one of their executors, verification workers and repair
+executors is a *direct child* of that same backend, so "an ancestor of
+the candidate is the owner" says nothing about which plan a process
+belongs to: it says the backend started it. Belonging to a plan is
+what the plan's own ledger records say. A scan that reads "the
+backend started it" as "this plan owns it" turns every stop into a
+``kill_incomplete`` whenever another plan happens to be running
+(2026-12-30).
 
 What this module writes
 -----------------------
@@ -635,13 +645,32 @@ def reap_plan(
     # it as an unknown escapee would bury the real escapes under the
     # plan's own processes. The reaper is not a candidate either — it
     # is the one doing the asking.
-    #
-    # The reaper's own pid is known for a second reason: the plan's
-    # processes hang off the process that owns the plan, so it is the
-    # root of the tree the escape scan looks in.
     known = handled | set(live) | {os.getpid()}
 
-    _report_escaped(plan_path, anchors, known, outcome)
+    # The pids that are **ours** are a narrower set than the pids that
+    # are *known*, and the difference is the whole point of the escape
+    # scan.
+    #
+    # "Known" answers "may this process be reported as an escapee of
+    # this plan?" — no: it is one of ours, so reporting it would bury
+    # the real escapes under the plan's own processes. "Ours" answers
+    # the other question: *whose* descendant is this candidate?
+    #
+    # The reaper's own pid used to be in that set, because the plan's
+    # processes hang off the process that owns the plan. That is true,
+    # and it is not enough: one backend runs many plans at once, and
+    # every one of their executors, verification workers and repair
+    # executors is a **direct child** of that same backend. So "an
+    # ancestor of the candidate is the owner" was true of every other
+    # plan's processes as well — the scan read them as this plan's
+    # escapees, and a stop of one plan always answered
+    # ``kill_incomplete`` whenever another plan happened to be running
+    # (2026-12-30, 12:18).
+    #
+    # The owner is not ours. Only the plan's **own** processes are.
+    ours = handled | set(live)
+
+    _report_escaped(plan_path, anchors, known, outcome, ours)
     return outcome
 
 
@@ -1295,6 +1324,7 @@ def _report_escaped(
     anchors: Sequence[_Anchor],
     known: Set[int],
     outcome: ReapOutcome,
+    ours: Set[int],
 ) -> None:
     """Report the processes that escaped the groups that were signalled.
 
@@ -1320,9 +1350,14 @@ def _report_escaped(
             holds.
         known: The pids that are the plan's own: the ones the ledger
             mentions, plus the reaper's own pid — the process that owns
-            the plan, and so the root of the tree the plan's processes
-            hang off.
+            the plan. A candidate in this set is never reported.
         outcome: The outcome the report is written into.
+        ours: The pids that are **this plan's own processes** — the
+            ones the ledger holds and the ones this sweep dealt with.
+            A candidate is ours only when its ancestry passes through
+            one of these. The owner is deliberately **not** in this
+            set: the backend runs many plans, and every one of their
+            executors hangs off it.
     """
     module = _psutil()
     if module is None or not anchors:
@@ -1338,7 +1373,7 @@ def _report_escaped(
             pid = info.get("pid")
             if pid is None or pid in known or pid in reported:
                 continue
-            if not _looks_escaped(info, entry, module, known):
+            if not _looks_escaped(info, entry, module, ours):
                 continue
             reported.add(pid)
             outcome.unknown.append({
@@ -1405,7 +1440,7 @@ def _looks_escaped(
     info: Dict[str, Any],
     entry: _Anchor,
     module: Any,
-    known: Set[int],
+    ours: Set[int],
 ) -> bool:
     """True when ``info`` looks like a descendant that escaped the group.
 
@@ -1419,8 +1454,8 @@ def _looks_escaped(
       kernel, not from the ledger;
     * a different process group — a process still inside the group that
       was signalled was reached by the group kill;
-    * ours — the kernel still knows who started what, and the plan's
-      processes hang off the process that owns the plan. See
+    * ours — the kernel still knows who started what, and the chain
+      has to pass through one of **this plan's own** processes. See
       :func:`_attributable`;
     * the same working directory — a tool run by the process the anchor
       describes starts where it starts.
@@ -1428,6 +1463,15 @@ def _looks_escaped(
     The order is the cost: the directory is read last, because it is
     the one reading that costs, and by then the process has been
     narrowed down to the few that could be a descendant at all.
+
+    Args:
+        info: The live reading of the candidate.
+        entry: The anchor the candidate is looked for around.
+        module: The ``psutil`` module.
+        ours: The pids that are this plan's own processes. The owner
+            (the backend) is **not** one of them: it runs every plan at
+            once, and its other plans' executors hang off it exactly
+            the way this plan's do.
     """
     record = entry.record
 
@@ -1456,7 +1500,7 @@ def _looks_escaped(
     # The shape above can be faked: the same program in the same
     # directory has the same shape whoever started it. The kernel knows
     # who started what, so the scan asks it.
-    if not _attributable(module, info.get("pid"), known):
+    if not _attributable(module, info.get("pid"), ours):
         return False
 
     cwd = _cwd_of(module, info.get("pid"))
@@ -1476,9 +1520,8 @@ def _attributable(module: Any, pid: Any, known: Set[int]) -> bool:
     started it, and the shape is all a heuristic has. The kernel still
     knows who started what, and that is what settles the question:
 
-    * an ancestor of the candidate is one of the plan's own processes,
-      or the process that owns the plan — then the candidate is ours,
-      however it got away;
+    * an ancestor of the candidate is one of **the plan's own
+      processes** — then the candidate is ours, however it got away;
     * the candidate's own parent is gone — the kernel re-parents an
       orphan to init — then the chain is broken, and the parent it lost
       may well have been one of ours;
@@ -1491,6 +1534,14 @@ def _attributable(module: Any, pid: Any, known: Set[int]) -> bool:
       Linux, where a process whose parent lives outside the pid
       namespace (a container's session leader, for one) reads as
       parentless.
+
+    The set of pids that are "the plan's own" is the plan's **own**
+    processes. It is deliberately *not* the process that owns the plan:
+    the backend starts every plan's executor, so "an ancestor of the
+    candidate is the owner" is true of every other plan's processes as
+    well, and reading it as "ours" reported another plan's executor as
+    this plan's escapee — which made every stop answer
+    ``kill_incomplete`` while another plan was running (2026-12-30).
 
     The answer is deliberately one-sided: whatever cannot be ruled out
     is kept, because a missed escapee is a process nobody will ever
@@ -1539,7 +1590,7 @@ def _attributable(module: Any, pid: Any, known: Set[int]) -> bool:
             # ours: a stranger.
             return False
         if parent in known:
-            # It hangs off the plan, or off the process that owns it.
+            # It hangs off the plan.
             return True
         current = parent
 

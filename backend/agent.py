@@ -1283,6 +1283,16 @@ def _build_layers(tasks: list, project_dir=None) -> list:
 
     Micro-layer construction (per outer layer):
 
+      0. Only the tasks that can still be SCHEDULED take part (2026-12-30):
+         a task in a terminal status is filtered out before the conflict
+         graph is built.  The OUTER topology still resolves over the full
+         list — a finished task keeps its place so a ``depends_on`` edge
+         pointing at it does not dangle — but the conflict graph only
+         decides what may run concurrently, and a finished task is never
+         going to run.  While it was in the graph its declaration
+         CONNECTED the tasks around it, so one finished task with a broad
+         ``files_to_modify`` glued a whole layer into one component and
+         serialised it into one single-task micro layer per task.
       1. Build an undirected conflict graph where two tasks are
          adjacent if their declarations OVERLAP — one covers the other
          (2026-12-21).  A directory claim covers the subtree it names,
@@ -1680,7 +1690,33 @@ _RUNTIME_ARTIFACT_PREFIXES = ("plans/", "tmp/", ".pdt/")
 
 #: File suffixes that mark runtime artefacts whatever directory they
 #: live in.
-_RUNTIME_ARTIFACT_SUFFIXES = (".lock", ".log")
+#:
+#: ``.pyc`` / ``.pyo`` join the lock and log files here because they are
+#: the same kind of thing: the interpreter's own bookkeeping, written by
+#: running the code, never by authoring it.  A repository without a
+#: ``.gitignore`` lists every byte-compiled module as an untracked
+#: file, and a task that merely *ran* the test suite would then be
+#: failed for having run it.
+_RUNTIME_ARTIFACT_SUFFIXES = (".lock", ".log", ".pyc", ".pyo")
+
+#: Directory names that hold a tool's own cache rather than a task's
+#: deliverable, wherever they appear in the tree.
+#:
+#: These are matched as a **path segment**, not as a prefix: the cache
+#: lands next to the code that made it, so ``backend/.pytest_cache/``
+#: is as much a test-run artefact as ``.pytest_cache/`` at the root.
+#: ``__pycache__`` is the Python interpreter's own; the others are the
+#: caches the test and lint tools write.
+#:
+#: The same reasoning as the prefixes above: a gate that fires on the
+#: tools' bookkeeping is a gate that gets switched off.
+_RUNTIME_ARTIFACT_DIR_NAMES = (
+    "__pycache__",
+    ".pytest_cache",
+    ".benchmarks",
+    ".mypy_cache",
+    ".ruff_cache",
+)
 
 #: The plan's own state files: the task list and its lock.  They are the
 #: runtime's bookkeeping, never a task's deliverable — and
@@ -1708,13 +1744,36 @@ def _normalise_repo_path(path: str) -> str:
 
 
 def _is_runtime_artifact(path: str) -> bool:
-    """Whether ``path`` is a runtime artefact rather than a deliverable."""
+    """Whether ``path`` is a runtime artefact rather than a deliverable.
+
+    Three ways a path earns that answer:
+
+    * it lives under one of the runtime's own directories
+      (``plans/``, ``tmp/``, ``.pdt/``);
+    * it carries one of the suffixes that mark a tool's bookkeeping
+      (``.lock``, ``.log``, ``.pyc``, ``.pyo``);
+    * one of its segments is a tool's cache directory
+      (``__pycache__``, ``.pytest_cache``, ``.benchmarks``, ``.mypy_cache``,
+      ``.ruff_cache``).
+
+    The cache directories are matched as a **segment** rather than as a
+    prefix, because a cache lands next to the code that made it:
+    ``backend/.pytest_cache/`` is as much a test-run artefact as
+    ``.pytest_cache/`` at the root.  A source file is never caught by
+    any of the three — ``pipeline/cameras.py`` is a deliverable, and the
+    ``__pycache__`` directory beside it is not.
+    """
     norm = _normalise_repo_path(path)
     if not norm:
         return False
     if norm.startswith(_RUNTIME_ARTIFACT_PREFIXES):
         return True
-    return norm.endswith(_RUNTIME_ARTIFACT_SUFFIXES)
+    if norm.endswith(_RUNTIME_ARTIFACT_SUFFIXES):
+        return True
+    return any(
+        segment in _RUNTIME_ARTIFACT_DIR_NAMES
+        for segment in norm.split("/")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1933,7 +1992,8 @@ def excess_declared_paths(
     as read-only.
 
     Runtime artefacts (plan bookkeeping, scratch space, lock and log
-    files) are never reported: they belong to the runtime, not to the
+    files, byte-compiled modules and the test/lint tools' caches) are
+    never reported: they belong to the runtime and the tools, not to the
     task's deliverable.
 
     A declaration is matched by COVERAGE, not by equality (2026-12-21).
@@ -2081,6 +2141,9 @@ def _build_micro_layers(layer_tasks: list, project_dir=None) -> list:
     single-task components) are coalesced into one micro layer so they
     can run concurrently.
 
+    Only the tasks that can still be SCHEDULED take part in the
+    conflict graph — see the filter below.
+
     Args:
         layer_tasks: Tasks belonging to one outer dependency layer,
             in input order.
@@ -2089,10 +2152,59 @@ def _build_micro_layers(layer_tasks: list, project_dir=None) -> list:
             ``None`` falls back to each task's own ``project_dir``.
 
     Returns:
-        list[list[SubTask]] — micro layers for this outer layer.
+        list[list[SubTask]] — micro layers for this outer layer.  A
+        layer whose tasks are ALL terminal yields ``[[]]``: one empty
+        micro layer, which the dispatcher skips.
     """
     if not layer_tasks:
         return [[]]
+
+    # 2026-12-30: the conflict graph is built over the tasks that can
+    # still be scheduled, NOT over the whole layer.
+    #
+    # The conflict graph answers one question: "which of these tasks
+    # may run AT THE SAME TIME?".  A task in a terminal status
+    # (``completed``, ``failed``, ``skipped``, ``superseded``,
+    # ``voided``) is never scheduled again, so it cannot conflict with
+    # anything at run time — but while it was IN the graph its
+    # declaration still CONNECTED the tasks around it, because a
+    # conflict edge is an undirected link in a connected-component
+    # graph.  One finished task with a broad ``files_to_modify``
+    # therefore glued a whole layer into a single component, and the
+    # component was serialised into one single-task micro layer per
+    # task.
+    #
+    # A finished task in the graph is not an inert node: a conflict
+    # edge is an undirected link, so its ``files_to_modify``
+    # declaration CONNECTED the tasks around it.  One finished task
+    # with a broad declaration therefore glued a whole layer into a
+    # single connected component, and a component is serialised into
+    # one single-task micro layer per task — which is how a layer of
+    # independent repairs ends up running one after another.
+    #
+    # Only the OUTER dependency topology needs the full list — it is
+    # what makes a ``depends_on`` edge to an already-finished task
+    # resolve instead of dangling (see :func:`_build_layers`, which
+    # keeps building the topology over every task).  The micro-layer
+    # split is the other half of the planner and it only ever decides
+    # concurrency among tasks that are still going to run.
+    #
+    # The status is read with ``getattr`` because a caller may hand in
+    # a task double that has no ``status`` attribute; a task whose
+    # status cannot be read is treated as schedulable, which is the
+    # conservative direction (it keeps the old conflict edges).
+    schedulable_tasks = [
+        task
+        for task in layer_tasks
+        if getattr(task, "status", None) not in _TERMINAL_TASK_STATUSES
+    ]
+    if not schedulable_tasks:
+        # Every task in this layer is terminal — there is nothing left
+        # to schedule here.  One empty micro layer keeps the outer
+        # layer's place in the returned shape; the dispatcher skips it
+        # because it holds no schedulable task.
+        return [[]]
+    layer_tasks = schedulable_tasks
 
     # Index each task's modification files, treating the unknown
     # sentinel as a private conflict key so unknown tasks serialise
@@ -6046,8 +6158,19 @@ class AutonomousAgent:
             # build, a task whose upstream just finished would appear
             # to have dangling deps and the build would return ``[[[]]]``
             # — the dispatcher would then mistakenly exit as if the
-            # plan were complete. The completed tasks are filtered out
-            # again below when we pick the next micro-layer to run.
+            # plan were complete.
+            #
+            # The FULL list is the right input for the OUTER topology
+            # only.  The micro-layer conflict graph inside
+            # ``_build_micro_layers`` is built over the SCHEDULABLE
+            # tasks of each layer (2026-12-30): a finished task is
+            # never run again, so it cannot conflict with anything —
+            # but while it was in the graph its declaration connected
+            # the tasks around it, and one finished task with a broad
+            # ``files_to_modify`` could serialise an entire layer.
+            # The filter below is the second line of defence: the
+            # micro layers no longer hold terminal tasks, and this one
+            # skips any that reach it by another route.
             outer_layers = _build_layers(self._all_tasks, project_dir=str(self.project_dir))
 
             # Pick the first non-empty micro-layer that contains at least

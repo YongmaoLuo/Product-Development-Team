@@ -362,6 +362,66 @@ and this project adheres to
 
 ### Fixed
 
+- **A re-ensure that adopted a listener that does not answer now takes the
+  port back and starts the service once more
+  (`backend/verification_agent.py`).**
+  On 2026-12-30 a production plan (the one dated 2026-12-14) failed four
+  verification rounds in a row with
+  `verification_stop_reason=service_preflight_failed`. The round log said,
+  every single time: *the re-ensure of service 'api' was not adopted: the
+  health URL http://127.0.0.1:8651/api/selection/strategies did not answer
+  200*. What was on port 8651 was a **wedged orphan** uvicorn — `ppid=1`,
+  started 2026-12-27, 49 threads blocked in a Python `RLock` wait and an
+  event loop parked in `select`. It accepted TCP and never answered
+  anything.
+  **Why the framework kept it.** `service_manager.ensure_services` decides
+  "stale" by mtime alone, and the project's newest source file was *older*
+  than the listener — so `stale` was `False` and the manager took the
+  **adopt** branch: `origin="adopted"`, `ready=True`, detail "adopted a
+  live, fresh, matching listener". Adoption asks "is it our program" and
+  "is it fresh"; it never asks "does it answer".
+  **The loop.** The round asked the health URL, was refused, re-ensured,
+  **adopted the same process again**, was refused again, and blocked the
+  round. A re-ensure that only re-ensures can never recover from a listener
+  that is there but does not answer.
+  **The fix.** When the first re-ensure is rejected **and** the runtime it
+  rejected came from an **adoption**, the round now reclaims that listener
+  once and starts the service once more:
+  - it fires only for `origin="adopted"` — a runtime the round itself
+    started is the round's own business, and a failed runtime is nothing
+    anybody can reclaim;
+  - it never signals a listener a **live** round owns: the plan's ledger
+    says which round started which pid, and the owner registry says which
+    of those rounds is still running;
+  - it signals through the one sanctioned path, `service_manager.kill_service`,
+    with `caller="verification_agent.reensure_preflight_service"` and a
+    reason on the record — SIGTERM, a short grace, then SIGKILL, because
+    a wedged service can ignore SIGTERM (this one did);
+  - it starts the service **once** more and puts the result through the
+    **same** gates, so the round is restored only when the new instance
+    really answers; and
+  - it writes the kill decision to the round's own freshness event stream
+    as `service_reensure_reclaimed_adopted`, with the service, the port,
+    the pid and the signal.
+  A re-ensure that ends in failure still says what the first attempt said
+  **and** what the second one said.
+- **A fast-lane import now estimates its file scope, and Python's own
+  caches stop counting as undeclared writes (`backend/tasks_generator.py`,
+  `backend/agent.py`).**
+  `POST /api/plan/import` skipped the file-scope estimate the generated
+  lane runs first, so a fast-lane task list was written under no scope
+  map at all: its `files_to_modify` was never checked against one, and
+  the model was never told that the files a task *produces* (renders,
+  exported models, reports, new test files) belong in `files_to_modify`.
+  The import door now asks the same estimate and carries the same rules;
+  `scopes=None` keeps the prompt byte-for-byte what it was. The estimate
+  and the constraint now say that runtime-created outputs belong in
+  `files_to_modify` (a directory claim is allowed). And the
+  undeclared-write gate now counts `__pycache__/`, `.pytest_cache/`,
+  `.benchmarks/`, `.mypy_cache/`, `.ruff_cache/` path segments and
+  `.pyc`/`.pyo` suffixes as runtime artifacts — running the test suite
+  is not a task writing files.
+
 - **The scheduler panel no longer contradicts itself
   (`backend/server.py`, `backend/routes/scheduler.py`,
   `backend/routes/verification.py`, `backend/notifications/cards.py`,
@@ -1012,6 +1072,41 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+
+- **A re-ensure that adopted a listener that does not answer now reclaims it
+  and starts the service once more (`backend/verification_agent.py`,
+  `reensure_preflight_service`, `_reclaim_adopted_listener`,
+  `service_manager.kill_service`, `origin="adopted"`,
+  `service_reensure_reclaimed_adopted`).**
+  A production plan (the one dated 2026-12-14) failed four verification
+  rounds in a row on 2026-12-30, every one of them with
+  `verification_stop_reason=service_preflight_failed` and the same line in
+  the round log: the re-ensure of service 'api' was not adopted, because the
+  health URL did not answer 200.
+  **What was on the port** was a wedged orphan of our own program: it ran the
+  declared command, it was **fresh** (older than the newest source file), and
+  it answered nothing. `service_manager.ensure_services` classifies staleness
+  by mtime alone, so a listener that is fresh but wedged is **adopted** —
+  `origin="adopted"`, `ready=True` — and adoption asks no health question at
+  all. The round then asked the health URL, was refused, re-ensured, adopted
+  the **same** process again, and was refused again.
+  **The judgment that changes** is the round's answer to "the service is not
+  answering": before, that answer was always "re-ensure once more and adopt
+  whatever comes back"; now, when the thing that came back was **adopted** and
+  does not answer, the answer is "take the port back, start the service once
+  more, and accept it only if it answers".
+  **What did not change.** The adoption gates are the same three gates, the
+  stale/fresh classification is the same one, the round still spends **one**
+  re-ensure per service, the BLOCKED reason code is still
+  `service_unreachable`, and no other caller of the re-ensure changed.
+  **What is never signalled.** A runtime the round itself started, and a
+  listener a **live** round owns — the plan's ledger says which round started
+  which pid, and the owner registry says which of those rounds is still
+  running. The signal itself goes out through `service_manager.kill_service`
+  alone, so the request is on the record before the signal is, and it
+  escalates SIGTERM to SIGKILL because a wedged service can ignore SIGTERM.
+  The kill decision is on the round's own event stream as
+  `service_reensure_reclaimed_adopted`.
 
 - **Every sub-agent dispatch records its session before it goes out, and a
   restart continues it instead of starting over (`backend/dispatch_sessions.py`,
@@ -4143,6 +4238,53 @@ and this project adheres to
   record itself lives in, so a round no longer runs with a default tool that
   is not the one it was following.
 
+- **The file-conflict graph is built over the tasks that can still be scheduled,
+  so a finished task no longer serialises the tasks around it
+  (`backend/agent.py`).**
+  The micro-layer split answers one question: which of these tasks may run at
+  the same time? The outer dependency topology answers a different one, and it
+  needs the whole task list — that is what keeps a `depends_on` edge pointing
+  at an already-finished task from dangling. The conflict graph was being built
+  over the same whole list, and a finished task in a graph is not an inert
+  node: a conflict edge is an undirected link, so a finished task's
+  `files_to_modify` declaration **connected** the tasks around it. One
+  finished task with a broad declaration therefore turned a whole outer layer
+  into a single connected component, and a component is serialised into one
+  single-task micro layer per task.
+  The shape this had in a real plan: one completed task with a broad
+  declaration connected the whole first outer layer into one component,
+  so every repair task was emitted as a single-task micro layer and ran
+  one after another — even the ones that touched disjoint files.
+  **A task that will never run again cannot conflict with anything.** The
+  conflict graph is now built over the schedulable tasks of the layer only
+  (`_build_micro_layers`), and the outer topology keeps resolving over the
+  full list, so both halves of the planner keep their own answer. Two active
+  tasks that really share a file are still serialised; two tasks that declare
+  different files are still batched into one micro layer; the unknown-file
+  sentinel still conflicts with nothing; a directory claim still covers the
+  subtree it names.
+
+- **A fresh round is no longer written off as stale because an older round's logs
+  are old (`backend/verification_loop.py`, `backend/routes/verification.py`,
+  `backend/server.py`).**
+  The watchdog measured 「how long has this round been silent?」 against the
+  newest file in the plan directory — and a plan directory is shared by every
+  round the plan ever ran. On 2026-12-30 a round that had been running for 82
+  seconds was written off with `verification_log_stale`, and the death sequence
+  killed eight verification points with it: all of it was read from the
+  *previous* round's log, three days old.
+
+  **The ladder measures this round, not the plan's directory.** Only files
+  written at or after the round's own start count as this round's output, and
+  a round that has written none of them yet is measured from its own start (82
+  seconds of silence, not 63 hours of it). The triage's 「verification points in
+  flight」 come from this round's log only, so an earlier round's unpaired
+  `vp_start` is no longer read as work in flight — nor killed by name. The
+  round's start is read through one helper, so the startup-grace guard and the
+  staleness ladder cannot disagree about it; the round-activity readers take an
+  optional floor, and the progress endpoint and the cards pass nothing and
+  keep their behaviour byte for byte.
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever
@@ -4756,10 +4898,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3517`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3536`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3619`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3638`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

@@ -6269,7 +6269,9 @@ _WATCHDOG_STATS: dict = {
 
 
 def _latest_mtime(
-    plan_dir: Path, glob_pattern: Union[str, Sequence[str]]
+    plan_dir: Path,
+    glob_pattern: Union[str, Sequence[str]],
+    not_before: Optional[float] = None,
 ) -> Optional[float]:
     """Return the most-recent mtime (epoch seconds) for files in
     ``plan_dir`` matching ``glob_pattern``, or ``None`` if no files match.
@@ -6287,6 +6289,17 @@ def _latest_mtime(
     (e.g. VP-034's full-suite pytest, ~15 min per attempt) only touches
     the latter, so judging staleness on the orchestrator log alone made a
     healthy retry look identical to a hung orchestrator.
+
+    ``not_before`` (2026-12-30) is the floor: a file written BEFORE that
+    moment is not counted at all.  The plan directory is shared by every
+    round the plan ever ran, so without a floor "the newest log in the
+    plan directory" is the PREVIOUS round's log the moment a new round
+    begins — and the watchdog read that old file as this round's silence
+    (production, 2026-12-30 12:09: a round that had begun 82 s earlier was
+    condemned on the strength of a log file 63 hours old).  The floor is
+    the round's own start, so only what THIS round wrote counts as this
+    round's output.  ``None`` (the default) keeps the old behaviour:
+    the newest matching file, whatever wrote it.
     """
     if isinstance(glob_pattern, str):
         patterns: Sequence[str] = (glob_pattern,)
@@ -6302,6 +6315,11 @@ def _latest_mtime(
                 # A file can vanish between glob() and stat() (e.g. a
                 # rotated vp_attempt log). Not progress evidence — skip it
                 # rather than aborting the whole staleness check.
+                continue
+            if not_before is not None and mtime < not_before:
+                # Written before the floor: this is an EARLIER round's
+                # output, not this round's.  It says nothing about how
+                # long THIS round has been silent.
                 continue
             if latest is None or mtime > latest:
                 latest = mtime

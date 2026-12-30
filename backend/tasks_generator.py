@@ -1037,11 +1037,15 @@ SCOPE_ESTIMATE_SYSTEM_INSTRUCTION = """你正在为一次开发任务生成估�
 
 规则：
 1. `scope_key` 是这项工作的短标识：任务标题，或临时编号（如 `T1`、`T2`）。
-2. `files` 是这项工作**可能**改动的文件或目录。粒度可以粗：允许目录
+2. `files` 是这项工作**可能改动或生成**的文件或目录。粒度可以粗：允许目录
    （如 `backend/routes/`）与通配（如 `backend/tests/unit/test_*.py`），
    不要求精确到每一个文件。
-3. 只估计范围。不要输出任务描述、依赖、验收标准或测试命令。
-4. 宁可多列一个范围，也不要输出空的 `scopes` 列表 —— 空的估计会被判定为
+3. `files` 必须同时包含这项工作**运行时会写出**的产物：新增的测试文件、
+   渲染图、导出的模型文件（如 `.glb` / `.blend`）、报告（`.json` / `.md` /
+   `.png`）等。只列"要改的源码"而不列"会生成的产物"，等于把执行器必然要写
+   的文件漏在范围之外 —— 越界的任务会被重写，而重写也修不好一个漏估的产物。
+4. 只估计范围。不要输出任务描述、依赖、验收标准或测试命令。
+5. 宁可多列一个范围，也不要输出空的 `scopes` 列表 —— 空的估计会被判定为
    "估计失败"，整轮退回单段生成。
 """
 
@@ -1081,7 +1085,13 @@ SCOPE_CONSTRAINT_SYSTEM_PROMPT = """## 文件范围约束（CRITICAL）
    目录覆盖其下的文件 —— scope 含 `backend/routes/` 时 `backend/routes/tasks.py` 合法）。
 3. 允许显式新增测试文件（如 `backend/tests/unit/test_xxx.py`），但**必须写进对应 scope 的
    `files`**：新文件同样要落在范围内，scope 没覆盖它就等于越界。
-4. 越界会被确定性校验判为违规：违规的任务列表会被重写一次，重写后仍越界则整轮生成失败。
+4. **任务运行时会创建的文件也必须列入 `files_to_modify`**：测试文件、渲染图、
+   导出的模型文件（如 `.glb` / `.blend`）、报告（`.json` / `.md` / `.png`）等。
+   执行器只认声明过的路径 —— 产物没写进 `files_to_modify`，跑到那一步就会被判
+   `undeclared_write`，整轮任务白跑。
+5. 同一目录下会有多个文件时，**可以直接声明该目录**（如 `reports/renders/`）：
+   目录声明覆盖其下的整个子树，不必逐个文件列出。
+6. 越界会被确定性校验判为违规：违规的任务列表会被重写一次，重写后仍越界则整轮生成失败。
 
 示例（注意 `scope_key` 与 `files_to_modify` 的对应关系）：
 ```json
@@ -1090,6 +1100,16 @@ SCOPE_CONSTRAINT_SYSTEM_PROMPT = """## 文件范围约束（CRITICAL）
   "scope_key": "T1",
   "title": "实现任务列表生成端点",
   "files_to_modify": ["backend/routes/tasks.py"]
+}
+```
+
+示例（产物与目录声明 —— 渲染任务要把它写出的文件也算进声明）：
+```json
+{
+  "id": "7",
+  "scope_key": "T2",
+  "title": "渲染四张检查图并写渲染元数据",
+  "files_to_modify": ["reports/renders/", "reports/renders/render_meta.json"]
 }
 ```
 """
@@ -1548,8 +1568,9 @@ class TasksGenerator:
         share one conversation, so the upstream material is read once.
         An estimate that cannot be used is not fatal — the generation
         falls back to a single stage and says so on the list itself
-        (``scope_estimate="skipped"``, R2.4).  The fast lane is a
-        different door: it estimates nothing and records nothing.
+        (``scope_estimate="skipped"``, R2.4).  The fast lane asks too:
+        it brings its own material, but the executor holds its task list
+        to the same ``files_to_modify`` promise.
 
         Writes the result to ``self.tasks_file`` (i.e.
         ``plans/{plan_id}/tasks.json``). This is the SINGLE source of
@@ -1630,22 +1651,31 @@ class TasksGenerator:
                 kind="tasks_generation",
             )
 
-        scopes: Optional[List[Dict[str, Any]]] = None
+        # R2.1 — the first half of the two-stage generation: the model
+        # is asked, once, which files each piece of work will touch. The
+        # task list below is written *under* that answer, so the estimate
+        # has to be asked first and in the same conversation — the model
+        # has already read the upstream material when it answers the
+        # second question.
+        #
+        # BOTH doors ask. The fast lane brings its own material and its
+        # own checkout, but the executor holds *its* task list to the
+        # same ``files_to_modify`` promise — so a fast-lane plan that
+        # never estimated was a plan whose declaration nobody could
+        # check, and whose out-of-scope writes reached the
+        # undeclared-write gate as failures that no task could have
+        # prevented. The estimate prompt already knows about the import
+        # lane (it names ``import.json``); the constraint that follows
+        # the estimate is the same one the generated lane gets.
+        #
+        # A failed estimate is not fatal (R2.4): the generation
+        # falls back to a single stage and records
+        # ``scope_estimate="skipped"`` rather than pretending the
+        # check happened.
+        scopes = self._estimate_file_scopes(session)
         if self.import_mode:
-            prompt, system_instruction = self._build_import_prompts()
+            prompt, system_instruction = self._build_import_prompts(scopes)
         else:
-            # R2.1 — the first half of the two-stage generation: the
-            # model is asked, once, which files each piece of work will
-            # touch. The task list below is written *under* that
-            # answer, so the estimate has to be asked first and in the
-            # same conversation — the model has already read the
-            # upstream material when it answers the second question.
-            #
-            # A failed estimate is not fatal (R2.4): the generation
-            # falls back to a single stage and records
-            # ``scope_estimate="skipped"`` rather than pretending the
-            # check happened.
-            scopes = self._estimate_file_scopes(session)
             prompt, system_instruction = self._build_plan_prompts(scopes)
 
         tasks_data = self._generate_with_prompt(
@@ -1872,13 +1902,27 @@ class TasksGenerator:
         )
         return prompt, self._import_system_instruction()
 
-    def _import_system_instruction(self) -> str:
+    def _import_system_instruction(
+        self, scopes: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
         """The import mode's system prompt: schema + rules, unchanged.
 
         Split out of :meth:`_build_import_prompts` so the revision path
         asks for the *same* constraints rather than a paraphrase of
         them: a revised list is a task list, and the rules that make a
         task list schedulable do not depend on how it came to be.
+
+        Args:
+            scopes: the file scope map the list is written under, or
+                ``None`` when there is none.  When scopes are given, the
+                rules the task list must obey (R2.2) are appended before
+                the JSON output contract — the data itself travels in
+                the user prompt, and the contract has to stay the last
+                instruction.
+
+                The revision path passes ``None``: a revision is asked
+                for in the caller's own conversation, and this round
+                leaves the revision door as it was.
         """
         from llm_prompts import append_json_output_contract
 
@@ -1893,6 +1937,14 @@ class TasksGenerator:
             )
         else:
             system_instruction = f"{system_instruction}\n\n{NO_WORKSPACE_PROMPT}"
+        # The rules the task list must obey come with the data they are
+        # about: the scopes go in the user prompt, the constraint goes
+        # in the system prompt (R2.2).  It is added before the JSON
+        # output contract, which has to stay the last instruction.
+        if scopes:
+            system_instruction = (
+                f"{system_instruction}\n\n{SCOPE_CONSTRAINT_SYSTEM_PROMPT}"
+            )
         return append_json_output_contract(system_instruction)
 
     def _write_tasks_file(
@@ -2129,10 +2181,12 @@ class TasksGenerator:
         # scope had been checked — the silent pretend this field
         # exists to prevent.
         #
-        # The fast lane is a different door (R2.1): it never estimates
-        # a scope, so it has no verdict to record and records none.
-        if not self.import_mode:
-            tasks_data["scope_estimate"] = "ok" if scopes else "skipped"
+        # Both doors record it.  The fast lane estimates too (R2.1), so
+        # it has a verdict to report; a fast-lane list written under no
+        # scope constraint and a fast-lane list written under one have
+        # to be tellable apart, exactly as they are in the generated
+        # lane.
+        tasks_data["scope_estimate"] = "ok" if scopes else "skipped"
 
         # Post-processing for ``depends_on`` (3-tier fallback).
         #
@@ -2662,7 +2716,9 @@ class TasksGenerator:
                 },
             )
 
-    def _build_import_prompts(self) -> Tuple[str, str]:
+    def _build_import_prompts(
+        self, scopes: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[str, str]:
         """Prompt pair for the fast lane: imported material, no PRD.
 
         Same path-only contract as every other upstream doc here — the
@@ -2677,6 +2733,22 @@ class TasksGenerator:
         property of the product and not of where the requirement came from
         — with an import preamble in front of it and the import checkout
         named where the generated path names declared workspaces.
+
+        Args:
+            scopes: the file scope map estimated by
+                :meth:`_estimate_file_scopes` (R2.1), or ``None`` when no
+                estimate is available.  When scopes are given, the user
+                prompt carries them and the system prompt carries the
+                rules the task list must obey (R2.2) — the same data and
+                the same rules the generated lane gets, because the
+                executor holds a fast-lane task list to the same
+                ``files_to_modify`` promise.
+
+                ``None`` means "no scope constraint", and the prompt is
+                then byte for byte the one this method has always sent:
+                a fast-lane import whose estimate failed falls back to
+                generating as before, not to generating under a different
+                contract.
         """
         prompt_parts: List[str] = []
         if self.import_file.exists():
@@ -2687,7 +2759,17 @@ class TasksGenerator:
         prompt_parts.append(IMPORT_MODE_USER_PROMPT.strip())
         prompt = "\n\n".join(prompt_parts)
 
-        return prompt, self._import_system_instruction()
+        # The scope map (R2.2) rides in the user prompt, after the
+        # material reference, so nothing that was there changes
+        # meaning.  Without it the estimate from R2.1 is decoration: the
+        # model would declare ``files_to_modify`` freely and the
+        # executor would find an ``undeclared_write`` for a file nobody
+        # scoped.  No scopes means no section at all.
+        scope_block = _render_scope_block(scopes)
+        if scope_block:
+            prompt += f"\n\n{scope_block}"
+
+        return prompt, self._import_system_instruction(scopes)
 
     def _build_plan_prompts(
         self, scopes: Optional[List[Dict[str, Any]]] = None,

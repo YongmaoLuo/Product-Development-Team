@@ -407,7 +407,12 @@ class TestStalenessForcesTerminal:
         live_thread = threading.Thread(target=sleeping, daemon=True)
         live_thread.start()
         try:
-            past_iso = (datetime.now() - timedelta(minutes=5)).isoformat()
+            # 2026-12-30: the round's start is the ANCHOR of the
+            # staleness ladder — only what THIS round wrote counts as
+            # this round's output — so the round must have begun BEFORE
+            # its log fell silent.  Two hours ago puts the round's start
+            # well before the backdated log below.
+            past_iso = (datetime.now() - timedelta(hours=2)).isoformat()
             _verification_legacy_state[plan_id] = _running_verification_state(
                 thread_obj=live_thread, started_at=past_iso
             )
@@ -443,6 +448,17 @@ class TestStalenessForcesTerminal:
         results_file.write_text(json.dumps({"results": []}), encoding="utf-8")
         old = time.time() - (VERIFICATION_HARD_STALE_SECONDS + 60)
         os.utime(results_file, (old, old))
+
+        # 2026-12-30: the round's own log keeps the LOG group quiet, so
+        # the results file is what the ladder finds.  It has to: the log
+        # group is now measured against THIS round (a round that has
+        # written no log of its own is measured from its own start), so
+        # without a round log of its own this round would be judged by
+        # the log group long before the results file was reached.
+        logs_dir = plan_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        round_log = logs_dir / "verification_round1.log"
+        round_log.write_text("early log line\n", encoding="utf-8")
 
         stop_event = threading.Event()
 

@@ -265,6 +265,49 @@
 
 ### 修复
 
+- **一次「领养」了不响应的监听进程的 re-ensure，现在会把端口收回来并重新起一次服务
+  （`backend/verification_agent.py`）。**
+  2026-12-30，一个生产计划（2026-12-14 那个）连着四轮验证失败，
+  `verification_stop_reason=service_preflight_failed`。每一轮的行日志写的是同一句：
+  *the re-ensure of service 'api' was not adopted: the health URL
+  http://127.0.0.1:8651/api/selection/strategies did not answer 200*。
+  8651 端口上蹲着一个**卡死的孤儿** uvicorn —— `ppid=1`，起于 2026-12-27，
+  49 个线程阻塞在 Python 的 `RLock` 等待里，事件循环停在 `select` 上。
+  它接受 TCP 连接，却什么都不回。
+  **框架为什么留着它。** `service_manager.ensure_services` 只按 mtime 判「陈旧」，
+  而项目里最新的源文件比这个监听进程**更早** —— 于是 `stale` 是 `False`，
+  走了**领养**分支：`origin="adopted"`、`ready=True`、detail 写着
+  "adopted a live, fresh, matching listener"。领养问的是「是不是我们的程序」
+  和「是不是新的」，从不问「它答不答」。
+  **那个循环。** 轮次问健康地址 → 被拒 → 再 ensure 一次 → **又领养了同一个进程** →
+  又被拒 → 轮次被拦下。只做「再 ensure」的 re-ensure，永远救不回一个
+  「在，但不应答」的监听进程。
+  **修法。** 当第一次 re-ensure 被拒、**且**被拒的那个 runtime 来自**领养**时，
+  轮次现在会把那个监听进程收回来一次，并重新起一次服务：
+  - 只对 `origin="adopted"` 生效 —— 轮次自己起的 runtime 是轮次自己的事，
+    失败的 runtime 谁也收不回来；
+  - **活着的轮次**拥有的监听进程绝不被信号到：计划的账本写着哪个轮次起了哪个 pid，
+    owner 注册表写着那些轮次里哪些还在跑；
+  - 信号只走唯一那条被认可的路径 `service_manager.kill_service`，
+    `caller="verification_agent.reensure_preflight_service"`，理由写在记录上 ——
+    SIGTERM、一小段宽限、再 SIGKILL，因为卡死的服务可以无视 SIGTERM（这次就是）；
+  - 服务**只**重新起一次，结果走**同一套**闸门，所以只有新实例真的应答，
+    轮次才算恢复；并且
+  - 这次回收的决定写进轮次自己的 freshness 事件流，事件名
+    `service_reensure_reclaimed_adopted`，带着服务名、端口、pid 与信号。
+  最后仍然失败的 re-ensure，会同时说出第一次尝试说了什么、
+  **和**第二次尝试说了什么。
+- **快速通道导入现在也会估计文件范围，Python 自己的缓存不再算未声明写入
+  （`backend/tasks_generator.py`、`backend/agent.py`）。**
+  `POST /api/plan/import` 跳过了常规通道先跑的文件范围估计，于是快速通道的
+  任务清单是在**没有范围图**的情况下写出来的：`files_to_modify` 没有任何东西去
+  核对，模型也没被告知任务**生成**的文件（渲染图、导出的模型、报告、新测试文件）
+  也该写进 `files_to_modify`。现在导入通道问同一道估计、带同一套规则；
+  `scopes=None` 时 prompt 与原来逐字节相同。估计与约束文案都写明运行时产物要进
+  `files_to_modify`（可以直接声明目录）。同时，未声明写入门禁把
+  `__pycache__/`、`.pytest_cache/`、`.benchmarks/`、`.mypy_cache/`、
+  `.ruff_cache/` 路径段与 `.pyc`/`.pyo` 后缀算作运行时产物 —— 跑测试不是任务在写文件。
+
 - **调度面板不再自相矛盾
   （`backend/server.py`、`backend/routes/scheduler.py`、
   `backend/routes/verification.py`、`backend/notifications/cards.py`、
@@ -724,6 +767,31 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+
+- **一次「领养」了不响应的监听进程的 re-ensure，现在会把它收回来并重新起一次服务
+  （`backend/verification_agent.py`、`reensure_preflight_service`、
+  `_reclaim_adopted_listener`、`service_manager.kill_service`、
+  `origin="adopted"`、`service_reensure_reclaimed_adopted`）。**
+  2026-12-30，一个生产计划（2026-12-14 那个）连着四轮验证失败，每一轮都是
+  `verification_stop_reason=service_preflight_failed`，行日志里都是同一句：
+  service 'api' 的 re-ensure 没被领养，因为健康地址没有回 200。
+  **端口上蹲着的是什么**是我们自己程序的一个卡死孤儿：它跑着声明的命令，它是**新的**
+  （比最新的源文件还新），而它什么都不回。
+  `service_manager.ensure_services` 只按 mtime 判陈旧，所以一个「新的但卡死的」监听
+  进程会被**领养** —— `origin="adopted"`、`ready=True` —— 而领养压根不问健康。
+  轮次于是问了健康地址、被拒、再 ensure 一次、**又领养了同一个进程**、又被拒。
+  **变的是哪条判定**：轮次对「服务不应答」这件事的答案。以前那个答案永远是
+  「再 ensure 一次，领养回来的东西都认」；现在，当领回来的那个东西是**领养**来的
+  而又不应答时，答案是「把端口收回来，重新起一次服务，只有它真的应答才认」。
+  **没变的是什么。** 领养闸门还是那三道闸门，陈旧/新鲜的判法还是那一种，轮次每个服务
+  仍然只花**一次** re-ensure，BLOCKED 的理由码仍然是 `service_unreachable`，
+  re-ensure 的其它调用方一个都没改。
+  **什么绝不会被信号到。** 轮次自己起的 runtime，以及**活着的轮次**拥有的监听进程 ——
+  计划的账本写着哪个轮次起了哪个 pid，owner 注册表写着那些轮次里哪些还在跑。
+  信号本身只走 `service_manager.kill_service` 这一条路，所以请求写在信号之前，
+  并且会从 SIGTERM 升级到 SIGKILL —— 卡死的服务可以无视 SIGTERM。
+  这次回收的决定落在轮次自己的事件流上，事件名是
+  `service_reensure_reclaimed_adopted`。
 
 - **每个子 agent 派出前先把它这次 dispatch 的会话落盘，重启后接着用它，而不是从零
   重来（`backend/dispatch_sessions.py`、`backend/restart_scan.py`、
@@ -2887,6 +2955,35 @@
   与执行侧的 stop 对同一个计划不再给出不同答案。轮次用的工具名也改走轮次记录所在的那条
   读法，于是这一轮不再拿着一个默认工具，去跑它本该跟的那一轮。
 
+- **文件冲突图只对「还可能被调度」的任务建，已终态的任务不再把周围的任务串成一条链
+  （`backend/agent.py`）。**
+  微层切分回答的是一个问题：这些任务里哪几个可以同时跑？外层的依赖拓扑回答的是另一个问题，
+  而它需要全量任务 —— 正是这一点让指向已完成任务的 `depends_on` 不至于悬空。可冲突图当时也
+  是按全量任务建的，而已终态的任务在图里不是一个惰性节点：冲突边是无向的连线，于是一条
+  已终态任务的 `files_to_modify` 声明把周围的任务**连了起来**。于是一条声明很宽的已终态
+  任务就能把整个外层变成一个连通分量，而连通分量会被拆成每条任务一个的单任务微层。
+  真实计划里的形状就是这样的：一条声明很宽的已完成任务把第一个外层连成了一个分量，于是每条
+  repair 任务都被拆成单任务微层一条接一条地跑 —— 连那些改的文件跟谁都不相交的还是这样。
+  **不会再被调度的任务不可能跟谁冲突。** 冲突图现在只对该层里可调度的任务建
+  （`_build_micro_layers`），外层拓扑仍然按全量任务解析，于是规划器的两半各保留自己的答案：
+  两条真共享一个文件的活跃任务照旧被串行，两条声明不同文件的任务照旧并进同一个微层，未知
+  文件哨兵照旧跟什么都不冲突，目录声明照旧覆盖它命名的子树。
+
+- **新的一轮不再因为旧一轮的日志旧而被判为 stale
+  （`backend/verification_loop.py`、`backend/routes/verification.py`、
+  `backend/server.py`）。**
+  watchdog 原来拿「这个计划目录里最新的那个文件有多旧」当本轮的静默时长 —— 而计划
+  目录是**这个计划跑过的每一轮**共用的。2026-12-30，一轮已经跑了 82 秒的验证被写成
+  `verification_log_stale`，死亡序列顺手判死了八个验证点：读到的全是**上一轮**的日志，
+  那是三天前的。
+
+  **这条阶梯量的是这一轮，不是这个计划的目录。** 只有本轮开始之后写下的文件才算这一轮
+  的产出；本轮还没写出任何一份时，就从本轮自己的开始时刻算（82 秒的静默，不是 63 小时
+  的静默）。分诊用的「在飞的验证点」也只从本轮日志里读，于是上一轮那条没有配对的
+  `vp_start` 不再被当成在飞的活，也不再被点名杀掉。轮次的起点改由一个 helper 读，启动
+  宽限期这道守卫与 stale 阶梯从此不可能对「本轮从什么时候开始」各说各话；轮次活跃度
+  的读者多了一个可选的下限，进度端点与卡片都不传这个下限，行为逐字节不变。
+
 ### 临时产物回收
 
 - **验证链路不再永远地堆临时产物（`backend/verification_tree_guard.py`、
@@ -3340,11 +3437,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3517`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3536`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3619`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3638`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

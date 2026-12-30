@@ -5683,6 +5683,7 @@ _MERGE_AUDIT_CLOSING_EVENTS = (
 
 def _scan_latest_round_state(
     plan_dir: Path,
+    since_ts: Optional[float] = None,
 ) -> Tuple[
     Dict[str, Dict[str, str]], Dict[str, Any], Dict[str, Any],
     Optional[Dict[str, Any]],
@@ -5719,6 +5720,21 @@ def _scan_latest_round_state(
     of the newest round is read, oldest copy first, and only that
     round's family: the earlier rounds' entries are not the current
     ones.
+
+    ``since_ts`` (2026-12-30) is the round's own start, and it is
+    OPTIONAL on purpose: the watchdog asks "which VPs are in flight in
+    THIS round", and it may only be answered from a log file this round
+    wrote — the plan directory still holds the previous round's logs, and
+    a ``vp_start`` the previous round never completed reads as "a VP is
+    running" long after that round ended.  When ``since_ts`` is given
+    and the newest log family on disk was written BEFORE it, this round
+    has written no round log yet: there is nothing to report, and an
+    empty activity is the honest answer.
+
+    Every other caller passes nothing, and their behaviour is unchanged
+    byte for byte: the progress endpoint and the cards keep reading the
+    newest family on disk, which is the right answer for a reader that
+    asks "what is the newest thing this plan wrote".
     """
     logs_dir = plan_dir / "logs"
     if not logs_dir.exists():
@@ -5730,6 +5746,14 @@ def _scan_latest_round_state(
     # the round counter is not monotonic (it resets on restart), so the
     # modification time is what says which round is the current one.
     family = max(families, key=lambda members: max(_log_mtime(m) for m in members))
+    if since_ts is not None and max(_log_mtime(m) for m in family) < since_ts:
+        # The newest log on disk belongs to an EARLIER round: this round
+        # has not written a round log yet, so it has no VP activity to
+        # report.  Reading the older family's unpaired ``vp_start``
+        # entries here is what made the watchdog kill a plan that had
+        # only just begun (production, 2026-12-30 12:09: eight VPs from
+        # the previous round were reported as "in flight" and killed).
+        return {}, {}, {}, None
     activity: Dict[str, Dict[str, str]] = {}
     judgment: Dict[str, Any] = {}
     last_vp: Dict[str, Any] = {}
@@ -5823,6 +5847,7 @@ def _merge_audit_event_field(entry: Dict[str, Any], name: str) -> Any:
 
 def _read_latest_round_state(
     plan_dir: Path,
+    since_ts: Optional[float] = None,
 ) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Any], Dict[str, Any]]:
     """One pass over the NEWEST round log →
     ``(vp_activity, judgment, last_vp_event)``.
@@ -5834,13 +5859,17 @@ def _read_latest_round_state(
     the VP lifecycle, not the stage.
 
     See :func:`_scan_latest_round_state` for why the whole round's log
-    family is read in one pass.
+    family is read in one pass, and for what ``since_ts`` means.
     """
-    activity, judgment, last_vp, _stage = _scan_latest_round_state(plan_dir)
+    activity, judgment, last_vp, _stage = _scan_latest_round_state(
+        plan_dir, since_ts=since_ts,
+    )
     return activity, judgment, last_vp
 
 
-def _read_latest_round_vp_activity(plan_dir: Path) -> Dict[str, Dict[str, str]]:
+def _read_latest_round_vp_activity(
+    plan_dir: Path, since_ts: Optional[float] = None,
+) -> Dict[str, Dict[str, str]]:
     """Return ``{vp_id: {"start": iso|"", "complete": iso|""}}`` from
     the NEWEST verification round log only.
 
@@ -5858,11 +5887,18 @@ def _read_latest_round_vp_activity(plan_dir: Path) -> Dict[str, Dict[str, str]]:
     subsequent ``vp_complete`` in that file means the VP is running
     RIGHT NOW, regardless of what the persisted verdicts say.
 
+    ``since_ts`` (2026-12-30) narrows the answer to THIS round: the
+    watchdog may only count a VP as in flight when the log that says so
+    was written by the round that is running now.  See
+    :func:`_scan_latest_round_state`.
+
     Thin wrapper over :func:`_read_latest_round_state` so both views of
     the round cost one pass. The judgment half is discarded here because
     every caller of this function wants only the VP lifecycle.
     """
-    activity, _judgment, _last_vp = _read_latest_round_state(plan_dir)
+    activity, _judgment, _last_vp = _read_latest_round_state(
+        plan_dir, since_ts=since_ts,
+    )
     return activity
 
 

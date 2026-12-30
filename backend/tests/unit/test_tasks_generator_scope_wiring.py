@@ -19,15 +19,23 @@ This module covers the wiring:
   list was written under a scope map, ``"skipped"`` when the estimate
   failed and the generation fell back to a single stage (R2.4).  A
   silent fallback would be a silent pretend that the check happened;
-* the fast lane (import mode) does not estimate at all and records
-  nothing: it never ran a check, so it has nothing to report.
+* the fast lane (import mode) asks too.  It brings its own material
+  and its own checkout, but the executor holds its task list to the
+  same ``files_to_modify`` promise — so a fast-lane plan that never
+  estimated was a plan whose declaration nobody could check, and whose
+  out-of-scope writes reached the undeclared-write gate as failures
+  that no task could have prevented.
 
 TDD spec
 --------
 1. ``test_scope_estimate_runs_before_synthesis_in_the_same_session``
 2. ``test_tasks_json_records_scope_estimate_ok``
 3. ``test_tasks_json_records_scope_estimate_skipped_on_bad_json``
-4. ``test_import_mode_skips_scope_estimate``
+4. ``test_import_mode_estimates_before_the_synthesis``
+5. ``test_import_mode_carries_the_scope_map_into_the_task_list``
+6. ``test_import_mode_records_the_estimate_verdict``
+7. ``test_import_mode_falls_back_when_the_estimate_fails``
+8. ``test_import_mode_rewrites_a_task_that_reaches_outside_the_scope``
 """
 
 import copy
@@ -99,21 +107,28 @@ TASKS_REPLY: Dict[str, Any] = {
 
 
 class RecordingCodingTool:
-    """A coding tool that answers the estimate and the synthesis.
+    """A coding tool that answers the estimate, the synthesis, the rewrite.
 
     Every call is recorded together with the session that was bound to
     it, so a test can see *which* call opened the conversation and
-    which ones ran inside it.  The two replies are told apart by the
-    system instruction the estimate goes out with — the same constant
-    the production code passes, so a stage that asked with the wrong
+    which ones ran inside it.  The replies are told apart by the system
+    instruction the stage goes out with — the same constants the
+    production code passes, so a stage that asked with the wrong
     instruction gets the wrong answer and fails the test rather than
     quietly passing.
     """
 
-    def __init__(self, events: List[str], estimate_reply: Any, tasks_reply: Any):
+    def __init__(
+        self,
+        events: List[str],
+        estimate_reply: Any,
+        tasks_reply: Any,
+        rewrite_reply: Any = None,
+    ):
         self.events = events
         self.estimate_reply = estimate_reply
         self.tasks_reply = tasks_reply
+        self.rewrite_reply = rewrite_reply
         self.calls: List[Dict[str, Any]] = []
 
     def query(self, *args, **kwargs):  # pragma: no cover — unused
@@ -124,11 +139,15 @@ class RecordingCodingTool:
         system_instruction = kwargs.get("system_instruction") or (
             args[1] if len(args) > 1 else ""
         )
-        is_estimate = (
-            system_instruction == _tg.SCOPE_ESTIMATE_SYSTEM_INSTRUCTION
-        )
-        self.events.append("estimate" if is_estimate else "synthesis")
+        if system_instruction == _tg.SCOPE_ESTIMATE_SYSTEM_INSTRUCTION:
+            stage, reply = "estimate", self.estimate_reply
+        elif system_instruction == _tg.SCOPE_REWRITE_SYSTEM_INSTRUCTION:
+            stage, reply = "rewrite", self.rewrite_reply
+        else:
+            stage, reply = "synthesis", self.tasks_reply
+        self.events.append(stage)
         self.calls.append({
+            "stage": stage,
             "prompt": prompt,
             "system_instruction": system_instruction,
             "session": current_json_session(),
@@ -138,7 +157,6 @@ class RecordingCodingTool:
         # estimate's verdict on the list), so handing back the same
         # object twice would let one test's edits land in the next
         # test's answer.
-        reply = self.estimate_reply if is_estimate else self.tasks_reply
         return copy.deepcopy(reply)
 
 
@@ -296,32 +314,200 @@ def test_tasks_json_records_scope_estimate_skipped_on_bad_json(plan_dir, events)
 
 
 # ---------------------------------------------------------------------------
-# 4. The fast lane is a different door.
+# 4. The fast lane asks too.
 # ---------------------------------------------------------------------------
 
-def test_import_mode_skips_scope_estimate(plan_dir, events):
-    """Import mode asks nothing and records nothing.
+#: The fast lane's estimate: a scope map its task list can be written
+#: under.
+IMPORT_SCOPES_REPLY: Dict[str, Any] = {
+    "scopes": [
+        {"scope_key": "T1", "files": ["backend/routes/"]},
+    ],
+}
 
-    The fast lane brings its own material and its own checkout; the
-    two-stage generation is scoped to the generated lane.  A
-    ``"skipped"`` there would claim a check the lane never ran, so
-    the field must be absent rather than filled in.
+#: A fast-lane task list that stays inside that map.
+#:
+#: The requirement is worded so it touches no user-facing surface: the
+#: E2E gate would otherwise want an end-to-end task as the last one,
+#: and this module is about the scope contract, not about that gate.
+IMPORT_TASKS_REPLY: Dict[str, Any] = {
+    "requirement": "adjust the pause semantics inside the stop flow",
+    "tasks": [
+        {
+            "id": "T-1",
+            "scope_key": "T1",
+            "title": "wire the stop flow",
+            "description": "adjust the stop flow implementation",
+            "files_to_modify": ["backend/routes/verification.py"],
+            "depends_on": [],
+            "test_command": "pytest backend/tests/unit",
+        },
+    ],
+}
+
+#: The same list, reaching outside the map — ``backend/agent.py`` is
+#: not under ``backend/routes/``.
+OUT_OF_SCOPE_IMPORT_TASKS_REPLY: Dict[str, Any] = {
+    "requirement": "adjust the pause semantics inside the stop flow",
+    "tasks": [
+        {
+            "id": "T-1",
+            "scope_key": "T1",
+            "title": "wire the stop flow",
+            "description": "adjust the stop flow implementation",
+            "files_to_modify": ["backend/agent.py"],
+            "depends_on": [],
+            "test_command": "pytest backend/tests/unit",
+        },
+    ],
+}
+
+
+def test_import_mode_estimates_before_the_synthesis(plan_dir, events):
+    """The fast lane asks for the estimate first, like the generated one.
+
+    The fast lane brings its own material and its own checkout, but the
+    executor holds *its* task list to the same ``files_to_modify``
+    promise.  A fast-lane plan that never estimated was a plan whose
+    declaration nobody could check — and whose out-of-scope writes
+    reached the undeclared-write gate as failures no task could have
+    prevented.
+
+    There is no preflight here: import mode has no cross-document set
+    to disagree, so the estimate is the first thing that runs.
     """
-    tool = RecordingCodingTool(events, SCOPES_REPLY, TASKS_REPLY)
+    tool = RecordingCodingTool(events, IMPORT_SCOPES_REPLY, IMPORT_TASKS_REPLY)
     gen = _generator(tool, plan_dir, import_mode=True)
 
     gen.generate()
 
-    assert "estimate" not in events, (
-        f"the fast lane does not estimate scopes; got: {events}"
+    assert events[:2] == ["estimate", "synthesis"], (
+        "the fast lane must estimate before it synthesises, in the same "
+        f"conversation; got: {events}"
     )
-    assert "synthesis" in events, (
-        "the lane must have run — a lane that asked nothing at all "
-        f"would prove nothing; got: {events}"
+    estimate_call, synthesis_call = tool.calls[0], tool.calls[1]
+    assert estimate_call["system_instruction"] == (
+        _tg.SCOPE_ESTIMATE_SYSTEM_INSTRUCTION
+    ), "the first model call must be the estimate"
+    assert estimate_call["session"] is synthesis_call["session"], (
+        "the estimate and the synthesis must share ONE conversation — "
+        "the second question is a follow-up, not a fresh interview"
+    )
+
+
+def test_import_mode_carries_the_scope_map_into_the_task_list(plan_dir, events):
+    """The estimate reaches the fast lane's synthesis prompt.
+
+    An estimate the task list is never shown bounds nothing — so the
+    scope map has to be in the prompt that produces the list, and the
+    rules that bind the list to it have to be in the system prompt.
+    """
+    tool = RecordingCodingTool(events, IMPORT_SCOPES_REPLY, IMPORT_TASKS_REPLY)
+    gen = _generator(tool, plan_dir, import_mode=True)
+
+    gen.generate()
+
+    synthesis_call = tool.calls[1]
+    assert "文件范围（CRITICAL）" in synthesis_call["prompt"], (
+        "the estimate must reach the synthesis prompt — an estimate the "
+        "task list is never shown bounds nothing"
+    )
+    assert "backend/routes/" in synthesis_call["prompt"], (
+        "the scope map itself must be in the prompt, not just its heading"
+    )
+    assert _tg.SCOPE_CONSTRAINT_SYSTEM_PROMPT in (
+        synthesis_call["system_instruction"]
+    ), (
+        "the fast lane's task list is bound by the same scope rules as "
+        "the generated lane's"
+    )
+
+
+def test_import_mode_records_the_estimate_verdict(plan_dir, events):
+    """The fast lane's list says whether it was written under a scope map.
+
+    The same honesty as the generated lane: a list written under no
+    scope constraint and a list written under one have to be tellable
+    apart, or the plan looks as if its file scope had been checked when
+    it had not.
+    """
+    tool = RecordingCodingTool(events, IMPORT_SCOPES_REPLY, IMPORT_TASKS_REPLY)
+    gen = _generator(tool, plan_dir, import_mode=True)
+
+    gen.generate()
+
+    written = _read_tasks(plan_dir)
+    assert written.get("scope_estimate") == "ok", (
+        "a fast-lane generation that ran under a scope map must record "
+        f"that; got: {written.get('scope_estimate')!r}"
+    )
+    assert written.get("tasks"), "the generation must still produce a list"
+
+
+def test_import_mode_falls_back_when_the_estimate_fails(plan_dir, events):
+    """A failed estimate ⇒ the list is still written, and says so.
+
+    R2.4: the estimate is a question, not a gate.  A fast-lane import
+    whose estimate could not be used falls back to a single stage —
+    and it must not be *blocked* by a scope check against a map that
+    does not exist.
+    """
+    tool = RecordingCodingTool(
+        events, INVALID_SCOPES_REPLY, IMPORT_TASKS_REPLY,
+    )
+    gen = _generator(tool, plan_dir, import_mode=True)
+
+    gen.generate()
+
+    written = _read_tasks(plan_dir)
+    assert written.get("scope_estimate") == "skipped", (
+        "a failed estimate must be recorded as skipped, not as ok and "
+        f"not as silence; got: {written.get('scope_estimate')!r}"
+    )
+    assert written.get("tasks"), (
+        "the fallback is a single-stage generation — the list must "
+        "still be produced"
+    )
+    synthesis_call = tool.calls[1]
+    assert "文件范围（CRITICAL）" not in synthesis_call["prompt"], (
+        "without a scope map there is no scope section to show; got: "
+        f"{synthesis_call['prompt']!r}"
+    )
+    assert _tg.SCOPE_CONSTRAINT_SYSTEM_PROMPT not in (
+        synthesis_call["system_instruction"]
+    ), (
+        "without a scope map there is no scope rule to give; got: "
+        f"{synthesis_call['system_instruction']!r}"
+    )
+
+
+def test_import_mode_rewrites_a_task_that_reaches_outside_the_scope(
+    plan_dir, events,
+):
+    """A fast-lane list that leaves the map is rewritten, like any other.
+
+    The deterministic check (R2.3) is what makes the map binding, and
+    it has to bind in the fast lane too: a task that declares a file
+    no scope covers is repaired once, and the repaired list is the one
+    that reaches the executor.
+    """
+    tool = RecordingCodingTool(
+        events,
+        IMPORT_SCOPES_REPLY,
+        OUT_OF_SCOPE_IMPORT_TASKS_REPLY,
+        rewrite_reply={"tasks": IMPORT_TASKS_REPLY["tasks"]},
+    )
+    gen = _generator(tool, plan_dir, import_mode=True)
+
+    gen.generate()
+
+    assert "rewrite" in events, (
+        "a fast-lane task that reached outside the scope map must be "
+        f"rewritten; got: {events}"
     )
     written = _read_tasks(plan_dir)
-    assert "scope_estimate" not in written, (
-        "the fast lane records no scope estimate at all — a value here "
-        "would report a check that never ran; got: "
-        f"{written.get('scope_estimate')!r}"
+    assert written.get("tasks"), "the repaired list must still be written"
+    assert "backend/agent.py" not in json.dumps(written.get("tasks")), (
+        "the repaired list must not keep the out-of-scope file; got: "
+        f"{written.get('tasks')!r}"
     )
