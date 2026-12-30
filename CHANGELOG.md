@@ -362,6 +362,50 @@ and this project adheres to
 
 ### Fixed
 
+- **A re-ensure that adopted a listener that does not answer now takes the
+  port back and starts the service once more
+  (`backend/verification_agent.py`).**
+  On 2026-12-30 a production plan (the one dated 2026-12-14) failed four
+  verification rounds in a row with
+  `verification_stop_reason=service_preflight_failed`. The round log said,
+  every single time: *the re-ensure of service 'api' was not adopted: the
+  health URL http://127.0.0.1:8651/api/selection/strategies did not answer
+  200*. What was on port 8651 was a **wedged orphan** uvicorn — `ppid=1`,
+  started 2026-12-27, 49 threads blocked in a Python `RLock` wait and an
+  event loop parked in `select`. It accepted TCP and never answered
+  anything.
+  **Why the framework kept it.** `service_manager.ensure_services` decides
+  "stale" by mtime alone, and the project's newest source file was *older*
+  than the listener — so `stale` was `False` and the manager took the
+  **adopt** branch: `origin="adopted"`, `ready=True`, detail "adopted a
+  live, fresh, matching listener". Adoption asks "is it our program" and
+  "is it fresh"; it never asks "does it answer".
+  **The loop.** The round asked the health URL, was refused, re-ensured,
+  **adopted the same process again**, was refused again, and blocked the
+  round. A re-ensure that only re-ensures can never recover from a listener
+  that is there but does not answer.
+  **The fix.** When the first re-ensure is rejected **and** the runtime it
+  rejected came from an **adoption**, the round now reclaims that listener
+  once and starts the service once more:
+  - it fires only for `origin="adopted"` — a runtime the round itself
+    started is the round's own business, and a failed runtime is nothing
+    anybody can reclaim;
+  - it never signals a listener a **live** round owns: the plan's ledger
+    says which round started which pid, and the owner registry says which
+    of those rounds is still running;
+  - it signals through the one sanctioned path, `service_manager.kill_service`,
+    with `caller="verification_agent.reensure_preflight_service"` and a
+    reason on the record — SIGTERM, a short grace, then SIGKILL, because
+    a wedged service can ignore SIGTERM (this one did);
+  - it starts the service **once** more and puts the result through the
+    **same** gates, so the round is restored only when the new instance
+    really answers; and
+  - it writes the kill decision to the round's own freshness event stream
+    as `service_reensure_reclaimed_adopted`, with the service, the port,
+    the pid and the signal.
+  A re-ensure that ends in failure still says what the first attempt said
+  **and** what the second one said.
+
 - **The scheduler panel no longer contradicts itself
   (`backend/server.py`, `backend/routes/scheduler.py`,
   `backend/routes/verification.py`, `backend/notifications/cards.py`,
@@ -1012,6 +1056,41 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+
+- **A re-ensure that adopted a listener that does not answer now reclaims it
+  and starts the service once more (`backend/verification_agent.py`,
+  `reensure_preflight_service`, `_reclaim_adopted_listener`,
+  `service_manager.kill_service`, `origin="adopted"`,
+  `service_reensure_reclaimed_adopted`).**
+  A production plan (the one dated 2026-12-14) failed four verification
+  rounds in a row on 2026-12-30, every one of them with
+  `verification_stop_reason=service_preflight_failed` and the same line in
+  the round log: the re-ensure of service 'api' was not adopted, because the
+  health URL did not answer 200.
+  **What was on the port** was a wedged orphan of our own program: it ran the
+  declared command, it was **fresh** (older than the newest source file), and
+  it answered nothing. `service_manager.ensure_services` classifies staleness
+  by mtime alone, so a listener that is fresh but wedged is **adopted** —
+  `origin="adopted"`, `ready=True` — and adoption asks no health question at
+  all. The round then asked the health URL, was refused, re-ensured, adopted
+  the **same** process again, and was refused again.
+  **The judgment that changes** is the round's answer to "the service is not
+  answering": before, that answer was always "re-ensure once more and adopt
+  whatever comes back"; now, when the thing that came back was **adopted** and
+  does not answer, the answer is "take the port back, start the service once
+  more, and accept it only if it answers".
+  **What did not change.** The adoption gates are the same three gates, the
+  stale/fresh classification is the same one, the round still spends **one**
+  re-ensure per service, the BLOCKED reason code is still
+  `service_unreachable`, and no other caller of the re-ensure changed.
+  **What is never signalled.** A runtime the round itself started, and a
+  listener a **live** round owns — the plan's ledger says which round started
+  which pid, and the owner registry says which of those rounds is still
+  running. The signal itself goes out through `service_manager.kill_service`
+  alone, so the request is on the record before the signal is, and it
+  escalates SIGTERM to SIGKILL because a wedged service can ignore SIGTERM.
+  The kill decision is on the round's own event stream as
+  `service_reensure_reclaimed_adopted`.
 
 - **Every sub-agent dispatch records its session before it goes out, and a
   restart continues it instead of starting over (`backend/dispatch_sessions.py`,

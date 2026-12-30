@@ -265,6 +265,39 @@
 
 ### 修复
 
+- **一次「领养」了不响应的监听进程的 re-ensure，现在会把端口收回来并重新起一次服务
+  （`backend/verification_agent.py`）。**
+  2026-12-30，一个生产计划（2026-12-14 那个）连着四轮验证失败，
+  `verification_stop_reason=service_preflight_failed`。每一轮的行日志写的是同一句：
+  *the re-ensure of service 'api' was not adopted: the health URL
+  http://127.0.0.1:8651/api/selection/strategies did not answer 200*。
+  8651 端口上蹲着一个**卡死的孤儿** uvicorn —— `ppid=1`，起于 2026-12-27，
+  49 个线程阻塞在 Python 的 `RLock` 等待里，事件循环停在 `select` 上。
+  它接受 TCP 连接，却什么都不回。
+  **框架为什么留着它。** `service_manager.ensure_services` 只按 mtime 判「陈旧」，
+  而项目里最新的源文件比这个监听进程**更早** —— 于是 `stale` 是 `False`，
+  走了**领养**分支：`origin="adopted"`、`ready=True`、detail 写着
+  "adopted a live, fresh, matching listener"。领养问的是「是不是我们的程序」
+  和「是不是新的」，从不问「它答不答」。
+  **那个循环。** 轮次问健康地址 → 被拒 → 再 ensure 一次 → **又领养了同一个进程** →
+  又被拒 → 轮次被拦下。只做「再 ensure」的 re-ensure，永远救不回一个
+  「在，但不应答」的监听进程。
+  **修法。** 当第一次 re-ensure 被拒、**且**被拒的那个 runtime 来自**领养**时，
+  轮次现在会把那个监听进程收回来一次，并重新起一次服务：
+  - 只对 `origin="adopted"` 生效 —— 轮次自己起的 runtime 是轮次自己的事，
+    失败的 runtime 谁也收不回来；
+  - **活着的轮次**拥有的监听进程绝不被信号到：计划的账本写着哪个轮次起了哪个 pid，
+    owner 注册表写着那些轮次里哪些还在跑；
+  - 信号只走唯一那条被认可的路径 `service_manager.kill_service`，
+    `caller="verification_agent.reensure_preflight_service"`，理由写在记录上 ——
+    SIGTERM、一小段宽限、再 SIGKILL，因为卡死的服务可以无视 SIGTERM（这次就是）；
+  - 服务**只**重新起一次，结果走**同一套**闸门，所以只有新实例真的应答，
+    轮次才算恢复；并且
+  - 这次回收的决定写进轮次自己的 freshness 事件流，事件名
+    `service_reensure_reclaimed_adopted`，带着服务名、端口、pid 与信号。
+  最后仍然失败的 re-ensure，会同时说出第一次尝试说了什么、
+  **和**第二次尝试说了什么。
+
 - **调度面板不再自相矛盾
   （`backend/server.py`、`backend/routes/scheduler.py`、
   `backend/routes/verification.py`、`backend/notifications/cards.py`、
@@ -724,6 +757,31 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+
+- **一次「领养」了不响应的监听进程的 re-ensure，现在会把它收回来并重新起一次服务
+  （`backend/verification_agent.py`、`reensure_preflight_service`、
+  `_reclaim_adopted_listener`、`service_manager.kill_service`、
+  `origin="adopted"`、`service_reensure_reclaimed_adopted`）。**
+  2026-12-30，一个生产计划（2026-12-14 那个）连着四轮验证失败，每一轮都是
+  `verification_stop_reason=service_preflight_failed`，行日志里都是同一句：
+  service 'api' 的 re-ensure 没被领养，因为健康地址没有回 200。
+  **端口上蹲着的是什么**是我们自己程序的一个卡死孤儿：它跑着声明的命令，它是**新的**
+  （比最新的源文件还新），而它什么都不回。
+  `service_manager.ensure_services` 只按 mtime 判陈旧，所以一个「新的但卡死的」监听
+  进程会被**领养** —— `origin="adopted"`、`ready=True` —— 而领养压根不问健康。
+  轮次于是问了健康地址、被拒、再 ensure 一次、**又领养了同一个进程**、又被拒。
+  **变的是哪条判定**：轮次对「服务不应答」这件事的答案。以前那个答案永远是
+  「再 ensure 一次，领养回来的东西都认」；现在，当领回来的那个东西是**领养**来的
+  而又不应答时，答案是「把端口收回来，重新起一次服务，只有它真的应答才认」。
+  **没变的是什么。** 领养闸门还是那三道闸门，陈旧/新鲜的判法还是那一种，轮次每个服务
+  仍然只花**一次** re-ensure，BLOCKED 的理由码仍然是 `service_unreachable`，
+  re-ensure 的其它调用方一个都没改。
+  **什么绝不会被信号到。** 轮次自己起的 runtime，以及**活着的轮次**拥有的监听进程 ——
+  计划的账本写着哪个轮次起了哪个 pid，owner 注册表写着那些轮次里哪些还在跑。
+  信号本身只走 `service_manager.kill_service` 这一条路，所以请求写在信号之前，
+  并且会从 SIGTERM 升级到 SIGKILL —— 卡死的服务可以无视 SIGTERM。
+  这次回收的决定落在轮次自己的事件流上，事件名是
+  `service_reensure_reclaimed_adopted`。
 
 - **每个子 agent 派出前先把它这次 dispatch 的会话落盘，重启后接着用它，而不是从零
   重来（`backend/dispatch_sessions.py`、`backend/restart_scan.py`、
