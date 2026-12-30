@@ -96,7 +96,12 @@ import plan_env
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["SubAgentHandle", "SubAgentRegistry", "sub_agent_registry"]
+__all__ = [
+    "SubAgentHandle",
+    "SubAgentRegistry",
+    "round_token_of_this_process",
+    "sub_agent_registry",
+]
 
 
 #: The role a sub-agent process is recorded under in the ledger. The
@@ -512,6 +517,35 @@ def _ledger_dir(plan_id: Optional[str]) -> Optional[Path]:
     return directory
 
 
+def round_token_of_this_process() -> str:
+    """The round token of the verification round this process belongs to.
+
+    2026-12-30 (the kill-leftovers incident).  A verification round's
+    worker is a **child process**, and the VP sub-agents it dispatches
+    are registered in **the worker's** registry — not in the server's.
+    So the server's death sequence could not see them, and when the
+    worker was killed the sub-agents it had started were orphaned:
+    ``ppid=1``, still writing into the plan's scratch tree, minutes
+    after the round had been written off.
+
+    The token is the round's own identity and it is already on the
+    command line of the worker, so the environment carries it too.  A
+    record that names its round can be found by that round — which is
+    what "kill this round's processes" needs to mean.
+
+    Empty outside a verification round: the server process dispatches
+    sub-agents of its own (the rebuild agent, the service-restart
+    agent) and those belong to no verification round, so they keep the
+    empty token they always had.  A record with no token names no
+    round, and a sweep aimed at a round never touches it.
+    """
+    try:
+        from verification_worker import ENV_TOKEN
+    except Exception:  # noqa: BLE001 — no worker module, no round
+        return ""
+    return str(os.environ.get(ENV_TOKEN) or "").strip()
+
+
 def _write_spawn(plan_id: str, handle: SubAgentHandle, *, cwd: str = "") -> bool:
     """Write the ledger's ``spawn`` event for a handle's process.
 
@@ -537,6 +571,10 @@ def _write_spawn(plan_id: str, handle: SubAgentHandle, *, cwd: str = "") -> bool
             cwd=cwd or "",
             owner_pid=os.getpid(),
             owner_role=LEDGER_OWNER_ROLE,
+            # Which round this process belongs to.  Empty when the
+            # process belongs to no verification round; never a
+            # borrowed token, never another round's.
+            token=round_token_of_this_process(),
         )
         process_ledger.record_spawn(directory, record)
         return True

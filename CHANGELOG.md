@@ -4285,6 +4285,37 @@ and this project adheres to
   optional floor, and the progress endpoint and the cards pass nothing and
   keep their behaviour byte for byte.
 
+- **A round that was written off no longer starts, and the processes it started
+  are taken with it (`backend/verification_loop.py`,
+  `backend/routes/verification.py`, `backend/process_reaper.py`,
+  `backend/sub_agent_registry.py`, `backend/verification_worker.py`).**
+  The watchdog writes a durable mark when it judges a round dead, and the death
+  sequence then kills what it can reach: the round's coding-tool children, the
+  server's own sub-agent handles, the `/tmp` orphans. Two things were still
+  left. On 2026-12-30 a round judged dead at 12:09:31 started anyway at
+  12:10:43 with the very token that had been invalidated, and ran for another
+  seventeen minutes; and the verification points that round had dispatched are
+  children of the **worker**, registered in the worker's own memory — the
+  server's process table cannot see them and the in-memory round ledger does
+  not hold them, so they outlived even that.
+
+  **A written-off round refuses to start.** The start asks the mark first, and
+  a round that was written off is refused with a 409 (`round_invalidated`); the
+  plan's terminal state — the watchdog's own verdict — is left exactly as it
+  was, and a round that never began measured nothing, so nothing writes an
+  ending for it either.
+
+  **The round is swept by the round.** A ledger record carries the round's
+  token, and the token is the round's identity — the same one the lease, the
+  zombie mark and the executor's command line carry. The sweep is aimed at
+  that token and at nothing else: another round's processes and another plan's
+  processes name other tokens (or no token at all) and are not touched, and a
+  record with no token belongs to nobody's round. The helpers a verification
+  point started (`cp`, `rsync`) are not on the ledger, but they are
+  **descendants** of the round's own processes — vouched for by descent, which
+  is a stronger claim than the escape scan's 「same program, same working
+  directory」, and one read while the tree is still attached.
+
 ### Temporary-artefact reclamation
 
 - **The verification chain no longer piles temporary artefacts up forever
@@ -4898,10 +4929,10 @@ half the readers never see.*
     (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3560`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3588`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3662`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3690`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
