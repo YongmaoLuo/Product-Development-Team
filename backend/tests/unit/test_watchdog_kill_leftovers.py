@@ -380,7 +380,6 @@ def test_a_written_off_round_starts_no_worker(plan_tree):
 
     with patch.object(executor_runtime, "spawn", side_effect=_record):
         try:
-            server_mod._verification_worker_handle  # noqa: B018 — read only
             from routes import verification as routes_verification
 
             routes_verification.spawn_verification_round(

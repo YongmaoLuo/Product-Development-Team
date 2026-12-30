@@ -162,8 +162,29 @@ STATE_LIBRARY_SYMBOLS: frozenset = frozenset({"open_state_db"})
 #: "a module loaded".  ``coding_tool`` is the tool the engine drives.
 #: Any other deferred edge has to be a decision, so it is written down
 #: here first.
+#:
+#: ``zombie_rounds`` and ``process_reaper`` (2026-12-30) are the same
+#: kind of edge, and for the same reason: they are needed only on the
+#: round's **exit** paths — asking whether the round has been written
+#: off, and collecting the round's own processes on the way out.  A
+#: shell that could not read the mark or sweep the tree would still be
+#: a shell that runs the round; importing either of them at module
+#: level would instead make a broken bookkeeping module a broken
+#: worker, and the exit code would say "a module loaded" rather than
+#: "the round ended".
+#:
+#: Concretely: the mark is read at the worker's entry and again before
+#: it dispatches its first verification point, and the tree is
+#: collected on every exit path — an ordinary end, and a signal.  None
+#: of that is needed to RUN a round, so none of it belongs in the
+#: shell's import.
 WORKER_ALLOWED_DEFERRED_IMPORTS: frozenset = frozenset(
-    {"verification.orchestrator", "coding_tool"}
+    {
+        "verification.orchestrator",
+        "coding_tool",
+        "zombie_rounds",
+        "process_reaper",
+    }
 )
 
 
