@@ -5378,6 +5378,12 @@ def _mark_infrastructure_unresolved(
     keeps every field it had, and a genuine failure keeps the round
     red — the marker must never swallow a real defect.
 
+    2026-12-30: a point whose own status is ``PASSED`` is **never**
+    rewritten, even when the list names it.  The terminal says "this
+    point was never judged"; a passed point *was* judged, and the
+    verdict it carries is about the deliverable.  Rewriting it would put
+    a verdict in the report that contradicts the round's own.
+
     The report is the only thing written: no database row, no schema,
     and no stop reason.  Stopping the chain is a different decision
     with a different vocabulary (see
@@ -5411,6 +5417,16 @@ def _mark_infrastructure_unresolved(
         if not isinstance(entry, dict):
             continue
         if str(entry.get("id") or "") not in targets:
+            continue
+        # 2026-12-30：判过**通过**的条目原样留着。这个终态说的是"这个点
+        # **没被判过**" —— 而一个 PASSED 的条目是被判过的，而且判的是交付物。
+        # 把它改写成 BLOCKED 就是在报告里放一个与本轮判决相反的判决（实证：
+        # 2026-12-30 那一轮，VP-007 / VP-027 / VP-028 被判断层判为通过，
+        # 报告里却是 BLOCKED / infrastructure_unresolved / infra）。
+        #
+        # 名单是谁给的，这一层不再问：名单是别人的判断，这一层只守一条 ——
+        # 判过通过的点不被改写。
+        if str(entry.get("status") or "").strip().upper() == "PASSED":
             continue
         entry["status"] = "BLOCKED"
         entry["infrastructure_unresolved"] = True
@@ -15199,6 +15215,90 @@ class Orchestrator:
                 exhausted.append(vp_key)
         return exhausted
 
+    def _infra_terminal_vp_ids(self, report_data: Any) -> List[str]:
+        """The exhausted points **this round** left unresolved as infra.
+
+        The ledger answers a *history* question — "how many times has
+        this point been hit by the environment" — and the history is
+        cross-round by construction.  But the terminal the report writes
+        is a question about **this round**: "the environment kept this
+        point from being judged *here*".  A point the round judged
+        (passed or failed) does not have that verdict, however many
+        times the environment ate it in an earlier round.
+
+        2026-12-30 (the PASSED-but-blocked incident).  The marker used
+        to take the ledger's list as it stood, and the marker rewrites
+        every listed entry whatever the entry says.  So a point the
+        judgment layer had **passed** in this round came out of the
+        report as ``BLOCKED / infrastructure_unresolved / infra`` — a
+        verdict about the deliverable that the round had already made
+        the opposite of, with the passing evidence still attached.  The
+        point was then asked about again, defaulted to ``retry_more``,
+        and the next round did the same thing: a history-only budget
+        overriding a verdict this round had reached.
+
+        So the terminal is decided by **this round's entry**: the point
+        has to be in this round's results, it must not have passed, and
+        it must be an environment failure (``failure_class ==
+        "infra"``).  The classification is the executor's own — it was
+        backfilled before this runs — so a genuine defect is never
+        mistaken for an environment failure, and a genuine environment
+        failure is never mistaken for a defect.
+
+        A point the ledger knows but this round did not judge is not in
+        the list either: the marker rewrites entries of *this* report,
+        and a point this round did not judge has no entry to rewrite.
+
+        Args:
+            report_data: The verification report of this round, after
+                the failure classes have been backfilled.
+
+        Returns:
+            The ids of the points this round left unresolved as infra.
+            Empty when the report is unusable or nothing in it is an
+            unresolved environment failure.
+        """
+        exhausted = self._exhausted_infra_vp_ids()
+        if not exhausted:
+            return []
+        entries = (
+            report_data.get("verification_results")
+            if isinstance(report_data, dict)
+            else None
+        )
+        if not isinstance(entries, list):
+            return []
+
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            vp_id = str(entry.get("id") or "")
+            if vp_id:
+                by_id[vp_id] = entry
+
+        terminal: List[str] = []
+        for vp_id in exhausted:
+            entry = by_id.get(vp_id)
+            if entry is None:
+                # This round did not judge the point — there is no
+                # entry of this round to call unresolved.
+                continue
+            status = str(entry.get("status") or "").strip().upper()
+            if status == "PASSED":
+                # The round judged the point and it passed.  The budget
+                # is spent, but this round has a verdict about the
+                # deliverable — the terminal is not this round's to
+                # write.
+                continue
+            failure_class = str(entry.get("failure_class") or "").strip()
+            if failure_class != INFRA_FAILURE_CLASS:
+                # Not an environment failure this round — a genuine
+                # defect keeps its own verdict.
+                continue
+            terminal.append(vp_id)
+        return terminal
+
     def _excluded_providers_for(self, vp_id: str) -> List[str]:
         """The providers this verification point must not use.
 
@@ -19227,8 +19327,15 @@ class Orchestrator:
                 #
                 # 它跑在下面的排除**之前**：排除会重写它碰到的条目，而在排除
                 # 之后写的分类会漏掉它们。
+                #
+                # 2026-12-30：问的是"**这一轮**没收住的点"，不是"账本里用完
+                # 预算的点"。账本是跨轮的（它记的是"这个点被环境吃了几次"），
+                # 而这个终态说的是"这一轮**没判到**这个点" —— 一个本轮已经判
+                # 过（判过通过）的点，本轮有的是关于交付物的判决，不能被一段
+                # 历史改写。所以这里问的是本轮自己的条目：不在本轮结果里、
+                # 本轮判过通过、或者本轮不是环境失败的点，都不落这个终态。
                 report_data = self._mark_infrastructure_unresolved(
-                    report_data, self._exhausted_infra_vp_ids(),
+                    report_data, self._infra_terminal_vp_ids(report_data),
                 )
                 report_data["failure_class_counts"] = self._failure_class_counts(
                     report_data, self._defined_vp_ids(),

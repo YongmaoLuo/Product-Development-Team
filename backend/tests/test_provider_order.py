@@ -39,6 +39,7 @@ import logging
 import socket
 import ssl
 import sys
+import time
 import urllib.error
 from pathlib import Path
 
@@ -68,6 +69,33 @@ def _clear_chain_cache():
     provider_order.cache_clear()
     yield
     provider_order.cache_clear()
+
+
+@pytest.fixture
+def retry_sleeps(monkeypatch):
+    """Record the retry pauses instead of taking them.
+
+    The chain's unreachable path pauses between attempts
+    (:data:`provider_order._CHAIN_RETRY_BACKOFF_SEC`). A test that walks
+    that path would otherwise spend real seconds waiting for a pause
+    that has no information in it.
+
+    The pause is *recorded*, not swallowed silently, so a test can still
+    assert that a pause happened and how long it was. The replacement is
+    scoped to ``time.sleep`` for the duration of this test and
+    ``monkeypatch`` puts the real one back afterwards.
+
+    Named without a leading underscore so the degradation module — which
+    re-exports this file with ``import *`` — inherits it the same way
+    it inherits the other fixtures there.
+    """
+    slept = []
+
+    def _sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(time, "sleep", _sleep)
+    return slept
 
 
 class _Response:
@@ -501,7 +529,9 @@ def test_the_empty_answer_is_not_reported_as_a_failure(
     )
 
 
-def test_a_failure_never_returns_an_empty_list(monkeypatch, real_cc_switch):
+def test_a_failure_never_returns_an_empty_list(
+    monkeypatch, real_cc_switch, retry_sleeps
+):
     """An empty chain and an unresolvable one are different answers.
 
     An empty list reads downstream as "no providers configured", which
@@ -513,6 +543,175 @@ def test_a_failure_never_returns_an_empty_list(monkeypatch, real_cc_switch):
     with pytest.raises(provider_order.ProviderOrderError):
         result = provider_order.load_fallback_order()
         pytest.fail(f"returned {result!r} instead of raising")
+
+
+# ---------------------------------------------------------------------------
+# 2b. The unreachable path is asked again — only that path
+# ---------------------------------------------------------------------------
+
+
+def test_a_transient_timeout_is_asked_again_until_the_chain_arrives(
+    monkeypatch, real_cc_switch, retry_sleeps
+):
+    """Two timeouts and then an answer is an answer, not a crash.
+
+    The 2026-12-27 incident: CC Switch was slow for two seconds, the
+    executor died at startup over it, and the plan sat in ``hitl_pending``
+    for three days. A transient slowness is exactly what the retry is
+    for — the third attempt is the one that succeeds.
+    """
+    calls = []
+
+    def _urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        if len(calls) < 3:
+            raise TimeoutError("timed out")
+        return _Response(_api_payload(["A"]))
+
+    monkeypatch.setattr(provider_order.urllib.request, "urlopen", _urlopen)
+
+    assert provider_order.load_fallback_order() == ["A"]
+    assert len(calls) == 3, (
+        f"expected three attempts, got {len(calls)}: {calls!r}"
+    )
+    assert retry_sleeps == [0.5, 1.0], (
+        f"unexpected pauses between the attempts: {retry_sleeps!r}"
+    )
+
+
+def test_every_attempt_failing_raises_the_same_unreachable_error(
+    monkeypatch, real_cc_switch, retry_sleeps
+):
+    """A CC Switch that is down fails every attempt, and says so once.
+
+    The exception after the last attempt is the one the first attempt
+    would have raised: same reason, same detail, same url. The retry
+    changes how many times the question is asked, never what the answer
+    is.
+    """
+    calls = []
+
+    def _urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(provider_order.urllib.request, "urlopen", _urlopen)
+
+    with pytest.raises(provider_order.ProviderOrderError) as excinfo:
+        provider_order.load_fallback_order()
+
+    error = excinfo.value
+    assert error.reason == REASON_API_UNREACHABLE
+    assert "TimeoutError" in error.detail, (
+        f"the exception type is not in the detail: {error.detail!r}"
+    )
+    assert error.url == "http://127.0.0.1:4000/api/providers"
+    assert len(calls) == 3, (
+        f"expected three attempts, got {len(calls)}: {calls!r}"
+    )
+    assert retry_sleeps == [0.5, 1.0], (
+        f"unexpected pauses between the attempts: {retry_sleeps!r}"
+    )
+
+
+def test_a_status_line_is_never_asked_again(
+    monkeypatch, real_cc_switch, retry_sleeps
+):
+    """A 5xx is an answer, and an answer does not change by asking again.
+
+    Something answered, so the port or the endpoint is wrong. Asking
+    three times would only make that report slower to arrive.
+    """
+    calls = []
+
+    def _urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        raise _http_error(500)
+
+    monkeypatch.setattr(provider_order.urllib.request, "urlopen", _urlopen)
+
+    with pytest.raises(provider_order.ProviderOrderError) as excinfo:
+        provider_order.load_fallback_order()
+
+    assert excinfo.value.reason == REASON_HTTP_STATUS
+    assert len(calls) == 1, (
+        f"a status line was asked again: {len(calls)} attempts"
+    )
+    assert retry_sleeps == [], (
+        f"a status line was paused on: {retry_sleeps!r}"
+    )
+
+
+def test_a_bad_payload_is_never_asked_again(
+    monkeypatch, real_cc_switch, retry_sleeps
+):
+    """A body that is not the provider list is an answer too.
+
+    The same rule as the status line: the service spoke, it just spoke
+    something this reader cannot use. Asking again cannot make it
+    speak differently.
+    """
+    calls = []
+
+    def _urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        return _Response(body=b"this is not the provider list")
+
+    monkeypatch.setattr(provider_order.urllib.request, "urlopen", _urlopen)
+
+    with pytest.raises(provider_order.ProviderOrderError) as excinfo:
+        provider_order.load_fallback_order()
+
+    assert excinfo.value.reason == REASON_BAD_PAYLOAD
+    assert len(calls) == 1, (
+        f"a bad payload was asked again: {len(calls)} attempts"
+    )
+    assert retry_sleeps == [], (
+        f"a bad payload was paused on: {retry_sleeps!r}"
+    )
+
+
+def test_every_retry_says_how_far_along_it_was(
+    monkeypatch, real_cc_switch, retry_sleeps, caplog
+):
+    """A retry that says nothing is a pause nobody can explain.
+
+    The line names the attempt, the reason and the detail, so an
+    operator reading the log can tell "CC Switch was slow twice and
+    then answered" from "CC Switch was slow and stayed slow".
+    """
+    calls = []
+
+    def _urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(provider_order.urllib.request, "urlopen", _urlopen)
+
+    with caplog.at_level(logging.WARNING, logger="provider_order"):
+        with pytest.raises(provider_order.ProviderOrderError):
+            provider_order.load_fallback_order()
+
+    retries = [
+        r for r in caplog.records
+        if r.name == "provider_order"
+        and r.levelno == logging.WARNING
+        and "retrying" in r.getMessage()
+    ]
+    assert len(retries) == 2, (
+        f"expected one warning per retry, got {len(retries)}: "
+        f"{[r.getMessage() for r in retries]!r}"
+    )
+    first = retries[0].getMessage()
+    assert "1/3" in first, f"the attempt count is not in the line: {first!r}"
+    assert REASON_API_UNREACHABLE in first, (
+        f"the reason is not in the line: {first!r}"
+    )
+    assert "TimeoutError" in first, (
+        f"the detail is not in the line: {first!r}"
+    )
+    second = retries[1].getMessage()
+    assert "2/3" in second, f"the attempt count is not in the line: {second!r}"
 
 
 def test_no_hard_coded_chain_exists_in_the_module():

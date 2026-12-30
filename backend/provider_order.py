@@ -39,6 +39,23 @@ question, not a failure to answer it. It is returned as ``[]``, and
 ``server.load_providers`` degrades to starting with no providers, which
 is the behaviour that state has always had.
 
+One failure is asked twice before it is believed
+-------------------------------------------------
+The connection that cannot be made is the one failure here that is
+*transient* rather than final: CC Switch is busy, the request times
+out, and the executor dies at startup over a two-second stall
+(2026-12-27). So the unreachable path is asked up to
+:data:`_CHAIN_ATTEMPTS` times, pausing :data:`_CHAIN_RETRY_BACKOFF_SEC`
+between the attempts.
+
+**Only that path is retried.** A status line, a bad body and a list
+with no usable name are *answers*, and an answer does not become a
+different answer by being asked for again — retrying those would only
+make a misconfigured port slower to report. The last attempt fails
+exactly as the first one would have: the same exception, the same
+reason, the same detail. The retry changes how many times the question
+is asked, never what the answer is.
+
 What this module never does is answer from a list written down here.
 A list written down here is the thing that rots: the chain is whatever
 CC Switch says it is today, and a reader that answers from anywhere
@@ -213,6 +230,27 @@ _API_BASE_ENV_VARS = (
 #: answering must not be able to stall a dispatch.
 _API_TIMEOUT_SEC = 2.0
 
+#: How many times the chain is asked before the unreachable path gives up.
+#:
+#: Three, not one. The failure this protects against is a *transient*
+#: one: CC Switch is busy, the desktop app is doing something else, and
+#: a single 2 s timeout kills the executor at startup (2026-12-27).
+#: A CC Switch that is genuinely down fails all three attempts just as
+#: fast — it refuses the connection, it does not time out — so the
+#: retry costs a service that is down a little more waiting and buys a
+#: service that is merely slow everything.
+#:
+#: Three is also the bound that keeps the failure cheap when the
+#: service really is unreachable: the whole read still finishes well
+#: inside the budget a caller is willing to give a startup.
+_CHAIN_ATTEMPTS = 3
+
+#: The pauses between those attempts, in seconds. One pause per
+#: *failed* attempt, so a three-attempt read pauses twice: 0.5 s, then
+#: 1.0 s. The gap grows because a CC Switch that was slow a moment ago
+#: is not made any faster by asking it again immediately.
+_CHAIN_RETRY_BACKOFF_SEC = (0.5, 1.0)
+
 #: Sentinel reasons for the chain's failures, carried on the
 #: :class:`ProviderOrderError` raised out of this module and on the log
 #: line's ``extra={"reason": ...}``.
@@ -291,6 +329,85 @@ def _api_usage_url() -> str:
     return urlunsplit((scheme, netloc, _USAGE_PATH, "", ""))
 
 
+def _read_chain_response(
+    request: urllib.request.Request, url: str
+) -> Tuple[int, bytes]:
+    """Ask CC Switch for the provider list, retrying a transient failure.
+
+    One attempt is a ``GET`` with no body and no query string; this
+    function is the part that may ask more than once.
+
+    **Only the unreachable path is retried.**  A refused connection, a
+    timeout, a reset — the failures where *nothing answered* — are
+    retried, because they are the ones a busy CC Switch produces.  A
+    status line, a body that is not the provider list, and a list whose
+    entries carry no usable name are **answers**, and an answer is not
+    made different by asking again: retrying those would turn a
+    misconfigured port into a slower report of the same misconfigured
+    port.
+
+    The last attempt fails exactly as the first one would have: the
+    same :class:`ProviderOrderError`, the same reason, the same detail,
+    the same url.  The retry changes how many times the question is
+    asked, never what the answer is.
+
+    Raises:
+        ProviderOrderError: the request could not be completed, or the
+            status was not 200.
+    """
+    attempts = max(1, int(_CHAIN_ATTEMPTS))
+    backoff = tuple(_CHAIN_RETRY_BACKOFF_SEC)
+
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(
+                request, timeout=_API_TIMEOUT_SEC
+            ) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                raw = resp.read()
+            return status, raw
+        except urllib.error.HTTPError as exc:
+            # HTTPError subclasses URLError, so it is caught ahead of it.
+            # A status line means *something answered*: a 4xx says the
+            # configured port or endpoint is wrong or that the thing
+            # listening there is not CC Switch, and a 5xx says the thing
+            # that is CC Switch is refusing. Neither is a question this
+            # module may answer any other way, and neither is retried.
+            raise ProviderOrderError(
+                REASON_HTTP_STATUS, f"HTTP {exc.code}", url
+            ) from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            # URLError: connection refused / DNS / TLS. OSError: the
+            # timeout, and the resets a half-written response produces.
+            # The exception's own type is carried alongside its text so
+            # "refused" and "timed out" stay distinguishable in the log.
+            detail = f"{type(exc).__name__}: {exc}"
+            if attempt >= attempts:
+                raise ProviderOrderError(
+                    REASON_API_UNREACHABLE, detail, url
+                ) from exc
+            delay = (
+                backoff[attempt - 1]
+                if attempt - 1 < len(backoff)
+                else backoff[-1]
+            )
+            log.warning(
+                "provider chain unavailable; retrying "
+                "(attempt %d/%d, reason=%s, detail=%s)",
+                attempt,
+                attempts,
+                REASON_API_UNREACHABLE,
+                detail,
+                extra={"reason": REASON_API_UNREACHABLE, "detail": detail},
+            )
+            time.sleep(delay)
+
+    # Unreachable: the loop above either returns or raises. The raise
+    # is here so a future edit that lets the loop fall through still
+    # answers with the same failure rather than ``None``.
+    raise ProviderOrderError(REASON_API_UNREACHABLE, "no attempt was made", url)
+
+
 def _chain_from_api() -> List[str]:
     """Return the chain CC Switch serves over HTTP.
 
@@ -311,28 +428,7 @@ def _chain_from_api() -> List[str]:
     """
     url = _api_providers_url()
     request = urllib.request.Request(url, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=_API_TIMEOUT_SEC) as resp:
-            status = getattr(resp, "status", None) or resp.getcode()
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        # HTTPError subclasses URLError, so it is caught ahead of it.
-        # A status line means *something answered*: a 4xx says the
-        # configured port or endpoint is wrong or that the thing
-        # listening there is not CC Switch, and a 5xx says the thing
-        # that is CC Switch is refusing. Neither is a question this
-        # module may answer any other way.
-        raise ProviderOrderError(
-            REASON_HTTP_STATUS, f"HTTP {exc.code}", url
-        ) from exc
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        # URLError: connection refused / DNS / TLS. OSError: the
-        # timeout, and the resets a half-written response produces.
-        # The exception's own type is carried alongside its text so
-        # "refused" and "timed out" stay distinguishable in the log.
-        raise ProviderOrderError(
-            REASON_API_UNREACHABLE, f"{type(exc).__name__}: {exc}", url
-        ) from exc
+    status, raw = _read_chain_response(request, url)
 
     if status != 200:
         raise ProviderOrderError(REASON_HTTP_STATUS, f"HTTP {status}", url)
