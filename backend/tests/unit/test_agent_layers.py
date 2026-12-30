@@ -60,14 +60,26 @@ from task import SubTask, UNKNOWN_MODIFICATIONS_SENTINEL  # noqa: E402
 from agent import _build_layers  # noqa: E402
 
 
-def _task(task_id: str, deps: Optional[list[str]] = None, files: Optional[list[str]] = None) -> SubTask:
-    """Build a minimal SubTask for layer construction tests."""
+def _task(
+    task_id: str,
+    deps: Optional[list[str]] = None,
+    files: Optional[list[str]] = None,
+    status: str = "pending",
+) -> SubTask:
+    """Build a minimal SubTask for layer construction tests.
+
+    ``status`` defaults to ``"pending"`` — the same default
+    :class:`SubTask` itself carries — so a task built here is one the
+    dispatcher would still schedule.  The terminal statuses exist so a
+    test can put an ALREADY-FINISHED task into a layer.
+    """
     return SubTask(
         id=task_id,
         title=f"Task {task_id}",
         description=f"Description for {task_id}",
         depends_on=deps or [],
         files_to_modify=files,
+        status=status,
     )
 
 
@@ -344,6 +356,224 @@ class TestBuildLayers:
             [["1", "1-1", "1-2", "1-3", "1-4"]],
             [["1-5", "1-6"]],
         ], f"unexpected layer shape: {_ids(layers)}"
+
+
+def _micro_index(layers: list[list[list[SubTask]]]) -> dict[str, int]:
+    """``task id -> index of the micro layer it sits in``.
+
+    Only the FIRST outer layer is indexed: every test that uses this
+    helper puts its tasks in one outer layer (no ``depends_on``), so the
+    micro layer index is the unit the dispatcher serialises on.
+    """
+    return {
+        t.id: idx
+        for idx, micro in enumerate(layers[0])
+        for t in micro
+    }
+
+
+def _outer_index(layers: list[list[list[SubTask]]]) -> dict[str, int]:
+    """``task id -> index of the outer layer it sits in``."""
+    return {
+        t.id: idx
+        for idx, outer in enumerate(layers)
+        for micro in outer
+        for t in micro
+    }
+
+
+class TestTerminalTasksStayOutOfTheConflictGraph:
+    """A finished task must not take part in the file-conflict graph.
+
+    Why this class exists
+    ----------------------
+    ``_build_layers`` is fed the FULL task list — every task of the
+    plan, including the ones that already finished — so that the
+    ``depends_on`` edges still resolve (a task whose upstream is
+    complete must not look like it has a dangling dependency).  The
+    micro-layer conflict graph, however, only decides WHICH TASKS MAY
+    RUN CONCURRENTLY, and a finished task is never going to run again.
+
+    Building the conflict graph over the full list let ONE finished
+    task glue a whole layer together: a finished task with a broad
+    ``files_to_modify`` declaration connects the tasks around it, so
+    the whole layer became one connected component and every task in
+    it was serialised into its own micro layer — including the ones
+    whose declared files were disjoint from everyone else's.
+
+    So: the conflict graph is built over the tasks that can still be
+    scheduled, and the outer dependency topology keeps resolving over
+    the full list.  These tests pin both halves.
+    """
+
+    def test_finished_task_does_not_serialise_disjoint_active_tasks(self):
+        """The main regression: a finished task's broad declaration
+        must not split two active tasks that touch different files.
+
+        Before the fix the three tasks form ONE connected component
+        (the finished task overlaps both active ones), so the component
+        is serialised into three single-task micro layers and the two
+        active tasks never run together.
+        """
+        finished = _task("OLD", files=["a.py", "b.py"], status="completed")
+        first = _task("A", files=["a.py"])
+        second = _task("B", files=["b.py"])
+
+        layers = _build_layers([finished, first, second])
+
+        index = _micro_index(layers)
+        assert index["A"] == index["B"], (
+            "a finished task must not serialise two active tasks whose "
+            "declared files are disjoint; they belong in ONE micro layer "
+            f"so the dispatcher can run them concurrently. Got "
+            f"{_ids(layers)}"
+        )
+        assert "OLD" not in index, (
+            "a finished task must not occupy a micro layer: the executor "
+            f"will never schedule it again. Got {_ids(layers)}"
+        )
+
+    def test_finished_task_does_not_split_different_files_in_one_directory(self):
+        """Two DIFFERENT files in the same directory do not conflict —
+        and a finished task must not make them conflict.
+
+        This is the rule the whole micro-layer split exists to
+        preserve (``file_claims.overlaps``: two different files never
+        overlap).  A finished task that declares BOTH files would, while
+        it is in the graph, bridge them into one component and undo the
+        parallelism.
+        """
+        finished = _task(
+            "OLD",
+            files=["backend/app/db/schema.py", "backend/app/db/other.py"],
+            status="completed",
+        )
+        schema = _task("SCHEMA", files=["backend/app/db/schema.py"])
+        other = _task("OTHER", files=["backend/app/db/other.py"])
+
+        layers = _build_layers([finished, schema, other])
+
+        index = _micro_index(layers)
+        assert index["SCHEMA"] == index["OTHER"], (
+            "two different files in the same directory must stay in one "
+            "micro layer; a finished task declaring both of them must "
+            f"not bridge them. Got {_ids(layers)}"
+        )
+
+    def test_finished_task_does_not_change_the_conflict_verdict(self):
+        """Two active tasks that REALLY share a file still serialise.
+
+        The fix removes finished tasks from the graph; it must not make
+        the graph permissive.  Two pending tasks that declare the same
+        file are a genuine conflict and must land in two different
+        micro layers, whether or not a finished task sits beside them.
+        """
+        finished = _task("OLD", files=["shared.py"], status="completed")
+        first = _task("A", files=["shared.py"])
+        second = _task("B", files=["shared.py"])
+
+        layers = _build_layers([finished, first, second])
+
+        index = _micro_index(layers)
+        assert index["A"] != index["B"], (
+            "two active tasks declaring the SAME file must be serialised "
+            f"into two micro layers. Got {_ids(layers)}"
+        )
+
+    def test_sentinel_semantics_survive_a_finished_task_in_the_layer(self):
+        """The unknown-modification sentinel still means "conflicts with
+        nothing", on a layer that also holds a finished task.
+
+        The sentinel is not a real path: two sentinel tasks run in
+        parallel.  A finished task in the same layer must not change
+        that.
+        """
+        finished = _task("OLD", files=["a.py"], status="completed")
+        first = _task("S1", files=list(UNKNOWN_MODIFICATIONS_SENTINEL))
+        second = _task("S2", files=list(UNKNOWN_MODIFICATIONS_SENTINEL))
+
+        layers = _build_layers([finished, first, second])
+
+        index = _micro_index(layers)
+        assert index["S1"] == index["S2"], (
+            "two sentinel tasks declare no real path, so they do not "
+            f"conflict and must share one micro layer. Got {_ids(layers)}"
+        )
+        assert "OLD" not in index, (
+            f"a finished task must not occupy a micro layer. Got {_ids(layers)}"
+        )
+
+    def test_directory_claim_semantics_survive_a_finished_task_in_the_layer(self):
+        """A directory claim still covers the subtree it names.
+
+        ``backend/app/db/`` conflicts with
+        ``backend/app/db/schema.py`` — the rule that made the
+        2026-12-21 conflict graph worth building.  A finished task in
+        the layer must not change it.
+        """
+        finished = _task(
+            "OLD", files=["backend/app/db/schema.py"], status="completed"
+        )
+        subtree = _task("DIR", files=["backend/app/db/"])
+        inside = _task("INSIDE", files=["backend/app/db/schema.py"])
+
+        layers = _build_layers([finished, subtree, inside])
+
+        index = _micro_index(layers)
+        assert index["DIR"] != index["INSIDE"], (
+            "a directory claim covers the subtree it names, so it "
+            "conflicts with a task claiming a file inside it. Got "
+            f"{_ids(layers)}"
+        )
+
+    def test_outer_topology_still_resolves_over_the_full_task_list(self):
+        """``depends_on`` keeps resolving against the FULL list.
+
+        The finished task still occupies its slot in the dependency
+        topology, so a task that depends on it still lands in a LATER
+        outer layer than a task that depends on nothing.  If the
+        finished task were dropped from the topology as well, that
+        task would be pulled forward into the first outer layer and
+        could start before the task it declared a dependency on.
+        """
+        finished = _task("OLD", files=["old.py"], status="completed")
+        independent = _task("FREE", files=["free.py"])
+        dependent = _task("AFTER", deps=["OLD"], files=["after.py"])
+
+        layers = _build_layers([finished, independent, dependent])
+
+        outer = _outer_index(layers)
+        assert outer["AFTER"] > outer["FREE"], (
+            "a task that depends on a finished task must still land in a "
+            "later outer layer than a task with no dependencies: the "
+            "dependency topology is resolved over the full task list, not "
+            f"over the schedulable subset. Got {_ids(layers)}"
+        )
+
+    def test_a_finished_task_does_not_make_the_layer_unrunnable(self):
+        """A layer whose only task is finished yields no runnable micro
+        layer — and it must not make the layer look non-empty either.
+
+        The dispatcher picks the first micro layer that holds at least
+        one non-terminal task; a finished-only layer holds none, so it
+        is skipped.  What matters is that the layer it DOES pick still
+        carries its active tasks.
+        """
+        finished = _task("OLD", files=["a.py"], status="completed")
+        active = _task("LIVE", files=["b.py"])
+
+        layers = _build_layers([finished, active])
+
+        index = _micro_index(layers)
+        assert "LIVE" in index, (
+            f"the active task of a mixed layer must still be scheduled. "
+            f"Got {_ids(layers)}"
+        )
+        assert index["LIVE"] == 0, (
+            "the active task must be the first micro layer the dispatcher "
+            f"can pick. Got {_ids(layers)}"
+        )
+
 
 
 def _parent_id_of(task_id: str) -> Optional[str]:
