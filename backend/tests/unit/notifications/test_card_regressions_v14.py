@@ -670,9 +670,15 @@ def test_operator_guidance_block_surfaces_round_status_and_stop_reason():
 
     What the block keeps is what the operator needs to ACT: the stop
     reason, the fact that the plan is stuck, and the two commands.  The
-    round is the header's business, the VPs are the round's own
-    evidence (and a round that is not running shows none of them), and
-    the task list is the execution window's business.
+    round is the header's business, and the task list is the execution
+    window's business.
+
+    2026-12-30: the failed-VP titles are on the card again — but not
+    by way of this block.  The execution window now carries the LAST
+    round's verdict under its own 「🔍 上一次验证」 heading, and that
+    verdict includes the VPs that failed.  What this test still pins
+    is that the GUIDANCE block itself does not narrate: no round line,
+    no VP list, no queued repair ids.
     """
     from notifications.cards import build_progress_card
 
@@ -723,13 +729,17 @@ def test_operator_guidance_block_surfaces_round_status_and_stop_reason():
     assert "/api/verification/{plan_id}/reset_rounds" in combined
     assert "/api/plan/{plan_id}/accept_failure" in combined
     # (3) And the narration is GONE: the round line (the header and the
-    #     status line carry the round), the failed-VP titles (a round
-    #     that is not running shows no VP evidence) and the queued
-    #     repair-task ids (the task list is the execution window's).
+    #     status line carry the round) and the queued repair-task ids
+    #     (the task list is the execution window's).
     assert "当前轮次" not in combined
     assert "已结束" not in combined
     assert "本轮失败 VP" not in combined
-    assert "select_entering_consolidation diff 为空" not in combined
-    assert "Rust 覆盖率门禁" not in combined
-    assert "Nightly CI 全过" not in combined
     assert "已生成的修复任务" not in combined
+    # 2026-12-30: the failed-VP titles ARE on the card — the execution
+    #     window shows the LAST round's verdict, and that verdict
+    #     includes the VPs that failed.  It is history: the block says
+    #     「上一次验证」 and nothing on the card calls it live.
+    assert "🔍 **上一次验证：**" in combined
+    assert "select_entering_consolidation diff 为空" in combined
+    assert "Rust 覆盖率门禁" in combined
+    assert "Nightly CI 全过" in combined
