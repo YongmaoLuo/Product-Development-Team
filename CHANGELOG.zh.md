@@ -767,6 +767,31 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **infra 终态属于写下它的那一轮；而落定的 `retry_more` 真的把预算还回来
+  （`backend/verification_agent.py`、`backend/verification_loop.py`、
+  `backend/verification/infra_retry.py`）。**
+  2026-12-30 那一轮的报告（17:59 CST）把 VP-007、VP-027、VP-028 写成
+  `status=BLOCKED`、`failure_class=infra`、`infrastructure_unresolved=true`
+  —— 而通过的 `actual_result` 与 `evidence` 还挂在条目上。判断层判的是三个都
+  通过，报告说的是环境根本没让它们被判过。接着问出三个问题（同样的三个点
+  2026-12-25 已经问过一次），三十分钟没人答、全部落到 `retry_more`，下一轮原样
+  再来一遍。
+  **决定这个终态的是账本。** 跨轮账本回答的是「环境吃过这个点几次」，而标记器
+  把账本点名的**每一条**都改写了一遍 —— 不管那条自己写着什么。于是本轮**判过
+  通过**的点带着一个与本轮判决相反的判决出了报告，还有人去问一个已经被判过的点。
+  **这个终态说的是这一轮。** 现在它要的是**本轮**结果里的一条：不是 `PASSED`，
+  而且分类是 `infra`；读的是执行器自己的分类，所以真的缺陷仍然保留自己的判决。
+  `PASSED` 的条目永远不被改写 —— 就算名单点了它也一样。账本自己的名单一个字没改
+  —— 它仍然回答历史那个问题；改的是谁配得上这个终态。
+  **而且答案现在到得了账本。** `retry_more` 是 infra 终态给出的三个出路之一，
+  也是没人回答时钟回落到的那个选项 —— 但选项与默认值只写在一个模块里，别的
+  地方没有人读。于是这个答案什么也没做：账本永远是「用完」的，下一轮又把同样
+  的点标成终态、问同样的问题。现在落定的 `retry_more` 会把这个点的尝试从跨轮
+  账本里清掉，于是下一轮带着新的预算、新的 provider 排除集再试它一次。另外两个
+  答案（`skip_this_vp` 与 `defer`）是关于**问题**的，不是关于预算的，不动账本。
+  **只有这一轮的答案算数。** 轮次号不是身份 —— 它可以被交还、可以被重用 ——
+  所以写在这一轮开工**之前**的决策属于上一次尝试，不清这一轮的账本。这一轮
+  什么时候开始，由这一轮自己的日志文件说。
 
 - **被取消的那一轮不再拦住一份它从未开始过的任务清单的 dispatch
   （`backend/coding_tool.py`）。**
@@ -3472,11 +3497,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3588`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3625`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3690`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3727`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

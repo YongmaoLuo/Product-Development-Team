@@ -287,3 +287,105 @@ def test_ledger_file_is_valid_json(tmp_path):
     ledger.record_attempt("VP-006", 1, provider="vendor-a-pro")
     payload = json.loads((tmp_path / LEDGER_FILENAME).read_text(encoding="utf-8"))
     assert isinstance(payload, dict)
+
+
+# ---------------------------------------------------------------------------
+# 还预算：``reset``（2026-12-30）
+# ---------------------------------------------------------------------------
+#
+# ``retry_more`` 是 infra 终态给出的三个出路之一，也是没人回答时的默认答案。
+# 它的意思是「这个点再来一次」—— 而「再来一次」在账本上就是把预算还回去。
+# 这个动作此前没有消费者：选项写在 ``verification.repair_coverage`` 里，
+# 没有人读它，于是账本永远是「用完」的，下一轮把同样的点标成终态、
+# 问同样的问题、拿同样的默认答案。
+#
+# 本节钉住还预算这个动作本身：它只动被点名的那一个点，它是幂等的，
+# 账本坏着的时候它不抛。
+
+
+def test_reset_gives_the_point_its_budget_back(tmp_path):
+    """还预算之后，这个点不再耗尽，provider 排除集也空了。"""
+    ledger = InfraRetryLedger(tmp_path)
+    for round_number in (1, 2, 3):
+        ledger.record_attempt("VP-006", round_number, provider="vendor-a-pro")
+    assert ledger.is_exhausted("VP-006") is True
+
+    assert ledger.reset("VP-006") is True
+
+    assert ledger.attempts("VP-006") == []
+    assert ledger.is_exhausted("VP-006") is False
+    assert ledger.excluded_providers("VP-006") == []
+
+
+def test_reset_leaves_the_other_points_alone(tmp_path):
+    """还一个点的预算不连累另一个点 —— 账本是按 VP 记的。"""
+    ledger = InfraRetryLedger(tmp_path)
+    for round_number in (1, 2, 3):
+        ledger.record_attempt("VP-006", round_number, provider="vendor-a-pro")
+    for round_number in (1, 2, 3):
+        ledger.record_attempt("VP-007", round_number, provider="vendor-b-pro")
+
+    assert ledger.reset("VP-006") is True
+
+    assert ledger.attempts("VP-006") == []
+    assert ledger.is_exhausted("VP-006") is False
+    # VP-007 的三条记录一条不少，它自己的预算还是用完的。
+    assert len(ledger.attempts("VP-007")) == 3
+    assert ledger.is_exhausted("VP-007") is True
+    assert ledger.excluded_providers("VP-007") == ["vendor-b-pro"]
+
+
+def test_reset_is_idempotent(tmp_path):
+    """还预算第二次 → 没有可还的了，答案是 False，而且不再写盘。"""
+    ledger = InfraRetryLedger(tmp_path)
+    ledger.record_attempt("VP-006", 1, provider="vendor-a-pro")
+
+    assert ledger.reset("VP-006") is True
+    before = (tmp_path / LEDGER_FILENAME).read_bytes()
+
+    assert ledger.reset("VP-006") is False
+    assert ledger.reset("VP-006") is False
+
+    # 第二次没有可还的东西 → 账本文件一个字节都没动。
+    assert (tmp_path / LEDGER_FILENAME).read_bytes() == before
+
+
+def test_reset_of_an_unknown_vp_is_false(tmp_path):
+    """没记过账的点没有可还的预算 —— 答案是 False，不抛。"""
+    ledger = InfraRetryLedger(tmp_path)
+    assert ledger.reset("VP-999") is False
+
+
+def test_reset_on_a_missing_ledger_is_false(tmp_path):
+    """账本文件还不存在 → 空账本 → False，不抛。"""
+    ledger = InfraRetryLedger(tmp_path)
+    assert ledger.reset("VP-006") is False
+
+
+def test_reset_on_a_corrupt_ledger_is_false(tmp_path):
+    """账本文件损坏 → 空账本 → False，不抛。"""
+    (tmp_path / LEDGER_FILENAME).write_text("{ not json", encoding="utf-8")
+    ledger = InfraRetryLedger(tmp_path)
+    assert ledger.reset("VP-006") is False
+
+
+def test_reset_on_a_non_dict_ledger_is_false(tmp_path):
+    """账本文件不是 dict → 空账本 → False，不抛。"""
+    (tmp_path / LEDGER_FILENAME).write_text("[1, 2, 3]", encoding="utf-8")
+    ledger = InfraRetryLedger(tmp_path)
+    assert ledger.reset("VP-006") is False
+
+
+def test_reset_does_not_lose_a_point_recorded_after_it(tmp_path):
+    """还预算之后再记的尝试不会被抹掉 —— 顺序是账本自己的事。"""
+    ledger = InfraRetryLedger(tmp_path)
+    ledger.record_attempt("VP-006", 1, provider="vendor-a-pro")
+
+    assert ledger.reset("VP-006") is True
+    ledger.record_attempt("VP-006", 2, provider="vendor-b-pro")
+
+    assert ledger.attempts("VP-006") == [
+        {"round": 2, "provider": "vendor-b-pro", "reason_code": ""}
+    ]
+    assert ledger.is_exhausted("VP-006") is False
+

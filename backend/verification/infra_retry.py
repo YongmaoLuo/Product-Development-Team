@@ -284,6 +284,54 @@ class InfraRetryLedger:
 
         return dict(entry)
 
+    # -- writing ---------------------------------------------------------
+
+    def reset(self, vp_id: str) -> bool:
+        """Forget the attempts recorded for ``vp_id``.
+
+        This is what "try it again" means at the ledger's level: the
+        point gets its budget back, so the next attempt is not the
+        last one it was allowed.  It is the answer to a human's
+        ``retry_more`` — the one option on the table that says "give
+        this point another attempt", and the one that has to reach the
+        ledger for the answer to be an answer at all.
+
+        Only **this** point's row is removed.  Every other point keeps
+        its attempts, its budget and its excluded providers: one point
+        being re-granted a budget says nothing about the others.
+
+        The write is the same one :meth:`record_attempt` makes (atomic,
+        failure-tolerant), and the answer says whether anything was
+        actually forgotten.  A point with no row is already at zero
+        attempts, so the answer is ``False`` and **nothing is written**
+        — the ledger file is left exactly as it was, byte for byte.
+
+        Like every other read and write here, this never raises: a
+        missing file, a corrupt payload, an unwritable directory — all
+        of them read as "nothing to forget", and the answer is
+        ``False``.
+
+        Args:
+            vp_id: The point whose attempts are forgotten.
+
+        Returns:
+            ``True`` when attempts were removed, ``False`` when there
+            was nothing to remove (or the ledger could not be read or
+            written).
+        """
+        vp_key = str(vp_id)
+        with _LOCK:
+            payload = self._read_payload()
+            attempts = payload.get("vp_attempts")
+            if not isinstance(attempts, dict):
+                return False
+            if vp_key not in attempts:
+                # Nothing to forget — and nothing to write.
+                return False
+            attempts.pop(vp_key, None)
+            atomic_io.atomic_write_json(self.path, payload, reraise=False)
+        return True
+
     # -- internals -------------------------------------------------------
 
     def _read_payload(self) -> Dict[str, Any]:
