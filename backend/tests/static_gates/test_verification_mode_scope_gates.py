@@ -1323,8 +1323,18 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `13e82bd8…`，由 `ab66dbbb…` 前移，不是抄来的）。表内条目集合与条目数不变、
     # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `app.js?v=33` → `?v=34`：改了 `.js` 就要让浏览器问一次新的文件。
+    # 2026-12-30（本次，传输层失败不再显示「数据更新失败」）：因「重启 :8000 期间调度页
+    # 显示『数据更新失败』」改动了 `frontend/app.js` —— `api()` 在 fetch 边界给「请求根本没
+    # 到服务端」的失败打上 `err.transport` 标记（新增 `markTransportFailure()`），失败路径
+    # 用 `isTransportFailure()` 分流：传输层失败走新的重连态 `renderSchedulerReconnectState()`
+    # / `SCHEDULER_STATE_RECONNECT`（保留最后一帧、不显示「数据更新失败」），HTTP 层失败
+    # 仍是过期态 / 错误态（语义不变）。按本 gate 的既定流程把哈希前移到本分支的批准态
+    # （工作区 `shasum -a 256 frontend/app.js` 实测值 `e724d285…`，由 `13e82bd8…` 前移，
+    # 不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是「移动冻结」
+    # 不是「放松门禁」。
+    # 缓存版本号 `app.js?v=34` → `?v=35`：改了 `.js` 就要让浏览器问一次新的文件。
     "frontend/app.js": (
-        "13e82bd845d33eaa8eff81756af48c610e0024208abd3c35bd2ded53e50871e8"
+        "e724d2851b0e63075b4de59774891e09867c4e66453a63a40b4eabc9a42f2526"
     ),
     # 2026-11-01：因「调度卡片容器与收起态样式」（task-11）改动了 `frontend/style.css`，
     # 按本 gate 的既定流程把哈希前移到本分支的批准态；表内条目集合不变。
@@ -1448,8 +1458,15 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是「移动冻结」
     # 不是「放松门禁」。
     # 缓存版本号 `style.css?v=22` → `?v=23`：改了 `.css` 就要让浏览器问一次新的文件。
+    # 2026-12-30（本次，传输层失败不再显示「数据更新失败」）：因新增重连提示的样式
+    # （`.scheduler-reconnect-banner` / `.scheduler-reconnect-detail`，中性的 `--info` 色，
+    # 不是错误的 `--danger` 色）改动了 `frontend/style.css`，按本 gate 的既定流程把冻结
+    # 基线前移到本分支的批准态（工作区 `shasum -a 256 frontend/style.css` 实测值
+    # `d42ad19a…`，由 `ce5494e5…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 缓存版本号 `style.css?v=23` → `?v=24`：改了 `.css` 就要让浏览器问一次新的文件。
     "frontend/style.css": (
-        "ce5494e531e11a1192920bfd2184840fa6a08dc21dc844d4a711c031410bc68c"
+        "d42ad19a676e5d39c5958fdeb9d8c4883a47b646a386d637bfeda155cf2fc0d0"
     ),
     # 2026-10-31：因本分支新增 `_repair_exit_writer`（修复轮退出事件的单一写入器）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -3412,8 +3429,15 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html` 实测值
     # `f3c24afe…`，由 `c164d54b…` 前移，不是抄来的）。表内条目集合与条目数不变、
     # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 2026-12-30（本次，传输层失败不再显示「数据更新失败」）：因新增重连提示的元素
+    # （`#scheduler-reconnect-banner` / `#scheduler-reconnect-detail`，与另外三个状态
+    # 平级的 div，不是嵌套 section）改动了 `frontend/index.html`，并把两个缓存版本号
+    # 分别前移到 `?v=35` / `?v=24`（改了文件就要让浏览器问一次新的文件），按本 gate
+    # 的既定流程把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html`
+    # 实测值 `176ffa69…`，由 `f3c24afe…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "f3c24afe8c274dd7fc4ae1b45990ee3039f13ed9a82f3682ce2f919ce49f731e"
+        "176ffa69592d433f367951f065a5511a4f00c13adf3d33650ca4ebf44e6c5b0c"
     ),
 }
 
@@ -4637,9 +4661,9 @@ def test_pins_and_version_move_with_the_change() -> None:
         "frontend/index.html does not reference app.js with a version "
         "number: the browser would keep serving the stale asset."
     )
-    assert version.group(1) == "34", (
+    assert version.group(1) == "35", (
         f"frontend/index.html asks for app.js?v={version.group(1)}; the "
-        "changed file must be asked for as ?v=34."
+        "changed file must be asked for as ?v=35."
     )
 
     for rel, expected in (

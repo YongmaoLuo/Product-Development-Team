@@ -208,16 +208,69 @@ function handleSidebarVisibilityChange() {
 // so a foreign page cannot drive the loopback API from the browser.
 const REQUEST_GUARD_HEADERS = { "X-PDT-Request": "1" };
 
+/** Mark a failure that happened before any response arrived.
+
+    The browser's fetch rejects with a TypeError when the connection
+    was refused or cut — "Failed to fetch" — and that rejection carries
+    no status code, because no server ever answered.  The mark is
+    what lets a caller tell 「the server said no」 from 「the server was
+    not there」: the first is a fact about the data, the second is a
+    fact about the connection, and the panel draws them differently.
+
+    The mark goes on the error that was thrown rather than on a new
+    one: the message is the browser's own, and a caller that logs the
+    failure logs what the browser said. */
+function markTransportFailure(err) {
+    if (err && typeof err === "object") {
+        err.transport = true;
+        return err;
+    }
+    const failure = new Error(String(err));
+    failure.transport = true;
+    return failure;
+}
+
+/** Did the request fail before any response came back?
+
+    Two failures, two different facts:
+
+    * the server answered and refused — an HTTP status, a reason the
+      data update failed, and a state the operator has to act on;
+    * the server never answered — the connection was refused or cut,
+      which is what a restart looks like from the browser, and the
+      next read may well succeed.
+
+    The mark is put on by ``api()`` at the moment the fetch itself
+    failed.  The status code is the other half of the answer: an
+    error that carries one was answered by the server, whatever else
+    happened to it. */
+function isTransportFailure(err) {
+    if (!err || typeof err !== "object") return false;
+    if (err.transport !== true) return false;
+    if (err.status !== undefined && err.status !== null) return false;
+    return true;
+}
+
 async function api(path, options = {}) {
     const { headers, ...rest } = options;
-    const res = await fetch(`${API}${path}`, {
-        ...rest,
-        headers: {
-            ...REQUEST_GUARD_HEADERS,
-            "Content-Type": "application/json",
-            ...(headers || {}),
-        },
-    });
+    let res;
+    try {
+        res = await fetch(`${API}${path}`, {
+            ...rest,
+            headers: {
+                ...REQUEST_GUARD_HEADERS,
+                "Content-Type": "application/json",
+                ...(headers || {}),
+            },
+        });
+    } catch (err) {
+        // The request never came back with a response at all: the
+        // server was not listening, or the connection was cut on the
+        // way.  Nothing answered, so this is not a refusal — and a
+        // caller that has to tell the two apart cannot do it from the
+        // message alone.
+        throw markTransportFailure(err);
+    }
     if (!res.ok) {
         let err = await res.json().catch(() => ({ detail: res.statusText }));
         let detail = err.detail;
@@ -4073,25 +4126,34 @@ function schedulerCardLabel(value) {
     return text || "—";
 }
 
-/** The panel's three states.
+/** The panel's four states.
 
-    They are three different elements and exactly one of them is on
+    They are four different elements and exactly one of them is on
     screen at a time:
 
     * 空态 — the read succeeded and it carried no plan;
     * 错误态 — the read failed and there is nothing to keep;
     * 过期态 — the read failed and the panel still holds the last good
-      frame.
+      frame;
+    * 重连态 — the read never reached the server: the connection was
+      refused or cut, so the panel is waiting for the next poll rather
+      than reporting a failed update.
 
     「没有计划」 and 「没读到计划」 are different facts, and an operator
     who reads the first one when the second one happened believes
-    every plan has finished.  So they are three branches and three
+    every plan has finished.  So they are four branches and four
     containers, and the script says which one it is in rather than
-    saying something that could mean any of them. */
+    saying something that could mean any of them.
+
+    The fourth one is not a fourth kind of failure: it is the *absence*
+    of a failure.  A server that is restarting did not refuse
+    anything, so the panel does not tell the operator that the data
+    update failed — it says the connection is interrupted and waits. */
 const SCHEDULER_STATE_OK = "ok";
 const SCHEDULER_STATE_EMPTY = "empty";
 const SCHEDULER_STATE_ERROR = "error";
 const SCHEDULER_STATE_STALE = "stale";
+const SCHEDULER_STATE_RECONNECT = "reconnect";
 
 /** The mark a duration carries once the read that measured it is old.
 
@@ -4112,16 +4174,17 @@ const SCHEDULER_STALE_MARK = "（已过期）";
     a timestamp cannot tell that apart from a read that drew a frame. */
 let _schedulerLastSuccessAt = null;
 
-/** Show exactly one of the panel's three states.
+/** Show exactly one of the panel's four states.
 
     Each container is shown only when the state is its own, so the
-    three can never be on screen together — and one state drawn in
+    four can never be on screen together — and one state drawn in
     two places is not one state: the operator would read two facts
     where there is one. */
 function renderSchedulerState(state) {
     schedulerToggle($("#scheduler-empty"), state === SCHEDULER_STATE_EMPTY);
     schedulerToggle($("#scheduler-error"), state === SCHEDULER_STATE_ERROR);
     schedulerToggle($("#scheduler-stale-banner"), state === SCHEDULER_STATE_STALE);
+    schedulerToggle($("#scheduler-reconnect-banner"), state === SCHEDULER_STATE_RECONNECT);
 }
 
 /** Empty the panel's list of cards.
@@ -4197,11 +4260,66 @@ function markSchedulerDurationsStale() {
     });
 }
 
+/** The reconnect state: the read never reached the server.
+
+    A refused or cut connection is not a failed update — it is a
+    server that is not there *yet*.  A restart looks exactly like this
+    from the browser, and the operator did not break anything, so the
+    panel must not say that the data update failed.
+
+    What it says instead is that the connection is interrupted and
+    that the panel is reconnecting on its own:
+
+    * with a frame to keep, the cards stay, and the notice says when
+      that frame was read — the same moment the stale banner would
+      have said, because it is the same fact;
+    * with nothing to keep, there is no frame to date, so the notice
+      carries the failure of the attempt itself.
+
+    The durations are marked as expired either way: the server is not
+    answering, so the number on screen has stopped walking, and a
+    number that has stopped walking has to say so.
+
+    It is a state the next successful read takes off the screen — a
+    reconnect that never ends is not a state the operator can act on,
+    and the panel does not pretend the interruption is permanent. */
+function renderSchedulerReconnectState(message) {
+    const drawnCards = document.querySelectorAll("#scheduler-plan-list [data-plan-id]");
+    if (drawnCards.length) {
+        schedulerSetText(
+            "#scheduler-reconnect-detail",
+            `（最后成功 ${schedulerClockText(_schedulerLastSuccessAt)}）`,
+        );
+    } else {
+        schedulerSetText(
+            "#scheduler-reconnect-detail",
+            message ? `（${message}）` : "",
+        );
+    }
+    markSchedulerDurationsStale();
+    renderSchedulerState(SCHEDULER_STATE_RECONNECT);
+}
+
 /** The read failed.  The panel says which kind of failure this is.
 
-    The criterion is the **scene**, not a memory of it: how many cards
-    the list holds right now.  A panel that holds a frame keeps it and
-    shows the stale banner; a panel that holds nothing shows the error
+    There are two kinds, and they are told apart by **what answered**,
+    not by a memory of it:
+
+    * the server answered and refused — the data update really did
+      fail, and the panel says so;
+    * the server never answered — the connection was refused or cut,
+      which is what a restart looks like from here, and the panel says
+      that it is reconnecting.
+
+    A failed update and an interrupted connection are different facts
+    about different things, and the operator can act on one of them
+    only.  「数据更新失败」 on a panel whose server is restarting sends
+    the operator looking for a fault that is not there.
+
+    Once the failure is known to be a failed *update*, the criterion
+    is the **scene**, not a memory of it: how many cards the list
+    holds right now.  A panel that holds a frame keeps it and shows
+    the stale banner; a panel that holds nothing shows the error
     state — the reason and a retry.  The two say very different things
     to the operator: one says 「here is what I knew a moment ago」, the
     other says 「I know nothing」.
@@ -4213,6 +4331,12 @@ function markSchedulerDurationsStale() {
     hang a banner about one over a list that has never held anything. */
 function renderSchedulerErrorOrStale(err) {
     const message = err && err.message ? String(err.message) : "调度请求失败";
+    // The connection was interrupted, so nothing was refused: the
+    // panel waits for the next read instead of reporting a failure.
+    if (isTransportFailure(err)) {
+        renderSchedulerReconnectState(message);
+        return;
+    }
     const drawnCards = document.querySelectorAll("#scheduler-plan-list [data-plan-id]");
     if (!drawnCards.length) {
         renderSchedulerErrorState(message);
