@@ -4909,6 +4909,19 @@ class ClaudeCodingTool(CodingTool):
     # ``__init__`` (several tests do that) must not blow up on an
     # attribute that has a default.
     query_wall_cap_seconds: Optional[float] = None
+
+    # 2026-12-30 — the SCENE this tool dispatches under, as a class
+    # attribute for the same reason the wall cap is one: a tool built
+    # without ``__init__`` (several tests do that, through ``__new__``)
+    # must not blow up on an attribute that has a default.
+    #
+    # ``None`` means "no scene routing" — the same answer a tool
+    # constructed with ``scene=None`` gets, and the same answer the
+    # base class reaches with ``getattr(self, "scene", None)``
+    # (:meth:`CodingTool._apply_pdt_requirements`).  A tool that IS
+    # constructed normally shadows this with its own instance
+    # attribute, so nothing about a real dispatch changes.
+    scene: Optional[str] = None
     # The reporter watching the dispatch in flight, when there is one.
     # The reporter owns the cap's timer; this is how the dispatch
     # itself finds out that the cap fired (the failure has to surface
@@ -5300,6 +5313,25 @@ class ClaudeCodingTool(CodingTool):
             # that do not are a subset of the ones that do.
             return False
 
+    def _effective_scene(self, scene: Optional[str]) -> Optional[str]:
+        """The scene this dispatch runs under.
+
+        2026-12-30. The per-call ``scene`` wins; the tool's own scene
+        is the fallback.  This is the **same expression** the provider
+        routing resolves with (``_run_claude_interactive``), so the
+        cancellation gate and the provider chain always talk about the
+        same scene — a gate that read a different scene would exempt a
+        dispatch the routing had sent somewhere else, or refuse one it
+        had not.
+
+        The read goes through ``getattr`` because the base class has no
+        ``scene`` attribute (see
+        :meth:`CodingTool._apply_pdt_requirements`) — and so that a
+        tool built without ``__init__`` answers ``None`` instead of
+        raising.
+        """
+        return scene if scene is not None else getattr(self, "scene", None)
+
     @staticmethod
     def _load_provider_from_db(provider_name: Optional[str] = None) -> dict:
         """Resolve a provider's connection config.
@@ -5605,7 +5637,7 @@ class ClaudeCodingTool(CodingTool):
         # the per-call one when there is one, exactly as the provider
         # routing resolves it.
         _assert_spawn_allowed(
-            dispatch_plan_id, "vp_dispatch", scene or self.scene,
+            dispatch_plan_id, "vp_dispatch", self._effective_scene(scene),
         )
 
         # Sub-agent authorization: same iron rule as _run_claude_interactive.
@@ -8140,7 +8172,7 @@ class ClaudeCodingTool(CodingTool):
         if not (result_text or "").strip():
             _raise_if_cancelled(
                 dispatch_plan_id, "the dispatch was in flight",
-                scene or self.scene,
+                self._effective_scene(scene),
             )
 
         # 2026-09-06 — If the read loop exited because the total-timeout
@@ -8661,10 +8693,12 @@ class ClaudeCodingTool(CodingTool):
                 # scene: a fast-lane task-list generation is not part
                 # of the round the flag cancelled, so an empty reply
                 # there is an empty reply.
-                if _dispatch_cancelled(_dispatch_plan_id(), scene or self.scene):
+                if _dispatch_cancelled(
+                    _dispatch_plan_id(), self._effective_scene(scene),
+                ):
                     _raise_if_cancelled(
                         _dispatch_plan_id(), "the dispatch was in flight",
-                        scene or self.scene,
+                        self._effective_scene(scene),
                     )
                 # 2026-11-01 — an empty reply from a dispatch the WALL
                 # CAP killed is not an empty reply: it is the cap. The
@@ -8744,10 +8778,12 @@ class ClaudeCodingTool(CodingTool):
                 #
                 # 2026-12-30 — the scene narrows the flag's reach, as
                 # it does everywhere else the flag is read.
-                if _dispatch_cancelled(_dispatch_plan_id(), scene or self.scene):
+                if _dispatch_cancelled(
+                    _dispatch_plan_id(), self._effective_scene(scene),
+                ):
                     _raise_if_cancelled(
                         _dispatch_plan_id(), "the dispatch was in flight",
-                        scene or self.scene,
+                        self._effective_scene(scene),
                     )
                 # Timeouts, ApiError, HardTimeoutError, … — record the
                 # failed attempt (the session may still exist and CC
