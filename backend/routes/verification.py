@@ -63,6 +63,17 @@ from verification_buckets import (
     derive_index_buckets,
 )
 
+# 2026-12-30：Phase-3 **判定**结论的持久记录（sidecar）。它是叶子模块
+# （只依赖 verification_buckets / utils.atomic_io / 标准库），所以这里可以
+# 安全地模块级导入。
+from verification_judged_results import (
+    judged_buckets,
+    judged_reasons,
+    judged_round,
+    judged_written_at,
+    read_judged_results,
+)
+
 # ``plan_artifacts`` 是叶子模块（只依赖 pathlib / typing），所以这里可以安全地
 # 模块级导入 —— 判定「这条 plan 走哪条分支」只有一个入口，见
 # :func:`plan_artifacts.detect`；机器计划的文件名也只有一处定义，见
@@ -6430,6 +6441,107 @@ def _derive_vp_buckets(
     }
 
 
+def _judged_overlay(
+    plan_dir: Path,
+    verification_row: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """当前这一轮的 **Phase-3 判定结论**；没有就返回 ``None``。
+
+    2026-12-30。判定结论住在 sidecar（``verification_judged_results``）里，
+    不靠 ``verification_report.json`` —— 报告会被 base-drift 的空轮覆盖成
+    ``BLOCKED`` + 空结果，也会在新一轮开工时被 ``snapshot_round_results`` +
+    ``clear_round_results`` 清空。
+
+    **闸门是轮次**：sidecar 记的轮次号必须与 ``plan_verification.round``
+    一致。
+
+      * 一致 → 这是**当前这一轮**的判定，读侧以它为准（最新最终判定）；
+      * 不一致 → 那是上一轮（或更早）的判定，**不能**压住当前轮的进度，
+        新一轮回到裁决表派生；
+      * 一轮被 base-drift 拦下时轮次号不前进（那一轮没测到任何东西），
+        所以那一轮的判定仍然是最近一次的最终判定 —— 判定结论不会因为
+        后面来了一轮「什么都没测」的空轮而消失。
+
+    没有行（``verification_row`` 为 ``None``）→ 没有判定：旧路径保持原样。
+
+    :param plan_dir: 计划自己的目录。
+    :param verification_row: ``plan_verification`` 行（读一次就够了）。
+    :return: ``{"buckets", "reasons", "round", "recorded_at"}``，或 ``None``。
+    """
+    document = read_judged_results(plan_dir)
+    if document is None:
+        # 没有判定（还没判 / 判定被拒 / 降级 fallback / 文件坏了）。
+        return None
+
+    try:
+        row_round = int((verification_row or {}).get("round") or 0)
+    except (TypeError, ValueError):
+        row_round = 0
+    if row_round <= 0:
+        # 这一行还没有轮次号 —— 判定认不出来对不上，不许压。
+        return None
+    if judged_round(document) != row_round:
+        # 别的轮次的判定。
+        return None
+
+    return {
+        "buckets": judged_buckets(document),
+        "reasons": judged_reasons(document),
+        "round": row_round,
+        "recorded_at": judged_written_at(document),
+    }
+
+
+def _apply_judged_overlay(
+    completed_vps: List[str],
+    failed_vps: List[str],
+    skipped_vps: List[str],
+    judged: Dict[str, Any],
+    plan_index: Dict[str, dict],
+) -> Tuple[List[str], List[str], List[str]]:
+    """把判定结论**盖在**裁决派生的三个桶上。
+
+    规则（2026-12-30）：
+
+      * sidecar 里**有**的验证点 → 它的桶就是判定给的桶；
+      * 判定说 ``UNKNOWN`` / ``DEFERRED`` / ``INCONCLUSIVE`` → 不进任何
+        终态桶（留在 pending）—— 「没验出结论」既不是成功也不是失败；
+      * sidecar 里**没有**的验证点 → 保持裁决派生的桶（判定没说到它，
+        裁决表是它唯一的证据）；
+      * 计划里根本没有的 id → 不许进桶（否则 ``counts.completed`` 会
+        超过 ``counts.total``）。
+
+    :param completed_vps: 裁决派生的完成桶。
+    :param failed_vps: 裁决派生的失败桶。
+    :param skipped_vps: 裁决派生的跳过桶。
+    :param judged: :func:`_judged_overlay` 的返回。
+    :param plan_index: 计划里的验证点（``{vp_id: meta}``）。
+    :return: ``(completed, failed, skipped)``。
+    """
+    judged_buckets_map: Dict[str, Optional[str]] = {
+        vp_id: bucket
+        for vp_id, bucket in (judged.get("buckets") or {}).items()
+        if vp_id in plan_index
+    }
+    if not judged_buckets_map:
+        return completed_vps, failed_vps, skipped_vps
+
+    completed = [v for v in completed_vps if v not in judged_buckets_map]
+    failed = [v for v in failed_vps if v not in judged_buckets_map]
+    skipped = [v for v in skipped_vps if v not in judged_buckets_map]
+
+    for vp_id, bucket in judged_buckets_map.items():
+        if bucket == BUCKET_COMPLETED:
+            completed.append(vp_id)
+        elif bucket == BUCKET_FAILED:
+            failed.append(vp_id)
+        elif bucket == BUCKET_SKIPPED:
+            skipped.append(vp_id)
+        # ``None`` → 不进任何终态桶：留在 pending。
+
+    return completed, failed, skipped
+
+
 def _repair_stale_terminal_state(
     verification_repo: Any, plan_id: str, row: Optional[Dict[str, Any]]
 ) -> Optional[str]:
@@ -6625,6 +6737,31 @@ def _verification_progress_body(
     completed_vps: List[str] = list(_buckets["completed_vps"])
     failed_vps: List[str] = list(_buckets["failed_vps"])
     skipped_vps: List[str] = list(_buckets["skipped_vps"])
+
+    # 2026-12-30：**最新最终判定**覆盖 Phase-2 的原始裁决。
+    #
+    # 上面那三个桶是从 ``plan_verification.verdicts`` 派生的 —— 那是
+    # **Phase 2 执行器**的原始裁决。操作者要看的却是 **Phase 3 判定**
+    # 之后的结论：判定层会把一条 FAILED 翻成 PASSED、把一条 PASSED 降成
+    # PARTIAL。两个来源于是漂开（2026-12-30 现场：判定说 FAILED 5 +
+    # PARTIAL 3，进度接口回答「失败 12」）。
+    #
+    # 判定结论住在 sidecar 里（``verification_judged_results``），不靠报告
+    # —— 报告会被 base-drift 的空轮覆盖，也会在新一轮开工时被清空。
+    #
+    # 闸门是**轮次**：sidecar 记的轮次号必须与 ``plan_verification.round``
+    # 一致，那才说明这是**当前这一轮**的判定。一轮被 base-drift 拦下时
+    # 轮次号不前进（那一轮没测到任何东西，它的判定仍然是最近一次的最终
+    # 判定）；一轮真的跑起来了，轮次号前进，旧的判定立刻失效 —— 新一轮
+    # 回到裁决表派生。
+    #
+    # 没有判定时（这一轮还在跑 / 判定被拒 / 降级 fallback / 判定还没
+    # 落盘）：sidecar 不存在或轮次对不上，**保持现状**。
+    _judged = _judged_overlay(plan_dir, verification_row)
+    if _judged is not None:
+        completed_vps, failed_vps, skipped_vps = _apply_judged_overlay(
+            completed_vps, failed_vps, skipped_vps, _judged, plan_index,
+        )
 
     # 2026-12-27: the obsolete VPs leave the terminal lists too.
     # ``bucket_for_status`` only knows the *FAILED* rule for a retired
@@ -6864,6 +7001,20 @@ def _verification_progress_body(
             recorded_at = verdict.get(VERDICT_RECORDED_AT_FIELD)
             if isinstance(recorded_at, str) and recorded_at.strip():
                 entry["verdict_recorded_at"] = recorded_at.strip()
+        # 2026-12-30：判定覆盖之后，**显示出来的结论**是判定给的。
+        #
+        # ``verdict_round`` / ``verdict_recorded_at`` 说的是**原始裁决**
+        # （Phase 2 执行器写的那一条），它们一个字都不改 —— 那是另一个
+        # 事实，抹掉它就没人能回答「这条原始裁决是哪一轮跑出来的」。
+        #
+        # 判定自己的轮次与时间另起两个字段：它们回答的是「**显示出来的**
+        # 这个结论是哪一轮、什么时候判的」。操作者问的是这个
+        # （2026-12-26 的原话：「到底是陈旧的信息还是现在实打实的信息」）。
+        if _judged is not None and vp_id in (_judged.get("buckets") or {}):
+            entry["judgment_round"] = _judged.get("round")
+            _judged_at = _judged.get("recorded_at")
+            if isinstance(_judged_at, str) and _judged_at.strip():
+                entry["judgment_recorded_at"] = _judged_at.strip()
         # Attach the failure reason for failed VPs.
         #
         # 2026-10-23: the reason comes from the **same source as the
@@ -6876,11 +7027,23 @@ def _verification_progress_body(
         # been rewritten to "17 PASSED" still had 11 failures in the
         # bucket, so the card showed a bare ``🔴 [VP-001] · 标题``
         # with no reason at all.
+        #
+        # 2026-12-30: when the bucket came from the **judgment**, the
+        # reason comes from the judgment too — same source as the
+        # bucket, the rule that has been in force since 2026-10-23.
+        # The verdict table is the fallback (the judgment wrote no
+        # reason), and the report is the fallback of the fallback.
         if status == "failed":
             reason, evidence_tail = _verdict_failure_reason(
                 verdicts_by_id.get(vp_id)
             )
             details = failure_details_by_id.get(vp_id, {})
+            _judged_reason = (
+                (_judged.get("reasons") or {}).get(vp_id)
+                if _judged is not None else None
+            )
+            if _judged_reason:
+                reason = _judged_reason
             if not reason:
                 reason = details.get("actual_result", "")
             if not evidence_tail:

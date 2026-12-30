@@ -824,6 +824,30 @@
   它取消的那一轮的 dispatch：快车道自己的 `tasks_generation` scene 不再被它拦，
   **其余 scene 一律照旧被拦** —— 验证点、修复任务生成、命令审计都没动；而计划级
   的停止记录（`stop_state`）在停止进行中仍然拦住这条计划的**每一个** dispatch。
+- **进度接口现在答的是「本轮最终的判定结论」，而不是执行器的原始裁决
+  （`backend/verification_judged_results.py`、`backend/verification_agent.py`、
+  `backend/routes/verification.py`）。**
+  `GET /api/verification/{plan_id}/progress` 的三个终态桶是从
+  `plan_verification.verdicts` 派生的 —— 那是 **Phase 2 执行器**的裁决 ——
+  而操作者读的是建在它之上的 **Phase 3 判定**：判定会把一条 FAILED 翻成
+  PASSED、把一条 PASSED 降成 PARTIAL、把一条 DEFERRED 说成 SKIPPED。两个
+  来源于是漂开：判定说「失败 5 + 部分 3」的那一轮，进度接口仍然答「失败 12」，
+  卡片上的数字与它所依据的那份判定自相矛盾。
+  **判定结论从此有了自己的家。** 判定一落盘，它就被写进
+  `plans/{plan_id}/verification_judged_results.json`
+  （`backend/verification_judged_results.py`）—— 报告**不是**那个家：一轮被
+  base-drift 拦下时报告会被改写成 `BLOCKED` + 空结果，新一轮开工时顶层的
+  结果会被清空；两种覆盖都会让判定结论凭空消失，而裁决表还在照常回答。
+  **三个桶跟着判定走。** PASSED 是完成；FAILED / PARTIAL / BLOCKED 是失败
+  （PARTIAL 与失败同等 —— orchestrator 按失败种修复任务）；SKIPPED 是跳过；
+  UNKNOWN 与 DEFERRED **不进任何终态桶**，留在 pending。共用规则
+  `verification_buckets.bucket_for_status` **没有**被改：PARTIAL 只在这一层
+  落地，写侧的含义一字未动。
+  **闸门是轮次。** 判定只在它的轮次仍是行上的当前轮次时生效：新一轮回到裁决
+  表派生；而一轮什么都没测就被拦下的那一轮**没有花掉轮次号**，于是最近一次
+  判定仍然是最近一次判定。
+  **只有真判定才算判定。** 降级报告与没合拢的判定都不是结论，它们什么都不写。
+
 - **一次「领养」了不响应的监听进程的 re-ensure，现在会把它收回来并重新起一次服务
   （`backend/verification_agent.py`、`reensure_preflight_service`、
   `_reclaim_adopted_listener`、`service_manager.kill_service`、
