@@ -1680,7 +1680,33 @@ _RUNTIME_ARTIFACT_PREFIXES = ("plans/", "tmp/", ".pdt/")
 
 #: File suffixes that mark runtime artefacts whatever directory they
 #: live in.
-_RUNTIME_ARTIFACT_SUFFIXES = (".lock", ".log")
+#:
+#: ``.pyc`` / ``.pyo`` join the lock and log files here because they are
+#: the same kind of thing: the interpreter's own bookkeeping, written by
+#: running the code, never by authoring it.  A repository without a
+#: ``.gitignore`` lists every byte-compiled module as an untracked
+#: file, and a task that merely *ran* the test suite would then be
+#: failed for having run it.
+_RUNTIME_ARTIFACT_SUFFIXES = (".lock", ".log", ".pyc", ".pyo")
+
+#: Directory names that hold a tool's own cache rather than a task's
+#: deliverable, wherever they appear in the tree.
+#:
+#: These are matched as a **path segment**, not as a prefix: the cache
+#: lands next to the code that made it, so ``backend/.pytest_cache/``
+#: is as much a test-run artefact as ``.pytest_cache/`` at the root.
+#: ``__pycache__`` is the Python interpreter's own; the others are the
+#: caches the test and lint tools write.
+#:
+#: The same reasoning as the prefixes above: a gate that fires on the
+#: tools' bookkeeping is a gate that gets switched off.
+_RUNTIME_ARTIFACT_DIR_NAMES = (
+    "__pycache__",
+    ".pytest_cache",
+    ".benchmarks",
+    ".mypy_cache",
+    ".ruff_cache",
+)
 
 #: The plan's own state files: the task list and its lock.  They are the
 #: runtime's bookkeeping, never a task's deliverable — and
@@ -1708,13 +1734,36 @@ def _normalise_repo_path(path: str) -> str:
 
 
 def _is_runtime_artifact(path: str) -> bool:
-    """Whether ``path`` is a runtime artefact rather than a deliverable."""
+    """Whether ``path`` is a runtime artefact rather than a deliverable.
+
+    Three ways a path earns that answer:
+
+    * it lives under one of the runtime's own directories
+      (``plans/``, ``tmp/``, ``.pdt/``);
+    * it carries one of the suffixes that mark a tool's bookkeeping
+      (``.lock``, ``.log``, ``.pyc``, ``.pyo``);
+    * one of its segments is a tool's cache directory
+      (``__pycache__``, ``.pytest_cache``, ``.benchmarks``, ``.mypy_cache``,
+      ``.ruff_cache``).
+
+    The cache directories are matched as a **segment** rather than as a
+    prefix, because a cache lands next to the code that made it:
+    ``backend/.pytest_cache/`` is as much a test-run artefact as
+    ``.pytest_cache/`` at the root.  A source file is never caught by
+    any of the three — ``pipeline/cameras.py`` is a deliverable, and the
+    ``__pycache__`` directory beside it is not.
+    """
     norm = _normalise_repo_path(path)
     if not norm:
         return False
     if norm.startswith(_RUNTIME_ARTIFACT_PREFIXES):
         return True
-    return norm.endswith(_RUNTIME_ARTIFACT_SUFFIXES)
+    if norm.endswith(_RUNTIME_ARTIFACT_SUFFIXES):
+        return True
+    return any(
+        segment in _RUNTIME_ARTIFACT_DIR_NAMES
+        for segment in norm.split("/")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1933,7 +1982,8 @@ def excess_declared_paths(
     as read-only.
 
     Runtime artefacts (plan bookkeeping, scratch space, lock and log
-    files) are never reported: they belong to the runtime, not to the
+    files, byte-compiled modules and the test/lint tools' caches) are
+    never reported: they belong to the runtime and the tools, not to the
     task's deliverable.
 
     A declaration is matched by COVERAGE, not by equality (2026-12-21).
