@@ -793,6 +793,19 @@
   所以写在这一轮开工**之前**的决策属于上一次尝试，不清这一轮的账本。这一轮
   什么时候开始，由这一轮自己的日志文件说。
 
+- **被取消的那一轮不再拦住一份它从未开始过的任务清单的 dispatch
+  （`backend/coding_tool.py`）。**
+  操作者停掉一个计划，停掉的动作把「轮级取消标志」留在了盘上。这个标志只有
+  `/start` 会清 —— 而快车道没有 `/start` —— 于是这个被停过的计划上，之后每一次
+  `POST /api/plan/{id}/revise` 都会被答成 **422**
+  （`verification cancelled for plan '…' while vp_dispatch`），一直持续到 server
+  进程结束为止。想改一个停过的计划，唯一办法是重启 server，而那次重启顺手把
+  别的计划的 executor 也全打断了。
+  这个标志说的是「操作者停了这条计划的**验证轮**」；派发闸门把它读成了「这条
+  计划不许派任何东西」，而任务清单的生成不属于任何一轮。于是标志的射程被收窄到
+  它取消的那一轮的 dispatch：快车道自己的 `tasks_generation` scene 不再被它拦，
+  **其余 scene 一律照旧被拦** —— 验证点、修复任务生成、命令审计都没动；而计划级
+  的停止记录（`stop_state`）在停止进行中仍然拦住这条计划的**每一个** dispatch。
 - **一次「领养」了不响应的监听进程的 re-ensure，现在会把它收回来并重新起一次服务
   （`backend/verification_agent.py`、`reensure_preflight_service`、
   `_reclaim_adopted_listener`、`service_manager.kill_service`、
