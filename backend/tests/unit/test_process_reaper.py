@@ -898,6 +898,59 @@ def _reap_in_another_process(plan_dir):
     return json.loads(finished.stdout.strip().splitlines()[-1])
 
 
+class _UnownedProcess:
+    """A process this test did not start itself — somebody else's child.
+
+    The fixture starts it indirectly (the executor starts it), so there
+    is no ``Popen`` handle to ask; the pid is enough to ask whether it
+    is still running.
+    """
+
+    def __init__(self, pid: int):
+        self.pid = pid
+
+    def poll(self):
+        """``None`` while it runs, a number once it is gone."""
+        try:
+            os.kill(self.pid, 0)
+        except OSError:
+            return -1
+        return None
+
+
+def _executor_that_leaves_an_escapee(cwd):
+    """An executor that leaves behind a child that left its group.
+
+    The child is a **descendant** of the executor — the executor is what
+    started it — and it called ``setsid``, so it is not in the group the
+    reaper signals. That is the shape of an escapee, and it is the shape
+    this file's escape tests are about.
+
+    Returns ``(executor, escapee_pid)``.  The executor stays alive: the
+    caller records it and then ends it, the way the real tree ends.
+    """
+    pidfile = cwd / "escapee.pid"
+    ready = cwd / "escapee.ready"
+    escapee_code = (
+        "import os, time\n"
+        "os.setsid()\n"
+        "open({ready!r}, 'w').write('escaped')\n"
+        "time.sleep(30)\n"
+    ).format(ready=str(ready))
+    executor_code = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', {code!r}])\n"
+        "while not os.path.exists({ready!r}):\n"
+        "    time.sleep(0.02)\n"
+        + _PUBLISH_SNIPPET
+        + "publish({pidfile!r}, str(child.pid))\n"
+        "time.sleep(300)\n"
+    ).format(code=escapee_code, ready=str(ready), pidfile=str(pidfile))
+
+    executor = _spawn([sys.executable, "-c", executor_code], cwd=cwd)
+    return executor, _wait_for_pid(pidfile)
+
+
 def test_an_escape_is_reported_even_when_the_sweep_killed_nothing(tmp_path):
     """A survivor is reported even when the sweep had nothing to kill.
 
@@ -909,18 +962,22 @@ def test_an_escape_is_reported_even_when_the_sweep_killed_nothing(tmp_path):
 
     It is reported and not killed. The reaper may not guess, and a
     guess that lands on a stranger is worse than an orphan.
+
+    The escapee is a **descendant** of the recorded executor — the
+    executor is what started it. A process that merely hangs off the
+    same owner is a different thing entirely: it belongs to another
+    plan, and reporting it here is crying wolf (see
+    ``test_reap_escape_does_not_claim_sibling_plans.py``).
     """
-    executor = _sleeper(tmp_path)
-    escapee = None
+    executor, escapee_pid = _executor_that_leaves_an_escapee(tmp_path)
+    escapee = _UnownedProcess(escapee_pid) if escapee_pid else None
     try:
+        assert escapee is not None, "the fixture never reported its escapee"
         _record(tmp_path, "executor", executor)
 
         # The executor ends on its own: there is nothing left to kill.
         executor.kill()
         executor.wait(timeout=10)
-
-        # A descendant that escaped the group and is still running.
-        escapee = _sleeper(tmp_path)
 
         outcome = reaper.reap_plan(
             tmp_path, "p1", reason="start_force", grace_seconds=0.5
@@ -951,7 +1008,12 @@ def test_an_escape_is_reported_even_when_the_sweep_killed_nothing(tmp_path):
         # Reported, not killed: a heuristic may not guess.
         assert escapee.poll() is None
     finally:
-        _cleanup(executor, escapee)
+        _cleanup(executor)
+        if escapee is not None:
+            try:
+                os.kill(escapee.pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def test_a_process_the_ledger_knows_is_not_reported_as_unknown(tmp_path):
