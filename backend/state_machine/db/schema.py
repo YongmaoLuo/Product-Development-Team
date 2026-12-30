@@ -182,17 +182,30 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from typing import Any, Dict, List, Optional, Tuple
 
-__all__ = ["migrate", "CURRENT_SCHEMA_VERSION"]
+__all__ = [
+    "migrate",
+    "CURRENT_SCHEMA_VERSION",
+    "decode_legacy_column",
+    "legacy_verdict_entries",
+    "legacy_verdict_list",
+    "ledger_columns",
+    "ledger_scalar",
+    "ledger_round",
+]
 
 #: Schema version this module produces.  Bumped in tandem with any
-#: DDL change so the upgrade script can branch on it.  v7 is the
-#: scheduler migration: the three ``scheduler_*`` tables.  The
-#: ``plan_decisions`` table is applied by the unconditional,
-#: presence-guarded :func:`_ensure_plan_decisions` step rather than
-#: by the version-gated schema pass — see the module docstring for
-#: why.
-CURRENT_SCHEMA_VERSION = 7
+#: DDL change so the upgrade script can branch on it.  v8 is the
+#: verdict ledger: ``plan_verification.verdicts`` moves out of the
+#: one-big-JSON column into ``plan_verdict_ledger``, one row per
+#: verdict.  The ``plan_decisions`` table is applied by the
+#: unconditional, presence-guarded :func:`_ensure_plan_decisions`
+#: step rather than by the version-gated schema pass — see the module
+#: docstring for why.  The ledger table is ensured the same way (see
+#: :func:`_ensure_plan_verdict_ledger`), but the **backfill** of the
+#: legacy column is version-gated: it is a one-time data move.
+CURRENT_SCHEMA_VERSION = 8
 
 
 # Each CREATE TABLE statement is kept as a top-level string constant
@@ -335,6 +348,50 @@ CREATE TABLE IF NOT EXISTS plan_verification (
   started_at TEXT,
   updated_at TEXT NOT NULL
 )
+"""
+
+# ---------------------------------------------------------------------------
+# Schema v8 — the verdict ledger (2026-12-30)
+# ---------------------------------------------------------------------------
+#
+# ``plan_verification.verdicts`` was one JSON array per plan, appended to
+# and rewritten whole on every single verdict.  A plan with 2 705
+# verdicts carried 24.35 MB of JSON in that one column, and every write
+# read it, decoded it, appended one dict and re-encoded the whole thing
+# (O(n) per write, O(n^2) per plan) while holding SQLite's write lock.
+# Every read paid the decode too, because the column was decoded on
+# every ``current()``.
+#
+# The ledger is the same facts in a shape that can be appended to:
+# **one row per verdict**, ``verdict_json`` holding the verdict dict
+# verbatim (no loss), and the columns a reader actually filters on
+# (``vp_id`` / ``status`` / ``round`` / ``recorded_at``) lifted out of
+# it so "the latest verdict of every VP" is an index scan instead of a
+# 24 MB decode.
+#
+# ``seq`` is the ledger's own order (per plan, gapless, 1-based).  It is
+# NOT the executor's own ``seq`` field, which lives inside the verdict
+# dict and means something else (the executor's per-VP verdict number);
+# the two are independent and both are preserved.
+_DDL_PLAN_VERDICT_LEDGER = """
+CREATE TABLE IF NOT EXISTS plan_verdict_ledger (
+  plan_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  vp_id TEXT,
+  status TEXT,
+  round INTEGER,
+  recorded_at TEXT,
+  verdict_json TEXT NOT NULL,
+  PRIMARY KEY (plan_id, seq)
+)
+"""
+
+#: The one lookup a reader needs: "this plan's verdicts, by VP, newest
+#: first".  ``(plan_id, vp_id, seq)`` serves both the per-VP latest
+#: lookup and the in-plan ordering.
+_DDL_PLAN_VERDICT_LEDGER_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_plan_verdict_ledger_vp
+  ON plan_verdict_ledger (plan_id, vp_id, seq)
 """
 
 _DDL_PLAN_ARTIFACTS = """
@@ -940,6 +997,8 @@ _DDL_ORDER: tuple[str, ...] = (
     _DDL_PLAN_ROUTING,
     _DDL_PLAN_EXECUTION,
     _DDL_PLAN_VERIFICATION,
+    _DDL_PLAN_VERDICT_LEDGER,
+    _DDL_PLAN_VERDICT_LEDGER_INDEX,
     _DDL_PLAN_ARTIFACTS,
     _DDL_PLAN_TASKS,
     _DDL_PLAN_TASKS_INDEX,
@@ -1374,6 +1433,256 @@ def _add_missing_plan_decision_columns(conn: sqlite3.Connection) -> None:
             # this is the only way to lose the race).  The column is
             # there, which is all this step wanted.
             pass
+
+
+def _ensure_plan_verdict_ledger(conn: sqlite3.Connection) -> None:
+    """Create ``plan_verdict_ledger`` when it is missing.
+
+    Same shape of guard as :func:`_ensure_plan_decisions`, and for the
+    same reason: the *presence of the table* is the logbook, not the
+    ``schema_version`` row.  ``migrate()`` skips the schema-shape DDL
+    on a database whose recorded version is already current (the
+    2026-09-23 hot-path fix), so a database that reached that state
+    without the table — a backup restored between two schema changes, a
+    table dropped by hand, a partially-applied upgrade — would keep
+    failing every later read with *"no such table:
+    plan_verdict_ledger"*.
+
+    The fast path stays read-only: the table is probed with one
+    ``SELECT`` against ``sqlite_master``, and the index is probed the
+    same way before it is (re)created.  A current database therefore
+    costs two reads and takes **no write lock** — the hot path a
+    per-request connection open depends on is untouched.  (The probe
+    before the ``CREATE INDEX`` is what keeps it that way: a bare
+    ``CREATE INDEX IF NOT EXISTS`` would still be a DDL statement, and
+    the fast-path contract is "no DDL", not "no *effective* DDL".)
+    """
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='plan_verdict_ledger'"
+    ).fetchone()
+    if table is None:
+        conn.execute(_DDL_PLAN_VERDICT_LEDGER)
+        conn.execute(_DDL_PLAN_VERDICT_LEDGER_INDEX)
+        return
+    index = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='index' AND name='idx_plan_verdict_ledger_vp'"
+    ).fetchone()
+    if index is None:
+        # The table is there but the index that makes "the latest
+        # verdict of every VP" cheap is not (a table restored without
+        # its index, an index dropped by hand).  Recreating it is
+        # idempotent and the only write this step ever makes.
+        conn.execute(_DDL_PLAN_VERDICT_LEDGER_INDEX)
+
+
+def legacy_verdict_entries(raw: Any) -> List[Tuple[Optional[str], Dict[str, Any]]]:
+    """The legacy ``verdicts`` column → ``(vp_id, verdict)`` pairs, in order.
+
+    The column has carried two shapes over its life: a **list** of
+    verdict dicts (each carrying its own ``vp_id``) — what the
+    executor has written since the column was introduced — and a
+    **dict** ``{vp_id: verdict}`` (the older map shape).  Both are
+    accepted, and both are read in the order the column lists them, so
+    the ledger's ``seq`` follows the column's order.
+
+    A dict-shape entry's key is its VP id; a list-shape entry's VP id
+    is the ``vp_id`` field it carries.  An entry that is not a dict is
+    dropped — it cannot be attributed to a VP and it cannot be stored
+    (``verdict_json`` is the whole verdict, and there is no whole
+    verdict to store).
+
+    A dict-shape entry that does not carry a ``vp_id`` of its own gets
+    one — the key it was filed under.  Nothing is lost (the key is
+    still in the ledger's ``vp_id`` column); it makes the two legacy
+    shapes converge on the list shape, where every entry names its own
+    VP, so a reader of the ledger does not have to know which shape a
+    row was written in.
+    """
+    entries: List[Tuple[Optional[str], Dict[str, Any]]] = []
+    if isinstance(raw, dict):
+        for vp_id, verdict in raw.items():
+            if isinstance(verdict, dict):
+                stored = dict(verdict)
+                stored.setdefault("vp_id", str(vp_id))
+                entries.append((str(vp_id), stored))
+        return entries
+    if isinstance(raw, list):
+        for verdict in raw:
+            if isinstance(verdict, dict):
+                entries.append((verdict.get("vp_id"), verdict))
+    return entries
+
+
+def decode_legacy_column(raw: Any) -> Any:
+    """The legacy column's raw text → the JSON value it holds.
+
+    A column that does not parse yields ``None`` rather than an
+    exception: the backfill then leaves the row alone (there is
+    nothing it can read, and emptying a column nobody can parse would
+    destroy whatever it holds).
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def legacy_verdict_list(raw: Any) -> List[Dict[str, Any]]:
+    """The legacy ``verdicts`` column → the list of verdicts it holds.
+
+    The list shape gives its entries back unchanged; the dict shape
+    gives its values back (each with the ``vp_id`` it was filed under,
+    see :func:`legacy_verdict_entries`).  A column that is not JSON at
+    all yields an empty list rather than an exception: a column no
+    reader can parse must not take a reader down with it.
+    """
+    return [verdict for _, verdict in legacy_verdict_entries(
+        decode_legacy_column(raw)
+    )]
+
+
+def ledger_columns(
+    vp_id: Any, verdict: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str], Optional[int], Optional[str]]:
+    """A verdict → the ledger's lifted columns.
+
+    ``(vp_id, status, round, recorded_at)`` — the fields a reader
+    filters on, copied out of the verdict so that "the latest verdict
+    of every VP" is an index scan.  They are a **copy**: the whole
+    verdict is in ``verdict_json``, and this row is only an index.
+    """
+    return (
+        None if vp_id is None else str(vp_id),
+        ledger_scalar(verdict.get("status")),
+        ledger_round(verdict.get("round")),
+        ledger_scalar(verdict.get("recorded_at")),
+    )
+
+
+def _backfill_verdict_ledger(conn: sqlite3.Connection) -> int:
+    """Move the legacy ``verdicts`` blob into the ledger — once.
+
+    The one-time data move of the v8 upgrade: every ``plan_verification``
+    row whose ``verdicts`` column still holds a non-empty blob gets
+    that blob split into one ledger row per verdict (``seq`` 1..n, in
+    the column's order), and the column is emptied.
+
+    Two properties are load-bearing:
+
+      * **Idempotent** — a plan whose ledger already holds a row is
+        skipped (``INSERT OR IGNORE`` against ``PRIMARY KEY (plan_id,
+        seq)`` is the second line of defence, for two processes racing
+        the same backfill).  Running the migration twice does not
+        double the ledger.
+      * **Lossless** — the whole verdict dict goes into
+        ``verdict_json`` (not just the lifted columns), so nothing the
+        old column held is dropped.  The lifted columns (``vp_id`` /
+        ``status`` / ``round`` / ``recorded_at``) are a *copy* for
+        indexing, not a replacement.
+
+    The legacy column is emptied with ``'[]'`` and **without** touching
+    ``updated_at``: the column's content is not the row's "last
+    changed" fact, and rewriting the timestamp would make every
+    migrated plan look freshly written (the plan list sorts by it).
+
+    The write happens under ``BEGIN IMMEDIATE`` so a concurrent
+    ``append_verdict`` cannot interleave with it — but only when
+    there is something to move: a database with no legacy blob pays
+    one read and takes no lock.
+    """
+    rows = conn.execute(
+        "SELECT plan_id, verdicts FROM plan_verification "
+        "WHERE verdicts IS NOT NULL AND verdicts <> '' AND verdicts <> '[]'"
+    ).fetchall()
+    if not rows:
+        return 0
+
+    owns_txn = conn.isolation_level is None
+    if owns_txn:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        moved = 0
+        for plan_id, raw in rows:
+            existing = conn.execute(
+                "SELECT 1 FROM plan_verdict_ledger WHERE plan_id = ? LIMIT 1",
+                (plan_id,),
+            ).fetchone()
+            if existing is not None:
+                # Already backfilled (a previous run, or a plan whose
+                # verdicts were appended after the backfill).  The
+                # column is left alone: it holds something the ledger
+                # does not, and emptying it would drop it.
+                continue
+            entries = legacy_verdict_entries(decode_legacy_column(raw))
+            if not entries:
+                continue
+            conn.executemany(
+                "INSERT OR IGNORE INTO plan_verdict_ledger ("
+                " plan_id, seq, vp_id, status, round, recorded_at,"
+                " verdict_json"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        plan_id,
+                        seq,
+                        *ledger_columns(vp_id, verdict),
+                        json.dumps(verdict, ensure_ascii=False),
+                    )
+                    for seq, (vp_id, verdict) in enumerate(entries, start=1)
+                ],
+            )
+            conn.execute(
+                "UPDATE plan_verification SET verdicts = '[]' WHERE plan_id = ?",
+                (plan_id,),
+            )
+            moved += len(entries)
+        if owns_txn:
+            conn.execute("COMMIT")
+    except BaseException:
+        if owns_txn:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+        raise
+    return moved
+
+
+def ledger_scalar(value: Any) -> Optional[str]:
+    """A verdict field → the TEXT column that carries it (or ``None``)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def ledger_round(value: Any) -> Optional[int]:
+    """A verdict's ``round`` → the INTEGER column that carries it.
+
+    The column is nullable and tolerant: a round that is not an integer
+    (a string, ``None``) is stored as ``NULL`` rather than rejected —
+    the *verdict dict* in ``verdict_json`` still holds the original
+    value, so nothing is lost, and the lifted column is only an index.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
 
 
 def _ensure_slot_priority_column(conn: sqlite3.Connection) -> None:
@@ -1842,6 +2151,17 @@ def migrate(conn: sqlite3.Connection) -> None:
     # ``_ensure_plan_routing_columns``.
     _ensure_plan_routing_columns(conn)
 
+    # The verdict ledger is ensured on EVERY call, for the same reason
+    # the scheduler tables are: the plan's verdict history must sit
+    # next to the plan facts in this database, and the object's
+    # presence is a better logbook than the version row.  The recorded
+    # version cannot tell "a database from before the ledger" apart
+    # from "a database from after it" — both say 8 once the table is
+    # there — so the step is presence-guarded instead.  The guard is
+    # two reads against ``sqlite_master``: the fast path takes no
+    # write lock.  See ``_ensure_plan_verdict_ledger``.
+    _ensure_plan_verdict_ledger(conn)
+
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Apply the schema-shape DDL and record the version.
@@ -1960,6 +2280,25 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     # ----------------------------------------------------------------
     _ensure_framework_fix_tables(conn)
     _ensure_plan_routing_columns(conn)
+
+    # ----------------------------------------------------------------
+    # Schema v8 upgrade (2026-12-30): the verdict ledger.
+    #
+    # ``plan_verification.verdicts`` was one JSON array per plan that
+    # only ever grew — 24.35 MB for the busiest plan — so every write
+    # read it, decoded it, appended one dict and re-encoded the whole
+    # thing under the write lock, and every read decoded it again.
+    # The ledger holds the same facts one row per verdict, so a write
+    # appends a row and a read of "the latest verdict of every VP" is
+    # an index scan.
+    #
+    # The **data move** is the one thing here that is version-gated:
+    # it happens once, on the upgrade from v7 to v8, and it is
+    # idempotent (see ``_backfill_verdict_ledger``).  After it, the
+    # legacy column is empty and stays empty — the writer
+    # (``VerificationRepository.append_verdict``) no longer touches it.
+    # ----------------------------------------------------------------
+    _backfill_verdict_ledger(conn)
 
     # Record the bootstrap schema version.  We use ``INSERT OR
     # IGNORE`` so a second migrate() call (where the row already

@@ -187,7 +187,12 @@ def _verification_row(db_path: Path, plan_id: str) -> Dict[str, Any]:
 
     conn = open_db(str(db_path))
     try:
-        row = VerificationRepository(conn).current(plan_id)
+        repo = VerificationRepository(conn)
+        row = repo.current(plan_id)
+        # 裁决账本搬到 ``plan_verdict_ledger`` 之后，这一列不再存历史；
+        # 断言要看的是"这一轮收过的裁决"，所以从账本取回完整历史。
+        if row is not None:
+            row["verdicts"] = repo.verdicts(plan_id)
     finally:
         conn.close()
     assert row is not None, "the plan's verification row must still be there"

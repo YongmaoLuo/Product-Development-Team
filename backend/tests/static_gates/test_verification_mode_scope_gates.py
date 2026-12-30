@@ -820,8 +820,19 @@ FROZEN_REQUIREMENTS_HASH: str = (
 #: 新建库 → `migrate` → 取 `sqlite_master` 里每个用户对象的存储 CREATE 文本，
 #: 按 (type, name) 排序后拼起来取 sha256）。这是「移动冻结」而不是「放松门禁」：
 #: 断言（相等比较）、被比较范围与 sha256 逐字节比对的强度都不变。
+#: 2026-12-30（裁决账本拆表）：state DB 新增一张表
+#: `plan_verdict_ledger`（一行一条裁决）与它的索引
+#: `idx_plan_verdict_ledger_vp` —— ``plan_verification.verdicts`` 那个
+#: 只增不减的大 JSON 列被拆成独立表，是**已批准**的架构变更（写路径的
+#: 写放大与读路径的全量解码都由它消掉）。既有表的语义一个字没动：改的
+#: 只是「账本住在哪张表里」，所以是冻结基线前移到本分支的批准态，而不是
+#: 生产侧退回旧形状。哈希按本 gate 自己的算法实测（新建库 → `migrate` →
+#: 取 `sqlite_master` 里每个用户对象的存储 CREATE 文本，按 (type, name)
+#: 排序后拼起来取 sha256）。断言（相等比较）、被比较范围与 sha256 逐字节
+#: 比对的强度都不变。当前实测值：
+#: `e359e8c1d5c7ca61eedad9c07746c23aa2953f77e85f59d4904eb0455e9143c2`
 FROZEN_SCHEMA_DDL_HASH: str = (
-    "7ef2d29c1cca53c2841cddfc08c2861b8d73f0caed9c379ac3fe5c56d9ccc7f7"
+    "e359e8c1d5c7ca61eedad9c07746c23aa2953f77e85f59d4904eb0455e9143c2"
 )
 
 #: The phase merge renamed the waiting bucket to ``queued``. The rename
@@ -3302,8 +3313,15 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 冻结基线按本 gate 的既定流程前移到实测值
     # `9c8e0eabad50ae2f9b70a2f2afa35de49f3ebbbc1f66c2b0f609c8b12da525fb`（`shasum -a 256
     # backend/state_machine/db/schema.py` 的输出）。
+    # 2026-12-30（裁决账本拆表）：本文件新增 `plan_verdict_ledger` 表与
+    # `idx_plan_verdict_ledger_vp` 索引（schema v8），并把 v7 那一列的
+    # 历史数据一次性搬进新表。DDL 层面的 delta 是**一张新表**，既有表的
+    # 语义与列一个字没动；按本 gate 的既定流程把冻结基线前移到**当前实测值**
+    # （`shasum -a 256 backend/state_machine/db/schema.py`）。表内条目集合与
+    # 断言强度不变：被钉文件的范围不变、sha256 仍逐字节比对。当前实测值：
+    # `8a1f7b1f75951ea2097e6b07f52e33c5189a9c11c0f6b679f9c46962440c117b`
     "backend/state_machine/db/schema.py": (
-        "9c8e0eabad50ae2f9b70a2f2afa35de49f3ebbbc1f66c2b0f609c8b12da525fb"
+        "8a1f7b1f75951ea2097e6b07f52e33c5189a9c11c0f6b679f9c46962440c117b"
     ),
     # 2026-10-30：因调度面板改版（视图重排、在跑运行时长、并行 Agent 数、容量下拉框）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -3621,8 +3639,15 @@ FROZEN_WRITE_PATH_SURFACE_SHA256: dict[str, str] = {
     # `74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-30（裁决账本拆表）：`append_verdict` 不再读改写整列
+    # `plan_verification.verdicts`，改为往 `plan_verdict_ledger` 插一行；
+    # 新增 `verdicts()` / `latest_verdicts()` 两个读法。文件字节因此变化，
+    # 按本 gate 的既定流程把冻结基线前移到**当前实测值**
+    # `c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680"
+        "c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624"
     ),
     "backend/verification_api_runner.py": (
         "bd5c49c7cfd4e8abfa3da40dd289619a672c8e4ceb1dda3728ee42e95f3c1751"
@@ -3723,8 +3748,15 @@ FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256: dict[str, str] = {
     # `74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`
     # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
     # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
+    # 2026-12-30（裁决账本拆表）：`append_verdict` 不再读改写整列
+    # `plan_verification.verdicts`，改为往 `plan_verdict_ledger` 插一行；
+    # 新增 `verdicts()` / `latest_verdicts()` 两个读法。文件字节因此变化，
+    # 按本 gate 的既定流程把冻结基线前移到**当前实测值**
+    # `c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`
+    # （`shasum -a 256`）。表内条目集合与断言强度不变：被钉文件的范围不变、
+    # sha256 仍逐字节比对，该文件此后仍被逐字节钉住，任何再编辑照样红。
     "backend/state_machine/repositories/verification_repository.py": (
-        "74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680"
+        "c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624"
     ),
 }
 

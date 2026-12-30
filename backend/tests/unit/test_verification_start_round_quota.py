@@ -352,7 +352,11 @@ def test_resuming_a_parked_row_keeps_the_round_verdicts(tmp_path):
         after = repo.current("plan-parked")
         assert after is not None
         assert after["round"] == 2
-        assert after["verdicts"] == [{"vp_id": "VP-001", "verdict": "fail"}]
+        # 2026-12-30: 裁决账本搬到 ``plan_verdict_ledger`` 之后，这一列
+        # 不再存历史；这一轮收过的裁决走 ``repo.verdicts()``。
+        assert repo.verdicts("plan-parked") == [
+            {"vp_id": "VP-001", "verdict": "fail"}
+        ]
     finally:
         conn.close()
 

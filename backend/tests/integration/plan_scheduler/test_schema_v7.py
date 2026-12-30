@@ -31,7 +31,9 @@ from tests.fixtures.authority_harness import insert_plan_routing_row
 #: The schema version this module migrates *from*.
 V6 = 6
 
-#: The schema version this module migrates *to*.
+#: The schema version that introduced the scheduler tables.  Later
+#: versions (v8: the verdict ledger) keep them, so the assertions below
+#: are "at least v7", not "exactly v7".
 V7 = 7
 
 
@@ -117,7 +119,7 @@ def test_v7_tables_created(tmp_path: Path) -> None:
     """
     from state_machine.db.schema import CURRENT_SCHEMA_VERSION, migrate
 
-    assert CURRENT_SCHEMA_VERSION == V7, (
+    assert CURRENT_SCHEMA_VERSION >= V7, (
         f"the scheduler tables are schema v7; CURRENT_SCHEMA_VERSION is "
         f"{CURRENT_SCHEMA_VERSION}"
     )
@@ -139,7 +141,7 @@ def test_v7_tables_created(tmp_path: Path) -> None:
             )
 
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == V7, version
+        assert version >= V7, version
     finally:
         conn.close()
 
@@ -168,7 +170,7 @@ def test_migrate_is_idempotent(tmp_path: Path) -> None:
         }, f"unexpected table set after migrating: {sorted(tables_after)!r}"
 
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == V7, version
+        assert version >= V7, version
 
         # A second ``CREATE INDEX`` on the same name would be a no-op
         # ("IF NOT EXISTS"), but a duplicated index would also be a

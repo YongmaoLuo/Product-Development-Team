@@ -13,14 +13,19 @@ real verification executor uses when 8 worker VPs run in parallel),
 each writing 25 verdicts with a tagged ``(worker_id, seq)`` pair, and
 then asserts on the post-run on-disk database:
 
-  1. Exactly 200 verdicts are present in ``plan_verification.verdicts``.
+  1. Exactly 200 verdicts are present in ``plan_verdict_ledger`` — one row
+     per verdict, in ``seq`` order.  (2026-12-30: the history used to live
+     in the ``plan_verification.verdicts`` JSON column; it was split into
+     its own table, and that column stays ``'[]'`` from now on.)
   2. The set of ``(worker_id, seq)`` tags equals the full Cartesian
      product ``{(w, s) for w in range(8) for s in range(25)}`` —
      no tag is duplicated, none is missing (no lost update).
   3. Every verdict JSON-decodes and contains the expected keys.
   4. A concurrent reader (running alongside the writers in a separate
      subprocess) sees only legal JSON whose length is monotonically
-     non-decreasing across samples.
+     non-decreasing across samples.  It samples the ledger's rows, so a
+     sample is a set of whole rows: a verdict is written once and never
+     rewritten in place, so there is no torn blob left to mis-parse.
   5. The ``plan_execution`` row for the same ``plan_id`` is untouched
      (cross-table isolation — bug 1 anchor contracts).
   6. **Sanity guard** — the legacy JSON-file append path (the pre-
@@ -184,14 +189,21 @@ _READER_TEMPLATE = string.Template(textwrap.dedent(
     log_fh = open(LOG_PATH, "w", encoding="utf-8", buffering=1)
     try:
         while not STOP_FILE.exists():
-            row = conn.execute(
-                "SELECT verdicts FROM plan_verification WHERE plan_id = 'p1'"
-            ).fetchone()
-            raw = row[0] if row else None
-            sample = None
+            # 2026-12-30: the verdicts live in ``plan_verdict_ledger``,
+            # one row per verdict, and the legacy
+            # ``plan_verification.verdicts`` column stays ``'[]'`` — so
+            # the reader asks the ledger for its rows in ``seq`` order
+            # and parses each one.  A row is written once and never
+            # rewritten in place, so a sample is a set of whole rows.
+            rows = conn.execute(
+                "SELECT verdict_json FROM plan_verdict_ledger "
+                "WHERE plan_id = 'p1' ORDER BY seq"
+            ).fetchall()
+            sample = []
             ok = False
             try:
-                sample = json.loads(raw) if raw else []
+                for (raw,) in rows:
+                    sample.append(json.loads(raw))
                 ok = True
             except json.JSONDecodeError:
                 sample = []
@@ -385,13 +397,43 @@ def test_concurrent_verdict_append_no_lost_update(seeded_db: Path, tmp_path: Pat
     cold = open_db(db_path)
     try:
         row = cold.execute(
-            "SELECT verdicts FROM plan_verification WHERE plan_id = 'p1'"
+            "SELECT 1 FROM plan_verification WHERE plan_id = 'p1'"
         ).fetchone()
         assert row is not None, "plan_verification row missing after writers"
-        verdicts = json.loads(row[0])
+        # 2026-12-30: the history lives in ``plan_verdict_ledger``, one
+        # row per verdict, in ``seq`` order.  The legacy column is
+        # emptied by the split and stays empty — reading it would read
+        # an empty history, not the 200 verdicts.
+        ledger_rows = cold.execute(
+            "SELECT seq, verdict_json FROM plan_verdict_ledger "
+            "WHERE plan_id = 'p1' ORDER BY seq"
+        ).fetchall()
+        verdicts = []
+        for ledger_seq, raw in ledger_rows:
+            try:
+                verdict = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise AssertionError(
+                    f"ledger row seq={ledger_seq} does not hold valid JSON: {exc}"
+                ) from exc
+            assert isinstance(verdict, dict), (
+                f"ledger row seq={ledger_seq} holds "
+                f"{type(verdict).__name__}, not a verdict dict"
+            )
+            verdicts.append(verdict)
         assert len(verdicts) == n_workers * per_worker, (
             f"expected {n_workers * per_worker} verdicts, got {len(verdicts)} -- "
             f"bug 5 lost-update regression"
+        )
+        # The history is not split across two homes: the legacy column
+        # holds nothing, so a reader cannot find the same verdict twice
+        # (or find half of it in one place and half in the other).
+        legacy = cold.execute(
+            "SELECT verdicts FROM plan_verification WHERE plan_id = 'p1'"
+        ).fetchone()
+        assert legacy is not None and json.loads(legacy[0] or "[]") == [], (
+            "the legacy column must not hold the history any more — the "
+            f"ledger is its only home (got {legacy[0]!r})"
         )
         expected_tags = {(w, s) for w in range(n_workers) for s in range(per_worker)}
         actual_tags = {(v["worker_id"], v["seq"]) for v in verdicts}

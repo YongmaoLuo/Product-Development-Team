@@ -211,7 +211,7 @@ def test_fresh_database_has_a_single_phase_column(tmp_path: Path) -> None:
         )
         assert "current_phase" in _columns(conn)
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == CURRENT_SCHEMA_VERSION == 7
+        assert version == CURRENT_SCHEMA_VERSION == 8
     finally:
         conn.close()
 
@@ -336,7 +336,7 @@ def test_migration_is_idempotent(tmp_path: Path) -> None:
         assert conn.execute(
             "SELECT version FROM schema_version"
         ).fetchone()[0] == version_after_first
-        assert version_after_first == CURRENT_SCHEMA_VERSION == 7
+        assert version_after_first == CURRENT_SCHEMA_VERSION == 8
         # ...and the logbook must still hold exactly one row: a second
         # version row is the same defect seen from the other side.
         version_rows = conn.execute("SELECT version FROM schema_version").fetchall()

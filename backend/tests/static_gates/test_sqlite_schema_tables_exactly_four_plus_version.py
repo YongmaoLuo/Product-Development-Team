@@ -129,6 +129,7 @@ EXPECTED_SCHEMA_TABLES: frozenset[str] = frozenset(
         "plan_routing",
         "plan_execution",
         "plan_verification",
+        "plan_verdict_ledger",
         "plan_artifacts",
         "plan_tasks",
         "plan_decisions",

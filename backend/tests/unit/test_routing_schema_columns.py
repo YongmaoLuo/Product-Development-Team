@@ -329,7 +329,7 @@ def test_existing_rows_keep_values(isolated_data_root) -> None:
 
         # The migration logbook is not touched either.
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 7, version
+        assert version == 8, version
     finally:
         conn.close()
 

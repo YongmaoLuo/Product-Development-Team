@@ -396,7 +396,9 @@ def test_init_round_clears_stale_results_but_keeps_verdicts(tmp_path):
         f"got {row['results']!r}"
     )
     assert row["verification_stop_reason"] is None
-    assert row["verdicts"] == [{"vp_id": "VP-001", "status": "PASSED"}], (
+    # 2026-12-30：裁决住在账本里（``plan_verdict_ledger``），旧的
+    # ``verdicts`` 列从 v8 起是空的；账本空时读法回退到旧列。
+    assert repo.verdicts(plan_id) == [{"vp_id": "VP-001", "status": "PASSED"}], (
         "verdicts cache must survive init_round (resume contract)"
     )
 

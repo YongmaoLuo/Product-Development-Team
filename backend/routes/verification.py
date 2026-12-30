@@ -1012,6 +1012,13 @@ def _clear_runtime_state_keeping_release_ledger(
             "WHERE plan_id = ?",
             (blob, now, plan_id),
         )
+        # 2026-12-30: 账本与那一列是同一份事实的两个家 —— 清掉一个
+        # 就得清掉另一个，否则重置之后旧裁决还在，桶又从它们派生出来。
+        # 同一个事务：清一半的状态不是状态。
+        conn.execute(
+            "DELETE FROM plan_verdict_ledger WHERE plan_id = ?",
+            (plan_id,),
+        )
         if owns_transaction:
             conn.execute("COMMIT")
     except BaseException:
@@ -1210,25 +1217,25 @@ def _rebuild_round_report(
     the file the repair chain reads (``verification_results``) simply
     was not there, and the plan looked as if it had never been
     verified. The verdicts themselves did survive: the executor appends
-    them to the ``plan_verification`` row as it goes, one VP at a time.
+    them to the ledger as it goes, one VP at a time.
 
-    So the report is rebuilt from that row. The write merges into
+    So the report is rebuilt from that ledger. The write merges into
     whatever the report already holds (see ``_persist_round_snapshot``),
     which makes this safe to run on a plan whose report is already
     there.
     """
     try:
-        row = verification_repo.current(plan_id) or {}
+        verdicts = [
+            verdict
+            for verdict in verification_repo.verdicts(plan_id)
+            if isinstance(verdict, dict)
+        ]
     except Exception:  # noqa: BLE001 — a report we cannot rebuild is not fatal
         _server.logger.warning(
             "[verification_start] could not read the round's verdicts "
             "plan=%s — the report is left as it is", plan_id,
         )
         return
-    verdicts = [
-        verdict for verdict in (row.get("verdicts") or [])
-        if isinstance(verdict, dict)
-    ]
     if not verdicts:
         return
     try:
@@ -6275,6 +6282,34 @@ def _verdicts_by_vp_id(
     return out
 
 
+def _verdicts_by_vp_id_for_plan(
+    verification_repo: Any,
+    plan_id: str,
+    verification_row: Optional[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """The plan's verdicts by VP — the ledger first, the row second.
+
+    2026-12-30: the verdicts live in ``plan_verdict_ledger`` (one row
+    per verdict) and the ``plan_verification.verdicts`` column is empty
+    from v8 on.  ``VerificationRepository.latest_verdicts`` reads the
+    ledger and falls back to the column itself, so it is the one answer
+    for both worlds.
+
+    A repository that does not have the method (a fake in a test, the
+    worker's fact repository) is answered from the row, the way it was
+    before the ledger existed.
+    """
+    latest = getattr(verification_repo, "latest_verdicts", None)
+    if callable(latest):
+        try:
+            mapping = latest(plan_id)
+        except Exception:  # noqa: BLE001 — 读不到账本不是致命的
+            mapping = None
+        if mapping:
+            return mapping
+    return _verdicts_by_vp_id(verification_row)
+
+
 #: ``actual_result`` / ``evidence_tail`` 的长度上限（飞书卡片的契约 ——
 #: 卡片把原因渲染成一行引文，太长会把卡片撑爆）。
 MAX_ACTUAL_RESULT_LEN = 500
@@ -6336,6 +6371,7 @@ def _derive_vp_buckets(
     verification_row: Optional[Dict[str, Any]],
     plan_vps: List[dict],
     progress: Dict[str, Any],
+    verdicts_by_vp_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, List[str]]:
     """The three terminal buckets — derived from the verdict table.
 
@@ -6344,31 +6380,38 @@ def _derive_vp_buckets(
     (one VP listed as both failed *and* completed) is served to the card
     verbatim, and the repair loop then re-runs a VP that is actually
     SKIPPED. The truth is the verdict table
-    (``plan_verification.verdicts``) — the write side has derived its
-    index lists from it since 2026-08-25
+    (``plan_verdict_ledger`` — the one-row-per-verdict table
+    ``plan_verification.verdicts`` was split into on 2026-12-30) — the
+    write side has derived its index lists from it since 2026-08-25
     (``VerificationExecutor._backfill_index_lists_from_verdicts``), and
     the rule itself lives in :mod:`verification_buckets`.
 
     The rules:
 
-      * **verdicts 非空** → the three lists are derived from the
+      * **映射非空** → the three lists are derived from the
         verdicts and ``progress_state``'s lists are ignored
         **entirely** (a row that has any verdict never falls back to
         the cached lists);
-      * **verdicts 为空**（真正的旧行）→ fall back to the stored lists.
+      * **映射为空**（真正的旧行）→ fall back to the stored lists.
         That fallback exists for the migration window only;
       * DEFERRED lands in no terminal bucket — it stays *pending*
         (Phase 2 will re-run it);
       * the plan's retired VPs follow the write side's rules (see
         :mod:`verification_buckets`).
 
+    ``verdicts_by_vp_id`` is the ledger's answer (``{vp_id: verdict}``).
+    It is optional: without it the row's own column is read, which is
+    what a row written before the ledger existed carries.
+
     Deliberately **not** done here: judging whether a verdict is stale.
     ``_record_result`` writes the DB row without the command
     fingerprint, so ``verdict_provenance.is_stale`` would call every
     verdict stale and empty every bucket.
     """
-    raw_verdicts = (verification_row or {}).get("verdicts")
-    if not raw_verdicts:
+    mapping = verdicts_by_vp_id
+    if mapping is None:
+        mapping = _verdicts_by_vp_id(verification_row)
+    if not mapping:
         # 真正的旧行：只有缓存的三个列表。迁移窗口内保持旧行为。
         return {
             "completed_vps": list(progress.get("completed_vps") or []),
@@ -6377,7 +6420,7 @@ def _derive_vp_buckets(
         }
 
     buckets = derive_index_buckets(
-        _verdicts_by_vp_id(verification_row),
+        mapping,
         retired=_retired_vps_from_plan(plan_vps),
     )
     return {
@@ -6464,6 +6507,7 @@ def _verification_progress_body(
     # decoded those twelve columns twice for the same row.
     progress: Dict[str, Any] = {}
     verification_row: Optional[Dict[str, Any]] = None
+    verification_repo: Any = None
     if sm is not None:
         _, _routing, _execution, verification_repo, _artifact = sm
         if verification_repo is not None:
@@ -6513,6 +6557,13 @@ def _verification_progress_body(
                 column_value = verification_row.get("progress_state")
                 if isinstance(column_value, dict):
                     progress = dict(column_value)
+
+    # 2026-12-30: 裁决表在**账本**里（``plan_verdict_ledger``），旧的
+    # ``plan_verification.verdicts`` 列从 v8 起是空的。映射在这里读一次，
+    # 下面两处都用它（桶的来源与失败原因），不再各自去读那一列。
+    verdicts_by_id: Dict[str, Dict[str, Any]] = _verdicts_by_vp_id_for_plan(
+        verification_repo, plan_id, verification_row,
+    )
 
     if not progress:
         # Either the state-machine has no row for this plan yet, or
@@ -6568,7 +6619,9 @@ def _verification_progress_body(
     # historical bad row (one VP listed as both failed and completed)
     # used to be served to the card verbatim. See
     # :func:`_derive_vp_buckets`.
-    _buckets = _derive_vp_buckets(verification_row, plan_vps, progress)
+    _buckets = _derive_vp_buckets(
+        verification_row, plan_vps, progress, verdicts_by_id,
+    )
     completed_vps: List[str] = list(_buckets["completed_vps"])
     failed_vps: List[str] = list(_buckets["failed_vps"])
     skipped_vps: List[str] = list(_buckets["skipped_vps"])
@@ -6663,10 +6716,8 @@ def _verification_progress_body(
 
     # 2026-10-23: the verdict table is the **primary** source of the
     # failure reason (same source as the failure bucket). The report
-    # below is only the fallback.
-    verdicts_by_id: Dict[str, Dict[str, Any]] = _verdicts_by_vp_id(
-        verification_row
-    )
+    # below is only the fallback.  The mapping was read once, above
+    # (the ledger — 2026-12-30).
 
     # 2026-08-26: surface failed-VP ``actual_result`` so the Feishu
     # card can render a red reason box per failing VP. The plan-index
@@ -8131,7 +8182,13 @@ def _write_worker_resume_verdicts(
 
         conn = open_db(sandbox_db)
         try:
-            row = VerificationRepository(conn).summary(str(plan_id))
+            # 2026-12-30: 账本（``verdicts()``）是裁决的去处 —— 旧的
+            # ``plan_verification.verdicts`` 列从 v8 起是空的。
+            entries = [
+                v
+                for v in VerificationRepository(conn).verdicts(str(plan_id))
+                if isinstance(v, dict)
+            ]
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 — no sidecar means no handover
@@ -8140,14 +8197,6 @@ def _write_worker_resume_verdicts(
             "read for the worker",
         )
         return None
-
-    raw = row.get("verdicts") if isinstance(row, dict) else None
-    if isinstance(raw, dict):
-        entries = [v for v in raw.values() if isinstance(v, dict)]
-    elif isinstance(raw, list):
-        entries = [v for v in raw if isinstance(v, dict)]
-    else:
-        entries = []
 
     # 盘上的轮次**实例** —— 「上一轮」与「本轮」都是按它说的。
     try:
@@ -10777,14 +10826,17 @@ def stop_verification(plan_id: str):
             )
 
     # 2026-10-20 — read the round BEFORE the connection is closed.
-    # The row is the only place the round's verdicts live: the executor
-    # appends them per VP, and nothing else keeps them. A stop that
-    # does not read them here throws the round's work away (this is
-    # what made a stopped round indistinguishable from a plan that had
-    # never been verified).
+    # The ledger is the only place the round's verdicts live: the
+    # executor appends them per VP, and nothing else keeps them. A stop
+    # that does not read them here throws the round's work away (this
+    # is what made a stopped round indistinguishable from a plan that
+    # had never been verified).
+    # 2026-12-30: 账本（``verdicts()``）取代那一列 —— 从 v8 起那一列是空的。
+    # 行本身还要读：轮次号在它上面（见下面）。
     row = verification.current(plan_id) or {}
     verdicts = [
-        verdict for verdict in (row.get("verdicts") or [])
+        verdict
+        for verdict in verification.verdicts(plan_id)
         if isinstance(verdict, dict)
     ]
 

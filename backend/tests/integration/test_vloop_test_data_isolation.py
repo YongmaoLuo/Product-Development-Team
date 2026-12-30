@@ -521,7 +521,7 @@ def test_tmp_state_db_fixture_isolated_and_cleanable(
     row = verification.current(PLAN_ID)
     assert row is not None
     assert row["round"] == CURRENT_ROUND
-    assert len(row["verdicts"]) == 3
+    assert len(verification.verdicts(PLAN_ID)) == 3
 
     parked = ExecutionRepository(tmp_state_db).summary(PLAN_ID)
     assert parked["exec_status"] == quota_resume.QUOTA_PARK_REASON

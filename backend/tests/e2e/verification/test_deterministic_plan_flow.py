@@ -460,7 +460,13 @@ def _db_summary(db_path: Path) -> Dict[str, Any]:
     """状态库这一行（新的连接 —— 读的是**落盘**的状态）。"""
     conn = open_db(db_path)
     try:
-        return VerificationRepository(conn).summary(PLAN_ID) or {}
+        repo = VerificationRepository(conn)
+        summary = dict(repo.summary(PLAN_ID) or {})
+        # 2026-12-30：裁决账本搬到 ``plan_verdict_ledger``（一行一条裁决），
+        # ``plan_verification.verdicts`` 这一列从 v8 起不再存历史。落盘的
+        # 裁决历史从账本取，放在同一个键上。
+        summary["verdicts"] = repo.verdicts(PLAN_ID)
+        return summary
     finally:
         conn.close()
 

@@ -265,6 +265,24 @@
 
 ### 修复
 
+- **裁决历史搬进自己的表了 —— 追加一条不再在写锁里把整份历史重写一遍
+  （`backend/state_machine/db/schema.py`、
+  `backend/state_machine/repositories/verification_repository.py`）。**
+  `plan_verification.verdicts` 一直是每个计划一个 JSON 数组，只增不减：最忙的那个
+  生产计划在这一个列里装着 24.35 MB（2 705 条裁决，只对应 133 个验证点）。每次追加
+  都要把整列读出来、解码、追加一条、再把整份重新编码写回去，全程持着 SQLite 的写锁
+  —— 而每一次读也要再付一次解码。
+  **账本（`plan_verdict_ledger`）把同样的事实一行一条地存着。** 整条裁决原样留在
+  `verdict_json` 里，读的时候要过滤的字段（`vp_id` / `status` / `round` /
+  `recorded_at`）单独提出来做索引。schema v8 把每一列旧内容一次性搬进账本 ——
+  列表形状和更早的 `{vp_id: 裁决}` 映射形状都接 —— 而且搬一次就好；`updated_at`
+  一点不动。
+  **换来的是什么。** `append_verdict` 变成一条 INSERT，而不是 24 MB 的重新编码；
+  「每个验证点最新一条裁决」变成一次索引扫描，而不是解一遍整段历史。在生产快照的
+  副本上实测：追加从 0.59–1.31 s 降到 0.005 s，`GET /api/verification/{id}/progress`
+  从 0.40 s 降到 0.26 s。
+  **响应一个字都没变** —— 字段一样，公开的 OpenAPI 形状一样。
+
 - **一次「领养」了不响应的监听进程的 re-ensure，现在会把端口收回来并重新起一次服务
   （`backend/verification_agent.py`）。**
   2026-12-30，一个生产计划（2026-12-14 那个）连着四轮验证失败，
@@ -3400,7 +3418,7 @@
     另一侧的语义落在轮次收尾那次对权威 `plan_verification` 行的写入上：
     `backend/verification_loop.py` 里的 `_persist_verification_terminal`
     把这个判决交给
-    `backend/state_machine/repositories/verification_repository.py:578`
+    `backend/state_machine/repositories/verification_repository.py:619`
     （`complete_round`）—— 轮次终态就是在那里记到那一行上的，而那个文件的
     字节被下面的 pin 表逐字节冻结
     （`backend/tests/static_gates/test_verification_mode_scope_gates.py`），
@@ -3494,14 +3512,14 @@
     内容本身就是上面那条已知遗留 —— 本分支侧的镜像写机器没有进合并树 ——
     而如今被钉住的字节正是没有它的那些。
     **冻结基线已前移，但这不等于元素回来**：两处 pin 现在钉住的是该文件当前的
-    sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
+    sha256（`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3625`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3650`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3727`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3759`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

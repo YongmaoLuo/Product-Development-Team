@@ -362,6 +362,29 @@ and this project adheres to
 
 ### Fixed
 
+- **The verdict history lives in its own table now, so an append no longer
+  rewrites the whole thing under the write lock
+  (`backend/state_machine/db/schema.py`,
+  `backend/state_machine/repositories/verification_repository.py`).**
+  `plan_verification.verdicts` was one JSON array per plan, only ever appended
+  to: the busiest production plan carried 24.35 MB in that single column (2 705
+  verdicts for 133 verification points). Every append read the whole column,
+  decoded it, appended one dict and re-encoded the whole thing inside
+  SQLite's write lock — and every read paid that decode again.
+  **The ledger (`plan_verdict_ledger`) holds the same facts one row per
+  verdict.** The verdict dict is kept whole in `verdict_json`, and the fields a
+  reader filters on (`vp_id` / `status` / `round` / `recorded_at`) are lifted
+  out for the index. Schema v8 moves every legacy column into the ledger once
+  — the list shape and the older `{vp_id: verdict}` map shape alike — and the
+  move is idempotent; `updated_at` is left alone.
+  **What it buys.** `append_verdict` is one INSERT instead of a 24 MB
+  re-encode, and "every VP's latest verdict" is an index scan instead of a
+  decode of the whole history. Measured on a copy of the production snapshot,
+  the append drops from 0.59–1.31 s to 0.005 s, and
+  `GET /api/verification/{id}/progress` from 0.40 s to 0.26 s.
+  **Nothing in the response changed** — same fields, same published OpenAPI
+  shape.
+
 - **A re-ensure that adopted a listener that does not answer now takes the
   port back and starts the service once more
   (`backend/verification_agent.py`).**
@@ -4859,7 +4882,7 @@ half the readers never see.*
     write to the authoritative `plan_verification` row:
     `_persist_verification_terminal` (in `backend/verification_loop.py`)
     hands that verdict to
-    `backend/state_machine/repositories/verification_repository.py:578`
+    `backend/state_machine/repositories/verification_repository.py:619`
     (`complete_round`) — the round's terminal state is recorded on that
     row there, and that file's bytes are the ones the pin table below
     freezes (`backend/tests/static_gates/test_verification_mode_scope_gates.py`),
@@ -4982,13 +5005,13 @@ half the readers never see.*
     the bytes now pinned are the ones without it. **The baselines have moved
     forward, and that is not the element coming back**: both pins hold the
     file's sha256 as it stands today
-    (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
+    (`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3625`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3650`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3727`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3759`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
