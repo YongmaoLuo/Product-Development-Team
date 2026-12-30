@@ -1519,6 +1519,35 @@ def _finalize_executor_forensics(
 _EXECUTOR_CMD_ENV = "PDT_EXECUTOR_CMD"
 
 
+def _route_startup_crash(
+    plan_id: str,
+    plan_dir: Path,
+    project_dir: Path,
+    report: Dict[str, Any],
+) -> None:
+    """Hand a crash report to the crash-analysis lane.
+
+    The lane answers "was this the framework's fault or the plan's?",
+    writes the answer down under the plan's own directory, and routes a
+    framework startup crash to the framework-fix lane.
+
+    This route does not decide any of that -- it only makes sure the
+    question is asked.  Nothing here raises: a crash has already
+    happened, and a second failure while analysing it is worse than an
+    analysis that says nothing.  The lane logs its own failures; this
+    guard covers the ones it cannot see (an import that does not
+    resolve, a helper that was replaced by something that raises).
+    """
+    try:
+        import crash_analysis
+
+        crash_analysis.route_crash(plan_id, plan_dir, project_dir, report)
+    except Exception:  # noqa: BLE001 — an analysis must not fail a run
+        _server.logger.warning(
+            "crash_analysis_route_failed plan=%s", plan_id, exc_info=True,
+        )
+
+
 def _executor_command(
     backend_dir: Path,
     project_dir: Path,
@@ -5110,12 +5139,20 @@ def start_execution(
             # branches are what decide what the run's status becomes.
             # Nothing here touches ``state["stop_reason"]`` — the
             # reason the run ended is the watcher's to write.
-            _finalize_executor_forensics(
+            _crash_report = _finalize_executor_forensics(
                 plan_id,
                 plan_dir,
                 process,
                 started_at=state.get("started_at"),
             )
+            # A crash that killed the executor before it dispatched
+            # anything is a *startup* crash, and the fault may be in the
+            # framework's own startup path.  The crash-analysis lane
+            # says so and routes it; this route does not decide.
+            if _crash_report:
+                _route_startup_crash(
+                    plan_id, plan_dir, project_dir, _crash_report
+                )
             # 2026-11-03: the hand-off used to hang off a *mutable
             # in-memory* status.  ``state["status"]`` is written by
             # other code paths while the executor is still alive
