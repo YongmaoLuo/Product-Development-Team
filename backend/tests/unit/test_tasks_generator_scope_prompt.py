@@ -25,13 +25,23 @@ The contract
   byte the one this method has always sent.  A plan whose estimate
   failed must not silently get a *different* prompt: the fallback is
   "generate as before", not "generate under a different contract".
-* The import lane is a different door and keeps its own prompt.
+* The import lane (the fast lane) carries the scope map too.  It
+  brings its own material, but the executor holds its task list to the
+  same ``files_to_modify`` promise — a fast-lane plan whose declaration
+  nobody could check is a plan whose out-of-scope writes reach the
+  undeclared-write gate as failures no task could have prevented.  So
+  ``_build_import_prompts(scopes=...)`` grows the same scope section
+  and the same rules, and ``scopes=None`` stays byte for byte what it
+  was.
 
 TDD spec
 --------
 1. ``test_scope_block_is_in_the_user_prompt``
 2. ``test_scope_key_rule_is_in_the_system_prompt``
 3. ``test_without_scopes_the_prompt_is_unchanged``
+4. ``test_the_import_prompt_carries_the_scope_map``
+5. ``test_the_import_system_prompt_carries_the_scope_rules``
+6. ``test_the_import_prompt_without_scopes_is_unchanged``
 """
 
 import json
@@ -76,6 +86,20 @@ BASELINE_USER_PROMPT = (
 #: The matching system prompt: the task prompt, the workspace clause
 #: and the JSON output contract, in the order the builder puts them.
 BASELINE_SYSTEM_PROMPT = append_json_output_contract(
+    f"{_tg.TASKS_SYSTEM_PROMPT}\n\n{_tg.NO_WORKSPACE_PROMPT}"
+)
+
+#: The fast lane's own prompt bytes, frozen the same way.  The import
+#: lane's user prompt is the import material's reference (absent when
+#: there is no ``import.json`` on disk) followed by the import
+#: instruction, and its system prompt is the import preamble, the task
+#: schema, the workspace clause and the JSON output contract — in that
+#: order.  A fast lane that grew or lost anything here would be a
+#: fast lane answering to a different schema.
+BASELINE_IMPORT_USER_PROMPT = _tg.IMPORT_MODE_USER_PROMPT.strip()
+
+BASELINE_IMPORT_SYSTEM_PROMPT = append_json_output_contract(
+    f"{_tg.IMPORT_MODE_SYSTEM_PREAMBLE}\n\n"
     f"{_tg.TASKS_SYSTEM_PROMPT}\n\n{_tg.NO_WORKSPACE_PROMPT}"
 )
 
@@ -186,15 +210,83 @@ def test_a_new_test_file_must_be_written_into_the_scope(plan_dir):
     )
 
 
-def test_the_import_prompt_is_untouched(plan_dir):
-    """The fast lane is a different door.
+def test_the_import_prompt_carries_the_scope_map(plan_dir):
+    """The fast lane's task list is written under a scope map too.
 
-    R2.1 scopes the two-stage generation to the generated lane only,
-    so the import prompt must not grow a scope section or a scope rule.
+    The import lane brings its own material, but the executor holds
+    its task list to the same ``files_to_modify`` promise — so the
+    scope map has to reach its prompt as well.  Without it the estimate
+    is decoration in this lane exactly as it was in the generated one:
+    the model declares ``files_to_modify`` freely and the executor
+    finds an ``undeclared_write`` for a file nobody scoped.
+    """
+    generator = _generator(plan_dir, import_mode=True)
+
+    prompt, _system = generator._build_import_prompts(scopes=SCOPES)
+
+    assert "文件范围（CRITICAL）" in prompt, (
+        "the scope map must arrive as its own named section, so the model "
+        "reads it as a constraint and not as part of the import material"
+    )
+    assert json.dumps(
+        {"scopes": SCOPES}, ensure_ascii=False, indent=2,
+    ) in prompt, (
+        "the scopes must reach the model as the JSON the estimate produced"
+    )
+
+
+def test_the_import_system_prompt_carries_the_scope_rules(plan_dir):
+    """The same rules, on the same side, for the fast lane.
+
+    The data travels in the user prompt; the contract travels in the
+    system prompt.  The fast lane gets the same contract — every task
+    names its scope, and its ``files_to_modify`` stays inside it — and
+    the contract is added *before* the JSON output contract, which has
+    to stay the last instruction.
+    """
+    generator = _generator(plan_dir, import_mode=True)
+
+    _prompt, system = generator._build_import_prompts(scopes=SCOPES)
+
+    assert _tg.SCOPE_CONSTRAINT_SYSTEM_PROMPT in system, (
+        "the fast lane's task list is bound by the same scope rules as "
+        "the generated lane's"
+    )
+    assert "每个任务必须带 scope_key" in system, (
+        "the task list must name the scope every task belongs to"
+    )
+    assert "子集" in system, (
+        "the rule that bounds files_to_modify must be stated as a "
+        "containment rule (a subset of the scope's files)"
+    )
+    assert system.index(_tg.SCOPE_CONSTRAINT_SYSTEM_PROMPT) < system.index(
+        "## 输出契约"
+    ), (
+        "the scope contract has to be added before the JSON output "
+        "contract — that one has to stay the last instruction"
+    )
+
+
+def test_the_import_prompt_without_scopes_is_unchanged(plan_dir):
+    """No scopes → the fast lane's prompt is byte for byte what it was.
+
+    An import whose estimate failed falls back to generating as
+    before, not to generating under a different contract.  The check is
+    on the BYTES, not on the absence of the new text: a prompt
+    rewritten in some other way would pass an absence check and fail
+    this one.
     """
     generator = _generator(plan_dir, import_mode=True)
 
     prompt, system = generator._build_import_prompts()
 
-    assert "文件范围（CRITICAL）" not in prompt
-    assert "scope_key" not in system
+    assert prompt == BASELINE_IMPORT_USER_PROMPT
+    assert system == BASELINE_IMPORT_SYSTEM_PROMPT
+    # The default call is the same door: passing None explicitly must
+    # not differ from not passing anything at all.
+    assert generator._build_import_prompts(scopes=None) == (prompt, system)
+    assert generator._build_import_prompts() == (prompt, system)
+    # An EMPTY scope map is the same absence: there is no scope to
+    # write down, and a section that says "the scopes are: none" would
+    # be a different contract, not an absent one.
+    assert generator._build_import_prompts(scopes=[]) == (prompt, system)

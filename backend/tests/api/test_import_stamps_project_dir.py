@@ -109,7 +109,12 @@ def test_every_imported_task_names_the_checkout_the_request_named(
 
     # The model was asked — the lane's promise is that a model produced
     # this list, not that the lane mapped the caller's fields onto tasks.
-    assert len(tool.json_calls) == 1
+    #
+    # Twice: once for the file-scope estimate and once for the task
+    # list.  The shared fake answers both with the same task payload, so
+    # the estimate comes back unusable and the lane falls back to
+    # generating as before.
+    assert len(tool.json_calls) == 2
 
     tasks = payload["tasks"]
     assert tasks, "the import produced no tasks to check"

@@ -362,6 +362,23 @@ and this project adheres to
 
 ### Fixed
 
+- **A fast-lane import now estimates its file scope, and Python's own
+  caches stop counting as undeclared writes (`backend/tasks_generator.py`,
+  `backend/agent.py`).**
+  `POST /api/plan/import` skipped the file-scope estimate the generated
+  lane runs first, so a fast-lane task list was written under no scope
+  map at all: its `files_to_modify` was never checked against one, and
+  the model was never told that the files a task *produces* (renders,
+  exported models, reports, new test files) belong in `files_to_modify`.
+  The import door now asks the same estimate and carries the same rules;
+  `scopes=None` keeps the prompt byte-for-byte what it was. The estimate
+  and the constraint now say that runtime-created outputs belong in
+  `files_to_modify` (a directory claim is allowed). And the
+  undeclared-write gate now counts `__pycache__/`, `.pytest_cache/`,
+  `.benchmarks/`, `.mypy_cache/`, `.ruff_cache/` path segments and
+  `.pyc`/`.pyo` suffixes as runtime artifacts — running the test suite
+  is not a task writing files.
+
 - **The scheduler panel no longer contradicts itself
   (`backend/server.py`, `backend/routes/scheduler.py`,
   `backend/routes/verification.py`, `backend/notifications/cards.py`,

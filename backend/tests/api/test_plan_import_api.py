@@ -48,6 +48,7 @@ if str(_BACKEND_DIR) not in sys.path:
 import server  # noqa: E402
 from request_guard import REQUEST_HEADER, REQUEST_HEADER_VALUE  # noqa: E402
 from task import UNKNOWN_MODIFICATIONS_SENTINEL, SubTask  # noqa: E402
+from tasks_generator import SCOPE_ESTIMATE_SYSTEM_INSTRUCTION  # noqa: E402
 
 
 client = TestClient(server.app)
@@ -69,6 +70,14 @@ class FakeCodingTool:
     back as the idempotent "reviewed it, found nothing" rewrite the
     generator already accepts.
 
+    The lane asks the model **twice** for JSON: once for the file-scope
+    estimate (R2.1) and once for the task list itself.  The fake
+    answers both with the same payload — which is a task list, and a
+    task list carries no ``scopes`` key, so the estimate comes back
+    unusable and the lane falls back to generating as before.  That is
+    the honest shape of a fast-lane import whose scope estimate failed,
+    and it is what these tests exercise.
+
     ``on_query`` is an optional hook fired while the synthesis is being
     *asked*. It exists for the one case where the world has to change
     during the import: the hardening gate runs after the model is asked,
@@ -88,7 +97,15 @@ class FakeCodingTool:
             "prompt": prompt,
             "system_instruction": system_instruction,
         })
-        if self._on_query is not None:
+        # The hook fires on the SYNTHESIS, as it always did: the
+        # hardening gate runs after the model is asked for the task
+        # list, so a case that wants that gate to see a checkout that is
+        # gone has to take the checkout away here.  The scope estimate
+        # that now goes out first is not that moment.
+        if (
+            self._on_query is not None
+            and system_instruction != SCOPE_ESTIMATE_SYSTEM_INSTRUCTION
+        ):
             self._on_query()
         return self._reply
 
@@ -98,6 +115,19 @@ class FakeCodingTool:
             {"findings": [], "fixed_content": self._reply},
             ensure_ascii=False,
         )
+
+    @property
+    def synthesis_call(self) -> dict:
+        """The JSON call that produced the task list.
+
+        Not simply the first one: the scope estimate goes out first, and
+        a test that reads ``json_calls[0]`` would be reading the
+        estimate — a different prompt with a different contract.
+        """
+        for call in self.json_calls:
+            if call["system_instruction"] != SCOPE_ESTIMATE_SYSTEM_INSTRUCTION:
+                return call
+        raise AssertionError("the lane never asked for a task list")
 
 
 @pytest.fixture(autouse=True)
@@ -220,10 +250,16 @@ def test_material_of_any_shape_lands_as_a_queued_plan(
 
     # A model was asked. This is the assertion that fails first if the
     # lane ever goes back to mapping fields itself.
-    assert len(tool.json_calls) == 1
+    #
+    # Twice: once for the file-scope estimate (R2.1) and once for the
+    # task list.  The fake answers both with the same task payload, so
+    # the estimate comes back unusable and the lane falls back to
+    # generating as before — the honest shape of a fast-lane import
+    # whose scope estimate failed.
+    assert len(tool.json_calls) == 2
     assert len(tool.query_calls) >= 1
     assert str(plans_root / payload["plan_id"] / "import.json") in (
-        tool.json_calls[0]["prompt"]
+        tool.synthesis_call["prompt"]
     )
 
     # The plan id is the repository's own derivation, not a new format.
@@ -313,7 +349,7 @@ def test_the_import_prompt_carries_the_whole_task_schema(
     )
 
     assert response.status_code == 200, response.text
-    system = tool.json_calls[0]["system_instruction"]
+    system = tool.synthesis_call["system_instruction"]
     assert "上游输入**不是 PRD**" in system
     assert f"- `{checkout}`" in system
     assert "不要输出 `project_dir` 字段" not in system
