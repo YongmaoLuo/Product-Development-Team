@@ -265,6 +265,17 @@
 
 ### 修复
 
+- **快速通道导入现在也会估计文件范围，Python 自己的缓存不再算未声明写入
+  （`backend/tasks_generator.py`、`backend/agent.py`）。**
+  `POST /api/plan/import` 跳过了常规通道先跑的文件范围估计，于是快速通道的
+  任务清单是在**没有范围图**的情况下写出来的：`files_to_modify` 没有任何东西去
+  核对，模型也没被告知任务**生成**的文件（渲染图、导出的模型、报告、新测试文件）
+  也该写进 `files_to_modify`。现在导入通道问同一道估计、带同一套规则；
+  `scopes=None` 时 prompt 与原来逐字节相同。估计与约束文案都写明运行时产物要进
+  `files_to_modify`（可以直接声明目录）。同时，未声明写入门禁把
+  `__pycache__/`、`.pytest_cache/`、`.benchmarks/`、`.mypy_cache/`、
+  `.ruff_cache/` 路径段与 `.pyc`/`.pyo` 后缀算作运行时产物 —— 跑测试不是任务在写文件。
+
 - **调度面板不再自相矛盾
   （`backend/server.py`、`backend/routes/scheduler.py`、
   `backend/routes/verification.py`、`backend/notifications/cards.py`、
