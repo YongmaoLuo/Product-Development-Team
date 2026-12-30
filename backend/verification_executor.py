@@ -3675,8 +3675,23 @@ class VerificationExecutor(BaseExecutor):
         一致：清单按**函数名**索引判定面，源码改名而清单不改，判定面的
         入口就会在清单校验里断掉（名字是清单与源码之间的契约，不是源码
         内部的自由）。
+
+        2026-12-30：状态库那一侧先读**账本**（``verdicts()``），再退回
+        ``summary()``。账本存的是**全部**裁决（一行一条，跨轮都在），
+        而 ``summary()`` 里的 ``verdicts`` 列从 v8 起是空的 —— 只读它，
+        复用判据的输入就整个没了（那是 2026-12-20 缺陷 2 的老路）。
+        worker 侧的仓库没有 ``verdicts()``，走的是 ``summary()`` 那条
+        （``all_verdicts`` 才是它的跨轮历史）。
         """
         if self.verif_repo is not None:
+            ledger = getattr(self.verif_repo, "verdicts", None)
+            if callable(ledger):
+                try:
+                    stored = ledger(self.plan_id)
+                except Exception:  # noqa: BLE001 - 存储读不到不是致命的
+                    stored = None
+                if stored:
+                    return verdict_entries(stored)
             try:
                 row = self.verif_repo.summary(self.plan_id)
             except Exception:  # noqa: BLE001 - 存储读不到不是致命的

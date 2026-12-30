@@ -45,8 +45,10 @@ _OLD_SLOT_DDL = (
 
 #: The schema version this repository is on.  The priority column does
 #: not move it: the upgrade is guarded by the presence of the column,
-#: exactly like ``scheduler_setting`` was added without a bump.
-_EXPECTED_SCHEMA_VERSION = 7
+#: exactly like ``scheduler_setting`` was added without a bump.  (The
+#: version has since moved on for an unrelated shape change -- v8, the
+#: verdict ledger -- and this gate follows the current version.)
+_EXPECTED_SCHEMA_VERSION = 8
 
 
 # ---------------------------------------------------------------------------

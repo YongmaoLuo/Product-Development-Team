@@ -7614,9 +7614,16 @@ class VerificationOrchestrator:
         verdicts = None
         try:
             if self.verif_repo is not None:
-                summary = self.verif_repo.summary(self.plan_dir.name)
-                if isinstance(summary, dict):
-                    verdicts = summary.get("verdicts")
+                # 2026-12-30: 账本（``verdicts()``）优先 —— 状态库的
+                # ``verdicts`` 列从 v8 起是空的，只读它就种不出历史了。
+                # 没有这个方法的仓库（worker 侧）退回 ``summary()``。
+                ledger = getattr(self.verif_repo, "verdicts", None)
+                if callable(ledger):
+                    verdicts = ledger(self.plan_dir.name)
+                if not verdicts:
+                    summary = self.verif_repo.summary(self.plan_dir.name)
+                    if isinstance(summary, dict):
+                        verdicts = summary.get("verdicts")
         except Exception:
             verdicts = None
         if not verdicts:

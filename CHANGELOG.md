@@ -4819,7 +4819,7 @@ half the readers never see.*
     write to the authoritative `plan_verification` row:
     `_persist_verification_terminal` (in `backend/verification_loop.py`)
     hands that verdict to
-    `backend/state_machine/repositories/verification_repository.py:578`
+    `backend/state_machine/repositories/verification_repository.py:619`
     (`complete_round`) — the round's terminal state is recorded on that
     row there, and that file's bytes are the ones the pin table below
     freezes (`backend/tests/static_gates/test_verification_mode_scope_gates.py`),
@@ -4942,13 +4942,13 @@ half the readers never see.*
     the bytes now pinned are the ones without it. **The baselines have moved
     forward, and that is not the element coming back**: both pins hold the
     file's sha256 as it stands today
-    (`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`;
+    (`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3588`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3613`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3690`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3722`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

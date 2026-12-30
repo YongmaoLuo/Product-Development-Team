@@ -21,8 +21,10 @@ The tests exercise the full callback chain by:
      with the canonical ``vp_id`` / ``status`` / ``worker_id`` /
      ``seq`` keys.
   4. Asserting:
-     (a) the ``plan_verification.verdicts`` JSON array grew by
-         one entry whose payload round-trips byte-for-byte; and
+     (a) the ``plan_verdict_ledger`` grew by one row whose payload
+         round-trips byte-for-byte (2026-12-30: the history lives in
+         the ledger, one row per verdict — the legacy
+         ``plan_verification.verdicts`` column stays empty); and
      (b) scanning ``plan_dir`` and asserting no
          ``verification_*_state.json`` file exists.  This is the
          acceptance condition (4) — five JSON files eliminated.
@@ -150,7 +152,7 @@ def _build_executor(
 def test_subagent_verdict_writes_via_repository(
     tmp_path: Path, state_db: Path
 ) -> None:
-    """Subagent callback -> plan_verification.verdicts has the new entry.
+    """Subagent callback -> plan_verdict_ledger has the new row.
 
     The stub subagent returns a verdict whose payload mirrors the
     canonical contract from the task spec
@@ -180,18 +182,19 @@ def test_subagent_verdict_writes_via_repository(
     # The repository contract requires the verdict payload to carry
     # the canonical keys; ``record_verdict`` must therefore also
     # delegate to ``verif_repo.append_verdict`` with those keys.
-    # We assert by reading the verdicts column directly.
+    # We assert by reading the ledger directly.
     verif_repo_conn = _fresh_conn(state_db)
     try:
-        raw = verif_repo_conn.execute(
-            "SELECT verdicts FROM plan_verification WHERE plan_id = ?",
+        rows = verif_repo_conn.execute(
+            "SELECT verdict_json FROM plan_verdict_ledger "
+            "WHERE plan_id = ? ORDER BY seq",
             (plan_id,),
-        ).fetchone()[0]
+        ).fetchall()
     finally:
         verif_repo_conn.close()
 
-    verdicts = json.loads(raw)
-    assert verdicts, "verdicts column must be non-empty after subagent callback"
+    verdicts = [json.loads(row[0]) for row in rows]
+    assert verdicts, "the ledger must hold the verdict after the subagent callback"
     assert len(verdicts) == 1
     entry = verdicts[0]
     # The executor's verdict body uses the executor's status enum

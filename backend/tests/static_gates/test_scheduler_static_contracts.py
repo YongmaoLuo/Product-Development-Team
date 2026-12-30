@@ -89,13 +89,16 @@ CATCH_ALL_TEMPLATE = re.compile(r"^/\{[^}/]+:path\}$")
 #: messages cannot drift apart.
 VERSION_NAME = "CURRENT_SCHEMA_VERSION"
 
-#: The schema version the v7 scheduler migration produces.
-EXPECTED_SCHEMA_VERSION = 7
+#: The schema version the current code produces.  v7 was the scheduler
+#: migration; v8 is the verdict ledger (``plan_verdict_ledger`` — the
+#: one-row-per-verdict table ``plan_verification.verdicts`` was split
+#: into).
+EXPECTED_SCHEMA_VERSION = 8
 
 #: The schema versions this repository has already shipped.  The current
 #: version must be strictly greater than every one of them: a version
 #: that does not move forward is a version that went backwards.
-RETIRED_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+RETIRED_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7)
 
 #: The three tables the v7 migration owns -- the scheduler's own facts.
 SCHEDULER_TABLES: tuple[str, ...] = (

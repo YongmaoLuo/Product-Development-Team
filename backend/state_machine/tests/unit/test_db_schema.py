@@ -257,6 +257,7 @@ def test_migrate_creates_five_tables_and_version(tmp_path: Path) -> None:
             "plan_execution",
             "plan_routing",
             "plan_tasks",
+            "plan_verdict_ledger",
             "plan_verification",
             "plan_verification_result",
             "scheduler_command",

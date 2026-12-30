@@ -24,13 +24,31 @@ def _repo(db_path):
     return conn, VerificationRepository(conn)
 
 
-def test_append_verdict_appends_to_json_array(db_path):
+def _ledger_rows(conn, plan_id="p1"):
+    """The ledger's rows for a plan — ``(seq, verdict)`` pairs, in order."""
+    return [
+        (row[0], json.loads(row[1]))
+        for row in conn.execute(
+            "SELECT seq, verdict_json FROM plan_verdict_ledger "
+            "WHERE plan_id = ? ORDER BY seq",
+            (plan_id,),
+        ).fetchall()
+    ]
+
+
+def test_append_verdict_appends_to_the_ledger(db_path):
+    """2026-12-30: the history lives in ``plan_verdict_ledger``, one row
+    per verdict; the legacy ``verdicts`` column stays empty."""
     conn, repo = _repo(db_path)
     repo.insert("p1", "running")
     for seq in range(3):
         repo.append_verdict("p1", {"seq": seq})
+    assert _ledger_rows(conn) == [
+        (1, {"seq": 0}), (2, {"seq": 1}), (3, {"seq": 2}),
+    ]
     raw = conn.execute("SELECT verdicts FROM plan_verification WHERE plan_id='p1'").fetchone()[0]
-    assert json.loads(raw) == [{"seq": 0}, {"seq": 1}, {"seq": 2}]
+    assert json.loads(raw) == []
+    assert repo.verdicts("p1") == [{"seq": 0}, {"seq": 1}, {"seq": 2}]
     conn.close()
 
 
@@ -39,7 +57,7 @@ def test_append_verdict_committed_visible_to_second_connection(db_path):
     repo.insert("p1", "running")
     repo.append_verdict("p1", {"seq": 1})
     conn2 = open_db(db_path)
-    assert len(json.loads(conn2.execute("SELECT verdicts FROM plan_verification WHERE plan_id='p1'").fetchone()[0])) == 1
+    assert len(_ledger_rows(conn2)) == 1
     conn1.close()
     conn2.close()
 
@@ -71,17 +89,21 @@ def test_concurrent_append_verdict_no_lost_update(db_path):
     assert not any(thread.is_alive() for thread in threads)
     assert not errors
     check = open_db(db_path)
-    verdicts = json.loads(check.execute("SELECT verdicts FROM plan_verification WHERE plan_id='p1'").fetchone()[0])
+    verdicts = [verdict for _seq, verdict in _ledger_rows(check)]
     assert len(verdicts) == 200
     assert {(v["worker_id"], v["seq"]) for v in verdicts} == {(w, s) for w in range(8) for s in range(25)}
     check.close()
 
 
-def test_append_verdict_initializes_null_verdicts_to_empty_array(db_path):
+def test_append_verdict_leaves_the_legacy_column_an_empty_array(db_path):
+    """A row whose legacy column is NULL ends up with an empty array
+    there — and the verdict itself in the ledger."""
     conn, repo = _repo(db_path)
     repo.insert("p1", "running", verdicts=None)
     repo.append_verdict("p1", {"vp_id": "VP-001"})
-    assert repo.current("p1")["verdicts"] == [{"vp_id": "VP-001"}]
+    assert repo.current("p1")["verdicts"] == []
+    assert repo.verdicts("p1") == [{"vp_id": "VP-001"}]
+    assert _ledger_rows(conn) == [(1, {"vp_id": "VP-001"})]
     conn.close()
 
 

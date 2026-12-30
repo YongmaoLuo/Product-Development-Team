@@ -10,6 +10,12 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
 import state_authority
+from state_machine.db.schema import (
+    decode_legacy_column,
+    ledger_columns,
+    legacy_verdict_entries,
+    legacy_verdict_list,
+)
 
 __all__ = ["QUOTA_PARK_DETAIL_KEY", "VerificationRepository"]
 
@@ -137,6 +143,41 @@ def _now_iso() -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+def _decode_verdict_json(raw: Any) -> dict[str, Any]:
+    """A ledger row's ``verdict_json`` → the verdict dict it holds.
+
+    The column is written by this module, so it always parses; a row
+    that does not (a hand-edited database, a column truncated by a
+    crash) yields an empty verdict rather than an exception — one
+    unreadable verdict must not take the whole history down with it.
+    """
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _latest_by_vp_id(
+    entries: list[tuple[Any, Any]],
+) -> dict[str, dict[str, Any]]:
+    """``(vp_id, verdict)`` pairs → ``{vp_id: verdict}`` (last write wins).
+
+    The rule the verdict map has always followed: a later verdict for
+    the same VP overwrites the earlier one, and a verdict that cannot
+    be attributed to a VP is dropped — it says nothing about any VP.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for vp_id, verdict in entries:
+        if not isinstance(verdict, dict):
+            continue
+        key = str(vp_id) if vp_id is not None else ""
+        if not key:
+            continue
+        out[key] = verdict
+    return out
 
 
 class VerificationRepository:
@@ -673,7 +714,32 @@ class VerificationRepository:
         return True
 
     def append_verdict(self, plan_id: str, verdict: dict[str, Any]) -> None:
-        """Atomically append a verdict under one IMMEDIATE transaction."""
+        """Atomically append a verdict to the ledger, under one IMMEDIATE transaction.
+
+        2026-12-30: the verdict history used to live in ONE JSON array
+        per plan (``plan_verification.verdicts``), so every append read
+        the whole column, decoded it, appended one dict and re-encoded
+        the whole thing — 24.35 MB of JSON for the busiest plan, with
+        the write lock held for the duration.  The ledger
+        (``plan_verdict_ledger``) holds the same facts one row per
+        verdict, so an append is one INSERT and the lock is held for
+        the length of an INSERT.
+
+        The legacy column is **not** written any more.  If it still
+        holds something — a row written before the migration, or a row
+        a test wrote directly — that content is moved into the ledger
+        first (in the column's order) and the column is emptied, so
+        there is exactly one place the verdicts live.
+
+        The one thing still written to it is the *emptiness*: a row
+        whose column is ``NULL`` gets ``'[]'`` (the same statement that
+        stamps ``updated_at``).  The column's content is never the
+        history — that is the ledger's job now — but a reader that
+        finds ``NULL`` where an empty array belongs has to guess.
+
+        The ``KeyError`` for an unknown plan is unchanged: a verdict
+        for a plan that has no row is a caller's bug, not a fact.
+        """
         with self._txn() as conn:
             row = conn.execute(
                 "SELECT verdicts FROM plan_verification WHERE plan_id = ?",
@@ -681,11 +747,34 @@ class VerificationRepository:
             ).fetchone()
             if row is None:
                 raise KeyError(plan_id)
-            verdicts = json.loads(row[0]) if row[0] is not None else []
-            verdicts.append(verdict)
+            self._drain_legacy_verdicts(conn, plan_id, row[0])
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM plan_verdict_ledger "
+                "WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()[0]
+            vp_id, status, round_no, recorded_at = ledger_columns(
+                verdict.get("vp_id") if isinstance(verdict, dict) else None,
+                verdict if isinstance(verdict, dict) else {},
+            )
             conn.execute(
-                "UPDATE plan_verification SET verdicts = ?, updated_at = ? WHERE plan_id = ?",
-                (json.dumps(verdicts, ensure_ascii=False), _now_iso(), plan_id),
+                "INSERT INTO plan_verdict_ledger ("
+                " plan_id, seq, vp_id, status, round, recorded_at, verdict_json"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    plan_id,
+                    seq,
+                    vp_id,
+                    status,
+                    round_no,
+                    recorded_at,
+                    json.dumps(verdict, ensure_ascii=False),
+                ),
+            )
+            conn.execute(
+                "UPDATE plan_verification SET updated_at = ?, "
+                "verdicts = COALESCE(verdicts, '[]') WHERE plan_id = ?",
+                (_now_iso(), plan_id),
             )
 
         self._publish_vp_event(
@@ -694,6 +783,134 @@ class VerificationRepository:
             vp_id=verdict.get("id") if isinstance(verdict, dict) else None,
             verdict=verdict.get("status") if isinstance(verdict, dict) else None,
         )
+
+    @staticmethod
+    def _drain_legacy_verdicts(
+        conn: sqlite3.Connection, plan_id: str, raw: Any,
+    ) -> None:
+        """Move the legacy column's content into the ledger — once.
+
+        The legacy ``plan_verification.verdicts`` column is not written
+        any more, but it can still hold something: a row written before
+        the migration (the migration itself drains those), or a row a
+        test wrote directly.  Leaving it there would split the history
+        in two — the ledger would hold the new verdicts and the column
+        the old ones — and a reader that looked at one of them would
+        miss the other.
+
+        The move happens only when the ledger has **no** row for this
+        plan: the ledger is then the newer half of a split history, and
+        the column's entries are the older ones, so they belong in
+        front of it.  (A plan whose ledger already holds rows has
+        already been through this, and its column is empty.)
+        """
+        if raw is None or raw == "" or raw == "[]":
+            return
+        existing = conn.execute(
+            "SELECT 1 FROM plan_verdict_ledger WHERE plan_id = ? LIMIT 1",
+            (plan_id,),
+        ).fetchone()
+        if existing is not None:
+            return
+        entries = legacy_verdict_entries(decode_legacy_column(raw))
+        if not entries:
+            return
+        conn.executemany(
+            "INSERT OR IGNORE INTO plan_verdict_ledger ("
+            " plan_id, seq, vp_id, status, round, recorded_at, verdict_json"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    plan_id,
+                    seq,
+                    *ledger_columns(vp_id, verdict),
+                    json.dumps(verdict, ensure_ascii=False),
+                )
+                for seq, (vp_id, verdict) in enumerate(entries, start=1)
+            ],
+        )
+        conn.execute(
+            "UPDATE plan_verification SET verdicts = '[]' WHERE plan_id = ?",
+            (plan_id,),
+        )
+
+    def verdicts(self, plan_id: str) -> list[dict[str, Any]]:
+        """Every verdict of this plan, in the order they were recorded.
+
+        The ledger is the source of truth; the legacy column is only
+        read when the ledger has nothing for this plan (a row written
+        before the migration, or a test that wrote the column
+        directly).  The order is the recording order — the order the
+        executor appended them in — because the ledger's ``seq`` is
+        that order.
+        """
+        rows = self._conn.execute(
+            "SELECT verdict_json FROM plan_verdict_ledger "
+            "WHERE plan_id = ? ORDER BY seq",
+            (plan_id,),
+        ).fetchall()
+        if rows:
+            return [_decode_verdict_json(row[0]) for row in rows]
+        row = self._conn.execute(
+            "SELECT verdicts FROM plan_verification WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if row is None:
+            return []
+        return legacy_verdict_list(row[0])
+
+    def latest_verdicts(self, plan_id: str) -> dict[str, dict[str, Any]]:
+        """Every VP's **latest** verdict — ``{vp_id: verdict}``.
+
+        The card asks "what is the verdict of every VP", and the
+        answer is the last verdict each VP reached — the same rule the
+        write side has always used (the verdict map is a dict, so a
+        later write overwrites the earlier one).  Reading it from the
+        ledger is an index lookup per VP, not a decode of the whole
+        history.
+
+        The shape of the query matters: the obvious
+        ``ROW_NUMBER() OVER (PARTITION BY vp_id ORDER BY seq DESC)``
+        was measured at **0.23–0.95 s** on the busiest production plan
+        (2 705 verdicts, 24 MB of JSON) against 0.03–0.06 s for the
+        grouping below — SQLite sorts the whole partition through a
+        temp b-tree, and that b-tree carries the verdict payloads with
+        it.  The grouping reads only the index (the payload never
+        enters a sorter) and then fetches the 133 rows it needs.
+
+        The order of the mapping is the order the VPs were first
+        judged in — the order the buckets and the card have always
+        been in — and the legacy fallback reproduces it too.
+        """
+        rows = self._conn.execute(
+            "SELECT l.vp_id, l.verdict_json FROM plan_verdict_ledger l "
+            "JOIN ("
+            "  SELECT vp_id, MAX(seq) AS last_seq, MIN(seq) AS first_seq"
+            "  FROM plan_verdict_ledger WHERE plan_id = ? GROUP BY vp_id"
+            ") g ON l.vp_id = g.vp_id AND l.seq = g.last_seq "
+            "WHERE l.plan_id = ? ORDER BY g.first_seq",
+            (plan_id, plan_id),
+        ).fetchall()
+        if rows:
+            out: dict[str, dict[str, Any]] = {}
+            for vp_id, raw in rows:
+                key = str(vp_id) if vp_id is not None else ""
+                if not key:
+                    # A verdict that cannot be attributed to a VP says
+                    # nothing about any VP — the same rule the legacy
+                    # reader applies.
+                    continue
+                out[key] = _decode_verdict_json(raw)
+            return out
+        row = self._conn.execute(
+            "SELECT verdicts FROM plan_verification WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if row is None:
+            return {}
+        return _latest_by_vp_id(legacy_verdict_entries(
+            decode_legacy_column(row[0])
+        ))
 
     def _merge_progress_state(
         self, plan_id: str, changes: Dict[str, Any],
