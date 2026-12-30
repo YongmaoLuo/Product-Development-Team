@@ -1150,7 +1150,23 @@ def test_the_production_dispatch_does_not_run_the_round_in_the_parent(
 # 自己的日志上 —— 换了取日志的路子，公告不能跟着丢。
 
 #: worker 允许的接缝（延迟 import 的第一方模块）。
-ALLOWED_WORKER_SEAMS = frozenset({"verification.orchestrator", "coding_tool"})
+#:
+#: ``zombie_rounds`` 与 ``process_reaper``（2026-12-30，被判死的轮次不再起跑、它的
+#: 子进程也被收走）是同一类接缝，理由也一样：它们只在轮的**退场路径**上需要 ——
+#: 问一句「这一轮是不是已经被写掉了」，以及离开时收走这一轮自己的进程。一个读不到
+#: 标记、扫不动进程树的壳仍然是会跑这一轮的壳；把这两个模块放到模块顶上，反而会让
+#: 一个坏掉的记账模块变成一个坏掉的 worker，退出码会答「有个模块没加载上」而不是
+#: 「这一轮结束了」。所以它们和引擎、工具一样写在接缝表里（同一份决定也写在
+#: ``tests/static_gates/test_module_dependency_direction.py`` 的
+#: ``WORKER_ALLOWED_DEFERRED_IMPORTS`` 里）。
+ALLOWED_WORKER_SEAMS = frozenset(
+    {
+        "verification.orchestrator",
+        "coding_tool",
+        "zombie_rounds",
+        "process_reaper",
+    }
+)
 
 
 def _first_party_module(name: str) -> bool:

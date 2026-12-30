@@ -2984,6 +2984,28 @@
   宽限期这道守卫与 stale 阶梯从此不可能对「本轮从什么时候开始」各说各话；轮次活跃度
   的读者多了一个可选的下限，进度端点与卡片都不传这个下限，行为逐字节不变。
 
+- **被判死的轮次不再起跑，它自己起的进程也跟着被收走
+  （`backend/verification_loop.py`、`backend/routes/verification.py`、
+  `backend/process_reaper.py`、`backend/sub_agent_registry.py`、
+  `backend/verification_worker.py`）。**
+  watchdog 判死一轮的时候写下一个持久的标记，死亡序列随后收走它够得着的那些东西：
+  这一轮的编码工具子进程、服务端自己的 sub-agent 句柄、`/tmp` 里的孤儿。还有两样
+  没收走。2026-12-30，一轮在 12:09:31 被判死，12:10:43 它的 worker 却带着那个已经
+  作废的 token 又起了，跑了一轮十七分钟；而这一轮派出去的验证点是 **worker 自己
+  进程**里的子进程 —— 它们的登记表在 worker 的内存里，服务端的进程表看不见，内存里
+  的轮次账本也不记，于是比那十七分钟活得更久。
+
+  **被写掉的轮次拒绝起跑。** 起跑前先问一句标记，答案是「这一轮已经结束」就以 409
+  拒绝（`round_invalidated`）：计划自己的终态（watchdog 写下的那个判词）原样不动；
+  而一轮没起来就什么都没量到，于是也不会替它写下任何结局。
+
+  **这一轮被这一轮收走。** 账本的一条记录带着这一轮的 token，而 token 就是这一轮的
+  身份 —— 租约、僵尸标记、执行器命令行身上带的是同一个。于是这一扫只瞄准这个 token，
+  别的都不碰：别的轮次、别的计划的进程带的是别的 token（或者没有 token），而没有
+  token 的记录不属于任何一轮。验证点自己起的帮手（`cp`、`rsync`）不在账本上，但它们
+  是这一轮进程的**后代** —— 凭出身作保，这比逃逸扫描那句「同样的程序、同样的工作
+  目录」强得多，而且是趁树还连着的时候读的。
+
 ### 临时产物回收
 
 - **验证链路不再永远地堆临时产物（`backend/verification_tree_guard.py`、
@@ -3437,11 +3459,11 @@
     sha256（`74d6d3d68ab06a57d183193cfce13ebd04e67480442681399a6abf661ad86680`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3536`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3564`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3638`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3666`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——
