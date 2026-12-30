@@ -4143,6 +4143,32 @@ and this project adheres to
   record itself lives in, so a round no longer runs with a default tool that
   is not the one it was following.
 
+- **The file-conflict graph is built over the tasks that can still be scheduled,
+  so a finished task no longer serialises the tasks around it
+  (`backend/agent.py`).**
+  The micro-layer split answers one question: which of these tasks may run at
+  the same time? The outer dependency topology answers a different one, and it
+  needs the whole task list — that is what keeps a `depends_on` edge pointing
+  at an already-finished task from dangling. The conflict graph was being built
+  over the same whole list, and a finished task in a graph is not an inert
+  node: a conflict edge is an undirected link, so a finished task's
+  `files_to_modify` declaration **connected** the tasks around it. One
+  finished task with a broad declaration therefore turned a whole outer layer
+  into a single connected component, and a component is serialised into one
+  single-task micro layer per task.
+  The shape this had in a real plan: one completed task with a broad
+  declaration connected the whole first outer layer into one component,
+  so every repair task was emitted as a single-task micro layer and ran
+  one after another — even the ones that touched disjoint files.
+  **A task that will never run again cannot conflict with anything.** The
+  conflict graph is now built over the schedulable tasks of the layer only
+  (`_build_micro_layers`), and the outer topology keeps resolving over the
+  full list, so both halves of the planner keep their own answer. Two active
+  tasks that really share a file are still serialised; two tasks that declare
+  different files are still batched into one micro layer; the unknown-file
+  sentinel still conflicts with nothing; a directory claim still covers the
+  subtree it names.
+
 - **A fresh round is no longer written off as stale because an older round's logs
   are old (`backend/verification_loop.py`, `backend/routes/verification.py`,
   `backend/server.py`).**
