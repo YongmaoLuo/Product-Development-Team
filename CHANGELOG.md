@@ -1072,6 +1072,46 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **The infra terminal belongs to the round that wrote it, and a settled
+  `retry_more` gives the point its budget back
+  (`backend/verification_agent.py`, `backend/verification_loop.py`,
+  `backend/verification/infra_retry.py`).**
+  The 2026-12-30 round report (17:59 CST) listed VP-007, VP-027 and
+  VP-028 as `status=BLOCKED`, `failure_class=infra`,
+  `infrastructure_unresolved=true` — with the **passing** `actual_result`
+  and `evidence` text still attached. The judgment layer had passed all
+  three; the report said the environment never let them be judged. Three
+  questions followed (the same three points had been asked on 2026-12-25),
+  each fell back to `retry_more` after thirty minutes, and the next round
+  did it again.
+  **What decided the terminal was the ledger.** The cross-round ledger
+  answers "how many times has the environment eaten this point", and the
+  marker rewrote **every** entry the ledger named — whatever that entry
+  said. A point this round had *passed* came out of the report carrying a
+  verdict that contradicts the round's own, and a question was asked about
+  a point that had been judged.
+  **The terminal is a claim about this round.** It now requires an entry
+  of *this* round's results that is not `PASSED` and is classified
+  `infra`; the executor's own classification is what is read, so a real
+  defect keeps its own verdict. A `PASSED` entry is never rewritten, even
+  when the list names it. The ledger's own list is unchanged — it still
+  answers the history question; what changed is who qualifies for the
+  terminal.
+  **And the answer now reaches the ledger.** `retry_more` is one of the
+  three ways out the infra terminal question offers, and it is also the
+  option the clock falls back to when nobody answers — but the options
+  and the default were written down in one module and read in no other.
+  So the answer did nothing: the ledger stayed exhausted, the next round
+  marked the same points again and asked the same questions again. A
+  settled `retry_more` now removes that point's attempts from the
+  cross-round ledger, so the next round tries it with a fresh budget and
+  a fresh set of providers to avoid. The other two answers
+  (`skip_this_vp` and `defer`) are about the question, not about the
+  budget, and leave the ledger alone.
+  **Only this round's answer counts.** A round number is not an identity
+  — it can be handed back and reused — so a decision written *before* this
+  round started belongs to an earlier attempt and does not clear a fresh
+  ledger. The round's own log file says when the round started.
 
 - **A re-ensure that adopted a listener that does not answer now reclaims it
   and starts the service once more (`backend/verification_agent.py`,

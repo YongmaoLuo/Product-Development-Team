@@ -115,6 +115,14 @@ import quota_resume
 # and the stage marks have to be visible to the heartbeat's stall check,
 # which lives in another module of the same process.
 import verification_round_stage
+# 2026-12-30: the cross-round infra retry ledger, and the failure class
+# it is about.  The ledger is the book of "how many times has the
+# environment eaten this point"; the ``retry_more`` answer a human gives
+# (or the clock gives on their behalf) has to reach it, or the answer is
+# an answer to nobody.  Both modules are stdlib-only with no import-time
+# side effects, so a top-level import carries no cycle risk.
+from verification.infra_retry import InfraRetryLedger
+from verification.failure_triage import INFRA
 # 2026-10-22: the type a cancelled round raises. Dependency-free (stdlib
 # only), so a top-level import carries no cycle risk — and the auto-loop
 # has to be able to name it in an ``except`` clause, which a lazy
@@ -4100,6 +4108,248 @@ def _wait_for_open_verification_decisions(
             if settled.status == DecisionStatus.PAUSED.value:
                 return settled
     return None
+
+
+# ---------------------------------------------------------------------------
+# The ``retry_more`` answer has to reach the ledger (2026-12-30)
+# ---------------------------------------------------------------------------
+#
+# The infra terminal question offers three ways out
+# (``verification.repair_coverage.INFRA_TERMINAL_OPTIONS``): try the
+# point again (``retry_more``), stop asking about it (``skip_this_vp``)
+# and leave it for now (``defer``).  ``retry_more`` is also the option
+# the question falls back to when nobody answers — so on a plan nobody
+# is watching, every infra terminal turns itself into "try it again".
+#
+# That answer used to go **nowhere**.  The options and the default were
+# defined in one place and read in no other: nothing looked at the
+# settled decisions, so the cross-round ledger stayed exhausted, the
+# next round re-marked the same points, asked the same questions and
+# got the same default.  The loop went round after round asking a
+# question whose answer it had already been given.
+#
+# So the answer is applied to the ledger here: a settled ``retry_more``
+# for a point gives that point its budget back, and the next round
+# tries it as if the budget had never been spent.
+
+
+#: The shape of a round's own log file name:
+#: ``verification_<round>_<YYYYMMDD>_<HHMMSS>.log``.
+_INFRA_ROUND_LOG_RE = re.compile(
+    r"^verification_(\d+)_(\d{8})_(\d{6})\.log$"
+)
+
+#: The decision states that count as "settled": somebody answered, or
+#: the clock fell back to the default.  Both are answers — the second
+#: one was given on a human's behalf by the question's own default.
+_SETTLED_DECISION_STATUSES = frozenset({"answered", "defaulted"})
+
+
+def _infra_round_started_at(
+    plan_dir: Any, round_number: Any
+) -> Optional[datetime]:
+    """When **this occurrence** of this round started — aware, or ``None``.
+
+    The round number is not an identity: it can be handed back and
+    reused, so two different attempts of "round 3" share a number.  A
+    decision is therefore only this round's when it was written **after
+    this round started** — the same rule the terminal-decision check
+    uses (:meth:`verification.orchestrator.VerificationOrchestrator.
+    _round_instance_started_at`).
+
+    The anchor is the round's **own log file**:
+    ``logs/verification_<round>_<date>_<time>.log``.  It is written by
+    the round itself, when the round opens, and it is not deleted when
+    the round ends (only rounds older than the last three are
+    archived), so it survives a restart of the backend — which a
+    timestamp kept in memory would not.
+
+    The name carries **local** time (the writer stamped it with
+    ``datetime.now()``); a naive stamp is read as local time here so
+    that it can be compared with the UTC-aware ``created_at`` of a
+    decision.  When two attempts of the same round number have left a
+    log behind, the **newest** one is this attempt's.
+
+    Args:
+        plan_dir: The plan's directory.
+        round_number: The round whose start is wanted.
+
+    Returns:
+        An aware datetime, or ``None`` when the anchor cannot be
+        found.  ``None`` means "this round's start is unknown", and the
+        caller keeps its conservative behaviour rather than guessing.
+    """
+    try:
+        number = int(round_number)
+    except (TypeError, ValueError):
+        return None
+    try:
+        logs_dir = Path(plan_dir) / "logs"
+        newest: Optional[str] = None
+        for path in logs_dir.glob("verification_{0}_*.log".format(number)):
+            match = _INFRA_ROUND_LOG_RE.match(path.name)
+            if match is None:
+                continue
+            stamp = match.group(2) + match.group(3)
+            if newest is None or stamp > newest:
+                newest = stamp
+    except Exception:  # noqa: BLE001 — an unreadable plan dir is "unknown"
+        return None
+    if newest is None:
+        return None
+    try:
+        naive = datetime.strptime(newest, "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    try:
+        # A naive stamp is local time; ``astimezone`` attaches the
+        # machine's own zone, which is what makes it comparable with
+        # the UTC-aware stamp of a decision.
+        return naive.astimezone()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _apply_infra_retry_more_answers(
+    plan_id: str,
+    plan_dir: Any,
+    round_number: int,
+    *,
+    ledger_factory=InfraRetryLedger,
+) -> List[str]:
+    """Apply this round's settled ``retry_more`` answers to the ledger.
+
+    A decision counts when it is
+
+    * a **verification** decision about a point (``source``),
+    * about an **environment** failure (``failure_class == "infra"``),
+    * about **this round** (``round``),
+    * **settled** — answered, or fallen back to its default,
+    * answered with **``retry_more``**, and
+    * written **after this round started** — a decision left behind by
+      an earlier attempt that happened to use the same round number is
+      not this round's answer, and must not clear a fresh ledger.
+
+    The other two answers change nothing: ``skip_this_vp`` and
+    ``defer`` are about the *question*, not about the budget, and the
+    budget is the ledger's business.
+
+    Each matching point has its attempts removed from the cross-round
+    ledger, so the next round tries it with a fresh budget and a fresh
+    set of providers to avoid.
+
+    **This never raises into the loop.**  A decision store that cannot
+    be read, a ledger that cannot be written, a plan directory that has
+    gone away — none of them may take a round down over a bookkeeping
+    step; the round carries on as if the answer had not been applied,
+    and the reason is logged.
+
+    Args:
+        plan_id: The plan whose decisions are read.
+        plan_dir: The plan's directory — the ledger lives in it.
+        round_number: The round whose answers are applied.
+        ledger_factory: How the ledger is built.  Injectable so a test
+            can supply its own.
+
+    Returns:
+        The ids of the points whose budget was given back.
+    """
+    cleared: List[str] = []
+    try:
+        started_at = _infra_round_started_at(plan_dir, round_number)
+        if started_at is None:
+            _server.logger.warning(
+                "[verification_loop] the infra retry answers of round %s "
+                "were not applied — this round's own log file is not there "
+                "to say when the round started (plan=%s)",
+                round_number, plan_id,
+            )
+            return []
+        decisions = list_decisions(plan_id)
+    except Exception as exc:  # noqa: BLE001 — a broken store is no answer
+        _server.logger.warning(
+            "[verification_loop] the infra retry answers of round %s could "
+            "not be read plan=%s: %s", round_number, plan_id, exc,
+        )
+        return []
+
+    ledger = None
+    for decision in decisions:
+        try:
+            if str(getattr(decision, "source", "") or "") != (
+                VERIFICATION_DECISION_SOURCE
+            ):
+                continue
+            if str(getattr(decision, "failure_class", "") or "") != INFRA:
+                continue
+            try:
+                if int(getattr(decision, "round", 0) or 0) != int(round_number):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if str(getattr(decision, "status", "") or "") not in (
+                _SETTLED_DECISION_STATUSES
+            ):
+                continue
+            if str(getattr(decision, "answer", "") or "") != "retry_more":
+                continue
+            vp_id = str(getattr(decision, "vp_id", "") or "")
+            if not vp_id:
+                continue
+            created_at = _parse_decision_timestamp(
+                getattr(decision, "created_at", None)
+            )
+            if created_at is None:
+                # A decision whose own stamp cannot be read cannot be
+                # placed in time — so it cannot be shown to be this
+                # round's.  Keep the conservative behaviour.
+                continue
+            if created_at < started_at:
+                # Written before this round started: it belongs to an
+                # earlier attempt that shared the round number.
+                continue
+            if ledger is None:
+                ledger = ledger_factory(plan_dir)
+            if ledger.reset(vp_id):
+                cleared.append(vp_id)
+        except Exception as exc:  # noqa: BLE001 — one bad row is not a bad round
+            _server.logger.warning(
+                "[verification_loop] an infra retry answer could not be "
+                "applied plan=%s round=%s: %s", plan_id, round_number, exc,
+            )
+            continue
+    if cleared:
+        _server.logger.info(
+            "[verification_loop] round %s gave the infra budget back to: %s "
+            "(plan=%s)", round_number, ", ".join(cleared), plan_id,
+        )
+    return cleared
+
+
+def _parse_decision_timestamp(value: Any) -> Optional[datetime]:
+    """An ISO-8601 stamp as an aware datetime — ``None`` when unreadable.
+
+    Two spellings are in use and both are accepted: ``...Z`` and
+    ``...+00:00``.  A stamp with no zone is read as UTC — every stamp
+    this repository writes is UTC.
+    """
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment
 
 
 def _wait_for_one_verification_decision(
@@ -18861,6 +19111,25 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
                     # answer.  The watchdog tick owns the pause checkpoint.
                     _pause_verification_for_human(plan_id, blocked, round_num)
                     return
+
+                # 2026-12-30: 本轮问出来的问题已经有答案了 —— 把答案用出去。
+                #
+                # ``retry_more``（「再试一轮」）是 infra 终态给出的三个出路之一，
+                # 也是没人回答时的默认答案。它的意思是「这个点再来一次」，
+                # 而「再来一次」在账本上就是**把预算还回去**。
+                #
+                # 在这之前这个答案**没有消费者**：选项与默认值只写在
+                # ``verification.repair_coverage`` 里，其它地方没有人读它们。
+                # 于是账本永远是「用完」的，下一轮又把同样的点标成终态、问同样
+                # 的问题、拿到同样的默认答案 —— 一轮接一轮地问一个已经答过的
+                # 问题。
+                #
+                # 它跑在**对账之前**：账本被清空是一次事实，对账读的是失败历史
+                # （不是账本），两者互不相干；但先落账本，后面的读者看到的就是
+                # 已经还过预算的状态。
+                _apply_infra_retry_more_answers(
+                    plan_id, plan_dir, round_num,
+                )
 
                 # 2026-10-25 (VP-031): 生成修复任务**之前**对一次账。
                 #
