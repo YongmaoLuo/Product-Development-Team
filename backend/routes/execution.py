@@ -146,6 +146,7 @@ from plan_scheduler.facts import PlanFactsReader
 # is only to decide *when* one is owed and to say so in the plan's
 # flags (see ``_finalize_executor_forensics`` below).
 from crash_forensics import (
+    DERIVE_EVENT_LIMIT,
     build_crash_report,
     describe_exit,
     derive_active_task_id,
@@ -1459,6 +1460,22 @@ def _finalize_executor_forensics(
         else:
             described = describe_exit(returncode)
             last_events = tail_execution_events(plan_dir)
+            # The attribution reads a wider window than the report's own
+            # twenty-line tail: the task this process was running may
+            # have started more than twenty events before the crash, and
+            # a tail that no longer reaches the ``task_started`` line
+            # cannot name it at all.
+            #
+            # ``started_at`` is what keeps the answer honest.  The log is
+            # shared by every run of the plan, so without a time bound
+            # the newest line naming a task is a task an *earlier*
+            # process started -- and a crash report that names it has
+            # the audit blame a task that finished before this process
+            # began (2026-12-27).
+            active_task_id = derive_active_task_id(
+                tail_execution_events(plan_dir, limit=DERIVE_EVENT_LIMIT),
+                started_at=started_at,
+            )
             now = datetime.now(timezone.utc)
             report = build_crash_report(
                 plan_dir=plan_dir,
@@ -1469,7 +1486,7 @@ def _finalize_executor_forensics(
                 crashed_at=now.isoformat(),
                 uptime_seconds=_uptime_seconds(started_at, now),
                 last_events=last_events,
-                active_task_id=derive_active_task_id(last_events),
+                active_task_id=active_task_id,
                 # The traceback and the stack are the executor's to
                 # write; the parent has neither.
                 traceback=None,

@@ -530,13 +530,77 @@ def test_parent_reads_last_events_from_the_execution_log(plan_dir: Path) -> None
     """The events are the raw lines of ``execution.log``, and nothing else.
 
     A forensics document that paraphrases its own evidence is not
-    evidence: the tail comes back as it sits on disk, and the task id
-    is read out of the newest line that names one.
+    evidence: the tail comes back as it sits on disk, and the task id is
+    read out of the lines **this process** wrote.
     """
     lines = [
-        '{"event": "task_started", "task_id": "3-1"}',
+        '{"ts": "2026-11-08T12:00:01.000000", '
+        '"event": "task_started", "task_id": "3-1"}',
         "the executor says something that is not json",
-        '{"event": "task_started", "task_id": "3-2"}',
+        '{"ts": "2026-11-08T12:00:02.000000", '
+        '"event": "task_started", "task_id": "3-2"}',
+    ]
+    (plan_dir / "execution.log").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+    report = _finalize_executor_forensics(
+        PLAN_ID,
+        plan_dir,
+        _FakeProcess(-9),
+        started_at="2026-11-08T12:00:00+00:00",
+    )
+
+    assert report is not None
+    assert report["last_events"] == lines
+    assert report["active_task_id"] == "3-2"
+
+
+def test_the_parent_attributes_no_task_from_a_previous_run(
+    plan_dir: Path,
+) -> None:
+    """The 2026-12-27 shape: the tail holds an earlier run's task.
+
+    The previous process started and finished ``repair-152-2`` twenty
+    minutes before this one started.  Naming it would make the
+    terminal-state audit blame a task that was already over -- which is
+    what put the plan into ``hitl_pending`` for three days.
+
+    The answer is ``None``: this process started no task, so there is no
+    task to blame.
+    """
+    lines = [
+        '{"ts": "2026-12-27T10:33:46.900000", '
+        '"event": "task_started", "task_id": "repair-152-2"}',
+        '{"ts": "2026-12-27T10:33:47.044347", '
+        '"event": "task_completed", "task_id": "repair-152-2"}',
+    ]
+    (plan_dir / "execution.log").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+    report = _finalize_executor_forensics(
+        PLAN_ID,
+        plan_dir,
+        _FakeProcess(-9),
+        started_at="2026-12-27T10:52:49.551340+00:00",
+    )
+
+    assert report is not None
+    assert report["active_task_id"] is None
+
+
+def test_the_parent_without_a_start_moment_attributes_no_task(
+    plan_dir: Path,
+) -> None:
+    """No moment to measure from means no task.
+
+    Without ``started_at`` the shared log cannot say which of its lines
+    belong to this process, so nothing can be attributed to it.
+    """
+    lines = [
+        '{"ts": "2026-11-08T12:00:01.000000", '
+        '"event": "task_started", "task_id": "3-1"}',
     ]
     (plan_dir / "execution.log").write_text(
         "\n".join(lines) + "\n", encoding="utf-8"
@@ -545,8 +609,7 @@ def test_parent_reads_last_events_from_the_execution_log(plan_dir: Path) -> None
     report = _finalize_executor_forensics(PLAN_ID, plan_dir, _FakeProcess(-9))
 
     assert report is not None
-    assert report["last_events"] == lines
-    assert report["active_task_id"] == "3-2"
+    assert report["active_task_id"] is None
 
 
 # ---------------------------------------------------------------------------

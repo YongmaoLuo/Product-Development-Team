@@ -105,6 +105,53 @@ def test_exit_code_writes_file(tmp_path: Path, monkeypatch) -> None:
     assert report["source"] == "executor"
 
 
+def test_the_executor_attributes_no_task_from_a_previous_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The 2026-12-27 shape: the executor's own report named a dead task.
+
+    The executor died two seconds into its run, before it started any
+    task.  The tail of the shared ``execution.log`` still held the
+    previous run's ``task_started`` / ``task_completed`` pair for
+    ``repair-152-2``, and the report named that task as the one that was
+    running.  The terminal-state audit then blamed it, and the plan sat
+    in ``hitl_pending`` for three days.
+
+    This is the report the *executor* writes about itself, so it is the
+    one the incident actually produced.  The answer it gives now is
+    ``None``: this process started no task.
+    """
+    monkeypatch.delenv(FORENSICS_ENV, raising=False)
+    (tmp_path / "execution.log").write_text(
+        "\n".join([
+            json.dumps({
+                "ts": "2026-12-27T10:33:46.900000",
+                "event": "task_started",
+                "task_id": "repair-152-2",
+            }),
+            json.dumps({
+                "ts": "2026-12-27T10:33:47.044347",
+                "event": "task_completed",
+                "task_id": "repair-152-2",
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    guard = CrashGuard(tmp_path, "p1", argv=["cli.py"])
+    guard.install()
+    try:
+        path = guard.on_exception(RuntimeError("boom"))
+    finally:
+        guard.close()
+
+    assert path is not None
+    report = _read_report(path)
+    assert report["active_task_id"] is None, (
+        "the report named a task an earlier process had already finished"
+    )
+
+
 def test_exit_zero_writes_nothing(tmp_path: Path, monkeypatch) -> None:
     """A clean exit is not a crash and leaves no report behind."""
     monkeypatch.delenv(FORENSICS_ENV, raising=False)
